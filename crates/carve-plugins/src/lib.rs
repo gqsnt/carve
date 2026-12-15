@@ -9,6 +9,7 @@ mod timer;
 use anyhow::{Context, Result, bail, ensure};
 use arrayvec::{ArrayString, ArrayVec};
 use carve_db::{Board, MapId, Outcome, PlayerId, Record, Run, Split, Storage, ZoneKind};
+pub use carve_sim::game::{Phase, Readout};
 use carve_sim::{
     Physics, Player, UserCmd,
     game::{Map, MapState, Step},
@@ -17,7 +18,7 @@ use courses::{Course, Courses};
 use ghost::{Frame, Ghost};
 pub use records::Time;
 use std::fmt::{self, Write};
-pub use timer::{Phase, Stats};
+pub use timer::Stats;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Movement {
@@ -172,23 +173,6 @@ pub struct Runner {
     track: u16,
     layout: u32,
     board: Board,
-    pub wr_ns: Option<u64>,
-    pub pr_ns: Option<u64>,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Readout {
-    pub phase: Phase,
-    pub track: u16,
-    pub stage: u16,
-    pub stages: u16,
-    pub elapsed_ns: u64,
-    pub split_ns: u64,
-    pub jumps: u32,
-    pub strafes: u32,
-    pub sync: u16,
-    pub saved: u16,
-    pub selection: u16,
     pub wr_ns: Option<u64>,
     pub pr_ns: Option<u64>,
 }

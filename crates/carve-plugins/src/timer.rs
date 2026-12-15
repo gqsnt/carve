@@ -4,18 +4,6 @@ use carve_db::{MAX_ZONES, Zone};
 use carve_sim::{Bounds, MoveMode, Vec3, game::Pose};
 use ghost::Recorder;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-#[repr(u8)]
-pub enum Phase {
-    #[default]
-    Idle,
-    Ready,
-    Running,
-    Finished,
-    Practice,
-    Invalid,
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
     pub jumps: u32,

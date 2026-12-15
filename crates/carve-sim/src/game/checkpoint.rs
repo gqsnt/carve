@@ -1,0 +1,285 @@
+//! Compact, reversible serialization of mutable map state. IDs refer only
+//! to the immutable tables of the same compiled map. The packet version and
+//! map identity live in the enclosing transport, outside the simulation.
+use super::*;
+use std::io::{self, Write};
+
+const IDENT: u16 = 1;
+const IMPULSE: u16 = 2;
+const CONTACTS: u16 = 4;
+const PENDING: u16 = 8;
+const COOLDOWNS: u16 = 16;
+const SWITCHES: u16 = 32;
+const FIRED: u16 = 64;
+const BLOCK: u16 = 128;
+const HEALTH: u16 = 256;
+const OVERFLOWS: u16 = 512;
+
+impl MapState {
+    /// Empty states cost six bytes. The maximum includes all active slots
+    /// and preserves same-deadline order, even across a clock wrap.
+    pub const MAX_CHECKPOINT: usize = 6 + 4 + 12 + 65 + 2050 + 385 + 193 + 513 + 7 + 4 + 4;
+    pub fn write_checkpoint(&self, w: &mut impl Write) -> io::Result<()> {
+        let mut flags = 0_u16;
+        for (used, bit) in [
+            (self.name != 0 || self.class != PLAYER, IDENT),
+            (
+                self.impulse.to_array().iter().any(|f| f.to_bits() != 0),
+                IMPULSE,
+            ),
+            (!self.contacts.is_empty(), CONTACTS),
+            (!self.pending.is_empty(), PENDING),
+            (!self.cooldowns.is_empty(), COOLDOWNS),
+            (!self.switches.is_empty(), SWITCHES),
+            (!self.fired.is_empty(), FIRED),
+            (self.block.is_some(), BLOCK),
+            (self.health != 100., HEALTH),
+            (self.overflows != 0, OVERFLOWS),
+        ] {
+            if used {
+                flags |= bit;
+            }
+        }
+        w.write_all(&self.clock.to_le_bytes())?;
+        w.write_all(&flags.to_le_bytes())?;
+        if flags == 0 {
+            return Ok(());
+        }
+        if flags & IDENT != 0 {
+            w.write_all(&self.name.to_le_bytes())?;
+            w.write_all(&self.class.to_le_bytes())?;
+        }
+        if flags & IMPULSE != 0 {
+            for n in self.impulse.to_array() {
+                w.write_all(&n.to_le_bytes())?;
+            }
+        }
+        if flags & CONTACTS != 0 {
+            w.write_all(&[self.contacts.len() as u8])?;
+            for id in &self.contacts {
+                w.write_all(&id.to_le_bytes())?;
+            }
+        }
+        if flags & PENDING != 0 {
+            w.write_all(&(self.pending.len() as u16).to_le_bytes())?;
+            for entry in &self.pending {
+                w.write_all(&entry.due.to_le_bytes())?;
+                w.write_all(&entry.action.to_le_bytes())?;
+            }
+        }
+        if flags & COOLDOWNS != 0 {
+            w.write_all(&[self.cooldowns.len() as u8])?;
+            for (id, until) in &self.cooldowns {
+                w.write_all(&id.to_le_bytes())?;
+                w.write_all(&until.to_le_bytes())?;
+            }
+        }
+        if flags & SWITCHES != 0 {
+            w.write_all(&[self.switches.len() as u8])?;
+            for &(id, on) in &self.switches {
+                w.write_all(&id.to_le_bytes())?;
+                w.write_all(&[u8::from(on)])?;
+            }
+        }
+        if flags & FIRED != 0 {
+            w.write_all(&[self.fired.len() as u8])?;
+            for (index, count) in &self.fired {
+                w.write_all(&index.to_le_bytes())?;
+                w.write_all(&count.to_le_bytes())?;
+            }
+        }
+        if let Some(b) = self.block {
+            w.write_all(&b.id.to_le_bytes())?;
+            w.write_all(&b.since.to_le_bytes())?;
+            w.write_all(&[u8::from(b.touching)])?;
+        }
+        if flags & HEALTH != 0 {
+            w.write_all(&self.health.to_le_bytes())?;
+        }
+        if flags & OVERFLOWS != 0 {
+            w.write_all(&self.overflows.to_le_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+fn take<const N: usize>(r: &mut &[u8]) -> Option<[u8; N]> {
+    let (b, rest) = r.split_first_chunk()?;
+    *r = rest;
+    Some(*b)
+}
+
+fn byte(r: &mut &[u8]) -> Option<u8> {
+    Some(take::<1>(r)?[0])
+}
+fn boolean(r: &mut &[u8]) -> Option<bool> {
+    match byte(r)? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+impl Map {
+    pub fn read_checkpoint(&self, r: &mut &[u8]) -> Option<MapState> {
+        let mut state = MapState {
+            clock: u32::from_le_bytes(take(r)?),
+            ..MapState::default()
+        };
+        let flags = u16::from_le_bytes(take(r)?);
+        if flags >= 2 * OVERFLOWS {
+            return None;
+        }
+        if flags == 0 {
+            return Some(state);
+        }
+        let id = |r: &mut &[u8]| {
+            let i = u16::from_le_bytes(take(r)?);
+            self.nodes.get(i as usize).map(|_| i)
+        };
+        if flags & IDENT != 0 {
+            state.name = u16::from_le_bytes(take(r)?);
+            state.class = u16::from_le_bytes(take(r)?);
+            self.names.get(state.name as usize)?;
+            self.names.get(state.class as usize)?;
+        }
+        if flags & IMPULSE != 0 {
+            for i in 0..3 {
+                state.impulse[i] = f32::from_le_bytes(take(r)?);
+            }
+            if !state.impulse.is_finite() || state.impulse.abs().max_element() > 1e8 {
+                return None;
+            }
+        }
+        if flags & CONTACTS != 0 {
+            for _ in 0..byte(r)? {
+                state.contacts.try_push(id(r)?).ok()?;
+            }
+        }
+        if flags & PENDING != 0 {
+            let mut last = i32::MAX;
+            for _ in 0..u16::from_le_bytes(take(r)?) {
+                let due = u32::from_le_bytes(take(r)?);
+                let action = u32::from_le_bytes(take(r)?);
+                self.outputs.get(action as usize)?;
+                let distance = due.wrapping_sub(state.clock) as i32;
+                if distance > last {
+                    return None;
+                }
+                last = distance;
+                state.pending.try_push(Pending { due, action }).ok()?;
+            }
+        }
+        if flags & COOLDOWNS != 0 {
+            for _ in 0..byte(r)? {
+                state
+                    .cooldowns
+                    .try_push((id(r)?, u32::from_le_bytes(take(r)?)))
+                    .ok()?;
+            }
+        }
+        if flags & SWITCHES != 0 {
+            for _ in 0..byte(r)? {
+                state.switches.try_push((id(r)?, boolean(r)?)).ok()?;
+            }
+        }
+        if flags & FIRED != 0 {
+            for _ in 0..byte(r)? {
+                let index = u32::from_le_bytes(take(r)?);
+                let count = i32::from_le_bytes(take(r)?);
+                if count < 1 || count > self.outputs.get(index as usize)?.limit {
+                    return None;
+                }
+                state.fired.try_push((index, count)).ok()?;
+            }
+        }
+        if flags & BLOCK != 0 {
+            let id = id(r)?;
+            if !matches!(self.nodes.get(id as usize)?.kind, Kind::Block(_)) {
+                return None;
+            }
+            state.block = Some(Block {
+                id,
+                since: u32::from_le_bytes(take(r)?),
+                touching: boolean(r)?,
+            });
+        }
+        if flags & HEALTH != 0 {
+            state.health = f32::from_le_bytes(take(r)?);
+            if !(0.0..=100.).contains(&state.health) {
+                return None;
+            }
+        }
+        if flags & OVERFLOWS != 0 {
+            state.overflows = u32::from_le_bytes(take(r)?);
+        }
+        Some(state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use carve_bsp::{Entities, collision::CollisionBuilder};
+
+    #[test]
+    fn exact_bound_and_checked_indices() -> Result<()> {
+        let mut m = Map::compile(Level {
+            collision: CollisionBuilder::default().finish(),
+            entities: Entities::parse(br#"{ "classname" "worldspawn" }"#.to_vec())?,
+            models: vec![],
+        })?;
+        let mut buf = vec![];
+        MapState::default().write_checkpoint(&mut buf)?;
+        assert_eq!(buf.len(), 6);
+        m.nodes.push(Node {
+            kind: Kind::Block(0),
+            first: 0,
+            end: 1,
+            filter: NONE,
+            enabled: true,
+            clients: true,
+        });
+        m.outputs.push(Output {
+            event: Event::Start,
+            delay: 0.1,
+            op: Op::Gravity(1.),
+            limit: 12,
+        });
+        let mut io = MapState {
+            clock: u32::MAX - 5,
+            name: 1,
+            class: 0,
+            impulse: Vec3::new(1., -0., 300.),
+            health: 26.,
+            overflows: 4,
+            block: Some(Block {
+                id: 0,
+                since: u32::MAX - 10,
+                touching: true,
+            }),
+            ..MapState::default()
+        };
+        for _ in 0..32 {
+            io.contacts.push(0);
+        }
+        for _ in 0..256 {
+            io.pending.push(Pending { due: 7, action: 0 });
+        }
+        for _ in 0..64 {
+            io.cooldowns.push((0, 3));
+            io.switches.push((0, true));
+            io.fired.push((0, 1));
+        }
+        buf.clear();
+        io.write_checkpoint(&mut buf)?;
+        assert_eq!(buf.len(), MapState::MAX_CHECKPOINT);
+        assert_eq!(m.read_checkpoint(&mut buf.as_slice()), Some(io));
+        for n in 0..buf.len() {
+            assert!(m.read_checkpoint(&mut &buf[..n]).is_none());
+        }
+        buf[6] = 255;
+        assert!(m.read_checkpoint(&mut buf.as_slice()).is_none());
+        Ok(())
+    }
+}

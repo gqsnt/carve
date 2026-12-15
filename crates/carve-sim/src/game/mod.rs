@@ -1,5 +1,6 @@
 //! Compile Hammer entities once. All mutable I/O belongs to one runner.
 //! Prediction can rewind a runner without rewinding the rest of the map.
+mod checkpoint;
 mod compile;
 mod play;
 
@@ -11,6 +12,36 @@ use carve_bsp::collision::{Collision, Level, Trace};
 type Id = u16;
 const NONE: Id = Id::MAX;
 const PLAYER: Id = 1;
+
+// Plain gameplay observations shared by local play, remote clients and timer plugins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum Phase {
+    #[default]
+    Idle,
+    Ready,
+    Running,
+    Finished,
+    Practice,
+    Invalid,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Readout {
+    pub phase: Phase,
+    pub track: u16,
+    pub stage: u16,
+    pub stages: u16,
+    pub elapsed_ns: u64,
+    pub split_ns: u64,
+    pub jumps: u32,
+    pub strafes: u32,
+    pub sync: u16,
+    pub saved: u16,
+    pub selection: u16,
+    pub wr_ns: Option<u64>,
+    pub pr_ns: Option<u64>,
+}
 
 #[derive(Default, Debug, Clone, Copy, PartialEq)]
 pub struct Pose {
