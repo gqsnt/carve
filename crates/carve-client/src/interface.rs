@@ -1,5 +1,6 @@
 //! Text entry never interprets map data or loads scripts. Server commands
 //! are forwarded over exactly the same ordered channel as bound actions.
+mod completion;
 use crate::{game::Game, input::Event};
 use anyhow::{Context, Result, ensure};
 use carve_net::Text;
@@ -80,7 +81,12 @@ pub struct Interface {
     pub debug: bool,
     pub fps: f32,
     pub draws: usize,
-    pub input: Text,
+    pub(crate) input: Text,
+    caret: usize,
+    all: bool,
+    cycle: Option<completion::Cycle>,
+    draft: Text,
+    pub scroll: usize,
     pub log: VecDeque<Text>,
     pub menu: usize,
     pub pointer_error: bool,
@@ -102,6 +108,11 @@ impl Default for Interface {
             fps: 0.,
             draws: 0,
             input: Text::new(),
+            caret: 0,
+            all: false,
+            cycle: None,
+            draft: Text::new(),
+            scroll: 0,
             log: VecDeque::with_capacity(64),
             menu: 0,
             pointer_error: false,
@@ -126,6 +137,9 @@ impl Interface {
         if !line.is_empty()
             && let Ok(v) = Text::from(line)
         {
+            if self.scroll > 0 {
+                self.scroll = (self.scroll + 1).min(63);
+            }
             push(&mut self.log, v, 64);
             self.notice_time.rotate_right(1);
             self.notice_time[0] = Duration::from_secs(5);
@@ -163,8 +177,7 @@ impl Interface {
     pub fn open(&mut self, game: &mut Game, panel: Panel) {
         game.controls.clear();
         self.panel = panel;
-        self.input.clear();
-        self.browsing = None;
+        self.clear_input();
         self.menu = 0;
     }
     pub fn event(&mut self, game: &mut Game, event: Event) {
@@ -179,13 +192,86 @@ impl Interface {
             Event::Pause => self.open(game, Panel::Menu),
         }
     }
+    pub fn clear_input(&mut self) {
+        self.input.clear();
+        self.caret = 0;
+        self.all = false;
+        self.cycle = None;
+        self.scroll = 0;
+        self.browsing = None;
+    }
+    pub fn spans(&self) -> (&str, &str, bool) {
+        let (before, after) = self.input.split_at(self.caret);
+        (before, after, self.all)
+    }
     pub fn insert(&mut self, text: &str) {
+        if self.all {
+            self.clear_input();
+        }
+        self.cycle = None;
+        let old = self.input;
+        self.input.truncate(self.caret);
         for c in text.chars().filter(|c| !c.is_control()) {
-            if self.input.len() + c.len_utf8() > carve_net::TEXT - 4 {
+            if self.input.len() + c.len_utf8() + old.len() - self.caret > carve_net::TEXT - 4 {
                 break;
             }
             let _ = self.input.try_push(c);
         }
+        let suffix = &old[self.caret..];
+        self.caret = self.input.len();
+        let _ = self.input.try_push_str(suffix);
+    }
+
+    pub fn scroll_lines(&mut self, delta: isize) {
+        self.scroll = self
+            .scroll
+            .saturating_add_signed(delta)
+            .min(self.log.len().saturating_sub(1));
+    }
+
+    /// The caret is always on a UTF-8 scalar boundary, including after IME
+    /// commits. Ctrl+A selects the entire line without exposing a clipboard.
+    pub fn text_key(&mut self, key: KeyCode, text: Option<&str>, ctrl: bool) {
+        use KeyCode::*;
+        self.cycle = None;
+        let old = self.caret;
+        match key {
+            KeyA if ctrl => {
+                self.all = true;
+                self.caret = self.input.len();
+                return;
+            }
+            Backspace | Delete if self.all => self.clear_input(),
+            Home | ArrowLeft if self.all || key == Home => self.caret = 0,
+            End | ArrowRight if self.all || key == End => self.caret = self.input.len(),
+            ArrowLeft | Backspace => {
+                if let Some((i, _)) = self.input[..old].char_indices().next_back() {
+                    self.caret = i;
+                    if key == Backspace {
+                        self.input.remove(i);
+                    }
+                }
+            }
+            ArrowRight | Delete => {
+                if let Some(c) = self.input[old..].chars().next() {
+                    if key == Delete {
+                        self.input.remove(old);
+                    } else {
+                        self.caret += c.len_utf8();
+                    }
+                }
+            }
+            ArrowUp | ArrowDown => self.history(key),
+            PageUp => self.scroll_lines(3),
+            PageDown => self.scroll_lines(-3),
+            _ => {
+                if !ctrl && let Some(s) = text {
+                    self.insert(s);
+                }
+                return;
+            }
+        }
+        self.all = false;
     }
     pub fn select(&mut self, game: &mut Game) -> Intent {
         match self.menu {
@@ -229,6 +315,9 @@ impl Interface {
     }
     pub fn history(&mut self, key: KeyCode) {
         use KeyCode::*;
+        if self.browsing.is_none() {
+            self.draft = self.input;
+        }
         let prev = self.browsing.unwrap_or(self.history.len());
         let i = if key == ArrowUp {
             prev.saturating_sub(1)
@@ -236,23 +325,25 @@ impl Interface {
             (prev + 1).min(self.history.len())
         };
         self.browsing = Some(i);
-        self.input = self.history.get(i).copied().unwrap_or_default();
+        self.input = self.history.get(i).copied().unwrap_or(self.draft);
+        self.caret = self.input.len();
     }
     pub fn remember(&mut self, raw: Text) {
         if self.history.back() != Some(&raw) {
             push(&mut self.history, raw, 32);
         }
-        self.input.clear();
-        self.browsing = None;
+        self.clear_input();
     }
-    pub fn editor_key(&mut self, game: &mut Game, key: KeyCode, text: Option<&str>) -> Intent {
+    pub fn editor_key(
+        &mut self,
+        game: &mut Game,
+        key: KeyCode,
+        text: Option<&str>,
+        ctrl: bool,
+    ) -> Intent {
         use KeyCode::*;
         match key {
             Escape | Backquote => return Intent::Resume,
-            Backspace => {
-                self.input.pop();
-            }
-            ArrowUp | ArrowDown => self.history(key),
             Enter | NumpadEnter => {
                 if self.input.trim().is_empty() {
                     return Intent::Resume;
@@ -323,11 +414,7 @@ impl Interface {
                     return Intent::Resume;
                 }
             }
-            _ => {
-                if let Some(text) = text {
-                    self.insert(text);
-                }
-            }
+            _ => self.text_key(key, text, ctrl),
         }
         Intent::None
     }

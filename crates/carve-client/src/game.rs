@@ -97,6 +97,18 @@ impl Game {
         }
     }
 
+    pub fn features(&self) -> carve_plugins::Features {
+        match &self.link {
+            Link::Local(l) => l.server.host.setup().features,
+            Link::Remote(r) => carve_plugins::Features {
+                zones: r.info.zones,
+                practice: r.info.practice,
+                replays: r.info.replays,
+                mapvote: r.info.mapvote,
+            },
+        }
+    }
+
     pub fn changing_to(&self) -> Option<&str> {
         match &self.link {
             Link::Local(l) => l.server.host.requested_change(),

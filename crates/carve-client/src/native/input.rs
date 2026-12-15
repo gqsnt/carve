@@ -196,11 +196,20 @@ impl Session {
                 }
             }
             Panel::Menu if down && !e.repeat => return ui.menu_key(game, k),
+            Panel::Chat | Panel::Console if down && k == Tab => {
+                if !e.repeat {
+                    ui.complete(
+                        self.lobby.maps.files(),
+                        &self.lobby.options.profile.data,
+                        Some((game.mode(), game.features())),
+                    );
+                }
+            }
             Panel::Chat | Panel::Console
                 if down
                     && (!e.repeat || !matches!(k, Escape | Backquote | NumpadEnter | Enter)) =>
             {
-                return ui.editor_key(game, k, e.text.as_deref());
+                return ui.editor_key(game, k, e.text.as_deref(), self.ctrl);
             }
             _ => {}
         }
@@ -294,6 +303,9 @@ impl Session {
                 if let Some(e) = p.game.controls.wheel(y) {
                     p.ui.event(&mut p.game, e);
                 }
+            }
+            Screen::Game(p) if p.ui.panel == Panel::Console && y != 0. => {
+                p.ui.scroll_lines(if y > 0. { 1 } else { -1 });
             }
             _ => (),
         }

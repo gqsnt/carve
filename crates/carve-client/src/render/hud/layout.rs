@@ -577,13 +577,12 @@ impl Canvas<'_> {
         self.plate([x, y, width, height]);
         if full {
             self.text(Body, "Console", x + 18., y + 24., MINT);
-            self.right(
-                Small,
-                "↑ ↓   History      Esc   Close",
-                x + width - 18.,
-                y + 24.,
-                SUB,
-            );
+            let tip = if ui.scroll > 0 {
+                label!("{} earlier    PgDn   Newer", ui.scroll)
+            } else {
+                label!("Tab   Complete     ↑ ↓   History     Esc   Close")
+            };
+            self.right(Small, &tip, x + width - 18., y + 24., SUB);
             self.rect([x + 17., y + 47., width - 34., 1.], 0., LINE);
             self.rect([x + 17., y + height - 53., width - 34., 1.], 0., LINE);
             let mut ty = y + height - 75.;
@@ -596,7 +595,7 @@ impl Canvas<'_> {
                     ty -= 23.;
                 }
             }
-            for line in ui.log.iter().rev() {
+            for line in ui.log.iter().rev().skip(ui.scroll) {
                 let mut pieces = [""; 8];
                 let mut input = line.as_str();
                 let mut n = 0;
@@ -630,8 +629,17 @@ impl Canvas<'_> {
         let cy = y + height - 27.;
         self.text(Body, prompt, x + 18., cy, MINT);
         let tx = x + if full { 42. } else { 65. };
-        let mut text = ui.input.as_str();
-        let limit = x + width - tx - 28.;
+        let (mut text, suffix, selected) = ui.spans();
+        let mut limit = x + width - tx - 28.;
+        if let Some((index, total)) = ui.matches() {
+            let tip = if total > 0 {
+                label!("{index} / {total}")
+            } else {
+                label!("No match")
+            };
+            self.right(Small, &tip, x + width - 18., cy, SUB);
+            limit -= self.width(Small, &tip) + 18.;
+        }
         let mut length = self.width(Mono, text);
         while length > limit {
             let Some(c) = text.chars().next() else {
@@ -640,7 +648,12 @@ impl Canvas<'_> {
             text = &text[c.len_utf8()..];
             length -= self.a.glyph(Mono, c).advance / self.a.scale;
         }
+        if selected {
+            self.rect([tx - 2., cy - 11., length + 4., 22.], 2., [25, 76, 80, 255]);
+        }
         self.text(Mono, text, tx, cy, PAPER);
+        let rest = self.fit(Mono, suffix, limit - length - 4.);
+        self.text(Mono, rest, tx + length + 4., cy, PAPER);
         self.rect([tx + length + 2., cy - 9., 2., 18.], 0.5, MINT);
     }
 }

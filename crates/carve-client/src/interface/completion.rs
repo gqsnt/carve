@@ -1,0 +1,289 @@
+//! Complete a line on explicit Tab. Walk the local catalog without retaining
+//! a copy, and never dispatch a suggestion until the user submits it.
+use super::{Interface, Panel};
+use crate::config::ClientConfig;
+use carve_net::Text;
+use carve_plugins::{Features, runner_commands};
+use carve_server::MapFile;
+use carve_sim::{Mode, Style};
+use std::fmt::Write;
+
+#[derive(Default)]
+pub(super) struct Cycle {
+    original: Text,
+    index: usize,
+    count: usize,
+}
+
+fn prefix(word: &str, query: &str) -> bool {
+    word.get(..query.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(query))
+}
+fn contains(word: &str, query: &str) -> bool {
+    query.is_empty()
+        || word
+            .as_bytes()
+            .windows(query.len())
+            .any(|p| p.eq_ignore_ascii_case(query.as_bytes()))
+}
+
+impl Cycle {
+    fn next(
+        &mut self,
+        chat: bool,
+        maps: &[MapFile],
+        config: &ClientConfig,
+        active: Option<(Mode, Features)>,
+    ) -> Text {
+        let line = self.original.trim_start();
+        let wanted = self.index;
+        let mut count = 0;
+        let mut answer = self.original;
+        let mut add = |start: &str, value: &str| {
+            if start.len() + value.len() > carve_net::TEXT - 4 {
+                return;
+            }
+            if count == wanted {
+                answer.clear();
+                let _ = write!(answer, "{start}{value}");
+            }
+            count += 1;
+        };
+        let (word, args) = line
+            .split_once(' ')
+            .map_or((line, None), |(w, a)| (w, Some(a.trim())));
+        let tag = if word.starts_with(['!', '/']) {
+            &word[..1]
+        } else if prefix(word, "sm_") {
+            &word[..3]
+        } else {
+            ""
+        };
+        let query = &word[tag.len()..];
+        let local = !chat && tag.is_empty();
+        let plugin = active.is_some() && (!chat || matches!(tag, "!" | "/"));
+        if let Some(args) = args {
+            let start = &line[..word.len() + 1];
+            if (local && query.eq_ignore_ascii_case("map"))
+                || (plugin
+                    && active.is_some_and(|(_, f)| f.mapvote)
+                    && (query.eq_ignore_ascii_case("nominate")
+                        || query.eq_ignore_ascii_case("nom")))
+            {
+                let pattern = args.trim_matches('"');
+                for m in maps {
+                    if contains(&m.name, pattern) {
+                        add(start, &m.name);
+                    }
+                }
+            } else if local && query.eq_ignore_ascii_case("connect") {
+                let known = &config.favorites;
+                for target in known.iter().chain(
+                    config
+                        .recent
+                        .iter()
+                        .filter(|r| !known.iter().any(|f| f.address == r.address)),
+                ) {
+                    let mut addr = Text::new();
+                    let _ = write!(addr, "{}", target.address);
+                    if prefix(&addr, args) || contains(&target.name, args) {
+                        add(start, &addr);
+                    }
+                }
+            } else if plugin
+                && (query.eq_ignore_ascii_case("style") || query.eq_ignore_ascii_case("styles"))
+            {
+                for style in Style::ALL {
+                    if prefix(style.label(), args) {
+                        add(start, style.label());
+                    }
+                }
+            }
+        } else {
+            let mut word = |name: &str| {
+                if prefix(name, query) {
+                    add(tag, name);
+                }
+            };
+            if local {
+                for name in [
+                    "map ",
+                    "connect ",
+                    "disconnect",
+                    "quit",
+                    "fullscreen",
+                    "clear",
+                ] {
+                    word(name);
+                }
+                if active.is_some() {
+                    for name in [
+                        "settings",
+                        "sensitivity ",
+                        "resume",
+                        "zones",
+                        "stats",
+                        "hud",
+                        "say ",
+                    ] {
+                        word(name);
+                    }
+                }
+            }
+            if plugin && let Some((mode, features)) = active {
+                for name in runner_commands(Some(mode), features) {
+                    word(name);
+                }
+            }
+        }
+        self.count = count;
+        self.index = if wanted + 1 >= count { 0 } else { wanted + 1 };
+        answer
+    }
+}
+impl Interface {
+    pub fn complete(
+        &mut self,
+        maps: &[MapFile],
+        config: &ClientConfig,
+        active: Option<(Mode, Features)>,
+    ) {
+        let c = self.cycle.get_or_insert_with(|| Cycle {
+            original: self.input,
+            ..Cycle::default()
+        });
+        self.input = c.next(self.panel == Panel::Chat, maps, config, active);
+        self.caret = self.input.len();
+        self.all = false;
+    }
+    pub fn matches(&self) -> Option<(usize, usize)> {
+        let c = self.cycle.as_ref()?;
+        Some((if c.index == 0 { c.count } else { c.index }, c.count))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Endpoint;
+    use winit::keyboard::KeyCode::*;
+
+    #[test]
+    fn completion_cycles_only_local_files_and_distinct_addresses() -> anyhow::Result<()> {
+        let maps = ["bhop_lego2", "surf_me", "surf_mellow"].map(|name| MapFile {
+            name: name.into(),
+            path: name.into(),
+            bytes: 42,
+        });
+        let mut cfg = ClientConfig::default();
+        for n in 1..=2 {
+            cfg.remember(Endpoint {
+                address: format!("127.0.0.1:2702{n}").parse()?,
+                name: format!("Carve {n}"),
+            });
+        }
+        cfg.toggle_favorite(cfg.recent[1].clone())?;
+        let mut ui = Interface::default();
+        ui.insert("map _Me");
+        for (i, name) in [(1, "surf_me"), (2, "surf_mellow"), (1, "surf_me")] {
+            ui.complete(&maps, &cfg, None);
+            assert_eq!(ui.input.as_str(), format!("map {name}"));
+            assert_eq!(ui.matches(), Some((i, 2)));
+        }
+        ui.text_key(KeyA, None, true);
+        ui.insert("connect car");
+        for n in [1, 2, 1] {
+            ui.complete(&maps, &cfg, None);
+            assert_eq!(ui.input.as_str(), format!("connect 127.0.0.1:2702{n}"));
+            assert_eq!(ui.matches(), Some((n, 2)));
+        }
+        ui.insert("4");
+        assert_eq!(ui.matches(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn commands_respect_the_session_and_chat_context() {
+        for (panel, mode, f, input, result) in [
+            (Panel::Chat, Mode::Surf, Features::ALL, "conne", "conne"),
+            (Panel::Chat, Mode::Surf, Features::ALL, "!wrs", "!wrs"),
+            (Panel::Chat, Mode::Surf, Features::ALL, "/wrb", "/wrb"),
+            (Panel::Chat, Mode::Bhop, Features::ALL, "!wrs", "!wrs"),
+            (Panel::Chat, Mode::Surf, Features::ALL, "!ss", "!ss"),
+            (Panel::Chat, Mode::Bhop, Features::ALL, "!ss", "!ssj"),
+            (
+                Panel::Console,
+                Mode::Surf,
+                Features::ALL,
+                "sm_gho",
+                "sm_ghost",
+            ),
+            (
+                Panel::Console,
+                Mode::Surf,
+                Features::NONE,
+                "sm_gho",
+                "sm_gho",
+            ),
+            (Panel::Chat, Mode::Surf, Features::NONE, "!sav", "!sav"),
+            (Panel::Chat, Mode::Surf, Features::NONE, "!nomi", "!nomi"),
+            (Panel::Console, Mode::Bhop, Features::NONE, "!pr", "!pr"),
+            (
+                Panel::Console,
+                Mode::Bhop,
+                Features::ALL,
+                "!style low",
+                "!style Low-Grav",
+            ),
+        ] {
+            let mut ui = Interface {
+                panel,
+                ..Default::default()
+            };
+            ui.insert(input);
+            ui.complete(&[], &ClientConfig::default(), Some((mode, f)));
+            assert_eq!(ui.input.as_str(), result);
+            if matches!(input, "!wrs" | "/wrb") {
+                assert_eq!(
+                    ui.matches(),
+                    if mode == Mode::Surf {
+                        Some((1, 1))
+                    } else {
+                        Some((0, 0))
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unicode_edits_capacity_scroll_and_draft_restore() {
+        let mut ui = Interface::default();
+        ui.insert("hello éè🙂");
+        ui.text_key(ArrowLeft, None, false);
+        ui.text_key(Backspace, None, false);
+        ui.insert("λ");
+        assert_eq!(ui.spans(), ("hello éλ", "🙂", false));
+        ui.text_key(ArrowLeft, None, false);
+        ui.text_key(Delete, None, false);
+        assert_eq!(ui.spans(), ("hello é", "🙂", false));
+        ui.insert(&"a".repeat(300));
+        assert_eq!(ui.input.len(), 188);
+        assert_eq!(ui.spans().1, "🙂");
+        ui.remember(ui.input);
+        ui.insert("draft!");
+        ui.text_key(ArrowUp, None, false);
+        assert_eq!(ui.input.len(), 188);
+        ui.text_key(ArrowDown, None, false);
+        assert_eq!(ui.spans(), ("draft!", "", false));
+        for _ in 0..99 {
+            ui.message("ok");
+        }
+        ui.scroll_lines(222);
+        assert_eq!(ui.scroll, 63);
+        ui.text_key(PageDown, None, false);
+        assert_eq!(ui.scroll, 60);
+        ui.message("new");
+        assert_eq!(ui.scroll, 61);
+    }
+}

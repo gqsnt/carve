@@ -158,7 +158,7 @@ impl Lobby {
         self.note = None;
         self.replace = false;
         self.console.panel = Panel::Play;
-        self.console.input.clear();
+        self.console.clear_input();
         if let Some(i) = HOME.iter().position(|(a, _)| *a == Action::Open(page)) {
             self.home = i;
         }
@@ -376,7 +376,7 @@ impl Lobby {
             Action::Quit => return Ok(Intent::Quit),
             Action::Console => {
                 self.console.panel = Panel::Console;
-                self.console.input.clear();
+                self.console.clear_input();
             }
             Action::Refresh => self.refresh(),
             Action::Search => self.replace = true,

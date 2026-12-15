@@ -705,15 +705,22 @@ impl Plugin for Timing {
         if cmd.name == "zones" || cmd.args.is_empty() {
             let course = s.course(r.track)?;
             r.notice(format_args!(
-                "{:?} zones • {} volumes • {} stages • {}  |  !zone start / end / cp N / stage N",
+                "{:?} zones • {} volume{} • {} stage{} • {}{}",
                 s.courses().source,
                 course.zones.len(),
+                if course.zones.len() == 1 { "" } else { "s" },
                 course.stages + 1,
+                if course.stages == 0 { "" } else { "s" },
                 if course.complete {
                     "timed"
                 } else {
                     "incomplete"
-                }
+                },
+                if r.editor {
+                    "  |  !zone start / end / cp N / stage N"
+                } else {
+                    ""
+                },
             ));
             return Ok(());
         }

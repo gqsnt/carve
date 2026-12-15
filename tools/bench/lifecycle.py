@@ -131,7 +131,12 @@ sensitivity = 1.25  # desk
         tap(1)
         expect("Applied settings")
         tap(1)
-        console("!nominate surf_me")
+        tap(41)
+        type_text("sm_ss")
+        tap(15)  # Autocomplete to sm_ssj only on bhop
+        tap(28)
+        time.sleep(.16)
+        console("!nominate surf_me", False)
         console("!rtv", False)
         loaded("surf_me", "66.666")
         service.stdin.write(b"changelevel bhop_octagon\n")
@@ -139,7 +144,10 @@ sensitivity = 1.25  # desk
         loaded("bhop_octagon", "100")
         console("disconnect")
         expect("Menu  ")
-        console("map bhop_lego2")
+        tap(41)
+        type_text("map lego2")
+        tap(15)  # Resolve the full local name from a substring
+        tap(28)
         loaded("bhop_lego2", "100", 2)
         tap(63)  # Save a local practice position
         time.sleep(.2)
@@ -163,7 +171,10 @@ sensitivity = 1.25  # desk
         tap(1)
         expect("Applied settings", 2)
         tap(1)
-        console("connect " + addr)
+        tap(41)
+        type_text("connect ")
+        tap(15)
+        tap(28)
         loaded("bhop_octagon", "100", 2)
         tap(1)
         tap(32)  # D, Disconnect on pause panel
@@ -188,6 +199,7 @@ sensitivity = 1.25  # desk
     assert data.count("Following changelevel") == 2 and data.count("validation errors 0") == 6
     assert data.count("0 stalls  0 I/O overflows") == 6 and "Saved location 1" in data
     assert "1.5  yaw 0.022" in data and '["W", "S", "D", "F"' in data
+    assert "SSJ  •  first and every sixth jump" in data
     before = [int(i) for i in re.findall(r"Settings opened  tick (\d+)", data)]
     after = [int(i) for i in re.findall(r"Applied settings  tick (\d+)", data)]
     assert len(before) == len(after) == 2

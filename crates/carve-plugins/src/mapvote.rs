@@ -61,14 +61,17 @@ impl Plugin for Maps {
                 } else {
                     "staged"
                 };
+                let bonuses = s.courses().tracks.len().saturating_sub(1);
                 r.notice(format_args!(
-                    "{}  •  {}  {} Hz  •  {}  •  {} stages  •  {} bonuses  •  air {:.0}",
+                    "{}  •  {}  {} Hz  •  {}  •  {} stage{}  •  {} bonus{}  •  air {:.0}",
                     s.name(),
                     s.setup().mode.label(),
                     s.physics().rate.label(),
                     timing,
                     course.stages + 1,
-                    s.courses().tracks.len().saturating_sub(1),
+                    if course.stages == 0 { "" } else { "s" },
+                    bonuses,
+                    if bonuses == 1 { "" } else { "es" },
                     s.physics().air_accel
                 ));
             }

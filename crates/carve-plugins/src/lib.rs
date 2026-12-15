@@ -79,20 +79,26 @@ fn shorthand(name: &str) -> Option<(&str, &str)> {
 /// The active server still checks that the relevant module is enabled.
 /// Local administration and course editing are intentionally excluded.
 pub fn bindable(name: &str) -> bool {
-    matches!(name, "help" | "commands")
-        || shorthand(name).is_some()
-        || [
-            modes::Navigation.commands(),
-            modes::Surf.commands(),
-            modes::Bhop.commands(),
-            mapvote::Maps.commands(),
-            mapvote::Vote::default().commands(),
-            records::PersonalBests.commands(),
-            replays::Replays.commands(),
-            practice::PracticeCommands.commands(),
-        ]
-        .iter()
-        .any(|commands| commands.contains(&name))
+    shorthand(name).is_some() || runner_commands(None, Features::ALL).any(|word| word == name)
+}
+
+/// Read the same command lists used for dispatch, filtered by the server's
+/// advertised features. Profiles can accept both modes before connecting.
+pub fn runner_commands(mode: Option<Mode>, f: Features) -> impl Iterator<Item = &'static str> {
+    [
+        (true, &["help", "commands"][..]),
+        (true, modes::Navigation.commands()),
+        (mode != Some(Mode::Bhop), modes::Surf.commands()),
+        (mode != Some(Mode::Surf), modes::Bhop.commands()),
+        (true, mapvote::Maps.commands()),
+        (f.mapvote, mapvote::Vote::default().commands()),
+        (f.zones, records::PersonalBests.commands()),
+        (f.replays, replays::Replays.commands()),
+        (f.practice, practice::PracticeCommands.commands()),
+    ]
+    .into_iter()
+    .filter(|(active, _)| *active)
+    .flat_map(|(_, commands)| commands.iter().copied())
 }
 
 pub trait Plugin: Send {

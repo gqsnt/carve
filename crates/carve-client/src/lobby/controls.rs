@@ -75,14 +75,12 @@ impl Lobby {
         Intent::None
     }
     pub fn scroll(&mut self, delta: f64) {
-        if !delta.is_finite()
-            || delta == 0.
-            || self.console.panel == Panel::Console
-            || self.loading.is_some()
-        {
+        if !delta.is_finite() || delta == 0. || self.loading.is_some() {
             return;
         }
-        if self.capture.is_some() {
+        if self.console.panel == Panel::Console {
+            self.console.scroll_lines(if delta > 0. { 1 } else { -1 });
+        } else if self.capture.is_some() {
             self.capture_key(Some(if delta > 0. {
                 Key::WheelUp
             } else {
@@ -118,17 +116,16 @@ impl Lobby {
         self.action(Action::Back)
     }
 
-    fn console_key(&mut self, k: KeyCode, s: Option<&str>) -> Intent {
+    fn console_key(&mut self, k: KeyCode, s: Option<&str>, ctrl: bool) -> Intent {
         use KeyCode::*;
         match k {
             Escape | Backquote => {
                 self.console.panel = Panel::Play;
-                self.console.input.clear();
+                self.console.clear_input();
             }
-            Backspace => {
-                self.console.input.pop();
-            }
-            ArrowUp | ArrowDown => self.console.history(k),
+            Tab => self
+                .console
+                .complete(self.maps.files(), &self.options.profile.data, None),
             Enter | NumpadEnter => {
                 let raw = self.console.input;
                 if raw.is_empty() {
@@ -148,11 +145,7 @@ impl Lobby {
                     }
                 }
             }
-            _ => {
-                if let Some(s) = s {
-                    self.console.insert(s);
-                }
-            }
+            _ => self.console.text_key(k, s, ctrl),
         }
         Intent::None
     }
@@ -211,7 +204,7 @@ impl Lobby {
             };
         }
         if self.console.panel == Panel::Console {
-            return self.console_key(k, text);
+            return self.console_key(k, text, ctrl);
         }
         if self.capture.is_some() {
             return match k {
