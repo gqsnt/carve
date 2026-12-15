@@ -65,73 +65,149 @@ fn bind(ipv4: bool) -> io::Result<UdpSocket> {
     UdpSocket::bind(if ipv4 { "0.0.0.0:0" } else { "[::]:0" })
 }
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver, Sender},
+};
+
+/// A query wave has at most one short-lived receiver per address family.
+/// Timestamp on the receiving worker so a slow render or a sleeping window
+/// cannot be mistaken for network latency. No threads when the page is idle.
 #[derive(Default)]
 pub struct Browser {
-    sockets: [Option<UdpSocket>; 2],
-    pending: Vec<Pending>,
+    replies: Option<Receiver<Result<Reply>>>,
+    cancel: Arc<AtomicBool>,
+}
+impl Drop for Browser {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 impl Browser {
-    /// Refresh one row. Replaces an older unanswered ping to the same server.
-    pub fn ping(&mut self, address: SocketAddr) -> Result<()> {
-        self.pending
-            .retain(|p| p.address != address && p.sent.elapsed() < EXPIRY);
+    pub fn refresh(&mut self, addresses: impl IntoIterator<Item = SocketAddr>) -> Result<()> {
+        let mut entries: Vec<_> = addresses.into_iter().take(MAX_PENDING + 1).collect();
         ensure!(
-            self.pending.len() < MAX_PENDING,
+            entries.len() <= MAX_PENDING,
             "too many requests in progress"
         );
-        let socket = &mut self.sockets[usize::from(address.is_ipv6())];
-        if socket.is_none() {
-            let sock = bind(address.is_ipv4())?;
-            sock.set_nonblocking(true)?;
-            *socket = Some(sock);
+        entries.sort_unstable();
+        entries.dedup();
+        let (tx, rx) = mpsc::channel();
+        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.replies = Some(rx);
+        for ipv4 in [true, false] {
+            let peers: Vec<_> = entries
+                .iter()
+                .copied()
+                .filter(|a| a.is_ipv4() == ipv4)
+                .collect();
+            if peers.is_empty() {
+                continue;
+            }
+            let tx = tx.clone();
+            let cancel = self.cancel.clone();
+            std::thread::Builder::new()
+                .name("carve-ping".into())
+                .spawn(move || {
+                    if let Err(e) = receive(ipv4, peers, &cancel, &tx) {
+                        let _ = tx.send(Err(e));
+                    }
+                })?;
         }
-        let p = Pending::send(socket.as_ref().context("missing socket")?, address)?;
-        self.pending.push(p);
         Ok(())
     }
-    pub fn poll(&mut self, mut receive: impl FnMut(Reply)) -> io::Result<()> {
-        let mut bytes = [0; MAX_PACKET + 1];
-        for socket in self.sockets.iter().flatten() {
-            for _ in 0..MAX_PENDING {
-                let (n, from) = match socket.recv_from(&mut bytes) {
-                    Ok(v) => v,
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            ErrorKind::Interrupted
-                                | ErrorKind::ConnectionReset
-                                | ErrorKind::ConnectionRefused
-                        ) =>
-                    {
-                        continue;
-                    }
-                    #[cfg(windows)]
-                    Err(e) if e.raw_os_error() == Some(10040) => continue,
-                    Err(e) => return Err(e),
-                };
-                if let Some(i) = self.pending.iter().position(|p| p.address == from)
-                    && let Some(reply) = self.pending[i].reply(&bytes[..n], from)
-                {
-                    self.pending.swap_remove(i);
-                    receive(reply);
+
+    pub fn poll(&mut self, mut callback: impl FnMut(Reply)) -> Result<()> {
+        if let Some(rx) = &self.replies {
+            for event in rx.try_iter() {
+                callback(event?);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn receive(
+    ipv4: bool,
+    peers: Vec<SocketAddr>,
+    cancel: &AtomicBool,
+    tx: &Sender<Result<Reply>>,
+) -> Result<()> {
+    let socket = bind(ipv4)?;
+    socket.set_read_timeout(Some(Duration::from_millis(50)))?;
+    let mut pending = Vec::with_capacity(peers.len());
+    for address in peers {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if let Ok(p) = Pending::send(&socket, address) {
+            pending.push(p);
+        }
+    }
+    let start = Instant::now();
+    let mut bytes = [0; MAX_PACKET + 1];
+    let mut retry = true;
+    while !pending.is_empty()
+        && start.elapsed() < Duration::from_millis(1550)
+        && !cancel.load(Ordering::Relaxed)
+    {
+        if retry && start.elapsed() >= Duration::from_millis(600) {
+            retry = false;
+            for p in &mut pending {
+                if let Ok(fresh) = Pending::send(&socket, p.address) {
+                    *p = fresh;
                 }
             }
         }
-        self.pending.retain(|p| p.sent.elapsed() < EXPIRY);
-        Ok(())
+        let (n, from) = match socket.recv_from(&mut bytes) {
+            Ok(v) => v,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::Interrupted
+                        | ErrorKind::WouldBlock
+                        | ErrorKind::TimedOut
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionRefused
+                ) =>
+            {
+                continue;
+            }
+            #[cfg(windows)]
+            Err(e) if e.raw_os_error() == Some(10040) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if let Some(i) = pending.iter().position(|p| p.address == from)
+            && let Some(reply) = pending[i].reply(&bytes[..n], from)
+        {
+            pending.swap_remove(i);
+            if tx.send(Ok(reply)).is_err() {
+                break;
+            }
+        }
     }
+    Ok(())
 }
 
 /// Blocking lookup for a loading worker. Retransmit while waiting for an
 /// answer, with a new nonce so a delayed reply cannot bias the ping.
 pub fn query(address: SocketAddr, timeout: Duration) -> Result<Reply> {
+    query_while(address, timeout, || true)
+}
+pub fn query_while(
+    address: SocketAddr,
+    timeout: Duration,
+    running: impl Fn() -> bool,
+) -> Result<Reply> {
     let socket = bind(address.is_ipv4())?;
     let start = Instant::now();
     let mut bytes = [0; MAX_PACKET + 1];
     let mut pending = Vec::new();
     let mut retry = Duration::ZERO;
     while start.elapsed() < timeout {
+        ensure!(running(), "Query cancelled");
         let elapsed = start.elapsed();
         if elapsed >= retry {
             pending.retain(|p: &Pending| p.sent.elapsed() < EXPIRY);

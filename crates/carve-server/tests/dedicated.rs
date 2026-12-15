@@ -123,10 +123,14 @@ fn discovery_never_reserves_a_slot_or_starts_the_clock() -> Result<()> {
     let addr = d.local_addr()?;
     let mut browser = Browser::default();
     for _ in 0..96 {
-        browser.ping(addr)?;
-        d.poll()?;
+        browser.refresh([addr])?;
         let mut reply = None;
-        browser.poll(|v| reply = Some(v))?;
+        let start = Instant::now();
+        while reply.is_none() && start.elapsed() < Duration::from_secs(2) {
+            d.poll()?;
+            browser.poll(|v| reply = Some(v))?;
+            std::thread::yield_now();
+        }
         let reply = reply.context("missing info")?;
         assert_eq!(reply.info, d.info());
         assert_eq!(reply.address, addr);

@@ -36,6 +36,15 @@ pub struct Remote {
 impl Remote {
     /// Game startup only. The live connection uses nonblocking I/O.
     pub fn connect(address: SocketAddr, name: &str, identity: Identity, map: &Map) -> Result<Self> {
+        Self::connect_while(address, name, identity, map, || true)
+    }
+    pub fn connect_while(
+        address: SocketAddr,
+        name: &str,
+        identity: Identity,
+        map: &Map,
+        running: impl Fn() -> bool,
+    ) -> Result<Self> {
         let socket = UdpSocket::bind(if address.is_ipv4() {
             "0.0.0.0:0"
         } else {
@@ -59,6 +68,14 @@ impl Remote {
         let mut retry = start;
         let mut buf = [0; MAX_PACKET + 1];
         while start.elapsed() < Duration::from_secs(5) {
+            if !running() {
+                if token != 0
+                    && let Some(p) = encode::bye(token)
+                {
+                    let _ = socket.send(&p);
+                }
+                bail!("Connection cancelled");
+            }
             let now = Instant::now();
             if now >= retry {
                 socket.send(&encode::hello(token, hello).context("invalid connection request")?)?;

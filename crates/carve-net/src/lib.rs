@@ -1,7 +1,7 @@
 //! Native fixed-step time trial protocol. Only Carve peers use this format.
 //! No representation depends on endianness, padding or the Rust ABI.
 mod browser;
-pub use browser::{Browser, Reply, query};
+pub use browser::{Browser, Reply, query, query_while};
 mod codec;
 mod prediction;
 mod remote;
