@@ -260,9 +260,7 @@ impl Play {
         settings: Option<&mut crate::lobby::Lobby>,
     ) -> Result<SubmissionIndex> {
         let camera = self.camera();
-        if let Some(io) = self.game.map_state() {
-            self.world.plan.sync_brushes(&self.game.arena.map, io);
-        }
+        self.world.sync_brushes(gpu, &self.game);
         self.world.prepare(gpu, camera);
         self.actors
             .prepare(gpu, &self.game, camera, self.size[1], self.ui.zones);
@@ -295,6 +293,9 @@ impl Play {
         self.ui.panel == Panel::Menu
     }
     pub fn report(&self, gpu: &Gpu) {
+        for (entity, translation) in self.world.moved_brushes() {
+            println!("moved  {entity}  {translation:?}");
+        }
         println!(
             "actors  {} runners  {} zones",
             self.actors.runners, self.actors.zones

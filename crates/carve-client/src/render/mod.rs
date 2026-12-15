@@ -58,6 +58,8 @@ pub struct World {
     pipeline: WorldPipelines,
 
     indices: Buffer,
+    transforms: Buffer,
+    moving: Vec<crate::scene::MovingBrush>,
     params: Buffer,
     frame: BindGroup,
     arrays: Vec<BindGroup>,
@@ -70,6 +72,7 @@ impl World {
             plan,
             vertices,
             mut placements,
+            moving,
             atlas,
             library,
             sky,
@@ -102,7 +105,12 @@ impl World {
         let geometry_bytes = size_of_val(vertices.as_slice())
             + size_of_val(placements.as_slice())
             + 4 * plan.capacity();
-        let transforms = init("Placements", BufferUsages::STORAGE, cast_slice(&placements));
+        let usage = if moving.is_empty() {
+            BufferUsages::STORAGE
+        } else {
+            BufferUsages::STORAGE | BufferUsages::COPY_DST
+        };
+        let transforms = init("Placements", usage, cast_slice(&placements));
         let vertices = init(
             "Static geometry",
             BufferUsages::STORAGE,
@@ -167,12 +175,39 @@ impl World {
             geometry_bytes,
             pipeline,
             indices,
+            transforms,
+            moving,
             params,
             frame,
             arrays,
             blend_sheets,
             exposure: 2.0,
         })
+    }
+
+    pub(crate) fn moved_brushes(&self) -> impl Iterator<Item = (u32, carve_bsp::Vec3)> + '_ {
+        self.moving
+            .iter()
+            .filter(|m| m.previous != carve_bsp::Vec3::ZERO)
+            .map(|m| (m.entity, m.previous))
+    }
+
+    pub fn sync_brushes(&mut self, gpu: &Gpu, game: &crate::game::Game) {
+        use crate::scene::Placement;
+        let Some(io) = game.map_state() else { return };
+        self.plan.sync_brushes(&game.arena.map, io);
+        for (i, m) in self.moving.iter_mut().enumerate() {
+            let offset = game.brush_offset(m.entity, io) * m.scale;
+            if offset != m.previous {
+                m.previous = offset;
+                let entry = Placement::translated(m.base, offset);
+                gpu.queue.write_buffer(
+                    &self.transforms,
+                    (i * size_of::<Placement>()) as u64,
+                    bytes_of(&entry),
+                );
+            }
+        }
     }
 
     pub fn prepare(&mut self, gpu: &Gpu, camera: Camera) {

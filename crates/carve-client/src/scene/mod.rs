@@ -129,9 +129,19 @@ pub struct Counts {
     pub adjusted_uv: usize,
 }
 
+/// Dynamic brush placements occupy a prefix of the prop transform table.
+/// Their vertices are already in world space at the initial position.
+pub(crate) struct MovingBrush {
+    pub entity: u32,
+    pub base: u32,
+    pub scale: f32,
+    pub previous: Vec3,
+}
+
 pub struct Scene {
     pub vertices: Vec<Vertex>,
     pub placements: Vec<Placement>,
+    pub(crate) moving: Vec<MovingBrush>,
     pub plan: Plan,
     pub atlas: Atlas,
     pub library: Library,
@@ -188,6 +198,7 @@ impl Scene {
         let mut plan = Plan::new(vis);
         let mut vertices = Vec::with_capacity(mesh.corners.len().min(MAX_VERTICES));
         let mut library = Library::new(limit);
+        let mut moving = Vec::<MovingBrush>::new();
         let mut seen = vec![false; mesh.faces.len()];
         for (m, model) in models.iter().enumerate() {
             let brush = model
@@ -197,6 +208,9 @@ impl Scene {
             if brush.is_some_and(|e| !renderable(e)) {
                 continue;
             }
+            let travel = brush
+                .and_then(|e| carve_sim::game::linear_travel(e, model.bounds).map(|d| (e.id, d)));
+            let mut active: Option<usize> = None;
             for index in model.faces.clone() {
                 let face = mesh.faces.get(index).context("face outside mesh")?;
                 ensure!(!seen[index], "ambiguous render face membership");
@@ -346,11 +360,38 @@ impl Scene {
                 } else {
                     Members::Face(index)
                 };
+                let (instance, padding) = if let Some((entity, distance)) = travel {
+                    ensure!(n <= 65536, "large moving brush face");
+                    let scale = if is_sky { sky.scale } else { 1. };
+                    let slot = if let Some(i) = active
+                        && moving[i].scale == scale
+                        && vertices.len() - moving[i].base as usize <= 65536
+                    {
+                        i
+                    } else {
+                        ensure!(moving.len() < 16384, "too many moving brush instances");
+                        let i = moving.len();
+                        moving.push(MovingBrush {
+                            entity,
+                            base,
+                            scale,
+                            previous: Vec3::ZERO,
+                        });
+                        active = Some(i);
+                        i
+                    };
+                    for v in &mut plan.source[first as usize..] {
+                        *v -= moving[slot].base;
+                    }
+                    (props::PROP_START + ((slot as u32) << 16), distance * scale)
+                } else {
+                    (0, 0.)
+                };
                 plan.pieces.push(Piece {
-                    instance: 0,
+                    instance,
                     batch,
                     center: bounds.center(),
-                    radius: bounds.half_size().length(),
+                    radius: bounds.half_size().length() + padding,
                     indices: first..plan.source.len() as u32,
                     members,
                 });
@@ -362,7 +403,11 @@ impl Scene {
         drop(mesh);
         drop(surfaces);
         let mut scene = Self {
-            placements: Vec::new(),
+            placements: moving
+                .iter()
+                .map(|m| Placement::translated(m.base, Vec3::ZERO))
+                .collect(),
+            moving,
             vertices,
             plan,
             atlas,

@@ -312,3 +312,12 @@ cargo run --release -p carve-lab --example platforms -- "$MAPS"
 cargo test --release -p carve-sim --test game
 cargo test --release -p carve-net --test transport a_delayed_snapshot
 ```
+
+### First-person lift check
+
+```sh
+cargo build --release --workspace
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json python3 tools/bench/lifts.py "$MAPS"
+```
+
+i5-13600K, Mesa Lavapipe at 960×540, release, surf_nebula at 66⅔ Hz, single rider. The script creates an isolated short test course on a real mover. It compares floor offset sent to wgpu against eye height for a runner and the same WR viewed on loopback or locally. The first remote playback report was 1.497860 units off because the camera was sampled again after PNG readback. Using the same interpolation sample throughout resolved that discrepancy. In three fresh runs the largest measured error, using values printed by the client, was 0.000590 units over the twelve first-person checks. I inspected the textured overhead views at 0, 127.5 and 248 units, and the rider and spectator views. All three top views matched their remote equivalents byte for byte. All 24 captures reported zero validation errors. The three dedicated runs had no gaps or invalid packets.

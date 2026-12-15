@@ -10,7 +10,7 @@ use std::ops::Range;
 // The BSP uses low indices. A model index packs its placement and its
 // local VVD vertex. This permits sorting draws by texture across models
 // without expanding a repeated model into per-placement vertex buffers.
-const PROP_START: u32 = 1 << 24;
+pub(super) const PROP_START: u32 = 1 << 24;
 const MAX_PROPS: usize = 16384;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -20,6 +20,17 @@ pub struct Placement {
     y: [f32; 4],
     z: [f32; 4],
     pub(super) info: [u32; 4],
+}
+
+impl Placement {
+    pub(crate) fn translated(start: u32, shift: Vec3) -> Self {
+        Self {
+            x: [1., 0., 0., shift.x],
+            y: [0., 1., 0., shift.y],
+            z: [0., 0., 1., shift.z],
+            info: [start, 0, 0, 0],
+        }
+    }
 }
 
 struct Section {

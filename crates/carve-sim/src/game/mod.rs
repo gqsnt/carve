@@ -4,7 +4,7 @@ mod checkpoint;
 mod compile;
 mod platforms;
 mod play;
-pub use platforms::MAX_MOVING;
+pub use platforms::{MAX_MOVING, linear_travel};
 use platforms::{Motion, Platform};
 mod zones;
 pub use zones::{MAX_ZONES, Zone, ZoneKind};

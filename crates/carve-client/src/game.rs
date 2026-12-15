@@ -10,6 +10,8 @@ use carve_server::{Arena, Local};
 use carve_sim::{MoveMode, Physics, UserCmd, Vec3, game::Step};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
+type Offsets = arrayvec::ArrayVec<(u32, Vec3), { carve_sim::game::MAX_MOVING }>;
+
 enum Link {
     Local(Box<Local>),
     Remote(Box<Remote>),
@@ -33,6 +35,8 @@ pub struct Game {
     correction: Vec3,
     ghosts: [Option<Avatar>; 2],
     from_height: u16,
+    from_offsets: Offsets,
+    remote_fraction: f32,
 }
 
 impl Game {
@@ -72,6 +76,8 @@ impl Game {
             correction: Vec3::ZERO,
             ghosts: view.ghosts,
             from_height: view.hud.watching.map_or(0, |w| w.eye),
+            from_offsets: Offsets::new(),
+            remote_fraction: 1.,
         }
     }
 
@@ -139,6 +145,41 @@ impl Game {
             Link::Local(l) => Some(l.server.session(l.id())?.runner.view_io()),
             Link::Remote(r) => Some(&r.client.current.io),
         }
+    }
+
+    fn offsets(&self) -> Offsets {
+        self.map_state().map_or_else(Offsets::new, |io| {
+            self.arena.map.brush_offsets(io).collect()
+        })
+    }
+
+    /// Interpolate the platform on exactly the camera's clock. A spectator
+    /// advances with the authoritative ghost pose, even while predicting.
+    pub(crate) fn brush_offset(&self, id: u32, io: &carve_sim::game::MapState) -> Vec3 {
+        let from = self
+            .from_offsets
+            .iter()
+            .find(|(e, _)| *e == id)
+            .map_or(Vec3::ZERO, |s| s.1);
+        let to = self
+            .arena
+            .map
+            .brush_offsets(io)
+            .find(|(e, _)| *e == id)
+            .map_or(Vec3::ZERO, |s| s.1);
+        let t = if let Some(view) = self.view.hud.watching {
+            let i = usize::from(!view.world);
+            if self.ghosts[i]
+                .zip(self.view.ghosts[i])
+                .is_some_and(|(a, b)| a.cut != b.cut)
+            {
+                return to;
+            }
+            self.ghost_fraction()
+        } else {
+            self.fraction()
+        };
+        from.lerp(to, t)
     }
 
     pub fn zones(&self) -> &[Zone] {
@@ -251,7 +292,7 @@ impl Game {
         // remote pose arrives. Do not rewind a ghost on that boundary.
         match &self.link {
             Link::Local(_) => self.fraction(),
-            Link::Remote(r) => (r.age().as_secs_f32() / self.physics.rate.dt()).min(1.),
+            Link::Remote(_) => self.remote_fraction,
         }
     }
 
@@ -267,14 +308,20 @@ impl Game {
         self.from_eye = player.eye();
         self.correction = Vec3::ZERO;
         self.ghosts = self.view.ghosts;
+        self.from_offsets = self.offsets();
         self.from_height = self.view.hud.watching.map_or(0, |w| w.eye);
         if aim {
             self.controls.aim(player.pitch, player.yaw);
         }
     }
     fn poll(&mut self) -> Result<()> {
+        let watching = self.arena.map.stats.linear_movers > 0 && self.view.hud.watching.is_some();
+        let offsets = watching.then(|| self.offsets());
         if let Link::Remote(r) = &mut self.link {
             let adjust = r.poll(&self.arena.map)?;
+            // Use one sample for the bot camera, head clearance, platforms,
+            // runner poses and report. GPU submission can span several ticks.
+            self.remote_fraction = (r.age().as_secs_f32() / self.physics.rate.dt()).min(1.);
             if self.controls.scores && r.change.is_none() {
                 r.request_scores()?;
             }
@@ -282,6 +329,9 @@ impl Game {
             self.view = r.view();
             self.interval = self.physics.rate.interval().mul_f64(r.client.pacing());
             if previous.tick != self.view.tick {
+                if let Some(old) = offsets {
+                    self.from_offsets = old;
+                }
                 self.ghosts = previous.ghosts;
                 self.from_height = previous.hud.watching.map_or(0, |w| w.eye);
             }
@@ -307,6 +357,11 @@ impl Game {
         let previous = self.view;
         self.from_eye = previous.player.eye();
         self.last_input = cmd;
+        if self.arena.map.stats.linear_movers > 0
+            && (previous.hud.watching.is_none() || matches!(self.link, Link::Local(_)))
+        {
+            self.from_offsets = self.offsets();
+        }
         match &mut self.link {
             Link::Local(local) => {
                 self.ghosts = previous.ghosts;

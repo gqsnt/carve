@@ -62,8 +62,9 @@ fn vs(@builtin(vertex_index) key:u32) -> Varying {
         v=geometry[inst.info.x+(key&65535u)];
         let pt=vec4f(v.x,v.y,v.z,1.);
         position=vec3f(dot(inst.x,pt),dot(inst.y,pt),dot(inst.z,pt));
-        let n=unpack4x8snorm(v.n).xyz;
-        normal=vec4f(normalize(vec3f(dot(inst.x.xyz,n),dot(inst.y.xyz,n),dot(inst.z.xyz,n))),0.);
+        let packed=unpack4x8snorm(v.n);
+        let n=packed.xyz;
+        normal=vec4f(normalize(vec3f(dot(inst.x.xyz,n),dot(inst.y.xyz,n),dot(inst.z.xyz,n))),packed.w);
         id=v.id|inst.info.y;
     }else{
         v=geometry[key];
@@ -206,6 +207,12 @@ fn translucent(i: Varying) -> @location(0) vec4f {
 
 @vertex
 fn portal(@builtin(vertex_index) key:u32)->@builtin(position) vec4f {
+    if key>=0x01000000u {
+        let inst=placements[(key-0x01000000u)>>16u];
+        let v=geometry[inst.info.x+(key&65535u)];
+        let pt=vec4f(v.x,v.y,v.z,1.);
+        return view.clip*vec4f(dot(inst.x,pt),dot(inst.y,pt),dot(inst.z,pt),1.);
+    }
     let v=geometry[key];
     return view.clip*vec4f(v.x,v.y,v.z,1.);
 }

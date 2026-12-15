@@ -26,6 +26,15 @@ pub(super) struct Platform {
     bounds: Option<Bounds>,
 }
 
+/// Conservative extra culling radius for a visible BSP model. The same
+/// distance and defaults govern both rendering and physical motion.
+pub fn linear_travel(e: Entity<'_>, bounds: Bounds) -> Option<f32> {
+    if e.class() != "func_movelinear" {
+        return None;
+    }
+    Platform::read(0, e, Some(bounds)).map(|p| p.initial.max(p.length - p.initial))
+}
+
 impl Platform {
     pub fn read(node: Id, e: Entity<'_>, bounds: Option<Bounds>) -> Option<Self> {
         let mut axis = rotation(e.vector("movedir").unwrap_or_default()).x_axis;
