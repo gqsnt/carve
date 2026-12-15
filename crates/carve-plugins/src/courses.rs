@@ -1,6 +1,7 @@
 //! Course policy. Explicit saved zones take precedence over local profiles
 //! and named map volumes. A guessed spawn never invents a finish line.
 use anyhow::{Context, Result, bail, ensure};
+use carve_bsp::collision::{BrushModel, TRIGGER};
 use carve_db::{MAX_ZONES, Zone, ZoneKind};
 use carve_sim::{
     Bounds, Physics, TraceWorld, Vec3,
@@ -25,6 +26,9 @@ pub struct Course {
     pub name: Option<Box<str>>,
     pub spawn: Pose,
     pub zones: Vec<Zone>,
+    // Empty for box-only courses. Any populated slot restricts the
+    // corresponding zone to the brush union instead of its outer bounds.
+    models: Vec<Option<BrushModel>>,
     /// Indices of required intermediate zones, in traversal order.
     pub gates: Vec<usize>,
     pub stages: u16,
@@ -33,10 +37,20 @@ pub struct Course {
 }
 
 impl Course {
+    pub fn model(&self, i: usize) -> Option<&BrushModel> {
+        self.models.get(i)?.as_ref()
+    }
+
+    pub(crate) fn contains(&self, i: usize, position: Vec3, hull: Bounds) -> bool {
+        self.zones[i].bounds.overlaps(hull.translated(position))
+            && self.model(i).is_none_or(|m| m.overlaps(position, hull))
+    }
+
     pub fn starting(&self, position: Vec3, hull: Bounds) -> bool {
         self.zones
             .iter()
-            .any(|z| z.kind == ZoneKind::Start && z.bounds.overlaps(hull.translated(position)))
+            .enumerate()
+            .any(|(i, z)| z.kind == ZoneKind::Start && self.contains(i, position, hull))
     }
 }
 
@@ -132,8 +146,21 @@ impl Courses {
         );
         let mut grouped: BTreeMap<u16, Vec<Zone>> = BTreeMap::new();
         grouped.insert(0, vec![]);
+        let mut seen = std::collections::BTreeSet::new();
         for z in zones {
             z.validate()?;
+            if z.brush != 0 {
+                ensure!(seen.insert(z.brush), "repeated brush {}", z.brush);
+                if source == Source::Saved {
+                    ensure!(
+                        map.markers
+                            .iter()
+                            .any(|m| m.entity == u32::from(z.brush) && m.bounds == z.bounds),
+                        "map brush {} does not match saved bounds",
+                        z.brush
+                    );
+                }
+            }
             let group = grouped.entry(z.track).or_default();
             if z.branch != 0 {
                 ensure!(
@@ -153,14 +180,48 @@ impl Courses {
         };
         let mut tracks = vec![];
         for (track, mut zones) in grouped {
-            if source == Source::Map {
-                for zone in &mut zones {
-                    if let Some(p) = zone.spawn {
-                        zone.spawn = Some(stable_spawn(map, cfg, &world, zone.bounds, p));
-                    }
+            let mut models = vec![];
+            for (i, zone) in zones.iter_mut().enumerate() {
+                let model = map
+                    .collision
+                    .brush_model(zone.bounds, TRIGGER, u32::from(zone.brush))
+                    .filter(|model| !model.is_box(zone.bounds));
+                if model.is_none() {
+                    ensure!(
+                        source != Source::Saved || zone.brush == 0,
+                        "missing saved brush {}",
+                        zone.brush
+                    );
+                    zone.brush = 0;
+                }
+                if source == Source::Map
+                    && let Some(p) = zone.spawn
+                {
+                    zone.spawn = Some(stable_spawn(
+                        map,
+                        cfg,
+                        &world,
+                        zone.bounds,
+                        model.as_ref(),
+                        p,
+                    ));
+                }
+                if model.is_some() {
+                    models.resize_with(i, || None);
+                    models.push(model);
                 }
             }
-            let start = zones.iter().find(|z| z.kind == ZoneKind::Start);
+            let first = zones.iter().position(|z| z.kind == ZoneKind::Start);
+            let start = first.map(|i| &zones[i]);
+            let inside = |pose: Pose| {
+                first.is_none_or(|i| {
+                    zones[i].bounds.overlaps(hull.translated(pose.position))
+                        && models
+                            .get(i)
+                            .and_then(Option::as_ref)
+                            .is_none_or(|m| m.overlaps(pose.position, hull))
+                })
+            };
             let default = start
                 .and_then(|z| z.spawn)
                 .filter(|p| clear(*p))
@@ -172,10 +233,8 @@ impl Courses {
                         })
                         .filter(|p| clear(*p))
                 });
-            let inside = |pose: Pose| {
-                start.is_none_or(|z| z.bounds.overlaps(hull.translated(pose.position)))
-            };
             let spawn = default
+                .filter(|p| source != Source::Map || inside(*p))
                 .or_else(|| preferred(map, track, |p| inside(p) && clear(p)))
                 .or_else(|| map.spawns.iter().copied().find(|&p| inside(p) && clear(p)))
                 .or_else(|| map.spawns.iter().copied().find(|&p| clear(p)))
@@ -200,7 +259,7 @@ impl Courses {
                 .filter(|&&i| zones[i].kind == ZoneKind::Stage)
                 .count() as u16;
             let complete = start.is_some() && zones.iter().any(|z| z.kind == ZoneKind::Finish);
-            let mut fingerprint = rules(cfg, supplement, &zones);
+            let mut fingerprint = rules(cfg, supplement, &zones, &models);
             if map.stats.speed_modifiers != 0 || map.stats.movement_zones != 0 {
                 // Older runs on these maps ignored time scaling and key restrictions.
                 fingerprint ^= u64::from_le_bytes(*b"movezone");
@@ -213,6 +272,7 @@ impl Courses {
                 gates,
                 stages,
                 complete,
+                models,
                 fingerprint,
             });
         }
@@ -229,6 +289,7 @@ fn stable_spawn(
     cfg: Physics,
     world: &impl TraceWorld,
     bounds: Bounds,
+    model: Option<&BrushModel>,
     pose: Pose,
 ) -> Pose {
     let hull = cfg.body.hull(false);
@@ -242,6 +303,7 @@ fn stable_spawn(
         if floor.start_solid
             || floor.normal.z < 0.7
             || !bounds.overlaps(hull.translated(floor.end))
+            || model.is_some_and(|m| !m.overlaps(floor.end, hull))
             || world
                 .trace(floor.end, floor.end, hull, carve_sim::PLAYER_SOLID)
                 .hit()
@@ -274,6 +336,7 @@ fn stable_spawn(
     if !world
         .trace(pose.position, pose.position, hull, carve_sim::PLAYER_SOLID)
         .hit()
+        && model.is_none_or(|m| m.overlaps(pose.position, hull))
         && floor_at(pose.position).is_some()
     {
         return pose;
@@ -307,7 +370,7 @@ fn stable_spawn(
     pose
 }
 
-fn rules(cfg: Physics, supplement: u32, zones: &[Zone]) -> u64 {
+fn rules(cfg: Physics, supplement: u32, zones: &[Zone], models: &[Option<BrushModel>]) -> u64 {
     let mut h = crc32fast::Hasher::new();
     h.update(b"carve-movement-v1");
     h.update(&supplement.to_le_bytes());
@@ -349,6 +412,19 @@ fn rules(cfg: Physics, supplement: u32, zones: &[Zone]) -> u64 {
         if let Some(p) = z.spawn {
             for x in p.position.to_array().into_iter().chain([p.pitch, p.yaw]) {
                 h.update(&x.to_le_bytes());
+            }
+        }
+    }
+    for (i, model) in models.iter().enumerate() {
+        let Some(model) = model else { continue };
+        h.update(b"brush-union");
+        h.update(&(i as u32).to_le_bytes());
+        for (_, planes) in model.parts() {
+            h.update(&(planes.len() as u32).to_le_bytes());
+            for plane in planes {
+                for v in plane.normal.to_array().into_iter().chain([plane.distance]) {
+                    h.update(&v.to_le_bytes());
+                }
             }
         }
     }
@@ -437,6 +513,7 @@ pub fn parse(input: &str) -> Result<Vec<Zone>> {
         };
         let (number, branch) = gate_id(words[2])?;
         let z = Zone {
+            brush: 0,
             branch,
             track: words[0].parse()?,
             kind: zone_kind(words[1])?,
@@ -502,14 +579,15 @@ mod tests {
             );
             assert_eq!(zs[1].kind, Finish);
             assert_ne!(
-                rules(Physics::BHOP, 0, &zs),
+                rules(Physics::BHOP, 0, &zs, &[]),
                 rules(
                     Physics {
                         body: carve_sim::Body::Standard,
                         ..Physics::BHOP
                     },
                     0,
-                    &zs
+                    &zs,
+                    &[]
                 )
             );
         }

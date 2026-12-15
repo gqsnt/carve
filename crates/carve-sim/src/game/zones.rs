@@ -22,6 +22,9 @@ pub struct Zone {
     pub number: u16,
     /// Alternative volume of the same intermediate gate. Zero is primary.
     pub branch: u16,
+    /// Entity index of an authored BSP brush union. Zero means an explicit
+    /// axis-aligned box, including all imported timing coordinates.
+    pub brush: u16,
     pub bounds: Bounds,
     pub spawn: Option<Pose>,
     /// Horizontal exit speed in units/s. Zero disables the limit.

@@ -78,7 +78,9 @@ fn verify(
             let i = usize::from(stage) - 1;
             ensure!(
                 rec.run.elapsed_ns == clock.sections[i].1 - clock.sections[i].0,
-                "stage {stage} duration"
+                "stage {stage} duration {} expected {}",
+                rec.run.elapsed_ns,
+                clock.sections[i].1 - clock.sections[i].0
             );
             if i > 0 {
                 let delay = clock.sections[i].0 - clock.sections[i - 1].1;
@@ -97,7 +99,8 @@ fn verify(
                     && at.kind == ZoneKind::Stage
                     && at.elapsed_ns == total
                     && at.speed.is_some(),
-                "stage {stage} split"
+                "stage {stage} split {} expected {total}",
+                at.elapsed_ns
             );
         }
         println!(
@@ -174,15 +177,27 @@ fn verify(
             }
             if index == 0 || index == best.run.ticks {
                 // Both edges are interpolated to the exact hull crossing.
-                let (axis, plane) = match (&reference, index == 0) {
-                    (Reference::Surf(clock), true) => clock.start,
-                    (Reference::Surf(clock), false) => clock.end,
-                    (Reference::Easy, true) => (0, 272.),
-                    (Reference::Easy, false) => (0, 4752.),
-                    (Reference::Linear(route, _), true) => route.start,
-                    (Reference::Linear(route, _), false) => route.end,
+                let expected = match (&reference, index == 0) {
+                    (Reference::Surf(clock), first) => {
+                        if first {
+                            clock.start
+                        } else {
+                            clock.end
+                        }
+                    }
+                    (Reference::Easy, first) => f.position.with_x(if first { 272. } else { 4752. }),
+                    (Reference::Linear(route, _), first) => {
+                        let (axis, plane) = if first { route.start } else { route.end };
+                        let mut p = f.position;
+                        p[axis] = plane;
+                        p
+                    }
                 };
-                ensure!(f.position[axis] == plane, "edge {index} at {}", f.position);
+                ensure!(
+                    f.position == expected,
+                    "edge {index} at {}, expected {expected}",
+                    f.position
+                );
             } else {
                 let p = runner.player;
                 let err = (f.position - p.position).abs().max_element();

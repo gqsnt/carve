@@ -64,27 +64,36 @@ impl Input {
 // tick. The main clock continues while each successive start is occupied.
 pub(super) struct Reference {
     pub sections: Vec<(u64, u64)>,
-    pub start: (usize, f32),
-    pub end: (usize, f32),
+    pub start: Vec3,
+    pub end: Vec3,
 }
 
+// Vertical support plane of the standing hull, nx*x + ny*y = d.
+// Values come from the individual BSP sides in world coordinates.
+// Preserve the small f32 terms on brushes rotated by 90 or 180 degrees.
+#[derive(Clone, Copy, Debug)]
+struct Plane(f32, f32, f32);
+
 pub(super) struct Route {
-    // Departure tick, axis and boundary of the swept hull, arrival tick.
-    sections: &'static [(usize, usize, f32, usize)],
-    finish: (usize, f32),
+    // Departure tick, swept plane and arrival tick.
+    sections: &'static [(usize, Plane, usize)],
+    finish: Plane,
+    // Tick and axis of the former false exit or finish at the outer box.
+    box_crossing: (usize, usize, f32),
     jumps: &'static [usize],
     turns: &'static [(u16, Input, f32, f32)],
 }
 
 pub(super) const ME: Route = Route {
     sections: &[
-        (170, 0, -12382.5, 1530),
-        (1663, 1, 2800., 3971),
-        (4078, 0, -15358.5, 6232),
-        (6369, 0, -14771.1, 8255),
-        (8360, 0, -12624., 11123),
+        (170, Plane(1., 0., -12382.5), 1530),
+        (1663, Plane(-4.371139e-8, -1., -2800.), 3971),
+        (4078, Plane(-1., 1.7484534e-7, 15358.498), 6232),
+        (6369, Plane(1., -8.742278e-8, -14771.1), 8255),
+        (8360, Plane(-1., -4.371139e-8, 12623.999), 11149),
     ],
-    finish: (0, -8368.),
+    finish: Plane(0.8944272, 0.44721362, -1781.698),
+    box_crossing: (11123, 0, -8368.),
     jumps: &[],
     turns: route::TURNS,
 };
@@ -92,13 +101,17 @@ pub(super) const SANTORINI: Route = santorini::LINE;
 
 const NS: u64 = 15_000_000;
 
-fn stamp(tick: usize, from: f32, to: f32, plane: f32) -> Result<u64> {
-    let fraction = (plane - from) / (to - from);
+fn stamp(tick: usize, from: Vec3, to: Vec3, plane: Plane) -> Result<(u64, Vec3)> {
+    let Plane(nx, ny, d) = plane;
+    let offset = |p: Vec3| nx * p.x + ny * p.y - d;
+    let fraction = offset(from) / (offset(from) - offset(to));
     ensure!(
         (0.0..=1.0).contains(&fraction),
-        "missed {plane} at tick {tick}, {from} -> {to}"
+        "missed {plane:?} at tick {tick}, {from} -> {to}"
     );
-    Ok((tick as u64 - 1) * NS + (f64::from(fraction) * NS as f64).round() as u64)
+    let ns = (tick as u64 - 1) * NS + (f64::from(fraction) * NS as f64).round() as u64;
+    let position = (from.lerp(to, fraction) * 64.).round() / 64.;
+    Ok((ns, position))
 }
 
 pub(super) fn complete(
@@ -111,12 +124,12 @@ pub(super) fn complete(
     let course = host.courses().track(0).context("no main track")?;
     let n = line.sections.len();
     let last = n - 1;
-    let end = line.sections[last].3;
+    let end = line.sections[last].2;
     ensure!(course.complete && usize::from(course.stages) == last && course.gates.len() == last);
     let mut reference = Reference {
         sections: vec![(0, 0); n],
-        start: (line.sections[0].1, line.sections[0].2),
-        end: line.finish,
+        start: Vec3::ZERO,
+        end: Vec3::ZERO,
     };
     let mut commands = Vec::with_capacity(end);
     let mut stage = 0;
@@ -145,7 +158,7 @@ pub(super) fn complete(
                 !m.overflow && !m.died && !m.block_reset && m.movement.jumped == jump,
                 "unexpected movement at {tick}"
             );
-            let (depart, axis, bound, arrive) = line.sections[stage];
+            let (depart, plane, arrive) = line.sections[stage];
             ensure!(
                 m.teleported == (stage < last && tick == arrive),
                 "unexpected portal state at {tick}, {to}"
@@ -158,15 +171,25 @@ pub(super) fn complete(
                 Phase::Finished
             };
             ensure!(runner.phase() == expected, "phase at tick {tick}, {to}");
+            let (box_tick, axis, bound) = line.box_crossing;
+            if tick == box_tick {
+                ensure!(
+                    from[axis] > bound && to[axis] <= bound && runner.phase() == Phase::Running,
+                    "outer box incorrectly timed at {tick}"
+                );
+            }
             if depart == tick {
-                reference.sections[stage].0 = stamp(tick, from[axis], to[axis], bound)?;
+                let (ns, pose) = stamp(tick, from, to, plane)?;
+                reference.sections[stage].0 = ns;
+                if stage == 0 {
+                    reference.start = pose;
+                }
             }
             if m.teleported {
                 reference.sections[stage].1 = tick as u64 * NS;
                 stage += 1;
             } else if tick == end {
-                let (axis, bound) = line.finish;
-                reference.sections[last].1 = stamp(tick, from[axis], to[axis], bound)?;
+                (reference.sections[last].1, reference.end) = stamp(tick, from, to, line.finish)?;
             }
             speed = speed.max(runner.player.speed());
         }

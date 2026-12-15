@@ -62,7 +62,7 @@ impl Sqlite {
                 tx.execute_batch(include_str!("migrations/001.sql"))?;
             } else {
                 ensure!(
-                    id == 0x43525645 && (1..=3).contains(&version),
+                    id == 0x43525645 && (1..=4).contains(&version),
                     "unsupported database identity or version"
                 );
             }
@@ -71,6 +71,9 @@ impl Sqlite {
             }
             if version < 3 {
                 tx.execute_batch(include_str!("migrations/003.sql"))?;
+            }
+            if version < 4 {
+                tx.execute_batch(include_str!("migrations/004.sql"))?;
             }
             tx.commit()?;
         }
@@ -306,7 +309,7 @@ impl Storage for Sqlite {
 
     fn zones(&self, map: MapId) -> Result<Vec<Zone>> {
         let mut query=self.db.prepare_cached("SELECT track,kind,number,x0,y0,z0,x1,y1,z1,
-            spawn_x,spawn_y,spawn_z,pitch,yaw,speed_limit,branch FROM zones WHERE map=? ORDER BY track,kind,number,branch")?;
+            spawn_x,spawn_y,spawn_z,pitch,yaw,speed_limit,branch,brush FROM zones WHERE map=? ORDER BY track,kind,number,branch")?;
         let mut rows = query.query([map.0])?;
         let mut zones = vec![];
         while let Some(row) = rows.next()? {
@@ -325,6 +328,7 @@ impl Storage for Sqlite {
                 kind: kind(row.get(1)?)?,
                 number: row.get(2)?,
                 branch: row.get(15)?,
+                brush: row.get(16)?,
                 bounds: Bounds::new(point(row, 3)?, point(row, 6)?),
                 spawn,
                 speed_limit: row.get(14)?,
@@ -341,7 +345,7 @@ impl Storage for Sqlite {
         tx.execute("DELETE FROM zones WHERE map=?", [map.0])?;
         {
             let mut add =
-                tx.prepare("INSERT INTO zones VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?;
+                tx.prepare("INSERT INTO zones VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?;
             for &z in zones {
                 z.validate()?;
                 let (a, b) = (z.bounds.min, z.bounds.max);
@@ -363,7 +367,8 @@ impl Storage for Sqlite {
                     p.map(|p| p.pitch),
                     p.map(|p| p.yaw),
                     z.speed_limit,
-                    z.branch
+                    z.branch,
+                    z.brush
                 ])?;
             }
         }
@@ -652,7 +657,9 @@ mod tests {
         assert_eq!(zones.len(), 1);
         assert_eq!(zones[0].volume(), (0, ZoneKind::Stage, 2, 0));
         assert_eq!(zones[0].spawn.context("old spawn")?.yaw, 90.);
+        assert_eq!(zones[0].brush, 0);
         let branch = Zone {
+            brush: 9472,
             branch: 1,
             bounds: Bounds::new(Vec3::splat(1.), Vec3::splat(7.)),
             ..zones[0]
@@ -731,6 +738,7 @@ mod tests {
         let mut db = Sqlite::memory()?;
         let m = db.map("map", 2)?;
         let z = Zone {
+            brush: 1,
             track: 1,
             kind: ZoneKind::Start,
             number: 0,

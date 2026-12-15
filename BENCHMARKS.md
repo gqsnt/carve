@@ -98,17 +98,19 @@ cargo run --release -p carve-lab --example course_run -- "$MAPS/surf_me.bsp" "$r
 target/release/carve-client --no-config --game "$CSS" "$MAPS/surf_me.bsp" --props "$run_dir/surf_me.cvp" --db "$run_dir/wr.sqlite" --command '!spec'
 ```
 
-The drive uses 11,123 generated user commands. It climbs, turns, crouches and falls through four portal cuts without a reset or a practice command. Peak horizontal speed reached 3,362.799 u/s. The alternating air strafes make very rapid camera turns. This is a deterministic stress test, separate from the KSF POV measurements.
+The drive uses 11,149 generated user commands. It climbs, turns, crouches and falls through four portal cuts without a reset or a practice command. Peak horizontal speed reached 3,362.799 u/s. The alternating air strafes make very rapid camera turns. This is a deterministic stress test, separate from the KSF POV measurements.
 
 | Stage | Entered next stage / finished on tick | Section ns | Cumulative ns |
 |---|---:|---:|---:|
 | 1 | 1,530 | 20,405,044,824 | 20,405,044,824 |
-| 2 | 3,971 | 34,631,847,312 | 57,020,044,824 |
+| 2 | 3,971 | 34,631,846,313 | 57,020,044,824 |
 | 3 | 6,232 | 32,311,954,066 | 90,935,044,824 |
 | 4 | 8,255 | 28,304,263,496 | 121,280,044,824 |
-| 5 | 11,123 | 41,458,140,049 | 164,299,495,589 |
+| 5 | 11,149 | 41,835,289,234 | 164,676,644,774 |
 
-The main clock keeps running for 7,188,245,842 ns inside the four later starts. Each section clock begins at its own launch boundary. A separate check interpolates the six known boundary crossings from player positions and uses the portal ticks to verify all five durations, the cumulative splits and total. After reopening WAL, all five records were reachable via the stage commands. Replaying the same inputs reproduced the entire final player and map I/O state. The 20,862-byte recording held 10,954 frames. Both ghosts matched every frame including all four portal cuts. Maximum interior position error was 0.0078125 units per axis. The first-person spectator test checked every pose, frozen live state and return to a ready start. Maximum eye offset error was 0.0078125 units.
+The main clock keeps running for 7,188,246,841 ns inside the four later starts. Each section clock begins at its own launch boundary. A separate check interpolates the six known boundary crossings from player positions and uses the portal ticks to verify all five durations, the cumulative splits and total. After reopening WAL, all five records were reachable via the stage commands. Replaying the same inputs reproduced the entire final player and map I/O state. The 20,899-byte recording held 10,980 frames. Both ghosts matched every frame including all four portal cuts. Maximum interior position error was 0.0078125 units per axis. The first-person spectator test checked every pose, frozen live state and return to a ready start. Maximum eye offset error was 0.0078125 units.
+
+The old enclosing box would stop the timer at tick 11,123. The brush has two oblique sides. The test now verifies that the clock is still running at that box crossing, then independently solves the active plane at tick 11,149. The endpoint must match all three replay coordinates at the stored resolution.
 
 ### Eight-stage Santorini
 
@@ -121,20 +123,20 @@ cargo run --release -p carve-lab --example course_run -- "$MAPS/surf_santorini_k
 target/release/carve-client --no-config --game "$CSS" "$MAPS/surf_santorini_ksf.bsp" --props "$run_dir/map.cvp" --db "$run_dir/wr.sqlite" --command '!spec' --command '!seek 57.75'
 ```
 
-The generated test line used 5,715 normal movement commands including 22 jump edges. It took seven forward portals without a reset, hit 1,303.793 u/s and reached the north entrance via the final long ramp. The first clock started on the downward crossing of z = 698 at 338.23 u/s. The last clock stopped when the standing hull touched y = 13,182. Both locations are in map units. The fixture verifies the stage records against a separate set of known crossing planes and ticks. These times measure Carve's local timing rules. The automated strafes include abrupt camera turns and do not estimate a human record.
+The generated test line used 5,715 normal movement commands including 22 jump edges. It took seven forward portals without a reset, hit 1,303.793 u/s and reached the north entrance via the final long ramp. The first clock started as the hull cleared the cutout at x = −11,456 at 265.14 u/s. The last clock stopped when the standing hull touched y = 13,182. Both locations are in map units. The fixture verifies the stage records against a separate set of known crossing planes and ticks. These times measure Carve's local timing rules. The automated strafes include abrupt camera turns and do not estimate a human record.
 
 | Stage | Depart tick | Arrival tick | Section ns | Cumulative ns |
 | --- | ---: | ---: | ---: | ---: |
-| 1 | 196 | 688 | 7,381,481,662 | 7,381,481,662 |
-| 2 | 804 | 1,306 | 7,544,432,278 | 16,651,481,662 |
-| 3 | 1,417 | 1,789 | 5,591,868,858 | 23,896,481,662 |
-| 4 | 1,922 | 2,578 | 9,849,287,194 | 35,731,481,662 |
-| 5 | 2,721 | 3,399 | 10,173,681,678 | 48,046,481,662 |
-| 6 | 3,554 | 4,204 | 9,759,101,508 | 60,121,481,662 |
-| 7 | 4,416 | 4,895 | 7,189,708,738 | 70,486,481,662 |
-| 8 | 5,049 | 5,715 | 9,989,140,304 | 82,779,242,461 |
+| 1 | 138 | 688 | 8,262,598,232 | 8,262,598,232 |
+| 2 | 804 | 1,306 | 7,544,432,278 | 17,532,598,232 |
+| 3 | 1,402 | 1,789 | 5,818,412,041 | 24,777,598,232 |
+| 4 | 1,922 | 2,578 | 9,849,287,194 | 36,612,598,232 |
+| 5 | 2,695 | 3,399 | 10,573,243,707 | 48,927,598,232 |
+| 6 | 3,538 | 4,204 | 9,991,110,016 | 61,002,598,232 |
+| 7 | 4,370 | 4,895 | 7,880,566,142 | 71,367,598,232 |
+| 8 | 5,049 | 5,715 | 9,989,140,304 | 83,660,359,031 |
 
-The full clock includes 15,300,540,241 ns in the later launch areas. After closing and reopening the file, the second run matched the first player state and pending map I/O exactly. All 5,520 frames of the 11,029-byte replay matched both racing bots and the first-person spectator. Worst interior axis and eye errors were 0.0078125 and 0.0073242188 units. Five 960×540 Lavapipe seeks on stages 1, 6 and 8 used 11–14 draws including the HUD and reported no validation errors.
+The full clock includes 13,751,569,117 ns in the later launch areas. After closing and reopening the file, the second run matched the first player state and pending map I/O exactly. All 5,578 frames of the 11,142-byte replay matched both racing bots and the first-person spectator. Worst interior axis and eye errors were 0.0078125 and 0.0073242188 units. Five 960×540 Lavapipe seeks on stages 1, 6 and 8 used 11–14 draws including the HUD and reported no validation errors.
 
 ## Full linear bhop run
 
@@ -219,7 +221,7 @@ The release `ghost` example above runs on all measured local states with an avai
 | bhop_strvfe02 | 100 | 10,344 | 73,540 | 60,690 | 5.867 | 0.0000610 |
 | bhop_eazy_v2 | 100 | 1,446 | 6,015 | 4,934 | 3.412 | 0.0000610 |
 
-The maximum position error per axis was 0.0078125 units on each clip. A separate local comparison between the CGH2 and CGH3 databases of the three full drives matched 117,821 decoded poses and eye heights, including section replays. The main recordings changed from 282,500 to 143,694 B on bhop_lego2, 74,579 to 37,110 B on bhop_eazy_v2, and 45,551 to 20,862 B on surf_me. These synthetic drives compress more than the real packet samples.
+The maximum position error per axis was 0.0078125 units on each clip. A separate local comparison between the CGH2 and CGH3 databases of the three full drives matched 117,821 decoded poses and eye heights, including section replays. The main recordings changed from 282,500 to 143,694 B on bhop_lego2, 74,579 to 37,110 B on bhop_eazy_v2, and 45,551 to 20,862 B on the earlier 11,123-command surf_me line. The subsequent slanted finish correction extends that recording by 26 frames. These synthetic drives compress more than the real packet samples.
 
 ### Synchronized finish stress test
 
@@ -255,10 +257,10 @@ done
 | bhop_lego2 100 | 32 | 18.467 / 22.605 / 26.307 | 327.660 | 31.279 | 13,856 / 10,324 | 14,024 / 14,640 |
 | bhop_eazy_v2 100 | 1 | 0.700 / 1.036 / 1.217 | 7.524 | 18.809 | 6,872 / 6,916 | 6,948 / 6,992 |
 | bhop_eazy_v2 100 | 32 | 19.990 / 22.829 / 24.743 | 218.246 | 11.346 | 10,240 / 8,972 | 10,404 / 10,080 |
-| surf_me 66⅔ | 1 | 0.867 / 1.674 / 2.515 | 7.958 | 21.424 | 10,084 / 10,136 | 10,256 / 10,876 |
-| surf_me 66⅔ | 32 | 22.058 / 38.377 / 48.573 | 183.972 | 10.169 | 11,680 / 11,976 | 11,868 / 12,088 |
+| surf_me 66⅔ | 1 | 0.745 / 1.440 / 1.964 | 6.114 | 33.659 | 10,152 / 10,200 | 10,152 / 10,664 |
+| surf_me 66⅔ | 32 | 22.172 / 37.891 / 46.682 | 186.206 | 12.586 | 11,700 / 12,000 | 11,808 / 12,028 |
 
-Three fresh processes per row. Column medians except the two maxima. Before and after refer to the penultimate command and the post-drain measurement. RSS sampled every 1,000 ticks and just before the last command, compared with Linux VmHWM at the end. Procfs counters are approximate and the sampled high can exceed reported HWM. The largest 32-player p99 across repetitions was 48.718 µs. Expect different numbers with longer or noisier runs, large practice stacks or concurrent distinct personal ghosts.
+Three fresh processes per row. Column medians except the two maxima. Before and after refer to the penultimate command and the post-drain measurement. RSS sampled every 1,000 ticks and just before the last command, compared with Linux VmHWM at the end. Procfs counters are approximate and the sampled high can exceed reported HWM. The largest 32-player p99 across repetitions was 46.810 µs. Expect different numbers with longer or noisier runs, large practice stacks or concurrent distinct personal ghosts.
 
 The earlier synchronous FULL writer stalled a 32-player finish for 249.087 ms on bhop_lego2, 417.037 ms on bhop_eazy_v2 and 404.580 ms on surf_me. The current writer still waits for FULL durability before issuing records. This I/O runs concurrently with play. The final wait above includes any earlier queued stage saves because the benchmark runs far faster than wall time.
 

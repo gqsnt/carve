@@ -1,26 +1,27 @@
 //! Santorini, map revision 5064. A turn lasts a fixed number of ticks.
 //! Follow steers left at an offset from the horizontal velocity heading.
 //! The last stage takes the long ramp to the north entrance.
-use super::{Input::*, Route};
+use super::{Input::*, Plane, Route};
 
 pub(super) const LINE: Route = Route {
     sections: &[
-        (196, 2, 698., 688),
-        (804, 0, -10832., 1306),
-        (1417, 0, -1040., 1789),
-        (1922, 0, -6800., 2578),
-        (2721, 2, 834., 3399),
-        (3554, 0, -976.00195, 4204),
-        (4416, 2, 898., 4895),
-        (5049, 1, 7888., 5715),
+        (138, Plane(-1., 0., 11472.), 688),
+        (804, Plane(-1., 0., 10832.), 1306),
+        (1402, Plane(-1., 0., 976.), 1789),
+        (1922, Plane(-1., 0., 6800.), 2578),
+        (2695, Plane(-1., 0., 6544.), 3399),
+        (3538, Plane(-1., 0., 912.), 4204),
+        (4370, Plane(-1., 0., 1072.), 4895),
+        (5049, Plane(0., 1., 7888.), 5715),
     ],
-    finish: (1, 13198.),
+    finish: Plane(0., 1., 13198.),
+    box_crossing: (196, 2, 698.),
     jumps: &[
         135, 473, 796, 958, 1232, 1395, 1716, 1765, 3040, 3179, 3302, 3376, 3534, 3761, 4052, 4114,
         4188, 4356, 4542, 4666, 4886, 5033,
     ],
     turns: &[
-        // 1. Drop below the start brush
+        // 1. Exit through the cutout in the start brush
         (135, Forward, 173.1, 0.),
         (52, Alternate, 0., 0.),
         (23, Right, 196.7, 0.),

@@ -157,6 +157,7 @@ fn boxes(text: &str, name: &str) -> Result<(Vec<Zone>, usize)> {
             .filter(|z| z.key() == (track, kind, number))
             .count() as u16;
         let z = Zone {
+            brush: 0,
             branch,
             track,
             kind,

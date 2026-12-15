@@ -314,6 +314,7 @@ pub(super) fn discover(map: &Map) -> Result<Discovery<'_>> {
             m.speed_limit
         };
         let z = Zone {
+            brush: u16::try_from(m.entity)?,
             branch: u16::from(
                 matches!(kind, ZoneKind::Stage | ZoneKind::Checkpoint)
                     && (m.name.ends_with("_right") || m.name.contains("b_startzone")),

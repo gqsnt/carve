@@ -46,6 +46,7 @@ fn zone(track: u16, kind: ZoneKind, number: u16, x: f32) -> Zone {
     let p = Vec3::new(x, track as f32 * 300., EPSILON);
     let extent = Vec3::new(if kind == ZoneKind::Start { 32. } else { 1. }, 64., 60.);
     Zone {
+        brush: 0,
         branch: 0,
         kind,
         number,
@@ -1044,5 +1045,109 @@ fn spectating_uses_recorded_splits_and_seeks_without_advancing_live_state() -> R
     assert_eq!(r.readout().split_ns, 0);
     assert!(r.readout().comparison.is_none());
     assert_eq!((r.player, &r.io), (player, &io));
+    Ok(())
+}
+
+#[test]
+fn compound_map_gate_times_only_the_brush_union_and_survives_other_edits() -> Result<()> {
+    use carve_sim::game::{Marker, MarkerKind};
+    let mut m = map()?;
+    let mut b = CollisionBuilder::default();
+    let slab = |x, y, u, v| Bounds::new(Vec3::new(x, y, 0.), Vec3::new(u, v, 96.));
+    b.cuboid(
+        Bounds::new(Vec3::splat(-2000.), Vec3::new(2000., 2000., 0.)),
+        SOLID,
+        0,
+    )?;
+    // An L with a seam on the actual path and an empty corner at y = 0.
+    for bounds in [
+        slab(-32., -24., 8., 96.),
+        slab(8., -24., 32., 96.),
+        slab(32., 64., 128., 96.),
+    ] {
+        b.cuboid(bounds, TRIGGER, 10)?;
+    }
+    let finish = slab(224., -24., 240., 96.);
+    b.cuboid(finish, TRIGGER, 11)?;
+    m.collision = b.finish();
+    for (entity, kind, bounds) in [
+        (10, MarkerKind::Start, slab(-32., -24., 128., 96.)),
+        (11, MarkerKind::Finish, finish),
+    ] {
+        m.markers.push(Marker {
+            name: "".into(),
+            entity,
+            kind,
+            bounds,
+            pose: Pose {
+                position: Vec3::Z,
+                ..Default::default()
+            },
+            speed_limit: 350.,
+            track: 0,
+            number: 0,
+        });
+    }
+    let mut h = Host::new(
+        &m,
+        Physics::BHOP,
+        Box::new(Sqlite::memory()?),
+        "compound",
+        1,
+        0,
+    )?;
+    let mut r = h.join(&m, "one", false)?;
+    let course = h.courses().track(0).context("main")?;
+    let hull = Physics::BHOP.body.hull(false);
+    assert!(course.starting(Vec3::new(72., 64., 1.), hull));
+    assert!(!course.starting(Vec3::new(72., 0., 1.), hull));
+    assert_eq!(course.zones[0].brush, 10);
+    assert_eq!(course.zones[1].brush, 0);
+    let allocations = allocation_counter::measure(|| {
+        for _ in 0..53 {
+            step(&mut h, &m, &mut r, 1).unwrap();
+            assert!(r.player.position.x < 144.);
+            assert_eq!(
+                r.phase(),
+                if r.player.position.x <= 48. {
+                    Phase::Ready
+                } else {
+                    Phase::Running
+                }
+            );
+        }
+    });
+    assert_eq!(allocations.count_total, 0);
+    assert!(r.player.position.x > 48.);
+    step(&mut h, &m, &mut r, 80)?;
+    assert_eq!(r.phase(), Phase::Finished);
+    let board = r.board();
+    h.command(&m, &mut r, "!ghost both")?;
+    for bot in r.ghosts.iter().flatten() {
+        assert_eq!(bot.pose.position.x, 48.);
+    }
+    let mut db = Sqlite::memory()?;
+    let id = db.map("compound", 1)?;
+    let mut saved = h.courses().zones();
+    db.replace_zones(id, &saved)?;
+    let mut other = Host::new(&m, Physics::BHOP, Box::new(db), "compound", 1, 0)?;
+    assert_eq!(other.join(&m, "two", false)?.board().rules, board.rules);
+    let mut editor = other.join(&m, "three", true)?;
+    other.command(&m, &mut editor, "!zone end")?;
+    assert_eq!(other.storage().zones(id)?[0].brush, 10);
+    assert!(
+        !other
+            .courses()
+            .track(0)
+            .context("track")?
+            .starting(Vec3::new(72., 0., 1.), hull)
+    );
+    // Imported coordinates have different timing and must never share records.
+    let mut db = Sqlite::memory()?;
+    let id = db.map("compound", 1)?;
+    saved[0].brush = 0;
+    db.replace_zones(id, &saved)?;
+    let mut boxes = Host::new(&m, Physics::BHOP, Box::new(db), "compound", 1, 0)?;
+    assert_ne!(boxes.join(&m, "four", false)?.board().rules, board.rules);
     Ok(())
 }

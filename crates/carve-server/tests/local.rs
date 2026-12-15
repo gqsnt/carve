@@ -235,6 +235,7 @@ fn full_run_updates_both_section_boards_for_current_runners() -> Result<()> {
     let zone = |x, kind, number| {
         let start = matches!(kind, ZoneKind::Start | ZoneKind::Stage);
         Zone {
+            brush: 0,
             branch: 0,
             kind,
             number,

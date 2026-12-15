@@ -278,7 +278,13 @@ impl Trial<'_> {
         let end = m.result.before_teleport.unwrap_or(to);
         let hull = self.cfg.body.hull(self.player.ducked);
         let old = self.cfg.body.hull(m.before.ducked);
+        let sweep = hull.translated(before).union(hull.translated(end));
+        let touched = sweep.union(old.translated(before));
+        let arrival = hull.translated(to);
         for (index, z) in self.course.zones.iter().enumerate() {
+            if !z.bounds.overlaps(touched) && !(m.result.teleported && z.bounds.overlaps(arrival)) {
+                continue;
+            }
             let mut add = |fraction, entering, arrival| -> Result<()> {
                 edges
                     .try_push(Crossing {
@@ -289,6 +295,29 @@ impl Trial<'_> {
                     })
                     .map_err(|_| anyhow::anyhow!("too many zone crossings"))
             };
+            if let Some(model) = self.course.model(index) {
+                let spans = model.intervals(before, end, hull)?;
+                let now = spans.first().is_some_and(|&(a, _)| a == 0.);
+                if old != hull && model.overlaps(before, old) != now {
+                    add(0., now, false)?;
+                }
+                let last = spans.last().is_some_and(|&(_, b)| b == 1.);
+                for (a, b) in spans {
+                    if a == b && a > 0. && a < 1. {
+                        continue;
+                    }
+                    if a > 0. {
+                        add(a, true, false)?;
+                    }
+                    if b < 1. {
+                        add(b, false, false)?;
+                    }
+                }
+                if m.result.teleported && model.overlaps(to, hull) != last {
+                    add(1., !last, true)?;
+                }
+                continue;
+            }
             let at = |p| z.bounds.overlaps(hull.translated(p));
             let was = z.bounds.overlaps(old.translated(before));
             let now = at(before);
@@ -439,7 +468,8 @@ impl Route<'_> {
             c.zones[i..]
                 .iter()
                 .take_while(|z| z.key() == c.zones[i].key())
-                .any(|z| z.bounds.overlaps(hull.translated(p.position)))
+                .enumerate()
+                .any(|(offset, _)| c.contains(i + offset, p.position, hull))
         } else {
             c.starting(p.position, hull)
         }
@@ -778,6 +808,7 @@ impl Plugin for Timing {
         let pose = Pose::from_player(&r.player);
         let half = Vec3::new(64., 64., 64.);
         let z = Zone {
+            brush: 0,
             branch,
             kind,
             number,

@@ -8,8 +8,9 @@ use carve_sim::{
 
 const PER_PAGE: usize = 32;
 const BURST: usize = 4;
-const _: () =
-    assert!(13 + PER_PAGE * (1 + 2 + 2 + 24 + 4) <= codec::PAYLOAD && MAX_ZONES <= PER_PAGE * 16);
+const _: () = assert!(
+    13 + PER_PAGE * (1 + 2 + 2 + 24 + 4 + 2) <= codec::PAYLOAD && MAX_ZONES <= PER_PAGE * 16
+);
 
 fn pages(total: usize) -> usize {
     total.div_ceil(PER_PAGE).max(1)
@@ -75,6 +76,7 @@ impl ZoneRequest {
                         }
                     }
                     b.u32(z.speed_limit.to_bits())?;
+                    b.u16(z.brush)?;
                 }
                 Some(())
             })?;
@@ -150,6 +152,7 @@ impl Zones {
                     bounds: Bounds::new(v()?, v()?),
                     spawn: None,
                     speed_limit: f32::from_bits(r.u32()?),
+                    brush: r.u16()?,
                 };
                 z.validate().ok()?;
                 rows.push(z);
@@ -196,6 +199,7 @@ mod tests {
                 let p = Vec3::new(i as f32 * -41.0, 12.0, 9.25);
                 Zone {
                     kind: ZoneKind::Stage,
+                    brush: (i as u16).wrapping_mul(711),
                     track,
                     number: 1 + (i / 2) as u16,
                     branch: (i % 2) as u16,

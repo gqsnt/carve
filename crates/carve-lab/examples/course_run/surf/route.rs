@@ -176,5 +176,6 @@ pub(super) const TURNS: &[(u16, Input, f32, f32)] = &[
     (23, Left, 180., 0.9129),
     (18, Left, 200.997, 3.3891),
     (35, Right, 262.000, -2.3429),
-    (79, Left, 180., 0.),
+    // Cross the diagonal BSP face 26 ticks beyond the enclosing box.
+    (105, Left, 180., 0.),
 ];
