@@ -181,15 +181,7 @@ fn unhud(s: [u32; 22]) -> Option<Readout> {
         let v = long(i);
         (v > 0).then_some(v)
     };
-    let phase = *[
-        Phase::Idle,
-        Phase::Ready,
-        Phase::Running,
-        Phase::Finished,
-        Phase::Practice,
-        Phase::Invalid,
-    ]
-    .get(low(0) as usize)?;
+    let phase = *Phase::ALL.get(low(0) as usize)?;
     if low(8) > 10000 || s[9] > u32::from(high(8)) {
         return None;
     }

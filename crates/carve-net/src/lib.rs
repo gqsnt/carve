@@ -6,7 +6,9 @@ mod codec;
 mod prediction;
 mod remote;
 pub use remote::{NetworkStats, Remote};
+mod scores;
 mod snapshot;
+pub use scores::{Scoreboard, Standing};
 
 use arrayvec::{ArrayString, ArrayVec};
 use carve_sim::{Mode, Physics, Player, UserCmd, Vec3};

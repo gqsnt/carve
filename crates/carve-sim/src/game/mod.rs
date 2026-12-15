@@ -26,6 +26,17 @@ pub enum Phase {
     Invalid,
 }
 
+impl Phase {
+    pub const ALL: [Self; 6] = [
+        Self::Idle,
+        Self::Ready,
+        Self::Running,
+        Self::Finished,
+        Self::Practice,
+        Self::Invalid,
+    ];
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Gate {
     Checkpoint(u16),

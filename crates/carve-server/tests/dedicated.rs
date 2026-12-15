@@ -96,6 +96,24 @@ fn two_players_actual_dedicated_sockets_chat_authority_and_timeout() -> Result<(
         ),
         (0, 0, 0, 0)
     );
+    assert!(a.scores().is_none());
+    assert_eq!(d.traffic().scoreboards, 0);
+    for _ in 0..10 {
+        a.request_scores()?;
+    }
+    d.poll()?;
+    a.poll(&arena.map)?;
+    let table = a.scores().context("missing scoreboard")?;
+    assert_eq!(table.slots.iter().flatten().count(), 2);
+    let own = table.slots[table.viewer as usize].context("missing self")?;
+    assert_eq!(&own.name, "alpha");
+    assert_eq!(own.phase, Phase::Practice);
+    let other = table.slots[1].context("missing beta")?;
+    assert_eq!(&other.name, "beta");
+    assert_eq!(other.phase, Phase::Idle);
+    assert!(own.ping_ms.is_some() && other.ping_ms.is_some());
+    assert!(b.scores().is_none());
+    assert_eq!(d.traffic().scoreboards, 1);
     drop(b);
     d.poll()?;
     assert_eq!(d.server.online(), 1);

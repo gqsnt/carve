@@ -29,6 +29,9 @@ pub struct Remote {
     receiver: Receiver,
     stats: NetworkStats,
     peers: PeerView,
+    scores: scores::Scores,
+    score_request: Option<Instant>,
+    last_board: Option<Instant>,
     last_roster: Option<Instant>,
     last_snapshot: Instant,
 }
@@ -133,6 +136,9 @@ impl Remote {
                             receiver,
                             stats: NetworkStats::default(),
                             peers: PeerView::default(),
+                            scores: scores::Scores::default(),
+                            score_request: None,
+                            last_board: None,
                             last_roster: None,
                             last_snapshot: Instant::now(),
                         });
@@ -155,6 +161,28 @@ impl Remote {
         }
         let period = self.physics.rate.dt() * self.physics.rate.ticks(0.05) as f32;
         self.peers.sample(last.elapsed().as_secs_f32() / period)
+    }
+    /// Only call while the user is looking at the scoreboard. Movement
+    /// snapshots and player interpolation have no dependency on this path.
+    pub fn request_scores(&mut self) -> Result<()> {
+        let delay = if self.scores().is_some() { 500 } else { 250 };
+        if self
+            .score_request
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(delay))
+        {
+            return Ok(());
+        }
+        let packet = encode::score_request(self.token).context("could not encode score request")?;
+        match self.socket.send(&packet) {
+            Ok(_) => self.score_request = Some(Instant::now()),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => self.stats.blocked += 1,
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+    pub fn scores(&self) -> Option<&Scoreboard> {
+        (self.last_board?.elapsed() < Duration::from_secs(2)).then_some(())?;
+        self.scores.current.as_ref()
     }
     pub fn age(&self) -> Duration {
         self.last_snapshot.elapsed()
@@ -180,6 +208,11 @@ impl Remote {
                 continue;
             };
             match p.kind {
+                PacketKind::Scores => match self.scores.receive(&p) {
+                    Some(true) => self.last_board = Some(Instant::now()),
+                    Some(false) => {}
+                    None => self.stats.invalid += 1,
+                },
                 PacketKind::Peers => {
                     if let Some(peers) = p.peers()
                         && self.peers.receive(peers)

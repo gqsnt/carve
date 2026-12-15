@@ -25,12 +25,27 @@ pub enum PacketKind {
     Query,
     Info,
     Level,
+    Scores,
+    ScoreRequest,
 }
 impl PacketKind {
     fn parse(n: u8) -> Option<Self> {
         use PacketKind::*;
         [
-            Hello, Offer, Join, Reject, Input, State, Fragment, Peers, Bye, Query, Info, Level,
+            Hello,
+            Offer,
+            Join,
+            Reject,
+            Input,
+            State,
+            Fragment,
+            Peers,
+            Bye,
+            Query,
+            Info,
+            Level,
+            Scores,
+            ScoreRequest,
         ]
         .get(n.checked_sub(1)? as usize)
         .copied()
@@ -327,7 +342,7 @@ fn command(input: Input) -> [u32; 7] {
 }
 
 impl PacketRef<'_> {
-    fn parse<T>(
+    pub(super) fn parse<T>(
         &self,
         kind: PacketKind,
         f: impl FnOnce(&mut Reader<'_>) -> Option<T>,
@@ -485,6 +500,10 @@ pub mod encode {
         }
         packet(PacketKind::Reject, nonce, |b| b.string(text))
     }
+    pub fn score_request(token: u64) -> Option<Packet> {
+        packet(PacketKind::ScoreRequest, token, |_| Some(()))
+    }
+
     pub fn bye(token: u64) -> Option<Packet> {
         packet(PacketKind::Bye, token, |_| Some(()))
     }

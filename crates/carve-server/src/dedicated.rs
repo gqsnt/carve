@@ -31,6 +31,7 @@ pub struct Traffic {
     pub io_overflows: u64,
     pub joined: u64,
     pub queries: u64,
+    pub scoreboards: u64,
     pub levels: u64,
 }
 
@@ -47,6 +48,9 @@ struct Peer {
     inbox: Inbox,
     snapshots: Sender,
     seen_notice: Option<u32>,
+    last_board: Option<Instant>,
+    probe: Option<(u32, Instant)>,
+    ping_ms: Option<u16>,
     // A small burst makes scroll binds responsive. Repeated lines can
     // wait for a credit, while movement still advances at the normal rate.
     refill: u32,
@@ -281,6 +285,9 @@ impl Dedicated {
                     inbox: Inbox::default(),
                     snapshots: Sender::default(),
                     seen_notice: None,
+                    last_board: None,
+                    probe: None,
+                    ping_ms: None,
                     refill: self.server.clock(),
                     credits: 4,
                 }));
@@ -308,6 +315,43 @@ impl Dedicated {
         self.peers[id] = None;
         self.server.leave(id);
     }
+    fn scores(&mut self, id: usize, now: Instant) -> Option<()> {
+        let peer = self.peers[id].as_mut()?;
+        if peer
+            .last_board
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(200))
+        {
+            return Some(());
+        }
+        peer.last_board = Some(now);
+        let token = peer.invite.token;
+        let addr = peer.invite.addr;
+        let table = carve_net::Scoreboard {
+            tick: self.server.clock(),
+            viewer: id as u8,
+            slots: std::array::from_fn(|i| {
+                let p = self.peers[i].as_ref()?;
+                let r = &self.server.session(i)?.runner;
+                let hud = r.readout();
+                Some(carve_net::Standing {
+                    name: p.invite.hello.name,
+                    style: r.player.style,
+                    phase: hud.phase,
+                    spectating: hud.watching.is_some(),
+                    track: hud.track,
+                    stage: hud.stage,
+                    single_stage: hud.single_stage,
+                    elapsed_ms: (hud.elapsed_ns / 1_000_000).min(u64::from(u32::MAX)) as u32,
+                    ping_ms: p.ping_ms,
+                })
+            }),
+        };
+        table.send(token, |packet| {
+            transmit(&self.socket, &mut self.traffic, addr, packet)
+        })?;
+        self.traffic.scoreboards += 1;
+        Some(())
+    }
     fn handle(&mut self, addr: SocketAddr, bytes: &[u8], now: Instant) -> Option<()> {
         let p = decode(bytes)?;
         match p.kind {
@@ -318,6 +362,9 @@ impl Dedicated {
             }
             PacketKind::Hello if p.token == 0 => self.invite(addr, p.hello()?, now),
             PacketKind::Join if p.token != 0 => self.join(addr, p.hello()?, p.token, now),
+            PacketKind::ScoreRequest if p.payload.is_empty() => {
+                self.scores(self.peer(addr, p.token)?, now)?;
+            }
             PacketKind::Input => {
                 let Some(id) = self.peer(addr, p.token) else {
                     return self.redirect(addr, p.token, now);
@@ -337,6 +384,20 @@ impl Dedicated {
                     }
                 }
                 peer.inbox.push(&packet);
+                // Sample a real snapshot to accepted acknowledgment trip.
+                // Includes client scheduling and loss. No extra ping packets.
+                if let Some((sent, at)) = peer.probe
+                    && peer
+                        .inbox
+                        .acknowledged()
+                        .is_some_and(|ack| !carve_net::after(sent, ack))
+                {
+                    let us = now.saturating_duration_since(at).as_micros();
+                    let ms = ((us + 500) / 1000).min(u128::from(u16::MAX - 1)) as u32;
+                    peer.ping_ms =
+                        Some(peer.ping_ms.map_or(ms, |p| (u32::from(p) * 3 + ms + 2) / 4) as u16);
+                    peer.probe = None;
+                }
             }
             PacketKind::Bye if p.payload.is_empty() => {
                 if let Some(id) = self.peer(addr, p.token) {
@@ -427,6 +488,9 @@ impl Dedicated {
                 transmit(&self.socket, &mut self.traffic, peer.invite.addr, p);
             });
         if let Some(sent) = result {
+            if !force && v.tick % 64 == 1 {
+                peer.probe = Some((v.tick, Instant::now()));
+            }
             self.traffic.snapshots += 1;
             self.traffic.deltas += u64::from(sent.delta);
         } else {
