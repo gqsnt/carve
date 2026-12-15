@@ -36,6 +36,16 @@ pub struct Session {
     epoch: u8,
 }
 
+impl Session {
+    pub fn notice_after(&self, seen: Option<u32>) -> Option<Line> {
+        let n = self.runner.notice_after(seen)?;
+        Some(Line {
+            id: n.serial,
+            text: n.text,
+        })
+    }
+}
+
 pub struct Server {
     pub arena: Arc<Arena>,
     pub host: Host,
@@ -200,12 +210,9 @@ impl Server {
         if let Some(words) = line
             && !words.starts_with(['!', '/'])
         {
-            let name = self
-                .session(id)
-                .context("not connected")?
-                .runner
-                .name
-                .clone();
+            let name =
+                carve_net::Name::from(&self.session(id).context("not connected")?.runner.name)
+                    .map_err(|_| anyhow::anyhow!("invalid player name"))?;
             self.broadcast(format_args!("{name}  ›  {words}"));
         } else {
             let s = self

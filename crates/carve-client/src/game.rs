@@ -80,6 +80,16 @@ impl Game {
         }
     }
 
+    pub fn notice_after(&self, seen: Option<u32>) -> Option<carve_net::Line> {
+        match &self.link {
+            Link::Local(l) => l.server.session(l.id())?.notice_after(seen),
+            Link::Remote(_) => self
+                .view
+                .notice
+                .filter(|n| seen.is_none_or(|id| carve_net::after(n.id, id))),
+        }
+    }
+
     pub fn mode(&self) -> carve_sim::Mode {
         match &self.link {
             Link::Local(l) => l.server.host.setup().mode,

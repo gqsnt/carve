@@ -22,6 +22,7 @@ use carve_sim::{
 use courses::{Course, Courses};
 use ghost::{Frame, Ghost};
 pub use records::Time;
+use std::collections::VecDeque;
 use std::fmt::{self, Write};
 pub use timer::Stats;
 
@@ -184,8 +185,9 @@ pub struct GhostBot {
 }
 
 pub const NOTICE_BYTES: usize = 192;
+const NOTICE_HISTORY: usize = 32;
 
-#[derive(Default, Debug)]
+#[derive(Clone, Copy, Default, Debug)]
 pub struct Notice {
     pub serial: u32,
     pub text: ArrayString<NOTICE_BYTES>,
@@ -207,6 +209,7 @@ pub struct Runner {
     pub player: Player,
     pub io: MapState,
     pub notice: Notice,
+    previous_notices: VecDeque<Notice>,
     pub editor: bool,
     pub hidden: bool,
     jumps: modes::JumpStats,
@@ -236,9 +239,36 @@ impl Runner {
         self.board
     }
     pub fn notice(&mut self, message: fmt::Arguments<'_>) {
-        self.notice.serial = self.notice.serial.wrapping_add(1);
-        self.notice.text.clear();
-        let _ = self.notice.write_fmt(message);
+        let mut next = Notice {
+            serial: self.notice.serial.wrapping_add(1),
+            ..Notice::default()
+        };
+        let _ = next.write_fmt(message);
+        if next.text.is_empty() {
+            return;
+        }
+        if !self.notice.text.is_empty() {
+            if self.previous_notices.len() == NOTICE_HISTORY - 1 {
+                self.previous_notices.pop_front();
+            }
+            self.previous_notices.push_back(self.notice);
+        }
+        self.notice = next;
+    }
+
+    /// Oldest unseen line still in the ring. Several runners can finish
+    /// or chat in the same tick. The last line stays available for views.
+    pub fn notice_after(&self, seen: Option<u32>) -> Option<&Notice> {
+        let prior = &self.previous_notices;
+        if self.notice.text.is_empty() || seen == Some(self.notice.serial) {
+            return None;
+        }
+        let pending = seen.map_or(prior.len(), |id| {
+            self.notice.serial.wrapping_sub(id).saturating_sub(1) as usize
+        });
+        prior
+            .get(prior.len().saturating_sub(pending))
+            .or(Some(&self.notice))
     }
 
     pub fn phase(&self) -> Phase {
@@ -486,6 +516,7 @@ impl Host {
             player: Player::default(),
             io: MapState::default(),
             notice: Notice::default(),
+            previous_notices: VecDeque::with_capacity(NOTICE_HISTORY - 1),
             track: 0,
             layout: 0,
             board: Board {

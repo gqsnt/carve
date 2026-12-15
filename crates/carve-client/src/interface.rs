@@ -82,7 +82,7 @@ pub struct Interface {
     pub log: VecDeque<Text>,
     pub menu: usize,
     pub pointer_error: bool,
-    pub notice_time: Duration,
+    notice_time: [Duration; 4],
     pub split_time: Duration,
     last_notice: Option<u32>,
     last_split: u64,
@@ -103,7 +103,7 @@ impl Default for Interface {
             log: VecDeque::with_capacity(64),
             menu: 0,
             pointer_error: false,
-            notice_time: Duration::ZERO,
+            notice_time: [Duration::ZERO; 4],
             split_time: Duration::ZERO,
             last_notice: None,
             last_split: 0,
@@ -121,18 +121,30 @@ fn push(queue: &mut VecDeque<Text>, line: Text, limit: usize) {
 }
 impl Interface {
     pub fn message(&mut self, line: &str) {
-        if let Ok(v) = Text::from(line) {
+        if !line.is_empty()
+            && let Ok(v) = Text::from(line)
+        {
             push(&mut self.log, v, 64);
-            self.notice_time = Duration::from_secs(5);
+            self.notice_time.rotate_right(1);
+            self.notice_time[0] = Duration::from_secs(5);
         }
     }
+    pub fn recent(&self) -> impl Iterator<Item = &str> {
+        self.log
+            .iter()
+            .rev()
+            .zip(self.notice_time)
+            .take_while(|(_, t)| !t.is_zero())
+            .map(|(line, _)| line.as_str())
+    }
+
     pub fn update(&mut self, game: &Game, delta: Duration) {
-        self.notice_time = self.notice_time.saturating_sub(delta);
+        for t in &mut self.notice_time {
+            *t = t.saturating_sub(delta);
+        }
         self.split_time = self.split_time.saturating_sub(delta);
         let view = &game.view;
-        if let Some(line) = view.notice
-            && Some(line.id) != self.last_notice
-        {
+        while let Some(line) = game.notice_after(self.last_notice) {
             self.last_notice = Some(line.id);
             self.message(&line.text);
         }

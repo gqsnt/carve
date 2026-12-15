@@ -318,35 +318,45 @@ impl Canvas<'_> {
         );
     }
     fn message(&mut self, ui: &Interface) {
-        let Some(last) = ui.log.back().filter(|_| !ui.notice_time.is_zero()) else {
-            return;
-        };
         let [w, h] = self.size;
-        let mut s = last.as_str();
-        let limit = (w * 0.55).min(624.);
-        let mut lines = [""; 5];
-        let mut count = 0;
-        let mut width = 0_f32;
-        for l in &mut lines {
-            if s.is_empty() {
+        let limit = (w * 0.5 - 72.).min(624.);
+        let mut bottom = h - 122.;
+        let top = if !ui.split_time.is_zero() && h >= 425. {
+            191.
+        } else {
+            94.
+        };
+        for (index, mut s) in ui.recent().enumerate() {
+            let mut lines = [""; 5];
+            let mut count = 0;
+            let mut width = 0_f32;
+            for l in &mut lines {
+                if s.is_empty() || bottom - 15. - (count + 1) as f32 * 21. < top {
+                    break;
+                }
+                let mut piece = self.fit(Body, s, limit);
+                if piece.len() != s.len()
+                    && let Some((start, _)) = piece.rsplit_once(' ')
+                    && !start.is_empty()
+                {
+                    piece = start;
+                }
+                *l = piece;
+                width = width.max(self.width(Body, piece));
+                count += 1;
+                s = s[piece.len()..].trim_start();
+            }
+            if count == 0 || (index > 0 && !s.is_empty()) {
                 break;
             }
-            let mut piece = self.fit(Body, s, limit);
-            if piece.len() != s.len()
-                && let Some((start, _)) = piece.rsplit_once(' ')
-                && !start.is_empty()
-            {
-                piece = start;
+            let height = count as f32 * 21. + 15.;
+            let y = bottom - height;
+            self.plate([22., y, width + 36., height]);
+            let ink = if index == 0 { PAPER } else { SUB };
+            for (n, item) in lines[..count].iter().enumerate() {
+                self.text(Body, item, 40., y + 18. + 21. * n as f32, ink);
             }
-            *l = piece;
-            width = width.max(self.width(Body, piece));
-            count += 1;
-            s = s[piece.len()..].trim_start();
-        }
-        let y = h - 137. - count as f32 * 21.;
-        self.plate([22., y, width + 36., count as f32 * 21. + 15.]);
-        for (n, item) in lines[..count].iter().enumerate() {
-            self.text(Body, item, 40., y + 18. + 21. * n as f32, PAPER);
+            bottom = y - 5.;
         }
     }
     fn performance(&mut self, g: &Game, ui: &Interface) {

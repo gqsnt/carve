@@ -297,8 +297,9 @@ impl Play {
             self.game.view.hud,
             self.game.network()
         );
-        if let Some(line) = self.ui.log.back() {
-            println!("latest  {line}");
+        for (i, line) in self.ui.log.iter().rev().take(8).enumerate() {
+            let label = if i == 0 { "latest" } else { "prior" };
+            println!("{label}  {line}");
         }
     }
 }

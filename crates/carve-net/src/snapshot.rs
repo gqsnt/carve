@@ -380,6 +380,12 @@ pub struct Transmission {
 }
 
 impl Sender {
+    /// The notice carried by the exact frame the peer has confirmed.
+    /// This also works for delta frames which inherited that notice.
+    pub fn notice_at(&self, tick: u32) -> Option<u32> {
+        self.history.get(tick)?.notice_id
+    }
+
     /// Delta only against a complete snapshot acknowledged by this peer.
     /// Keyframes are also sent if an ACK is stale, absent, or unknown.
     pub fn send(

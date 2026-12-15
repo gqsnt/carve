@@ -206,3 +206,74 @@ fn changelevel_validates_before_swap_and_recovers_a_lost_notice() -> Result<()> 
     assert_eq!(d.traffic().invalid, 0);
     Ok(())
 }
+
+#[test]
+fn same_tick_broadcasts_arrive_in_order_across_a_lost_snapshot_window() -> Result<()> {
+    use carve_net::{Hello, Inputs, MAX_PACKET, Receiver, decode, encode};
+    use std::net::UdpSocket;
+    let mut server = Dedicated::bind(common::server()?, "127.0.0.1:0".parse()?)?;
+    let arena = server.server.arena.clone();
+    let socket = UdpSocket::bind("127.0.0.1:0")?;
+    socket.connect(server.local_addr()?)?;
+    socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let hello = Hello {
+        nonce: 31,
+        name: "Reader".try_into()?,
+        identity: arena.identity,
+    };
+    let mut data = [0; MAX_PACKET];
+    socket.send(&encode::hello(0, hello).context("hello")?)?;
+    server.poll()?;
+    let n = socket.recv(&mut data)?;
+    let offer = decode(&data[..n]).context("bad packet")?;
+    assert_eq!(offer.offer().context("missing offer")?.nonce, hello.nonce);
+    let token = offer.token;
+    let mut receiver = Receiver::new(token);
+    socket.send(&encode::hello(token, hello).context("join")?)?;
+    server.poll()?;
+    let n = socket.recv(&mut data)?;
+    receiver
+        .accept(&arena.map, &decode(&data[..n]).context("packet")?)
+        .context("join")?;
+    let mut delivered = vec![];
+    for t in 1..=142 {
+        let mut input = Inputs {
+            first: t,
+            acknowledged: receiver.last(),
+            ..Inputs::default()
+        };
+        input.commands.push(Default::default());
+        socket.send(&encode::inputs(token, &input).context("cmd")?)?;
+        server.poll()?;
+        if t == 5 {
+            for n in 1..=10 {
+                server.server.broadcast(format_args!("finish {n}"));
+            }
+        }
+        let stats = server.tick(Instant::now());
+        if stats.players == 0 {
+            continue;
+        }
+        let n = socket.recv(&mut data)?;
+        // Outlast the 64-frame delta history and drop every other
+        // response outside the blackout. Movement must keep advancing.
+        if (8..=85).contains(&t) || t % 2 == 0 {
+            continue;
+        }
+        let packet = decode(&data[..n]).context("packet")?;
+        if let Some(state) = receiver.accept(&arena.map, &packet)
+            && let Some(line) = state.view.notice
+            && delivered.last() != Some(&line)
+        {
+            delivered.push(line);
+        }
+    }
+    assert_eq!(delivered.len(), 10);
+    for (i, line) in delivered.iter().enumerate() {
+        assert_eq!(line.text.as_str(), format!("finish {}", i + 1));
+    }
+    assert_eq!(server.traffic().send_errors, 0);
+    assert_eq!(server.traffic().gaps, 0);
+    assert!(server.traffic().snapshots >= 140);
+    Ok(())
+}

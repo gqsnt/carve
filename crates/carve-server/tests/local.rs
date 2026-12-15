@@ -226,3 +226,22 @@ fn connected_runners_receive_finishes_and_active_board_splits() -> Result<()> {
     assert!(result.personal.is_none());
     Ok(())
 }
+
+#[test]
+fn notice_history_is_bounded_and_serials_wrap() -> Result<()> {
+    let mut local = Local::new(server()?, "audience")?;
+    let slot = local.server.session_mut(local.id()).context("slot")?;
+    slot.runner.notice.serial = u32::MAX - 30;
+    for i in 1..=50 {
+        slot.runner.notice(format_args!("{i}"));
+    }
+    let mut last = None;
+    for i in 19..=50 {
+        let line = slot.notice_after(last).context("history")?;
+        assert_eq!(line.text.as_str(), i.to_string());
+        last = Some(line.id);
+    }
+    assert_eq!(last, Some(19));
+    assert!(slot.notice_after(last).is_none());
+    Ok(())
+}

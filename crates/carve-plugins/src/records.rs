@@ -45,13 +45,27 @@ impl Runner {
 }
 
 fn delta(ns: u64, speed: u32, base: u64, previous: Option<u32>) -> Delta {
-    let ms = (i128::from(ns) - i128::from(base)) / 1_000_000;
+    // Subtract the same millisecond readings shown on the two clocks.
+    // The rank comparison still uses the original nanoseconds.
+    let ms = i128::from(ns / 1_000_000) - i128::from(base / 1_000_000);
     Delta {
         millis: ms.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32,
         speed: previous.map(|v| {
             (i64::from(speed) - i64::from(v)).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
         }),
     }
+}
+
+#[test]
+fn deltas_match_the_displayed_times_in_both_directions() {
+    let a = 315_716_999;
+    let b = 341_333_333;
+    assert_eq!(Time(a).to_string(), "0:00.315");
+    assert_eq!(Time(b).to_string(), "0:00.341");
+    assert_eq!(delta(b, 0, a, None).millis, 26);
+    assert_eq!(delta(a, 0, b, None).millis, -26);
+    assert_eq!(delta(a, 0, a, None).millis, 0);
+    assert_eq!(delta(u64::MAX, 0, 0, None).millis, i32::MAX);
 }
 
 fn compare(split: Split, lines: &Lines) -> Comparison {

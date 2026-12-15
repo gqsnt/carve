@@ -46,6 +46,7 @@ struct Peer {
     last: Instant,
     inbox: Inbox,
     snapshots: Sender,
+    seen_notice: Option<u32>,
     // A small burst makes scroll binds responsive. Repeated lines can
     // wait for a credit, while movement still advances at the normal rate.
     refill: u32,
@@ -279,6 +280,7 @@ impl Dedicated {
                     last: now,
                     inbox: Inbox::default(),
                     snapshots: Sender::default(),
+                    seen_notice: None,
                     refill: self.server.clock(),
                     credits: 4,
                 }));
@@ -399,7 +401,7 @@ impl Dedicated {
         let Some(peer) = &mut self.peers[id] else {
             return;
         };
-        let Some(v) = self.server.view(id, peer.inbox.queued()) else {
+        let Some(mut v) = self.server.view(id, peer.inbox.queued()) else {
             return;
         };
         let Some(s) = self.server.session(id) else {
@@ -410,6 +412,15 @@ impl Dedicated {
         } else {
             peer.inbox.acknowledged()
         };
+        // Only advance the message cursor on a received snapshot ACK.
+        // Do not lose an earlier line when two notices arrive together,
+        // a packet drops, or the movement baseline ages out.
+        if let Some(id) = ack.and_then(|tick| peer.snapshots.notice_at(tick)) {
+            peer.seen_notice = Some(id);
+        }
+        if v.notice.as_ref().map(|n| n.id) != peer.seen_notice {
+            v.notice = s.notice_after(peer.seen_notice);
+        }
         let result = peer
             .snapshots
             .send(peer.invite.token, &v, &s.runner.io, ack, |p| {
