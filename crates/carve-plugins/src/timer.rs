@@ -498,6 +498,7 @@ impl Plugin for Timing {
             ));
             return Ok(());
         }
+        ensure!(!r.watching(), "Leave replay with !spec or !r");
         ensure!(r.editor, "only local course editors can place zones");
         let mut words = cmd.args.split_ascii_whitespace();
         let kind = courses::zone_kind(words.next().context("missing zone kind")?)?;

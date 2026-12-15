@@ -118,6 +118,22 @@ impl Game {
         (self.elapsed.as_secs_f32() / self.interval.as_secs_f32()).clamp(0., 1.)
     }
     pub fn camera(&self, aspect: f32, fov: f32) -> Camera {
+        if let Some(view) = self.view.hud.watching
+            && let Some(bot) = self.ghosts()[usize::from(!view.world)]
+        {
+            let height = if bot.ducked {
+                self.physics.body.duck_eye()
+            } else {
+                64.
+            };
+            return Camera {
+                eye: bot.position + Vec3::Z * height,
+                pitch: bot.pitch,
+                yaw: bot.yaw,
+                aspect,
+                fov,
+            };
+        }
         let [pitch, yaw] = self.controls.look();
         let eye = self.from_eye.lerp(self.view.player.eye(), self.fraction()) + self.correction;
         Camera {

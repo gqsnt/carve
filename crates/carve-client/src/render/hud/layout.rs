@@ -5,7 +5,11 @@ use crate::{
 };
 use arrayvec::ArrayString;
 use carve_plugins::{Phase, Time as DurationText};
-use carve_sim::{MoveMode, buttons::*};
+use carve_sim::{
+    MoveMode,
+    buttons::*,
+    game::{Comparison, Gate},
+};
 use std::fmt::Write;
 
 const PAPER: Color = [248, 251, 255, 255];
@@ -61,7 +65,13 @@ impl Canvas<'_> {
 
     fn clock(&mut self, g: &Game, ui: &Interface) {
         let s = g.view.hud;
-        let (phase, color) = if g.view.player.mode == MoveMode::Noclip {
+        let (phase, color) = if let Some(watch) = s.watching {
+            if watch.world {
+                ("WR BOT", MINT)
+            } else {
+                ("PR BOT", SAND)
+            }
+        } else if g.view.player.mode == MoveMode::Noclip {
             ("NOCLIP", SAND)
         } else {
             match s.phase {
@@ -82,17 +92,83 @@ impl Canvas<'_> {
         self.text(Small, phase, x + 31., 47., color);
         self.rect([x + self.width(Small, phase) + 44., 36., 1., 22.], 0., LINE);
         self.right(Time, &time, x + w - 16., 47., PAPER);
-        if s.split_ns > 0 && !ui.split_time.is_zero() {
-            let split = label!("SPLIT   {}", DurationText(s.split_ns));
-            let w = self.width(Body, &split) + 32.;
-            self.plate([mid - w * 0.5, 81., w, 34.]);
-            self.center(Body, &split, mid, 98., MINT);
+        if let Some(c) = s.comparison
+            && (c.gate == Gate::Finish || !ui.split_time.is_zero())
+            && self.size[1] >= 425.
+        {
+            self.comparison(
+                c,
+                if c.gate == Gate::Finish {
+                    s.elapsed_ns
+                } else {
+                    s.split_ns
+                },
+            );
+        }
+    }
+
+    fn comparison(&mut self, c: Comparison, elapsed: u64) {
+        let title = match c.gate {
+            Gate::Checkpoint(n) => label!("CP {n}"),
+            Gate::Stage(n) => label!("S{n}"),
+            Gate::Finish => label!("FINISH"),
+        };
+        let x = self.size[0] * 0.5;
+        let y = 81.;
+        let rows = [("PR", c.personal), ("WR", c.world)];
+        let n = rows.iter().filter(|(_, r)| r.is_some()).count();
+        let h = if n == 0 { 35. } else { 45. + 24. * n as f32 };
+        self.plate([x - 145., y, 290., h]);
+        self.text(Small, &title, x - 129., y + 18., MINT);
+        self.right(
+            Body,
+            &label!("{}", DurationText(elapsed)),
+            x + 12.,
+            y + 18.,
+            PAPER,
+        );
+        self.right(
+            Body,
+            &label!("{:.0} u/s", c.speed as f64 / 100.),
+            x + 129.,
+            y + 18.,
+            PAPER,
+        );
+        if n == 0 {
+            return;
+        }
+        self.rect([x - 130., y + 34., 260., 1.], 0., LINE);
+        let color = |a: i32, higher: bool| {
+            if a == 0 {
+                SUB
+            } else if (a > 0) == higher {
+                MINT
+            } else {
+                RED
+            }
+        };
+        let mut baseline = y + 51.;
+        for (name, row) in rows {
+            let Some(d) = row else { continue };
+            self.text(Small, name, x - 129., baseline, SUB);
+            let time = label!("{:+.3}", f64::from(d.millis) * 0.001);
+            self.right(Mono, &time, x + 12., baseline, color(d.millis, false));
+            if let Some(v) = d.speed {
+                let speed = label!("{:+.1} u/s", f64::from(v) * 0.01);
+                self.right(Mono, &speed, x + 129., baseline, color(v, true));
+            } else {
+                self.right(Body, "—", x + 129., baseline, SUB);
+            }
+            baseline += 24.;
         }
     }
 
     fn movement(&mut self, g: &Game, keys: &[String; 6]) {
         let s = g.view.hud;
-        let current = g.controls.buttons() | g.last_input.buttons & (JUMP | USE);
+        let current = s.watching.map_or_else(
+            || g.controls.buttons() | g.last_input.buttons & (JUMP | USE),
+            |w| w.buttons,
+        );
         let x = self.size[0] * 0.5;
         let y = self.size[1] - 65.;
         let panel = [x - 185., y - 38., 370., 76.];
@@ -141,7 +217,11 @@ impl Canvas<'_> {
         }
         self.rect([x - 90., y - 23., 1., 46.], 0., LINE);
         self.rect([x + 57., y - 23., 1., 46.], 0., LINE);
-        let value = label!("{:.0}", g.view.player.speed());
+        let value = label!(
+            "{:.0}",
+            s.watching
+                .map_or_else(|| g.view.player.speed(), |b| b.speed as f32 / 100.)
+        );
         self.center(
             if value.len() <= 5 { Speed } else { Time },
             &value,
@@ -150,6 +230,11 @@ impl Canvas<'_> {
             PAPER,
         );
         self.center(Small, "UNITS / S", x - 16., y + 20., MINT);
+        if s.watching.is_some() {
+            self.text(Small, "REPLAY", x + 74., y - 13., SUB);
+            self.text(Body, "!spec to exit", x + 74., y + 13., PAPER);
+            return;
+        }
         let sync = label!("{:.1}%", f32::from(s.sync) / 100.);
         self.text(Small, "SYNC", x + 74., y - 13., SUB);
         self.text(Small, "JUMPS", x + 74., y + 13., SUB);

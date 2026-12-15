@@ -146,8 +146,11 @@ impl Position {
             && snapshot::player(self.player) == snapshot::player(s.view.player)
             && self.io == s.io
     }
-    fn step(&mut self, map: &Map, cfg: &Physics, input: Input) -> Step {
+    fn step(&mut self, map: &Map, cfg: &Physics, input: Input, watching: bool) -> Step {
         self.tick = self.tick.wrapping_add(1);
+        if watching {
+            return Step::default();
+        }
         let cmd = input.applied(self.view_epoch, &self.player);
         let step = map.step(cfg, &mut self.player, &mut self.io, cmd);
         if step.reset_view {
@@ -234,7 +237,12 @@ impl Client {
             view_epoch: self.current.view_epoch,
             cmd,
         };
-        self.last_step = self.current.step(map, &self.physics, input);
+        self.last_step = self.current.step(
+            map,
+            &self.physics,
+            input,
+            self.authority.hud.watching.is_some(),
+        );
         if self.pending.len() == PREDICTIONS {
             self.pending.pop_front();
         }
@@ -295,7 +303,12 @@ impl Client {
         }
         self.last_step = Step::default();
         for p in &mut self.pending {
-            self.last_step = self.current.step(map, &self.physics, p.input);
+            self.last_step = self.current.step(
+                map,
+                &self.physics,
+                p.input,
+                self.authority.hud.watching.is_some(),
+            );
             p.result.clone_from(&self.current);
         }
         let offset = before - self.current.player.position;

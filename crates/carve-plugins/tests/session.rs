@@ -604,3 +604,44 @@ fn signed_checkpoint_and_finish_deltas_and_board_commands() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn spectating_a_bot_holds_player_io_and_restarts_safely() -> Result<()> {
+    let m = map()?;
+    let mut h = host(&m)?;
+    let mut r = h.join(&m, "Fin", true)?;
+    assert!(h.command(&m, &mut r, "!spec").is_err());
+    step(&mut h, &m, &mut r, 250)?;
+    let old = r.pr_ns.context("run")?;
+    h.command(&m, &mut r, "!r")?;
+    for (command, world) in [("!bot", true), ("sm_spec pr", false), ("!replay", true)] {
+        h.command(&m, &mut r, command)?;
+        let frozen = r.player;
+        let io = r.io.clone();
+        let epoch = r.view_epoch;
+        step(&mut h, &m, &mut r, 36)?;
+        let view = r.readout();
+        let watch = view.watching.context("bot")?;
+        assert_eq!(watch.world, world);
+        assert!(watch.speed.abs_diff(26000) < 160);
+        assert_eq!(watch.buttons & buttons::FORWARD, buttons::FORWARD);
+        assert_eq!(view.elapsed_ns, 360_000_000);
+        assert_eq!((r.player, &r.io), (frozen, &io));
+        assert!(h.command(&m, &mut r, "!noclip").is_err());
+        assert!(h.command(&m, &mut r, "!save").is_err());
+        step(&mut h, &m, &mut r, 300)?;
+        assert!(
+            r.ghosts[usize::from(!world)]
+                .as_ref()
+                .context("missing bot")?
+                .cut
+                > 0
+        );
+        h.command(&m, &mut r, "!spec")?;
+        assert_ne!(r.view_epoch, epoch);
+        assert_eq!(r.phase(), Phase::Ready);
+        assert!(!r.watching());
+        assert_eq!(r.pr_ns, Some(old));
+    }
+    Ok(())
+}

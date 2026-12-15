@@ -133,6 +133,7 @@ impl Plugin for PracticeCommands {
     }
 
     fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
+        ensure!(!r.watching(), "Leave replay with !spec or !r");
         match cmd.name {
             "saveloc" | "save" => {
                 let mut p = r.player;

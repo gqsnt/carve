@@ -300,7 +300,7 @@ impl Server {
             tick: self.clock,
             poses: std::array::from_fn(|i| {
                 let s = self.session(i)?;
-                Some(Avatar::player(&s.runner.player, s.epoch))
+                (!s.runner.watching()).then(|| Avatar::player(&s.runner.player, s.epoch))
             }),
         }
     }

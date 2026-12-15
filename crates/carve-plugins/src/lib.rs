@@ -8,6 +8,7 @@ mod practice;
 mod setup;
 pub use setup::{Announcement, Features, Setup};
 mod records;
+mod replays;
 mod timer;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -151,6 +152,7 @@ pub struct GhostBot {
     /// cannot produce an interpolated flight back through the map.
     pub cut: u8,
     cursor: u32,
+    speed: u32,
     started: u64,
 }
 
@@ -185,6 +187,7 @@ pub struct Runner {
     /// Changed by explicit view/position resets. Clients discard stale look deltas.
     pub view_epoch: u32,
     pub ghosts: [Option<GhostBot>; 2],
+    watching: Option<usize>,
     timer: timer::Timer,
     practice: practice::Practice,
     clock: u64,
@@ -214,7 +217,14 @@ impl Runner {
     pub fn phase(&self) -> Phase {
         self.timer.phase
     }
+    pub fn watching(&self) -> bool {
+        self.watching.is_some()
+    }
+
     pub fn readout(&self) -> Readout {
+        let bot = self
+            .watching
+            .and_then(|slot| self.ghosts.get(slot)?.as_ref());
         let t = &self.timer;
         let (selection, saved) = self.practice.counts();
         Readout {
@@ -222,7 +232,10 @@ impl Runner {
             track: self.track,
             stage: t.stage,
             stages: t.stages,
-            elapsed_ns: t.elapsed,
+            elapsed_ns: bot.map_or(t.elapsed, |b| {
+                let run = b.record.run;
+                (u64::from(b.cursor) * run.rate.interval().as_nanos() as u64).min(run.elapsed_ns)
+            }),
             split_ns: t.splits.last().map_or(0, |s| s.elapsed_ns),
             jumps: t.stats.jumps,
             strafes: t.stats.strafes,
@@ -233,7 +246,11 @@ impl Runner {
             pr_ns: self.pr_ns,
             hidden: self.hidden,
             comparison: t.comparison,
-            ..Readout::default()
+            watching: bot.map(|b| carve_sim::game::Watching {
+                world: b.world,
+                speed: b.speed,
+                buttons: b.pose.buttons,
+            }),
         }
     }
 
@@ -251,6 +268,9 @@ impl Runner {
             track,
             stage: 0,
         };
+        if self.watching.take().is_some() {
+            self.ghosts = [None, None];
+        }
         if self.board != board || self.layout != services.shared.epoch {
             self.ghosts = [None, None];
             self.wr_ns = None;
@@ -333,7 +353,7 @@ impl Host {
             host.register(records::PersonalBests)?;
         }
         if features.replays {
-            host.register(records::Replays)?;
+            host.register(replays::Replays)?;
         }
         if features.practice {
             host.register(practice::PracticeCommands)?;
@@ -420,6 +440,7 @@ impl Host {
                 services.setup().features.zones && services.setup().features.replays,
             ),
             ghosts: [None, None],
+            watching: None,
             wr_ns: None,
             pr_ns: None,
         };
@@ -526,12 +547,16 @@ impl Host {
         runner.clock = runner.clock.wrapping_add(1);
         let before = runner.player;
         let input = if input.valid() { input } else { before.look() };
-        let result = map.step(
-            &services.physics(),
-            &mut runner.player,
-            &mut runner.io,
-            input,
-        );
+        let result = if runner.watching() {
+            Step::default()
+        } else {
+            map.step(
+                &services.physics(),
+                &mut runner.player,
+                &mut runner.io,
+                input,
+            )
+        };
         if result.reset_view {
             runner.view_epoch = runner.view_epoch.wrapping_add(1);
         }

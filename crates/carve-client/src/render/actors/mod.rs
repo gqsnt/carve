@@ -149,7 +149,11 @@ impl Actors {
         }
     }
     pub(crate) fn sample(&mut self, game: &Game) {
-        let mut ghosts = game.ghosts();
+        let mut ghosts = if game.view.hud.watching.is_some() {
+            [None, None]
+        } else {
+            game.ghosts()
+        };
         if ghosts[0] == ghosts[1] {
             ghosts[1] = None;
         }
