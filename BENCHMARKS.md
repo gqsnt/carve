@@ -71,3 +71,17 @@ cargo run --locked --release -p carve-lab --example ghost -- scratch/ref_demos/*
 On the same host, the network integration test uses a synthetic floor with delayed triggers, actual UDP loopback transfers and deterministic receive queues. It simulates 1–6 ticks of one-way delivery delay, reordering, duplication, random loss and blackouts, then resumes delivery. At each of 66⅔, 100 and 128 Hz, 111 of 1400 input packets and 169 of 1400 snapshots were dropped, with 109 duplicates across directions. The server filled 14 gaps. The client accepted 908 exact samples and made 11 corrections. All three finished with matching player, trigger and HUD state and no outstanding commands. Of 1,400 snapshots, 1,318 were deltas. Their mean datagram sizes were 103.4, 103.6 and 103.8 bytes at the respective rates. These are measurements of the test stream.
 
 Separate tests exercise two live dedicated client connections at 100 Hz, an empty scheduler, 600 identical local/direct steps and 1,400 zero-allocation local ticks. The practice test also counts allocations across ten restarts. Additional integration tests cover a swept checkpoint, a teleport skipping that same checkpoint, independent bonuses, stages, saved delayed outputs, styles, WR/PR ghosts and WAL reopen. No external game service is involved.
+
+## Full local bhop course
+
+`bhop_eazy_v2` revision 507, directory ec36e9ce, one runner, 100 Hz CS:S Normal, i5-13600K release. This is a deterministic integration test. Its synthetic inputs alternate directions much faster than a human would. The local timing volumes use the five colored rooms, and the finish is the last red platform. These are Carve times, independent of the SourceJump leaderboard and the demo differential.
+
+```bash
+mkdir -p artifacts/bench
+course_db="$PWD/artifacts/bench/drive-$(date +%s%N).sqlite"
+cargo run --release -p carve-lab --example course_run -- "$MAPS/bhop_eazy_v2.bsp" "$course_db"
+# To see the resulting replay in the client
+target/release/carve-client --no-config --game "$CSS" "$MAPS/bhop_eazy_v2.bsp" --db "$course_db" --command '!spec'
+```
+
+18,532 ordinary movement commands, 179 jumps including takeoff before the clock, four room portals and three glass interactions. No respawn, block reset, practice command or state injection. The runner finished in 183,491,307,591 ns. The five stored sections lasted 35,327,842,226, 33,890,000,000, 34,940,000,000, 32,880,000,000 and 46,453,465,365 ns. The sum and all four cumulative splits matched exactly. After closing SQLite and reopening WAL, the same inputs produced identical end position, velocity, map I/O and time. The 74,127-byte full ghost has 18,350 frames. Both bots matched every frame including all four portal cuts. Maximum interior position error was 0.0078125 units per axis. The first and last samples were checked against interpolated timing boundaries. First-person WR playback kept the viewer's live player stationary and restored a ready start on exit.
