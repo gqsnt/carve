@@ -134,7 +134,15 @@ impl Collision {
                 best.all_solid = true;
                 best.fraction = 0.0;
                 best.normal = Vec3::ZERO;
-            } else if hit.fraction < best.fraction {
+            // At a V seam both approach fractions can clamp to zero.
+            // Approximate a near-child-first BSP walk by preferring the
+            // face opposing the motion least, independent of BVH packing.
+            } else if hit.fraction < best.fraction
+                || (hit.fraction == 0.
+                    && best.fraction == 0.
+                    && !best.displacement
+                    && (hit.normal - best.normal).dot(to - from) > 0.)
+            {
                 best.fraction = hit.fraction;
                 best.normal = hit.normal;
             } else {
@@ -238,6 +246,45 @@ mod tests {
                     .z,
                 EPSILON
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn zero_time_trough_ties_follow_motion_not_insertion_order() -> Result<()> {
+        for order in [[1., -1.], [-1., 1.]] {
+            let mut b = CollisionBuilder::default();
+            let bounds = Bounds::point(Vec3::ZERO).expand(Vec3::splat(100.));
+            for sign in order {
+                let mut planes = [Plane {
+                    normal: Vec3::Z,
+                    distance: 0.,
+                }; 6];
+                for (p, n) in
+                    planes
+                        .iter_mut()
+                        .zip([Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, -Vec3::Z])
+                {
+                    *p = Plane {
+                        normal: n,
+                        distance: 100.,
+                    };
+                }
+                planes[5].normal = Vec3::new(0., 0.8 * sign, 0.6);
+                b.convex(bounds, &planes, SOLID, 0)?;
+            }
+            let c = b.finish();
+            for y in [-0.25, 0.25] {
+                let tr = c.trace(
+                    Vec3::Z * 0.02,
+                    Vec3::new(5., y, -1.),
+                    Bounds::point(Vec3::ZERO),
+                    PLAYER_SOLID,
+                );
+                assert_eq!(tr.fraction, 0.);
+                assert!(!tr.start_solid);
+                assert!(tr.normal.y * y > 0.);
+            }
         }
         Ok(())
     }

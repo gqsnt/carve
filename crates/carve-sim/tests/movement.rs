@@ -237,3 +237,43 @@ fn css_hulls_crouch_and_takeoff_band() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn downhill_probe_retains_lateral_impulse_only_with_ramp_fix() -> Result<()> {
+    use carve_bsp::collision::Plane;
+    let mut b = CollisionBuilder::default();
+    let normal = Vec3::new(0.6, 0., 0.8);
+    let bounds = Bounds::point(Vec3::ZERO).expand(Vec3::splat(100.));
+    let mut planes = [Plane {
+        normal,
+        distance: 0.,
+    }; 6];
+    for (p, n) in planes
+        .iter_mut()
+        .zip([Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, -Vec3::Z])
+    {
+        *p = Plane {
+            normal: n,
+            distance: 100.,
+        };
+    }
+    b.convex(bounds, &planes, SOLID, 0)?;
+    let c = b.finish();
+    for ramp_fix in [false, true] {
+        let cfg = Physics {
+            ramp_fix,
+            ..Physics::SURF.css()
+        };
+        let mut p = Player {
+            position: Vec3::Z * 14.5,
+            velocity: -Vec3::Z * 94.,
+            ..Player::default()
+        };
+        let step = move_player(&c, &cfg, &mut p, UserCmd::default());
+        assert!(step.landed && !step.blocked);
+        assert_eq!(p.velocity.z, 0.);
+        let expected = if ramp_fix { 48. } else { 0. };
+        assert!((p.velocity.x - expected).abs() < 0.00001);
+    }
+    Ok(())
+}

@@ -330,6 +330,20 @@ impl<W: TraceWorld> Movement<'_, W> {
             }
         }
         if hit.hit() && hit.normal.z >= 0.7 {
+            // Slope fix. A two-unit ground probe can catch a downhill
+            // landing one tick before the actual collision. Retain the
+            // lateral impulse if it would carry the runner down the slope.
+            if self.cfg.ramp_fix
+                && !self.p.grounded()
+                && self.p.mode == MoveMode::Walk
+                && vz < 0.
+                && hit.normal.z < 1.
+            {
+                let v = clip_velocity(self.p.velocity, hit.normal, 1.);
+                if v.truncate().length_squared() > self.p.velocity.truncate().length_squared() {
+                    self.p.velocity = v;
+                }
+            }
             self.p.ground = Some(hit.entity);
             self.p.water_jump_ms = 0.;
             self.p.velocity.z = 0.;

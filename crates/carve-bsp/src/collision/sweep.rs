@@ -49,7 +49,10 @@ pub(super) fn clip_brush(
             let t = p.normal * v;
             t.x + (t.y + t.z)
         };
-        let expanded = p.distance + p.normal.abs().dot(ray.half);
+        // Add extents one axis at a time. Summing the support first
+        // changes the contact by an ULP in distant, narrow surf troughs.
+        let projection = p.normal.abs() * ray.half;
+        let expanded = p.distance + projection.x + projection.y + projection.z;
         let a = dot(ray.start) - expanded;
         let b = dot(ray.end) - expanded;
         let a_out = a > 0.0 || (a == 0.0 && epsilon > 0.0);
