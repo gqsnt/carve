@@ -2,6 +2,7 @@
 //! share one instance stream, with no widget tree or platform font lookup.
 mod atlas;
 mod layout;
+mod lobby;
 use super::{DEPTH, gpu::*, upload::upload};
 use crate::{game::Game, interface::Interface};
 use anyhow::Result;
@@ -32,9 +33,16 @@ pub struct Hud {
     labels: [String; 6],
     data: Vec<Quad>,
     pub logical: [f32; 2],
+    aspect: Option<f32>,
 }
 
-fn group(gpu: &Gpu, layout: &BindGroupLayout, resolution: &Buffer, a: &mut Atlas) -> BindGroup {
+fn group(
+    gpu: &Gpu,
+    layout: &BindGroupLayout,
+    resolution: &Buffer,
+    a: &mut Atlas,
+    art: Option<&TextureView>,
+) -> BindGroup {
     let size = extent(a.width as u32, a.height as u32);
     let tex = gpu.texture(
         "Glyphs",
@@ -54,6 +62,7 @@ fn group(gpu: &Gpu, layout: &BindGroupLayout, resolution: &Buffer, a: &mut Atlas
             binding(0, BindingResource::TextureView(&view)),
             binding(1, BindingResource::Sampler(&edge)),
             binding(2, resolution.as_entire_binding()),
+            binding(3, BindingResource::TextureView(art.unwrap_or(&view))),
         ],
     })
 }
@@ -64,6 +73,18 @@ impl Hud {
         format: TextureFormat,
         size: [u32; 2],
         labels: [String; 6],
+    ) -> Result<Self> {
+        Self::create(gpu, format, size, labels, false)
+    }
+    pub fn menu(gpu: &Gpu, format: TextureFormat, size: [u32; 2]) -> Result<Self> {
+        Self::create(gpu, format, size, Default::default(), true)
+    }
+    fn create(
+        gpu: &Gpu,
+        format: TextureFormat,
+        size: [u32; 2],
+        labels: [String; 6],
+        menu: bool,
     ) -> Result<Self> {
         let d = &gpu.device;
         let layout = d.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -87,6 +108,11 @@ impl Hud {
                         has_dynamic_offset: false,
                         min_binding_size: None,
                     },
+                ),
+                layout_entry(
+                    3,
+                    ShaderStages::FRAGMENT,
+                    filtered(TextureViewDimension::D2),
                 ),
             ],
         });
@@ -125,8 +151,15 @@ impl Hud {
             usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let mut atlas = Atlas::new(atlas::scale(size[0], size[1]))?;
-        let group = group(gpu, &layout, &resolution, &mut atlas);
+        let art = menu.then(|| super::coast::paint(gpu, size)).transpose()?;
+        let aspect = menu.then_some(size[0] as f32 / size[1].max(1) as f32);
+        let scale = if menu {
+            atlas::menu_scale(size[0], size[1])
+        } else {
+            atlas::scale(size[0], size[1])
+        };
+        let mut atlas = Atlas::new(scale, menu)?;
+        let group = group(gpu, &layout, &resolution, &mut atlas, art.as_ref());
         let mut hud = Self {
             pipeline,
             layout,
@@ -137,6 +170,7 @@ impl Hud {
             labels,
             data: Vec::with_capacity(512),
             logical: [0.; 2],
+            aspect,
         };
         hud.resize(gpu, size)?;
         gpu.check()?;
@@ -144,10 +178,24 @@ impl Hud {
     }
 
     pub fn resize(&mut self, gpu: &Gpu, [w, h]: [u32; 2]) -> Result<()> {
-        let scale = atlas::scale(w, h);
-        if scale != self.atlas.scale {
-            self.atlas = Atlas::new(scale)?;
-            self.group = group(gpu, &self.layout, &self.resolution, &mut self.atlas);
+        let menu = self.aspect.is_some();
+        let scale = if menu {
+            atlas::menu_scale(w, h)
+        } else {
+            atlas::scale(w, h)
+        };
+        let ratio = w as f32 / h.max(1) as f32;
+        if scale != self.atlas.scale || self.aspect.is_some_and(|a| (a - ratio).abs() > 0.05) {
+            let art = menu.then(|| super::coast::paint(gpu, [w, h])).transpose()?;
+            self.atlas = Atlas::new(scale, menu)?;
+            self.group = group(
+                gpu,
+                &self.layout,
+                &self.resolution,
+                &mut self.atlas,
+                art.as_ref(),
+            );
+            self.aspect = menu.then_some(ratio);
         }
         let (w, h) = (w.max(1) as f32, h.max(1) as f32);
         self.logical = [w / scale, h / scale];

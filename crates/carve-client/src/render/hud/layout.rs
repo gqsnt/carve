@@ -423,10 +423,10 @@ fn style(g: &Game) -> &'static str {
 }
 
 pub fn menu_item([w, h]: [f32; 2], x: f32, y: f32) -> Option<usize> {
-    let dy = y - (0.5 * h - 69.);
-    if (x - 0.5 * w).abs() <= 148. && (0. ..=214.).contains(&dy) {
+    let dy = y - (0.5 * h - 90.);
+    if (x - 0.5 * w).abs() <= 148. && (0. ..=257.).contains(&dy) {
         let n = (dy / 43.) as usize;
-        return (n < 5).then_some(n);
+        return (n < 6).then_some(n);
     }
     None
 }
@@ -437,7 +437,7 @@ impl Canvas<'_> {
         let x = 0.5 * w;
         let y = 0.5 * h;
         self.rect([0., 0., w, h], 0., [0, 6, 14, 145]);
-        self.plate([x - 172., y - 158., 344., 316.]);
+        self.plate([x - 172., y - 180., 344., 360.]);
         let title = if ui.pointer_error {
             "Pointer released"
         } else if g.network().is_some() {
@@ -445,8 +445,8 @@ impl Canvas<'_> {
         } else {
             "Paused"
         };
-        self.mark(x - 135., y - 123.);
-        self.text(Label, title, x - 109., y - 123., PAPER);
+        self.mark(x - 135., y - 144.);
+        self.text(Label, title, x - 109., y - 144., PAPER);
         self.right(
             Small,
             if g.network().is_some() {
@@ -455,10 +455,10 @@ impl Canvas<'_> {
                 "LOCAL"
             },
             x + 144.,
-            y - 123.,
+            y - 144.,
             MINT,
         );
-        self.rect([x - 146., y - 89., 292., 1.], 0., LINE);
+        self.rect([x - 146., y - 110., 292., 1.], 0., LINE);
         let zones = if ui.zones { "Hide zones" } else { "Show zones" };
         let resume = if ui.pointer_error {
             "Retry capture"
@@ -470,12 +470,13 @@ impl Canvas<'_> {
             ("Restart", "F1"),
             (zones, "F8"),
             ("Console", "`"),
+            ("Disconnect", "D"),
             ("Quit", "Q"),
         ]
         .into_iter()
         .enumerate()
         {
-            let cy = y - 48. + 43. * i as f32;
+            let cy = y - 69. + 43. * i as f32;
             let highlight = i == ui.menu;
             if highlight {
                 self.rect([x - 150., cy - 19., 300., 38.], 6., MINT);
@@ -491,7 +492,7 @@ impl Canvas<'_> {
         }
     }
 
-    fn console(&mut self, ui: &Interface) {
+    pub(super) fn console(&mut self, ui: &Interface) {
         let [w, h] = self.size;
         let full = ui.panel == Panel::Console;
         let x = 22.;
@@ -507,7 +508,7 @@ impl Canvas<'_> {
             self.text(Body, "Console", x + 18., y + 24., MINT);
             self.right(
                 Small,
-                "↑ ↓   History      Esc   Resume",
+                "↑ ↓   History      Esc   Close",
                 x + width - 18.,
                 y + 24.,
                 SUB,

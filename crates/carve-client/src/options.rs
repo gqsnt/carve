@@ -165,7 +165,7 @@ impl Options {
         self.path.is_none() && self.connect.is_none()
     }
 
-    fn parse(mut args: Vec<OsString>) -> Result<Option<Self>> {
+    pub(crate) fn parse(mut args: Vec<OsString>) -> Result<Option<Self>> {
         if args.iter().any(|a| a == "--help" || a == "-h") {
             println!("{USAGE}");
             return Ok(None);
@@ -502,9 +502,10 @@ impl Options {
 
     /// The preflight runs on the loading worker. A local file is mandatory.
     /// No name from a datagram is passed to the filesystem as a path.
-    pub fn resolve_level(&self) -> Result<Level> {
+    pub fn resolve_level(&self, running: impl Fn() -> bool) -> Result<Level> {
         let info = if let Some(address) = self.connect {
-            let reply = carve_net::query(address, std::time::Duration::from_secs(3))?;
+            let reply =
+                carve_net::query_while(address, std::time::Duration::from_secs(3), running)?;
             println!(
                 "server  {}  {}  {}  {} Hz  {}/{}  {:.2} ms",
                 reply.info.name,

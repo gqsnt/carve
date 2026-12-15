@@ -3,6 +3,7 @@ pub mod config;
 pub mod game;
 pub mod input;
 pub mod interface;
+pub mod lobby;
 pub mod offscreen;
 pub mod options;
 pub mod play;

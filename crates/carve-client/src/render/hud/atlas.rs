@@ -10,6 +10,9 @@ pub enum Face {
     Time,
     Speed,
     Mono,
+    Link,
+    Title,
+    Brand,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -48,8 +51,14 @@ pub fn scale(width: u32, height: u32) -> f32 {
     (s * 16.).round().max(8.) / 16.
 }
 
+pub fn menu_scale(width: u32, height: u32) -> f32 {
+    let (w, h) = (width as f32, height as f32);
+    let s = (h / 870.).clamp(0.86, 2.25).min(w / 1060.).min(h / 620.);
+    ((s * 16.).floor() / 16.).max(0.25)
+}
+
 impl Atlas {
-    pub fn new(scale: f32) -> Result<Self> {
+    pub fn new(scale: f32, menu: bool) -> Result<Self> {
         let face = |bytes: &'static [u8]| {
             Font::from_bytes(bytes, fontdue::FontSettings::default()).map_err(anyhow::Error::msg)
         };
@@ -57,7 +66,7 @@ impl Atlas {
         let mono = face(uzor_fonts::JETBRAINS_MONO_REGULAR)?;
         let width = if scale <= 1.5 { 1024 } else { 2048 };
         let mut data = vec![0; 2 * width];
-        let mut glyphs = vec![[Glyph::default(); 256]; 6];
+        let mut glyphs = vec![[Glyph::default(); 256]; if menu { 9 } else { 6 }];
         let (mut x, mut y, mut h) = (1usize, 1usize, 0usize);
         for (f, px, font) in [
             (Face::Small, 12., &sans),
@@ -66,7 +75,13 @@ impl Atlas {
             (Face::Time, 25., &sans),
             (Face::Speed, 38., &sans),
             (Face::Mono, 15., &mono),
+            (Face::Link, 21., &sans),
+            (Face::Title, 36., &sans),
+            (Face::Brand, 76., &sans),
         ] {
+            if f as usize >= glyphs.len() {
+                break;
+            }
             let size = f32::round(px * scale).max(8.);
             let center = font.metrics('H', size).height as f32 * 0.5;
             let number = ('0'..='9')
@@ -74,6 +89,9 @@ impl Atlas {
                 .fold(0., f32::max);
             for c in (' '..='~').chain('\u{a0}'..='ÿ').chain("…›•—↑↓→←".chars()) {
                 if matches!(f, Face::Time | Face::Speed) && !"0123456789:.+-".contains(c) {
+                    continue;
+                }
+                if f == Face::Brand && !"carve".contains(c) {
                     continue;
                 }
                 let (m, p) = font.rasterize(c, size);

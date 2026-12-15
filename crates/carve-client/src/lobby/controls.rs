@@ -1,0 +1,315 @@
+use super::*;
+use crate::interface::client_command;
+use winit::{event::MouseButton, keyboard::KeyCode};
+
+impl Lobby {
+    pub fn editing(&self) -> bool {
+        self.loading.is_none()
+            && (self.console.panel == Panel::Console
+                || self.edit.is_some()
+                || matches!(self.page, Page::Maps | Page::Connect))
+    }
+    pub fn highlighted(&self) -> bool {
+        self.replace
+    }
+
+    fn result(&mut self, out: Result<()>) -> Intent {
+        if let Err(e) = out {
+            self.error(e);
+        }
+        Intent::None
+    }
+    fn capture_key(&mut self, key: Option<Key>) -> Intent {
+        let out = self.bind_key(key);
+        self.result(out)
+    }
+    pub fn pointer(&mut self, x: f32, y: f32) -> bool {
+        let next = if self.console.panel == Panel::Console
+            || self.capture.is_some()
+            || self.loading.is_some()
+        {
+            None
+        } else {
+            self.hits
+                .iter()
+                .rev()
+                .find(|h| h.contains(x, y))
+                .map(|h| h.action)
+        };
+        let changed = next != self.hover;
+        self.hover = next;
+        if self.page == Page::Home
+            && let Some(n) = HOME.iter().position(|(a, _)| Some(*a) == next)
+        {
+            self.home = n;
+        }
+        changed
+    }
+    pub fn click(&mut self, button: MouseButton) -> Intent {
+        if self.loading.is_some() {
+            return Intent::None;
+        }
+        if self.capture.is_some() {
+            return self.capture_key(Some(Key::Mouse(button)));
+        }
+        if self.console.panel == Panel::Console {
+            if button == MouseButton::Left {
+                self.console.panel = Panel::Play;
+            }
+            return Intent::None;
+        }
+        if button == MouseButton::Back {
+            return self.back();
+        }
+        if button == MouseButton::Left {
+            if let Some(field) = self.edit {
+                let out = self.apply_setting(field);
+                if out.is_err() {
+                    return self.result(out);
+                }
+            }
+            if let Some(a) = self.hover {
+                return self.action(a);
+            }
+        }
+        Intent::None
+    }
+    pub fn scroll(&mut self, delta: f64) {
+        if !delta.is_finite()
+            || delta == 0.
+            || self.console.panel == Panel::Console
+            || self.loading.is_some()
+        {
+            return;
+        }
+        if self.capture.is_some() {
+            self.capture_key(Some(if delta > 0. {
+                Key::WheelUp
+            } else {
+                Key::WheelDown
+            }));
+        } else if self.edit.is_none() {
+            let n = if delta > 0. { -1 } else { 1 };
+            if self.page == Page::Home {
+                self.shift(n);
+            } else {
+                self.offset = self
+                    .offset
+                    .saturating_add_signed(n * 3)
+                    .min(self.count().saturating_sub(self.visible));
+                self.selected = self
+                    .selected
+                    .clamp(self.offset, self.offset + self.visible.saturating_sub(1));
+                self.bound();
+                self.last_click = None;
+            }
+        }
+    }
+
+    fn back(&mut self) -> Intent {
+        self.note = None;
+        if self.edit.take().is_some() || self.capture.take().is_some() {
+            self.replace = false;
+            return Intent::None;
+        }
+        if self.page == Page::Maps && !self.search.is_empty() {
+            return self.action(Action::Clear);
+        }
+        self.action(Action::Back)
+    }
+
+    fn console_key(&mut self, k: KeyCode, s: Option<&str>) -> Intent {
+        use KeyCode::*;
+        match k {
+            Escape | Backquote => {
+                self.console.panel = Panel::Play;
+                self.console.input.clear();
+            }
+            Backspace => {
+                self.console.input.pop();
+            }
+            ArrowUp | ArrowDown => self.console.history(k),
+            Enter | NumpadEnter => {
+                let raw = self.console.input;
+                if raw.is_empty() {
+                    self.console.panel = Panel::Play;
+                } else {
+                    self.console.remember(raw);
+                    match client_command(&raw) {
+                        Ok(Some(cmd)) => {
+                            self.console.panel = Panel::Play;
+                            return cmd;
+                        }
+                        Ok(None) if raw.trim() == "clear" => self.console.log.clear(),
+                        Ok(None) => self
+                            .console
+                            .message("Use map <name>, connect <ip:port>, disconnect or quit"),
+                        Err(e) => self.console.message(&e.to_string()),
+                    }
+                }
+            }
+            _ => {
+                if let Some(s) = s {
+                    self.console.insert(s);
+                }
+            }
+        }
+        Intent::None
+    }
+
+    fn field(&mut self) -> Option<&mut Text> {
+        if self.edit.is_some() {
+            Some(&mut self.value)
+        } else if self.page == Page::Maps {
+            Some(&mut self.search)
+        } else if self.page == Page::Connect {
+            Some(&mut self.direct)
+        } else {
+            None
+        }
+    }
+
+    fn text_change(&mut self, s: &str, backspace: bool) {
+        let replace = self.replace;
+        self.replace = false;
+        let Some(field) = self.field() else { return };
+        if replace {
+            field.clear();
+        }
+        if backspace {
+            field.pop();
+        }
+        for c in s.chars().filter(|c| !c.is_control()) {
+            if field.try_push(c).is_err() {
+                break;
+            }
+        }
+        self.note = None;
+        if self.page == Page::Maps {
+            self.filter_maps();
+        }
+    }
+
+    pub fn insert(&mut self, s: &str) {
+        if self.loading.is_some() {
+            return;
+        }
+        if self.console.panel == Panel::Console {
+            self.console.insert(s);
+        } else {
+            self.text_change(s, false);
+        }
+    }
+
+    pub fn key(&mut self, k: KeyCode, text: Option<&str>, ctrl: bool) -> Intent {
+        use KeyCode::*;
+        if self.loading.is_some() {
+            return if k == Escape {
+                Intent::Disconnect
+            } else {
+                Intent::None
+            };
+        }
+        if self.console.panel == Panel::Console {
+            return self.console_key(k, text);
+        }
+        if self.capture.is_some() {
+            return match k {
+                Escape => self.back(),
+                Backspace | Delete => self.capture_key(None),
+                _ => self.capture_key(Some(Key::Code(k))),
+            };
+        }
+        if k == Escape {
+            return self.back();
+        }
+        if k == Backquote {
+            return self.action(Action::Console);
+        }
+        if k == F11 {
+            return Intent::Fullscreen;
+        }
+        if self.editing() {
+            if ctrl && k == KeyA {
+                self.replace = true;
+                return Intent::None;
+            }
+            if matches!(k, Backspace | Delete) {
+                self.text_change("", true);
+                return Intent::None;
+            }
+            if let Some(field) = self.edit {
+                if matches!(k, Enter | NumpadEnter | Tab) {
+                    let result = self.apply_setting(field);
+                    return self.result(result);
+                }
+                if let Some(s) = text
+                    && !ctrl
+                {
+                    self.insert(s);
+                }
+                return Intent::None;
+            }
+        }
+        let a = match k {
+            ArrowUp => {
+                self.shift(-1);
+                None
+            }
+            ArrowDown => {
+                self.shift(1);
+                None
+            }
+            PageUp => Some(Action::Scroll(-1)),
+            PageDown => Some(Action::Scroll(1)),
+            Home => {
+                self.shift(-(self.count() as isize));
+                None
+            }
+            End => {
+                self.shift(self.count() as isize);
+                None
+            }
+            Enter | NumpadEnter => Some(Action::Go),
+            Tab => {
+                let next = match self.page {
+                    Page::Home => Page::Maps,
+                    Page::Maps => Page::Favorites,
+                    Page::Favorites => Page::Connect,
+                    Page::Connect => Page::Settings,
+                    Page::Settings => Page::Binds,
+                    Page::Binds => Page::Home,
+                };
+                Some(Action::Open(next))
+            }
+            KeyP if self.page == Page::Home => Some(Action::Open(Page::Maps)),
+            KeyF if self.page == Page::Home => Some(Action::Open(Page::Favorites)),
+            KeyC if self.page == Page::Home => Some(Action::Open(Page::Connect)),
+            KeyS if self.page == Page::Home => Some(Action::Open(Page::Settings)),
+            KeyQ if self.page == Page::Home => Some(Action::Quit),
+            KeyB if self.page == Page::Settings => Some(Action::Open(Page::Binds)),
+            F5 if matches!(self.page, Page::Maps | Page::Favorites) => Some(Action::Refresh),
+            ArrowRight | ArrowLeft if self.page == Page::Maps => {
+                let next = match (self.filter, k == ArrowRight) {
+                    (None, true) | (Some(Mode::Bhop), false) => Some(Mode::Surf),
+                    (Some(Mode::Surf), true) | (None, false) => Some(Mode::Bhop),
+                    _ => None,
+                };
+                Some(Action::Filter(next))
+            }
+            ArrowRight | ArrowLeft if self.page == Page::Favorites => {
+                Some(Action::Recent(!self.recent))
+            }
+            Insert | KeyA if self.page == Page::Favorites => Some(Action::Add),
+            Delete | KeyF if self.page == Page::Favorites => Some(Action::Favorite(self.selected)),
+            KeyF if self.page == Page::Connect && ctrl => Some(Action::ToggleFavorite),
+            _ => {
+                if !ctrl && let Some(s) = text {
+                    self.insert(s);
+                }
+                None
+            }
+        };
+        a.map_or(Intent::None, |a| self.action(a))
+    }
+}

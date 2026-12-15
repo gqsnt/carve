@@ -1,5 +1,6 @@
 @group(0) @binding(0) var glyphs:texture_2d<f32>;
 @group(0) @binding(1) var edge:sampler;
+@group(0) @binding(3) var coast:texture_2d<f32>;
 @group(0) @binding(2) var<uniform> screen:vec4f;
 
 struct Varying {
@@ -17,7 +18,8 @@ fn vs(@builtin(vertex_index) vertex:u32,@location(0) rect:vec4f,@location(1) uv:
     let corner=corners[vertex];
     let border=select(1.,0.,style.x<0.);
     let local=(2.*corner-1.)*(0.5*rect.zw+border);
-    let xy=rect.xy+vec2f(local.x*style.z-local.y*style.w,local.x*style.w+local.y*style.z);
+    let slant=select(0.,style.y,style.x < 0.);
+    let xy=rect.xy+vec2f(local.x*style.z-local.y*(style.w+slant),local.x*style.w+local.y*style.z);
     var o: Varying;
     o.clip=vec4f(xy*screen.xy+vec2f(-1,1),0.,1.);
     o.uv=uv.xy+uv.zw*corner;
@@ -29,6 +31,10 @@ fn vs(@builtin(vertex_index) vertex:u32,@location(0) rect:vec4f,@location(1) uv:
 
 @fragment
 fn fs(i:Varying)->@location(0) vec4f{
+    if i.shape.z< -1.5 {
+        let sky=textureSampleLevel(coast,edge,i.uv,0.).rgb;
+        return vec4f(mix(sky,i.color.rgb,i.color.a),1.);
+    }
     var a=i.color.a;
     if i.shape.z<0. {
         a*=textureSampleLevel(glyphs,edge,i.uv,0.).x;

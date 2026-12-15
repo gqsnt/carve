@@ -4,9 +4,22 @@ mod display;
 mod input;
 
 use anyhow::Result;
-use carve_client::{interface::Intent, options::Options, play::Play};
+use carve_client::{
+    interface::{Intent, Panel},
+    lobby::Lobby,
+    options::{Options, Page},
+    play::Play,
+    render::{Gpu, hud::Hud},
+};
 use display::Display;
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
 use winit::{
     application::ApplicationHandler,
     event::{DeviceEvent, DeviceId, WindowEvent},
@@ -45,9 +58,39 @@ enum Pointer {
     Inside,
 }
 
+enum Screen {
+    Menu(Box<Hud>),
+    Game(Box<Play>),
+}
+impl Screen {
+    fn resize(&mut self, gpu: &Gpu, size: [u32; 2]) -> Result<()> {
+        match self {
+            Self::Menu(hud) => hud.resize(gpu, size),
+            Self::Game(play) => play.resize(gpu, size),
+        }
+    }
+    fn menu(d: &Display) -> Result<Self> {
+        Ok(Self::Menu(Box::new(Hud::menu(
+            &d.gpu,
+            d.format(),
+            d.size(),
+        )?)))
+    }
+}
+struct Loading {
+    thread: JoinHandle<Result<Box<Play>>>,
+    cancel: Arc<AtomicBool>,
+    started: Instant,
+}
+
 struct Session {
     display: Display,
-    play: Play,
+    screen: Screen,
+    lobby: Lobby,
+    worker: Option<Loading>,
+    dirty: bool,
+    ctrl: bool,
+    cursor_pos: Option<winit::dpi::PhysicalPosition<f64>>,
     focused: bool,
     editing: bool,
     captured: bool,
@@ -77,13 +120,36 @@ fn next_frame(prev: Instant, started: Instant, period: Duration) -> Instant {
     }
 }
 
+fn frame_period(fps: u32) -> Duration {
+    if fps == 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_secs_f64(1. / fps as f64)
+    }
+}
+
 impl Session {
     fn new(el: &ActiveEventLoop, o: &Options) -> Result<Self> {
         let start = Instant::now();
-        let (display, play) = Display::new(el, o)?;
+        let display = Display::new(el, o)?;
         el.listen_device_events(DeviceEvents::WhenFocused);
+        let mut lobby = Lobby::new(o.clone());
+        let screen = if o.path.is_some() && o.connect.is_none() {
+            let play = Box::new(Play::new(
+                o,
+                &display.gpu,
+                display.format(),
+                display.size(),
+            )?);
+            display
+                .window
+                .set_title(&format!("Carve  ·  {}", play.game.arena.name));
+            lobby.options.commands.clear();
+            Screen::Game(play)
+        } else {
+            Screen::menu(&display)?
+        };
         let now = Instant::now();
-        println!("ready  {:.3} ms", (now - start).as_secs_f64() * 1000.);
         let pointer = if display
             .window
             .window_handle()
@@ -94,9 +160,14 @@ impl Session {
             Pointer::Native
         };
         let mut s = Self {
-            pointer,
             display,
-            play,
+            screen,
+            lobby,
+            worker: None,
+            dirty: true,
+            ctrl: false,
+            cursor_pos: None,
+            pointer,
             focused: false,
             editing: false,
             captured: false,
@@ -108,39 +179,180 @@ impl Session {
             requested: false,
             rendered: 0,
             first_present: None,
-            frame_period: if o.fps == 0 {
-                Duration::ZERO
-            } else {
-                Duration::from_secs_f64(1. / o.fps as f64)
-            },
+            frame_period: frame_period(o.fps),
         };
         s.focus(s.display.window.has_focus());
+        if let Some(addr) = o.connect {
+            s.load(addr.to_string())?;
+        } else {
+            println!("ready  {:.3} ms", (now - start).as_secs_f64() * 1000.);
+        }
         Ok(s)
     }
+
+    fn home(&mut self) -> Result<()> {
+        if let Some(loading) = &self.worker {
+            loading.cancel.store(true, Ordering::Relaxed);
+            self.lobby.loading = Some("Cancelling…".into());
+        } else {
+            self.lobby.loading = None;
+        }
+        if let Screen::Game(play) = &self.screen {
+            play.report(&self.display.gpu);
+            self.screen = Screen::menu(&self.display)?;
+        }
+        self.display.window.set_title("Carve");
+        self.lobby.open(Page::Home);
+        self.lobby.options.connect = None;
+        self.lobby.options.path = None;
+        self.lobby.options.props = None;
+        self.lobby.options.commands.clear();
+        self.pointed = None;
+        self.dirty = true;
+        self.grab();
+        println!("Menu  {} local maps", self.lobby.maps.files().len());
+        Ok(())
+    }
+
+    fn load(&mut self, label: String) -> Result<()> {
+        if self.worker.is_some() {
+            return Ok(());
+        }
+        if let Screen::Game(play) = &self.screen {
+            play.report(&self.display.gpu);
+            self.screen = Screen::menu(&self.display)?;
+        }
+        let options = self.lobby.options.clone();
+        self.lobby.options.commands.clear();
+        self.lobby.loading = Some(label.clone());
+        self.lobby.console.panel = Panel::Play;
+        self.lobby.hover = None;
+        self.lobby.note = None;
+        self.pointed = None;
+        self.dirty = true;
+        self.grab();
+        println!("Loading  {label}");
+        let gpu = self.display.gpu.clone();
+        let size = self.display.size();
+        let format = self.display.format();
+        let started = Instant::now();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let aborted = cancel.clone();
+        let thread = std::thread::Builder::new()
+            .name("carve-level".into())
+            .stack_size(4 * 1024 * 1024)
+            .spawn(move || {
+                let play = Play::load_while(&options, &gpu, format, size, || {
+                    !aborted.load(Ordering::Relaxed)
+                })?;
+                Ok(Box::new(play))
+            })?;
+        self.worker = Some(Loading {
+            thread,
+            cancel,
+            started,
+        });
+        Ok(())
+    }
+    fn check_worker(&mut self) -> Result<()> {
+        let Some(load) = self.worker.take_if(|w| w.thread.is_finished()) else {
+            return Ok(());
+        };
+        self.lobby.loading = None;
+        self.dirty = true;
+        let result = load
+            .thread
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Level worker stopped")));
+        if load.cancel.load(Ordering::Relaxed) {
+            drop(result);
+            return self.home();
+        }
+        let mut play = match result {
+            Ok(play) => play,
+            Err(e) => {
+                self.lobby.error(format!("{e:#}"));
+                self.grab();
+                return self.display.gpu.check();
+            }
+        };
+        if let Some(addr) = self.lobby.options.connect
+            && let Some(server) = play.game.server_info()
+        {
+            self.lobby.joined(addr, &server.name);
+        }
+        let d = &self.display;
+        if play.size != d.size() {
+            play.resize(&d.gpu, d.size())?;
+        }
+        d.window
+            .set_title(&format!("Carve  ·  {}", play.game.arena.name));
+        println!(
+            "ready  {:.3} ms  {}  {} Hz",
+            load.started.elapsed().as_secs_f64() * 1000.,
+            play.game.arena.name,
+            play.game.physics.rate.label()
+        );
+        if !self.focused {
+            play.ui.open(&mut play.game, Panel::Menu);
+        }
+        self.screen = Screen::Game(play);
+        self.frame_period = frame_period(self.lobby.options.fps);
+        self.last_tick = Instant::now();
+        self.next_frame = self.last_tick;
+        self.last_frame = self.last_tick;
+        self.grab();
+        Ok(())
+    }
+
     fn advance(&mut self, now: Instant) -> Result<()> {
-        self.play
-            .advance(now - self.last_tick, !self.focused || self.play.paused())?;
+        let delta = now.saturating_duration_since(self.last_tick);
         self.last_tick = now;
+        if let Screen::Game(play) = &mut self.screen {
+            if let Err(e) = play.advance(delta, !self.focused || play.paused()) {
+                self.home()?;
+                self.lobby.error(format!("{e:#}"));
+            } else if let Some(map) = play.game.changing_to() {
+                let name = map.to_owned();
+                if let Some(address) = self.lobby.options.connect {
+                    self.lobby.options.select_remote(address);
+                } else if let Err(e) = self.lobby.options.select_local(&name) {
+                    self.home()?;
+                    self.lobby.error(e);
+                    return Ok(());
+                }
+                println!("Following changelevel  {name}");
+                self.load(name)?;
+            }
+        }
         Ok(())
     }
     fn draw(&mut self) -> Result<()> {
         self.requested = false;
-        let started = Instant::now();
-        self.advance(started)?;
-        let period = if !self.focused || self.play.paused() {
-            self.frame_period.max(Duration::from_millis(33))
-        } else {
-            self.frame_period
+        let start = Instant::now();
+        self.advance(start)?;
+        let period = match &self.screen {
+            Screen::Menu(_) => Duration::from_millis(16),
+            Screen::Game(p) if !self.focused || p.paused() => {
+                self.frame_period.max(Duration::from_millis(33))
+            }
+            _ => self.frame_period,
         };
-        self.next_frame = next_frame(self.next_frame, started, period);
-        if self.display.draw(&mut self.play)? {
-            let time = Instant::now();
-            self.first_present.get_or_insert(time);
-            self.rendered += 1;
-            self.play.presented(time - self.last_frame);
-            self.last_frame = time;
+        self.next_frame = next_frame(self.next_frame, start, period);
+        if self.display.draw(&mut self.screen, &mut self.lobby)? {
+            self.dirty = false;
+            let now = Instant::now();
+            if self.worker.is_none() {
+                self.first_present.get_or_insert(now);
+                self.rendered += 1;
+            }
+            if let Screen::Game(play) = &mut self.screen {
+                play.presented(now.saturating_duration_since(self.last_frame));
+            }
+            self.last_frame = now;
         } else {
             self.next_frame = Instant::now() + Duration::from_millis(50);
+            self.dirty = true;
         }
         Ok(())
     }
@@ -149,33 +361,48 @@ impl Session {
         if self.pointer == Pointer::Entering {
             self.pointer = Pointer::Inside;
         }
+        self.check_worker()?;
         let now = Instant::now();
         self.advance(now)?;
-        let paused = (!self.focused || self.play.paused()) && self.play.game.network().is_none();
-        let mut deadline = if paused {
-            now + Duration::from_millis(250)
-        } else {
-            now + self.play.game.until_tick()
+        let mut deadline = match &self.screen {
+            Screen::Game(p) => {
+                let paused = (!self.focused || p.paused()) && p.game.network().is_none();
+                Some(
+                    now + if paused {
+                        Duration::from_millis(250)
+                    } else {
+                        p.game.until_tick()
+                    },
+                )
+            }
+            Screen::Menu(_) if self.worker.is_some() => Some(now + Duration::from_millis(8)),
+            Screen::Menu(_) if self.occluded || !self.display.visible() => None,
+            Screen::Menu(_) => {
+                self.dirty |= self.lobby.poll();
+                self.lobby.wake_after().map(|delay| now + delay)
+            }
         };
-        if !self.occluded && self.display.visible() && !self.requested {
+        let animate = matches!(self.screen, Screen::Game(_)) || self.lobby.options.frames != 0;
+        if !self.occluded && self.display.visible() && !self.requested && (animate || self.dirty) {
             if now >= self.next_frame {
                 self.requested = true;
                 self.display.window.request_redraw();
             } else {
-                deadline = deadline.min(self.next_frame);
+                deadline = Some(deadline.map_or(self.next_frame, |at| at.min(self.next_frame)));
             }
         }
-        el.set_control_flow(ControlFlow::WaitUntil(deadline));
+        el.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
         Ok(())
     }
 
     fn event(&mut self, event: WindowEvent, limit: usize) -> Result<bool> {
         use WindowEvent::*;
         let mut intent = Intent::None;
+        let previous_fullscreen = self.lobby.options.fullscreen;
         match event {
             CloseRequested | Destroyed => return Ok(true),
             Resized(size) => {
-                self.display.resize(&mut self.play, size)?;
+                self.display.resize(&mut self.screen, size)?;
                 self.next_frame = Instant::now();
                 self.requested = false;
             }
@@ -190,9 +417,11 @@ impl Session {
             }
             RedrawRequested => {
                 self.draw()?;
-                if limit != 0 && self.rendered >= limit {
-                    return Ok(true);
-                }
+                return Ok(limit != 0 && self.rendered >= limit);
+            }
+            ModifiersChanged(keys) => {
+                self.ctrl = keys.state().control_key() || keys.state().super_key();
+                return Ok(false);
             }
             KeyboardInput {
                 event,
@@ -202,22 +431,45 @@ impl Session {
             MouseInput { state, button, .. } if self.focused => {
                 intent = self.button(button, state.is_pressed())
             }
-            MouseWheel { delta, .. } if self.captured => self.scroll(delta),
+            MouseWheel { delta, .. } if self.focused => self.scroll(delta),
             CursorEntered { .. } if self.pointer != Pointer::Native => {
                 self.pointer = Pointer::Entering
             }
-            CursorLeft { .. } if self.pointer != Pointer::Native => self.pointer = Pointer::Outside,
-            CursorMoved { position, .. } => self.cursor(position),
-            Ime(winit::event::Ime::Commit(s)) if self.editing => self.play.ui.insert(&s),
+            CursorLeft { .. } => {
+                if self.pointer != Pointer::Native {
+                    self.pointer = Pointer::Outside;
+                }
+                self.cursor_pos = None;
+                self.lobby.hover = None;
+            }
+            CursorMoved { position, .. } => {
+                self.cursor(position);
+                return Ok(false);
+            }
+            Ime(winit::event::Ime::Commit(s)) if self.editing => match &mut self.screen {
+                Screen::Game(p) => p.ui.insert(&s),
+                Screen::Menu(_) => self.lobby.insert(&s),
+            },
             _ => return Ok(false),
         }
-        Ok(self.intent(intent))
+        self.dirty = true;
+        if self.lobby.options.fullscreen != previous_fullscreen {
+            self.fullscreen();
+        }
+        self.intent(intent)
     }
     fn finish(&mut self) -> Result<()> {
         self.focus(false);
+        if let Some(w) = self.worker.take() {
+            w.cancel.store(true, Ordering::Relaxed);
+            let _ = w.thread.join();
+        }
         self.display.gpu.drain()?;
         if let Some(first) = self.first_present {
-            let seconds = (self.last_frame - first).as_secs_f64();
+            let seconds = self
+                .last_frame
+                .saturating_duration_since(first)
+                .as_secs_f64();
             if seconds > 0. {
                 println!(
                     "{} frames  {:.3} s between first and last presentation requests  {:.2} fps",
@@ -227,7 +479,14 @@ impl Session {
                 );
             }
         }
-        self.play.report(&self.display.gpu);
+        if let Screen::Game(p) = &self.screen {
+            p.report(&self.display.gpu);
+        } else {
+            println!(
+                "Menu closed  validation errors {}",
+                self.display.gpu.errors()
+            );
+        }
         Ok(())
     }
 }
@@ -252,8 +511,9 @@ impl ApplicationHandler for App {
             && s.captured
             && matches!(s.pointer, Pointer::Native | Pointer::Inside)
             && let DeviceEvent::MouseMotion { delta } = event
+            && let Screen::Game(p) = &mut s.screen
         {
-            s.play.game.controls.motion(delta);
+            p.game.controls.motion(delta);
         }
     }
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {

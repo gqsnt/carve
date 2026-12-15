@@ -1,0 +1,297 @@
+mod pages;
+use super::*;
+use crate::{
+    lobby::{Action, HOME, Hit, Lobby},
+    options::Page,
+};
+use Face::*;
+use anyhow::ensure;
+
+const WHITE: Color = [246, 250, 255, 255];
+const MINT: Color = [99, 245, 206, 255];
+const INK: Color = [7, 28, 40, 255];
+const DULL: Color = [173, 195, 211, 255];
+const LINE: Color = [159, 195, 217, 52];
+
+impl Hud {
+    pub fn menu_frame(
+        &mut self,
+        gpu: &Gpu,
+        menu: &mut Lobby,
+        color: &TextureView,
+        depth: &TextureView,
+    ) -> Result<SubmissionIndex> {
+        ensure!(self.aspect.is_some(), "menu atlas not loaded");
+        self.data.clear();
+        let mut c = Canvas {
+            data: &mut self.data,
+            a: &self.atlas,
+            size: self.logical,
+        };
+        let [w, h] = self.logical;
+        let [x, y] = [w * self.atlas.scale, h * self.atlas.scale];
+        c.add(Quad {
+            rect: [0.5 * x, 0.5 * y, x, y],
+            uv: [0., 0., 1., 1.],
+            style: [-2., 0., 1., 0.],
+            color: if menu.page == Page::Home
+                || menu.page == Page::Connect
+                || menu.loading.is_some()
+            {
+                [0, 0, 0, 0]
+            } else {
+                [4, 13, 24, 235]
+            },
+        });
+        menu.hits.clear();
+        c.landing(menu);
+        ensure!(c.data.len() < LIMIT, "menu overlay is full");
+        gpu.queue
+            .write_buffer(&self.buffer, 0, cast_slice(&self.data));
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = crate::render::begin(&mut enc, color, depth);
+            self.draw(&mut pass);
+        }
+        gpu.submit(enc)
+    }
+}
+
+const GOLD: Color = [255, 196, 115, 255];
+const ALERT: Color = [255, 151, 131, 255];
+const PAPER: Color = [11, 24, 39, 243];
+
+impl Canvas<'_> {
+    fn landing(&mut self, m: &mut Lobby) {
+        let [w, h] = self.size;
+        if let Some(label) = &m.loading {
+            let x = (w * 0.082).clamp(56., 210.);
+            let y = h * 0.5;
+            self.brand(x, y - 97., true);
+            self.text(Body, "LOADING", x + 5., y - 6., MINT);
+            self.text(
+                Title,
+                self.fit(Title, label, w * 0.47),
+                x + 5.,
+                y + 40.,
+                WHITE,
+            );
+            let tx = self.cap(x, h - 45., "ESC");
+            self.text(Body, "Cancel", tx, h - 45., DULL);
+            return;
+        }
+        if m.page == Page::Home {
+            self.home(m);
+        } else {
+            self.pages(m);
+        }
+        if m.page == Page::Home
+            && let Some((text, err)) = &m.note
+        {
+            let text = self.fit(Body, text, w - 120.);
+            let len = self.width(Body, text) + 44.;
+            self.rect([0.5 * (w - len), h - 71., len, 45.], 9., PAPER);
+            self.center(
+                Body,
+                text,
+                w * 0.5,
+                h - 49.,
+                if *err { ALERT } else { MINT },
+            );
+        }
+        if m.console.panel == crate::interface::Panel::Console {
+            self.rect([0., 0., w, h], 0., [0, 6, 14, 177]);
+            self.console(&m.console);
+        }
+    }
+
+    fn line(&mut self, a: [f32; 2], b: [f32; 2], stroke: f32, color: Color) {
+        let (x, y) = (b[0] - a[0], b[1] - a[1]);
+        let len = x.hypot(y) + stroke;
+        self.shape(
+            [
+                (a[0] + b[0] - len) * 0.5,
+                (a[1] + b[1] - stroke) * 0.5,
+                len,
+                stroke,
+            ],
+            stroke * 0.5,
+            0.,
+            y.atan2(x),
+            color,
+        );
+    }
+    fn ring(&mut self, x: f32, y: f32, r: f32, s: f32, c: Color) {
+        self.shape([x - r, y - r, 2. * r, 2. * r], r, s, 0., c);
+    }
+    fn arrow(&mut self, x: f32, y: f32, len: f32, c: Color) {
+        let a = x + len * 0.5;
+        self.line([a - len, y], [a, y], 2.2, c);
+        self.line([a - 6., y - 6.], [a, y], 2.2, c);
+        self.line([a - 6., y + 6.], [a, y], 2.2, c);
+    }
+
+    fn star(&mut self, x: f32, y: f32, r: f32, color: Color) {
+        let point = |i: usize| {
+            let angle = i as f32 * std::f32::consts::TAU / 10.;
+            let r = if i.is_multiple_of(2) { r } else { r * 0.51 };
+            [x + angle.sin() * r, y - angle.cos() * r]
+        };
+        for i in 0..10 {
+            self.line(point(i), point(i + 1), 2.1, color);
+        }
+    }
+
+    fn symbol(&mut self, i: usize, x: f32, y: f32, c: Color) {
+        match i {
+            0 => {
+                self.line([x - 6., y - 10.], [x - 6., y + 10.], 2.7, c);
+                self.line([x - 6., y - 10.], [x + 10., y], 2.7, c);
+                self.line([x - 6., y + 10.], [x + 10., y], 2.7, c);
+            }
+            1 => self.star(x, y, 12., c),
+            2 => {
+                for t in [-4.6, 4.6] {
+                    self.shape(
+                        [x + t - 8., y - t - 5.3, 16., 10.6],
+                        5.3,
+                        2.1,
+                        -std::f32::consts::FRAC_PI_4,
+                        c,
+                    );
+                }
+                self.line([x - 4., y + 4.], [x + 4., y - 4.], 2.1, c);
+            }
+            3 => {
+                for (offset, bar) in [(-7., -4.), (0., 5.), (7., -2.)] {
+                    let v = y + offset;
+                    self.line([x - 10., v], [x + bar - 3., v], 1.9, c);
+                    self.line([x + bar + 3., v], [x + 10., v], 1.9, c);
+                    self.ring(x + bar, v, 3.8, 1.9, c);
+                }
+            }
+            4 => {
+                let p = |i| {
+                    let a = 0.56 + i as f32 * (std::f32::consts::TAU - 1.12) / 21.;
+                    [x + 9.4 * a.sin(), y + 0.9 - 9.4 * a.cos()]
+                };
+                for n in 0..21 {
+                    self.line(p(n), p(n + 1), 2.3, c);
+                }
+                self.line([x, y - 11.], [x, y - 1.], 2.4, c);
+            }
+            _ => (),
+        }
+    }
+    fn hit(&mut self, m: &mut Lobby, bounds: [f32; 4], action: Action) -> bool {
+        m.hits.push(Hit { bounds, action });
+        m.hover == Some(action)
+    }
+
+    fn brand(&mut self, x: f32, y: f32, large: bool) {
+        let s = if large { 1. } else { 0.52 };
+        let line = |c: &mut Canvas<'_>, a: f32, b: f32, angle: f32, length: f32, color| {
+            c.shape(
+                [x + a * s, y + b * s, length * s, 11.8 * s],
+                2.4 * s,
+                0.,
+                angle,
+                color,
+            );
+        };
+        line(self, 0., -18., -0.64, 49., MINT);
+        line(self, 0., 6., 0.64, 49., MINT);
+        line(self, 30., -5., -0.64, 29., WHITE);
+        let mut at = x + s * 71.;
+        for ch in ["c", "a", "r", "v", "e"] {
+            let f = if large { Brand } else { Title };
+            self.text(f, ch, at, y - s * 6.2, WHITE);
+            if let Some(g) = self.data.last_mut() {
+                g.style[1] = 0.175;
+            }
+            at += self.width(f, ch) - s * 3.1;
+        }
+    }
+
+    fn cap(&mut self, x: f32, y: f32, name: &str) -> f32 {
+        let width = (self.width(Small, name) + 15.).max(26.);
+        self.rect([x, y - 12., width, 24.], 5., [5, 17, 30, 190]);
+        self.shape([x, y - 12., width, 24.], 5., 1., 0., [191, 211, 219, 126]);
+        self.center(Small, name, x + width * 0.5, y, WHITE);
+        x + width + 9.
+    }
+
+    fn home(&mut self, m: &mut Lobby) {
+        let [w, h] = self.size;
+        let x = (w * 0.082).clamp(56., 210.);
+        let y = h * 0.47;
+        let width = (w * 0.283).clamp(330., 443.);
+        self.brand(x + 5., y - 194., true);
+        self.text(Small, "S U R F", x + 8., y - 131., MINT);
+        self.text(Small, "/", x + 70., y - 131., DULL);
+        self.text(Small, "B H O P", x + 93., y - 131., MINT);
+        for (i, (a, name)) in HOME.iter().enumerate() {
+            let cy = y - 52. + i as f32 * 64. + if i == 4 { 23. } else { 0. };
+            let bounds = [x, cy - 29., width, 58.];
+            let hot = m.home == i;
+            self.hit(m, bounds, *a);
+            if i == 4 {
+                self.rect([x + 21., cy - 44., width * 0.67, 1.], 0., LINE);
+            }
+            if hot {
+                self.rect([x, cy - 26., width, 59.], 9., [2, 14, 26, 63]);
+                self.rect(bounds, 9., MINT);
+            }
+            let color = if hot {
+                INK
+            } else if i == 4 {
+                DULL
+            } else {
+                WHITE
+            };
+            self.symbol(i, x + 34., cy, if hot { INK } else { DULL });
+            self.text(Link, name, x + 66., cy, color);
+            if hot {
+                if i == 0 && !m.maps.files().is_empty() {
+                    self.right(
+                        Body,
+                        &format!("{} maps", m.maps.files().len()),
+                        x + width - 59.,
+                        cy,
+                        [24, 101, 93, 255],
+                    );
+                }
+                self.arrow(x + width - 30., cy, 16., INK);
+            }
+        }
+        let label = self.fit(Body, &m.options.name, 188.).to_owned();
+        let len = self.width(Body, &label) + 70.;
+        let left = w - len - 42.;
+        let hot = self.hit(m, [left, 34., len, 44.], Action::Open(Page::Settings));
+        self.rect(
+            [left, 34., len, 44.],
+            22.,
+            if hot { INK } else { [4, 14, 29, 206] },
+        );
+        self.ring(left + 25., 51., 5., 1.9, MINT);
+        self.shape([left + 17., 58., 16., 7.], 4., 1.9, 0., MINT);
+        self.text(Body, &label, left + 45., 56., WHITE);
+        let cy = h - 45.;
+        if self.hit(m, [x, cy - 20., 108., 40.], Action::Console) {
+            self.rect([x - 8., cy - 19., 112., 38.], 6., [114, 182, 214, 44]);
+        }
+        let nx = self.cap(x, cy, "`");
+        self.text(Body, "Console", nx, cy, DULL);
+        let nx = self.cap(x + 131., cy, "↑ ↓");
+        self.text(Body, "Select", nx, cy, DULL);
+        let nx = self.cap(x + 250., cy, "ENTER");
+        self.text(Body, "Open", nx, cy, DULL);
+        self.right(
+            Small,
+            concat!("v", env!("CARGO_PKG_VERSION")),
+            w - 43.,
+            cy,
+            DULL,
+        );
+    }
+}

@@ -95,9 +95,20 @@ fn load(o: &Options, level: &Level) -> Result<(Scene, Arc<Arena>)> {
 
 impl Play {
     pub fn new(o: &Options, gpu: &Gpu, format: TextureFormat, size: [u32; 2]) -> Result<Self> {
+        Self::load_while(o, gpu, format, size, || true)
+    }
+    pub fn load_while(
+        o: &Options,
+        gpu: &Gpu,
+        format: TextureFormat,
+        size: [u32; 2],
+        running: impl Fn() -> bool,
+    ) -> Result<Self> {
         let start = Instant::now();
-        let level = o.resolve_level()?;
+        let level = o.resolve_level(&running)?;
+        ensure!(running(), "Loading cancelled");
         let (mut scene, arena) = load(o, &level)?;
+        ensure!(running(), "Loading cancelled");
         if let Some(info) = level.info {
             ensure!(
                 info.identity.directory == arena.identity.directory
@@ -140,8 +151,16 @@ impl Play {
         let hud = Hud::new(gpu, format, size, labels)?;
         let actors = Actors::new(gpu, &world, format);
         gpu.check()?;
+        ensure!(running(), "Loading cancelled");
         let mut game = if let Some(address) = o.connect {
-            let remote = Remote::connect(address, &o.name, arena.identity, &arena.map)?;
+            let remote =
+                Remote::connect_while(address, &o.name, arena.identity, &arena.map, &running)?;
+            if let Some(info) = level.info {
+                ensure!(
+                    remote.info.map.eq_ignore_ascii_case(&info.map),
+                    "Server changed level during connection"
+                );
+            }
             Game::remote(arena, remote, o.binds.clone())
         } else {
             let physics = o.rules.resolve(&arena.name)?;

@@ -1,7 +1,9 @@
 //! Text entry never interprets map data or loads scripts. Server commands
 //! are forwarded over exactly the same ordered channel as bound actions.
 use crate::{game::Game, input::Event};
+use anyhow::{Context, Result, ensure};
 use carve_net::Text;
+use std::net::SocketAddr;
 use std::{collections::VecDeque, time::Duration};
 use winit::keyboard::KeyCode;
 
@@ -20,6 +22,52 @@ pub enum Intent {
     Resume,
     Quit,
     Fullscreen,
+    Disconnect,
+    Map(Text),
+    Connect(SocketAddr),
+}
+
+pub fn address(input: &str) -> Result<SocketAddr> {
+    let address = input
+        .trim()
+        .parse()
+        .context("Use an address like 127.0.0.1:27025")?;
+    crate::config::Endpoint {
+        address,
+        name: String::new(),
+    }
+    .validate()?;
+    Ok(address)
+}
+
+/// Local lifecycle commands are consumed here before the server sees any
+/// console input. Chat text and plugin binds do not pass through this parser.
+pub fn client_command(line: &str) -> Result<Option<Intent>> {
+    let line = line.trim();
+    let (cmd, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    let args = args.trim();
+    let intent = match cmd.to_ascii_lowercase().as_str() {
+        "quit" | "exit" => {
+            ensure!(args.is_empty(), "Use quit");
+            Intent::Quit
+        }
+        "disconnect" => {
+            ensure!(args.is_empty(), "Use disconnect");
+            Intent::Disconnect
+        }
+        "map" => {
+            let name = args
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(args);
+            ensure!(carve_net::valid_stem(name), "Use map <name>");
+            Intent::Map(Text::from(name).ok().context("Map name too long")?)
+        }
+        "connect" => Intent::Connect(address(args)?),
+        "fullscreen" => Intent::Fullscreen,
+        _ => return Ok(None),
+    };
+    Ok(Some(intent))
 }
 
 pub struct Interface {
@@ -135,26 +183,46 @@ impl Interface {
                 self.open(game, Panel::Console);
                 Intent::None
             }
-            4 => Intent::Quit,
+            4 => Intent::Disconnect,
+            5 => Intent::Quit,
             _ => Intent::None,
         }
     }
     pub fn menu_key(&mut self, game: &mut Game, key: KeyCode) -> Intent {
         use KeyCode::*;
         match key {
-            ArrowUp => self.menu = (self.menu + 4) % 5,
-            ArrowDown => self.menu = (self.menu + 1) % 5,
+            ArrowUp => self.menu = (self.menu + 5) % 6,
+            ArrowDown => self.menu = (self.menu + 1) % 6,
             Enter | NumpadEnter => return self.select(game),
             F1 => {
                 game.enqueue("!r");
                 return Intent::Resume;
             }
             KeyQ => return Intent::Quit,
+            KeyD => return Intent::Disconnect,
             Backquote => self.open(game, Panel::Console),
             Escape | Pause => return Intent::Resume,
             _ => {}
         }
         Intent::None
+    }
+    pub fn history(&mut self, key: KeyCode) {
+        use KeyCode::*;
+        let prev = self.browsing.unwrap_or(self.history.len());
+        let i = if key == ArrowUp {
+            prev.saturating_sub(1)
+        } else {
+            (prev + 1).min(self.history.len())
+        };
+        self.browsing = Some(i);
+        self.input = self.history.get(i).copied().unwrap_or_default();
+    }
+    pub fn remember(&mut self, raw: Text) {
+        if self.history.back() != Some(&raw) {
+            push(&mut self.history, raw, 32);
+        }
+        self.input.clear();
+        self.browsing = None;
     }
     pub fn editor_key(&mut self, game: &mut Game, key: KeyCode, text: Option<&str>) -> Intent {
         use KeyCode::*;
@@ -163,16 +231,7 @@ impl Interface {
             Backspace => {
                 self.input.pop();
             }
-            ArrowUp | ArrowDown => {
-                let prev = self.browsing.unwrap_or(self.history.len());
-                let i = if key == ArrowUp {
-                    prev.saturating_sub(1)
-                } else {
-                    (prev + 1).min(self.history.len())
-                };
-                self.browsing = Some(i);
-                self.input = self.history.get(i).copied().unwrap_or_default();
-            }
+            ArrowUp | ArrowDown => self.history(key),
             Enter | NumpadEnter => {
                 if self.input.trim().is_empty() {
                     return Intent::Resume;
@@ -188,16 +247,18 @@ impl Interface {
                     self.message("Message too long");
                     return Intent::None;
                 }
-                if self.history.back() != Some(&raw) {
-                    push(&mut self.history, raw, 32);
-                }
-                self.input.clear();
-                self.browsing = None;
+                self.remember(raw);
                 if !chat {
+                    match client_command(command) {
+                        Ok(Some(intent)) => return intent,
+                        Err(err) => {
+                            self.message(&err.to_string());
+                            return Intent::None;
+                        }
+                        Ok(None) => (),
+                    }
                     match command {
-                        "quit" | "exit" => return Intent::Quit,
                         "resume" => return Intent::Resume,
-                        "fullscreen" => return Intent::Fullscreen,
                         "zones" | "!zones" => {
                             self.zones = !self.zones;
                             return Intent::Resume;
@@ -253,6 +314,24 @@ impl Interface {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lifecycle_commands_are_not_forwarded_as_chat() -> Result<()> {
+        assert_eq!(client_command("quit")?, Some(Intent::Quit));
+        assert_eq!(client_command("Disconnect")?, Some(Intent::Disconnect));
+        assert_eq!(
+            client_command("map \"surf_me\"")?,
+            Some(Intent::Map(Text::from("surf_me").unwrap()))
+        );
+        assert_eq!(
+            client_command("connect [::1]:27025")?,
+            Some(Intent::Connect("[::1]:27025".parse()?))
+        );
+        assert!(client_command("map ../../bad").is_err());
+        assert!(client_command("connect 127.0.0.1:0").is_err());
+        assert!(client_command("say connect 127.0.0.1:1")?.is_none());
+        assert!(client_command("!r")?.is_none());
+        Ok(())
+    }
     #[test]
     fn unicode_history_and_output_are_bounded() {
         let mut ui = Interface::default();

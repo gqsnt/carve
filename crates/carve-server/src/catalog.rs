@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 pub struct MapFile {
     pub name: String,
     pub path: PathBuf,
+    pub bytes: u64,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -34,7 +35,11 @@ impl Catalog {
                 && valid_stem(&name)
             {
                 ensure!(files.len() < 65536, "too many maps");
-                files.push(MapFile { name, path });
+                files.push(MapFile {
+                    name,
+                    path,
+                    bytes: entry.metadata()?.len(),
+                });
             }
         }
         files.sort_unstable_by(|a, b| a.name.cmp(&b.name));
@@ -82,6 +87,7 @@ mod tests {
             .map(|name| MapFile {
                 name: name.into(),
                 path: PathBuf::from(format!("maps/{name}.BSP")),
+                bytes: 0,
             })
             .to_vec();
         let c = Catalog { files };
