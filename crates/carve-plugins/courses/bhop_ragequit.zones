@@ -1,0 +1,4 @@
+# Use the Timer Start sign before the green push surface. The finish is
+# the far wooden deck in front of the vertical Timer Stop sign.
+0 start 0 14214 12314 -3715 14434 12679 -3555 350 14324 12496 -3707 0 180
+0 end   0 14895 -6981 15404 15335 -6095 15564   0

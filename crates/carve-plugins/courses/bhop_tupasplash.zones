@@ -1,0 +1,4 @@
+# The two coloured corner pairs are non-solid brush models 2 and 1.
+# Follow their floor markings at spawn and in the high stone room.
+0 start 0   746  -866  128  1066  -625  288 350   906 -746 136 0 90
+0 end   0 -2880 12586 1027 -2638 12904 1187   0

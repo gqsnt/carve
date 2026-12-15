@@ -1,0 +1,8 @@
+# The first point_teleport faces away from the grass blocks. Start
+# inside the green frame facing the course. Main ends inside the double
+# gold/platinum border. Bonus connects the two green frames on the
+# descending strip beside start_1.
+0 start 0  7904 15216  14000  8160 15480  14160 350 7936 15346 14034 0   0
+0 end   0 13220 -7168 -13840 14192 -6704 -13680   0
+1 start 0  7264 13660  14007  7520 13924  14167 350 7392 13792 14016 0 180
+1 end   0 -6720 13660   6872 -6464 13924   7032   0

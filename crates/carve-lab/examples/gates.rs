@@ -60,7 +60,11 @@ impl Sample {
                         } else {
                             hi[axis] + 8.
                         };
-                        for d in [0.04, 0.25, 0.5, 0.75, 0.96] {
+                        // A one-unit portal laid on the floor only admits
+                        // feet in the top unit of its expanded interval.
+                        // Include half-unit probes inside either boundary.
+                        let near = 0.5 / (hi[axis] - lo[axis]);
+                        for d in [0.04, 0.25, 0.5, 0.75, 0.96, near, 1. - near] {
                             let mut point = from;
                             point[axis] = lo[axis] + (hi[axis] - lo[axis]) * d;
                             if !inside(point) || world.trace(point, point, hull, PLAYER_SOLID).hit()

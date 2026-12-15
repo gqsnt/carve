@@ -1,0 +1,4 @@
+# Leave the rectangular spawn slab. Cross the red frame at the far
+# end of the last curved room, beyond the three angled stepping stones.
+0 start 0   -144 -288   160   176  240   320 350 16 -72 168 0 0
+0 end   0  -5760 4352 -1772 -5568 4672 -1612   0

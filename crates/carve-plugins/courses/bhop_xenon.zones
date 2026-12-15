@@ -1,0 +1,6 @@
+# Use the two "info1" pads. Main ends on the credits platform between
+# the bonus and restart pads. The bonus ends on the far cyan platform.
+0 start 0     40    232  112    680    856  264 350   560   512 120 0 0
+0 end   0  -4080 -16272 3809  -3656 -15552 3969   0
+1 start 0  -4364  -9508  697  -4060  -8884  849 350 -4211 -9246 704 0 0
+1 end   0    578  -9609  697   1002  -8873  849   0

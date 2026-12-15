@@ -1,0 +1,4 @@
+# Start at level_00 and reach the last hazard stripe in the flooded
+# corridor. The rotating door beyond it leads to the level selectors.
+0 start 0  -192 -187 96    90  247 224 350 -74 -11 104 0 180
+0 end   0 -3509 4364 85 -2778 4616 213   0

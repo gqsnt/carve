@@ -1,0 +1,5 @@
+# The red and green rectangles share a platform. Require the final
+# return portal to "end" so walking backwards cannot complete a run.
+0 start 0 -1258 1792 -352 -1078 2048 -192 350 -1168 1920 -344 0 0
+0 cp    1  4196 6682 7541  5220 6746 8037   0
+0 end   0 -1546 1792 -352 -1366 2048 -192   0

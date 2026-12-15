@@ -1,0 +1,5 @@
+# Start at the rectangular spawn slab. Take the last cabin's portal,
+# then emerge through the vertical push into the red credits room.
+0 start 0 -1920  2944  64 -1664  3200 224 350 -1792 3040 72 0 270
+0 cp    1  4904 -3553 248  5160 -3264 249   0
+0 end   0 -1156  2976  -8  -900  3232 120   0

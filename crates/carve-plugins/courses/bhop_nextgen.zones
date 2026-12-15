@@ -1,0 +1,6 @@
+# From the a1f1 platform take the portal into the lab, then the
+# level-three portal. The white button leads into the FIN/GG room.
+0 start 0 -5689 -4286 -2674 -4414 -3519 -2514 350 -4869 -3893 -2666 0 55
+0 cp    1 -5429 -1879  2537 -5223 -1696  2634   0
+0 cp    2  4596 -7378  2640  4770 -7240  2840   0
+0 end   0  9419 -9224 -3242 10780 -8343 -2780   0

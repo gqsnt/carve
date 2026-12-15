@@ -336,3 +336,7 @@ On the same i5-13600K Linux host, one runner per fresh in-memory session, CSS su
 | | 128 | 416 | 415 | 260 | 2128.289 | 2196.943 |
 
 The belt accelerates the runner after clearing the start on the first map. The second uses a launch boost inside its start. `cargo test -p carve-plugins --test session a_launch` checks the same gate with a normal approach, an excessive approach, a saved exit cap and an earlier boost.
+
+### Return portal on bhop_bihopfun2
+
+`cargo run --release -p carve-lab --example portals -- "$MAPS"` uses one runner, i5-13600K Linux, all three rates and an isolated memory database. The red finish and green start are adjacent. Walking directly backwards stops at x = −1287.96875 against an invisible player clip. Placing the player on the far side of the clip and walking to the finish invalidates the run without the checkpoint. Running the final approach from y = 6890 crosses the checkpoint at the return portal and finishes on its arrival in the same command, with one stored split. All three checks pass at each rate. These are isolated segment tests. The truncated pakfile and missing props still affect this revision.

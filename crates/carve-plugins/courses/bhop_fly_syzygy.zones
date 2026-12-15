@@ -1,0 +1,7 @@
+# Leave the start slab before the launching push. The two small red
+# corner marks bound the main finish just before the white bonus portal.
+# Bonus ends on the last red-lit block at the end of the star field.
+0 start 0  -1088    768     64   -864    896    192 350  -976  832     68 0   0
+0 end   0 -10352 -10152  -9776 -10248 -10052  -9648   0
+1 start 0   4352   1024 -11328   4480   1152 -11200 350  4416 1088 -11327 0 270
+1 end   0   4792 -13900 -11328   4896 -13796 -11200   0

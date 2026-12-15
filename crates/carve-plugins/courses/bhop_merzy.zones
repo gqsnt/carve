@@ -1,0 +1,9 @@
+# The area2 to area6 arrivals update filter classes on five separate
+# islands. Finish in the red frame at the top of the last wooden pier.
+0 start 0 -2972 -7995 -1055 -2620 -7355 -1014 350 -2909 -7680 -1054 0 180
+0 cp    1 -4357  5539  4855 -3780  6194  4961   0
+0 cp    2 -7654 -5495  4416 -7115 -5056  4522   0
+0 cp    3  2290 -3567  -545  2658 -3133  -439   0
+0 cp    4  9443 -2332  -866 10042 -1954  -693   0
+0 cp    5  1859  2322  -958  2943  3377  -852   0
+0 end   0  2108  4010  1103  2393  4220  1263   0

@@ -1,0 +1,4 @@
+# Use the green spawn border and an inscribed rectangle on the red
+# landing. Despite the destination name, all player spawns are here.
+0 start 0 4984 -2056 544 5408 -1848 704 350 5196 -1940 552 0 90
+0 end   0 9470 -2510 510 9810 -2240 670   0
