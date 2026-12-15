@@ -153,3 +153,76 @@ fn bounded_rules_and_presets() -> Result<()> {
     assert!(rules.set("--tick", "64").is_err());
     Ok(())
 }
+
+#[test]
+fn connected_runners_receive_finishes_and_active_board_splits() -> Result<()> {
+    use carve_db::{Sqlite, Storage, Zone, ZoneKind};
+    use carve_sim::{Bounds, Physics, Vec3, game::Pose};
+    let arena = common::arena()?;
+    let mut db = Sqlite::memory()?;
+    let map = db.map("test", 42)?;
+    let zone = |x, kind| {
+        let start = kind == ZoneKind::Start;
+        Zone {
+            kind,
+            number: u16::from(!start),
+            track: 0,
+            speed_limit: 350.,
+            spawn: start.then_some(Pose {
+                position: Vec3::Z,
+                ..Pose::default()
+            }),
+            bounds: Bounds::point(Vec3::new(x, 0., 32.)).expand(Vec3::new(1., 60., 50.)),
+        }
+    };
+    db.replace_zones(
+        map,
+        &[
+            zone(0., ZoneKind::Start),
+            zone(140., ZoneKind::Checkpoint),
+            zone(380., ZoneKind::Finish),
+        ],
+    )?;
+    let mut s = carve_server::Server::new(arena, Physics::BHOP, Box::new(db))?;
+    s.set_capacity(2)?;
+    let a = s.join("Ace", false)?;
+    let b = s.join("Bee", false)?;
+    assert!(s.join("Cee", false).is_err());
+    let input = |tick| TickInput {
+        tick,
+        input: Input {
+            view_epoch: 1,
+            cmd: UserCmd {
+                forward: 400.,
+                ..Default::default()
+            },
+        },
+        line: None,
+        missing: false,
+    };
+    for t in 1..=200 {
+        let mut batch = [None; PLAYERS];
+        batch[a] = Some(input(t));
+        assert_eq!(s.tick(&batch).errors, 0);
+    }
+    let first = s.view(a, 0).context("first")?;
+    let second = s.view(b, 0).context("other")?;
+    assert_eq!(first.hud.phase, Phase::Finished);
+    assert_eq!(second.hud.wr_ns, first.hud.pr_ns);
+    let announcement = second.notice.context("announcement")?;
+    assert!(announcement.text.contains("Ace") && announcement.text.contains("New WR"));
+    for t in 1..=90 {
+        let mut batch = [None; PLAYERS];
+        batch[b] = Some(input(t));
+        assert_eq!(s.tick(&batch).errors, 0);
+    }
+    let result = s
+        .view(b, 0)
+        .context("other")?
+        .hud
+        .comparison
+        .context("in-progress split")?;
+    assert_eq!(result.world.context("world")?.millis, 0);
+    assert!(result.personal.is_none());
+    Ok(())
+}

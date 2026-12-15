@@ -1,4 +1,143 @@
 use super::*;
+use carve_sim::game::{Comparison, Delta, Gate};
+use std::sync::Arc;
+
+#[derive(Default)]
+pub(super) struct Lines {
+    personal: Option<Arc<[Split]>>,
+    world: Option<Arc<[Split]>>,
+}
+
+impl Runner {
+    fn line(db: &dyn Storage, id: carve_db::RecordId) -> Result<Option<Arc<[Split]>>> {
+        let splits = db.splits(id)?;
+        Ok((!splits.is_empty()).then(|| Arc::from(splits)))
+    }
+
+    pub(super) fn ranks(&mut self, db: &dyn Storage) -> Result<()> {
+        let wr = db.best(self.board, None)?;
+        let pr = db.best(self.board, Some(self.id))?;
+        let world = if let Some(record) = &wr {
+            Self::line(db, record.id)?
+        } else {
+            None
+        };
+        let personal = if wr.as_ref().map(|r| r.id) == pr.as_ref().map(|r| r.id) {
+            world.clone()
+        } else if let Some(record) = &pr {
+            Self::line(db, record.id)?
+        } else {
+            None
+        };
+        self.wr_ns = wr.map(|r| r.run.elapsed_ns);
+        self.pr_ns = pr.map(|r| r.run.elapsed_ns);
+        self.lines = Lines { world, personal };
+        Ok(())
+    }
+
+    pub fn world_splits(&self) -> Option<Arc<[Split]>> {
+        self.lines.world.clone()
+    }
+    pub fn update_world(&mut self, time: u64, splits: Option<Arc<[Split]>>) {
+        self.wr_ns = Some(time);
+        self.lines.world = splits;
+    }
+}
+
+fn delta(ns: u64, speed: u32, base: u64, previous: Option<u32>) -> Delta {
+    let ms = (i128::from(ns) - i128::from(base)) / 1_000_000;
+    Delta {
+        millis: ms.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32,
+        speed: previous.map(|v| {
+            (i64::from(speed) - i64::from(v)).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        }),
+    }
+}
+
+fn compare(split: Split, lines: &Lines) -> Comparison {
+    let speed = split.speed.unwrap_or_default();
+    let against = |record: &Option<Arc<[Split]>>| {
+        let other = record
+            .as_ref()?
+            .iter()
+            .find(|other| other.kind == split.kind && other.number == split.number)?;
+        Some(delta(
+            split.elapsed_ns,
+            speed,
+            other.elapsed_ns,
+            other.speed,
+        ))
+    };
+    Comparison {
+        gate: if split.kind == ZoneKind::Stage {
+            Gate::Stage(split.number)
+        } else {
+            Gate::Checkpoint(split.number)
+        },
+        speed,
+        personal: against(&lines.personal),
+        world: against(&lines.world),
+    }
+}
+
+fn finish(r: &mut Runner, run: Run, result: Outcome) {
+    // The transaction captures the two previous records before replacement.
+    let speed = run.finish_speed.unwrap_or_default();
+    r.timer.comparison = Some(Comparison {
+        gate: Gate::Finish,
+        speed,
+        personal: result
+            .previous_personal_ns
+            .map(|t| delta(run.elapsed_ns, speed, t, result.previous_personal_speed)),
+        world: result
+            .previous_world_ns
+            .map(|t| delta(run.elapsed_ns, speed, t, result.previous_world_speed)),
+    });
+    r.wr_ns = Some(
+        result
+            .previous_world_ns
+            .map_or(run.elapsed_ns, |v| v.min(run.elapsed_ns)),
+    );
+    r.pr_ns = Some(
+        result
+            .previous_personal_ns
+            .map_or(run.elapsed_ns, |v| v.min(run.elapsed_ns)),
+    );
+    if result.saved.is_some() {
+        r.lines.personal =
+            (!r.timer.splits.is_empty()).then(|| Arc::from(r.timer.splits.as_slice()));
+        if result.world_record {
+            r.lines.world.clone_from(&r.lines.personal);
+        }
+    }
+}
+
+fn leaders(s: &mut Services<'_>, r: &mut Runner, args: &str) -> Result<()> {
+    let page = if args.is_empty() {
+        1
+    } else {
+        args.parse::<u16>().context("!top [page]")?
+    };
+    ensure!(page > 0, "page numbers start at 1");
+    let offset = usize::from(page - 1) * 4;
+    let rows = s.db().top(r.board(), offset, 4)?;
+    ensure!(!rows.is_empty(), "No times on this page");
+    let mut msg = Notice::default();
+    for (i, rec) in rows.iter().enumerate() {
+        if i != 0 {
+            msg.write_str("   ")?;
+        }
+        write!(
+            msg,
+            "#{} {} {}",
+            offset + i + 1,
+            rec.name.chars().take(14).collect::<String>(),
+            Time(rec.run.elapsed_ns)
+        )?;
+    }
+    r.notice(format_args!("{}", msg.text));
+    Ok(())
+}
 
 pub(super) struct PersonalBests;
 
@@ -78,7 +217,7 @@ impl GhostBot {
 
 impl Plugin for PersonalBests {
     fn commands(&self) -> &'static [&'static str] {
-        &["wr", "pr", "pb", "mapsleft"]
+        &["wr", "pr", "pb", "mapsleft", "top", "rank", "maptop"]
     }
     fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
         match cmd.name {
@@ -122,6 +261,24 @@ impl Plugin for PersonalBests {
                     r.notice(format_args!("No {title} on this course yet"));
                 }
             }
+            "top" | "maptop" => leaders(s, r, cmd.args)?,
+            "rank" => {
+                let board = r.board();
+                let rank = s.db().rank(board, r.id)?;
+                if let Some((place, rec)) = rank.personal {
+                    r.notice(format_args!(
+                        "Rank #{place}/{}  •  {}  •  {}",
+                        rank.total,
+                        rec.name,
+                        Time(rec.run.elapsed_ns)
+                    ));
+                } else {
+                    r.notice(format_args!(
+                        "Unranked  •  {} finishers on this board",
+                        rank.total
+                    ));
+                }
+            }
             "mapsleft" => {
                 let left = s.db().maps_left(r.id, r.player.style, cmd.args)?;
                 let names = left.preview.join(", ");
@@ -135,9 +292,10 @@ impl Plugin for PersonalBests {
         Ok(())
     }
 
-    fn on_event(&mut self, _: &mut Services<'_>, r: &mut Runner, event: Event) -> Result<()> {
+    fn on_event(&mut self, s: &mut Services<'_>, r: &mut Runner, event: Event) -> Result<()> {
         match event {
             Event::Split(split) => {
+                r.timer.comparison = Some(compare(split, &r.lines));
                 r.notice(format_args!(
                     "{:?} {}  •  {}",
                     split.kind,
@@ -154,15 +312,22 @@ impl Plugin for PersonalBests {
                     "Finish"
                 };
                 if run.board.stage == 0 {
-                    r.wr_ns = Some(
-                        result
-                            .previous_world_ns
-                            .map_or(run.elapsed_ns, |v| v.min(run.elapsed_ns)),
-                    );
-                    r.pr_ns = Some(
-                        result
-                            .previous_personal_ns
-                            .map_or(run.elapsed_ns, |v| v.min(run.elapsed_ns)),
+                    finish(r, run, result);
+                    let mut course = ArrayString::<24>::new();
+                    if run.board.track == 0 {
+                        course.push_str("Main");
+                    } else {
+                        write!(course, "Bonus {}", run.board.track)?;
+                    }
+                    s.announce(
+                        Some(r.id),
+                        format_args!(
+                            "{status}  •  {}  {}  •  {course} / {}  •  {} jumps",
+                            r.name,
+                            Time(run.elapsed_ns),
+                            run.board.style.label(),
+                            run.jumps
+                        ),
                     );
                     r.notice(format_args!(
                         "{status}  •  {}  •  {} jumps  {} strafes  {}.{:02}% sync",

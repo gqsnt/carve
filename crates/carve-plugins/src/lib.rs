@@ -181,6 +181,7 @@ pub struct Runner {
     pub editor: bool,
     pub hidden: bool,
     jumps: modes::JumpStats,
+    lines: records::Lines,
     /// Changed by explicit view/position resets. Clients discard stale look deltas.
     pub view_epoch: u32,
     pub ghosts: [Option<GhostBot>; 2],
@@ -231,6 +232,7 @@ impl Runner {
             wr_ns: self.wr_ns,
             pr_ns: self.pr_ns,
             hidden: self.hidden,
+            comparison: t.comparison,
             ..Readout::default()
         }
     }
@@ -253,6 +255,7 @@ impl Runner {
             self.ghosts = [None, None];
             self.wr_ns = None;
             self.pr_ns = None;
+            self.lines = Default::default();
             self.practice.clear();
         }
         self.layout = services.shared.epoch;
@@ -263,14 +266,6 @@ impl Runner {
         for bot in self.ghosts.iter_mut().flatten() {
             bot.started = self.clock;
         }
-        Ok(())
-    }
-
-    fn ranks(&mut self, db: &dyn Storage) -> Result<()> {
-        self.wr_ns = db.best(self.board, None)?.map(|r| r.run.elapsed_ns);
-        self.pr_ns = db
-            .best(self.board, Some(self.id))?
-            .map(|r| r.run.elapsed_ns);
         Ok(())
     }
 }
@@ -404,6 +399,7 @@ impl Host {
             editor,
             hidden: false,
             jumps: Default::default(),
+            lines: Default::default(),
             player: Player::default(),
             io: MapState::default(),
             notice: Notice::default(),

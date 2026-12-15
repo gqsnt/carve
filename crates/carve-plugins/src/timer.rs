@@ -164,6 +164,7 @@ pub(super) struct Timer {
     pub stage: u16,
     pub stages: u16,
     pub elapsed: u64,
+    pub comparison: Option<carve_sim::game::Comparison>,
     pub splits: ArrayVec<Split, MAX_ZONES>,
     main: Capture,
     section: Option<Capture>,
@@ -289,6 +290,7 @@ impl Timer {
             stage: 1,
             stages: 1,
             elapsed: 0,
+            comparison: None,
             splits: ArrayVec::new(),
             main: Capture::new(cfg, record),
             section: None,
@@ -302,6 +304,7 @@ impl Timer {
         self.section_stats = Stats::default();
         self.stage = 1;
         self.elapsed = 0;
+        self.comparison = None;
         self.splits.clear();
     }
 
@@ -552,6 +555,7 @@ impl Plugin for Timing {
         r.board.rules = s.course(r.track)?.fingerprint;
         r.wr_ns = None;
         r.pr_ns = None;
+        r.lines = Default::default();
         r.notice(format_args!(
             "Saved {kind:?} {number} on track {track}. Use !r when finished."
         ));

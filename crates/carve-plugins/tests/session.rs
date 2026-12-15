@@ -516,3 +516,91 @@ fn modules_control_commands_capture_and_mode_hooks() -> Result<()> {
     assert!(a.notice.text.contains("Lee"));
     Ok(())
 }
+
+#[test]
+fn signed_checkpoint_and_finish_deltas_and_board_commands() -> Result<()> {
+    use carve_sim::game::Gate;
+    let m = map()?;
+    let mut h = with_features(&m, carve_sim::Mode::Surf, carve_plugins::Features::ALL)?;
+    let mut first = h.join(&m, "Mira", false)?;
+    step(&mut h, &m, &mut first, 200)?;
+    let record = first.readout().comparison.context("first finish")?;
+    assert_eq!(record.gate, Gate::Finish);
+    assert_eq!(record.speed, 26000);
+    assert_eq!((record.world, record.personal), (None, None));
+    let note = h.take_announcement().context("finish announcement")?;
+    assert!(note.text.contains("Mira") && note.text.contains("New WR"));
+    assert_eq!(note.except, Some(first.id));
+    let mut second = h.join(&m, "Jon", false)?;
+    h.command(&m, &mut second, "!rank")?;
+    assert!(second.notice.text.contains("Unranked"));
+    let walk = UserCmd {
+        forward: 180.,
+        buttons: buttons::FORWARD,
+        ..Default::default()
+    };
+    for _ in 0..80 {
+        h.step(&m, &mut second, walk)?;
+    }
+    let c = second.readout().comparison.context("checkpoint")?;
+    assert_eq!(c.gate, Gate::Checkpoint(1));
+    assert_eq!(c.personal, None);
+    let world = c.world.context("wr comparison")?;
+    assert!(world.millis > 0);
+    assert_eq!(world.speed, Some(-8000));
+    for _ in 0..160 {
+        h.step(&m, &mut second, walk)?;
+    }
+    assert_eq!(second.phase(), Phase::Finished);
+    let outcome = second.readout().comparison.context("finish")?;
+    assert_eq!(outcome.gate, Gate::Finish);
+    assert_eq!(outcome.world.context("wr comparison")?.speed, Some(-8000));
+    h.command(&m, &mut second, "sm_rank")?;
+    assert!(second.notice.text.contains("#2/2"));
+    h.command(&m, &mut second, "!top")?;
+    assert!(second.notice.text.contains("#1 Mira") && second.notice.text.contains("#2 Jon"));
+    h.command(&m, &mut second, "!r")?;
+    assert!(second.readout().comparison.is_none());
+    let info = allocation_counter::measure(|| step(&mut h, &m, &mut second, 58).unwrap());
+    assert_eq!(info.count_total, 0);
+    let pace = second.readout().comparison.context("running")?;
+    assert_eq!(pace.gate, Gate::Checkpoint(1));
+    let pr = pace.personal.context("PR")?;
+    assert!(pr.millis < 0);
+    assert_eq!(pr.speed, Some(8000));
+    assert_eq!(pace.world.context("tied")?.millis, 0);
+    step(&mut h, &m, &mut second, 50)?;
+    assert_eq!(
+        second.readout().comparison.context("next stage")?.gate,
+        Gate::Stage(2)
+    );
+    step(&mut h, &m, &mut second, 100)?;
+    let finish = second.readout().comparison.context("finish")?;
+    assert_eq!(finish.world.context("WR")?.millis, 0);
+    assert!(finish.personal.context("PR")?.millis < 0);
+    assert_eq!(finish.personal.context("PR")?.speed, Some(8000));
+    h.command(&m, &mut second, "!b")?;
+    assert!(second.readout().comparison.is_none());
+    step(&mut h, &m, &mut second, 90)?;
+    assert!(
+        second
+            .readout()
+            .comparison
+            .context("bonus")?
+            .personal
+            .is_none()
+    );
+    h.command(&m, &mut second, "!r")?;
+    step(&mut h, &m, &mut second, 90)?;
+    assert_eq!(
+        second
+            .readout()
+            .comparison
+            .context("bonus")?
+            .personal
+            .context("pr")?
+            .millis,
+        0
+    );
+    Ok(())
+}

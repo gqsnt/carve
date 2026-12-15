@@ -251,13 +251,14 @@ impl Server {
                 && let Some(wr) = r.wr_ns
             {
                 let board = r.board();
+                let splits = r.world_splits();
                 for other in self
                     .slots
                     .iter_mut()
                     .flatten()
                     .filter(|v| v.runner.board() == board)
                 {
-                    other.runner.wr_ns = Some(wr);
+                    other.runner.update_world(wr, splits.clone());
                 }
             }
             self.announce();
