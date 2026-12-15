@@ -184,12 +184,22 @@ def exercise(temp, maps, game):
         address = wait_for(mixed, log, r"UDP (127\.0\.0\.1:\d+) ready")[1]
         capture("online-vote", "--connect", address, *vote, "--settle", "3.92",
                 expected=(*switched, "NetworkStats { inputs:", "invalid: 0"))
+        # Reconstruct a real sloping finish from the local collision world
+        # on each side of the handshake. No course coordinates in this test
+        # are imported into the server or written into the user's database.
+        camera = ["--zones", "--no-hud", "--no-props", "--settle", "1.2",
+                  "--camera", "-7908 13580 -260 30 190"]
+        capture("gate-local", "surf_me", *camera, expected=("actors  0 runners  1 zones",))
+        capture("gate-online", "--connect", address, *camera,
+                expected=("actors  0 runners  1 zones", "invalid: 0"))
+        if (OUT / "gate-local.png").read_bytes() != (OUT / "gate-online.png").read_bytes():
+            raise RuntimeError("The remote finish differs from the local course")
         mixed.stdin.write(b"quit\n")
         mixed.stdin.flush()
         if mixed.wait(10):
             raise RuntimeError(log.read_text()[-700:])
         text = require(log, "switched to surf_me", "invalid: 0", "send_errors: 0",
-                       "io_overflows: 0", "plugin_errors: 0", "joined: 2", "levels: 1")
+                       "io_overflows: 0", "plugin_errors: 0", "joined: 3", "levels: 1", "zone_pages: 1")
         print("auto", text.splitlines()[-1], flush=True)
 
 

@@ -37,6 +37,9 @@ const rim = array<vec2f,8>(
         let facing=max(dot(normal,normalize(camera.eye.xyz-p)),0.0);
         let edge=pow(1.0-min(1.0,facing),3.0)*side;
         c=c*light + edge*(0.66*c+0.19);
+    } else {
+        // Narrow dark rim keeps the timing lines legible on bright stone.
+        c=mix(c,c*0.085,side*(1.-smoothstep(0.0,0.68,abs(xy.y))));
     }
     return Point(camera.clip*vec4f(p,1.0),vec4f(c,tint.w));
 }

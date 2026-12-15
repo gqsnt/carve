@@ -264,7 +264,8 @@ impl Play {
             self.world.plan.sync_brushes(&self.game.arena.map, io);
         }
         self.world.prepare(gpu, camera);
-        self.actors.prepare(gpu, &self.game, camera, self.ui.zones);
+        self.actors
+            .prepare(gpu, &self.game, camera, self.size[1], self.ui.zones);
         self.ui.draws = self.world.plan.draws.len() + 1 + usize::from(self.actors.visible());
         if let Some(menu) = settings {
             self.hud.prepare_settings(gpu, menu)?;

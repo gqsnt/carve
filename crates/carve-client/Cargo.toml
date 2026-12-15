@@ -14,7 +14,7 @@ serde.workspace = true
 toml = { workspace = true, features = ["display"] }
 toml_edit = "0.25"
 bytemuck.workspace = true
-glam.workspace = true
+glam = { workspace = true, features = ["f64"] }
 png.workspace = true
 pollster.workspace = true
 wgpu.workspace = true

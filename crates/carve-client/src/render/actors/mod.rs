@@ -168,7 +168,7 @@ impl Actors {
             }
         }
     }
-    pub fn prepare(&mut self, gpu: &Gpu, game: &Game, cam: Camera, zones: bool) {
+    pub fn prepare(&mut self, gpu: &Gpu, game: &Game, cam: Camera, height: u32, zones: bool) {
         self.parts.clear();
         self.zones = 0;
         self.runners = 0;
@@ -206,12 +206,9 @@ impl Actors {
             );
         }
         if zones {
-            self.zones = self.lines.draw(
-                &game.arena.map.collision,
-                game.zones(),
-                cam.eye,
-                &mut self.parts,
-            );
+            self.zones =
+                self.lines
+                    .draw(&game.arena.map, game.zones(), cam, height, &mut self.parts);
         }
         if self.visible() {
             let bytes = cast_slice(&self.parts);
