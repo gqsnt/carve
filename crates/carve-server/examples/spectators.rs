@@ -1,0 +1,100 @@
+//! Stress one long world record with 32 independent first-person viewers.
+mod bench_support;
+use anyhow::{Context, Result, ensure};
+use bench_support::{Wire, memory};
+use carve_net::{Input, PLAYERS, TickInput};
+use carve_server::{Arena, Server};
+use carve_sim::{Physics, UserCmd};
+use std::{hint::black_box, path::Path, time::Instant};
+
+fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    ensure!(args.len() == 2, "spectators <map.bsp> <course_run.sqlite>");
+    let arena = Arena::open(Path::new(&args[0]), None)?;
+    let physics = Physics::for_map(&arena.name);
+    let mut server = Server::open(arena, physics, Path::new(&args[1]), None)?;
+    let mut links = Vec::new();
+    for i in 0..PLAYERS {
+        ensure!(server.join(&format!("viewer-{i}"), false)? == i);
+        links.push(Wire::default());
+    }
+    let before = memory()?.0;
+    let mut loads = [0u64; PLAYERS];
+    for (i, sample) in loads.iter_mut().enumerate() {
+        let start = Instant::now();
+        server.command(i, "!spec")?;
+        *sample = start.elapsed().as_nanos() as u64;
+        server.command(i, &format!("!seek {i}"))?;
+    }
+    println!(
+        "load-first-us={:.3} all-us={:.3} pre-kib={before} loaded-kib={}",
+        loads[0] as f64 / 1000.,
+        loads.iter().sum::<u64>() as f64 / 1000.,
+        memory()?.0
+    );
+    // Each viewer starts exactly one second apart. No inputs or reads are
+    // synchronized across viewers beyond the common server tick.
+    let mut batch = [None; PLAYERS];
+    let mut samples = Vec::with_capacity(12000);
+    let mut bytes = 0;
+    let dt = physics.rate.interval().as_nanos() as u64;
+    ensure!(
+        dt == 10_000_000,
+        "use a 100t bhop replay of at least 162 seconds"
+    );
+    // Prime the two commands held by the input delay before the first
+    // authoritative step. All 13,000 measured and warm-up steps must run.
+    for seq in 1..=13002u32 {
+        for (i, link) in links.iter_mut().enumerate() {
+            link.prepare(TickInput {
+                tick: seq,
+                input: Input {
+                    view_epoch: server.session(i).context("viewer")?.runner.view_epoch,
+                    cmd: UserCmd::default(),
+                },
+                line: None,
+                missing: false,
+            })?;
+        }
+        let start = Instant::now();
+        for (slot, link) in batch.iter_mut().zip(&mut links) {
+            *slot = link.read()?;
+        }
+        if seq <= 2 {
+            ensure!(batch.iter().all(Option::is_none));
+            continue;
+        }
+        let tick = seq - 2;
+        let stats = server.tick(black_box(&batch));
+        for (i, link) in links.iter_mut().enumerate() {
+            bytes += link.send(&server, i)?;
+        }
+        let ns = start.elapsed().as_nanos() as u64;
+        ensure!(
+            stats.players as usize == PLAYERS && stats.gaps + stats.errors + stats.overflows == 0
+        );
+        if tick > 1000 {
+            samples.push(ns);
+        }
+        for i in 0..PLAYERS {
+            let r = &server.session(i).context("lost viewer")?.runner;
+            let hud = r.readout();
+            ensure!(
+                r.watching() && hud.elapsed_ns == dt * u64::from(tick) + i as u64 * 1_000_000_000,
+                "viewer {i}, tick {tick}"
+            );
+        }
+    }
+    samples.sort_unstable();
+    let us = |pct: usize| samples[samples.len() * pct / 100 - 1] as f64 / 1000.;
+    let (rss, hwm) = memory()?;
+    println!(
+        "{} 100t {PLAYERS} viewers wire 12000 ticks p50={:.3} p95={:.3} p99={:.3} us rss={rss} KiB hwm={hwm} KiB {bytes} B across 13000 ticks",
+        server.arena.name,
+        us(50),
+        us(95),
+        us(99)
+    );
+    black_box((&links, &server));
+    Ok(())
+}

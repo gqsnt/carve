@@ -152,3 +152,23 @@ On the i5-13600K the two processes agreed exactly on 2,040,000/2,040,000 seeded 
 Each scene gets 10,000 trials per combination of 15, 10 and 7.8125 ms ticks, padded and crossing traces, and applicable jump profiles. The original suite uses 72/54 hulls, the SDK optimized jump and a second run with a supplied surface multiplier. It includes flat acceleration, oblique ramp, step, free air, low ceiling, corner, water, ladder and noclip. The headless C++ executable runs 41 staged `hl2sdk-css` movement definitions including PlayerMove, two vector math definitions and its own analytic trace world. The Rust executable receives reference results only after generating the inputs. The build uses g++ 15.2, -O2, contraction disabled and no fast math. No extracted code or executable ships with the engine.
 
 The extra executable uses 62/45 hulls and 64/47 views supplied from the clips, four original Momentum duck overrides and its view scale and jump factor at a299840b. That factor is calculated in the reference process. The test disables autohop, takeoff adjustment and ramp recovery, checks getting up separately from jumping, and uses the low ceiling for clearance. In the first extra run all nine fixtures use shared ClipVelocity on both sides. Running the live slide rule instead changed 68,284 of those 540,000 final states, including 11,512 across the seven non-ramp/non-corner fixtures. The live clips show a 1/32 unit/s outward component. The final seven-scene experiment sets the outgoing axial component directly in the C++ adapter after the SDK call. It exercises the regular Rust response without independently establishing that constant. The live surf recording tests the oblique response. This is a reference for the covered mechanics, with no claim that the public SDK includes the proprietary CS:S game DLL.
+
+### Concurrent first-person playback
+
+Three fresh release processes per map on the i5-13600K. Use the two databases from the course drives above. Each run joins 32 viewers to one WR at 100 Hz, seeks them one second apart, primes two packets, warms for 1,000 ticks and measures 12,000. The inner loop includes input decode, server and plugins, per-viewer snapshot encoding and no socket calls. It checks every camera clock on all 416,000 player steps. There are no visible remote runners to broadcast in this workload.
+
+```bash
+cargo build --locked --release -p carve-server --example spectators
+for repeat in 1 2 3
+do
+  target/release/examples/spectators "$MAPS/bhop_lego2.bsp" "$run_dir/wr.sqlite"
+  target/release/examples/spectators "$MAPS/bhop_eazy_v2.bsp" "$course_db"
+done
+```
+
+| Map | Sum of 32 !spec calls, ms | p50 / p95 / p99 µs per tick | RSS KiB | Max HWM KiB |
+| --- | ---: | --- | ---: | ---: |
+| bhop_lego2 | 1.708 | 8.282 / 8.450 / 11.275 | 9,472 | 10,032 |
+| bhop_eazy_v2 | 1.013 | 8.673 / 8.862 / 11.316 | 8,236 | 8,324 |
+
+Column medians except the maximum process high water mark. With a private recording per viewer, median RSS was 19,220 KiB for bhop_lego2 and 10,836 KiB for bhop_eazy_v2. Loading took 26.674 and 8.289 ms respectively. Sharing preserved the exact encoded byte totals of 28,861,792 and 28,866,276. These figures apply to viewers of one recording. Different personal records require their own payloads.

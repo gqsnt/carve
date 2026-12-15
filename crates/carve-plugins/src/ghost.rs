@@ -3,11 +3,12 @@
 //! long air arcs cheap. A discontinuity resets the predictor.
 use anyhow::{Context, Result, ensure};
 use arrayvec::ArrayVec;
-use carve_db::MAX_REPLAY;
+use carve_db::{MAX_REPLAY, RecordId};
 use carve_sim::{
     Player, TickRate, Vec3, buttons,
     game::{Map, MapState},
 };
+use std::sync::{Arc, Weak};
 
 // CGH2 reserves two bits unused by Source movement buttons. They prefix
 // optional absolute camera height and BSP brush edits after the motion data.
@@ -375,13 +376,50 @@ impl Cursor {
 
 /// Validate the entire stream at load. Keep a sparse index for scrubbing
 /// and a cursor for constant-time sequential playback.
-pub struct Ghost {
+struct Tape {
     rate: TickRate,
     count: u32,
     data: Vec<u8>,
     keys: Vec<Cursor>,
+}
+
+/// Session-local decoder. Seeking never changes any other viewer's cursor.
+pub struct Ghost {
+    tape: Arc<Tape>,
     cursor: Cursor,
     last: Frame,
+}
+
+/// A record ID refers to one immutable submission for a map. The last
+/// viewer dropping its reader releases the payload and index immediately.
+#[derive(Default)]
+pub(super) struct Pool(Vec<(RecordId, Weak<Tape>)>);
+
+impl Pool {
+    pub(super) fn acquire(
+        &mut self,
+        id: RecordId,
+        map: &Map,
+        bytes: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<Ghost> {
+        self.0.retain(|(_, tape)| tape.strong_count() != 0);
+        if let Some(tape) = self
+            .0
+            .iter()
+            .find(|(key, _)| *key == id)
+            .and_then(|(_, tape)| tape.upgrade())
+        {
+            let cursor = *tape.keys.first().context("missing initial ghost key")?;
+            return Ok(Ghost {
+                tape,
+                cursor,
+                last: Frame::default(),
+            });
+        }
+        let ghost = Ghost::validate(bytes()?, Some(map))?;
+        self.0.push((id, Arc::downgrade(&ghost.tape)));
+        Ok(ghost)
+    }
 }
 
 impl Ghost {
@@ -389,7 +427,7 @@ impl Ghost {
         Self::validate(data, None)
     }
 
-    pub(super) fn validate(data: Vec<u8>, map: Option<&Map>) -> Result<Self> {
+    fn validate(data: Vec<u8>, map: Option<&Map>) -> Result<Self> {
         ensure!(
             (HEADER + 5..=MAX_REPLAY).contains(&data.len()),
             "invalid ghost length"
@@ -442,33 +480,35 @@ impl Ghost {
         }
         ensure!(scan.pos == end, "trailing ghost data");
         Ok(Self {
-            rate,
-            count,
-            data,
-            keys,
+            tape: Arc::new(Tape {
+                rate,
+                count,
+                data,
+                keys,
+            }),
             cursor,
             last: Frame::default(),
         })
     }
 
     pub fn rate(&self) -> TickRate {
-        self.rate
+        self.tape.rate
     }
     pub fn frames(&self) -> u32 {
-        self.count
+        self.tape.count
     }
     pub fn frame(&mut self, tick: u32) -> Option<Frame> {
-        if tick >= self.count {
+        if tick >= self.tape.count {
             return None;
         }
         if self.cursor.tick == tick + 1 {
             return Some(self.last);
         }
         if self.cursor.tick > tick || tick - self.cursor.tick >= KEY_INTERVAL as u32 {
-            self.cursor = *self.keys.get(tick as usize / KEY_INTERVAL)?;
+            self.cursor = *self.tape.keys.get(tick as usize / KEY_INTERVAL)?;
         }
         while self.cursor.tick <= tick {
-            self.last = self.cursor.next(&self.data)?;
+            self.last = self.cursor.next(&self.tape.data)?;
         }
         Some(self.last)
     }
@@ -492,7 +532,7 @@ impl Ghost {
             } else {
                 let mut offset = next as usize;
                 let changes =
-                    read_brushes(&self.data, &mut offset).context("invalid brush list")?;
+                    read_brushes(&self.tape.data, &mut offset).context("invalid brush list")?;
                 map.replay_brushes(io, &changes)?;
             }
             *previous = next;
@@ -618,6 +658,45 @@ mod tests {
         );
         assert!(map.replay_brushes(&mut io, &[(u32::MAX, true)]).is_err());
         assert!(map.brush_changes(&io).next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_viewers_share_validation_but_not_cursors() -> Result<()> {
+        use carve_bsp::{
+            Entities,
+            collision::{CollisionBuilder, Level},
+        };
+        let map = Map::compile(Level {
+            collision: CollisionBuilder::default().finish(),
+            entities: Entities::parse(br#"{ "classname" "worldspawn" }"#.to_vec())?,
+            models: vec![],
+        })?;
+        let mut r = Recorder::new(TickRate::Hundred);
+        for i in 0..400 {
+            assert!(r.push(frame(i)));
+        }
+        let data = r.seal().context("missing replay")?;
+        let mut pool = Pool::default();
+        let mut a = pool.acquire(RecordId(1), &map, || Ok(data.to_vec()))?;
+        assert!(a.frame(234).is_some());
+        let mut b = pool.acquire(RecordId(1), &map, || anyhow::bail!("second read"))?;
+        assert!(Arc::ptr_eq(&a.tape, &b.tape));
+        let first = b.frame(0);
+        assert!(first.is_some() && first != a.frame(234));
+        assert_eq!(a.frame(0), first);
+        let c = pool.acquire(RecordId(2), &map, || Ok(data.to_vec()))?;
+        assert!(!Arc::ptr_eq(&a.tape, &c.tape));
+        let weak = Arc::downgrade(&a.tape);
+        drop(a);
+        assert!(weak.upgrade().is_some());
+        drop(b);
+        assert!(weak.upgrade().is_none());
+        assert!(
+            pool.acquire(RecordId(1), &map, || anyhow::bail!("record removed"))
+                .is_err()
+        );
+        assert_eq!(pool.0.len(), 1);
         Ok(())
     }
 

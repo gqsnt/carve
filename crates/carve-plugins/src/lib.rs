@@ -93,7 +93,7 @@ pub fn runner_commands(mode: Option<Mode>, f: Features) -> impl Iterator<Item = 
         (true, mapvote::Maps.commands()),
         (f.mapvote, mapvote::Vote::default().commands()),
         (f.zones, records::PersonalBests.commands()),
-        (f.replays, replays::Replays.commands()),
+        (f.replays, replays::Replays::default().commands()),
         (f.practice, practice::PracticeCommands.commands()),
     ]
     .into_iter()
@@ -484,7 +484,7 @@ impl Host {
             host.register(records::PersonalBests)?;
         }
         if features.replays {
-            host.register(replays::Replays)?;
+            host.register(replays::Replays::default())?;
         }
         if features.practice {
             host.register(practice::PracticeCommands)?;
