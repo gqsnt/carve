@@ -131,6 +131,13 @@ impl Game {
             Link::Local(_) => [None; PLAYERS],
         }
     }
+    pub fn scores(&self) -> Option<&carve_net::Scoreboard> {
+        match &self.link {
+            Link::Local(_) => None,
+            Link::Remote(r) => r.scores(),
+        }
+    }
+
     pub fn network(&self) -> Option<(NetworkStats, Duration)> {
         match &self.link {
             Link::Local(_) => None,
@@ -206,6 +213,9 @@ impl Game {
     fn poll(&mut self) -> Result<()> {
         if let Link::Remote(r) = &mut self.link {
             let adjust = r.poll(&self.arena.map)?;
+            if self.controls.scores && r.change.is_none() {
+                r.request_scores()?;
+            }
             let previous = self.view;
             self.view = r.view();
             self.interval = self.physics.rate.interval().mul_f64(r.client.pacing());

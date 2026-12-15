@@ -332,18 +332,12 @@ impl Dedicated {
             slots: std::array::from_fn(|i| {
                 let p = self.peers[i].as_ref()?;
                 let r = &self.server.session(i)?.runner;
-                let hud = r.readout();
-                Some(carve_net::Standing {
-                    name: p.invite.hello.name,
-                    style: r.player.style,
-                    phase: hud.phase,
-                    spectating: hud.watching.is_some(),
-                    track: hud.track,
-                    stage: hud.stage,
-                    single_stage: hud.single_stage,
-                    elapsed_ms: (hud.elapsed_ns / 1_000_000).min(u64::from(u32::MAX)) as u32,
-                    ping_ms: p.ping_ms,
-                })
+                Some(carve_net::Standing::from_hud(
+                    p.invite.hello.name,
+                    r.player.style,
+                    r.readout(),
+                    p.ping_ms,
+                ))
             }),
         };
         table.send(token, |packet| {

@@ -132,7 +132,7 @@ def exercise(temp, maps, game):
         connect = ["--connect", servers["bhop"][2]]
         pilot, pilot_log = spawn("pilot", [
             *command, "--no-config", *connect, "--name", "Taylor", "--drive",
-            "--settle", "6", "--command", "!ssj", "--render", OUT / "pilot.png"])
+            "--settle", "9", "--command", "!ssj", "--render", OUT / "pilot.png"])
         wait_for(pilot, pilot_log, r"ready [\d.]+ ms")
         capture("favorites", "--panel", "favorites", config=profile,
                 expected=("2 favorites  2 replies", "Carve • Surf  surf_me  surf 66.666 Hz  0/32",
@@ -145,6 +145,9 @@ def exercise(temp, maps, game):
                     "--command", action, "--command", "say Local UDP play",
                     "--settle", ".9", "--camera", "3810 -10080 192 22 107",
                     expected=(f"actors  {n} runners", "Lee  ›  Local UDP play", "invalid: 0"))
+        capture("scores", *connect, "--name", "runner", "--panel", "scores",
+                "--drive", "--settle", "1.21",
+                expected=("scoreboard  2 players  2 pings", "invalid: 0"))
         capture("online-bot", *connect, "--name", "Jules", "--command", "!replay",
                 "--settle", ".38", expected=("watching: Some(Watching { world: true",))
         if pilot.wait(15):
@@ -156,7 +159,7 @@ def exercise(temp, maps, game):
             if service.wait(10):
                 raise RuntimeError(log.read_text()[-700:])
             text = require(log, "invalid: 0", "send_errors: 0", "io_overflows: 0",
-                           "plugin_errors: 0", "joined: " + ("0" if mode == "surf" else "4"))
+                           "plugin_errors: 0", "joined: " + ("0" if mode == "surf" else "5"))
             if mode == "surf":
                 require(log, "ticks: 0", "queries: 1")
             print(mode, text.splitlines()[-1], flush=True)

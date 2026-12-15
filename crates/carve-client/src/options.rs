@@ -57,7 +57,7 @@ pub const USAGE: &str = "carve-client [map.bsp] [options]   (no map opens the ma
   --render FILE.png  render one offscreen view, no window
   --camera 'X Y Z PITCH YAW'  override the offscreen eye
   --settle SECONDS   advance the local simulation before capture, default 0.75
-  --panel NAME       play, chat, menu, console, home, maps, favorites, connect, settings or binds
+  --panel NAME       play, chat, menu, console, scores, home, maps, favorites, connect, settings or binds
   --benchmark N      time N offscreen frames after a warmup
   --drive            hold forward and jump during an offscreen run
   --jump-after SEC   jump after this much ground time in --drive, default 0.32";
@@ -116,6 +116,7 @@ pub struct Options {
     pub camera: Option<[f32; 5]>,
     pub settle: f32,
     pub panel: Panel,
+    pub scores: bool,
     pub benchmark: usize,
     pub drive: bool,
     pub jump_after: f32,
@@ -233,6 +234,7 @@ impl Options {
             camera: None,
             settle: 0.75,
             panel: Panel::Play,
+            scores: false,
             page: Page::Home,
             benchmark: 0,
             drive: false,
@@ -328,7 +330,10 @@ impl Options {
                             ensure!((1..=1_000_000).contains(&o.benchmark), "frame count");
                         }
                         "--panel" => {
-                            o.panel = match text()? {
+                            let name = text()?;
+                            o.scores = name == "scores";
+                            o.panel = match name {
+                                "scores" => Panel::Play,
                                 "play" => Panel::Play,
                                 "menu" => Panel::Menu,
                                 "chat" => Panel::Chat,
@@ -396,7 +401,8 @@ impl Options {
             "use a .png output file"
         );
         ensure!(
-            o.offscreen() || (!o.drive && o.camera.is_none() && o.panel == Panel::Play),
+            o.offscreen()
+                || (!o.drive && !o.scores && o.camera.is_none() && o.panel == Panel::Play),
             "camera, drive and panel require --render or --benchmark"
         );
         ensure!(
@@ -404,7 +410,7 @@ impl Options {
             "lobby panels cannot open a map"
         );
         ensure!(
-            !o.in_lobby() || (o.camera.is_none() && !o.drive && o.benchmark == 0),
+            !o.in_lobby() || (o.camera.is_none() && !o.drive && !o.scores && o.benchmark == 0),
             "a gameplay capture needs a map or server"
         );
         if let Some(address) = o.connect {

@@ -20,6 +20,27 @@ pub struct Standing {
     pub ping_ms: Option<u16>,
 }
 
+impl Standing {
+    pub fn from_hud(
+        name: Name,
+        style: Style,
+        hud: carve_sim::game::Readout,
+        ping_ms: Option<u16>,
+    ) -> Self {
+        Self {
+            name,
+            style,
+            ping_ms,
+            phase: hud.phase,
+            spectating: hud.watching.is_some(),
+            track: hud.track,
+            stage: hud.stage,
+            single_stage: hud.single_stage,
+            elapsed_ms: (hud.elapsed_ns / 1_000_000).min(u64::from(u32::MAX)) as u32,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Scoreboard {
     pub tick: u32,

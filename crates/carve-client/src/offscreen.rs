@@ -65,6 +65,7 @@ pub fn run(o: &Options) -> Result<()> {
     gpu.drain()?;
     println!("ready {:.3} ms", start.elapsed().as_secs_f64() * 1000.);
     let online = o.connect.is_some();
+    play.game.controls.scores = o.scores;
     let mut wall = Instant::now();
     let mut advance = |play: &mut Play, dt: Duration| -> Result<()> {
         if online {
@@ -101,6 +102,21 @@ pub fn run(o: &Options) -> Result<()> {
         }
         advance(&mut play, step)?;
         play.actors.sample(&play.game);
+    }
+    if o.scores
+        && let Some(board) = play.game.scores()
+    {
+        let n = board.slots.iter().flatten().count();
+        let pings = board
+            .slots
+            .iter()
+            .flatten()
+            .filter(|s| s.ping_ms.is_some())
+            .count();
+        println!(
+            "scoreboard  {n} players  {pings} pings  tick {}",
+            board.tick
+        );
     }
     play.frame(&gpu, &target.color, &target.depth)?;
     gpu.drain()?;

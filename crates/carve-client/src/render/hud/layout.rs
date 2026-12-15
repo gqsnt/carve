@@ -30,6 +30,8 @@ macro_rules! label {
     }};
 }
 
+mod scoreboard;
+
 impl Canvas<'_> {
     fn plate(&mut self, rect: [f32; 4]) {
         let [x, y, w, h] = rect;
@@ -449,6 +451,14 @@ impl Canvas<'_> {
             }
             return;
         }
+        if g.controls.scores && ui.panel == Panel::Play {
+            if let Some(server) = g.server_info() {
+                self.standings(g, server);
+            } else {
+                self.scores(g);
+            }
+            return;
+        }
         if ui.hud {
             if w >= 890. {
                 self.heading(g);
@@ -460,9 +470,7 @@ impl Canvas<'_> {
             }
             if ui.panel == Panel::Play {
                 self.message(ui);
-                if g.controls.scores {
-                    self.scores(g);
-                } else if ui.crosshair {
+                if ui.crosshair {
                     self.crosshair();
                 }
             }
