@@ -86,7 +86,7 @@ fn deltas_match_the_displayed_times_in_both_directions() {
     assert_eq!(delta(u64::MAX, 0, 0, None).millis, i32::MAX);
 }
 
-fn compare(split: Split, lines: &Lines) -> Comparison {
+pub(super) fn compare(split: Split, lines: &Lines) -> Comparison {
     let speed = split.speed.unwrap_or_default();
     let against = |record: &Option<Arc<[Split]>>| {
         let other = record

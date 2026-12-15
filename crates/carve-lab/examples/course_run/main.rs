@@ -168,6 +168,13 @@ fn verify(
     for i in 1..frames {
         host.step(map, &mut runner, UserCmd::default())?;
         let f = ghost.frame(i).context("missing watch frame")?;
+        let completed = splits.iter().filter(|s| s.tick <= i).count();
+        let latest = completed.checked_sub(1).map_or(0, |j| splits[j].elapsed_ns);
+        let hud = runner.readout();
+        ensure!(
+            hud.stage == completed as u16 + 1 && hud.split_ns == latest,
+            "watch stage at {i}"
+        );
         ensure!(
             runner.player == frozen
                 && runner
@@ -178,6 +185,7 @@ fn verify(
             "watch at {i}"
         );
     }
+    ensure!(runner.readout().elapsed_ns == total, "watch final time");
     host.command(map, &mut runner, "!spec off")?;
     ensure!(!runner.watching() && runner.phase() == Phase::Ready);
     println!("first-person WR playback and restart PASS");

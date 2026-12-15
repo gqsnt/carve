@@ -996,3 +996,53 @@ fn paired_named_bonuses_and_numbered_exits_share_one_board() -> Result<()> {
     assert_eq!(r.track(), 1);
     Ok(())
 }
+
+#[test]
+fn spectating_uses_recorded_splits_and_seeks_without_advancing_live_state() -> Result<()> {
+    let m = map()?;
+    let mut h = host(&m)?;
+    let mut r = h.join(&m, "Lune", false)?;
+    assert!(h.command(&m, &mut r, "!seek 1").is_err());
+    step(&mut h, &m, &mut r, 250)?;
+    let best = h
+        .storage()
+        .best(r.board(), None)?
+        .context("missing record")?;
+    let splits = h.storage().splits(best.id)?;
+    assert_eq!(splits.len(), 2);
+    assert_eq!(r.readout().stage, 2);
+    h.command(&m, &mut r, "!spec")?;
+    let player = r.player;
+    let io = r.io.clone();
+    assert_eq!((r.readout().stage, r.readout().elapsed_ns), (1, 0));
+    let before = r.view_epoch;
+    for args in ["NaN", "-inf", "1e200", "bad"] {
+        assert!(h.command(&m, &mut r, &format!("!seek {args}")).is_err());
+    }
+    assert_eq!(before, r.view_epoch);
+    h.command(&m, &mut r, "sm_seek 1.15")?;
+    assert_eq!(r.readout().stage, 2);
+    assert_ne!(before, r.view_epoch);
+    assert_eq!(r.readout().split_ns, splits[1].elapsed_ns);
+    let cmp = r.readout().comparison.context("stage delta")?;
+    assert_eq!(cmp.personal.context("PR")?.millis, 0);
+    h.command(&m, &mut r, "!seek -0.5")?;
+    assert_eq!(
+        (r.readout().stage, r.readout().elapsed_ns),
+        (1, 650_000_000)
+    );
+    assert_eq!(r.readout().split_ns, splits[0].elapsed_ns);
+    h.command(&m, &mut r, "!seek +0.5")?;
+    assert_eq!(
+        (r.readout().stage, r.readout().elapsed_ns),
+        (2, 1_150_000_000)
+    );
+    h.command(&m, &mut r, "!seek end")?;
+    assert_eq!(r.readout().elapsed_ns, best.run.elapsed_ns);
+    step(&mut h, &m, &mut r, 100)?;
+    assert_eq!((r.readout().stage, r.readout().elapsed_ns), (1, 0));
+    assert_eq!(r.readout().split_ns, 0);
+    assert!(r.readout().comparison.is_none());
+    assert_eq!((r.player, &r.io), (player, &io));
+    Ok(())
+}

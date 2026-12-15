@@ -181,6 +181,8 @@ pub struct Host {
 pub struct GhostBot {
     pub record: Record,
     replay: Ghost,
+    // Keep this replay's original split line even if a faster WR arrives.
+    timeline: Box<[(u16, Split)]>,
     pub pose: Frame,
     pub world: bool,
     /// Persists across snapshots so loss of the exact teleport frame
@@ -291,18 +293,21 @@ impl Runner {
             .watching
             .and_then(|slot| self.ghosts.get(slot)?.as_ref());
         let t = &self.timer;
+        let progress = bot.and_then(GhostBot::progress);
         let (selection, saved) = self.practice.counts();
         Readout {
             phase: t.main.phase,
             track: self.track,
-            stage: t.stage,
+            stage: bot.map_or(t.stage, |b| {
+                progress.map_or(b.record.run.board.stage.max(1), |p| p.0)
+            }),
             single_stage: self.board.stage > 0,
             stages: t.stages,
-            elapsed_ns: bot.map_or(t.main.elapsed, |b| {
-                let run = b.record.run;
-                (u64::from(b.cursor) * run.rate.interval().as_nanos() as u64).min(run.elapsed_ns)
-            }),
-            split_ns: t.main.splits.last().map_or(0, |s| s.elapsed_ns),
+            elapsed_ns: bot.map_or(t.main.elapsed, GhostBot::elapsed),
+            split_ns: progress
+                .map(|p| &p.1)
+                .or_else(|| t.main.splits.last())
+                .map_or(0, |s| s.elapsed_ns),
             jumps: t.main.stats.jumps,
             strafes: t.main.stats.strafes,
             sync: t.main.stats.sync(),
@@ -311,7 +316,9 @@ impl Runner {
             wr_ns: self.wr_ns,
             pr_ns: self.pr_ns,
             hidden: self.hidden,
-            comparison: t.comparison,
+            comparison: progress
+                .map(|p| records::compare(p.1, &self.lines))
+                .or(t.comparison),
             watching: bot.map(|b| carve_sim::game::Watching {
                 world: b.world,
                 speed: b.speed,
@@ -633,7 +640,11 @@ impl Host {
                 } else {
                     ""
                 },
-                if f.replays { " !spec !bot !ghost" } else { "" },
+                if f.replays {
+                    " !spec !bot !ghost !seek"
+                } else {
+                    ""
+                },
                 if f.mapvote { " !rtv !nominate" } else { "" }
             ));
             return Ok(());

@@ -18,6 +18,27 @@ fn load(s: &mut Services<'_>, r: &Runner, world: bool) -> Result<GhostBot> {
             && record.run.ticks.checked_add(1) == Some(replay.frames()),
         "ghost metadata mismatch"
     );
+    let splits = s.db().splits(record.id)?;
+    let mut stage = record.run.board.stage.max(1);
+    let mut timeline = Vec::with_capacity(splits.len());
+    let mut last = (0, 0);
+    for split in splits {
+        ensure!(
+            matches!(split.kind, ZoneKind::Stage | ZoneKind::Checkpoint)
+                && (last.0..=record.run.ticks).contains(&split.tick)
+                && (last.1..=record.run.elapsed_ns).contains(&split.elapsed_ns),
+            "invalid replay splits"
+        );
+        if split.kind == ZoneKind::Stage {
+            ensure!(
+                record.run.board.stage == 0 && stage < r.timer.stages,
+                "invalid replay stage"
+            );
+            stage += 1;
+        }
+        last = (split.tick, split.elapsed_ns);
+        timeline.push((stage, split));
+    }
     let pose = replay.frame(0).context("empty ghost")?;
     let started = if r.timer.main.phase == Phase::Running {
         r.clock
@@ -28,6 +49,7 @@ fn load(s: &mut Services<'_>, r: &Runner, world: bool) -> Result<GhostBot> {
     Ok(GhostBot {
         record,
         replay,
+        timeline: timeline.into_boxed_slice(),
         pose,
         world,
         cursor: 0,
@@ -38,6 +60,51 @@ fn load(s: &mut Services<'_>, r: &Runner, world: bool) -> Result<GhostBot> {
 }
 
 impl GhostBot {
+    pub(super) fn progress(&self) -> Option<&(u16, Split)> {
+        let n = self
+            .timeline
+            .partition_point(|(_, s)| s.tick <= self.cursor);
+        self.timeline[..n].last()
+    }
+
+    pub(super) fn elapsed(&self) -> u64 {
+        let run = self.record.run;
+        if self.cursor == run.ticks {
+            return run.elapsed_ns;
+        }
+        (u64::from(self.cursor) * run.rate.interval().as_nanos() as u64).min(run.elapsed_ns)
+    }
+
+    fn seek(&mut self, clock: u64, args: &str) -> Result<()> {
+        let last = self.record.run.ticks;
+        let next = match args {
+            "start" => 0,
+            "end" => last,
+            _ => {
+                let value = args
+                    .parse::<f64>()
+                    .context("!seek seconds, +10, -5, start or end")?;
+                ensure!(
+                    value.is_finite() && value.abs() <= 86400.,
+                    "invalid replay time"
+                );
+                let offset = (value / f64::from(self.replay.rate().dt())).round() as i64;
+                let origin = if args.starts_with(['+', '-']) {
+                    i64::from(self.cursor)
+                } else {
+                    0
+                };
+                (origin + offset).clamp(0, i64::from(last)) as u32
+            }
+        };
+        self.pose = self.replay.frame(next).context("invalid ghost frame")?;
+        self.started = clock.wrapping_sub(u64::from(next));
+        self.cursor = next;
+        self.cut = self.cut.wrapping_add(1);
+        self.speed = 0;
+        Ok(())
+    }
+
     fn advance(&mut self, clock: u64, phase: Phase) -> Result<()> {
         let last = u64::from(self.replay.frames() - 1);
         let mut tick = clock.wrapping_sub(self.started);
@@ -67,9 +134,20 @@ impl GhostBot {
 pub(super) struct Replays;
 impl Plugin for Replays {
     fn commands(&self) -> &'static [&'static str] {
-        &["ghost", "bot", "replay", "spec", "spectate"]
+        &["ghost", "bot", "replay", "spec", "spectate", "seek"]
     }
     fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
+        if cmd.name == "seek" {
+            let bot = r
+                .watching
+                .and_then(|i| r.ghosts.get_mut(i)?.as_mut())
+                .context("Watch a replay with !spec first")?;
+            bot.seek(r.clock, cmd.args)?;
+            let time = Time(bot.elapsed());
+            r.view_epoch = r.view_epoch.wrapping_add(1);
+            r.notice(format_args!("Replay  •  {time}"));
+            return Ok(());
+        }
         let watching = cmd.name != "ghost";
         let toggle = matches!(cmd.name, "spec" | "spectate") && cmd.args.is_empty() && r.watching();
         if toggle || matches!(cmd.args, "off" | "none" | "stop") {
