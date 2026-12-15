@@ -85,6 +85,9 @@ impl Game {
         }
     }
     pub fn peers(&self) -> [Option<Avatar>; PLAYERS] {
+        if self.view.hud.hidden {
+            return [None; PLAYERS];
+        }
         match &self.link {
             Link::Remote(r) => r.peers(),
             Link::Local(_) => [None; PLAYERS],

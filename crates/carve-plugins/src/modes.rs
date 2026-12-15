@@ -1,0 +1,196 @@
+//! Mode-specific commands. The simulator owns shared map physics so a
+//! predicted command observes the same timed blocks as an authoritative one.
+use super::*;
+use carve_sim::Style;
+
+pub(super) struct Navigation;
+impl Plugin for Navigation {
+    fn commands(&self) -> &'static [&'static str] {
+        &["r", "restart", "m", "main", "b", "bonus", "style", "styles"]
+    }
+    fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
+        match cmd.name {
+            "r" | "restart" | "m" | "main" | "b" | "bonus" => {
+                let track = match cmd.name {
+                    "m" | "main" => 0,
+                    "b" | "bonus" if cmd.args.is_empty() => s
+                        .courses()
+                        .tracks
+                        .iter()
+                        .find(|t| {
+                            t.track > 0
+                                && t.zones.iter().any(|z| z.kind == carve_db::ZoneKind::Start)
+                        })
+                        .map(|t| t.track)
+                        .context("no bonus start defined")?,
+                    "b" | "bonus" => cmd.args.parse::<u16>().context("!b [number]")?,
+                    _ => r.track,
+                };
+                let previous = r.board;
+                r.restart(s, track)?;
+                // Results update the active board. Re-query only when
+                // changing boards, or on an explicit record lookup.
+                if previous != r.board {
+                    r.ranks(s.db())?;
+                }
+                let style = r.player.style.label();
+                if track == 0 {
+                    r.notice(format_args!("Main • {style}"));
+                } else {
+                    r.notice(format_args!("Bonus {track} • {style}"));
+                }
+            }
+            "style" | "styles" => {
+                if cmd.args.is_empty() {
+                    r.notice(format_args!(
+                        "!style normal / scroll / sw / hsw / w-only / low-grav"
+                    ));
+                } else {
+                    r.player.style = Style::parse(&cmd.args.to_ascii_lowercase())
+                        .context("unknown style, use !styles")?;
+                    r.restart(s, r.track)?;
+                    r.ranks(s.db())?;
+                    let style = r.player.style.label();
+                    r.notice(format_args!("Style {style} • run reset"));
+                }
+            }
+            _ => bail!("unknown course command"),
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Surf;
+impl Plugin for Surf {
+    fn commands(&self) -> &'static [&'static str] {
+        &["wrs", "wrb"]
+    }
+    fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
+        ensure!(s.setup().features.zones, "Timing disabled");
+        let (board, kind, n) = if cmd.name == "wrs" {
+            let n = if cmd.args.is_empty() {
+                r.timer.stage
+            } else {
+                cmd.args.parse()?
+            };
+            ensure!(
+                r.timer.stages > 1 && (1..=r.timer.stages).contains(&n),
+                "No such stage"
+            );
+            (
+                Board {
+                    stage: n,
+                    ..r.board
+                },
+                "Stage",
+                n,
+            )
+        } else {
+            let n = if cmd.args.is_empty() {
+                r.track.max(1)
+            } else {
+                cmd.args.parse()?
+            };
+            ensure!(n > 0, "Use !wr for main");
+            let t = s.course(n)?;
+            (
+                Board {
+                    track: n,
+                    rules: t.fingerprint,
+                    ..r.board
+                },
+                "Bonus",
+                n,
+            )
+        };
+        if let Some(record) = s.db().best(board, None)? {
+            r.notice(format_args!(
+                "{kind} {n} WR  •  {}  •  {}",
+                Time(record.run.elapsed_ns),
+                record.name
+            ));
+        } else {
+            r.notice(format_args!("{kind} {n}  •  No WR yet"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct JumpStats {
+    interval: u32,
+    count: u32,
+    ground: u32,
+    previous: f32,
+}
+impl JumpStats {
+    pub fn reset(&mut self) {
+        *self = Self {
+            interval: self.interval,
+            ..Self::default()
+        };
+    }
+}
+
+pub(super) struct Bhop;
+impl Plugin for Bhop {
+    fn commands(&self) -> &'static [&'static str] {
+        &["ssj"]
+    }
+    fn on_command(&mut self, _: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
+        let n = match cmd.args {
+            "" if r.jumps.interval != 0 => 0,
+            "" | "on" | "6" => 6,
+            "off" | "0" => 0,
+            "all" | "1" => 1,
+            _ => bail!("!ssj [6 / all / off]"),
+        };
+        r.jumps.interval = n;
+        r.jumps.reset();
+        r.notice(format_args!(
+            "SSJ  •  {}",
+            match n {
+                0 => "off",
+                1 => "every jump",
+                _ => "first and every sixth jump",
+            }
+        ));
+        Ok(())
+    }
+
+    fn on_move(
+        &mut self,
+        s: &mut Services<'_>,
+        r: &mut Runner,
+        m: &Movement,
+        _: &mut Events,
+    ) -> Result<()> {
+        let j = &mut r.jumps;
+        if j.interval == 0 {
+            return Ok(());
+        }
+        if m.result.teleported || r.player.mode != carve_sim::MoveMode::Walk {
+            j.reset();
+        } else if m.result.movement.jumped {
+            let speed = m.before.speed();
+            let gain = speed - j.previous;
+            j.previous = speed;
+            j.ground = 0;
+            j.count = j.count.saturating_add(1);
+            let count = j.count;
+            if count == 1 {
+                r.notice(format_args!("SSJ  1  •  {speed:.2} u/s"));
+            } else if count.is_multiple_of(j.interval) {
+                r.notice(format_args!(
+                    "SSJ  {count}  •  {speed:.2} u/s  •  {gain:+.2} gain"
+                ));
+            }
+        } else if r.player.grounded() && j.count != 0 {
+            j.ground += 1;
+            if j.ground >= s.physics().rate.ticks(0.1) {
+                j.reset();
+            }
+        }
+        Ok(())
+    }
+}

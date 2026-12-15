@@ -16,6 +16,14 @@ pub enum TickRate {
 impl TickRate {
     pub const ALL: [Self; 3] = [Self::Source, Self::Hundred, Self::OneTwentyEight];
 
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Source => "66.666",
+            Self::Hundred => "100",
+            Self::OneTwentyEight => "128",
+        }
+    }
+
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "66" | "66.666" | "66.67" => Some(Self::Source),

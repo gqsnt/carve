@@ -9,7 +9,7 @@ pub use local::{Local, LocalFrame};
 use anyhow::{Context, Result, ensure};
 use carve_db::{Sqlite, Storage};
 use carve_net::{Avatar, Line, PLAYERS, Peers, TickInput, View};
-use carve_plugins::{Host, Phase, Runner};
+use carve_plugins::{Host, Phase, Runner, Setup};
 use carve_sim::{Physics, game::Step};
 use std::{path::Path, sync::Arc};
 
@@ -38,18 +38,30 @@ pub struct Server {
     slots: [Option<Box<Session>>; PLAYERS],
     generations: [u8; PLAYERS],
     clock: u32,
+    capacity: usize,
 }
 
 impl Server {
     pub fn new(arena: Arc<Arena>, physics: Physics, db: Box<dyn Storage>) -> Result<Self> {
+        let setup = Setup::for_map(&arena.name);
+        Self::configured(arena, physics, db, setup)
+    }
+
+    pub fn configured(
+        arena: Arc<Arena>,
+        physics: Physics,
+        db: Box<dyn Storage>,
+        setup: Setup,
+    ) -> Result<Self> {
         let id = arena.identity;
-        let host = Host::new(
+        let host = Host::configured(
             &arena.map,
             physics,
             db,
             &arena.name,
             id.directory,
             id.supplement,
+            setup,
         )?;
         Ok(Self {
             arena,
@@ -57,6 +69,7 @@ impl Server {
             slots: Default::default(),
             generations: [0; PLAYERS],
             clock: 0,
+            capacity: PLAYERS,
         })
     }
 
@@ -67,10 +80,44 @@ impl Server {
         library: Option<&Path>,
     ) -> Result<Self> {
         let mut db = Sqlite::open(path)?;
+        let mut setup = Setup::for_map(&arena.name);
         if let Some(dir) = library {
-            db.catalog(&catalog(dir)?)?;
+            let names = catalog(dir)?;
+            db.catalog(&names)?;
+            if !names.is_empty() {
+                setup.rotation = names.into();
+            }
         }
-        Self::new(arena, physics, Box::new(db))
+        Self::configured(arena, physics, Box::new(db), setup)
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn set_capacity(&mut self, n: usize) -> Result<()> {
+        ensure!(
+            (1..=PLAYERS).contains(&n) && n >= self.online(),
+            "invalid player limit"
+        );
+        self.capacity = n;
+        Ok(())
+    }
+
+    pub fn broadcast(&mut self, message: std::fmt::Arguments<'_>) {
+        for s in self.slots.iter_mut().flatten() {
+            s.runner.notice(message);
+        }
+    }
+
+    fn announce(&mut self) {
+        if let Some(note) = self.host.take_announcement() {
+            for s in self.slots.iter_mut().flatten() {
+                if Some(s.runner.id) != note.except {
+                    s.runner.notice(format_args!("{}", note.text));
+                }
+            }
+        }
     }
 
     pub fn clock(&self) -> u32 {
@@ -87,6 +134,7 @@ impl Server {
     }
 
     pub fn join(&mut self, name: &str, editor: bool) -> Result<usize> {
+        ensure!(self.online() < self.capacity, "server full");
         ensure!(
             !self
                 .slots
@@ -139,9 +187,7 @@ impl Server {
                 .runner
                 .name
                 .clone();
-            for s in self.slots.iter_mut().flatten() {
-                s.runner.notice(format_args!("{name}  ›  {words}"));
-            }
+            self.broadcast(format_args!("{name}  ›  {words}"));
         } else {
             let s = self
                 .slots
@@ -150,6 +196,7 @@ impl Server {
                 .context("not connected")?;
             self.host
                 .command(&self.arena.map, &mut s.runner, line.unwrap_or(text))?;
+            self.announce();
         }
         Ok(())
     }
@@ -213,6 +260,7 @@ impl Server {
                     other.runner.wr_ns = Some(wr);
                 }
             }
+            self.announce();
         }
         stats
     }

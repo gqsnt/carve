@@ -81,27 +81,31 @@ fn speed(player: &Player) -> u32 {
 }
 
 struct Capture {
-    data: Recorder,
+    data: Option<Recorder>,
     start: Stamp,
 }
 
 impl Capture {
-    fn new(cfg: Physics) -> Self {
+    fn new(cfg: Physics, record: bool) -> Self {
         Self {
-            data: Recorder::new(cfg.rate),
+            data: record.then(|| Recorder::new(cfg.rate)),
             start: Stamp::default(),
         }
     }
     fn begin(&mut self, cfg: Physics, now: Stamp, f: Frame) -> Result<()> {
-        self.data.reset(cfg.rate);
         self.start = now;
-        ensure!(self.data.push(f), "invalid ghost start");
+        if let Some(data) = &mut self.data {
+            data.reset(cfg.rate);
+            ensure!(data.push(f), "invalid ghost start");
+        }
         Ok(())
     }
 
     fn append(&mut self, now: Stamp, f: Frame) -> Result<()> {
-        if now.tick != self.start.tick {
-            ensure!(self.data.push(f), "ghost recording capacity exceeded");
+        if now.tick != self.start.tick
+            && let Some(data) = &mut self.data
+        {
+            ensure!(data.push(f), "ghost recording capacity exceeded");
         }
         Ok(())
     }
@@ -115,10 +119,12 @@ impl Capture {
         end: Frame,
     ) -> Result<Run> {
         let (ticks, elapsed_ns) = now.since(self.start);
-        ensure!(
-            self.data.push(end) && self.data.frames() == ticks.max(1) + 1,
-            "inconsistent ghost span"
-        );
+        if let Some(data) = &mut self.data {
+            ensure!(
+                data.push(end) && data.frames() == ticks.max(1) + 1,
+                "inconsistent ghost span"
+            );
+        }
         Ok(Run {
             board: Board { stage, ..run.board },
             player: run.id,
@@ -142,8 +148,12 @@ impl Capture {
         if run.elapsed_ns == 0 {
             return Ok(());
         }
-        let data = self.data.seal().context("incomplete replay")?;
-        let outcome = db.submit(run, splits, Some(data))?;
+        let frames = self
+            .data
+            .as_mut()
+            .map(|d| d.seal().context("incomplete replay"))
+            .transpose()?;
+        let outcome = db.submit(run, splits, frames)?;
         events.emit(Event::Complete(run, outcome))
     }
 }
@@ -272,7 +282,7 @@ impl Trial<'_> {
 }
 
 impl Timer {
-    pub fn new(cfg: Physics) -> Self {
+    pub fn new(cfg: Physics, record: bool) -> Self {
         Self {
             phase: Phase::Idle,
             stats: Stats::default(),
@@ -280,7 +290,7 @@ impl Timer {
             stages: 1,
             elapsed: 0,
             splits: ArrayVec::new(),
-            main: Capture::new(cfg),
+            main: Capture::new(cfg, record),
             section: None,
             section_stats: Stats::default(),
         }
@@ -304,7 +314,8 @@ impl Timer {
         self.set(if ready { Phase::Ready } else { Phase::Idle });
         self.stages = course.stages + 1;
         if course.stages > 0 {
-            self.section.get_or_insert_with(|| Capture::new(cfg));
+            self.section
+                .get_or_insert_with(|| Capture::new(cfg, self.main.data.is_some()));
         }
     }
 

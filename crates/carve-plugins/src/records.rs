@@ -78,7 +78,7 @@ impl GhostBot {
 
 impl Plugin for PersonalBests {
     fn commands(&self) -> &'static [&'static str] {
-        &["wr", "pr", "pb", "mapsleft", "ghost", "bot"]
+        &["wr", "pr", "pb", "mapsleft"]
     }
     fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
         match cmd.name {
@@ -130,46 +130,13 @@ impl Plugin for PersonalBests {
                     left.count, left.total, names
                 ));
             }
-            "ghost" | "bot" => {
-                let (ghosts, message) = match cmd.args {
-                    "" | "wr" => ([Some(load(s, r, true)?), None], "WR ghost"),
-                    "pr" | "pb" => ([None, Some(load(s, r, false)?)], "PR ghost"),
-                    "both" => (
-                        [Some(load(s, r, true)?), Some(load(s, r, false)?)],
-                        "WR and PR ghosts",
-                    ),
-                    "off" | "none" => ([None, None], "Ghosts off"),
-                    _ => bail!("!ghost wr / pr / both / off"),
-                };
-                r.ghosts = ghosts;
-                r.notice(format_args!("{message}"));
-            }
             _ => bail!("unknown record command"),
-        }
-        Ok(())
-    }
-
-    fn on_move(
-        &mut self,
-        _: &mut Services<'_>,
-        r: &mut Runner,
-        _: &Movement,
-        _: &mut Events,
-    ) -> Result<()> {
-        for bot in r.ghosts.iter_mut().flatten() {
-            bot.advance(r.clock, r.timer.phase)?;
         }
         Ok(())
     }
 
     fn on_event(&mut self, _: &mut Services<'_>, r: &mut Runner, event: Event) -> Result<()> {
         match event {
-            Event::Start => {
-                for bot in r.ghosts.iter_mut().flatten() {
-                    bot.started = r.clock;
-                    bot.advance(r.clock, r.timer.phase)?;
-                }
-            }
             Event::Split(split) => {
                 r.notice(format_args!(
                     "{:?} {}  •  {}",
@@ -214,6 +181,55 @@ impl Plugin for PersonalBests {
                 }
             }
             _ => {}
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Replays;
+impl Plugin for Replays {
+    fn commands(&self) -> &'static [&'static str] {
+        &["ghost", "bot"]
+    }
+    fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
+        match cmd.name {
+            "ghost" | "bot" => {
+                let (ghosts, message) = match cmd.args {
+                    "" | "wr" => ([Some(load(s, r, true)?), None], "WR ghost"),
+                    "pr" | "pb" => ([None, Some(load(s, r, false)?)], "PR ghost"),
+                    "both" => (
+                        [Some(load(s, r, true)?), Some(load(s, r, false)?)],
+                        "WR and PR ghosts",
+                    ),
+                    "off" | "none" => ([None, None], "Ghosts off"),
+                    _ => bail!("!ghost wr / pr / both / off"),
+                };
+                r.ghosts = ghosts;
+                r.notice(format_args!("{message}"));
+            }
+            _ => bail!("unknown replay command"),
+        }
+        Ok(())
+    }
+    fn on_move(
+        &mut self,
+        _: &mut Services<'_>,
+        r: &mut Runner,
+        _: &Movement,
+        _: &mut Events,
+    ) -> Result<()> {
+        for bot in r.ghosts.iter_mut().flatten() {
+            bot.advance(r.clock, r.timer.phase)?;
+        }
+        Ok(())
+    }
+
+    fn on_event(&mut self, _: &mut Services<'_>, r: &mut Runner, event: Event) -> Result<()> {
+        if let Event::Start = event {
+            for bot in r.ghosts.iter_mut().flatten() {
+                bot.started = r.clock;
+                bot.advance(r.clock, r.timer.phase)?;
+            }
         }
         Ok(())
     }

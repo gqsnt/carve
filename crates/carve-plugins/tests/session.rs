@@ -400,3 +400,119 @@ fn thin_gate_is_seen_between_endpoints_but_teleport_does_not_skip_it() -> Result
     assert_eq!(r.pr_ns, None);
     Ok(())
 }
+
+fn with_features(
+    map: &Map,
+    mode: carve_sim::Mode,
+    features: carve_plugins::Features,
+) -> Result<Host> {
+    let mut db = Sqlite::memory()?;
+    init(&mut db)?;
+    let setup = carve_plugins::Setup {
+        mode,
+        features,
+        rotation: Arc::from([
+            "test".into(),
+            "surf_green".into(),
+            "surf_blue".into(),
+            "bhop_map".into(),
+        ]),
+    };
+    Host::configured(map, mode.physics(), Box::new(db), "test", 42, 0, setup)
+}
+
+#[test]
+fn vote_uses_active_unique_voters_catalog_and_cycle_order() -> Result<()> {
+    let m = map()?;
+    let mut h = host(&m)?;
+    let mut a = h.join(&m, "Solo", false)?;
+    assert!(h.command(&m, &mut a, "!rtv").is_err());
+    let mut h = with_features(&m, carve_sim::Mode::Surf, carve_plugins::Features::ALL)?;
+    let mut a = h.join(&m, "Alex", false)?;
+    let mut b = h.join(&m, "Lee", false)?;
+    let c = h.join(&m, "Bo", false)?;
+    for line in [
+        "!nominate surf",
+        "!nominate ../not-a-map",
+        "!nominate test",
+        "!nominate not_here",
+    ] {
+        assert!(h.command(&m, &mut a, line).is_err());
+    }
+    h.command(&m, &mut a, "sm_maps surf")?;
+    assert!(a.notice.text.contains("surf_blue") && !a.notice.text.contains("bhop"));
+    h.command(&m, &mut b, "!nominate blue")?;
+    h.command(&m, &mut a, "!nominate green")?;
+    h.command(&m, &mut a, "!nextmap")?;
+    assert!(a.notice.text.contains("surf_green"));
+    h.command(&m, &mut a, "!nom blue")?;
+    h.leave(&m, &c);
+    h.command(&m, &mut a, "say !rtv")
+        .expect_err("say is routed by the server");
+    for line in ["sm_rtv", "!rtv", "/rockthevote"] {
+        h.command(&m, &mut a, line)?;
+        assert!(a.notice.text.contains("1/2"));
+        assert_eq!(h.take_change(), None);
+    }
+    h.command(&m, &mut b, "!rtv")?;
+    let msg = h.take_announcement().context("missing vote broadcast")?;
+    assert_eq!(msg.except, Some(b.id));
+    assert!(msg.text.contains("RTV passed") && msg.text.contains("surf_blue"));
+    assert_eq!(h.take_change().as_deref(), Some("surf_blue"));
+    assert!(h.take_change().is_none());
+    Ok(())
+}
+
+#[test]
+fn modules_control_commands_capture_and_mode_hooks() -> Result<()> {
+    use carve_plugins::Features;
+    use carve_sim::Mode;
+    assert!(Features::from_names(["zones", "zones"]).is_err());
+    assert!(Features::from_names(["other"]).is_err());
+    let m = map()?;
+    let mut h = with_features(&m, Mode::Bhop, Features::NONE)?;
+    let mut a = h.join(&m, "Ben", false)?;
+    assert_eq!(a.phase(), Phase::Idle);
+    for cmd in [
+        "!save", "!tele", "!noclip", "!wr", "!ghost", "!zones", "!rtv", "!wrs",
+    ] {
+        assert!(h.command(&m, &mut a, cmd).is_err(), "{cmd}");
+    }
+    h.command(&m, &mut a, "!r")?;
+    h.command(&m, &mut a, "sm_hide")?;
+    assert!(a.readout().hidden);
+    h.command(&m, &mut a, "!mapinfo")?;
+    assert!(a.notice.text.contains("bhop") && a.notice.text.contains("100 Hz"));
+    h.command(&m, &mut a, "!ssj all")?;
+    step(&mut h, &m, &mut a, 10)?;
+    for _ in 0..110 {
+        let cmd = UserCmd {
+            buttons: buttons::JUMP,
+            ..a.player.look()
+        };
+        h.step(&m, &mut a, cmd)?;
+    }
+    assert!(a.notice.text.contains("SSJ  2"), "{}", a.notice.text);
+
+    let mut h = with_features(&m, Mode::Surf, Features::from_names(["zones"])?)?;
+    let mut a = h.join(&m, "Lee", false)?;
+    assert!(h.command(&m, &mut a, "!ssj").is_err());
+    assert!(h.command(&m, &mut a, "!save").is_err());
+    assert!(h.command(&m, &mut a, "!ghost").is_err());
+    step(&mut h, &m, &mut a, 170)?;
+    assert_eq!(a.phase(), Phase::Finished);
+    let id = h
+        .storage()
+        .best(a.board(), None)?
+        .context("missing time")?
+        .id;
+    assert!(h.storage().replay(id).is_err());
+    h.command(&m, &mut a, "sm_wrs 1")?;
+    assert!(a.notice.text.contains("Lee"));
+    h.command(&m, &mut a, "!b")?;
+    step(&mut h, &m, &mut a, 90)?;
+    h.command(&m, &mut a, "!m")?;
+    h.command(&m, &mut a, "!wrb 1")?;
+    assert!(a.notice.text.contains("Lee"));
+    Ok(())
+}

@@ -2,7 +2,11 @@
 //! All mutable runner state is slot-local, including map I/O and ghosts.
 pub mod courses;
 pub mod ghost;
+mod mapvote;
+mod modes;
 mod practice;
+mod setup;
+pub use setup::{Announcement, Features, Setup};
 mod records;
 mod timer;
 
@@ -11,7 +15,7 @@ use arrayvec::{ArrayString, ArrayVec};
 use carve_db::{Board, MapId, Outcome, PlayerId, Record, Run, Split, Storage, ZoneKind};
 pub use carve_sim::game::{Phase, Readout};
 use carve_sim::{
-    Physics, Player, UserCmd,
+    Mode, Physics, Player, UserCmd,
     game::{Map, MapState, Step},
 };
 use courses::{Course, Courses};
@@ -81,6 +85,10 @@ pub trait Plugin: Send {
 }
 
 struct Shared {
+    name: String,
+    setup: Setup,
+    announcement: Option<Announcement>,
+    change: Option<usize>,
     db: Box<dyn Storage>,
     courses: Courses,
     map_id: MapId,
@@ -171,6 +179,8 @@ pub struct Runner {
     pub io: MapState,
     pub notice: Notice,
     pub editor: bool,
+    pub hidden: bool,
+    jumps: modes::JumpStats,
     /// Changed by explicit view/position resets. Clients discard stale look deltas.
     pub view_epoch: u32,
     pub ghosts: [Option<GhostBot>; 2],
@@ -220,6 +230,7 @@ impl Runner {
             selection,
             wr_ns: self.wr_ns,
             pr_ns: self.pr_ns,
+            hidden: self.hidden,
             ..Readout::default()
         }
     }
@@ -247,6 +258,7 @@ impl Runner {
         self.layout = services.shared.epoch;
         self.board = board;
         self.track = track;
+        self.jumps.reset();
         self.timer.reset(course, services.physics(), &self.player);
         for bot in self.ghosts.iter_mut().flatten() {
             bot.started = self.clock;
@@ -267,13 +279,39 @@ impl Host {
     pub fn new(
         map: &Map,
         cfg: Physics,
-        mut db: Box<dyn Storage>,
+        db: Box<dyn Storage>,
         name: &str,
         directory: u32,
         supplement: u32,
     ) -> Result<Self> {
+        Self::configured(
+            map,
+            cfg,
+            db,
+            name,
+            directory,
+            supplement,
+            Setup::for_map(name),
+        )
+    }
+
+    pub fn configured(
+        map: &Map,
+        cfg: Physics,
+        mut db: Box<dyn Storage>,
+        name: &str,
+        directory: u32,
+        supplement: u32,
+        setup: Setup,
+    ) -> Result<Self> {
         let id = db.map(name, directory)?;
-        let courses = Courses::discover(map, cfg, name, directory, supplement, db.zones(id)?)?;
+        let features = setup.features;
+        let courses = if features.zones {
+            Courses::discover(map, cfg, name, directory, supplement, db.zones(id)?)?
+        } else {
+            Courses::compile(map, cfg, supplement, courses::Source::Practice, vec![])?
+        };
+        let mode = setup.mode;
         let mut host = Self {
             shared: Shared {
                 db,
@@ -282,13 +320,46 @@ impl Host {
                 supplement,
                 cfg,
                 epoch: 1,
+                name: name.into(),
+                setup,
+                announcement: None,
+                change: None,
             },
             plugins: vec![],
         };
-        host.register(timer::Timing)?;
-        host.register(practice::PracticeCommands)?;
-        host.register(records::PersonalBests)?;
+        host.register(mapvote::Maps)?;
+        host.register(modes::Navigation)?;
+        match mode {
+            Mode::Bhop => host.register(modes::Bhop)?,
+            Mode::Surf => host.register(modes::Surf)?,
+        }
+        if features.zones {
+            host.register(timer::Timing)?;
+            host.register(records::PersonalBests)?;
+        }
+        if features.replays {
+            host.register(records::Replays)?;
+        }
+        if features.practice {
+            host.register(practice::PracticeCommands)?;
+        }
+        if features.mapvote {
+            host.register(mapvote::Vote::default())?;
+        }
         Ok(host)
+    }
+    pub fn setup(&self) -> &Setup {
+        &self.shared.setup
+    }
+    pub fn take_announcement(&mut self) -> Option<Announcement> {
+        self.shared.announcement.take()
+    }
+    pub fn take_change(&mut self) -> Option<String> {
+        self.shared
+            .setup
+            .rotation
+            .get(self.shared.change.take()?)
+            .cloned()
     }
     pub fn register(&mut self, plugin: impl Plugin + 'static) -> Result<()> {
         for (i, &name) in plugin.commands().iter().enumerate() {
@@ -331,6 +402,8 @@ impl Host {
             id,
             name: name.into(),
             editor,
+            hidden: false,
+            jumps: Default::default(),
             player: Player::default(),
             io: MapState::default(),
             notice: Notice::default(),
@@ -346,7 +419,10 @@ impl Host {
             clock: 0,
             view_epoch: 0,
             practice: practice::Practice::default(),
-            timer: timer::Timer::new(services.physics()),
+            timer: timer::Timer::new(
+                services.physics(),
+                services.setup().features.zones && services.setup().features.replays,
+            ),
             ghosts: [None, None],
             wr_ns: None,
             pr_ns: None,
@@ -394,7 +470,27 @@ impl Host {
             shared: &mut self.shared,
         };
         if name == "help" || name == "commands" {
-            runner.notice(format_args!("!r  !m  !b  !stage  !style  !noclip  !save  !tele  !prev  !next  !wr  !pr  !ghost  !mapsleft  !zone"));
+            let f = services.setup().features;
+            let mode = if services.setup().mode == Mode::Surf {
+                "!s !wrs !wrb"
+            } else {
+                "!ssj"
+            };
+            runner.notice(format_args!(
+                "!r !m !b !style {mode} !maps !mapinfo !hide{}{}{}{}",
+                if f.zones {
+                    " !wr !pr !top !rank !mapsleft !zone"
+                } else {
+                    ""
+                },
+                if f.practice {
+                    " !noclip !save !tele !prev !next"
+                } else {
+                    ""
+                },
+                if f.replays { " !spec !bot !ghost" } else { "" },
+                if f.mapvote { " !rtv !nominate" } else { "" }
+            ));
             return Ok(());
         }
         let Some(plugin) = self

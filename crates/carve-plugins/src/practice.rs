@@ -1,6 +1,6 @@
 use super::*;
 use carve_sim::{
-    MoveMode, Style, TraceWorld,
+    MoveMode, TraceWorld,
     game::{MarkerKind, Pose},
 };
 use std::collections::VecDeque;
@@ -114,14 +114,6 @@ pub(super) struct PracticeCommands;
 impl Plugin for PracticeCommands {
     fn commands(&self) -> &'static [&'static str] {
         &[
-            "r",
-            "restart",
-            "m",
-            "main",
-            "b",
-            "bonus",
-            "style",
-            "styles",
             "saveloc",
             "save",
             "tele",
@@ -142,50 +134,6 @@ impl Plugin for PracticeCommands {
 
     fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
         match cmd.name {
-            "r" | "restart" | "m" | "main" | "b" | "bonus" => {
-                let track = match cmd.name {
-                    "m" | "main" => 0,
-                    "b" | "bonus" if cmd.args.is_empty() => s
-                        .courses()
-                        .tracks
-                        .iter()
-                        .find(|t| {
-                            t.track > 0
-                                && t.zones.iter().any(|z| z.kind == carve_db::ZoneKind::Start)
-                        })
-                        .map(|t| t.track)
-                        .context("no bonus start defined")?,
-                    "b" | "bonus" => cmd.args.parse::<u16>().context("!b [number]")?,
-                    _ => r.track,
-                };
-                let previous = r.board;
-                r.restart(s, track)?;
-                // Results update the active board. Re-query only when
-                // changing boards, or on an explicit record lookup.
-                if previous != r.board {
-                    r.ranks(s.db())?;
-                }
-                let style = r.player.style.label();
-                if track == 0 {
-                    r.notice(format_args!("Main • {style}"));
-                } else {
-                    r.notice(format_args!("Bonus {track} • {style}"));
-                }
-            }
-            "style" | "styles" => {
-                if cmd.args.is_empty() {
-                    r.notice(format_args!(
-                        "!style auto / scroll / sw / hsw / w-only / low-grav"
-                    ));
-                } else {
-                    r.player.style = Style::parse(&cmd.args.to_ascii_lowercase())
-                        .context("unknown style, use !styles")?;
-                    r.restart(s, r.track)?;
-                    r.ranks(s.db())?;
-                    let style = r.player.style.label();
-                    r.notice(format_args!("Style {style} • run reset"));
-                }
-            }
             "saveloc" | "save" => {
                 let mut p = r.player;
                 if p.mode == MoveMode::Noclip {
@@ -262,7 +210,12 @@ impl Plugin for PracticeCommands {
                         ..Pose::default()
                     }
                 } else {
-                    stage_pose(s, r, cmd.args.parse::<u16>().context("!stage <number>")?)?
+                    let stage = if cmd.args.is_empty() {
+                        r.timer.stage
+                    } else {
+                        cmd.args.parse::<u16>().context("!stage <number>")?
+                    };
+                    stage_pose(s, r, stage)?
                 };
                 let io = MapState::default();
                 let mut player = pose.spawn();

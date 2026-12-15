@@ -127,7 +127,7 @@ impl Dedicated {
             existing.token
         } else {
             self.pending.retain(|p| p.addr != addr);
-            if self.pending.is_full() || self.server.online() >= PLAYERS {
+            if self.pending.is_full() || self.server.online() >= self.server.capacity() {
                 self.reject(addr, hello.nonce, "Server full");
                 return;
             }
@@ -343,6 +343,9 @@ impl Dedicated {
                 let Some(p) = p else {
                     continue;
                 };
+                if self.server.session(i).is_some_and(|s| s.runner.hidden) {
+                    continue;
+                }
                 let own = list.poses[i].take();
                 if let Some(packet) = encode::peers(p.invite.token, &list) {
                     transmit(&self.socket, &mut self.traffic, p.invite.addr, &packet);
