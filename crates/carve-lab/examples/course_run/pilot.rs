@@ -18,7 +18,7 @@ pub(super) struct Drive<'a> {
 fn xy(x: f32, y: f32) -> Vec3 {
     Vec3::new(x, y, 0.)
 }
-fn input(dir: Vec3, jump: bool) -> UserCmd {
+pub(super) fn input(dir: Vec3, jump: bool) -> UserCmd {
     let mut cmd = UserCmd::default();
     if dir.length_squared() > 0.0001 {
         cmd.forward = 400.;
@@ -35,7 +35,7 @@ fn input(dir: Vec3, jump: bool) -> UserCmd {
 // horizontal displacement. A perpendicular wish builds speed, turning
 // into the current velocity reduces the acceleration, and countersteering
 // sheds speed. These are artificial heading changes, not recorded mouse input.
-fn steer(v: Vec3, goal: Vec3) -> Vec3 {
+pub(super) fn steer(v: Vec3, goal: Vec3) -> Vec3 {
     let speed = v.length();
     let diff = goal - v;
     if speed < 25. {

@@ -1,5 +1,6 @@
 //! Closed-loop offline drive followed by command playback, read-only
 //! comparisons with persisted WR/PR bots and an independent camera check.
+mod lego;
 mod pilot;
 mod surf;
 
@@ -23,12 +24,18 @@ fn session(arena: &Arena, db: &Path) -> Result<(Host, Runner)> {
     Ok((host, runner))
 }
 
+enum Reference {
+    Easy,
+    Lego(u64),
+    Surf(surf::Reference),
+}
+
 fn verify(
     arena: &Arena,
     db: &Path,
     original: &Runner,
     commands: &[UserCmd],
-    surf: Option<surf::Reference>,
+    reference: Reference,
 ) -> Result<()> {
     let map = &arena.map;
     // All handles of the first session have already closed. Reopen WAL.
@@ -36,17 +43,25 @@ fn verify(
     let board = runner.board();
     let best = host.storage().best(board, None)?.context("missing WR")?;
     let splits = host.storage().splits(best.id)?;
+    let stages = if matches!(reference, Reference::Lego(_)) {
+        0
+    } else {
+        5_u16
+    };
     ensure!(
-        splits.len() == 4
+        splits.len() == usize::from(stages.saturating_sub(1))
             && best.run.elapsed_ns == original.readout().elapsed_ns
             && runner.wr_ns == Some(best.run.elapsed_ns)
             && runner.pr_ns == runner.wr_ns,
         "lost run"
     );
-    let mut total = 0;
+    let mut total = match reference {
+        Reference::Lego(elapsed) => elapsed,
+        _ => 0,
+    };
     let mut launch_time = 0;
-    for stage in 1..=5 {
-        let section = if surf.is_some() {
+    for stage in 1..=stages {
+        let section = if matches!(reference, Reference::Surf(_)) {
             let mut select = host.join(map, "stage selector", false)?;
             host.command(map, &mut select, &format!("!s{stage}"))?;
             ensure!(select.board().stage == stage && select.phase() == Phase::Ready);
@@ -59,7 +74,7 @@ fn verify(
             .storage()
             .best(section, None)?
             .context("missing stage")?;
-        if let Some(clock) = &surf {
+        if let Reference::Surf(clock) = &reference {
             let i = usize::from(stage) - 1;
             ensure!(
                 rec.run.elapsed_ns == clock.arrivals[i] - clock.departures[i],
@@ -75,7 +90,7 @@ fn verify(
         total += rec.run.elapsed_ns;
         let tape = Ghost::open(host.storage().replay(rec.id)?)?;
         ensure!(tape.frames() == rec.run.ticks + 1, "section recording");
-        if stage < 5 {
+        if stage < stages {
             let at = splits[usize::from(stage) - 1];
             ensure!(
                 at.number == stage + 1
@@ -91,7 +106,7 @@ fn verify(
         );
     }
     ensure!(total == best.run.elapsed_ns, "lost time across portals");
-    if surf.is_some() {
+    if matches!(reference, Reference::Surf(_)) {
         println!("time in stages 2–5 launch zones {launch_time} ns");
     }
     let data = host.storage().replay(best.id)?;
@@ -125,13 +140,15 @@ fn verify(
             }
             if index == 0 || index == best.run.ticks {
                 // Both edges are interpolated to the exact hull crossing.
-                let x = match (surf.is_some(), index == 0) {
-                    (true, true) => -12382.5,
-                    (true, false) => -8368.,
-                    (false, true) => 272.,
-                    (false, false) => 4752.,
+                let (axis, plane) = match (&reference, index == 0) {
+                    (Reference::Surf(_), true) => (0, -12382.5),
+                    (Reference::Surf(_), false) => (0, -8368.),
+                    (Reference::Easy, true) => (0, 272.),
+                    (Reference::Easy, false) => (0, 4752.),
+                    (Reference::Lego(_), true) => (0, 3792.),
+                    (Reference::Lego(_), false) => (1, -8448.),
                 };
-                ensure!(f.position.x == x, "edge {index} at {}", f.position);
+                ensure!(f.position[axis] == plane, "edge {index} at {}", f.position);
             } else {
                 let p = runner.player;
                 let err = (f.position - p.position).abs().max_element();
@@ -148,7 +165,10 @@ fn verify(
             frames += 1;
         }
     }
-    ensure!(frames == ghost.frames() && cuts == 4, "incomplete replay");
+    ensure!(
+        frames == ghost.frames() && cuts == u32::from(stages.saturating_sub(1)),
+        "incomplete replay"
+    );
     ensure!(
         runner.player == original.player
             && runner.io == original.io
@@ -194,20 +214,32 @@ fn verify(
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let path = args
-        .next()
-        .context("course_run <bhop_eazy_v2.bsp|surf_me.bsp> <new.sqlite> [surf_me.cvp]")?;
+    let path = args.next().context(
+        "course_run <bhop_eazy_v2.bsp|bhop_lego2.bsp|surf_me.bsp> <new.sqlite> [surf_me.cvp]",
+    )?;
     let out = args.next().context("provide a fresh test database")?;
     let props = args.next();
     let db = Path::new(&out);
     let arena = Arena::open(Path::new(&path), props.as_deref().map(Path::new))?;
-    let surf = match (
+    type Drive =
+        fn(&carve_sim::game::Map, Host, Runner) -> Result<(Runner, Vec<UserCmd>, Reference)>;
+    let drive: Drive = match (
         arena.name.as_str(),
         arena.identity.directory,
         props.is_some(),
     ) {
-        ("bhop_eazy_v2", 0xec36e9ce, false) => false,
-        ("surf_me", 0xac9640bd, true) => true,
+        ("bhop_eazy_v2", 0xec36e9ce, false) => |map: &_, host, runner| {
+            let (r, c) = pilot::Drive::complete(map, host, runner)?;
+            Ok((r, c, Reference::Easy))
+        },
+        ("bhop_lego2", 0xa5caf7be, false) => |map: &_, host, runner| {
+            let (r, c, t) = lego::complete(map, host, runner)?;
+            Ok((r, c, Reference::Lego(t)))
+        },
+        ("surf_me", 0xac9640bd, true) => |map: &_, host, runner| {
+            let (r, c, t) = surf::complete(map, host, runner)?;
+            Ok((r, c, Reference::Surf(t)))
+        },
         ("surf_me", 0xac9640bd, false) => {
             anyhow::bail!("supply surf_me.cvp from carve-lab import-props")
         }
@@ -216,12 +248,6 @@ fn main() -> Result<()> {
     ensure!(args.next().is_none(), "unexpected extra argument");
     std::fs::File::create_new(db).context("provide an unused output path")?;
     let (host, runner) = session(&arena, db)?;
-    let (original, commands, reference) = if surf {
-        let (r, c, t) = surf::complete(&arena.map, host, runner)?;
-        (r, c, Some(t))
-    } else {
-        let (r, c) = pilot::Drive::complete(&arena.map, host, runner)?;
-        (r, c, None)
-    };
+    let (original, commands, reference) = drive(&arena.map, host, runner)?;
     verify(&arena, db, &original, &commands, reference)
 }

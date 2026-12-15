@@ -110,6 +110,19 @@ The drive uses 11,123 generated user commands. It climbs, turns, crouches and fa
 
 The main clock keeps running for 7,188,245,842 ns inside the four later starts. Each section clock begins at its own launch boundary. A separate check interpolates the six known boundary crossings from player positions and uses the portal ticks to verify all five durations, the cumulative splits and total. After reopening WAL, all five records were reachable via the stage commands. Replaying the same inputs reproduced the entire final player and map I/O state. The 45,460-byte recording held 10,954 frames. Both ghosts matched every frame including all four portal cuts. Maximum interior position error was 0.0078125 units per axis. The first-person spectator test checked every subsequent pose, frozen live state and return to a ready start.
 
+## Full linear bhop run
+
+```bash
+mkdir -p artifacts/bench
+run_dir=$(mktemp -d "$PWD/artifacts/bench/lego-run-XXXXXXXX")
+cargo run --locked --release -p carve-lab --example course_run -- "$MAPS/bhop_lego2.bsp" "$run_dir/wr.sqlite"
+target/release/carve-client --no-config --game "$CSS" "$MAPS/bhop_lego2.bsp" --no-props --db "$run_dir/wr.sqlite" --command '!spec' --command '!seek 595'
+```
+
+On the i5-13600K at 100 Hz with the SJ preset and the local course, the controller completed bhop_lego2 in **596,854,649,850 ns**. It sampled 59,817 ordinary movement commands from spawn, made 630 jumps, spent 132 ticks attached to a ladder, dispatched 3,080 map actions and reached 718.018 u/s horizontally. No deaths, resets, teleports, I/O overflows, practice commands or writes to authoritative player state occurred. The route includes three-pin landings, crouch jumps, booster chains and a sustained run-up to the final high window. The rapid artificial turns can be uncomfortable in first person. The seek example skips to the last two seconds.
+
+The independent clock intersected the swept hull with the start plane at x=3792 on tick 131 and the goal plane at y=−8448 on tick 59,817. It matched the displayed clock's underlying nanoseconds and the saved record. After WAL reopen, the 282,072-byte recording matched both bots on all 59,687 frames. Both endpoint planes were exact and the maximum interior error was 0.0078125 units per axis. The replay of the original commands reproduced the complete player and I/O state. First-person viewing verified the ghost pose and buttons with a frozen runner through the terminal time. A local Lavapipe seek check at 960×540 rendered the last jumps and finish with zero validation errors.
+
 ### Shared timed block on bhop_lego2
 
 ```bash
