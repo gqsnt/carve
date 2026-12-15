@@ -110,3 +110,9 @@ A full timer keeps running across stage platforms. Its splits measure cumulative
 At map compile time an obstructed, automatically discovered spawn can be placed on a traced walkable floor within the original timing volume. Only inferred marker positions use this correction. The actual hull must be clear after placement. Importing explicit zones remains an owner decision.
 
 `trigger_teleport_relative` has distinct SDK behavior. Its offset is relative to the trigger's world-space center. Entrants stop while retaining their angles. Applying the offset to the player's feet embedded the runner in the ground at two bonus starts. Both `surf_n_turf` bonus 2 and `surf_fuchnut` bonus 3 now settle and accept a forward start. Ordinary and landmark portals retain velocity.
+
+## Style and input rules
+
+The staged Shavit configuration and core at `4d8e3cc` define the default style shortcuts, air-key filtering and measurement conventions. Ground prestrafes, ladders and noclip keep their controls. SW uses forward and back in the air. W-Only uses positive forward input. HSW permits forward diagonals and a backward brake. Scroll needs a new jump press, uses 250 run speed and 100 air acceleration, and disables jump alignment. Low-Grav halves effective gravity. Commands like `sm_sw` go through the same restart and board selection as `!style sw`. The usual `!n` noclip alias remains available.
+
+Count a fresh air strafe after a release as well as a direction change. For bhop, correlate the previous tick's input with the new turn, classifying the angle relative to the resulting velocity. Use the horizontal projection for the forward, diagonal and sideways bands. Skip ground, ladder, water, stationary and teleport samples. Surf reports side input against the current turn. These counters and styles are implemented locally. The live clips exercise Normal movement and do not establish parity for alternate styles, stamina or every server-side setting.

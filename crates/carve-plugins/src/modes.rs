@@ -3,6 +3,19 @@
 use super::*;
 use carve_sim::Style;
 
+fn change_style(s: &mut Services<'_>, r: &mut Runner, name: &str) -> Result<()> {
+    let style = Style::parse(name).context("unknown style, use !styles")?;
+    let previous = r.player.style;
+    r.player.style = style;
+    if let Err(e) = r.restart(s, r.track) {
+        r.player.style = previous;
+        return Err(e);
+    }
+    r.ranks(s.db())?;
+    r.notice(format_args!("Style {} • run reset", style.label()));
+    Ok(())
+}
+
 pub(super) struct Navigation;
 impl Plugin for Navigation {
     fn commands(&self) -> &'static [&'static str] {
@@ -82,12 +95,7 @@ impl Plugin for Navigation {
                         "!style normal / scroll / sw / hsw / w-only / low-grav"
                     ));
                 } else {
-                    r.player.style = Style::parse(&cmd.args.to_ascii_lowercase())
-                        .context("unknown style, use !styles")?;
-                    r.restart(s, r.track)?;
-                    r.ranks(s.db())?;
-                    let style = r.player.style.label();
-                    r.notice(format_args!("Style {style} • run reset"));
+                    change_style(s, r, &cmd.args.to_ascii_lowercase())?;
                 }
             }
             _ => bail!("unknown course command"),
@@ -116,7 +124,9 @@ impl Plugin for Surf {
             (
                 Board {
                     stage: n,
-                    rules: s.course(r.track)?.board_rules(s.setup().mode, n),
+                    rules: s
+                        .course(r.track)?
+                        .board_rules(s.setup().mode, n, r.board.style),
                     ..r.board
                 },
                 "Stage",
@@ -134,7 +144,7 @@ impl Plugin for Surf {
                 Board {
                     track: n,
                     stage: 0,
-                    rules: t.fingerprint,
+                    rules: t.board_rules(s.setup().mode, 0, r.board.style),
                     ..r.board
                 },
                 "Bonus",
@@ -173,9 +183,34 @@ impl JumpStats {
 pub(super) struct Bhop;
 impl Plugin for Bhop {
     fn commands(&self) -> &'static [&'static str] {
-        &["ssj"]
+        // !n remains the established noclip shortcut.
+        &[
+            "ssj",
+            "normal",
+            "nm",
+            "auto",
+            "sw",
+            "side",
+            "sideways",
+            "w",
+            "wonly",
+            "scroll",
+            "scr",
+            "legit",
+            "le",
+            "hsw",
+            "halfside",
+            "halfsideways",
+            "lg",
+            "lowgrav",
+            "lowgravity",
+        ]
     }
-    fn on_command(&mut self, _: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
+    fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
+        if cmd.name != "ssj" {
+            ensure!(cmd.args.is_empty(), "use !styles for style help");
+            return change_style(s, r, cmd.name);
+        }
         let n = match cmd.args {
             "" if r.jumps.interval != 0 => 0,
             "" | "on" | "6" => 6,

@@ -766,3 +766,60 @@ fn solo_stage_requires_its_own_checkpoints_and_practice_stays_unranked() -> Resu
     assert!(r.pr_ns.is_some());
     Ok(())
 }
+
+#[test]
+fn style_shortcuts_strafe_edges_and_previous_tick_sync() -> Result<()> {
+    let m = map()?;
+    let mut h = host(&m)?;
+    let mut a = h.join(&m, "Runner", false)?;
+    let normal = a.board();
+    for (alias, style) in [
+        ("!lg", Style::LowGravity),
+        ("!style 3", Style::Scroll),
+        ("sm_scr", Style::Scroll),
+        ("sm_halfside", Style::HalfSideways),
+        ("!style 1", Style::Sideways),
+        ("!w", Style::WOnly),
+        ("!nm", Style::Normal),
+    ] {
+        h.command(&m, &mut a, alias)?;
+        assert_eq!(a.player.style, style);
+        assert_eq!(a.board().style, style);
+        assert_eq!(a.phase(), Phase::Ready);
+    }
+    assert_eq!(a.board(), normal);
+
+    for (alias, start_yaw, f, side) in [
+        ("!normal", 0., 0., -400.),
+        ("!sw", 90., 400., 0.),
+        ("!hsw", 45., 400., -400.),
+        ("!wonly", 90., 400., 0.),
+    ] {
+        h.command(&m, &mut a, alias)?;
+        step(&mut h, &m, &mut a, 40)?;
+        assert_eq!(a.phase(), Phase::Running, "{alias} {:?}", a.player.position);
+        // Release the forward key used for the ground runup.
+        h.step(&m, &mut a, UserCmd::default())?;
+        // Keep a constant velocity and isolate the four input edges in a
+        // clear stretch of the test course.
+        for (i, active) in [true, true, false, true].into_iter().enumerate() {
+            a.player.ground = None;
+            a.player.position = Vec3::new(88., 0., 170.);
+            a.player.velocity = Vec3::X * 500.;
+            if i == 0 {
+                a.player.yaw = start_yaw;
+            }
+            let cmd = UserCmd {
+                forward: if active { f } else { 0. },
+                side: if active { side } else { 0. },
+                yaw: start_yaw + i as f32,
+                ..UserCmd::default()
+            };
+            h.step(&m, &mut a, cmd)?;
+            let read = a.readout();
+            assert_eq!(read.strafes, [1, 1, 1, 2][i], "{alias} tick {i}");
+            assert_eq!(read.sync, [0, 10000, 10000, 6666][i], "{alias} tick {i}");
+        }
+    }
+    Ok(())
+}

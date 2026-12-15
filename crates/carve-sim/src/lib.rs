@@ -269,32 +269,17 @@ impl Style {
     }
     pub fn parse(s: &str) -> Option<Self> {
         match s {
-            "auto" => Some(Self::Normal),
-            "wonly" | "w" => Some(Self::WOnly),
-            "lg" | "lowgrav" => Some(Self::LowGravity),
+            // Numeric aliases are Shavit's default style IDs. The wire and
+            // database representation of Style is independent of these IDs.
+            "0" | "auto" | "nm" => Some(Self::Normal),
+            "1" | "side" | "sideways" => Some(Self::Sideways),
+            "2" | "wonly" | "w" => Some(Self::WOnly),
+            "3" | "scr" | "le" | "legit" => Some(Self::Scroll),
+            "5" | "halfside" | "halfsideways" | "half-sideways" => Some(Self::HalfSideways),
+            "8" | "lg" | "lowgrav" | "lowgravity" | "low gravity" => Some(Self::LowGravity),
             _ => Self::ALL
                 .into_iter()
                 .find(|style| style.label().eq_ignore_ascii_case(s)),
-        }
-    }
-    pub fn restrict(self, cmd: &mut UserCmd) {
-        use buttons::*;
-        match self {
-            Self::Sideways => {
-                cmd.side = 0.;
-                cmd.buttons &= !(LEFT | RIGHT);
-            }
-            Self::HalfSideways if cmd.forward == 0. || cmd.side == 0. => {
-                cmd.forward = 0.;
-                cmd.side = 0.;
-                cmd.buttons &= !(FORWARD | BACK | LEFT | RIGHT);
-            }
-            Self::WOnly => {
-                cmd.side = 0.;
-                cmd.forward = cmd.forward.max(0.);
-                cmd.buttons &= !(BACK | LEFT | RIGHT);
-            }
-            _ => {}
         }
     }
 }
@@ -369,5 +354,37 @@ impl Player {
     }
     pub fn look(&self) -> UserCmd {
         UserCmd::look(self.pitch, self.yaw)
+    }
+
+    /// The stock Shavit styles allow unrestricted prestrafing on the ground.
+    /// Apply this before the step, using the same snapshot in the predictor,
+    /// authority, and timer. Axes can be fractional on a key transition.
+    pub fn style_input(&self, mut cmd: UserCmd) -> UserCmd {
+        use buttons::*;
+        if self.mode != MoveMode::Walk || self.grounded() {
+            return cmd;
+        }
+        match self.style {
+            Style::Sideways => {
+                cmd.side = 0.;
+                cmd.buttons &= !(LEFT | RIGHT);
+            }
+            Style::HalfSideways => {
+                // force_hsw=1 accepts forward diagonals. A backward brake
+                // by itself is allowed. A backward diagonal loses both axes.
+                if cmd.forward > 0. && cmd.side == 0. || cmd.forward <= 0. && cmd.side != 0. {
+                    cmd.forward = 0.;
+                    cmd.side = 0.;
+                    cmd.buttons &= !(FORWARD | BACK | LEFT | RIGHT);
+                }
+            }
+            Style::WOnly => {
+                cmd.side = 0.;
+                cmd.forward = cmd.forward.max(0.);
+                cmd.buttons &= !(BACK | LEFT | RIGHT);
+            }
+            _ => {}
+        }
+        cmd
     }
 }

@@ -77,9 +77,20 @@ pub fn move_player<W: TraceWorld>(
         cmd = p.look();
     }
     let grounded = p.grounded();
-    if p.mode == MoveMode::Walk {
-        p.style.restrict(&mut cmd);
-    }
+    cmd = p.style_input(cmd);
+    let scroll;
+    let cfg = if p.style == Style::Scroll {
+        scroll = Physics {
+            run_speed: 250.,
+            air_accel: 100.,
+            autobhop: false,
+            jump_align: false,
+            ..*cfg
+        };
+        &scroll
+    } else {
+        cfg
+    };
     p.pitch = cmd.pitch;
     p.yaw = cmd.yaw;
     let speed = if cmd.held(SPEED) {
@@ -185,10 +196,9 @@ impl<W: TraceWorld> Movement<'_, W> {
             return;
         }
         let held = self.p.old_buttons & JUMP != 0;
-        let auto = self.cfg.autobhop && self.p.style != Style::Scroll;
         if self.cmd.held(JUMP)
             && self.p.grounded()
-            && (auto || !held)
+            && (self.cfg.autobhop || !held)
             && (self.cfg.body == crate::Body::Css || !(self.p.ducking && self.p.ducked))
         {
             if self.cfg.jump_align && !self.cmd.held(DUCK) {

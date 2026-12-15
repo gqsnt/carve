@@ -177,7 +177,9 @@ impl Plugin for PersonalBests {
                 };
                 let board = Board {
                     stage,
-                    rules: s.course(r.track)?.board_rules(s.setup().mode, stage),
+                    rules: s
+                        .course(r.track)?
+                        .board_rules(s.setup().mode, stage, r.board.style),
                     ..r.board
                 };
                 let world = cmd.name == "wr";

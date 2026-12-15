@@ -49,52 +49,7 @@ fn action(value: &str) -> Option<Action> {
                 .trim_start_matches(['!', '/']);
             let plugin = plugin.strip_prefix("sm_").unwrap_or(plugin);
             let name = plugin.split_ascii_whitespace().next()?;
-            if !matches!(
-                name,
-                "r" | "restart"
-                    | "m"
-                    | "main"
-                    | "b"
-                    | "bonus"
-                    | "s"
-                    | "stage"
-                    | "end"
-                    | "practice"
-                    | "p"
-                    | "noclip"
-                    | "n"
-                    | "save"
-                    | "saveloc"
-                    | "tele"
-                    | "teleprev"
-                    | "telenext"
-                    | "next"
-                    | "prev"
-                    | "clearsaves"
-                    | "wr"
-                    | "pb"
-                    | "pr"
-                    | "ghost"
-                    | "bot"
-                    | "mapsleft"
-                    | "maps"
-                    | "mapinfo"
-                    | "wrb"
-                    | "wrs"
-                    | "top"
-                    | "rank"
-                    | "ssj"
-                    | "hide"
-                    | "spec"
-                    | "replay"
-                    | "rtv"
-                    | "nominate"
-                    | "nextmap"
-                    | "style"
-                    | "styles"
-                    | "help"
-                    | "commands"
-            ) {
+            if !carve_plugins::bindable(name) {
                 return None;
             }
             return Some(Action::Command(format!("!{plugin}")));
@@ -251,5 +206,29 @@ impl Bindings {
             }
         }
         Ok(report)
+    }
+}
+
+#[test]
+fn accepts_registered_player_aliases_and_numbered_routes_only() {
+    for s in [
+        "sm_sw",
+        "!s3",
+        "say !b19",
+        "sm_rockthevote",
+        "sm_spectate",
+        "!style lg",
+    ] {
+        assert!(matches!(action(s), Some(Action::Command(_))), "{s}");
+    }
+    for s in [
+        "sm_s3x",
+        "sm_b1; quit",
+        "sm_é",
+        "!zone start",
+        "changelevel test",
+        "sm_sav",
+    ] {
+        assert!(action(s).is_none(), "{s}");
     }
 }

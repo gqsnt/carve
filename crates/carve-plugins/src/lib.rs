@@ -61,6 +61,33 @@ pub struct Command<'a> {
     pub args: &'a str,
 }
 
+fn shorthand(name: &str) -> Option<(&str, &str)> {
+    (name.len() > 1
+        && matches!(name.as_bytes()[0], b's' | b'b')
+        && name.as_bytes()[1..].iter().all(u8::is_ascii_digit))
+    .then(|| name.split_at(1))
+}
+
+/// Public runner shortcuts accepted in a client profile or cfg import.
+/// The active server still checks that the relevant module is enabled.
+/// Local administration and course editing are intentionally excluded.
+pub fn bindable(name: &str) -> bool {
+    matches!(name, "help" | "commands")
+        || shorthand(name).is_some()
+        || [
+            modes::Navigation.commands(),
+            modes::Surf.commands(),
+            modes::Bhop.commands(),
+            mapvote::Maps.commands(),
+            mapvote::Vote::default().commands(),
+            records::PersonalBests.commands(),
+            replays::Replays.commands(),
+            practice::PracticeCommands.commands(),
+        ]
+        .iter()
+        .any(|commands| commands.contains(&name))
+}
+
 pub trait Plugin: Send {
     fn commands(&self) -> &'static [&'static str] {
         &[]
@@ -293,7 +320,7 @@ impl Runner {
         self.view_epoch = self.view_epoch.wrapping_add(1);
         let board = Board {
             map: services.map_id(),
-            rules: course.board_rules(services.setup().mode, stage),
+            rules: course.board_rules(services.setup().mode, stage, style),
             style,
             track,
             stage,
@@ -519,12 +546,8 @@ impl Host {
         word.make_ascii_lowercase();
         let name = word.strip_prefix("sm_").unwrap_or(&word);
         // Common short forms such as !s3 and sm_b2.
-        let (name, args) = if args.is_empty()
-            && name.len() > 1
-            && matches!(name.as_bytes()[0], b's' | b'b')
-            && name.as_bytes()[1..].iter().all(u8::is_ascii_digit)
-        {
-            name.split_at(1)
+        let (name, args) = if args.is_empty() {
+            shorthand(name).unwrap_or((name, args))
         } else {
             (name, args)
         };

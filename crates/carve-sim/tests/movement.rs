@@ -307,3 +307,115 @@ fn no_alignment_while_holding_duck() -> Result<()> {
     assert!((p.position.z - EPSILON - 2.9799337).abs() < 0.00001);
     Ok(())
 }
+
+#[test]
+fn style_limits_start_in_air_and_follow_the_command_axes() -> Result<()> {
+    let arena = floor()?;
+    let diagonal = UserCmd {
+        buttons: JUMP | BACK | LEFT,
+        forward: -400.,
+        side: -400.,
+        ..UserCmd::default()
+    };
+    for style in Style::ALL {
+        let mut p = Player {
+            style,
+            ..grounded()
+        };
+        for mode in [MoveMode::Walk, MoveMode::Ladder, MoveMode::Noclip] {
+            p.mode = mode;
+            assert_eq!(p.style_input(diagonal), diagonal);
+            if mode != MoveMode::Walk {
+                p.ground = None;
+                assert_eq!(p.style_input(diagonal), diagonal);
+            }
+        }
+        p = Player {
+            style,
+            ..grounded()
+        };
+        let res = move_player(&arena, &Physics::BHOP, &mut p, diagonal);
+        assert!(res.jumped && p.velocity.x < 0. && p.velocity.y > 0.);
+        let back = p.style_input(diagonal);
+        let forward = p.style_input(UserCmd {
+            buttons: FORWARD | LEFT,
+            forward: 400.,
+            ..diagonal
+        });
+        match style {
+            Style::Sideways => {
+                assert_eq!(
+                    (back.forward, back.side, back.buttons),
+                    (-400., 0., BACK | JUMP)
+                );
+                assert_eq!((forward.forward, forward.side), (400., 0.));
+            }
+            Style::HalfSideways | Style::WOnly => {
+                assert_eq!((back.forward, back.side, back.buttons), (0., 0., JUMP));
+                assert_eq!(forward.forward, 400.);
+                if style == Style::HalfSideways {
+                    assert_eq!(forward.side, -400.);
+                    assert_eq!(
+                        p.style_input(UserCmd {
+                            side: 0.,
+                            ..forward
+                        })
+                        .forward,
+                        0.
+                    );
+                    assert_eq!(
+                        p.style_input(UserCmd {
+                            forward: 0.,
+                            ..forward
+                        })
+                        .side,
+                        0.
+                    );
+                    assert_eq!(
+                        p.style_input(UserCmd {
+                            side: 0.,
+                            ..diagonal
+                        })
+                        .forward,
+                        -400.
+                    );
+                } else {
+                    assert_eq!((forward.side, forward.buttons), (0., FORWARD));
+                }
+            }
+            _ => assert_eq!(back, diagonal),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn scroll_acceleration_run_cap_and_low_grav_are_style_specific() -> Result<()> {
+    let arena = floor()?;
+    let cmd = UserCmd {
+        buttons: FORWARD,
+        forward: 400.,
+        ..UserCmd::default()
+    };
+    for (style, cap, air, z) in [
+        (Style::Normal, 260., 30., -8.),
+        (Style::Scroll, 250., -100., -8.),
+        (Style::LowGravity, 260., 30., -4.),
+    ] {
+        let mut p = Player {
+            style,
+            ..grounded()
+        };
+        for _ in 0..100 {
+            move_player(&arena, &Physics::BHOP, &mut p, cmd);
+        }
+        assert!((p.speed() - cap).abs() < 0.001);
+        p.position.z = 100.;
+        p.ground = None;
+        p.velocity = Vec3::X * -350.;
+        move_player(&arena, &Physics::BHOP, &mut p, cmd);
+        assert!((p.velocity.x - air).abs() < 0.001);
+        assert_eq!(p.velocity.z, z);
+    }
+    Ok(())
+}

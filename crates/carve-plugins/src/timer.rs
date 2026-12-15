@@ -1,7 +1,7 @@
 use super::*;
 use arrayvec::ArrayVec;
 use carve_db::{MAX_ZONES, Zone};
-use carve_sim::{Bounds, MoveMode, Vec3, game::Pose};
+use carve_sim::{Bounds, MoveMode, Style, Vec3, game::Pose};
 use ghost::Recorder;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -10,7 +10,7 @@ pub struct Stats {
     pub strafes: u32,
     synced: u32,
     turns: u32,
-    last_side: i8,
+    previous: Option<[f32; 2]>,
 }
 
 impl Stats {
@@ -21,33 +21,58 @@ impl Stats {
             (u64::from(self.synced) * 10_000 / u64::from(self.turns)) as u16
         }
     }
-    fn count(&mut self, m: &Movement) {
+    fn count(&mut self, t: &Trial<'_>) {
+        let m = t.movement;
         self.jumps = self
             .jumps
             .saturating_add(u32::from(m.result.movement.jumped));
-        if m.result.teleported || (m.before.grounded() && !m.result.movement.jumped) {
+        if m.result.teleported {
+            self.previous = None;
             return;
         }
-        let mut cmd = m.input;
-        m.before.style.restrict(&mut cmd);
-        let side = if cmd.side > 0. {
-            1
-        } else if cmd.side < 0. {
-            -1
-        } else {
-            0
+        let p = t.player;
+        let cmd = m.before.style_input(m.input);
+        let last = self.previous.replace([cmd.forward, cmd.side]);
+        if p.grounded() || p.mode != MoveMode::Walk || p.water_level != 0 {
+            return;
+        }
+        let [forward, side] = last.unwrap_or_default();
+        let pressed = |v: f32, old: f32| v > 0. && old <= 0. || v < 0. && old >= 0.;
+        let strafe = match p.style {
+            Style::Sideways => pressed(cmd.forward, forward),
+            Style::WOnly => cmd.forward > 0. && forward <= 0.,
+            Style::HalfSideways => pressed(cmd.side, side),
+            _ => cmd.forward == 0. && pressed(cmd.side, side),
         };
-        if side != 0 && side != self.last_side {
-            self.last_side = side;
-            self.strafes = self.strafes.saturating_add(1);
-        }
+        self.strafes = self.strafes.saturating_add(u32::from(strafe));
+
         let turn = (cmd.yaw - m.before.yaw + 180.).rem_euclid(360.) - 180.;
-        if turn.abs() > 0.0001 {
-            self.turns = self.turns.saturating_add(1);
-            if turn * cmd.side < 0. {
-                self.synced = self.synced.saturating_add(1);
-            }
+        let v = p.velocity.truncate();
+        if turn == 0. || v.length_squared() == 0. {
+            return;
         }
+        // Shavit samples the preceding input against this turn and the
+        // resulting horizontal velocity. Compare the absolute projection
+        // to the 22.5 and 67.5 degree boundaries, folding backwards motion.
+        let synced = if t.mode == Mode::Bhop {
+            if last.is_none() {
+                return;
+            }
+            let (sin, cos) = cmd.yaw.to_radians().sin_cos();
+            let along = (v.x * cos + v.y * sin).abs();
+            let speed = v.length();
+            if along > speed * std::f32::consts::FRAC_PI_8.cos() {
+                (turn > 0. && side <= -100.) || (turn < 0. && side >= 100.)
+            } else if along < speed * std::f32::consts::FRAC_PI_8.sin() {
+                forward.abs() >= 100.
+            } else {
+                forward >= 100. || side >= 100.
+            }
+        } else {
+            turn * cmd.side < 0.
+        };
+        self.turns = self.turns.saturating_add(1);
+        self.synced = self.synced.saturating_add(u32::from(synced));
     }
 }
 
@@ -128,7 +153,7 @@ impl Capture {
         Ok(Run {
             board: Board {
                 stage,
-                rules: run.course.board_rules(run.mode, stage),
+                rules: run.course.board_rules(run.mode, stage, run.board.style),
                 ..run.board
             },
             player: run.id,
@@ -351,14 +376,21 @@ impl Course {
         }
     }
 
-    pub(super) fn board_rules(&self, mode: Mode, stage: u16) -> u64 {
+    pub(super) fn board_rules(&self, mode: Mode, stage: u16, style: Style) -> u64 {
         // Do not mix exit-timed surf stages with older records measured
         // from the instant of arrival (including time on the platform).
+        let mut rules = self.fingerprint;
         if mode == Mode::Surf && stage > 1 {
-            self.fingerprint ^ u64::from_le_bytes(*b"exit-v01")
-        } else {
-            self.fingerprint
+            rules ^= u64::from_le_bytes(*b"exit-v01");
         }
+        // Only boards whose movement rules changed get a new key.
+        if matches!(
+            style,
+            Style::Scroll | Style::Sideways | Style::HalfSideways | Style::WOnly
+        ) {
+            rules ^= u64::from_le_bytes(*b"keys-v02");
+        }
+        rules
     }
 }
 
@@ -406,16 +438,16 @@ impl Attempt {
         self.splits.clear();
     }
 
-    fn count(&mut self, m: &Movement) {
+    fn count(&mut self, t: &Trial<'_>) {
         if self.phase == Phase::Running {
-            self.stats.count(m);
+            self.stats.count(t);
         }
     }
 
     fn begin(&mut self, t: &Trial<'_>, edge: Crossing) -> Result<()> {
         self.set(Phase::Running);
         self.capture.begin(t.cfg, t.stamp(edge), t.pose(edge))?;
-        self.stats.count(t.movement);
+        self.stats.count(t);
         Ok(())
     }
 
@@ -550,9 +582,9 @@ impl Timer {
             return Ok(());
         }
         let full_staged = t.board.stage == 0 && self.stages > 1;
-        self.main.count(t.movement);
+        self.main.count(&t);
         if full_staged && let Some(section) = self.section.as_mut() {
-            section.count(t.movement);
+            section.count(&t);
         }
         for edge in t.crossings()? {
             let z = t.course.zones[edge.index];
@@ -717,7 +749,9 @@ impl Plugin for Timing {
         r.timer.practice();
         r.practice.clear();
         r.ghosts = [None, None];
-        r.board.rules = s.course(r.track)?.fingerprint;
+        r.board.rules = s
+            .course(r.track)?
+            .board_rules(s.setup().mode, 0, r.board.style);
         r.board.stage = 0;
         r.wr_ns = None;
         r.pr_ns = None;
