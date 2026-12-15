@@ -1,0 +1,259 @@
+//! Single overlay draw. Procedural rounded shapes and pixel-aligned glyphs
+//! share one instance stream, with no widget tree or platform font lookup.
+mod atlas;
+mod layout;
+use super::{DEPTH, gpu::*, upload::upload};
+use crate::{game::Game, interface::Interface};
+use anyhow::Result;
+use atlas::{Atlas, Face};
+use bytemuck::{Pod, Zeroable, cast_slice};
+use wgpu::*;
+
+type Color = [u8; 4];
+
+#[derive(Pod, Zeroable, Clone, Copy)]
+#[repr(C)]
+struct Quad {
+    rect: [f32; 4],
+    uv: [f32; 4],
+    style: [f32; 4],
+    color: Color,
+}
+
+const LIMIT: usize = 8192;
+
+pub struct Hud {
+    pipeline: RenderPipeline,
+    layout: BindGroupLayout,
+    group: BindGroup,
+    resolution: Buffer,
+    buffer: Buffer,
+    atlas: Atlas,
+    labels: [String; 6],
+    data: Vec<Quad>,
+    pub logical: [f32; 2],
+}
+
+fn group(gpu: &Gpu, layout: &BindGroupLayout, resolution: &Buffer, a: &mut Atlas) -> BindGroup {
+    let size = extent(a.width as u32, a.height as u32);
+    let tex = gpu.texture(
+        "Glyphs",
+        size,
+        1,
+        TextureFormat::R8Unorm,
+        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+    );
+    upload(gpu, &tex, &a.pixels, size.width, size, 0, 0);
+    a.pixels = Vec::new();
+    let view = tex.create_view(&Default::default());
+    let edge = sampler(&gpu.device, AddressMode::ClampToEdge, 1);
+    gpu.device.create_bind_group(&BindGroupDescriptor {
+        label: Some("HUD"),
+        layout,
+        entries: &[
+            binding(0, BindingResource::TextureView(&view)),
+            binding(1, BindingResource::Sampler(&edge)),
+            binding(2, resolution.as_entire_binding()),
+        ],
+    })
+}
+
+impl Hud {
+    pub fn new(
+        gpu: &Gpu,
+        format: TextureFormat,
+        size: [u32; 2],
+        labels: [String; 6],
+    ) -> Result<Self> {
+        let d = &gpu.device;
+        let layout = d.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("HUD"),
+            entries: &[
+                layout_entry(
+                    0,
+                    ShaderStages::FRAGMENT,
+                    filtered(TextureViewDimension::D2),
+                ),
+                layout_entry(
+                    1,
+                    ShaderStages::FRAGMENT,
+                    BindingType::Sampler(SamplerBindingType::Filtering),
+                ),
+                layout_entry(
+                    2,
+                    ShaderStages::VERTEX,
+                    BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                ),
+            ],
+        });
+        let pipeline_layout = d.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("HUD"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let shader = d.create_shader_module(include_wgsl!("overlay.wgsl"));
+        if gpu.errors() != 0 {
+            eprintln!("{:?}", pollster::block_on(shader.get_compilation_info()));
+            gpu.check()?;
+        }
+        let pipeline=d.create_render_pipeline(&RenderPipelineDescriptor{
+            label:Some("HUD"),layout:Some(&pipeline_layout),vertex:VertexState{
+                module:&shader,entry_point:Some("vs"),compilation_options:Default::default(),
+                buffers:&[Some(VertexBufferLayout{array_stride:size_of::<Quad>() as u64,step_mode:VertexStepMode::Instance,
+                    attributes:&vertex_attr_array![0=>Float32x4,1=>Float32x4,2=>Float32x4,3=>Unorm8x4]})]
+            },
+            primitive:PrimitiveState::default(),depth_stencil:Some(DepthStencilState{
+                format:DEPTH,depth_write_enabled:Some(false),depth_compare:Some(CompareFunction::Always),stencil:Default::default(),bias:Default::default()
+            }),
+            fragment:Some(FragmentState{module:&shader,entry_point:Some("fs"),compilation_options:Default::default(),
+                targets:&[Some(ColorTargetState{format,blend:Some(BlendState::ALPHA_BLENDING),write_mask:ColorWrites::ALL})]}),
+            multiview_mask:None,multisample:MultisampleState::default(),cache:None
+        });
+        let resolution = d.create_buffer(&BufferDescriptor {
+            label: Some("Overlay scale"),
+            size: 16,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let buffer = d.create_buffer(&BufferDescriptor {
+            label: Some("Overlay quads"),
+            size: (LIMIT * size_of::<Quad>()) as u64,
+            usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut atlas = Atlas::new(atlas::scale(size[0], size[1]))?;
+        let group = group(gpu, &layout, &resolution, &mut atlas);
+        let mut hud = Self {
+            pipeline,
+            layout,
+            resolution,
+            buffer,
+            atlas,
+            group,
+            labels,
+            data: Vec::with_capacity(512),
+            logical: [0.; 2],
+        };
+        hud.resize(gpu, size)?;
+        gpu.check()?;
+        Ok(hud)
+    }
+
+    pub fn resize(&mut self, gpu: &Gpu, [w, h]: [u32; 2]) -> Result<()> {
+        let scale = atlas::scale(w, h);
+        if scale != self.atlas.scale {
+            self.atlas = Atlas::new(scale)?;
+            self.group = group(gpu, &self.layout, &self.resolution, &mut self.atlas);
+        }
+        let (w, h) = (w.max(1) as f32, h.max(1) as f32);
+        self.logical = [w / scale, h / scale];
+        gpu.queue
+            .write_buffer(&self.resolution, 0, cast_slice(&[2. / w, -2. / h, 0., 0.]));
+        Ok(())
+    }
+
+    pub fn prepare(&mut self, gpu: &Gpu, game: &Game, ui: &Interface) {
+        self.data.clear();
+        let mut canvas = Canvas {
+            data: &mut self.data,
+            a: &self.atlas,
+            size: self.logical,
+        };
+        canvas.layout(game, ui, &self.labels);
+        if !self.data.is_empty() {
+            gpu.queue
+                .write_buffer(&self.buffer, 0, cast_slice(&self.data));
+        }
+    }
+    pub fn visible(&self) -> bool {
+        !self.data.is_empty()
+    }
+    pub fn draw(&self, pass: &mut RenderPass<'_>) {
+        if !self.visible() {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.group, &[]);
+        pass.set_vertex_buffer(0, self.buffer.slice(..));
+        pass.draw(0..6, 0..self.data.len() as u32);
+    }
+}
+
+struct Canvas<'a> {
+    a: &'a Atlas,
+    data: &'a mut Vec<Quad>,
+    size: [f32; 2],
+}
+
+impl Canvas<'_> {
+    fn add(&mut self, q: Quad) {
+        if self.data.len() < LIMIT {
+            self.data.push(q);
+        }
+    }
+    fn shape(
+        &mut self,
+        [x, y, w, h]: [f32; 4],
+        radius: f32,
+        border: f32,
+        angle: f32,
+        color: Color,
+    ) {
+        let s = self.a.scale;
+        let (sin, cos) = angle.sin_cos();
+        self.add(Quad {
+            rect: [(x + w * 0.5) * s, (y + h * 0.5) * s, w * s, h * s],
+            uv: [0.; 4],
+            style: [radius.min(w.min(h) * 0.5) * s, border * s, cos, sin],
+            color,
+        });
+    }
+    fn rect(&mut self, bounds: [f32; 4], radius: f32, color: Color) {
+        self.shape(bounds, radius, 0., 0., color);
+    }
+    fn width(&self, f: Face, s: &str) -> f32 {
+        s.chars().map(|c| self.a.glyph(f, c).advance).sum::<f32>() / self.a.scale
+    }
+    fn text(&mut self, f: Face, s: &str, x: f32, y: f32, color: Color) {
+        let scale = self.a.scale;
+        let mut pen = x * scale;
+        for c in s.chars() {
+            let g = self.a.glyph(f, c);
+            let [w, h] = g.size;
+            if w * h > 0. {
+                let px = (pen + g.offset[0]).round();
+                let py = (y * scale + g.offset[1]).round();
+                self.add(Quad {
+                    rect: [px + w * 0.5, py + h * 0.5, w, h],
+                    uv: g.uv,
+                    style: [-1., 0., 1., 0.],
+                    color,
+                });
+            }
+            pen += g.advance;
+        }
+    }
+    fn center(&mut self, f: Face, s: &str, x: f32, y: f32, color: Color) {
+        self.text(f, s, x - self.width(f, s) * 0.5, y, color);
+    }
+    fn right(&mut self, f: Face, s: &str, x: f32, y: f32, color: Color) {
+        self.text(f, s, x - self.width(f, s), y, color);
+    }
+    fn fit<'a>(&self, f: Face, s: &'a str, limit: f32) -> &'a str {
+        let mut width = 0.;
+        let px = limit * self.a.scale;
+        for (i, c) in s.char_indices() {
+            width += self.a.glyph(f, c).advance;
+            if width > px {
+                return &s[..i];
+            }
+        }
+        s
+    }
+}
+
+pub use layout::menu_item;

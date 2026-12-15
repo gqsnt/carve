@@ -1,0 +1,489 @@
+use super::{Canvas, Color, Face::*};
+use crate::{
+    game::Game,
+    interface::{Interface, Panel},
+};
+use arrayvec::ArrayString;
+use carve_plugins::{Phase, Time as DurationText};
+use carve_sim::{MoveMode, buttons::*};
+use std::fmt::Write;
+
+const PAPER: Color = [248, 251, 255, 255];
+const SUB: Color = [180, 197, 211, 255];
+const MINT: Color = [88, 239, 201, 255];
+const SAND: Color = [255, 207, 122, 255];
+const RED: Color = [255, 127, 116, 255];
+const INK: Color = [7, 14, 24, 239];
+const LINE: Color = [165, 194, 221, 45];
+const KEY: Color = [52, 67, 84, 255];
+const DARK: Color = [10, 24, 35, 255];
+
+macro_rules! label {
+    ($($arg:tt)*) => {{
+        let mut s=ArrayString::<256>::new();
+        let _=write!(s,$($arg)*);
+        s
+    }};
+}
+
+impl Canvas<'_> {
+    fn plate(&mut self, rect: [f32; 4]) {
+        let [x, y, w, h] = rect;
+        self.rect([x, y + 2., w, h], 10., [0, 0, 0, 42]);
+        self.rect(rect, 10., INK);
+        self.shape(rect, 10., 1., 0., LINE);
+    }
+    fn mark(&mut self, x: f32, y: f32) {
+        self.shape([x - 9., y - 6., 17., 5.], 1., 0., -0.8, MINT);
+        self.shape([x - 9., y + 3., 17., 5.], 1., 0., 0.8, MINT);
+        self.shape([x + 2., y - 2., 11., 4.], 1., 0., -0.8, PAPER);
+    }
+    fn heading(&mut self, g: &Game) {
+        let s = g.view.hud;
+        let course = if s.track == 0 {
+            label!("MAIN")
+        } else {
+            label!("BONUS {}", s.track)
+        };
+        let descriptor = if s.stages > 1 {
+            label!("{}   /   STAGE {} OF {}", course, s.stage.max(1), s.stages)
+        } else {
+            label!("{}   /   {}", course, style(g))
+        };
+        let bound = (self.size[0] * 0.5 - 220.).clamp(112., 342.);
+        let name = self.fit(Label, &g.arena.name, bound);
+        let width = (self.width(Label, name).max(self.width(Small, &descriptor)) + 68.).ceil();
+        self.plate([22., 22., width, 64.]);
+        self.mark(46., 54.);
+        self.text(Label, name, 72., 43., PAPER);
+        self.text(Small, &descriptor, 72., 67., SUB);
+    }
+
+    fn clock(&mut self, g: &Game, ui: &Interface) {
+        let s = g.view.hud;
+        let (phase, color) = if g.view.player.mode == MoveMode::Noclip {
+            ("NOCLIP", SAND)
+        } else {
+            match s.phase {
+                Phase::Idle => ("IDLE", SUB),
+                Phase::Ready => ("READY", MINT),
+                Phase::Running => ("IN RUN", MINT),
+                Phase::Finished => ("FINISH", MINT),
+                Phase::Practice => ("PRACTICE", SAND),
+                Phase::Invalid => ("INVALID", RED),
+            }
+        };
+        let time = label!("{}", DurationText(s.elapsed_ns));
+        let mid = self.size[0] * 0.5;
+        let w = (self.width(Time, &time) + self.width(Small, phase) + 72.).round();
+        let x = mid - w * 0.5;
+        self.plate([x, 22., w, 50.]);
+        self.rect([x + 17., 43.5, 7., 7.], 4., color);
+        self.text(Small, phase, x + 31., 47., color);
+        self.rect([x + self.width(Small, phase) + 44., 36., 1., 22.], 0., LINE);
+        self.right(Time, &time, x + w - 16., 47., PAPER);
+        if s.split_ns > 0 && !ui.split_time.is_zero() {
+            let split = label!("SPLIT   {}", DurationText(s.split_ns));
+            let w = self.width(Body, &split) + 32.;
+            self.plate([mid - w * 0.5, 81., w, 34.]);
+            self.center(Body, &split, mid, 98., MINT);
+        }
+    }
+
+    fn movement(&mut self, g: &Game, keys: &[String; 6]) {
+        let s = g.view.hud;
+        let current = g.controls.buttons() | g.last_input.buttons & (JUMP | USE);
+        let x = self.size[0] * 0.5;
+        let y = self.size[1] - 65.;
+        let panel = [x - 185., y - 38., 370., 76.];
+        self.plate(panel);
+        for (i, key) in [FORWARD, LEFT, BACK, RIGHT, JUMP, DUCK]
+            .into_iter()
+            .enumerate()
+        {
+            let (col, row) = match i {
+                0 => (1, 0),
+                4 => (2, 0),
+                5 => (0, 0),
+                n => (n - 1, 1),
+            };
+            let cx = x - 154. + 34. * col as f32;
+            let cy = y - 14. + 28. * row as f32;
+            let down = current & key != 0;
+            let bg = if down {
+                MINT
+            } else if i < 4 {
+                KEY
+            } else {
+                [31, 44, 58, 255]
+            };
+            self.rect([cx - 15., cy - 12., 30., 24.], 4., bg);
+            let name = match keys[i].as_str() {
+                "SPACE" => "SPC",
+                "CTRL" => "CTL",
+                "SHIFT" => "SHF",
+                s => s,
+            };
+            let f = if name.len() > 1 { Small } else { Body };
+            self.center(
+                f,
+                self.fit(f, name, 27.),
+                cx,
+                cy,
+                if down {
+                    DARK
+                } else if i < 4 {
+                    PAPER
+                } else {
+                    SUB
+                },
+            );
+        }
+        self.rect([x - 90., y - 23., 1., 46.], 0., LINE);
+        self.rect([x + 57., y - 23., 1., 46.], 0., LINE);
+        let value = label!("{:.0}", g.view.player.speed());
+        self.center(
+            if value.len() <= 5 { Speed } else { Time },
+            &value,
+            x - 16.,
+            y - 8.,
+            PAPER,
+        );
+        self.center(Small, "UNITS / S", x - 16., y + 20., MINT);
+        let sync = label!("{:.1}%", f32::from(s.sync) / 100.);
+        self.text(Small, "SYNC", x + 74., y - 13., SUB);
+        self.text(Small, "JUMPS", x + 74., y + 13., SUB);
+        self.right(Body, &sync, x + 169., y - 13., PAPER);
+        self.right(Body, &label!("{}", s.jumps), x + 169., y + 13., PAPER);
+        if s.saved > 0 {
+            let info = label!("SAVE   {} / {}", s.selection, s.saved);
+            let w = self.width(Small, &info) + 28.;
+            self.plate([self.size[0] - w - 24., self.size[1] - 60., w, 34.]);
+            self.center(
+                Small,
+                &info,
+                self.size[0] - w * 0.5 - 24.,
+                self.size[1] - 43.,
+                SAND,
+            );
+        }
+    }
+    fn crosshair(&mut self) {
+        let [w, h] = self.size;
+        let (x, y) = (w * 0.5, h * 0.5);
+        let s = self.a.scale.max(0.75);
+        self.rect(
+            [x - 3.25 / s, y - 3.25 / s, 6.5 / s, 6.5 / s],
+            4.,
+            [0, 0, 0, 210],
+        );
+        self.rect(
+            [x - 1.95 / s, y - 1.95 / s, 3.9 / s, 3.9 / s],
+            2.5,
+            [126, 255, 190, 255],
+        );
+    }
+    fn message(&mut self, ui: &Interface) {
+        let Some(last) = ui.log.back().filter(|_| !ui.notice_time.is_zero()) else {
+            return;
+        };
+        let [w, h] = self.size;
+        let mut s = last.as_str();
+        let limit = (w * 0.55).min(624.);
+        let mut lines = [""; 5];
+        let mut count = 0;
+        let mut width = 0_f32;
+        for l in &mut lines {
+            if s.is_empty() {
+                break;
+            }
+            let mut piece = self.fit(Body, s, limit);
+            if piece.len() != s.len()
+                && let Some((start, _)) = piece.rsplit_once(' ')
+                && !start.is_empty()
+            {
+                piece = start;
+            }
+            *l = piece;
+            width = width.max(self.width(Body, piece));
+            count += 1;
+            s = s[piece.len()..].trim_start();
+        }
+        let y = h - 137. - count as f32 * 21.;
+        self.plate([22., y, width + 36., count as f32 * 21. + 15.]);
+        for (n, item) in lines[..count].iter().enumerate() {
+            self.text(Body, item, 40., y + 18. + 21. * n as f32, PAPER);
+        }
+    }
+    fn performance(&mut self, g: &Game, ui: &Interface) {
+        let v = g.view.player;
+        let x = self.size[0] - 22.;
+        let fps = if ui.fps > 0. {
+            label!("{:.0}", ui.fps)
+        } else {
+            label!("—")
+        };
+        let first = label!(
+            "{} fps   {} draws   {:.2} Hz",
+            fps,
+            ui.draws,
+            1. / g.physics.rate.dt()
+        );
+        let pos = label!(
+            "{:.1}  {:.1}  {:.1}",
+            v.position.x,
+            v.position.y,
+            v.position.z
+        );
+        let net = if let Some((stats, age)) = g.network() {
+            label!(
+                "UDP   {} ms old   {} rewinds",
+                age.as_millis(),
+                stats.corrections
+            )
+        } else {
+            label!("LOCAL   tick {}   {} stalls", g.ticks, g.stalls)
+        };
+        let w = [&first, &pos, &net]
+            .into_iter()
+            .map(|t| self.width(Mono, t))
+            .fold(0., f32::max)
+            + 32.;
+        self.plate([x - w, 22., w, 87.]);
+        self.right(Mono, &first, x - 16., 43., PAPER);
+        self.right(Mono, &pos, x - 16., 65., SUB);
+        self.right(Mono, &net, x - 16., 87., MINT);
+    }
+
+    fn scores(&mut self, g: &Game) {
+        let s = g.view.hud;
+        let x = self.size[0] * 0.5;
+        let y = self.size[1] * 0.5 - 102.;
+        self.plate([x - 175., y, 350., 204.]);
+        self.text(Label, "Records", x - 153., y + 28., PAPER);
+        self.right(Small, style(g), x + 153., y + 28., MINT);
+        self.rect([x - 153., y + 53., 306., 1.], 0., LINE);
+        for (i, (name, time)) in [("World record", s.wr_ns), ("Personal best", s.pr_ns)]
+            .into_iter()
+            .enumerate()
+        {
+            let y = y + 80. + i as f32 * 41.;
+            self.text(Body, name, x - 153., y, SUB);
+            if let Some(t) = time {
+                self.right(Time, &label!("{}", DurationText(t)), x + 153., y, PAPER);
+            } else {
+                self.right(Body, "No run yet", x + 153., y, PAPER);
+            }
+        }
+        self.rect([x - 153., y + 147., 306., 1.], 0., LINE);
+        self.text(
+            Body,
+            &label!("{} jumps     {} strafes", s.jumps, s.strafes),
+            x - 153.,
+            y + 176.,
+            PAPER,
+        );
+        self.right(
+            Body,
+            &label!("{:.1}% sync", f32::from(s.sync) / 100.),
+            x + 153.,
+            y + 176.,
+            MINT,
+        );
+    }
+
+    pub(super) fn layout(&mut self, g: &Game, ui: &Interface, keys: &[String; 6]) {
+        let [w, h] = self.size;
+        if w < 630. || h < 315. {
+            if ui.hud {
+                self.crosshair();
+            }
+            return;
+        }
+        if ui.hud {
+            if w >= 890. {
+                self.heading(g);
+            }
+            self.clock(g, ui);
+            self.movement(g, keys);
+            if ui.debug && w >= 940. {
+                self.performance(g, ui);
+            }
+            if ui.panel == Panel::Play {
+                self.message(ui);
+                if g.controls.scores {
+                    self.scores(g);
+                } else {
+                    self.crosshair();
+                }
+            }
+        }
+        match ui.panel {
+            Panel::Menu => self.menu(ui, g),
+            Panel::Console | Panel::Chat => self.console(ui),
+            Panel::Play => {}
+        }
+    }
+}
+fn style(g: &Game) -> &'static str {
+    use carve_sim::Style::*;
+    match g.view.player.style {
+        Normal if g.physics.autobhop => "AUTO",
+        Normal | Scroll => "SCROLL",
+        Sideways => "SIDEWAYS",
+        HalfSideways => "HALF SIDEWAYS",
+        WOnly => "W ONLY",
+        LowGravity => "LOW GRAVITY",
+    }
+}
+
+pub fn menu_item([w, h]: [f32; 2], x: f32, y: f32) -> Option<usize> {
+    let dy = y - (0.5 * h - 69.);
+    if (x - 0.5 * w).abs() <= 148. && (0. ..=214.).contains(&dy) {
+        let n = (dy / 43.) as usize;
+        return (n < 5).then_some(n);
+    }
+    None
+}
+
+impl Canvas<'_> {
+    fn menu(&mut self, ui: &Interface, g: &Game) {
+        let [w, h] = self.size;
+        let x = 0.5 * w;
+        let y = 0.5 * h;
+        self.rect([0., 0., w, h], 0., [0, 6, 14, 145]);
+        self.plate([x - 172., y - 158., 344., 316.]);
+        let title = if ui.pointer_error {
+            "Pointer released"
+        } else if g.network().is_some() {
+            "Connected"
+        } else {
+            "Paused"
+        };
+        self.mark(x - 135., y - 123.);
+        self.text(Label, title, x - 109., y - 123., PAPER);
+        self.right(
+            Small,
+            if g.network().is_some() {
+                "UDP"
+            } else {
+                "LOCAL"
+            },
+            x + 144.,
+            y - 123.,
+            MINT,
+        );
+        self.rect([x - 146., y - 89., 292., 1.], 0., LINE);
+        let zones = if ui.zones { "Hide zones" } else { "Show zones" };
+        let resume = if ui.pointer_error {
+            "Retry capture"
+        } else {
+            "Resume"
+        };
+        for (i, (text, key)) in [
+            (resume, "ESC"),
+            ("Restart", "F1"),
+            (zones, "F8"),
+            ("Console", "`"),
+            ("Quit", "Q"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cy = y - 48. + 43. * i as f32;
+            let highlight = i == ui.menu;
+            if highlight {
+                self.rect([x - 150., cy - 19., 300., 38.], 6., MINT);
+            }
+            self.text(
+                Body,
+                text,
+                x - 135.,
+                cy,
+                if highlight { DARK } else { PAPER },
+            );
+            self.right(Small, key, x + 134., cy, if highlight { DARK } else { SUB });
+        }
+    }
+
+    fn console(&mut self, ui: &Interface) {
+        let [w, h] = self.size;
+        let full = ui.panel == Panel::Console;
+        let x = 22.;
+        let width = (w - 2. * x).min(682.);
+        let height = if full {
+            (h - 200.).clamp(156., 410.)
+        } else {
+            56.
+        };
+        let y = if full { (h - height) * 0.46 } else { h - 183. };
+        self.plate([x, y, width, height]);
+        if full {
+            self.text(Body, "Console", x + 18., y + 24., MINT);
+            self.right(
+                Small,
+                "↑ ↓   History      Esc   Resume",
+                x + width - 18.,
+                y + 24.,
+                SUB,
+            );
+            self.rect([x + 17., y + 47., width - 34., 1.], 0., LINE);
+            self.rect([x + 17., y + height - 53., width - 34., 1.], 0., LINE);
+            let mut ty = y + height - 75.;
+            if ui.log.is_empty() {
+                for msg in [
+                    "Type !help for commands.",
+                    "Use !r to restart, !save to mark a spot and !tele to return.",
+                ] {
+                    self.text(Mono, self.fit(Mono, msg, width - 40.), x + 18., ty, SUB);
+                    ty -= 23.;
+                }
+            }
+            for line in ui.log.iter().rev() {
+                let mut pieces = [""; 8];
+                let mut input = line.as_str();
+                let mut n = 0;
+                for piece in &mut pieces {
+                    if input.is_empty() {
+                        break;
+                    }
+                    *piece = self.fit(Mono, input, width - 40.);
+                    if piece.len() < input.len()
+                        && let Some((head, _)) = piece.rsplit_once(' ')
+                        && !head.is_empty()
+                    {
+                        *piece = head;
+                    }
+                    input = input[piece.len()..].trim_start();
+                    n += 1;
+                }
+                for piece in pieces[..n].iter().rev() {
+                    if ty < y + 64. {
+                        break;
+                    }
+                    self.text(Mono, piece, x + 18., ty, PAPER);
+                    ty -= 23.;
+                }
+                if ty < y + 64. {
+                    break;
+                }
+            }
+        }
+        let prompt = if full { ">" } else { "SAY" };
+        let cy = y + height - 27.;
+        self.text(Body, prompt, x + 18., cy, MINT);
+        let tx = x + if full { 42. } else { 65. };
+        let mut text = ui.input.as_str();
+        let limit = x + width - tx - 28.;
+        let mut length = self.width(Mono, text);
+        while length > limit {
+            let Some(c) = text.chars().next() else {
+                break;
+            };
+            text = &text[c.len_utf8()..];
+            length -= self.a.glyph(Mono, c).advance / self.a.scale;
+        }
+        self.text(Mono, text, tx, cy, PAPER);
+        self.rect([tx + length + 2., cy - 9., 2., 18.], 0.5, MINT);
+    }
+}
