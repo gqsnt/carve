@@ -27,7 +27,7 @@ fn main() -> Result<()> {
             .level()?
             .collision,
     );
-    let cfg = Physics::for_map(&demo.map).css();
+    let cfg = Physics::for_map(&demo.map);
     for a in args {
         let n = a.parse::<u32>()?;
         let state = |i| {

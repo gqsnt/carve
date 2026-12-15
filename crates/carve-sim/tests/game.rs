@@ -114,7 +114,12 @@ fn boost_gravity_transient_crossing_and_activator_switches() -> Result<()> {
     assert_eq!(p.velocity.x, 4000.);
     let wall = |s: &MapState| {
         map.world(s)
-            .trace(Vec3::ZERO, Vec3::X * 200., Player::STANDING, PLAYER_SOLID)
+            .trace(
+                Vec3::ZERO,
+                Vec3::X * 200.,
+                Physics::SURF.body.hull(false),
+                PLAYER_SOLID,
+            )
             .hit()
     };
     assert!(wall(&a) && !wall(&b));
@@ -175,7 +180,7 @@ fn separate_door_grace_double_landing_and_button() -> Result<()> {
             &[(1, SOLID, slab(-8., 0.)), (2, TRIGGER, slab(-60., -10.))],
         )?;
         assert!(map.block(1));
-        let cfg = Physics::BHOP.css();
+        let cfg = Physics::BHOP;
         let mut a = MapState::default();
         let mut b = MapState::default();
         let mut p = Player {

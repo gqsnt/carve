@@ -50,22 +50,20 @@ impl TickRate {
 /// by the staged CS:S recordings. Both use a feet origin and a 32-unit width.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Body {
-    #[default]
     Standard,
+    #[default]
     Css,
 }
 
 impl Body {
     pub fn hull(self, ducked: bool) -> Bounds {
-        let mut b = if ducked {
-            Player::CROUCHED
-        } else {
-            Player::STANDING
+        let height = match (self, ducked) {
+            (Self::Standard, false) => 72.,
+            (Self::Standard, true) => 54.,
+            (Self::Css, false) => 62.,
+            (Self::Css, true) => 45.,
         };
-        if self == Self::Css {
-            b.max.z = if ducked { 45. } else { 62. };
-        }
-        b
+        Bounds::new(Vec3::new(-16., -16., 0.), Vec3::new(16., 16., height))
     }
     pub const fn duck_offset(self) -> f32 {
         match self {
@@ -77,6 +75,40 @@ impl Body {
         match self {
             Self::Standard => 46.,
             Self::Css => 47.,
+        }
+    }
+}
+
+/// The selected course mode is independent of tickrate and physics overrides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Surf,
+    Bhop,
+}
+
+impl Mode {
+    pub fn for_map(name: &str) -> Self {
+        if name
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("surf_"))
+        {
+            Self::Surf
+        } else {
+            Self::Bhop
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Surf => "surf",
+            Self::Bhop => "bhop",
+        }
+    }
+
+    pub const fn physics(self) -> Physics {
+        match self {
+            Self::Surf => Physics::SURF,
+            Self::Bhop => Physics::BHOP,
         }
     }
 }
@@ -109,7 +141,7 @@ impl Physics {
     pub const CSS_JUMP: f32 = 301.993_38;
 
     pub const SURF: Self = Self {
-        body: Body::Standard,
+        body: Body::Css,
         jump_align: false,
         rate: TickRate::Source,
         gravity: 800.,
@@ -121,7 +153,7 @@ impl Physics {
         run_speed: 260.,
         jump_impulse: Self::CSS_JUMP,
         step_size: 18.,
-        autobhop: true,
+        autobhop: false,
         ramp_fix: true,
         noclip_speed: 10.,
         noclip_accel: 5.,
@@ -130,23 +162,22 @@ impl Physics {
         rate: TickRate::Hundred,
         air_accel: 1000.,
         noclip_speed: 5.,
+        jump_align: true,
+        autobhop: true,
+        max_velocity: 999999.,
         ..Self::SURF
     };
 
-    pub fn css(mut self) -> Self {
-        self.body = Body::Css;
-        self
-    }
+    /// Opt in to the branch-neutral SDK hulls and movement paths.
+    pub const SDK: Self = Self {
+        body: Body::Standard,
+        jump_impulse: Self::SHARED_JUMP,
+        ramp_fix: false,
+        ..Self::SURF
+    };
 
     pub fn for_map(name: &str) -> Self {
-        if name
-            .get(..5)
-            .is_some_and(|p| p.eq_ignore_ascii_case("surf_"))
-        {
-            Self::SURF
-        } else {
-            Self::BHOP
-        }
+        Mode::for_map(name).physics()
     }
 }
 
@@ -319,21 +350,6 @@ impl Default for Player {
 }
 
 impl Player {
-    pub const STANDING: Bounds = Bounds {
-        min: Vec3::new(-16., -16., 0.),
-        max: Vec3::new(16., 16., 72.),
-    };
-    pub const CROUCHED: Bounds = Bounds {
-        min: Vec3::new(-16., -16., 0.),
-        max: Vec3::new(16., 16., 54.),
-    };
-    pub fn hull(&self) -> Bounds {
-        if self.ducked {
-            Self::CROUCHED
-        } else {
-            Self::STANDING
-        }
-    }
     pub fn eye(&self) -> Vec3 {
         self.position + Vec3::Z * self.eye_height
     }

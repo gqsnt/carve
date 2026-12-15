@@ -205,11 +205,11 @@ fn settings(demo: &Demo) -> Result<Physics> {
         .iter()
         .filter_map(|p| p.player)
         .filter(|p| p.life_state == 0);
-    if local
+    if !local
         .clone()
         .any(|s| s.hull_max.z == 62. || s.hull_max.z == 45.)
     {
-        cfg = cfg.css();
+        cfg.body = carve_sim::Body::Standard;
     }
     cfg.jump_align = demo.map.starts_with("bhop_");
     cfg.autobhop = cfg.jump_align;

@@ -511,7 +511,14 @@ mod tests {
             assert_eq!(zs[1].kind, Finish);
             assert_ne!(
                 rules(Physics::BHOP, 0, &zs),
-                rules(Physics::BHOP.css(), 0, &zs)
+                rules(
+                    Physics {
+                        body: carve_sim::Body::Standard,
+                        ..Physics::BHOP
+                    },
+                    0,
+                    &zs
+                )
             );
         }
         for bad in [

@@ -16,3 +16,9 @@ These are pre-implementation targets, not observed measurements. Record exact in
 | Client | Aim for typical map startup < 1 s and sustained ≥ 360 fps at 1920×1080 on RTX 2060 SUPER. Report actual frame timing and scope, separately from software renders. Subjective Wayland lock, mouse feel and 360 Hz presentation remain UNTESTABLE_IN_LAB without a direct display playtest. |
 
 Use `cargo fmt --all -- --check`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` and a release build as final gates. Run local-data checks explicitly. Test fixtures in Git must be original or synthetic. Document unknown behavior and missed thresholds without adjusting the gates to observed results.
+
+## Expanded playtest gates
+
+After the first measurements, the owner requested stricter server targets. Retain the original table. Also check **< 15 MiB** steady RSS for the release suite and active tests, and **< 50 µs** p99 for 32 players on surf_me and bhop_lego2 with CS:S defaults. Include measurements with codecs. Report excursions and peak RSS. Cold decompression on surf_4am remains a documented miss.
+
+Exercise typed feature selection, KSF and SourceJump commands, split comparisons, rankings, bot spectating, map nominations and a live level switch. Round-trip TOML including cfg import and favorites. Check that stateless info requests do not create players. Verify direct connection without a map argument, wrong local revision rejection, disconnect and reconnection. Visually inspect the native renderer's main menu, server favorites with real loopback status, and both movement HUDs on Lavapipe.

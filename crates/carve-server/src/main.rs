@@ -12,7 +12,7 @@ const USAGE: &str = "carve-server <map.bsp> [options]
   --cache DIR          decoded gameplay cache, default carve-cache
   --no-cache           decompress every requested lump
   --props FILE         optional collision-only .cvp supplement
-  --preset NAME        auto, surf, bhop, ksf or sj
+  --preset NAME        auto, surf, bhop, ksf, sj or sdk (SDK reference body)
   --tick RATE          66.666, 100 or 128
   --auto on|off        automatic jump on landing
   --ramp-fix on|off    surface recovery

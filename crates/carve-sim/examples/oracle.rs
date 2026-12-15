@@ -94,17 +94,19 @@ fn cases(n: usize, rate: TickRate, shared: bool) -> impl Iterator<Item = Case> {
     let mut rng = Rng(SEED ^ rate.interval().as_nanos() as u64);
     (0..n).map(move |i| {
         let scenario = i % SCENARIOS.len();
-        let mut cfg = if rate == TickRate::Source {
-            Physics::SURF
-        } else {
-            Physics::BHOP
+        // Keep the original SDK fixture fixed independently of game presets.
+        let surf = rate == TickRate::Source;
+        let cfg = Physics {
+            rate,
+            air_accel: if surf { 150. } else { 1000. },
+            noclip_speed: if surf { 10. } else { 5. },
+            jump_impulse: if shared {
+                Physics::SHARED_JUMP
+            } else {
+                Physics::CSS_JUMP
+            },
+            ..Physics::SDK
         };
-        cfg.rate = rate;
-        cfg.ramp_fix = false;
-        cfg.autobhop = false;
-        if shared {
-            cfg.jump_impulse = Physics::SHARED_JUMP;
-        }
         let mut p = Player {
             position: Vec3::new(
                 rng.float(-300., 300.),

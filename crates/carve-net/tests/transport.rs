@@ -92,7 +92,7 @@ fn round_trip_control_inputs_and_peers() -> Result<()> {
             physics: Physics {
                 rate,
                 jump_align: true,
-                ..Physics::SURF.css()
+                ..Physics::SURF
             },
         };
         let p = encode::offer(TOKEN, o).unwrap();
@@ -331,7 +331,7 @@ fn actual_udp_loss_jitter_bursts_prediction_and_exact_recovery() -> Result<()> {
     for rate in TickRate::ALL {
         let cfg = Physics {
             rate,
-            ..Physics::BHOP.css()
+            ..Physics::BHOP
         };
         let mut auth = initial();
         let mut client = Client::new(cfg, &auth);

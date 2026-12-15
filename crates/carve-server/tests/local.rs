@@ -120,7 +120,23 @@ fn independently_routed_chat_practice_names_and_reuse() -> Result<()> {
 fn bounded_rules_and_presets() -> Result<()> {
     let mut rules = Rules::default();
     assert_eq!(rules.resolve("surf_me")?.rate, TickRate::Source);
+    let surf = rules.resolve("surf_me")?;
+    let bhop = rules.resolve("bhop_lego2")?;
+    for p in [surf, bhop] {
+        assert_eq!(p.body, Body::Css);
+        assert_eq!((p.accel, p.stop_speed, p.run_speed), (5., 75., 260.));
+        assert_eq!(p.jump_impulse, 301.99338);
+    }
+    assert!(bhop.autobhop && bhop.jump_align && !surf.autobhop && !surf.jump_align);
+    assert_eq!(bhop.max_velocity, 999999.);
+    assert_eq!(bhop.rate, TickRate::Hundred);
+    for (name, profile) in [("ksf", surf), ("surf", surf), ("sj", bhop), ("bhop", bhop)] {
+        rules.set("--preset", name)?;
+        assert_eq!(rules.resolve("test")?, profile);
+    }
+    rules.set("--preset", "sdk")?;
     assert_eq!(rules.resolve("bhop_lego2")?.body, Body::Standard);
+    assert_eq!(rules.resolve("surf_me")?, carve_sim::Physics::SDK);
     rules.set("--preset", "ksf_surf_66")?;
     assert!(!rules.resolve("test")?.autobhop);
     rules.set("--preset", "sj")?;

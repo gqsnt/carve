@@ -4,7 +4,7 @@ use carve_bsp::{
     collision::{Hull, read_hulls},
 };
 use carve_net::Identity;
-use carve_sim::{Physics, TickRate, game::Map};
+use carve_sim::{Mode, Physics, TickRate, game::Map};
 use std::{fs::File, path::Path, sync::Arc};
 
 /// The only map data retained by a dedicated server. A listen server can
@@ -152,21 +152,20 @@ impl Rules {
         }
         Ok(())
     }
+    pub fn mode(&self, name: &str) -> Result<Mode> {
+        match self.preset.as_deref().unwrap_or("auto") {
+            "auto" | "sdk" => Ok(Mode::for_map(name)),
+            "surf" | "ksf" | "ksf_surf_66" => Ok(Mode::Surf),
+            "bhop" | "sj" | "sourcejump_bhop_100" => Ok(Mode::Bhop),
+            _ => bail!("expected auto, surf, bhop, ksf, sj or sdk"),
+        }
+    }
+
     pub fn resolve(&self, name: &str) -> Result<Physics> {
-        let mut p = match self.preset.as_deref().unwrap_or("auto") {
-            "auto" => Physics::for_map(name),
-            "surf" => Physics::SURF,
-            "bhop" => Physics::BHOP,
-            "ksf" | "ksf_surf_66" => Physics {
-                autobhop: false,
-                ..Physics::SURF.css()
-            },
-            "sj" | "sourcejump_bhop_100" => Physics {
-                jump_align: true,
-                max_velocity: 999999.,
-                ..Physics::BHOP.css()
-            },
-            _ => bail!("expected auto, surf, bhop, ksf or sj"),
+        let mut p = if self.preset.as_deref() == Some("sdk") {
+            Physics::SDK
+        } else {
+            self.mode(name)?.physics()
         };
         p.rate = self.rate.unwrap_or(p.rate);
         p.autobhop = self.auto.unwrap_or(p.autobhop);

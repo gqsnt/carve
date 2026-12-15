@@ -26,6 +26,7 @@ fn jump_arc_and_button_latch_at_all_rates() -> Result<()> {
     for rate in TickRate::ALL {
         let cfg = Physics {
             rate,
+            jump_align: false,
             ..Physics::BHOP
         };
         let jump = UserCmd {
@@ -55,14 +56,19 @@ fn jump_arc_and_button_latch_at_all_rates() -> Result<()> {
 }
 
 #[test]
-fn crouch_jump_preserves_eye_across_air_transition() -> Result<()> {
+fn sdk_crouch_jump_preserves_eye_across_air_transition() -> Result<()> {
     let arena = floor()?;
+    let cfg = Physics {
+        body: Body::Standard,
+        jump_align: false,
+        ..Physics::BHOP
+    };
     let mut a = grounded();
     let mut b = grounded();
     for p in [&mut a, &mut b] {
         move_player(
             &arena,
-            &Physics::BHOP,
+            &cfg,
             p,
             UserCmd {
                 buttons: JUMP,
@@ -72,14 +78,14 @@ fn crouch_jump_preserves_eye_across_air_transition() -> Result<()> {
     }
     move_player(
         &arena,
-        &Physics::BHOP,
+        &cfg,
         &mut a,
         UserCmd {
             buttons: DUCK,
             ..UserCmd::default()
         },
     );
-    move_player(&arena, &Physics::BHOP, &mut b, UserCmd::default());
+    move_player(&arena, &cfg, &mut b, UserCmd::default());
     assert!(a.ducked);
     assert!((a.position.z - b.position.z - 18.).abs() < 0.00001);
     assert!((a.eye() - b.eye()).length() < 0.00001);
@@ -139,21 +145,24 @@ impl TraceWorld for Joint {
 
 #[test]
 fn optional_bevel_retrace_preserves_a_ramp_but_not_a_wall() {
-    for fix in [false, true] {
-        for sloped in [false, true] {
-            let mut p = Player {
-                velocity: Vec3::X * 1000.,
-                ..Player::default()
-            };
-            let cfg = Physics {
-                ramp_fix: fix,
-                ..Physics::SURF
-            };
-            let result = move_player(&Joint(sloped), &cfg, &mut p, UserCmd::default());
-            if sloped && fix {
-                assert!(result.ramp_retries > 0 && p.velocity.x > 900.);
-            } else {
-                assert_eq!(p.velocity.x, 0.);
+    for (body, wall_velocity) in [(Body::Standard, 0.), (Body::Css, -EPSILON)] {
+        for fix in [false, true] {
+            for sloped in [false, true] {
+                let mut p = Player {
+                    velocity: Vec3::X * 1000.,
+                    ..Player::default()
+                };
+                let cfg = Physics {
+                    ramp_fix: fix,
+                    body,
+                    ..Physics::SURF
+                };
+                let result = move_player(&Joint(sloped), &cfg, &mut p, UserCmd::default());
+                if sloped && fix {
+                    assert!(result.ramp_retries > 0 && p.velocity.x > 900.);
+                } else {
+                    assert_eq!(p.velocity.x, wall_velocity);
+                }
             }
         }
     }
@@ -218,7 +227,7 @@ fn css_hulls_crouch_and_takeoff_band() -> Result<()> {
     let world = floor()?;
     let cfg = Physics {
         jump_align: true,
-        ..Physics::BHOP.css()
+        ..Physics::BHOP
     };
     for (gap, takeoff) in [(0., 0.49), (0.85, 0.85), (1.975, 1.5)] {
         let mut p = grounded();
@@ -262,7 +271,7 @@ fn downhill_probe_retains_lateral_impulse_only_with_ramp_fix() -> Result<()> {
     for ramp_fix in [false, true] {
         let cfg = Physics {
             ramp_fix,
-            ..Physics::SURF.css()
+            ..Physics::SURF
         };
         let mut p = Player {
             position: Vec3::Z * 14.5,
@@ -283,7 +292,7 @@ fn no_alignment_while_holding_duck() -> Result<()> {
     let c = floor()?;
     let cfg = Physics {
         jump_align: true,
-        ..Physics::BHOP.css()
+        ..Physics::BHOP
     };
     let mut p = Player {
         ducked: true,
