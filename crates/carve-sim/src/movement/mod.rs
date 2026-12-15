@@ -56,6 +56,14 @@ fn normalize(v: Vec3) -> (Vec3, f32) {
     (v * inverse, square * inverse)
 }
 
+/// Plane response is independent of crouch dimensions when comparing
+/// branch-neutral movement against the game-specific hull overrides.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SlideRule {
+    Shared,
+    Css,
+}
+
 struct Movement<'a, W> {
     world: &'a W,
     cfg: &'a Physics,
@@ -66,6 +74,7 @@ struct Movement<'a, W> {
     forward: Vec3,
     right: Vec3,
     out: MoveResult,
+    response: SlideRule,
 }
 
 /// One command on one fixed tick. The server and the client predictor call
@@ -74,7 +83,23 @@ pub fn move_player<W: TraceWorld>(
     world: &W,
     cfg: &Physics,
     p: &mut Player,
+    cmd: UserCmd,
+) -> MoveResult {
+    let response = match cfg.body {
+        crate::Body::Standard => SlideRule::Shared,
+        crate::Body::Css => SlideRule::Css,
+    };
+    move_with_slide_rule(world, cfg, p, cmd, response)
+}
+
+/// Test the same movement with an explicit slide response. Gameplay and
+/// prediction always select the matching rule through [move_player].
+pub fn move_with_slide_rule<W: TraceWorld>(
+    world: &W,
+    cfg: &Physics,
+    p: &mut Player,
     mut cmd: UserCmd,
+    response: SlideRule,
 ) -> MoveResult {
     if !cmd.valid() {
         cmd = p.look();
@@ -121,6 +146,7 @@ pub fn move_player<W: TraceWorld>(
         forward,
         right,
         out: MoveResult::default(),
+        response,
     };
     m.p.duck_ms = (m.p.duck_ms - 1000. * m.dt).max(0.);
     if m.p.mode != MoveMode::Walk {

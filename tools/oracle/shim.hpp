@@ -22,12 +22,19 @@
 #define MAX(x,y) std::max<float>(x,y)
 #define VEC_DUCK_HULL_MIN_SCALED(p) Vector(-16,-16,0)
 #define VEC_HULL_MIN_SCALED(p) Vector(-16,-16,0)
-#define VEC_HULL_MAX_SCALED(p) Vector(16,16,72)
-#define VEC_DUCK_HULL_MAX_SCALED(p) Vector(16,16,54)
 #define VEC_OBS_HULL_MIN_SCALED(p) Vector()
 #define VEC_OBS_HULL_MAX_SCALED(p) Vector()
 #define VEC_VIEW_SCALED(p) Vector(0,0,64)
+#ifdef CARVE_MOM_BODY
+// These inputs are from the hull and view offset in the supplied POVs.
+#define VEC_HULL_MAX_SCALED(p) Vector(16,16,62)
+#define VEC_DUCK_HULL_MAX_SCALED(p) Vector(16,16,45)
+#define VEC_DUCK_VIEW_SCALED(p) Vector(0,0,47)
+#else
+#define VEC_HULL_MAX_SCALED(p) Vector(16,16,72)
+#define VEC_DUCK_HULL_MAX_SCALED(p) Vector(16,16,54)
 #define VEC_DUCK_VIEW_SCALED(p) Vector(0,0,46)
+#endif
 #define VEC_DEAD_VIEWHEIGHT_SCALED(p) Vector()
 #define PLAYER_MAX_SAFE_FALL_SPEED 580
 #define GAMEMOVEMENT_DUCK_TIME 1000.0f
@@ -61,6 +68,7 @@ struct Vector {
     Vector& operator+=(Vector b) {return *this=*this+b;}
     Vector& operator-=(Vector b) {return *this=*this-b;}
     Vector& operator*=(float s) {return *this=*this*s;}
+    Vector& operator/=(float s) {return *this=*this*(1.f/s);}
     void Negate(){*this=-*this;}
     float Dot(Vector b) const {return x*b.x+y*b.y+z*b.z;}
     float LengthSqr() const {return Dot(*this);}
@@ -163,6 +171,7 @@ struct Player {
     int GetWaterType()const{return type;}
     void SetWaterType(int w){type=w;}
     bool IsObserver()const{return false;}
+    void ResetLatched(){assert(false);}
     bool IsInAVehicle()const{return false;}
     void PlayStepSound(Vector,surfacedata_t*,float,bool){}
     void UpdateStepSound(surfacedata_t*,Vector,Vector){}
@@ -194,7 +203,11 @@ struct CGameMovement{
     float m_flWaterEntryTime=0;
     Vector m_vecForward,m_vecRight,m_vecUp;
     bool jumped=false;
+    #ifdef CARVE_MOM_BODY
+    #include "virtual.inc"
+    #else
     #include "declarations.inc"
+    #endif
     void TryTouchGround(Vector,Vector,Vector,Vector,unsigned,int,trace_t&);
     void TracePlayerBBox(Vector a,Vector b,unsigned mask,int group,trace_t& tr){
         TryTouchGround(a,b,GetPlayerMins(),GetPlayerMaxs(),mask,group,tr);

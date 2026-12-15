@@ -3,7 +3,8 @@
 use anyhow::{Context, Result, ensure};
 use carve_bsp::collision::{Collision, CollisionBuilder, ContactRule, LADDER, Plane, SOLID};
 use carve_sim::{
-    Bounds, MoveMode, Physics, Player, TickRate, UserCmd, Vec3, buttons::*, move_player,
+    Bounds, MoveMode, Physics, Player, SlideRule, TickRate, UserCmd, Vec3, buttons::*, move_player,
+    move_with_slide_rule,
 };
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::process::{Command, Stdio};
@@ -90,22 +91,63 @@ struct Case {
     cmd: UserCmd,
 }
 
-fn cases(n: usize, rate: TickRate, shared: bool) -> impl Iterator<Item = Case> {
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Fixture {
+    Shared,
+    SurfaceJump,
+    CssBody,
+    CssAxial,
+    CssPlanes,
+}
+impl Fixture {
+    fn body(self) -> bool {
+        matches!(self, Self::CssBody | Self::CssPlanes | Self::CssAxial)
+    }
+    fn shared_clip(self) -> bool {
+        matches!(self, Self::CssBody | Self::CssPlanes)
+    }
+}
+
+// The SDK's post-clip correction differs from the measured CS:S response.
+// Include ramps and corners with the shared response in the additional
+// body tests. The seven other fixtures also get an independent run that
+// sets axial post-impact speed. Use the live POV to test oblique response.
+const PLANES: [usize; 2] = [1, 5];
+const BODY_SCENES: [usize; 7] = [0, 2, 3, 4, 6, 7, 8];
+
+fn cases(n: usize, rate: TickRate, suite: Fixture) -> impl Iterator<Item = Case> {
     let mut rng = Rng(SEED ^ rate.interval().as_nanos() as u64);
     (0..n).map(move |i| {
-        let scenario = i % SCENARIOS.len();
+        let css = suite.body();
+        let scenario = if suite == Fixture::CssPlanes {
+            PLANES[i % PLANES.len()]
+        } else if css {
+            BODY_SCENES[i % BODY_SCENES.len()]
+        } else {
+            i % SCENARIOS.len()
+        };
         // Keep the original SDK fixture fixed independently of game presets.
         let surf = rate == TickRate::Source;
-        let cfg = Physics {
-            rate,
-            air_accel: if surf { 150. } else { 1000. },
-            noclip_speed: if surf { 10. } else { 5. },
-            jump_impulse: if shared {
-                Physics::SHARED_JUMP
-            } else {
-                Physics::CSS_JUMP
-            },
-            ..Physics::SDK
+        let cfg = if css {
+            Physics {
+                rate,
+                jump_align: false,
+                autobhop: false,
+                ramp_fix: false,
+                ..if surf { Physics::SURF } else { Physics::BHOP }
+            }
+        } else {
+            Physics {
+                rate,
+                air_accel: if surf { 150. } else { 1000. },
+                noclip_speed: if surf { 10. } else { 5. },
+                jump_impulse: if suite == Fixture::Shared {
+                    Physics::SHARED_JUMP
+                } else {
+                    Physics::CSS_JUMP
+                },
+                ..Physics::SDK
+            }
         };
         let mut p = Player {
             position: Vec3::new(
@@ -141,7 +183,7 @@ fn cases(n: usize, rate: TickRate, shared: bool) -> impl Iterator<Item = Case> {
         }
         if rng.bit() || scenario == 4 {
             p.ducked = true;
-            p.eye_height = 46.;
+            p.eye_height = cfg.body.duck_eye();
             p.old_buttons |= DUCK;
         }
         if rng.bit() {
@@ -198,6 +240,12 @@ fn cases(n: usize, rate: TickRate, shared: bool) -> impl Iterator<Item = Case> {
                 cmd.up = rng.axis();
             }
             _ => {}
+        }
+        // The shared CheckJumpButton rejects jumps while standing up.
+        // Test the unduck transition on its own and the ceiling as a
+        // clearance check. Jump normally from a full crouch on the flat.
+        if css && (scenario == 4 || (p.ducked && cmd.buttons & DUCK == 0)) {
+            cmd.buttons &= !JUMP;
         }
         Case {
             scenario,
@@ -270,12 +318,18 @@ struct Stats {
 fn run(
     n: usize,
     rate: TickRate,
-    shared: bool,
+    suite: Fixture,
     rule: ContactRule,
     worlds: &[Collision],
 ) -> Result<usize> {
-    let mut cmd = Command::new("scratch/oracle/reference")
+    let program = if suite.body() {
+        "scratch/oracle/reference-css"
+    } else {
+        "scratch/oracle/reference"
+    };
+    let mut cmd = Command::new(program)
         .args((rule == ContactRule::Crossing).then_some("--crossing"))
+        .args((suite == Fixture::CssAxial).then_some("--axial"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -284,15 +338,16 @@ fn run(
     let stdout = cmd.stdout.take().context("missing driver stdout")?;
     let writer = std::thread::spawn(move || -> Result<()> {
         let mut out = BufWriter::new(stdin);
-        for (i, c) in cases(n, rate, shared).enumerate() {
+        for (i, c) in cases(n, rate, suite).enumerate() {
             serialize(&mut out, i, c)?;
         }
         out.flush()?;
         Ok(())
     });
+    let mut differences = 0;
     let mut results = BufReader::new(stdout).lines();
     let mut stats = std::array::from_fn::<_, 9, _>(|_| Stats::default());
-    for (i, c) in cases(n, rate, shared).enumerate() {
+    for (i, c) in cases(n, rate, suite).enumerate() {
         let line = results.next().context("early EOF")??;
         let f = line
             .split_whitespace()
@@ -303,7 +358,16 @@ fn run(
             "bad reference row {line}"
         );
         let mut p = c.p;
-        let result = move_player(&worlds[c.scenario], &c.cfg, &mut p, c.cmd);
+        let world = &worlds[c.scenario];
+        let result = if suite.shared_clip() {
+            let actual = move_with_slide_rule(world, &c.cfg, &mut p, c.cmd, SlideRule::Shared);
+            let mut production = c.p;
+            move_player(world, &c.cfg, &mut production, c.cmd);
+            differences += usize::from(p != production);
+            actual
+        } else {
+            move_player(world, &c.cfg, &mut p, c.cmd)
+        };
         let pos = (p.position - Vec3::from_slice(&f[1..4]))
             .abs()
             .max_element();
@@ -340,9 +404,22 @@ fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("driver input thread failed"))??;
     ensure!(cmd.wait()?.success(), "reference driver failed");
-    println!("dt={} shared_jump={shared} seed={SEED:#x}", rate.dt());
+    if suite.body() {
+        println!("dt={} fixture={suite:?} seed={SEED:#x}", rate.dt());
+        if suite.shared_clip() {
+            println!("different final state if using live plane response: {differences}/{n}");
+        }
+    } else {
+        println!(
+            "dt={} shared_jump={} seed={SEED:#x}",
+            rate.dt(),
+            suite == Fixture::Shared
+        );
+    }
     for (s, name) in stats.iter().zip(SCENARIOS) {
-        println!("{name:>8} {s:?}");
+        if s.count > 0 {
+            println!("{name:>8} {s:?}");
+        }
     }
     Ok(stats.iter().map(|s| s.failed).sum())
 }
@@ -361,12 +438,34 @@ fn main() -> Result<()> {
             .collect::<Result<Vec<_>>>()?;
         println!("analytic hull rule {rule:?}");
         for rate in TickRate::ALL {
-            for shared in [true, false] {
-                failures += run(n, rate, shared, rule, &worlds)?;
+            for suite in [Fixture::Shared, Fixture::SurfaceJump] {
+                failures += run(n, rate, suite, rule, &worlds)?;
             }
         }
     }
     println!("compared {} cases, {failures} failures", n * 12);
-    ensure!(failures == 0, "C++ differential failed");
+    let per_scene = n.div_ceil(SCENARIOS.len());
+    let body_n = per_scene * BODY_SCENES.len();
+    let planes_n = per_scene * PLANES.len();
+    let mut body_failures = 0;
+    for rule in [ContactRule::Padded, ContactRule::Crossing] {
+        let worlds = (0..SCENARIOS.len())
+            .map(|i| fixture(i, rule))
+            .collect::<Result<Vec<_>>>()?;
+        println!("CS:S body hull rule {rule:?}");
+        for rate in TickRate::ALL {
+            body_failures += run(planes_n, rate, Fixture::CssPlanes, rule, &worlds)?;
+            for suite in [Fixture::CssBody, Fixture::CssAxial] {
+                body_failures += run(body_n, rate, suite, rule, &worlds)?;
+            }
+        }
+    }
+    println!(
+        "compared {} shared and {} CS:S body cases, {} failures",
+        n * 12,
+        body_n * 12 + planes_n * 6,
+        failures + body_failures
+    );
+    ensure!(failures + body_failures == 0, "C++ differential failed");
     Ok(())
 }

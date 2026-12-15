@@ -4,6 +4,12 @@
 #include <initializer_list>
 #include <limits>
 #include "movement.inc"
+#ifdef CARVE_MOM_BODY
+#include "body.hpp"
+using Reference = CMomentumGameMovement;
+#else
+using Reference = CGameMovement;
+#endif
 
 // Independent analytic test fixtures. Each solid is an intersection of
 // halfspaces. The world is unbounded, so no artificial outer walls participate.
@@ -66,13 +72,20 @@ std::istream& operator>>(std::istream& s,Vector& v){ return s>>v.x>>v.y>>v.z; }
 std::ostream& operator<<(std::ostream& s,Vector v){ return s<<v.x<<' '<<v.y<<' '<<v.z; }
 
 int main(int argc, char **argv) {
-    crossing = argc==2 && std::string(argv[1])=="--crossing";
+    for(int i=1;i<argc;i++) {
+        const std::string option(argv[i]);
+        if(option=="--crossing") crossing=true;
+#ifdef CARVE_MOM_BODY
+        else if(option=="--axial") axial_rebound=true;
+#endif
+        else return 1;
+    }
     std::ios::sync_with_stdio(false);
     std::cin.tie(nullptr);
     std::cout<<std::setprecision(std::numeric_limits<float>::max_digits10);
     int id;
     while(std::cin>>id) {
-        CGameMovement g;
+        Reference g;
         auto& m=g.command;
         auto& p=g.person;
         int ground;
@@ -82,6 +95,11 @@ int main(int argc, char **argv) {
              >>p.m_Local.m_bDucked>>p.m_Local.m_bDucking>>p.m_Local.m_flDucktime>>p.eye.z
              >>m.m_nOldButtons>>m.m_nButtons>>m.m_vecViewAngles.x>>m.m_vecViewAngles.y
              >>m.m_flForwardMove>>m.m_flSideMove>>m.m_flUpMove)) return 2;
+#ifdef CARVE_MOM_BODY
+        // Discard the input jump scalar. Let the independent game mode set
+        // the impulse by normalizing the SDK's optimized jump multiply.
+        p.surface.game.jumpFactor=mode.GetJumpFactor()/268.3281572999747f;
+#endif
         if(ground) p.ground=&world;
         if(p.m_Local.m_bDucked) p.flags=FL_DUCKING;
         if(g.scenario==8) p.move=MOVETYPE_NOCLIP;

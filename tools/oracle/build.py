@@ -63,3 +63,41 @@ subprocess.run(["g++", "-std=c++20", "-O2", "-ffp-contract=off", "-fno-fast-math
                 "-I", str(SHARED), "-I", str(OUT), str(HERE / "driver.cpp"),
                 "-o", str(OUT / "reference")], check=True)
 print(f"compiled {len(definitions)} SDK movement definitions and {len(normalizers)} math functions")
+
+# A second executable retains CGameMovement's PlayerMove and gravity, but
+# dispatches the original four Momentum methods via virtual calls.
+MOM = SDK / "momentum-mod"
+prefix = "mp/src/game/shared/momentum/"
+rev = "a299840b8571927efa275f5110a1a0192242016d"
+def staged(name):
+    # The sparse checkout contains the movement cpp. Read the other two
+    # tracked files from the same commit, without materializing or fetching.
+    return subprocess.check_output(
+        ["git", "-C", str(MOM), "show", f"{rev}:{prefix}{name}"],
+        env=dict(os.environ, GIT_NO_LAZY_FETCH="1")
+    ).decode("latin1")
+
+mom = staged("mom_gamemovement.cpp")
+mode = staged("mom_system_gamemode.cpp")
+header = staged("mom_system_gamemode.h")
+overrides = ("HandleDuckingSpeedCrop", "CanUnduck", "FinishUnDuck", "FinishDuck")
+virtuals = [("virtual " if any(f" {n}(" in d for n in (*overrides, "ClipVelocity")) else "") + d for d in declarations]
+def definition(s, prefix):
+    start = s.index(prefix)
+    return s[start:s.index("\n}", start)+2]
+
+def first(s, prefix):
+    return next(line for line in s.splitlines() if line.strip().startswith(prefix))
+
+functions = [first(mom, "#define DUCK_SPEED_MULTIPLIER "),
+             definition(mode, "float CGameModeBase::GetJumpFactor(")]
+for name in overrides:
+    kind = "bool" if name == "CanUnduck" else "void"
+    functions.append(definition(mom, f"{kind} CMomentumGameMovement::{name}("))
+for file, lines in [("virtual.inc", virtuals), ("mom.inc", functions),
+                    ("view.inc", [first(header, "float GetViewScale() override")])]:
+    (OUT / file).write_text("\n".join(lines)+"\n", encoding="latin1")
+subprocess.run(["g++", "-std=c++20", "-O2", "-ffp-contract=off", "-fno-fast-math",
+                "-DCARVE_MOM_BODY", "-I", str(SHARED), "-I", str(OUT), str(HERE / "driver.cpp"),
+                "-o", str(OUT / "reference-css")], check=True)
+print(f"compiled CS:S body fixture with 4 Momentum duck overrides and 2 game mode methods at {rev}")

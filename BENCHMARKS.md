@@ -119,3 +119,23 @@ cargo run --release -p carve-server --example timed -- "$MAPS/bhop_lego2.bsp"
 On the i5-13600K at 100 Hz, 32 runners used the same first block for a 10,000-tick server test. Starting from spawn with ordinary movement commands, all runners contacted the block on tick 171. Eight held jump and completed 132 consecutive hops each. Eight jumped on their third grounded input and completed 130 each. Eight jumped on their sixth and completed 125 each. All 24 stayed within two horizontal units of the block center without a reset. The eight who lingered teleported to the start on tick 180 and returned to Ready.
 
 For each hopper the test derives expected 90 and 100 ms actions from the feet crossing z=68 and checks the actual dispatch count and target name every tick. Adjacent contacts overlap, so a new mark can coincide with a previous clear. Across 320,000 player steps there were zero I/O overflows, errors, dropped inputs or thread allocations, including the pilot, authority, plugins and active replay capture. This excludes joining, transport and saving finished runs.
+
+## C++ differential tests
+
+```bash
+python3 tools/oracle/build.py
+cargo run --locked --release -p carve-sim --example oracle -- 90000 >artifacts/bench/oracle-both.txt
+grep '^compared' artifacts/bench/oracle-both.txt
+```
+
+On the i5-13600K the two processes agreed exactly on 2,040,000/2,040,000 seeded one-command comparisons. Maximum absolute component errors for position, velocity and eye height were all **0**. Grounded, duck flags, duck clock, surface friction, jump, water level and ladder state had zero disagreements. Exact here means numeric equality of the tested fields, including f32 components. Each pass uses the same deterministic seed 0x65b4f419b137da61 XOR the nanosecond interval. Repeated inputs under different fixture policies count as comparisons, not unique user commands.
+
+| C++ fixture | Comparisons | Exact | Jumps | Steps over 1 unit |
+|---|---:|---:|---:|---:|
+| Unchanged shared SDK, two surface jump factors | 1,080,000 | 1,080,000 | 48,772 | 93,420 |
+| CS:S dimensions and Momentum duck, SDK slide | 540,000 | 540,000 | 9,512 | 46,592 |
+| Same body, measured axial wall response | 420,000 | 420,000 | 9,512 | 46,592 |
+
+Each scene gets 10,000 trials per combination of 15, 10 and 7.8125 ms ticks, padded and crossing traces, and applicable jump profiles. The original suite uses 72/54 hulls, the SDK optimized jump and a second run with a supplied surface multiplier. It includes flat acceleration, oblique ramp, step, free air, low ceiling, corner, water, ladder and noclip. The headless C++ executable runs 41 staged `hl2sdk-css` movement definitions including PlayerMove, two vector math definitions and its own analytic trace world. The Rust executable receives reference results only after generating the inputs. The build uses g++ 15.2, -O2, contraction disabled and no fast math. No extracted code or executable ships with the engine.
+
+The extra executable uses 62/45 hulls and 64/47 views supplied from the clips, four original Momentum duck overrides and its view scale and jump factor at a299840b. That factor is calculated in the reference process. The test disables autohop, takeoff adjustment and ramp recovery, checks getting up separately from jumping, and uses the low ceiling for clearance. In the first extra run all nine fixtures use shared ClipVelocity on both sides. Running the live slide rule instead changed 68,284 of those 540,000 final states, including 11,512 across the seven non-ramp/non-corner fixtures. The live clips show a 1/32 unit/s outward component. The final seven-scene experiment sets the outgoing axial component directly in the C++ adapter after the SDK call. It exercises the regular Rust response without independently establishing that constant. The live surf recording tests the oblique response. This is a reference for the covered mechanics, with no claim that the public SDK includes the proprietary CS:S game DLL.

@@ -38,7 +38,7 @@ impl<W: TraceWorld> Movement<'_, W> {
     // The local CS:S clips have exactly 1/32 unit/s outward velocity in
     // the contact normal after clipping, before the final half-gravity.
     fn clip(&self, input: Vec3, normal: Vec3) -> Vec3 {
-        if self.cfg.body == crate::Body::Standard {
+        if self.response == SlideRule::Shared {
             return clip_velocity(input, normal, 1.);
         }
         input - normal * (input.dot(normal) - EPSILON)
