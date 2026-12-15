@@ -110,14 +110,6 @@ fn safe(s: &Services<'_>, p: &Player, io: &MapState) -> bool {
         .hit()
 }
 
-fn label(r: &Runner) -> String {
-    if r.track == 0 {
-        "Main".into()
-    } else {
-        format!("Bonus {}", r.track)
-    }
-}
-
 pub(super) struct PracticeCommands;
 impl Plugin for PracticeCommands {
     fn commands(&self) -> &'static [&'static str] {
@@ -166,10 +158,19 @@ impl Plugin for PracticeCommands {
                     "b" | "bonus" => cmd.args.parse::<u16>().context("!b [number]")?,
                     _ => r.track,
                 };
+                let previous = r.board;
                 r.restart(s, track)?;
-                r.ranks(s.db())?;
-                let text = label(r);
-                r.notice(format_args!("{text} • {}", r.player.style.label()));
+                // Results update the active board. Re-query only when
+                // changing boards, or on an explicit record lookup.
+                if previous != r.board {
+                    r.ranks(s.db())?;
+                }
+                let style = r.player.style.label();
+                if track == 0 {
+                    r.notice(format_args!("Main • {style}"));
+                } else {
+                    r.notice(format_args!("Bonus {track} • {style}"));
+                }
             }
             "style" | "styles" => {
                 if cmd.args.is_empty() {

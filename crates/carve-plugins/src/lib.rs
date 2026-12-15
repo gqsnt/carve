@@ -196,6 +196,9 @@ impl Runner {
         let _ = self.notice.write_fmt(message);
     }
 
+    pub fn phase(&self) -> Phase {
+        self.timer.phase
+    }
     pub fn readout(&self) -> Readout {
         let t = &self.timer;
         let (selection, saved) = self.practice.counts();
@@ -376,7 +379,10 @@ impl Host {
         );
         let text = line.trim().trim_start_matches(['!', '/']);
         let (word, args) = text.split_once(' ').unwrap_or((text, ""));
-        let word = word.to_ascii_lowercase();
+        let mut word = ArrayString::<NOTICE_BYTES>::from(word)
+            .ok()
+            .context("command too long")?;
+        word.make_ascii_lowercase();
         let name = word.strip_prefix("sm_").unwrap_or(&word);
         let mut services = Services {
             map,
@@ -417,6 +423,7 @@ impl Host {
                 0
             };
             runner.restart(&services, track)?;
+            runner.ranks(services.db())?;
             runner.notice(format_args!("Course updated. Run reset."));
         }
         runner.clock = runner.clock.wrapping_add(1);

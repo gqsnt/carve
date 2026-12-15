@@ -68,6 +68,19 @@ fn same_host_with_typed_channels_and_direct_input() -> Result<()> {
         }
     });
     assert_eq!(counts.count_total, 0);
+    let restart = allocation_counter::measure(|| {
+        for tick in 2001..=2010 {
+            assert_eq!(
+                local
+                    .step(command(tick), Some(Text::from("!r").unwrap()))
+                    .unwrap()
+                    .view
+                    .tick,
+                tick
+            );
+        }
+    });
+    assert_eq!(restart.count_total, 0);
     Ok(())
 }
 

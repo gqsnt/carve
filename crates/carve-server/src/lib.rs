@@ -181,7 +181,7 @@ impl Server {
                 continue;
             };
             let r = &mut s.runner;
-            let phase = r.readout().phase;
+            let phase = r.phase();
             let cmd = input.input.applied(r.view_epoch, &r.player);
             s.last_tick = input.tick;
             stats.players += 1;
@@ -200,7 +200,7 @@ impl Server {
             stats.teleports += u32::from(s.last.teleported);
             stats.overflows += u32::from(s.last.overflow);
             if phase != Phase::Finished
-                && r.readout().phase == Phase::Finished
+                && r.phase() == Phase::Finished
                 && let Some(wr) = r.wr_ns
             {
                 let board = r.board();
