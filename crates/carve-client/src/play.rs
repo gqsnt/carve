@@ -247,6 +247,9 @@ impl Play {
         depth: &TextureView,
     ) -> Result<SubmissionIndex> {
         let camera = self.camera();
+        if let Some(io) = self.game.map_state() {
+            self.world.plan.sync_brushes(&self.game.arena.map, io);
+        }
         self.world.prepare(gpu, camera);
         self.actors.prepare(gpu, &self.game, camera, self.ui.zones);
         self.ui.draws = self.world.plan.draws.len() + 1 + usize::from(self.actors.visible());

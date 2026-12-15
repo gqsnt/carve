@@ -233,6 +233,7 @@ mod tests {
         MapState::default().write_checkpoint(&mut buf)?;
         assert_eq!(buf.len(), 6);
         m.nodes.push(Node {
+            brush: 0,
             kind: Kind::Block(0),
             first: 0,
             end: 1,

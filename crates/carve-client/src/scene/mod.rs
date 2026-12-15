@@ -157,8 +157,7 @@ fn renderable(e: Entity<'_>) -> bool {
                 | "func_friction"
         )
         || e.int("rendermode", 0) == 10
-        || (e.int("rendermode", 0) != 0 && e.int("renderamt", 255) == 0)
-        || (class == "func_brush" && e.disabled()))
+        || (e.int("rendermode", 0) != 0 && e.int("renderamt", 255) == 0))
 }
 
 fn normal_bytes(n: Vec3, alpha: f32) -> [i8; 4] {
@@ -191,12 +190,11 @@ impl Scene {
         let mut library = Library::new(limit);
         let mut seen = vec![false; mesh.faces.len()];
         for (m, model) in models.iter().enumerate() {
-            if m != 0
-                && model
-                    .entity
-                    .and_then(|id| entities.get(id))
-                    .is_some_and(|e| !renderable(e))
-            {
+            let brush = model
+                .entity
+                .filter(|_| m != 0)
+                .and_then(|id| entities.get(id));
+            if brush.is_some_and(|e| !renderable(e)) {
                 continue;
             }
             for index in model.faces.clone() {
@@ -331,7 +329,19 @@ impl Scene {
                     }
                 }
                 ensure!(bounds.valid(), "invalid face bounds");
-                let members = if is_sky || m > 0 || leaves.is_empty() {
+                let members = if let Some(e) = brush {
+                    let visible = match e.class() {
+                        "func_brush" | "func_reflective_glass" => {
+                            !e.disabled() || e.int("Solidity", 0) == 2
+                        }
+                        "func_wall_toggle" => e.flags() & 1 == 0 && !e.disabled(),
+                        _ => !e.disabled(),
+                    };
+                    Members::Brush {
+                        entity: e.id,
+                        visible,
+                    }
+                } else if is_sky || m > 0 || leaves.is_empty() {
                     Members::Free
                 } else {
                     Members::Face(index)

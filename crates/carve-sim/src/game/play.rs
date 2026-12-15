@@ -424,6 +424,14 @@ impl<'a> Tick<'a> {
         } else {
             NONE
         };
+        if let Some(Node {
+            kind: Kind::Pane, ..
+        }) = self.map.nodes.get(pressed as usize)
+            && self.map.enabled(pressed, &self.io.switches)
+        {
+            self.switch(pressed, false);
+            self.fire(pressed, Event::Press);
+        }
         for id in [support, pressed] {
             if let Some(Node {
                 kind: Kind::Button(wait),

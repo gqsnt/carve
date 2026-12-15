@@ -440,3 +440,66 @@ fn momentum_prespeed_caps_horizontal_only_and_only_on_flagged_exit() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+fn use_opens_only_reachable_fragile_panes_and_is_per_runner() -> Result<()> {
+    for (flags, health, material, x, opens) in [
+        (0, 1, 0, 66., true),
+        (0, 1, 0, 88., false),
+        (1, 1, 0, 66., false),
+        (0, 2, 0, 66., false),
+        (0, 1, 1, 66., false),
+    ] {
+        let map = test_map(
+            &format!(
+                r#"
+                {{ "classname" "worldspawn" }}
+                {{ "classname" "func_breakable" "material" "{material}" "health" "{health}" "spawnflags" "{flags}"
+                   "OnBreak" "!activator,AddOutput,targetname open,0,-1" }}
+            "#
+            ),
+            &[
+                (0, SOLID, slab(-60., 0.)),
+                (
+                    1,
+                    SOLID,
+                    Bounds::new(Vec3::new(x, -24., 16.), Vec3::new(x + 2., 24., 100.)),
+                ),
+            ],
+        )?;
+        let mut p = runner();
+        let other = MapState::default();
+        let mut a = other.clone();
+        let hit = |io: &MapState| {
+            map.world(io)
+                .trace(
+                    Vec3::Z,
+                    Vec3::new(120., 0., 1.),
+                    Body::Css.hull(false),
+                    PLAYER_SOLID,
+                )
+                .hit()
+        };
+        assert!(hit(&a));
+        map.step(
+            &Physics::BHOP,
+            &mut p,
+            &mut a,
+            UserCmd {
+                buttons: buttons::USE,
+                ..UserCmd::default()
+            },
+        );
+        assert_eq!(hit(&a), !opens);
+        assert!(hit(&other));
+        assert_eq!(a.targetname(&map) == "open", opens);
+        let mut state = Vec::new();
+        a.write_checkpoint(&mut state)?;
+        let b = map
+            .read_checkpoint(&mut state.as_slice())
+            .ok_or_else(|| anyhow::anyhow!("invalid checkpoint"))?;
+        assert_eq!(hit(&b), !opens);
+        assert_eq!(map.brush_changes(&b).next(), opens.then_some((1, false)));
+    }
+    Ok(())
+}

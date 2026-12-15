@@ -144,6 +144,7 @@ pub struct MapStats {
     pub pushes: usize,
     pub autohop_zones: usize,
     pub speed_limits: usize,
+    pub fragile_panes: usize,
     pub filters: usize,
     pub unsupported_triggers: usize,
 }
@@ -202,6 +203,7 @@ enum Kind {
     Multi(f32),
     AutoHop(f32),
     StartLimit { wait: f32, limit: f32 },
+    Pane,
     Teleport(Id),
     Push { velocity: Vec3, once: bool },
     Gravity(f32),
@@ -215,6 +217,7 @@ enum Kind {
 
 #[derive(Clone, Copy, Debug)]
 struct Node {
+    brush: u32,
     kind: Kind,
     first: u32,
     end: u32,
@@ -330,6 +333,15 @@ impl Map {
     fn node_id(&self, entity: u32) -> Id {
         self.by_entity.get(entity as usize).copied().unwrap_or(NONE)
     }
+    /// Only per-runner edits to visible brush models, in map entity IDs.
+    /// The client uses exactly the same switches as collision.
+    pub fn brush_changes<'a>(&'a self, io: &'a MapState) -> impl Iterator<Item = (u32, bool)> + 'a {
+        io.switches.iter().filter_map(|&(id, enabled)| {
+            let brush = self.nodes.get(id as usize)?.brush;
+            (brush != 0).then_some((brush, enabled))
+        })
+    }
+
     pub fn block(&self, entity: u32) -> bool {
         self.nodes
             .get(self.node_id(entity) as usize)

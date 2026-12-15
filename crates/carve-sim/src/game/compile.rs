@@ -212,6 +212,11 @@ pub(super) fn compile(level: Level) -> Result<Map> {
             let clients = e.flags() & (1 | 0x40 | 0x200 | 0x20) != 0
                 || e.class().starts_with("trigger_momentum_");
             map.nodes.push(Node {
+                brush: if e.class().starts_with("func_") {
+                    e.id
+                } else {
+                    0
+                },
                 kind: Kind::Other,
                 first: 0,
                 end: 0,
@@ -365,6 +370,14 @@ pub(super) fn compile(level: Level) -> Result<Map> {
                     Kind::Solid
                 }
             }
+            // Time trials have no combat actions. Make one-health,
+            // non-trigger-only glass directly openable with +use.
+            "func_breakable"
+                if e.int("material", 0) == 0 && e.int("health", 0) == 1 && e.flags() & 1 == 0 =>
+            {
+                map.stats.fragile_panes += 1;
+                Kind::Pane
+            }
             "logic_relay" => Kind::Relay,
             c if c.starts_with("func_") => Kind::Solid,
             c if c.starts_with("trigger_momentum_timer_") => Kind::Multi(repeat),
@@ -455,7 +468,7 @@ fn compile_outputs(
             "onstarttouch" | "onstarttouchall" => Event::Start,
             "onendtouch" | "onendtouchall" => Event::End,
             "ontrigger" => Event::Trigger,
-            "onpressed" | "onopen" => Event::Press,
+            "onpressed" | "onopen" | "onbreak" => Event::Press,
             _ => {
                 map.stats.unsupported_outputs += 1;
                 continue;

@@ -104,6 +104,13 @@ impl Game {
         }
     }
 
+    pub(crate) fn map_state(&self) -> Option<&carve_sim::game::MapState> {
+        match &self.link {
+            Link::Local(l) => Some(&l.server.session(l.id())?.runner.io),
+            Link::Remote(r) => Some(&r.client.current.io),
+        }
+    }
+
     pub fn zones(&self) -> &[Zone] {
         match &self.link {
             Link::Local(l) => l

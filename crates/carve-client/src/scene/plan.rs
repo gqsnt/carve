@@ -4,6 +4,7 @@ use std::ops::Range;
 
 pub(super) enum Members {
     Face(usize),
+    Brush { entity: u32, visible: bool },
     Prop(Range<usize>),
     Free,
 }
@@ -34,6 +35,7 @@ pub struct Plan {
     blend: Vec<(usize, f32)>,
     last: Option<(i16, Camera)>,
     row: Vec<u8>,
+    switches: Vec<(u32, bool)>,
     pub cull: bool,
     pub full: bool,
 }
@@ -50,6 +52,7 @@ impl Plan {
             blend: vec![],
             last: None,
             row: vec![],
+            switches: Vec::with_capacity(64),
             cull: true,
             full: false,
         }
@@ -59,6 +62,16 @@ impl Plan {
     }
     pub fn cluster(&self) -> i16 {
         self.last.map_or(-1, |a| a.0)
+    }
+    /// A runner can open a brush without changing camera or PVS.
+    /// Keep the mesh resident for rewinds and course restarts.
+    pub fn sync_brushes(&mut self, map: &carve_sim::game::Map, io: &carve_sim::game::MapState) {
+        if self.switches.iter().copied().eq(map.brush_changes(io)) {
+            return;
+        }
+        self.switches.clear();
+        self.switches.extend(map.brush_changes(io));
+        self.last = None;
     }
     pub fn update(&mut self, camera: Camera) -> bool {
         let cluster = if self.cull {
@@ -106,6 +119,15 @@ impl Plan {
             if !self.full && planes.iter().any(|n| delta.dot(*n) < -p.radius - 48.) {
                 continue;
             }
+            if let Members::Brush { entity, visible } = p.members
+                && !self
+                    .switches
+                    .iter()
+                    .find(|(id, _)| *id == entity)
+                    .map_or(visible, |v| v.1)
+            {
+                continue;
+            }
             if !self.row.is_empty() {
                 match &p.members {
                     Members::Face(id) if !visible(self.visibility.face(*id)) => continue,
@@ -134,5 +156,81 @@ impl Plan {
             append(&self.pieces[i]);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Result;
+    use carve_bsp::{
+        Bounds, Bsp, Entities,
+        collision::{CollisionBuilder, Level, TRIGGER},
+    };
+    use carve_sim::{
+        Physics, Player, UserCmd,
+        game::{Map, MapState},
+    };
+
+    #[test]
+    fn switch_changes_and_rewinds_invalidate_a_stationary_view() -> Result<()> {
+        let mut header = vec![0; 1036];
+        header[..4].copy_from_slice(b"VBSP");
+        header[4..8].copy_from_slice(&20i32.to_le_bytes());
+        let mut bsp = Bsp::new(std::io::Cursor::new(header))?;
+        let mut plan = Plan::new(bsp.visibility(0, 0)?);
+        let mut builder = CollisionBuilder::default();
+        builder.cuboid(
+            Bounds::point(Vec3::ZERO).expand(Vec3::splat(100.)),
+            TRIGGER,
+            3,
+        )?;
+        let map=Map::compile(Level{collision:builder.finish(),models:vec![],entities:Entities::parse(br#"
+            { "classname" "worldspawn" }
+            { "classname" "func_brush" "targetname" "bridge" "StartDisabled" "1" }
+            { "classname" "func_door" "targetname" "gate" }
+            { "classname" "trigger_multiple" "spawnflags" "1" "OnTrigger" "bridge,Enable,,0,1" "OnTrigger" "gate,Open,,0,1" }
+        "#.to_vec())?})?;
+        for (entity, visible) in [(1, false), (2, true)] {
+            let at = plan.source.len() as u32;
+            plan.source.extend([entity; 3]);
+            plan.pieces.push(Piece {
+                batch: Batch {
+                    pass: Pass::Opaque,
+                    primary: 0,
+                    secondary: 0,
+                },
+                center: Vec3::X * 20.,
+                radius: 4.,
+                indices: at..at + 3,
+                instance: 0,
+                members: Members::Brush { entity, visible },
+            });
+        }
+        let camera = Camera {
+            eye: Vec3::ZERO,
+            pitch: 0.,
+            yaw: 0.,
+            fov: 90.,
+            aspect: 1.6,
+        };
+        assert!(plan.update(camera));
+        assert_eq!(plan.indices, [2, 2, 2]);
+        let mut io = MapState::default();
+        map.step(
+            &Physics::SURF,
+            &mut Player::default(),
+            &mut io,
+            UserCmd::default(),
+        );
+        plan.sync_brushes(&map, &io);
+        assert!(plan.update(camera));
+        assert_eq!(plan.indices, [1, 1, 1]);
+        plan.sync_brushes(&map, &io);
+        assert!(!plan.update(camera));
+        plan.sync_brushes(&map, &MapState::default());
+        assert!(plan.update(camera));
+        assert_eq!(plan.indices, [2, 2, 2]);
+        Ok(())
     }
 }
