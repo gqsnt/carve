@@ -1,0 +1,266 @@
+use crate::{
+    game::Game,
+    interface::{Interface, Panel},
+    options::Options,
+    render::{Gpu, World, begin, hud::Hud},
+    scene::{Camera, Scene},
+};
+use anyhow::{Context, Result, ensure};
+use carve_assets::{Assets, import_props};
+use carve_bsp::{Bsp, Vec3};
+use carve_db::Sqlite;
+use carve_net::Remote;
+use carve_server::{Arena, Local, Server};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use wgpu::{SubmissionIndex, TextureFormat, TextureView};
+
+pub struct Play {
+    pub game: Game,
+    pub ui: Interface,
+    pub world: World,
+    pub hud: Hud,
+    pub size: [u32; 2],
+    pub fov: f32,
+    pub eye: Option<[f32; 5]>,
+    frames: u32,
+    clock: Duration,
+}
+
+fn load(o: &Options) -> Result<(Scene, Arc<Arena>)> {
+    let mut assets = Assets::default();
+    let mut render = Bsp::open(&o.path)?;
+    if let Some(dir) = &o.cache {
+        render.cache_gameplay(dir);
+    }
+    if !o.shaded {
+        if let Err(e) = assets.mount_bsp(&o.path) {
+            eprintln!("embedded archive unavailable  {e:#}");
+        }
+        if assets.stats.truncated_bytes > 0 {
+            eprintln!(
+                "truncated pakfile  {} missing bytes  {} entries recovered",
+                assets.stats.truncated_bytes, assets.stats.recovered
+            );
+        }
+        if let Some(game) = &o.game {
+            assets.mount_game(game)?;
+        }
+    }
+    let automatic = o.auto_props && !o.shaded && o.props.is_none() && o.connect.is_none();
+    let hulls = if automatic {
+        let (hulls, stats) = import_props(&mut assets, &render.static_props()?)?;
+        println!(
+            "model collision  {}/{} solid props  {} missing  {} invalid  {} hulls",
+            stats.included, stats.solid, stats.missing, stats.invalid, stats.hulls
+        );
+        Some(hulls)
+    } else {
+        None
+    };
+    // Two independent readers. Only collision data crosses from the
+    // asset-capable side to the server. No worker survives level load.
+    let result = std::thread::scope(|scope| -> Result<_> {
+        let worker = std::thread::Builder::new()
+            .name("carve-map".into())
+            .spawn_scoped(scope, move || {
+                if let Some(hulls) = hulls {
+                    let mut file = Bsp::open(&o.path)?;
+                    if let Some(dir) = &o.cache {
+                        file.cache_gameplay(dir);
+                    }
+                    Arena::compile(&o.path, file, hulls)
+                } else {
+                    Arena::load(&o.path, o.props.as_deref(), o.cache.as_deref())
+                }
+            })?;
+        let scene = Scene::load(
+            &mut render,
+            (!o.shaded).then_some(&mut assets),
+            o.texture_limit,
+        );
+        let arena = worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("map loader stopped"))??;
+        Ok((scene?, arena))
+    })?;
+    println!(
+        "archive  {:?}  gameplay  {:?}",
+        assets.stats, result.1.reads
+    );
+    Ok(result)
+}
+
+impl Play {
+    pub fn new(o: &Options, gpu: &Gpu, format: TextureFormat, size: [u32; 2]) -> Result<Self> {
+        let start = Instant::now();
+        let (mut scene, arena) = load(o)?;
+        let c = &scene.counts;
+        println!(
+            "scene  {} faces  {} displacements  {} props ({} missing, {} invalid)  {} unique model vertices  {} charts  {}x{}  {:.3} ms",
+            c.faces,
+            c.displacements,
+            c.props,
+            c.missing_props,
+            c.invalid_props,
+            c.model_vertices,
+            scene.atlas.charts,
+            scene.atlas.width,
+            scene.atlas.height,
+            start.elapsed().as_secs_f64() * 1000.
+        );
+        scene.plan.cull = o.cull;
+        let mut world = World::new(gpu, scene, format)?;
+        world.exposure = o.exposure;
+        println!(
+            "textures  {:?}  images {} B  geometry {} B",
+            world.assets, world.image_bytes, world.geometry_bytes
+        );
+        let labels = o.binds.labels();
+        println!(
+            "controls  {labels:?}  sensitivity {}  yaw {}  pitch {}",
+            o.binds.sensitivity, o.binds.yaw, o.binds.pitch
+        );
+        let hud = Hud::new(gpu, format, size, labels)?;
+        let mut game = if let Some(address) = o.connect {
+            let remote = Remote::connect(address, &o.name, arena.identity, &arena.map)?;
+            Game::remote(arena, remote, o.binds.clone())
+        } else {
+            let physics = o.rules.resolve(&arena.name)?;
+            let dir = o
+                .path
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let server = if o.offscreen() && o.db.is_none() {
+                Server::new(arena, physics, Box::new(Sqlite::memory()?))?
+            } else {
+                Server::open(
+                    arena,
+                    physics,
+                    o.db.as_deref().unwrap_or(Path::new("carve.sqlite")),
+                    Some(dir),
+                )?
+            };
+            let courses = server.host.courses();
+            let main = courses.track(0).context("missing main course")?;
+            println!(
+                "local  {:?}  {} tracks  {} stages  timed {}  spawn {:?}",
+                courses.source,
+                courses.tracks.len(),
+                main.stages,
+                main.complete,
+                main.spawn
+            );
+            Game::local(Local::new(server, &o.name)?, o.binds.clone())?
+        };
+        println!(
+            "{}  {:?}  dt {:?}  {:?}  air {}  auto {}  ramp {}  cap {}",
+            game.arena.name,
+            game.arena.identity,
+            game.physics.rate.interval(),
+            game.physics.body,
+            game.physics.air_accel,
+            game.physics.autobhop,
+            game.physics.ramp_fix,
+            o.fps
+        );
+        for line in &o.commands {
+            ensure!(game.enqueue(line), "invalid startup command");
+        }
+        let mut ui = Interface::default();
+        ui.hud = o.hud;
+        ui.debug = o.stats;
+        ui.zones = o.zones;
+        ui.panel = o.panel;
+        Ok(Self {
+            game,
+            ui,
+            world,
+            hud,
+            size,
+            fov: o.fov,
+            eye: o.camera,
+            frames: 0,
+            clock: Duration::ZERO,
+        })
+    }
+    pub fn resize(&mut self, gpu: &Gpu, size: [u32; 2]) -> Result<()> {
+        self.size = size;
+        self.hud.resize(gpu, size)
+    }
+    pub fn camera(&self) -> Camera {
+        let mut cam = self
+            .game
+            .camera(self.size[0] as f32 / self.size[1] as f32, self.fov);
+        if let Some([x, y, z, pitch, yaw]) = self.eye {
+            cam.eye = Vec3::new(x, y, z);
+            cam.pitch = pitch;
+            cam.yaw = yaw;
+        }
+        cam
+    }
+    pub fn advance(&mut self, delta: Duration, paused: bool) -> Result<u32> {
+        let n = self.game.advance(delta, paused)?;
+        self.ui.update(&self.game, delta);
+        Ok(n)
+    }
+    pub fn frame(
+        &mut self,
+        gpu: &Gpu,
+        color: &TextureView,
+        depth: &TextureView,
+    ) -> Result<SubmissionIndex> {
+        let camera = self.camera();
+        self.world.prepare(gpu, camera);
+        self.ui.draws = self.world.plan.draws.len() + 1;
+        self.hud.prepare(gpu, &self.game, &self.ui);
+        self.ui.draws -= usize::from(!self.hud.visible());
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = begin(&mut encoder, color, depth);
+            self.world.draw(&mut pass);
+            self.hud.draw(&mut pass);
+        }
+        gpu.submit(encoder)
+    }
+    pub fn presented(&mut self, dt: Duration) {
+        self.frames += 1;
+        self.clock += dt;
+        if self.clock >= Duration::from_millis(330) {
+            self.ui.fps = self.frames as f32 / self.clock.as_secs_f32();
+            self.frames = 0;
+            self.clock = Duration::ZERO;
+        }
+    }
+    pub fn paused(&self) -> bool {
+        self.ui.panel == Panel::Menu
+    }
+    pub fn report(&self, gpu: &Gpu) {
+        println!(
+            "view  {:?}  cluster {}  {} draws ({} world)  {} triangles  {} geometry bytes  validation errors {}",
+            self.camera(),
+            self.world.plan.cluster(),
+            self.ui.draws,
+            self.world.plan.draws.len(),
+            self.world.plan.indices.len() / 3,
+            self.world.geometry_bytes,
+            gpu.errors()
+        );
+        println!(
+            "{} ticks  {} stalls  {} I/O overflows  speed {:.3}  {:?}  {:?}",
+            self.game.ticks,
+            self.game.stalls,
+            self.game.overflows,
+            self.game.view.player.speed(),
+            self.game.view.hud,
+            self.game.network()
+        );
+        if let Some(line) = self.ui.log.back() {
+            println!("latest  {line}");
+        }
+    }
+}

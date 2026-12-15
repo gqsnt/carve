@@ -2,5 +2,8 @@
 pub mod game;
 pub mod input;
 pub mod interface;
+pub mod offscreen;
+pub mod options;
+pub mod play;
 pub mod render;
 pub mod scene;
