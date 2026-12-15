@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+arrayvec = "0.7"
 carve-bsp.workspace = true
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]

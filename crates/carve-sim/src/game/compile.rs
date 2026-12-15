@@ -1,0 +1,481 @@
+use super::*;
+use anyhow::ensure;
+use carve_bsp::{Entities, Entity, Model, Output as RawOutput, parse_vector, rotation};
+use std::collections::HashMap;
+
+#[derive(Default)]
+struct Symbols {
+    index: HashMap<String, Id>,
+    names: Vec<Box<str>>,
+}
+impl Symbols {
+    fn intern(&mut self, raw: &str) -> Result<Id> {
+        let name = raw.trim().to_ascii_lowercase();
+        if let Some(&v) = self.index.get(&name) {
+            return Ok(v);
+        }
+        let id = self.names.len();
+        ensure!(id < usize::from(NONE), "too many entity symbols");
+        self.names.push(name.clone().into());
+        self.index.insert(name, id as Id);
+        Ok(id as Id)
+    }
+}
+
+struct Index<'a> {
+    entities: &'a Entities,
+    targets: HashMap<String, Vec<u32>>,
+    filters: HashMap<String, Id>,
+}
+
+impl<'a> Index<'a> {
+    fn lookup(&self, name: &str) -> &[u32] {
+        self.targets
+            .get(&name.trim().to_ascii_lowercase())
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    fn destination(&self, name: &str) -> Option<Entity<'a>> {
+        self.entities.get(*self.lookup(name).first()?)
+    }
+
+    fn filter(&self, name: &str, stats: &mut MapStats) -> Id {
+        if name.is_empty() {
+            return NONE;
+        }
+        self.filters
+            .get(&name.to_ascii_lowercase())
+            .copied()
+            .unwrap_or_else(|| {
+                stats.missing_filters += 1;
+                NONE
+            })
+    }
+}
+
+fn pose(e: Entity<'_>) -> Pose {
+    let a = e.angles();
+    Pose {
+        position: e.origin(),
+        pitch: a.x.clamp(-90., 90.),
+        yaw: a.y.rem_euclid(360.),
+    }
+}
+
+fn bounds(e: Entity<'_>, models: &[Model]) -> Bounds {
+    e.model()
+        .and_then(|i| models.get(i))
+        .map(|m| m.bounds)
+        .unwrap_or_else(|| Bounds::point(e.origin()))
+}
+
+fn marker(e: Entity<'_>, models: &[Model], index: &Index<'_>) -> Option<Marker> {
+    let name = e.string("targetname");
+    let kind = match e.class() {
+        "info_teleport_destination" | "info_target" if !name.is_empty() => MarkerKind::Destination,
+        "trigger_momentum_timer_start" => MarkerKind::Start,
+        "trigger_momentum_timer_stop" => MarkerKind::Finish,
+        "trigger_momentum_timer_stage" => MarkerKind::Stage,
+        "trigger_momentum_timer_checkpoint" => MarkerKind::Checkpoint,
+        "trigger_multiple" if !name.is_empty() => MarkerKind::Trigger,
+        _ => return None,
+    };
+    let b = bounds(e, models);
+    let at = index
+        .destination(e.string("teleport_destination"))
+        .map(pose)
+        .unwrap_or_else(|| {
+            let look = e.vector("look_angles").unwrap_or_else(|| e.angles());
+            Pose {
+                position: b.center(),
+                pitch: look.x.clamp(-90., 90.),
+                yaw: look.y.rem_euclid(360.),
+            }
+        });
+    let number = |key| e.int(key, 0).clamp(0, 65535) as u16;
+    Some(Marker {
+        entity: e.id,
+        name: name.to_ascii_lowercase().into(),
+        kind,
+        pose: at,
+        bounds: b,
+        track: number("track_number"),
+        number: number("zone_number"),
+    })
+}
+
+pub(super) fn compile(level: Level) -> Result<Map> {
+    let Level {
+        entities,
+        models,
+        collision,
+    } = level;
+    let mut index = Index {
+        entities: &entities,
+        targets: HashMap::new(),
+        filters: HashMap::new(),
+    };
+    let mut names = Symbols::default();
+    names.intern("")?;
+    names.intern("player")?;
+    let mut map = Map {
+        stats: MapStats {
+            entities: entities.len(),
+            ..MapStats::default()
+        },
+        spawns: vec![],
+        markers: vec![],
+        collision,
+        by_entity: vec![NONE; entities.len()],
+        nodes: vec![],
+        portals: vec![],
+        names: vec![],
+        outputs: vec![],
+        filters: vec![],
+    };
+    let mut filters = Vec::new();
+    for e in entities.iter() {
+        let name = e.string("targetname");
+        if !name.is_empty() {
+            index
+                .targets
+                .entry(name.to_ascii_lowercase())
+                .or_default()
+                .push(e.id);
+            if e.class().starts_with("filter_") {
+                ensure!(filters.len() < NONE as usize, "too many filters");
+                index
+                    .filters
+                    .entry(name.to_ascii_lowercase())
+                    .or_insert(filters.len() as Id);
+                filters.push(e);
+            }
+        }
+        if e.class().starts_with("trigger_")
+            || matches!(
+                e.class(),
+                "func_button"
+                    | "func_door"
+                    | "func_brush"
+                    | "func_reflective_glass"
+                    | "func_wall_toggle"
+                    | "func_breakable"
+                    | "logic_relay"
+            )
+        {
+            ensure!(
+                map.nodes.len() < NONE as usize,
+                "too many gameplay entities"
+            );
+            map.by_entity[e.id as usize] = map.nodes.len() as Id;
+            let always = matches!(e.class(), "func_brush" | "func_reflective_glass")
+                && e.int("Solidity", 0) == 2;
+            let enabled = always
+                || (!e.disabled() && !(e.class() == "func_wall_toggle" && e.flags() & 1 != 0));
+            let clients = e.flags() & (1 | 0x40 | 0x200 | 0x20) != 0
+                || e.class().starts_with("trigger_momentum_");
+            map.nodes.push(Node {
+                kind: Kind::Other,
+                first: 0,
+                end: 0,
+                filter: NONE,
+                enabled,
+                clients,
+            });
+        }
+    }
+    for e in filters {
+        let predicate = match e.class() {
+            "filter_activator_name" => Predicate::Name(names.intern(e.string("filtername"))?),
+            "filter_activator_class" => Predicate::Class(names.intern(e.string("filterclass"))?),
+            "filter_activator_team" => Predicate::Team(e.int("filterteam", 0)),
+            "filter_multi" => Predicate::Multi {
+                members: std::array::from_fn(|i| {
+                    index.filter(e.string(&format!("Filter0{}", i + 1)), &mut map.stats)
+                }),
+                any: e.int("filtertype", 0) == 1,
+            },
+            _ => Predicate::Literal(false),
+        };
+        map.filters.push(Filter {
+            predicate,
+            negated: e.int("Negated", 0) == 1 || e.string("Negated").starts_with("Disallow"),
+        });
+    }
+    map.stats.filters = map.filters.len();
+    let mut blocks = Vec::new();
+    for e in entities.iter() {
+        if matches!(
+            e.class(),
+            "info_player_terrorist"
+                | "info_player_counterterrorist"
+                | "info_player_start"
+                | "info_player_deathmatch"
+                | "info_player_teamspawn"
+        ) && e.vector("origin").is_some()
+            && !e.disabled()
+        {
+            map.spawns.push(pose(e));
+        }
+        if let Some(m) = marker(e, &models, &index) {
+            map.markers.push(m);
+        }
+        let id = map.node_id(e.id);
+        if id == NONE {
+            continue;
+        }
+        let mut node = map.nodes[id as usize];
+        if e.class().starts_with("trigger_") {
+            map.stats.triggers += 1;
+        }
+        node.filter = index.filter(e.string("filtername"), &mut map.stats);
+        let wait = e.number("wait", 0.);
+        let repeat = if wait == 0. {
+            0.2
+        } else {
+            wait.clamp(-1., 86400.)
+        };
+        node.kind = match e.class() {
+            "trigger_teleport" | "trigger_teleport_relative" => {
+                let name = e.string("landmark");
+                let landmark = if name.is_empty() {
+                    (e.class() == "trigger_teleport_relative").then(|| bounds(e, &models).center())
+                } else if name.eq_ignore_ascii_case("!activator")
+                    || name.eq_ignore_ascii_case("!caller")
+                {
+                    // Relative to the moving activator itself. Offset is zero.
+                    None
+                } else if name.eq_ignore_ascii_case("!self") {
+                    Some(e.origin())
+                } else if let Some(target) = index.destination(name) {
+                    Some(target.origin())
+                } else {
+                    map.stats.missing_landmarks += 1;
+                    None
+                };
+                map.stats.teleports += 1;
+                if e.class() == "trigger_teleport_relative"
+                    && let Some(offset) = e.vector("teleportoffset")
+                {
+                    let portal = map.portals.len() as Id;
+                    map.portals.push(Portal {
+                        target: Pose {
+                            position: offset,
+                            ..Pose::default()
+                        },
+                        landmark: Some(Vec3::ZERO),
+                        preserve_angles: true,
+                    });
+                    Kind::Teleport(portal)
+                } else if let Some(target) = index.destination(e.string("target")) {
+                    let portal = map.portals.len() as Id;
+                    map.portals.push(Portal {
+                        target: pose(target),
+                        landmark,
+                        preserve_angles: e.flags() & 0x20 != 0
+                            || name.eq_ignore_ascii_case("!activator")
+                            || name.eq_ignore_ascii_case("!caller"),
+                    });
+                    Kind::Teleport(portal)
+                } else {
+                    map.stats.missing_destinations += 1;
+                    Kind::Other
+                }
+            }
+            "trigger_multiple" => Kind::Multi(repeat),
+            "trigger_once" => Kind::Multi(-1.),
+            "trigger_push" => {
+                map.stats.pushes += 1;
+                let speed = e.number("speed", 100.).clamp(-100000., 100000.);
+                let dir = rotation(e.vector("pushdir").unwrap_or_else(|| e.angles())).x_axis;
+                Kind::Push {
+                    velocity: dir * if speed == 0. { 100. } else { speed },
+                    once: e.flags() & 0x80 != 0,
+                }
+            }
+            "trigger_gravity" => Kind::Gravity(e.number("gravity", 1.).clamp(-100., 100.)),
+            "trigger_hurt" => Kind::Hurt(e.number("damage", 10.).clamp(-1e6, 1e6)),
+            "func_button" | "func_door" => {
+                let down = e
+                    .vector("movedir")
+                    .is_some_and(|angle| rotation(angle).x_axis.z < -0.99);
+                if down
+                    && (e.flags() & 1024 != 0
+                        || (e.class() == "func_button" && e.flags() & 256 != 0))
+                {
+                    blocks.push((id, bounds(e, &models)));
+                }
+                if e.class() == "func_button" {
+                    Kind::Button(repeat)
+                } else {
+                    Kind::Solid
+                }
+            }
+            "logic_relay" => Kind::Relay,
+            c if c.starts_with("func_") => Kind::Solid,
+            c if c.starts_with("trigger_momentum_timer_") => Kind::Multi(repeat),
+            _ => {
+                map.stats.unsupported_triggers += 1;
+                Kind::Other
+            }
+        };
+        node.first = map.outputs.len() as u32;
+        compile_outputs(&mut map, &index, &mut names, id, e)?;
+        node.end = map.outputs.len() as u32;
+        map.nodes[id as usize] = node;
+    }
+    for (id, b) in blocks {
+        // A classic block has an independent trigger in the pit underneath.
+        // Look up that trigger once instead of moving a door for every runner.
+        let mut found = (f32::INFINITY, NONE);
+        let center = b.center().with_z(b.max.z);
+        let end = b.center().with_z(b.min.z - 128.);
+        map.collision
+            .contacts(center, end, Bounds::point(Vec3::ZERO), |hit| {
+                let other = map.node_id(hit.entity);
+                if let Some(Node {
+                    kind: Kind::Teleport(_),
+                    enabled: true,
+                    clients: true,
+                    ..
+                }) = map.nodes.get(other as usize)
+                    && (hit.fraction, other) < found
+                {
+                    found = (hit.fraction, other);
+                }
+            });
+        if found.1 != NONE {
+            map.nodes[id as usize].kind = Kind::Block(found.1);
+            map.stats.blocks += 1;
+        } else {
+            map.stats.unlinked_blocks += 1;
+        }
+    }
+    map.names = names.names;
+    map.stats.actions = map.outputs.len();
+    Ok(map)
+}
+
+fn activator(raw: RawOutput<'_>, names: &mut Symbols) -> Result<Option<Op>> {
+    let (key, value) = if raw.input.eq_ignore_ascii_case("AddOutput") {
+        raw.parameter
+            .split_once(char::is_whitespace)
+            .unwrap_or((raw.parameter, ""))
+    } else {
+        (raw.input, raw.parameter)
+    };
+    let value = value.trim();
+    Ok(match key.to_ascii_lowercase().as_str() {
+        "targetname" | "classname" => Some(Op::Identity {
+            class: key.eq_ignore_ascii_case("classname"),
+            value: names.intern(value)?,
+        }),
+        "gravity" => value
+            .parse::<f32>()
+            .ok()
+            .filter(|x| x.abs() <= 100.)
+            .map(Op::Gravity),
+        "basevelocity" => parse_vector(value).map(Op::Impulse),
+        "origin" => parse_vector(value).map(Op::Move),
+        _ => None,
+    })
+}
+
+fn compile_outputs(
+    map: &mut Map,
+    index: &Index<'_>,
+    names: &mut Symbols,
+    id: Id,
+    entity: Entity<'_>,
+) -> Result<()> {
+    for (field, value) in entity.pairs() {
+        if !field.get(..2).is_some_and(|s| s.eq_ignore_ascii_case("On")) {
+            continue;
+        }
+        map.stats.outputs += 1;
+        let Some(raw) = RawOutput::parse(value) else {
+            map.stats.malformed_outputs += 1;
+            continue;
+        };
+        let event = match field.to_ascii_lowercase().as_str() {
+            "onstarttouch" | "onstarttouchall" => Event::Start,
+            "onendtouch" | "onendtouchall" => Event::End,
+            "ontrigger" => Event::Trigger,
+            "onpressed" | "onopen" => Event::Press,
+            _ => {
+                map.stats.unsupported_outputs += 1;
+                continue;
+            }
+        };
+        let output = |op| Output {
+            event,
+            op,
+            limit: raw.fires,
+            delay: raw.delay,
+        };
+        let before = map.outputs.len();
+        if raw.target.eq_ignore_ascii_case("!activator")
+            || raw.target.eq_ignore_ascii_case("!player")
+        {
+            if let Some(op) = activator(raw, names)? {
+                map.outputs.push(output(op));
+            } else {
+                if raw.input.eq_ignore_ascii_case("AddOutput")
+                    && raw
+                        .parameter
+                        .split_ascii_whitespace()
+                        .next()
+                        .is_some_and(|s| {
+                            matches!(
+                                s.to_ascii_lowercase().as_str(),
+                                "basevelocity" | "gravity" | "origin"
+                            )
+                        })
+                {
+                    map.stats.malformed_outputs += 1;
+                } else {
+                    map.stats.unsupported_outputs += 1;
+                }
+                continue;
+            }
+        } else {
+            let action = match raw.input.to_ascii_lowercase().as_str() {
+                "enable" | "close" | "turnon" => Some(Some(true)),
+                "disable" | "open" | "kill" | "break" | "turnoff" => Some(Some(false)),
+                "toggle" => Some(None),
+                "trigger" | "press" => None,
+                _ => {
+                    map.stats.unsupported_outputs += 1;
+                    continue;
+                }
+            };
+            let mut add = |other: Id| {
+                if other != NONE {
+                    map.outputs.push(output(match action {
+                        Some(set) => Op::Switch(other, set),
+                        None => Op::Relay(other),
+                    }));
+                }
+            };
+            if raw.target.eq_ignore_ascii_case("!self")
+                || raw.target.eq_ignore_ascii_case("!caller")
+            {
+                add(id);
+            } else {
+                let targets = index.lookup(raw.target);
+                ensure!(targets.len() <= 4096, "excessive I/O fan-out");
+                for &e in targets {
+                    add(map.by_entity[e as usize]);
+                }
+            }
+        }
+        if before == map.outputs.len() {
+            map.stats.unresolved_outputs += 1;
+        } else if raw.delay > 0. {
+            map.stats.delayed += 1;
+        }
+        ensure!(map.outputs.len() <= 131072, "excessive I/O expansion");
+    }
+    Ok(())
+}

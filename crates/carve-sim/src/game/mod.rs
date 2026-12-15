@@ -1,0 +1,291 @@
+//! Compile Hammer entities once. All mutable I/O belongs to one runner.
+//! Prediction can rewind a runner without rewinding the rest of the map.
+mod compile;
+mod play;
+
+use crate::{Bounds, MoveResult, Player, TraceWorld, Vec3};
+use anyhow::Result;
+use arrayvec::ArrayVec;
+use carve_bsp::collision::{Collision, Level, Trace};
+
+type Id = u16;
+const NONE: Id = Id::MAX;
+const PLAYER: Id = 1;
+
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
+pub struct Pose {
+    pub position: Vec3,
+    pub pitch: f32,
+    pub yaw: f32,
+}
+
+impl Pose {
+    pub fn spawn(self) -> Player {
+        Player {
+            position: self.position,
+            pitch: self.pitch,
+            yaw: self.yaw,
+            ..Player::default()
+        }
+    }
+    pub fn from_player(p: &Player) -> Self {
+        Self {
+            position: p.position,
+            pitch: p.pitch,
+            yaw: p.yaw,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkerKind {
+    Destination,
+    Trigger,
+    Start,
+    Finish,
+    Stage,
+    Checkpoint,
+}
+
+/// Course discovery uses only small pieces of the entity lump.
+#[derive(Clone, Debug)]
+pub struct Marker {
+    pub entity: u32,
+    pub name: Box<str>,
+    pub kind: MarkerKind,
+    pub pose: Pose,
+    pub bounds: Bounds,
+    pub track: u16,
+    pub number: u16,
+}
+
+#[derive(Default, Clone, Copy, Debug)]
+pub struct MapStats {
+    pub entities: usize,
+    pub triggers: usize,
+    pub teleports: usize,
+    pub missing_destinations: usize,
+    pub missing_landmarks: usize,
+    pub missing_filters: usize,
+    pub blocks: usize,
+    pub unlinked_blocks: usize,
+    pub outputs: usize,
+    pub malformed_outputs: usize,
+    pub unsupported_outputs: usize,
+    pub unresolved_outputs: usize,
+    pub actions: usize,
+    pub delayed: usize,
+    pub pushes: usize,
+    pub filters: usize,
+    pub unsupported_triggers: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Event {
+    Start,
+    End,
+    Trigger,
+    Press,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    Identity { class: bool, value: Id },
+    Impulse(Vec3),
+    Gravity(f32),
+    Move(Vec3),
+    Switch(Id, Option<bool>),
+    Relay(Id),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Output {
+    event: Event,
+    delay: f32,
+    op: Op,
+    limit: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Predicate {
+    Name(Id),
+    Class(Id),
+    Team(i32),
+    Literal(bool),
+    Multi { members: [Id; 5], any: bool },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Filter {
+    predicate: Predicate,
+    negated: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Portal {
+    target: Pose,
+    landmark: Option<Vec3>,
+    preserve_angles: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    Multi(f32),
+    Teleport(Id),
+    Push { velocity: Vec3, once: bool },
+    Gravity(f32),
+    Hurt(f32),
+    Button(f32),
+    Block(Id),
+    Solid,
+    Relay,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Node {
+    kind: Kind,
+    first: u32,
+    end: u32,
+    filter: Id,
+    enabled: bool,
+    clients: bool,
+}
+
+pub struct Map {
+    pub collision: Collision,
+    pub spawns: Vec<Pose>,
+    pub markers: Vec<Marker>,
+    pub stats: MapStats,
+    by_entity: Vec<Id>,
+    nodes: Vec<Node>,
+    portals: Vec<Portal>,
+    filters: Vec<Filter>,
+    names: Vec<Box<str>>,
+    outputs: Vec<Output>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pending {
+    due: u32,
+    action: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Block {
+    id: Id,
+    since: u32,
+    touching: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MapState {
+    clock: u32,
+    name: Id,
+    class: Id,
+    /// Unflagged AddOutput base velocity becomes momentum on the next step.
+    impulse: Vec3,
+    contacts: ArrayVec<Id, 32>,
+    pending: ArrayVec<Pending, 256>,
+    cooldowns: ArrayVec<(Id, u32), 64>,
+    switches: ArrayVec<(Id, bool), 64>,
+    fired: ArrayVec<(u32, i32), 64>,
+    block: Option<Block>,
+    pub health: f32,
+    pub overflows: u32,
+}
+
+impl Default for MapState {
+    fn default() -> Self {
+        Self {
+            clock: 0,
+            name: 0,
+            class: PLAYER,
+            impulse: Vec3::ZERO,
+            contacts: ArrayVec::new(),
+            pending: ArrayVec::new(),
+            cooldowns: ArrayVec::new(),
+            switches: ArrayVec::new(),
+            fired: ArrayVec::new(),
+            block: None,
+            health: 100.,
+            overflows: 0,
+        }
+    }
+}
+
+impl MapState {
+    pub fn time(&self) -> u32 {
+        self.clock
+    }
+    pub fn pending(&self) -> usize {
+        self.pending.len()
+    }
+    pub fn targetname<'a>(&self, map: &'a Map) -> &'a str {
+        map.names
+            .get(self.name as usize)
+            .map(|name| name.as_ref())
+            .unwrap_or_default()
+    }
+    fn overflow(&mut self) {
+        self.overflows = self.overflows.saturating_add(1);
+    }
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub struct Step {
+    pub movement: MoveResult,
+    pub teleported: bool,
+    pub reset_view: bool,
+    pub died: bool,
+    pub block_reset: bool,
+    pub fired: u16,
+    pub overflow: bool,
+}
+
+impl Map {
+    pub fn compile(level: Level) -> Result<Self> {
+        compile::compile(level)
+    }
+    pub fn world<'a>(&'a self, state: &'a MapState) -> impl TraceWorld + 'a {
+        View {
+            map: self,
+            switches: &state.switches,
+        }
+    }
+    fn node_id(&self, entity: u32) -> Id {
+        self.by_entity.get(entity as usize).copied().unwrap_or(NONE)
+    }
+    pub fn block(&self, entity: u32) -> bool {
+        self.nodes
+            .get(self.node_id(entity) as usize)
+            .is_some_and(|n| matches!(n.kind, Kind::Block(_)))
+    }
+    fn enabled(&self, id: Id, changes: &[(Id, bool)]) -> bool {
+        changes.iter().find(|(i, _)| *i == id).map_or_else(
+            || self.nodes.get(id as usize).is_some_and(|n| n.enabled),
+            |v| v.1,
+        )
+    }
+}
+
+struct View<'a> {
+    map: &'a Map,
+    switches: &'a [(Id, bool)],
+}
+
+impl TraceWorld for View<'_> {
+    #[inline]
+    fn trace(&self, from: Vec3, to: Vec3, hull: Bounds, mask: u32) -> Trace {
+        self.map.collision.trace_if(from, to, hull, mask, |entity| {
+            if entity == 0 {
+                return true;
+            }
+            let id = self.map.node_id(entity);
+            id == NONE || self.map.enabled(id, self.switches)
+        })
+    }
+    fn contents(&self, point: Vec3, mask: u32) -> u32 {
+        self.map.collision.point_contents(point, mask)
+    }
+}

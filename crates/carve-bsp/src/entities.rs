@@ -36,6 +36,13 @@ impl<'a> Output<'a> {
         let (target, tail) = raw.split_once(sep)?;
         let (input, tail) = tail.split_once(sep)?;
         let (tail, fires) = tail.rsplit_once(sep)?;
+        // Some exporters wrap the complete escaped output in an empty
+        // comma-format output. Only accept that exact redundant suffix.
+        let fires = if sep == '\x1b' {
+            fires.strip_suffix(",,,0,-1").unwrap_or(fires)
+        } else {
+            fires
+        };
         let (parameter, delay) = tail.rsplit_once(sep)?;
         let delay: f32 = delay.trim().parse().ok()?;
         if !delay.is_finite() || !(0.0..=86400.0).contains(&delay) {

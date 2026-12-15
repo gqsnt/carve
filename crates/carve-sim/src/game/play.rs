@@ -1,0 +1,422 @@
+use super::*;
+use crate::{MoveMode, Physics, UserCmd, buttons, move_player};
+use carve_bsp::collision::{Contact, PLAYER_SOLID};
+
+fn due(now: u32, when: u32) -> bool {
+    now.wrapping_sub(when) as i32 >= 0
+}
+
+impl Map {
+    /// Evaluate typed filter nodes with a strict recursion and work limit.
+    fn passes(&self, filter: Id, io: &MapState) -> bool {
+        if filter == NONE {
+            return true;
+        }
+        let mut budget = 64;
+        let result = self.predicate(filter, io, 0, &mut budget);
+        result && budget > 0
+    }
+
+    fn predicate(&self, id: Id, io: &MapState, depth: u8, budget: &mut usize) -> bool {
+        if *budget == 0 || depth >= 8 {
+            *budget = 0;
+            return false;
+        }
+        *budget -= 1;
+        let Some(filter) = self.filters.get(id as usize) else {
+            return false;
+        };
+        let matches = |expected: Id, actual: Id| {
+            if actual == expected {
+                return true;
+            }
+            let Some(name) = self.names.get(actual as usize) else {
+                return false;
+            };
+            self.names
+                .get(expected as usize)
+                .and_then(|s| s.strip_suffix('*'))
+                .is_some_and(|prefix| name.starts_with(prefix))
+        };
+        let success = match filter.predicate {
+            Predicate::Name(n) => matches(n, io.name),
+            Predicate::Class(c) => matches(c, io.class),
+            Predicate::Team(t) => t == 2, // Time-trial runners share one virtual team.
+            Predicate::Literal(v) => v,
+            Predicate::Multi { members, any } => {
+                let mut tests = members
+                    .into_iter()
+                    .filter(|&id| id != NONE)
+                    .map(|id| self.predicate(id, io, depth + 1, budget));
+                if any {
+                    tests.any(|v| v)
+                } else {
+                    tests.all(|v| v)
+                }
+            }
+        };
+        success != filter.negated
+    }
+
+    pub fn step(&self, cfg: &Physics, p: &mut Player, io: &mut MapState, cmd: UserCmd) -> Step {
+        let mut tick = Tick::new(self, cfg, p, io);
+        tick.prepare();
+        let start = tick.p.position;
+        let use_pressed = cmd.held(buttons::USE) && tick.p.old_buttons & buttons::USE == 0;
+        tick.out.movement = move_player(&self.world(tick.io), cfg, tick.p, cmd);
+        tick.finish(start, use_pressed)
+    }
+
+    /// Rebuild non-replicated contact history for an observed path. This is
+    /// separate from stepping and never consulted during a closed rollout.
+    pub fn observe(&self, cfg: &Physics, io: &mut MapState, from: Vec3, mut observed: Player) {
+        let mut tick = Tick::new(self, cfg, &mut observed, io);
+        tick.prepare();
+        tick.finish(from, false);
+    }
+}
+
+struct Tick<'a> {
+    map: &'a Map,
+    cfg: &'a Physics,
+    p: &'a mut Player,
+    io: &'a mut MapState,
+    out: Step,
+    overflows: u32,
+    budget: u16,
+}
+
+impl<'a> Tick<'a> {
+    fn new(map: &'a Map, cfg: &'a Physics, p: &'a mut Player, io: &'a mut MapState) -> Self {
+        Self {
+            map,
+            cfg,
+            p,
+            overflows: io.overflows,
+            io,
+            out: Step::default(),
+            budget: 512,
+        }
+    }
+
+    fn prepare(&mut self) {
+        self.io.clock = self.io.clock.wrapping_add(1);
+        let now = self.io.clock;
+        self.io.cooldowns.retain(|&mut (_, when)| !due(now, when));
+        self.dispatch();
+        if self.p.mode != MoveMode::Noclip {
+            self.p.velocity += self.io.impulse * (1. + 0.5 * self.cfg.rate.dt());
+        } else {
+            self.p.base_velocity = Vec3::ZERO;
+        }
+        self.io.impulse = Vec3::ZERO;
+    }
+
+    fn switch(&mut self, id: Id, enabled: bool) {
+        if let Some(i) = self.io.switches.iter().position(|&(v, _)| v == id) {
+            self.io.switches.swap_remove(i);
+        }
+        if self
+            .map
+            .nodes
+            .get(id as usize)
+            .is_some_and(|n| n.enabled != enabled)
+            && self.io.switches.try_push((id, enabled)).is_err()
+        {
+            self.io.overflow();
+        }
+    }
+
+    fn fire(&mut self, id: Id, event: Event) {
+        let Some(node) = self.map.nodes.get(id as usize) else {
+            return;
+        };
+        let now = self.io.clock;
+        for action in node.first..node.end {
+            if self.budget == 0 {
+                self.io.overflow();
+                return;
+            }
+            self.budget -= 1;
+            let output = self.map.outputs[action as usize];
+            if output.event != event {
+                continue;
+            }
+            if output.limit >= 0 {
+                if output.limit == 0 {
+                    continue;
+                }
+                if let Some((_, count)) = self.io.fired.iter_mut().find(|(i, _)| *i == action) {
+                    if *count >= output.limit {
+                        continue;
+                    }
+                    *count += 1;
+                } else if self.io.fired.try_push((action, 1)).is_err() {
+                    self.io.overflow();
+                    continue;
+                }
+            }
+            // Later actions precede earlier ones in the buffer. Pop from
+            // the back to preserve Hammer order for actions due together.
+            let delay = self.cfg.rate.ticks(output.delay);
+            let pending = Pending {
+                due: now.wrapping_add(delay),
+                action,
+            };
+            let index = self
+                .io
+                .pending
+                .partition_point(|entry| entry.due.wrapping_sub(now) as i32 > delay as i32);
+            if self.io.pending.try_insert(index, pending).is_err() {
+                self.io.overflow();
+            }
+        }
+    }
+
+    fn dispatch(&mut self) {
+        while let Some(&next) = self.io.pending.last() {
+            if !due(self.io.clock, next.due) {
+                break;
+            }
+            self.io.pending.pop();
+            if self.budget == 0 {
+                self.io.overflow();
+                break;
+            }
+            self.budget -= 1;
+            let Some(output) = self.map.outputs.get(next.action as usize) else {
+                self.io.overflow();
+                continue;
+            };
+            self.out.fired += 1;
+            match output.op {
+                Op::Identity { class: true, value } => self.io.class = value,
+                Op::Identity {
+                    class: false,
+                    value,
+                } => self.io.name = value,
+                Op::Impulse(v) => self.io.impulse = v,
+                Op::Gravity(g) => self.p.gravity = g,
+                Op::Move(v) => {
+                    self.p.position = v;
+                    self.p.ground = None;
+                    self.out.teleported = true;
+                }
+                Op::Switch(id, set) => {
+                    let enabled = set.unwrap_or_else(|| !self.map.enabled(id, &self.io.switches));
+                    self.switch(id, enabled);
+                }
+                Op::Relay(id) => {
+                    if self.map.enabled(id, &self.io.switches) {
+                        let event = if matches!(self.map.nodes[id as usize].kind, Kind::Button(_)) {
+                            Event::Press
+                        } else {
+                            Event::Trigger
+                        };
+                        self.fire(id, event);
+                    }
+                }
+            }
+        }
+    }
+
+    fn cooldown(&mut self, id: Id, seconds: f32) -> bool {
+        if self.io.cooldowns.iter().any(|&(v, _)| v == id) {
+            return false;
+        }
+        if seconds < 0. {
+            self.switch(id, false);
+        } else {
+            let end = self
+                .io
+                .clock
+                .wrapping_add(self.cfg.rate.ticks(seconds).max(1));
+            if self.io.cooldowns.try_push((id, end)).is_err() {
+                self.io.overflow();
+                return false;
+            }
+        }
+        true
+    }
+
+    fn teleport(&mut self, id: Id) {
+        let Some(&portal) = self.map.portals.get(id as usize) else {
+            return;
+        };
+        let t = portal.target;
+        let relative = portal
+            .landmark
+            .map_or(Vec3::ZERO, |origin| self.p.position - origin);
+        self.p.ground = None;
+        self.p.position = t.position + relative;
+        if portal.landmark.is_none() && !portal.preserve_angles {
+            self.p.pitch = t.pitch;
+            self.p.yaw = t.yaw;
+            self.out.reset_view = true;
+        }
+        self.io.block = None;
+        self.out.teleported = true;
+    }
+
+    fn activate(&mut self, id: Id, kind: Kind, push: &mut Vec3) {
+        match kind {
+            Kind::Multi(wait) if self.cooldown(id, wait) => self.fire(id, Event::Trigger),
+            Kind::Teleport(portal) => self.teleport(portal),
+            Kind::Push {
+                velocity,
+                once: true,
+            } => {
+                self.p.velocity += velocity;
+                if velocity.z > 0. {
+                    self.p.ground = None;
+                }
+                self.switch(id, false);
+            }
+            Kind::Push {
+                velocity,
+                once: false,
+            } => *push += velocity,
+            Kind::Gravity(factor) => self.p.gravity = factor,
+            Kind::Hurt(dps) if self.cooldown(id, 0.5) => {
+                self.io.health = (self.io.health - dps * 0.5).clamp(0., 100.);
+                self.out.died = self.io.health == 0.;
+            }
+            _ => {}
+        }
+    }
+
+    fn solid_contact(&mut self, use_pressed: bool) {
+        let now = self.io.clock;
+        let support = self.p.ground.map(|e| self.map.node_id(e)).unwrap_or(NONE);
+        let kind = self.map.nodes.get(support as usize).map(|node| node.kind);
+        if let Some(Kind::Block(pit)) = kind {
+            // Classic multi-player blocks stay still. The last contacted
+            // block and grace period are private to each runner.
+            let previous = self.io.block.filter(|b| b.id == support);
+            let expired = previous.is_some_and(|b| {
+                let elapsed = now.wrapping_sub(b.since);
+                elapsed >= self.cfg.rate.ticks(0.13)
+                    && (b.touching || elapsed <= self.cfg.rate.ticks(1.1))
+            });
+            if expired {
+                if let Some(Node {
+                    kind: Kind::Teleport(index),
+                    ..
+                }) = self.map.nodes.get(pit as usize)
+                {
+                    self.out.block_reset = true;
+                    self.teleport(*index);
+                }
+            } else {
+                self.io.block = Some(Block {
+                    id: support,
+                    since: previous.filter(|b| b.touching).map_or(now, |b| b.since),
+                    touching: true,
+                });
+            }
+        } else if let Some(b) = &mut self.io.block {
+            b.touching = false;
+            if self.p.grounded() {
+                self.io.block = None;
+            }
+        }
+        let pressed = if use_pressed {
+            let from = self.p.eye();
+            let end = from + self.p.look().axes().0 * 80.;
+            let hit =
+                self.map
+                    .world(self.io)
+                    .trace(from, end, Bounds::point(Vec3::ZERO), PLAYER_SOLID);
+            self.map.node_id(hit.entity)
+        } else {
+            NONE
+        };
+        for id in [support, pressed] {
+            if let Some(Node {
+                kind: Kind::Button(wait),
+                ..
+            }) = self.map.nodes.get(id as usize)
+                && self.map.enabled(id, &self.io.switches)
+                && self.cooldown(id, *wait)
+            {
+                self.fire(id, Event::Press);
+            }
+        }
+    }
+
+    fn finish(mut self, from: Vec3, use_pressed: bool) -> Step {
+        if self.p.mode == MoveMode::Noclip {
+            self.io.contacts.clear();
+            self.io.block = None;
+            return self.out;
+        }
+        self.solid_contact(use_pressed);
+        let mut contacts = ArrayVec::<Contact, 32>::new();
+        if !self.out.teleported {
+            self.map.collision.contacts(
+                from,
+                self.p.position,
+                self.cfg.body.hull(self.p.ducked),
+                |hit| {
+                    let id = self.map.node_id(hit.entity);
+                    let Some(node) = self.map.nodes.get(id as usize) else {
+                        return;
+                    };
+                    if !node.clients
+                        || !self.map.enabled(id, &self.io.switches)
+                        || !self.map.passes(node.filter, self.io)
+                    {
+                        return;
+                    }
+                    if let Some(old) = contacts.iter_mut().find(|c| c.entity == hit.entity) {
+                        old.inside |= hit.inside;
+                        old.fraction = old.fraction.min(hit.fraction);
+                    } else if contacts.try_push(hit).is_err() {
+                        self.io.overflow();
+                    }
+                },
+            );
+        }
+        contacts.sort_unstable_by(|a, b| {
+            a.fraction
+                .total_cmp(&b.fraction)
+                .then(a.entity.cmp(&b.entity))
+        });
+        let old = std::mem::take(&mut self.io.contacts);
+        let mut push = Vec3::ZERO;
+        for hit in contacts {
+            let id = self.map.node_id(hit.entity);
+            let node = self.map.nodes[id as usize];
+            if !old.contains(&id) {
+                self.fire(id, Event::Start);
+            }
+            self.activate(id, node.kind, &mut push);
+            if hit.inside && !self.out.teleported {
+                if self.io.contacts.try_push(id).is_err() {
+                    self.io.overflow();
+                }
+            } else if !old.contains(&id) {
+                self.fire(id, Event::End);
+            }
+            if self.out.teleported {
+                break;
+            }
+        }
+        for id in old {
+            if !self.io.contacts.contains(&id) {
+                self.fire(id, Event::End);
+            }
+        }
+        self.dispatch();
+        if push.z > 0. && self.p.grounded() {
+            self.p.ground = None;
+            self.p.position.z += 1.;
+        }
+        if push == Vec3::ZERO && self.p.base_velocity != Vec3::ZERO {
+            self.io.impulse += self.p.base_velocity;
+        }
+        self.p.base_velocity = push;
+        self.out.overflow = self.io.overflows != self.overflows;
+        self.out
+    }
+}

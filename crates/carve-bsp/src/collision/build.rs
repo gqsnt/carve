@@ -130,6 +130,7 @@ impl CollisionBuilder {
     pub fn finish(self) -> Collision {
         Collision {
             tree: Tree::build(self.items),
+            initially_off: Vec::new(),
             planes: self.planes,
             grid: self.grid,
             stats: self.stats,
@@ -146,10 +147,20 @@ impl<R: Read + Seek> Bsp<R> {
         builder.stats.unowned_models = models.iter().filter(|m| m.entity.is_none()).count();
         self.collision_grids(|d| builder.displacement(d))?;
         self.brushes(&models, &entities, &mut builder)?;
+        let mut collision = builder.finish();
+        collision.initially_off = entities
+            .iter()
+            .filter(|e| match e.class() {
+                "func_brush" | "func_reflective_glass" => e.disabled() && e.int("Solidity", 0) != 2,
+                "func_wall_toggle" => e.flags() & 1 != 0,
+                _ => false,
+            })
+            .map(|e| e.id)
+            .collect();
         Ok(Level {
             entities,
             models,
-            collision: builder.finish(),
+            collision,
         })
     }
 
@@ -277,13 +288,8 @@ fn model_contents(e: Entity<'_>, raw: u32) -> u32 {
     }
     match c {
         "func_illusionary" | "func_detail" | "func_areaportal" | "func_occluder" => 0,
-        "func_brush" | "func_reflective_glass"
-            if e.int("Solidity", 0) == 1 || (e.disabled() && e.int("Solidity", 0) != 2) =>
-        {
-            0
-        }
-        "func_wall_toggle" if e.flags() & 1 != 0 => 0,
-        "func_door" | "func_door_rotating" | "func_movelinear" if e.flags() & 8 != 0 => 0,
+        "func_brush" | "func_reflective_glass" if e.int("Solidity", 0) == 1 => 0,
+        "func_door" | "func_door_rotating" | "func_movelinear" if e.flags() & 12 != 0 => 0,
         "func_rotating" if e.flags() & 64 != 0 => 0,
         "func_water_analog" => WATER & 0x20,
         "func_ladder" => LADDER | SOLID,

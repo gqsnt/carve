@@ -5,6 +5,9 @@ use std::path::Path;
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let command = args.next().context("usage: carve-lab demo-info <path>")?;
+    if command == "sweep" {
+        return carve_lab::sweep::sweep(Path::new(&args.next().context("sweep <maps>")?));
+    }
     if command == "demo-csv" {
         return csv(Path::new(&args.next().context("missing path")?));
     }

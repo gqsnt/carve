@@ -1,4 +1,5 @@
 //! Shared, fixed-step movement and map gameplay in Source coordinates.
+pub mod game;
 mod movement;
 
 pub use carve_bsp::{Bounds, Vec3};

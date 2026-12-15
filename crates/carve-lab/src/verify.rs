@@ -2,8 +2,11 @@
 //! of the renderer and of counterfactual intermediate states between packets.
 use crate::demo::{Command, Demo, NetworkPlayer};
 use anyhow::{Context, Result, ensure};
-use carve_bsp::{Bsp, collision::Level};
-use carve_sim::{MoveMode, Physics, Player, TickRate, move_player};
+use carve_bsp::{Bsp, Vec3, collision::PLAYER_SOLID};
+use carve_sim::{
+    MoveMode, Physics, Player, TickRate, TraceWorld,
+    game::{Map, MapState},
+};
 use std::io::Write;
 use std::path::Path;
 
@@ -112,7 +115,7 @@ impl Sample {
 struct Playback<'a> {
     commands: &'a [Command],
     cfg: Physics,
-    level: Level,
+    level: Map,
 }
 
 impl Playback<'_> {
@@ -121,13 +124,30 @@ impl Playback<'_> {
         self.commands.get(index).filter(|c| c.number == number)
     }
 
-    fn replay(&self, start: Sample, end: Sample) -> Option<Player> {
-        let mut p = start.player(self.command(start.ack), &self.cfg);
+    fn observed(&self, s: Sample, io: &MapState) -> Player {
+        let mut p = s.player(self.command(s.ack), &self.cfg);
+        // Networked ground handles have a different index space from BSP
+        // entities. Resolve a support at the observed feet, if grounded.
+        if p.grounded() {
+            let hit = self.level.world(io).trace(
+                p.position,
+                p.position - Vec3::Z * 2.,
+                self.cfg.body.hull(p.ducked),
+                PLAYER_SOLID,
+            );
+            p.ground = Some(hit.entity);
+        }
+        p
+    }
+
+    fn replay(&self, start: Sample, end: Sample, initial: &MapState) -> Option<(Player, MapState)> {
+        let mut io = initial.clone();
+        let mut p = self.observed(start, &io);
         for n in start.ack.checked_add(1)?..=end.ack {
             let cmd = self.command(n)?.input;
-            move_player(&self.level.collision, &self.cfg, &mut p, cmd);
+            self.level.step(&self.cfg, &mut p, &mut io, cmd);
         }
-        Some(p)
+        Some((p, io))
     }
 }
 
@@ -186,7 +206,7 @@ pub fn verify(d: &Demo, maps: &Path, mut details: Option<&mut dyn Write>) -> Res
     let game = Playback {
         commands: &d.commands,
         cfg,
-        level: Bsp::open(path)?.level()?,
+        level: Map::compile(Bsp::open(path)?.level()?)?,
     };
     ensure!(
         d.commands
@@ -230,7 +250,9 @@ pub fn verify(d: &Demo, maps: &Path, mut details: Option<&mut dyn Write>) -> Res
     let mut multi_normal = Errors::default();
     let mut closed = Errors::default();
     let mut closed_normal = Errors::default();
+    println!("gameplay {:?}", game.level.stats);
     let mut continuous = Vec::new();
+    let mut histories: Vec<MapState> = Vec::new();
     let mut segment = 0;
     let mut jumps = 0;
     // Keep an index of all active, distinct snapshots. A gap in measured
@@ -252,7 +274,19 @@ pub fn verify(d: &Demo, maps: &Path, mut details: Option<&mut dyn Write>) -> Res
             counts.repeat += 1;
             continue;
         }
-        let Some(p) = game.replay(a, b) else {
+        if continuous
+            .last()
+            .is_none_or(|(s, _, _): &(usize, usize, Sample)| *s != segment)
+        {
+            continuous.push((segment, jumps, a));
+            let mut initial = MapState::default();
+            let player = game.observed(a, &initial);
+            game.level
+                .observe(&cfg, &mut initial, a.state.origin, player);
+            histories.push(initial);
+        }
+        let io = histories.last().context("missing hidden state")?;
+        let Some((p, mut next)) = game.replay(a, b, io) else {
             counts.missing_command += 1;
             segment += 1;
             continue;
@@ -260,12 +294,19 @@ pub fn verify(d: &Demo, maps: &Path, mut details: Option<&mut dyn Write>) -> Res
         let reset = b.discontinuity(a, cfg.rate.dt() * n as f32);
         counts.steps += n as usize;
         counts.discontinuities += usize::from(reset);
-        if continuous
-            .last()
-            .is_none_or(|(s, _, _): &(usize, usize, Sample)| *s != segment)
-        {
-            continuous.push((segment, jumps, a));
+        // Re-anchor hidden contacts to each measured sweep *after* scoring
+        // motion. Keep the simulated queue for unobserved intermediate ticks.
+        if reset && p.position.distance(b.state.origin) > 64. {
+            next = MapState::default();
+            let player = game.observed(b, &next);
+            game.level.observe(&cfg, &mut next, b.state.origin, player);
+        } else if !reset && n == 1 {
+            next = io.clone();
+            let player = game.observed(b, &next);
+            game.level.observe(&cfg, &mut next, a.state.origin, player);
         }
+        ensure!(next.overflows == 0, "map I/O overflow at {}", b.ack);
+        histories.push(next);
         jumps += usize::from(reset);
         continuous.push((segment, jumps, b));
         let (all, clean) = if n == 1 {
@@ -333,9 +374,14 @@ pub fn verify(d: &Demo, maps: &Path, mut details: Option<&mut dyn Write>) -> Res
             continue;
         };
         debug_assert_eq!(s, t);
-        let p = game
-            .replay(start, end)
+        let (p, io) = game
+            .replay(start, end, &histories[left])
             .context("missing command in closed loop")?;
+        ensure!(
+            io.overflows == 0,
+            "map I/O overflow in rollout from {}",
+            start.ack
+        );
         closed.record(&p, end.state)?;
         if events == teleports {
             let (pe, ve) = closed_normal.record(&p, end.state)?;

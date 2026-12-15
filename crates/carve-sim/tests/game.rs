@@ -1,0 +1,256 @@
+use anyhow::Result;
+use carve_bsp::{
+    Entities,
+    collision::{CollisionBuilder, EPSILON, Level, PLAYER_SOLID, SOLID, TRIGGER},
+};
+use carve_sim::{game::*, *};
+
+fn test_map(source: &str, items: &[(u32, u32, Bounds)]) -> Result<Map> {
+    let mut b = CollisionBuilder::default();
+    for &(entity, contents, bounds) in items {
+        b.cuboid(bounds, contents, entity)?;
+    }
+    Map::compile(Level {
+        collision: b.finish(),
+        entities: Entities::parse(source.as_bytes().to_vec())?,
+        models: vec![],
+    })
+}
+
+fn slab(z: f32, top: f32) -> Bounds {
+    Bounds::new(Vec3::new(-100., -100., z), Vec3::new(100., 100., top))
+}
+
+fn runner() -> Player {
+    Player {
+        position: Vec3::Z * EPSILON,
+        ground: Some(0),
+        ..Player::default()
+    }
+}
+
+#[test]
+fn filter_window_only_resets_a_lingering_runner_and_allocates_nothing() -> Result<()> {
+    let map = test_map(
+        r#"
+        { "classname" "worldspawn" }
+        { "classname" "trigger_multiple" "spawnflags" "1" "wait" "0.01"
+          "OnTrigger" "!activator,AddOutput,targetname late,0.09,-1"
+          "OnTrigger" "!activator,AddOutput,targetname clear,0.10,-1" }
+        { "classname" "trigger_teleport" "spawnflags" "1" "filtername" "window" "target" "back" }
+        { "classname" "filter_activator_name" "targetname" "window" "filtername" "late" }
+        { "classname" "info_teleport_destination" "targetname" "back" "origin" "300 0 32" "angles" "0 120 0" }
+    "#,
+        &[
+            (0, SOLID, slab(-64., 0.)),
+            (1, TRIGGER, slab(2., 4.)),
+            (2, TRIGGER, slab(0., 2.)),
+        ],
+    )?;
+    assert_eq!(map.stats.actions, 2);
+    let mut stall = runner();
+    let mut jump = runner();
+    let mut a = MapState::default();
+    let mut b = a.clone();
+    let info = allocation_counter::measure(|| {
+        for tick in 0..2000 {
+            let r = map.step(&Physics::BHOP, &mut stall, &mut a, UserCmd::default());
+            if tick <= 9 {
+                assert_eq!(r.teleported, tick == 9);
+            }
+            if tick == 9 {
+                assert!(r.reset_view);
+                assert_eq!(stall.yaw, 120.);
+                assert_eq!(stall.position.x, 300.);
+            }
+            let cmd = UserCmd {
+                buttons: buttons::JUMP,
+                ..UserCmd::default()
+            };
+            let r = map.step(&Physics::BHOP, &mut jump, &mut b, cmd);
+            assert!(!r.teleported && !r.overflow);
+            assert_eq!(jump.position.x, 0.);
+        }
+    });
+    assert_eq!(info.count_total, 0);
+    assert_eq!(a.overflows + b.overflows, 0);
+    assert_eq!(a.targetname(&map), "clear");
+    Ok(())
+}
+
+#[test]
+fn boost_gravity_transient_crossing_and_activator_switches() -> Result<()> {
+    let map = test_map(
+        r#"
+        { "classname" "worldspawn" }
+        { "classname" "trigger_multiple" "spawnflags" "1"
+          "OnStartTouch" "!activator,AddOutput,basevelocity 200 0 0,0,-1"
+          "OnEndTouch" "!activator,AddOutput,gravity 0.25,0,-1"
+          "OnTrigger" "gate,Enable,,0,1" }
+        { "classname" "func_brush" "targetname" "gate" "StartDisabled" "1" }
+    "#,
+        &[
+            (
+                1,
+                TRIGGER,
+                Bounds::point(Vec3::ZERO).expand(Vec3::new(1., 50., 50.)),
+            ),
+            (
+                2,
+                SOLID,
+                Bounds::point(Vec3::new(180., 0., 0.)).expand(Vec3::splat(1.)),
+            ),
+        ],
+    )?;
+    let mut p = Player {
+        position: -Vec3::X * 30.,
+        velocity: Vec3::X * 4000.,
+        ..Player::default()
+    };
+    let mut a = MapState::default();
+    let b = MapState::default();
+    map.step(&Physics::SURF, &mut p, &mut a, UserCmd::default());
+    assert_eq!(p.gravity, 0.25);
+    assert_eq!(p.velocity.x, 4000.);
+    let wall = |s: &MapState| {
+        map.world(s)
+            .trace(Vec3::ZERO, Vec3::X * 200., Player::STANDING, PLAYER_SOLID)
+            .hit()
+    };
+    assert!(wall(&a) && !wall(&b));
+    map.step(&Physics::SURF, &mut p, &mut a, UserCmd::default());
+    assert_eq!(p.velocity.x, 4201.5);
+    assert_eq!(p.velocity.z, -15.);
+    Ok(())
+}
+
+#[test]
+fn landmark_and_angle_preservation_retain_velocity() -> Result<()> {
+    for (flags, landmark, expected, yaw) in [
+        (1, "", 500., 45.),
+        (33, "", 500., 10.),
+        (1, "relative", 502., 10.),
+    ] {
+        let map = test_map(
+            &format!(
+                r#"
+        {{ "classname" "worldspawn" }}
+        {{ "classname" "trigger_teleport" "spawnflags" "{flags}" "target" "goal" "landmark" "{landmark}" }}
+        {{ "classname" "info_teleport_destination" "targetname" "goal" "origin" "500 0 0" "angles" "0 45 0" }}
+        {{ "classname" "info_landmark" "targetname" "relative" "origin" "-1 0 0" }}
+        "#
+            ),
+            &[(1, TRIGGER, slab(-8., 8.))],
+        )?;
+        let mut p = Player {
+            velocity: Vec3::X * 100.,
+            ..Player::default()
+        };
+        let r = map.step(
+            &Physics::BHOP,
+            &mut p,
+            &mut MapState::default(),
+            UserCmd::look(0., 10.),
+        );
+        assert!(r.teleported);
+        assert_eq!(p.yaw, yaw);
+        assert_eq!(p.position.x, expected);
+        assert_eq!(p.velocity, Vec3::new(100., 0., -8.));
+    }
+    Ok(())
+}
+
+#[test]
+fn separate_door_grace_double_landing_and_button() -> Result<()> {
+    for class in ["func_door", "func_button"] {
+        let map = test_map(
+            &format!(
+                r#"
+            {{"classname" "worldspawn"}}
+            {{"classname" "{class}" "origin" "0 0 -4" "spawnflags" "1024" "movedir" "90 0 0"}}
+            {{"classname" "trigger_teleport" "spawnflags" "1" "target" "back"}}
+            {{"classname" "info_teleport_destination" "targetname" "back" "origin" "400 0 16"}}
+        "#
+            ),
+            &[(1, SOLID, slab(-8., 0.)), (2, TRIGGER, slab(-60., -10.))],
+        )?;
+        assert!(map.block(1));
+        let cfg = Physics::BHOP.css();
+        let mut a = MapState::default();
+        let mut b = MapState::default();
+        let mut p = Player {
+            ground: Some(1),
+            ..runner()
+        };
+        let mut q = p;
+        for i in 0..14 {
+            let r = map.step(&cfg, &mut p, &mut a, UserCmd::default());
+            assert_eq!(r.block_reset, i == 13);
+            let cmd = UserCmd {
+                buttons: if i > 0 { buttons::JUMP } else { 0 },
+                ..UserCmd::default()
+            };
+            assert!(!map.step(&cfg, &mut q, &mut b, cmd).teleported);
+        }
+        assert_eq!(p.position.x, 400.);
+        assert_eq!(q.position.x, 0.);
+        let mut repeated = false;
+        for _ in 0..75 {
+            if map
+                .step(&cfg, &mut q, &mut b, UserCmd::default())
+                .block_reset
+            {
+                repeated = true;
+                break;
+            }
+        }
+        assert!(repeated);
+        assert_eq!(q.position.x, 400.);
+    }
+    Ok(())
+}
+
+#[test]
+fn recursive_relays_are_bounded_and_reported() -> Result<()> {
+    let map = test_map(
+        r#"
+        { "classname" "worldspawn" }
+        { "classname" "trigger_multiple" "spawnflags" "1" "OnTrigger" "loop,Trigger,,0,-1" }
+        { "classname" "logic_relay" "targetname" "loop" "OnTrigger" "!self,Trigger,,0,-1" }
+    "#,
+        &[(1, TRIGGER, slab(-2., 2.))],
+    )?;
+    let mut io = MapState::default();
+    let r = map.step(&Physics::BHOP, &mut runner(), &mut io, UserCmd::default());
+    assert!(r.overflow && r.fired <= 512 && io.overflows > 0);
+    Ok(())
+}
+
+#[test]
+fn push_lifts_off_ground_and_hurt_respects_cooldown() -> Result<()> {
+    let map = test_map(
+        r#"
+        { "classname" "worldspawn" }
+        { "classname" "trigger_push" "spawnflags" "1" "speed" "1000" "pushdir" "-90 0 0" }
+        { "classname" "trigger_hurt" "spawnflags" "1" "damage" "80" }
+        { "classname" "trigger_gravity" "spawnflags" "1" "gravity" "0.5" }
+    "#,
+        &[
+            (0, SOLID, slab(-40., 0.)),
+            (1, TRIGGER, slab(0., 2.)),
+            (2, TRIGGER, slab(0., 2.)),
+            (3, TRIGGER, slab(0., 2.)),
+        ],
+    )?;
+    let mut p = runner();
+    let mut io = MapState::default();
+    map.step(&Physics::BHOP, &mut p, &mut io, UserCmd::default());
+    assert_eq!(p.base_velocity.z, 1000.);
+    assert_eq!(p.position.z, 1. + EPSILON);
+    assert_eq!(io.health, 60.);
+    assert!(!p.grounded());
+    assert_eq!(p.gravity, 0.5);
+    map.step(&Physics::BHOP, &mut p, &mut io, UserCmd::default());
+    assert_eq!(io.health, 60.);
+    Ok(())
+}

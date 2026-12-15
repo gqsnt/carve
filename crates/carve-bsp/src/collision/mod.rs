@@ -78,6 +78,7 @@ struct Item {
 #[derive(Default)]
 pub struct Collision {
     tree: Tree,
+    initially_off: Vec<u32>,
     planes: Vec<Plane>,
     grid: Vec<Vec3>,
     pub stats: CollisionStats,
@@ -85,7 +86,9 @@ pub struct Collision {
 
 impl Collision {
     pub fn trace(&self, from: Vec3, to: Vec3, hull: Bounds, mask: u32) -> Trace {
-        self.trace_if(from, to, hull, mask, |_| true)
+        self.trace_if(from, to, hull, mask, |id| {
+            id == 0 || self.initially_off.binary_search(&id).is_err()
+        })
     }
 
     #[inline]
