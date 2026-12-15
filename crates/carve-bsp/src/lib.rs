@@ -9,3 +9,4 @@ pub use entities::{Entities, Entity, Output, parse_vector};
 pub use glam::Vec3;
 mod geometry;
 pub use geometry::{Bounds, DispVertex, Displacement, Face, Geometry, Model, rotation};
+pub mod collision;

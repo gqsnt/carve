@@ -124,7 +124,7 @@ pub struct Displacement {
     pub face: usize,
     pub contents: u32,
     pub flags: u32,
-    width: usize,
+    pub(crate) width: usize,
     pub vertices: Vec<DispVertex>,
 }
 
@@ -207,7 +207,7 @@ impl<R: Read + Seek> Bsp<R> {
 
     /// The server only calls this if there are displacements. Only the client
     /// requests the optional HDR face table, with different lighting offsets.
-    pub fn geometry(&mut self, hdr: bool) -> Result<Geometry> {
+    fn topology(&mut self, hdr: bool) -> Result<Geometry> {
         let raw = self.records(VERTICES, 12)?;
         let vertices = raw.iter().map(|v| v.vec3(0)).collect::<Vec<_>>();
         ensure!(
@@ -252,62 +252,108 @@ impl<R: Read + Seek> Bsp<R> {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut mesh = Geometry {
+        Ok(Geometry {
             vertices,
             corners,
             faces,
             displacements: Vec::new(),
-        };
+        })
+    }
+
+    pub fn geometry(&mut self, hdr: bool) -> Result<Geometry> {
+        let mut mesh = self.topology(hdr)?;
         if self.header().lumps[DISP_INFO].size != 0 {
-            mesh.displacements = decode_displacements(
-                &mesh,
-                self.records(DISP_INFO, 176)?,
-                self.records(DISP_VERTS, 20)?,
-            )?;
+            let bases = self.displacement_bases(&mesh)?;
+            self.for_each_grid(bases, |d| mesh.displacements.push(d))?;
         }
         Ok(mesh)
     }
-}
 
-fn decode_displacements(mesh: &Geometry, infos: Rows, offsets: Rows) -> Result<Vec<Displacement>> {
-    ensure!(infos.len() <= 16_384, "too many displacements");
-    let mut total = 0;
-    infos
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let face = usize::from(r.u16(36));
-            let base = mesh
-                .faces
-                .get(face)
-                .context("invalid displacement parent")?;
-            ensure!(
-                base.displacement as usize == i && base.corners.len() == 4,
-                "displacement {i} has invalid parent {face}"
-            );
-            let mut points = [Vec3::ZERO; 4];
-            for (pt, v) in points.iter_mut().zip(mesh.polygon(base)) {
-                *pt = v;
-            }
-            let start = r.vec3(0);
-            ensure!(start.is_finite(), "invalid displacement origin");
-            let mut first = 0;
-            for j in 1..4 {
-                if points[j].distance_squared(start) < points[first].distance_squared(start) {
-                    first = j;
+    pub(crate) fn collision_grids(&mut self, f: impl FnMut(Displacement)) -> Result<()> {
+        if self.header().lumps[DISP_INFO].size != 0 {
+            // Release face topology before inflating the large vertex field.
+            let bases = {
+                let mesh = self.topology(false)?;
+                self.displacement_bases(&mesh)?
+            };
+            self.for_each_grid(bases, f)?;
+        }
+        Ok(())
+    }
+
+    fn displacement_bases(&mut self, mesh: &Geometry) -> Result<Vec<GridBase>> {
+        let infos = self.records(DISP_INFO, 176)?;
+        ensure!(infos.len() <= 16_384, "too many displacements");
+        let mut total = 0;
+        infos
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let face = usize::from(r.u16(36));
+                let base = mesh
+                    .faces
+                    .get(face)
+                    .context("invalid displacement parent")?;
+                ensure!(
+                    base.displacement as usize == i && base.corners.len() == 4,
+                    "displacement {i} has invalid parent {face}"
+                );
+                let mut points = [Vec3::ZERO; 4];
+                for (pt, v) in points.iter_mut().zip(mesh.polygon(base)) {
+                    *pt = v;
                 }
-            }
-            points.rotate_left(first);
-            let power = r.u32(20);
-            ensure!(
-                (2..=4).contains(&power),
-                "invalid displacement power {power}"
-            );
-            let segments = 1usize << power;
-            let width = segments + 1;
-            total += width * width;
-            ensure!(total <= 1_048_576, "excessive displacement expansion");
-            let span = range(r.u32(12) as usize, width * width, offsets.len())?;
+                let start = r.vec3(0);
+                ensure!(start.is_finite(), "invalid displacement origin");
+                let mut first = 0;
+                for j in 1..4 {
+                    if points[j].distance_squared(start) < points[first].distance_squared(start) {
+                        first = j;
+                    }
+                }
+                points.rotate_left(first);
+                let power = r.u32(20);
+                ensure!(
+                    (2..=4).contains(&power),
+                    "invalid displacement power {power}"
+                );
+                let segments = 1usize << power;
+                let width = segments + 1;
+                total += width * width;
+                ensure!(total <= 1_048_576, "excessive displacement expansion");
+                let raw = r.u32(24);
+                let flags = if raw & 0x80000000 != 0 {
+                    raw & 0x7fffffff
+                } else {
+                    0
+                };
+                Ok(GridBase {
+                    points,
+                    face,
+                    contents: r.u32(32),
+                    flags,
+                    first: r.u32(12) as usize,
+                    width,
+                })
+            })
+            .collect()
+    }
+    fn for_each_grid(
+        &mut self,
+        bases: Vec<GridBase>,
+        mut f: impl FnMut(Displacement),
+    ) -> Result<()> {
+        let offsets = self.records(DISP_VERTS, 20)?;
+        for GridBase {
+            points,
+            face,
+            contents,
+            flags,
+            first,
+            width,
+        } in bases
+        {
+            let segments = width - 1;
+            let span = range(first, width * width, offsets.len())?;
             let inv = 1.0 / segments as f32;
             let [a, b, c, d] = points;
             let u = (b - a) * inv;
@@ -334,13 +380,23 @@ fn decode_displacements(mesh: &Geometry, infos: Rows, offsets: Rows) -> Result<V
                     });
                 }
             }
-            Ok(Displacement {
+            f(Displacement {
                 face,
-                contents: r.u32(32),
-                flags: r.u32(24),
+                contents,
+                flags,
                 width,
                 vertices,
-            })
-        })
-        .collect()
+            });
+        }
+        Ok(())
+    }
+}
+
+struct GridBase {
+    points: [Vec3; 4],
+    face: usize,
+    contents: u32,
+    flags: u32,
+    first: usize,
+    width: usize,
 }
