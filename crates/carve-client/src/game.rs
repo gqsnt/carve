@@ -108,6 +108,9 @@ impl Game {
             false
         }
     }
+    pub fn until_tick(&self) -> Duration {
+        self.interval.saturating_sub(self.elapsed)
+    }
     pub fn fraction(&self) -> f32 {
         (self.elapsed.as_secs_f32() / self.interval.as_secs_f32()).clamp(0., 1.)
     }

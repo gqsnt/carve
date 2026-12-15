@@ -34,6 +34,7 @@ pub const USAGE: &str = "carve-client <map.bsp> [options]
   --fullscreen       borderless on the current monitor
   --fps RATE         frame cap, default 360, 0 uncapped
   --vsync            request FIFO presentation
+  --frames N         exit after presenting N native window frames
   --fov DEGREES      horizontal at 4:3, default 90
   --sensitivity N    override cfg sensitivity
   --exposure N       lightmap exposure, default 2
@@ -68,6 +69,7 @@ pub struct Options {
     pub fullscreen: bool,
     pub fps: u32,
     pub vsync: bool,
+    pub frames: usize,
     pub fov: f32,
     pub exposure: f32,
     pub stats: bool,
@@ -130,6 +132,7 @@ impl Options {
             fullscreen: false,
             fps: 360,
             vsync: false,
+            frames: 0,
             fov: 90.,
             exposure: 2.,
             stats: false,
@@ -184,6 +187,7 @@ impl Options {
                             o.size = [w.parse()?, h.parse()?];
                         }
                         "--fps" => o.fps = text()?.parse()?,
+                        "--frames" => o.frames = text()?.parse()?,
                         "--fov" => o.fov = text()?.parse()?,
                         "--sensitivity" => sens = Some(text()?.parse::<f32>()?),
                         "--exposure" => o.exposure = text()?.parse()?,
@@ -243,6 +247,8 @@ impl Options {
         ensure!(
             (64..=4096).contains(&o.texture_limit)
                 && o.fps <= 4000
+                && o.frames <= 1_000_000
+                && (o.frames == 0 || !o.offscreen())
                 && (0. ..=120.).contains(&o.settle),
             "render settings outside range"
         );

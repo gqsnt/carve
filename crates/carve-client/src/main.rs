@@ -1,4 +1,5 @@
-use anyhow::{Result, bail};
+use anyhow::Result;
+mod native;
 use carve_client::{offscreen, options::Options};
 fn main() -> Result<()> {
     let Some(o) = Options::from_env()? else {
@@ -7,5 +8,5 @@ fn main() -> Result<()> {
     if o.offscreen() {
         return offscreen::run(&o);
     }
-    bail!("window backend in development, use --render")
+    native::run(o)
 }
