@@ -238,14 +238,30 @@ pub(super) fn compile(level: Level) -> Result<Map> {
             wait.clamp(-1., 86400.)
         };
         node.kind = match e.class() {
-            "trigger_teleport" | "trigger_teleport_relative" => {
+            "trigger_teleport_relative" => {
+                // CTriggerTeleportRelative::Touch uses WorldSpaceCenter
+                // of the trigger, regardless of where the runner hit it.
+                map.stats.teleports += 1;
+                let portal = map.portals.len() as Id;
+                let position =
+                    bounds(e, &models).center() + e.vector("teleportoffset").unwrap_or_default();
+                map.portals.push(Portal {
+                    target: Pose {
+                        position,
+                        ..Pose::default()
+                    },
+                    landmark: None,
+                    preserve_angles: true,
+                    clear_velocity: true,
+                });
+                Kind::Teleport(portal)
+            }
+            "trigger_teleport" => {
                 let name = e.string("landmark");
-                let landmark = if name.is_empty() {
-                    (e.class() == "trigger_teleport_relative").then(|| bounds(e, &models).center())
-                } else if name.eq_ignore_ascii_case("!activator")
-                    || name.eq_ignore_ascii_case("!caller")
-                {
-                    // Relative to the moving activator itself. Offset is zero.
+                let on_self =
+                    name.eq_ignore_ascii_case("!activator") || name.eq_ignore_ascii_case("!caller");
+                let landmark = if name.is_empty() || on_self {
+                    // A landmark on the moving activator gives a zero offset.
                     None
                 } else if name.eq_ignore_ascii_case("!self") {
                     Some(e.origin())
@@ -256,27 +272,13 @@ pub(super) fn compile(level: Level) -> Result<Map> {
                     None
                 };
                 map.stats.teleports += 1;
-                if e.class() == "trigger_teleport_relative"
-                    && let Some(offset) = e.vector("teleportoffset")
-                {
-                    let portal = map.portals.len() as Id;
-                    map.portals.push(Portal {
-                        target: Pose {
-                            position: offset,
-                            ..Pose::default()
-                        },
-                        landmark: Some(Vec3::ZERO),
-                        preserve_angles: true,
-                    });
-                    Kind::Teleport(portal)
-                } else if let Some(target) = index.destination(e.string("target")) {
+                if let Some(target) = index.destination(e.string("target")) {
                     let portal = map.portals.len() as Id;
                     map.portals.push(Portal {
                         target: pose(target),
                         landmark,
-                        preserve_angles: e.flags() & 0x20 != 0
-                            || name.eq_ignore_ascii_case("!activator")
-                            || name.eq_ignore_ascii_case("!caller"),
+                        clear_velocity: false,
+                        preserve_angles: e.flags() & 0x20 != 0 || on_self,
                     });
                     Kind::Teleport(portal)
                 } else {

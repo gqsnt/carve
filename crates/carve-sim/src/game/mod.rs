@@ -192,6 +192,7 @@ struct Portal {
     target: Pose,
     landmark: Option<Vec3>,
     preserve_angles: bool,
+    clear_velocity: bool,
 }
 
 #[derive(Clone, Copy, Debug)]

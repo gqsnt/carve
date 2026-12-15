@@ -95,6 +95,7 @@ impl Map {
             (node.clients
                 && self.enabled(id as Id, &io.switches)
                 && self.passes(node.filter, io)
+                && !portal.clear_velocity
                 && portal.landmark.is_none()
                 && portal.target.position.distance_squared(observed.position) <= reach * reach)
                 .then_some(id as Id)
@@ -295,6 +296,9 @@ impl<'a> Tick<'a> {
         self.p.ground = None;
         self.out.before_teleport.get_or_insert(self.p.position);
         self.p.position = t.position + relative;
+        if portal.clear_velocity {
+            self.p.velocity = Vec3::ZERO;
+        }
         if portal.landmark.is_none() && !portal.preserve_angles {
             self.p.pitch = t.pitch;
             self.p.yaw = t.yaw;

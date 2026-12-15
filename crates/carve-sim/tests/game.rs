@@ -285,3 +285,47 @@ fn observed_arrivals_need_a_unique_absolute_destination() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn relative_teleport_uses_trigger_center_and_stops_every_entrant() -> Result<()> {
+    let source = br#"
+    { "classname" "worldspawn" }
+    { "classname" "trigger_teleport_relative" "spawnflags" "1" "model" "*1"
+      "origin" "20 30 180" "teleportoffset" "0 0 -232" }
+    "#;
+    // The trigger origin is not necessarily the center of the solid.
+    let contact = Bounds::point(Vec3::new(47., 28., 240.)).expand(Vec3::new(80., 64., 4.));
+    let mut b = CollisionBuilder::default();
+    b.cuboid(contact, TRIGGER, 1)?;
+    let model = |entity| carve_bsp::Model {
+        bounds: contact,
+        origin: Vec3::new(20., 30., 180.),
+        entity: Some(entity),
+        rotation: Default::default(),
+        head: 0,
+        faces: 0..0,
+    };
+    let map = Map::compile(Level {
+        collision: b.finish(),
+        entities: Entities::parse(source.to_vec())?,
+        models: vec![model(0), model(1)],
+    })?;
+    for dx in [-34., 0., 11., 70.] {
+        let mut p = Player {
+            position: Vec3::new(47. + dx, 28., 178.),
+            velocity: Vec3::new(85., 140., -120.),
+            ..Player::default()
+        };
+        let res = map.step(
+            &Physics::SURF,
+            &mut p,
+            &mut MapState::default(),
+            UserCmd::look(-15., 34.),
+        );
+        assert!(res.teleported && !res.reset_view);
+        assert_eq!(p.position, Vec3::new(47., 28., 8.));
+        assert_eq!(p.velocity, Vec3::ZERO);
+        assert_eq!((p.pitch, p.yaw), (-15., 34.));
+    }
+    Ok(())
+}
