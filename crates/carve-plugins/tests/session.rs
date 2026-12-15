@@ -1,0 +1,392 @@
+use anyhow::{Context, Result};
+use carve_bsp::{
+    Entities,
+    collision::{CollisionBuilder, EPSILON, Level, SOLID, TRIGGER},
+};
+use carve_db::{Board, Sqlite, Storage, Zone, ZoneKind};
+use carve_plugins::{Command, Event, Host, Phase, Plugin, Runner, Services, Time};
+use carve_sim::{
+    Bounds, MoveMode, Physics, Style, UserCmd, Vec3, buttons,
+    game::{Map, Pose},
+};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+fn map() -> Result<Map> {
+    let mut b = CollisionBuilder::default();
+    b.cuboid(
+        Bounds::new(Vec3::splat(-20000.), Vec3::new(20000., 20000., 0.)),
+        SOLID,
+        0,
+    )?;
+    b.cuboid(
+        Bounds::new(Vec3::new(-8., -10., 0.), Vec3::new(8., 10., 20.)),
+        TRIGGER,
+        1,
+    )?;
+    let source = br#"
+        { "classname" "worldspawn" }
+        { "classname" "trigger_multiple" "spawnflags" "1"
+          "OnStartTouch" "!activator,AddOutput,targetname delayed,0.12,-1" }
+        { "classname" "info_player_terrorist" "origin" "0 0 1" }
+    "#;
+    Map::compile(Level {
+        collision: b.finish(),
+        entities: Entities::parse(source.to_vec())?,
+        models: vec![],
+    })
+}
+
+fn zone(track: u16, kind: ZoneKind, number: u16, x: f32) -> Zone {
+    let p = Vec3::new(x, track as f32 * 300., EPSILON);
+    let extent = Vec3::new(if kind == ZoneKind::Start { 32. } else { 1. }, 64., 60.);
+    Zone {
+        kind,
+        number,
+        track,
+        bounds: Bounds::point(p + Vec3::Z * 48.).expand(extent),
+        spawn: matches!(kind, ZoneKind::Start | ZoneKind::Stage).then_some(Pose {
+            position: p,
+            ..Pose::default()
+        }),
+        speed_limit: 350.,
+    }
+}
+
+fn init(db: &mut Sqlite) -> Result<()> {
+    use ZoneKind::*;
+    let id = db.map("test", 42)?;
+    db.catalog(&["bhop_one".into(), "surf_two".into()])?;
+    db.replace_zones(
+        id,
+        &[
+            zone(0, Start, 0, 0.),
+            zone(0, Checkpoint, 1, 140.),
+            zone(0, Stage, 2, 300.),
+            zone(0, Finish, 0, 550.),
+            zone(1, Start, 0, 0.),
+            zone(1, Finish, 0, 120.),
+        ],
+    )
+}
+
+fn host(map: &Map) -> Result<Host> {
+    let mut db = Sqlite::memory()?;
+    init(&mut db)?;
+    Host::new(map, Physics::BHOP, Box::new(db), "test", 42, 0)
+}
+
+fn step(h: &mut Host, map: &Map, r: &mut Runner, n: usize) -> Result<()> {
+    for _ in 0..n {
+        let cmd = UserCmd {
+            forward: 400.,
+            buttons: buttons::FORWARD,
+            ..r.player.look()
+        };
+        h.step(map, r, cmd)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn ranked_main_stage_bonus_styles_and_bots_across_wal_reopen() -> Result<()> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/test-data")
+        .join(format!(
+            "session-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+    std::fs::create_dir_all(&path)?;
+    let file = path.join("trial.db");
+    let map = map()?;
+    let time = {
+        let mut db = Sqlite::open(&file)?;
+        assert_eq!(db.journal_mode()?, "wal");
+        init(&mut db)?;
+        let mut h = Host::new(&map, Physics::BHOP, Box::new(db), "test", 42, 0)?;
+        let mut r = h.join(&map, "sam", false)?;
+        assert_eq!(r.readout().phase, Phase::Ready);
+        step(&mut h, &map, &mut r, 75)?;
+        let split = r.readout();
+        assert_eq!(split.phase, Phase::Running);
+        assert!(split.split_ns > 0 && split.split_ns < split.elapsed_ns);
+        step(&mut h, &map, &mut r, 190)?;
+        let fin = r.readout();
+        assert_eq!(fin.phase, Phase::Finished);
+        assert!(fin.elapsed_ns > 1_800_000_000 && fin.elapsed_ns < 2_000_000_000);
+        assert_ne!(
+            fin.elapsed_ns % 10_000_000,
+            0,
+            "crossing includes fractional tick"
+        );
+        assert_eq!((fin.stage, fin.stages), (2, 2));
+        assert!(r.notice.text.contains("New WR"));
+        let board = r.board();
+        let db = h.storage();
+        let rec = db.best(board, None)?.context("missing WR")?;
+        assert_eq!(rec.run.elapsed_ns, fin.elapsed_ns);
+        let splits = db.splits(rec.id)?;
+        assert_eq!(splits.len(), 2);
+        let a = db
+            .best(Board { stage: 1, ..board }, None)?
+            .context("stage one")?;
+        let b = db
+            .best(Board { stage: 2, ..board }, None)?
+            .context("stage two")?;
+        assert_eq!(a.run.elapsed_ns + b.run.elapsed_ns, fin.elapsed_ns);
+        assert_eq!(a.run.elapsed_ns, splits[1].elapsed_ns);
+        h.command(&map, &mut r, "!b")?;
+        assert_eq!(r.track(), 1);
+        assert_eq!(r.pr_ns, None);
+        step(&mut h, &map, &mut r, 100)?;
+        assert_eq!(r.readout().phase, Phase::Finished);
+        assert!(r.pr_ns.is_some());
+        h.command(&map, &mut r, "!m")?;
+        assert_eq!(r.pr_ns, Some(fin.elapsed_ns));
+        h.command(&map, &mut r, "!style scroll")?;
+        assert_eq!(r.board().style, Style::Scroll);
+        assert_eq!((r.wr_ns, r.pr_ns), (None, None));
+        h.command(&map, &mut r, "!style auto")?;
+        assert_eq!(r.wr_ns, Some(fin.elapsed_ns));
+        fin.elapsed_ns
+    };
+    {
+        let mut h = Host::new(
+            &map,
+            Physics::BHOP,
+            Box::new(Sqlite::open(&file)?),
+            "test",
+            42,
+            0,
+        )?;
+        let mut r = h.join(&map, "sam", false)?;
+        assert_eq!((r.pr_ns, r.wr_ns), (Some(time), Some(time)));
+        for cmd in ["!wr", "/PR", "sm_pb", "!wr 2"] {
+            h.command(&map, &mut r, cmd)?;
+            assert!(r.notice.text.contains("sam"));
+        }
+        h.command(&map, &mut r, "!mapsleft")?;
+        assert!(r.notice.text.contains("2 / 3") && r.notice.text.contains("surf_two"));
+        h.command(&map, &mut r, "!ghost both")?;
+        for ghost in r.ghosts.iter().flatten() {
+            assert_eq!(ghost.pose.position.x, 48.);
+        }
+        let info = allocation_counter::measure(|| step(&mut h, &map, &mut r, 80).unwrap());
+        assert_eq!(info.count_total, 0);
+        assert_eq!(r.ghosts.iter().flatten().count(), 2);
+        for ghost in r.ghosts.iter().flatten() {
+            assert!((ghost.pose.position.x - r.player.position.x).abs() < 0.01);
+        }
+        step(&mut h, &map, &mut r, 190)?;
+        for ghost in r.ghosts.iter().flatten() {
+            assert_eq!(ghost.pose.position.x, 533.);
+        }
+        assert!(r.notice.text.contains("Finish"));
+        h.command(&map, &mut r, "!r")?;
+        step(&mut h, &map, &mut r, 1)?;
+        assert_eq!(
+            r.ghosts[1]
+                .as_ref()
+                .context("missing ghost")?
+                .pose
+                .position
+                .x,
+            48.
+        );
+        h.command(&map, &mut r, "!bot off")?;
+        assert!(r.ghosts.iter().all(Option::is_none));
+        let mut other = h.join(&map, "lee", false)?;
+        assert_eq!((other.wr_ns, other.pr_ns), (Some(time), None));
+        h.command(&map, &mut other, "!ghost wr")?;
+        assert!(h.command(&map, &mut other, "!ghost pr").is_err());
+        assert!(other.ghosts[0].is_some());
+    }
+    std::fs::remove_file(file)?;
+    std::fs::remove_dir(path)?;
+    assert_eq!(Time(60_007_900_000).to_string(), "1:00.007");
+    Ok(())
+}
+
+#[test]
+fn practice_restores_player_and_delayed_contacts_and_never_awards_records() -> Result<()> {
+    let map = map()?;
+    let mut h = host(&map)?;
+    let mut r = h.join(&map, "solo", true)?;
+    assert!(h.command(&map, &mut r, "!tele").is_err());
+    step(&mut h, &map, &mut r, 4)?;
+    h.command(&map, &mut r, "sm_saveloc")?;
+    let first = r.player;
+    assert_ne!(r.io.targetname(&map), "delayed");
+    step(&mut h, &map, &mut r, 20)?;
+    assert_eq!(r.io.targetname(&map), "delayed");
+    h.command(&map, &mut r, "!save")?;
+    let second = r.player;
+    h.command(&map, &mut r, "!prev")?;
+    assert_eq!(r.player, first);
+    assert_eq!(r.readout().selection, 1);
+    assert_ne!(r.io.targetname(&map), "delayed");
+    step(&mut h, &map, &mut r, 20)?;
+    assert_eq!(r.io.targetname(&map), "delayed");
+    assert_eq!(r.player, second);
+    h.command(&map, &mut r, "sm_telenext")?;
+    assert_eq!(r.player, second);
+    h.command(&map, &mut r, "!next")?;
+    assert_eq!(r.player, first);
+    h.command(&map, &mut r, "!tele 2")?;
+    assert_eq!(r.player, second);
+    assert_eq!(r.readout().phase, Phase::Practice);
+    step(&mut h, &map, &mut r, 250)?;
+    assert!(h.storage().best(r.board(), None)?.is_none());
+    h.command(&map, &mut r, "!noclip")?;
+    assert_eq!(r.player.mode, MoveMode::Noclip);
+    h.command(&map, &mut r, "!noclip")?;
+    assert_eq!(r.player.mode, MoveMode::Walk);
+    h.command(&map, &mut r, "!stage 2")?;
+    assert_eq!(r.player.position.x, 300.);
+    h.command(&map, &mut r, "!p")?;
+    assert_eq!(r.readout().phase, Phase::Ready);
+    h.command(&map, &mut r, "!r")?;
+    assert_eq!(r.readout().saved, 2);
+    h.command(&map, &mut r, "!style sw")?;
+    assert_eq!(r.readout().saved, 0);
+    Ok(())
+}
+
+#[test]
+fn reject_prespeed_skipped_checkpoints_and_unauthorized_edits() -> Result<()> {
+    let map = map()?;
+    let mut h = host(&map)?;
+    let mut guest = h.join(&map, "guest", false)?;
+    guest.player.velocity = Vec3::X * 2000.;
+    step(&mut h, &map, &mut guest, 6)?;
+    assert_eq!(guest.readout().phase, Phase::Invalid);
+    h.command(&map, &mut guest, "!r")?;
+    step(&mut h, &map, &mut guest, 50)?;
+    guest.player.position.x = 250.;
+    step(&mut h, &map, &mut guest, 30)?;
+    assert_eq!(guest.readout().phase, Phase::Invalid);
+    for cmd in [
+        "!zone start",
+        "!style unknown",
+        "!b 55",
+        "!!",
+        "!r\n!noclip",
+        "quit",
+        "!tele 0",
+    ] {
+        assert!(h.command(&map, &mut guest, cmd).is_err());
+    }
+    assert!(h.storage().best(guest.board(), None)?.is_none());
+    let board = guest.board();
+    let mut editor = h.join(&map, "creator", true)?;
+    editor.player.position.x = 55.;
+    h.command(&map, &mut editor, "!zone start")?;
+    assert_eq!(editor.readout().phase, Phase::Practice);
+    assert_ne!(editor.board(), board);
+    assert_eq!(guest.board(), board);
+    step(&mut h, &map, &mut guest, 1)?;
+    assert_eq!(guest.board(), editor.board());
+    assert_eq!(guest.readout().phase, Phase::Ready);
+    Ok(())
+}
+
+struct Events(Arc<AtomicUsize>);
+impl Plugin for Events {
+    fn commands(&self) -> &'static [&'static str] {
+        &["example"]
+    }
+    fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
+        r.notice(format_args!(
+            "{} on {} course(s)",
+            cmd.args,
+            s.courses().tracks.len()
+        ));
+        Ok(())
+    }
+    fn on_event(&mut self, _: &mut Services<'_>, _: &mut Runner, e: Event) -> Result<()> {
+        if matches!(e, Event::Complete(..)) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn typed_extension_hooks_and_unique_registration() -> Result<()> {
+    let map = map()?;
+    let mut h = host(&map)?;
+    let mut r = h.join(&map, "solo", true)?;
+    let count = Arc::<AtomicUsize>::default();
+    h.register(Events(count.clone()))?;
+    assert!(h.register(Events(count.clone())).is_err());
+    h.command(&map, &mut r, "!example hello")?;
+    assert_eq!(r.notice.text.as_str(), "hello on 2 course(s)");
+    step(&mut h, &map, &mut r, 260)?;
+    assert_eq!(count.load(Ordering::Relaxed), 3);
+    Ok(())
+}
+
+#[test]
+fn thin_gate_is_seen_between_endpoints_but_teleport_does_not_skip_it() -> Result<()> {
+    use ZoneKind::*;
+    let mut db = Sqlite::memory()?;
+    let id = db.map("test", 42)?;
+    let zones = [
+        Zone {
+            speed_limit: 0.,
+            ..zone(0, Start, 0, 0.)
+        },
+        zone(0, Checkpoint, 1, 80.),
+        zone(0, Finish, 0, 132.),
+    ];
+    db.replace_zones(id, &zones)?;
+    let m = map()?;
+    let mut h = Host::new(&m, Physics::BHOP, Box::new(db), "test", 42, 0)?;
+    let mut r = h.join(&m, "fast", false)?;
+    r.player.velocity = Vec3::X * 10_000.;
+    r.player.position.z = 30.;
+    step(&mut h, &m, &mut r, 1)?;
+    assert_eq!(r.readout().phase, Phase::Running);
+    assert!(r.readout().split_ns > 0);
+    step(&mut h, &m, &mut r, 1)?;
+    assert_eq!(r.readout().phase, Phase::Finished);
+    let time = r.pr_ns.context("timing")?;
+    assert!((6_600_000..6_800_000).contains(&time));
+
+    let mut b = CollisionBuilder::default();
+    b.cuboid(
+        Bounds::point(Vec3::new(68., 0., 48.)).expand(Vec3::new(1., 60., 60.)),
+        TRIGGER,
+        1,
+    )?;
+    let t = Map::compile(Level {
+        collision: b.finish(),
+        entities: Entities::parse(
+            br#"
+        { "classname" "worldspawn" }
+        { "classname" "trigger_teleport" "spawnflags" "1" "target" "skip" }
+        { "classname" "info_teleport_destination" "targetname" "skip" "origin" "130 0 30" }
+    "#
+            .to_vec(),
+        )?,
+        models: vec![],
+    })?;
+    let mut db = Sqlite::memory()?;
+    let id = db.map("portal", 7)?;
+    db.replace_zones(id, &zones)?;
+    let mut h = Host::new(&t, Physics::BHOP, Box::new(db), "portal", 7, 0)?;
+    let mut r = h.join(&t, "fast", false)?;
+    r.player.velocity = Vec3::X * 6000.;
+    r.player.position.z = 30.;
+    let result = h.step(&t, &mut r, UserCmd::default())?;
+    assert!(result.teleported);
+    assert_eq!(r.readout().phase, Phase::Invalid);
+    assert_eq!(r.pr_ns, None);
+    Ok(())
+}

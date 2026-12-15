@@ -1,3 +1,451 @@
-//! Built-in timing, ghost playback and practice services.
+//! Typed, compiled-in time trial plugins. The host owns shared services.
+//! All mutable runner state is slot-local, including map I/O and ghosts.
 pub mod courses;
 pub mod ghost;
+mod practice;
+mod records;
+mod timer;
+
+use anyhow::{Context, Result, bail, ensure};
+use arrayvec::{ArrayString, ArrayVec};
+use carve_db::{Board, MapId, Outcome, PlayerId, Record, Run, Split, Storage, ZoneKind};
+use carve_sim::{
+    Physics, Player, UserCmd,
+    game::{Map, MapState, Step},
+};
+use courses::{Course, Courses};
+use ghost::{Frame, Ghost};
+pub use records::Time;
+use std::fmt::{self, Write};
+pub use timer::{Phase, Stats};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Movement {
+    pub before: Player,
+    pub input: UserCmd,
+    pub result: Step,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Event {
+    Teleport,
+    Zone {
+        kind: ZoneKind,
+        number: u16,
+        entered: bool,
+    },
+    Start,
+    Split(Split),
+    Complete(Run, Outcome),
+}
+
+#[derive(Default)]
+pub struct Events(ArrayVec<Event, 48>);
+
+impl Events {
+    pub fn emit(&mut self, event: Event) -> Result<()> {
+        self.0
+            .try_push(event)
+            .map_err(|_| anyhow::anyhow!("too many simultaneous plugin events"))
+    }
+}
+
+pub struct Command<'a> {
+    pub name: &'a str,
+    pub args: &'a str,
+}
+
+pub trait Plugin: Send {
+    fn commands(&self) -> &'static [&'static str] {
+        &[]
+    }
+    fn on_command(&mut self, _: &mut Services<'_>, _: &mut Runner, _: Command<'_>) -> Result<()> {
+        Ok(())
+    }
+    fn on_move(
+        &mut self,
+        _: &mut Services<'_>,
+        _: &mut Runner,
+        _: &Movement,
+        _: &mut Events,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn on_event(&mut self, _: &mut Services<'_>, _: &mut Runner, _: Event) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct Shared {
+    db: Box<dyn Storage>,
+    courses: Courses,
+    map_id: MapId,
+    supplement: u32,
+    cfg: Physics,
+    epoch: u32,
+}
+
+pub struct Services<'a> {
+    pub map: &'a Map,
+    shared: &'a mut Shared,
+}
+
+impl Services<'_> {
+    pub fn courses(&self) -> &Courses {
+        &self.shared.courses
+    }
+    pub fn db(&mut self) -> &mut dyn Storage {
+        self.shared.db.as_mut()
+    }
+    pub fn physics(&self) -> Physics {
+        self.shared.cfg
+    }
+    pub fn map_id(&self) -> MapId {
+        self.shared.map_id
+    }
+
+    pub fn change_zones(&mut self, zones: Vec<carve_db::Zone>) -> Result<()> {
+        let courses = Courses::compile(
+            self.map,
+            self.shared.cfg,
+            self.shared.supplement,
+            courses::Source::Saved,
+            zones.clone(),
+        )?;
+        self.shared.db.replace_zones(self.shared.map_id, &zones)?;
+        self.shared.courses = courses;
+        self.shared.epoch = self.shared.epoch.wrapping_add(1);
+        Ok(())
+    }
+
+    fn course(&self, track: u16) -> Result<&Course> {
+        self.courses().track(track).context("unknown course")
+    }
+}
+
+/// A standard plugin can maintain state keyed by the player ID. The host
+/// delivers movement before derived events and resolves commands at registration.
+pub struct Host {
+    shared: Shared,
+    plugins: Vec<Box<dyn Plugin>>,
+}
+
+pub struct GhostBot {
+    pub record: Record,
+    replay: Ghost,
+    pub pose: Frame,
+    pub world: bool,
+    started: u64,
+}
+
+pub const NOTICE_BYTES: usize = 192;
+
+#[derive(Default, Debug)]
+pub struct Notice {
+    pub serial: u32,
+    pub text: ArrayString<NOTICE_BYTES>,
+}
+
+impl Write for Notice {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let mut n = (NOTICE_BYTES - self.text.len()).min(s.len());
+        while !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        self.text.try_push_str(&s[..n]).map_err(|_| fmt::Error)
+    }
+}
+
+pub struct Runner {
+    pub id: PlayerId,
+    pub name: String,
+    pub player: Player,
+    pub io: MapState,
+    pub notice: Notice,
+    pub editor: bool,
+    /// Changed by explicit view/position resets. Clients discard stale look deltas.
+    pub view_epoch: u32,
+    pub ghosts: [Option<GhostBot>; 2],
+    timer: timer::Timer,
+    practice: practice::Practice,
+    clock: u64,
+    track: u16,
+    layout: u32,
+    board: Board,
+    pub wr_ns: Option<u64>,
+    pub pr_ns: Option<u64>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Readout {
+    pub phase: Phase,
+    pub track: u16,
+    pub stage: u16,
+    pub stages: u16,
+    pub elapsed_ns: u64,
+    pub split_ns: u64,
+    pub jumps: u32,
+    pub strafes: u32,
+    pub sync: u16,
+    pub saved: u16,
+    pub selection: u16,
+    pub wr_ns: Option<u64>,
+    pub pr_ns: Option<u64>,
+}
+
+impl Runner {
+    pub fn track(&self) -> u16 {
+        self.track
+    }
+    pub fn clock(&self) -> u64 {
+        self.clock
+    }
+    pub fn board(&self) -> Board {
+        self.board
+    }
+    pub fn notice(&mut self, message: fmt::Arguments<'_>) {
+        self.notice.serial = self.notice.serial.wrapping_add(1);
+        self.notice.text.clear();
+        let _ = self.notice.write_fmt(message);
+    }
+
+    pub fn readout(&self) -> Readout {
+        let t = &self.timer;
+        let (selection, saved) = self.practice.counts();
+        Readout {
+            phase: t.phase,
+            track: self.track,
+            stage: t.stage,
+            stages: t.stages,
+            elapsed_ns: t.elapsed,
+            split_ns: t.splits.last().map_or(0, |s| s.elapsed_ns),
+            jumps: t.stats.jumps,
+            strafes: t.stats.strafes,
+            sync: t.stats.sync(),
+            saved,
+            selection,
+            wr_ns: self.wr_ns,
+            pr_ns: self.pr_ns,
+        }
+    }
+
+    fn restart(&mut self, services: &Services<'_>, track: u16) -> Result<()> {
+        let course = services.course(track)?;
+        let style = self.player.style;
+        self.player = course.spawn.spawn();
+        self.player.style = style;
+        self.io = MapState::default();
+        self.view_epoch = self.view_epoch.wrapping_add(1);
+        let board = Board {
+            map: services.map_id(),
+            rules: course.fingerprint,
+            style,
+            track,
+            stage: 0,
+        };
+        if self.board != board || self.layout != services.shared.epoch {
+            self.ghosts = [None, None];
+            self.wr_ns = None;
+            self.pr_ns = None;
+            self.practice.clear();
+        }
+        self.layout = services.shared.epoch;
+        self.board = board;
+        self.track = track;
+        self.timer.reset(course, services.physics(), &self.player);
+        for bot in self.ghosts.iter_mut().flatten() {
+            bot.started = self.clock;
+        }
+        Ok(())
+    }
+
+    fn ranks(&mut self, db: &dyn Storage) -> Result<()> {
+        self.wr_ns = db.best(self.board, None)?.map(|r| r.run.elapsed_ns);
+        self.pr_ns = db
+            .best(self.board, Some(self.id))?
+            .map(|r| r.run.elapsed_ns);
+        Ok(())
+    }
+}
+
+impl Host {
+    pub fn new(
+        map: &Map,
+        cfg: Physics,
+        mut db: Box<dyn Storage>,
+        name: &str,
+        directory: u32,
+        supplement: u32,
+    ) -> Result<Self> {
+        let id = db.map(name, directory)?;
+        let courses = Courses::discover(map, cfg, name, directory, supplement, db.zones(id)?)?;
+        let mut host = Self {
+            shared: Shared {
+                db,
+                courses,
+                map_id: id,
+                supplement,
+                cfg,
+                epoch: 1,
+            },
+            plugins: vec![],
+        };
+        host.register(timer::Timing)?;
+        host.register(practice::PracticeCommands)?;
+        host.register(records::PersonalBests)?;
+        Ok(host)
+    }
+    pub fn register(&mut self, plugin: impl Plugin + 'static) -> Result<()> {
+        for (i, &name) in plugin.commands().iter().enumerate() {
+            ensure!(
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|v| v.is_ascii_lowercase() || v.is_ascii_digit() || v == b'_'),
+                "invalid command name"
+            );
+            ensure!(
+                !plugin.commands()[..i].contains(&name)
+                    && self
+                        .plugins
+                        .iter()
+                        .all(|entry| !entry.commands().contains(&name)),
+                "duplicate command {name}"
+            );
+        }
+        self.plugins.push(Box::new(plugin));
+        Ok(())
+    }
+    pub fn courses(&self) -> &Courses {
+        &self.shared.courses
+    }
+    pub fn physics(&self) -> Physics {
+        self.shared.cfg
+    }
+    pub fn storage(&mut self) -> &mut dyn Storage {
+        self.shared.db.as_mut()
+    }
+
+    pub fn join(&mut self, map: &Map, name: &str, editor: bool) -> Result<Runner> {
+        let mut services = Services {
+            map,
+            shared: &mut self.shared,
+        };
+        let id = services.db().player(name)?;
+        let mut runner = Runner {
+            id,
+            name: name.into(),
+            editor,
+            player: Player::default(),
+            io: MapState::default(),
+            notice: Notice::default(),
+            track: 0,
+            layout: 0,
+            board: Board {
+                map: services.map_id(),
+                style: Default::default(),
+                rules: 0,
+                stage: 0,
+                track: 0,
+            },
+            clock: 0,
+            view_epoch: 0,
+            practice: practice::Practice::default(),
+            timer: timer::Timer::new(services.physics()),
+            ghosts: [None, None],
+            wr_ns: None,
+            pr_ns: None,
+        };
+        runner.restart(&services, 0)?;
+        runner.ranks(services.db())?;
+        Ok(runner)
+    }
+
+    pub fn command(&mut self, map: &Map, runner: &mut Runner, line: &str) -> Result<()> {
+        ensure!(
+            line.len() <= NOTICE_BYTES && !line.chars().any(char::is_control),
+            "invalid command"
+        );
+        let text = line.trim().trim_start_matches(['!', '/']);
+        let (word, args) = text.split_once(' ').unwrap_or((text, ""));
+        let word = word.to_ascii_lowercase();
+        let name = word.strip_prefix("sm_").unwrap_or(&word);
+        let mut services = Services {
+            map,
+            shared: &mut self.shared,
+        };
+        if name == "help" || name == "commands" {
+            runner.notice(format_args!("!r  !m  !b  !stage  !style  !noclip  !save  !tele  !prev  !next  !wr  !pr  !ghost  !mapsleft  !zone"));
+            return Ok(());
+        }
+        let Some(plugin) = self
+            .plugins
+            .iter_mut()
+            .find(|p| p.commands().contains(&name))
+        else {
+            bail!("unknown command, try !help");
+        };
+        plugin.on_command(
+            &mut services,
+            runner,
+            Command {
+                name,
+                args: args.trim(),
+            },
+        )
+    }
+
+    /// The caller decides when a fixed tick occurs. A command has no
+    /// control over tick duration or the number of steps performed.
+    pub fn step(&mut self, map: &Map, runner: &mut Runner, input: UserCmd) -> Result<Step> {
+        let mut services = Services {
+            map,
+            shared: &mut self.shared,
+        };
+        if runner.layout != services.shared.epoch {
+            let track = if services.courses().track(runner.track).is_some() {
+                runner.track
+            } else {
+                0
+            };
+            runner.restart(&services, track)?;
+            runner.notice(format_args!("Course updated. Run reset."));
+        }
+        runner.clock = runner.clock.wrapping_add(1);
+        let before = runner.player;
+        let input = if input.valid() { input } else { before.look() };
+        let result = map.step(
+            &services.physics(),
+            &mut runner.player,
+            &mut runner.io,
+            input,
+        );
+        if result.reset_view {
+            runner.view_epoch = runner.view_epoch.wrapping_add(1);
+        }
+        if result.died || !runner.player.position.is_finite() || !runner.player.velocity.is_finite()
+        {
+            runner.restart(&services, runner.track)?;
+            runner.notice(format_args!("Respawned"));
+            return Ok(result);
+        }
+        let mut events = Events::default();
+        if result.teleported {
+            events.emit(Event::Teleport)?;
+        }
+        let movement = Movement {
+            before,
+            input,
+            result,
+        };
+        for plugin in &mut self.plugins {
+            plugin.on_move(&mut services, runner, &movement, &mut events)?;
+        }
+        for event in events.0 {
+            for plugin in &mut self.plugins {
+                plugin.on_event(&mut services, runner, event)?;
+            }
+        }
+        Ok(result)
+    }
+}

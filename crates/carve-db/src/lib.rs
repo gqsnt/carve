@@ -135,7 +135,7 @@ pub struct Remaining {
 
 /// New records, their splits and ghost frames must commit atomically.
 /// Storage is deliberately synchronous at command and run boundaries.
-pub trait Storage {
+pub trait Storage: Send {
     fn player(&mut self, name: &str) -> Result<PlayerId>;
     fn map(&mut self, name: &str, revision: u32) -> Result<MapId>;
     fn catalog(&mut self, names: &[String]) -> Result<()>;
