@@ -13,6 +13,8 @@ unsafe_code = "forbid"
 
 [workspace.dependencies]
 anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
 bytemuck = { version = "1", features = ["derive"] }
 glam = { version = "0.34", default-features = false, features = ["std"] }
 png = "0.18"

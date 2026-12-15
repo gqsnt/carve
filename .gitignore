@@ -17,3 +17,6 @@ STATE.json
 flamegraph.*
 /scratch
 /artifacts
+
+/client.toml
+/server.toml

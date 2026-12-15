@@ -369,6 +369,13 @@ impl Host {
     pub fn take_announcement(&mut self) -> Option<Announcement> {
         self.shared.announcement.take()
     }
+    pub fn requested_change(&self) -> Option<&str> {
+        self.shared
+            .setup
+            .rotation
+            .get(self.shared.change?)
+            .map(String::as_str)
+    }
     pub fn take_change(&mut self) -> Option<String> {
         self.shared
             .setup

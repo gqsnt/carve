@@ -102,36 +102,27 @@ pub fn map_name(path: &Path) -> Result<String> {
     Ok(s.to_owned())
 }
 
-/// Add a local map library to the completion catalog. Read directory entry
-/// names only, never the contents of other maps.
-pub fn catalog(path: &Path) -> Result<Vec<String>> {
-    let mut names = vec![];
-    for entry in path.read_dir()? {
-        let entry = entry?;
-        let path = entry.path();
-        if path
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("bsp"))
-            && entry.file_type()?.is_file()
-            && let Ok(name) = map_name(&path)
-        {
-            ensure!(names.len() < 65536, "too many maps");
-            names.push(name);
-        }
-    }
-    names.sort_unstable();
-    Ok(names)
-}
-
-#[derive(Default, Debug, Clone)]
+#[derive(Default, Debug, Clone, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Rules {
+    #[serde(skip)]
     pub preset: Option<String>,
+    #[serde(skip)]
     pub rate: Option<TickRate>,
-    pub auto: Option<bool>,
-    pub ramp: Option<bool>,
-    pub speed: Option<f32>,
-    pub velocity: Option<f32>,
-    pub air: Option<f32>,
+    pub autobhop: Option<bool>,
+    pub jump_align: Option<bool>,
+    pub ramp_fix: Option<bool>,
+    pub run_speed: Option<f32>,
+    pub max_velocity: Option<f32>,
+    pub air_accel: Option<f32>,
+    pub accel: Option<f32>,
+    pub stop_speed: Option<f32>,
+    pub gravity: Option<f32>,
+    pub friction: Option<f32>,
+    pub jump_impulse: Option<f32>,
+    pub step_size: Option<f32>,
+    pub noclip_speed: Option<f32>,
+    pub noclip_accel: Option<f32>,
 }
 impl Rules {
     pub fn set(&mut self, flag: &str, value: &str) -> Result<()> {
@@ -141,15 +132,24 @@ impl Rules {
             _ => bail!("{flag} expects on or off"),
         };
         match flag {
-            "--preset" => self.preset = Some(value.to_owned()),
+            "--preset" | "--mode" => self.preset = Some(value.to_owned()),
             "--tick" => {
                 self.rate = Some(TickRate::parse(value).context("expected 66.666, 100 or 128")?)
             }
-            "--auto" => self.auto = Some(switch()?),
-            "--ramp-fix" => self.ramp = Some(switch()?),
-            "--speed" => self.speed = Some(value.parse()?),
-            "--max-velocity" => self.velocity = Some(value.parse()?),
-            "--air-accel" => self.air = Some(value.parse()?),
+            "--auto" => self.autobhop = Some(switch()?),
+            "--ramp-fix" => self.ramp_fix = Some(switch()?),
+            "--speed" => self.run_speed = Some(value.parse()?),
+            "--max-velocity" => self.max_velocity = Some(value.parse()?),
+            "--air-accel" => self.air_accel = Some(value.parse()?),
+            "--jump-align" => self.jump_align = Some(switch()?),
+            "--gravity" => self.gravity = Some(value.parse()?),
+            "--accel" => self.accel = Some(value.parse()?),
+            "--friction" => self.friction = Some(value.parse()?),
+            "--stop-speed" => self.stop_speed = Some(value.parse()?),
+            "--jump-impulse" => self.jump_impulse = Some(value.parse()?),
+            "--step-size" => self.step_size = Some(value.parse()?),
+            "--noclip-speed" => self.noclip_speed = Some(value.parse()?),
+            "--noclip-accel" => self.noclip_accel = Some(value.parse()?),
             _ => bail!("unknown option {flag}"),
         }
         Ok(())
@@ -170,20 +170,33 @@ impl Rules {
             self.mode(name)?.physics()
         };
         p.rate = self.rate.unwrap_or(p.rate);
-        p.autobhop = self.auto.unwrap_or(p.autobhop);
-        p.ramp_fix = self.ramp.unwrap_or(p.ramp_fix);
-        p.run_speed = self.speed.unwrap_or(p.run_speed);
-        p.max_velocity = self.velocity.unwrap_or(p.max_velocity);
-        p.air_accel = self.air.unwrap_or(p.air_accel);
-        ensure!((1.0..=10000.).contains(&p.run_speed), "invalid run speed");
-        ensure!(
-            (1.0..=1e6).contains(&p.max_velocity),
-            "invalid maximum velocity"
-        );
-        ensure!(
-            (0.0..=100000.).contains(&p.air_accel),
-            "invalid air acceleration"
-        );
+        p.autobhop = self.autobhop.unwrap_or(p.autobhop);
+        p.ramp_fix = self.ramp_fix.unwrap_or(p.ramp_fix);
+        p.jump_align = self.jump_align.unwrap_or(p.jump_align);
+        macro_rules! apply {
+            ($($field:ident: $min:literal..=$max:literal),+ $(,)?) => {
+                $(
+                    if let Some(value) = self.$field {
+                        ensure!(($min..=$max).contains(&value),
+                            "{} must lie in {}..={}", stringify!($field), $min, $max);
+                        p.$field = value;
+                    }
+                )+
+            };
+        }
+        apply! {
+            run_speed: 1.0..=10000.0,
+            max_velocity: 1.0..=1e6,
+            air_accel: 0.0..=100000.0,
+            accel: 0.0..=100000.0,
+            stop_speed: 0.0..=1e5,
+            gravity: 0.0..=1e5,
+            friction: 0.0..=1000.0,
+            jump_impulse: 0.0..=1e5,
+            step_size: 0.0..=1000.0,
+            noclip_speed: 0.0..=1000.0,
+            noclip_accel: 0.0..=1000.0,
+        }
         Ok(p)
     }
 }

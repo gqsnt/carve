@@ -1,0 +1,15 @@
+name = "Carve • Surf"
+bind = "127.0.0.1:27025"
+max_players = 32
+maps_dir = "../maps"
+mapcycle = ["surf_me", "surf_santorini_ksf", "surf_quirky"]
+mode = "surf"
+tickrate = 66.666
+plugins = ["practice", "zones", "replays", "mapvote"]
+database = "../carve-surf.sqlite"
+props_dir = "../props"
+cache = "../carve-cache"
+
+[physics]
+air_accel = 150
+ramp_fix = true

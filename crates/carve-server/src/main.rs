@@ -1,116 +1,191 @@
 use anyhow::{Context, Result, bail, ensure};
-use carve_server::{Arena, Dedicated, Rules, Server};
+use carve_server::{Dedicated, ServerConfig, map_name};
 use std::{
-    net::SocketAddr,
-    path::PathBuf,
+    io::{self, BufRead, IsTerminal, Read},
+    path::{Path, PathBuf},
+    sync::mpsc::{Receiver, sync_channel},
     time::{Duration, Instant},
 };
 
-const USAGE: &str = "carve-server <map.bsp> [options]
+const USAGE: &str = "carve-server [map.bsp] [options]
+  --config FILE        read server.toml (default in working directory if present)
+  --no-config          ignore server.toml
+  --name NAME          server browser name
   --bind IP:PORT       listen address, default 127.0.0.1:27025
+  --max-players N      player slots, 1..32
+  --maps-dir DIR       directory containing BSP files
+  --map NAME           start here instead of the first mapcycle entry
+  --mapcycle A,B,C     ordered vote rotation, defaults to matching maps
+  --mode NAME          auto, surf, bhop, ksf, sj or sdk (SDK reference body)
+  --plugins LIST       comma-separated practice,zones,replays,mapvote
   --db FILE            SQLite WAL database, default carve-server.sqlite
   --cache DIR          decoded gameplay cache, default carve-cache
   --no-cache           decompress every requested lump
-  --props FILE         optional collision-only .cvp supplement
-  --preset NAME        auto, surf, bhop, ksf, sj or sdk (SDK reference body)
+  --props FILE         collision-only .cvp supplement for starting map
+  --props-dir DIR      optional <map>.cvp supplements
   --tick RATE          66.666, 100 or 128
   --auto on|off        automatic jump on landing
   --ramp-fix on|off    surface recovery
   --speed NUMBER       ground run speed
   --air-accel NUMBER   air acceleration
   --max-velocity NUM   per-axis velocity cap
+  --console            read admin commands from stdin (automatic on a terminal)
+  --no-console         ignore stdin
   --seconds NUMBER     exit after a fixed duration and print traffic counts";
 
+fn console() -> Result<Receiver<String>> {
+    let (tx, rx) = sync_channel(16);
+    std::thread::Builder::new()
+        .name("carve-console".into())
+        .spawn(move || {
+            let mut stdin = io::stdin().lock();
+            loop {
+                let mut line = String::new();
+                match stdin.by_ref().take(1025).read_line(&mut line) {
+                    Ok(1..=1024) => {
+                        if tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(0) => break,
+                    _ => {
+                        eprintln!(
+                            "Admin input exceeded 1024 bytes or was unreadable. Console closed."
+                        );
+                        break;
+                    }
+                }
+            }
+        })?;
+    Ok(rx)
+}
+
 fn main() -> Result<()> {
-    let mut args = std::env::args_os().skip(1);
-    let Some(map) = args.next() else {
-        bail!("{USAGE}");
-    };
-    if map == "--help" || map == "-h" {
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{USAGE}");
         return Ok(());
     }
-    let path = PathBuf::from(map);
-    let mut db = PathBuf::from("carve-server.sqlite");
-    let mut bind: SocketAddr = "127.0.0.1:27025".parse()?;
+
+    let default = Path::new("server.toml");
+    let path = if let Some(i) = args
+        .iter()
+        .position(|a| a == "--config" || a == "--no-config")
+    {
+        if args.remove(i) == "--no-config" {
+            None
+        } else {
+            ensure!(i < args.len(), "missing --config file");
+            Some(PathBuf::from(args.remove(i)))
+        }
+    } else {
+        default.try_exists()?.then(|| default.to_owned())
+    };
+    let mut config = match path {
+        Some(file) => ServerConfig::read(&file).with_context(|| file.display().to_string())?,
+        None => ServerConfig::default(),
+    };
+
+    let mut args = args.into_iter();
+    let mut map = None;
     let mut props = None;
-    let mut cache = Some(PathBuf::from("carve-cache"));
-    let mut rules = Rules::default();
     let mut limit = None;
+    let mut interactive = io::stdin().is_terminal();
     while let Some(flag) = args.next() {
         let flag = flag.to_str().context("invalid option")?;
-        if flag == "--help" {
-            println!("{USAGE}");
-            return Ok(());
-        }
-        if flag == "--no-cache" {
-            cache = None;
-            continue;
+        match flag {
+            "--console" => {
+                interactive = true;
+                continue;
+            }
+            "--no-console" => {
+                interactive = false;
+                continue;
+            }
+            "--no-cache" => {
+                config.cache_enabled = false;
+                continue;
+            }
+            arg if !arg.starts_with('-') => {
+                ensure!(map.is_none(), "specify one starting map");
+                let path = Path::new(arg);
+                if path
+                    .extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("bsp"))
+                {
+                    config.maps_dir = path
+                        .parent()
+                        .filter(|d| !d.as_os_str().is_empty())
+                        .unwrap_or(Path::new("."))
+                        .to_owned();
+                    map = Some(map_name(path)?);
+                } else {
+                    map = Some(arg.to_owned());
+                }
+                continue;
+            }
+            _ => (),
         }
         let value = args
             .next()
             .with_context(|| format!("missing value for {flag}"))?;
         let text = || value.to_str().context("expected text");
+        let list = || -> Result<Vec<String>> {
+            Ok(text()?
+                .split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+                .collect())
+        };
         match flag {
-            "--db" => db = PathBuf::from(value),
-            "--cache" => cache = Some(PathBuf::from(value)),
-            "--props" => props = Some(PathBuf::from(value)),
-            "--bind" => bind = text()?.parse()?,
+            "--name" => config.name = text()?.into(),
+            "--db" => config.database = value.into(),
+            "--cache" => {
+                config.cache = value.into();
+                config.cache_enabled = true;
+            }
+            "--props" => props = Some(value.into()),
+            "--props-dir" => config.props_dir = Some(value.into()),
+            "--bind" => config.bind = text()?.parse()?,
+            "--max-players" => config.max_players = text()?.parse()?,
+            "--maps" | "--maps-dir" => config.maps_dir = value.into(),
+            "--map" => {
+                ensure!(map.is_none(), "specify one starting map");
+                map = Some(text()?.to_owned());
+            }
+            "--mapcycle" => config.mapcycle = list()?,
+            "--mode" | "--preset" => config.mode = text()?.to_owned(),
+            "--plugins" => config.plugins = list()?,
             "--seconds" => {
                 let d = Duration::try_from_secs_f64(text()?.parse()?)?;
                 ensure!(d <= Duration::from_secs(31_536_000), "invalid duration");
                 limit = Some(d);
             }
-            _ => rules.set(flag, text()?)?,
+            "--config" | "--no-config" => bail!("specify --config or --no-config once"),
+            _ => config.physics.set(flag, text()?)?,
         }
     }
-
     let start = Instant::now();
-    let arena = Arena::load(&path, props.as_deref(), cache.as_deref())?;
-    let elapsed = start.elapsed();
-    let physics = rules.resolve(&arena.name)?;
-    let dir = path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(std::path::Path::new("."));
-    let server = Server::open(arena.clone(), physics, &db, Some(dir))?;
-    let main = server
-        .host
-        .courses()
-        .track(0)
-        .context("missing main track")?;
-    println!(
-        "Carve  {}  {:?} {:?}  dt {:?}  air {}  auto {}  ramp {}",
-        arena.name,
-        arena.identity,
-        physics.body,
-        physics.rate.interval(),
-        physics.air_accel,
-        physics.autobhop,
-        physics.ramp_fix
-    );
-    println!(
-        "gameplay {:.3} ms  BSP reads {} B  extra hulls {}  courses {}  main timed {}  zones {:?}",
-        elapsed.as_secs_f64() * 1000.,
-        arena.reads.bytes,
-        arena.extra_hulls,
-        server.host.courses().tracks.len(),
-        main.complete,
-        server.host.courses().source
-    );
-    println!("reads {:?}", arena.reads);
-    println!(
-        "collision {:?}\nentities {:?}",
-        arena.map.collision.stats, arena.map.stats
-    );
-    let mut service = Dedicated::bind(server, bind)?;
+    let rotation = config
+        .prepare(map.as_deref(), props)
+        .context("preparing server, see --help")?;
+    let server = rotation.load(&rotation.first)?;
+    let c = &rotation.config;
+    let mut service = Dedicated::named(server, c.bind, &c.name)?;
     println!(
         "UDP {} ready in {:.3} ms  SQLite WAL {}",
         service.local_addr()?,
         start.elapsed().as_secs_f64() * 1000.,
-        db.display()
+        c.database.display()
     );
-    service.run(limit)?;
+    let rx = if interactive {
+        println!("Admin   status   changelevel <map>   say <text>   quit");
+        Some(console()?)
+    } else {
+        None
+    };
+    service.serve(limit, Some(&rotation), rx)?;
     println!("{:?}", service.traffic());
     Ok(())
 }

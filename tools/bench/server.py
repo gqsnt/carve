@@ -93,7 +93,7 @@ def main():
                      f"rss_kib={med[3]:.0f} moving={med[4]:.2f}%")
     save("server-active.csv", active)
 
-    cmd = [release / "carve-server", opts.maps / "surf_4am.bsp", "--bind", "127.0.0.1:0",
+    cmd = [release / "carve-server", "--no-config", "--no-console", opts.maps / "surf_4am.bsp", "--bind", "127.0.0.1:0",
            "--db", db, "--cache", cache, "--seconds", str(opts.idle)]
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as p:
         lines = []

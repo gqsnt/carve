@@ -1,8 +1,12 @@
 //! Authoritative simulation shared by the dedicated binary and local client.
 mod arena;
+mod catalog;
+mod config;
+pub use config::{Rotation, ServerConfig};
 mod dedicated;
 mod local;
-pub use arena::{Arena, Rules, catalog, map_name};
+pub use arena::{Arena, Rules, map_name};
+pub use catalog::{Catalog, MapFile, catalog};
 pub use dedicated::{Dedicated, Traffic};
 pub use local::{Local, LocalFrame};
 

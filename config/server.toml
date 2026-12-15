@@ -1,0 +1,33 @@
+# Paths in this file are relative to its directory. CLI paths use the working directory.
+name = "Carve • Mixed"
+bind = "127.0.0.1:27025"
+max_players = 32
+maps_dir = "maps"
+# An empty cycle uses the maps in the selected mode. Auto mode scans both.
+mapcycle = ["surf_me", "surf_santorini_ksf", "bhop_lego2", "bhop_octagon"]
+mode = "auto"
+plugins = ["practice", "zones", "replays", "mapvote"]
+database = "carve-server.sqlite"
+props_dir = "props"
+cache = "carve-cache"
+cache_enabled = true
+
+# Omit tickrate to choose 66.666 for surf and 100 for bhop on each level.
+# tickrate = 128
+
+[physics]
+# Optional overrides apply after the map preset.
+# autobhop = true
+# jump_align = true
+# ramp_fix = true
+# gravity = 800
+# accel = 5
+# air_accel = 150
+# stop_speed = 75
+# run_speed = 260
+# jump_impulse = 301.99338
+# max_velocity = 10000
+# friction = 4
+# step_size = 18
+# noclip_speed = 10
+# noclip_accel = 5

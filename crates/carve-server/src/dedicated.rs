@@ -8,6 +8,7 @@ use std::{
     hash::{BuildHasher, RandomState},
     io::{self, ErrorKind},
     net::{SocketAddr, UdpSocket},
+    sync::mpsc::{Receiver, TryRecvError},
     time::{Duration, Instant},
 };
 
@@ -471,7 +472,16 @@ impl Dedicated {
     /// Sleep on the socket while empty. Once occupied use absolute deadlines
     /// and fixed dt, capping catch-up work after a long scheduling pause.
     pub fn run(&mut self, limit: Option<Duration>) -> Result<()> {
-        let step = self.server.host.physics().rate.interval();
+        self.serve(limit, None, None)
+    }
+
+    /// The console is a local input channel. Chat cannot issue admin commands.
+    pub fn serve(
+        &mut self,
+        limit: Option<Duration>,
+        rotation: Option<&Rotation>,
+        mut console: Option<Receiver<String>>,
+    ) -> Result<()> {
         let start = Instant::now();
         let end = if let Some(limit) = limit {
             Some(start.checked_add(limit).context("invalid run duration")?)
@@ -479,13 +489,93 @@ impl Dedicated {
             None
         };
         let mut next = start;
+        let mut pending: Option<(Instant, String)> = None;
         loop {
             let now = Instant::now();
             if end.is_some_and(|e| now >= e) {
                 return Ok(());
             }
+            if let Some(rx) = &console {
+                match rx.try_recv() {
+                    Ok(line) => {
+                        let line = line.trim();
+                        let (cmd, args) =
+                            line.split_once(char::is_whitespace).unwrap_or((line, ""));
+                        let args = args.trim();
+                        match cmd {
+                            "quit" | "exit" => return Ok(()),
+                            "status" => {
+                                let v = self.info();
+                                println!(
+                                    "{}  {}  {} Hz  {}  {}/{}  {:?}",
+                                    v.name,
+                                    v.mode.label(),
+                                    v.physics.rate.label(),
+                                    v.map,
+                                    v.players,
+                                    v.capacity,
+                                    self.traffic
+                                );
+                            }
+                            "say" if !args.is_empty() => {
+                                self.server.broadcast(format_args!("Server  •  {args}"))
+                            }
+                            "changelevel" | "map" if pending.is_some() => {
+                                eprintln!("Map change already pending")
+                            }
+                            "changelevel" | "map" => {
+                                match rotation
+                                    .context("no rotation")
+                                    .and_then(|r| r.resolve(args))
+                                {
+                                    Ok(name) => {
+                                        self.server.broadcast(format_args!("Changing to {name}"));
+                                        pending = Some((now + Duration::from_secs(1), name.into()));
+                                        println!("changelevel {name}");
+                                    }
+                                    Err(e) => eprintln!("changelevel failed  {e:#}"),
+                                }
+                            }
+                            "" => (),
+                            _ => println!(
+                                "Commands   status   changelevel <map>   say <text>   quit"
+                            ),
+                        }
+                    }
+                    Err(TryRecvError::Disconnected) => console = None,
+                    Err(TryRecvError::Empty) => (),
+                }
+            }
+            if let Some(r) = rotation {
+                if pending.is_none()
+                    && let Some(map) = self.server.host.requested_change()
+                {
+                    println!("RTV   changelevel {map}");
+                    pending = Some((now + Duration::from_secs(1), map.to_owned()));
+                }
+                if let Some((_, name)) = pending.take_if(|(at, _)| now >= *at) {
+                    self.server.host.take_change();
+                    match r.load(&name).and_then(|next| self.changelevel(next)) {
+                        Ok(()) => println!("UDP {} switched to {name}", self.local_addr()?),
+                        Err(err) => {
+                            eprintln!("changelevel {name} failed  {err:#}");
+                            self.server.broadcast(format_args!(
+                                "Could not load {name}. Current map retained."
+                            ));
+                        }
+                    }
+                    next = Instant::now() + self.server.host.physics().rate.interval();
+                    continue;
+                }
+            }
+            let step = self.server.host.physics().rate.interval();
             if self.server.online() == 0 {
-                self.socket.set_read_timeout(end.map(|e| {
+                let deadline = end
+                    .into_iter()
+                    .chain(pending.as_ref().map(|(at, _)| *at))
+                    .chain(console.as_ref().map(|_| now + Duration::from_millis(100)))
+                    .min();
+                self.socket.set_read_timeout(deadline.map(|e| {
                     e.saturating_duration_since(now)
                         .max(Duration::from_millis(1))
                 }))?;
@@ -506,6 +596,16 @@ impl Dedicated {
             if now.saturating_duration_since(next) > step * 4 {
                 self.traffic.late_resets += 1;
                 next = now + step;
+            }
+        }
+    }
+}
+
+impl Drop for Dedicated {
+    fn drop(&mut self) {
+        for p in self.peers.iter().flatten() {
+            if let Some(packet) = encode::bye(p.invite.token) {
+                let _ = self.socket.send_to(&packet, p.invite.addr);
             }
         }
     }
