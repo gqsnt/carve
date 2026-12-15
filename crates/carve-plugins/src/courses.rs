@@ -10,6 +10,7 @@ use carve_sim::{
 use std::collections::BTreeMap;
 
 mod discovery;
+mod local;
 use discovery::discover;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,8 +42,10 @@ impl Course {
         self.models.get(i)?.as_ref()
     }
 
-    pub(crate) fn contains(&self, i: usize, position: Vec3, hull: Bounds) -> bool {
-        self.zones[i].bounds.overlaps(hull.translated(position))
+    pub fn contains(&self, i: usize, position: Vec3, hull: Bounds) -> bool {
+        self.zones
+            .get(i)
+            .is_some_and(|z| z.bounds.overlaps(hull.translated(position)))
             && self.model(i).is_none_or(|m| m.overlaps(position, hull))
     }
 
@@ -82,17 +85,10 @@ impl Courses {
         supplement: u32,
         saved: Vec<Zone>,
     ) -> Result<Self> {
-        let local = match (name, directory) {
-            ("bhop_eazy_v2", 0xec36e9ce) => Some(include_str!("../courses/bhop_eazy_v2.zones")),
-            ("bhop_strvfe02", 0x173504bf) => Some(include_str!("../courses/bhop_strvfe02.zones")),
-            ("bhop_lego2", 0xa5caf7be) => Some(include_str!("../courses/bhop_lego2.zones")),
-            ("bhop_octagon", 0xcac91f69) => Some(include_str!("../courses/bhop_octagon.zones")),
-            _ => None,
-        };
         let mut names = BTreeMap::new();
         let (source, zones) = if !saved.is_empty() {
             (Source::Saved, saved)
-        } else if let Some(data) = local {
+        } else if let Some(data) = local::profile(name, directory) {
             (Source::Local, parse(data)?)
         } else {
             let discovered = discover(map)?;
@@ -565,19 +561,29 @@ mod tests {
 
     #[test]
     fn local_profiles_and_import_bounds() -> Result<()> {
-        for data in [
-            include_str!("../courses/bhop_lego2.zones"),
-            include_str!("../courses/bhop_octagon.zones"),
-        ] {
-            let zs = parse(data)?;
-            let first = zs[0];
-            assert_eq!(first.kind, Start);
-            assert!(
-                first
-                    .bounds
-                    .contains(first.spawn.context("spawn")?.position)
-            );
-            assert_eq!(zs[1].kind, Finish);
+        let mut known = std::collections::BTreeSet::new();
+        for &(name, id, data) in local::COURSES {
+            assert!(known.insert((name, id)), "{name}");
+            assert!(local::profile(name, id ^ 1).is_none());
+            assert!(local::profile(&name.to_ascii_uppercase(), id).is_some());
+            let zs = parse(data).with_context(|| name)?;
+            let mut volumes = std::collections::BTreeSet::new();
+            for z in &zs {
+                assert!(volumes.insert(z.volume()), "{name}: {z:?}");
+                if matches!(z.kind, Start | Stage) {
+                    assert!(
+                        z.bounds.contains(z.spawn.context(name)?.position),
+                        "{name}: {z:?}"
+                    );
+                }
+                for kind in [Start, Finish] {
+                    assert!(
+                        zs.iter().any(|a| a.track == z.track && a.kind == kind),
+                        "{name}: incomplete track {}",
+                        z.track
+                    );
+                }
+            }
             assert_ne!(
                 rules(Physics::BHOP, 0, &zs, &[]),
                 rules(

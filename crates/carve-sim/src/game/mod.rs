@@ -372,6 +372,24 @@ impl Map {
             queries: self.collision.queries(),
         }
     }
+    /// Absolute exit hints for course inspection. A destination by itself
+    /// does not establish that the trigger is enabled or passes its filter.
+    pub fn exits(&self) -> impl Iterator<Item = (u32, Pose)> + '_ {
+        self.by_entity
+            .iter()
+            .enumerate()
+            .filter_map(|(entity, &node)| {
+                let n = self.nodes.get(usize::from(node))?;
+                let Kind::Teleport(id) = n.kind else {
+                    return None;
+                };
+                let portal = self.portals.get(usize::from(id))?;
+                portal
+                    .landmark
+                    .is_none()
+                    .then_some((entity as u32, portal.target))
+            })
+    }
     fn node_id(&self, entity: u32) -> Id {
         self.by_entity.get(entity as usize).copied().unwrap_or(NONE)
     }

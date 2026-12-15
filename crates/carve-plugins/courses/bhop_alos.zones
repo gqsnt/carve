@@ -1,0 +1,4 @@
+# South from the spawn pad, east around the corner, then north onto
+# the wide pad past the last two blocks of the narrow return.
+0 start 0 -384 -128 56   28    0 192 350 -181 -76 75 0 270
+0 end   0 1602 -668 26 1780 -540 156   0

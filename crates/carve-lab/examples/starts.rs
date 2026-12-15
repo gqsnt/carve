@@ -1,18 +1,12 @@
 //! Exercise the real plugin commands at every discovered timing start.
 //! A forward path is a smoke test, never a claim that the map is completable.
 use anyhow::{Context, Result, ensure};
-use carve_bsp::Bsp;
+mod support;
 use carve_db::Sqlite;
 use carve_plugins::{Host, Phase};
-use carve_sim::{Mode, Physics, UserCmd, buttons, game::Map};
+use carve_sim::{Mode, Physics, UserCmd, buttons};
 
 fn main() -> Result<()> {
-    let game = std::env::var_os("CARVE_GAME").map(std::path::PathBuf::from);
-    let cvps = std::env::var_os("CARVE_PROPS").map(std::path::PathBuf::from);
-    ensure!(
-        game.is_none() || cvps.is_none(),
-        "choose either CARVE_GAME for import or CARVE_PROPS for saved hulls"
-    );
     let (mut maps, mut total, mut ready, mut stable) = (0, 0, 0, 0);
     println!("map,track,stage,ready,x,y,z,yaw,settled,started,teleports,max_speed,branch");
     for path in std::env::args_os().skip(1) {
@@ -21,41 +15,9 @@ fn main() -> Result<()> {
             .file_stem()
             .and_then(|n| n.to_str())
             .context("invalid map name")?;
-        let mut file = Bsp::open(path)?;
-        let hulls = if let Some(dir) = &cvps {
-            let path = dir.join(format!("{name}.cvp"));
-            if path.try_exists()? {
-                carve_bsp::collision::read_hulls(file.header(), std::fs::File::open(path)?)?
-            } else {
-                vec![]
-            }
-        } else if let Some(dir) = &game {
-            let props = file.static_props()?;
-            if props.props.iter().any(|p| p.solid != 0) {
-                let mut assets = carve_assets::Assets::default();
-                if let Err(e) = assets.mount_bsp(path) {
-                    eprintln!("{name} pakfile unavailable: {e:#}");
-                }
-                assets.mount_game(dir)?;
-                let (hulls, stats) = carve_assets::import_props(&mut assets, &props)?;
-                eprintln!("{name} {stats:?}");
-                hulls
-            } else {
-                vec![]
-            }
-        } else {
-            vec![]
-        };
-        let map = Map::compile(file.level_with_props(hulls)?)?;
+        let (map, directory) = support::level(path, name)?;
         let cfg = Physics::for_map(name);
-        let mut h = Host::new(
-            &map,
-            cfg,
-            Box::new(Sqlite::memory()?),
-            name,
-            file.header().directory_id(),
-            0,
-        )?;
+        let mut h = Host::new(&map, cfg, Box::new(Sqlite::memory()?), name, directory, 0)?;
         let mut r = h.join(&map, "test", false)?;
         let tracks: Vec<_> = h
             .courses()

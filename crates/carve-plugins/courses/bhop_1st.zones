@@ -1,0 +1,6 @@
+# The two transition portals land on the west slabs. Finish across
+# the pit on the east ledge in room three.
+0 start 0 -15872 -15872 120 -15552 -14848 256 350 -15760 -15344 136 0 0
+0 stage 2 -13808 -15840 104 -13568 -14880 240   0 -13728 -15312 120 0 0
+0 stage 3 -11472 -15952 -24 -11296 -14832 112   0 -11408 -15400  -8 0 0
+0 end   0  -7824 -15952 -20  -7648 -14832 112   0
