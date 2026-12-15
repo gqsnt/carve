@@ -73,25 +73,22 @@ impl Physics {
         rate: TickRate::Source,
         gravity: 800.,
         air_accel: 150.,
-        accel: 10.,
+        accel: 5.,
         friction: 4.,
-        stop_speed: 100.,
-        max_velocity: 3500.,
-        run_speed: 250.,
+        stop_speed: 75.,
+        max_velocity: 10000.,
+        run_speed: 260.,
         jump_impulse: Self::CSS_JUMP,
         step_size: 18.,
         autobhop: true,
         ramp_fix: true,
-        noclip_speed: 5.,
+        noclip_speed: 10.,
         noclip_accel: 5.,
     };
     pub const BHOP: Self = Self {
         rate: TickRate::Hundred,
         air_accel: 1000.,
-        accel: 5.,
-        stop_speed: 75.,
-        max_velocity: 10000.,
-        run_speed: 260.,
+        noclip_speed: 5.,
         ..Self::SURF
     };
 

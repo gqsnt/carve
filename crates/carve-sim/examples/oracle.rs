@@ -218,12 +218,13 @@ fn serialize(
 ) -> Result<()> {
     write!(
         out,
-        "{i} {scenario} {} {} {} {} {} {} {}",
+        "{i} {scenario} {} {} {} {} {} {} {} {}",
         cfg.rate.dt(),
         cfg.accel,
         cfg.air_accel,
         cfg.stop_speed,
         cfg.max_velocity,
+        cfg.noclip_speed,
         cfg.run_speed,
         cfg.jump_impulse / Physics::SHARED_JUMP
     )?;

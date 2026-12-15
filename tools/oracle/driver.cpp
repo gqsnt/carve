@@ -74,7 +74,7 @@ int main() {
         auto& p=g.person;
         int ground;
         if(!(std::cin>>g.scenario>>globals.frametime>>sv_accelerate.n>>sv_airaccelerate.n
-             >>sv_stopspeed.n>>sv_maxvelocity.n>>m.m_flMaxSpeed>>p.surface.game.jumpFactor
+             >>sv_stopspeed.n>>sv_maxvelocity.n>>sv_noclipspeed.n>>m.m_flMaxSpeed>>p.surface.game.jumpFactor
              >>m.origin>>m.m_vecVelocity>>p.base>>p.grav>>p.m_surfaceFriction>>ground
              >>p.m_Local.m_bDucked>>p.m_Local.m_bDucking>>p.m_Local.m_flDucktime>>p.eye.z
              >>m.m_nOldButtons>>m.m_nButtons>>m.m_vecViewAngles.x>>m.m_vecViewAngles.y
