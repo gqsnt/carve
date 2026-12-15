@@ -2,7 +2,7 @@ use crate::{
     game::Game,
     interface::{Interface, Panel},
     options::Options,
-    render::{Gpu, World, begin, hud::Hud},
+    render::{Gpu, World, actors::Actors, begin, hud::Hud},
     scene::{Camera, Scene},
 };
 use anyhow::{Context, Result, ensure};
@@ -23,6 +23,7 @@ pub struct Play {
     pub ui: Interface,
     pub world: World,
     pub hud: Hud,
+    pub(crate) actors: Actors,
     pub size: [u32; 2],
     pub fov: f32,
     pub eye: Option<[f32; 5]>,
@@ -125,6 +126,8 @@ impl Play {
             o.binds.sensitivity, o.binds.yaw, o.binds.pitch
         );
         let hud = Hud::new(gpu, format, size, labels)?;
+        let actors = Actors::new(gpu, &world, format);
+        gpu.check()?;
         let mut game = if let Some(address) = o.connect {
             let remote = Remote::connect(address, &o.name, arena.identity, &arena.map)?;
             Game::remote(arena, remote, o.binds.clone())
@@ -181,6 +184,7 @@ impl Play {
             ui,
             world,
             hud,
+            actors,
             size,
             fov: o.fov,
             eye: o.camera,
@@ -216,13 +220,15 @@ impl Play {
     ) -> Result<SubmissionIndex> {
         let camera = self.camera();
         self.world.prepare(gpu, camera);
-        self.ui.draws = self.world.plan.draws.len() + 1;
+        self.actors.prepare(gpu, &self.game, camera, self.ui.zones);
+        self.ui.draws = self.world.plan.draws.len() + 1 + usize::from(self.actors.visible());
         self.hud.prepare(gpu, &self.game, &self.ui);
         self.ui.draws -= usize::from(!self.hud.visible());
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
             let mut pass = begin(&mut encoder, color, depth);
             self.world.draw(&mut pass);
+            self.actors.draw(&mut pass, &self.world);
             self.hud.draw(&mut pass);
         }
         gpu.submit(encoder)
@@ -240,6 +246,10 @@ impl Play {
         self.ui.panel == Panel::Menu
     }
     pub fn report(&self, gpu: &Gpu) {
+        println!(
+            "actors  {} runners  {} zones",
+            self.actors.runners, self.actors.zones
+        );
         println!(
             "view  {:?}  cluster {}  {} draws ({} world)  {} triangles  {} geometry bytes  validation errors {}",
             self.camera(),

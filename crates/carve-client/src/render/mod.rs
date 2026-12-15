@@ -1,4 +1,5 @@
 //! Shared offscreen and native GPU resources.
+pub mod actors;
 mod gpu;
 pub mod hud;
 mod pipeline;

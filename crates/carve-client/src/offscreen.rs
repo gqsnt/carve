@@ -62,6 +62,7 @@ pub fn run(o: &Options) -> Result<()> {
             }
         }
         advance(&mut play, step)?;
+        play.actors.sample(&play.game);
     }
     play.frame(&gpu, &target.color, &target.depth)?;
     gpu.drain()?;
