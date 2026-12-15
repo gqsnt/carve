@@ -1,6 +1,6 @@
 //! Offline controller waypoints authored by probing the installed course.
 //! Coordinates are in world units. Bends describe an intermediate aim point
-//! and a steering duration. Landing heights are targets, not corrections.
+//! and a steering duration. The pilot uses target heights only to predict landing times.
 use super::Leg::{self, *};
 
 #[rustfmt::skip]

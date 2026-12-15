@@ -1,6 +1,6 @@
 //! Closed-loop offline drive followed by command playback, read-only
 //! comparisons with persisted WR/PR bots and an independent camera check.
-mod lego;
+mod linear;
 mod pilot;
 mod surf;
 
@@ -26,7 +26,7 @@ fn session(arena: &Arena, db: &Path) -> Result<(Host, Runner)> {
 
 enum Reference {
     Easy,
-    Lego(u64),
+    Linear(&'static linear::Route, u64),
     Surf(surf::Reference),
 }
 
@@ -43,7 +43,7 @@ fn verify(
     let board = runner.board();
     let best = host.storage().best(board, None)?.context("missing WR")?;
     let splits = host.storage().splits(best.id)?;
-    let stages = if matches!(reference, Reference::Lego(_)) {
+    let stages = if matches!(reference, Reference::Linear(..)) {
         0
     } else {
         5_u16
@@ -56,7 +56,7 @@ fn verify(
         "lost run"
     );
     let mut total = match reference {
-        Reference::Lego(elapsed) => elapsed,
+        Reference::Linear(_, elapsed) => elapsed,
         _ => 0,
     };
     let mut launch_time = 0;
@@ -179,8 +179,8 @@ fn verify(
                     (Reference::Surf(_), false) => (0, -8368.),
                     (Reference::Easy, true) => (0, 272.),
                     (Reference::Easy, false) => (0, 4752.),
-                    (Reference::Lego(_), true) => (0, 3792.),
-                    (Reference::Lego(_), false) => (1, -8448.),
+                    (Reference::Linear(route, _), true) => route.start,
+                    (Reference::Linear(route, _), false) => route.end,
                 };
                 ensure!(f.position[axis] == plane, "edge {index} at {}", f.position);
             } else {
@@ -280,7 +280,7 @@ fn verify(
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let path = args.next().context(
-        "course_run <bhop_eazy_v2.bsp|bhop_lego2.bsp|surf_me.bsp> <new.sqlite> [surf_me.cvp]",
+        "course_run <bhop_eazy_v2.bsp|bhop_lego2.bsp|bhop_octagon.bsp|surf_me.bsp> <new.sqlite> [surf_me.cvp]",
     )?;
     let out = args.next().context("provide a fresh test database")?;
     let props = args.next();
@@ -298,8 +298,12 @@ fn main() -> Result<()> {
             Ok((r, c, Reference::Easy))
         },
         ("bhop_lego2", 0xa5caf7be, false) => |map: &_, host, runner| {
-            let (r, c, t) = lego::complete(map, host, runner)?;
-            Ok((r, c, Reference::Lego(t)))
+            let (r, c, t) = linear::complete(&linear::LEGO, map, host, runner)?;
+            Ok((r, c, Reference::Linear(&linear::LEGO, t)))
+        },
+        ("bhop_octagon", 0xcac91f69, false) => |map: &_, host, runner| {
+            let (r, c, t) = linear::complete(&linear::OCTAGON, map, host, runner)?;
+            Ok((r, c, Reference::Linear(&linear::OCTAGON, t)))
         },
         ("surf_me", 0xac9640bd, true) => |map: &_, host, runner| {
             let (r, c, t) = surf::complete(map, host, runner)?;

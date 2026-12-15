@@ -1,15 +1,49 @@
 //! Exercise the full linear route at 100 Hz with movement inputs only.
 //! Read the current player to choose the next command. No restarts, saved
 //! locations or direct state changes, even when the route misses a landing.
-mod route;
+mod lego;
+mod octagon;
 
 use super::pilot::{input, steer};
 use anyhow::{Context, Result, ensure};
 use carve_plugins::{Host, Phase, Runner};
 use carve_sim::{MoveMode, Physics, Player, UserCmd, Vec3, buttons, game::Map};
 
-const START: usize = 131;
-const END: usize = 59_817;
+pub(super) struct Route {
+    line: &'static [Leg],
+    pub start: (usize, f32),
+    pub end: (usize, f32),
+    first: usize,
+    last: usize,
+    positive_start: bool,
+    elapsed_ns: u64,
+    // Number of jumps, ladder ticks and dispatched outputs.
+    counts: (u32, u32, u32),
+}
+
+// Player origin at the outer edge of the start box and entry to the
+// goal, accounting for the 16-unit hull extent on each horizontal axis.
+pub(super) const LEGO: Route = Route {
+    line: lego::LINE,
+    start: (0, 3792.),
+    end: (1, -8448.),
+    first: 131,
+    last: 59_817,
+    positive_start: false,
+    elapsed_ns: 596_854_649_850,
+    counts: (630, 132, 3080),
+};
+pub(super) const OCTAGON: Route = Route {
+    line: octagon::LINE,
+    start: (1, -176.),
+    end: (1, 7648.),
+    first: 143,
+    last: 7207,
+    positive_start: true,
+    elapsed_ns: 70_641_988_296,
+    counts: (98, 0, 0),
+};
+
 const NS: u64 = 10_000_000;
 
 #[derive(Clone, Copy, Debug)]
@@ -112,12 +146,21 @@ impl Leg {
     }
 }
 
-// Independently intersect the two specific hull planes. The first is
-// the west side of the start slab and the second is the north side of
-// the goal. The timer must stop on entry, before the final landing.
-fn stamp(tick: usize, from: f32, to: f32, plane: f32) -> Result<u64> {
+// Independently intersect the two specific hull planes.
+fn stamp(
+    tick: usize,
+    from: Vec3,
+    to: Vec3,
+    (axis, plane): (usize, f32),
+    positive: bool,
+) -> Result<u64> {
+    let (from, to) = (from[axis], to[axis]);
     ensure!(
-        from > plane && to <= plane,
+        if positive {
+            from < plane && to >= plane
+        } else {
+            from > plane && to <= plane
+        },
         "missed plane at {tick}: {from} -> {to}"
     );
     let f = (from - plane) / (from - to);
@@ -125,6 +168,7 @@ fn stamp(tick: usize, from: f32, to: f32, plane: f32) -> Result<u64> {
 }
 
 pub(super) fn complete(
+    route: &Route,
     map: &Map,
     mut host: Host,
     mut runner: Runner,
@@ -132,13 +176,13 @@ pub(super) fn complete(
     ensure!(host.physics() == Physics::BHOP);
     let course = host.courses().track(0).context("no main track")?;
     ensure!(course.complete && course.stages == 0 && course.gates.is_empty());
-    let mut commands = Vec::with_capacity(END);
+    let mut commands = Vec::with_capacity(route.last);
     let mut start = 0;
     let mut jumps = 0;
     let mut ladder = 0;
     let mut actions = 0;
     let mut peak = 0_f32;
-    for (i, &leg) in route::LINE.iter().enumerate() {
+    for (i, &leg) in route.line.iter().enumerate() {
         for t in 0..leg.ticks() {
             let before = runner.player;
             let tick = commands.len() + 1;
@@ -161,8 +205,8 @@ pub(super) fn complete(
             actions += u32::from(m.fired);
             peak = peak.max(player.velocity.truncate().length());
             let expected = match tick {
-                START..END => Phase::Running,
-                END => Phase::Finished,
+                t if (route.first..route.last).contains(&t) => Phase::Running,
+                t if t == route.last => Phase::Finished,
                 _ => Phase::Ready,
             };
             ensure!(
@@ -170,17 +214,34 @@ pub(super) fn complete(
                 "phase {:?} on leg {i} at {tick}",
                 runner.phase()
             );
-            if tick == START {
-                start = stamp(tick, before.position.x, player.position.x, 3792.)?;
+            if tick == route.first {
+                start = stamp(
+                    tick,
+                    before.position,
+                    player.position,
+                    route.start,
+                    route.positive_start,
+                )?;
             }
-            if tick == END {
-                ensure!(i + 1 == route::LINE.len() && !player.grounded() && ladder > 0);
-                let elapsed = stamp(tick, before.position.y, player.position.y, -8448.)? - start;
-                ensure!(runner.readout().elapsed_ns == elapsed, "linear clock");
+            if tick == route.last {
+                ensure!(i + 1 == route.line.len() && !player.grounded());
+                ensure!(
+                    (jumps, ladder, actions) == route.counts,
+                    "unexpected movement counts"
+                );
+                let elapsed =
+                    stamp(tick, before.position, player.position, route.end, false)? - start;
+                ensure!(
+                    runner.readout().elapsed_ns == elapsed && elapsed == route.elapsed_ns,
+                    "linear clock"
+                );
                 println!(
                     "{tick} commands, {jumps} jumps, {ladder} ladder ticks, {actions} actions, peak {peak:.3} u/s"
                 );
-                println!("start {START} finish {END}, independent clock {elapsed} ns");
+                println!(
+                    "start {} finish {}, independent clock {elapsed} ns",
+                    route.first, route.last
+                );
                 return Ok((runner, commands, elapsed));
             }
             if leg.complete(player, m.movement.landed, t + 1) {

@@ -123,6 +123,16 @@ On the i5-13600K at 100 Hz with the SJ preset and the local course, the controll
 
 The independent clock intersected the swept hull with the start plane at x=3792 on tick 131 and the goal plane at y=−8448 on tick 59,817. It matched the displayed clock's underlying nanoseconds and the saved record. After WAL reopen, the 143,694-byte recording matched both bots on all 59,687 frames. Both endpoint planes were exact and the maximum interior error was 0.0078125 units per axis. The replay of the original commands reproduced the complete player and I/O state. First-person viewing verified the ghost pose and buttons with a frozen runner through the terminal time. Maximum eye offset error was 0.0078125 units. A local Lavapipe seek check at 960×540 rendered the last jumps and finish with zero validation errors.
 
+### Upper return on bhop_octagon
+
+```bash
+run_dir=$(mktemp -d "$PWD/artifacts/bench/octagon-run-XXXXXXXX")
+cargo run --locked --release -p carve-lab --example course_run -- "$MAPS/bhop_octagon.bsp" "$run_dir/wr.sqlite"
+target/release/carve-client --no-config --game "$CSS" "$MAPS/bhop_octagon.bsp" --no-props --db "$run_dir/wr.sqlite" --command '!spec' --command '!seek 36.88'
+```
+
+The same controller completed the local bhop_octagon course at 100 Hz with SJ Normal, one runner, release on the i5-13600K. It used 7,207 commands and 98 jumps, reached 672.440 u/s and never touched a reset trigger. The route goes through the boost window and passes under the finish before climbing to its upper return. The start exit at y=−176 on tick 143 and finish entry at y=7648 on tick 7207 gave **70,641,988,296 ns**. After WAL reopen both bots and first-person playback matched all 7,065 frames in 17,514 bytes. Maximum position error was 0.0078125 per axis and maximum eye error 0.007676 units rounded up. Three Lavapipe seeks at 960×540 passed with zero validation errors.
+
 ### Shared timed block on bhop_lego2
 
 ```bash
@@ -236,7 +246,7 @@ Local release, Lavapipe, 640×360, 154 maps, one HUD view per mode after 0.95 se
 | Textured after | 1,495 | 9 | 17 | 42 | 0 |
 | Shaded after | 635 | 4 | 5 | 5 | 0 |
 
-Counts include HUD. The largest textured view was surf_fortum_fix. The other notable reductions were surf_demise 135 → 12 and bhop_eazy_v2 117 → 8. These are sample views, not upper bounds at arbitrary positions. To reproduce, run the following command at each revision with distinct names. Compare the RGB channels with Pillow, excluding the corrected output alpha.
+Counts include HUD. The largest textured view was surf_fortum_fix. The other notable reductions were surf_demise 135 → 12 and bhop_eazy_v2 117 → 8. These are sample views. Other positions may have higher counts. To reproduce, run the following command at each revision with distinct names. Compare the RGB channels with Pillow, excluding the corrected output alpha.
 
 ```bash
 export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
