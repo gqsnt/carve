@@ -1,0 +1,120 @@
+//! Native fixed-step time trial protocol. Only Carve peers use this format.
+//! No representation depends on endianness, padding or the Rust ABI.
+mod codec;
+mod prediction;
+mod snapshot;
+
+use arrayvec::{ArrayString, ArrayVec};
+use carve_sim::{Physics, Player, UserCmd, Vec3};
+pub use codec::{MAX_PACKET, Packet, PacketKind, PacketRef, decode, encode};
+pub use prediction::{Adjust, Client, Inbox, PeerView, Position, TickInput};
+pub use snapshot::{Authoritative, Receiver, Sender, Transmission, View};
+
+pub const PLAYERS: usize = 32;
+pub const REDUNDANCY: usize = 4;
+pub const TEXT: usize = 192;
+pub type Text = ArrayString<TEXT>;
+pub type Name = ArrayString<48>;
+
+/// Sequences are comparable within a half-window. At 128 Hz this is
+/// more than 190 days. All live history spans at most a few seconds.
+pub fn after(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) > 0
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Identity {
+    pub directory: u32,
+    pub supplement: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hello {
+    pub nonce: u64,
+    pub identity: Identity,
+    pub name: Name,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Offer {
+    pub nonce: u64,
+    pub identity: Identity,
+    pub physics: Physics,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Line {
+    pub id: u32,
+    pub text: Text,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Input {
+    pub view_epoch: u32,
+    pub cmd: UserCmd,
+}
+
+impl Input {
+    /// Discard look commands sampled before an authoritative view reset.
+    pub fn applied(self, epoch: u32, p: &Player) -> UserCmd {
+        if self.view_epoch == epoch {
+            self.cmd
+        } else {
+            UserCmd {
+                pitch: p.pitch,
+                yaw: p.yaw,
+                ..self.cmd
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Inputs {
+    pub acknowledged: Option<u32>,
+    pub first: u32,
+    pub commands: ArrayVec<Input, REDUNDANCY>,
+    /// Reliable ordered console or chat message. Resend until the next
+    /// authoritative state acknowledges this ID.
+    pub line: Option<Line>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Avatar {
+    pub position: Vec3,
+    pub pitch: f32,
+    pub yaw: f32,
+    pub ducked: bool,
+    /// Incremented on discontinuities, including slot reuse.
+    pub cut: u8,
+}
+
+impl Avatar {
+    pub fn player(p: &Player, cut: u8) -> Self {
+        Self {
+            position: p.position,
+            pitch: p.pitch,
+            yaw: p.yaw,
+            ducked: p.ducked,
+            cut,
+        }
+    }
+    pub fn between(self, to: Self, fraction: f32) -> Self {
+        if self.cut != to.cut || self.position.distance_squared(to.position) > 512. * 512. {
+            return to;
+        }
+        let f = fraction.clamp(0., 1.);
+        Self {
+            position: self.position.lerp(to.position, f),
+            pitch: self.pitch + (to.pitch - self.pitch) * f,
+            yaw: self.yaw + ((to.yaw - self.yaw + 180.).rem_euclid(360.) - 180.) * f,
+            ..to
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Peers {
+    pub tick: u32,
+    pub poses: [Option<Avatar>; PLAYERS],
+}

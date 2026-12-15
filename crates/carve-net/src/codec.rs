@@ -1,0 +1,457 @@
+use super::*;
+use carve_sim::{Body, TickRate, buttons};
+
+pub const MAX_PACKET: usize = 1200;
+const MAGIC: [u8; 4] = *b"CRV\x01";
+pub type Packet = ArrayVec<u8, MAX_PACKET>;
+pub(super) const PAYLOAD: usize = MAX_PACKET - 4 - 1 - 8 - 4;
+
+/// The token identifies this connection on this address. This is a trusted
+/// LAN protocol. Its checksum detects damaged packets, not impersonation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PacketKind {
+    Hello = 1,
+    Offer,
+    Join,
+    Reject,
+    Input,
+    State,
+    Fragment,
+    Peers,
+    Bye,
+}
+impl PacketKind {
+    fn parse(n: u8) -> Option<Self> {
+        use PacketKind::*;
+        [
+            Hello, Offer, Join, Reject, Input, State, Fragment, Peers, Bye,
+        ]
+        .get(n.checked_sub(1)? as usize)
+        .copied()
+    }
+}
+
+pub struct PacketRef<'a> {
+    pub kind: PacketKind,
+    pub token: u64,
+    pub payload: &'a [u8],
+}
+
+#[derive(Default)]
+pub(super) struct Buffer<const N: usize>(pub ArrayVec<u8, N>);
+
+impl<const N: usize> Buffer<N> {
+    pub fn bytes(&mut self, data: &[u8]) -> Option<()> {
+        self.0.try_extend_from_slice(data).ok()
+    }
+    pub fn u8(&mut self, v: u8) -> Option<()> {
+        self.0.try_push(v).ok()
+    }
+    pub fn u16(&mut self, v: u16) -> Option<()> {
+        self.bytes(&v.to_le_bytes())
+    }
+    pub fn u32(&mut self, v: u32) -> Option<()> {
+        self.bytes(&v.to_le_bytes())
+    }
+    pub fn u64(&mut self, v: u64) -> Option<()> {
+        self.bytes(&v.to_le_bytes())
+    }
+    pub fn string(&mut self, s: &str) -> Option<()> {
+        self.u8(s.len().try_into().ok()?)?;
+        self.bytes(s.as_bytes())
+    }
+    pub fn line(&mut self, v: Line) -> Option<()> {
+        self.u32(v.id)?;
+        self.string(&v.text)
+    }
+    pub fn avatar(&mut self, p: Avatar) -> Option<()> {
+        for n in p.position.to_array() {
+            self.u32(n.to_bits())?;
+        }
+        self.u16((p.pitch.clamp(-90., 90.) * 256.).round() as i16 as u16)?;
+        self.u16((p.yaw.rem_euclid(360.) * (65536. / 360.)).round() as u32 as u16)?;
+        self.u8(u8::from(p.ducked))?;
+        self.u8(p.cut)
+    }
+    pub fn lanes<const K: usize>(&mut self, values: [u32; K], base: [u32; K]) -> Option<()> {
+        if K > 32 {
+            return None;
+        }
+        let mut mask = 0;
+        for i in 0..K {
+            mask |= u32::from(values[i] != base[i]) << i;
+        }
+        self.bytes(&mask.to_le_bytes()[..K.div_ceil(8)])?;
+        for (i, &v) in values.iter().enumerate() {
+            if mask & (1 << i) != 0 {
+                self.u32(v)?;
+            }
+        }
+        Some(())
+    }
+}
+
+pub(super) struct Reader<'a>(pub &'a [u8]);
+
+impl<'a> Reader<'a> {
+    pub fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (v, rest) = self.0.split_at_checked(n)?;
+        self.0 = rest;
+        Some(v)
+    }
+    pub fn u8(&mut self) -> Option<u8> {
+        self.take(1)?.first().copied()
+    }
+    pub fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+    pub fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    pub fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    pub fn flag(&mut self) -> Option<bool> {
+        match self.u8()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+    pub fn string<const N: usize>(&mut self) -> Option<ArrayString<N>> {
+        let n = self.u8()? as usize;
+        let s = std::str::from_utf8(self.take(n)?).ok()?;
+        if s.chars().any(char::is_control) {
+            return None;
+        }
+        ArrayString::from(s).ok()
+    }
+    pub fn line(&mut self) -> Option<Line> {
+        Some(Line {
+            id: self.u32()?,
+            text: self.string()?,
+        })
+    }
+    pub fn avatar(&mut self) -> Option<Avatar> {
+        let position = Vec3::new(
+            f32::from_bits(self.u32()?),
+            f32::from_bits(self.u32()?),
+            f32::from_bits(self.u32()?),
+        );
+        let pitch = self.u16()? as i16 as f32 / 256.;
+        let yaw = self.u16()? as f32 * (360. / 65536.);
+        if !position.is_finite() || position.abs().max_element() > 1e8 || pitch.abs() > 90. {
+            return None;
+        }
+        Some(Avatar {
+            position,
+            pitch,
+            yaw,
+            ducked: self.flag()?,
+            cut: self.u8()?,
+        })
+    }
+    pub fn lanes<const K: usize>(&mut self, mut values: [u32; K]) -> Option<[u32; K]> {
+        if K > 32 {
+            return None;
+        }
+        let mut bytes = [0u8; 4];
+        bytes[..K.div_ceil(8)].copy_from_slice(self.take(K.div_ceil(8))?);
+        let mask = u32::from_le_bytes(bytes);
+        if mask.checked_shr(K as u32).unwrap_or(0) != 0 {
+            return None;
+        }
+        for (i, v) in values.iter_mut().enumerate() {
+            if mask & (1 << i) != 0 {
+                *v = self.u32()?;
+            }
+        }
+        Some(values)
+    }
+}
+
+pub(super) fn packet(
+    kind: PacketKind,
+    token: u64,
+    f: impl FnOnce(&mut Buffer<MAX_PACKET>) -> Option<()>,
+) -> Option<Packet> {
+    let mut b = Buffer::default();
+    b.bytes(&MAGIC)?;
+    b.u8(kind as u8)?;
+    b.u64(token)?;
+    f(&mut b)?;
+    b.u32(crc32fast::hash(&b.0))?;
+    Some(b.0)
+}
+
+pub fn decode(bytes: &[u8]) -> Option<PacketRef<'_>> {
+    if !(17..=MAX_PACKET).contains(&bytes.len()) || !bytes.starts_with(&MAGIC) {
+        return None;
+    }
+    let (data, crc) = bytes.split_last_chunk::<4>()?;
+    if u32::from_le_bytes(*crc) != crc32fast::hash(data) {
+        return None;
+    }
+    let mut r = Reader(&data[4..]);
+    Some(PacketRef {
+        kind: PacketKind::parse(r.u8()?)?,
+        token: r.u64()?,
+        payload: r.0,
+    })
+}
+
+fn physics<const N: usize>(b: &mut Buffer<N>, p: Physics) -> Option<()> {
+    b.u8(p.rate as u8)?;
+    b.u8(u8::from(p.body == Body::Css)
+        | u8::from(p.autobhop) << 1
+        | u8::from(p.jump_align) << 2
+        | u8::from(p.ramp_fix) << 3)?;
+    for v in [
+        p.gravity,
+        p.air_accel,
+        p.accel,
+        p.friction,
+        p.stop_speed,
+        p.max_velocity,
+        p.run_speed,
+        p.jump_impulse,
+        p.step_size,
+        p.noclip_speed,
+        p.noclip_accel,
+    ] {
+        b.u32(v.to_bits())?;
+    }
+    Some(())
+}
+fn read_physics(r: &mut Reader<'_>) -> Option<Physics> {
+    let rate = *TickRate::ALL.get(r.u8()? as usize)?;
+    let flags = r.u8()?;
+    if flags > 15 {
+        return None;
+    }
+    let mut next = |min: f32, max: f32| {
+        let v = f32::from_bits(r.u32()?);
+        (min..=max).contains(&v).then_some(v)
+    };
+    Some(Physics {
+        rate,
+        body: if flags & 1 != 0 {
+            Body::Css
+        } else {
+            Body::Standard
+        },
+        autobhop: flags & 2 != 0,
+        jump_align: flags & 4 != 0,
+        ramp_fix: flags & 8 != 0,
+        gravity: next(0., 100000.)?,
+        air_accel: next(0., 100000.)?,
+        accel: next(0., 100000.)?,
+        friction: next(0., 1000.)?,
+        stop_speed: next(0., 1e5)?,
+        max_velocity: next(1., 1e7)?,
+        run_speed: next(1., 1e5)?,
+        jump_impulse: next(0., 1e5)?,
+        step_size: next(0., 1000.)?,
+        noclip_speed: next(0., 1000.)?,
+        noclip_accel: next(0., 1000.)?,
+    })
+}
+
+fn command(input: Input) -> [u32; 7] {
+    let c = input.cmd;
+    [
+        input.view_epoch,
+        c.pitch.to_bits(),
+        c.yaw.to_bits(),
+        c.forward.to_bits(),
+        c.side.to_bits(),
+        c.up.to_bits(),
+        c.buttons,
+    ]
+}
+
+impl PacketRef<'_> {
+    fn parse<T>(
+        &self,
+        kind: PacketKind,
+        f: impl FnOnce(&mut Reader<'_>) -> Option<T>,
+    ) -> Option<T> {
+        if self.kind != kind {
+            return None;
+        }
+        let mut r = Reader(self.payload);
+        let v = f(&mut r)?;
+        r.0.is_empty().then_some(v)
+    }
+    pub fn hello(&self) -> Option<Hello> {
+        if !matches!(self.kind, PacketKind::Hello | PacketKind::Join) {
+            return None;
+        }
+        self.parse(self.kind, |r| {
+            let nonce = r.u64()?;
+            let identity = Identity {
+                directory: r.u32()?,
+                supplement: r.u32()?,
+            };
+            let name: Name = r.string()?;
+            if name.trim() != name.as_str() || name.is_empty() {
+                return None;
+            }
+            Some(Hello {
+                nonce,
+                identity,
+                name,
+            })
+        })
+    }
+    pub fn offer(&self) -> Option<Offer> {
+        self.parse(PacketKind::Offer, |r| {
+            Some(Offer {
+                nonce: r.u64()?,
+                identity: Identity {
+                    directory: r.u32()?,
+                    supplement: r.u32()?,
+                },
+                physics: read_physics(r)?,
+            })
+        })
+    }
+    pub fn rejection(&self) -> Option<Text> {
+        self.parse(PacketKind::Reject, |r| r.string())
+    }
+    pub fn inputs(&self) -> Option<Inputs> {
+        self.parse(PacketKind::Input, |r| {
+            let flags = r.u8()?;
+            if flags >= 32 {
+                return None;
+            }
+            let n = flags & 7;
+            if !(1..=REDUNDANCY as u8).contains(&n) {
+                return None;
+            }
+            let first = r.u32()?;
+            let acknowledged = if flags & 8 != 0 { Some(r.u32()?) } else { None };
+            let mut commands = ArrayVec::new();
+            let mut last = [0; 7];
+            for _ in 0..n {
+                last = r.lanes(last)?;
+                let [view_epoch, p, y, f, s, u, buttons] = last;
+                let cmd = UserCmd {
+                    pitch: f32::from_bits(p),
+                    yaw: f32::from_bits(y),
+                    forward: f32::from_bits(f),
+                    side: f32::from_bits(s),
+                    up: f32::from_bits(u),
+                    buttons,
+                };
+                if !cmd.valid() || buttons & !buttons::ALL != 0 {
+                    return None;
+                }
+                commands.try_push(Input { view_epoch, cmd }).ok()?;
+            }
+            let line = if flags & 16 != 0 {
+                Some(r.line()?)
+            } else {
+                None
+            };
+            Some(Inputs {
+                acknowledged,
+                first,
+                commands,
+                line,
+            })
+        })
+    }
+    pub fn peers(&self) -> Option<Peers> {
+        self.parse(PacketKind::Peers, |r| {
+            let mut out = Peers {
+                tick: r.u32()?,
+                ..Peers::default()
+            };
+            let mask = r.u32()?;
+            for (i, slot) in out.poses.iter_mut().enumerate() {
+                if mask & (1 << i) != 0 {
+                    *slot = Some(r.avatar()?);
+                }
+            }
+            Some(out)
+        })
+    }
+}
+
+pub mod encode {
+    use super::*;
+    pub fn hello(token: u64, h: Hello) -> Option<Packet> {
+        packet(
+            if token == 0 {
+                PacketKind::Hello
+            } else {
+                PacketKind::Join
+            },
+            token,
+            |b| {
+                b.u64(h.nonce)?;
+                b.u32(h.identity.directory)?;
+                b.u32(h.identity.supplement)?;
+                b.string(&h.name)
+            },
+        )
+    }
+    pub fn offer(token: u64, o: Offer) -> Option<Packet> {
+        packet(PacketKind::Offer, token, |b| {
+            b.u64(o.nonce)?;
+            b.u32(o.identity.directory)?;
+            b.u32(o.identity.supplement)?;
+            physics(b, o.physics)
+        })
+    }
+    pub fn reject(nonce: u64, text: &str) -> Option<Packet> {
+        if text.len() > TEXT {
+            return None;
+        }
+        packet(PacketKind::Reject, nonce, |b| b.string(text))
+    }
+    pub fn bye(token: u64) -> Option<Packet> {
+        packet(PacketKind::Bye, token, |_| Some(()))
+    }
+    pub fn inputs(token: u64, v: &Inputs) -> Option<Packet> {
+        if v.commands.is_empty() {
+            return None;
+        }
+        packet(PacketKind::Input, token, |b| {
+            b.u8(v.commands.len() as u8
+                | u8::from(v.acknowledged.is_some()) << 3
+                | u8::from(v.line.is_some()) << 4)?;
+            b.u32(v.first)?;
+            if let Some(seq) = v.acknowledged {
+                b.u32(seq)?;
+            }
+            let mut last = [0; 7];
+            for &input in &v.commands {
+                let next = command(input);
+                b.lanes(next, last)?;
+                last = next;
+            }
+            if let Some(line) = v.line {
+                b.line(line)?;
+            }
+            Some(())
+        })
+    }
+    pub fn peers(token: u64, v: &Peers) -> Option<Packet> {
+        packet(PacketKind::Peers, token, |b| {
+            b.u32(v.tick)?;
+            b.u32(
+                v.poses
+                    .iter()
+                    .enumerate()
+                    .fold(0, |mask, (i, p)| mask | (u32::from(p.is_some()) << i)),
+            )?;
+            for &p in v.poses.iter().flatten() {
+                b.avatar(p)?;
+            }
+            Some(())
+        })
+    }
+}
