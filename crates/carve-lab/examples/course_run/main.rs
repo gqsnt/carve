@@ -1,30 +1,38 @@
 //! Closed-loop offline drive followed by command playback, read-only
 //! comparisons with persisted WR/PR bots and an independent camera check.
 mod pilot;
+mod surf;
 
 use anyhow::{Context, Result, ensure};
-use carve_bsp::Bsp;
 use carve_db::{Sqlite, ZoneKind};
 use carve_plugins::{Host, Phase, Runner, ghost::Ghost};
-use carve_sim::{Physics, UserCmd, game::Map};
+use carve_server::Arena;
+use carve_sim::{Physics, UserCmd};
 use std::path::Path;
 
-fn session(map: &Map, db: &Path) -> Result<(Host, Runner)> {
+fn session(arena: &Arena, db: &Path) -> Result<(Host, Runner)> {
     let mut host = Host::new(
-        map,
-        Physics::BHOP,
+        &arena.map,
+        Physics::for_map(&arena.name),
         Box::new(Sqlite::open(db)?),
-        "bhop_eazy_v2",
-        0xec36e9ce,
-        0,
+        &arena.name,
+        arena.identity.directory,
+        arena.identity.supplement,
     )?;
-    let runner = host.join(map, "course drive", false)?;
+    let runner = host.join(&arena.map, "course drive", false)?;
     Ok((host, runner))
 }
 
-fn verify(map: &Map, db: &Path, original: &Runner, commands: &[UserCmd]) -> Result<()> {
+fn verify(
+    arena: &Arena,
+    db: &Path,
+    original: &Runner,
+    commands: &[UserCmd],
+    surf: Option<surf::Reference>,
+) -> Result<()> {
+    let map = &arena.map;
     // All handles of the first session have already closed. Reopen WAL.
-    let (mut host, mut runner) = session(map, db)?;
+    let (mut host, mut runner) = session(arena, db)?;
     let board = runner.board();
     let best = host.storage().best(board, None)?.context("missing WR")?;
     let splits = host.storage().splits(best.id)?;
@@ -36,11 +44,34 @@ fn verify(map: &Map, db: &Path, original: &Runner, commands: &[UserCmd]) -> Resu
         "lost run"
     );
     let mut total = 0;
+    let mut launch_time = 0;
     for stage in 1..=5 {
+        let section = if surf.is_some() {
+            let mut select = host.join(map, "stage selector", false)?;
+            host.command(map, &mut select, &format!("!s{stage}"))?;
+            ensure!(select.board().stage == stage && select.phase() == Phase::Ready);
+            select.board()
+        } else {
+            carve_db::Board { stage, ..board }
+        };
+
         let rec = host
             .storage()
-            .best(carve_db::Board { stage, ..board }, None)?
+            .best(section, None)?
             .context("missing stage")?;
+        if let Some(clock) = &surf {
+            let i = usize::from(stage) - 1;
+            ensure!(
+                rec.run.elapsed_ns == clock.arrivals[i] - clock.departures[i],
+                "stage {stage} duration"
+            );
+            if i > 0 {
+                let delay = clock.departures[i] - clock.arrivals[i - 1];
+                ensure!(delay > 0, "expected to spend time in the launch zone");
+                total += delay;
+                launch_time += delay;
+            }
+        }
         total += rec.run.elapsed_ns;
         let tape = Ghost::open(host.storage().replay(rec.id)?)?;
         ensure!(tape.frames() == rec.run.ticks + 1, "section recording");
@@ -60,6 +91,9 @@ fn verify(map: &Map, db: &Path, original: &Runner, commands: &[UserCmd]) -> Resu
         );
     }
     ensure!(total == best.run.elapsed_ns, "lost time across portals");
+    if surf.is_some() {
+        println!("time in stages 2–5 launch zones {launch_time} ns");
+    }
     let data = host.storage().replay(best.id)?;
     println!(
         "full run {total} ns, {} B, {} frames",
@@ -91,7 +125,12 @@ fn verify(map: &Map, db: &Path, original: &Runner, commands: &[UserCmd]) -> Resu
             }
             if index == 0 || index == best.run.ticks {
                 // Both edges are interpolated to the exact hull crossing.
-                let x = if index == 0 { 272. } else { 4752. };
+                let x = match (surf.is_some(), index == 0) {
+                    (true, true) => -12382.5,
+                    (true, false) => -8368.,
+                    (false, true) => 272.,
+                    (false, false) => 4752.,
+                };
                 ensure!(f.position.x == x, "edge {index} at {}", f.position);
             } else {
                 let p = runner.player;
@@ -149,17 +188,32 @@ fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let path = args
         .next()
-        .context("course_run <bhop_eazy_v2.bsp> <new.sqlite>")?;
+        .context("course_run <bhop_eazy_v2.bsp|surf_me.bsp> <new.sqlite> [surf_me.cvp]")?;
     let out = args.next().context("provide a fresh test database")?;
+    let props = args.next();
     let db = Path::new(&out);
-    let mut f = Bsp::open(path)?;
-    ensure!(
-        f.header().directory_id() == 0xec36e9ce,
-        "unexpected map revision"
-    );
-    let map = Map::compile(f.level()?)?;
+    let arena = Arena::open(Path::new(&path), props.as_deref().map(Path::new))?;
+    let surf = match (
+        arena.name.as_str(),
+        arena.identity.directory,
+        props.is_some(),
+    ) {
+        ("bhop_eazy_v2", 0xec36e9ce, false) => false,
+        ("surf_me", 0xac9640bd, true) => true,
+        ("surf_me", 0xac9640bd, false) => {
+            anyhow::bail!("supply surf_me.cvp from carve-lab import-props")
+        }
+        _ => anyhow::bail!("unexpected map, revision or supplement"),
+    };
+    ensure!(args.next().is_none(), "unexpected extra argument");
     std::fs::File::create_new(db).context("provide an unused output path")?;
-    let (host, runner) = session(&map, db)?;
-    let (original, commands) = pilot::Drive::complete(&map, host, runner)?;
-    verify(&map, db, &original, &commands)
+    let (host, runner) = session(&arena, db)?;
+    let (original, commands, reference) = if surf {
+        let (r, c, t) = surf::complete(&arena.map, host, runner)?;
+        (r, c, Some(t))
+    } else {
+        let (r, c) = pilot::Drive::complete(&arena.map, host, runner)?;
+        (r, c, None)
+    };
+    verify(&arena, db, &original, &commands, reference)
 }

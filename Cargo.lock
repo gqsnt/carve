@@ -270,6 +270,7 @@ dependencies = [
  "carve-bsp",
  "carve-db",
  "carve-plugins",
+ "carve-server",
  "carve-sim",
  "csv",
 ]

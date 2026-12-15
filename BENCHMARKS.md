@@ -85,3 +85,27 @@ target/release/carve-client --no-config --game "$CSS" "$MAPS/bhop_eazy_v2.bsp" -
 ```
 
 18,532 ordinary movement commands, 179 jumps including takeoff before the clock, four room portals and three glass interactions. No respawn, block reset, practice command or state injection. The runner finished in 183,491,307,591 ns. The five stored sections lasted 35,327,842,226, 33,890,000,000, 34,940,000,000, 32,880,000,000 and 46,453,465,365 ns. The sum and all four cumulative splits matched exactly. After closing SQLite and reopening WAL, the same inputs produced identical end position, velocity, map I/O and time. The 74,127-byte full ghost has 18,350 frames. Both bots matched every frame including all four portal cuts. Maximum interior position error was 0.0078125 units per axis. The first and last samples were checked against interpolated timing boundaries. First-person WR playback kept the viewer's live player stationary and restored a ready start on exit.
+
+## Full staged surf run
+
+`surf_me` revision 39, directory ac9640bd, one runner, 15 ms ticks (66⅔ Hz), CS:S KSF Normal, i5-13600K release. The fixture uses the map's own stage volumes and the same collision supplement as the client. A fresh database isolates these times from local player records.
+
+```bash
+mkdir -p artifacts/bench
+run_dir=$(mktemp -d "$PWD/artifacts/bench/surf-run-XXXXXXXX")
+target/release/carve-lab import-props "$MAPS/surf_me.bsp" "$run_dir/surf_me.cvp" "$CSS"
+cargo run --release -p carve-lab --example course_run -- "$MAPS/surf_me.bsp" "$run_dir/wr.sqlite" "$run_dir/surf_me.cvp"
+target/release/carve-client --no-config --game "$CSS" "$MAPS/surf_me.bsp" --props "$run_dir/surf_me.cvp" --db "$run_dir/wr.sqlite" --command '!spec'
+```
+
+The drive uses 11,123 generated user commands. It climbs, turns, crouches and falls through four portal cuts without a reset or a practice command. Peak horizontal speed reached 3,362.799 u/s. The alternating air strafes make very rapid camera turns. This is a deterministic stress test, separate from the KSF POV measurements.
+
+| Stage | Entered next stage / finished on tick | Section ns | Cumulative ns |
+|---|---:|---:|---:|
+| 1 | 1,530 | 20,405,044,824 | 20,405,044,824 |
+| 2 | 3,971 | 34,631,847,312 | 57,020,044,824 |
+| 3 | 6,232 | 32,311,954,066 | 90,935,044,824 |
+| 4 | 8,255 | 28,304,263,496 | 121,280,044,824 |
+| 5 | 11,123 | 41,458,140,049 | 164,299,495,589 |
+
+The main clock keeps running for 7,188,245,842 ns inside the four later starts. Each section clock begins at its own launch boundary. A separate check interpolates the six known boundary crossings from player positions and uses the portal ticks to verify all five durations, the cumulative splits and total. After reopening WAL, all five records were reachable via the stage commands. Replaying the same inputs reproduced the entire final player and map I/O state. The 45,460-byte recording held 10,954 frames. Both ghosts matched every frame including all four portal cuts. Maximum interior position error was 0.0078125 units per axis. The first-person spectator test checked every subsequent pose, frozen live state and return to a ready start.
