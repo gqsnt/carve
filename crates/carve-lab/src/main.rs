@@ -5,6 +5,24 @@ use std::path::Path;
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let command = args.next().context("usage: carve-lab demo-info <path>")?;
+    if command == "import-zones" {
+        let path = args
+            .next()
+            .context("import-zones <map.bsp> <export.csv|course.zones> [db.sqlite [--replace]]")?;
+        let zones = args.next().context("missing zone file")?;
+        let db = args.next();
+        let flag = args.next();
+        ensure!(
+            flag.as_ref().is_none_or(|x| x == "--replace") && args.next().is_none(),
+            "unexpected option"
+        );
+        return carve_lab::zones::import(
+            Path::new(&path),
+            Path::new(&zones),
+            db.as_deref().map(Path::new),
+            flag.is_some(),
+        );
+    }
     if command == "import-props" {
         let path = args
             .next()

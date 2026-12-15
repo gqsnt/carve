@@ -14,5 +14,6 @@ carve-bsp.workspace = true
 carve-assets.workspace = true
 carve-sim.workspace = true
 
-[dev-dependencies]
+carve-db.workspace = true
+csv = "1.3"
 carve-plugins.workspace = true
