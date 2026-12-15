@@ -109,3 +109,13 @@ The drive uses 11,123 generated user commands. It climbs, turns, crouches and fa
 | 5 | 11,123 | 41,458,140,049 | 164,299,495,589 |
 
 The main clock keeps running for 7,188,245,842 ns inside the four later starts. Each section clock begins at its own launch boundary. A separate check interpolates the six known boundary crossings from player positions and uses the portal ticks to verify all five durations, the cumulative splits and total. After reopening WAL, all five records were reachable via the stage commands. Replaying the same inputs reproduced the entire final player and map I/O state. The 45,460-byte recording held 10,954 frames. Both ghosts matched every frame including all four portal cuts. Maximum interior position error was 0.0078125 units per axis. The first-person spectator test checked every subsequent pose, frozen live state and return to a ready start.
+
+### Shared timed block on bhop_lego2
+
+```bash
+cargo run --release -p carve-server --example timed -- "$MAPS/bhop_lego2.bsp"
+```
+
+On the i5-13600K at 100 Hz, 32 runners used the same first block for a 10,000-tick server test. Starting from spawn with ordinary movement commands, all runners contacted the block on tick 171. Eight held jump and completed 132 consecutive hops each. Eight jumped on their third grounded input and completed 130 each. Eight jumped on their sixth and completed 125 each. All 24 stayed within two horizontal units of the block center without a reset. The eight who lingered teleported to the start on tick 180 and returned to Ready.
+
+For each hopper the test derives expected 90 and 100 ms actions from the feet crossing z=68 and checks the actual dispatch count and target name every tick. Adjacent contacts overlap, so a new mark can coincide with a previous clear. Across 320,000 player steps there were zero I/O overflows, errors, dropped inputs or thread allocations, including the pilot, authority, plugins and active replay capture. This excludes joining, transport and saving finished runs.
