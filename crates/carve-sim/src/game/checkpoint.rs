@@ -14,11 +14,12 @@ const FIRED: u16 = 64;
 const BLOCK: u16 = 128;
 const HEALTH: u16 = 256;
 const OVERFLOWS: u16 = 512;
+const SPEED: u16 = 1024;
 
 impl MapState {
     /// Empty states cost six bytes. The maximum includes all active slots
     /// and preserves same-deadline order, even across a clock wrap.
-    pub const MAX_CHECKPOINT: usize = 6 + 4 + 12 + 65 + 2050 + 385 + 193 + 513 + 7 + 4 + 4;
+    pub const MAX_CHECKPOINT: usize = 6 + 4 + 12 + 65 + 2050 + 385 + 193 + 513 + 7 + 4 + 4 + 8;
     pub fn write_checkpoint(&self, w: &mut impl Write) -> io::Result<()> {
         let mut flags = 0_u16;
         for (used, bit) in [
@@ -35,6 +36,7 @@ impl MapState {
             (self.block.is_some(), BLOCK),
             (self.health != 100., HEALTH),
             (self.overflows != 0, OVERFLOWS),
+            (self.speed_scale != 1. || self.suppressed != 0, SPEED),
         ] {
             if used {
                 flags |= bit;
@@ -99,6 +101,10 @@ impl MapState {
         if flags & OVERFLOWS != 0 {
             w.write_all(&self.overflows.to_le_bytes())?;
         }
+        if flags & SPEED != 0 {
+            w.write_all(&self.speed_scale.to_le_bytes())?;
+            w.write_all(&self.suppressed.to_le_bytes())?;
+        }
         Ok(())
     }
 }
@@ -127,7 +133,7 @@ impl Map {
             ..MapState::default()
         };
         let flags = u16::from_le_bytes(take(r)?);
-        if flags >= 2 * OVERFLOWS {
+        if flags >= 2 * SPEED {
             return None;
         }
         if flags == 0 {
@@ -213,6 +219,15 @@ impl Map {
         if flags & OVERFLOWS != 0 {
             state.overflows = u32::from_le_bytes(take(r)?);
         }
+        if flags & SPEED != 0 {
+            use crate::buttons;
+            state.speed_scale = f32::from_le_bytes(take(r)?);
+            state.suppressed = u32::from_le_bytes(take(r)?);
+            let possible = buttons::JUMP | buttons::DUCK | buttons::USE | buttons::SPEED;
+            if !(0.0..=16.).contains(&state.speed_scale) || state.suppressed & !possible != 0 {
+                return None;
+            }
+        }
         Some(state)
     }
 }
@@ -253,6 +268,8 @@ mod tests {
             class: 0,
             impulse: Vec3::new(1., -0., 300.),
             health: 26.,
+            speed_scale: 0.999999,
+            suppressed: crate::buttons::JUMP,
             overflows: 4,
             block: Some(Block {
                 id: 0,

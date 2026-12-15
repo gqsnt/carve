@@ -11,6 +11,9 @@ impl<W: TraceWorld> Movement<'_, W> {
         let from = self.p.position;
         let velocity = self.p.velocity;
         self.slide(Some((target, first)));
+        if !self.allow_auto {
+            return;
+        }
         let low = self.p.position;
         let low_vel = self.p.velocity;
         self.p.position = from;

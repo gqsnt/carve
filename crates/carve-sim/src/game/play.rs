@@ -1,5 +1,5 @@
 use super::*;
-use crate::{MoveMode, Physics, UserCmd, buttons, move_player};
+use crate::{MoveMode, Physics, UserCmd, buttons, movement::move_in_zone};
 use carve_bsp::collision::{Contact, PLAYER_SOLID};
 
 fn due(now: u32, when: u32) -> bool {
@@ -62,11 +62,31 @@ impl Map {
         let mut tick = Tick::new(self, cfg, p, io);
         tick.prepare();
         let start = tick.p.position;
+        let mut cmd = cmd;
+        let mut allow_auto = true;
+        if self.stats.movement_zones != 0 {
+            for &id in &tick.io.contacts {
+                let Some(node) = self.nodes.get(id as usize) else {
+                    continue;
+                };
+                if let Kind::Movement { duck, manual } = node.kind
+                    && self.enabled(id, &tick.io.switches)
+                    && self.passes(node.filter, tick.io)
+                {
+                    if duck {
+                        cmd.buttons |= buttons::DUCK;
+                    }
+                    allow_auto &= !manual;
+                }
+            }
+        }
+        cmd.buttons &= !tick.io.suppressed;
         let use_pressed = cmd.held(buttons::USE) && tick.p.old_buttons & buttons::USE == 0;
         // The estimate only chooses which queries can share a tree walk.
         // Query containment is checked again for each actual trace.
         let hull = cfg.body.hull(false);
-        let delta = (tick.p.velocity + tick.p.base_velocity) * cfg.rate.dt();
+        let delta =
+            (tick.p.velocity + tick.p.base_velocity) * (cfg.rate.dt() * tick.io.speed_scale);
         let region = hull
             .translated(start)
             .union(hull.translated(start + delta))
@@ -98,7 +118,14 @@ impl Map {
         } else {
             cfg
         };
-        tick.out.movement = move_player(&view, movement, tick.p, cmd);
+        tick.out.movement = move_in_zone(
+            &view,
+            movement,
+            tick.p,
+            cmd,
+            tick.io.speed_scale,
+            allow_auto,
+        );
         let queries = view.queries;
         tick.finish(start, use_pressed, &queries)
     }
@@ -281,6 +308,14 @@ impl<'a> Tick<'a> {
                 } => self.io.name = value,
                 Op::Impulse(v) => self.io.impulse = v,
                 Op::Gravity(g) => self.p.gravity = g,
+                Op::Speed { scale, mask } => {
+                    self.io.speed_scale = scale;
+                    if scale == 1. {
+                        self.io.suppressed &= !mask;
+                    } else {
+                        self.io.suppressed |= mask;
+                    }
+                }
                 Op::Move(v) => {
                     self.out.before_teleport.get_or_insert(self.p.position);
                     self.p.position = v;

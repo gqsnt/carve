@@ -331,6 +331,13 @@ pub(super) fn compile(level: Level) -> Result<Map> {
                 Kind::AutoHop(repeat)
             }
             "trigger_multiple" => Kind::Multi(repeat),
+            "trigger_playermovement" => {
+                map.stats.movement_zones += 1;
+                Kind::Movement {
+                    duck: e.flags() & 0x800 != 0,
+                    manual: e.flags() & 0x80 != 0,
+                }
+            }
             "trigger_momentum_timer_start" => {
                 if let Some(limit) = start_limit(e) {
                     map.stats.speed_limits += 1;
@@ -504,6 +511,40 @@ fn compile_outputs(
                     map.stats.unsupported_outputs += 1;
                 }
                 continue;
+            }
+        } else if raw.input.eq_ignore_ascii_case("ModifySpeed") {
+            use crate::buttons;
+            let Ok(scale) = raw.parameter.trim().parse::<f32>() else {
+                map.stats.malformed_outputs += 1;
+                continue;
+            };
+            if !(0.0..=16.).contains(&scale) {
+                map.stats.malformed_outputs += 1;
+                continue;
+            }
+            let targets = index.lookup(raw.target);
+            ensure!(targets.len() <= 4096, "excessive I/O fan-out");
+            for &target in targets {
+                let Some(e) = index
+                    .entities
+                    .get(target)
+                    .filter(|e| e.class() == "player_speedmod")
+                else {
+                    continue;
+                };
+                let mut mask = 0;
+                for (flag, button) in [
+                    (4, buttons::JUMP),
+                    (8, buttons::DUCK),
+                    (16, buttons::USE),
+                    (32, buttons::SPEED),
+                ] {
+                    if e.flags() & flag != 0 {
+                        mask |= button;
+                    }
+                }
+                map.outputs.push(output(Op::Speed { scale, mask }));
+                map.stats.speed_modifiers += 1;
             }
         } else {
             let action = match raw.input.to_ascii_lowercase().as_str() {

@@ -144,6 +144,8 @@ pub struct MapStats {
     pub pushes: usize,
     pub autohop_zones: usize,
     pub speed_limits: usize,
+    pub speed_modifiers: usize,
+    pub movement_zones: usize,
     pub fragile_panes: usize,
     pub filters: usize,
     pub unsupported_triggers: usize,
@@ -162,6 +164,7 @@ enum Op {
     Identity { class: bool, value: Id },
     Impulse(Vec3),
     Gravity(f32),
+    Speed { scale: f32, mask: u32 },
     Move(Vec3),
     Switch(Id, Option<bool>),
     Relay(Id),
@@ -204,6 +207,7 @@ enum Kind {
     AutoHop(f32),
     StartLimit { wait: f32, limit: f32 },
     Pane,
+    Movement { duck: bool, manual: bool },
     Teleport(Id),
     Push { velocity: Vec3, once: bool },
     Gravity(f32),
@@ -259,6 +263,8 @@ pub struct MapState {
     class: Id,
     /// Unflagged AddOutput base velocity becomes momentum on the next step.
     impulse: Vec3,
+    speed_scale: f32,
+    suppressed: u32,
     contacts: ArrayVec<Id, 32>,
     pending: ArrayVec<Pending, 256>,
     cooldowns: ArrayVec<(Id, u32), 64>,
@@ -276,6 +282,8 @@ impl Default for MapState {
             name: 0,
             class: PLAYER,
             impulse: Vec3::ZERO,
+            speed_scale: 1.,
+            suppressed: 0,
             contacts: ArrayVec::new(),
             pending: ArrayVec::new(),
             cooldowns: ArrayVec::new(),
@@ -289,6 +297,12 @@ impl Default for MapState {
 }
 
 impl MapState {
+    pub fn speed_scale(&self) -> f32 {
+        self.speed_scale
+    }
+    pub fn suppressed(&self) -> u32 {
+        self.suppressed
+    }
     pub fn time(&self) -> u32 {
         self.clock
     }

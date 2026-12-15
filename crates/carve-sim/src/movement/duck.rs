@@ -33,6 +33,9 @@ impl<W: TraceWorld> Movement<'_, W> {
                 }
             }
         } else if self.p.ducked || self.p.ducking {
+            if !(self.allow_auto || air || self.p.ducking) {
+                return;
+            }
             if previous {
                 self.p.duck_ms = if self.p.ducked {
                     1000.

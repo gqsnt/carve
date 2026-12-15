@@ -2,7 +2,7 @@ use super::*;
 use carve_sim::{Body, TickRate, buttons};
 
 pub const MAX_PACKET: usize = 1200;
-const MAGIC: [u8; 4] = *b"CRV\x04";
+const MAGIC: [u8; 4] = *b"CRV\x05";
 // A response to an unconnected endpoint never exceeds the request.
 const REQUEST: usize = 352;
 pub type Packet = ArrayVec<u8, MAX_PACKET>;

@@ -75,6 +75,16 @@ struct Movement<'a, W> {
     right: Vec3,
     out: MoveResult,
     response: SlideRule,
+    allow_auto: bool,
+}
+
+impl SlideRule {
+    fn for_profile(cfg: &Physics) -> Self {
+        match cfg.body {
+            crate::Body::Standard => Self::Shared,
+            crate::Body::Css => Self::Css,
+        }
+    }
 }
 
 /// One command on one fixed tick. The server and the client predictor call
@@ -85,11 +95,7 @@ pub fn move_player<W: TraceWorld>(
     p: &mut Player,
     cmd: UserCmd,
 ) -> MoveResult {
-    let response = match cfg.body {
-        crate::Body::Standard => SlideRule::Shared,
-        crate::Body::Css => SlideRule::Css,
-    };
-    move_with_slide_rule(world, cfg, p, cmd, response)
+    move_in_zone(world, cfg, p, cmd, 1., true)
 }
 
 /// Test the same movement with an explicit slide response. Gameplay and
@@ -98,7 +104,40 @@ pub fn move_with_slide_rule<W: TraceWorld>(
     world: &W,
     cfg: &Physics,
     p: &mut Player,
+    cmd: UserCmd,
+    response: SlideRule,
+) -> MoveResult {
+    integrate(world, cfg, p, cmd, 1., true, response)
+}
+
+/// Map time is fixed. A player_speedmod changes only the frame time
+/// passed to ProcessMovement, never the game or entity I/O clock.
+pub(crate) fn move_in_zone<W: TraceWorld>(
+    world: &W,
+    cfg: &Physics,
+    p: &mut Player,
+    cmd: UserCmd,
+    scale: f32,
+    allow_auto: bool,
+) -> MoveResult {
+    integrate(
+        world,
+        cfg,
+        p,
+        cmd,
+        scale,
+        allow_auto,
+        SlideRule::for_profile(cfg),
+    )
+}
+
+fn integrate<W: TraceWorld>(
+    world: &W,
+    cfg: &Physics,
+    p: &mut Player,
     mut cmd: UserCmd,
+    scale: f32,
+    allow_auto: bool,
     response: SlideRule,
 ) -> MoveResult {
     if !cmd.valid() {
@@ -142,11 +181,12 @@ pub fn move_with_slide_rule<W: TraceWorld>(
         p,
         cmd,
         speed,
-        dt: cfg.rate.dt(),
+        dt: cfg.rate.dt() * scale,
         forward,
         right,
         out: MoveResult::default(),
         response,
+        allow_auto,
     };
     m.p.duck_ms = (m.p.duck_ms - 1000. * m.dt).max(0.);
     if m.p.mode != MoveMode::Walk {

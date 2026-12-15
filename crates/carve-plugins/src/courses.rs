@@ -200,7 +200,11 @@ impl Courses {
                 .filter(|&&i| zones[i].kind == ZoneKind::Stage)
                 .count() as u16;
             let complete = start.is_some() && zones.iter().any(|z| z.kind == ZoneKind::Finish);
-            let fingerprint = rules(cfg, supplement, &zones);
+            let mut fingerprint = rules(cfg, supplement, &zones);
+            if map.stats.speed_modifiers != 0 || map.stats.movement_zones != 0 {
+                // Older runs on these maps ignored time scaling and key restrictions.
+                fingerprint ^= u64::from_le_bytes(*b"movezone");
+            }
             tracks.push(Course {
                 track,
                 name: None,

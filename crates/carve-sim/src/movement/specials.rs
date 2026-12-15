@@ -62,7 +62,12 @@ impl<W: TraceWorld> Movement<'_, W> {
         let end = self.p.position + self.p.velocity * self.dt;
         let hit = self.trace(self.p.position, end);
         if hit.fraction == 1. {
-            let down = self.trace(end + Vec3::Z * (self.cfg.step_size + 1.), end);
+            let lift = if self.allow_auto {
+                self.cfg.step_size + 1.
+            } else {
+                0.
+            };
+            let down = self.trace(end + Vec3::Z * lift, end);
             if down.start_solid || down.all_solid {
                 self.slide(None);
             } else {

@@ -518,3 +518,104 @@ fn use_opens_only_reachable_fragile_panes_and_is_per_runner() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn no_jump_and_speed_are_private_restorable_and_leave_the_clock_alone() -> Result<()> {
+    for value in [0.999999, 0.5, 3.] {
+        let map = test_map(
+            &format!(
+                r#"
+            {{"classname" "worldspawn"}}
+            {{"classname" "trigger_multiple" "spawnflags" "4097"
+              "OnStartTouch" "nojump,modifyspeed,{value},0,-1"
+              "OnStartTouch" "!activator,AddOutput,targetname test,0.02,-1"
+              "OnEndTouch" "nojump,modifyspeed,1,0,-1"}}
+            {{"classname" "player_speedmod" "spawnflags" "4" "targetname" "nojump"}}
+            {{"classname" "trigger_multiple" "targetname" "nojump"}}
+        "#
+            ),
+            &[(0, SOLID, slab(-10., 0.)), (1, TRIGGER, slab(0., 2.))],
+        )?;
+        assert_eq!(map.stats.speed_modifiers, 2);
+        let mut io = MapState::default();
+        let mut p = runner();
+        let cfg = Physics::BHOP;
+        let cmd = UserCmd {
+            buttons: buttons::JUMP | buttons::FORWARD,
+            forward: 400.,
+            ..UserCmd::default()
+        };
+        map.step(&cfg, &mut p, &mut io, UserCmd::default());
+        assert_eq!(io.speed_scale(), value);
+        assert_eq!(io.suppressed(), buttons::JUMP);
+        let mut blob = vec![];
+        io.write_checkpoint(&mut blob)?;
+        let mut replay = map
+            .read_checkpoint(&mut &blob[..])
+            .ok_or_else(|| anyhow::anyhow!("lost speed state"))?;
+        let mut q = p;
+        assert!(
+            map.step(&cfg, &mut runner(), &mut MapState::default(), cmd)
+                .movement
+                .jumped
+        );
+        let result = map.step(&cfg, &mut p, &mut io, cmd);
+        assert!(!result.movement.jumped);
+        assert_eq!(result, map.step(&cfg, &mut q, &mut replay, cmd));
+        assert_eq!(p, q);
+        assert_eq!(p.velocity.x, 5. * (0.01 * value) * 260.);
+        assert_ne!(io.targetname(&map), "test");
+        map.step(&cfg, &mut p, &mut io, cmd);
+        assert_eq!(io.targetname(&map), "test");
+        // EndTouch restores both the movement rate and the button mask.
+        p.position.x = 150.;
+        map.step(&cfg, &mut p, &mut io, UserCmd::default());
+        assert_eq!(io.speed_scale(), 1.);
+        assert_eq!(io.suppressed(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn movement_triggers_force_crouch_and_can_disable_step_up() -> Result<()> {
+    let make = |flags| {
+        test_map(
+            &format!(
+                r#"
+        {{"classname" "worldspawn"}}
+        {{"classname" "trigger_playermovement" "spawnflags" "{flags}"}}
+    "#
+            ),
+            &[
+                (0, SOLID, slab(-10., 0.)),
+                (1, TRIGGER, slab(0., 2.)),
+                (
+                    0,
+                    SOLID,
+                    Bounds::new(Vec3::new(17., -30., -10.), Vec3::new(30., 30., 12.)),
+                ),
+            ],
+        )
+    };
+    for flags in [1, 129, 2177] {
+        let map = make(flags)?;
+        let cfg = Physics::BHOP;
+        let mut io = MapState::default();
+        let mut p = runner();
+        for _ in 0..50 {
+            map.step(&cfg, &mut p, &mut io, UserCmd::default());
+        }
+        assert_eq!(p.ducked, flags == 2177);
+        p.velocity.x = 250.;
+        let result = map.step(&cfg, &mut p, &mut io, UserCmd::default());
+        assert_eq!(result.movement.step_height > 11., flags == 1);
+        assert_eq!(p.position.z > 11., flags == 1);
+        p.position.x = -150.;
+        p.velocity = Vec3::ZERO;
+        for _ in 0..40 {
+            map.step(&cfg, &mut p, &mut io, UserCmd::default());
+        }
+        assert!(!p.ducked);
+    }
+    Ok(())
+}
