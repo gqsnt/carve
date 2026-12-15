@@ -154,12 +154,9 @@ fn bounded_rules_and_presets() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn connected_runners_receive_finishes_and_active_board_splits() -> Result<()> {
-    use carve_db::{Sqlite, Storage, Zone, ZoneKind};
-    use carve_sim::{Bounds, Physics, Vec3, game::Pose};
-    let arena = common::arena()?;
-    let mut db = Sqlite::memory()?;
+fn add_course(db: &mut carve_db::Sqlite) -> Result<()> {
+    use carve_db::{Storage, Zone, ZoneKind};
+    use carve_sim::{Bounds, Vec3, game::Pose};
     let map = db.map("test", 42)?;
     let zone = |x, kind| {
         let start = kind == ZoneKind::Start;
@@ -184,6 +181,16 @@ fn connected_runners_receive_finishes_and_active_board_splits() -> Result<()> {
             zone(380., ZoneKind::Finish),
         ],
     )?;
+    Ok(())
+}
+
+#[test]
+fn connected_runners_receive_finishes_and_active_board_splits() -> Result<()> {
+    use carve_db::Sqlite;
+    use carve_sim::Physics;
+    let arena = common::arena()?;
+    let mut db = Sqlite::memory()?;
+    add_course(&mut db)?;
     let mut s = carve_server::Server::new(arena, Physics::BHOP, Box::new(db))?;
     s.set_capacity(2)?;
     let a = s.join("Ace", false)?;
@@ -349,5 +356,94 @@ fn full_run_updates_both_section_boards_for_current_runners() -> Result<()> {
         .context("checkpoint")?;
     assert_eq!(cp.world.context("active stage WR")?.millis, 0);
     assert!(cp.personal.is_none());
+    Ok(())
+}
+
+#[test]
+fn committed_world_records_survive_restart_disconnect_and_shutdown() -> Result<()> {
+    use carve_db::{Sqlite, Storage};
+    use carve_sim::Physics;
+    use std::{fs, path::Path, time::SystemTime};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
+    fs::create_dir_all(&root)?;
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_nanos();
+    for mode in ["online", "restart", "leave", "drop"] {
+        let path = root.join(format!("finish-{}-{now}-{mode}.sqlite", std::process::id()));
+        let mut db = Sqlite::open(&path)?;
+        add_course(&mut db)?;
+        let mut s = carve_server::Server::new(common::arena()?, Physics::BHOP, Box::new(db))?;
+        let runner = s.join("Ace", false)?;
+        let watcher = s.join("Bee", false)?;
+        let board = s.session(runner).context("runner")?.runner.board();
+        let mut next = 1;
+        loop {
+            let mut batch = [None; PLAYERS];
+            batch[runner] = Some(TickInput {
+                tick: next,
+                input: Input {
+                    view_epoch: s.view(runner, 0).context("runner")?.view_epoch,
+                    cmd: UserCmd {
+                        forward: 400.,
+                        ..UserCmd::default()
+                    },
+                },
+                line: None,
+                missing: false,
+            });
+            assert_eq!(s.tick(&batch).errors, 0);
+            if s.view(runner, 0).context("runner")?.hud.phase == Phase::Finished {
+                break;
+            }
+            next += 1;
+            assert!(next < 250);
+        }
+        let at = s.view(runner, 0).context("runner")?.hud;
+        // The commit runs separately. The finish event cannot announce a
+        // new record to anyone until the server actually sees a receipt.
+        assert_eq!((at.pr_ns, at.wr_ns), (None, None));
+        assert_eq!(s.view(watcher, 0).context("watcher")?.hud.wr_ns, None);
+        if mode == "restart" {
+            s.command(runner, "!r")?;
+        }
+        if mode == "leave" {
+            s.leave(runner);
+        }
+        if mode != "drop" {
+            s.flush_records()?;
+            assert_eq!(
+                s.view(watcher, 0).context("watcher")?.hud.wr_ns,
+                Some(at.elapsed_ns)
+            );
+            if mode != "leave" {
+                let after = s.view(runner, 0).context("runner")?.hud;
+                assert_eq!(after.pr_ns, Some(at.elapsed_ns));
+                if mode == "restart" {
+                    assert_eq!(
+                        (after.phase, after.elapsed_ns, after.comparison),
+                        (Phase::Ready, 0, None)
+                    );
+                } else {
+                    assert_eq!(after.phase, Phase::Finished);
+                    assert!(matches!(
+                        after.comparison.map(|c| c.gate),
+                        Some(carve_sim::game::Gate::Finish)
+                    ));
+                    assert!(
+                        s.view(watcher, 0)
+                            .and_then(|v| v.notice)
+                            .is_some_and(|v| v.text.contains("New WR"))
+                    );
+                }
+            }
+        }
+        drop(s);
+        let db = Sqlite::open(path)?;
+        let record = db.best(board, None)?.context("WR not committed")?;
+        assert_eq!(record.run.elapsed_ns, at.elapsed_ns);
+        assert_eq!(db.splits(record.id)?.len(), 1);
+        assert!(carve_plugins::ghost::Ghost::open(db.replay(record.id)?).is_ok());
+    }
     Ok(())
 }

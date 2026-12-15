@@ -106,6 +106,7 @@ fn speed(player: &Player) -> u32 {
 }
 
 struct Capture {
+    pending: Option<u64>,
     data: Option<Recorder>,
     start: Stamp,
 }
@@ -113,12 +114,14 @@ struct Capture {
 impl Capture {
     fn new(cfg: Physics, record: bool) -> Self {
         Self {
+            pending: None,
             data: record.then(|| Recorder::new(cfg.rate)),
             start: Stamp::default(),
         }
     }
     fn begin(&mut self, t: &Trial<'_>, now: Stamp, f: Frame) -> Result<()> {
         self.start = now;
+        self.pending = None;
         if let Some(data) = &mut self.data {
             data.reset(t.cfg.rate);
             ensure!(t.capture(data, f), "invalid ghost start");
@@ -172,9 +175,19 @@ impl Capture {
         db: &mut dyn Storage,
         events: &mut Events,
         run: Run,
+        main: bool,
         splits: &[Split],
     ) -> Result<()> {
         if run.elapsed_ns == 0 {
+            return Ok(());
+        }
+        if let Some(writer) = &mut events.writer {
+            let replay = self
+                .data
+                .as_mut()
+                .map(|d| d.take().context("incomplete replay"))
+                .transpose()?;
+            self.pending = Some(writer.stage(run, main, splits, replay)?);
             return Ok(());
         }
         let frames = self
@@ -548,7 +561,8 @@ impl Attempt {
             return Ok(());
         }
         self.phase = Phase::Finished;
-        self.capture.submit(db, events, run, &self.splits)
+        self.capture
+            .submit(db, events, run, stage == t.board.stage, &self.splits)
     }
 
     fn append(&mut self, t: &Trial<'_>) -> Result<()> {
@@ -563,6 +577,10 @@ impl Attempt {
 }
 
 impl Timer {
+    pub(super) fn just_finished(&self, id: u64) -> bool {
+        self.main.phase == Phase::Finished && self.main.capture.pending == Some(id)
+    }
+
     pub fn new(cfg: Physics, record: bool) -> Self {
         Self {
             main: Attempt::new(cfg, record),

@@ -157,9 +157,25 @@ pub struct Ranking {
     pub total: usize,
 }
 
+/// Owned contents of a completed attempt for a separate database writer.
+pub struct Submission {
+    pub run: Run,
+    pub splits: std::sync::Arc<[Split]>,
+    pub replay: Option<Vec<u8>>,
+}
+
+/// A batch is one transaction. Return outcomes in submission order, only
+/// after commit. This interface is also used to test slow and failed stores.
+pub trait BatchWriter: Send {
+    fn commit(&mut self, batch: &[Submission]) -> Result<Vec<Outcome>>;
+}
+
 /// New records, their splits and optional ghost frames must commit atomically.
-/// Storage is deliberately synchronous at command and run boundaries.
+/// In-memory implementations can use synchronous submissions exclusively.
 pub trait Storage: Send {
+    fn writer(&self) -> Result<Option<Box<dyn BatchWriter>>> {
+        Ok(None)
+    }
     fn player(&mut self, name: &str) -> Result<PlayerId>;
     fn map(&mut self, name: &str, revision: u32) -> Result<MapId>;
     fn catalog(&mut self, names: &[String]) -> Result<()>;

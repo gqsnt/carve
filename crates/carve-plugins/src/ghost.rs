@@ -308,6 +308,14 @@ impl Recorder {
         true
     }
 
+    /// Move the sealed buffer into a database job. Only the next run
+    /// writes the replacement's pages. No replay-sized copy on a save.
+    pub(super) fn take(&mut self) -> Option<Vec<u8>> {
+        self.seal()?;
+        let next = Vec::with_capacity(self.data.capacity());
+        Some(std::mem::replace(&mut self.data, next))
+    }
+
     pub fn seal(&mut self) -> Option<&[u8]> {
         if self.count == 0 || self.failed {
             return None;

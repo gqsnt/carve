@@ -40,7 +40,7 @@ impl Runner {
 /// A section may finish and get rearmed within a single movement.
 pub struct WorldRecord {
     pub run: Run,
-    splits: Option<Arc<[Split]>>,
+    pub(super) splits: Option<Arc<[Split]>>,
 }
 
 impl WorldRecord {
@@ -51,13 +51,21 @@ impl WorldRecord {
         }
     }
 
+    pub(super) fn apply_personal(&self, runner: &mut Runner) {
+        if runner.board == self.run.board
+            && runner.id == self.run.player
+            && runner.pr_ns.is_none_or(|t| t >= self.run.elapsed_ns)
+        {
+            runner.pr_ns = Some(self.run.elapsed_ns);
+            runner.lines.personal.clone_from(&self.splits);
+        }
+    }
+
     pub fn apply(&self, runner: &mut Runner) {
-        if runner.board == self.run.board {
+        if runner.board == self.run.board && runner.wr_ns.is_none_or(|t| t >= self.run.elapsed_ns) {
             runner.wr_ns = Some(self.run.elapsed_ns);
             runner.lines.world.clone_from(&self.splits);
-            if runner.id == self.run.player {
-                runner.lines.personal.clone_from(&self.splits);
-            }
+            self.apply_personal(runner);
         }
     }
 }
@@ -109,6 +117,16 @@ pub(super) fn compare(split: Split, lines: &Lines) -> Comparison {
         speed,
         personal: against(&lines.personal),
         world: against(&lines.world),
+    }
+}
+
+pub(super) fn status(outcome: Outcome) -> &'static str {
+    if outcome.world_record {
+        "New WR"
+    } else if outcome.saved.is_some() {
+        "New PR"
+    } else {
+        "Finish"
     }
 }
 
@@ -287,13 +305,7 @@ impl Plugin for PersonalBests {
                 ));
             }
             Event::Complete(run, result) => {
-                let status = if result.world_record {
-                    "New WR"
-                } else if result.saved.is_some() {
-                    "New PR"
-                } else {
-                    "Finish"
-                };
+                let status = status(result);
                 if run.board == r.board {
                     finish(r, run, result);
                     let mut course = ArrayString::<24>::new();

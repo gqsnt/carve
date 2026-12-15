@@ -215,6 +215,8 @@ fn settle(
             }
             play.actors.sample(&play.game);
         }
+        play.game.flush_local()?;
+        play.ui.update(&play.game, Duration::ZERO);
         return Ok(play);
     }
 }

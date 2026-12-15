@@ -6,6 +6,7 @@ use std::{path::Path, time::Duration};
 
 pub struct Sqlite {
     db: Connection,
+    path: Option<std::path::PathBuf>,
 }
 
 fn name_ok(s: &str, max: usize) -> bool {
@@ -30,15 +31,15 @@ impl Sqlite {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::init(
             Connection::open(path.as_ref()).with_context(|| path.as_ref().display().to_string())?,
-            true,
+            Some(path.as_ref().to_owned()),
         )
     }
 
     pub fn memory() -> Result<Self> {
-        Self::init(Connection::open_in_memory()?, false)
+        Self::init(Connection::open_in_memory()?, None)
     }
 
-    fn init(mut db: Connection, file: bool) -> Result<Self> {
+    fn init(mut db: Connection, path: Option<std::path::PathBuf>) -> Result<Self> {
         db.busy_timeout(Duration::from_millis(500))?;
         db.set_limit(Limit::SQLITE_LIMIT_LENGTH, (MAX_REPLAY + 65536) as i32)?;
         db.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
@@ -73,7 +74,7 @@ impl Sqlite {
             }
             tx.commit()?;
         }
-        if file {
+        if path.is_some() {
             let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
             ensure!(
                 mode.eq_ignore_ascii_case("wal"),
@@ -81,7 +82,7 @@ impl Sqlite {
             );
             db.execute_batch("PRAGMA synchronous=FULL;")?;
         }
-        Ok(Self { db })
+        Ok(Self { db, path })
     }
 
     pub fn journal_mode(&self) -> Result<String> {
@@ -138,12 +139,99 @@ fn read_record(r: &Row, b: Board) -> Result<Record> {
     })
 }
 
+impl BatchWriter for Sqlite {
+    fn commit(&mut self, batch: &[Submission]) -> Result<Vec<Outcome>> {
+        ensure!(!batch.is_empty(), "empty record batch");
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut results = Vec::with_capacity(batch.len());
+        for v in batch {
+            results.push(insert(&tx, v.run, &v.splits, v.replay.as_deref())?);
+        }
+        tx.commit()?;
+        Ok(results)
+    }
+}
+
+fn insert(tx: &Connection, run: Run, splits: &[Split], replay: Option<&[u8]>) -> Result<Outcome> {
+    run.validate()?;
+    ensure!(
+        replay.is_none_or(|v| !v.is_empty() && v.len() <= MAX_REPLAY),
+        "invalid replay length"
+    );
+    ensure!(splits.len() <= MAX_ZONES, "too many splits");
+    let b = run.board;
+    let old = best(tx, b, Some(run.player))?;
+    let world = best(tx, b, None)?;
+    let mut outcome = Outcome {
+        saved: None,
+        previous_personal_ns: old.as_ref().map(|r| r.run.elapsed_ns),
+        previous_world_ns: world.as_ref().map(|r| r.run.elapsed_ns),
+        previous_personal_speed: old.as_ref().and_then(|r| r.run.finish_speed),
+        previous_world_speed: world.as_ref().and_then(|r| r.run.finish_speed),
+        world_record: false,
+    };
+    if let Some(record) = old {
+        if run.elapsed_ns >= record.run.elapsed_ns {
+            return Ok(outcome);
+        }
+        tx.execute("DELETE FROM records WHERE id=?", [record.id.0])?;
+    }
+    tx.execute("INSERT INTO records(map,rules,track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync,finish_speed)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",params![b.map.0,b.rules as i64,b.track,b.stage,b.style as u8,
+            run.player.0,run.rate.interval().as_nanos() as i64, run.ticks, i64::try_from(run.elapsed_ns)?,run.jumps,run.strafes,run.sync,run.finish_speed])?;
+    let id = tx.last_insert_rowid();
+    if let Some(frames) = replay {
+        tx.execute(
+            "INSERT INTO ghosts(record,frames) VALUES (?,?)",
+            params![id, frames],
+        )?;
+    }
+    if !splits.is_empty() {
+        let mut add = tx.prepare("INSERT INTO splits(record,ordinal,kind,number,tick,elapsed_ns,speed) VALUES (?,?,?,?,?,?,?)")?;
+        let mut last = (0, 0);
+        for (i, s) in splits.iter().enumerate() {
+            ensure!(
+                s.tick >= last.0
+                    && s.tick <= run.ticks
+                    && s.elapsed_ns >= last.1
+                    && s.elapsed_ns <= run.elapsed_ns,
+                "unordered splits"
+            );
+            add.execute(params![
+                id,
+                i as u32,
+                s.kind as u8,
+                s.number,
+                s.tick,
+                i64::try_from(s.elapsed_ns)?,
+                s.speed
+            ])?;
+            last = (s.tick, s.elapsed_ns);
+        }
+    }
+    outcome.saved = Some(RecordId(id));
+    outcome.world_record = outcome
+        .previous_world_ns
+        .is_none_or(|ns| run.elapsed_ns < ns);
+    Ok(outcome)
+}
+
 impl Storage for Sqlite {
     fn player(&mut self, name: &str) -> Result<PlayerId> {
         ensure!(
             name_ok(name, 48),
             "player name must contain 1 to 48 printable bytes"
         );
+        // A returning player can join while the writer is committing records.
+        if let Some(id) = self
+            .db
+            .query_row("SELECT id FROM players WHERE name=?1", [name], |r| r.get(0))
+            .optional()?
+        {
+            return Ok(PlayerId(id));
+        }
         self.db.execute(
             "INSERT INTO players(name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
             [name],
@@ -283,73 +371,20 @@ impl Storage for Sqlite {
         Ok(())
     }
 
+    fn writer(&self) -> Result<Option<Box<dyn BatchWriter>>> {
+        let Some(path) = &self.path else {
+            return Ok(None);
+        };
+        Ok(Some(Box::new(Self::open(path)?)))
+    }
+
     fn submit(&mut self, run: Run, splits: &[Split], replay: Option<&[u8]>) -> Result<Outcome> {
-        run.validate()?;
-        ensure!(
-            replay.is_none_or(|v| !v.is_empty() && v.len() <= MAX_REPLAY),
-            "invalid replay length"
-        );
-        ensure!(splits.len() <= MAX_ZONES, "too many splits");
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let b = run.board;
-        let old = best(&tx, b, Some(run.player))?;
-        let world = best(&tx, b, None)?;
-        let mut outcome = Outcome {
-            saved: None,
-            previous_personal_ns: old.as_ref().map(|r| r.run.elapsed_ns),
-            previous_world_ns: world.as_ref().map(|r| r.run.elapsed_ns),
-            previous_personal_speed: old.as_ref().and_then(|r| r.run.finish_speed),
-            previous_world_speed: world.as_ref().and_then(|r| r.run.finish_speed),
-            world_record: false,
-        };
-        if let Some(record) = old {
-            if run.elapsed_ns >= record.run.elapsed_ns {
-                tx.commit()?;
-                return Ok(outcome);
-            }
-            tx.execute("DELETE FROM records WHERE id=?", [record.id.0])?;
-        }
-        tx.execute("INSERT INTO records(map,rules,track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync,finish_speed)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",params![b.map.0,b.rules as i64,b.track,b.stage,b.style as u8,
-            run.player.0,run.rate.interval().as_nanos() as i64, run.ticks, i64::try_from(run.elapsed_ns)?,run.jumps,run.strafes,run.sync,run.finish_speed])?;
-        let id = tx.last_insert_rowid();
-        if let Some(frames) = replay {
-            tx.execute(
-                "INSERT INTO ghosts(record,frames) VALUES (?,?)",
-                params![id, frames],
-            )?;
-        }
-        if !splits.is_empty() {
-            let mut add = tx.prepare("INSERT INTO splits(record,ordinal,kind,number,tick,elapsed_ns,speed) VALUES (?,?,?,?,?,?,?)")?;
-            let mut last = (0, 0);
-            for (i, s) in splits.iter().enumerate() {
-                ensure!(
-                    s.tick >= last.0
-                        && s.tick <= run.ticks
-                        && s.elapsed_ns >= last.1
-                        && s.elapsed_ns <= run.elapsed_ns,
-                    "unordered splits"
-                );
-                add.execute(params![
-                    id,
-                    i as u32,
-                    s.kind as u8,
-                    s.number,
-                    s.tick,
-                    i64::try_from(s.elapsed_ns)?,
-                    s.speed
-                ])?;
-                last = (s.tick, s.elapsed_ns);
-            }
-        }
+        let result = insert(&tx, run, splits, replay)?;
         tx.commit()?;
-        outcome.saved = Some(RecordId(id));
-        outcome.world_record = outcome
-            .previous_world_ns
-            .is_none_or(|ns| run.elapsed_ns < ns);
-        Ok(outcome)
+        Ok(result)
     }
 
     fn best(&self, b: Board, player: Option<PlayerId>) -> Result<Option<Record>> {
@@ -459,6 +494,30 @@ mod tests {
             style: Style::Normal,
             rules: u64::MAX,
         }
+    }
+
+    #[test]
+    fn one_transaction_orders_a_tie_and_rolls_back_every_record_on_failure() -> Result<()> {
+        let mut db = Sqlite::memory()?;
+        assert!(db.writer()?.is_none());
+        let b = board(db.map("course", 1)?);
+        let a = db.player("a")?;
+        let z = db.player("z")?;
+        let make = |player| Submission {
+            run: test_run(b, player, 130),
+            splits: vec![].into(),
+            replay: Some(vec![9]),
+        };
+        let mut later = make(z);
+        later.replay = Some(Vec::new());
+        assert!(db.commit(&[make(a), later]).is_err());
+        assert!(db.best(b, None)?.is_none());
+        let saved = db.commit(&[make(a), make(z)])?;
+        assert!(saved[0].world_record && !saved[1].world_record);
+        assert!(saved[1].saved.is_some());
+        assert_eq!(saved[1].previous_world_ns, Some(1_300_000_000));
+        assert_eq!(db.best(b, None)?.context("WR")?.run.player, a);
+        Ok(())
     }
 
     #[test]
@@ -587,7 +646,7 @@ mod tests {
              INSERT INTO ghosts VALUES(1,x'61736369');
              INSERT INTO splits VALUES(1,0,3,1,42,420000000);",
         )?;
-        let mut db = Sqlite::init(c, false)?;
+        let mut db = Sqlite::init(c, None)?;
         let b = board(MapId(1));
         let zones = db.zones(MapId(1))?;
         assert_eq!(zones.len(), 1);
@@ -612,7 +671,7 @@ mod tests {
         let id = next.saved.context("PR")?;
         assert!(db.replay(id).is_err());
         assert_eq!(db.best(b, None)?.context("new")?.run, run);
-        let reopened = Sqlite::init(db.db, false)?;
+        let reopened = Sqlite::init(db.db, None)?;
         assert_eq!(
             reopened.best(b, None)?.context("migration repeated")?.id,
             id
@@ -700,7 +759,7 @@ mod tests {
         );
         assert_eq!(db.zones(m)?, [z, end]);
         db.db.execute_batch("PRAGMA user_version=9;")?;
-        assert!(Sqlite::init(db.db, false).is_err());
+        assert!(Sqlite::init(db.db, None).is_err());
         Ok(())
     }
 }

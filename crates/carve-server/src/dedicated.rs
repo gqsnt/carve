@@ -154,6 +154,7 @@ impl Dedicated {
     /// retransmit of Level, but can never reach the new simulation.
     pub fn changelevel(&mut self, next: Server) -> Result<()> {
         let info = Self::describe(&next, self.info.name)?;
+        self.server.flush_records()?;
         let now = Instant::now();
         self.retired.retain(|v| now < v.until);
         for slot in &mut self.peers {
@@ -565,7 +566,7 @@ impl Dedicated {
         loop {
             let now = Instant::now();
             if end.is_some_and(|e| now >= e) {
-                return Ok(());
+                return self.server.flush_records();
             }
             if let Some(rx) = &console {
                 match rx.try_recv() {
@@ -575,7 +576,7 @@ impl Dedicated {
                             line.split_once(char::is_whitespace).unwrap_or((line, ""));
                         let args = args.trim();
                         match cmd {
-                            "quit" | "exit" => return Ok(()),
+                            "quit" | "exit" => return self.server.flush_records(),
                             "status" => {
                                 let v = self.info();
                                 println!(
@@ -642,6 +643,11 @@ impl Dedicated {
             }
             let step = self.server.host.physics().rate.interval();
             if self.server.online() == 0 {
+                // A disconnect can leave a final record in flight. Resolve
+                // that before sleeping indefinitely on the UDP socket.
+                if let Err(e) = self.server.flush_records() {
+                    eprintln!("Record save failed  {e:#}");
+                }
                 let deadline = end
                     .into_iter()
                     .chain(pending.as_ref().map(|(at, _)| *at))

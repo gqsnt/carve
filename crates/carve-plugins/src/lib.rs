@@ -10,6 +10,8 @@ pub use setup::{Announcement, Features, Setup};
 mod records;
 mod replays;
 mod timer;
+mod writer;
+pub use writer::Receipt;
 
 use anyhow::{Context, Result, bail, ensure};
 use arrayvec::{ArrayString, ArrayVec};
@@ -48,6 +50,7 @@ pub enum Event {
 
 #[derive(Default)]
 pub struct Events {
+    writer: Option<writer::Writer>,
     pending: ArrayVec<Event, 48>,
     worlds: ArrayVec<WorldRecord, 48>,
 }

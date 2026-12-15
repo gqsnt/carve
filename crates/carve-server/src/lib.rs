@@ -68,7 +68,7 @@ impl Server {
         setup: Setup,
     ) -> Result<Self> {
         let id = arena.identity;
-        let host = Host::configured(
+        let mut host = Host::configured(
             &arena.map,
             physics,
             db,
@@ -77,6 +77,7 @@ impl Server {
             id.supplement,
             setup,
         )?;
+        host.start_writer()?;
         Ok(Self {
             arena,
             host,
@@ -227,10 +228,45 @@ impl Server {
         Ok(())
     }
 
+    fn receipts(&mut self, wait: bool) -> u32 {
+        let mut errors = 0;
+        while let Some(receipt) = self.host.next_receipt(wait) {
+            if let Some(s) = self
+                .slots
+                .iter_mut()
+                .flatten()
+                .find(|s| s.runner.id == receipt.player())
+            {
+                if let Err(e) = self.host.confirm(&self.arena.map, &mut s.runner, &receipt) {
+                    eprintln!("Record confirmation error  {e:#}");
+                    errors += 1;
+                }
+            } else if let Some(e) = receipt.failure() {
+                eprintln!("Record save failed for disconnected runner  {e}");
+                errors += 1;
+            }
+            for s in self.slots.iter_mut().flatten() {
+                receipt.publish(&mut s.runner);
+            }
+            self.announce();
+        }
+        errors
+    }
+
+    /// Synchronous barrier for lifecycle boundaries and offline verification.
+    pub fn flush_records(&mut self) -> Result<()> {
+        self.host.dispatch_records()?;
+        ensure!(self.receipts(true) == 0, "record save failed");
+        Ok(())
+    }
+
     pub fn tick(&mut self, batch: &TickBatch) -> TickStats {
         self.clock = self.clock.wrapping_add(1);
         self.host.tick(&self.arena.map, self.clock);
-        let mut stats = TickStats::default();
+        let mut stats = TickStats {
+            errors: self.receipts(false),
+            ..TickStats::default()
+        };
         for (i, &packet) in batch.iter().enumerate() {
             let Some(input) = packet else {
                 continue;
@@ -279,6 +315,10 @@ impl Server {
                 }
             }
             self.announce();
+        }
+        if let Err(e) = self.host.dispatch_records() {
+            eprintln!("Record dispatch error  {e:#}");
+            stats.errors += 1;
         }
         stats
     }

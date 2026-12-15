@@ -118,6 +118,16 @@ impl Game {
         }
     }
 
+    /// Offline capture can advance a whole course in a few milliseconds.
+    /// Drain its final database job before reading the presentation state.
+    pub(crate) fn flush_local(&mut self) -> Result<()> {
+        if let Link::Local(l) = &mut self.link {
+            l.server.flush_records()?;
+            self.view = l.view()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn disconnect(&mut self) {
         if let Link::Remote(r) = &mut self.link {
             r.disconnect();
