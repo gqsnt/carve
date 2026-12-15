@@ -9,11 +9,11 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+anyhow.workspace = true
 carve-sim.workspace = true
 arrayvec.workspace = true
 crc32fast.workspace = true
 
 [dev-dependencies]
-anyhow.workspace = true
 allocation-counter = "0.8"
 carve-bsp.workspace = true

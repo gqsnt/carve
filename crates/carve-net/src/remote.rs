@@ -1,0 +1,220 @@
+use super::*;
+use anyhow::{Context, Result, bail, ensure};
+use carve_sim::game::{Map, Step};
+use std::{
+    hash::{BuildHasher, RandomState},
+    io::ErrorKind,
+    net::{SocketAddr, UdpSocket},
+    time::{Duration, Instant},
+};
+
+#[derive(Default, Debug, Clone, Copy)]
+pub struct NetworkStats {
+    pub inputs: u64,
+    pub received: u64,
+    pub corrections: u64,
+    pub replayed: u64,
+    pub snapshots: u64,
+    pub invalid: u64,
+    pub blocked: u64,
+}
+
+pub struct Remote {
+    socket: UdpSocket,
+    token: u64,
+    pub physics: Physics,
+    pub client: Client,
+    receiver: Receiver,
+    stats: NetworkStats,
+    peers: PeerView,
+    last_roster: Option<Instant>,
+    last_snapshot: Instant,
+}
+
+impl Remote {
+    /// Game startup only. The live connection uses nonblocking I/O.
+    pub fn connect(address: SocketAddr, name: &str, identity: Identity, map: &Map) -> Result<Self> {
+        let socket = UdpSocket::bind(if address.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        })?;
+        socket.connect(address)?;
+        socket.set_read_timeout(Some(Duration::from_millis(100)))?;
+        let nonce = RandomState::new().hash_one((address, socket.local_addr()?, Instant::now()));
+        let hello = Hello {
+            nonce,
+            identity,
+            name: Name::from(name).ok().context("name exceeds 48 bytes")?,
+        };
+        ensure!(
+            !name.is_empty() && name.trim() == name && !name.chars().any(char::is_control),
+            "invalid player name"
+        );
+        let start = Instant::now();
+        let mut token = 0;
+        let mut welcome = None;
+        let mut retry = start;
+        let mut buf = [0; MAX_PACKET + 1];
+        while start.elapsed() < Duration::from_secs(5) {
+            let now = Instant::now();
+            if now >= retry {
+                socket.send(&encode::hello(token, hello).context("invalid connection request")?)?;
+                retry = now + Duration::from_millis(150);
+            }
+            let n = match socket.recv(&mut buf) {
+                Ok(n) => n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                #[cfg(windows)]
+                Err(e) if e.raw_os_error() == Some(10040) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let Some(p) = decode(&buf[..n]) else {
+                continue;
+            };
+            match p.kind {
+                PacketKind::Reject if p.token == nonce => {
+                    if let Some(reason) = p.rejection() {
+                        bail!("server declined connection • {reason}");
+                    }
+                }
+                PacketKind::Offer if p.token != 0 && token == 0 => {
+                    let Some(offer) = p
+                        .offer()
+                        .filter(|o| o.nonce == nonce && o.identity == identity)
+                    else {
+                        continue;
+                    };
+                    token = p.token;
+                    welcome = Some((offer.physics, Receiver::new(token)));
+                    retry = now;
+                }
+                PacketKind::State | PacketKind::Fragment => {
+                    if let Some((physics, receiver)) = &mut welcome
+                        && let Some(auth) = receiver.accept(map, &p)
+                    {
+                        socket.set_read_timeout(None)?;
+                        socket.set_nonblocking(true)?;
+                        let client = Client::new(*physics, &auth);
+                        let (physics, receiver) = welcome.context("missing welcome")?;
+                        return Ok(Self {
+                            socket,
+                            token,
+                            physics,
+                            client,
+                            receiver,
+                            stats: NetworkStats::default(),
+                            peers: PeerView::default(),
+                            last_roster: None,
+                            last_snapshot: Instant::now(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        bail!("timed out connecting to {address}")
+    }
+    pub fn stats(&self) -> NetworkStats {
+        self.stats
+    }
+    pub fn peers(&self) -> [Option<Avatar>; PLAYERS] {
+        let Some(last) = self.last_roster else {
+            return [None; PLAYERS];
+        };
+        if last.elapsed() > Duration::from_millis(500) {
+            return [None; PLAYERS];
+        }
+        let period = self.physics.rate.dt() * self.physics.rate.ticks(0.05) as f32;
+        self.peers.sample(last.elapsed().as_secs_f32() / period)
+    }
+    pub fn age(&self) -> Duration {
+        self.last_snapshot.elapsed()
+    }
+    pub fn poll(&mut self, map: &Map) -> Result<Adjust> {
+        let mut buf = [0; MAX_PACKET + 1];
+        let mut total = Adjust {
+            matched: true,
+            ..Default::default()
+        };
+        for _ in 0..128 {
+            let n = match self.socket.recv(&mut buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                #[cfg(windows)]
+                Err(e) if e.raw_os_error() == Some(10040) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            self.stats.received += 1;
+            let Some(p) = decode(&buf[..n]).filter(|p| p.token == self.token) else {
+                self.stats.invalid += 1;
+                continue;
+            };
+            match p.kind {
+                PacketKind::Peers => {
+                    if let Some(peers) = p.peers()
+                        && self.peers.receive(peers)
+                    {
+                        self.last_roster = Some(Instant::now());
+                    }
+                }
+                PacketKind::State | PacketKind::Fragment => {
+                    if let Some(state) = self.receiver.accept(map, &p)
+                        && let Some(adjust) = self.client.reconcile(map, &state)
+                    {
+                        self.last_snapshot = Instant::now();
+                        self.stats.snapshots += 1;
+                        self.stats.corrections += u64::from(!adjust.matched);
+                        self.stats.replayed += adjust.replayed as u64;
+                        total.offset += adjust.offset;
+                        total.cut |= adjust.cut;
+                        total.matched &= adjust.matched;
+                        total.replayed += adjust.replayed;
+                    }
+                }
+                PacketKind::Bye => bail!("server closed the connection"),
+                _ => {}
+            }
+        }
+        ensure!(self.age() < Duration::from_secs(10), "server timed out");
+        Ok(total)
+    }
+    pub fn step(&mut self, map: &Map, cmd: UserCmd, command: Option<Text>) -> Result<Step> {
+        if let Some(line) = command {
+            ensure!(
+                self.client.queue(&line),
+                "too many commands awaiting acknowledgment"
+            );
+        }
+        let batch = self.client.predict(map, cmd);
+        let packet = encode::inputs(self.token, &batch).context("invalid movement batch")?;
+        match self.socket.send(&packet) {
+            Ok(_) => self.stats.inputs += 1,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => self.stats.blocked += 1,
+            Err(e) => return Err(e.into()),
+        }
+        Ok(self.client.last_step)
+    }
+    pub fn view(&self) -> View {
+        View {
+            player: self.client.current.player,
+            view_epoch: self.client.current.view_epoch,
+            ..self.client.authority
+        }
+    }
+}
+impl Drop for Remote {
+    fn drop(&mut self) {
+        if let Some(p) = encode::bye(self.token) {
+            let _ = self.socket.send(&p);
+        }
+    }
+}

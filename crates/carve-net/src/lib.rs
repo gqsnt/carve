@@ -2,6 +2,8 @@
 //! No representation depends on endianness, padding or the Rust ABI.
 mod codec;
 mod prediction;
+mod remote;
+pub use remote::{NetworkStats, Remote};
 mod snapshot;
 
 use arrayvec::{ArrayString, ArrayVec};

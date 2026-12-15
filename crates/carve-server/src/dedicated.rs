@@ -1,0 +1,397 @@
+use super::*;
+use arrayvec::ArrayVec;
+use carve_net::{Hello, Inbox, MAX_PACKET, Offer, PacketKind, Sender, decode, encode};
+use std::{
+    hash::{BuildHasher, RandomState},
+    io::{self, ErrorKind},
+    net::{SocketAddr, UdpSocket},
+    time::{Duration, Instant},
+};
+
+const EXPIRY: Duration = Duration::from_secs(10);
+const CHALLENGE: Duration = Duration::from_secs(5);
+
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Traffic {
+    pub received: u64,
+    pub invalid: u64,
+    pub sent: u64,
+    pub bytes_sent: u64,
+    pub send_errors: u64,
+    pub snapshots: u64,
+    pub deltas: u64,
+    pub gaps: u64,
+    pub ticks: u64,
+    pub late_resets: u64,
+    pub plugin_errors: u64,
+    pub io_overflows: u64,
+    pub joined: u64,
+}
+
+struct Invite {
+    addr: SocketAddr,
+    hello: Hello,
+    token: u64,
+    issued: Instant,
+}
+
+struct Peer {
+    invite: Invite,
+    last: Instant,
+    inbox: Inbox,
+    snapshots: Sender,
+    // A small burst makes scroll binds responsive. Repeated lines can
+    // wait for a credit, while movement still advances at the normal rate.
+    refill: u32,
+    credits: u8,
+}
+
+pub struct Dedicated {
+    pub server: Server,
+    socket: UdpSocket,
+    peers: [Option<Box<Peer>>; PLAYERS],
+    pending: ArrayVec<Invite, 64>,
+    rng: RandomState,
+    serial: u64,
+    traffic: Traffic,
+    next_roster: u32,
+}
+
+fn transmit(sock: &UdpSocket, stats: &mut Traffic, addr: SocketAddr, packet: &[u8]) {
+    match sock.send_to(packet, addr) {
+        Ok(bytes) => {
+            stats.sent += 1;
+            stats.bytes_sent += bytes as u64;
+        }
+        Err(_) => stats.send_errors += 1,
+    }
+}
+
+impl Dedicated {
+    pub fn bind(server: Server, addr: SocketAddr) -> Result<Self> {
+        ensure!(server.online() == 0, "server already has local sessions");
+        let socket = UdpSocket::bind(addr)?;
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            server,
+            socket,
+            peers: Default::default(),
+            pending: ArrayVec::new(),
+            rng: RandomState::new(),
+            serial: 0,
+            traffic: Traffic::default(),
+            next_roster: 0,
+        })
+    }
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+    pub fn traffic(&self) -> Traffic {
+        self.traffic
+    }
+
+    fn reject(&mut self, addr: SocketAddr, nonce: u64, reason: &str) {
+        if let Some(packet) = encode::reject(nonce, reason) {
+            transmit(&self.socket, &mut self.traffic, addr, &packet);
+        }
+    }
+
+    fn invite(&mut self, addr: SocketAddr, hello: Hello, now: Instant) {
+        let identity = self.server.arena.identity;
+        if hello.identity.directory != identity.directory {
+            self.reject(addr, hello.nonce, "Map revision mismatch");
+            return;
+        }
+        if hello.identity.supplement != identity.supplement {
+            self.reject(
+                addr,
+                hello.nonce,
+                "Collision mismatch. Use matching --props on client and server.",
+            );
+            return;
+        }
+        self.pending
+            .retain(|p| now.saturating_duration_since(p.issued) < CHALLENGE);
+        let token = if let Some(active) = self
+            .peers
+            .iter()
+            .flatten()
+            .find(|p| p.invite.addr == addr && p.invite.hello == hello)
+        {
+            active.invite.token
+        } else if let Some(existing) = self
+            .pending
+            .iter()
+            .find(|p| p.addr == addr && p.hello == hello)
+        {
+            existing.token
+        } else {
+            self.pending.retain(|p| p.addr != addr);
+            if self.pending.is_full() || self.server.online() >= PLAYERS {
+                self.reject(addr, hello.nonce, "Server full");
+                return;
+            }
+            self.serial = self.serial.wrapping_add(1);
+            let token = self.rng.hash_one((self.serial, addr, hello.nonce)).max(1);
+            self.pending.push(Invite {
+                addr,
+                hello,
+                token,
+                issued: now,
+            });
+            token
+        };
+        let offer = Offer {
+            nonce: hello.nonce,
+            identity,
+            physics: self.server.host.physics(),
+        };
+        if let Some(packet) = encode::offer(token, offer) {
+            transmit(&self.socket, &mut self.traffic, addr, &packet);
+        }
+    }
+    fn join(&mut self, addr: SocketAddr, hello: Hello, token: u64, now: Instant) {
+        if let Some(id) = self.peer(addr, token) {
+            if self.peers[id]
+                .as_ref()
+                .is_some_and(|p| p.invite.hello == hello)
+            {
+                self.snapshot(id, true);
+            }
+            return;
+        }
+        let Some(i) = self.pending.iter().position(|v| {
+            v.addr == addr
+                && v.hello == hello
+                && v.token == token
+                && now.saturating_duration_since(v.issued) < CHALLENGE
+        }) else {
+            return;
+        };
+        let invite = self.pending.swap_remove(i);
+        if self.peers.iter().flatten().any(|p| p.invite.addr == addr) {
+            self.reject(addr, hello.nonce, "Address already playing");
+            return;
+        }
+        match self.server.join(&hello.name, false) {
+            Ok(id) => {
+                self.peers[id] = Some(Box::new(Peer {
+                    invite,
+                    last: now,
+                    inbox: Inbox::default(),
+                    snapshots: Sender::default(),
+                    refill: self.server.clock(),
+                    credits: 4,
+                }));
+                self.traffic.joined += 1;
+                self.snapshot(id, true);
+            }
+            Err(e) => {
+                eprintln!("join declined for {addr}  {e:#}");
+                self.reject(
+                    addr,
+                    hello.nonce,
+                    "Join declined. Choose a unique name or check server log.",
+                );
+            }
+        }
+    }
+    fn peer(&self, addr: SocketAddr, token: u64) -> Option<usize> {
+        self.peers.iter().position(|p| {
+            p.as_ref()
+                .is_some_and(|p| p.invite.token == token && p.invite.addr == addr)
+        })
+    }
+
+    fn leave(&mut self, id: usize) {
+        self.peers[id] = None;
+        self.server.leave(id);
+    }
+    fn handle(&mut self, addr: SocketAddr, bytes: &[u8], now: Instant) -> Option<()> {
+        let p = decode(bytes)?;
+        match p.kind {
+            PacketKind::Hello if p.token == 0 => self.invite(addr, p.hello()?, now),
+            PacketKind::Join if p.token != 0 => self.join(addr, p.hello()?, p.token, now),
+            PacketKind::Input => {
+                let id = self.peer(addr, p.token)?;
+                let peer = self.peers[id].as_mut()?;
+                let mut packet = p.inputs()?;
+                peer.last = now;
+                if let Some(line) = packet.line {
+                    let interval = self.server.host.physics().rate.ticks(0.1);
+                    let elapsed = self.server.clock().wrapping_sub(peer.refill) / interval;
+                    if elapsed > 0 {
+                        peer.credits = 4.min(peer.credits + (elapsed.min(4) as u8));
+                        peer.refill = peer.refill.wrapping_add(elapsed * interval);
+                    }
+                    if peer.credits == 0 || line.id != peer.inbox.line_ack().wrapping_add(1) {
+                        packet.line = None;
+                    }
+                }
+                peer.inbox.push(&packet);
+            }
+            PacketKind::Bye if p.payload.is_empty() => self.leave(self.peer(addr, p.token)?),
+            _ => return None,
+        }
+        Some(())
+    }
+    fn receive(&mut self) -> io::Result<bool> {
+        let mut bytes = [0u8; MAX_PACKET + 1];
+        match self.socket.recv_from(&mut bytes) {
+            Ok((n, addr)) => {
+                self.traffic.received += 1;
+                if self.handle(addr, &bytes[..n], Instant::now()).is_none() {
+                    self.traffic.invalid += 1;
+                }
+                Ok(true)
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused
+                ) =>
+            {
+                self.traffic.invalid += 1;
+                Ok(true)
+            }
+            // WSAEMSGSIZE for a datagram larger than the receive buffer.
+            #[cfg(windows)]
+            Err(e) if e.raw_os_error() == Some(10040) => {
+                self.traffic.invalid += 1;
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Bound work per tick even if multiple connections are busy.
+    pub fn poll(&mut self) -> io::Result<()> {
+        for _ in 0..PLAYERS * 8 {
+            if !self.receive()? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn snapshot(&mut self, id: usize, force: bool) {
+        let Some(peer) = &mut self.peers[id] else {
+            return;
+        };
+        let Some(v) = self.server.view(id, peer.inbox.queued()) else {
+            return;
+        };
+        let Some(s) = self.server.session(id) else {
+            return;
+        };
+        let ack = if force {
+            None
+        } else {
+            peer.inbox.acknowledged()
+        };
+        let result = peer
+            .snapshots
+            .send(peer.invite.token, &v, &s.runner.io, ack, |p| {
+                transmit(&self.socket, &mut self.traffic, peer.invite.addr, p);
+            });
+        if let Some(sent) = result {
+            self.traffic.snapshots += 1;
+            self.traffic.deltas += u64::from(sent.delta);
+        } else {
+            self.traffic.send_errors += 1;
+        }
+    }
+
+    pub fn tick(&mut self, now: Instant) -> TickStats {
+        let mut batch = [None; PLAYERS];
+        for (i, dst) in batch.iter_mut().enumerate() {
+            let Some(p) = &mut self.peers[i] else {
+                continue;
+            };
+            if now.saturating_duration_since(p.last) >= EXPIRY {
+                self.leave(i);
+                continue;
+            }
+            *dst = p.inbox.advance();
+            if dst.as_ref().is_some_and(|v| v.line.is_some()) {
+                p.credits = p.credits.saturating_sub(1);
+            }
+        }
+        let stats = self.server.tick(&batch);
+        self.traffic.ticks += 1;
+        self.traffic.gaps += u64::from(stats.gaps);
+        self.traffic.plugin_errors += u64::from(stats.errors);
+        self.traffic.io_overflows += u64::from(stats.overflows);
+        for (i, input) in batch.iter().enumerate() {
+            if input.is_some() {
+                self.snapshot(i, false);
+            }
+        }
+        let now = self.server.clock();
+        if stats.players > 1 && !carve_net::after(self.next_roster, now) {
+            self.next_roster = now.wrapping_add(self.server.host.physics().rate.ticks(0.05));
+            let mut list = self.server.peers();
+            for (i, p) in self.peers.iter().enumerate() {
+                let Some(p) = p else {
+                    continue;
+                };
+                let own = list.poses[i].take();
+                if let Some(packet) = encode::peers(p.invite.token, &list) {
+                    transmit(&self.socket, &mut self.traffic, p.invite.addr, &packet);
+                }
+                list.poses[i] = own;
+            }
+        }
+        stats
+    }
+
+    /// Sleep on the socket while empty. Once occupied use absolute deadlines
+    /// and fixed dt, capping catch-up work after a long scheduling pause.
+    pub fn run(&mut self, limit: Option<Duration>) -> Result<()> {
+        let step = self.server.host.physics().rate.interval();
+        let start = Instant::now();
+        let end = if let Some(limit) = limit {
+            Some(start.checked_add(limit).context("invalid run duration")?)
+        } else {
+            None
+        };
+        let mut next = start;
+        loop {
+            let now = Instant::now();
+            if end.is_some_and(|e| now >= e) {
+                return Ok(());
+            }
+            if self.server.online() == 0 {
+                self.socket.set_read_timeout(end.map(|e| {
+                    e.saturating_duration_since(now)
+                        .max(Duration::from_millis(1))
+                }))?;
+                self.socket.set_nonblocking(false)?;
+                let received = self.receive();
+                self.socket.set_nonblocking(true)?;
+                received?;
+                next = Instant::now() + step;
+                continue;
+            }
+            if now < next {
+                std::thread::sleep(end.map_or(next, |e| next.min(e)) - now);
+                continue;
+            }
+            self.poll()?;
+            self.tick(now);
+            next += step;
+            if now.saturating_duration_since(next) > step * 4 {
+                self.traffic.late_resets += 1;
+                next = now + step;
+            }
+        }
+    }
+}

@@ -1,7 +1,9 @@
 //! Authoritative simulation shared by the dedicated binary and local client.
 mod arena;
+mod dedicated;
 mod local;
 pub use arena::{Arena, Rules, catalog, map_name};
+pub use dedicated::{Dedicated, Traffic};
 pub use local::{Local, LocalFrame};
 
 use anyhow::{Context, Result, ensure};
