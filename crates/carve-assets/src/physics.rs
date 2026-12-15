@@ -160,7 +160,7 @@ fn box_model(data: &[u8]) -> Result<Vec<Convex>> {
 }
 
 impl Convex {
-    fn hull(&self, position: Vec3, angles: Vec3, budget: &mut usize) -> Result<Hull> {
+    fn hull(&self, angles: Vec3, budget: &mut usize) -> Result<Hull> {
         let matrix = rotation(angles);
         let mut bounds = Bounds::EMPTY;
         let mut points = Vec::with_capacity(self.vertices.len());
@@ -168,11 +168,14 @@ impl Convex {
         // discard small differences between distant vertices.
         for &v in &self.vertices {
             let point = matrix * v;
-            bounds = bounds.union(Bounds::point(point + position));
+            bounds = bounds.union(Bounds::point(point));
             points.push(point);
         }
         let mut planes: Vec<Plane> = Vec::new();
-        let mut add = |normal: Vec3| -> Result<()> {
+        let center = points.iter().copied().sum::<Vec3>() / points.len() as f32;
+        let tolerance =
+            8. * f32::EPSILON * bounds.min.abs().max(bounds.max.abs()).max_element().max(1.);
+        let mut add = |normal: Vec3, edge: Option<Vec3>| -> Result<()> {
             // Charge worst-case comparisons as well as support queries. A malformed
             // mesh with many distinct edge normals must not trigger unbounded scans.
             *budget = budget
@@ -181,36 +184,51 @@ impl Convex {
             let Some(normal) = normal.try_normalize() else {
                 return Ok(());
             };
-            if planes.iter().any(|p| p.normal.dot(normal) > 0.999999) {
+            if planes
+                .iter()
+                .any(|p| p.normal.distance_squared(normal) < 1e-10)
+            {
                 return Ok(());
             }
             let local = points
                 .iter()
                 .map(|p| p.dot(normal))
                 .fold(f32::NEG_INFINITY, f32::max);
+            // An edge and an axis of the swept box define a bevel only
+            // if the supporting plane actually contains that edge. Reject
+            // internal diagonals and edges on the far side of the solid.
+            if let Some(p) = edge
+                && local - p.dot(normal) > tolerance
+            {
+                return Ok(());
+            }
             ensure!(planes.len() < 4096, "excessive planes");
             planes.push(Plane {
                 normal,
-                distance: local + normal.dot(position),
+                distance: local,
             });
             Ok(())
         };
         for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
-            add(axis)?;
-            add(-axis)?;
+            add(axis, None)?;
+            add(-axis, None)?;
         }
         let mut edges = HashSet::new();
         for &[a, b, c] in &self.faces {
             let n = (points[b] - points[a]).cross(points[c] - points[a]);
-            add(n)?;
-            add(-n)?;
+            let outward = if n.dot(points[a] - center) < 0. {
+                -n
+            } else {
+                n
+            };
+            add(outward, None)?;
             for (i, j) in [(a, b), (b, c), (c, a)] {
                 if edges.insert((i.min(j), i.max(j))) {
                     let edge = points[j] - points[i];
                     for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
                         let n = axis.cross(edge);
-                        add(n)?;
-                        add(-n)?;
+                        add(n, Some(points[i]))?;
+                        add(-n, Some(points[i]))?;
                     }
                 }
             }
@@ -223,13 +241,22 @@ impl Convex {
     }
 }
 
+fn translate(hull: &mut Hull, offset: Vec3) {
+    hull.bounds = hull.bounds.translated(offset);
+    for plane in &mut hull.planes {
+        plane.distance += plane.normal.dot(offset);
+    }
+}
+
 pub fn import_props(assets: &mut Assets, props: &StaticProps) -> Result<(Vec<Hull>, ImportStats)> {
     let mut stats = ImportStats {
         instances: props.props.len(),
         ..ImportStats::default()
     };
     let mut models = HashMap::new();
-    let mut hulls = Vec::new();
+    let mut hulls: Vec<Hull> = Vec::new();
+    let mut oriented = HashMap::new();
+    let mut placements = Vec::new();
     let mut budget = 512_000_000;
     for prop in &props.props {
         if prop.solid == 0 {
@@ -273,8 +300,21 @@ pub fn import_props(assets: &mut Assets, props: &StaticProps) -> Result<(Vec<Hul
                 continue;
             }
         };
-        for shape in shapes {
-            let hull = shape.hull(prop.position, prop.angles, &mut budget)?;
+        // Preserve original prop order. Keep the first placement local
+        // until all instances of that orientation have been copied.
+        let key = (
+            prop.model,
+            prop.solid,
+            prop.angles.to_array().map(f32::to_bits),
+        );
+        let start = hulls.len();
+        let original = *oriented.entry(key).or_insert(start);
+        for (i, shape) in shapes.iter().enumerate() {
+            let hull = if start == original {
+                shape.hull(prop.angles, &mut budget)?
+            } else {
+                hulls[original + i].clone()
+            };
             stats.planes += hull.planes.len();
             ensure!(
                 stats.planes <= 1_500_000 && hulls.len() < 131072,
@@ -282,7 +322,13 @@ pub fn import_props(assets: &mut Assets, props: &StaticProps) -> Result<(Vec<Hul
             );
             hulls.push(hull);
         }
+        placements.push((start..hulls.len(), prop.position));
         stats.included += 1;
+    }
+    for (range, offset) in placements {
+        for hull in &mut hulls[range] {
+            translate(hull, offset);
+        }
     }
     stats.hulls = hulls.len();
     Ok((hulls, stats))
@@ -327,12 +373,74 @@ mod tests {
     }
 
     #[test]
+    fn rotated_box_matches_fifteen_axis_sweep() -> Result<()> {
+        use carve_bsp::collision::{CollisionBuilder, EPSILON, SOLID};
+        let radius = Vec3::new(8., 14., 24.);
+        let mut cube = Convex::default();
+        for axis in 0..3 {
+            for side in [0, 1 << axis] {
+                let b = side | (1 << ((axis + 1) % 3));
+                let c = side | (1 << ((axis + 2) % 3));
+                cube.faces.extend([[side, b, c], [c, b, c | b]]);
+            }
+        }
+        for i in 0..8 {
+            cube.vertices
+                .push(Vec3::from_array(std::array::from_fn(|k| {
+                    if i & (1 << k) == 0 {
+                        -radius[k]
+                    } else {
+                        radius[k]
+                    }
+                })));
+        }
+        let angles = Vec3::new(17., -36., 11.);
+        assert_eq!(cube.hull(Vec3::ZERO, &mut 1_000_000)?.planes.len(), 6);
+        let shape = cube.hull(angles, &mut 1_000_000)?;
+        assert_eq!(shape.planes.len(), 30);
+        let collision = CollisionBuilder::default().finish_with_props(vec![shape])?;
+        // Direct projection of both boxes onto the 15 SAT axes, independent
+        // of the triangle mesh and the generated supporting planes.
+        let m = rotation(angles);
+        let mut axes = Vec::from(Vec3::AXES);
+        for local in [m.x_axis, m.y_axis, m.z_axis] {
+            axes.push(local);
+            axes.extend(Vec3::AXES.map(|axis| axis.cross(local).normalize()));
+        }
+        for half in [Vec3::ZERO, Vec3::new(16., 16., 36.)] {
+            for i in 0..2048 {
+                let z = (i as f32 + 0.5) / 1024. - 1.;
+                let (x, y) = (2.399963 * i as f32).sin_cos();
+                let p = Vec3::new(x, y, 0.) * (1. - z * z).sqrt() + Vec3::Z * z;
+                let start = p * 128.;
+                let hit = collision.trace(start, Vec3::ZERO, Bounds::new(-half, half), SOLID);
+                let mut enter = 0.0_f32;
+                let mut expected = 0.0_f32;
+                for &axis in &axes {
+                    let distance = axis.dot(start).abs();
+                    let reach = (m.transpose() * axis).abs().dot(radius) + axis.abs().dot(half);
+                    if distance > reach && (distance - reach) / distance > enter {
+                        enter = (distance - reach) / distance;
+                        expected = (distance - reach - EPSILON) / distance;
+                    }
+                }
+                assert!(
+                    (hit.fraction - expected).abs() < 0.000002,
+                    "{i}  {hit:?} vs {expected}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn converts_axes_and_rejects_bad_tree_ranges() -> Result<()> {
         let mut data = tetrahedron();
         let mesh = physics(&data)?;
         assert_eq!(mesh.len(), 1);
         let at = Vec3::new(8192., 7., -12000.);
-        let h = mesh[0].hull(at, Vec3::ZERO, &mut 10_000)?;
+        let mut h = mesh[0].hull(Vec3::ZERO, &mut 10_000)?;
+        translate(&mut h, at);
         assert_eq!(h.bounds.min, at - Vec3::Z);
         assert_eq!(h.bounds.max, at + Vec3::X + Vec3::Y);
         assert!(
@@ -340,7 +448,7 @@ mod tests {
                 .iter()
                 .any(|p| p.normal.x > 0.57 && p.normal.y > 0.57 && p.normal.z < -0.57)
         );
-        assert!(mesh[0].hull(at, Vec3::ZERO, &mut 6).is_err());
+        assert!(mesh[0].hull(Vec3::ZERO, &mut 6).is_err());
         for n in 0..data.len() {
             assert!(physics(&data[..n]).is_err());
         }

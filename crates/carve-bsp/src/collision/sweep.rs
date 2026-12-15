@@ -33,12 +33,17 @@ pub(super) struct Hit {
 /// Intersect the interval inside every halfspace. A moving trace backs off
 /// from the entering plane in world units. Trigger queries use exact overlap.
 #[inline]
-pub(super) fn clip_brush(
+pub(super) fn clip_brush<const PROP: bool>(
     ray: &Ray,
     planes: &[Plane],
     epsilon: f32,
     rule: ContactRule,
 ) -> Option<Hit> {
+    // A prop is a convex mesh leaf, not a BSP brush. Compute the
+    // intersection on the actual shape before backing off from the contact
+    // plane. Padding each interval first creates spurious corner contacts.
+    let margin = if PROP { 0. } else { epsilon };
+    let mut backed_off = 0.;
     let mut enter = -f32::INFINITY;
     let mut leave = 1.0;
     let mut normal = Vec3::ZERO;
@@ -63,14 +68,17 @@ pub(super) fn clip_brush(
             }
             start = false;
             end &= !b_out;
-            let f = (a - epsilon) / (a - b);
+            let f = (a - margin) / (a - b);
             if f > enter {
                 normal = p.normal;
                 enter = f;
+                if PROP {
+                    backed_off = (a - epsilon) / (a - b);
+                }
             }
         } else if b_out {
             end = false;
-            let f = (a + epsilon) / (a - b);
+            let f = (a + margin) / (a - b);
             if f < leave {
                 leave = f;
             }
@@ -80,7 +88,7 @@ pub(super) fn clip_brush(
         }
     }
     Some(Hit {
-        fraction: enter.max(0.0),
+        fraction: if PROP { backed_off } else { enter }.max(0.0),
         normal,
         start,
         end,

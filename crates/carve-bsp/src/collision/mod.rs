@@ -92,6 +92,7 @@ pub struct Collision {
     rule: ContactRule,
     tree: Tree,
     initially_off: Vec<u32>,
+    first_prop: u32,
     planes: Vec<Plane>,
     grid: Vec<Vec3>,
     pub stats: CollisionStats,
@@ -123,9 +124,12 @@ impl Collision {
                 clip_tile(&ray, item, &self.grid, &mut best);
                 return;
             }
-            let Some(hit) = clip_brush(&ray, self.planes(item), EPSILON, self.rule) else {
-                return;
+            let hit = if item.start >= self.first_prop {
+                clip_brush::<true>(&ray, self.planes(item), EPSILON, ContactRule::Crossing)
+            } else {
+                clip_brush::<false>(&ray, self.planes(item), EPSILON, self.rule)
             };
+            let Some(hit) = hit else { return };
             if hit.start {
                 best.start_solid = true;
                 if !hit.end {
@@ -179,7 +183,9 @@ impl Collision {
     pub fn contacts(&self, from: Vec3, to: Vec3, hull: Bounds, mut f: impl FnMut(Contact)) {
         let ray = Ray::new(from, to, hull);
         self.tree.visit(ray.bounds, TRIGGER, |item| {
-            if let Some(hit) = clip_brush(&ray, self.planes(item), 0.0, ContactRule::Crossing) {
+            if let Some(hit) =
+                clip_brush::<false>(&ray, self.planes(item), 0.0, ContactRule::Crossing)
+            {
                 f(Contact {
                     entity: item.entity,
                     fraction: hit.fraction,
@@ -289,6 +295,23 @@ mod tests {
                 assert_eq!(tr.normal.y, if y > 0. { 0.8 } else { -0.8 });
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn prop_corner_requires_overlapping_unpadded_intervals() -> Result<()> {
+        let mut b = CollisionBuilder::default();
+        b.cuboid(Bounds::new(-Vec3::ONE, Vec3::ONE), SOLID, 0)?;
+        let mut world = b.finish();
+        world.first_prop = 0;
+        let point = Bounds::point(Vec3::ZERO);
+        let from = Vec3::new(1.04, 0.99, 0.);
+        // Y is already outside at t = 1/9, X only enters at t = 1/2.
+        let miss = world.trace(from, Vec3::new(0.96, 1.08, 0.), point, SOLID);
+        assert!(!miss.hit());
+        let hit = world.trace(from, Vec3::new(0.96, 1.005, 0.), point, SOLID);
+        assert_eq!(hit.normal, Vec3::X);
+        assert_eq!(hit.end.x, 1. + EPSILON);
         Ok(())
     }
 

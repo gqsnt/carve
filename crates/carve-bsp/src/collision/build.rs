@@ -128,6 +128,19 @@ impl CollisionBuilder {
         }
     }
 
+    /// Static props form a contiguous tail of the shared plane array.
+    /// Their swept convex tests apply contact backoff after finding a hit.
+    pub fn finish_with_props(mut self, hulls: Vec<super::Hull>) -> Result<Collision> {
+        let first = self.planes.len() as u32;
+        self.stats.prop_hulls = hulls.len();
+        for hull in hulls {
+            self.convex(hull.bounds, &hull.planes, SOLID, 0)?;
+        }
+        let mut world = self.finish();
+        world.first_prop = first;
+        Ok(world)
+    }
+
     pub fn finish(self) -> Collision {
         self.finish_with_rule(super::ContactRule::Crossing)
     }
@@ -137,6 +150,7 @@ impl CollisionBuilder {
             rule,
             tree: Tree::build(self.items),
             initially_off: Vec::new(),
+            first_prop: self.planes.len() as u32,
             planes: self.planes,
             grid: self.grid,
             stats: self.stats,
@@ -157,11 +171,7 @@ impl<R: Read + Seek> Bsp<R> {
         builder.stats.unowned_models = models.iter().filter(|m| m.entity.is_none()).count();
         self.collision_grids(|d| builder.displacement(d))?;
         self.brushes(&models, &entities, &mut builder)?;
-        builder.stats.prop_hulls = hulls.len();
-        for hull in hulls {
-            builder.convex(hull.bounds, &hull.planes, SOLID, 0)?;
-        }
-        let mut collision = builder.finish();
+        let mut collision = builder.finish_with_props(hulls)?;
         collision.initially_off = entities
             .iter()
             .filter(|e| match e.class() {

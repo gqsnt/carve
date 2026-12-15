@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use crc32fast::Hasher;
 use std::io::{Read, Write};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Hull {
     pub bounds: Bounds,
     pub planes: Vec<Plane>,
