@@ -10,5 +10,6 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+crc32fast = "1"
 glam.workspace = true
 lzma-rust2.workspace = true

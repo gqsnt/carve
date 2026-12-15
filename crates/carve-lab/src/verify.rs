@@ -203,10 +203,13 @@ pub fn verify(d: &Demo, maps: &Path, mut details: Option<&mut dyn Write>) -> Res
     let cfg = settings(d)?;
     println!("movement {cfg:?}");
     let path = maps.join(format!("{}.bsp", d.map));
+    let mut bsp = Bsp::open(&path)?;
+    let install = std::env::var_os("CARVE_GAME");
+    let hulls = crate::import::read(&mut bsp, &path, install.as_deref().map(Path::new))?;
     let game = Playback {
         commands: &d.commands,
         cfg,
-        level: Map::compile(Bsp::open(path)?.level()?)?,
+        level: Map::compile(bsp.level_with_props(hulls)?)?,
     };
     ensure!(
         d.commands

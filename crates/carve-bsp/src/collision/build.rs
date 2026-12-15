@@ -17,6 +17,7 @@ pub struct CollisionStats {
     pub unowned_models: usize,
     pub non_axial: usize,
     pub solid_brushes: usize,
+    pub prop_hulls: usize,
     pub trigger_brushes: usize,
     pub grids: usize,
     pub hull_triangles: usize,
@@ -145,6 +146,10 @@ impl CollisionBuilder {
 
 impl<R: Read + Seek> Bsp<R> {
     pub fn level(&mut self) -> Result<Level> {
+        self.level_with_props(Vec::new())
+    }
+
+    pub fn level_with_props(&mut self, hulls: Vec<super::Hull>) -> Result<Level> {
         let entities = self.entities()?;
         ensure!(!entities.is_empty(), "no world entity");
         let models = self.models(&entities)?;
@@ -152,6 +157,10 @@ impl<R: Read + Seek> Bsp<R> {
         builder.stats.unowned_models = models.iter().filter(|m| m.entity.is_none()).count();
         self.collision_grids(|d| builder.displacement(d))?;
         self.brushes(&models, &entities, &mut builder)?;
+        builder.stats.prop_hulls = hulls.len();
+        for hull in hulls {
+            builder.convex(hull.bounds, &hull.planes, SOLID, 0)?;
+        }
         let mut collision = builder.finish();
         collision.initially_off = entities
             .iter()

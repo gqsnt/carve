@@ -245,7 +245,7 @@ impl<R: Read + Seek> Bsp<R> {
     }
 }
 
-fn decompress(raw: &[u8], expected: u32) -> Result<Vec<u8>> {
+pub(crate) fn decompress(raw: &[u8], expected: u32) -> Result<Vec<u8>> {
     ensure!(
         raw.len() >= 17 && &raw[..4] == b"LZMA",
         "bad compression header"
