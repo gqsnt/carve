@@ -38,9 +38,7 @@ All measurements below were collected directly on the host machine on **2026-12-
   - `hl2/hl2_sound_misc_dir.vpk`
   - `hl2/hl2_sound_vo_english_dir.vpk`
   - `platform/platform_misc_dir.vpk`
-- **Downloaded community maps:** `cstrike/download/maps/` — **150 `.bsp` maps** total:
-  - **103 `surf_*`** maps
-  - **47 `bhop_*`** maps
+- **Downloaded community maps:** `cstrike/download/maps/` — **154 `.bsp` maps** total (initial 150-map survey below plus the newly downloaded live-server maps `surf_quirky.bsp`, `bhop_strvfe02.bsp`, `bhop_eazy_v2.bsp`).
   - (Plus 20 stock maps in `cstrike/maps/` like `de_dust2.bsp`, `cs_office.bsp`.)
 
 ### Measured Survey Across All 150 Community Maps
@@ -121,5 +119,5 @@ All external references live under `/home/canarit/projects/carve/scratch/` (giti
   - `MomSurfFix/` — Canonical CS:S surf ramp-bug fix (`momsurffix2.sp`, `momsurffix/gamemovement.sp`).
   - `bhoptimer/` — Canonical Shavit CS:S bhoptimer (`style-settings.sp`, `shavit-zones.sp`, `shavit-replay-*.sp`, `sql-create-tables-and-migrations.sp`, `physicsuntouch.inc`).
   - `g++ 15.2.0` is installed for compiling standalone C++ differential physics oracle harnesses.
-- **`scratch/ref_demos/`** — Staging directory for real CS:S POV `.dem` recordings captured by the owner directly from local Valve `cstrike_linux64` (copied via `scratch/collect_demos.sh`). Each `.dem` contains exact `HL2DEMO` headers, `dem_signon` replicated cvars/tickrate, tick-by-tick `dem_usercmd` inputs, and `dem_packet` `viewOrigin`/`viewAngles`/entity state from Valve's live engine.
+- **`scratch/ref_demos/`** — Contains **3 verified live CS:S POV `.dem` recordings** (indexed in `scratch/ref_demos/MANIFEST.md`) directly from live KSF (`ref_ksf_surf_66_2.dem` on `surf_quirky.bsp`, 66.67 Hz, 7,316 ticks) and live SourceJump 100-tick servers (`ref_sj_bhop_100.dem` on `bhop_strvfe02.bsp`, 100.00 Hz, 10,346 ticks; `ref_sj_bhop_100_2.dem` on `bhop_eazy_v2.bsp`, 100.00 Hz, 1,450 ticks, `264 func_door` `mpbhop` blocks). Every matching `.bsp` is present in `cstrike/download/maps/`. Each `.dem` contains `HL2DEMO` proto `3/24`, `dem_signon`, `dem_datatables`, `dem_stringtables`, tick-by-tick `dem_usercmd`, and `dem_packet` `viewOrigin`/`viewAngles`/entity state.
 
