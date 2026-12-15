@@ -2,7 +2,10 @@
 //! Prediction can rewind a runner without rewinding the rest of the map.
 mod checkpoint;
 mod compile;
+mod platforms;
 mod play;
+pub use platforms::MAX_MOVING;
+use platforms::{Motion, Platform};
 mod zones;
 pub use zones::{MAX_ZONES, Zone, ZoneKind};
 
@@ -163,6 +166,7 @@ pub struct MapStats {
     pub speed_modifiers: usize,
     pub movement_zones: usize,
     pub fragile_panes: usize,
+    pub linear_movers: usize,
     pub filters: usize,
     pub unsupported_triggers: usize,
 }
@@ -173,6 +177,8 @@ enum Event {
     End,
     Trigger,
     Press,
+    Opened,
+    Closed,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -183,6 +189,7 @@ enum Op {
     Speed { scale: f32, mask: u32 },
     Move(Vec3),
     Switch(Id, Option<bool>),
+    Door(Id, bool),
     Relay(Id),
 }
 
@@ -230,6 +237,7 @@ enum Kind {
     Hurt(f32),
     Button(f32),
     Block(Id),
+    Linear(Id),
     Solid,
     Relay,
     Other,
@@ -254,6 +262,7 @@ pub struct Map {
     by_entity: Vec<Id>,
     nodes: Vec<Node>,
     portals: Vec<Portal>,
+    platforms: Vec<Platform>,
     filters: Vec<Filter>,
     names: Vec<Box<str>>,
     outputs: Vec<Output>,
@@ -285,6 +294,7 @@ pub struct MapState {
     pending: ArrayVec<Pending, 256>,
     cooldowns: ArrayVec<(Id, u32), 64>,
     switches: ArrayVec<(Id, bool), 64>,
+    moving: ArrayVec<Motion, MAX_MOVING>,
     fired: ArrayVec<(u32, i32), 64>,
     block: Option<Block>,
     pub health: f32,
@@ -304,6 +314,7 @@ impl Default for MapState {
             pending: ArrayVec::new(),
             cooldowns: ArrayVec::new(),
             switches: ArrayVec::new(),
+            moving: ArrayVec::new(),
             fired: ArrayVec::new(),
             block: None,
             health: 100.,
@@ -357,6 +368,7 @@ impl Map {
         View {
             map: self,
             switches: &state.switches,
+            moving: &state.moving,
             queries: self.collision.queries(),
         }
     }
@@ -417,11 +429,15 @@ struct View<'a, 's> {
     map: &'a Map,
     queries: Queries<'a>,
     switches: &'s [(Id, bool)],
+    moving: &'s [Motion],
 }
 
 impl TraceWorld for View<'_, '_> {
     #[inline]
     fn trace(&self, from: Vec3, to: Vec3, hull: Bounds, mask: u32) -> Trace {
+        if !self.moving.is_empty() {
+            return self.trace_moving(from, to, hull, mask, NONE);
+        }
         self.queries.trace_if(from, to, hull, mask, |entity| {
             if entity == 0 {
                 return true;

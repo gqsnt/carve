@@ -166,6 +166,7 @@ pub(super) fn compile(level: Level) -> Result<Map> {
         by_entity: vec![NONE; entities.len()],
         nodes: vec![],
         portals: vec![],
+        platforms: vec![],
         names: vec![],
         outputs: vec![],
         filters: vec![],
@@ -193,6 +194,7 @@ pub(super) fn compile(level: Level) -> Result<Map> {
                 e.class(),
                 "func_button"
                     | "func_door"
+                    | "func_movelinear"
                     | "func_brush"
                     | "func_reflective_glass"
                     | "func_wall_toggle"
@@ -361,6 +363,20 @@ pub(super) fn compile(level: Level) -> Result<Map> {
             }
             "trigger_gravity" => Kind::Gravity(e.number("gravity", 1.).clamp(-100., 100.)),
             "trigger_hurt" => Kind::Hurt(e.number("damage", 10.).clamp(-1e6, 1e6)),
+            "func_movelinear" => {
+                if let Some(brush) = Platform::read(
+                    id,
+                    e,
+                    e.model().and_then(|i| models.get(i)).map(|m| m.bounds),
+                ) {
+                    let index = map.platforms.len() as Id;
+                    map.platforms.push(brush);
+                    map.stats.linear_movers += 1;
+                    Kind::Linear(index)
+                } else {
+                    Kind::Solid
+                }
+            }
             "func_button" | "func_door" => {
                 let down = e
                     .vector("movedir")
@@ -475,6 +491,8 @@ fn compile_outputs(
             "onstarttouch" | "onstarttouchall" => Event::Start,
             "onendtouch" | "onendtouchall" => Event::End,
             "ontrigger" => Event::Trigger,
+            "onfullyopen" if entity.class() == "func_movelinear" => Event::Opened,
+            "onfullyclosed" if entity.class() == "func_movelinear" => Event::Closed,
             "onpressed" | "onopen" | "onbreak" => Event::Press,
             _ => {
                 map.stats.unsupported_outputs += 1;
@@ -547,7 +565,8 @@ fn compile_outputs(
                 map.stats.speed_modifiers += 1;
             }
         } else {
-            let action = match raw.input.to_ascii_lowercase().as_str() {
+            let input = raw.input.to_ascii_lowercase();
+            let action = match input.as_str() {
                 "enable" | "close" | "turnon" => Some(Some(true)),
                 "disable" | "open" | "kill" | "break" | "turnoff" => Some(Some(false)),
                 "toggle" => Some(None),
@@ -560,6 +579,9 @@ fn compile_outputs(
             let mut add = |other: Id| {
                 if other != NONE {
                     map.outputs.push(output(match action {
+                        Some(_) if input == "close" || input == "open" => {
+                            Op::Door(other, input == "open")
+                        }
                         Some(set) => Op::Switch(other, set),
                         None => Op::Relay(other),
                     }));

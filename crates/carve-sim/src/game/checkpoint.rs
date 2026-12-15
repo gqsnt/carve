@@ -15,11 +15,13 @@ const BLOCK: u16 = 128;
 const HEALTH: u16 = 256;
 const OVERFLOWS: u16 = 512;
 const SPEED: u16 = 1024;
+const MOVING: u16 = 2048;
 
 impl MapState {
     /// Empty states cost six bytes. The maximum includes all active slots
     /// and preserves same-deadline order, even across a clock wrap.
-    pub const MAX_CHECKPOINT: usize = 6 + 4 + 12 + 65 + 2050 + 385 + 193 + 513 + 7 + 4 + 4 + 8;
+    pub const MAX_CHECKPOINT: usize =
+        6 + 4 + 12 + 65 + 2050 + 385 + 193 + 513 + 7 + 4 + 4 + 8 + 1 + MAX_MOVING * 7;
     pub fn write_checkpoint(&self, w: &mut impl Write) -> io::Result<()> {
         let mut flags = 0_u16;
         for (used, bit) in [
@@ -32,6 +34,7 @@ impl MapState {
             (!self.pending.is_empty(), PENDING),
             (!self.cooldowns.is_empty(), COOLDOWNS),
             (!self.switches.is_empty(), SWITCHES),
+            (!self.moving.is_empty(), MOVING),
             (!self.fired.is_empty(), FIRED),
             (self.block.is_some(), BLOCK),
             (self.health != 100., HEALTH),
@@ -105,6 +108,14 @@ impl MapState {
             w.write_all(&self.speed_scale.to_le_bytes())?;
             w.write_all(&self.suppressed.to_le_bytes())?;
         }
+        if flags & MOVING != 0 {
+            w.write_all(&[self.moving.len() as u8])?;
+            for m in &self.moving {
+                w.write_all(&m.index.to_le_bytes())?;
+                w.write_all(&m.position.to_le_bytes())?;
+                w.write_all(&[u8::from(m.opening)])?;
+            }
+        }
         Ok(())
     }
 }
@@ -133,7 +144,7 @@ impl Map {
             ..MapState::default()
         };
         let flags = u16::from_le_bytes(take(r)?);
-        if flags >= 2 * SPEED {
+        if flags >= 2 * MOVING {
             return None;
         }
         if flags == 0 {
@@ -228,6 +239,26 @@ impl Map {
                 return None;
             }
         }
+        if flags & MOVING != 0 {
+            for _ in 0..byte(r)? {
+                let index = u16::from_le_bytes(take(r)?);
+                let position = f32::from_le_bytes(take(r)?);
+                let p = self.platforms.get(index as usize)?;
+                if !(0. ..=p.length).contains(&position)
+                    || state.moving.iter().any(|m| m.index == index)
+                {
+                    return None;
+                }
+                state
+                    .moving
+                    .try_push(Motion {
+                        index,
+                        position,
+                        opening: boolean(r)?,
+                    })
+                    .ok()?;
+            }
+        }
         Some(state)
     }
 }
@@ -288,6 +319,17 @@ mod tests {
             io.cooldowns.push((0, 3));
             io.switches.push((0, true));
             io.fired.push((0, 1));
+        }
+        let fixtures =
+            Entities::parse(br#"{ "classname" "func_movelinear" "movedistance" "64" }"#.to_vec())?;
+        for i in 0..MAX_MOVING {
+            m.platforms
+                .push(Platform::read(0, fixtures.get(0).unwrap(), None).unwrap());
+            io.moving.push(Motion {
+                index: i as u16,
+                position: 1.75,
+                opening: i % 2 == 0,
+            });
         }
         buf.clear();
         io.write_checkpoint(&mut buf)?;

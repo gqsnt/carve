@@ -677,3 +677,169 @@ fn css_eye_clearance_changes_the_view_but_not_the_physical_hull() -> Result<()> 
     }
     Ok(())
 }
+
+fn elevator(high: f32, ceiling: f32) -> Result<Map> {
+    test_map(
+        &format!(
+            r#"
+       {{ "classname" "worldspawn" }}
+       {{ "classname" "trigger_multiple" "spawnflags" "1"
+          "OnStartTouch" "lift,Open,,0.05,1"
+          "OnStartTouch" "lift,Close,,0.45,1" }}
+       {{ "classname" "func_movelinear" "targetname" "lift"
+          "movedir" "-90 0 0" "movedistance" "{high}" "speed" "100"
+          "OnFullyOpen" "!activator,AddOutput,targetname at_top,0,-1"
+          "OnFullyClosed" "!activator,AddOutput,targetname back,0,-1" }}
+    "#
+        ),
+        &[
+            (0, SOLID, slab(ceiling, ceiling + 32.)),
+            (1, TRIGGER, slab(1., 2.)),
+            (2, SOLID, slab(-8., 0.)),
+        ],
+    )
+}
+
+#[test]
+fn elevator_rides_are_independent_reversible_and_allocation_free() -> Result<()> {
+    let map = elevator(16., 128.)?;
+    assert_eq!(map.stats.linear_movers, 1);
+    let mut rider = runner();
+    let mut state = MapState::default();
+    let waiting = state.clone();
+    let mut checkpoint = Vec::with_capacity(MapState::MAX_CHECKPOINT);
+    let (mut correction, mut rewound) = (rider, waiting.clone());
+    // Compare the entire moving trace with a world built at the exact
+    // target height. On the 74-unit ray the input fraction can round.
+    let mut reference = Vec::new();
+    for z in 0..=16 {
+        let mut b = CollisionBuilder::default();
+        b.cuboid(slab(z as f32 - 8., z as f32), SOLID, 2)?;
+        reference.push(b.finish().trace(
+            Vec3::Z * 64.,
+            -Vec3::Z * 10.,
+            Bounds::point(Vec3::ZERO),
+            PLAYER_SOLID,
+        ));
+    }
+    let info = allocation_counter::measure(|| {
+        for t in 1..=90 {
+            let out = map.step(&Physics::BHOP, &mut rider, &mut state, UserCmd::default());
+            assert!(!out.overflow);
+            let z = match t {
+                1..=5 => 0,
+                6..=21 => t - 5,
+                22..=45 => 16,
+                46..=61 => 61 - t,
+                _ => 0,
+            } as f32;
+            assert_eq!(rider.position, Vec3::Z * (z + EPSILON), "tick {t}");
+            assert_eq!(rider.ground, Some(2));
+            assert_eq!(
+                state.targetname(&map),
+                match t {
+                    1..=20 => "",
+                    21..=60 => "at_top",
+                    _ => "back",
+                }
+            );
+            let probe = |s: &MapState| {
+                map.world(s).trace(
+                    Vec3::Z * 64.,
+                    -Vec3::Z * 10.,
+                    Bounds::point(Vec3::ZERO),
+                    PLAYER_SOLID,
+                )
+            };
+            assert_eq!(probe(&state), reference[z as usize]);
+            assert_eq!(probe(&waiting), reference[0]);
+            let vertical = map.world(&state).trace(
+                Vec3::Z * 64.,
+                -Vec3::Z * 64.,
+                Bounds::point(Vec3::ZERO),
+                PLAYER_SOLID,
+            );
+            assert_eq!(vertical.end.z, z + EPSILON);
+            assert_eq!(
+                map.brush_offsets(&state).next(),
+                (z != 0.).then_some((2, Vec3::Z * z))
+            );
+            if t == 12 {
+                correction = rider;
+                state.write_checkpoint(&mut checkpoint).unwrap();
+                rewound = map.read_checkpoint(&mut checkpoint.as_slice()).unwrap();
+            } else if t > 12 {
+                map.step(
+                    &Physics::BHOP,
+                    &mut correction,
+                    &mut rewound,
+                    UserCmd::default(),
+                );
+                assert_eq!(correction, rider);
+                assert_eq!(state, rewound);
+            }
+        }
+    });
+    assert_eq!(info.count_total, 0);
+    Ok(())
+}
+
+#[test]
+fn a_blocked_platform_can_reverse_without_crushing_the_rider() -> Result<()> {
+    for (ceiling, peak) in [(71., 8.), (160., 40.)] {
+        let map = elevator(75., ceiling)?;
+        let mut rider = runner();
+        let mut io = MapState::default();
+        for t in 1..=85 {
+            map.step(&Physics::BHOP, &mut rider, &mut io, UserCmd::default());
+            let expected = ((t - 5) as f32).clamp(0., peak) - ((t - 45) as f32).clamp(0., peak);
+            assert_eq!(rider.position.z, expected + EPSILON, "tick {t}");
+            assert_eq!(rider.ground, Some(2));
+            assert!(rider.position.z + 62. < ceiling);
+            assert_ne!(io.targetname(&map), "at_top");
+        }
+        assert_eq!(io.targetname(&map), "back");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_horizontal_brush_pushes_a_standing_player_off_the_swept_path() -> Result<()> {
+    let map = test_map(
+        r#"
+       { "classname" "worldspawn" }
+       { "classname" "trigger_multiple" "spawnflags" "1" "OnStartTouch" "gate,Open,,0,1" }
+       { "classname" "func_movelinear" "targetname" "gate"
+          "movedir" "0 0 0" "movedistance" "64" "speed" "100" }
+    "#,
+        &[
+            (0, SOLID, slab(-20., 0.)),
+            (1, TRIGGER, slab(20., 24.)),
+            (
+                2,
+                SOLID,
+                Bounds::new(Vec3::new(-48., -32., 0.), Vec3::new(-32., 32., 80.)),
+            ),
+        ],
+    )?;
+    let mut io = MapState::default();
+    let mut player = runner();
+    for t in 1..=66 {
+        map.step(&Physics::BHOP, &mut player, &mut io, UserCmd::default());
+        let x = player.position.x;
+        assert!(
+            x >= ((t - 17) as f32).clamp(0., 48.) && x <= ((t - 16) as f32).clamp(0., 49.),
+            "t={t} x={x}"
+        );
+        assert_eq!(player.velocity, Vec3::ZERO);
+    }
+    let h = map.world(&io).trace(
+        Vec3::new(-70., 0., 12.),
+        Vec3::new(80., 0., 12.),
+        Bounds::point(Vec3::ZERO),
+        PLAYER_SOLID,
+    );
+    assert_eq!(h.entity, 2);
+    assert!((h.end.x - (16. - EPSILON)).abs() < 0.00001);
+    Ok(())
+}

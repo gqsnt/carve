@@ -565,3 +565,87 @@ fn roster_packets_match_individual_encoding_for_every_receiver() {
         }
     }
 }
+
+#[test]
+fn a_delayed_snapshot_rewinds_a_reversing_platform_and_its_rider() -> Result<()> {
+    let mut b = CollisionBuilder::default();
+    let slab = |z, top| Bounds::new(Vec3::new(-100., -100., z), Vec3::new(100., 100., top));
+    b.cuboid(slab(-8., 0.), SOLID, 2)?;
+    b.cuboid(slab(1., 27.), TRIGGER, 1)?;
+    let map = Map::compile(Level {
+        collision: b.finish(),
+        models: vec![],
+        entities: Entities::parse(
+            br#"
+        {"classname" "worldspawn"}
+        {"classname" "trigger_multiple" "spawnflags" "1"
+         "OnStartTouch" "lift,Open,,0,1"
+         "OnEndTouch" "lift,Close,,0,-1"}
+        {"classname" "func_movelinear" "targetname" "lift" "movedir" "-90 0 0"
+         "speed" "100" "movedistance" "64"}
+    "#
+            .to_vec(),
+        )?,
+    })?;
+    for delay in 1..=14u32 {
+        let mut auth = initial();
+        auth.view.player.ground = Some(2);
+        let cfg = Physics::BHOP;
+        let mut client = Client::new(cfg, &auth);
+        let mut sender = Sender::default();
+        let mut receiver = Receiver::new(TOKEN);
+        let mut delayed = Vec::new();
+        for tick in 1..=90 {
+            // Lose the jump on the upstream path. Locally, leaving the short
+            // trigger makes the lift start descending much earlier.
+            let mut cmd = UserCmd::default();
+            if tick == 10 {
+                cmd.buttons = buttons::JUMP;
+            }
+            client.predict(&map, cmd);
+            map.step(
+                &cfg,
+                &mut auth.view.player,
+                &mut auth.io,
+                UserCmd::default(),
+            );
+            auth.view.tick = tick;
+            if tick == 8 {
+                sender
+                    .send(TOKEN, &auth.view, &auth.io, None, |packet| {
+                        let s = receiver.accept(&map, &decode(packet).unwrap()).unwrap();
+                        assert!(client.reconcile(&map, &s).unwrap().matched);
+                    })
+                    .unwrap();
+            }
+            if tick == 22 {
+                let frame = sender
+                    .send(TOKEN, &auth.view, &auth.io, Some(8), |packet| {
+                        delayed.extend_from_slice(packet)
+                    })
+                    .unwrap();
+                assert!(frame.delta);
+                assert_eq!(map.brush_offsets(&auth.io).next(), Some((2, Vec3::Z * 21.)));
+                assert_ne!(
+                    map.brush_offsets(&client.current.io).next(),
+                    map.brush_offsets(&auth.io).next()
+                );
+            }
+            if tick == 22 + delay {
+                assert_ne!(client.current.player, auth.view.player);
+                assert_ne!(client.current.io, auth.io);
+                let s = receiver.accept(&map, &decode(&delayed).unwrap()).unwrap();
+                let fix = client.reconcile(&map, &s).unwrap();
+                assert!(!fix.matched);
+                assert_eq!(fix.replayed, delay as usize);
+            }
+            if tick >= 22 + delay {
+                assert_eq!(client.current.player, auth.view.player);
+                assert_eq!(client.current.io, auth.io);
+            }
+        }
+        assert!(map.brush_offsets(&auth.io).next().is_none());
+        assert_eq!(auth.view.player.position.z, EPSILON);
+    }
+    Ok(())
+}

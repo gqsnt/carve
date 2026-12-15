@@ -300,3 +300,15 @@ for m in a:
     assert before.convert('RGB').tobytes() == after.convert('RGB').tobytes(), m
 PY
 ```
+
+## Moving platforms
+
+On the i5-13600K Linux host in release, all eight surf_nebula lifts were tested at 66⅔, 100 and 128 Hz. Each run starts a standing player on the corresponding platform. The test checks the authored delay, exact displacement and ground entity at every step, then the destination and exit tick. It round-trips the map checkpoint between steps. All 24 timed exits matched. The map contains other triggers and lighting effects that this test does not exercise.
+
+On surf_the_gloaming one runner walks in from the bottom relay, rides up 448 units, walks out to the top relay, boards again and rides back to the original height. Each way took exactly 299, 448 and 574 moving ticks respectively. All three returned. Synthetic tests measure zero allocations for a pair of lift histories including checkpoint correction, compare the moving trace with a set of independently constructed stationary worlds, check obstruction and test a lost jump with 1–14 commands of prediction after the correcting snapshot.
+
+```sh
+cargo run --release -p carve-lab --example platforms -- "$MAPS"
+cargo test --release -p carve-sim --test game
+cargo test --release -p carve-net --test transport a_delayed_snapshot
+```

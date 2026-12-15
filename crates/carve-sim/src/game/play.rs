@@ -61,6 +61,10 @@ impl Map {
     pub fn step(&self, cfg: &Physics, p: &mut Player, io: &mut MapState, cmd: UserCmd) -> Step {
         let mut tick = Tick::new(self, cfg, p, io);
         tick.prepare();
+        let before_push = tick.p.position;
+        if !tick.io.moving.is_empty() {
+            tick.platforms();
+        }
         let start = tick.p.position;
         let mut cmd = cmd;
         let mut allow_auto = true;
@@ -95,6 +99,7 @@ impl Map {
             map: self,
             queries: self.collision.nearby(region),
             switches: &tick.io.switches,
+            moving: &tick.io.moving,
         };
         // The contacts already belong to this runner's prediction snapshot.
         // Consume a held jump only on a live, enabled automatic-hop volume.
@@ -142,7 +147,7 @@ impl Map {
             };
         }
         let queries = view.queries;
-        tick.finish(start, use_pressed, &queries)
+        tick.finish(before_push, use_pressed, &queries)
     }
 
     /// Reconstruct an unobserved exit after an external discontinuity.
@@ -219,6 +224,47 @@ impl<'a> Tick<'a> {
             self.p.base_velocity = Vec3::ZERO;
         }
         self.io.impulse = Vec3::ZERO;
+    }
+
+    fn platforms(&mut self) {
+        let mut i = 0;
+        while i < self.io.moving.len() {
+            let motion = self.io.moving[i];
+            let Some(platform) = self.map.platforms.get(motion.index as usize) else {
+                self.io.overflow();
+                self.io.moving.swap_remove(i);
+                continue;
+            };
+            let target = if motion.opening { platform.length } else { 0. };
+            if motion.position != target && self.map.enabled(platform.node, &self.io.switches) {
+                let step = platform.speed * self.cfg.rate.dt();
+                let next = if motion.opening {
+                    (motion.position + step).min(target)
+                } else {
+                    (motion.position - step).max(target)
+                };
+                let hull = self.cfg.body.hull(self.p.ducked);
+                if self.map.push(self.io, self.p, hull, motion, next) {
+                    self.io.moving[i].position = next;
+                    if next == target {
+                        self.fire(
+                            platform.node,
+                            if motion.opening {
+                                Event::Opened
+                            } else {
+                                Event::Closed
+                            },
+                        );
+                        if target == platform.initial {
+                            self.io.moving.remove(i);
+                            continue;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        self.dispatch();
     }
 
     fn switch(&mut self, id: Id, enabled: bool) {
@@ -336,6 +382,13 @@ impl<'a> Tick<'a> {
                     self.p.position = v;
                     self.p.ground = None;
                     self.out.teleported = true;
+                }
+                Op::Door(id, open) => {
+                    if let Kind::Linear(index) = self.map.nodes[id as usize].kind {
+                        self.map.request_motion(self.io, index, open);
+                    } else {
+                        self.switch(id, !open);
+                    }
                 }
                 Op::Switch(id, set) => {
                     let enabled = set.unwrap_or_else(|| !self.map.enabled(id, &self.io.switches));
