@@ -39,7 +39,7 @@ impl Canvas<'_> {
         self.rect(rect, 10., INK);
         self.shape(rect, 10., 1., 0., LINE);
     }
-    fn mark(&mut self, x: f32, y: f32) {
+    pub(super) fn mark(&mut self, x: f32, y: f32) {
         self.shape([x - 9., y - 6., 17., 5.], 1., 0., -0.8, MINT);
         self.shape([x - 9., y + 3., 17., 5.], 1., 0., 0.8, MINT);
         self.shape([x + 2., y - 2., 11., 4.], 1., 0., -0.8, PAPER);
@@ -494,13 +494,11 @@ fn style(g: &Game) -> &'static str {
     }
 }
 
+const MENU_TOP: f32 = -96.;
+const ROW: f32 = 37.;
 pub fn menu_item([w, h]: [f32; 2], x: f32, y: f32) -> Option<usize> {
-    let dy = y - (0.5 * h - 90.);
-    if (x - 0.5 * w).abs() <= 148. && (0. ..=257.).contains(&dy) {
-        let n = (dy / 43.) as usize;
-        return (n < 6).then_some(n);
-    }
-    None
+    let dy = y - (0.5 * h + MENU_TOP);
+    ((x - 0.5 * w).abs() <= 150. && (0. ..7. * ROW).contains(&dy)).then_some((dy / ROW) as usize)
 }
 
 impl Canvas<'_> {
@@ -542,16 +540,17 @@ impl Canvas<'_> {
             ("Restart", "F1"),
             (zones, "F8"),
             ("Console", "`"),
+            ("Settings", "S"),
             ("Disconnect", "D"),
             ("Quit", "Q"),
         ]
         .into_iter()
         .enumerate()
         {
-            let cy = y - 69. + 43. * i as f32;
+            let cy = y + MENU_TOP + ROW * (i as f32 + 0.5);
             let highlight = i == ui.menu;
             if highlight {
-                self.rect([x - 150., cy - 19., 300., 38.], 6., MINT);
+                self.rect([x - 150., cy - 17., 300., 34.], 6., MINT);
             }
             self.text(
                 Body,

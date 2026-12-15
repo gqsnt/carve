@@ -161,6 +161,32 @@ fn primary(cmd: &str) -> &str {
 }
 
 impl Lobby {
+    /// Settings share one profile and one set of controls across the lobby
+    /// and the pause screen. Preserve any changes made by live console input.
+    pub fn overlay(&mut self, play: &mut crate::play::Play, page: Page) {
+        play.ui.open(&mut play.game, Panel::Menu);
+        self.options.binds = play.game.controls.bindings.clone();
+        self.options.hud = play.ui.hud;
+        self.options.stats = play.ui.debug;
+        self.options.zones = play.ui.zones;
+        self.options.crosshair = play.ui.crosshair;
+        self.in_game = true;
+        self.open(page);
+    }
+
+    pub fn back_to_game(&mut self, play: &mut crate::play::Play) {
+        play.game.controls.bindings = self.options.binds.clone();
+        play.game.controls.clear();
+        play.hud.set_labels(self.options.binds.labels());
+        play.fov = self.options.fov;
+        play.world.exposure = self.options.exposure;
+        play.ui.hud = self.options.hud;
+        play.ui.debug = self.options.stats;
+        play.ui.zones = self.options.zones;
+        play.ui.crosshair = self.options.crosshair;
+        self.open(Page::Home);
+    }
+
     pub(super) fn setting(&mut self, field: Setting) -> Result<Intent> {
         self.note = None;
         self.value = Text::from(&field.value(&self.options))

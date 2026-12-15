@@ -255,6 +255,9 @@ impl Session {
             play.report(&self.display.gpu);
             self.screen = Screen::menu(&self.display)?;
         }
+        if self.lobby.in_game {
+            self.lobby.open(Page::Home);
+        }
         let options = self.lobby.options.clone();
         self.lobby.options.commands.clear();
         self.lobby.loading = Some(label.clone());
@@ -413,7 +416,8 @@ impl Session {
                 self.lobby.wake_after().map(|delay| now + delay)
             }
         };
-        let animate = matches!(self.screen, Screen::Game(_)) || self.lobby.options.frames != 0;
+        let animate = (matches!(self.screen, Screen::Game(_)) && !self.lobby.in_game)
+            || self.lobby.options.frames != 0;
         if !self.occluded && self.display.visible() && !self.requested && (animate || self.dirty) {
             if now >= self.next_frame {
                 self.requested = true;
@@ -477,10 +481,7 @@ impl Session {
                 self.cursor(position);
                 return Ok(false);
             }
-            Ime(winit::event::Ime::Commit(s)) if self.editing => match &mut self.screen {
-                Screen::Game(p) => p.ui.insert(&s),
-                Screen::Menu(_) => self.lobby.insert(&s),
-            },
+            Ime(winit::event::Ime::Commit(s)) if self.editing => self.insert(&s),
             _ => return Ok(false),
         }
         self.dirty = true;

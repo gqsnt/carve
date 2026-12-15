@@ -224,6 +224,9 @@ impl Lobby {
             return self.back();
         }
         if k == Backquote {
+            if self.in_game {
+                return Intent::None;
+            }
             return self.action(Action::Console);
         }
         if k == F11 {
@@ -278,6 +281,7 @@ impl Lobby {
                     Page::Favorites => Page::Connect,
                     Page::Connect => Page::Settings,
                     Page::Settings => Page::Binds,
+                    Page::Binds if self.in_game => Page::Settings,
                     Page::Binds => Page::Home,
                 };
                 Some(Action::Open(next))

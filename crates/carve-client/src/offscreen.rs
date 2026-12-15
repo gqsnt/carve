@@ -81,7 +81,16 @@ pub fn run(o: &Options) -> Result<()> {
             board.tick
         );
     }
-    play.frame(&gpu, &target.color, &target.depth)?;
+    let mut settings = matches!(
+        o.page,
+        crate::options::Page::Settings | crate::options::Page::Binds
+    )
+    .then(|| {
+        let mut menu = Lobby::new(o.clone());
+        menu.overlay(&mut play, o.page);
+        menu
+    });
+    play.draw(&gpu, &target.color, &target.depth, settings.as_mut())?;
     gpu.drain()?;
     println!(
         "first complete frame {:.3} ms",
@@ -91,7 +100,7 @@ pub fn run(o: &Options) -> Result<()> {
         // A two-submission window includes CPU preparation, GPU work and
         // final drain. No mapping or PNG encoding in the timed interval.
         for _ in 0..48 {
-            play.frame(&gpu, &target.color, &target.depth)?;
+            play.draw(&gpu, &target.color, &target.depth, settings.as_mut())?;
         }
         gpu.drain()?;
         let mut times = Vec::with_capacity(o.benchmark);
@@ -110,7 +119,7 @@ pub fn run(o: &Options) -> Result<()> {
                 "level changed during benchmark"
             );
             last_delta = elapsed;
-            let id = play.frame(&gpu, &target.color, &target.depth)?;
+            let id = play.draw(&gpu, &target.color, &target.depth, settings.as_mut())?;
             if let Some(prev) = prior.replace(id) {
                 gpu.device.poll(PollType::Wait {
                     submission_index: Some(prev),

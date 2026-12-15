@@ -406,7 +406,7 @@ impl Options {
             "camera, drive and panel require --render or --benchmark"
         );
         ensure!(
-            o.page == Page::Home || o.in_lobby(),
+            matches!(o.page, Page::Home | Page::Settings | Page::Binds) || o.in_lobby(),
             "lobby panels cannot open a map"
         );
         ensure!(

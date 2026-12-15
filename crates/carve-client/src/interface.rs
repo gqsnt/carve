@@ -20,6 +20,8 @@ pub enum Intent {
     #[default]
     None,
     Resume,
+    Settings,
+    Pause,
     Quit,
     Fullscreen,
     Disconnect,
@@ -200,16 +202,17 @@ impl Interface {
                 self.open(game, Panel::Console);
                 Intent::None
             }
-            4 => Intent::Disconnect,
-            5 => Intent::Quit,
+            4 => Intent::Settings,
+            5 => Intent::Disconnect,
+            6 => Intent::Quit,
             _ => Intent::None,
         }
     }
     pub fn menu_key(&mut self, game: &mut Game, key: KeyCode) -> Intent {
         use KeyCode::*;
         match key {
-            ArrowUp => self.menu = (self.menu + 5) % 6,
-            ArrowDown => self.menu = (self.menu + 1) % 6,
+            ArrowUp => self.menu = (self.menu + 6) % 7,
+            ArrowDown => self.menu = (self.menu + 1) % 7,
             Enter | NumpadEnter => return self.select(game),
             F1 => {
                 game.enqueue("!r");
@@ -217,6 +220,7 @@ impl Interface {
             }
             KeyQ => return Intent::Quit,
             KeyD => return Intent::Disconnect,
+            KeyS => return Intent::Settings,
             Backquote => self.open(game, Panel::Console),
             Escape | Pause => return Intent::Resume,
             _ => {}
@@ -276,6 +280,7 @@ impl Interface {
                     }
                     match command {
                         "resume" => return Intent::Resume,
+                        "settings" => return Intent::Settings,
                         "zones" | "!zones" => {
                             self.zones = !self.zones;
                             return Intent::Resume;

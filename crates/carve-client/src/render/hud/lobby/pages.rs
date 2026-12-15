@@ -176,8 +176,23 @@ impl Canvas<'_> {
             self.rect([0., 0., w, 88.], 0., [4, 14, 24, 205]);
         }
         self.rect([0., 88., w, 1.], 0., LINE);
-        self.brand(a.x, y, false);
-        self.hit(m, [a.x - 8., y - 26., 154., 52.], Action::Open(Page::Home));
+        if m.in_game {
+            self.mark(a.x + 12., y);
+            self.text(
+                Label,
+                if m.options.connect.is_some() {
+                    "Connected"
+                } else {
+                    "Paused"
+                },
+                a.x + 34.,
+                y,
+                WHITE,
+            );
+        } else {
+            self.brand(a.x, y, false);
+            self.hit(m, [a.x - 8., y - 26., 154., 52.], Action::Open(Page::Home));
+        }
         let mut x = a.x + 186.;
         for (page, text) in [
             (Page::Maps, "Play local"),
@@ -186,6 +201,9 @@ impl Canvas<'_> {
             (Page::Settings, "Settings"),
             (Page::Binds, "Binds"),
         ] {
+            if m.in_game && !matches!(page, Page::Settings | Page::Binds) {
+                continue;
+            }
             let width = self.width(Body, text);
             let hot = self.hit(m, [x - 12., y - 26., width + 24., 52.], Action::Open(page));
             if m.page == page {
@@ -226,7 +244,11 @@ impl Canvas<'_> {
         };
         self.text(
             Body,
-            self.fit(Body, label.0, a.w - 16.),
+            self.fit(
+                Body,
+                label.0,
+                a.w - if m.count() > m.visible { 258. } else { 16. },
+            ),
             a.x,
             a.footer,
             label.1,
@@ -684,7 +706,7 @@ impl Canvas<'_> {
         let binds = m.page == Page::Binds;
         let y = 137.;
         self.text(
-            Title,
+            if m.in_game { Label } else { Title },
             if binds { "Key bindings" } else { "Settings" },
             a.x,
             y,
@@ -768,7 +790,14 @@ impl Canvas<'_> {
             } else {
                 let s = Setting::ALL[i];
                 self.text(Body, s.label(), tx, cy, col);
-                self.text(Body, self.fit(Body, s.hint(), 0.385 * a.w), mid, cy, DULL);
+                let hint = match s {
+                    Setting::Name if m.in_game => "Takes effect on the next join",
+                    Setting::Textures | Setting::Limit if m.in_game => {
+                        "Takes effect on the next map"
+                    }
+                    _ => s.hint(),
+                };
+                self.text(Body, self.fit(Body, hint, 0.385 * a.w), mid, cy, DULL);
                 let active = m.edit == Some(s);
                 let val = if active {
                     m.value.to_string()

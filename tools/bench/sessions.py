@@ -78,6 +78,9 @@ def exercise(temp, maps, game):
 
     for page in ("home", "maps", "connect", "settings", "binds"):
         capture(page, "--panel", page)
+    for panel in ("menu", "settings", "binds"):
+        capture("pause-" + panel, "bhop_lego2", "--drive", "--settle", "1.37",
+                "--panel", panel, expected=("phase: Running",))
     capture("ksf", "surf_me", "--settle", "2.75", "--drive",
             expected=("dt 15ms  Css  air 150  auto false", "phase: Running"))
     capture("stage", "surf_santorini_ksf", "--settle", "2.27", "--drive", "--command", "sm_s2",

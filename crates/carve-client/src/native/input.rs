@@ -62,8 +62,10 @@ impl Session {
         }
         let editing = self.focused
             && match &self.screen {
-                Screen::Game(p) => matches!(p.ui.panel, Panel::Console | Panel::Chat),
-                Screen::Menu(_) => self.lobby.editing(),
+                Screen::Game(p) if !self.lobby.in_game => {
+                    matches!(p.ui.panel, Panel::Console | Panel::Chat)
+                }
+                _ => self.lobby.editing(),
             };
         if self.editing != editing {
             w.set_ime_allowed(editing);
@@ -83,8 +85,35 @@ impl Session {
         match intent {
             Intent::Quit => return Ok(true),
             Intent::Disconnect => self.home()?,
+            Intent::Settings => {
+                if let Screen::Game(p) = &mut self.screen {
+                    self.lobby.overlay(p, carve_client::options::Page::Settings);
+                    println!("Settings opened  tick {}", p.game.ticks);
+                    self.pointed = None;
+                }
+            }
+            Intent::Pause => {
+                if let Screen::Game(p) = &mut self.screen {
+                    self.lobby.back_to_game(p);
+                    self.frame_period = super::frame_period(self.lobby.options.fps);
+                    self.display.window.set_cursor(CursorIcon::Default);
+                    self.pointed = None;
+                    println!(
+                        "Applied settings  tick {}  {:?}  sensitivity {}  {} fps",
+                        p.game.ticks,
+                        p.game.controls.bindings.labels(),
+                        p.game.controls.bindings.sensitivity,
+                        self.lobby.options.fps
+                    );
+                }
+            }
             Intent::Resume => {
                 if let Screen::Game(p) = &mut self.screen {
+                    if p.paused() && p.game.network().is_none() {
+                        // The last idle wait belongs to the pause, even if a
+                        // key woke the loop between simulation deadlines.
+                        self.last_tick = std::time::Instant::now();
+                    }
                     p.ui.open(&mut p.game, Panel::Play);
                 }
             }
@@ -118,14 +147,11 @@ impl Session {
                 && self.editing
                 && let Some(s) = e.text
             {
-                match &mut self.screen {
-                    Screen::Game(p) => p.ui.insert(&s),
-                    Screen::Menu(_) => self.lobby.insert(&s),
-                }
+                self.insert(&s);
             }
             return Intent::None;
         };
-        let Screen::Game(p) = &mut self.screen else {
+        if self.lobby.in_game || matches!(self.screen, Screen::Menu(_)) {
             if down
                 && (!e.repeat
                     || matches!(k, ArrowUp | ArrowDown | PageUp | PageDown | Backspace)
@@ -134,6 +160,9 @@ impl Session {
             {
                 return self.lobby.key(k, e.text.as_deref(), self.ctrl);
             }
+            return Intent::None;
+        }
+        let Screen::Game(p) = &mut self.screen else {
             return Intent::None;
         };
         let game = &mut p.game;
@@ -178,6 +207,13 @@ impl Session {
         Intent::None
     }
 
+    pub fn insert(&mut self, text: &str) {
+        match &mut self.screen {
+            Screen::Game(p) if !self.lobby.in_game => p.ui.insert(text),
+            _ => self.lobby.insert(text),
+        }
+    }
+
     pub fn cursor(&mut self, p: PhysicalPosition<f64>) {
         if self.captured {
             return;
@@ -192,7 +228,13 @@ impl Session {
         let x = p.x as f32 * w / s.width.max(1) as f32;
         let y = p.y as f32 * h / s.height.max(1) as f32;
         match &mut self.screen {
-            Screen::Menu(_) => {
+            Screen::Game(play) if !self.lobby.in_game => {
+                self.pointed = menu_item([w, h], x, y);
+                if let Some(i) = self.pointed {
+                    play.ui.menu = i;
+                }
+            }
+            _ => {
                 if self.lobby.pointer(x, y) {
                     self.dirty = true;
                     self.display
@@ -204,12 +246,6 @@ impl Session {
                         });
                 }
             }
-            Screen::Game(play) => {
-                self.pointed = menu_item([w, h], x, y);
-                if let Some(i) = self.pointed {
-                    play.ui.menu = i;
-                }
-            }
         }
     }
     pub fn button(&mut self, button: MouseButton, down: bool) -> Intent {
@@ -219,12 +255,15 @@ impl Session {
         {
             self.cursor(p);
         }
-        let Screen::Game(play) = &mut self.screen else {
+        if self.lobby.in_game || matches!(self.screen, Screen::Menu(_)) {
             return if down {
                 self.lobby.click(button)
             } else {
                 Intent::None
             };
+        }
+        let Screen::Game(play) = &mut self.screen else {
+            return Intent::None;
         };
         let game = &mut play.game;
         let ui = &mut play.ui;
@@ -249,6 +288,7 @@ impl Session {
             MouseScrollDelta::PixelDelta(p) => p.y,
         };
         match &mut self.screen {
+            _ if self.lobby.in_game => self.lobby.scroll(y),
             Screen::Menu(_) => self.lobby.scroll(y),
             Screen::Game(p) if self.captured => {
                 if let Some(e) = p.game.controls.wheel(y) {

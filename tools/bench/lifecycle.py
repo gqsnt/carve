@@ -120,6 +120,17 @@ sensitivity = 1.25  # desk
         tap(28)
         loaded("bhop_lego2", "100")
         assert saved()["recent"][0]["address"] == addr
+        # A settings overlay keeps this session alive with neutral input.
+        tap(1)
+        tap(31)
+        tap(108)
+        tap(28)
+        type_text("2.25")
+        tap(28)
+        wait_for(app, lambda: saved()["mouse"]["sensitivity"] == 2.25)
+        tap(1)
+        expect("Applied settings")
+        tap(1)
         console("!nominate surf_me")
         console("!rtv", False)
         loaded("surf_me", "66.666")
@@ -132,6 +143,26 @@ sensitivity = 1.25  # desk
         loaded("bhop_lego2", "100", 2)
         tap(63)  # Save a local practice position
         time.sleep(.2)
+        # Local play stays frozen. Reassign forward to mouse, then swap
+        # it with use on the wheel, then restore the physical E key.
+        tap(1)
+        tap(31)
+        tap(48)
+        tap(28)
+        send("NotifyPointerButton", "(ib)", 274, True)
+        send("NotifyPointerButton", "(ib)", 274, False)
+        wait_for(app, lambda: saved()["binds"].get("mouse3") == "+forward")
+        tap(28)
+        send("NotifyPointerAxisDiscrete", "(ui)", 0, 1)
+        wait_for(app, lambda: saved()["binds"].get("mwheeldown") == "+forward")
+        assert saved()["binds"]["mouse3"] == "+use"
+        tap(28)
+        tap(18)
+        wait_for(app, lambda: saved()["binds"].get("e") == "+forward")
+        tap(1)
+        tap(1)
+        expect("Applied settings", 2)
+        tap(1)
         console("connect " + addr)
         loaded("bhop_octagon", "100", 2)
         tap(1)
@@ -157,6 +188,12 @@ sensitivity = 1.25  # desk
     assert data.count("Following changelevel") == 2 and data.count("validation errors 0") == 6
     assert data.count("0 stalls  0 I/O overflows") == 6 and "Saved location 1" in data
     assert "1.5  yaw 0.022" in data and '["W", "S", "D", "F"' in data
+    before = [int(i) for i in re.findall(r"Settings opened  tick (\d+)", data)]
+    after = [int(i) for i in re.findall(r"Applied settings  tick (\d+)", data)]
+    assert len(before) == len(after) == 2
+    print("ticks in settings  network", after[0] - before[0], "local", after[1] - before[1])
+    assert after[0] > before[0] + 30 and after[1] == before[1]
+    assert '["E", "S", "D", "F", "SPACE", "CTRL"]  sensitivity 2.25' in data
     assert len(saved()["recent"]) == 1 and len(saved()["favorites"]) == 1
     assert "# desk" in config.read_text() and "# Hand-edited" in config.read_text()
     print("PASS  local search, settings, rebind, favorites, recents, network, console, RTV, changelevel, pointer lock")

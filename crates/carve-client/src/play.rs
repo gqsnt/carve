@@ -246,6 +246,16 @@ impl Play {
         color: &TextureView,
         depth: &TextureView,
     ) -> Result<SubmissionIndex> {
+        self.draw(gpu, color, depth, None)
+    }
+
+    pub fn draw(
+        &mut self,
+        gpu: &Gpu,
+        color: &TextureView,
+        depth: &TextureView,
+        settings: Option<&mut crate::lobby::Lobby>,
+    ) -> Result<SubmissionIndex> {
         let camera = self.camera();
         if let Some(io) = self.game.map_state() {
             self.world.plan.sync_brushes(&self.game.arena.map, io);
@@ -253,7 +263,11 @@ impl Play {
         self.world.prepare(gpu, camera);
         self.actors.prepare(gpu, &self.game, camera, self.ui.zones);
         self.ui.draws = self.world.plan.draws.len() + 1 + usize::from(self.actors.visible());
-        self.hud.prepare(gpu, &self.game, &self.ui);
+        if let Some(menu) = settings {
+            self.hud.prepare_settings(gpu, menu)?;
+        } else {
+            self.hud.prepare(gpu, &self.game, &self.ui);
+        }
         self.ui.draws -= usize::from(!self.hud.visible());
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {

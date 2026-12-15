@@ -147,7 +147,12 @@ impl Display {
         };
         let view = frame.texture.create_view(&Default::default());
         match screen {
-            Screen::Game(play) => play.frame(&self.gpu, &view, &self.depth)?,
+            Screen::Game(play) => play.draw(
+                &self.gpu,
+                &view,
+                &self.depth,
+                lobby.in_game.then_some(lobby),
+            )?,
             Screen::Menu(hud) => hud.menu_frame(&self.gpu, lobby, &view, &self.depth)?,
         };
         // A Wayland frame callback couples redraw requests to compositor

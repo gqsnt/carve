@@ -62,6 +62,7 @@ pub const HOME: [(Action, &str); 5] = [
 pub struct Lobby {
     pub options: Options,
     pub page: Page,
+    pub in_game: bool,
     pub home: usize,
     pub selected: usize,
     pub offset: usize,
@@ -96,6 +97,7 @@ impl Lobby {
         let mut menu = Self {
             options,
             page: Page::Home,
+            in_game: false,
             home: 0,
             selected: 0,
             offset: 0,
@@ -138,6 +140,9 @@ impl Lobby {
         self.note = Some((msg.into(), false));
     }
     pub fn open(&mut self, page: Page) {
+        if !matches!(page, Page::Settings | Page::Binds) {
+            self.in_game = false;
+        }
         if page != Page::Favorites {
             self.browser = Browser::default();
             self.pending = false;
@@ -358,6 +363,9 @@ impl Lobby {
 
     fn act(&mut self, a: Action) -> Result<Intent> {
         match a {
+            Action::Back if self.in_game && self.page == Page::Settings => {
+                return Ok(Intent::Pause);
+            }
             Action::Open(page) => self.open(page),
             Action::Back => self.open(if self.page == Page::Binds {
                 Page::Settings

@@ -14,6 +14,33 @@ const DULL: Color = [173, 195, 211, 255];
 const LINE: Color = [159, 195, 217, 52];
 
 impl Hud {
+    pub fn set_labels(&mut self, labels: [String; 6]) {
+        self.labels = labels;
+    }
+
+    /// Blend settings over the current level with the play atlas. No second
+    /// scene, render target, font upload or GPU pipeline is needed.
+    pub fn prepare_settings(&mut self, gpu: &Gpu, menu: &mut Lobby) -> Result<()> {
+        ensure!(
+            menu.in_game && matches!(menu.page, Page::Settings | Page::Binds),
+            "expected in-game settings"
+        );
+        self.data.clear();
+        let mut c = Canvas {
+            data: &mut self.data,
+            a: &self.atlas,
+            size: self.logical,
+        };
+        let [w, h] = self.logical;
+        c.rect([0., 0., w, h], 0., [4, 13, 24, 246]);
+        menu.hits.clear();
+        c.pages(menu);
+        ensure!(c.data.len() < LIMIT, "settings overlay is full");
+        gpu.queue
+            .write_buffer(&self.buffer, 0, cast_slice(&self.data));
+        Ok(())
+    }
+
     pub fn menu_frame(
         &mut self,
         gpu: &Gpu,
