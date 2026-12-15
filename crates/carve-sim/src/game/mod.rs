@@ -142,6 +142,8 @@ pub struct MapStats {
     pub actions: usize,
     pub delayed: usize,
     pub pushes: usize,
+    pub autohop_zones: usize,
+    pub speed_limits: usize,
     pub filters: usize,
     pub unsupported_triggers: usize,
 }
@@ -198,6 +200,8 @@ struct Portal {
 #[derive(Clone, Copy, Debug)]
 enum Kind {
     Multi(f32),
+    AutoHop(f32),
+    StartLimit { wait: f32, limit: f32 },
     Teleport(Id),
     Push { velocity: Vec3, once: bool },
     Gravity(f32),

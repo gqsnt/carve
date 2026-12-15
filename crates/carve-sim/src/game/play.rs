@@ -76,7 +76,29 @@ impl Map {
             queries: self.collision.nearby(region),
             switches: &tick.io.switches,
         };
-        tick.out.movement = move_player(&view, cfg, tick.p, cmd);
+        // The contacts already belong to this runner's prediction snapshot.
+        // Consume a held jump only on a live, enabled automatic-hop volume.
+        let local;
+        let movement = if !cfg.autobhop
+            && self.stats.autohop_zones > 0
+            && cmd.held(buttons::JUMP)
+            && tick.p.grounded()
+            && tick.io.contacts.iter().any(|&id| {
+                self.nodes.get(id as usize).is_some_and(|n| {
+                    matches!(n.kind, Kind::AutoHop(_))
+                        && self.enabled(id, &tick.io.switches)
+                        && self.passes(n.filter, tick.io)
+                })
+            }) {
+            local = Physics {
+                autobhop: true,
+                ..*cfg
+            };
+            &local
+        } else {
+            cfg
+        };
+        tick.out.movement = move_player(&view, movement, tick.p, cmd);
         let queries = view.queries;
         tick.finish(start, use_pressed, &queries)
     }
@@ -176,6 +198,23 @@ impl<'a> Tick<'a> {
         let Some(node) = self.map.nodes.get(id as usize) else {
             return;
         };
+        // CMomentumPlayer::OnZoneExit / LimitSpeed saves the vertical
+        // component. Normal server zones still reject excess pre-speed.
+        if event == Event::End
+            && let Kind::StartLimit { limit, .. } = node.kind
+        {
+            let speed = self.p.speed();
+            if speed > limit {
+                let v = self.p.velocity.truncate() / speed;
+                let mut xy = v * limit;
+                if xy.length() > limit {
+                    // Rounding a unit vector can put the result one ULP
+                    // above the limit used for run eligibility.
+                    xy = v * (limit * (1. - 2. * f32::EPSILON));
+                }
+                self.p.velocity = xy.extend(self.p.velocity.z);
+            }
+        }
         let now = self.io.clock;
         for action in node.first..node.end {
             if self.budget == 0 {
@@ -310,7 +349,11 @@ impl<'a> Tick<'a> {
 
     fn activate(&mut self, id: Id, kind: Kind, push: &mut Vec3) {
         match kind {
-            Kind::Multi(wait) if self.cooldown(id, wait) => self.fire(id, Event::Trigger),
+            Kind::Multi(wait) | Kind::AutoHop(wait) | Kind::StartLimit { wait, .. }
+                if self.cooldown(id, wait) =>
+            {
+                self.fire(id, Event::Trigger)
+            }
             Kind::Teleport(portal) => self.teleport(portal),
             Kind::Push {
                 velocity,

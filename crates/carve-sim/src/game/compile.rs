@@ -70,6 +70,27 @@ fn bounds(e: Entity<'_>, models: &[Model]) -> Bounds {
         .unwrap_or_else(|| Bounds::point(e.origin()))
 }
 
+// Momentum's SF_LIMIT_LEAVE_SPEED. Merely storing speed_limit on a
+// timer does not activate the limit. Old exports used bhopleavespeed.
+fn start_limit(e: Entity<'_>) -> Option<f32> {
+    (e.flags() & (1 << 13) != 0).then(|| {
+        e.number("speed_limit", e.number("bhopleavespeed", 350.))
+            .abs()
+            .min(1e6)
+    })
+}
+
+fn autohop(name: &str) -> bool {
+    let name = name
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['_', '-', ' '], "");
+    matches!(
+        name.as_str(),
+        "autohop" | "autohopzone" | "autobhop" | "autobhopzone" | "zoneautobhop"
+    )
+}
+
 fn marker(e: Entity<'_>, models: &[Model], index: &Index<'_>) -> Option<Marker> {
     let name = e.string("targetname");
     let kind = match e.class() {
@@ -103,7 +124,11 @@ fn marker(e: Entity<'_>, models: &[Model], index: &Index<'_>) -> Option<Marker> 
         kind,
         pose: at,
         bounds: b,
-        speed_limit: e.number("speed_limit", 0.).clamp(0., 1e6),
+        speed_limit: if kind == MarkerKind::Start {
+            start_limit(e).unwrap_or_default()
+        } else {
+            e.number("speed_limit", 0.).clamp(0., 1e6)
+        },
         track: number("track_number"),
         number: if e.get("zone_number").is_some() {
             number("zone_number")
@@ -296,7 +321,22 @@ pub(super) fn compile(level: Level) -> Result<Map> {
                     Kind::Other
                 }
             }
+            "trigger_multiple" if autohop(e.string("targetname")) => {
+                map.stats.autohop_zones += 1;
+                Kind::AutoHop(repeat)
+            }
             "trigger_multiple" => Kind::Multi(repeat),
+            "trigger_momentum_timer_start" => {
+                if let Some(limit) = start_limit(e) {
+                    map.stats.speed_limits += 1;
+                    Kind::StartLimit {
+                        wait: repeat,
+                        limit,
+                    }
+                } else {
+                    Kind::Multi(repeat)
+                }
+            }
             "trigger_once" => Kind::Multi(-1.),
             "trigger_push" => {
                 map.stats.pushes += 1;

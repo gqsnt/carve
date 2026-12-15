@@ -329,3 +329,114 @@ fn relative_teleport_uses_trigger_center_and_stops_every_entrant() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn surf_autohop_is_local_filtered_and_rewinds_with_contacts() -> Result<()> {
+    let map = test_map(
+        r#"
+          { "classname" "worldspawn" }
+          { "classname" "trigger_multiple" "targetname" "AutoHop-Zone" "spawnflags" "1"
+            "OnTrigger" "!activator,AddOutput,targetname seen,0,-1" }
+          { "classname" "trigger_multiple" "targetname" "zone_autobhop" "spawnflags" "1"
+            "filtername" "none" }
+          { "classname" "filter_activator_name" "targetname" "none" "filtername" "unknown" }
+          { "classname" "trigger_multiple" "targetname" "tp_bhop" "spawnflags" "1" }
+        "#,
+        &[
+            (0, SOLID, slab(-64., 0.)),
+            (
+                1,
+                TRIGGER,
+                Bounds::new(Vec3::new(-100., -40., 0.), Vec3::new(-20., 40., 18.)),
+            ),
+            (2, TRIGGER, slab(0., 18.)),
+            (3, TRIGGER, slab(0., 18.)),
+        ],
+    )?;
+    assert_eq!(map.stats.autohop_zones, 2);
+    let cfg = Physics::SURF;
+    assert!(!cfg.autobhop);
+    for (x, style, should) in [
+        (-50., Style::Normal, true),
+        (50., Style::Normal, false),
+        (-50., Style::Scroll, false),
+    ] {
+        let mut p = runner();
+        p.position.x = x;
+        p.style = style;
+        let mut io = MapState::default();
+        map.step(&cfg, &mut p, &mut io, UserCmd::default());
+        if x < 0. {
+            assert_eq!(io.targetname(&map), "seen");
+        }
+        let mut checkpoint = vec![];
+        io.write_checkpoint(&mut checkpoint)?;
+        let mut other = map
+            .read_checkpoint(&mut checkpoint.as_slice())
+            .ok_or_else(|| anyhow::anyhow!("contact round trip"))?;
+        p.old_buttons |= buttons::JUMP;
+        let mut q = p;
+        let cmd = UserCmd {
+            buttons: buttons::JUMP,
+            ..p.look()
+        };
+        let result = map.step(&cfg, &mut p, &mut io, cmd);
+        assert_eq!(result.movement.jumped, should);
+        assert_eq!(map.step(&cfg, &mut q, &mut other, cmd), result);
+        assert_eq!(q, p);
+        assert_eq!(io, other);
+    }
+    Ok(())
+}
+
+#[test]
+fn momentum_prespeed_caps_horizontal_only_and_only_on_flagged_exit() -> Result<()> {
+    for flags in [1, 8193] {
+        let map = test_map(
+            &format!(
+                r#"
+            {{ "classname" "worldspawn" }}
+            {{ "classname" "trigger_momentum_timer_start" "speed_limit" "350" "spawnflags" "{flags}" }}
+            "#
+            ),
+            &[(1, TRIGGER, slab(-200., 200.))],
+        )?;
+        let limit = flags == 8193;
+        assert_eq!(map.stats.speed_limits, usize::from(limit));
+        assert_eq!(map.markers[0].speed_limit, if limit { 350. } else { 0. });
+        for rate in TickRate::ALL {
+            let cfg = Physics {
+                rate,
+                ..Physics::SURF
+            };
+            let mut p = Player {
+                velocity: Vec3::new(600., 800., 300.),
+                ..Player::default()
+            };
+            let mut io = MapState::default();
+            let mut z = p.velocity.z;
+            let mut left = false;
+            for _ in 0..20 {
+                map.step(&cfg, &mut p, &mut io, UserCmd::default());
+                z -= cfg.gravity * rate.dt();
+                if p.position.y > 116. {
+                    left = true;
+                    break;
+                }
+                assert_eq!(p.speed(), 1000.);
+            }
+            assert!(left);
+            assert_eq!(p.velocity.z, z);
+            if limit {
+                assert!(p.speed() <= 350.);
+                assert!(
+                    (p.velocity.truncate() - Vec3::new(210., 280., 0.).truncate()).length()
+                        < 0.0001
+                );
+            } else {
+                assert_eq!(p.speed(), 1000.);
+            }
+        }
+    }
+    Ok(())
+}
