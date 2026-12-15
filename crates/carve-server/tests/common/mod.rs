@@ -23,6 +23,7 @@ pub fn arena() -> Result<Arc<Arena>> {
         name: "test".into(),
         identity: carve_net::Identity {
             directory: 42,
+            gameplay: 99,
             supplement: 0,
         },
         map: Map::compile(Level {

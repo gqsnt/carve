@@ -74,6 +74,7 @@ fn line(id: u32, text: &str) -> Line {
 fn round_trip_control_inputs_and_peers() -> Result<()> {
     let identity = Identity {
         directory: 42,
+        gameplay: 99,
         supplement: 987,
     };
     let h = Hello {
@@ -88,15 +89,51 @@ fn round_trip_control_inputs_and_peers() -> Result<()> {
     for rate in TickRate::ALL {
         let o = Offer {
             nonce: h.nonce,
-            identity,
-            physics: Physics {
-                rate,
-                jump_align: true,
-                ..Physics::SURF
+            info: ServerInfo {
+                name: ServerName::from(&"x".repeat(80)).unwrap(),
+                map: Text::from(&"a".repeat(192)).unwrap(),
+                identity,
+                mode: carve_sim::Mode::Surf,
+                players: 31,
+                capacity: 32,
+                practice: true,
+                zones: false,
+                replays: true,
+                mapvote: false,
+                physics: Physics {
+                    rate,
+                    jump_align: true,
+                    ..Physics::SURF
+                },
             },
         };
         let p = encode::offer(TOKEN, o).unwrap();
         assert_eq!(decode(&p).and_then(|v| v.offer()), Some(o));
+        assert!(p.len() <= encode::hello(0, h).unwrap().len());
+        let q = encode::query(TOKEN).unwrap();
+        assert!(decode(&q).unwrap().is_query());
+        for v in [encode::info(TOKEN, o.info), encode::level(TOKEN, o.info)] {
+            let v = v.unwrap();
+            assert!(v.len() <= q.len());
+            assert_eq!(decode(&v).unwrap().info(), Some(o.info));
+            for len in 0..v.len() {
+                assert!(decode(&v[..len]).is_none());
+            }
+        }
+        for bad in [
+            "..",
+            "./escaped",
+            "..\\escape",
+            "C:map",
+            "x\n",
+            " x ",
+            ".",
+            "",
+        ] {
+            let mut i = o.info;
+            i.map = Text::from(bad).unwrap();
+            assert!(encode::info(TOKEN, i).is_none());
+        }
     }
     let mut x = Inputs {
         acknowledged: Some(5),
@@ -457,6 +494,9 @@ fn packet_readers_tolerate_truncated_and_damaged_payloads_with_valid_envelopes()
         PacketKind::Hello,
         PacketKind::Join,
         PacketKind::Offer,
+        PacketKind::Query,
+        PacketKind::Info,
+        PacketKind::Level,
         PacketKind::Input,
         PacketKind::Reject,
         PacketKind::State,
@@ -486,6 +526,8 @@ fn packet_readers_tolerate_truncated_and_damaged_payloads_with_valid_envelopes()
             let _ = (
                 p.hello(),
                 p.offer(),
+                p.is_query(),
+                p.info(),
                 p.inputs(),
                 p.rejection(),
                 p.peers(),

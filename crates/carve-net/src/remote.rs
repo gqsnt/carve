@@ -23,6 +23,8 @@ pub struct Remote {
     socket: UdpSocket,
     token: u64,
     pub physics: Physics,
+    pub info: ServerInfo,
+    pub change: Option<ServerInfo>,
     pub client: Client,
     receiver: Receiver,
     stats: NetworkStats,
@@ -88,26 +90,28 @@ impl Remote {
                 PacketKind::Offer if p.token != 0 && token == 0 => {
                     let Some(offer) = p
                         .offer()
-                        .filter(|o| o.nonce == nonce && o.identity == identity)
+                        .filter(|o| o.nonce == nonce && o.info.identity == identity)
                     else {
                         continue;
                     };
                     token = p.token;
-                    welcome = Some((offer.physics, Receiver::new(token)));
+                    welcome = Some((offer.info, Receiver::new(token)));
                     retry = now;
                 }
                 PacketKind::State | PacketKind::Fragment => {
-                    if let Some((physics, receiver)) = &mut welcome
+                    if let Some((info, receiver)) = &mut welcome
                         && let Some(auth) = receiver.accept(map, &p)
                     {
                         socket.set_read_timeout(None)?;
                         socket.set_nonblocking(true)?;
-                        let client = Client::new(*physics, &auth);
-                        let (physics, receiver) = welcome.context("missing welcome")?;
+                        let client = Client::new(info.physics, &auth);
+                        let (info, receiver) = welcome.context("missing welcome")?;
                         return Ok(Self {
                             socket,
                             token,
-                            physics,
+                            physics: info.physics,
+                            info,
+                            change: None,
                             client,
                             receiver,
                             stats: NetworkStats::default(),
@@ -180,11 +184,20 @@ impl Remote {
                         total.replayed += adjust.replayed;
                     }
                 }
-                PacketKind::Bye => bail!("server closed the connection"),
+                PacketKind::Level => {
+                    if let Some(info) = p.info() {
+                        self.change = Some(info);
+                        break;
+                    }
+                }
+                PacketKind::Bye if p.payload.is_empty() => bail!("server closed the connection"),
                 _ => {}
             }
         }
-        ensure!(self.age() < Duration::from_secs(10), "server timed out");
+        ensure!(
+            self.change.is_some() || self.age() < Duration::from_secs(10),
+            "server timed out"
+        );
         Ok(total)
     }
     pub fn step(&mut self, map: &Map, cmd: UserCmd, command: Option<Text>) -> Result<Step> {

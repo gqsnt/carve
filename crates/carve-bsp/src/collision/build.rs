@@ -164,6 +164,7 @@ impl<R: Read + Seek> Bsp<R> {
     }
 
     pub fn level_with_props(&mut self, hulls: Vec<super::Hull>) -> Result<Level> {
+        self.begin_level();
         let entities = self.entities()?;
         ensure!(!entities.is_empty(), "no world entity");
         let models = self.models(&entities)?;

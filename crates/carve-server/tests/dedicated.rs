@@ -113,3 +113,92 @@ fn idle_socket_wait_does_not_run_empty_ticks() -> Result<()> {
     assert_eq!(d.traffic().ticks, 0);
     Ok(())
 }
+
+#[test]
+fn discovery_never_reserves_a_slot_or_starts_the_clock() -> Result<()> {
+    use carve_net::{Browser, query};
+    let mut server = common::server()?;
+    server.set_capacity(1)?;
+    let mut d = Dedicated::named(server, "127.0.0.1:0".parse()?, "Carve test • sprint")?;
+    let addr = d.local_addr()?;
+    let mut browser = Browser::default();
+    for _ in 0..96 {
+        browser.ping(addr)?;
+        d.poll()?;
+        let mut reply = None;
+        browser.poll(|v| reply = Some(v))?;
+        let reply = reply.context("missing info")?;
+        assert_eq!(reply.info, d.info());
+        assert_eq!(reply.address, addr);
+    }
+    assert_eq!(d.traffic().queries, 96);
+    assert_eq!(d.traffic().joined, 0);
+    assert_eq!(d.traffic().ticks, 0);
+    assert_eq!(d.server.online(), 0);
+    let r = connect(&mut d, "player", false)?;
+    assert_eq!(r.info.players, 0);
+    assert_eq!(r.info.capacity, 1);
+    assert_eq!(r.info.name.as_str(), "Carve test • sprint");
+    assert!(connect(&mut d, "full", false).is_err());
+    let reply = std::thread::scope(|s| -> Result<_> {
+        let q = s.spawn(|| query(addr, Duration::from_secs(2)));
+        while !q.is_finished() {
+            d.poll()?;
+            std::thread::yield_now();
+        }
+        q.join().ok().context("query thread failed")?
+    })?;
+    assert_eq!(reply.info, d.info());
+    assert_eq!(reply.info.players, 1);
+    assert_eq!(d.traffic().ticks, 0);
+    Ok(())
+}
+
+#[test]
+fn changelevel_validates_before_swap_and_recovers_a_lost_notice() -> Result<()> {
+    use carve_db::Sqlite;
+    use carve_server::Server;
+    use carve_sim::{Mode, Physics};
+    use std::sync::Arc;
+    let mut d = Dedicated::bind(common::server()?, "127.0.0.1:0".parse()?)?;
+    let original = d.server.arena.clone();
+    let mut a = connect(&mut d, "alpha", false)?;
+    let mut b = connect(&mut d, "beta", false)?;
+    let mut invalid = common::server()?;
+    invalid.join("local", true)?;
+    assert!(d.changelevel(invalid).is_err());
+    assert_eq!(d.server.online(), 2);
+    let mut next = common::arena()?;
+    let new = Arc::get_mut(&mut next).context("unique arena")?;
+    new.name = "surf_horizon".into();
+    new.identity.gameplay += 1;
+    let next = Server::new(next, Physics::SURF, Box::new(Sqlite::memory()?))?;
+    d.changelevel(next)?;
+    assert_eq!(d.traffic().levels, 1);
+    assert_eq!(d.server.online(), 0);
+    a.poll(&original.map)?;
+    b.poll(&original.map)?;
+    assert_eq!(a.change, Some(d.info()));
+    let lost = b.change.take().context("missing Level")?;
+    assert_eq!(lost.mode, Mode::Surf);
+    assert_eq!(lost.map.as_str(), "surf_horizon");
+    assert_eq!(lost.physics, Physics::SURF);
+    std::thread::sleep(Duration::from_millis(110));
+    b.step(
+        &original.map,
+        UserCmd::default(),
+        Some(Text::from("!noclip").unwrap()),
+    )?;
+    d.poll()?;
+    b.poll(&original.map)?;
+    assert_eq!(b.change, Some(lost));
+    assert_eq!(d.server.clock(), 0);
+    assert_eq!(d.server.online(), 0);
+    drop((a, b));
+    d.poll()?;
+    let next = connect(&mut d, "alpha", false)?;
+    assert_eq!(next.info, lost);
+    assert_eq!(d.server.online(), 1);
+    assert_eq!(d.traffic().invalid, 0);
+    Ok(())
+}

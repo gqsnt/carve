@@ -1,5 +1,7 @@
 //! Native fixed-step time trial protocol. Only Carve peers use this format.
 //! No representation depends on endianness, padding or the Rust ABI.
+mod browser;
+pub use browser::{Browser, Reply, query};
 mod codec;
 mod prediction;
 mod remote;
@@ -7,7 +9,7 @@ pub use remote::{NetworkStats, Remote};
 mod snapshot;
 
 use arrayvec::{ArrayString, ArrayVec};
-use carve_sim::{Physics, Player, UserCmd, Vec3};
+use carve_sim::{Mode, Physics, Player, UserCmd, Vec3};
 pub use codec::{MAX_PACKET, Packet, PacketKind, PacketRef, decode, encode};
 pub use prediction::{Adjust, Client, Inbox, PeerView, Position, TickInput};
 pub use snapshot::{Authoritative, Receiver, Sender, Transmission, View};
@@ -27,6 +29,7 @@ pub fn after(a: u32, b: u32) -> bool {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Identity {
     pub directory: u32,
+    pub gameplay: u32,
     pub supplement: u32,
 }
 
@@ -40,8 +43,46 @@ pub struct Hello {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Offer {
     pub nonce: u64,
+    pub info: ServerInfo,
+}
+
+pub type ServerName = ArrayString<80>;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ServerInfo {
+    pub name: ServerName,
+    pub map: Text,
     pub identity: Identity,
     pub physics: Physics,
+    pub mode: Mode,
+    pub players: u8,
+    pub capacity: u8,
+    pub practice: bool,
+    pub zones: bool,
+    pub replays: bool,
+    pub mapvote: bool,
+}
+
+/// Only a stem may cross the wire. Resolve it by matching a local catalog
+/// entry before opening a file. Remote peers cannot specify filesystem paths.
+pub fn valid_stem(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= TEXT
+        && s.trim() == s
+        && !s.starts_with('.')
+        && !s.ends_with('.')
+        && !s.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        && !s.chars().any(char::is_control)
+}
+impl ServerInfo {
+    pub fn valid(&self) -> bool {
+        !self.name.is_empty()
+            && self.name.trim() == self.name.as_str()
+            && !self.name.chars().any(char::is_control)
+            && valid_stem(&self.map)
+            && (1..=PLAYERS as u8).contains(&self.capacity)
+            && self.players <= self.capacity
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

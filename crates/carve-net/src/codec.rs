@@ -2,7 +2,9 @@ use super::*;
 use carve_sim::{Body, TickRate, buttons};
 
 pub const MAX_PACKET: usize = 1200;
-const MAGIC: [u8; 4] = *b"CRV\x02";
+const MAGIC: [u8; 4] = *b"CRV\x03";
+// A response to an unconnected endpoint never exceeds the request.
+const REQUEST: usize = 352;
 pub type Packet = ArrayVec<u8, MAX_PACKET>;
 pub(super) const PAYLOAD: usize = MAX_PACKET - 4 - 1 - 8 - 4;
 
@@ -20,12 +22,15 @@ pub enum PacketKind {
     Fragment,
     Peers,
     Bye,
+    Query,
+    Info,
+    Level,
 }
 impl PacketKind {
     fn parse(n: u8) -> Option<Self> {
         use PacketKind::*;
         [
-            Hello, Offer, Join, Reject, Input, State, Fragment, Peers, Bye,
+            Hello, Offer, Join, Reject, Input, State, Fragment, Peers, Bye, Query, Info, Level,
         ]
         .get(n.checked_sub(1)? as usize)
         .copied()
@@ -60,6 +65,25 @@ impl<const N: usize> Buffer<N> {
     pub fn string(&mut self, s: &str) -> Option<()> {
         self.u8(s.len().try_into().ok()?)?;
         self.bytes(s.as_bytes())
+    }
+    pub fn identity(&mut self, id: Identity) -> Option<()> {
+        self.u32(id.directory)?;
+        self.u32(id.gameplay)?;
+        self.u32(id.supplement)
+    }
+    pub fn info(&mut self, info: ServerInfo) -> Option<()> {
+        info.valid().then_some(())?;
+        self.string(&info.name)?;
+        self.string(&info.map)?;
+        self.identity(info.identity)?;
+        self.u8(u8::from(info.mode == Mode::Bhop))?;
+        self.u8(info.players)?;
+        self.u8(info.capacity)?;
+        self.u8(u8::from(info.practice)
+            | u8::from(info.zones) << 1
+            | u8::from(info.replays) << 2
+            | u8::from(info.mapvote) << 3)?;
+        physics(self, info.physics)
     }
     pub fn line(&mut self, v: Line) -> Option<()> {
         self.u32(v.id)?;
@@ -126,6 +150,37 @@ impl<'a> Reader<'a> {
             return None;
         }
         ArrayString::from(s).ok()
+    }
+    pub fn identity(&mut self) -> Option<Identity> {
+        Some(Identity {
+            directory: self.u32()?,
+            gameplay: self.u32()?,
+            supplement: self.u32()?,
+        })
+    }
+    pub fn info(&mut self) -> Option<ServerInfo> {
+        let name = self.string()?;
+        let map = self.string()?;
+        let identity = self.identity()?;
+        let mode = if self.flag()? { Mode::Bhop } else { Mode::Surf };
+        let players = self.u8()?;
+        let capacity = self.u8()?;
+        let mask = self.u8()?;
+        (mask <= 15).then_some(())?;
+        let v = ServerInfo {
+            name,
+            map,
+            identity,
+            mode,
+            players,
+            capacity,
+            practice: mask & 1 != 0,
+            zones: mask & 2 != 0,
+            replays: mask & 4 != 0,
+            mapvote: mask & 8 != 0,
+            physics: read_physics(self)?,
+        };
+        v.valid().then_some(v)
     }
     pub fn line(&mut self) -> Option<Line> {
         Some(Line {
@@ -290,13 +345,14 @@ impl PacketRef<'_> {
         }
         self.parse(self.kind, |r| {
             let nonce = r.u64()?;
-            let identity = Identity {
-                directory: r.u32()?,
-                supplement: r.u32()?,
-            };
+            let identity = r.identity()?;
             let name: Name = r.string()?;
             if name.trim() != name.as_str() || name.is_empty() {
                 return None;
+            }
+            if self.kind == PacketKind::Hello {
+                (self.payload.len() == REQUEST && r.0.iter().all(|&b| b == 0)).then_some(())?;
+                r.0 = &[];
             }
             Some(Hello {
                 nonce,
@@ -309,13 +365,18 @@ impl PacketRef<'_> {
         self.parse(PacketKind::Offer, |r| {
             Some(Offer {
                 nonce: r.u64()?,
-                identity: Identity {
-                    directory: r.u32()?,
-                    supplement: r.u32()?,
-                },
-                physics: read_physics(r)?,
+                info: r.info()?,
             })
         })
+    }
+    pub fn is_query(&self) -> bool {
+        self.kind == PacketKind::Query && self.token != 0 && self.payload == [0; REQUEST]
+    }
+    pub fn info(&self) -> Option<ServerInfo> {
+        if self.token == 0 || !matches!(self.kind, PacketKind::Info | PacketKind::Level) {
+            return None;
+        }
+        self.parse(self.kind, |r| r.info())
     }
     pub fn rejection(&self) -> Option<Text> {
         self.parse(PacketKind::Reject, |r| r.string())
@@ -391,20 +452,32 @@ pub mod encode {
             },
             token,
             |b| {
+                let start = b.0.len();
                 b.u64(h.nonce)?;
-                b.u32(h.identity.directory)?;
-                b.u32(h.identity.supplement)?;
-                b.string(&h.name)
+                b.identity(h.identity)?;
+                b.string(&h.name)?;
+                if token == 0 {
+                    b.bytes(&[0; REQUEST][b.0.len() - start..])?;
+                }
+                Some(())
             },
         )
     }
     pub fn offer(token: u64, o: Offer) -> Option<Packet> {
         packet(PacketKind::Offer, token, |b| {
             b.u64(o.nonce)?;
-            b.u32(o.identity.directory)?;
-            b.u32(o.identity.supplement)?;
-            physics(b, o.physics)
+            b.info(o.info)
         })
+    }
+    pub fn query(nonce: u64) -> Option<Packet> {
+        (nonce != 0).then_some(())?;
+        packet(PacketKind::Query, nonce, |b| b.bytes(&[0; REQUEST]))
+    }
+    pub fn info(nonce: u64, info: ServerInfo) -> Option<Packet> {
+        packet(PacketKind::Info, nonce, |b| b.info(info))
+    }
+    pub fn level(token: u64, info: ServerInfo) -> Option<Packet> {
+        packet(PacketKind::Level, token, |b| b.info(info))
     }
     pub fn reject(nonce: u64, text: &str) -> Option<Packet> {
         if text.len() > TEXT {

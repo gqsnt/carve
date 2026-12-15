@@ -41,13 +41,15 @@ impl Arena {
 
     pub fn compile(path: &Path, mut bsp: Bsp, hulls: Vec<Hull>) -> Result<Arc<Self>> {
         let name = map_name(path)?;
-        let identity = Identity {
-            directory: bsp.header().directory_id(),
-            supplement: fingerprint(&hulls),
-        };
+        let supplement = fingerprint(&hulls);
         let extra_hulls = hulls.len();
         let level = bsp.level_with_props(hulls)?;
         let reads = bsp.stats();
+        let identity = Identity {
+            directory: bsp.header().directory_id(),
+            gameplay: reads.gameplay_crc,
+            supplement,
+        };
         ensure!(
             !reads.read_assets(),
             "attempt to load visual data on server"

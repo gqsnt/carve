@@ -125,6 +125,8 @@ pub struct ReadStats {
     /// Actual requested file bytes, including the header. Excludes kernel readahead.
     pub bytes: u64,
     pub mask: u64,
+    /// Digest of the decoded, ordered gameplay records used by the last level load.
+    pub gameplay_crc: u32,
     pub cache_bytes: u64,
     pub cache_hits: u32,
     pub cache_writes: u32,
@@ -246,6 +248,10 @@ impl<R: Read + Seek> Bsp<R> {
         Ok(raw)
     }
 
+    pub(crate) fn begin_level(&mut self) {
+        self.stats.gameplay_crc = 0;
+    }
+
     pub(crate) fn game_lump(&mut self, id: usize) -> Result<Vec<u8>> {
         ensure!(
             matches!(
@@ -280,7 +286,15 @@ impl<R: Read + Seek> Bsp<R> {
                 );
             }
         }
-        self.read(id, true)
+        let data = self.read(id, true)?;
+        // Include boundaries and identifiers. Directory offsets and lengths alone
+        // cannot detect a same-length edit to e.g. a teleport destination.
+        let mut h = crc32fast::Hasher::new_with_initial(self.stats.gameplay_crc);
+        h.update(&[id as u8]);
+        h.update(&(data.len() as u32).to_le_bytes());
+        h.update(&data);
+        self.stats.gameplay_crc = h.finalize();
+        Ok(data)
     }
 
     pub(crate) fn records(&mut self, id: usize, stride: usize) -> Result<Rows> {
@@ -318,6 +332,23 @@ mod tests {
         b[8..12].copy_from_slice(&(HEADER_BYTES as u32).to_le_bytes());
         b[12] = 8;
         b
+    }
+
+    #[test]
+    fn digest_detects_edits_with_unchanged_directory() -> Result<()> {
+        let mut b = fixture();
+        let fingerprint = |bytes: &[u8]| -> Result<(u32, u32)> {
+            let mut reader = Bsp::new(Cursor::new(bytes))?;
+            reader.begin_level();
+            reader.game_lump(ENTITIES)?;
+            Ok((reader.header().directory_id(), reader.stats().gameplay_crc))
+        };
+        let (header, crc) = fingerprint(&b)?;
+        b[HEADER_BYTES + 2] += 1;
+        let (other, changed) = fingerprint(&b)?;
+        assert_eq!(header, other);
+        assert_ne!(crc, changed);
+        Ok(())
     }
 
     #[test]

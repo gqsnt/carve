@@ -1,6 +1,9 @@
 use super::*;
 use arrayvec::ArrayVec;
-use carve_net::{Hello, Inbox, MAX_PACKET, Offer, PacketKind, Sender, decode, encode};
+use carve_net::{
+    Hello, Inbox, MAX_PACKET, Offer, PacketKind, Sender, ServerInfo, ServerName, Text, decode,
+    encode,
+};
 use std::{
     hash::{BuildHasher, RandomState},
     io::{self, ErrorKind},
@@ -26,6 +29,8 @@ pub struct Traffic {
     pub plugin_errors: u64,
     pub io_overflows: u64,
     pub joined: u64,
+    pub queries: u64,
+    pub levels: u64,
 }
 
 struct Invite {
@@ -46,11 +51,20 @@ struct Peer {
     credits: u8,
 }
 
+struct Retired {
+    addr: SocketAddr,
+    token: u64,
+    until: Instant,
+    retry: Instant,
+}
+
 pub struct Dedicated {
     pub server: Server,
     socket: UdpSocket,
     peers: [Option<Box<Peer>>; PLAYERS],
     pending: ArrayVec<Invite, 64>,
+    info: ServerInfo,
+    retired: ArrayVec<Retired, { PLAYERS * 2 }>,
     rng: RandomState,
     serial: u64,
     traffic: Traffic,
@@ -68,8 +82,37 @@ fn transmit(sock: &UdpSocket, stats: &mut Traffic, addr: SocketAddr, packet: &[u
 }
 
 impl Dedicated {
-    pub fn bind(server: Server, addr: SocketAddr) -> Result<Self> {
+    fn describe(server: &Server, name: ServerName) -> Result<ServerInfo> {
         ensure!(server.online() == 0, "server already has local sessions");
+        let setup = server.host.setup();
+        let info = ServerInfo {
+            name,
+            map: Text::from(&server.arena.name)
+                .ok()
+                .context("map name exceeds 192 bytes")?,
+            identity: server.arena.identity,
+            mode: setup.mode,
+            physics: server.host.physics(),
+            players: 0,
+            capacity: server.capacity() as u8,
+            practice: setup.features.practice,
+            zones: setup.features.zones,
+            replays: setup.features.replays,
+            mapvote: setup.features.mapvote,
+        };
+        ensure!(info.valid(), "invalid server or map name");
+        Ok(info)
+    }
+
+    pub fn bind(server: Server, addr: SocketAddr) -> Result<Self> {
+        Self::named(server, addr, "Carve")
+    }
+
+    pub fn named(server: Server, addr: SocketAddr, name: &str) -> Result<Self> {
+        let name = ServerName::from(name)
+            .ok()
+            .context("server name exceeds 80 bytes")?;
+        let info = Self::describe(&server, name)?;
         let socket = UdpSocket::bind(addr)?;
         socket.set_nonblocking(true)?;
         Ok(Self {
@@ -77,6 +120,8 @@ impl Dedicated {
             socket,
             peers: Default::default(),
             pending: ArrayVec::new(),
+            retired: ArrayVec::new(),
+            info,
             rng: RandomState::new(),
             serial: 0,
             traffic: Traffic::default(),
@@ -90,6 +135,58 @@ impl Dedicated {
         self.traffic
     }
 
+    pub fn info(&self) -> ServerInfo {
+        ServerInfo {
+            players: self.server.online() as u8,
+            capacity: self.server.capacity() as u8,
+            ..self.info
+        }
+    }
+
+    /// Build and validate the replacement before retiring *any* connection.
+    /// The socket stays open. Inputs bearing a previous token can provoke a
+    /// retransmit of Level, but can never reach the new simulation.
+    pub fn changelevel(&mut self, next: Server) -> Result<()> {
+        let info = Self::describe(&next, self.info.name)?;
+        let now = Instant::now();
+        self.retired.retain(|v| now < v.until);
+        for slot in &mut self.peers {
+            let Some(peer) = slot.take() else { continue };
+            let Invite { addr, token, .. } = peer.invite;
+            if let Some(packet) = encode::level(token, info) {
+                transmit(&self.socket, &mut self.traffic, addr, &packet);
+            }
+            if self.retired.is_full() {
+                self.retired.remove(0);
+            }
+            self.retired.push(Retired {
+                addr,
+                token,
+                until: now + EXPIRY,
+                retry: now + Duration::from_millis(100),
+            });
+        }
+        self.pending.clear();
+        self.next_roster = 0;
+        self.server = next;
+        self.info = info;
+        self.traffic.levels += 1;
+        Ok(())
+    }
+
+    fn redirect(&mut self, addr: SocketAddr, token: u64, now: Instant) -> Option<()> {
+        let old = self
+            .retired
+            .iter_mut()
+            .find(|r| r.addr == addr && r.token == token && now < r.until)?;
+        if now >= old.retry {
+            old.retry = now + Duration::from_millis(100);
+            let packet = encode::level(token, self.info())?;
+            transmit(&self.socket, &mut self.traffic, addr, &packet);
+        }
+        Some(())
+    }
+
     fn reject(&mut self, addr: SocketAddr, nonce: u64, reason: &str) {
         if let Some(packet) = encode::reject(nonce, reason) {
             transmit(&self.socket, &mut self.traffic, addr, &packet);
@@ -98,7 +195,9 @@ impl Dedicated {
 
     fn invite(&mut self, addr: SocketAddr, hello: Hello, now: Instant) {
         let identity = self.server.arena.identity;
-        if hello.identity.directory != identity.directory {
+        if hello.identity.directory != identity.directory
+            || hello.identity.gameplay != identity.gameplay
+        {
             self.reject(addr, hello.nonce, "Map revision mismatch");
             return;
         }
@@ -143,8 +242,7 @@ impl Dedicated {
         };
         let offer = Offer {
             nonce: hello.nonce,
-            identity,
-            physics: self.server.host.physics(),
+            info: self.info(),
         };
         if let Some(packet) = encode::offer(token, offer) {
             transmit(&self.socket, &mut self.traffic, addr, &packet);
@@ -210,10 +308,17 @@ impl Dedicated {
     fn handle(&mut self, addr: SocketAddr, bytes: &[u8], now: Instant) -> Option<()> {
         let p = decode(bytes)?;
         match p.kind {
+            PacketKind::Query if p.is_query() => {
+                let packet = encode::info(p.token, self.info())?;
+                self.traffic.queries += 1;
+                transmit(&self.socket, &mut self.traffic, addr, &packet);
+            }
             PacketKind::Hello if p.token == 0 => self.invite(addr, p.hello()?, now),
             PacketKind::Join if p.token != 0 => self.join(addr, p.hello()?, p.token, now),
             PacketKind::Input => {
-                let id = self.peer(addr, p.token)?;
+                let Some(id) = self.peer(addr, p.token) else {
+                    return self.redirect(addr, p.token, now);
+                };
                 let peer = self.peers[id].as_mut()?;
                 let mut packet = p.inputs()?;
                 peer.last = now;
@@ -230,7 +335,14 @@ impl Dedicated {
                 }
                 peer.inbox.push(&packet);
             }
-            PacketKind::Bye if p.payload.is_empty() => self.leave(self.peer(addr, p.token)?),
+            PacketKind::Bye if p.payload.is_empty() => {
+                if let Some(id) = self.peer(addr, p.token) {
+                    self.leave(id);
+                } else {
+                    self.retired
+                        .retain(|r| r.addr != addr || r.token != p.token);
+                }
+            }
             _ => return None,
         }
         Some(())
