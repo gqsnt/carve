@@ -356,16 +356,17 @@ impl Assets {
     }
 
     pub fn get(&mut self, name: &str) -> Result<Option<Vec<u8>>> {
-        self.load(name).with_context(|| format!("reading {name}"))
+        self.load(name, MAX_ASSET)
+            .with_context(|| format!("reading {name}"))
     }
 
-    fn load(&mut self, raw: &str) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn load(&mut self, raw: &str, limit: usize) -> Result<Option<Vec<u8>>> {
         let key = normalize(raw).context("invalid asset path")?;
         for m in &mut self.mounts {
             let Some(&e) = m.index.entries.get(key.as_str()) else {
                 continue;
             };
-            ensure!(e.len as usize <= MAX_ASSET, "oversized member");
+            ensure!(e.len as usize <= MAX_ASSET.min(limit), "oversized member");
             let offset = u64::from(e.offset);
             let data = match (e.source, &mut m.media) {
                 (Source::Pak { method, compressed }, Media::Pak { map, base, len }) => {
