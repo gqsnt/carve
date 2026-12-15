@@ -1,6 +1,7 @@
 //! Compact render-only ghosts. Gameplay never consumes quantized positions.
 //! Positions are 1/64 unit, angles 1/128 degree. Second differences make
 //! long air arcs cheap. A discontinuity resets the predictor.
+mod brushes;
 mod pack;
 use anyhow::{Context, Result, ensure};
 use arrayvec::ArrayVec;
@@ -19,7 +20,7 @@ const EYE: u32 = 1;
 const BRUSHES: u32 = 1 << 6;
 const _: () = assert!(buttons::ALL & (EYE | BRUSHES) == 0);
 const STANDING: u16 = 64 * 64;
-type Brushes = ArrayVec<(u32, bool), 64>;
+use brushes::{Brushes, Tail};
 
 const HEADER: usize = 12;
 const KEY_INTERVAL: usize = 128;
@@ -224,7 +225,7 @@ impl Recorder {
             state: Predictor::default(),
             pack: Pack::new(rate),
             eye: STANDING,
-            brushes: Brushes::new(),
+            brushes: Brushes::default(),
             finished: false,
             failed: false,
         };
@@ -258,11 +259,11 @@ impl Recorder {
 
     /// Capture a measured first-person pose without any BSP edits.
     pub fn push_view(&mut self, frame: Frame, eye: f32) -> bool {
-        self.capture_changes(frame, eye, std::iter::empty())
+        self.capture_changes(frame, eye, std::iter::empty(), std::iter::empty())
     }
 
     pub(crate) fn capture(&mut self, frame: Frame, eye: f32, map: &Map, io: &MapState) -> bool {
-        self.capture_changes(frame, eye, map.brush_changes(io))
+        self.capture_changes(frame, eye, map.brush_changes(io), map.moved_brushes(io))
     }
 
     fn capture_changes(
@@ -270,6 +271,7 @@ impl Recorder {
         frame: Frame,
         eye: f32,
         changes: impl Iterator<Item = (u32, bool)> + Clone,
+        positions: impl Iterator<Item = (u32, f32)> + Clone,
     ) -> bool {
         if !(1.0..=128.).contains(&eye) {
             self.failed = true;
@@ -277,37 +279,27 @@ impl Recorder {
         }
         if self.count == 0 {
             self.data[3] = b'3';
-        } else if self.data.get(3) != Some(&b'3') {
+        } else if !matches!(self.data.get(3), Some(b'3' | b'4')) {
             self.failed = true;
             return false;
         }
         let mut flags = 0;
-        // Two bytes for eye, one count and up to 64 five-byte varints.
-        let mut tail = ArrayVec::<u8, 323>::new();
+        let mut tail = Tail::new();
         let eye = (eye * POSITION).round() as u16;
         if eye != self.eye {
             flags |= EYE;
             self.eye = eye;
             tail.extend(eye.to_le_bytes());
         }
-        if !self.brushes.iter().copied().eq(changes.clone()) {
-            self.brushes.clear();
+        let Some(changed) = self.brushes.update(changes, positions, &mut tail) else {
+            self.failed = true;
+            return false;
+        };
+        if changed {
             flags |= BRUSHES;
-            let at = tail.len();
-            tail.push(0);
-            for (id, on) in changes {
-                if id == 0 || id > u32::MAX / 2 || self.brushes.try_push((id, on)).is_err() {
-                    self.failed = true;
-                    return false;
-                }
-                let mut n = (id << 1) | u32::from(on);
-                while n >= 128 {
-                    tail.push((n as u8) | 128);
-                    n >>= 7;
-                }
-                tail.push(n as u8);
+            if self.brushes.has_motion() {
+                self.data[3] = b'4';
             }
-            tail[at] = self.brushes.len() as u8;
         }
         self.write(frame, flags, &tail)
     }
@@ -318,7 +310,7 @@ impl Recorder {
             return false;
         }
         frame.teleport |= self.count == 0;
-        if self.data[3] == b'3' {
+        if self.data[3] >= b'3' {
             if self
                 .pack
                 .encode(&mut self.data, &mut self.state, frame, flags)
@@ -380,27 +372,9 @@ struct Cursor {
     brushes: u32,
 }
 
-fn read_brushes(data: &[u8], pos: &mut usize) -> Option<Brushes> {
-    let count = *data.get(*pos)?;
-    *pos += 1;
-    let mut list = Brushes::new();
-    if usize::from(count) > list.capacity() {
-        return None;
-    }
-    for _ in 0..count {
-        let entry = read_var(data, pos)?;
-        let id = entry >> 1;
-        if id == 0 || list.iter().any(|&(entity, _)| entity == id) {
-            return None;
-        }
-        list.push((id, entry & 1 != 0));
-    }
-    Some(list)
-}
-
 impl Cursor {
     fn next(&mut self, data: &[u8]) -> Option<Frame> {
-        let (f, flags) = if data[3] == b'3' {
+        let (f, flags) = if data[3] >= b'3' {
             self.pack.decode(data, &mut self.pos, &mut self.state)?
         } else {
             self.state.decode(data, &mut self.pos)?
@@ -418,7 +392,7 @@ impl Cursor {
             }
             if flags & BRUSHES != 0 {
                 self.brushes = self.pos as u32;
-                read_brushes(data, &mut self.pos)?;
+                Brushes::read(data, &mut self.pos)?;
             }
         }
         self.tick += 1;
@@ -493,7 +467,7 @@ impl Ghost {
         };
         let end = data.len() - 4;
         ensure!(
-            matches!(&data[..4], b"CGH1" | b"CGH2" | b"CGH3")
+            matches!(&data[..4], b"CGH1" | b"CGH2" | b"CGH3" | b"CGH4")
                 && crc32fast::hash(&data[..end]) == u32_at(end)?,
             "invalid ghost signature or checksum"
         );
@@ -505,7 +479,7 @@ impl Ghost {
         let count = u32_at(8)?;
         ensure!(
             (1..=MAX_FRAMES).contains(&count)
-                && count as usize <= (end - HEADER) * 8 / if data[3] == b'3' { 6 } else { 8 },
+                && count as usize <= (end - HEADER) * 8 / if data[3] >= b'3' { 6 } else { 8 },
             "invalid ghost count"
         );
         let mut keys = Vec::with_capacity((count as usize).div_ceil(KEY_INTERVAL));
@@ -527,8 +501,8 @@ impl Ghost {
             {
                 let mut offset = scan.brushes as usize;
                 let changes =
-                    read_brushes(&data[..end], &mut offset).context("invalid brush list")?;
-                map.replay_brushes(&mut MapState::default(), &changes)?;
+                    Brushes::read(&data[..end], &mut offset).context("invalid brush list")?;
+                changes.apply(map, &mut MapState::default())?;
             }
             ensure!(i > 0 || frame.teleport, "missing initial keyframe");
         }
@@ -585,12 +559,12 @@ impl Ghost {
         let next = self.cursor.brushes;
         if next != *previous {
             if next == 0 {
-                map.replay_brushes(io, &[])?;
+                Brushes::default().apply(map, io)?;
             } else {
                 let mut offset = next as usize;
                 let changes =
-                    read_brushes(&self.tape.data, &mut offset).context("invalid brush list")?;
-                map.replay_brushes(io, &changes)?;
+                    Brushes::read(&self.tape.data, &mut offset).context("invalid brush list")?;
+                changes.apply(map, io)?;
             }
             *previous = next;
         }
@@ -664,6 +638,80 @@ mod tests {
     }
 
     #[test]
+    fn exact_platform_distance_survives_reversals_empty_lists_and_seeks() -> Result<()> {
+        use carve_bsp::{
+            Entities,
+            collision::{CollisionBuilder, Level},
+        };
+        let map = Map::compile(Level {
+            collision: CollisionBuilder::default().finish(),
+            models: vec![],
+            entities: Entities::parse(
+                br#"
+          {"classname" "worldspawn"}
+          {"classname" "func_movelinear" "movedir" "-90 0 0" "movedistance" "512"}
+          {"classname" "func_brush"}
+        "#
+                .to_vec(),
+            )?,
+        })?;
+        let mut r = Recorder::new(TickRate::Hundred);
+        let mut io = MapState::default();
+        let edits = |i: u32| {
+            if (90..520).contains(&i) {
+                &[(2, false)][..]
+            } else {
+                &[][..]
+            }
+        };
+        let position = |i: u32| {
+            (132..930)
+                .contains(&i)
+                .then(|| (1, (399 - i.abs_diff(531)) as f32 * 1.125 + 0.125))
+        };
+        let info = allocation_counter::measure(|| {
+            for i in 0..1024 {
+                map.replay_brushes(&mut io, edits(i)).unwrap();
+                map.replay_offsets(&mut io, position(i).as_slice()).unwrap();
+                assert!(r.capture(frame(i), 47.125, &map, &io));
+            }
+        });
+        assert_eq!(info.count_total, 0);
+        let data = r.seal().context("missing replay")?;
+        assert_eq!(&data[..4], b"CGH4");
+        let mut ghost = Ghost::validate(data.to_vec(), Some(&map))?;
+        let mut previous = 0;
+        let info = allocation_counter::measure(|| {
+            for i in (0..1024).chain([520, 120, 930, 929, 124, 145, 0, 319, 682, 42]) {
+                assert!(ghost.frame(i).is_some());
+                ghost.sync_brushes(&map, &mut io, &mut previous).unwrap();
+                assert_eq!(ghost.eye(), 3016);
+                assert!(map.brush_changes(&io).eq(edits(i).iter().copied()));
+                assert_eq!(map.moved_brushes(&io).next(), position(i));
+            }
+        });
+        assert_eq!(info.count_total, 0);
+        let mut r = Recorder::new(TickRate::Hundred);
+        assert!(r.capture_changes(frame(0), 64., std::iter::empty(), [(1, 514.)].into_iter()));
+        let blob = r.seal().context("view")?;
+        assert!(Ghost::validate(blob.to_vec(), Some(&map)).is_err());
+        for shift in [0, 1, 2, 3] {
+            let mut corrupted = blob.to_vec();
+            let end = corrupted.len() - 4;
+            match shift {
+                0 => corrupted[3] = b'3',
+                1 => corrupted[end - 4..end].copy_from_slice(&f32::NAN.to_le_bytes()),
+                2 => corrupted[end - 5] = 0,
+                _ => corrupted[end - 6] = 17,
+            }
+            let crc = crc32fast::hash(&corrupted[..end]);
+            corrupted[end..].copy_from_slice(&crc.to_le_bytes());
+            assert!(Ghost::open(corrupted).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn camera_and_brush_keys_survive_portals_and_bidirectional_seeks() -> Result<()> {
         use carve_bsp::{
             Entities,
@@ -692,7 +740,12 @@ mod tests {
         let mut r = Recorder::new(TickRate::Hundred);
         let info = allocation_counter::measure(|| {
             for i in 0..1024 {
-                assert!(r.capture_changes(frame(i), eye(i), edits(i).iter().copied()));
+                assert!(r.capture_changes(
+                    frame(i),
+                    eye(i),
+                    edits(i).iter().copied(),
+                    std::iter::empty()
+                ));
             }
         });
         assert_eq!(info.count_total, 0);
@@ -769,7 +822,8 @@ mod tests {
                 assert!(r.capture_changes(
                     Frame::default(),
                     47.,
-                    [(1, false), (2, true)].into_iter()
+                    [(1, false), (2, true)].into_iter(),
+                    std::iter::empty()
                 ));
                 &[11, 20, 46, 192, 11, 2, 2, 5]
             };
@@ -795,7 +849,12 @@ mod tests {
             }
         }
         let mut r = Recorder::with_budget(TickRate::Source, HEADER + 10);
-        assert!(!r.capture_changes(Frame::default(), 47., [(1, false), (2, true)].into_iter()));
+        assert!(!r.capture_changes(
+            Frame::default(),
+            47.,
+            [(1, false), (2, true)].into_iter(),
+            std::iter::empty()
+        ));
         assert!(r.seal().is_none());
         Ok(())
     }
