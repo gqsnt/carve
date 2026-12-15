@@ -120,3 +120,11 @@ Count a fresh air strafe after a release as well as a direction change. For bhop
 ## Bursts of messages
 
 The most recent 32 notices belong to each runner. Dedicated sessions reuse the snapshot acknowledgment and its existing notice ID to present the oldest unseen line. That line can survive a dropped packet or keyframe until confirmed. The cost is one new line per round trip under a backlog. More than 32 undelivered lines discard the oldest. Movement never waits for text. Local play reads typed entries directly after each update, including commands and several finishes in the same frame. The HUD shows up to four recent messages for five seconds each, and the console retains 64. Time deltas subtract the displayed millisecond readings. SQLite ordering retains nanoseconds.
+
+## Stage paths and live boards
+
+Stage and checkpoint numbers identify timing gates. A gate can occupy several physical volumes. The SQLite v3 migration gives every earlier volume branch zero. At course compilation, require contiguous branch indices and take one representative per gate. Match crossings by logical gate while measuring the chosen volume's boundary and speed limit. Both paths share a board and a single split. In a native zone file or the local editor, use `3` or `3a` for the primary and `3b` for the alternate, or a zero-based suffix such as `3.2` for the third. `!s3b` launches the alternate. `!r` retries that path. `!m` selects main. Numbered paths also support multiple starts of stage one.
+
+Prefer explicit timing entities, including the older Momentum `stage` spelling. Resolve duplicate stage tags to a missing number only when an enclosed teleport destination explicitly identifies it. Directions outside a volume may supply a matching orientation without placing the player outside. Complete named bonus pairs fill gaps after explicit numbers in lexical order. This numbering is local. For parity with another community's exact routes use imported boxes. Local discovery uses box extents and cannot guarantee the intended containment of a concave or rotated zone.
+
+On a new WR the host publishes its time and an immutable split list to every active runner on that board. Several records may be committed in one step, including a final stage and the whole run. The server distributes these without polling SQLite or waiting for the main course to finish.

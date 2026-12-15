@@ -46,6 +46,7 @@ fn zone(track: u16, kind: ZoneKind, number: u16, x: f32) -> Zone {
     let p = Vec3::new(x, track as f32 * 300., EPSILON);
     let extent = Vec3::new(if kind == ZoneKind::Start { 32. } else { 1. }, 64., 60.);
     Zone {
+        branch: 0,
         kind,
         number,
         track,
@@ -821,5 +822,70 @@ fn style_shortcuts_strafe_edges_and_previous_tick_sync() -> Result<()> {
             assert_eq!(read.sync, [0, 10000, 10000, 6666][i], "{alias} tick {i}");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn paired_stage_and_checkpoint_brushes_are_alternatives_on_one_board() -> Result<()> {
+    use ZoneKind::*;
+    let m = map()?;
+    let mut db = Sqlite::memory()?;
+    let id = db.map("surf_test", 42)?;
+    let alternate = |kind, number, x| Zone {
+        branch: 1,
+        ..zone(0, kind, number, x)
+    };
+    // Offset the primary volumes so the full runner takes the B route.
+    let first = |kind, number, x| Zone {
+        track: 0,
+        ..zone(1, kind, number, x)
+    };
+    let mut end = zone(0, Finish, 0, 550.);
+    end.bounds.max.y += 300.;
+    let gates = [
+        zone(0, Start, 0, 0.),
+        alternate(Checkpoint, 1, 140.),
+        first(Checkpoint, 1, 140.),
+        alternate(Stage, 2, 300.),
+        first(Stage, 2, 300.),
+        end,
+    ];
+    db.replace_zones(id, &gates)?;
+    let mut h = Host::new(&m, Physics::SURF, Box::new(db), "surf_test", 42, 0)?;
+    let mut a = h.join(&m, "Mira", false)?;
+    assert_eq!(a.readout().stages, 2);
+    step(&mut h, &m, &mut a, 175)?;
+    assert_eq!(a.phase(), Phase::Finished);
+    let id = h.storage().best(a.board(), None)?.context("main")?.id;
+    let splits = h.storage().splits(id)?;
+    assert_eq!(splits.len(), 2);
+    assert_eq!(splits[0].kind, Checkpoint);
+    assert_eq!(splits[1].kind, Stage);
+    h.command(&m, &mut a, "!s2")?;
+    let board = a.board();
+    let time = a.pr_ns.context("B route recognized in full run")?;
+    assert_eq!(a.player.position.y, 300.);
+    for command in ["sm_s2b", "!r", "!stage 2.1"] {
+        h.command(&m, &mut a, command)?;
+        assert_eq!(a.board(), board);
+        assert_eq!(a.player.position.y, 0.);
+        assert_eq!(a.pr_ns, Some(time));
+        assert_eq!(a.phase(), Phase::Ready);
+    }
+    assert!(h.command(&m, &mut a, "!s 2.2").is_err());
+    step(&mut h, &m, &mut a, 100)?;
+    assert_eq!(a.phase(), Phase::Finished);
+    h.command(&m, &mut a, "!s1")?;
+    step(&mut h, &m, &mut a, 92)?;
+    assert_eq!(a.phase(), Phase::Finished);
+    h.command(&m, &mut a, "!m")?;
+    step(&mut h, &m, &mut a, 31)?;
+    a.player.position.x = 225.;
+    step(&mut h, &m, &mut a, 125)?;
+    assert_eq!(
+        a.phase(),
+        Phase::Invalid,
+        "must pass at least one branch of each gate"
+    );
     Ok(())
 }

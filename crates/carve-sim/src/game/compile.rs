@@ -86,7 +86,10 @@ fn marker(e: Entity<'_>, models: &[Model], index: &Index<'_>) -> Option<Marker> 
         .destination(e.string("teleport_destination"))
         .map(pose)
         .unwrap_or_else(|| {
-            let look = e.vector("look_angles").unwrap_or_else(|| e.angles());
+            let look = e
+                .vector("look_angles")
+                .or_else(|| e.vector("lookangles"))
+                .unwrap_or_else(|| e.angles());
             Pose {
                 position: b.center(),
                 pitch: look.x.clamp(-90., 90.),
@@ -102,7 +105,14 @@ fn marker(e: Entity<'_>, models: &[Model], index: &Index<'_>) -> Option<Marker> 
         bounds: b,
         speed_limit: e.number("speed_limit", 0.).clamp(0., 1e6),
         track: number("track_number"),
-        number: number("zone_number"),
+        number: if e.get("zone_number").is_some() {
+            number("zone_number")
+        } else if kind == MarkerKind::Stage {
+            // Earlier Momentum maps used "stage" (e.g. surf_palette_fix).
+            number("stage")
+        } else {
+            number("ZoneNumber")
+        },
     })
 }
 

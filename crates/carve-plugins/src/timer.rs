@@ -369,16 +369,29 @@ impl Course {
         })
     }
 
-    pub(super) fn stage_spawn(&self, stage: u16) -> Result<Pose> {
+    /// The start point for a ranked stage, including alternate routes.
+    /// Stage zero is the whole course.
+    pub fn stage_spawn(&self, stage: u16, branch: u16) -> Result<Pose> {
         let route = self.route(stage)?;
-        if let Some(i) = route.start {
-            let z = self.zones[i];
+        if route.start.is_none() && branch == 0 {
+            return Ok(self.spawn);
+        }
+        let zone = if let Some(i) = route.start {
+            self.zones
+                .get(i + usize::from(branch))
+                .filter(|z| z.key() == self.zones[i].key())
+        } else {
+            self.zones
+                .iter()
+                .find(|z| z.kind == ZoneKind::Start && z.number == branch)
+        };
+        if let Some(z) = zone {
             Ok(z.spawn.unwrap_or_else(|| Pose {
                 position: z.bounds.center(),
                 ..Pose::default()
             }))
         } else {
-            Ok(self.spawn)
+            bail!("No such stage route")
         }
     }
 
@@ -404,7 +417,10 @@ impl Route<'_> {
     fn starting(&self, c: &Course, p: &Player, cfg: Physics) -> bool {
         let hull = cfg.body.hull(p.ducked);
         if let Some(i) = self.start {
-            c.zones[i].bounds.overlaps(hull.translated(p.position))
+            c.zones[i..]
+                .iter()
+                .take_while(|z| z.key() == c.zones[i].key())
+                .any(|z| z.bounds.overlaps(hull.translated(p.position)))
         } else {
             c.starting(p.position, hull)
         }
@@ -459,10 +475,11 @@ impl Attempt {
 
     fn crossing(&mut self, t: &Trial<'_>, route: Route<'_>, edge: Crossing) -> Result<Change> {
         let z = t.course.zones[edge.index];
-        if route
-            .start
-            .map_or(z.kind == ZoneKind::Start, |i| i == edge.index)
-        {
+        // Physical volumes sharing a gate are adjacent after compilation.
+        // Match the canonical index while keeping the actual crossing time
+        // and any speed limit on the particular exit taken.
+        let gate = edge.index - usize::from(z.branch);
+        if route.start.map_or(z.kind == ZoneKind::Start, |i| i == gate) {
             if edge.entering {
                 self.set(Phase::Ready);
             } else if self.phase == Phase::Ready && !route.starting(t.course, t.player, t.cfg) {
@@ -480,7 +497,7 @@ impl Attempt {
         }
         if route
             .finish
-            .map_or(z.kind == ZoneKind::Finish, |i| i == edge.index)
+            .map_or(z.kind == ZoneKind::Finish, |i| i == gate)
         {
             if self.splits.len() != route.gates.len() {
                 self.set(Phase::Invalid);
@@ -488,8 +505,8 @@ impl Attempt {
             }
             return Ok(Change::Finish);
         }
-        if route.gates.get(self.splits.len()) != Some(&edge.index) {
-            if !route.gates[..self.splits.len()].contains(&edge.index) {
+        if route.gates.get(self.splits.len()) != Some(&gate) {
+            if !route.gates[..self.splits.len()].contains(&gate) {
                 self.set(Phase::Invalid);
             }
             return Ok(Change::None);
@@ -626,7 +643,7 @@ impl Timer {
                 // Bhop stage splits are uninterrupted segments. In surf,
                 // re-entering this stage's start arms a fresh stage attempt,
                 // leaving the full run and its cumulative splits untouched.
-                let departure = route.start == Some(edge.index);
+                let departure = route.start == Some(edge.index - usize::from(z.branch));
                 if (!departure || t.mode == Mode::Surf)
                     && matches!(section.crossing(&t, route, edge)?, Change::Finish)
                 {
@@ -704,13 +721,10 @@ impl Plugin for Timing {
         ensure!(r.editor, "only local course editors can place zones");
         let mut words = cmd.args.split_ascii_whitespace();
         let kind = courses::zone_kind(words.next().context("missing zone kind")?)?;
-        let number = if matches!(kind, ZoneKind::Stage | ZoneKind::Checkpoint) {
-            words
-                .next()
-                .context("missing zone number")?
-                .parse::<u16>()?
+        let (number, branch) = if matches!(kind, ZoneKind::Stage | ZoneKind::Checkpoint) {
+            courses::gate_id(words.next().context("missing zone number")?)?
         } else {
-            0
+            (0, 0)
         };
         let track = words
             .next()
@@ -724,6 +738,7 @@ impl Plugin for Timing {
         let pose = Pose::from_player(&r.player);
         let half = Vec3::new(64., 64., 64.);
         let z = Zone {
+            branch,
             kind,
             number,
             track,
@@ -746,7 +761,7 @@ impl Plugin for Timing {
             );
         }
         let mut zones = s.courses().zones();
-        zones.retain(|v| v.key() != z.key());
+        zones.retain(|v| v.volume() != z.volume());
         zones.push(z);
         s.change_zones(zones)?;
         // Let the editor move directly to the next mark. Their run is
@@ -759,6 +774,7 @@ impl Plugin for Timing {
             .course(r.track)?
             .board_rules(s.setup().mode, 0, r.board.style);
         r.board.stage = 0;
+        r.branch = 0;
         r.wr_ns = None;
         r.pr_ns = None;
         r.lines = Default::default();

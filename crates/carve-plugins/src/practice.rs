@@ -215,13 +215,18 @@ impl Plugin for PracticeCommands {
     }
 }
 
-pub(super) fn stage(s: &Services<'_>, r: &mut Runner, stage: u16) -> Result<()> {
+pub(super) fn stage(s: &Services<'_>, r: &mut Runner, stage: u16, branch: u16) -> Result<()> {
     ensure!(
         s.setup().features.practice,
         "No timed stage or practice disabled"
     );
     ensure!(!r.watching(), "Leave replay with !spec or !r");
-    let pose = stage_pose(s, r, stage)?;
+    let course = s.course(r.track)?;
+    let pose = if branch != 0 || (course.stages > 0 && stage <= course.stages + 1) {
+        course.stage_spawn(stage, branch)?
+    } else {
+        stage_pose(s, r, stage)?
+    };
     transfer(s, r, pose, "stage")?;
     r.timer.stage = stage;
     Ok(())

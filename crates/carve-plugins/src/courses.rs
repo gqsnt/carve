@@ -8,6 +8,9 @@ use carve_sim::{
 };
 use std::collections::BTreeMap;
 
+mod discovery;
+use discovery::discover;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Saved,
@@ -89,16 +92,25 @@ impl Courses {
         mut zones: Vec<Zone>,
     ) -> Result<Self> {
         ensure!(zones.len() <= MAX_ZONES, "too many zones");
-        zones.sort_unstable_by_key(|z| z.key());
+        zones.sort_unstable_by_key(|z| z.volume());
         ensure!(
-            zones.windows(2).all(|pair| pair[0].key() != pair[1].key()),
+            zones
+                .windows(2)
+                .all(|pair| pair[0].volume() != pair[1].volume()),
             "duplicate zone number"
         );
         let mut grouped: BTreeMap<u16, Vec<Zone>> = BTreeMap::new();
         grouped.insert(0, vec![]);
         for z in zones {
             z.validate()?;
-            grouped.entry(z.track).or_default().push(z);
+            let group = grouped.entry(z.track).or_default();
+            if z.branch != 0 {
+                ensure!(
+                    group.last().is_some_and(|prior| prior.key() == z.key() && prior.branch + 1 == z.branch),
+                    "alternate gate {} has no preceding volume", z.number
+                );
+            }
+            group.push(z);
         }
         let io = MapState::default();
         let world = map.world(&io);
@@ -152,7 +164,9 @@ impl Courses {
             let mut gates: Vec<usize> = zones
                 .iter()
                 .enumerate()
-                .filter(|(_, z)| matches!(z.kind, ZoneKind::Stage | ZoneKind::Checkpoint))
+                .filter(|(_, z)| {
+                    z.branch == 0 && matches!(z.kind, ZoneKind::Stage | ZoneKind::Checkpoint)
+                })
                 .map(|(i, _)| i)
                 .collect();
             gates.sort_unstable_by_key(|&i| (zones[i].number, zones[i].kind));
@@ -236,6 +250,10 @@ fn rules(cfg: Physics, supplement: u32, zones: &[Zone]) -> u64 {
     for z in zones {
         h.update(&[z.kind as u8]);
         h.update(&z.number.to_le_bytes());
+        if z.branch != 0 {
+            h.update(b"alternate");
+            h.update(&z.branch.to_le_bytes());
+        }
         h.update(&z.speed_limit.to_le_bytes());
         for v in [z.bounds.min, z.bounds.max] {
             for x in v.to_array() {
@@ -275,180 +293,6 @@ fn preferred(map: &Map, track: u16, allowed: impl Fn(Pose) -> bool) -> Option<Po
         .map(|v| v.1)
 }
 
-fn brush_name(raw: &str) -> Option<(u16, ZoneKind, u16)> {
-    use ZoneKind::*;
-    // Known Hammer naming families. Do not match arbitrary "start"
-    // substrings such as music, damage or autobhop-zone triggers.
-    let clean = raw.replace(['_', '-', ' '], "");
-    let mut name = clean.as_str();
-    for prefix in ["tm", "zone", "map", "main", "timer"] {
-        name = name.strip_prefix(prefix).unwrap_or(name);
-    }
-    for suffix in ["left", "right", "zone", "map", "main", "timer"] {
-        name = name.strip_suffix(suffix).unwrap_or(name);
-    }
-    let mut edge = None;
-    for (word, kind) in [
-        ("start", Start),
-        ("begin", Start),
-        ("finish", Finish),
-        ("end", Finish),
-    ] {
-        if let Some(tag) = name.strip_prefix(word).or_else(|| name.strip_suffix(word)) {
-            edge = Some(kind);
-            name = tag;
-            break;
-        }
-    }
-    if name.is_empty() || name == "m" {
-        return Some((0, edge?, 0));
-    }
-    if name == "b" || name == "bonus" {
-        return Some((1, edge.unwrap_or(Start), 0));
-    }
-    let prefix = ["stage", "s", "bonus", "b", "checkpoint", "cp"]
-        .into_iter()
-        .find(|p| name.starts_with(p))?;
-    let rest = name.strip_prefix(prefix)?;
-    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    let n = rest.get(..digits)?.parse::<u16>().ok()?;
-    if n == 0 {
-        return None;
-    }
-    let suffix = rest.get(digits..)?;
-    if matches!(prefix, "checkpoint" | "cp") {
-        return suffix.is_empty().then_some((0, Checkpoint, n));
-    }
-    let kind = match (edge, suffix) {
-        (Some(k), "") => k,
-        (None, "s" | "" | "z") => Start,
-        (None, "e") => Finish,
-        _ => return None,
-    };
-    Some(if matches!(prefix, "b" | "bonus") {
-        (n, kind, 0)
-    } else if kind == Finish {
-        (0, Finish, n)
-    } else if n == 1 {
-        (0, Start, 0)
-    } else {
-        (0, Stage, n)
-    })
-}
-
-fn within_volume(map: &Map, m: &Marker) -> Option<Pose> {
-    map.markers
-        .iter()
-        .filter(|d| d.kind == MarkerKind::Destination && m.bounds.contains(d.pose.position))
-        .min_by(|a, b| {
-            let at = m.bounds.center();
-            a.pose
-                .position
-                .distance_squared(at)
-                .total_cmp(&b.pose.position.distance_squared(at))
-        })
-        .map(|d| d.pose)
-}
-
-fn discover(map: &Map) -> Result<Vec<Zone>> {
-    use MarkerKind as M;
-    let mut zones = vec![];
-    let mut authored = std::collections::BTreeSet::new();
-    for m in &map.markers {
-        if matches!(m.kind, M::Start | M::Finish | M::Stage | M::Checkpoint) {
-            let kind = match m.kind {
-                M::Start => ZoneKind::Start,
-                M::Finish => ZoneKind::Finish,
-                M::Stage => ZoneKind::Stage,
-                _ => ZoneKind::Checkpoint,
-            };
-            authored.insert((m.track, kind));
-        }
-    }
-    let mut stage_end = vec![];
-    for m in &map.markers {
-        let (track, kind, number) = match m.kind {
-            M::Start => (m.track, ZoneKind::Start, 0),
-            M::Finish => (m.track, ZoneKind::Finish, 0),
-            M::Stage => (m.track, ZoneKind::Stage, m.number),
-            M::Checkpoint => (m.track, ZoneKind::Checkpoint, m.number),
-            M::Trigger => {
-                let Some(t) = brush_name(&m.name) else {
-                    continue;
-                };
-                if authored.contains(&(t.0, t.1)) {
-                    continue;
-                }
-                t
-            }
-            M::Destination => continue,
-        };
-        ensure!(
-            zones.len() + stage_end.len() < MAX_ZONES,
-            "too many discovered zones"
-        );
-        if m.bounds.half_size().min_element() <= 0. {
-            continue;
-        }
-        let spawn = if matches!(kind, ZoneKind::Start | ZoneKind::Stage) {
-            Some(
-                if m.kind == M::Trigger || m.pose.position == m.bounds.center() {
-                    within_volume(map, m).unwrap_or(m.pose)
-                } else {
-                    m.pose
-                },
-            )
-        } else {
-            None
-        };
-        let speed_limit = if kind == ZoneKind::Start && m.kind == M::Trigger {
-            350.
-        } else {
-            m.speed_limit
-        };
-        let z = Zone {
-            track,
-            kind,
-            number,
-            bounds: m.bounds,
-            spawn,
-            speed_limit,
-        };
-        z.validate()?;
-        if kind == ZoneKind::Finish && number > 0 {
-            stage_end.push(z);
-        } else {
-            zones.push(z);
-        }
-    }
-
-    if !zones
-        .iter()
-        .any(|z| z.track == 0 && z.kind == ZoneKind::Finish)
-        && let Some(n) = stage_end.iter().map(|z| z.number).max()
-    {
-        zones.extend(
-            stage_end
-                .into_iter()
-                .filter(|z| z.number == n)
-                .map(|z| Zone { number: 0, ..z }),
-        );
-    }
-    let mut result = Vec::<Zone>::with_capacity(zones.len());
-    for mut z in zones {
-        if z.kind == ZoneKind::Finish || z.kind == ZoneKind::Start {
-            z.number = result
-                .iter()
-                .filter(|x| x.track == z.track && x.kind == z.kind)
-                .count() as u16;
-        }
-        if !result.iter().any(|known| known.key() == z.key()) {
-            result.push(z);
-        }
-    }
-    Ok(result)
-}
-
 pub fn zone_kind(name: &str) -> Result<ZoneKind> {
     Ok(match name {
         "start" => ZoneKind::Start,
@@ -457,6 +301,21 @@ pub fn zone_kind(name: &str) -> Result<ZoneKind> {
         "cp" | "checkpoint" => ZoneKind::Checkpoint,
         _ => bail!("expected start, end, stage or cp"),
     })
+}
+
+/// The common two-way Hammer labels are A and B. The explicit decimal
+/// suffix is a zero-based index for imported layouts with more paths.
+pub(super) fn gate_id(s: &str) -> Result<(u16, u16)> {
+    if let Some((n, branch)) = s.split_once('.') {
+        return Ok((n.parse()?, branch.parse()?));
+    }
+    if let Some(n) = s.strip_suffix(['a', 'A']) {
+        return Ok((n.parse()?, 0));
+    }
+    if let Some(n) = s.strip_suffix(['b', 'B']) {
+        return Ok((n.parse()?, 1));
+    }
+    Ok((s.parse()?, 0))
 }
 
 /// Native zone text is intentionally a small import format, not a script.
@@ -490,10 +349,12 @@ pub fn parse(input: &str) -> Result<Vec<Zone>> {
         } else {
             None
         };
+        let (number, branch) = gate_id(words[2])?;
         let z = Zone {
+            branch,
             track: words[0].parse()?,
             kind: zone_kind(words[1])?,
-            number: words[2].parse()?,
+            number,
             bounds: Bounds::new(point(3)?, point(6)?),
             speed_limit: words[9].parse()?,
             spawn,
@@ -510,6 +371,7 @@ pub fn parse(input: &str) -> Result<Vec<Zone>> {
 mod tests {
     use super::*;
     use ZoneKind::*;
+    use discovery::brush_name;
 
     #[test]
     fn recognized_volume_patterns_are_not_substring_guesses() {

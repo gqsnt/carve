@@ -164,6 +164,7 @@ fn connected_runners_receive_finishes_and_active_board_splits() -> Result<()> {
     let zone = |x, kind| {
         let start = kind == ZoneKind::Start;
         Zone {
+            branch: 0,
             kind,
             number: u16::from(!start),
             track: 0,
@@ -257,6 +258,7 @@ fn full_run_updates_both_section_boards_for_current_runners() -> Result<()> {
     let zone = |x, kind, number| {
         let start = matches!(kind, ZoneKind::Start | ZoneKind::Stage);
         Zone {
+            branch: 0,
             kind,
             number,
             track: 0,

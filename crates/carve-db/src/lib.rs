@@ -31,6 +31,8 @@ pub struct Zone {
     pub track: u16,
     pub kind: ZoneKind,
     pub number: u16,
+    /// Alternative volume of the same intermediate gate. Zero is primary.
+    pub branch: u16,
     pub bounds: Bounds,
     pub spawn: Option<Pose>,
     /// Horizontal exit speed in units/s. Zero disables the limit.
@@ -42,7 +44,17 @@ impl Zone {
         (self.track, self.kind, self.number)
     }
 
+    pub fn volume(self) -> (u16, ZoneKind, u16, u16) {
+        (self.track, self.kind, self.number, self.branch)
+    }
+
     pub fn validate(self) -> Result<()> {
+        ensure!(
+            self.branch == 0
+                || (matches!(self.kind, ZoneKind::Stage | ZoneKind::Checkpoint)
+                    && usize::from(self.branch) < MAX_ZONES),
+            "invalid alternate gate"
+        );
         let b = self.bounds;
         ensure!(
             b.valid()

@@ -152,7 +152,12 @@ fn boxes(text: &str, name: &str) -> Result<(Vec<Zone>, usize)> {
                 .filter(|z: &&Zone| z.track == track && z.kind == kind)
                 .count() as u16;
         }
+        let branch = zones
+            .iter()
+            .filter(|z| z.key() == (track, kind, number))
+            .count() as u16;
         let z = Zone {
+            branch,
             track,
             kind,
             number,
@@ -161,6 +166,13 @@ fn boxes(text: &str, name: &str) -> Result<(Vec<Zone>, usize)> {
             spawn,
         };
         z.validate().with_context(|| format!("row {}", i + 2))?;
+        ensure!(
+            !zones
+                .iter()
+                .any(|other| other.key() == z.key() && z.bounds == other.bounds),
+            "duplicate gate on row {}",
+            i + 2
+        );
         zones.push(z);
     }
     for (track, position) in spawns {
@@ -264,6 +276,12 @@ mod tests {
         assert_eq!(z[0].speed_limit, 450.);
         assert_eq!(z[1].key(), (0, ZoneKind::Stage, 2));
         assert!(boxes(&export.replace("15,", "NaN,"), "map").is_err());
+        let pair = format!("{export}map,3,0,0,25,26,27,15,16,17,0\n");
+        assert_eq!(
+            boxes(&pair, "map")?.0[2].volume(),
+            (0, ZoneKind::Stage, 2, 1)
+        );
+        assert!(boxes(&format!("{export}map,3,0,0,15,16,17,5,6,7,0\n"), "map").is_err());
         Ok(())
     }
 }

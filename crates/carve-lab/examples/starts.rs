@@ -9,7 +9,7 @@ use carve_sim::{Mode, Physics, UserCmd, buttons, game::Map};
 fn main() -> Result<()> {
     let game = std::env::var_os("CARVE_GAME").map(std::path::PathBuf::from);
     let (mut maps, mut total, mut ready) = (0, 0, 0);
-    println!("map,track,stage,ready,x,y,z,yaw,settled,started,teleports,max_speed");
+    println!("map,track,stage,ready,x,y,z,yaw,settled,started,teleports,max_speed,branch");
     for path in std::env::args_os().skip(1) {
         let path = std::path::Path::new(&path);
         let name = path
@@ -58,9 +58,24 @@ fn main() -> Result<()> {
             } else {
                 0
             };
-            for stage in 0..=last {
+            let course = h.courses().track(track).context("track disappeared")?;
+            let mut cases = vec![(0, 0)];
+            for stage in 1..=last {
+                cases.push((stage, 0));
+                for branch in 1..=carve_db::MAX_ZONES as u16 {
+                    if course.stage_spawn(stage, branch).is_err() {
+                        break;
+                    }
+                    cases.push((stage, branch));
+                }
+            }
+            for (stage, branch) in cases {
                 total += 1;
-                let command = if stage > 0 {
+                let command = if branch == 1 {
+                    format!("!s{stage}b")
+                } else if branch != 0 {
+                    format!("!s {stage}.{branch}")
+                } else if stage > 0 {
                     format!("!s {stage}")
                 } else if track > 0 {
                     format!("!b {track}")
@@ -69,13 +84,19 @@ fn main() -> Result<()> {
                 };
                 if let Err(err) = h.command(&map, &mut r, &command) {
                     eprintln!("{name} track {track} {command} rejected: {err:#}");
-                    println!("{name},{track},{stage},false,,,,,,,,");
+                    println!("{name},{track},{stage},false,,,,,,,,,{branch}");
                     continue;
                 }
                 let p = r.player;
                 let armed = r.phase() == Phase::Ready
                     && r.board().track == track
-                    && r.board().stage == stage;
+                    && r.board().stage == stage
+                    && p.position
+                        == h.courses()
+                            .track(track)
+                            .context("course")?
+                            .stage_spawn(stage, branch)?
+                            .position;
                 if armed {
                     ready += 1
                 } else {
@@ -106,7 +127,7 @@ fn main() -> Result<()> {
                 }
                 let (x, y, z) = (p.position.x, p.position.y, p.position.z);
                 println!(
-                    "{name},{track},{stage},{armed},{x},{y},{z},{},{settled},{started},{teleports},{speed:.1}",
+                    "{name},{track},{stage},{armed},{x},{y},{z},{},{settled},{started},{teleports},{speed:.1},{branch}",
                     p.yaw
                 );
             }

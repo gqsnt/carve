@@ -66,10 +66,13 @@ pub struct Command<'a> {
 }
 
 fn shorthand(name: &str) -> Option<(&str, &str)> {
-    (name.len() > 1
-        && matches!(name.as_bytes()[0], b's' | b'b')
-        && name.as_bytes()[1..].iter().all(u8::is_ascii_digit))
-    .then(|| name.split_at(1))
+    let (kind, arg) = name.split_at_checked(1)?;
+    let digits = match kind {
+        "s" => arg.strip_suffix(['a', 'b']).unwrap_or(arg),
+        "b" => arg,
+        _ => return None,
+    };
+    (!digits.is_empty() && digits.bytes().all(|v| v.is_ascii_digit())).then_some((kind, arg))
 }
 
 /// Public runner shortcuts accepted in a client profile or cfg import.
@@ -226,6 +229,7 @@ pub struct Runner {
     practice: practice::Practice,
     clock: u64,
     track: u16,
+    branch: u16,
     layout: u32,
     board: Board,
     pub wr_ns: Option<u64>,
@@ -322,13 +326,24 @@ impl Runner {
         } else {
             0
         };
-        self.start(services, track, stage)
+        self.start(
+            services,
+            track,
+            stage,
+            if stage == 0 { 0 } else { self.branch },
+        )
     }
 
-    fn start(&mut self, services: &Services<'_>, track: u16, stage: u16) -> Result<()> {
+    fn start(
+        &mut self,
+        services: &Services<'_>,
+        track: u16,
+        stage: u16,
+        branch: u16,
+    ) -> Result<()> {
         let course = services.course(track)?;
         let style = self.player.style;
-        let mut player = course.stage_spawn(stage)?.spawn();
+        let mut player = course.stage_spawn(stage, branch)?.spawn();
         player.style = style;
         let io = MapState::default();
         if stage > 0 {
@@ -372,6 +387,7 @@ impl Runner {
         self.layout = services.shared.epoch;
         self.board = board;
         self.track = track;
+        self.branch = branch;
         self.jumps.reset();
         for bot in self.ghosts.iter_mut().flatten() {
             bot.started = self.clock;
@@ -528,6 +544,7 @@ impl Host {
             notice: Notice::default(),
             previous_notices: VecDeque::with_capacity(NOTICE_HISTORY - 1),
             track: 0,
+            branch: 0,
             layout: 0,
             board: Board {
                 map: services.map_id(),
