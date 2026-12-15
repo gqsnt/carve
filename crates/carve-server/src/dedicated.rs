@@ -478,7 +478,7 @@ impl Dedicated {
         }
         let result = peer
             .snapshots
-            .send(peer.invite.token, &v, &s.runner.io, ack, |p| {
+            .send(peer.invite.token, &v, s.runner.view_io(), ack, |p| {
                 transmit(&self.socket, &mut self.traffic, peer.invite.addr, p);
             });
         if let Some(sent) = result {

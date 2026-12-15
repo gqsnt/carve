@@ -122,6 +122,8 @@ fn verify(
     let mut frames = 0;
     let mut largest = 0.0_f32;
     let mut cuts = 0;
+    let mut heights = Vec::with_capacity(best.run.ticks as usize + 1);
+    let mut edits = vec![(0u32, Vec::new())];
     for &cmd in commands {
         let movement = host.step(map, &mut runner, cmd)?;
         ensure!(!movement.overflow && !movement.died && !movement.block_reset);
@@ -132,6 +134,14 @@ fn verify(
             let index = (tick - *at.get_or_insert(tick)) as u32;
             ensure!(index == frames, "lost frame at {index}");
             let f = ghost.frame(index).context("missing frame")?;
+            heights.push(runner.player.eye_height);
+            if let Some((_, previous)) = edits.last()
+                && !map.brush_changes(&runner.io).eq(previous.iter().copied())
+            {
+                let current = map.brush_changes(&runner.io).collect::<Vec<_>>();
+                println!("frame {index} brush edits {current:?}");
+                edits.push((index, current));
+            }
             for bot in &runner.ghosts {
                 ensure!(
                     bot.as_ref().is_some_and(|b| b.pose == f),
@@ -177,7 +187,7 @@ fn verify(
         "playback diverged"
     );
     ensure!(
-        host.storage().best(board, None)? == Some(best),
+        host.storage().best(board, None)?.as_ref() == Some(&best),
         "equal time replaced WR"
     );
     println!(
@@ -185,12 +195,29 @@ fn verify(
     );
     host.command(map, &mut runner, "!spec")?;
     let frozen = runner.player;
-    for i in 1..frames {
-        host.step(map, &mut runner, UserCmd::default())?;
+    let frozen_io = runner.io.clone();
+    let mut eye_error = 0.0_f32;
+    let check_brushes = |r: &Runner, frame| -> Result<()> {
+        let n = edits.partition_point(|(tick, _)| *tick <= frame);
+        let expected = &edits[n - 1].1;
+        ensure!(
+            map.brush_changes(r.view_io()).eq(expected.iter().copied()) && r.io == frozen_io,
+            "brushes at {frame}"
+        );
+        Ok(())
+    };
+    for i in 0..frames {
+        if i > 0 {
+            host.step(map, &mut runner, UserCmd::default())?;
+        }
+        check_brushes(&runner, i)?;
         let f = ghost.frame(i).context("missing watch frame")?;
         let completed = splits.iter().filter(|s| s.tick <= i).count();
         let latest = completed.checked_sub(1).map_or(0, |j| splits[j].elapsed_ns);
         let hud = runner.readout();
+        let eye = f32::from(hud.watching.context("lost spectator")?.eye) / 64.;
+        eye_error = eye_error.max((eye - heights[i as usize]).abs());
+        ensure!(eye_error <= 1. / 128., "replay view height at {i}");
         ensure!(
             hud.stage == completed as u16 + 1 && hud.split_ns == latest,
             "watch stage at {i}"
@@ -206,6 +233,17 @@ fn verify(
         );
     }
     ensure!(runner.readout().elapsed_ns == total, "watch final time");
+    for &(tick, _) in edits.iter().rev() {
+        for seek in [tick, tick.saturating_sub(1)] {
+            let at = seek as f64 * f64::from(best.run.rate.dt());
+            host.command(map, &mut runner, &format!("!seek {at}"))?;
+            check_brushes(&runner, seek)?;
+        }
+    }
+    println!(
+        "{} brush changes, max eye offset error {eye_error} u",
+        edits.len() - 1
+    );
     host.command(map, &mut runner, "!spec off")?;
     ensure!(!runner.watching() && runner.phase() == Phase::Ready);
     println!("first-person WR playback and restart PASS");

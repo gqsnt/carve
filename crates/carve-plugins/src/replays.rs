@@ -11,7 +11,7 @@ fn load(s: &mut Services<'_>, r: &Runner, world: bool) -> Result<GhostBot> {
                 "no personal record"
             }
         })?;
-    let mut replay = Ghost::open(s.db().replay(record.id)?)?;
+    let mut replay = Ghost::validate(s.db().replay(record.id)?, Some(s.map))?;
     ensure!(
         record.run.rate == replay.rate()
             && replay.rate() == s.physics().rate
@@ -49,6 +49,8 @@ fn load(s: &mut Services<'_>, r: &Runner, world: bool) -> Result<GhostBot> {
     Ok(GhostBot {
         record,
         replay,
+        preview: None,
+        brush_key: 0,
         timeline: timeline.into_boxed_slice(),
         pose,
         world,
@@ -60,6 +62,13 @@ fn load(s: &mut Services<'_>, r: &Runner, world: bool) -> Result<GhostBot> {
 }
 
 impl GhostBot {
+    fn sync_view(&mut self, map: &Map) -> Result<()> {
+        if let Some(io) = &mut self.preview {
+            self.replay.sync_brushes(map, io, &mut self.brush_key)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn progress(&self) -> Option<&(u16, Split)> {
         let n = self
             .timeline
@@ -143,6 +152,7 @@ impl Plugin for Replays {
                 .and_then(|i| r.ghosts.get_mut(i)?.as_mut())
                 .context("Watch a replay with !spec first")?;
             bot.seek(r.clock, cmd.args)?;
+            bot.sync_view(s.map)?;
             let time = Time(bot.elapsed());
             r.view_epoch = r.view_epoch.wrapping_add(1);
             r.notice(format_args!("Replay  •  {time}"));
@@ -165,6 +175,8 @@ impl Plugin for Replays {
                 _ => bail!("!spec wr / pr / off"),
             };
             let mut bot = load(s, r, world)?;
+            bot.preview = Some(Box::default());
+            bot.sync_view(s.map)?;
             let label = if world { "WR" } else { "PR" };
             r.notice(format_args!(
                 "Watching {label}  •  {}  •  {}   |   !spec to leave",
@@ -198,13 +210,14 @@ impl Plugin for Replays {
     }
     fn on_move(
         &mut self,
-        _: &mut Services<'_>,
+        s: &mut Services<'_>,
         r: &mut Runner,
         _: &Movement,
         _: &mut Events,
     ) -> Result<()> {
         for bot in r.ghosts.iter_mut().flatten() {
             bot.advance(r.clock, r.timer.main.phase)?;
+            bot.sync_view(s.map)?;
         }
         Ok(())
     }

@@ -32,6 +32,7 @@ pub struct Game {
     from_eye: Vec3,
     correction: Vec3,
     ghosts: [Option<Avatar>; 2],
+    from_height: u16,
 }
 
 impl Game {
@@ -70,6 +71,7 @@ impl Game {
             from_eye: view.player.eye(),
             correction: Vec3::ZERO,
             ghosts: view.ghosts,
+            from_height: view.hud.watching.map_or(0, |w| w.eye),
         }
     }
 
@@ -124,7 +126,7 @@ impl Game {
 
     pub(crate) fn map_state(&self) -> Option<&carve_sim::game::MapState> {
         match &self.link {
-            Link::Local(l) => Some(&l.server.session(l.id())?.runner.io),
+            Link::Local(l) => Some(l.server.session(l.id())?.runner.view_io()),
             Link::Remote(r) => Some(&r.client.current.io),
         }
     }
@@ -184,19 +186,32 @@ impl Game {
         if let Some(view) = self.view.hud.watching
             && let Some(bot) = self.ghosts()[usize::from(!view.world)]
         {
-            let natural = if bot.ducked {
-                self.physics.body.duck_eye()
+            let height = if view.eye == 0 {
+                // Older ghosts have only a stance, no measured head height.
+                let natural = if bot.ducked {
+                    self.physics.body.duck_eye()
+                } else {
+                    64.
+                };
+                self.map_state().map_or(natural, |io| {
+                    self.physics.body.view_limit(
+                        &self.arena.map.world(io),
+                        bot.position,
+                        bot.ducked,
+                        natural,
+                    )
+                })
             } else {
-                64.
+                let to = f32::from(view.eye) / 64.;
+                let from = f32::from(self.from_height) / 64.;
+                if from > 0.
+                    && self.ghosts[usize::from(!view.world)].is_some_and(|a| a.cut == bot.cut)
+                {
+                    from + (to - from) * self.ghost_fraction()
+                } else {
+                    to
+                }
             };
-            let height = self.map_state().map_or(natural, |io| {
-                self.physics.body.view_limit(
-                    &self.arena.map.world(io),
-                    bot.position,
-                    bot.ducked,
-                    natural,
-                )
-            });
             return Camera {
                 eye: bot.position + Vec3::Z * height,
                 pitch: bot.pitch,
@@ -215,13 +230,17 @@ impl Game {
             fov,
         }
     }
-    pub fn ghosts(&self) -> [Option<Avatar>; 2] {
+    fn ghost_fraction(&self) -> f32 {
         // The predicting client's next input can occur before the next
         // remote pose arrives. Do not rewind a ghost on that boundary.
-        let f = match &self.link {
+        match &self.link {
             Link::Local(_) => self.fraction(),
-            Link::Remote(r) => r.age().as_secs_f32() / self.physics.rate.dt(),
-        };
+            Link::Remote(r) => (r.age().as_secs_f32() / self.physics.rate.dt()).min(1.),
+        }
+    }
+
+    pub fn ghosts(&self) -> [Option<Avatar>; 2] {
+        let f = self.ghost_fraction();
         std::array::from_fn(|i| {
             self.view.ghosts[i].map(|b| self.ghosts[i].map_or(b, |a| a.between(b, f)))
         })
@@ -232,6 +251,7 @@ impl Game {
         self.from_eye = player.eye();
         self.correction = Vec3::ZERO;
         self.ghosts = self.view.ghosts;
+        self.from_height = self.view.hud.watching.map_or(0, |w| w.eye);
         if aim {
             self.controls.aim(player.pitch, player.yaw);
         }
@@ -247,6 +267,7 @@ impl Game {
             self.interval = self.physics.rate.interval().mul_f64(r.client.pacing());
             if previous.tick != self.view.tick {
                 self.ghosts = previous.ghosts;
+                self.from_height = previous.hud.watching.map_or(0, |w| w.eye);
             }
             if adjust.cut || previous.view_epoch != self.view.view_epoch {
                 self.cut(true);
@@ -273,6 +294,7 @@ impl Game {
         match &mut self.link {
             Link::Local(local) => {
                 self.ghosts = previous.ghosts;
+                self.from_height = previous.hud.watching.map_or(0, |w| w.eye);
                 let frame = local.step(cmd, self.commands.pop_front())?;
                 self.view = frame.view;
                 self.last_step = frame.result;

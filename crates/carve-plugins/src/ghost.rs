@@ -4,7 +4,19 @@
 use anyhow::{Context, Result, ensure};
 use arrayvec::ArrayVec;
 use carve_db::MAX_REPLAY;
-use carve_sim::{Player, TickRate, Vec3, buttons};
+use carve_sim::{
+    Player, TickRate, Vec3, buttons,
+    game::{Map, MapState},
+};
+
+// CGH2 reserves two bits unused by Source movement buttons. They prefix
+// optional absolute camera height and BSP brush edits after the motion data.
+// The view state persists over portals. No extra bytes on unchanged frames.
+const EYE: u32 = 1;
+const BRUSHES: u32 = 1 << 6;
+const _: () = assert!(buttons::ALL & (EYE | BRUSHES) == 0);
+const STANDING: u16 = 64 * 64;
+type Brushes = ArrayVec<(u32, bool), 64>;
 
 const HEADER: usize = 12;
 const KEY_INTERVAL: usize = 128;
@@ -85,7 +97,7 @@ fn read_var(src: &[u8], pos: &mut usize) -> Option<u32> {
 }
 
 impl Predictor {
-    fn encode(&mut self, f: Frame) -> Option<ArrayVec<u8, 31>> {
+    fn encode(&mut self, f: Frame, flags: u32) -> Option<ArrayVec<u8, 31>> {
         if !f.position.is_finite()
             || f.position.abs().max_element() > SPACE as f32 / POSITION
             || !f.pitch.is_finite()
@@ -111,7 +123,7 @@ impl Predictor {
         let yaw = ((f.yaw * ANGLE).round() as i32).rem_euclid(TURN);
         changes[3] = signed(pitch - self.pitch);
         changes[4] = signed((yaw - self.yaw + TURN / 2).rem_euclid(TURN) - TURN / 2);
-        changes[5] = f.buttons ^ self.buttons;
+        changes[5] = (f.buttons ^ self.buttons) | flags;
         self.buttons = f.buttons;
         self.pitch = pitch;
         self.yaw = yaw;
@@ -132,7 +144,7 @@ impl Predictor {
         Some(result)
     }
 
-    fn decode(&mut self, data: &[u8], pos: &mut usize) -> Option<Frame> {
+    fn decode(&mut self, data: &[u8], pos: &mut usize) -> Option<(Frame, u32)> {
         let mask = *data.get(*pos)?;
         *pos += 1;
         let teleport = mask & 128 != 0;
@@ -156,18 +168,22 @@ impl Predictor {
         }
         self.pitch = self.pitch.checked_add(unsign(bits[3]))?;
         self.yaw = self.yaw.checked_add(unsign(bits[4]))?.rem_euclid(TURN);
-        self.buttons ^= bits[5];
+        let flags = bits[5] & (EYE | BRUSHES);
+        self.buttons ^= bits[5] ^ flags;
         if !(-11520..=11520).contains(&self.pitch) || self.buttons & !buttons::ALL != 0 {
             return None;
         }
-        Some(Frame {
-            position: Vec3::from_array(self.xyz.map(|x| x as f32 / POSITION)),
-            pitch: self.pitch as f32 / ANGLE,
-            yaw: self.yaw as f32 / ANGLE,
-            buttons: self.buttons,
-            ducked: mask & 64 != 0,
-            teleport,
-        })
+        Some((
+            Frame {
+                position: Vec3::from_array(self.xyz.map(|x| x as f32 / POSITION)),
+                pitch: self.pitch as f32 / ANGLE,
+                yaw: self.yaw as f32 / ANGLE,
+                buttons: self.buttons,
+                ducked: mask & 64 != 0,
+                teleport,
+            },
+            flags,
+        ))
     }
 }
 
@@ -177,6 +193,8 @@ pub struct Recorder {
     data: Vec<u8>,
     count: u32,
     state: Predictor,
+    eye: u16,
+    brushes: Brushes,
     finished: bool,
     failed: bool,
 }
@@ -191,6 +209,8 @@ impl Recorder {
             data: Vec::with_capacity(bytes.clamp(HEADER + 4, MAX_REPLAY)),
             count: 0,
             state: Predictor::default(),
+            eye: STANDING,
+            brushes: Brushes::new(),
             finished: false,
             failed: false,
         };
@@ -205,6 +225,8 @@ impl Recorder {
             .extend_from_slice(&(rate.interval().as_nanos() as u32).to_le_bytes());
         self.data.extend_from_slice(&0_u32.to_le_bytes());
         self.count = 0;
+        self.eye = STANDING;
+        self.brushes.clear();
         self.finished = false;
         self.failed = false;
         self.state = Predictor::default();
@@ -214,21 +236,73 @@ impl Recorder {
         self.count
     }
 
-    pub fn push(&mut self, mut frame: Frame) -> bool {
+    /// Legacy input without a measured point of view.
+    pub fn push(&mut self, frame: Frame) -> bool {
+        self.write(frame, 0, &[])
+    }
+
+    pub(crate) fn capture(&mut self, frame: Frame, eye: f32, map: &Map, io: &MapState) -> bool {
+        self.capture_changes(frame, eye, map.brush_changes(io))
+    }
+
+    fn capture_changes(
+        &mut self,
+        frame: Frame,
+        eye: f32,
+        changes: impl Iterator<Item = (u32, bool)> + Clone,
+    ) -> bool {
+        if !(1.0..=128.).contains(&eye) {
+            self.failed = true;
+            return false;
+        }
+        self.data[3] = b'2';
+        let mut flags = 0;
+        // Two bytes for eye, one count and up to 64 five-byte varints.
+        let mut tail = ArrayVec::<u8, 323>::new();
+        let eye = (eye * POSITION).round() as u16;
+        if eye != self.eye {
+            flags |= EYE;
+            self.eye = eye;
+            tail.extend(eye.to_le_bytes());
+        }
+        if !self.brushes.iter().copied().eq(changes.clone()) {
+            self.brushes.clear();
+            flags |= BRUSHES;
+            let at = tail.len();
+            tail.push(0);
+            for (id, on) in changes {
+                if id == 0 || id > u32::MAX / 2 || self.brushes.try_push((id, on)).is_err() {
+                    self.failed = true;
+                    return false;
+                }
+                let mut n = (id << 1) | u32::from(on);
+                while n >= 128 {
+                    tail.push((n as u8) | 128);
+                    n >>= 7;
+                }
+                tail.push(n as u8);
+            }
+            tail[at] = self.brushes.len() as u8;
+        }
+        self.write(frame, flags, &tail)
+    }
+
+    fn write(&mut self, mut frame: Frame, flags: u32, tail: &[u8]) -> bool {
         if self.finished || self.failed || self.count == MAX_FRAMES {
             self.failed = true;
             return false;
         }
         frame.teleport |= self.count == 0;
-        let Some(encoded) = self.state.encode(frame) else {
+        let Some(encoded) = self.state.encode(frame, flags) else {
             self.failed = true;
             return false;
         };
-        if self.data.len() + encoded.len() + 4 > self.data.capacity().min(MAX_REPLAY) {
+        if self.data.len() + encoded.len() + tail.len() + 4 > self.data.capacity().min(MAX_REPLAY) {
             self.failed = true;
             return false;
         }
         self.data.extend_from_slice(&encoded);
+        self.data.extend_from_slice(tail);
         self.count += 1;
         true
     }
@@ -252,11 +326,48 @@ struct Cursor {
     pos: usize,
     state: Predictor,
     tick: u32,
+    eye: u16,
+    // Keep an offset rather than a full brush list at every seek key.
+    brushes: u32,
+}
+
+fn read_brushes(data: &[u8], pos: &mut usize) -> Option<Brushes> {
+    let count = *data.get(*pos)?;
+    *pos += 1;
+    let mut list = Brushes::new();
+    if usize::from(count) > list.capacity() {
+        return None;
+    }
+    for _ in 0..count {
+        let entry = read_var(data, pos)?;
+        let id = entry >> 1;
+        if id == 0 || list.iter().any(|&(entity, _)| entity == id) {
+            return None;
+        }
+        list.push((id, entry & 1 != 0));
+    }
+    Some(list)
 }
 
 impl Cursor {
     fn next(&mut self, data: &[u8]) -> Option<Frame> {
-        let f = self.state.decode(data, &mut self.pos)?;
+        let (f, flags) = self.state.decode(data, &mut self.pos)?;
+        if flags != 0 {
+            if self.eye == 0 {
+                return None;
+            }
+            if flags & EYE != 0 {
+                self.eye = u16::from_le_bytes(data.get(self.pos..self.pos + 2)?.try_into().ok()?);
+                self.pos += 2;
+                if !(64..=8192).contains(&self.eye) {
+                    return None;
+                }
+            }
+            if flags & BRUSHES != 0 {
+                self.brushes = self.pos as u32;
+                read_brushes(data, &mut self.pos)?;
+            }
+        }
         self.tick += 1;
         Some(f)
     }
@@ -275,6 +386,10 @@ pub struct Ghost {
 
 impl Ghost {
     pub fn open(data: Vec<u8>) -> Result<Self> {
+        Self::validate(data, None)
+    }
+
+    pub(super) fn validate(data: Vec<u8>, map: Option<&Map>) -> Result<Self> {
         ensure!(
             (HEADER + 5..=MAX_REPLAY).contains(&data.len()),
             "invalid ghost length"
@@ -288,7 +403,8 @@ impl Ghost {
         };
         let end = data.len() - 4;
         ensure!(
-            &data[..4] == b"CGH1" && crc32fast::hash(&data[..end]) == u32_at(end)?,
+            matches!(&data[..4], b"CGH1" | b"CGH2")
+                && crc32fast::hash(&data[..end]) == u32_at(end)?,
             "invalid ghost signature or checksum"
         );
         let step = u32_at(4)?;
@@ -304,6 +420,7 @@ impl Ghost {
         let mut keys = Vec::with_capacity((count as usize).div_ceil(KEY_INTERVAL));
         let cursor = Cursor {
             pos: HEADER,
+            eye: if data[3] == b'2' { STANDING } else { 0 },
             ..Cursor::default()
         };
         let mut scan = cursor;
@@ -311,7 +428,16 @@ impl Ghost {
             if (i as usize).is_multiple_of(KEY_INTERVAL) {
                 keys.push(scan);
             }
+            let previous = scan.brushes;
             let frame = scan.next(&data[..end]).context("bad frame delta")?;
+            if previous != scan.brushes
+                && let Some(map) = map
+            {
+                let mut offset = scan.brushes as usize;
+                let changes =
+                    read_brushes(&data[..end], &mut offset).context("invalid brush list")?;
+                map.replay_brushes(&mut MapState::default(), &changes)?;
+            }
             ensure!(i > 0 || frame.teleport, "missing initial keyframe");
         }
         ensure!(scan.pos == end, "trailing ghost data");
@@ -345,6 +471,33 @@ impl Ghost {
             self.last = self.cursor.next(&self.data)?;
         }
         Some(self.last)
+    }
+
+    pub fn eye(&self) -> u16 {
+        self.cursor.eye
+    }
+
+    /// The caller provides a dedicated, initially empty spectator state.
+    /// The map is touched only on an actual change or seek across one.
+    pub(super) fn sync_brushes(
+        &self,
+        map: &Map,
+        io: &mut MapState,
+        previous: &mut u32,
+    ) -> Result<()> {
+        let next = self.cursor.brushes;
+        if next != *previous {
+            if next == 0 {
+                map.replay_brushes(io, &[])?;
+            } else {
+                let mut offset = next as usize;
+                let changes =
+                    read_brushes(&self.data, &mut offset).context("invalid brush list")?;
+                map.replay_brushes(io, &changes)?;
+            }
+            *previous = next;
+        }
+        Ok(())
     }
 
     pub fn sample(&mut self, tick: u32, alpha: f32) -> Option<Frame> {
@@ -410,6 +563,87 @@ mod tests {
             });
             assert_eq!(info.count_total, 0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn camera_and_brush_keys_survive_portals_and_bidirectional_seeks() -> Result<()> {
+        use carve_bsp::{
+            Entities,
+            collision::{CollisionBuilder, Level},
+        };
+        let map = Map::compile(Level {
+            collision: CollisionBuilder::default().finish(),
+            entities: Entities::parse(
+                br#"
+                { "classname" "worldspawn" }
+                { "classname" "func_breakable" }
+                { "classname" "func_brush" "StartDisabled" "1" }
+            "#
+                .to_vec(),
+            )?,
+            models: vec![],
+        })?;
+        let edits = |i| -> &[(u32, bool)] {
+            match i {
+                11..=220 => &[(1, false)],
+                221..=680 => &[(1, false), (2, true)],
+                _ => &[],
+            }
+        };
+        let eye = |i| if (51..701).contains(&i) { 47.125 } else { 64. };
+        let mut r = Recorder::new(TickRate::Hundred);
+        let info = allocation_counter::measure(|| {
+            for i in 0..1024 {
+                assert!(r.capture_changes(frame(i), eye(i), edits(i).iter().copied()));
+            }
+        });
+        assert_eq!(info.count_total, 0);
+        let mut g = Ghost::open(r.seal().context("missing replay")?.to_vec())?;
+        let mut io = MapState::default();
+        let mut key = 0;
+        let info = allocation_counter::measure(|| {
+            for i in (0..1024).chain([220, 510, 9, 221, 11, 220, 10, 709, 166, 0]) {
+                let pose = g.frame(i);
+                assert_eq!(pose.map(|f| f.buttons), Some(frame(i).buttons));
+                assert_eq!(g.eye(), (eye(i) * 64.) as u16);
+                assert!(g.sync_brushes(&map, &mut io, &mut key).is_ok());
+                assert!(map.brush_changes(&io).eq(edits(i).iter().copied()));
+            }
+        });
+        assert_eq!(info.count_total, 0);
+        assert!(
+            map.replay_brushes(&mut io, &[(1, false), (1, true)])
+                .is_err()
+        );
+        assert!(map.replay_brushes(&mut io, &[(u32::MAX, true)]).is_err());
+        assert!(map.brush_changes(&io).next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn view_extensions_are_validated_even_with_an_intact_checksum() -> Result<()> {
+        let mut r = Recorder::new(TickRate::Hundred);
+        assert!(r.capture_changes(Frame::default(), 47., [(1, false), (2, true)].into_iter()));
+        let blob = r.seal().context("missing replay")?;
+        assert_eq!(&blob[HEADER..blob.len() - 4], &[160, 65, 192, 11, 2, 2, 5]);
+        for (index, bad) in [
+            (3, b'1'),
+            (HEADER + 3, 255),
+            (HEADER + 4, 65),
+            (HEADER + 5, 0),
+            (HEADER + 6, 3),
+        ] {
+            let mut corrupted = blob.to_vec();
+            corrupted[index] = bad;
+            let end = corrupted.len() - 4;
+            let crc = crc32fast::hash(&corrupted[..end]);
+            corrupted[end..].copy_from_slice(&crc.to_le_bytes());
+            assert!(Ghost::open(corrupted).is_err());
+        }
+        let mut r = Recorder::with_budget(TickRate::Source, HEADER + 10);
+        assert!(!r.capture_changes(Frame::default(), 47., [(1, false), (2, true)].into_iter()));
+        assert!(r.seal().is_none());
         Ok(())
     }
 

@@ -157,7 +157,7 @@ fn hud(r: Readout) -> [u32; 22] {
         r.jumps,
         r.strafes,
         pair(r.sync, r.saved),
-        u32::from(r.selection),
+        pair(r.selection, r.watching.map_or(0, |w| w.eye)),
         wr as u32,
         (wr >> 32) as u32,
         pr as u32,
@@ -182,12 +182,13 @@ fn unhud(s: [u32; 22]) -> Option<Readout> {
         (v > 0).then_some(v)
     };
     let phase = *Phase::ALL.get(low(0) as usize)?;
-    if low(8) > 10000 || s[9] > u32::from(high(8)) {
+    if low(8) > 10000 || low(9) > high(8) {
         return None;
     }
     let flags = low(14);
     let number = high(14);
     if flags & !0x3ff != 0
+        || (high(9) != 0 && (flags & 128 == 0 || !(64..=8192).contains(&high(9))))
         || flags & 12 == 8
         || flags & 48 == 32
         || flags & 384 == 256
@@ -216,6 +217,7 @@ fn unhud(s: [u32; 22]) -> Option<Readout> {
     });
     let watching = (flags & 128 != 0).then_some(Watching {
         world: flags & 256 != 0,
+        eye: high(9),
         speed: s[20],
         buttons: s[21],
     });
@@ -548,6 +550,7 @@ mod tests {
                     }),
                     watching: Some(Watching {
                         world: false,
+                        eye: 3031,
                         speed: 124812,
                         buttons: 2,
                     }),

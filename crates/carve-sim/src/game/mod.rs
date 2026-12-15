@@ -62,6 +62,9 @@ pub struct Comparison {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Watching {
+    /// Recorded first-person eye offset, in 64ths of a unit. Legacy
+    /// recordings use zero to request a view trace on the client.
+    pub eye: u16,
     pub world: bool,
     pub speed: u32,
     pub buttons: u32,
@@ -360,11 +363,39 @@ impl Map {
     }
     /// Only per-runner edits to visible brush models, in map entity IDs.
     /// The client uses exactly the same switches as collision.
-    pub fn brush_changes<'a>(&'a self, io: &'a MapState) -> impl Iterator<Item = (u32, bool)> + 'a {
+    pub fn brush_changes<'a>(
+        &'a self,
+        io: &'a MapState,
+    ) -> impl Iterator<Item = (u32, bool)> + Clone + 'a {
         io.switches.iter().filter_map(|&(id, enabled)| {
             let brush = self.nodes.get(id as usize)?.brush;
             (brush != 0).then_some((brush, enabled))
         })
+    }
+
+    /// Restore only the visible subset of a spectator checkpoint. Entity IDs
+    /// in a recording are stable across changes to our internal node order.
+    /// No trigger contacts or scheduled actions are replayed.
+    pub fn replay_brushes(&self, preview: &mut MapState, changes: &[(u32, bool)]) -> Result<()> {
+        let mut switches = ArrayVec::new();
+        for &(entity, enabled) in changes {
+            let id = self.node_id(entity);
+            anyhow::ensure!(
+                entity != 0
+                    && self
+                        .nodes
+                        .get(id as usize)
+                        .is_some_and(|node| node.brush == entity)
+                    && !switches.iter().any(|&(i, _)| i == id),
+                "invalid replay brush"
+            );
+            anyhow::ensure!(
+                switches.try_push((id, enabled)).is_ok(),
+                "too many replay brushes"
+            );
+        }
+        preview.switches = switches;
+        Ok(())
     }
 
     pub fn block(&self, entity: u32) -> bool {

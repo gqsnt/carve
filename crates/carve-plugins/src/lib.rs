@@ -187,6 +187,8 @@ pub struct Host {
 pub struct GhostBot {
     pub record: Record,
     replay: Ghost,
+    preview: Option<Box<MapState>>,
+    brush_key: u32,
     // Keep this replay's original split line even if a faster WR arrives.
     timeline: Box<[(u16, Split)]>,
     pub pose: Frame,
@@ -294,6 +296,14 @@ impl Runner {
         self.watching.is_some()
     }
 
+    /// First-person playback supplies an isolated display checkpoint,
+    /// leaving all live collisions and delayed actions untouched.
+    pub fn view_io(&self) -> &MapState {
+        self.watching
+            .and_then(|i| self.ghosts.get(i)?.as_ref()?.preview.as_deref())
+            .unwrap_or(&self.io)
+    }
+
     pub fn readout(&self) -> Readout {
         let bot = self
             .watching
@@ -327,6 +337,7 @@ impl Runner {
                 .or(t.comparison),
             watching: bot.map(|b| carve_sim::game::Watching {
                 world: b.world,
+                eye: b.replay.eye(),
                 speed: b.speed,
                 buttons: b.pose.buttons,
             }),

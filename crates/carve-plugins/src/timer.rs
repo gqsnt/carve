@@ -117,20 +117,20 @@ impl Capture {
             start: Stamp::default(),
         }
     }
-    fn begin(&mut self, cfg: Physics, now: Stamp, f: Frame) -> Result<()> {
+    fn begin(&mut self, t: &Trial<'_>, now: Stamp, f: Frame) -> Result<()> {
         self.start = now;
         if let Some(data) = &mut self.data {
-            data.reset(cfg.rate);
-            ensure!(data.push(f), "invalid ghost start");
+            data.reset(t.cfg.rate);
+            ensure!(t.capture(data, f), "invalid ghost start");
         }
         Ok(())
     }
 
-    fn append(&mut self, now: Stamp, f: Frame) -> Result<()> {
+    fn append(&mut self, t: &Trial<'_>, now: Stamp, f: Frame) -> Result<()> {
         if now.tick != self.start.tick
             && let Some(data) = &mut self.data
         {
-            ensure!(data.push(f), "ghost recording capacity exceeded");
+            ensure!(t.capture(data, f), "ghost recording capacity exceeded");
         }
         Ok(())
     }
@@ -146,7 +146,7 @@ impl Capture {
         let (ticks, elapsed_ns) = now.since(self.start);
         if let Some(data) = &mut self.data {
             ensure!(
-                data.push(end) && data.frames() == ticks.max(1) + 1,
+                run.capture(data, end) && data.frames() == ticks.max(1) + 1,
                 "inconsistent ghost span"
             );
         }
@@ -209,6 +209,8 @@ struct Trial<'a> {
     id: PlayerId,
     clock: u64,
     player: &'a Player,
+    map: &'a Map,
+    io: &'a MapState,
     movement: &'a Movement,
 }
 
@@ -304,6 +306,10 @@ impl Trial<'_> {
                 .then(b.entering.cmp(&a.entering))
         });
         Ok(edges)
+    }
+
+    fn capture(&self, recorder: &mut Recorder, frame: Frame) -> bool {
+        recorder.capture(frame, self.player.eye_height, self.map, self.io)
     }
 
     fn pose(&self, edge: Crossing) -> Frame {
@@ -468,7 +474,7 @@ impl Attempt {
 
     fn begin(&mut self, t: &Trial<'_>, edge: Crossing) -> Result<()> {
         self.set(Phase::Running);
-        self.capture.begin(t.cfg, t.stamp(edge), t.pose(edge))?;
+        self.capture.begin(t, t.stamp(edge), t.pose(edge))?;
         self.stats.count(t);
         Ok(())
     }
@@ -550,7 +556,7 @@ impl Attempt {
             let now = Stamp::at(t.clock, 1., t.dt());
             self.elapsed = now.since(self.capture.start).1;
             let f = Frame::from_player(t.player, t.movement.result.teleported);
-            self.capture.append(now, f)?;
+            self.capture.append(t, now, f)?;
         }
         Ok(())
     }
@@ -692,6 +698,8 @@ impl Plugin for Timing {
             id: r.id,
             clock: r.clock,
             player: &r.player,
+            map: s.map,
+            io: &r.io,
             movement: m,
         };
         if let Err(e) = r.timer.advance(trial, s.shared.db.as_mut(), events) {
