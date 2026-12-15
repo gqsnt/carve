@@ -27,3 +27,5 @@ arrayvec = "0.7"
 crc32fast = "1"
 carve-db = { path = "crates/carve-db" }
 carve-plugins = { path = "crates/carve-plugins" }
+carve-net = { path = "crates/carve-net" }
+carve-server = { path = "crates/carve-server" }

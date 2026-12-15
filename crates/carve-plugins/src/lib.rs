@@ -60,6 +60,9 @@ pub trait Plugin: Send {
     fn commands(&self) -> &'static [&'static str] {
         &[]
     }
+    fn on_join(&mut self, _: &mut Services<'_>, _: &mut Runner) {}
+    fn on_leave(&mut self, _: &mut Services<'_>, _: &Runner) {}
+    fn on_tick(&mut self, _: &mut Services<'_>, _: u32) {}
     fn on_command(&mut self, _: &mut Services<'_>, _: &mut Runner, _: Command<'_>) -> Result<()> {
         Ok(())
     }
@@ -342,7 +345,28 @@ impl Host {
         };
         runner.restart(&services, 0)?;
         runner.ranks(services.db())?;
+        for plugin in &mut self.plugins {
+            plugin.on_join(&mut services, &mut runner);
+        }
         Ok(runner)
+    }
+    pub fn leave(&mut self, map: &Map, r: &Runner) {
+        let mut services = Services {
+            map,
+            shared: &mut self.shared,
+        };
+        for plugin in &mut self.plugins {
+            plugin.on_leave(&mut services, r);
+        }
+    }
+    pub fn tick(&mut self, map: &Map, clock: u32) {
+        let mut services = Services {
+            map,
+            shared: &mut self.shared,
+        };
+        for plugin in &mut self.plugins {
+            plugin.on_tick(&mut services, clock);
+        }
     }
 
     pub fn command(&mut self, map: &Map, runner: &mut Runner, line: &str) -> Result<()> {

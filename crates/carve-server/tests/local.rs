@@ -1,0 +1,126 @@
+mod common;
+use anyhow::{Context, Result};
+use carve_net::{Input, Line, PLAYERS, Text, TickInput};
+use carve_server::{Local, Rules};
+use carve_sim::{Body, TickRate, UserCmd, buttons, game::Phase};
+use common::server;
+
+fn command(t: u32) -> UserCmd {
+    UserCmd {
+        pitch: (t % 90) as f32 - 45.,
+        yaw: (t % 360) as f32 - 180.,
+        forward: 400.,
+        side: if t % 60 < 30 { 400. } else { -400. },
+        buttons: buttons::JUMP,
+        ..UserCmd::default()
+    }
+}
+
+#[test]
+fn same_host_with_typed_channels_and_direct_input() -> Result<()> {
+    let mut local = Local::new(server()?, "runner")?;
+    let mut remote = server()?;
+    let id = remote.join("runner", false)?;
+    let mut serial = 0;
+    for tick in 1..=600 {
+        let text = match tick {
+            2 | 101 => Some("!saveloc"),
+            200 => Some("!prev"),
+            202 => Some("!next"),
+            244 | 307 => Some("!noclip"),
+            361 => Some("!r"),
+            400 => Some("!style scroll"),
+            550 => Some("!mapsleft"),
+            _ => None,
+        }
+        .map(|s| Text::from(s).unwrap());
+        let cmd = command(tick);
+        let mut batch = [None; PLAYERS];
+        let view_epoch = remote.view(id, 0).context("not connected")?.view_epoch;
+        let line = text.map(|text| {
+            serial += 1;
+            Line { id: serial, text }
+        });
+        batch[id] = Some(TickInput {
+            tick,
+            input: Input { cmd, view_epoch },
+            missing: false,
+            line,
+        });
+        let stats = remote.tick(&batch);
+        assert_eq!((stats.players, stats.gaps, stats.errors), (1, 0, 0));
+        let frame = local.step(cmd, text)?;
+        if tick == 201 {
+            assert_eq!(frame.view.hud.phase, Phase::Practice);
+        }
+        if tick == 361 {
+            assert_eq!(frame.view.player.yaw, 45.);
+        }
+        assert_eq!(frame.view, remote.view(id, 0).unwrap());
+        assert_eq!(
+            local.server.session(local.id()).unwrap().runner.io,
+            remote.session(id).unwrap().runner.io
+        );
+    }
+    let counts = allocation_counter::measure(|| {
+        for tick in 601..=2000 {
+            assert_eq!(local.step(command(tick), None).unwrap().view.tick, tick);
+        }
+    });
+    assert_eq!(counts.count_total, 0);
+    Ok(())
+}
+
+#[test]
+fn independently_routed_chat_practice_names_and_reuse() -> Result<()> {
+    let mut s = server()?;
+    let a = s.join("Ann", false)?;
+    let b = s.join("bob", false)?;
+    assert!(s.join("ANN", false).is_err());
+    let first = s.peers().poses[a].unwrap();
+    s.command(a, "say !saveloc")?;
+    s.command(a, "say !tele")?;
+    assert_eq!(s.view(a, 0).unwrap().hud.phase, Phase::Practice);
+    assert_eq!(s.view(b, 0).unwrap().hud.phase, Phase::Idle);
+    s.command(b, "say hello")?;
+    for id in [a, b] {
+        assert!(
+            s.view(id, 0)
+                .unwrap()
+                .notice
+                .unwrap()
+                .text
+                .contains("bob  ›  hello")
+        );
+    }
+    assert!(s.command(a, "!zone start").is_err());
+    s.leave(a);
+    assert_eq!(s.online(), 1);
+    let c = s.join("Ann", false)?;
+    assert_eq!(a, c);
+    assert_ne!(s.peers().poses[c].unwrap().cut, first.cut);
+    assert_eq!(s.view(c, 0).unwrap().hud.saved, 0);
+    Ok(())
+}
+
+#[test]
+fn bounded_rules_and_presets() -> Result<()> {
+    let mut rules = Rules::default();
+    assert_eq!(rules.resolve("surf_me")?.rate, TickRate::Source);
+    assert_eq!(rules.resolve("bhop_lego2")?.body, Body::Standard);
+    rules.set("--preset", "ksf_surf_66")?;
+    assert!(!rules.resolve("test")?.autobhop);
+    rules.set("--preset", "sj")?;
+    rules.set("--tick", "128")?;
+    rules.set("--ramp-fix", "off")?;
+    rules.set("--speed", "250")?;
+    let p = rules.resolve("surf_me")?;
+    assert_eq!(p.rate, TickRate::OneTwentyEight);
+    assert_eq!(p.body, Body::Css);
+    assert!(p.autobhop && p.jump_align && !p.ramp_fix);
+    assert_eq!(p.run_speed, 250.);
+    rules.set("--speed", "NaN")?;
+    assert!(rules.resolve("test").is_err());
+    assert!(rules.set("--tick", "64").is_err());
+    Ok(())
+}

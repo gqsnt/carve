@@ -231,6 +231,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
+ "carve-server",
  "glam",
  "png",
  "pollster",
@@ -281,6 +282,21 @@ dependencies = [
  "arrayvec",
  "carve-bsp",
  "carve-db",
+ "carve-sim",
+ "crc32fast",
+]
+
+[[package]]
+name = "carve-server"
+version = "0.1.0"
+dependencies = [
+ "allocation-counter",
+ "anyhow",
+ "arrayvec",
+ "carve-bsp",
+ "carve-db",
+ "carve-net",
+ "carve-plugins",
  "carve-sim",
  "crc32fast",
 ]
