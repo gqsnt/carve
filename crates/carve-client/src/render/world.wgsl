@@ -18,6 +18,15 @@ struct Paint {
 @group(0) @binding(2) var charts: texture_2d<f32>;
 @group(0) @binding(3) var wrap: sampler;
 @group(0) @binding(4) var edge: sampler;
+// Scalar fields keep the same 36-byte stride as the CPU record.
+struct Vertex {
+    x:f32, y:f32, z:f32, u:f32, v:f32, s:f32, t:f32, n:u32, id:u32,
+}
+struct Placement {
+    x:vec4f, y:vec4f, z:vec4f, info:vec4u,
+}
+@group(0) @binding(5) var<storage, read> geometry: array<Vertex>;
+@group(0) @binding(6) var<storage, read> placements: array<Placement>;
 @group(1) @binding(0) var base: texture_2d_array<f32>;
 @group(2) @binding(0) var detail: texture_2d_array<f32>;
 
@@ -34,8 +43,27 @@ const BACKDROP = 65536u;
 const DISTANT = 131072u;
 
 @vertex
-fn vs(@location(0) position: vec3f, @location(1) tex: vec2f, @location(2) light: vec2f,
-      @location(3) normal: vec4f, @location(4) id: u32) -> Varying {
+fn vs(@builtin(vertex_index) key:u32) -> Varying {
+    var position:vec3f;
+    var normal:vec4f;
+    var v:Vertex;
+    var id:u32;
+    if key>=0x01000000u {
+        let inst=placements[(key-0x01000000u)>>16u];
+        v=geometry[inst.info.x+(key&65535u)];
+        let pt=vec4f(v.x,v.y,v.z,1.);
+        position=vec3f(dot(inst.x,pt),dot(inst.y,pt),dot(inst.z,pt));
+        let n=unpack4x8snorm(v.n).xyz;
+        normal=vec4f(normalize(vec3f(dot(inst.x.xyz,n),dot(inst.y.xyz,n),dot(inst.z.xyz,n))),0.);
+        id=v.id|inst.info.y;
+    }else{
+        v=geometry[key];
+        position=vec3f(v.x,v.y,v.z);
+        normal=unpack4x8snorm(v.n);
+        id=v.id;
+    }
+    let tex=vec2f(v.u,v.v);
+    let light=vec2f(v.s,v.t);
     let paint = paints[id & 65535u];
     let tc = vec3f(tex,1.);
     var o: Varying;
@@ -133,8 +161,9 @@ fn fs(i: Varying) -> @location(0) vec4f {
 }
 
 @vertex
-fn portal(@location(0) position:vec3f)->@builtin(position) vec4f {
-    return view.clip*vec4f(position,1.);
+fn portal(@builtin(vertex_index) key:u32)->@builtin(position) vec4f {
+    let v=geometry[key];
+    return view.clip*vec4f(v.x,v.y,v.z,1.);
 }
 
 @fragment

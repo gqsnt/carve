@@ -4,6 +4,7 @@ use std::ops::Range;
 
 pub(super) enum Members {
     Face(usize),
+    Prop(Range<usize>),
     Free,
 }
 
@@ -13,6 +14,7 @@ pub(super) struct Piece {
     pub radius: f32,
     pub indices: Range<u32>,
     pub members: Members,
+    pub instance: u32,
 }
 
 pub struct Draw {
@@ -25,6 +27,7 @@ pub struct Draw {
 pub struct Plan {
     pub visibility: Visibility,
     pub(super) pieces: Vec<Piece>,
+    pub(super) prop_leaves: Vec<u16>,
     pub(super) source: Vec<u32>,
     pub indices: Vec<u32>,
     pub draws: Vec<Draw>,
@@ -40,6 +43,7 @@ impl Plan {
         Self {
             visibility,
             pieces: vec![],
+            prop_leaves: vec![],
             source: vec![],
             indices: vec![],
             draws: vec![],
@@ -79,9 +83,12 @@ impl Plan {
         let visible = |v: &[Leaf]| v.is_empty() || v.iter().any(|l| l.visible(&self.row));
         let mut append = |piece: &Piece| {
             let offset = self.indices.len() as u32;
-            self.indices.extend_from_slice(
-                &self.source[piece.indices.start as usize..piece.indices.end as usize],
-            );
+            let src = &self.source[piece.indices.start as usize..piece.indices.end as usize];
+            if piece.instance == 0 {
+                self.indices.extend_from_slice(src);
+            } else {
+                self.indices.extend(src.iter().map(|&i| piece.instance | i));
+            }
             let end = self.indices.len() as u32;
             if let Some(draw) = self.draws.last_mut()
                 && draw.batch == piece.batch
@@ -99,10 +106,21 @@ impl Plan {
             if !self.full && planes.iter().any(|n| delta.dot(*n) < -p.radius - 48.) {
                 continue;
             }
-            if let Members::Face(id) = p.members
-                && !visible(self.visibility.face(id))
-            {
-                continue;
+            if !self.row.is_empty() {
+                match &p.members {
+                    Members::Face(id) if !visible(self.visibility.face(*id)) => continue,
+                    Members::Prop(ids)
+                        if !ids.is_empty()
+                            && !self.prop_leaves[ids.clone()].iter().any(|&id| {
+                                self.visibility
+                                    .leaf(id)
+                                    .is_none_or(|l| l.visible(&self.row))
+                            }) =>
+                    {
+                        continue;
+                    }
+                    _ => {}
+                }
             }
             if p.batch.pass <= Pass::Opaque {
                 append(p);

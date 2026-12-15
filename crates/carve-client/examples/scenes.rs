@@ -49,12 +49,7 @@ fn inspect(path: &Path, game: Option<&Path>) -> Result<()> {
         ensure!(s.plan.update(cam));
         ensure!(!s.plan.update(cam));
         draws = draws.max(s.plan.draws.len());
-        ensure!(
-            s.plan
-                .indices
-                .iter()
-                .all(|&i| (i as usize) < s.vertices.len())
-        );
+        ensure!(s.plan.indices.iter().all(|&i| s.valid_vertex(i)));
     }
     println!(
         "{name},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{draws},{:.2}",

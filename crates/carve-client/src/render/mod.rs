@@ -53,7 +53,7 @@ pub struct World {
     pub image_bytes: usize,
     pub geometry_bytes: usize,
     pipeline: WorldPipelines,
-    vertices: Buffer,
+
     indices: Buffer,
     params: Buffer,
     frame: BindGroup,
@@ -65,6 +65,7 @@ impl World {
         let Scene {
             plan,
             vertices,
+            mut placements,
             atlas,
             library,
             sky,
@@ -91,10 +92,16 @@ impl World {
         let params = buffer("Camera", BufferUsages::UNIFORM, size_of::<Frame>() as u64);
         let paints: Vec<Paint> = library.entries.iter().map(|m| m.paint).collect();
         let materials = init("Material table", BufferUsages::STORAGE, cast_slice(&paints));
-        let geometry_bytes = size_of_val(vertices.as_slice()) + 4 * plan.capacity();
+        if placements.is_empty() {
+            placements.push(crate::scene::Placement::zeroed());
+        }
+        let geometry_bytes = size_of_val(vertices.as_slice())
+            + size_of_val(placements.as_slice())
+            + 4 * plan.capacity();
+        let transforms = init("Placements", BufferUsages::STORAGE, cast_slice(&placements));
         let vertices = init(
             "Static geometry",
-            BufferUsages::VERTEX,
+            BufferUsages::STORAGE,
             cast_slice(&vertices),
         );
         let indices = buffer(
@@ -116,6 +123,8 @@ impl World {
                 binding(2, BindingResource::TextureView(&light)),
                 binding(3, BindingResource::Sampler(&wrap)),
                 binding(4, BindingResource::Sampler(&clamp)),
+                binding(5, vertices.as_entire_binding()),
+                binding(6, transforms.as_entire_binding()),
             ],
         });
         let mut arrays = Vec::with_capacity(library.groups.len());
@@ -136,7 +145,6 @@ impl World {
             image_bytes,
             geometry_bytes,
             pipeline,
-            vertices,
             indices,
             params,
             frame,
@@ -147,6 +155,17 @@ impl World {
 
     pub fn prepare(&mut self, gpu: &Gpu, camera: Camera) {
         if self.plan.update(camera) {
+            let bytes = 4 * self.plan.indices.len() as u64;
+            if bytes > self.indices.size() {
+                self.geometry_bytes -= self.indices.size() as usize;
+                self.indices = gpu.device.create_buffer(&BufferDescriptor {
+                    label: Some("Expanded visible indices"),
+                    size: bytes.next_multiple_of(1024 * 1024),
+                    usage: BufferUsages::INDEX | BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.geometry_bytes += self.indices.size() as usize;
+            }
             gpu.queue
                 .write_buffer(&self.indices, 0, cast_slice(&self.plan.indices));
         }
@@ -157,7 +176,6 @@ impl World {
         );
     }
     pub fn draw(&self, pass: &mut RenderPass<'_>) {
-        pass.set_vertex_buffer(0, self.vertices.slice(..));
         pass.set_index_buffer(self.indices.slice(..), IndexFormat::Uint32);
         pass.set_bind_group(0, &self.frame, &[]);
         let mut stage = None;

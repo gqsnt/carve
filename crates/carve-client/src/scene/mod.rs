@@ -4,6 +4,8 @@ mod atlas;
 mod camera;
 mod materials;
 mod plan;
+mod props;
+pub use props::Placement;
 
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
@@ -22,7 +24,7 @@ pub use plan::{Draw, Plan};
 
 const SKY_BOX: u32 = 1 << 16;
 const SKY_WORLD: u32 = 1 << 17;
-const MAX_VERTICES: usize = 6_000_000;
+const MAX_VERTICES: usize = 3_650_000;
 const MAX_INDICES: usize = 18_000_000;
 
 #[repr(C)]
@@ -119,10 +121,17 @@ pub struct Counts {
     pub sky_faces: usize,
     pub hidden: usize,
     pub hdr: bool,
+    pub props: usize,
+    pub missing_props: usize,
+    pub invalid_props: usize,
+    pub model_vertices: usize,
+    pub expanded_vertices: usize,
+    pub adjusted_uv: usize,
 }
 
 pub struct Scene {
     pub vertices: Vec<Vertex>,
+    pub placements: Vec<Placement>,
     pub plan: Plan,
     pub atlas: Atlas,
     pub library: Library,
@@ -328,6 +337,7 @@ impl Scene {
                     Members::Face(index)
                 };
                 plan.pieces.push(Piece {
+                    instance: 0,
                     batch,
                     center: bounds.center(),
                     radius: bounds.half_size().length(),
@@ -339,7 +349,10 @@ impl Scene {
             }
         }
         atlas.finish();
+        drop(mesh);
+        drop(surfaces);
         let mut scene = Self {
+            placements: Vec::new(),
             vertices,
             plan,
             atlas,
@@ -347,9 +360,22 @@ impl Scene {
             sky,
             counts,
         };
-        scene.background(assets)?;
+        scene.background(assets.as_deref_mut())?;
+        if let Some(assets) = assets {
+            scene.props(assets, bsp.static_props()?)?;
+        }
         scene.plan.pieces.sort_by_key(|p| p.batch);
         Ok(scene)
+    }
+
+    pub fn valid_vertex(&self, index: u32) -> bool {
+        if index < 1 << 24 {
+            return (index as usize) < self.vertices.len();
+        }
+        let id = (index - (1 << 24)) >> 16;
+        self.placements
+            .get(id as usize)
+            .is_some_and(|item| (((index & 65535) + item.info[0]) as usize) < self.vertices.len())
     }
 
     fn background(&mut self, mut assets: Option<&mut Assets>) -> Result<()> {
@@ -384,6 +410,7 @@ impl Scene {
                 .source
                 .extend([base, base + 1, base + 2, base, base + 2, base + 3]);
             self.plan.pieces.push(Piece {
+                instance: 0,
                 center: Vec3::ZERO,
                 radius: f32::MAX,
                 indices: first..first + 6,

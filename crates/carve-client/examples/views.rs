@@ -54,6 +54,14 @@ fn main() -> Result<()> {
         scene.atlas.height,
         start.elapsed()
     );
+    eprintln!(
+        "{} prop instances {} missing {} invalid, {} unique / {} expanded vertices",
+        scene.counts.props,
+        scene.counts.missing_props,
+        scene.counts.invalid_props,
+        scene.counts.model_vertices,
+        scene.counts.expanded_vertices
+    );
     let mut world = World::new(&gpu, scene, Target::FORMAT)?;
     world.plan.cull = env::var_os("CARVE_NO_PVS").is_none();
     world.plan.full = env::var_os("CARVE_FULL").is_some();
