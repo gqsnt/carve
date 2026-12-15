@@ -1,5 +1,6 @@
 //! Seek-only Source BSP reader and player collision. All numeric disk fields
 //! are little-endian. No dependency on platform ABI or aligned input buffers.
+mod cache;
 mod directory;
 mod entities;
 mod records;

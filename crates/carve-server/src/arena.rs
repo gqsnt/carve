@@ -19,7 +19,14 @@ pub struct Arena {
 
 impl Arena {
     pub fn open(path: &Path, supplement: Option<&Path>) -> Result<Arc<Self>> {
-        let file = Bsp::open(path)?;
+        Self::load(path, supplement, None)
+    }
+
+    pub fn load(path: &Path, supplement: Option<&Path>, cache: Option<&Path>) -> Result<Arc<Self>> {
+        let mut file = Bsp::open(path)?;
+        if let Some(dir) = cache {
+            file.cache_gameplay(dir);
+        }
         let hulls = if let Some(source) = supplement {
             read_hulls(file.header(), File::open(source)?)?
         } else {
@@ -32,7 +39,7 @@ impl Arena {
         Self::compile(path, Bsp::open(path)?, hulls)
     }
 
-    fn compile(path: &Path, mut bsp: Bsp, hulls: Vec<Hull>) -> Result<Arc<Self>> {
+    pub fn compile(path: &Path, mut bsp: Bsp, hulls: Vec<Hull>) -> Result<Arc<Self>> {
         let name = map_name(path)?;
         let identity = Identity {
             directory: bsp.header().directory_id(),

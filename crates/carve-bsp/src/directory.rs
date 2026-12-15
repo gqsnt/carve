@@ -100,6 +100,10 @@ pub struct ReadStats {
     /// Actual requested file bytes, including the header. Excludes kernel readahead.
     pub bytes: u64,
     pub mask: u64,
+    pub cache_bytes: u64,
+    pub cache_hits: u32,
+    pub cache_writes: u32,
+    pub cache_errors: u32,
 }
 
 impl ReadStats {
@@ -116,6 +120,7 @@ pub struct Bsp<R = File> {
     reader: R,
     header: Header,
     stats: ReadStats,
+    cache: Option<std::path::PathBuf>,
 }
 
 impl Bsp {
@@ -158,11 +163,16 @@ impl<R: Read + Seek> Bsp<R> {
         Ok(Self {
             reader,
             header,
+            cache: None,
             stats: ReadStats {
                 bytes: HEADER_BYTES as u64,
-                mask: 0,
+                ..ReadStats::default()
             },
         })
+    }
+
+    pub fn cache_gameplay(&mut self, dir: impl AsRef<Path>) {
+        self.cache = Some(dir.as_ref().to_owned());
     }
 
     pub fn header(&self) -> &Header {
@@ -175,6 +185,10 @@ impl<R: Read + Seek> Bsp<R> {
     /// The client uses this for optional visual data. Access the pakfile via
     /// Header::checked and a bounded seek reader instead of materializing it.
     pub fn read_lump(&mut self, id: usize) -> Result<Vec<u8>> {
+        self.read(id, false)
+    }
+
+    fn read(&mut self, id: usize, gameplay: bool) -> Result<Vec<u8>> {
         ensure!(id != PAK, "use a streaming reader for the pakfile");
         let max = match id {
             LIGHTING | LIGHTING_HDR => 256 * MIB,
@@ -197,8 +211,12 @@ impl<R: Read + Seek> Bsp<R> {
         self.stats.bytes += u64::from(l.size);
         self.stats.mask |= 1u64 << id;
         if l.uncompressed_size != 0 {
-            return decompress(&raw, l.uncompressed_size)
-                .with_context(|| format!("LZMA lump {id}"));
+            return if gameplay && let Some(cache) = &self.cache {
+                crate::cache::expand(cache, &raw, l.uncompressed_size, &mut self.stats)
+            } else {
+                decompress(&raw, l.uncompressed_size)
+            }
+            .with_context(|| format!("LZMA lump {id}"));
         }
         Ok(raw)
     }
@@ -237,7 +255,7 @@ impl<R: Read + Seek> Bsp<R> {
                 );
             }
         }
-        self.read_lump(id)
+        self.read(id, true)
     }
 
     pub(crate) fn records(&mut self, id: usize, stride: usize) -> Result<Rows> {

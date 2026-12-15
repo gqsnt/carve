@@ -9,6 +9,8 @@ use std::{
 const USAGE: &str = "carve-server <map.bsp> [options]
   --bind IP:PORT       listen address, default 127.0.0.1:27025
   --db FILE            SQLite WAL database, default carve-server.sqlite
+  --cache DIR          decoded gameplay cache, default carve-cache
+  --no-cache           decompress every requested lump
   --props FILE         optional collision-only .cvp supplement
   --preset NAME        auto, surf, bhop, ksf or sj
   --tick RATE          66.666, 100 or 128
@@ -32,6 +34,7 @@ fn main() -> Result<()> {
     let mut db = PathBuf::from("carve-server.sqlite");
     let mut bind: SocketAddr = "127.0.0.1:27025".parse()?;
     let mut props = None;
+    let mut cache = Some(PathBuf::from("carve-cache"));
     let mut rules = Rules::default();
     let mut limit = None;
     while let Some(flag) = args.next() {
@@ -40,12 +43,17 @@ fn main() -> Result<()> {
             println!("{USAGE}");
             return Ok(());
         }
+        if flag == "--no-cache" {
+            cache = None;
+            continue;
+        }
         let value = args
             .next()
             .with_context(|| format!("missing value for {flag}"))?;
         let text = || value.to_str().context("expected text");
         match flag {
             "--db" => db = PathBuf::from(value),
+            "--cache" => cache = Some(PathBuf::from(value)),
             "--props" => props = Some(PathBuf::from(value)),
             "--bind" => bind = text()?.parse()?,
             "--seconds" => {
@@ -58,7 +66,7 @@ fn main() -> Result<()> {
     }
 
     let start = Instant::now();
-    let arena = Arena::open(&path, props.as_deref())?;
+    let arena = Arena::load(&path, props.as_deref(), cache.as_deref())?;
     let elapsed = start.elapsed();
     let physics = rules.resolve(&arena.name)?;
     let dir = path
@@ -90,6 +98,7 @@ fn main() -> Result<()> {
         main.complete,
         server.host.courses().source
     );
+    println!("reads {:?}", arena.reads);
     println!(
         "collision {:?}\nentities {:?}",
         arena.map.collision.stats, arena.map.stats
