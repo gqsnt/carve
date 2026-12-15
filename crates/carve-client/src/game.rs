@@ -184,11 +184,19 @@ impl Game {
         if let Some(view) = self.view.hud.watching
             && let Some(bot) = self.ghosts()[usize::from(!view.world)]
         {
-            let height = if bot.ducked {
+            let natural = if bot.ducked {
                 self.physics.body.duck_eye()
             } else {
                 64.
             };
+            let height = self.map_state().map_or(natural, |io| {
+                self.physics.body.view_limit(
+                    &self.arena.map.world(io),
+                    bot.position,
+                    bot.ducked,
+                    natural,
+                )
+            });
             return Camera {
                 eye: bot.position + Vec3::Z * height,
                 pitch: bot.pitch,

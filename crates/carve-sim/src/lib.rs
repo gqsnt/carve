@@ -87,6 +87,41 @@ impl Body {
             Self::Css => 47.,
         }
     }
+
+    /// Full standing or crouching view height, including the CS:S ceiling
+    /// clearance. The physical collision hull itself never shrinks here.
+    pub fn view_limit(
+        self,
+        world: &impl TraceWorld,
+        origin: Vec3,
+        ducked: bool,
+        previous: f32,
+    ) -> f32 {
+        let height = if ducked { self.duck_eye() } else { 64. };
+        if self == Self::Standard {
+            return height;
+        }
+        // Momentum's PlayerMove uses twelve units of clearance. The actual
+        // recorded CS:S offsets on sloping ceilings fit a one-unit inset
+        // on both sides and a trace starting at the physical hull height.
+        const CLEARANCE: f32 = 12.;
+        let mut hull = self.hull(ducked);
+        hull.min += Vec3::ONE;
+        hull.max -= Vec3::new(1., 1., 0.);
+        let end = origin + Vec3::Z * (height + CLEARANCE - hull.max.z);
+        let tr = world.trace(origin, end, hull, PLAYER_SOLID);
+        // A sweep pinned at the contact plane cannot measure a new gap.
+        // The live crouched ceiling strike retained the last safe offset.
+        // Never keep a view outside the hull or inside a starting solid.
+        if tr.fraction == 0. && !tr.start_solid && (0.0..hull.max.z).contains(&previous) {
+            return previous;
+        }
+        if tr.fraction < 1. {
+            (hull.max.z + tr.end.z - origin.z - CLEARANCE).clamp(0., height)
+        } else {
+            height
+        }
+    }
 }
 
 /// The selected course mode is independent of tickrate and physics overrides.

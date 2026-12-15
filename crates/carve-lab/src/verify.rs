@@ -15,6 +15,8 @@ use std::path::Path;
 struct Errors {
     position: Vec<f32>,
     velocity: Vec<f32>,
+    eye: Vec<f32>,
+    low: Vec<f32>,
 }
 
 fn quantile(sorted: &[f32], p: usize) -> f32 {
@@ -25,9 +27,17 @@ impl Errors {
     fn record(&mut self, actual: &Player, target: NetworkPlayer) -> Result<(f32, f32)> {
         let p = actual.position.distance(target.origin);
         let v = actual.velocity.distance(target.velocity);
-        ensure!(p.is_finite() && v.is_finite(), "non-finite error");
+        let eye = (actual.eye_height - target.eye_height).abs();
+        ensure!(
+            p.is_finite() && v.is_finite() && eye.is_finite(),
+            "non-finite error"
+        );
         self.position.push(p);
         self.velocity.push(v);
+        self.eye.push(eye);
+        if !target.ducked && !target.ducking && target.eye_height < 63.99 {
+            self.low.push(eye);
+        }
         Ok((p, v))
     }
     fn display(&mut self, name: &str, gates: Option<(f32, f32)>) -> bool {
@@ -50,6 +60,22 @@ impl Errors {
             print!("gate={}", if pass { "PASS" } else { "FAIL" });
         }
         println!();
+        for (subset, samples) in [("all", &mut self.eye), ("low-standing", &mut self.low)] {
+            if samples.is_empty() {
+                continue;
+            }
+            samples.sort_unstable_by(f32::total_cmp);
+            print!("view {name} {subset} n={} eye=", samples.len());
+            for p in [50, 95, 99, 100] {
+                print!("{:.6} ", quantile(samples, p));
+            }
+            if name == "open-one-continuous" {
+                let good = quantile(samples, 99) <= 0.02;
+                print!("gate={}", if good { "PASS" } else { "FAIL" });
+                pass &= good;
+            }
+            println!();
+        }
         pass
     }
 }
@@ -328,7 +354,7 @@ pub fn verify(d: &Demo, maps: &Path, mut details: Option<&mut dyn Write>) -> Res
     if let Some(w) = &mut details {
         writeln!(
             w,
-            "tick,ack,n,discontinuity,position_error,velocity_error,x,y,z,vx,vy,vz,dx,dy,dz,dvx,dvy,dvz,ground,ducked,ducking,buttons,yaw,fwd,side"
+            "tick,ack,n,discontinuity,position_error,velocity_error,x,y,z,vx,vy,vz,dx,dy,dz,dvx,dvy,dvz,ground,ducked,ducking,buttons,yaw,fwd,side,eye,observed_eye"
         )?;
     }
     let mut counts = Counts::default();
@@ -441,14 +467,16 @@ pub fn verify(d: &Demo, maps: &Path, mut details: Option<&mut dyn Write>) -> Res
             }
             writeln!(
                 w,
-                ",{},{},{},{},{},{},{}",
+                ",{},{},{},{},{},{},{},{},{}",
                 a.state.ground,
                 u8::from(a.state.ducked),
                 u8::from(a.state.ducking),
                 cmd.buttons,
                 cmd.yaw,
                 cmd.forward,
-                cmd.side
+                cmd.side,
+                p.eye_height,
+                b.state.eye_height
             )?;
         }
 

@@ -22,3 +22,7 @@ Use `cargo fmt --all -- --check`, `cargo test --workspace`, `cargo clippy --work
 After the first measurements, the owner requested stricter server targets. Retain the original table. Also check **< 15 MiB** steady RSS for the release suite and active tests, and **< 50 µs** p99 for 32 players on surf_me and bhop_lego2 with CS:S defaults. Include measurements with codecs. Report excursions and peak RSS. Cold decompression on surf_4am remains a documented miss.
 
 Exercise typed feature selection, KSF and SourceJump commands, split comparisons, rankings, bot spectating, map nominations and a live level switch. Round-trip TOML including cfg import and favorites. Check that stateless info requests do not create players. Verify direct connection without a map argument, wrong local revision rejection, disconnect and reconnection. Visually inspect the native renderer's main menu, server favorites with real loopback status, and both movement HUDs on Lavapipe.
+
+## Additional camera check
+
+The KSF clip exposes variable standing view offsets in low tunnels. After inspecting geometry and before changing playback, set a supplementary open-loop target of p99 ≤ 0.02 units for continuous one-step vertical view-offset error, both overall and for standing observations below 63.99 units. This is a fit to the supplied data. Keep the shared movement and CSS hull C++ fixtures unchanged, and report discontinuities and two-second eye errors separately.

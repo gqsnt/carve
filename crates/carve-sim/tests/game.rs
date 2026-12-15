@@ -619,3 +619,61 @@ fn movement_triggers_force_crouch_and_can_disable_step_up() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn css_eye_clearance_changes_the_view_but_not_the_physical_hull() -> Result<()> {
+    for rate in TickRate::ALL {
+        let cfg = Physics {
+            rate,
+            ..Physics::BHOP
+        };
+        for (crouch, roof) in [(false, 70.), (true, 54.)] {
+            let map = test_map(
+                r#"{ "classname" "worldspawn" }"#,
+                &[(0, SOLID, slab(-128., 0.)), (0, SOLID, slab(roof, 96.))],
+            )?;
+            let height = if crouch { 47. } else { 64. };
+            let cmd = UserCmd {
+                buttons: if crouch { buttons::DUCK } else { 0 },
+                ..Default::default()
+            };
+            let mut p = Player {
+                ducked: crouch,
+                eye_height: height,
+                old_buttons: cmd.buttons,
+                ..runner()
+            };
+            let mut io = MapState::default();
+            let start = p.position;
+            map.step(&cfg, &mut p, &mut io, cmd);
+            assert_eq!(p.position, start);
+            assert_eq!(p.eye_height, roof - 12. - 2. * EPSILON);
+            assert_eq!(p.ducked, crouch);
+            assert_eq!(
+                Body::Standard.view_limit(&map.world(&io), start, crouch, height),
+                if crouch { 46. } else { 64. }
+            );
+            p.mode = MoveMode::Noclip;
+            map.step(&cfg, &mut p, &mut io, cmd);
+            assert_eq!(p.eye_height, height);
+
+            let top = cfg.body.hull(crouch).max.z;
+            let against = Vec3::Z * (roof - top - EPSILON);
+            let world = map.world(&io);
+            assert_eq!(
+                cfg.body.view_limit(&world, against, crouch, height),
+                top - 12.
+            );
+            assert_eq!(
+                cfg.body.view_limit(&world, against, crouch, top - 5.),
+                top - 5.
+            );
+            assert_eq!(
+                cfg.body
+                    .view_limit(&world, against + Vec3::Z, crouch, height),
+                top - 12.
+            );
+        }
+    }
+    Ok(())
+}

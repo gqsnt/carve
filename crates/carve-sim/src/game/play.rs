@@ -126,6 +126,21 @@ impl Map {
             tick.io.speed_scale,
             allow_auto,
         );
+        if cfg.body == crate::Body::Css {
+            // The observed network view at the end of one user command
+            // correlates with the ceiling over its *starting* origin.
+            let ducked = tick.p.ducked && !tick.p.ducking;
+            let limit = if tick.p.mode == MoveMode::Noclip {
+                if ducked { cfg.body.duck_eye() } else { 64. }
+            } else {
+                cfg.body.view_limit(&view, start, ducked, tick.p.eye_height)
+            };
+            tick.p.eye_height = if tick.p.ducking {
+                tick.p.eye_height.min(limit)
+            } else {
+                limit
+            };
+        }
         let queries = view.queries;
         tick.finish(start, use_pressed, &queries)
     }
