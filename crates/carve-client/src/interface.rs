@@ -150,7 +150,12 @@ impl Interface {
         }
         if view.hud.split_ns != self.last_split {
             self.last_split = view.hud.split_ns;
-            self.split_time = Duration::from_secs(3);
+            let age = view.hud.elapsed_ns.saturating_sub(view.hud.split_ns);
+            self.split_time = if self.last_split == 0 {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(3).saturating_sub(Duration::from_nanos(age))
+            };
         }
     }
     pub fn open(&mut self, game: &mut Game, panel: Panel) {

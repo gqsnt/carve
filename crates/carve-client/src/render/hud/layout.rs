@@ -215,7 +215,7 @@ impl Canvas<'_> {
         );
         let x = self.size[0] * 0.5;
         let y = self.size[1] - 65.;
-        let panel = [x - 185., y - 38., 370., 76.];
+        let panel = [x - 207., y - 38., 414., 76.];
         self.plate(panel);
         for (i, key) in [FORWARD, LEFT, BACK, RIGHT, JUMP, DUCK]
             .into_iter()
@@ -227,7 +227,7 @@ impl Canvas<'_> {
                 5 => (0, 0),
                 n => (n - 1, 1),
             };
-            let cx = x - 154. + 34. * col as f32;
+            let cx = x - 176. + 34. * col as f32;
             let cy = y - 14. + 28. * row as f32;
             let down = current & key != 0;
             let bg = if down {
@@ -259,47 +259,52 @@ impl Canvas<'_> {
                 },
             );
         }
-        self.rect([x - 90., y - 23., 1., 46.], 0., LINE);
-        self.rect([x + 57., y - 23., 1., 46.], 0., LINE);
+        self.rect([x - 78., y - 23., 1., 46.], 0., LINE);
+        self.rect([x + 65., y - 23., 1., 46.], 0., LINE);
         let value = label!(
             "{:.0}",
             s.watching
                 .map_or_else(|| g.view.player.speed(), |b| b.speed as f32 / 100.)
         );
         self.center(
-            if value.len() <= 5 { Speed } else { Time },
+            if self.width(Speed, &value) <= 125. {
+                Speed
+            } else if self.width(Time, &value) <= 125. {
+                Time
+            } else {
+                Label
+            },
             &value,
-            x - 16.,
+            x - 6.,
             y - 8.,
             PAPER,
         );
-        self.center(Small, "UNITS / S", x - 16., y + 20., MINT);
+        self.center(Small, "UNITS / S", x - 6., y + 20., MINT);
         if s.watching.is_some() {
-            self.text(Small, "REPLAY", x + 74., y - 13., SUB);
-            self.text(Body, "!spec to exit", x + 74., y + 13., PAPER);
+            self.text(Small, "REPLAY", x + 81., y - 13., SUB);
+            self.text(Body, "!spec to exit", x + 81., y + 13., PAPER);
             return;
         }
         let sync = label!("{:.1}%", f32::from(s.sync) / 100.);
-        self.text(Small, "SYNC", x + 74., y - 13., SUB);
+        self.text(Small, "SYNC", x + 81., y - 13., SUB);
         let (metric, count) = if g.mode() == carve_sim::Mode::Surf {
             ("STRAFES", s.strafes)
         } else {
             ("JUMPS", s.jumps)
         };
-        self.text(Small, metric, x + 74., y + 13., SUB);
-        self.right(Body, &sync, x + 169., y - 13., PAPER);
-        self.right(Body, &label!("{}", count), x + 169., y + 13., PAPER);
+        self.text(Small, metric, x + 81., y + 13., SUB);
+        self.right(Body, &sync, x + 191., y - 13., PAPER);
+        self.right(Body, &label!("{}", count), x + 191., y + 13., PAPER);
         if s.saved > 0 {
             let info = label!("SAVE   {} / {}", s.selection, s.saved);
             let w = self.width(Small, &info) + 28.;
-            self.plate([self.size[0] - w - 24., self.size[1] - 60., w, 34.]);
-            self.center(
-                Small,
-                &info,
-                self.size[0] - w * 0.5 - 24.,
-                self.size[1] - 43.,
-                SAND,
-            );
+            let top = if self.size[0] - w - 24. >= x + 219. {
+                self.size[1] - 60.
+            } else {
+                self.size[1] - 151.
+            };
+            self.plate([self.size[0] - w - 24., top, w, 34.]);
+            self.center(Small, &info, self.size[0] - w * 0.5 - 24., top + 17., SAND);
         }
     }
     fn crosshair(&mut self) {
