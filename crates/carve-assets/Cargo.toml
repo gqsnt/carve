@@ -11,6 +11,6 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 carve-bsp.workspace = true
-crc32fast = "1"
+crc32fast.workspace = true
 flate2 = "1"
 lzma-rust2.workspace = true
