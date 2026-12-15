@@ -7,3 +7,5 @@ mod physics;
 pub use physics::{ImportStats, import_props};
 pub mod vmt;
 pub mod vtf;
+
+pub mod studio;
