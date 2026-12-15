@@ -9,7 +9,7 @@ use carve_db::{Sqlite, ZoneKind};
 use carve_plugins::{Host, Phase, Runner, ghost::Ghost};
 use carve_server::Arena;
 use carve_sim::{Physics, UserCmd};
-use std::path::Path;
+use std::{io::Write, path::Path};
 
 fn session(arena: &Arena, db: &Path) -> Result<(Host, Runner)> {
     let mut host = Host::new(
@@ -124,7 +124,31 @@ fn verify(
     let mut cuts = 0;
     let mut heights = Vec::with_capacity(best.run.ticks as usize + 1);
     let mut edits = vec![(0u32, Vec::new())];
+    // Optional diagnostic input stream. This includes the view epoch
+    // observed just before each step so a benchmark may also use the wire path.
+    let mut trace = std::env::var_os("CARVE_INPUTS")
+        .map(std::fs::File::create_new)
+        .transpose()?
+        .map(std::io::BufWriter::new);
+    if let Some(out) = &mut trace {
+        writeln!(
+            out,
+            "{} {} {} {} {}",
+            arena.name,
+            arena.identity.directory,
+            arena.identity.supplement,
+            commands.len(),
+            total
+        )?;
+    }
     for &cmd in commands {
+        if let Some(out) = &mut trace {
+            writeln!(
+                out,
+                "{} {} {} {} {} {} {}",
+                runner.view_epoch, cmd.pitch, cmd.yaw, cmd.forward, cmd.side, cmd.up, cmd.buttons
+            )?;
+        }
         let movement = host.step(map, &mut runner, cmd)?;
         ensure!(!movement.overflow && !movement.died && !movement.block_reset);
         if runner.phase() == Phase::Running
@@ -246,6 +270,9 @@ fn verify(
     );
     host.command(map, &mut runner, "!spec off")?;
     ensure!(!runner.watching() && runner.phase() == Phase::Ready);
+    if let Some(mut out) = trace {
+        out.flush()?;
+    }
     println!("first-person WR playback and restart PASS");
     Ok(())
 }
