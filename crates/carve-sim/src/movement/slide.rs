@@ -35,6 +35,21 @@ impl<W: TraceWorld> Movement<'_, W> {
         self.out.step_height += (self.p.position.z - from.z).max(0.);
     }
 
+    // The local CS:S clips have exactly 1/32 unit/s outward velocity in
+    // the contact normal after clipping, before the final half-gravity.
+    fn clip(&self, input: Vec3, normal: Vec3) -> Vec3 {
+        if self.cfg.body == crate::Body::Standard {
+            return clip_velocity(input, normal, 1.);
+        }
+        let tangent = input - normal * input.dot(normal);
+        let adjustment = tangent.dot(normal) - EPSILON;
+        if adjustment < 0. {
+            tangent - normal * adjustment
+        } else {
+            tangent
+        }
+    }
+
     /// TryPlayerMove. A new plane invalidates the previous direction only
     /// until progress is made. Two conflicting planes leave one crease.
     pub(super) fn slide(&mut self, first: Option<(Vec3, Trace)>) {
@@ -45,12 +60,46 @@ impl<W: TraceWorld> Movement<'_, W> {
         let mut remaining = self.dt;
         let mut moved = false;
         let fix = self.cfg.ramp_fix && !self.p.grounded() && self.p.mode == MoveMode::Walk;
+        let mut fixed = self.p.position;
+        let mut previous = Vec3::ZERO;
+        let mut retry: Option<Trace> = None;
+        let mut searched = None;
         for bump in 0..if fix { 8 } else { 4 } {
             if self.p.velocity.length_squared() == 0. {
                 break;
             }
-            let origin = self.p.position;
-            let target = origin + self.p.velocity * remaining;
+            let mut forced = None;
+            if let Some(bad) = retry.take() {
+                let Some(n) = searched.take().or_else(|| {
+                    std::iter::once(bad.normal)
+                        .chain(planes[..count].iter().rev().copied())
+                        .find(|&n| n.abs().max_element() > f32::EPSILON && n != previous)
+                }) else {
+                    if !(-6.25..=0.).contains(&self.p.velocity.z) {
+                        searched = self.probe_ramp(
+                            fixed,
+                            fixed + self.p.velocity * remaining,
+                            previous,
+                            bump,
+                        );
+                        if searched.is_some() {
+                            retry = Some(bad);
+                        }
+                    }
+                    continue;
+                };
+                self.p.velocity = self.clip(self.p.velocity, n);
+                original = self.p.velocity;
+                previous = n;
+                fixed += n * 0.2;
+                forced = Some(n);
+            }
+            let origin = if forced.is_some() {
+                fixed
+            } else {
+                self.p.position
+            };
+            let target = fixed + self.p.velocity * remaining;
             let mut hit = if let Some((dest, tr)) = first
                 && dest == target
             {
@@ -58,23 +107,20 @@ impl<W: TraceWorld> Movement<'_, W> {
             } else {
                 self.trace(origin, target)
             };
-            if self.cfg.ramp_fix
+            if let Some(n) = forced {
+                hit.normal = n;
+            } else if self.cfg.ramp_fix
                 && hit.fraction < 1.
                 && !hit.start_solid
                 && (fix || hit.displacement)
             {
                 self.refine_normal(origin, target, &mut hit);
             }
-            let stuck = hit.fraction == 1. && self.trace(hit.end, hit.end).hit();
-            if fix
-                && (stuck || (bump > 0 && (hit.start_solid || hit.fraction <= f32::EPSILON)))
-                && let Some((pos, n)) = self.recover_plane(origin, target, &planes[..count], bump)
-            {
-                self.p.position = pos;
-                self.p.velocity = clip_velocity(self.p.velocity, n, 1.);
-                original = self.p.velocity;
+            let stuck =
+                (hit.fraction == 1. || (fix && bump > 0)) && self.trace(hit.end, hit.end).hit();
+            if fix && (stuck || (bump > 0 && (hit.start_solid || hit.fraction <= f32::EPSILON))) {
+                retry = Some(hit);
                 self.out.ramp_retries += 1;
-                count = 0;
                 continue;
             }
             if hit.all_solid || stuck {
@@ -84,6 +130,7 @@ impl<W: TraceWorld> Movement<'_, W> {
             }
             if hit.fraction > 0. {
                 moved = true;
+                fixed = hit.end;
                 self.p.position = hit.end;
                 original = self.p.velocity;
                 count = 0;
@@ -100,13 +147,13 @@ impl<W: TraceWorld> Movement<'_, W> {
             planes[count] = hit.normal;
             count += 1;
             if count == 1 && !self.p.grounded() && self.p.mode == MoveMode::Walk {
-                self.p.velocity = clip_velocity(original, hit.normal, 1.);
+                self.p.velocity = self.clip(original, hit.normal);
                 original = self.p.velocity;
                 continue;
             }
             let mut found = false;
             for (i, &n) in planes[..count].iter().enumerate() {
-                self.p.velocity = clip_velocity(original, n, 1.);
+                self.p.velocity = self.clip(original, n);
                 if planes[..count]
                     .iter()
                     .enumerate()
@@ -119,6 +166,12 @@ impl<W: TraceWorld> Movement<'_, W> {
             if !found {
                 if count != 2 {
                     self.p.velocity = Vec3::ZERO;
+                    break;
+                }
+                if fix && (planes[0] - planes[1]).abs().max_element() <= f32::EPSILON {
+                    let free = original + planes[0] * 20.;
+                    self.p.velocity.x = free.x;
+                    self.p.velocity.y = free.y;
                     break;
                 }
                 let (crease, _) = normalize(planes[0].cross(planes[1]));
@@ -181,30 +234,31 @@ impl<W: TraceWorld> Movement<'_, W> {
         }
     }
 
-    fn recover_plane(
-        &self,
-        from: Vec3,
-        to: Vec3,
-        prior: &[Vec3],
-        bump: usize,
-    ) -> Option<(Vec3, Vec3)> {
-        let amount = 0.2 * (bump + 1) as f32;
-        let mut plane = prior.last().copied().unwrap_or_default();
-        if plane == Vec3::ZERO {
-            for x in [-1., 0., 1.] {
-                for y in [-1., 0., 1.] {
-                    for z in [-1., 0., 1.] {
-                        let shift = Vec3::new(x, y, z) * amount;
-                        let probe = self.trace(from + shift, to + shift);
-                        if !probe.start_solid && probe.fraction > 0. && probe.fraction < 1. {
-                            plane += probe.normal;
-                        }
+    // Last resort when neither the failed trace nor the current contact
+    // planes can supply a new normal. Vary both ends and the hull together.
+    fn probe_ramp(&self, from: Vec3, to: Vec3, mut normal: Vec3, bump: usize) -> Option<Vec3> {
+        let amount = 0.4 * bump as f32;
+        let hull = self.cfg.body.hull(self.p.ducked);
+        let mut found = false;
+        for x in [-amount, 0., amount] {
+            for y in [-amount, 0., amount] {
+                for z in [-amount, 0., amount] {
+                    let shift = Vec3::new(x, y, z);
+                    let half = shift * 0.5;
+                    let varied = Bounds::new(
+                        hull.min - half.min(half * 0.5),
+                        hull.max + half.max(half * 0.5),
+                    );
+                    let probe = self
+                        .world
+                        .trace(from + shift, to - shift, varied, PLAYER_SOLID);
+                    if !probe.start_solid && probe.fraction > 0. && probe.fraction < 1. {
+                        normal += probe.normal;
+                        found = true;
                     }
                 }
             }
         }
-        let n = plane.try_normalize()?;
-        let pos = from + n * amount;
-        (!self.trace(pos, pos).hit()).then_some((pos, n))
+        if found { normal.try_normalize() } else { None }
     }
 }

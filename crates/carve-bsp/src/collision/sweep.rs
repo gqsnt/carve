@@ -1,4 +1,4 @@
-use super::{Bounds, EPSILON, Item, Plane, Trace, Vec3};
+use super::{Bounds, ContactRule, EPSILON, Item, Plane, Trace, Vec3};
 
 pub(super) struct Ray {
     start: Vec3,
@@ -33,20 +33,29 @@ pub(super) struct Hit {
 /// Intersect the interval inside every halfspace. A moving trace backs off
 /// from the entering plane in world units. Trigger queries use exact overlap.
 #[inline]
-pub(super) fn clip_brush(ray: &Ray, planes: &[Plane], epsilon: f32) -> Option<Hit> {
+pub(super) fn clip_brush(
+    ray: &Ray,
+    planes: &[Plane],
+    epsilon: f32,
+    rule: ContactRule,
+) -> Option<Hit> {
     let mut enter = -f32::INFINITY;
     let mut leave = 1.0;
     let mut normal = Vec3::ZERO;
     let mut start = true;
     let mut end = true;
     for p in planes {
+        let dot = |v: Vec3| {
+            let t = p.normal * v;
+            t.x + (t.y + t.z)
+        };
         let expanded = p.distance + p.normal.abs().dot(ray.half);
-        let a = p.normal.dot(ray.start) - expanded;
-        let b = p.normal.dot(ray.end) - expanded;
+        let a = dot(ray.start) - expanded;
+        let b = dot(ray.end) - expanded;
         let a_out = a > 0.0 || (a == 0.0 && epsilon > 0.0);
         let b_out = b > 0.0 || (b == 0.0 && epsilon > 0.0);
         if a_out {
-            if b_out && (b >= epsilon || b >= a) {
+            if b >= a || (b > 0. && (rule == ContactRule::Crossing || b >= epsilon)) {
                 return None;
             }
             start = false;

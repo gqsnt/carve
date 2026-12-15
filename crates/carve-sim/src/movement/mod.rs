@@ -196,7 +196,7 @@ impl<W: TraceWorld> Movement<'_, W> {
                 // edge of the two-unit ground probe. Trace from the current
                 // feet so the sweep epsilon is applied exactly once.
                 let feet = self.p.position;
-                let down = self.trace(feet, feet - Vec3::Z * 2.);
+                let down = self.trace(feet, feet - Vec3::Z * (2. + EPSILON));
                 if down.hit() && !down.start_solid && down.normal.z >= 0.7 {
                     let height = (feet.z - down.end.z).clamp(0.49, 1.5);
                     let dest = down.end + Vec3::Z * height;

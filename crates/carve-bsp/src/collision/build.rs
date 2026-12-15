@@ -128,7 +128,12 @@ impl CollisionBuilder {
     }
 
     pub fn finish(self) -> Collision {
+        self.finish_with_rule(super::ContactRule::Crossing)
+    }
+
+    pub fn finish_with_rule(self, rule: super::ContactRule) -> Collision {
         Collision {
+            rule,
             tree: Tree::build(self.items),
             initially_off: Vec::new(),
             planes: self.planes,

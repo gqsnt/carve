@@ -75,8 +75,19 @@ struct Item {
     stride: u16,
 }
 
+/// Both sweeps stop 1/32 short of a contacted plane. A padded sweep
+/// additionally treats motion ending inside that clearance as a hit.
+/// The recorded V-shaped ramps require the crossing rule.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ContactRule {
+    #[default]
+    Crossing,
+    Padded,
+}
+
 #[derive(Default)]
 pub struct Collision {
+    rule: ContactRule,
     tree: Tree,
     initially_off: Vec<u32>,
     planes: Vec<Plane>,
@@ -110,7 +121,7 @@ impl Collision {
                 clip_tile(&ray, item, &self.grid, &mut best);
                 return;
             }
-            let Some(hit) = clip_brush(&ray, self.planes(item), EPSILON) else {
+            let Some(hit) = clip_brush(&ray, self.planes(item), EPSILON, self.rule) else {
                 return;
             };
             if hit.start {
@@ -155,7 +166,7 @@ impl Collision {
     pub fn contacts(&self, from: Vec3, to: Vec3, hull: Bounds, mut f: impl FnMut(Contact)) {
         let ray = Ray::new(from, to, hull);
         self.tree.visit(ray.bounds, TRIGGER, |item| {
-            if let Some(hit) = clip_brush(&ray, self.planes(item), 0.0) {
+            if let Some(hit) = clip_brush(&ray, self.planes(item), 0.0, ContactRule::Crossing) {
                 f(Contact {
                     entity: item.entity,
                     fraction: hit.fraction,
@@ -203,6 +214,29 @@ mod tests {
         let leaving = c.trace(-p, p, standing(), PLAYER_SOLID);
         assert!(leaving.start_solid && !leaving.all_solid);
         assert_eq!(leaving.fraction, 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn approach_inside_clearance_is_distinct_from_plane_crossing() -> Result<()> {
+        for rule in [ContactRule::Crossing, ContactRule::Padded] {
+            let mut b = CollisionBuilder::default();
+            b.cuboid(
+                Bounds::new(Vec3::splat(-100.), Vec3::new(100., 100., 0.)),
+                SOLID,
+                0,
+            )?;
+            let world = b.finish_with_rule(rule);
+            let above = world.trace(Vec3::Z, Vec3::Z * (EPSILON * 0.5), standing(), PLAYER_SOLID);
+            assert_eq!(above.hit(), rule == ContactRule::Padded);
+            assert_eq!(
+                world
+                    .trace(Vec3::Z, -Vec3::Z, standing(), PLAYER_SOLID)
+                    .end
+                    .z,
+                EPSILON
+            );
+        }
         Ok(())
     }
 

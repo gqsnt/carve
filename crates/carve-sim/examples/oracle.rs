@@ -1,7 +1,7 @@
 //! Run after python3 tools/oracle/build.py. The independent process receives
 //! only initial conditions, preset parameters and a command for each case.
 use anyhow::{Context, Result, ensure};
-use carve_bsp::collision::{Collision, CollisionBuilder, LADDER, Plane, SOLID};
+use carve_bsp::collision::{Collision, CollisionBuilder, ContactRule, LADDER, Plane, SOLID};
 use carve_sim::{
     Bounds, MoveMode, Physics, Player, TickRate, UserCmd, Vec3, buttons::*, move_player,
 };
@@ -38,7 +38,7 @@ impl Rng {
     }
 }
 
-fn fixture(i: usize) -> Result<Collision> {
+fn fixture(i: usize, rule: ContactRule) -> Result<Collision> {
     let mut b = CollisionBuilder::default();
     let min = Vec3::splat(-32000.);
     let max = -min;
@@ -79,7 +79,7 @@ fn fixture(i: usize) -> Result<Collision> {
         7 => b.cuboid(Bounds::new(min.with_x(32.), max), SOLID | LADDER, 0)?,
         _ => {}
     }
-    Ok(b.finish())
+    Ok(b.finish_with_rule(rule))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -265,8 +265,15 @@ struct Stats {
     eye: f32,
 }
 
-fn run(n: usize, rate: TickRate, shared: bool, worlds: &[Collision]) -> Result<usize> {
+fn run(
+    n: usize,
+    rate: TickRate,
+    shared: bool,
+    rule: ContactRule,
+    worlds: &[Collision],
+) -> Result<usize> {
     let mut cmd = Command::new("scratch/oracle/reference")
+        .args((rule == ContactRule::Crossing).then_some("--crossing"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -339,9 +346,6 @@ fn run(n: usize, rate: TickRate, shared: bool, worlds: &[Collision]) -> Result<u
 }
 
 fn main() -> Result<()> {
-    let worlds = (0..SCENARIOS.len())
-        .map(fixture)
-        .collect::<Result<Vec<_>>>()?;
     let n = std::env::args()
         .nth(1)
         .map(|s| s.parse::<usize>())
@@ -349,12 +353,18 @@ fn main() -> Result<()> {
         .unwrap_or(27_000);
     ensure!((9..=1_000_000).contains(&n));
     let mut failures = 0;
-    for rate in TickRate::ALL {
-        for shared in [true, false] {
-            failures += run(n, rate, shared, &worlds)?;
+    for rule in [ContactRule::Padded, ContactRule::Crossing] {
+        let worlds = (0..SCENARIOS.len())
+            .map(|i| fixture(i, rule))
+            .collect::<Result<Vec<_>>>()?;
+        println!("analytic hull rule {rule:?}");
+        for rate in TickRate::ALL {
+            for shared in [true, false] {
+                failures += run(n, rate, shared, rule, &worlds)?;
+            }
         }
     }
-    println!("compared {} cases, {failures} failures", n * 6);
+    println!("compared {} cases, {failures} failures", n * 12);
     ensure!(failures == 0, "C++ differential failed");
     Ok(())
 }

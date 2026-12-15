@@ -7,6 +7,7 @@
 
 // Independent analytic test fixtures. Each solid is an intersection of
 // halfspaces. The world is unbounded, so no artificial outer walls participate.
+static bool crossing = false;
 struct Wall { Vector n; float limit; };
 
 void CGameMovement::TryTouchGround(Vector a,Vector b,Vector low,Vector high,
@@ -25,7 +26,8 @@ void CGameMovement::TryTouchGround(Vector a,Vector b,Vector low,Vector high,
             float e=(b+center).Dot(n)-support;
             if (s>=0) {
                 inside=false;
-                if (e>=DIST_EPSILON || e>=s) return;
+                if (crossing) { if (e>0 || e>=s) return; }
+                else if (e>=DIST_EPSILON || e>=s) return;
                 float t=(s-float(DIST_EPSILON))/(s-e);
                 if (t>entry) {entry=t;hit=n;}
             } else if (e>=0) {
@@ -63,7 +65,8 @@ void CGameMovement::TryTouchGround(Vector a,Vector b,Vector low,Vector high,
 std::istream& operator>>(std::istream& s,Vector& v){ return s>>v.x>>v.y>>v.z; }
 std::ostream& operator<<(std::ostream& s,Vector v){ return s<<v.x<<' '<<v.y<<' '<<v.z; }
 
-int main() {
+int main(int argc, char **argv) {
+    crossing = argc==2 && std::string(argv[1])=="--crossing";
     std::ios::sync_with_stdio(false);
     std::cin.tie(nullptr);
     std::cout<<std::setprecision(std::numeric_limits<float>::max_digits10);
