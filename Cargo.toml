@@ -19,3 +19,4 @@ png = "0.18"
 pollster = "0.4"
 wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "dx12", "metal", "wgsl"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "x11"] }
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std"] }
