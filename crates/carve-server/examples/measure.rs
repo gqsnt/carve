@@ -80,7 +80,13 @@ impl Pilot {
         let heading = self.yaw + ((seed + 11) % 23) as f32 - 11.;
         let mut cmd = UserCmd {
             yaw: heading,
-            buttons: buttons::JUMP,
+            // KSF requires a new jump edge. Hold space only on servers
+            // that provide auto-bhop, otherwise press again on contact.
+            buttons: if server.host.physics().autobhop || p.grounded() {
+                buttons::JUMP
+            } else {
+                0
+            },
             ..UserCmd::default()
         };
         if self.age < 2 || p.speed() < 20. {
@@ -174,6 +180,7 @@ struct Counters {
     gaps: u64,
     errors: u64,
     overflows: u64,
+    rss: (u64, u64),
 }
 
 fn exercise(s: &mut Server, n: usize, ticks: u32, wire: bool) -> Result<(Vec<u64>, Counters)> {
@@ -240,6 +247,10 @@ fn exercise(s: &mut Server, n: usize, ticks: u32, wire: bool) -> Result<(Vec<u64
             c.jumps += u64::from(session.last.movement.jumped);
         }
     }
+    // Account for inboxes, snapshot history and the sample buffer while
+    // all connections are still live, before returning to the caller.
+    c.rss = memory()?;
+    black_box((&connections, &pilots));
     Ok((samples, c))
 }
 
@@ -281,9 +292,7 @@ fn main() -> Result<()> {
         black_box(service);
         pair
     } else {
-        let pair = memory()?;
-        black_box(&server);
-        pair
+        c.rss
     };
     samples.sort_unstable();
     let nobs = samples.len();
@@ -325,7 +334,14 @@ fn main() -> Result<()> {
     );
     ensure!(
         n == 0 || percent(c.moving) > 80.,
-        "workload failed to keep runners active"
+        "workload failed to keep runners active ({}% moving)",
+        percent(c.moving)
+    );
+    ensure!(
+        n == 0 || (c.jumps >= n as u64 && c.timed > 0),
+        "workload missed jumps or the timer ({} jumps, {} timed)",
+        c.jumps,
+        c.timed
     );
     ensure!(
         c.gaps + c.errors + c.overflows == 0,
