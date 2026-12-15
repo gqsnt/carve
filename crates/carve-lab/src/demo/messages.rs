@@ -190,7 +190,7 @@ impl Decoder {
                     || Ok::<_, anyhow::Error>(f32::from(b.read(16)? as i16) * (360. / 65536.));
                 let angles = carve_sim::Vec3::new(angle()?, angle()?, angle()?);
                 packet.fixed = Some(super::FixedView {
-                    through: demo.commands.last().map_or(packet.outgoing, |c| c.number),
+                    through: packet.issued.unwrap_or(packet.outgoing),
                     angles,
                     relative,
                 });

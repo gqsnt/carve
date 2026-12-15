@@ -61,6 +61,8 @@ pub struct Packet {
     pub tick: i32,
     pub incoming: u32,
     pub outgoing: u32,
+    /// Last command written to the POV before this packet was read.
+    pub issued: Option<u32>,
     pub fixed: Option<FixedView>,
     pub view: Vec3,
     pub angles: Vec3,
@@ -181,6 +183,7 @@ impl Demo {
                         tick,
                         incoming: r.u32()?,
                         outgoing: r.u32()?,
+                        issued: demo.commands.last().map(|cmd| cmd.number),
                         fixed: None,
                         view: if flags & 1 != 0 { view2 } else { view },
                         angles: if flags & 2 != 0 { angles2 } else { angles },

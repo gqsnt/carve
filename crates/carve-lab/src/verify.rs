@@ -60,6 +60,7 @@ struct Sample {
     ack: u32,
     state: NetworkPlayer,
     fixed: Option<FixedView>,
+    lead: u32,
 }
 
 impl Sample {
@@ -187,12 +188,28 @@ impl Playback<'_> {
         p
     }
 
-    fn replay(&self, start: Sample, end: Sample, initial: &MapState) -> Option<(Player, MapState)> {
+    // The target contributes only an acknowledgment number. A rollout
+    // receives no later views, tick metadata, I/O, positions or velocities.
+    fn replay(
+        &self,
+        start: Sample,
+        end: u32,
+        initial: &MapState,
+        hold: u32,
+    ) -> Option<(Player, MapState)> {
         let mut io = initial.clone();
         let mut p = self.observed(start, &io);
-        for n in start.ack.checked_add(1)?..=end.ack {
-            let cmd = start.apply_view(self.command(n)?);
-            self.level.step(&self.cfg, &mut p, &mut io, cmd);
+        let mut through = 0;
+        for n in start.ack.checked_add(1)?..=end {
+            let mut cmd = start.apply_view(self.command(n)?);
+            if n <= through {
+                cmd.pitch = p.pitch;
+                cmd.yaw = p.yaw;
+            }
+            let step = self.level.step(&self.cfg, &mut p, &mut io, cmd);
+            if step.reset_view {
+                through = n.saturating_add(hold);
+            }
         }
         Some((p, io))
     }
@@ -285,6 +302,10 @@ pub fn verify(d: &Demo, maps: &Path, mut details: Option<&mut dyn Write>) -> Res
             in_flight += usize::from(fixed.is_some());
             p.player.map(|state| Sample {
                 fixed,
+                lead: p
+                    .issued
+                    .and_then(|n| n.checked_sub(p.outgoing))
+                    .unwrap_or_default(),
                 state,
                 tick: p.tick,
                 ack: p.outgoing,
@@ -316,6 +337,7 @@ pub fn verify(d: &Demo, maps: &Path, mut details: Option<&mut dyn Write>) -> Res
     let mut multi = Errors::default();
     let mut multi_normal = Errors::default();
     let mut closed = Errors::default();
+    let mut transport = Errors::default();
     let mut closed_normal = Errors::default();
     println!("gameplay {:?}", game.level.stats);
     let horizon = 2_000_000_000_u64.div_ceil(cfg.rate.interval().as_nanos() as u64) as u32;
@@ -360,7 +382,7 @@ pub fn verify(d: &Demo, maps: &Path, mut details: Option<&mut dyn Write>) -> Res
             starts += 1;
         }
         let io = &seeds.back().context("missing hidden state")?.io;
-        let Some((p, mut next)) = game.replay(a, b, io) else {
+        let Some((p, mut next)) = game.replay(a, b.ack, io, 0) else {
             counts.missing_command += 1;
             seeds.clear();
             continue;
@@ -440,7 +462,7 @@ pub fn verify(d: &Demo, maps: &Path, mut details: Option<&mut dyn Write>) -> Res
                 continue;
             }
             let (result, state) = game
-                .replay(start, b, &seed.io)
+                .replay(start, b.ack, &seed.io, 0)
                 .context("missing command in closed loop")?;
             ensure!(
                 state.overflows == 0,
@@ -448,6 +470,26 @@ pub fn verify(d: &Demo, maps: &Path, mut details: Option<&mut dyn Write>) -> Res
                 start.ack
             );
             closed.record(&result, b.state)?;
+            if hold_angles {
+                // Additional Shavit sensitivity experiment only. Use the
+                // command lead measured at the seed as a transit proxy and
+                // the one extra frame in DHooks_OnTeleport. Never consult
+                // later packets to find the instant or duration of a cut.
+                let hold = if start.lead > 0 {
+                    start.lead.saturating_add(1)
+                } else {
+                    0
+                };
+                let (predicted, io) = game
+                    .replay(start, b.ack, &seed.io, hold)
+                    .context("missing command in predicted transit replay")?;
+                ensure!(
+                    io.overflows == 0,
+                    "map I/O overflow in transit replay from {}",
+                    start.ack
+                );
+                transport.record(&predicted, b.state)?;
+            }
             if counts.discontinuities == seed.events {
                 let (pe, ve) = closed_normal.record(&result, b.state)?;
                 if details.is_some() && (pe > 4. || ve > 10.) {
@@ -469,6 +511,10 @@ pub fn verify(d: &Demo, maps: &Path, mut details: Option<&mut dyn Write>) -> Res
     multi.display("open-gap-all", None);
     multi_normal.display("open-gap-continuous", None);
     closed.display("closed-all", None);
+    if hold_angles {
+        ensure!(transport.position.len() == closed.position.len());
+        transport.display("closed-estimated-transit-all", None);
+    }
     let pass_closed = closed_normal.display("closed-continuous", Some((4., 10.)));
     Ok(pass_one && pass_closed)
 }
@@ -484,6 +530,7 @@ mod tests {
             tick: 7,
             ack: 61,
             state: NetworkPlayer::default(),
+            lead: 2,
             fixed: Some(FixedView {
                 through: 63,
                 angles: Vec3::new(1., 90., 0.),
@@ -510,6 +557,65 @@ mod tests {
             assert_eq!(held.yaw, if number <= 63 { 90. } else { 72. });
             assert_eq!(cmd.input.yaw, 72.);
         }
+    }
+
+    #[test]
+    fn simulated_portal_uses_only_seed_latency_and_map_angles() -> Result<()> {
+        use carve_bsp::{
+            Bounds, Entities,
+            collision::{CollisionBuilder, Level, TRIGGER},
+        };
+        let mut geometry = CollisionBuilder::default();
+        geometry.cuboid(Bounds::new(Vec3::splat(-5.), Vec3::splat(5.)), TRIGGER, 1)?;
+        let level=Map::compile(Level {
+            collision:geometry.finish(),
+            entities:Entities::parse(br#"
+                {"classname" "worldspawn"}
+                {"classname" "trigger_teleport" "spawnflags" "1" "target" "dest"}
+                {"classname" "info_teleport_destination" "targetname" "dest" "origin" "200 0 0" "angles" "0 90 0"}
+            "#.to_vec())?,
+            models: vec![],
+        })?;
+        let seed = Sample {
+            tick: 0,
+            ack: 0,
+            state: NetworkPlayer {
+                move_type: 2,
+                gravity: 1.,
+                ..Default::default()
+            },
+            fixed: None,
+            lead: 1,
+        };
+        let commands = (1..=4)
+            .map(|number| Command {
+                tick: number as i32,
+                sequence: number,
+                number,
+                client_tick: number,
+                input: UserCmd {
+                    forward: if number == 1 { 0. } else { 400. },
+                    ..Default::default()
+                },
+                mouse: [0; 2],
+            })
+            .collect::<Vec<_>>();
+        let game = Playback {
+            commands: &commands,
+            cfg: Physics::BHOP,
+            level,
+        };
+        let run = |last, hold| {
+            game.replay(seed, last, &MapState::default(), hold)
+                .map(|(p, _)| p)
+                .context("missing result")
+        };
+        assert!(run(3, 0)?.velocity.x > 29.);
+        let held = run(3, seed.lead + 1)?;
+        assert_eq!(held.yaw, 90.);
+        assert!(held.velocity.y > 29.);
+        assert_eq!(run(4, seed.lead + 1)?.yaw, 0.);
+        Ok(())
     }
 
     #[test]
