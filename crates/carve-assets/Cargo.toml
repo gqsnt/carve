@@ -1,0 +1,16 @@
+[package]
+name = "carve-assets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+carve-bsp.workspace = true
+crc32fast = "1"
+flate2 = "1"
+lzma-rust2.workspace = true

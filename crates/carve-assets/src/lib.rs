@@ -1,0 +1,5 @@
+//! Client-only readers for installed content. Virtual paths are archive
+//! lookups, never commands or untrusted filesystem paths.
+mod archive;
+mod bytes;
+pub use archive::{AssetStats, Assets, normalize};

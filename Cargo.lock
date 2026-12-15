@@ -205,6 +205,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "carve-assets"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "carve-bsp",
+ "crc32fast",
+ "flate2",
+ "lzma-rust2",
+]
+
+[[package]]
 name = "carve-bsp"
 version = "0.1.0"
 dependencies = [
@@ -231,6 +242,7 @@ name = "carve-lab"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "carve-assets",
  "carve-bsp",
  "carve-sim",
 ]

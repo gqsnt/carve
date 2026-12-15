@@ -11,4 +11,5 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 carve-bsp.workspace = true
+carve-assets.workspace = true
 carve-sim.workspace = true
