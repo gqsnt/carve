@@ -1,0 +1,18 @@
+# Acceptance targets
+
+These are pre-implementation targets, not observed measurements. Record exact inputs, build, machine, tick interval, populations, failures and distribution summaries alongside results. Keep this baseline visible when a target is missed.
+
+| Area | Gate |
+| --- | --- |
+| Synthetic physics | At least 10,000 seeded randomized one-tick comparisons **per** 0.015 and 0.010 s interval against compiled SDK movement, with flat, ramp, step, duck and air cases. No discrete state disagreements. Maximum absolute component error ≤ 0.0001 units for position and ≤ 0.001 units/s for velocity. Report exact matches as well. |
+| Live recordings | Decode all staged clips and account for every command and packet, map, rate, gaps and resets. Report Euclidean position and velocity error p50/p95/p99/max on all comparable ticks and separately on continuous gameplay. Aim for continuous open-loop p99 ≤ 0.125 units and ≤ 2 units/s. Contiguous 2 s rollouts without feedback should have p99 endpoint error ≤ 4 units and ≤ 10 units/s. No substitution of estimated motion for measured authoritative state without disclosure. |
+| Core | Zero heap allocations for steady movement, traces and map I/O per tick. Bit-identical same-build deterministic prediction with identical histories at all three intervals. No GPU or window dependency reachable from the headless server. |
+| Maps | Parse, build collision, compile gameplay and report I/O diagnostics for 100% of local community maps (154 at bootstrap, including the original 150 and v19). Exercise spawns, traces and displacement geometry. Zero panics or silent drops. No server reads from pakfiles, texture or lighting lumps. |
+| Load and memory | On i5-13600K Linux x86_64, release, warm filesystem, fresh process per sample. For surf_4am target median map load < 25 ms and peak RSS < 16 MiB. For the eight-map suite target median load < 100 ms and idle RSS < 32 MiB each. Report process peak and steady RSS separately. |
+| Server | On surf_me at 66⅔ Hz and bhop_lego2 at 100 Hz, 10,000+ active ticks after warmup per population. Report p50/p95/p99 and RSS for 1 and 32 runners. Aim for p99 < 20 µs and < 200 µs respectively and < 32 MiB steady RSS. Empty dedicated server < 1% of one logical CPU. |
+| Transport | Exercise real UDP, duplicate/reordered input, loss (≥ 5%), latency and jitter. No unbounded history. Eventual convergence after delivery resumes, with exact acknowledged state. Verify local channel play without encoding. |
+| Services | Integration tests for course and style separation, timer/zone transitions, practice restrictions and commands, simultaneous independent blocks, compact ghost round-trip, WR/PR and maps left after SQLite WAL reopen. |
+| Display | At least two distinct views each of surf_santorini_ksf, surf_me, bhop_lego2, bhop_octagon in both BSP-only and textured modes on Lavapipe. Inspect all 16+ PNGs. Zero wgpu validation errors. Aim for ≤ 8 shaded and ≤ 64 textured draws per view including HUD. |
+| Client | Aim for typical map startup < 1 s and sustained ≥ 360 fps at 1920×1080 on RTX 2060 SUPER. Report actual frame timing and scope, separately from software renders. Subjective Wayland lock, mouse feel and 360 Hz presentation remain UNTESTABLE_IN_LAB without a direct display playtest. |
+
+Use `cargo fmt --all -- --check`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` and a release build as final gates. Run local-data checks explicitly. Test fixtures in Git must be original or synthetic. Document unknown behavior and missed thresholds without adjusting the gates to observed results.
