@@ -1,0 +1,66 @@
+# Paths are relative to this file. Omit game and maps_dir for automatic discovery.
+name = "runner"
+# game = "/path/to/Counter-Strike Source"
+# maps_dir = "/path/to/Counter-Strike Source/cstrike/download/maps"
+database = "carve.sqlite"
+cache = "carve-cache"
+cache_enabled = true
+props_dir = "props"
+auto_props = true
+
+[video]
+width = 1600
+height = 900
+fullscreen = false
+vsync = false
+fps = 360
+fov = 90
+exposure = 2
+shaded = false
+texture_limit = 1024
+
+[hud]
+enabled = true
+stats = false
+zones = false
+crosshair = true
+
+[mouse]
+sensitivity = 1.25
+yaw = 0.022
+pitch = 0.022
+
+# This table replaces the built-ins. Multiple keys may share an action.
+[binds]
+e = "+forward"
+s = "+moveleft"
+d = "+back"
+f = "+moveright"
+shift = "+speed"
+ctrl = "+duck"
+space = "+jump"
+mwheelup = "+jump"
+mwheeldown = "+use"
+mouse1 = "!saveloc"
+mouse2 = "!tele"
+tab = "+showscores"
+y = "messagemode"
+"`" = "toggleconsole"
+pause = "pause"
+f1 = "!r"
+f2 = "!m"
+f3 = "!b"
+f4 = "!noclip"
+f5 = "!save"
+f6 = "!tele"
+f7 = "!mapsleft"
+f9 = "!prev"
+f10 = "!next"
+
+[[favorites]]
+name = "Carve • Surf"
+address = "127.0.0.1:27025"
+
+[[favorites]]
+name = "Carve • Bhop"
+address = "127.0.0.1:27026"

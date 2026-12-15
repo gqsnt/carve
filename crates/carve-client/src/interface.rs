@@ -25,6 +25,7 @@ pub enum Intent {
 pub struct Interface {
     pub panel: Panel,
     pub hud: bool,
+    pub crosshair: bool,
     pub zones: bool,
     pub debug: bool,
     pub fps: f32,
@@ -45,6 +46,7 @@ impl Default for Interface {
         Self {
             panel: Panel::Play,
             hud: true,
+            crosshair: true,
             zones: false,
             debug: false,
             fps: 0.,

@@ -380,7 +380,7 @@ impl Canvas<'_> {
     pub(super) fn layout(&mut self, g: &Game, ui: &Interface, keys: &[String; 6]) {
         let [w, h] = self.size;
         if w < 630. || h < 315. {
-            if ui.hud {
+            if ui.hud && ui.crosshair {
                 self.crosshair();
             }
             return;
@@ -398,7 +398,7 @@ impl Canvas<'_> {
                 self.message(ui);
                 if g.controls.scores {
                     self.scores(g);
-                } else {
+                } else if ui.crosshair {
                     self.crosshair();
                 }
             }

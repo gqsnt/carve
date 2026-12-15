@@ -83,8 +83,23 @@ impl Server {
         path: &Path,
         library: Option<&Path>,
     ) -> Result<Self> {
-        let mut db = Sqlite::open(path)?;
+        let mode = carve_sim::Mode::for_map(&arena.name);
+        Self::practice(arena, physics, mode, Some(path), library)
+    }
+
+    pub fn practice(
+        arena: Arc<Arena>,
+        physics: Physics,
+        mode: carve_sim::Mode,
+        path: Option<&Path>,
+        library: Option<&Path>,
+    ) -> Result<Self> {
+        let mut db = match path {
+            Some(path) => Sqlite::open(path)?,
+            None => Sqlite::memory()?,
+        };
         let mut setup = Setup::for_map(&arena.name);
+        setup.mode = mode;
         if let Some(dir) = library {
             let names = catalog(dir)?;
             db.catalog(&names)?;

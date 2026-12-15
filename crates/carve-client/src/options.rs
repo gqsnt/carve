@@ -1,19 +1,31 @@
-use crate::{input::Bindings, interface::Panel};
+use crate::{
+    config::{Endpoint, Mouse, Profile},
+    input::Bindings,
+    interface::Panel,
+};
 use anyhow::{Context, Result, bail, ensure};
+use carve_net::ServerInfo;
 use carve_server::Rules;
+use carve_server::{Catalog, map_name};
 use std::{
     ffi::OsString,
     net::SocketAddr,
     path::{Path, PathBuf},
 };
 
-pub const USAGE: &str = "carve-client <map.bsp> [options]
+pub const USAGE: &str = "carve-client [map.bsp] [options]   (no map opens the main menu)
+  --config FILE      read and save client preferences, default client.toml
+  --no-config        ignore client.toml and keep changes in memory
+  --maps-dir DIR     local BSP directory for the browser and online play
+  --map NAME         local map by name
+  --props-dir DIR    look for <map>.cvp collision data
+  --import-cfg FILE  migrate known binds and mouse settings into client.toml
   --game DIR         installation root containing cstrike and hl2, or CARVE_GAME
   --cfg FILE         import movement, look and timer bindings from bhop.cfg
   --no-cfg           keep built-in ESDF, Space, Ctrl, Shift and mouse bindings
   --name NAME        local record name or LAN display name
   --db PATH          SQLite WAL file for singleplayer, default carve.sqlite
-  --connect IP:PORT  join a Carve server with matching map and collision
+  --connect IP:PORT  query server and open the matching local map
   --cache DIR        cache expanded gameplay lumps, default carve-cache
   --no-cache         skip the expansion cache
   --props FILE       load a matching collision-only .cvp supplement
@@ -45,13 +57,35 @@ pub const USAGE: &str = "carve-client <map.bsp> [options]
   --render FILE.png  render one offscreen view, no window
   --camera 'X Y Z PITCH YAW'  override the offscreen eye
   --settle SECONDS   advance the local simulation before capture, default 0.75
-  --panel NAME       capture play, chat, menu or console
+  --panel NAME       play, chat, menu, console, home, maps, favorites, connect, settings or binds
   --benchmark N      time N offscreen frames after a warmup
   --drive            hold forward and jump during an offscreen run";
 
-#[derive(Debug)]
-pub struct Options {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Page {
+    #[default]
+    Home,
+    Maps,
+    Favorites,
+    Connect,
+    Settings,
+    Binds,
+}
+
+pub struct Level {
     pub path: PathBuf,
+    pub info: Option<ServerInfo>,
+    pub props: Option<PathBuf>,
+    pub auto_props: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub profile: Profile,
+    pub page: Page,
+    pub maps_dir: PathBuf,
+    pub props_dir: Option<PathBuf>,
+    pub path: Option<PathBuf>,
     pub game: Option<PathBuf>,
     pub binds: Bindings,
     pub name: String,
@@ -75,6 +109,7 @@ pub struct Options {
     pub stats: bool,
     pub zones: bool,
     pub hud: bool,
+    pub crosshair: bool,
     pub commands: Vec<String>,
     pub render: Option<PathBuf>,
     pub camera: Option<[f32; 5]>,
@@ -93,65 +128,126 @@ fn install(path: &Path) -> Option<PathBuf> {
     dir.parent().map(Path::to_owned)
 }
 
+fn detect_install() -> Option<PathBuf> {
+    let relative = "steamapps/common/Counter-Strike Source";
+    let mut steam = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        for dir in [
+            "snap/steam/common/.local/share/Steam",
+            ".local/share/Steam",
+            ".steam/steam",
+            ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+            "Library/Application Support/Steam",
+        ] {
+            steam.push(home.join(dir));
+        }
+    }
+    for key in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if let Some(dir) = std::env::var_os(key) {
+            steam.push(PathBuf::from(dir).join("Steam"));
+        }
+    }
+    steam
+        .into_iter()
+        .map(|p| p.join(relative))
+        .find(|p| p.join("cstrike").is_dir())
+}
+
 impl Options {
     pub fn from_env() -> Result<Option<Self>> {
-        let mut args = std::env::args_os().skip(1);
-        let Some(map) = args.next() else {
-            println!("{USAGE}");
-            return Ok(None);
-        };
-        if map == "--help" || map == "-h" {
-            println!("{USAGE}");
-            return Ok(None);
-        }
-        Ok(Some(Self::parse(map, args)?))
+        Self::parse(std::env::args_os().skip(1).collect())
     }
+
     pub fn offscreen(&self) -> bool {
         self.render.is_some() || self.benchmark > 0
     }
-    fn parse(map: OsString, mut args: impl Iterator<Item = OsString>) -> Result<Self> {
+    pub fn in_lobby(&self) -> bool {
+        self.path.is_none() && self.connect.is_none()
+    }
+
+    fn parse(mut args: Vec<OsString>) -> Result<Option<Self>> {
+        if args.iter().any(|a| a == "--help" || a == "-h") {
+            println!("{USAGE}");
+            return Ok(None);
+        }
+        let mut required = false;
+        let path = if let Some(i) = args
+            .iter()
+            .position(|a| a == "--config" || a == "--no-config")
+        {
+            if args.remove(i) == "--no-config" {
+                None
+            } else {
+                ensure!(i < args.len(), "missing --config file");
+                required = !args.iter().any(|a| a == "--import-cfg");
+                Some(PathBuf::from(args.remove(i)))
+            }
+        } else {
+            Some(PathBuf::from("client.toml"))
+        };
+        let profile = Profile::load(path, required)?;
+        let c = &profile.data;
+        let mut args = args.into_iter();
         let mut cfg = None;
-        let mut auto_cfg = true;
+        let mut import = false;
+        let mut auto_cfg = !profile.loaded;
         let mut sens = None;
+        let mut maps_dir = c.maps_dir.as_deref().map(|d| profile.resolve(d));
+        let mut explicit_maps = false;
+        let mut explicit_game = false;
+        let mut explicit_name = false;
         let mut options = Self {
-            path: PathBuf::from(map),
-            game: std::env::var_os("CARVE_GAME").map(PathBuf::from),
-            binds: Bindings::default(),
-            name: "runner".into(),
+            path: None,
+            maps_dir: PathBuf::new(),
+            props_dir: c.props_dir.as_deref().map(|d| profile.resolve(d)),
+            game: std::env::var_os("CARVE_GAME")
+                .map(PathBuf::from)
+                .or_else(|| c.game.as_deref().map(|d| profile.resolve(d))),
+            binds: c.bindings()?,
+            name: c.name.clone(),
             db: None,
             connect: None,
-            cache: Some("carve-cache".into()),
+            cache: c.cache_enabled.then(|| profile.resolve(&c.cache)),
             props: None,
-            auto_props: true,
+            auto_props: c.auto_props,
             rules: Rules::default(),
-            shaded: false,
-            texture_limit: 1024,
+            shaded: c.video.shaded,
+            texture_limit: c.video.texture_limit,
             native_bc: true,
             cull: true,
-            size: [1600, 900],
-            fullscreen: false,
-            fps: 360,
-            vsync: false,
+            size: [c.video.width, c.video.height],
+            fullscreen: c.video.fullscreen,
+            fps: c.video.fps,
+            vsync: c.video.vsync,
             frames: 0,
-            fov: 90.,
-            exposure: 2.,
-            stats: false,
-            zones: false,
-            hud: true,
+            fov: c.video.fov,
+            exposure: c.video.exposure,
+            stats: c.hud.stats,
+            zones: c.hud.zones,
+            hud: c.hud.enabled,
+            crosshair: c.hud.crosshair,
             commands: vec![],
             render: None,
             camera: None,
             settle: 0.75,
             panel: Panel::Play,
+            page: Page::Home,
             benchmark: 0,
             drive: false,
+            profile,
         };
         let o = &mut options;
         while let Some(flag) = args.next() {
             let flag = flag.to_str().context("invalid option")?;
             match flag {
+                arg if !arg.starts_with('-') => {
+                    ensure!(o.path.is_none(), "specify one map");
+                    o.path = Some(arg.into());
+                }
                 "--no-cfg" => {
+                    ensure!(!import, "--no-cfg conflicts with --import-cfg");
                     auto_cfg = false;
+                    o.binds = Bindings::default();
                     cfg = None;
                 }
                 "--no-cache" => o.cache = None,
@@ -172,9 +268,28 @@ impl Options {
                         .with_context(|| format!("missing argument to {flag}"))?;
                     let text = || value.to_str().context("expected text");
                     match flag {
-                        "--game" => o.game = Some(value.into()),
-                        "--cfg" => cfg = Some(PathBuf::from(value)),
-                        "--name" => o.name = text()?.to_owned(),
+                        "--game" => {
+                            explicit_game = true;
+                            o.game = Some(value.into());
+                        }
+                        "--map" => {
+                            ensure!(o.path.is_none(), "specify one map");
+                            o.path = Some(value.into());
+                        }
+                        "--maps" | "--maps-dir" => {
+                            explicit_maps = true;
+                            maps_dir = Some(PathBuf::from(value));
+                        }
+                        "--props-dir" => o.props_dir = Some(value.into()),
+                        "--cfg" | "--import-cfg" => {
+                            ensure!(cfg.is_none(), "specify one cfg");
+                            import = flag == "--import-cfg";
+                            cfg = Some(PathBuf::from(value));
+                        }
+                        "--name" => {
+                            explicit_name = true;
+                            o.name = text()?.to_owned();
+                        }
                         "--db" => o.db = Some(value.into()),
                         "--connect" => o.connect = Some(text()?.parse()?),
                         "--cache" => o.cache = Some(value.into()),
@@ -207,7 +322,18 @@ impl Options {
                                 "menu" => Panel::Menu,
                                 "chat" => Panel::Chat,
                                 "console" => Panel::Console,
-                                _ => bail!("panel is play, menu, chat or console"),
+                                name => {
+                                    o.page = match name {
+                                        "home" => Page::Home,
+                                        "maps" => Page::Maps,
+                                        "favorites" => Page::Favorites,
+                                        "connect" => Page::Connect,
+                                        "settings" => Page::Settings,
+                                        "binds" => Page::Binds,
+                                        _ => bail!("unknown panel {name}"),
+                                    };
+                                    Panel::Play
+                                }
                             }
                         }
                         "--camera" => {
@@ -262,21 +388,56 @@ impl Options {
             o.offscreen() || (!o.drive && o.camera.is_none() && o.panel == Panel::Play),
             "camera, drive and panel require --render or --benchmark"
         );
-        if !o.path.is_file()
-            && let Some(game) = &o.game
-            && o.path.components().count() == 1
-        {
-            let name = o.path.with_extension("bsp");
-            for dir in ["cstrike/download/maps", "cstrike/maps"] {
-                let map = game.join(dir).join(&name);
-                if map.is_file() {
-                    o.path = map;
-                    break;
-                }
+        ensure!(
+            o.page == Page::Home || o.in_lobby(),
+            "lobby panels cannot open a map"
+        );
+        ensure!(
+            !o.in_lobby() || (o.camera.is_none() && !o.drive && o.benchmark == 0),
+            "a gameplay capture needs a map or server"
+        );
+        if let Some(address) = o.connect {
+            Endpoint {
+                address,
+                name: String::new(),
             }
+            .validate()?;
         }
-        ensure!(o.path.is_file(), "map file not found  {}", o.path.display());
-        o.game = o.game.take().or_else(|| install(&o.path));
+        o.game = o
+            .game
+            .take()
+            .or_else(|| o.path.as_deref().and_then(install))
+            .or_else(|| maps_dir.as_deref().and_then(install))
+            .or_else(detect_install);
+        o.maps_dir = maps_dir
+            .or_else(|| {
+                o.path
+                    .as_deref()
+                    .filter(|p| p.is_file())
+                    .and_then(|p| p.parent().filter(|dir| !dir.as_os_str().is_empty()))
+                    .map(Path::to_owned)
+            })
+            .or_else(|| {
+                o.game
+                    .as_ref()
+                    .map(|game| game.join("cstrike/download/maps"))
+            })
+            .unwrap_or_else(|| PathBuf::from("maps"));
+        if let Some(p) = &mut o.path
+            && !p.is_file()
+        {
+            let name = p.to_str().context("map name must be UTF-8")?;
+            let result = Catalog::scan(&o.maps_dir).and_then(|lib| Ok(lib.get(name)?.path.clone()));
+            *p = match (result, &o.game) {
+                (Ok(path), _) => path,
+                (Err(err), Some(game)) if !explicit_maps => {
+                    Catalog::scan(&game.join("cstrike/maps"))
+                        .and_then(|lib| Ok(lib.get(name)?.path.clone()))
+                        .map_err(|_| err)?
+                }
+                (Err(err), _) => return Err(err),
+            };
+        }
         if cfg.is_none()
             && auto_cfg
             && let Some(game) = &o.game
@@ -297,6 +458,153 @@ impl Options {
             ensure!((0.001..=100.).contains(&v), "invalid sensitivity");
             o.binds.sensitivity = v;
         }
-        Ok(options)
+        if import {
+            let dest = o
+                .profile
+                .path
+                .clone()
+                .context("--import-cfg requires a config destination")?;
+            let abs = |p: &Path| std::path::absolute(p).map_err(anyhow::Error::from);
+            o.profile.update(|c| {
+                c.binds = Some(o.binds.pairs());
+                c.mouse = Mouse::from(&o.binds);
+                if explicit_name {
+                    c.name = o.name.clone();
+                }
+                if explicit_game {
+                    c.game = o.game.as_deref().map(abs).transpose()?;
+                }
+                if explicit_maps {
+                    c.maps_dir = Some(abs(&o.maps_dir)?);
+                }
+                Ok(())
+            })?;
+            println!("Saved {} binds  {}", o.binds.pairs().len(), dest.display());
+            if o.in_lobby() && !o.offscreen() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(options))
+    }
+
+    pub fn select_local(&mut self, name: &str) -> Result<()> {
+        self.path = Some(Catalog::scan(&self.maps_dir)?.get(name)?.path.clone());
+        self.connect = None;
+        self.props = None;
+        Ok(())
+    }
+
+    pub fn select_remote(&mut self, address: SocketAddr) {
+        self.path = None;
+        self.connect = Some(address);
+        self.props = None;
+    }
+
+    /// The preflight runs on the loading worker. A local file is mandatory.
+    /// No name from a datagram is passed to the filesystem as a path.
+    pub fn resolve_level(&self) -> Result<Level> {
+        let info = if let Some(address) = self.connect {
+            let reply = carve_net::query(address, std::time::Duration::from_secs(3))?;
+            println!(
+                "server  {}  {}  {}  {} Hz  {}/{}  {:.2} ms",
+                reply.info.name,
+                reply.info.map,
+                reply.info.mode.label(),
+                reply.info.physics.rate.label(),
+                reply.info.players,
+                reply.info.capacity,
+                reply.ping.as_secs_f64() * 1000.
+            );
+            Some(reply.info)
+        } else {
+            None
+        };
+        let path = if let Some(path) = &self.path {
+            if let Some(info) = &info {
+                ensure!(
+                    map_name(path)?.eq_ignore_ascii_case(&info.map),
+                    "Server is on {}. Omit the map argument to follow automatically.",
+                    info.map
+                );
+            }
+            path.clone()
+        } else {
+            let key = &info.as_ref().context("no map selected")?.map;
+            Catalog::scan(&self.maps_dir)?.get(key)?.path.clone()
+        };
+        let mut props = self.props.clone();
+        let wants_props = info.is_none_or(|i| i.identity.supplement != 0);
+        if wants_props
+            && self.auto_props
+            && props.is_none()
+            && let Some(dir) = &self.props_dir
+        {
+            let cvp = dir.join(format!("{}.cvp", map_name(&path)?));
+            if cvp.try_exists()? {
+                props = Some(cvp);
+            }
+        }
+        let auto_props = self.auto_props && !self.shaded && props.is_none() && wants_props;
+        if let Some(i) = info
+            && i.identity.supplement != 0
+        {
+            ensure!(
+                props.is_some() || auto_props,
+                "{} requires a matching .cvp or textured model collision",
+                i.map
+            );
+        }
+        Ok(Level {
+            path,
+            info,
+            props,
+            auto_props,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn options(args: &[&str]) -> Result<Options> {
+        Options::parse(args.iter().map(OsString::from).collect())?
+            .context("expected launch options")
+    }
+
+    #[test]
+    fn browser_and_direct_launch_do_not_require_a_positional_map() -> Result<()> {
+        let home = options(&["--no-config", "--no-cfg"])?;
+        assert!(home.in_lobby());
+        assert_eq!(home.page, Page::Home);
+        let remote = options(&["--no-config", "--connect", "[::1]:27025", "--no-cfg"])?;
+        assert!(!remote.in_lobby());
+        assert!(remote.path.is_none());
+        assert_eq!(remote.connect, Some("[::1]:27025".parse()?));
+        assert!(options(&["--no-config", "--connect", "0.0.0.0:0"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn example_is_usable_and_cli_does_not_mutate_saved_settings() -> Result<()> {
+        let o = options(&[
+            "--config",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/client.toml"),
+            "--name",
+            "trial",
+            "--fps",
+            "240",
+            "--sensitivity",
+            "2.5",
+            "--shaded",
+        ])?;
+        assert_eq!(o.binds.labels(), ["E", "S", "D", "F", "SPACE", "CTRL"]);
+        assert_eq!(o.name, "trial");
+        assert_eq!(o.profile.data.name, "runner");
+        assert_eq!(o.binds.sensitivity, 2.5);
+        assert!(o.shaded);
+        assert_eq!(o.fps, 240);
+        assert_eq!(o.profile.data.video.fps, 360);
+        assert_eq!(o.profile.data.favorites.len(), 2);
+        Ok(())
     }
 }

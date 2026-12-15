@@ -1,14 +1,13 @@
 use crate::{
     game::Game,
     interface::{Interface, Panel},
-    options::Options,
+    options::{Level, Options},
     render::{Gpu, World, actors::Actors, begin, hud::Hud},
     scene::{Camera, Scene},
 };
 use anyhow::{Context, Result, ensure};
 use carve_assets::{Assets, import_props};
 use carve_bsp::{Bsp, Vec3};
-use carve_db::Sqlite;
 use carve_net::Remote;
 use carve_server::{Arena, Local, Server};
 use std::{
@@ -31,14 +30,14 @@ pub struct Play {
     clock: Duration,
 }
 
-fn load(o: &Options) -> Result<(Scene, Arc<Arena>)> {
+fn load(o: &Options, level: &Level) -> Result<(Scene, Arc<Arena>)> {
     let mut assets = Assets::default();
-    let mut render = Bsp::open(&o.path)?;
+    let mut render = Bsp::open(&level.path)?;
     if let Some(dir) = &o.cache {
         render.cache_gameplay(dir);
     }
     if !o.shaded {
-        if let Err(e) = assets.mount_bsp(&o.path) {
+        if let Err(e) = assets.mount_bsp(&level.path) {
             eprintln!("embedded archive unavailable  {e:#}");
         }
         if assets.stats.truncated_bytes > 0 {
@@ -51,8 +50,7 @@ fn load(o: &Options) -> Result<(Scene, Arc<Arena>)> {
             assets.mount_game(game)?;
         }
     }
-    let automatic = o.auto_props && !o.shaded && o.props.is_none() && o.connect.is_none();
-    let hulls = if automatic {
+    let hulls = if level.auto_props {
         let (hulls, stats) = import_props(&mut assets, &render.static_props()?)?;
         println!(
             "model collision  {}/{} solid props  {} missing  {} invalid  {} hulls",
@@ -69,13 +67,13 @@ fn load(o: &Options) -> Result<(Scene, Arc<Arena>)> {
             .name("carve-map".into())
             .spawn_scoped(scope, move || {
                 if let Some(hulls) = hulls {
-                    let mut file = Bsp::open(&o.path)?;
+                    let mut file = Bsp::open(&level.path)?;
                     if let Some(dir) = &o.cache {
                         file.cache_gameplay(dir);
                     }
-                    Arena::compile(&o.path, file, hulls)
+                    Arena::compile(&level.path, file, hulls)
                 } else {
-                    Arena::load(&o.path, o.props.as_deref(), o.cache.as_deref())
+                    Arena::load(&level.path, level.props.as_deref(), o.cache.as_deref())
                 }
             })?;
         let scene = Scene::load(
@@ -98,7 +96,21 @@ fn load(o: &Options) -> Result<(Scene, Arc<Arena>)> {
 impl Play {
     pub fn new(o: &Options, gpu: &Gpu, format: TextureFormat, size: [u32; 2]) -> Result<Self> {
         let start = Instant::now();
-        let (mut scene, arena) = load(o)?;
+        let level = o.resolve_level()?;
+        let (mut scene, arena) = load(o, &level)?;
+        if let Some(info) = level.info {
+            ensure!(
+                info.identity.directory == arena.identity.directory
+                    && info.identity.gameplay == arena.identity.gameplay,
+                "Map revision mismatch for {}",
+                info.map
+            );
+            ensure!(
+                info.identity.supplement == arena.identity.supplement,
+                "Collision mismatch for {}. Supply a matching .cvp",
+                info.map
+            );
+        }
         let c = &scene.counts;
         println!(
             "scene  {} faces  {} displacements  {} props ({} missing, {} invalid)  {} unique model vertices  {} charts  {}x{}  {:.3} ms",
@@ -133,21 +145,17 @@ impl Play {
             Game::remote(arena, remote, o.binds.clone())
         } else {
             let physics = o.rules.resolve(&arena.name)?;
-            let dir = o
+            let mode = o.rules.mode(&arena.name)?;
+            let dir = level
                 .path
                 .parent()
                 .filter(|d| !d.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
-            let server = if o.offscreen() && o.db.is_none() {
-                Server::new(arena, physics, Box::new(Sqlite::memory()?))?
-            } else {
-                Server::open(
-                    arena,
-                    physics,
-                    o.db.as_deref().unwrap_or(Path::new("carve.sqlite")),
-                    Some(dir),
-                )?
-            };
+            let db = o
+                .db
+                .clone()
+                .or_else(|| (!o.offscreen()).then(|| o.profile.resolve(&o.profile.data.database)));
+            let server = Server::practice(arena, physics, mode, db.as_deref(), Some(dir))?;
             let courses = server.host.courses();
             let main = courses.track(0).context("missing main course")?;
             println!(
@@ -176,6 +184,7 @@ impl Play {
         }
         let mut ui = Interface::default();
         ui.hud = o.hud;
+        ui.crosshair = o.crosshair;
         ui.debug = o.stats;
         ui.zones = o.zones;
         ui.panel = o.panel;

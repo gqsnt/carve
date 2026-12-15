@@ -73,6 +73,27 @@ impl Game {
         }
     }
 
+    pub fn server_info(&self) -> Option<&carve_net::ServerInfo> {
+        match &self.link {
+            Link::Local(_) => None,
+            Link::Remote(r) => Some(&r.info),
+        }
+    }
+
+    pub fn mode(&self) -> carve_sim::Mode {
+        match &self.link {
+            Link::Local(l) => l.server.host.setup().mode,
+            Link::Remote(r) => r.info.mode,
+        }
+    }
+
+    pub fn changing_to(&self) -> Option<&str> {
+        match &self.link {
+            Link::Local(l) => l.server.host.requested_change(),
+            Link::Remote(r) => r.change.as_ref().map(|i| i.map.as_str()),
+        }
+    }
+
     pub fn zones(&self) -> &[Zone] {
         match &self.link {
             Link::Local(l) => l
@@ -233,6 +254,9 @@ impl Game {
             return Ok(0);
         }
         self.poll()?;
+        if self.changing_to().is_some() {
+            return Ok(0);
+        }
         let max = Duration::from_millis(250);
         if delta > max {
             self.stalls += 1;

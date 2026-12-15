@@ -26,7 +26,11 @@ impl Display {
     pub fn new(el: &ActiveEventLoop, o: &Options) -> Result<(Self, Play)> {
         let title = format!(
             "Carve  ·  {}",
-            o.path.file_stem().unwrap_or_default().to_string_lossy()
+            o.path
+                .as_deref()
+                .and_then(std::path::Path::file_stem)
+                .unwrap_or_default()
+                .to_string_lossy()
         );
         let attrs = Window::default_attributes()
             .with_title(title)
