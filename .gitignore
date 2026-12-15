@@ -1,0 +1,17 @@
+/target
+Cargo.lock
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.db-shm
+*.db-wal
+STATE.json
+.env
+.DS_Store
+*.log
+*.prof
+*.svg
+flamegraph.*
+/scratch
+/artifacts
