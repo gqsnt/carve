@@ -191,7 +191,7 @@ impl<W: TraceWorld> Movement<'_, W> {
             && (auto || !held)
             && (self.cfg.body == crate::Body::Css || !(self.p.ducking && self.p.ducked))
         {
-            if self.cfg.jump_align {
+            if self.cfg.jump_align && !self.cmd.held(DUCK) {
                 // Some bhop servers keep the takeoff gap away from either
                 // edge of the two-unit ground probe. Trace from the current
                 // feet so the sweep epsilon is applied exactly once.

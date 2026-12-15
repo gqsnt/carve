@@ -254,3 +254,29 @@ fn push_lifts_off_ground_and_hurt_respects_cooldown() -> Result<()> {
     assert_eq!(io.health, 60.);
     Ok(())
 }
+
+#[test]
+fn observed_arrivals_need_a_unique_absolute_destination() -> Result<()> {
+    for duplicate in [false, true] {
+        let source = r#"{ "classname" "worldspawn" }
+            { "classname" "info_teleport_destination" "targetname" "exit" "origin" "2 4 200" }
+            { "classname" "trigger_teleport" "spawnflags" "1" "target" "exit"
+              "OnEndTouch" "!activator,AddOutput,basevelocity 0 200 0,0,-1" }"#;
+        let second = r#"{ "classname" "trigger_teleport" "target" "exit" "spawnflags" "1" }"#;
+        let map = test_map(
+            &format!("{source}{}", if duplicate { second } else { "" }),
+            &[],
+        )?;
+        let mut p = Player {
+            position: Vec3::new(2., 4., 200.),
+            ..Player::default()
+        };
+        let mut io = MapState::default();
+        assert_eq!(map.observe_arrival(&Physics::BHOP, &mut io, p), !duplicate);
+        map.step(&Physics::BHOP, &mut p, &mut io, UserCmd::default());
+        assert_eq!(p.velocity.y, if duplicate { 0. } else { 201. });
+        p.position.z += 1000.;
+        assert!(!map.observe_arrival(&Physics::BHOP, &mut io, p));
+    }
+    Ok(())
+}

@@ -184,7 +184,17 @@ impl Decoder {
                 }
             }
             18 => demo.view_entity = b.read(11)? as u16,
-            19 => b.skip(49)?,
+            19 => {
+                let relative = b.flag()?;
+                let mut angle =
+                    || Ok::<_, anyhow::Error>(f32::from(b.read(16)? as i16) * (360. / 65536.));
+                let angles = carve_sim::Vec3::new(angle()?, angle()?, angle()?);
+                packet.fixed = Some(super::FixedView {
+                    through: demo.commands.last().map_or(packet.outgoing, |c| c.number),
+                    angles,
+                    relative,
+                });
+            }
             20 => b.skip(48)?,
             21 => {
                 let present = b.read(3)?;

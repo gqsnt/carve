@@ -138,10 +138,13 @@ impl Collision {
             // Approximate a near-child-first BSP walk by preferring the
             // face opposing the motion least, independent of BVH packing.
             } else if hit.fraction < best.fraction
-                || (hit.fraction == 0.
-                    && best.fraction == 0.
-                    && !best.displacement
-                    && (hit.normal - best.normal).dot(to - from) > 0.)
+                || (hit.fraction == 0. && best.fraction == 0. && !best.displacement && {
+                    let approach = (hit.normal - best.normal).dot(to - from);
+                    // On a perfectly symmetric split visit the positive
+                    // half-space first (the inward normal is negative).
+                    approach > 0.
+                        || (approach == 0. && hit.normal.to_array() < best.normal.to_array())
+                })
             {
                 best.fraction = hit.fraction;
                 best.normal = hit.normal;
@@ -274,7 +277,7 @@ mod tests {
                 b.convex(bounds, &planes, SOLID, 0)?;
             }
             let c = b.finish();
-            for y in [-0.25, 0.25] {
+            for y in [-0.25, 0., 0.25] {
                 let tr = c.trace(
                     Vec3::Z * 0.02,
                     Vec3::new(5., y, -1.),
@@ -283,7 +286,7 @@ mod tests {
                 );
                 assert_eq!(tr.fraction, 0.);
                 assert!(!tr.start_solid);
-                assert!(tr.normal.y * y > 0.);
+                assert_eq!(tr.normal.y, if y > 0. { 0.8 } else { -0.8 });
             }
         }
         Ok(())

@@ -48,6 +48,13 @@ fn main() -> Result<()> {
         let mut p = Player {
             position: s.origin,
             velocity: s.velocity,
+            surface_friction: if s.flags & 1 == 0
+                && (0.0..140.).contains(&(s.velocity.z + cfg.gravity * cfg.rate.dt() * 0.5))
+            {
+                0.25
+            } else {
+                1.
+            },
             ducked: s.ducked,
             ducking: s.ducking,
             old_buttons: if s.ducked { buttons::DUCK } else { 0 },

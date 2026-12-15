@@ -41,13 +41,7 @@ impl<W: TraceWorld> Movement<'_, W> {
         if self.cfg.body == crate::Body::Standard {
             return clip_velocity(input, normal, 1.);
         }
-        let tangent = input - normal * input.dot(normal);
-        let adjustment = tangent.dot(normal) - EPSILON;
-        if adjustment < 0. {
-            tangent - normal * adjustment
-        } else {
-            tangent
-        }
+        input - normal * (input.dot(normal) - EPSILON)
     }
 
     /// TryPlayerMove. A new plane invalidates the previous direction only

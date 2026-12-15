@@ -277,3 +277,24 @@ fn downhill_probe_retains_lateral_impulse_only_with_ramp_fix() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn no_alignment_while_holding_duck() -> Result<()> {
+    let c = floor()?;
+    let cfg = Physics {
+        jump_align: true,
+        ..Physics::BHOP.css()
+    };
+    let mut p = Player {
+        ducked: true,
+        old_buttons: DUCK,
+        ..grounded()
+    };
+    let cmd = UserCmd {
+        buttons: DUCK | JUMP,
+        ..UserCmd::default()
+    };
+    assert!(move_player(&c, &cfg, &mut p, cmd).jumped);
+    assert!((p.position.z - EPSILON - 2.9799337).abs() < 0.00001);
+    Ok(())
+}

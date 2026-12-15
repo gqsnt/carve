@@ -67,6 +67,36 @@ impl Map {
         tick.finish(start, use_pressed)
     }
 
+    /// Reconstruct an unobserved exit after an external discontinuity.
+    /// Only a unique, enabled, absolute destination within one command of
+    /// the *current* observation supplies evidence. Never look ahead to
+    /// the next velocity, and never run this during an actual simulation.
+    pub fn observe_arrival(&self, cfg: &Physics, io: &mut MapState, mut observed: Player) -> bool {
+        let reach = 1. + observed.velocity.length() * cfg.rate.dt();
+        let mut candidates = self.nodes.iter().enumerate().filter_map(|(id, node)| {
+            let Kind::Teleport(index) = node.kind else {
+                return None;
+            };
+            let portal = self.portals.get(index as usize)?;
+            (node.clients
+                && self.enabled(id as Id, &io.switches)
+                && self.passes(node.filter, io)
+                && portal.landmark.is_none()
+                && portal.target.position.distance_squared(observed.position) <= reach * reach)
+                .then_some(id as Id)
+        });
+        let exit = candidates.next().filter(|_| candidates.next().is_none());
+        let position = observed.position;
+        let mut tick = Tick::new(self, cfg, &mut observed, io);
+        tick.prepare();
+        if let Some(id) = exit {
+            tick.fire(id, Event::Start);
+            tick.fire(id, Event::End);
+        }
+        let step = tick.finish(position, false);
+        exit.is_some() && step.fired != 0
+    }
+
     /// Rebuild non-replicated contact history for an observed path. This is
     /// separate from stepping and never consulted during a closed rollout.
     pub fn observe(&self, cfg: &Physics, io: &mut MapState, from: Vec3, mut observed: Player) {

@@ -48,11 +48,20 @@ pub struct NetworkPlayer {
     pub life_state: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct FixedView {
+    /// Last command already issued locally when the view changed.
+    pub through: u32,
+    pub angles: Vec3,
+    pub relative: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Packet {
     pub tick: i32,
     pub incoming: u32,
     pub outgoing: u32,
+    pub fixed: Option<FixedView>,
     pub view: Vec3,
     pub angles: Vec3,
     pub server_tick: Option<u32>,
@@ -172,6 +181,7 @@ impl Demo {
                         tick,
                         incoming: r.u32()?,
                         outgoing: r.u32()?,
+                        fixed: None,
                         view: if flags & 1 != 0 { view2 } else { view },
                         angles: if flags & 2 != 0 { angles2 } else { angles },
                         server_tick: None,
