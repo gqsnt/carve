@@ -99,7 +99,24 @@ carve/
 
 ---
 
-## 6. High-Level Phased Roadmap (Initial Plan — Refine After Bootstrap)
+## 6. Non-Circular Physics Validation Strategy (Do Not Grade Your Own Homework)
+
+Self-authored unit tests alone cannot prove CS:S movement fidelity — an agent writing both the physics and its unit tests from memory will silently bake the same subtle mistakes into both. Validate `carve-sim` through three escalating layers:
+
+1. **C++ Differential `f32` Oracle (`scratch/ref_sdk/`):**
+   - Never implement Source movement constants or formulas from memory. Cross-check every line against `source-sdk-2013/src/game/shared/gamemovement.cpp`, `hl2sdk-css/game/shared/gamemovement.cpp`, `momentum-mod/.../mom_gamemovement.cpp`, and `MomSurfFix`.
+   - Build a small standalone C++ differential oracle harness (`g++`) running the reference `CGameMovement` equations on synthetic planes/ramps/steps/duck transitions across 10,000+ randomized `UserCmd` ticks (`66.666` and `100` tick), asserting near bit-exact `f32` parity with `carve-sim`.
+2. **Real CS:S POV `.dem` Replay Oracle (`scratch/ref_demos/`):**
+   - Parse real CS:S POV `.dem` clips recorded by the owner on local `.bsp` maps (exact `HL2DEMO` format in `source-sdk-2013/src/public/demofile/demoformat.h` + `usercmd.cpp`).
+   - Run **1-tick open-loop differential checks** (reset state to Valve's recorded tick `t`, step 1 tick with Valve's `UserCmd[t]`, report max/p99 `|pos_err|` and `|vel_err|`) AND **multi-second closed-loop rollouts** on the actual `.bsp` (testing BSP brush/displacement tracing, surf ramps, `trigger_teleport`, `trigger_push`, `AddOutput basevelocity`, and `trigger_multiple`/`filter_activator_name` bhop blocks simultaneously!).
+   - If `scratch/ref_demos/` is empty at bootstrap, build the `.dem` replay verifier against `demoformat.h`/`usercmd.cpp` and flag `DEMO_ORACLE_PENDING_CLIPS` honestly in `STATUS.md` — never claim real-CS:S `.dem` parity without running on actual `.dem` files.
+3. **Regression Suite + Owner Muscle-Memory Gate:**
+   - Freeze fast deterministic regression tests for jump height, crouch-jump clearance, air-strafe gain (66 vs. 100 tick), surf ramp-bug seam recovery (vanilla vs. ramp-fix), entity I/O, and bit-for-bit client/server determinism.
+   - Explicitly classify subjective *"feels indistinguishable from CS:S at 360 Hz"* as `UNTESTABLE_IN_LAB` until the owner personally playtests on their monitor/mouse.
+
+---
+
+## 7. High-Level Phased Roadmap (Initial Plan — Refine After Bootstrap)
 
 - **Phase 0 — Bootstrap & Architectural Lock:**
   - Verify toolchain/Lavapipe/corpus access, refine this blueprint into a crisp `DESIGN.md` + `TARGETS.md` (documenting any improvements/corrections you make), and stand up the Cargo workspace.

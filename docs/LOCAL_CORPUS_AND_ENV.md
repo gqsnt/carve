@@ -107,3 +107,19 @@ Observed directly from `cstrike/cfg/bhop.cfg` and `cstrike/cfg/autoexec.cfg`:
   - `MOUSE1` / `MOUSE2` / `F5` / `F6` / `F9` / `F10`: `saveloc` / `tele` / `teleprev` / `telenext`
   - `F7`: `!mapsleft` (DB-backed map completion tracking!)
 - **High-value ergonomic win:** Supporting a minimal `.cfg` / keybind importer (or native config format that maps ESDF + `sensitivity` + `m_yaw 0.022` + timer commands cleanly) lets the owner jump straight into testing feel with exact muscle memory.
+
+---
+
+## 4. Pre-Staged Reference SDKs & Demo Oracle Directories (Gitignored)
+
+All external references live under `/home/canarit/projects/carve/scratch/` (gitignored — never commit third-party source or Valve demo files into git):
+
+- **`scratch/ref_sdk/`** (~10 MB total, sparse shallow checkouts, indexed in `scratch/ref_sdk/README.md`):
+  - `source-sdk-2013/` — Valve `gamemovement.cpp/.h`, `movevars_shared.cpp`, `usercmd.cpp/.h`, `demofile/demoformat.h`, `bspfile.h`, `bspflags.h`, `gamebspfile.h`, `cmodel.h`, `disp_common.cpp`, `builddisp.cpp`, `triggers.cpp`, `doors.cpp`, `buttons.cpp`, `filters.cpp`, `vtf/vtf.h`, `mathlib/*`, `tier1/bitbuf.h`, `dt_*.h`.
+  - `hl2sdk-css/` — CS:S-branch `gamemovement.cpp/.h`, `usercmd.cpp/.h`, `bspfile.h`, `bspflags.h`, `gamebspfile.h`, `cmodel.h`, `vtf/vtf.h`, `coordsize.h`.
+  - `momentum-mod/` — Open-source C++ surf & bhop movement (`mom_gamemovement.cpp/.h`, `gamemovement.cpp`, `triggers.cpp`).
+  - `MomSurfFix/` — Canonical CS:S surf ramp-bug fix (`momsurffix2.sp`, `momsurffix/gamemovement.sp`).
+  - `bhoptimer/` — Canonical Shavit CS:S bhoptimer (`style-settings.sp`, `shavit-zones.sp`, `shavit-replay-*.sp`, `sql-create-tables-and-migrations.sp`, `physicsuntouch.inc`).
+  - `g++ 15.2.0` is installed for compiling standalone C++ differential physics oracle harnesses.
+- **`scratch/ref_demos/`** — Staging directory for real CS:S POV `.dem` recordings captured by the owner directly from local Valve `cstrike_linux64` (copied via `scratch/collect_demos.sh`). Each `.dem` contains exact `HL2DEMO` headers, `dem_signon` replicated cvars/tickrate, tick-by-tick `dem_usercmd` inputs, and `dem_packet` `viewOrigin`/`viewAngles`/entity state from Valve's live engine.
+
