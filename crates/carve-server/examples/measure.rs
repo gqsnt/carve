@@ -220,13 +220,11 @@ fn exercise(s: &mut Server, n: usize, ticks: u32, wire: bool) -> Result<(Vec<u64
             }
         }
         if wire && n > 1 && tick.is_multiple_of(s.host.physics().rate.ticks(0.05)) {
-            let mut list = s.peers();
+            let list = encode::Roster::new(&s.peers()).context("pose list")?;
             for i in 0..n {
-                let me = list.poses[i].take();
-                c.bytes += black_box(encode::peers(i as u64 + 1, &list))
+                c.bytes += black_box(list.packet(i as u64 + 1, Some(i)))
                     .context("roster")?
                     .len() as u64;
-                list.poses[i] = me;
             }
         }
         let ns = start.elapsed().as_nanos() as u64;

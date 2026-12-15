@@ -512,19 +512,54 @@ pub mod encode {
             Some(())
         })
     }
-    pub fn peers(token: u64, v: &Peers) -> Option<Packet> {
-        packet(PacketKind::Peers, token, |b| {
-            b.u32(v.tick)?;
-            b.u32(
-                v.poses
-                    .iter()
-                    .enumerate()
-                    .fold(0, |mask, (i, p)| mask | (u32::from(p.is_some()) << i)),
-            )?;
-            for &p in v.poses.iter().flatten() {
-                b.avatar(p)?;
+    /// Quantize each avatar once per broadcast. A receiver gets the two
+    /// spans on either side of their own slot, including any empty slots.
+    pub struct Roster {
+        tick: u32,
+        mask: u32,
+        offsets: [u16; PLAYERS + 1],
+        data: Packet,
+    }
+
+    impl Roster {
+        pub fn new(v: &Peers) -> Option<Self> {
+            let mut data = Buffer::default();
+            let mut offsets = [0; PLAYERS + 1];
+            let mut mask = 0;
+            for (i, &pose) in v.poses.iter().enumerate() {
+                if let Some(p) = pose {
+                    mask |= 1 << i;
+                    data.avatar(p)?;
+                }
+                offsets[i + 1] = data.0.len() as u16;
             }
-            Some(())
-        })
+            Some(Self {
+                tick: v.tick,
+                mask,
+                offsets,
+                data: data.0,
+            })
+        }
+
+        pub fn packet(&self, token: u64, omit: Option<usize>) -> Option<Packet> {
+            packet(PacketKind::Peers, token, |b| {
+                b.u32(self.tick)?;
+                if let Some(i) = omit {
+                    if i >= PLAYERS {
+                        return None;
+                    }
+                    b.u32(self.mask & !(1 << i))?;
+                    b.bytes(&self.data[..self.offsets[i] as usize])?;
+                    b.bytes(&self.data[self.offsets[i + 1] as usize..])
+                } else {
+                    b.u32(self.mask)?;
+                    b.bytes(&self.data)
+                }
+            })
+        }
+    }
+
+    pub fn peers(token: u64, v: &Peers) -> Option<Packet> {
+        Roster::new(v)?.packet(token, None)
     }
 }

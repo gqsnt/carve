@@ -451,7 +451,10 @@ impl Dedicated {
         let now = self.server.clock();
         if stats.players > 1 && !carve_net::after(self.next_roster, now) {
             self.next_roster = now.wrapping_add(self.server.host.physics().rate.ticks(0.05));
-            let mut list = self.server.peers();
+            let Some(list) = encode::Roster::new(&self.server.peers()) else {
+                self.traffic.send_errors += 1;
+                return stats;
+            };
             for (i, p) in self.peers.iter().enumerate() {
                 let Some(p) = p else {
                     continue;
@@ -459,11 +462,11 @@ impl Dedicated {
                 if self.server.session(i).is_some_and(|s| s.runner.hidden) {
                     continue;
                 }
-                let own = list.poses[i].take();
-                if let Some(packet) = encode::peers(p.invite.token, &list) {
+                if let Some(packet) = list.packet(p.invite.token, Some(i)) {
                     transmit(&self.socket, &mut self.traffic, p.invite.addr, &packet);
+                } else {
+                    self.traffic.send_errors += 1;
                 }
-                list.poses[i] = own;
             }
         }
         stats

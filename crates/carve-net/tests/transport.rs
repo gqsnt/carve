@@ -538,3 +538,30 @@ fn packet_readers_tolerate_truncated_and_damaged_payloads_with_valid_envelopes()
     assert!(receiver.last().is_none());
     Ok(())
 }
+
+#[test]
+fn roster_packets_match_individual_encoding_for_every_receiver() {
+    for active in [0_u32, 1, 0x80000000, 0x79a24327, u32::MAX] {
+        let p = Peers {
+            tick: 77,
+            poses: std::array::from_fn(|i| {
+                (active & (1 << i) != 0).then_some(Avatar {
+                    position: Vec3::splat(i as f32 * -4.25),
+                    pitch: i as f32 - 24.,
+                    yaw: i as f32 * 2.8125,
+                    ducked: i & 1 == 0,
+                    cut: i as u8,
+                })
+            }),
+        };
+        let list = encode::Roster::new(&p).unwrap();
+        assert!(list.packet(TOKEN, Some(usize::MAX)).is_none());
+        for i in 0..p.poses.len() {
+            let mut solo = p.clone();
+            solo.poses[i] = None;
+            let tx = list.packet(TOKEN, Some(i)).unwrap();
+            assert_eq!(tx, encode::peers(TOKEN, &solo).unwrap());
+            assert_eq!(decode(&tx).and_then(|v| v.peers()), Some(solo));
+        }
+    }
+}
