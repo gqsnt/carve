@@ -105,6 +105,75 @@ impl Collision {
         })
     }
 
+    pub fn trace_if(
+        &self,
+        from: Vec3,
+        to: Vec3,
+        hull: Bounds,
+        mask: u32,
+        include: impl Fn(u32) -> bool,
+    ) -> Trace {
+        self.queries().trace_if(from, to, hull, mask, include)
+    }
+
+    pub fn point_contents(&self, p: Vec3, mask: u32) -> u32 {
+        self.queries().point_contents(p, mask)
+    }
+
+    pub fn contacts(&self, from: Vec3, to: Vec3, hull: Bounds, f: impl FnMut(Contact)) {
+        self.queries().contacts(from, to, hull, f)
+    }
+
+    pub fn queries(&self) -> Queries<'_> {
+        Queries {
+            world: self,
+            region: Bounds::EMPTY,
+            nearby: arrayvec::ArrayVec::new(),
+        }
+    }
+
+    /// Reuse a single broad-phase walk for nearby traces on one movement
+    /// step. Gather every mask in the original BVH traversal order.
+    pub fn nearby(&self, region: Bounds) -> Queries<'_> {
+        let mut batch = self.queries();
+        batch.region = region;
+        self.tree.visit(region, u32::MAX, |item| {
+            if batch.nearby.try_push(item).is_err() {
+                batch.region = Bounds::EMPTY;
+            }
+        });
+        batch
+    }
+
+    #[inline]
+    fn planes(&self, item: &Item) -> &[Plane] {
+        let start = item.start as usize;
+        &self.planes[start..start + usize::from(item.sides)]
+    }
+}
+
+pub struct Queries<'a> {
+    world: &'a Collision,
+    region: Bounds,
+    nearby: arrayvec::ArrayVec<&'a Item, 32>,
+}
+
+impl Queries<'_> {
+    #[inline]
+    fn visit(&self, bounds: Bounds, mask: u32, mut visit: impl FnMut(&Item)) {
+        // A dense cluster, a deflection, a long water or ladder probe, or
+        // motion beyond the estimate always falls back to the full tree.
+        if self.region.min.cmple(bounds.min).all() && self.region.max.cmpge(bounds.max).all() {
+            for &item in &self.nearby {
+                if item.contents & mask != 0 && bounds.overlaps(item.bounds) {
+                    visit(item);
+                }
+            }
+        } else {
+            self.world.tree.visit(bounds, mask, visit);
+        }
+    }
+
     #[inline]
     pub fn trace_if(
         &self,
@@ -116,18 +185,23 @@ impl Collision {
     ) -> Trace {
         let ray = Ray::new(from, to, hull);
         let mut best = Trace::clear(to);
-        self.tree.visit(ray.bounds, mask, |item| {
+        self.visit(ray.bounds, mask, |item| {
             if best.all_solid || !include(item.entity) {
                 return;
             }
             if item.sides == 0 {
-                clip_tile(&ray, item, &self.grid, &mut best);
+                clip_tile(&ray, item, &self.world.grid, &mut best);
                 return;
             }
-            let hit = if item.start >= self.first_prop {
-                clip_brush::<true>(&ray, self.planes(item), EPSILON, ContactRule::Crossing)
+            let hit = if item.start >= self.world.first_prop {
+                clip_brush::<true>(
+                    &ray,
+                    self.world.planes(item),
+                    EPSILON,
+                    ContactRule::Crossing,
+                )
             } else {
-                clip_brush::<false>(&ray, self.planes(item), EPSILON, self.rule)
+                clip_brush::<false>(&ray, self.world.planes(item), EPSILON, self.world.rule)
             };
             let Some(hit) = hit else { return };
             if hit.start {
@@ -167,9 +241,10 @@ impl Collision {
 
     pub fn point_contents(&self, p: Vec3, mask: u32) -> u32 {
         let mut bits = 0;
-        self.tree.visit(Bounds::point(p), mask, |item| {
+        self.visit(Bounds::point(p), mask, |item| {
             if item.sides != 0
                 && self
+                    .world
                     .planes(item)
                     .iter()
                     .all(|s| p.dot(s.normal) <= s.distance)
@@ -182,9 +257,9 @@ impl Collision {
 
     pub fn contacts(&self, from: Vec3, to: Vec3, hull: Bounds, mut f: impl FnMut(Contact)) {
         let ray = Ray::new(from, to, hull);
-        self.tree.visit(ray.bounds, TRIGGER, |item| {
+        self.visit(ray.bounds, TRIGGER, |item| {
             if let Some(hit) =
-                clip_brush::<false>(&ray, self.planes(item), 0.0, ContactRule::Crossing)
+                clip_brush::<false>(&ray, self.world.planes(item), 0.0, ContactRule::Crossing)
             {
                 f(Contact {
                     entity: item.entity,
@@ -193,12 +268,6 @@ impl Collision {
                 });
             }
         });
-    }
-
-    #[inline]
-    fn planes(&self, item: &Item) -> &[Plane] {
-        let start = item.start as usize;
-        &self.planes[start..start + usize::from(item.sides)]
     }
 }
 
@@ -210,6 +279,43 @@ mod tests {
 
     fn standing() -> Bounds {
         Bounds::new(Vec3::new(-16., -16., 0.), Vec3::new(16., 16., 72.))
+    }
+
+    #[test]
+    fn batch_matches_direct_traces_including_escapes_and_overflow() -> Result<()> {
+        let mut b = CollisionBuilder::default();
+        for i in 0..96 {
+            let at = Vec3::new(i as f32 * 4. - 192., 0., 10.);
+            b.cuboid(
+                Bounds::point(at).expand(Vec3::new(1.75, 20., 16.)),
+                [TRIGGER, SOLID, WATER, LADDER][i as usize % 4],
+                i,
+            )?;
+        }
+        let world = b.finish();
+        let direct = world.queries();
+        let hull = standing();
+        for radius in [60., 250.] {
+            let batch = world.nearby(Bounds::new(
+                Vec3::splat(-radius),
+                Vec3::new(radius, radius, 128.),
+            ));
+            assert_eq!(batch.region == Bounds::EMPTY, radius == 250.);
+            for i in -240..=240 {
+                let from = Vec3::new(i as f32, 0., 10.);
+                let to = from + Vec3::new(-15., 4., -24.);
+                let run = |q: &Queries<'_>| {
+                    let mut contacts = Vec::new();
+                    q.contacts(from, to, hull, |h| {
+                        contacts.push((h.entity, h.inside, h.fraction))
+                    });
+                    let solid = q.trace_if(from, to, hull, PLAYER_SOLID | LADDER, |e| e % 3 != 0);
+                    (contacts, solid, q.point_contents(from, WATER))
+                };
+                assert_eq!(run(&batch), run(&direct));
+            }
+        }
+        Ok(())
     }
 
     #[test]

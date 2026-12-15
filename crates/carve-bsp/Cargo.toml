@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+arrayvec.workspace = true
 crc32fast.workspace = true
 glam.workspace = true
 lzma-rust2.workspace = true

@@ -63,8 +63,22 @@ impl Map {
         tick.prepare();
         let start = tick.p.position;
         let use_pressed = cmd.held(buttons::USE) && tick.p.old_buttons & buttons::USE == 0;
-        tick.out.movement = move_player(&self.world(tick.io), cfg, tick.p, cmd);
-        tick.finish(start, use_pressed)
+        // The estimate only chooses which queries can share a tree walk.
+        // Query containment is checked again for each actual trace.
+        let hull = cfg.body.hull(false);
+        let delta = (tick.p.velocity + tick.p.base_velocity) * cfg.rate.dt();
+        let region = hull
+            .translated(start)
+            .union(hull.translated(start + delta))
+            .expand(Vec3::new(4., 4., cfg.step_size + 4.));
+        let view = View {
+            map: self,
+            queries: self.collision.nearby(region),
+            switches: &tick.io.switches,
+        };
+        tick.out.movement = move_player(&view, cfg, tick.p, cmd);
+        let queries = view.queries;
+        tick.finish(start, use_pressed, &queries)
     }
 
     /// Reconstruct an unobserved exit after an external discontinuity.
@@ -93,7 +107,7 @@ impl Map {
             tick.fire(id, Event::Start);
             tick.fire(id, Event::End);
         }
-        let step = tick.finish(position, false);
+        let step = tick.finish(position, false, &self.collision.queries());
         exit.is_some() && step.fired != 0
     }
 
@@ -102,7 +116,7 @@ impl Map {
     pub fn observe(&self, cfg: &Physics, io: &mut MapState, from: Vec3, mut observed: Player) {
         let mut tick = Tick::new(self, cfg, &mut observed, io);
         tick.prepare();
-        tick.finish(from, false);
+        tick.finish(from, false, &self.collision.queries());
     }
 }
 
@@ -376,7 +390,7 @@ impl<'a> Tick<'a> {
         }
     }
 
-    fn finish(mut self, from: Vec3, use_pressed: bool) -> Step {
+    fn finish(mut self, from: Vec3, use_pressed: bool, queries: &Queries<'_>) -> Step {
         if self.p.mode == MoveMode::Noclip {
             self.io.contacts.clear();
             self.io.block = None;
@@ -385,7 +399,7 @@ impl<'a> Tick<'a> {
         self.solid_contact(use_pressed);
         let mut contacts = ArrayVec::<Contact, 32>::new();
         if !self.out.teleported {
-            self.map.collision.contacts(
+            queries.contacts(
                 from,
                 self.p.position,
                 self.cfg.body.hull(self.p.ducked),

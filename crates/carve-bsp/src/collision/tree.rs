@@ -26,7 +26,7 @@ impl Tree {
     }
 
     #[inline]
-    pub fn visit(&self, query: Bounds, mask: u32, mut f: impl FnMut(&Item)) {
+    pub fn visit<'a>(&'a self, query: Bounds, mask: u32, mut f: impl FnMut(&'a Item)) {
         let mut i = 0;
         while i < self.nodes.len() {
             let n = &self.nodes[i];

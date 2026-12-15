@@ -7,7 +7,7 @@ mod play;
 use crate::{Bounds, MoveResult, Player, TraceWorld, Vec3};
 use anyhow::Result;
 use arrayvec::ArrayVec;
-use carve_bsp::collision::{Collision, Level, Trace};
+use carve_bsp::collision::{Collision, Level, Queries, Trace};
 
 type Id = u16;
 const NONE: Id = Id::MAX;
@@ -318,6 +318,7 @@ impl Map {
         View {
             map: self,
             switches: &state.switches,
+            queries: self.collision.queries(),
         }
     }
     fn node_id(&self, entity: u32) -> Id {
@@ -336,15 +337,16 @@ impl Map {
     }
 }
 
-struct View<'a> {
+struct View<'a, 's> {
     map: &'a Map,
-    switches: &'a [(Id, bool)],
+    queries: Queries<'a>,
+    switches: &'s [(Id, bool)],
 }
 
-impl TraceWorld for View<'_> {
+impl TraceWorld for View<'_, '_> {
     #[inline]
     fn trace(&self, from: Vec3, to: Vec3, hull: Bounds, mask: u32) -> Trace {
-        self.map.collision.trace_if(from, to, hull, mask, |entity| {
+        self.queries.trace_if(from, to, hull, mask, |entity| {
             if entity == 0 {
                 return true;
             }
@@ -353,6 +355,6 @@ impl TraceWorld for View<'_> {
         })
     }
     fn contents(&self, point: Vec3, mask: u32) -> u32 {
-        self.map.collision.point_contents(point, mask)
+        self.queries.point_contents(point, mask)
     }
 }

@@ -220,6 +220,7 @@ name = "carve-bsp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arrayvec",
  "crc32fast",
  "glam",
  "lzma-rust2",
