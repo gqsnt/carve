@@ -161,13 +161,17 @@ def exercise(temp, maps, game):
         if pilot.wait(15):
             raise RuntimeError(pilot_log.read_text()[-700:])
         check_frame("pilot", "Carve • Bhop", "NetworkStats { inputs:", "invalid: 0")
+        capture("online-zones", *connect, "--name", "Jules", "--zones",
+                "--settle", ".46", "--camera", "3810 -10080 192 22 107",
+                expected=("actors  0 runners  3 zones", "invalid: 0"))
         for mode, (service, log, _) in servers.items():
             service.stdin.write(b"quit\n")
             service.stdin.flush()
             if service.wait(10):
                 raise RuntimeError(log.read_text()[-700:])
             text = require(log, "invalid: 0", "send_errors: 0", "io_overflows: 0",
-                           "plugin_errors: 0", "joined: " + ("0" if mode == "surf" else "5"))
+                           "plugin_errors: 0", "joined: " + ("0" if mode == "surf" else "6"),
+                           "zone_pages: " + ("0" if mode == "surf" else "1"))
             if mode == "surf":
                 require(log, "ticks: 0", "queries: 1")
             print(mode, text.splitlines()[-1], flush=True)

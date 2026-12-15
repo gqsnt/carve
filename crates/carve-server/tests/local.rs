@@ -154,43 +154,13 @@ fn bounded_rules_and_presets() -> Result<()> {
     Ok(())
 }
 
-fn add_course(db: &mut carve_db::Sqlite) -> Result<()> {
-    use carve_db::{Storage, Zone, ZoneKind};
-    use carve_sim::{Bounds, Vec3, game::Pose};
-    let map = db.map("test", 42)?;
-    let zone = |x, kind| {
-        let start = kind == ZoneKind::Start;
-        Zone {
-            branch: 0,
-            kind,
-            number: u16::from(!start),
-            track: 0,
-            speed_limit: 350.,
-            spawn: start.then_some(Pose {
-                position: Vec3::Z,
-                ..Pose::default()
-            }),
-            bounds: Bounds::point(Vec3::new(x, 0., 32.)).expand(Vec3::new(1., 60., 50.)),
-        }
-    };
-    db.replace_zones(
-        map,
-        &[
-            zone(0., ZoneKind::Start),
-            zone(140., ZoneKind::Checkpoint),
-            zone(380., ZoneKind::Finish),
-        ],
-    )?;
-    Ok(())
-}
-
 #[test]
 fn connected_runners_receive_finishes_and_active_board_splits() -> Result<()> {
     use carve_db::Sqlite;
     use carve_sim::Physics;
     let arena = common::arena()?;
     let mut db = Sqlite::memory()?;
-    add_course(&mut db)?;
+    common::add_course(&mut db)?;
     let mut s = carve_server::Server::new(arena, Physics::BHOP, Box::new(db))?;
     s.set_capacity(2)?;
     let a = s.join("Ace", false)?;
@@ -372,7 +342,7 @@ fn committed_world_records_survive_restart_disconnect_and_shutdown() -> Result<(
     for mode in ["online", "restart", "leave", "drop"] {
         let path = root.join(format!("finish-{}-{now}-{mode}.sqlite", std::process::id()));
         let mut db = Sqlite::open(&path)?;
-        add_course(&mut db)?;
+        common::add_course(&mut db)?;
         let mut s = carve_server::Server::new(common::arena()?, Physics::BHOP, Box::new(db))?;
         let runner = s.join("Ace", false)?;
         let watcher = s.join("Bee", false)?;

@@ -137,6 +137,7 @@ fn disconnect_releases_the_slot_once_and_keeps_the_last_frame() -> Result<()> {
     assert!(a.poll(&arena.map).is_err());
     assert!(a.step(&arena.map, UserCmd::default(), None).is_err());
     assert!(a.request_scores().is_err());
+    assert!(a.request_zones(0).is_err());
     a.disconnect();
     drop(a);
     d.poll()?;
@@ -316,5 +317,56 @@ fn same_tick_broadcasts_arrive_in_order_across_a_lost_snapshot_window() -> Resul
     assert_eq!(server.traffic().send_errors, 0);
     assert_eq!(server.traffic().gaps, 0);
     assert!(server.traffic().snapshots >= 140);
+    Ok(())
+}
+
+#[test]
+fn overlay_is_opt_in_cached_and_obeys_feature_selection() -> Result<()> {
+    use carve_db::Sqlite;
+    use carve_plugins::{Features, Setup};
+    use carve_server::Server;
+    use carve_sim::Physics;
+    for enabled in [false, true] {
+        let arena = common::arena()?;
+        let mut db = Sqlite::memory()?;
+        common::add_course(&mut db)?;
+        let mut setup = Setup::for_map("bhop_test");
+        if !enabled {
+            setup.features = Features::NONE;
+        }
+        let server = Server::configured(arena.clone(), Physics::BHOP, Box::new(db), setup)?;
+        let mut d = Dedicated::bind(server, "127.0.0.1:0".parse()?)?;
+        let mut a = connect(&mut d, "runner", false)?;
+        assert_eq!(a.info.zones, enabled);
+        assert!(a.zones(0).is_empty());
+        d.poll()?;
+        assert_eq!(d.traffic().zone_pages, 0);
+        let before = d.traffic().received;
+        for _ in 0..10 {
+            a.request_zones(0)?;
+        }
+        d.poll()?;
+        a.poll(&arena.map)?;
+        assert_eq!(d.traffic().zone_pages, u64::from(enabled));
+        assert_eq!(d.traffic().received, before + u64::from(enabled));
+        if enabled {
+            let course = d
+                .server
+                .host
+                .courses()
+                .track(0)
+                .context("missing main track")?;
+            let mut rows = course.zones.clone();
+            assert!(rows.iter().any(|z| z.spawn.is_some()));
+            for z in &mut rows {
+                z.spawn = None;
+            }
+            assert_eq!(a.zones(0), rows);
+        } else {
+            assert!(a.zones(0).is_empty());
+        }
+        assert!(a.zones(1).is_empty());
+        assert_eq!(d.traffic().invalid, 0);
+    }
     Ok(())
 }

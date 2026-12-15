@@ -38,3 +38,33 @@ pub fn arena() -> Result<Arc<Arena>> {
 pub fn server() -> Result<Server> {
     Server::new(arena()?, Physics::BHOP, Box::new(Sqlite::memory()?))
 }
+
+pub fn add_course(db: &mut carve_db::Sqlite) -> Result<()> {
+    use carve_db::{Storage, Zone, ZoneKind};
+    use carve_sim::{Bounds, Vec3, game::Pose};
+    let map = db.map("test", 42)?;
+    let zone = |x, kind| {
+        let start = kind == ZoneKind::Start;
+        Zone {
+            branch: 0,
+            kind,
+            number: u16::from(!start),
+            track: 0,
+            speed_limit: 350.,
+            spawn: start.then_some(Pose {
+                position: Vec3::Z,
+                ..Pose::default()
+            }),
+            bounds: Bounds::point(Vec3::new(x, 0., 32.)).expand(Vec3::new(1., 60., 50.)),
+        }
+    };
+    db.replace_zones(
+        map,
+        &[
+            zone(0., ZoneKind::Start),
+            zone(140., ZoneKind::Checkpoint),
+            zone(380., ZoneKind::Finish),
+        ],
+    )?;
+    Ok(())
+}

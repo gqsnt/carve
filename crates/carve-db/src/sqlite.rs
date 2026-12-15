@@ -1,6 +1,6 @@
 use super::*;
 use anyhow::{Context, bail};
-use carve_sim::Vec3;
+use carve_sim::{Bounds, Vec3, game::Pose};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, limits::Limit, params};
 use std::{path::Path, time::Duration};
 

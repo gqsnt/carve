@@ -32,6 +32,7 @@ pub struct Traffic {
     pub joined: u64,
     pub queries: u64,
     pub scoreboards: u64,
+    pub zone_pages: u64,
     pub levels: u64,
 }
 
@@ -49,6 +50,7 @@ struct Peer {
     snapshots: Sender,
     seen_notice: Option<u32>,
     last_board: Option<Instant>,
+    last_zones: Option<Instant>,
     probe: Option<(u32, Instant)>,
     ping_ms: Option<u16>,
     // A small burst makes scroll binds responsive. Repeated lines can
@@ -287,6 +289,7 @@ impl Dedicated {
                     snapshots: Sender::default(),
                     seen_notice: None,
                     last_board: None,
+                    last_zones: None,
                     probe: None,
                     ping_ms: None,
                     refill: self.server.clock(),
@@ -347,6 +350,27 @@ impl Dedicated {
         self.traffic.scoreboards += 1;
         Some(())
     }
+    fn zones(&mut self, id: usize, request: carve_net::ZoneRequest, now: Instant) -> Option<()> {
+        let peer = self.peers[id].as_mut()?;
+        if !self.info.zones
+            || peer
+                .last_zones
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(150))
+            || self.server.session(id)?.runner.readout().track != request.track
+        {
+            return Some(());
+        }
+        peer.last_zones = Some(now);
+        let course = self.server.host.courses().track(request.track)?;
+        let sent = request.send(
+            peer.invite.token,
+            course.fingerprint,
+            &course.zones,
+            |packet| transmit(&self.socket, &mut self.traffic, peer.invite.addr, packet),
+        )?;
+        self.traffic.zone_pages += sent as u64;
+        Some(())
+    }
     fn handle(&mut self, addr: SocketAddr, bytes: &[u8], now: Instant) -> Option<()> {
         let p = decode(bytes)?;
         match p.kind {
@@ -359,6 +383,13 @@ impl Dedicated {
             PacketKind::Join if p.token != 0 => self.join(addr, p.hello()?, p.token, now),
             PacketKind::ScoreRequest if p.payload.is_empty() => {
                 self.scores(self.peer(addr, p.token)?, now)?;
+            }
+            PacketKind::ZoneRequest => {
+                self.zones(
+                    self.peer(addr, p.token)?,
+                    carve_net::ZoneRequest::parse(&p)?,
+                    now,
+                )?;
             }
             PacketKind::Input => {
                 let Some(id) = self.peer(addr, p.token) else {

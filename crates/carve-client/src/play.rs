@@ -237,6 +237,9 @@ impl Play {
     }
     pub fn advance(&mut self, delta: Duration, paused: bool) -> Result<u32> {
         let n = self.game.advance(delta, paused)?;
+        if self.ui.zones {
+            self.game.request_zones()?;
+        }
         self.ui.update(&self.game, delta);
         Ok(n)
     }

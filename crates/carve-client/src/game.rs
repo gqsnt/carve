@@ -149,8 +149,14 @@ impl Game {
                 .courses()
                 .track(self.view.hud.track)
                 .map_or(&[], |c| &c.zones),
-            Link::Remote(_) => &[],
+            Link::Remote(r) => r.zones(self.view.hud.track),
         }
+    }
+    pub(crate) fn request_zones(&mut self) -> Result<()> {
+        if let Link::Remote(r) = &mut self.link {
+            r.request_zones(self.view.hud.track)?;
+        }
+        Ok(())
     }
     pub fn peers(&self) -> [Option<Avatar>; PLAYERS] {
         if self.view.hud.hidden {

@@ -7,6 +7,8 @@ mod prediction;
 mod remote;
 pub use remote::{NetworkStats, Remote};
 mod scores;
+mod zones;
+pub use zones::ZoneRequest;
 mod snapshot;
 pub use scores::{Scoreboard, Standing};
 

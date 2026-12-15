@@ -31,6 +31,8 @@ pub struct Remote {
     peers: PeerView,
     scores: scores::Scores,
     score_request: Option<Instant>,
+    zones: zones::Zones,
+    zone_request: Option<Instant>,
     last_board: Option<Instant>,
     last_roster: Option<Instant>,
     last_snapshot: Instant,
@@ -138,6 +140,8 @@ impl Remote {
                             peers: PeerView::default(),
                             scores: scores::Scores::default(),
                             score_request: None,
+                            zones: zones::Zones::default(),
+                            zone_request: None,
                             last_board: None,
                             last_roster: None,
                             last_snapshot: Instant::now(),
@@ -185,6 +189,33 @@ impl Remote {
         (self.last_board?.elapsed() < Duration::from_secs(2)).then_some(())?;
         self.scores.current.as_ref()
     }
+    /// Fetch just the active course while the overlay is enabled. Keep the
+    /// completed copy for this level until another track is requested.
+    pub fn request_zones(&mut self, track: u16) -> Result<()> {
+        ensure!(self.token != 0, "disconnected");
+        if self.change.is_some()
+            || !self.info.zones
+            || self.zones.current(track).is_some()
+            || self
+                .zone_request
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(200))
+        {
+            return Ok(());
+        }
+        let packet = self
+            .zones
+            .request(self.token, track)
+            .context("could not encode zone request")?;
+        match self.socket.send(&packet) {
+            Ok(_) => self.zone_request = Some(Instant::now()),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => self.stats.blocked += 1,
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+    pub fn zones(&self, track: u16) -> &[carve_sim::game::Zone] {
+        self.zones.current(track).unwrap_or_default()
+    }
     pub fn age(&self) -> Duration {
         self.last_snapshot.elapsed()
     }
@@ -210,6 +241,11 @@ impl Remote {
                 continue;
             };
             match p.kind {
+                PacketKind::Zones => {
+                    if self.zones.receive(&p).is_none() {
+                        self.stats.invalid += 1;
+                    }
+                }
                 PacketKind::Scores => match self.scores.receive(&p) {
                     Some(true) => self.last_board = Some(Instant::now()),
                     Some(false) => {}

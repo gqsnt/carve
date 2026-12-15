@@ -3,6 +3,8 @@
 mod checkpoint;
 mod compile;
 mod play;
+mod zones;
+pub use zones::{MAX_ZONES, Zone, ZoneKind};
 
 use crate::{Bounds, MoveResult, Player, TraceWorld, Vec3};
 use anyhow::Result;
@@ -62,12 +64,12 @@ pub struct Comparison {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Watching {
-    /// Recorded first-person eye offset, in 64ths of a unit. Legacy
-    /// recordings use zero to request a view trace on the client.
-    pub eye: u16,
     pub world: bool,
     pub speed: u32,
     pub buttons: u32,
+    /// Recorded first-person eye offset, in 64ths of a unit. Legacy
+    /// recordings use zero to request a view trace on the client.
+    pub eye: u16,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
