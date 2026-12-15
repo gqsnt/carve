@@ -1,0 +1,223 @@
+//! Tick and camera bridge shared by windowed and offscreen play.
+use crate::{
+    input::{Bindings, Controls},
+    scene::Camera,
+};
+use anyhow::{Result, ensure};
+use carve_db::Zone;
+use carve_net::{Avatar, NetworkStats, PLAYERS, Remote, Text, View};
+use carve_server::{Arena, Local};
+use carve_sim::{MoveMode, Physics, UserCmd, Vec3, game::Step};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
+
+enum Link {
+    Local(Box<Local>),
+    Remote(Box<Remote>),
+}
+
+pub struct Game {
+    link: Link,
+    pub arena: Arc<Arena>,
+    pub physics: Physics,
+    pub controls: Controls,
+    pub view: View,
+    pub last_input: UserCmd,
+    pub last_step: Step,
+    pub ticks: u64,
+    pub overflows: u64,
+    pub stalls: u64,
+    commands: VecDeque<Text>,
+    elapsed: Duration,
+    interval: Duration,
+    from_eye: Vec3,
+    correction: Vec3,
+    ghosts: [Option<Avatar>; 2],
+}
+
+impl Game {
+    pub fn local(link: Local, binds: Bindings) -> Result<Self> {
+        let view = link.view()?;
+        let cfg = link.server.host.physics();
+        let arena = link.server.arena.clone();
+        Ok(Self::new(
+            arena,
+            Link::Local(Box::new(link)),
+            cfg,
+            view,
+            binds,
+        ))
+    }
+    pub fn remote(arena: Arc<Arena>, remote: Remote, binds: Bindings) -> Self {
+        let view = remote.view();
+        let cfg = remote.physics;
+        Self::new(arena, Link::Remote(Box::new(remote)), cfg, view, binds)
+    }
+    fn new(arena: Arc<Arena>, link: Link, physics: Physics, view: View, binds: Bindings) -> Self {
+        Self {
+            arena,
+            link,
+            physics,
+            controls: Controls::new(binds, view.player.pitch, view.player.yaw),
+            view,
+            last_input: view.player.look(),
+            last_step: Step::default(),
+            ticks: 0,
+            stalls: 0,
+            overflows: 0,
+            commands: VecDeque::with_capacity(16),
+            elapsed: Duration::ZERO,
+            interval: physics.rate.interval(),
+            from_eye: view.player.eye(),
+            correction: Vec3::ZERO,
+            ghosts: view.ghosts,
+        }
+    }
+
+    pub fn zones(&self) -> &[Zone] {
+        match &self.link {
+            Link::Local(l) => l
+                .server
+                .host
+                .courses()
+                .track(self.view.hud.track)
+                .map_or(&[], |c| &c.zones),
+            Link::Remote(_) => &[],
+        }
+    }
+    pub fn peers(&self) -> [Option<Avatar>; PLAYERS] {
+        match &self.link {
+            Link::Remote(r) => r.peers(),
+            Link::Local(_) => [None; PLAYERS],
+        }
+    }
+    pub fn network(&self) -> Option<(NetworkStats, Duration)> {
+        match &self.link {
+            Link::Local(_) => None,
+            Link::Remote(r) => Some((r.stats(), r.age())),
+        }
+    }
+    pub fn enqueue(&mut self, line: &str) -> bool {
+        if line.trim().is_empty() || line.chars().any(char::is_control) || self.commands.len() >= 16
+        {
+            return false;
+        }
+        if let Ok(s) = Text::from(line) {
+            self.commands.push_back(s);
+            true
+        } else {
+            false
+        }
+    }
+    pub fn fraction(&self) -> f32 {
+        (self.elapsed.as_secs_f32() / self.interval.as_secs_f32()).clamp(0., 1.)
+    }
+    pub fn camera(&self, aspect: f32, fov: f32) -> Camera {
+        let [pitch, yaw] = self.controls.look();
+        let eye = self.from_eye.lerp(self.view.player.eye(), self.fraction()) + self.correction;
+        Camera {
+            eye,
+            pitch,
+            yaw,
+            aspect,
+            fov,
+        }
+    }
+    pub fn ghosts(&self) -> [Option<Avatar>; 2] {
+        let f = self.fraction();
+        std::array::from_fn(|i| {
+            self.view.ghosts[i].map(|b| self.ghosts[i].map_or(b, |a| a.between(b, f)))
+        })
+    }
+
+    fn cut(&mut self, aim: bool) {
+        let player = self.view.player;
+        self.from_eye = player.eye();
+        self.correction = Vec3::ZERO;
+        self.ghosts = self.view.ghosts;
+        if aim {
+            self.controls.aim(player.pitch, player.yaw);
+        }
+    }
+    fn poll(&mut self) -> Result<()> {
+        if let Link::Remote(r) = &mut self.link {
+            let adjust = r.poll(&self.arena.map)?;
+            let previous = self.view;
+            self.view = r.view();
+            self.interval = self.physics.rate.interval().mul_f64(r.client.pacing());
+            if previous.tick != self.view.tick {
+                self.ghosts = previous.ghosts;
+            }
+            if adjust.cut || previous.view_epoch != self.view.view_epoch {
+                self.cut(true);
+            } else if !adjust.matched {
+                // Smooth a small rewind only on screen. Both endpoints
+                // of the camera segment move together on the correction.
+                self.from_eye -= adjust.offset;
+                self.correction = (self.correction + adjust.offset).clamp_length_max(64.);
+            }
+        }
+        Ok(())
+    }
+    pub fn tick(&mut self) -> Result<()> {
+        let cmd = self
+            .controls
+            .sample(self.view.player.mode == MoveMode::Noclip);
+        self.step(cmd)
+    }
+    pub fn step(&mut self, cmd: UserCmd) -> Result<()> {
+        ensure!(cmd.valid(), "invalid player command");
+        let previous = self.view;
+        self.from_eye = previous.player.eye();
+        self.last_input = cmd;
+        match &mut self.link {
+            Link::Local(local) => {
+                self.ghosts = previous.ghosts;
+                let frame = local.step(cmd, self.commands.pop_front())?;
+                self.view = frame.view;
+                self.last_step = frame.result;
+            }
+            Link::Remote(remote) => {
+                let line = if remote.client.waiting_lines() < 8 {
+                    self.commands.pop_front()
+                } else {
+                    None
+                };
+                self.last_step = remote.step(&self.arena.map, cmd, line)?;
+                self.view = remote.view();
+            }
+        }
+        let reset = previous.view_epoch != self.view.view_epoch || self.last_step.reset_view;
+        if reset
+            || self.last_step.teleported
+            || self.last_step.died
+            || self.from_eye.distance_squared(self.view.player.eye()) > 512. * 512.
+        {
+            self.cut(reset);
+        }
+        self.ticks += 1;
+        self.overflows += u64::from(self.last_step.overflow);
+        Ok(())
+    }
+
+    /// The client changes wall-clock spacing only. Each physics step always
+    /// advances by the rate's exact integer number of nanoseconds.
+    pub fn advance(&mut self, delta: Duration, paused: bool) -> Result<u32> {
+        if paused && matches!(self.link, Link::Local(_)) {
+            return Ok(0);
+        }
+        self.poll()?;
+        let max = Duration::from_millis(250);
+        if delta > max {
+            self.stalls += 1;
+        }
+        self.elapsed += delta.min(max);
+        self.correction *= (-delta.as_secs_f32() * 24.).exp();
+        let mut n = 0;
+        while self.elapsed >= self.interval {
+            self.elapsed -= self.interval;
+            self.tick()?;
+            n += 1;
+        }
+        Ok(n)
+    }
+}
