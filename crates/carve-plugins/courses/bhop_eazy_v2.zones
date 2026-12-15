@@ -1,0 +1,11 @@
+# Local course, directory ec36e9ce. Blue, green, purple, yellow and red
+# use the landing slabs at their entry portals. Finish on the last red
+# platform. The rainbow bonus finishes at its last return platform.
+0 start 0 -384 -192  48 256   192 208 350 128    0 56 0 0
+0 stage 2 2240 -192  48 2496  192 208   0 2368   0 56 0 0
+0 stage 3    0 1696  48 256  2080 208   0 128 1888 56 0 0
+0 stage 4 2240 1696  48 2496 2080 208   0 2368 1888 56 0 0
+0 stage 5 4480 -192  48 4736  192 208   0 4608   0 56 0 0
+0 end   0 4480 1056  48 4736 1440 208   0
+1 start 0 4480 2496  48 4736 2880 208 350 4608 2688 56 0 0
+1 end   0 4480 3744  48 4736 4128 208   0

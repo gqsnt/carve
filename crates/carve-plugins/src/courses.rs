@@ -68,6 +68,8 @@ impl Courses {
         saved: Vec<Zone>,
     ) -> Result<Self> {
         let local = match (name, directory) {
+            ("bhop_eazy_v2", 0xec36e9ce) => Some(include_str!("../courses/bhop_eazy_v2.zones")),
+            ("bhop_strvfe02", 0x173504bf) => Some(include_str!("../courses/bhop_strvfe02.zones")),
             ("bhop_lego2", 0xa5caf7be) => Some(include_str!("../courses/bhop_lego2.zones")),
             ("bhop_octagon", 0xcac91f69) => Some(include_str!("../courses/bhop_octagon.zones")),
             _ => None,
