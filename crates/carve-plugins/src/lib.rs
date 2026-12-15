@@ -220,6 +220,7 @@ impl Runner {
             selection,
             wr_ns: self.wr_ns,
             pr_ns: self.pr_ns,
+            ..Readout::default()
         }
     }
 

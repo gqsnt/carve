@@ -26,6 +26,36 @@ pub enum Phase {
     Invalid,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Gate {
+    Checkpoint(u16),
+    Stage(u16),
+    Finish,
+}
+
+/// Signed difference from a saved attempt. Positive time is behind,
+/// positive horizontal speed is faster. Speed is in hundredths of u/s.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Delta {
+    pub millis: i32,
+    pub speed: Option<i32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Comparison {
+    pub gate: Gate,
+    pub speed: u32,
+    pub personal: Option<Delta>,
+    pub world: Option<Delta>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Watching {
+    pub world: bool,
+    pub speed: u32,
+    pub buttons: u32,
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Readout {
     pub phase: Phase,
@@ -41,6 +71,9 @@ pub struct Readout {
     pub selection: u16,
     pub wr_ns: Option<u64>,
     pub pr_ns: Option<u64>,
+    pub comparison: Option<Comparison>,
+    pub watching: Option<Watching>,
+    pub hidden: bool,
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq)]

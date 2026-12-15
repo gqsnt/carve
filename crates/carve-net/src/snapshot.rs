@@ -2,7 +2,7 @@ use super::*;
 use crate::codec::{self, Buffer, Reader};
 use carve_sim::{
     MoveMode, Style,
-    game::{Map, MapState, Phase, Readout},
+    game::{Comparison, Delta, Gate, Map, MapState, Phase, Readout, Watching},
 };
 
 const HISTORY: usize = 64;
@@ -126,10 +126,26 @@ fn unplayer(s: [u32; 25]) -> Option<Player> {
     Some(p)
 }
 
-fn hud(r: Readout) -> [u32; 14] {
+fn hud(r: Readout) -> [u32; 22] {
     let pair = |a: u16, b: u16| u32::from(a) | (u32::from(b) << 16);
     let pr = r.pr_ns.unwrap_or(0);
     let wr = r.wr_ns.unwrap_or(0);
+    let (kind, number) = match r.comparison.map(|c| c.gate) {
+        None => (0, 0),
+        Some(Gate::Checkpoint(n)) => (1, n),
+        Some(Gate::Stage(n)) => (2, n),
+        Some(Gate::Finish) => (3, 0),
+    };
+    let p = r.comparison.and_then(|c| c.personal);
+    let w = r.comparison.and_then(|c| c.world);
+    let flags = kind
+        | u16::from(p.is_some()) << 2
+        | u16::from(p.is_some_and(|x| x.speed.is_some())) << 3
+        | u16::from(w.is_some()) << 4
+        | u16::from(w.is_some_and(|x| x.speed.is_some())) << 5
+        | u16::from(r.hidden) << 6
+        | u16::from(r.watching.is_some()) << 7
+        | u16::from(r.watching.is_some_and(|v| v.world)) << 8;
     [
         pair(r.phase as u16, r.track),
         pair(r.stage, r.stages),
@@ -145,10 +161,18 @@ fn hud(r: Readout) -> [u32; 14] {
         (wr >> 32) as u32,
         pr as u32,
         (pr >> 32) as u32,
+        pair(flags, number),
+        r.comparison.map_or(0, |c| c.speed),
+        p.map_or(0, |d| d.millis as u32),
+        p.and_then(|d| d.speed).unwrap_or(0) as u32,
+        w.map_or(0, |d| d.millis as u32),
+        w.and_then(|d| d.speed).unwrap_or(0) as u32,
+        r.watching.map_or(0, |v| v.speed),
+        r.watching.map_or(0, |v| v.buttons),
     ]
 }
 
-fn unhud(s: [u32; 14]) -> Option<Readout> {
+fn unhud(s: [u32; 22]) -> Option<Readout> {
     let low = |i: usize| s[i] as u16;
     let high = |i: usize| (s[i] >> 16) as u16;
     let long = |i: usize| u64::from(s[i]) | (u64::from(s[i + 1]) << 32);
@@ -168,6 +192,40 @@ fn unhud(s: [u32; 14]) -> Option<Readout> {
     if low(8) > 10000 || s[9] > u32::from(high(8)) {
         return None;
     }
+    let flags = low(14);
+    let number = high(14);
+    if flags & !0x1ff != 0
+        || flags & 12 == 8
+        || flags & 48 == 32
+        || flags & 384 == 256
+        || s[21] & !carve_sim::buttons::ALL != 0
+    {
+        return None;
+    }
+    let delta = |i: usize, mask: u16| {
+        (flags & mask != 0).then_some(Delta {
+            millis: s[i] as i32,
+            speed: (flags & (mask << 1) != 0).then_some(s[i + 1] as i32),
+        })
+    };
+    let gate = match flags & 3 {
+        0 if number == 0 && flags & 60 == 0 => None,
+        1 => Some(Gate::Checkpoint(number)),
+        2 => Some(Gate::Stage(number)),
+        3 if number == 0 => Some(Gate::Finish),
+        _ => return None,
+    };
+    let comparison = gate.map(|gate| Comparison {
+        gate,
+        speed: s[15],
+        personal: delta(16, 4),
+        world: delta(18, 16),
+    });
+    let watching = (flags & 128 != 0).then_some(Watching {
+        world: flags & 256 != 0,
+        speed: s[20],
+        buttons: s[21],
+    });
     Some(Readout {
         phase,
         track: high(0),
@@ -182,6 +240,9 @@ fn unhud(s: [u32; 14]) -> Option<Readout> {
         selection: low(9),
         wr_ns: time(10),
         pr_ns: time(12),
+        comparison,
+        watching,
+        hidden: flags & 64 != 0,
     })
 }
 
@@ -453,5 +514,49 @@ impl Receiver {
         self.last = Some(value.view.tick);
         self.notice = value.view.notice;
         Some(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn split_and_observer_bits_round_trip_without_sentinels() {
+        for gate in [Gate::Checkpoint(0), Gate::Stage(12), Gate::Finish] {
+            for personal in [
+                None,
+                Some(Delta {
+                    millis: 0,
+                    speed: None,
+                }),
+                Some(Delta {
+                    millis: -4321,
+                    speed: Some(-53445),
+                }),
+            ] {
+                let readout = Readout {
+                    hidden: true,
+                    comparison: Some(Comparison {
+                        gate,
+                        speed: 32500,
+                        personal,
+                        world: Some(Delta {
+                            millis: 1,
+                            speed: Some(0),
+                        }),
+                    }),
+                    watching: Some(Watching {
+                        world: false,
+                        speed: 124812,
+                        buttons: 2,
+                    }),
+                    ..Readout::default()
+                };
+                assert_eq!(unhud(hud(readout)), Some(readout));
+                let mut malformed = hud(readout);
+                malformed[14] |= 0x8000;
+                assert_eq!(unhud(malformed), None);
+            }
+        }
     }
 }

@@ -2,7 +2,7 @@ use super::*;
 use carve_sim::{Body, TickRate, buttons};
 
 pub const MAX_PACKET: usize = 1200;
-const MAGIC: [u8; 4] = *b"CRV\x01";
+const MAGIC: [u8; 4] = *b"CRV\x02";
 pub type Packet = ArrayVec<u8, MAX_PACKET>;
 pub(super) const PAYLOAD: usize = MAX_PACKET - 4 - 1 - 8 - 4;
 
