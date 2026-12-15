@@ -125,8 +125,6 @@ impl Plugin for PracticeCommands {
             "n",
             "practice",
             "p",
-            "stage",
-            "s",
             "end",
             "clearsaves",
         ]
@@ -190,7 +188,7 @@ impl Plugin for PracticeCommands {
                 ));
             }
             "practice" | "p" => {
-                if r.timer.phase == Phase::Practice {
+                if r.timer.main.phase == Phase::Practice {
                     r.restart(s, r.track)?;
                     r.notice(format_args!("Practice off • run reset"));
                 } else {
@@ -198,38 +196,46 @@ impl Plugin for PracticeCommands {
                     r.notice(format_args!("Practice on"));
                 }
             }
-            "stage" | "s" | "end" => {
-                let pose = if cmd.name == "end" {
-                    let end = s
-                        .course(r.track)?
-                        .zones
-                        .iter()
-                        .find(|z| z.kind == carve_db::ZoneKind::Finish)
-                        .context("no finish zone")?;
-                    Pose {
-                        position: end.bounds.center(),
-                        ..Pose::default()
-                    }
-                } else {
-                    let stage = if cmd.args.is_empty() {
-                        r.timer.stage
-                    } else {
-                        cmd.args.parse::<u16>().context("!stage <number>")?
-                    };
-                    stage_pose(s, r, stage)?
+            "end" => {
+                let end = s
+                    .course(r.track)?
+                    .zones
+                    .iter()
+                    .find(|z| z.kind == carve_db::ZoneKind::Finish)
+                    .context("no finish zone")?;
+                let pose = Pose {
+                    position: end.bounds.center(),
+                    ..Pose::default()
                 };
-                let io = MapState::default();
-                let mut player = pose.spawn();
-                player.style = r.player.style;
-                ensure!(safe(s, &player, &io), "stage spawn obstructed");
-                r.player = player;
-                r.io = io;
-                r.view_epoch = r.view_epoch.wrapping_add(1);
-                r.timer.practice();
-                r.notice(format_args!("Practice • stage teleport"));
+                transfer(s, r, pose, "finish")?;
             }
             _ => bail!("unknown practice command"),
         }
         Ok(())
     }
+}
+
+pub(super) fn stage(s: &Services<'_>, r: &mut Runner, stage: u16) -> Result<()> {
+    ensure!(
+        s.setup().features.practice,
+        "No timed stage or practice disabled"
+    );
+    ensure!(!r.watching(), "Leave replay with !spec or !r");
+    let pose = stage_pose(s, r, stage)?;
+    transfer(s, r, pose, "stage")?;
+    r.timer.stage = stage;
+    Ok(())
+}
+
+fn transfer(s: &Services<'_>, r: &mut Runner, pose: Pose, label: &str) -> Result<()> {
+    let io = MapState::default();
+    let mut player = pose.spawn();
+    player.style = r.player.style;
+    ensure!(safe(s, &player, &io), "Destination obstructed");
+    r.player = player;
+    r.io = io;
+    r.view_epoch = r.view_epoch.wrapping_add(1);
+    r.timer.practice();
+    r.notice(format_args!("Practice • {label} teleport"));
+    Ok(())
 }

@@ -109,7 +109,20 @@ impl Courses {
                 .hit()
         };
         let mut tracks = vec![];
-        for (track, zones) in grouped {
+        for (track, mut zones) in grouped {
+            if source == Source::Map {
+                for zone in &mut zones {
+                    if let Some(p) = zone.spawn
+                        && !clear(p)
+                        && let Some(place) = clear_floor(&world, zone.bounds, hull)
+                    {
+                        zone.spawn = Some(Pose {
+                            position: place,
+                            ..p
+                        });
+                    }
+                }
+            }
             let start = zones.iter().find(|z| z.kind == ZoneKind::Start);
             let default = start
                 .and_then(|z| z.spawn)
@@ -161,6 +174,37 @@ impl Courses {
         }
         Ok(Self { source, tracks })
     }
+}
+
+/// A trigger's center can intersect a displacement or a column, even
+/// when the box contains ample walkable space. For discovered zones only,
+/// look for an unblocked, grounded origin within the same timing volume.
+fn clear_floor(world: &impl TraceWorld, bounds: Bounds, hull: Bounds) -> Option<Vec3> {
+    let center = bounds.center();
+    let extent = bounds.half_size();
+    for x in [0., -0.5, 0.5, -0.8, 0.8] {
+        for y in [0., -0.5, 0.5, -0.8, 0.8] {
+            for z in [0.75, 0., -0.75] {
+                let top = center + extent * Vec3::new(x, y, z);
+                let floor = world.trace(
+                    top,
+                    top.with_z(bounds.min.z - hull.max.z),
+                    hull,
+                    carve_sim::PLAYER_SOLID,
+                );
+                if floor.normal.z >= 0.7
+                    && !floor.start_solid
+                    && bounds.overlaps(hull.translated(floor.end))
+                    && !world
+                        .trace(floor.end, floor.end, hull, carve_sim::PLAYER_SOLID)
+                        .hit()
+                {
+                    return Some(floor.end);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn rules(cfg: Physics, supplement: u32, zones: &[Zone]) -> u64 {

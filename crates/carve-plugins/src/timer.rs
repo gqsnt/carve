@@ -126,7 +126,11 @@ impl Capture {
             );
         }
         Ok(Run {
-            board: Board { stage, ..run.board },
+            board: Board {
+                stage,
+                rules: run.course.board_rules(run.mode, stage),
+                ..run.board
+            },
             player: run.id,
             rate: run.cfg.rate,
             ticks: ticks.max(1),
@@ -159,19 +163,15 @@ impl Capture {
 }
 
 pub(super) struct Timer {
-    pub phase: Phase,
-    pub stats: Stats,
+    pub main: Attempt,
     pub stage: u16,
     pub stages: u16,
-    pub elapsed: u64,
     pub comparison: Option<carve_sim::game::Comparison>,
-    pub splits: ArrayVec<Split, MAX_ZONES>,
-    main: Capture,
-    section: Option<Capture>,
-    section_stats: Stats,
+    section: Option<Box<Attempt>>,
 }
 
 struct Trial<'a> {
+    mode: Mode,
     cfg: Physics,
     course: &'a Course,
     board: Board,
@@ -216,6 +216,14 @@ fn interval(from: Vec3, to: Vec3, hull: Bounds, b: Bounds) -> Option<(f32, f32)>
 }
 
 impl Trial<'_> {
+    fn dt(&self) -> u64 {
+        self.cfg.rate.interval().as_nanos() as u64
+    }
+
+    fn stamp(&self, edge: Crossing) -> Stamp {
+        Stamp::at(self.clock, edge.fraction, self.dt())
+    }
+
     fn crossings(&self) -> Result<ArrayVec<Crossing, 32>> {
         let mut edges = ArrayVec::new();
         let m = self.movement;
@@ -282,70 +290,256 @@ impl Trial<'_> {
     }
 }
 
-impl Timer {
-    pub fn new(cfg: Physics, record: bool) -> Self {
+/// A full course and an isolated stage share exactly the same crossing rules.
+/// For a stage, the preceding and following stage volumes take the places
+/// of the outer start and finish. Only checkpoints between them are required.
+#[derive(Clone, Copy)]
+struct Route<'a> {
+    start: Option<usize>,
+    gates: &'a [usize],
+    finish: Option<usize>,
+}
+
+impl Course {
+    fn route(&self, stage: u16) -> Result<Route<'_>> {
+        if stage == 0 {
+            return Ok(Route {
+                start: None,
+                gates: &self.gates,
+                finish: None,
+            });
+        }
+        ensure!(
+            self.stages != 0 && stage <= self.stages + 1,
+            "No such stage"
+        );
+        let mut first = 0;
+        let mut start = None;
+        let mut current = 1;
+        for (i, &id) in self.gates.iter().enumerate() {
+            if self.zones[id].kind != ZoneKind::Stage {
+                continue;
+            }
+            if current == stage {
+                return Ok(Route {
+                    start,
+                    gates: &self.gates[first..i],
+                    finish: Some(id),
+                });
+            }
+            start = Some(id);
+            first = i + 1;
+            current += 1;
+        }
+        Ok(Route {
+            start,
+            gates: &self.gates[first..],
+            finish: None,
+        })
+    }
+
+    pub(super) fn stage_spawn(&self, stage: u16) -> Result<Pose> {
+        let route = self.route(stage)?;
+        if let Some(i) = route.start {
+            let z = self.zones[i];
+            Ok(z.spawn.unwrap_or_else(|| Pose {
+                position: z.bounds.center(),
+                ..Pose::default()
+            }))
+        } else {
+            Ok(self.spawn)
+        }
+    }
+
+    pub(super) fn board_rules(&self, mode: Mode, stage: u16) -> u64 {
+        // Do not mix exit-timed surf stages with older records measured
+        // from the instant of arrival (including time on the platform).
+        if mode == Mode::Surf && stage > 1 {
+            self.fingerprint ^ u64::from_le_bytes(*b"exit-v01")
+        } else {
+            self.fingerprint
+        }
+    }
+}
+
+impl Route<'_> {
+    fn starting(&self, c: &Course, p: &Player, cfg: Physics) -> bool {
+        let hull = cfg.body.hull(p.ducked);
+        if let Some(i) = self.start {
+            c.zones[i].bounds.overlaps(hull.translated(p.position))
+        } else {
+            c.starting(p.position, hull)
+        }
+    }
+}
+
+enum Change {
+    None,
+    Start,
+    Split(Split),
+    Finish,
+}
+
+pub(super) struct Attempt {
+    pub phase: Phase,
+    pub stats: Stats,
+    pub elapsed: u64,
+    pub splits: ArrayVec<Split, MAX_ZONES>,
+    capture: Capture,
+}
+
+impl Attempt {
+    fn new(cfg: Physics, record: bool) -> Self {
         Self {
             phase: Phase::Idle,
             stats: Stats::default(),
-            stage: 1,
-            stages: 1,
             elapsed: 0,
-            comparison: None,
             splits: ArrayVec::new(),
-            main: Capture::new(cfg, record),
-            section: None,
-            section_stats: Stats::default(),
+            capture: Capture::new(cfg, record),
         }
     }
 
     fn set(&mut self, phase: Phase) {
         self.phase = phase;
         self.stats = Stats::default();
-        self.section_stats = Stats::default();
-        self.stage = 1;
         self.elapsed = 0;
-        self.comparison = None;
         self.splits.clear();
+    }
+
+    fn count(&mut self, m: &Movement) {
+        if self.phase == Phase::Running {
+            self.stats.count(m);
+        }
+    }
+
+    fn begin(&mut self, t: &Trial<'_>, edge: Crossing) -> Result<()> {
+        self.set(Phase::Running);
+        self.capture.begin(t.cfg, t.stamp(edge), t.pose(edge))?;
+        self.stats.count(t.movement);
+        Ok(())
+    }
+
+    fn crossing(&mut self, t: &Trial<'_>, route: Route<'_>, edge: Crossing) -> Result<Change> {
+        let z = t.course.zones[edge.index];
+        if route
+            .start
+            .map_or(z.kind == ZoneKind::Start, |i| i == edge.index)
+        {
+            if edge.entering {
+                self.set(Phase::Ready);
+            } else if self.phase == Phase::Ready && !route.starting(t.course, t.player, t.cfg) {
+                if z.speed_limit > 0. && t.player.speed() > z.speed_limit {
+                    self.set(Phase::Invalid);
+                } else {
+                    self.begin(t, edge)?;
+                    return Ok(Change::Start);
+                }
+            }
+            return Ok(Change::None);
+        }
+        if self.phase != Phase::Running || !edge.entering {
+            return Ok(Change::None);
+        }
+        if route
+            .finish
+            .map_or(z.kind == ZoneKind::Finish, |i| i == edge.index)
+        {
+            if self.splits.len() != route.gates.len() {
+                self.set(Phase::Invalid);
+                return Ok(Change::None);
+            }
+            return Ok(Change::Finish);
+        }
+        if route.gates.get(self.splits.len()) != Some(&edge.index) {
+            if !route.gates[..self.splits.len()].contains(&edge.index) {
+                self.set(Phase::Invalid);
+            }
+            return Ok(Change::None);
+        }
+        let (tick, elapsed_ns) = t.stamp(edge).since(self.capture.start);
+        let split = Split {
+            kind: z.kind,
+            number: z.number,
+            tick,
+            elapsed_ns,
+            speed: Some(speed(t.player)),
+        };
+        self.splits
+            .try_push(split)
+            .map_err(|_| anyhow::anyhow!("too many splits"))?;
+        Ok(Change::Split(split))
+    }
+
+    fn finish(
+        &mut self,
+        t: &Trial<'_>,
+        stage: u16,
+        edge: Crossing,
+        db: &mut dyn Storage,
+        events: &mut Events,
+    ) -> Result<()> {
+        let run = self
+            .capture
+            .finish(t, stage, t.stamp(edge), self.stats, t.pose(edge))?;
+        self.elapsed = run.elapsed_ns;
+        if self.elapsed == 0 {
+            self.set(Phase::Invalid);
+            return Ok(());
+        }
+        self.phase = Phase::Finished;
+        self.capture.submit(db, events, run, &self.splits)
+    }
+
+    fn append(&mut self, t: &Trial<'_>) -> Result<()> {
+        if self.phase == Phase::Running {
+            let now = Stamp::at(t.clock, 1., t.dt());
+            self.elapsed = now.since(self.capture.start).1;
+            let f = Frame::from_player(t.player, t.movement.result.teleported);
+            self.capture.append(now, f)?;
+        }
+        Ok(())
+    }
+}
+
+impl Timer {
+    pub fn new(cfg: Physics, record: bool) -> Self {
+        Self {
+            main: Attempt::new(cfg, record),
+            section: None,
+            stage: 1,
+            stages: 1,
+            comparison: None,
+        }
+    }
+
+    fn set(&mut self, phase: Phase) {
+        self.main.set(phase);
+        if let Some(section) = &mut self.section {
+            section.set(Phase::Idle);
+        }
+        self.comparison = None;
     }
 
     pub fn practice(&mut self) {
         self.set(Phase::Practice);
     }
 
-    pub fn reset(&mut self, course: &Course, cfg: Physics, p: &Player) {
-        let ready = course.starting(p.position, cfg.body.hull(p.ducked));
+    pub fn reset(&mut self, course: &Course, cfg: Physics, p: &Player, stage: u16) -> Result<()> {
+        let ready = course.route(stage)?.starting(course, p, cfg);
+        ensure!(ready || stage == 0, "Stage spawn is outside the start zone");
         self.set(if ready { Phase::Ready } else { Phase::Idle });
+        self.stage = stage.max(1);
         self.stages = course.stages + 1;
-        if course.stages > 0 {
-            self.section
-                .get_or_insert_with(|| Capture::new(cfg, self.main.data.is_some()));
+        if course.stages > 0 && stage == 0 {
+            self.section.get_or_insert_with(|| {
+                Box::new(Attempt::new(cfg, self.main.capture.data.is_some()))
+            });
         }
-    }
-
-    fn begin(
-        &mut self,
-        t: &Trial<'_>,
-        z: Zone,
-        stamp: Stamp,
-        frame: Frame,
-        events: &mut Events,
-    ) -> Result<()> {
-        if z.speed_limit > 0. && t.player.speed() > z.speed_limit {
-            self.set(Phase::Invalid);
-            return Ok(());
-        }
-        self.set(Phase::Running);
-        self.main.begin(t.cfg, stamp, frame)?;
-        if let Some(section) = &mut self.section
-            && self.stages > 1
-        {
-            section.begin(t.cfg, stamp, frame)?;
-        }
-        events.emit(Event::Start)
+        Ok(())
     }
 
     fn advance(&mut self, t: Trial<'_>, db: &mut dyn Storage, events: &mut Events) -> Result<()> {
-        if self.phase == Phase::Practice || t.player.mode == MoveMode::Noclip {
+        if self.main.phase == Phase::Practice || t.player.mode == MoveMode::Noclip {
             return Ok(());
         }
         if t.movement.result.overflow {
@@ -355,10 +549,10 @@ impl Timer {
         if t.course.zones.is_empty() {
             return Ok(());
         }
-        let dt = t.cfg.rate.interval().as_nanos() as u64;
-        if self.phase == Phase::Running {
-            self.stats.count(t.movement);
-            self.section_stats.count(t.movement);
+        let full_staged = t.board.stage == 0 && self.stages > 1;
+        self.main.count(t.movement);
+        if full_staged && let Some(section) = self.section.as_mut() {
+            section.count(t.movement);
         }
         for edge in t.crossings()? {
             let z = t.course.zones[edge.index];
@@ -367,88 +561,57 @@ impl Timer {
                 number: z.number,
                 entered: edge.entering,
             })?;
-            let stamp = Stamp::at(t.clock, edge.fraction, dt);
-            if z.kind == ZoneKind::Start {
-                if edge.entering {
-                    self.set(Phase::Ready);
-                } else if self.phase == Phase::Ready
-                    && !t
-                        .course
-                        .starting(t.player.position, t.cfg.body.hull(t.player.ducked))
-                {
-                    self.begin(&t, z, stamp, t.pose(edge), events)?;
-                    if self.phase == Phase::Running {
-                        self.stats.count(t.movement);
-                        self.section_stats.count(t.movement);
-                    }
+            let change = self
+                .main
+                .crossing(&t, t.course.route(t.board.stage)?, edge)?;
+            if self.main.phase != Phase::Running {
+                if matches!(self.main.phase, Phase::Ready | Phase::Invalid) {
+                    self.set(self.main.phase);
+                    self.stage = t.board.stage.max(1);
                 }
                 continue;
             }
-            if self.phase != Phase::Running || !edge.entering {
+            if matches!(change, Change::Start) {
+                self.stage = t.board.stage.max(1);
+                self.comparison = None;
+                events.emit(Event::Start)?;
+                if full_staged && let Some(section) = self.section.as_mut() {
+                    section.begin(&t, edge)?;
+                }
                 continue;
             }
-            if z.kind != ZoneKind::Finish {
-                let Some(&next) = t.course.gates.get(self.splits.len()) else {
-                    continue;
-                };
-                if next != edge.index {
-                    if !t.course.gates[..self.splits.len()].contains(&edge.index) {
-                        self.set(Phase::Invalid);
-                    }
-                    continue;
-                }
-                let (tick, elapsed_ns) = stamp.since(self.main.start);
-                let split = Split {
-                    kind: z.kind,
-                    number: z.number,
-                    tick,
-                    elapsed_ns,
-                    speed: Some(speed(t.player)),
-                };
-                self.splits
-                    .try_push(split)
-                    .map_err(|_| anyhow::anyhow!("too many splits"))?;
+            if let Change::Split(split) = change {
                 events.emit(Event::Split(split))?;
-                if z.kind == ZoneKind::Checkpoint {
-                    continue;
-                }
-            } else if self.splits.len() != t.course.gates.len() {
-                self.set(Phase::Invalid);
-                continue;
             }
-            let frame = t.pose(edge);
-            if self.stages > 1
-                && let Some(section) = &mut self.section
-            {
-                let run = section.finish(&t, self.stage, stamp, self.section_stats, frame)?;
-                section.submit(db, events, run, &[])?;
-                if z.kind == ZoneKind::Stage {
-                    section.begin(t.cfg, stamp, frame)?;
-                    self.section_stats = Stats::default();
+            if full_staged && let Some(section) = self.section.as_mut() {
+                let route = t.course.route(self.stage)?;
+                // Bhop stage splits are uninterrupted segments. In surf,
+                // re-entering this stage's start arms a fresh stage attempt,
+                // leaving the full run and its cumulative splits untouched.
+                let departure = route.start == Some(edge.index);
+                if (!departure || t.mode == Mode::Surf)
+                    && matches!(section.crossing(&t, route, edge)?, Change::Finish)
+                {
+                    section.finish(&t, self.stage, edge, db, events)?;
+                }
+                if matches!(change, Change::Split(split) if split.kind == ZoneKind::Stage) {
                     self.stage += 1;
+                    if t.mode == Mode::Surf {
+                        section.set(Phase::Ready);
+                    } else {
+                        section.begin(&t, edge)?;
+                        // The boundary tick belongs to the previous stage.
+                        section.stats = Stats::default();
+                    }
                 }
             }
-            if z.kind == ZoneKind::Finish {
-                let run = self.main.finish(&t, 0, stamp, self.stats, frame)?;
-                self.elapsed = run.elapsed_ns;
-                if self.elapsed == 0 {
-                    self.set(Phase::Invalid);
-                    continue;
-                }
-                self.phase = Phase::Finished;
-                self.main.submit(db, events, run, &self.splits)?;
+            if matches!(change, Change::Finish) {
+                self.main.finish(&t, t.board.stage, edge, db, events)?;
             }
         }
-        if self.phase == Phase::Running {
-            let now = Stamp::at(t.clock, 1., dt);
-            self.elapsed = now.since(self.main.start).1;
-            let f = Frame::from_player(t.player, t.movement.result.teleported);
-            self.main.append(now, f)?;
-            if self.stages > 1
-                && let Some(section) = &mut self.section
-            {
-                section.append(now, f)?;
-            }
+        self.main.append(&t)?;
+        if full_staged && let Some(section) = self.section.as_mut() {
+            section.append(&t)?;
         }
         Ok(())
     }
@@ -467,6 +630,7 @@ impl Plugin for Timing {
         events: &mut Events,
     ) -> Result<()> {
         let trial = Trial {
+            mode: s.setup().mode,
             cfg: s.physics(),
             course: s.shared.courses.track(r.track).context("missing track")?,
             board: r.board,
@@ -554,6 +718,7 @@ impl Plugin for Timing {
         r.practice.clear();
         r.ghosts = [None, None];
         r.board.rules = s.course(r.track)?.fingerprint;
+        r.board.stage = 0;
         r.wr_ns = None;
         r.pr_ns = None;
         r.lines = Default::default();

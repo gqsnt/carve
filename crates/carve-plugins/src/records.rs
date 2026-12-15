@@ -105,7 +105,7 @@ fn finish(r: &mut Runner, run: Run, result: Outcome) {
     );
     if result.saved.is_some() {
         r.lines.personal =
-            (!r.timer.splits.is_empty()).then(|| Arc::from(r.timer.splits.as_slice()));
+            (!r.timer.main.splits.is_empty()).then(|| Arc::from(r.timer.main.splits.as_slice()));
         if result.world_record {
             r.lines.world.clone_from(&r.lines.personal);
         }
@@ -165,17 +165,21 @@ impl Plugin for PersonalBests {
         match cmd.name {
             "wr" | "pr" | "pb" => {
                 let stage = if cmd.args.is_empty() {
-                    0
+                    r.board.stage
                 } else {
                     cmd.args
                         .parse::<u16>()
                         .context("!wr or !pr [stage number]")?
                 };
-                let board = Board { stage, ..r.board };
+                let board = Board {
+                    stage,
+                    rules: s.course(r.track)?.board_rules(s.setup().mode, stage),
+                    ..r.board
+                };
                 let world = cmd.name == "wr";
                 let title = if world { "WR" } else { "PR" };
                 let record = s.db().best(board, (!world).then_some(r.id))?;
-                if stage == 0 {
+                if board == r.board {
                     let time = record.as_ref().map(|b| b.run.elapsed_ns);
                     if world {
                         r.wr_ns = time;
@@ -253,10 +257,12 @@ impl Plugin for PersonalBests {
                 } else {
                     "Finish"
                 };
-                if run.board.stage == 0 {
+                if run.board == r.board {
                     finish(r, run, result);
                     let mut course = ArrayString::<24>::new();
-                    if run.board.track == 0 {
+                    if run.board.stage > 0 {
+                        write!(course, "Stage {}", run.board.stage)?;
+                    } else if run.board.track == 0 {
                         course.push_str("Main");
                     } else {
                         write!(course, "Bonus {}", run.board.track)?;

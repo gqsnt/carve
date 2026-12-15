@@ -645,3 +645,124 @@ fn spectating_a_bot_holds_player_io_and_restarts_safely() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn surf_stages_launch_independently_and_reuse_full_run_section_records() -> Result<()> {
+    use carve_plugins::Features;
+    use carve_sim::{Mode, game::Gate};
+    let m = map()?;
+    let mut h = with_features(&m, Mode::Surf, Features::from_names(["zones", "replays"])?)?;
+    let mut a = h.join(&m, "Mira", false)?;
+    let full = a.board();
+    step(&mut h, &m, &mut a, 175)?;
+    assert_eq!(a.phase(), Phase::Finished);
+    let whole = a.pr_ns.context("full record")?;
+    h.command(&m, &mut a, "sm_stage 2")?;
+    let stage = a.board();
+    assert_eq!(stage.stage, 2);
+    assert_eq!(a.phase(), Phase::Ready);
+    assert!(a.readout().single_stage);
+    let best = a.pr_ns.context("in-run stage record")?;
+    // The full-speed runner leaves the stage area at x=317 and crosses
+    // the finish at x=533. Arrival at x=283 is not the stage start.
+    assert!((best as i64 - 830_769_231).abs() < 2000, "{best}");
+    let first = h
+        .storage()
+        .best(Board { stage: 1, ..full }, None)?
+        .context("stage 1")?;
+    assert!(first.run.elapsed_ns + best + 120_000_000 < whole);
+    for cmd in ["!wr", "sm_pr", "!wrs 2", "!top", "!rank"] {
+        h.command(&m, &mut a, cmd)?;
+        assert!(a.notice.text.contains("Mira"), "{}: {}", cmd, a.notice.text);
+    }
+    for cmd in ["!stage 0", "!s3", "!stage 2 p", "!stage 2 garbage"] {
+        assert!(h.command(&m, &mut a, cmd).is_err());
+        assert_eq!(a.board(), stage);
+    }
+    h.command(&m, &mut a, "!spec")?;
+    assert!(a.watching());
+    let bot = a.ghosts[0].as_ref().context("missing stage replay")?;
+    assert_eq!(bot.record.run.board, stage);
+    assert!((bot.pose.position.x - 317.).abs() < 0.01);
+    h.command(&m, &mut a, "!r")?;
+    assert!(!a.watching());
+    assert_eq!(a.board(), stage);
+    assert_eq!(a.player.position.x, 300.);
+    let mut b = h.join(&m, "Dan", false)?;
+    h.command(&m, &mut b, "!s2")?;
+    assert_eq!(b.wr_ns, Some(best));
+    for _ in 0..50 {
+        h.step(&m, &mut b, UserCmd::default())?;
+    }
+    assert_eq!(b.readout().elapsed_ns, 0);
+    step(&mut h, &m, &mut b, 110)?;
+    assert_eq!(b.phase(), Phase::Finished);
+    let report = b.readout().comparison.context("stage finish")?;
+    assert_eq!(report.gate, Gate::Finish);
+    assert!(report.world.context("stage WR")?.millis > 0);
+    assert!(report.personal.is_none());
+    assert!(h.storage().best(full, Some(b.id))?.is_none());
+    let msg = h.take_announcement().context("stage announcement")?;
+    assert!(msg.text.contains("Stage 2"));
+    h.command(&m, &mut b, "sm_s1")?;
+    step(&mut h, &m, &mut b, 90)?;
+    assert_eq!(b.phase(), Phase::Finished);
+    assert_eq!(b.board().stage, 1);
+    let s1 = h
+        .storage()
+        .best(b.board(), Some(b.id))?
+        .context("standalone first")?;
+    let splits = h.storage().splits(s1.id)?;
+    assert_eq!(splits.len(), 1);
+    assert_eq!(splits[0].kind, ZoneKind::Checkpoint);
+    assert_eq!(splits[0].number, 1);
+    h.command(&m, &mut b, "!m")?;
+    assert_eq!(b.board(), full);
+    assert!(!b.readout().single_stage);
+    assert_eq!(b.pr_ns, None);
+    h.command(&m, &mut b, "sm_b1")?;
+    assert_eq!(b.board().track, 1);
+    assert_eq!(b.board().stage, 0);
+    Ok(())
+}
+
+#[test]
+fn solo_stage_requires_its_own_checkpoints_and_practice_stays_unranked() -> Result<()> {
+    let m = map()?;
+    let mut h = with_features(&m, carve_sim::Mode::Surf, carve_plugins::Features::ALL)?;
+    let mut r = h.join(&m, "Eve", false)?;
+    h.command(&m, &mut r, "!s 1")?;
+    let stage = r.board();
+    step(&mut h, &m, &mut r, 25)?;
+    assert_eq!(r.phase(), Phase::Running);
+    r.player.position.x = 225.;
+    step(&mut h, &m, &mut r, 30)?;
+    assert_eq!(r.phase(), Phase::Invalid);
+    assert!(h.storage().best(stage, None)?.is_none());
+    h.command(&m, &mut r, "!stage 1 practice")?;
+    assert_eq!(r.phase(), Phase::Practice);
+    step(&mut h, &m, &mut r, 180)?;
+    assert_eq!(r.phase(), Phase::Practice);
+    assert!(h.storage().best(stage, None)?.is_none());
+    h.command(&m, &mut r, "!s2")?;
+    step(&mut h, &m, &mut r, 20)?;
+    assert_eq!(r.phase(), Phase::Running);
+    let back = UserCmd {
+        forward: -400.,
+        buttons: buttons::BACK,
+        ..r.player.look()
+    };
+    for _ in 0..45 {
+        h.step(&m, &mut r, back)?;
+        if r.phase() == Phase::Ready {
+            break;
+        }
+    }
+    assert_eq!(r.phase(), Phase::Ready);
+    assert_eq!(r.readout().elapsed_ns, 0);
+    h.command(&m, &mut r, "!r")?;
+    step(&mut h, &m, &mut r, 110)?;
+    assert_eq!(r.phase(), Phase::Finished);
+    assert!(r.pr_ns.is_some());
+    Ok(())
+}

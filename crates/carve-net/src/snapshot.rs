@@ -143,6 +143,7 @@ fn hud(r: Readout) -> [u32; 22] {
         | u16::from(p.is_some_and(|x| x.speed.is_some())) << 3
         | u16::from(w.is_some()) << 4
         | u16::from(w.is_some_and(|x| x.speed.is_some())) << 5
+        | u16::from(r.single_stage) << 9
         | u16::from(r.hidden) << 6
         | u16::from(r.watching.is_some()) << 7
         | u16::from(r.watching.is_some_and(|v| v.world)) << 8;
@@ -194,7 +195,7 @@ fn unhud(s: [u32; 22]) -> Option<Readout> {
     }
     let flags = low(14);
     let number = high(14);
-    if flags & !0x1ff != 0
+    if flags & !0x3ff != 0
         || flags & 12 == 8
         || flags & 48 == 32
         || flags & 384 == 256
@@ -242,6 +243,7 @@ fn unhud(s: [u32; 22]) -> Option<Readout> {
         pr_ns: time(12),
         comparison,
         watching,
+        single_stage: flags & 512 != 0,
         hidden: flags & 64 != 0,
     })
 }
@@ -536,6 +538,7 @@ mod tests {
             ] {
                 let readout = Readout {
                     hidden: true,
+                    single_stage: true,
                     comparison: Some(Comparison {
                         gate,
                         speed: 32500,

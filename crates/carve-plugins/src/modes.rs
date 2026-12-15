@@ -6,7 +6,9 @@ use carve_sim::Style;
 pub(super) struct Navigation;
 impl Plugin for Navigation {
     fn commands(&self) -> &'static [&'static str] {
-        &["r", "restart", "m", "main", "b", "bonus", "style", "styles"]
+        &[
+            "r", "restart", "m", "main", "b", "bonus", "style", "styles", "s", "stage",
+        ]
     }
     fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
         match cmd.name {
@@ -27,18 +29,52 @@ impl Plugin for Navigation {
                     _ => r.track,
                 };
                 let previous = r.board;
-                r.restart(s, track)?;
+                if matches!(cmd.name, "r" | "restart") {
+                    r.restart(s, track)?;
+                } else {
+                    r.start(s, track, 0)?;
+                }
                 // Results update the active board. Re-query only when
                 // changing boards, or on an explicit record lookup.
                 if previous != r.board {
                     r.ranks(s.db())?;
                 }
                 let style = r.player.style.label();
-                if track == 0 {
+                if r.board.stage != 0 {
+                    let stage = r.board.stage;
+                    r.notice(format_args!("Stage {stage} • {style}"));
+                } else if track == 0 {
                     r.notice(format_args!("Main • {style}"));
                 } else {
                     r.notice(format_args!("Bonus {track} • {style}"));
                 }
+            }
+            "stage" | "s" => {
+                let mut words = cmd.args.split_ascii_whitespace();
+                let n = words
+                    .next()
+                    .map(|n| n.parse::<u16>())
+                    .transpose()
+                    .context("!stage [number] [practice]")?
+                    .unwrap_or(r.timer.stage);
+                let practice = match words.next() {
+                    None => false,
+                    Some("practice" | "p") => true,
+                    _ => bail!("!stage [number] [practice]"),
+                };
+                ensure!(
+                    n > 0 && words.next().is_none(),
+                    "!stage [number] [practice]"
+                );
+                if practice || s.setup().mode != Mode::Surf || s.course(r.track)?.stages == 0 {
+                    return practice::stage(s, r, n);
+                }
+                let previous = r.board;
+                r.start(s, r.track, n)?;
+                if previous != r.board {
+                    r.ranks(s.db())?;
+                }
+                r.notice(format_args!("Stage {n}  •  !r to retry  •  !m for main"));
             }
             "style" | "styles" => {
                 if cmd.args.is_empty() {
@@ -80,6 +116,7 @@ impl Plugin for Surf {
             (
                 Board {
                     stage: n,
+                    rules: s.course(r.track)?.board_rules(s.setup().mode, n),
                     ..r.board
                 },
                 "Stage",
@@ -96,6 +133,7 @@ impl Plugin for Surf {
             (
                 Board {
                     track: n,
+                    stage: 0,
                     rules: t.fingerprint,
                     ..r.board
                 },

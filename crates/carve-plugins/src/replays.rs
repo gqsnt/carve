@@ -19,9 +19,9 @@ fn load(s: &mut Services<'_>, r: &Runner, world: bool) -> Result<GhostBot> {
         "ghost metadata mismatch"
     );
     let pose = replay.frame(0).context("empty ghost")?;
-    let started = if r.timer.phase == Phase::Running {
+    let started = if r.timer.main.phase == Phase::Running {
         r.clock
-            .saturating_sub(r.timer.elapsed / (s.physics().rate.interval().as_nanos() as u64))
+            .saturating_sub(r.timer.main.elapsed / (s.physics().rate.interval().as_nanos() as u64))
     } else {
         r.clock
     };
@@ -126,7 +126,7 @@ impl Plugin for Replays {
         _: &mut Events,
     ) -> Result<()> {
         for bot in r.ghosts.iter_mut().flatten() {
-            bot.advance(r.clock, r.timer.phase)?;
+            bot.advance(r.clock, r.timer.main.phase)?;
         }
         Ok(())
     }
@@ -135,7 +135,7 @@ impl Plugin for Replays {
         if let Event::Start = event {
             for bot in r.ghosts.iter_mut().flatten() {
                 bot.started = r.clock;
-                bot.advance(r.clock, r.timer.phase)?;
+                bot.advance(r.clock, r.timer.main.phase)?;
             }
         }
         Ok(())

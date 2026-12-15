@@ -215,7 +215,7 @@ impl Runner {
     }
 
     pub fn phase(&self) -> Phase {
-        self.timer.phase
+        self.timer.main.phase
     }
     pub fn watching(&self) -> bool {
         self.watching.is_some()
@@ -228,18 +228,19 @@ impl Runner {
         let t = &self.timer;
         let (selection, saved) = self.practice.counts();
         Readout {
-            phase: t.phase,
+            phase: t.main.phase,
             track: self.track,
             stage: t.stage,
+            single_stage: self.board.stage > 0,
             stages: t.stages,
-            elapsed_ns: bot.map_or(t.elapsed, |b| {
+            elapsed_ns: bot.map_or(t.main.elapsed, |b| {
                 let run = b.record.run;
                 (u64::from(b.cursor) * run.rate.interval().as_nanos() as u64).min(run.elapsed_ns)
             }),
-            split_ns: t.splits.last().map_or(0, |s| s.elapsed_ns),
-            jumps: t.stats.jumps,
-            strafes: t.stats.strafes,
-            sync: t.stats.sync(),
+            split_ns: t.main.splits.last().map_or(0, |s| s.elapsed_ns),
+            jumps: t.main.stats.jumps,
+            strafes: t.main.stats.strafes,
+            sync: t.main.stats.sync(),
             saved,
             selection,
             wr_ns: self.wr_ns,
@@ -255,18 +256,47 @@ impl Runner {
     }
 
     fn restart(&mut self, services: &Services<'_>, track: u16) -> Result<()> {
+        let stage = if self.track == track && self.layout == services.shared.epoch {
+            self.board.stage
+        } else {
+            0
+        };
+        self.start(services, track, stage)
+    }
+
+    fn start(&mut self, services: &Services<'_>, track: u16, stage: u16) -> Result<()> {
         let course = services.course(track)?;
         let style = self.player.style;
-        self.player = course.spawn.spawn();
-        self.player.style = style;
-        self.io = MapState::default();
+        let mut player = course.stage_spawn(stage)?.spawn();
+        player.style = style;
+        let io = MapState::default();
+        if stage > 0 {
+            use carve_sim::TraceWorld;
+            ensure!(
+                !services
+                    .map
+                    .world(&io)
+                    .trace(
+                        player.position,
+                        player.position,
+                        services.physics().body.hull(false),
+                        carve_sim::PLAYER_SOLID
+                    )
+                    .hit(),
+                "Stage spawn obstructed"
+            );
+        }
+        self.timer
+            .reset(course, services.physics(), &player, stage)?;
+        self.player = player;
+        self.io = io;
         self.view_epoch = self.view_epoch.wrapping_add(1);
         let board = Board {
             map: services.map_id(),
-            rules: course.fingerprint,
+            rules: course.board_rules(services.setup().mode, stage),
             style,
             track,
-            stage: 0,
+            stage,
         };
         if self.watching.take().is_some() {
             self.ghosts = [None, None];
@@ -282,7 +312,6 @@ impl Runner {
         self.board = board;
         self.track = track;
         self.jumps.reset();
-        self.timer.reset(course, services.physics(), &self.player);
         for bot in self.ghosts.iter_mut().flatten() {
             bot.started = self.clock;
         }
@@ -489,16 +518,27 @@ impl Host {
             .context("command too long")?;
         word.make_ascii_lowercase();
         let name = word.strip_prefix("sm_").unwrap_or(&word);
+        // Common short forms such as !s3 and sm_b2.
+        let (name, args) = if args.is_empty()
+            && name.len() > 1
+            && matches!(name.as_bytes()[0], b's' | b'b')
+            && name.as_bytes()[1..].iter().all(u8::is_ascii_digit)
+        {
+            name.split_at(1)
+        } else {
+            (name, args)
+        };
         let mut services = Services {
             map,
             shared: &mut self.shared,
         };
         if name == "help" || name == "commands" {
             let f = services.setup().features;
-            let mode = if services.setup().mode == Mode::Surf {
-                "!s !wrs !wrb"
-            } else {
-                "!ssj"
+            let mode = match services.setup().mode {
+                Mode::Surf if f.zones => "!s !wrs !wrb",
+                Mode::Surf if f.practice => "!s",
+                Mode::Surf => "",
+                Mode::Bhop => "!ssj",
             };
             runner.notice(format_args!(
                 "!r !m !b !style {mode} !maps !mapinfo !hide{}{}{}{}",

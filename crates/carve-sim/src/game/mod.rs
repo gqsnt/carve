@@ -62,6 +62,7 @@ pub struct Readout {
     pub track: u16,
     pub stage: u16,
     pub stages: u16,
+    pub single_stage: bool,
     pub elapsed_ns: u64,
     pub split_ns: u64,
     pub jumps: u32,
