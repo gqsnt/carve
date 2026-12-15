@@ -1,0 +1,330 @@
+//! Physical controls, independent of OS text composition. Only the console
+//! uses typed characters. Raw mouse deltas stay unfiltered.
+mod config;
+mod keys;
+use carve_net::Text;
+use carve_sim::{UserCmd, buttons::*};
+pub use config::Imported;
+pub use keys::Key;
+use winit::{event::MouseButton, keyboard::KeyCode};
+
+#[derive(Debug, Clone)]
+enum Action {
+    Hold(u32),
+    Scores,
+    Console,
+    Chat,
+    Pause,
+    Command(String),
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    Console,
+    Chat,
+    Pause,
+    Command(Text),
+}
+
+#[derive(Clone, Debug)]
+struct Entry {
+    key: Key,
+    action: Action,
+    down: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Bindings {
+    entries: Vec<Entry>,
+    pub sensitivity: f32,
+    pub yaw: f32,
+    pub pitch: f32,
+}
+impl Default for Bindings {
+    fn default() -> Self {
+        use KeyCode::*;
+        let mut b = Self {
+            entries: vec![],
+            sensitivity: 1.25,
+            yaw: 0.022,
+            pitch: 0.022,
+        };
+        for (code, flag) in [
+            (KeyE, FORWARD),
+            (KeyD, BACK),
+            (KeyS, LEFT),
+            (KeyF, RIGHT),
+            (Space, JUMP),
+            (ControlLeft, DUCK),
+            (ShiftLeft, SPEED),
+        ] {
+            b.set(Key::Code(code), Action::Hold(flag));
+        }
+        b.set(Key::WheelUp, Action::Hold(JUMP));
+        b.set(Key::WheelDown, Action::Hold(USE));
+        b.set(Key::Code(Backquote), Action::Console);
+        b.set(Key::Code(KeyY), Action::Chat);
+        b.set(Key::Code(Tab), Action::Scores);
+        b.set(Key::Code(Pause), Action::Pause);
+        for (key, cmd) in [
+            (F1, "!r"),
+            (F2, "!m"),
+            (F3, "!b"),
+            (F4, "!noclip"),
+            (F5, "!save"),
+            (F6, "!tele"),
+            (F7, "!mapsleft"),
+            (F9, "!prev"),
+            (F10, "!next"),
+        ] {
+            b.set(Key::Code(key), Action::Command(cmd.into()));
+        }
+        b.set(
+            Key::Mouse(MouseButton::Left),
+            Action::Command("!saveloc".into()),
+        );
+        b.set(
+            Key::Mouse(MouseButton::Right),
+            Action::Command("!tele".into()),
+        );
+        b
+    }
+}
+impl Bindings {
+    fn set(&mut self, key: Key, action: Action) {
+        self.entries.retain(|e| e.key != key);
+        self.entries.push(Entry {
+            key,
+            action,
+            down: false,
+        });
+    }
+    pub fn labels(&self) -> [String; 6] {
+        [FORWARD, LEFT, BACK, RIGHT, JUMP, DUCK].map(|button| {
+            self.entries
+                .iter()
+                .find(|e| matches!(e.action,Action::Hold(k) if k==button))
+                .map_or_else(|| "-".into(), |e| e.key.label())
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct Controls {
+    pub bindings: Bindings,
+    pub scores: bool,
+    held: u32,
+    pressed: u32,
+    released: u32,
+    angles: [f32; 2],
+    pending: [f64; 2],
+}
+
+impl Controls {
+    pub fn new(bindings: Bindings, pitch: f32, yaw: f32) -> Self {
+        Self {
+            bindings,
+            angles: [pitch, yaw],
+            ..Default::default()
+        }
+    }
+    pub fn clear(&mut self) {
+        for e in &mut self.bindings.entries {
+            e.down = false;
+        }
+        self.scores = false;
+        self.held = 0;
+        self.pressed = 0;
+        self.released = 0;
+        self.pending = [0.; 2];
+    }
+    pub fn key(&mut self, key: Key, down: bool) -> Option<Event> {
+        let entries = &mut self.bindings.entries;
+        let e = entries.iter_mut().find(|e| e.key == key)?;
+        if e.down == down {
+            return None;
+        }
+        e.down = down;
+        match &e.action {
+            Action::Hold(flag) => {
+                let flag = *flag;
+                if down {
+                    self.pressed |= flag & !self.held;
+                    self.held |= flag;
+                } else if !entries
+                    .iter()
+                    .any(|e| e.down && matches!(e.action,Action::Hold(f) if f==flag))
+                {
+                    self.released |= flag;
+                    self.held &= !flag;
+                }
+            }
+            Action::Scores => {
+                self.scores = entries
+                    .iter()
+                    .any(|e| e.down && matches!(e.action, Action::Scores))
+            }
+            _ if !down => return None,
+            Action::Command(cmd) => return Text::from(cmd).ok().map(Event::Command),
+            Action::Console => return Some(Event::Console),
+            Action::Chat => return Some(Event::Chat),
+            Action::Pause => return Some(Event::Pause),
+        }
+        None
+    }
+    pub fn wheel(&mut self, delta: f64) -> Option<Event> {
+        if !delta.is_finite() || delta == 0. {
+            return None;
+        }
+        let key = if delta > 0. {
+            Key::WheelUp
+        } else {
+            Key::WheelDown
+        };
+        let event = self.key(key, true);
+        self.key(key, false);
+        event
+    }
+    pub fn buttons(&self) -> u32 {
+        self.held | self.pressed
+    }
+    pub fn motion(&mut self, (dx, dy): (f64, f64)) {
+        for (slot, value) in self.pending.iter_mut().zip([dx, dy]) {
+            if value.is_finite() {
+                *slot = (*slot + value).clamp(-1e7, 1e7);
+            }
+        }
+    }
+    pub fn aim(&mut self, pitch: f32, yaw: f32) {
+        self.angles = [pitch, yaw];
+        self.pending = [0.; 2];
+    }
+    pub fn look(&self) -> [f32; 2] {
+        let b = &self.bindings;
+        let [dx, dy] = self.pending.map(|n| n as f32 * b.sensitivity);
+        let pitch = (self.angles[0] + b.pitch * dy).clamp(-89., 89.);
+        let mut yaw = self.angles[1] - b.yaw * dx;
+        if yaw.abs() > 180. {
+            yaw = (yaw + 180.).rem_euclid(360.) - 180.;
+        }
+        [pitch, yaw]
+    }
+    /// The SDK distinguishes a partial press, a quick tap, and a release
+    /// followed by a re-press before the next sampled movement command.
+    pub fn sample(&mut self, noclip: bool) -> UserCmd {
+        let [pitch, yaw] = self.look();
+        let held = |bit| self.held & bit != 0;
+        let movement = |bit| match (self.pressed & bit != 0, self.released & bit != 0, held(bit)) {
+            (true, true, true) => 300.,
+            (true, true, false) => 100.,
+            (true, false, true) => 200.,
+            (false, false, true) => 400.,
+            _ => 0.,
+        };
+        let buttons = self.held | (self.pressed & !(FORWARD | LEFT | BACK | RIGHT));
+        let cmd = UserCmd {
+            pitch,
+            yaw,
+            buttons,
+            forward: movement(FORWARD) - movement(BACK),
+            side: movement(RIGHT) - movement(LEFT),
+            up: if noclip {
+                320. * (i32::from(held(JUMP)) - i32::from(held(DUCK))) as f32
+            } else {
+                0.
+            },
+        };
+        self.aim(pitch, yaw);
+        self.pressed = 0;
+        self.released = 0;
+        cmd
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use KeyCode::*;
+    use anyhow::Result;
+
+    #[test]
+    fn import_is_data_only_and_honors_supported_duplicates() -> Result<()> {
+        let mut b = Bindings::default();
+        let n = b.import(
+            r#"unbindall
+bind "w" "+forward"
+bind F10 sm_telenext
+bind F10 "quit prompt"
+bind F2 "say !m" // return
+bind "a" "say !r; quit"
+bind "MOUSE1" "sm_saveloc"
+bind "MOUSE2" "sm_tele"
+sensitivity "1.25"
+m_yaw "0.022"
+m_pitch "-0.022"
+sensitivity NaN
+m_pitch 1e15
+exec config
+"#,
+        )?;
+        assert_eq!((n.binds, n.ignored_binds, n.settings), (5, 1, 3));
+        assert_eq!(b.labels()[0], "W");
+        let mut c = Controls::new(b, 0., 0.);
+        c.motion((400., 80.));
+        assert_eq!(c.look(), [-2.2, -11.]);
+        assert_eq!(c.key(Key::Code(KeyA), true), None);
+        for (key, cmd) in [
+            (Key::Code(F10), "!telenext"),
+            (Key::Code(F2), "!m"),
+            (Key::Mouse(MouseButton::Left), "!saveloc"),
+            (Key::Mouse(MouseButton::Right), "!tele"),
+        ] {
+            assert!(matches!(c.key(key,true),Some(Event::Command(s)) if s.as_str()==cmd));
+            assert_eq!(c.key(key, true), None);
+            c.key(key, false);
+        }
+        Ok(())
+    }
+    #[test]
+    fn esdf_pulses_taps_and_focus_loss() {
+        let mut c = Controls::default();
+        c.key(Key::Code(KeyE), true);
+        c.key(Key::Code(KeyS), true);
+        let first = c.sample(false);
+        assert_eq!(
+            (first.forward, first.side, first.buttons),
+            (200., -200., FORWARD | LEFT)
+        );
+        assert_eq!(c.sample(false).forward, 400.);
+        c.key(Key::Code(KeyE), false);
+        c.key(Key::Code(KeyE), true);
+        assert_eq!(c.sample(false).forward, 300.);
+        c.key(Key::Code(KeyF), true);
+        c.key(Key::Code(KeyF), false);
+        assert_eq!(c.sample(false).side, -300.);
+        c.wheel(1.);
+        assert!(c.sample(false).held(JUMP));
+        assert!(!c.sample(false).held(JUMP));
+        c.key(Key::Code(Space), true);
+        c.wheel(1.);
+        assert_eq!(c.sample(true).up, 320.);
+        c.wheel(-1.);
+        assert!(c.sample(false).held(USE));
+        c.clear();
+        assert_eq!(c.sample(false), UserCmd::default());
+    }
+    #[test]
+    fn mouse_is_raw_and_render_look_does_not_consume_a_tick() {
+        let mut c = Controls::default();
+        c.motion((10., -40.));
+        c.motion((30., 0.));
+        let [pitch, yaw] = c.look();
+        assert!((pitch + 1.1).abs() < 0.00001);
+        assert_eq!(c.look(), [pitch, yaw]);
+        assert_eq!(c.sample(false), UserCmd::look(pitch, yaw));
+        c.motion((f64::NAN, -1e10));
+        assert_eq!(c.look(), [-89., yaw]);
+        c.aim(0., 172.);
+        c.motion((-800., 0.));
+        assert_eq!(c.look(), [0., -166.]);
+    }
+}

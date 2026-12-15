@@ -230,9 +230,15 @@ name = "carve-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arrayvec",
  "bytemuck",
  "carve-assets",
  "carve-bsp",
+ "carve-db",
+ "carve-net",
+ "carve-plugins",
+ "carve-server",
+ "carve-sim",
  "glam",
  "png",
  "pollster",
