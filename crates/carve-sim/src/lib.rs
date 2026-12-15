@@ -259,17 +259,17 @@ impl Style {
     ];
     pub fn label(self) -> &'static str {
         match self {
-            Self::Normal => "auto",
-            Self::Scroll => "scroll",
-            Self::Sideways => "sw",
-            Self::HalfSideways => "hsw",
-            Self::WOnly => "w-only",
-            Self::LowGravity => "low-grav",
+            Self::Normal => "Normal",
+            Self::Scroll => "Scroll",
+            Self::Sideways => "SW",
+            Self::HalfSideways => "HSW",
+            Self::WOnly => "W-Only",
+            Self::LowGravity => "Low-Grav",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
         match s {
-            "normal" => Some(Self::Normal),
+            "auto" => Some(Self::Normal),
             "wonly" | "w" => Some(Self::WOnly),
             "lg" | "lowgrav" => Some(Self::LowGravity),
             _ => Self::ALL

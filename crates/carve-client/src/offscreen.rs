@@ -95,7 +95,7 @@ pub fn run(o: &Options) -> Result<()> {
     for _ in 0..ticks {
         if o.drive && play.game.view.player.grounded() {
             running += 1;
-            if running == play.game.physics.rate.ticks(0.32) {
+            if running == play.game.physics.rate.ticks(o.jump_after).max(1) {
                 press(&mut play, carve_sim::buttons::JUMP);
             }
         }

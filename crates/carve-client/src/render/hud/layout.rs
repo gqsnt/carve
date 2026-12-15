@@ -43,24 +43,59 @@ impl Canvas<'_> {
         self.shape([x + 2., y - 2., 11., 4.], 1., 0., -0.8, PAPER);
     }
     fn heading(&mut self, g: &Game) {
+        use carve_sim::{Body as Hull, Mode, Physics};
         let s = g.view.hud;
         let course = if s.track == 0 {
             label!("MAIN")
         } else {
             label!("BONUS {}", s.track)
         };
-        let descriptor = if s.stages > 1 {
-            label!("{}   /   STAGE {} OF {}", course, s.stage.max(1), s.stages)
+        let (mode, accent, profile) = match g.mode() {
+            Mode::Surf => ("SURF", MINT, (g.physics == Physics::SURF).then_some("KSF")),
+            Mode::Bhop => ("BHOP", SAND, (g.physics == Physics::BHOP).then_some("SJ")),
+        };
+        let profile = if g.physics.body == Hull::Standard {
+            Some("SDK")
+        } else {
+            profile
+        };
+        let rate = if g.physics.rate == carve_sim::TickRate::Source {
+            "66.7"
+        } else {
+            g.physics.rate.label()
+        };
+        let descriptor = if s.single_stage {
+            label!("STAGE {} OF {}   /   {}", s.stage, s.stages, style(g))
+        } else if s.stages > 1 {
+            label!("{}   /   S{} OF {}", course, s.stage.max(1), s.stages)
         } else {
             label!("{}   /   {}", course, style(g))
         };
-        let bound = (self.size[0] * 0.5 - 220.).clamp(112., 342.);
-        let name = self.fit(Label, &g.arena.name, bound);
-        let width = (self.width(Label, name).max(self.width(Small, &descriptor)) + 68.).ceil();
-        self.plate([22., 22., width, 64.]);
-        self.mark(46., 54.);
+        let physics = label!("{mode} {rate}T");
+        let text_width = (self.size[0] * 0.5 - 235.).clamp(142., 352.);
+        let badge = profile.map_or(0., |p| self.width(Small, p) + 26.);
+        let name = self.fit(Label, &g.arena.name, text_width - badge);
+        let mode_width = self.width(Small, &physics);
+        let descriptor = self.fit(Small, &descriptor, text_width - mode_width - 20.);
+        let width = ((self.width(Label, name) + badge)
+            .max(mode_width + 20. + self.width(Small, descriptor))
+            + 68.)
+            .ceil();
+        self.plate([22., 22., width, 66.]);
+        self.mark(46., 55.);
         self.text(Label, name, 72., 43., PAPER);
-        self.text(Small, &descriptor, 72., 67., SUB);
+        if let Some(tag) = profile {
+            let x = 22. + width - badge;
+            self.rect(
+                [x - 3., 32., badge - 14., 21.],
+                5.,
+                [accent[0], accent[1], accent[2], 38],
+            );
+            self.center(Small, tag, x + badge * 0.5 - 10., 42.5, accent);
+        }
+        self.text(Small, &physics, 72., 68., accent);
+        self.rect([82. + mode_width, 62., 1., 12.], 0., LINE);
+        self.text(Small, descriptor, 92. + mode_width, 68., SUB);
     }
 
     fn clock(&mut self, g: &Game, ui: &Interface) {
@@ -83,6 +118,15 @@ impl Canvas<'_> {
                 Phase::Invalid => ("INVALID", RED),
             }
         };
+        // A finish replaces the live clock. Keep it visible until restart
+        // without repeating the final time in a second split panel.
+        if self.size[1] >= 425.
+            && let Some(c) = s.comparison
+            && c.gate == Gate::Finish
+        {
+            self.comparison(c, s.elapsed_ns);
+            return;
+        }
         let time = label!("{}", DurationText(s.elapsed_ns));
         let mid = self.size[0] * 0.5;
         let w = (self.width(Time, &time) + self.width(Small, phase) + 72.).round();
@@ -93,17 +137,10 @@ impl Canvas<'_> {
         self.rect([x + self.width(Small, phase) + 44., 36., 1., 22.], 0., LINE);
         self.right(Time, &time, x + w - 16., 47., PAPER);
         if let Some(c) = s.comparison
-            && (c.gate == Gate::Finish || !ui.split_time.is_zero())
+            && !ui.split_time.is_zero()
             && self.size[1] >= 425.
         {
-            self.comparison(
-                c,
-                if c.gate == Gate::Finish {
-                    s.elapsed_ns
-                } else {
-                    s.split_ns
-                },
-            );
+            self.comparison(c, s.split_ns);
         }
     }
 
@@ -113,31 +150,38 @@ impl Canvas<'_> {
             Gate::Stage(n) => label!("S{n}"),
             Gate::Finish => label!("FINISH"),
         };
+        let finish = c.gate == Gate::Finish;
         let x = self.size[0] * 0.5;
-        let y = 81.;
+        let y = if finish { 22. } else { 81. };
+        let header = if finish { 50. } else { 39. };
         let rows = [("PR", c.personal), ("WR", c.world)];
         let n = rows.iter().filter(|(_, r)| r.is_some()).count();
-        let h = if n == 0 { 35. } else { 45. + 24. * n as f32 };
-        self.plate([x - 145., y, 290., h]);
-        self.text(Small, &title, x - 129., y + 18., MINT);
-        self.right(
-            Body,
-            &label!("{}", DurationText(elapsed)),
-            x + 12.,
-            y + 18.,
-            PAPER,
-        );
-        self.right(
-            Body,
-            &label!("{:.0} u/s", c.speed as f64 / 100.),
-            x + 129.,
-            y + 18.,
-            PAPER,
-        );
+        let h = if n == 0 {
+            header
+        } else {
+            header + 11. + 25. * n as f32
+        };
+        let time = label!("{}", DurationText(elapsed));
+        let speed = label!("{:.0} u/s", c.speed as f64 / 100.);
+        let font = if finish && self.width(Time, &time) <= 132. {
+            Time
+        } else {
+            Label
+        };
+        let width =
+            (self.width(Small, &title) + self.width(font, &time) + self.width(Body, &speed) + 76.)
+                .max(306.);
+        let left = x - width * 0.5 + 17.;
+        let right = x + width * 0.5 - 17.;
+        let mid = x + 31.;
+        self.plate([x - width * 0.5, y, width, h]);
+        self.text(Small, &title, left, y + header * 0.5, MINT);
+        self.right(font, &time, mid, y + header * 0.5, PAPER);
+        self.right(Body, &speed, right, y + header * 0.5, PAPER);
         if n == 0 {
             return;
         }
-        self.rect([x - 130., y + 34., 260., 1.], 0., LINE);
+        self.rect([left, y + header, width - 34., 1.], 0., LINE);
         let color = |a: i32, higher: bool| {
             if a == 0 {
                 SUB
@@ -147,19 +191,19 @@ impl Canvas<'_> {
                 RED
             }
         };
-        let mut baseline = y + 51.;
+        let mut baseline = y + header + 18.;
         for (name, row) in rows {
             let Some(d) = row else { continue };
-            self.text(Small, name, x - 129., baseline, SUB);
-            let time = label!("{:+.3}", f64::from(d.millis) * 0.001);
-            self.right(Mono, &time, x + 12., baseline, color(d.millis, false));
+            self.text(Small, name, left, baseline, SUB);
+            let time = label!("{:+.3} s", f64::from(d.millis) * 0.001);
+            self.right(Mono, &time, mid, baseline, color(d.millis, false));
             if let Some(v) = d.speed {
                 let speed = label!("{:+.1} u/s", f64::from(v) * 0.01);
-                self.right(Mono, &speed, x + 129., baseline, color(v, true));
+                self.right(Mono, &speed, right, baseline, color(v, true));
             } else {
-                self.right(Body, "—", x + 129., baseline, SUB);
+                self.right(Body, "—", right, baseline, SUB);
             }
-            baseline += 24.;
+            baseline += 25.;
         }
     }
 
@@ -237,9 +281,14 @@ impl Canvas<'_> {
         }
         let sync = label!("{:.1}%", f32::from(s.sync) / 100.);
         self.text(Small, "SYNC", x + 74., y - 13., SUB);
-        self.text(Small, "JUMPS", x + 74., y + 13., SUB);
+        let (metric, count) = if g.mode() == carve_sim::Mode::Surf {
+            ("STRAFES", s.strafes)
+        } else {
+            ("JUMPS", s.jumps)
+        };
+        self.text(Small, metric, x + 74., y + 13., SUB);
         self.right(Body, &sync, x + 169., y - 13., PAPER);
-        self.right(Body, &label!("{}", s.jumps), x + 169., y + 13., PAPER);
+        self.right(Body, &label!("{}", count), x + 169., y + 13., PAPER);
         if s.saved > 0 {
             let info = label!("SAVE   {} / {}", s.selection, s.saved);
             let w = self.width(Small, &info) + 28.;
@@ -413,12 +462,12 @@ impl Canvas<'_> {
 fn style(g: &Game) -> &'static str {
     use carve_sim::Style::*;
     match g.view.player.style {
-        Normal if g.physics.autobhop => "AUTO",
-        Normal | Scroll => "SCROLL",
-        Sideways => "SIDEWAYS",
-        HalfSideways => "HALF SIDEWAYS",
-        WOnly => "W ONLY",
-        LowGravity => "LOW GRAVITY",
+        Normal => "NORMAL",
+        Scroll => "SCROLL",
+        Sideways => "SW",
+        HalfSideways => "HSW",
+        WOnly => "W-ONLY",
+        LowGravity => "LOW-GRAV",
     }
 }
 

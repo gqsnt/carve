@@ -59,7 +59,8 @@ pub const USAGE: &str = "carve-client [map.bsp] [options]   (no map opens the ma
   --settle SECONDS   advance the local simulation before capture, default 0.75
   --panel NAME       play, chat, menu, console, home, maps, favorites, connect, settings or binds
   --benchmark N      time N offscreen frames after a warmup
-  --drive            hold forward and jump during an offscreen run";
+  --drive            hold forward and jump during an offscreen run
+  --jump-after SEC   jump after this much ground time in --drive, default 0.32";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
@@ -117,6 +118,7 @@ pub struct Options {
     pub panel: Panel,
     pub benchmark: usize,
     pub drive: bool,
+    pub jump_after: f32,
 }
 
 fn install(path: &Path) -> Option<PathBuf> {
@@ -234,6 +236,7 @@ impl Options {
             page: Page::Home,
             benchmark: 0,
             drive: false,
+            jump_after: 0.32,
             profile,
         };
         let o = &mut options;
@@ -312,6 +315,14 @@ impl Options {
                         }
                         "--render" => o.render = Some(value.into()),
                         "--settle" => o.settle = text()?.parse()?,
+                        "--jump-after" => {
+                            o.drive = true;
+                            o.jump_after = text()?.parse()?;
+                            ensure!(
+                                (0. ..=120.).contains(&o.jump_after),
+                                "jump delay outside range"
+                            );
+                        }
                         "--benchmark" => {
                             o.benchmark = text()?.parse()?;
                             ensure!((1..=1_000_000).contains(&o.benchmark), "frame count");

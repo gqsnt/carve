@@ -141,6 +141,10 @@ fn leaders(s: &mut Services<'_>, r: &mut Runner, args: &str) -> Result<()> {
 
 pub(super) struct PersonalBests;
 
+fn plural(count: u32) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Time(pub u64);
 
@@ -195,11 +199,13 @@ impl Plugin for PersonalBests {
                         format!(" S{stage}")
                     };
                     r.notice(format_args!(
-                        "{title}{context}  {}  •  {}  •  {} jumps  {} strafes  {}.{:02}% sync",
+                        "{title}{context}  {}  •  {}  •  {} jump{}  {} strafe{}  {}.{:02}% sync",
                         Time(run.elapsed_ns),
                         record.name,
                         run.jumps,
+                        plural(run.jumps),
                         run.strafes,
+                        plural(run.strafes),
                         run.sync / 100,
                         run.sync % 100
                     ));
@@ -270,18 +276,21 @@ impl Plugin for PersonalBests {
                     s.announce(
                         Some(r.id),
                         format_args!(
-                            "{status}  •  {}  {}  •  {course} / {}  •  {} jumps",
+                            "{status}  •  {}  {}  •  {course} / {}  •  {} jump{}",
                             r.name,
                             Time(run.elapsed_ns),
                             run.board.style.label(),
-                            run.jumps
+                            run.jumps,
+                            plural(run.jumps)
                         ),
                     );
                     r.notice(format_args!(
-                        "{status}  •  {}  •  {} jumps  {} strafes  {}.{:02}% sync",
+                        "{status}  •  {}  •  {} jump{}  {} strafe{}  {}.{:02}% sync",
                         Time(run.elapsed_ns),
                         run.jumps,
+                        plural(run.jumps),
                         run.strafes,
+                        plural(run.strafes),
                         run.sync / 100,
                         run.sync % 100
                     ));
