@@ -12,12 +12,15 @@ pub struct StaticProp {
     pub position: Vec3,
     pub angles: Vec3,
     pub solid: u8,
+    pub first_leaf: u16,
+    pub leaf_count: u16,
     pub skin: i32,
 }
 
 #[derive(Default, Debug)]
 pub struct StaticProps {
     pub names: Vec<Box<str>>,
+    pub leaves: Vec<u16>,
     pub props: Vec<StaticProp>,
 }
 
@@ -103,6 +106,8 @@ impl StaticProps {
                 angles: r.vec3(12),
                 model: r.u16(24),
                 solid: r.0[30],
+                first_leaf: r.u16(26),
+                leaf_count: r.u16(28),
                 skin: r.i32(32),
             };
             let last = usize::from(r.u16(26)) + usize::from(r.u16(28));
@@ -117,7 +122,17 @@ impl StaticProps {
             );
             props.push(prop);
         }
-        Ok(Self { names, props })
+        let leaves = leaves
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_le_bytes(*b))
+            .collect();
+        Ok(Self {
+            names,
+            props,
+            leaves,
+        })
     }
 }
 

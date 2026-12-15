@@ -13,3 +13,6 @@ pub use geometry::{Bounds, DispVertex, Displacement, Face, Geometry, Model, rota
 pub mod collision;
 mod props;
 pub use props::{StaticProp, StaticProps};
+pub mod surface;
+mod visibility;
+pub use visibility::{Leaf, Visibility};
