@@ -52,7 +52,7 @@ fn inspect(path: &Path, game: Option<&Path>) -> Result<()> {
         ensure!(s.plan.indices.iter().all(|&i| s.valid_vertex(i)));
     }
     println!(
-        "{name},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{draws},{:.2}",
+        "{name},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{draws},{:.2}",
         c.faces,
         c.displacements,
         c.sky_faces,
@@ -64,6 +64,7 @@ fn inspect(path: &Path, game: Option<&Path>) -> Result<()> {
         s.atlas.height,
         a.materials,
         a.vmt,
+        a.repaired,
         a.textures,
         a.bytes,
         a.missing,
@@ -84,7 +85,7 @@ fn main() -> Result<()> {
     let game = game.as_deref().map(Path::new);
     let names = args.collect::<Vec<_>>();
     println!(
-        "map,faces,disp,sky,hidden,vertices,triangles,charts,width,height,materials,vmt,textures,bytes,missing,errors,fallbacks,groups,spawn_draws,ms"
+        "map,faces,disp,sky,hidden,vertices,triangles,charts,width,height,materials,vmt,repaired,textures,bytes,missing,errors,fallbacks,groups,spawn_draws,ms"
     );
     if dir.is_file() {
         return inspect(dir, game);

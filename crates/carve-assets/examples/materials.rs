@@ -16,10 +16,12 @@ fn main() -> Result<()> {
         .collect::<BTreeSet<_>>();
     let (mut failed, mut resolved, mut missing, mut no_base) = (0, 0, 0, 0);
     let mut implicit = 0;
+    let mut repaired = 0;
     for name in &names {
         match all.material(name) {
             Ok(Some(m)) => {
                 implicit += usize::from(m.implicit_close);
+                repaired += usize::from(m.repaired);
                 if let Some(texture) = m.base {
                     if all.contains(&texture) {
                         resolved += 1;
@@ -41,7 +43,7 @@ fn main() -> Result<()> {
         }
     }
     println!(
-        "VMT {} / {} parsed  {resolved} base textures  {missing} missing  {no_base} without base  {implicit} implicit close  {failed} errors",
+        "VMT {} / {} parsed  {resolved} base textures  {missing} missing  {no_base} without base  {implicit} implicit close  {repaired} repaired  {failed} errors",
         names.len() - failed,
         names.len()
     );

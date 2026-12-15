@@ -74,6 +74,7 @@ pub struct Surface {
 pub struct Stats {
     pub materials: usize,
     pub vmt: usize,
+    pub repaired: usize,
     pub unknown: usize,
     pub textures: usize,
     pub missing: usize,
@@ -215,6 +216,7 @@ impl Library {
             match assets.material(name) {
                 Ok(Some(m)) => {
                     self.stats.vmt += 1;
+                    self.stats.repaired += usize::from(m.implicit_close || m.repaired);
                     mat = m;
                 }
                 Ok(None) => {

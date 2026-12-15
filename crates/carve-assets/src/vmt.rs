@@ -10,6 +10,7 @@ type Fields = BTreeMap<String, String>;
 struct Tokens<'a> {
     s: &'a str,
     left: usize,
+    repaired: bool,
 }
 impl<'a> Tokens<'a> {
     fn next(&mut self) -> Result<Option<&'a str>> {
@@ -48,7 +49,17 @@ impl<'a> Tokens<'a> {
                     .find(|c: char| c.is_ascii_whitespace() || matches!(c, '{' | '}' | '"'))
                     .unwrap_or(self.s.len());
                 ensure!(len > 0, "invalid material token");
-                let (v, rest) = self.s.split_at(len);
+                let (v, mut rest) = self.s.split_at(len);
+                // Old exports occasionally leave the trailing quote on a
+                // bare token. Only accept one at an unambiguous line end.
+                if let Some(after) = rest.strip_prefix('"')
+                    && after
+                        .trim_start_matches([' ', '\t'])
+                        .starts_with(['\r', '\n'])
+                {
+                    rest = after;
+                    self.repaired = true;
+                }
                 self.s = rest;
                 v
             }
@@ -64,6 +75,7 @@ impl<'a> Tokens<'a> {
 #[derive(Default, Debug)]
 struct Definition {
     implicit_close: bool,
+    repaired: bool,
     shader: String,
     fields: Fields,
     insert: Fields,
@@ -97,11 +109,21 @@ fn block(tokens: &mut Tokens<'_>, d: &mut Definition, group: Group, depth: u8) -
         if key.starts_with('[') && key.ends_with(']') {
             continue;
         }
-        let key = key.to_ascii_lowercase();
-        let value = tokens.value()?;
+        let lowered = key.trim().to_ascii_lowercase();
+        // Keep a quoted boolean pair together. Other incomplete values
+        // remain errors, including unclosed strings and patch includes.
+        let (key, value) = if let Some((field, v @ ("0" | "1"))) = lowered.split_once(' ')
+            && field.starts_with('$')
+        {
+            tokens.repaired = true;
+            (field, v)
+        } else {
+            (lowered.as_str(), tokens.value()?)
+        };
+
         if value == "{" {
             let nested = if matches!(group, Group::Root) {
-                match key.as_str() {
+                match key {
                     "insert" => Group::Insert,
                     "replace" => Group::Replace,
                     ">=dx90" | "dx90" | "dx9" | "dx9_0" | "lightmappedgeneric_dx9" => Group::Root,
@@ -121,7 +143,7 @@ fn block(tokens: &mut Tokens<'_>, d: &mut Definition, group: Group, depth: u8) -
             Group::Skip => continue,
         };
         if key.starts_with(['$', '%']) || key == "include" {
-            target.insert(key, value.trim().to_owned());
+            target.insert(key.to_owned(), value.trim().to_owned());
         }
     }
 }
@@ -132,6 +154,7 @@ fn parse(data: &[u8]) -> Result<Definition> {
     let mut tokens = Tokens {
         s: &text,
         left: 16384,
+        repaired: false,
     };
     let shader = tokens.value()?.trim().to_ascii_lowercase();
     ensure!(
@@ -143,11 +166,14 @@ fn parse(data: &[u8]) -> Result<Definition> {
         ..Definition::default()
     };
     block(&mut tokens, &mut d, Group::Root, 0)?;
+    d.repaired = tokens.repaired;
     Ok(d)
 }
 
 fn path(raw: &str, ext: &str) -> Option<String> {
-    let s = normalize(raw)?;
+    // Hammer can emit a leading separator relative to materials/.
+    // Never pass that directly to archive lookups or filesystem APIs.
+    let s = normalize(raw.strip_prefix(['/', '\\']).unwrap_or(raw))?;
     let v = s.strip_prefix("materials/").unwrap_or(&s);
     let name = v.strip_suffix(ext).unwrap_or(v);
     if name.is_empty() || name.starts_with(['$', '%']) || name.starts_with("_rt_") {
@@ -194,6 +220,7 @@ fn resolve(
             parent.fields.entry(k).or_insert(v);
         }
         parent.implicit_close |= d.implicit_close;
+        parent.repaired |= d.repaired;
         parent.fields.extend(d.replace);
         parent.fields.extend(d.fields);
         return Ok(Some(parent));
@@ -279,6 +306,7 @@ fn color(v: &str) -> Option<[f32; 3]> {
 #[derive(Debug, Clone)]
 pub struct Material {
     pub implicit_close: bool,
+    pub repaired: bool,
     pub shader: Shader,
     pub base: Option<String>,
     pub second: Option<String>,
@@ -339,6 +367,7 @@ impl Material {
         Self {
             shader,
             implicit_close: d.implicit_close,
+            repaired: d.repaired,
             base: get("$basetexture")
                 .or_else(|| get("$hdrbasetexture"))
                 .and_then(texture_path),
@@ -415,6 +444,29 @@ mod tests {
         assert_eq!(m.tint, [1., 0., 0., 0.5]);
         assert_eq!(m.alpha, Alpha::Blend);
         assert_eq!(m.base.as_deref(), Some("materials/brick/red.vtf"));
+        Ok(())
+    }
+    #[test]
+    fn root_relative_is_archive_local_and_repairs_are_narrow() -> Result<()> {
+        assert_eq!(
+            material_path("/tile").as_deref(),
+            Some("materials/tile.vmt")
+        );
+        for bad in ["//share/path", "/../file", "/a/../../b", "/D:/test", "/"] {
+            assert!(material_path(bad).is_none());
+        }
+        let d = parse(
+            br#"lit { "$basetexture" test/brush"
+            "$opaque 1"
+            "$model "1"
+        }"#,
+        )?;
+        assert!(d.repaired);
+        assert_eq!(d.fields["$opaque"], "1");
+        assert_eq!(d.fields["$model"], "1");
+        assert_eq!(d.fields["$basetexture"], "test/brush");
+        assert!(parse(br#"lit { "$basetexture" "no close }"#).is_err());
+        assert!(parse(br#"lit { "$bad value" }"#).is_err());
         Ok(())
     }
     #[test]
