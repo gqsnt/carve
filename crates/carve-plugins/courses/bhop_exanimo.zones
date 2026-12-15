@@ -1,0 +1,4 @@
+# Green corner marks at the level1 destination beyond the lobby.
+# Finish between the red corner marks just before the return pipe.
+0 start 0 10624 14848 64 10944 15360 224 350 10720 15104 96 0 0
+0 end   0 -11408 9928 -16032 -10896 10176 -15872 0

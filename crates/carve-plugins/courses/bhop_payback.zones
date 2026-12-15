@@ -1,0 +1,4 @@
+# Begin at start beyond the drop. Finish on the green platform
+# after the last descent and the twin stairs in s9.
+0 start 0 -512 -128 56 -192 64 224 350 -352 -32 72 0 90
+0 end   0 -7184 4608 -1952 -6528 5072 -1792 0

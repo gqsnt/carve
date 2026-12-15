@@ -1,0 +1,6 @@
+# First green pad to the red room beyond the last diamond-patterned
+# catwalk. Bonus ends at the red rim of the last pink block.
+0 start 0 -2688 -192 88 -2368 0 256 350 -2528 -74 104 0 270
+0 end   0 4778 -3040 -2560 5792 -2144 -2368 0
+1 start 0 -1104 9290 -4952 -656 9482 -4790 350 -880 9386 -4942 0 90
+1 end   0 -2928 10538 -4694 -2672 10858 -4534 0

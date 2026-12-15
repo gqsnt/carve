@@ -1,0 +1,6 @@
+# The opening pad and the white platform at the far end of lane 16.
+# The separate bonus runs west, then turns north through the blue notch.
+0 start 0 -592  944 136 976 1456 304 350 192 1200 152 0 270
+0 end   0 -976 1872 160 0 2384 384 0
+1 start 0 -2192 1728 424 -1776 2512 592 350 -1984 2112 440 0 180
+1 end   0 -6128 5264 432 -5344 5680 624 0

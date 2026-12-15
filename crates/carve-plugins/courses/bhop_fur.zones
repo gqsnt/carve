@@ -1,0 +1,6 @@
+# Main returns above stage 31 to the west exit. The separate bonus
+# crosses the long east lane. Each feeds a different TelehopEnd portal.
+0 start 0 -15296 13760 504 -14528 15296 672 350 -14912 14528 528 0 0
+0 end   0 -3456 -1408 1152 -3392 -1152 1472 0
+1 start 0 4096 1024 504 4864 2560 672 350 4480 1792 528 0 0
+1 end   0 11984 1568 512 12048 2016 864 0

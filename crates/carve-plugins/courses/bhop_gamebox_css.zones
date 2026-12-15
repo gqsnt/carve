@@ -1,0 +1,4 @@
+# North out of the brick yard. Enter the red barrel at the end
+# of the last corridor to take the return to baza_start.
+0 start 0 -1100 -1158 64 -20 228 214 350 -307 -370 80 0 90
+0 end   0 -1315 -62 72 -1235 16 186 0

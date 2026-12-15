@@ -1,0 +1,4 @@
+# Take the BH entrance rather than the separate long jump course.
+# End beneath the GG sign, where the shaft returns to the lobby.
+0 start 0 -620 -232 0 -128 232 164 350 -560 -48 12 0 0
+0 end   0 -1792 -14416 -976 -1280 -14240 -720 0

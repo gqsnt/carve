@@ -1,0 +1,4 @@
+# The pair of marked rectangles. finish and finish1 are intermediate
+# challenges. The four red corners are in the finish5 room.
+0 start 0 -560 -2928 -192 -304 -2672 -32 350 -432 -2800 -184 0 90
+0 end   0 -4080 -10832 -104 -3536 -10256 56 0

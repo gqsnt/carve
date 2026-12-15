@@ -1,0 +1,4 @@
+# Start at the southbound g3_1 lane. Final slab at the west end
+# of the second lane before the portal to the separate jump room.
+0 start 0 0 736 24 768 992 192 350 384 912 48 0 270
+0 end   0 -7168 -1024 32 -6784 0 192 0

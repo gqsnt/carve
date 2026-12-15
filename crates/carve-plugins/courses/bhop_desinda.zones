@@ -1,0 +1,4 @@
+# Down the steps from spawn at level1. Finish on the steel deck
+# across the final jump, before the double doors back to level1.
+0 start 0 -240 -1760 80 224 -1552 320 350 0 -1662 92 0 90
+0 end   0 3824 9216 6336 4960 11264 6640 0

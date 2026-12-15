@@ -1,0 +1,3 @@
+# First pad to the smiley platform after the last pit (return 23).
+0 start 0 -512 -512 -8 256   512 160 350 -112 0 16 0 0
+0 end   0 -4976 3200 -8 -3952 3856 160 0
