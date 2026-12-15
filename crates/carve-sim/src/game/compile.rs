@@ -100,6 +100,7 @@ fn marker(e: Entity<'_>, models: &[Model], index: &Index<'_>) -> Option<Marker> 
         kind,
         pose: at,
         bounds: b,
+        speed_limit: e.number("speed_limit", 0.).clamp(0., 1e6),
         track: number("track_number"),
         number: number("zone_number"),
     })

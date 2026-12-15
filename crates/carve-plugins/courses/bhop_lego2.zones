@@ -1,0 +1,7 @@
+# Local course, directory a5caf7be. Start slab at s_1, finish at the
+# end-sound threshold. Bonus runs from b_1 to the return portals.
+# track kind id min.xyz max.xyz speed_limit [spawn.xyz pitch yaw]
+0 start 0 3808 -10176 56 3952 -9760 224 350 3920 -9936 160 0 180
+0 end   0 3360 -8512 -192 3952 -8464 576 0
+1 start 0 2944 -9136 -2424 3168 -8840 -2224 350 3039 -9001 -2320 0 90
+1 end   0 16 -5792 -1816 240 -5744 -1672 0

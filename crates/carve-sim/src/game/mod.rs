@@ -55,6 +55,7 @@ pub struct Marker {
     pub kind: MarkerKind,
     pub pose: Pose,
     pub bounds: Bounds,
+    pub speed_limit: f32,
     pub track: u16,
     pub number: u16,
 }
@@ -236,6 +237,8 @@ impl MapState {
 pub struct Step {
     pub movement: MoveResult,
     pub teleported: bool,
+    /// End of the physical sweep, before the first instantaneous map move.
+    pub before_teleport: Option<Vec3>,
     pub reset_view: bool,
     pub died: bool,
     pub block_reset: bool,

@@ -228,6 +228,7 @@ impl<'a> Tick<'a> {
                 Op::Impulse(v) => self.io.impulse = v,
                 Op::Gravity(g) => self.p.gravity = g,
                 Op::Move(v) => {
+                    self.out.before_teleport.get_or_insert(self.p.position);
                     self.p.position = v;
                     self.p.ground = None;
                     self.out.teleported = true;
@@ -278,6 +279,7 @@ impl<'a> Tick<'a> {
             .landmark
             .map_or(Vec3::ZERO, |origin| self.p.position - origin);
         self.p.ground = None;
+        self.out.before_teleport.get_or_insert(self.p.position);
         self.p.position = t.position + relative;
         if portal.landmark.is_none() && !portal.preserve_angles {
             self.p.pitch = t.pitch;

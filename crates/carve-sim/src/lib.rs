@@ -2,7 +2,7 @@
 pub mod game;
 mod movement;
 
-pub use carve_bsp::{Bounds, Vec3};
+pub use carve_bsp::{Bounds, Vec3, collision::PLAYER_SOLID};
 pub use movement::{MoveResult, TraceWorld, clip_velocity, move_player};
 use std::time::Duration;
 
