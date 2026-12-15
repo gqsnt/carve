@@ -25,3 +25,5 @@ carve-assets = { path = "crates/carve-assets" }
 carve-sim = { path = "crates/carve-sim" }
 arrayvec = "0.7"
 crc32fast = "1"
+carve-db = { path = "crates/carve-db" }
+carve-plugins = { path = "crates/carve-plugins" }
