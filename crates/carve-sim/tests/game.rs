@@ -843,3 +843,87 @@ fn a_horizontal_brush_pushes_a_standing_player_off_the_swept_path() -> Result<()
     assert!((h.end.x - (16. - EPSILON)).abs() < 0.00001);
     Ok(())
 }
+
+#[test]
+fn conveyor_refreshes_support_then_hands_off_momentum_once_even_after_rewind() -> Result<()> {
+    let map = test_map(
+        r#"
+        { "classname" "worldspawn" }
+        { "classname" "func_conveyor" "speed" "400" "movedir" "0 0 0" }
+    "#,
+        &[(1, SOLID, slab(-16., 0.))],
+    )?;
+    assert_eq!(map.stats.conveyors, 1);
+    for rate in TickRate::ALL {
+        let cfg = Physics {
+            rate,
+            ..Physics::SURF
+        };
+        let mut io = MapState::default();
+        let mut p = Player {
+            ground: Some(1),
+            ..runner()
+        };
+        let mut x = 0.;
+        let info = allocation_counter::measure(|| {
+            for _ in 0..64 {
+                x += 400. * rate.dt();
+                map.step(&cfg, &mut p, &mut io, UserCmd::default());
+                assert_eq!(p.position.x, x);
+                assert_eq!(p.velocity.x, 0.);
+                if !p.grounded() {
+                    break;
+                }
+                assert_eq!(p.ground, Some(1));
+            }
+        });
+        assert_eq!(info.count_total, 0);
+        assert!(x >= 116. && !p.grounded());
+        let mut blob = vec![];
+        io.write_checkpoint(&mut blob)?;
+        let mut corrected = map
+            .read_checkpoint(&mut blob.as_slice())
+            .ok_or_else(|| anyhow::anyhow!("belt impulse missing"))?;
+        let mut other = p;
+        for _ in 0..64 {
+            let input = UserCmd::default();
+            let a = map.step(&cfg, &mut p, &mut io, input);
+            let b = map.step(&cfg, &mut other, &mut corrected, input);
+            assert_eq!(a, b);
+            assert_eq!(io, corrected);
+            assert_eq!(p, other);
+            assert_eq!(p.velocity.x, 400. * (1. + 0.5 * rate.dt()));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn conveyors_accept_an_active_push_and_respect_visual_and_default_speeds() -> Result<()> {
+    for (flags, speed) in [(0, 100.), (1, 0.)] {
+        let map = test_map(
+            &format!(
+                r#"
+            {{ "classname" "worldspawn" }}
+            {{ "classname" "func_conveyor" "speed" "0" "movedir" "0 90 0" "spawnflags" "{flags}" }}
+            {{ "classname" "trigger_push" "speed" "50" "pushdir" "0 0 0" "spawnflags" "1" }}
+        "#
+            ),
+            &[(1, SOLID, slab(-16., 0.)), (2, TRIGGER, slab(4., 12.))],
+        )?;
+        let mut p = Player {
+            ground: Some(1),
+            ..runner()
+        };
+        let mut io = MapState::default();
+        for n in 1..=12 {
+            map.step(&Physics::BHOP, &mut p, &mut io, UserCmd::default());
+            assert_eq!(p.ground, Some(1));
+            assert_eq!(p.base_velocity, Vec3::X * 50.);
+            assert!((p.position.x - (n - 1) as f32 * 0.5).abs() < 0.0001);
+            assert!((p.position.y - n as f32 * speed * 0.01).abs() < 0.0001);
+            assert_eq!(p.velocity, Vec3::ZERO);
+        }
+    }
+    Ok(())
+}

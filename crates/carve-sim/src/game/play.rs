@@ -218,10 +218,19 @@ impl<'a> Tick<'a> {
         let now = self.io.clock;
         self.io.cooldowns.retain(|&mut (_, when)| !due(now, when));
         self.dispatch();
-        if self.p.mode != MoveMode::Noclip {
-            self.p.velocity += self.io.impulse * (1. + 0.5 * self.cfg.rate.dt());
-        } else {
+        // CPlayerMove::CheckMovingGround refreshes a conveyor's base
+        // velocity every supported tick, adding any active trigger push.
+        // On leaving it, the unrefreshed base becomes momentum once.
+        if self.p.mode == MoveMode::Noclip {
             self.p.base_velocity = Vec3::ZERO;
+        } else if self.map.stats.conveyors != 0
+            && let Some(support) = self.p.ground
+            && let Some(node) = self.map.nodes.get(usize::from(self.map.node_id(support)))
+            && let Kind::Conveyor(belt) = node.kind
+        {
+            self.p.base_velocity += belt;
+        } else {
+            self.p.velocity += self.io.impulse * (1. + 0.5 * self.cfg.rate.dt());
         }
         self.io.impulse = Vec3::ZERO;
     }

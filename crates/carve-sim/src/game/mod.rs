@@ -167,6 +167,7 @@ pub struct MapStats {
     pub movement_zones: usize,
     pub fragile_panes: usize,
     pub linear_movers: usize,
+    pub conveyors: usize,
     pub filters: usize,
     pub unsupported_triggers: usize,
 }
@@ -238,6 +239,7 @@ enum Kind {
     Button(f32),
     Block(Id),
     Linear(Id),
+    Conveyor(Vec3),
     Solid,
     Relay,
     Other,

@@ -110,6 +110,7 @@ fn inspect(path: &Path, t: &mut Totals) -> Result<()> {
         speed_limits,
         fragile_panes,
         linear_movers,
+        conveyors,
         speed_modifiers,
         movement_zones,
         filters,
@@ -124,7 +125,7 @@ fn inspect(path: &Path, t: &mut Totals) -> Result<()> {
     t.clear += clear;
     t.blocked += count - clear;
     println!(
-        "{name},v{},{},{},{},{},{},{clear},{count},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+        "{name},v{},{},{},{},{},{},{clear},{count},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
         header.version,
         u8::from(header.compressed()),
         bsp.stats().bytes,
@@ -155,7 +156,8 @@ fn inspect(path: &Path, t: &mut Totals) -> Result<()> {
         stats.fragile_panes,
         stats.speed_modifiers,
         stats.movement_zones,
-        stats.linear_movers
+        stats.linear_movers,
+        stats.conveyors
     );
     Ok(())
 }
@@ -174,7 +176,7 @@ pub fn sweep(dir: &Path) -> Result<()> {
     let mut t = Totals::default();
     let mut failed = 0;
     println!(
-        "map,version,compressed,read_bytes,solids,grids,triangles,clear,spawns_both,entities,triggers,teleports,pushes,filters,blocks,unlinked,outputs,actions,delayed,malformed,unsupported,unresolved,missing_dest,missing_landmark,missing_filter,unsupported_triggers,broken_pak,asset_reads,autohop_zones,speed_limits,fragile_panes,speed_modifiers,movement_zones,linear_movers"
+        "map,version,compressed,read_bytes,solids,grids,triangles,clear,spawns_both,entities,triggers,teleports,pushes,filters,blocks,unlinked,outputs,actions,delayed,malformed,unsupported,unresolved,missing_dest,missing_landmark,missing_filter,unsupported_triggers,broken_pak,asset_reads,autohop_zones,speed_limits,fragile_panes,speed_modifiers,movement_zones,linear_movers,conveyors"
     );
     for path in &files {
         if let Err(e) = inspect(path, &mut t) {

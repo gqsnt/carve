@@ -315,6 +315,7 @@ fn model_contents(e: Entity<'_>, raw: u32) -> u32 {
         "func_illusionary" | "func_detail" | "func_areaportal" | "func_occluder" => 0,
         "func_brush" | "func_reflective_glass" if e.int("Solidity", 0) == 1 => 0,
         "func_door" | "func_door_rotating" if e.flags() & 12 != 0 => 0,
+        "func_conveyor" if e.flags() & 2 != 0 => 0,
         "func_movelinear" if e.flags() & 8 != 0 => 0,
         "func_rotating" if e.flags() & 64 != 0 => 0,
         "func_water_analog" => WATER & 0x20,
@@ -329,6 +330,7 @@ fn model_contents(e: Entity<'_>, raw: u32) -> u32 {
         | "func_rot_button"
         | "func_breakable"
         | "func_movelinear"
+        | "func_conveyor"
         | "func_rotating"
         | "func_tracktrain"
         | "func_train" => {

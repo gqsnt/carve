@@ -195,6 +195,7 @@ pub(super) fn compile(level: Level) -> Result<Map> {
                 "func_button"
                     | "func_door"
                     | "func_movelinear"
+                    | "func_conveyor"
                     | "func_brush"
                     | "func_reflective_glass"
                     | "func_wall_toggle"
@@ -280,6 +281,12 @@ pub(super) fn compile(level: Level) -> Result<Map> {
             wait.clamp(-1., 86400.)
         };
         node.kind = match e.class() {
+            "func_conveyor" if e.flags() & 3 == 0 => {
+                map.stats.conveyors += 1;
+                let speed = e.number("speed", 100.).clamp(-100000., 100000.);
+                let dir = rotation(e.vector("movedir").unwrap_or_default()).x_axis;
+                Kind::Conveyor(dir * if speed == 0. { 100. } else { speed })
+            }
             "trigger_teleport_relative" => {
                 // CTriggerTeleportRelative::Touch uses WorldSpaceCenter
                 // of the trigger, regardless of where the runner hit it.

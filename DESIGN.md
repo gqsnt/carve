@@ -207,3 +207,9 @@ Brush faces on a moving platform use the same GPU transform table as prop instan
 ## Movement counters
 
 A bhop run carries the jump that actually leaves the start platform, including any air strafes on the way out. Landing inside the start clears that provisional count. The sub-tick clock and the first recorded frame still begin on the gate crossing. SSJ retains its own consecutive-jump count. Free play, invalid runs and practice continue to show live movement stats until a reset. Noclip and spectators do not contribute. The practice counts never enter a timed board.
+
+## Conveyor support
+
+A supporting `func_conveyor` supplies base velocity each command. Combine it with a concurrent trigger push while supported. When that base is no longer refreshed, the existing movement checkpoint carries the one-shot handoff to ordinary velocity. The belt remains a stationary brush. Collision respects visual-only and non-solid flags. See Valve's [conveyor implementation](https://github.com/ValveSoftware/source-sdk-2013/blob/master/src/game/server/bmodels.cpp#L243-L346) and [moving ground check](https://github.com/ValveSoftware/source-sdk-2013/blob/master/src/game/server/player_command.cpp#L84-L112).
+
+This covers fixed speeds and directions in the local maps. Runtime conveyor speed inputs and scrolling materials remain separate work. CRV10 rejects predictions compiled with the earlier support rule. Timed boards on conveyor maps have a separate rules digest.

@@ -260,6 +260,9 @@ impl Courses {
                 // Older runs on these maps ignored time scaling and key restrictions.
                 fingerprint ^= u64::from_le_bytes(*b"movezone");
             }
+            if map.stats.conveyors != 0 {
+                fingerprint ^= u64::from_le_bytes(*b"conveyor");
+            }
             tracks.push(Course {
                 track,
                 name: None,
