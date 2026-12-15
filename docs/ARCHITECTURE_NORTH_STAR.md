@@ -33,9 +33,12 @@ This was an explicit architectural decision aligned with the owner's requirement
 ## 3. Core Engineering Invariants & Resource Targets
 
 Concrete initial targets (refine in `TARGETS.md` once measured on the 8-map suite):
-- **Physics parity:** Movement feels indistinguishable from CS:S on real surf ramps and bhop blocks.
-  - Exact Valve `CGameMovement` equations (`f32`): standing hull `(-16,-16,0)..(16,16,72)` (eye `64`), ducked hull `(-16,-16,0)..(16,16,54)` (eye `46`), `sv_gravity 800`, `sv_maxspeed 250` (knife/default) or `260` (configurable), `sv_accelerate 5` / `10`, `sv_airaccelerate 150` (surf) / `1000` (bhop) / configurable, `sv_friction 4`, `sv_stopspeed 100`, `sv_maxvelocity 3500`, `sv_stepsize 18`, surf walkable slope normal threshold `0.7`, `ClipVelocity` overbounce `1.0`, `TryPlayerMove`, crouch-jump & ducking transitions, water/noclip/ladder movement.
-  - Configurable **Source ramp-bug fix** (anti-ramp-glitch trace recovery, as used by modern KSF/MomSurfFix/SurfTimer servers) + configurable **autobhop vs. scroll bhop** + **style modifiers** (Normal, Sideways, HSW, W-Only, Low-Grav).
+- **Physics parity:** Movement feels indistinguishable from real CS:S surf & bhop servers (not sluggish vanilla CS:S with landing stamina!).
+  - Exact Valve `CGameMovement` equations (`f32`) verified against `scratch/ref_sdk/`: standing hull `(-16,-16,0)..(16,16,72)` (eye `64`), ducked hull `(-16,-16,0)..(16,16,54)` (eye `46`), `sv_gravity 800`, `sv_friction 4`, `sv_stepsize 18`, surf walkable slope normal threshold `0.7`, `ClipVelocity` overbounce `1.0`, `TryPlayerMove`, crouch-jump & ducking transitions, water/noclip/ladder movement.
+  - **Built-in official CS:S server physics presets (first-class, zero external plugins needed):**
+    - **`ksf_surf_66` (KSF Surf):** `66.666` tick (`dt = 0.015`), `sv_airaccelerate 150`, `sv_accelerate 10`, `sv_friction 4`, `sv_stopspeed 100`, `sv_gravity 800`, `sv_maxvelocity 3500` (configurable), `runspeed 250` (knife), `easybhop` (`m_flStamina = 0.0`), `MomSurfFix` ramp-bug fix enabled.
+    - **`sourcejump_bhop_100` (SourceJump / Shavit Bhop):** `100` tick (`dt = 0.010`), `sv_airaccelerate 1000`, `sv_accelerate 5`, `sv_friction 4`, `sv_stopspeed 75`, `sv_gravity 800`, `sv_maxvelocity 10000` (or uncapped), `runspeed 260` (Shavit default style runspeed; configurable `250`/`260`), **`easybhop` (`m_flStamina = 0.0` — removes CS:S's hardcoded landing slowdown!)**, **`autobhop` (Shavit `oldbuttons &= ~IN_JUMP` tick-exact jump while holding jump)**, plus Scroll/SW/HSW/W-Only/Low-Grav style modifiers.
+    - **`vanilla_css` (optional debug/oracle mode):** Keeps CS:S `m_flStamina` + vanilla `TryPlayerMove` toggleable so differential validation can match both vanilla Valve servers and KSF/SourceJump servers.
   - Zero heap allocations inside the per-tick simulation hot path.
 - **Server efficiency:**
   - **Seek/mmap-only BSP loading** — never read pakfile/lightmap/texture lumps on the server. Loading `surf_4am.bsp` (311.6 MB on disk, 299.1 MB pakfile, 670 brushes) should take `< 25 ms` and `< 16 MB` RAM.
