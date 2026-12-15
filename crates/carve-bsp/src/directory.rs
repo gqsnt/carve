@@ -90,6 +90,31 @@ impl Header {
         Ok(lump)
     }
 
+    /// Only a client archive reader may salvage complete members from a
+    /// truncated *last* lump. All ordinary lump reads stay strict.
+    pub fn pak_prefix(&self) -> Result<Range<u64>> {
+        let lump = self.lumps[PAK];
+        if lump.size == 0 {
+            return Ok(0..0);
+        }
+        let mut range = lump.range();
+        ensure!(
+            range.start >= HEADER_BYTES as u64 && range.start < self.file_len,
+            "invalid pakfile start"
+        );
+        if range.end > self.file_len {
+            ensure!(
+                self.lumps
+                    .iter()
+                    .enumerate()
+                    .all(|(i, l)| i == PAK || l.size == 0 || l.range().end <= range.start),
+                "overlapping truncated pakfile"
+            );
+            range.end = self.file_len;
+        }
+        Ok(range)
+    }
+
     pub fn compressed(&self) -> bool {
         self.lumps.iter().any(|l| l.uncompressed_size > 0)
     }

@@ -43,6 +43,8 @@ pub fn normalize(raw: &str) -> Option<String> {
 #[derive(Default, Debug, Clone, Copy)]
 pub struct AssetStats {
     pub indexed: usize,
+    pub recovered: usize,
+    pub truncated_bytes: u64,
     pub invalid_paths: usize,
     pub pak_hits: usize,
     pub vpk_hits: usize,
@@ -244,6 +246,64 @@ fn pak_index(file: &mut File, base: u64, len: u64) -> Result<Index> {
     Ok(index)
 }
 
+// A partial download can end in the middle of a ZIP member with no
+// central directory. Follow a contiguous chain of local headers only.
+// Do not scan for magic inside compressed data or guess stream lengths.
+// As with normal members, decoding verifies size and CRC before use.
+fn pak_prefix(file: &mut (impl Read + Seek), base: u64, len: u64) -> Result<Index> {
+    let mut index = Index::default();
+    let mut offset = 0u64;
+    let mut name = [0u8; 1024];
+    for _ in 0..65535 {
+        if offset + 30 > len {
+            break;
+        }
+        file.seek(SeekFrom::Start(base + offset))?;
+        let mut header = [0; 30];
+        file.read_exact(&mut header)?;
+        let mut r = Bytes(&header);
+        if r.take(4)? != b"PK\x03\x04" {
+            break;
+        }
+        r.take(2)?;
+        let flags = r.word()?;
+        let method = r.word()?;
+        r.take(4)?;
+        let crc = r.dword()?;
+        let compressed = r.dword()?;
+        let size = r.dword()?;
+        let n = usize::from(r.word()?);
+        let extra = u64::from(r.word()?);
+        let next = offset + 30 + n as u64 + extra + u64::from(compressed);
+        if flags & 9 != 0 || next > len || n == 0 || n > name.len() {
+            break;
+        }
+        let key = &mut name[..n];
+        file.read_exact(key)?;
+        if !key.ends_with(b"/") {
+            if let Ok(path) = std::str::from_utf8(key) {
+                index.add(
+                    path,
+                    Entry {
+                        crc,
+                        offset: u32::try_from(offset)?,
+                        len: size,
+                        source: Source::Pak { method, compressed },
+                    },
+                )?;
+            } else {
+                index.invalid += 1;
+            }
+        }
+        offset = next;
+    }
+    ensure!(
+        !index.entries.is_empty(),
+        "no complete ZIP members before truncation"
+    );
+    Ok(index)
+}
+
 fn unpack(method: u16, compressed: Vec<u8>, size: usize) -> Result<Vec<u8>> {
     ensure!(size <= MAX_ASSET, "oversized ZIP member");
     let mut out = vec![];
@@ -284,14 +344,26 @@ impl Assets {
 
     pub fn mount_bsp(&mut self, path: &Path) -> Result<()> {
         let mut map = File::open(path)?;
-        let l = Bsp::new(&mut map)?.header().checked(lump::PAK)?;
-        if l.size == 0 {
+        let bsp = Bsp::new(&mut map)?;
+        let range = bsp.header().pak_prefix()?;
+        if range.is_empty() {
             return Ok(());
         }
-        let base = u64::from(l.offset);
-        let len = u64::from(l.size);
-        let index = pak_index(&mut map, base, len)?;
-        self.mount(Media::Pak { map, base, len }, index)
+        let base = range.start;
+        let len = range.end - range.start;
+        let missing = bsp.header().lumps[lump::PAK].range().end - range.end;
+        let index = if missing == 0 {
+            pak_index(&mut map, base, len)?
+        } else {
+            pak_prefix(&mut map, base, len)?
+        };
+        let count = index.entries.len();
+        self.mount(Media::Pak { map, base, len }, index)?;
+        if missing != 0 {
+            self.stats.truncated_bytes += missing;
+            self.stats.recovered += count;
+        }
+        Ok(())
     }
 
     pub fn mount_vpk(&mut self, path: &Path) -> Result<()> {
@@ -478,6 +550,37 @@ mod tests {
         ));
         assert!(unpack(14, vec![0; 9], 20).is_err());
         assert!(unpack(0, vec![0; 8], usize::MAX).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn truncated_zip_stops_at_first_incomplete_or_unsized_member() -> Result<()> {
+        use std::io::Cursor;
+        let entry = |name: &[u8; 2]| {
+            let mut r = vec![0; 30];
+            r[..4].copy_from_slice(b"PK\x03\x04");
+            r[18] = 3;
+            r[22] = 3;
+            r[26] = 2;
+            r.extend(name);
+            r.extend(b"xyz");
+            r
+        };
+        let mut bytes = entry(b"a1");
+        bytes.extend(entry(b"b2"));
+        bytes.extend(entry(b"c3"));
+        for len in 0..bytes.len() {
+            let index = pak_prefix(&mut Cursor::new(&bytes[..len]), 0, len as u64);
+            if len < 35 {
+                assert!(index.is_err());
+            } else {
+                assert_eq!(index?.entries.len(), len / 35);
+            }
+        }
+        bytes[35 + 6] = 8;
+        let index = pak_prefix(&mut Cursor::new(&bytes), 0, bytes.len() as u64)?;
+        assert_eq!(index.entries.len(), 1);
+        assert!(index.entries.contains_key("a1"));
         Ok(())
     }
 }
