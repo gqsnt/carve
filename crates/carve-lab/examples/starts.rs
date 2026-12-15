@@ -8,7 +8,12 @@ use carve_sim::{Mode, Physics, UserCmd, buttons, game::Map};
 
 fn main() -> Result<()> {
     let game = std::env::var_os("CARVE_GAME").map(std::path::PathBuf::from);
-    let (mut maps, mut total, mut ready) = (0, 0, 0);
+    let cvps = std::env::var_os("CARVE_PROPS").map(std::path::PathBuf::from);
+    ensure!(
+        game.is_none() || cvps.is_none(),
+        "choose either CARVE_GAME for import or CARVE_PROPS for saved hulls"
+    );
+    let (mut maps, mut total, mut ready, mut stable) = (0, 0, 0, 0);
     println!("map,track,stage,ready,x,y,z,yaw,settled,started,teleports,max_speed,branch");
     for path in std::env::args_os().skip(1) {
         let path = std::path::Path::new(&path);
@@ -17,7 +22,14 @@ fn main() -> Result<()> {
             .and_then(|n| n.to_str())
             .context("invalid map name")?;
         let mut file = Bsp::open(path)?;
-        let hulls = if let Some(dir) = &game {
+        let hulls = if let Some(dir) = &cvps {
+            let path = dir.join(format!("{name}.cvp"));
+            if path.try_exists()? {
+                carve_bsp::collision::read_hulls(file.header(), std::fs::File::open(path)?)?
+            } else {
+                vec![]
+            }
+        } else if let Some(dir) = &game {
             let props = file.static_props()?;
             if props.props.iter().any(|p| p.solid != 0) {
                 let mut assets = carve_assets::Assets::default();
@@ -110,6 +122,7 @@ fn main() -> Result<()> {
                     );
                 }
                 let settled = r.phase() == Phase::Ready && r.player.grounded();
+                stable += usize::from(settled);
                 let mut started = false;
                 let mut teleports = 0;
                 let mut speed = 0.0_f32;
@@ -134,7 +147,9 @@ fn main() -> Result<()> {
         }
         maps += 1;
     }
-    eprintln!("checked {maps} maps, {ready}/{total} commands armed the requested course");
+    eprintln!(
+        "checked {maps} maps, {ready}/{total} commands armed the requested course, {stable}/{total} still ready and grounded at 2 s"
+    );
     ensure!(
         ready == total && maps > 0 && total > 0,
         "timing start coverage"

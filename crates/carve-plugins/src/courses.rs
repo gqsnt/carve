@@ -124,14 +124,8 @@ impl Courses {
         for (track, mut zones) in grouped {
             if source == Source::Map {
                 for zone in &mut zones {
-                    if let Some(p) = zone.spawn
-                        && !clear(p)
-                        && let Some(place) = clear_floor(&world, zone.bounds, hull)
-                    {
-                        zone.spawn = Some(Pose {
-                            position: place,
-                            ..p
-                        });
+                    if let Some(p) = zone.spawn {
+                        zone.spawn = Some(stable_spawn(map, cfg, &world, zone.bounds, p));
                     }
                 }
             }
@@ -190,35 +184,91 @@ impl Courses {
     }
 }
 
-/// A trigger's center can intersect a displacement or a column, even
-/// when the box contains ample walkable space. For discovered zones only,
-/// look for an unblocked, grounded origin within the same timing volume.
-fn clear_floor(world: &impl TraceWorld, bounds: Bounds, hull: Bounds) -> Option<Vec3> {
+/// Keep the mapper's original entry and drop height whenever the floor
+/// below it can hold a standing runner. A trigger center may be over a pit,
+/// on a boost or inside a pillar. Only inferred starts may move, and only
+/// within the original box. A genuine airborne gate keeps its original pose.
+fn stable_spawn(
+    map: &Map,
+    cfg: Physics,
+    world: &impl TraceWorld,
+    bounds: Bounds,
+    pose: Pose,
+) -> Pose {
+    let hull = cfg.body.hull(false);
+    let floor_at = |top: Vec3| {
+        let floor = world.trace(
+            top,
+            top.with_z(bounds.min.z - hull.max.z),
+            hull,
+            carve_sim::PLAYER_SOLID,
+        );
+        if floor.start_solid
+            || floor.normal.z < 0.7
+            || !bounds.overlaps(hull.translated(floor.end))
+            || world
+                .trace(floor.end, floor.end, hull, carve_sim::PLAYER_SOLID)
+                .hit()
+        {
+            return None;
+        }
+        // Use the real per-runner I/O to distinguish a stable platform
+        // from an enabled teleporter, push volume or invisible reset.
+        let mut io = MapState::default();
+        let mut player = Pose {
+            position: floor.end,
+            ..pose
+        }
+        .spawn();
+        let cmd = player.look();
+        for _ in 0..3 {
+            let step = map.step(&cfg, &mut player, &mut io, cmd);
+            if step.teleported
+                || step.died
+                || step.overflow
+                || !player.grounded()
+                || player.velocity != Vec3::ZERO
+                || player.base_velocity != Vec3::ZERO
+            {
+                return None;
+            }
+        }
+        Some(floor.end)
+    };
+    if !world
+        .trace(pose.position, pose.position, hull, carve_sim::PLAYER_SOLID)
+        .hit()
+        && floor_at(pose.position).is_some()
+    {
+        return pose;
+    }
     let center = bounds.center();
     let extent = bounds.half_size();
-    for x in [0., -0.5, 0.5, -0.8, 0.8] {
-        for y in [0., -0.5, 0.5, -0.8, 0.8] {
+    // Try the closest axial offsets first, before moving towards a corner.
+    for fraction in [0., 0.5, 0.8, 0.96] {
+        for (x, y) in [
+            (0., -1.),
+            (0., 1.),
+            (-1., 0.),
+            (1., 0.),
+            (-1., -1.),
+            (1., -1.),
+            (-1., 1.),
+            (1., 1.),
+        ] {
             for z in [0.75, 0., -0.75] {
-                let top = center + extent * Vec3::new(x, y, z);
-                let floor = world.trace(
-                    top,
-                    top.with_z(bounds.min.z - hull.max.z),
-                    hull,
-                    carve_sim::PLAYER_SOLID,
-                );
-                if floor.normal.z >= 0.7
-                    && !floor.start_solid
-                    && bounds.overlaps(hull.translated(floor.end))
-                    && !world
-                        .trace(floor.end, floor.end, hull, carve_sim::PLAYER_SOLID)
-                        .hit()
-                {
-                    return Some(floor.end);
+                let top = center + extent * Vec3::new(x * fraction, y * fraction, z);
+                if let Some(position) = floor_at(top) {
+                    // Zero degrees is itself a valid mapper-provided bearing.
+                    return Pose { position, ..pose };
                 }
+            }
+            if fraction == 0. {
+                break;
             }
         }
     }
-    None
+    pose
 }
 
 fn rules(cfg: Physics, supplement: u32, zones: &[Zone]) -> u64 {

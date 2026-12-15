@@ -889,3 +889,55 @@ fn paired_stage_and_checkpoint_brushes_are_alternatives_on_one_board() -> Result
     );
     Ok(())
 }
+
+#[test]
+fn discovery_uses_a_stable_launch_without_editing_saved_or_airborne_starts() -> Result<()> {
+    use carve_plugins::courses::{Courses, Source};
+    let mut b = CollisionBuilder::default();
+    b.cuboid(
+        Bounds::new(Vec3::splat(-2000.), Vec3::new(2000., 2000., 0.)),
+        SOLID,
+        0,
+    )?;
+    // Floor is clear, but only a narrow strip at the back is out of the boost.
+    b.cuboid(
+        Bounds::new(Vec3::new(-72., -300., 0.), Vec3::new(204., 300., 120.)),
+        TRIGGER,
+        1,
+    )?;
+    let map = Map::compile(Level {
+        collision: b.finish(),
+        entities: Entities::parse(
+            br#"
+            { "classname" "worldspawn" }
+            { "classname" "trigger_push" "spawnflags" "1" "speed" "500" "pushdir" "0 0 0" }
+        "#
+            .to_vec(),
+        )?,
+        models: vec![],
+    })?;
+    let mut z = zone(0, ZoneKind::Start, 0, 0.);
+    z.bounds = Bounds::new(Vec3::new(-104., -64., 0.), Vec3::new(104., 64., 128.));
+    z.spawn = Some(Pose {
+        position: z.bounds.center(),
+        ..Pose::default()
+    });
+    let launch = |source, zone| -> Result<_> {
+        let c = Courses::compile(&map, Physics::SURF, 0, source, vec![zone])?;
+        Ok(c.track(0).context("track")?.spawn)
+    };
+    assert_eq!(Some(launch(Source::Saved, z)?), z.spawn);
+    let at = launch(Source::Map, z)?;
+    assert!((-104. ..-88.).contains(&at.position.x));
+    assert_eq!(at.yaw, 0.);
+    assert!(at.position.z < 0.1);
+    // Whole gate is well above the floor, no stable alternative inside.
+    z.bounds = z.bounds.translated(Vec3::Z * 300.);
+    z.spawn = Some(Pose {
+        position: z.bounds.center(),
+        yaw: 80.,
+        ..Pose::default()
+    });
+    assert_eq!(Some(launch(Source::Map, z)?), z.spawn);
+    Ok(())
+}
