@@ -22,7 +22,7 @@ def number(text, pattern):
 
 def capture(file, mode, size, output, extra):
     path = Path(f"{output}.png")
-    args = [str(CLIENT), str(file), f"--{mode}", "--size", size,
+    args = [str(CLIENT), "--no-config", "--no-cfg", str(file), f"--{mode}", "--size", size,
             "--render", str(path), *extra]
     proc = sp.run(args, cwd=ROOT, stdout=sp.PIPE, stderr=sp.STDOUT,
                   text=True, errors="replace", timeout=120)
