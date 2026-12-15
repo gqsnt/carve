@@ -1257,3 +1257,114 @@ fn practice_and_untimed_maps_have_live_movement_counters() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_launch_boost_cannot_mask_prespeed_or_bypass_an_explicit_gate() -> Result<()> {
+    use carve_sim::{
+        TickRate,
+        game::{Marker, MarkerKind},
+    };
+    let mut b = CollisionBuilder::default();
+    b.cuboid(
+        Bounds::new(Vec3::splat(-2000.), Vec3::new(2000., 2000., 0.)),
+        SOLID,
+        0,
+    )?;
+    b.cuboid(
+        Bounds::new(Vec3::new(65., -110., 0.), Vec3::new(90., 110., 20.)),
+        TRIGGER,
+        1,
+    )?;
+    let mut map = Map::compile(Level {
+        collision: b.finish(),
+        entities: Entities::parse(
+            br#"
+        { "classname" "worldspawn" }
+        { "classname" "trigger_multiple" "spawnflags" "1"
+          "OnStartTouch" "!activator,AddOutput,basevelocity 2000 0 0,0,-1" }
+        { "classname" "info_player_terrorist" "origin" "0 0 1" }
+        "#
+            .to_vec(),
+        )?,
+        models: vec![],
+    })?;
+    let mut start = zone(0, ZoneKind::Start, 0, 0.);
+    start.bounds.min.x = -64.;
+    start.bounds.max.x = 64.;
+    let end = zone(0, ZoneKind::Finish, 0, 650.);
+    for (name, entity, z) in [("startzone", 10, start), ("endzone", 11, end)] {
+        map.markers.push(Marker {
+            name: name.into(),
+            entity,
+            kind: MarkerKind::Trigger,
+            pose: Pose {
+                position: z.bounds.center(),
+                ..Pose::default()
+            },
+            bounds: z.bounds,
+            speed_limit: 0.,
+            track: 0,
+            number: 0,
+        });
+    }
+    for rate in TickRate::ALL {
+        let cfg = Physics {
+            rate,
+            ..Physics::SURF
+        };
+        for saved in [false, true] {
+            let mut db = Sqlite::memory()?;
+            if saved {
+                let key = db.map("surf_test", 42)?;
+                db.replace_zones(key, &[start, end])?;
+            }
+            let mut h = Host::new(&map, cfg, Box::new(db), "surf_test", 42, 0)?;
+            let mut r = h.join(&map, "runner", false)?;
+            for approach in [260., 500.] {
+                h.command(&map, &mut r, "!r")?;
+                for _ in 0..rate.ticks(1.) {
+                    h.step(&map, &mut r, UserCmd::default())?;
+                }
+                assert!(r.player.grounded());
+                assert_eq!(r.phase(), Phase::Ready);
+                r.player.position.x = 48.9;
+                r.player.velocity = Vec3::X * approach;
+                step(&mut h, &map, &mut r, 4)?;
+                assert!(
+                    r.player.speed() > 1750.,
+                    "{rate:?} saved={saved} approach={approach} {:?}",
+                    r.player
+                );
+                let expected = if saved || approach > 350. {
+                    Phase::Invalid
+                } else {
+                    Phase::Running
+                };
+                assert_eq!(
+                    r.phase(),
+                    expected,
+                    "{rate:?} saved={saved} approach={approach}"
+                );
+            }
+        }
+    }
+    // A booster well inside a start cannot waive the exit cap.
+    map.markers[0].bounds.max.x = 204.;
+    let mut h = Host::new(
+        &map,
+        Physics::SURF,
+        Box::new(Sqlite::memory()?),
+        "surf_test",
+        42,
+        0,
+    )?;
+    let mut r = h.join(&map, "runner", false)?;
+    for _ in 0..70 {
+        h.step(&map, &mut r, UserCmd::default())?;
+    }
+    r.player.position.x = 48.;
+    r.player.velocity = Vec3::X * 260.;
+    step(&mut h, &map, &mut r, 12)?;
+    assert_eq!(r.phase(), Phase::Invalid);
+    Ok(())
+}

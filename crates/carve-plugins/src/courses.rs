@@ -34,6 +34,8 @@ pub struct Course {
     pub gates: Vec<usize>,
     pub stages: u16,
     pub complete: bool,
+    /// Automatic pre-speed guard on named trigger starts only.
+    pub(super) inferred_limit: bool,
     pub fingerprint: u64,
 }
 
@@ -177,6 +179,12 @@ impl Courses {
         let mut tracks = vec![];
         for (track, mut zones) in grouped {
             let mut models = vec![];
+            let inferred_limit = source == Source::Map
+                && zones.iter().filter(|z| z.kind == ZoneKind::Start).all(|z| {
+                    map.markers
+                        .iter()
+                        .any(|m| m.entity == u32::from(z.brush) && m.kind == MarkerKind::Trigger)
+                });
             for (i, zone) in zones.iter_mut().enumerate() {
                 let model = map
                     .collision
@@ -271,6 +279,7 @@ impl Courses {
                 gates,
                 stages,
                 complete,
+                inferred_limit,
                 models,
                 fingerprint,
             });

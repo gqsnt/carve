@@ -481,11 +481,18 @@ enum Change {
     Finish,
 }
 
+struct Launch {
+    tick: u64,
+    before: f32,
+    gain: f32,
+}
+
 pub(super) struct Attempt {
     pub phase: Phase,
     pub stats: Stats,
     pub elapsed: u64,
     pub splits: Vec<Split>,
+    launch: Option<Launch>,
     capture: Capture,
 }
 
@@ -496,12 +503,14 @@ impl Attempt {
             stats: Stats::default(),
             elapsed: 0,
             splits: Vec::new(),
+            launch: None,
             capture: Capture::new(cfg, record),
         }
     }
 
     fn set(&mut self, phase: Phase) {
         self.phase = phase;
+        self.launch = None;
         self.stats = Stats::default();
         self.elapsed = 0;
         self.splits.clear();
@@ -530,6 +539,33 @@ impl Attempt {
     fn count(&mut self, t: &Trial<'_>) {
         if self.phase == Phase::Running {
             self.stats.count(t.mode, t.player, t.movement);
+        } else if self.phase == Phase::Ready && t.course.inferred_limit {
+            let gain = t.movement.result.impulse_gain;
+            if t.movement.result.teleported {
+                self.launch = None;
+            } else if gain > 0. {
+                self.launch = Some(Launch {
+                    tick: t.clock,
+                    before: t.movement.before.speed(),
+                    gain,
+                });
+            }
+        }
+    }
+
+    fn launch_speed(&self, t: &Trial<'_>, kind: ZoneKind) -> f32 {
+        let speed = t.player.speed();
+        // A map can boost a grounded player just before the trailing edge
+        // of the hull clears the start. At 100/128 Hz on surf_zoomathon
+        // these are consecutive commands. Check both the approach and the
+        // residual speed, and never apply this to explicit limits.
+        if kind == ZoneKind::Start
+            && let Some(boost) = &self.launch
+            && t.clock.wrapping_sub(boost.tick) <= 1
+        {
+            boost.before.max(speed - boost.gain)
+        } else {
+            speed
         }
     }
 
@@ -556,7 +592,7 @@ impl Attempt {
             if edge.entering {
                 self.set(Phase::Ready);
             } else if self.phase == Phase::Ready && !route.starting(t.course, t.player, t.cfg) {
-                if z.speed_limit > 0. && t.player.speed() > z.speed_limit {
+                if z.speed_limit > 0. && self.launch_speed(t, z.kind) > z.speed_limit {
                     self.set(Phase::Invalid);
                 } else {
                     self.begin(t, edge)?;

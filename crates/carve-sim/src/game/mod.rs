@@ -352,6 +352,8 @@ impl MapState {
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 pub struct Step {
     pub movement: MoveResult,
+    /// Horizontal speed gained directly from map impulses, before friction.
+    pub impulse_gain: f32,
     pub teleported: bool,
     /// End of the physical sweep, before the first instantaneous map move.
     pub before_teleport: Option<Vec3>,

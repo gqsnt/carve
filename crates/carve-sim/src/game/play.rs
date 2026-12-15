@@ -213,6 +213,12 @@ impl<'a> Tick<'a> {
         }
     }
 
+    fn apply_impulse(&mut self, velocity: Vec3) {
+        let before = self.p.speed();
+        self.p.velocity += velocity;
+        self.out.impulse_gain += (self.p.speed() - before).max(0.);
+    }
+
     fn prepare(&mut self) {
         self.io.clock = self.io.clock.wrapping_add(1);
         let now = self.io.clock;
@@ -229,8 +235,8 @@ impl<'a> Tick<'a> {
             && let Kind::Conveyor(belt) = node.kind
         {
             self.p.base_velocity += belt;
-        } else {
-            self.p.velocity += self.io.impulse * (1. + 0.5 * self.cfg.rate.dt());
+        } else if self.io.impulse != Vec3::ZERO {
+            self.apply_impulse(self.io.impulse * (1. + 0.5 * self.cfg.rate.dt()));
         }
         self.io.impulse = Vec3::ZERO;
     }
@@ -471,7 +477,7 @@ impl<'a> Tick<'a> {
                 velocity,
                 once: true,
             } => {
-                self.p.velocity += velocity;
+                self.apply_impulse(velocity);
                 if velocity.z > 0. {
                     self.p.ground = None;
                 }

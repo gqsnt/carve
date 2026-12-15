@@ -321,3 +321,18 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json python3 tools/bench/lifts.
 ```
 
 i5-13600K, Mesa Lavapipe at 960×540, release, surf_nebula at 66⅔ Hz, single rider. The script creates an isolated short test course on a real mover. It compares floor offset sent to wgpu against eye height for a runner and the same WR viewed on loopback or locally. The first remote playback report was 1.497860 units off because the camera was sampled again after PNG readback. Using the same interpolation sample throughout resolved that discrepancy. In three fresh runs the largest measured error, using values printed by the client, was 0.000590 units over the twelve first-person checks. I inspected the textured overhead views at 0, 127.5 and 248 units, and the rider and spectator views. All three top views matched their remote equivalents byte for byte. All 24 captures reported zero validation errors. The three dedicated runs had no gaps or invalid packets.
+
+### Two map-driven starts
+
+On the same i5-13600K Linux host, one runner per fresh in-memory session, CSS surf body, release build, BSP only. Run `cargo run --release -p carve-lab --example launches -- "$MAPS"`. Use 134 neutral commands then forward at yaw 30° on `surf_mwag_reloaded !b3`, yaw 0° on `surf_zoomathon !m`. All six entered Running at the expected tick and stayed timed for 20 more commands. Each received exactly one horizontal impulse. No teleports, deaths or I/O overflows.
+
+| Map | Hz | Timer start tick | Impulse tick | Approach u/s | Exit u/s | After impulse u/s |
+|---|---:|---:|---:|---:|---:|---:|
+| surf_mwag_reloaded bonus 3 | 66⅔ | 281 | 282 | 261.704 | 261.704 | 1427.786 |
+| | 100 | 355 | 356 | 261.689 | 261.689 | 1424.858 |
+| | 128 | 417 | 418 | 261.783 | 261.783 | 1423.224 |
+| surf_zoomathon main | 66⅔ | 280 | 280 | 260 | 2138.500 | 2138.500 |
+| | 100 | 354 | 353 | 260 | 2092.032 | 2179.200 |
+| | 128 | 416 | 415 | 260 | 2128.289 | 2196.943 |
+
+The belt accelerates the runner after clearing the start on the first map. The second uses a launch boost inside its start. `cargo test -p carve-plugins --test session a_launch` checks the same gate with a normal approach, an excessive approach, a saved exit cap and an earlier boost.
