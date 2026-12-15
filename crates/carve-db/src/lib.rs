@@ -87,6 +87,8 @@ pub struct Run {
     pub strafes: u32,
     /// Hundredths of a percent, in 0..=10_000.
     pub sync: u16,
+    /// Hundredths of a horizontal unit per second. Absent for legacy runs.
+    pub finish_speed: Option<u32>,
 }
 
 impl Run {
@@ -109,6 +111,7 @@ pub struct Split {
     pub number: u16,
     pub tick: u32,
     pub elapsed_ns: u64,
+    pub speed: Option<u32>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -123,6 +126,8 @@ pub struct Outcome {
     pub saved: Option<RecordId>,
     pub previous_personal_ns: Option<u64>,
     pub previous_world_ns: Option<u64>,
+    pub previous_personal_speed: Option<u32>,
+    pub previous_world_speed: Option<u32>,
     pub world_record: bool,
 }
 
@@ -133,7 +138,14 @@ pub struct Remaining {
     pub preview: Vec<String>,
 }
 
-/// New records, their splits and ghost frames must commit atomically.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Ranking {
+    /// One-based order. Earlier records win ties, as in the WR query.
+    pub personal: Option<(usize, Record)>,
+    pub total: usize,
+}
+
+/// New records, their splits and optional ghost frames must commit atomically.
 /// Storage is deliberately synchronous at command and run boundaries.
 pub trait Storage: Send {
     fn player(&mut self, name: &str) -> Result<PlayerId>;
@@ -142,8 +154,10 @@ pub trait Storage: Send {
     fn maps_left(&self, player: PlayerId, style: Style, prefix: &str) -> Result<Remaining>;
     fn zones(&self, map: MapId) -> Result<Vec<Zone>>;
     fn replace_zones(&mut self, map: MapId, zones: &[Zone]) -> Result<()>;
-    fn submit(&mut self, run: Run, splits: &[Split], replay: &[u8]) -> Result<Outcome>;
+    fn submit(&mut self, run: Run, splits: &[Split], replay: Option<&[u8]>) -> Result<Outcome>;
     fn best(&self, board: Board, player: Option<PlayerId>) -> Result<Option<Record>>;
+    fn top(&self, board: Board, offset: usize, count: usize) -> Result<Vec<Record>>;
+    fn rank(&self, board: Board, player: PlayerId) -> Result<Ranking>;
     fn splits(&self, record: RecordId) -> Result<Vec<Split>>;
     fn replay(&self, record: RecordId) -> Result<Vec<u8>>;
 }

@@ -46,22 +46,29 @@ impl Sqlite {
             "PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;
             PRAGMA temp_store=MEMORY; PRAGMA cache_size=-512;",
         )?;
-        let id: i64 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
-        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if id == 0 && version == 0 {
+        {
+            // Serialize the version check with the updates. An interrupted
+            // migration leaves both the previous tables and version intact.
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let empty: bool =
-                tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| {
-                    r.get(0)
-                })?;
-            ensure!(empty, "database already contains unrelated tables");
-            tx.execute_batch(include_str!("schema.sql"))?;
+            let id: i64 = tx.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+            let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if id == 0 && version == 0 {
+                let empty: bool =
+                    tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| {
+                        r.get(0)
+                    })?;
+                ensure!(empty, "database already contains unrelated tables");
+                tx.execute_batch(include_str!("migrations/001.sql"))?;
+            } else {
+                ensure!(
+                    id == 0x43525645 && (1..=2).contains(&version),
+                    "unsupported database identity or version"
+                );
+            }
+            if version < 2 {
+                tx.execute_batch(include_str!("migrations/002.sql"))?;
+            }
             tx.commit()?;
-        } else {
-            ensure!(
-                id == 0x43525645 && version == 1,
-                "unsupported database identity or version"
-            );
         }
         if file {
             let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
@@ -79,23 +86,29 @@ impl Sqlite {
     }
 }
 
+const SCORES: &str = "SELECT r.id, r.player, p.name, r.tick_ns, r.ticks, r.elapsed_ns,
+           r.jumps, r.strafes, r.sync, r.finish_speed
+    FROM records AS r INNER JOIN players AS p ON r.player=p.id
+    WHERE r.map=?1 AND r.rules=?2 AND r.track=?3 AND r.stage=?4 AND r.style=?5
+      AND (?6 IS NULL OR r.player=?6)
+    ORDER BY r.elapsed_ns, r.id LIMIT ?7 OFFSET ?8";
+
 fn best(db: &Connection, b: Board, player: Option<PlayerId>) -> Result<Option<Record>> {
-    let mut statement=db.prepare_cached("SELECT r.id, r.player, p.name, r.tick_ns, r.ticks, r.elapsed_ns, r.jumps, r.strafes, r.sync
-        FROM records AS r INNER JOIN players AS p ON r.player=p.id
-        WHERE r.map=?1 AND r.rules=?2 AND r.track=?3 AND r.stage=?4 AND r.style=?5
-          AND (?6 IS NULL OR r.player=?6)
-        ORDER BY r.elapsed_ns, r.id LIMIT 1")?;
+    let mut statement = db.prepare_cached(SCORES)?;
     let mut rows = statement.query(params![
         b.map.0,
         b.rules as i64,
         b.track,
         b.stage,
         b.style as u8,
-        player.map(|p| p.0)
+        player.map(|p| p.0),
+        1,
+        0
     ])?;
-    let Some(r) = rows.next()? else {
-        return Ok(None);
-    };
+    rows.next()?.map(|r| read_record(r, b)).transpose()
+}
+
+fn read_record(r: &Row, b: Board) -> Result<Record> {
     let tick_ns: u64 = r.get::<_, i64>(3)?.try_into()?;
     let rate = TickRate::ALL
         .into_iter()
@@ -110,15 +123,16 @@ fn best(db: &Connection, b: Board, player: Option<PlayerId>) -> Result<Option<Re
         jumps: r.get(6)?,
         strafes: r.get(7)?,
         sync: r.get(8)?,
+        finish_speed: r.get(9)?,
     };
     run.validate()?;
     let name: String = r.get(2)?;
     ensure!(name_ok(&name, 48), "invalid stored player");
-    Ok(Some(Record {
+    Ok(Record {
         id: RecordId(r.get(0)?),
         name,
         run,
-    }))
+    })
 }
 
 impl Storage for Sqlite {
@@ -264,10 +278,10 @@ impl Storage for Sqlite {
         Ok(())
     }
 
-    fn submit(&mut self, run: Run, splits: &[Split], replay: &[u8]) -> Result<Outcome> {
+    fn submit(&mut self, run: Run, splits: &[Split], replay: Option<&[u8]>) -> Result<Outcome> {
         run.validate()?;
         ensure!(
-            !replay.is_empty() && replay.len() <= MAX_REPLAY,
+            replay.is_none_or(|v| !v.is_empty() && v.len() <= MAX_REPLAY),
             "invalid replay length"
         );
         ensure!(splits.len() <= MAX_ZONES, "too many splits");
@@ -281,6 +295,8 @@ impl Storage for Sqlite {
             saved: None,
             previous_personal_ns: old.as_ref().map(|r| r.run.elapsed_ns),
             previous_world_ns: world.as_ref().map(|r| r.run.elapsed_ns),
+            previous_personal_speed: old.as_ref().and_then(|r| r.run.finish_speed),
+            previous_world_speed: world.as_ref().and_then(|r| r.run.finish_speed),
             world_record: false,
         };
         if let Some(record) = old {
@@ -290,16 +306,18 @@ impl Storage for Sqlite {
             }
             tx.execute("DELETE FROM records WHERE id=?", [record.id.0])?;
         }
-        tx.execute("INSERT INTO records(map,rules,track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",params![b.map.0,b.rules as i64,b.track,b.stage,b.style as u8,
-            run.player.0,run.rate.interval().as_nanos() as i64, run.ticks, i64::try_from(run.elapsed_ns)?,run.jumps,run.strafes,run.sync])?;
+        tx.execute("INSERT INTO records(map,rules,track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync,finish_speed)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",params![b.map.0,b.rules as i64,b.track,b.stage,b.style as u8,
+            run.player.0,run.rate.interval().as_nanos() as i64, run.ticks, i64::try_from(run.elapsed_ns)?,run.jumps,run.strafes,run.sync,run.finish_speed])?;
         let id = tx.last_insert_rowid();
-        tx.execute(
-            "INSERT INTO ghosts(record,frames) VALUES (?,?)",
-            params![id, replay],
-        )?;
+        if let Some(frames) = replay {
+            tx.execute(
+                "INSERT INTO ghosts(record,frames) VALUES (?,?)",
+                params![id, frames],
+            )?;
+        }
         if !splits.is_empty() {
-            let mut add = tx.prepare("INSERT INTO splits VALUES (?,?,?,?,?,?)")?;
+            let mut add = tx.prepare("INSERT INTO splits(record,ordinal,kind,number,tick,elapsed_ns,speed) VALUES (?,?,?,?,?,?,?)")?;
             let mut last = (0, 0);
             for (i, s) in splits.iter().enumerate() {
                 ensure!(
@@ -315,7 +333,8 @@ impl Storage for Sqlite {
                     s.kind as u8,
                     s.number,
                     s.tick,
-                    i64::try_from(s.elapsed_ns)?
+                    i64::try_from(s.elapsed_ns)?,
+                    s.speed
                 ])?;
                 last = (s.tick, s.elapsed_ns);
             }
@@ -332,9 +351,54 @@ impl Storage for Sqlite {
         best(&self.db, b, player)
     }
 
+    fn top(&self, b: Board, offset: usize, count: usize) -> Result<Vec<Record>> {
+        ensure!((1..=100).contains(&count), "invalid page size");
+        let mut statement = self.db.prepare_cached(SCORES)?;
+        let mut rows = statement.query(params![
+            b.map.0,
+            b.rules as i64,
+            b.track,
+            b.stage,
+            b.style as u8,
+            Option::<i64>::None,
+            count as i64,
+            i64::try_from(offset)?
+        ])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            result.push(read_record(row, b)?);
+        }
+        Ok(result)
+    }
+
+    fn rank(&self, b: Board, player: PlayerId) -> Result<Ranking> {
+        let own = best(&self.db, b, Some(player))?;
+        let mut query = self.db.prepare_cached(
+            "SELECT count(*), count(*) FILTER (WHERE (elapsed_ns,id) < (?6,?7))
+             FROM records WHERE map=?1 AND rules=?2 AND track=?3 AND stage=?4 AND style=?5",
+        )?;
+        let (total, faster): (i64, i64) = query.query_row(
+            params![
+                b.map.0,
+                b.rules as i64,
+                b.track,
+                b.stage,
+                b.style as u8,
+                own.as_ref().map(|r| r.run.elapsed_ns as i64),
+                own.as_ref().map(|r| r.id.0)
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let position = usize::try_from(faster + 1)?;
+        Ok(Ranking {
+            personal: own.map(|r| (position, r)),
+            total: usize::try_from(total)?,
+        })
+    }
+
     fn splits(&self, record: RecordId) -> Result<Vec<Split>> {
         let mut q = self.db.prepare_cached(
-            "SELECT kind,number,tick,elapsed_ns FROM splits WHERE record=? ORDER BY ordinal",
+            "SELECT kind,number,tick,elapsed_ns,speed FROM splits WHERE record=? ORDER BY ordinal",
         )?;
         let mut rows = q.query([record.0])?;
         let mut result = vec![];
@@ -345,6 +409,7 @@ impl Storage for Sqlite {
                 number: row.get(1)?,
                 tick: row.get(2)?,
                 elapsed_ns: row.get::<_, i64>(3)?.try_into()?,
+                speed: row.get(4)?,
             });
         }
         Ok(result)
@@ -377,6 +442,7 @@ mod tests {
             jumps: 7,
             strafes: 34,
             sync: 8421,
+            finish_speed: Some(65533),
         }
     }
 
@@ -409,36 +475,40 @@ mod tests {
         let bonus = Board { track: 3, ..main };
         for extra in [bonus, stage] {
             assert!(
-                db.submit(test_run(extra, a, 51), &[], b"bonus")?
+                db.submit(test_run(extra, a, 51), &[], Some(b"bonus"))?
                     .world_record
             );
         }
         assert_eq!(db.maps_left(a, Style::Normal, "bhop_")?.count, 2);
         let slow = test_run(main, a, 140);
-        let old = db.submit(slow, &[], b"slow")?.saved.context("record")?;
+        let old = db
+            .submit(slow, &[], Some(b"slow"))?
+            .saved
+            .context("record")?;
         let splits = [Split {
             kind: ZoneKind::Stage,
             number: 2,
             tick: 24,
             elapsed_ns: 239_000_000,
+            speed: Some(51212),
         }];
         let fast = test_run(main, a, 120);
-        let pr = db.submit(fast, &splits, b"fast")?;
+        let pr = db.submit(fast, &splits, Some(b"fast"))?;
         assert_eq!(pr.previous_personal_ns, Some(slow.elapsed_ns));
         assert!(pr.world_record && db.replay(old).is_err());
-        assert_eq!(db.submit(fast, &[], b"tie")?.saved, None);
+        assert_eq!(db.submit(fast, &[], Some(b"tie"))?.saved, None);
         assert!(
-            db.submit(test_run(main, b, 121), &[], b"second")?
+            db.submit(test_run(main, b, 121), &[], Some(b"second"))?
                 .saved
                 .is_some()
         );
         assert!(
-            !db.submit(test_run(main, b, 120), &[], b"tied")?
+            !db.submit(test_run(main, b, 120), &[], Some(b"tied"))?
                 .world_record
         );
         assert_eq!(db.best(main, None)?.context("WR")?.run.player, a);
         let wr = test_run(main, b, 108);
-        assert!(db.submit(wr, &[], b"first")?.world_record);
+        assert!(db.submit(wr, &[], Some(b"first"))?.world_record);
         drop(db);
         let mut db = Sqlite::open(&path)?;
         assert_eq!(db.player("A'LICE")?, a);
@@ -484,19 +554,99 @@ mod tests {
         let b = board(m);
         let a = db.player("alpha")?;
         let id = db
-            .submit(test_run(b, a, 50), &[], b"original")?
+            .submit(test_run(b, a, 50), &[], Some(b"original"))?
             .saved
             .context("record")?;
         // Simulate storage failure AFTER the new record row has been written.
         db.db.execute_batch(
             "CREATE TRIGGER reject BEFORE INSERT ON ghosts BEGIN SELECT RAISE(ABORT,'full'); END;",
         )?;
-        assert!(db.submit(test_run(b, a, 40), &[], b"new").is_err());
+        assert!(db.submit(test_run(b, a, 40), &[], Some(b"new")).is_err());
         assert_eq!(db.best(b, None)?.context("original")?.id, id);
         assert_eq!(db.replay(id)?, b"original");
         db.db.execute_batch("UPDATE records SET elapsed_ns=-1;")?;
         assert!(db.best(b, None).is_err());
         assert!(db.player("bad\nname").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn migrate_v1_with_saved_ghost_and_no_speed_fabrication() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("migrations/001.sql"))?;
+        c.execute_batch(
+            "INSERT INTO players VALUES(1,'Lee');
+             INSERT INTO maps VALUES(1,'surf_test',123);
+             INSERT INTO records VALUES (1,1,-1,0,0,0,1,10000000,120,1200000000,6,9,7511,0);
+             INSERT INTO ghosts VALUES(1,x'61736369');
+             INSERT INTO splits VALUES(1,0,3,1,42,420000000);",
+        )?;
+        let mut db = Sqlite::init(c, false)?;
+        let b = board(MapId(1));
+        let old = db.best(b, None)?.context("original record")?;
+        assert_eq!(old.run.finish_speed, None);
+        assert_eq!(db.splits(old.id)?[0].speed, None);
+        assert_eq!(db.replay(old.id)?, b"asci");
+        let run = test_run(b, PlayerId(1), 110);
+        assert!(db.submit(run, &[], Some(b"")).is_err());
+        let next = db.submit(run, &[], None)?;
+        assert_eq!(next.previous_world_speed, None);
+        assert_eq!(next.previous_world_ns, Some(1_200_000_000));
+        let id = next.saved.context("PR")?;
+        assert!(db.replay(id).is_err());
+        assert_eq!(db.best(b, None)?.context("new")?.run, run);
+        let reopened = Sqlite::init(db.db, false)?;
+        assert_eq!(
+            reopened.best(b, None)?.context("migration repeated")?.id,
+            id
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rank_and_page_across_ties_styles_and_updates() -> Result<()> {
+        let mut db = Sqlite::memory()?;
+        let b = board(db.map("surf_test", 1)?);
+        let mut players = vec![];
+        for (i, ticks) in [101, 100, 100, 104, 106, 108, 109].into_iter().enumerate() {
+            let id = db.player(&format!("Player {i}"))?;
+            db.submit(test_run(b, id, ticks), &[], None)?;
+            players.push(id);
+        }
+        let other = db.player("unranked")?;
+        db.submit(
+            test_run(
+                Board {
+                    style: Style::Scroll,
+                    ..b
+                },
+                other,
+                70,
+            ),
+            &[],
+            None,
+        )?;
+        assert_eq!(
+            db.rank(b, other)?,
+            Ranking {
+                personal: None,
+                total: 7
+            }
+        );
+        for (j, i) in [1, 2, 0, 3, 4, 5, 6].into_iter().enumerate() {
+            let rank = db.rank(b, players[i])?;
+            let (place, record) = rank.personal.context("player")?;
+            assert_eq!(place, j + 1);
+            assert_eq!(db.top(b, j, 1)?, [record]);
+        }
+        assert_eq!(db.top(b, 4, 4)?.len(), 3);
+        assert!(db.top(b, 0, 101).is_err());
+        assert!(db.top(b, 7, 5)?.is_empty());
+        let result = db.submit(test_run(b, players[4], 99), &[], None)?;
+        assert_eq!(result.previous_personal_speed, Some(65533));
+        assert_eq!(result.previous_world_speed, Some(65533));
+        assert!(result.world_record);
+        assert_eq!(db.rank(b, players[4])?.personal.context("updated")?.0, 1);
         Ok(())
     }
 

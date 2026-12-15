@@ -76,6 +76,10 @@ impl Stamp {
     }
 }
 
+fn speed(player: &Player) -> u32 {
+    (player.speed() * 100.).round() as u32
+}
+
 struct Capture {
     data: Recorder,
     start: Stamp,
@@ -124,6 +128,7 @@ impl Capture {
             jumps: stats.jumps,
             strafes: stats.strafes,
             sync: stats.sync(),
+            finish_speed: Some(speed(run.player)),
         })
     }
 
@@ -138,7 +143,7 @@ impl Capture {
             return Ok(());
         }
         let data = self.data.seal().context("incomplete replay")?;
-        let outcome = db.submit(run, splits, data)?;
+        let outcome = db.submit(run, splits, Some(data))?;
         events.emit(Event::Complete(run, outcome))
     }
 }
@@ -384,6 +389,7 @@ impl Timer {
                     number: z.number,
                     tick,
                     elapsed_ns,
+                    speed: Some(speed(t.player)),
                 };
                 self.splits
                     .try_push(split)
