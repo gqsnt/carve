@@ -8,6 +8,7 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 const MAX_ASSET: usize = 64 * 1024 * 1024;
@@ -90,6 +91,7 @@ enum Media {
 #[derive(Default)]
 struct Index {
     entries: HashMap<Box<str>, Entry>,
+    has_packed_models: bool,
     invalid: usize,
     bytes: usize,
 }
@@ -102,6 +104,9 @@ impl Index {
             "archive path expansion"
         );
         if let Some(name) = normalize(raw) {
+            if matches!(entry.source, Source::Pak { method: 14, .. }) && name.ends_with(".vvd") {
+                self.has_packed_models = true;
+            }
             self.entries.entry(name.into()).or_insert(entry);
         } else {
             self.invalid += 1;
@@ -112,12 +117,12 @@ impl Index {
 
 struct Mount {
     index: Index,
-    media: Media,
+    media: Mutex<Media>,
 }
 
 #[derive(Default)]
 pub struct Assets {
-    mounts: Vec<Mount>,
+    mounts: Vec<Arc<Mount>>,
     pub stats: AssetStats,
 }
 
@@ -338,7 +343,10 @@ impl Assets {
         ensure!(self.mounts.len() < 16, "too many archives");
         self.stats.invalid_paths += index.invalid;
         self.stats.indexed += index.entries.len();
-        self.mounts.push(Mount { media, index });
+        self.mounts.push(Arc::new(Mount {
+            media: Mutex::new(media),
+            index,
+        }));
         Ok(())
     }
 
@@ -413,6 +421,22 @@ impl Assets {
         Ok(())
     }
 
+    pub(crate) fn compressed_models(&self) -> bool {
+        self.mounts.iter().any(|m| m.index.has_packed_models)
+    }
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            mounts: self.mounts.clone(),
+            stats: AssetStats::default(),
+        }
+    }
+    pub(crate) fn account(&mut self, stats: AssetStats) {
+        self.stats.pak_hits += stats.pak_hits;
+        self.stats.vpk_hits += stats.vpk_hits;
+        self.stats.misses += stats.misses;
+        self.stats.compressed_bytes += stats.compressed_bytes;
+        self.stats.decoded_bytes += stats.decoded_bytes;
+    }
     pub fn contains(&self, raw: &str) -> bool {
         normalize(raw).is_some_and(|s| {
             self.mounts
@@ -440,7 +464,13 @@ impl Assets {
             };
             ensure!(e.len as usize <= MAX_ASSET.min(limit), "oversized member");
             let offset = u64::from(e.offset);
-            let data = match (e.source, &mut m.media) {
+            // Parallel model readers share the directory and serialize
+            // only the seek and read. Inflation happens after unlock.
+            let mut media = m
+                .media
+                .lock()
+                .map_err(|_| anyhow::anyhow!("archive reader unavailable"))?;
+            let data = match (e.source, &mut *media) {
                 (Source::Pak { method, compressed }, Media::Pak { map, base, len }) => {
                     ensure!(offset + 30 <= *len, "local header outside pakfile");
                     let head = at(map, *base + offset, 30)?;
@@ -458,6 +488,7 @@ impl Assets {
                     let data = at(map, *base + pos, compressed as usize)?;
                     self.stats.compressed_bytes += u64::from(compressed);
                     self.stats.pak_hits += 1;
+                    drop(media);
                     unpack(method, data, e.len as usize)?
                 }
                 (

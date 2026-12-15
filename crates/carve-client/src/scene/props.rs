@@ -36,37 +36,45 @@ impl Scene {
         }
         ensure!(props.props.len() <= MAX_PROPS, "too many static props");
         self.plan.prop_leaves = props.leaves;
-        let mut instances = props.props.as_mut_slice();
-        instances.sort_by_key(|p| (p.model, p.skin));
+        props.props.sort_by_key(|p| (p.model, p.skin));
+        let groups: Vec<_> = props.props.chunk_by(|a, b| a.model == b.model).collect();
+        let names = groups
+            .iter()
+            .map(|g| {
+                props
+                    .names
+                    .get(usize::from(g[0].model))
+                    .map(AsRef::as_ref)
+                    .context("unknown model")
+            })
+            .collect::<Result<Vec<&str>>>()?;
         let base = assets.stats.decoded_bytes;
         let mut work = 0;
-        while let Some(first) = instances.first() {
-            let end = instances.partition_point(|p| p.model == first.model);
-            let name = &props.names[usize::from(first.model)];
-            let (mut group, next) = instances.split_at_mut(end);
-            instances = next;
+        assets.studios(&names, |assets, i, result| {
+            let mut group = groups[i];
+            let name = names[i];
             ensure!(
                 assets.stats.decoded_bytes - base < 1024 * 1024 * 1024,
                 "model expansion budget"
             );
-            let model = match assets.studio(name) {
+            let model = match result {
                 Ok(Some(m)) => m,
                 Ok(None) => {
                     self.library.stats.note(format!("missing model {name}"));
                     self.counts.missing_props += group.len();
-                    continue;
+                    return Ok(());
                 }
                 Err(e) => {
                     self.library.stats.note(format!("{name}  {e:#}"));
                     self.counts.invalid_props += group.len();
-                    continue;
+                    return Ok(());
                 }
             };
             self.counts.adjusted_uv += model.adjusted_uv;
             while let Some(first) = group.first() {
                 let skin = first.skin;
                 let end = group.partition_point(|p| p.skin == skin);
-                let (copies, rest) = group.split_at_mut(end);
+                let (copies, rest) = group.split_at(end);
                 group = rest;
                 let start = self.vertices.len() as u32;
                 let sections = self.sections(&model, skin, assets)?;
@@ -83,8 +91,8 @@ impl Scene {
                     self.place(*copy, start, &sections)?;
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn sections(&mut self, model: &Studio, skin: i32, assets: &mut Assets) -> Result<Vec<Section>> {
