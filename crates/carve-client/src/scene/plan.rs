@@ -104,7 +104,7 @@ impl Plan {
             {
                 continue;
             }
-            if p.batch.pass == Pass::Opaque {
+            if p.batch.pass <= Pass::Opaque {
                 append(p);
             } else {
                 self.blend.push((i, delta.length_squared()));

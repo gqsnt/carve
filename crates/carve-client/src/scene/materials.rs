@@ -36,6 +36,8 @@ struct ImageRef {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Pass {
+    Sky,
+    Mask,
     Opaque,
     Blend,
     Add,

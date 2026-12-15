@@ -1,0 +1,141 @@
+struct Frame {
+    clip: mat4x4f,
+    eye: vec4f,
+    sun: vec4f,
+    fog: vec4f,
+    distance: vec4f,
+    sky_fog: vec4f,
+    sky_distance: vec4f,
+}
+struct Paint {
+    tint: vec4f,
+    params: vec4u,
+    u: vec4f, v: vec4f,
+    u2: vec4f, v2: vec4f,
+}
+@group(0) @binding(0) var<uniform> view: Frame;
+@group(0) @binding(1) var<storage, read> paints: array<Paint>;
+@group(0) @binding(2) var charts: texture_2d<f32>;
+@group(0) @binding(3) var wrap: sampler;
+@group(0) @binding(4) var edge: sampler;
+@group(1) @binding(0) var base: texture_2d_array<f32>;
+@group(2) @binding(0) var detail: texture_2d_array<f32>;
+
+struct Varying {
+    @builtin(position) clip: vec4f,
+    @location(0) world: vec3f,
+    @location(1) uv: vec4f,
+    @location(2) light: vec2f,
+    @location(3) normal: vec4f,
+    @location(4) @interpolate(flat) params: vec4u,
+    @location(5) @interpolate(flat) tint: vec4f,
+}
+const BACKDROP = 65536u;
+const DISTANT = 131072u;
+
+@vertex
+fn vs(@location(0) position: vec3f, @location(1) tex: vec2f, @location(2) light: vec2f,
+      @location(3) normal: vec4f, @location(4) id: u32) -> Varying {
+    let paint = paints[id & 65535u];
+    let tc = vec3f(tex,1.);
+    var o: Varying;
+    o.clip = view.clip * vec4f(position,select(1.,0.,(id & BACKDROP)!=0u));
+    if (id & DISTANT)!=0u { o.clip.z *= 0.0001; }
+    o.normal = normal;
+    o.world = position;
+    o.light = light;
+    o.uv = vec4f(dot(tc,paint.u.xyz),dot(tc,paint.v.xyz),dot(tc,paint.u2.xyz),dot(tc,paint.v2.xyz));
+    o.params = paint.params;
+    o.params.z |= id & 0xffff0000u;
+    o.tint = paint.tint;
+    return o;
+}
+
+fn sky(d:vec3f)->vec3f {
+    let h = smoothstep(-0.15,0.82,d.z);
+    let glow = max(dot(d,view.sun.xyz),0.);
+    return mix(vec3f(0.74,0.84,0.91),vec3f(0.091,0.29,0.56),h)
+        + vec3f(1.,0.87,0.66)*(0.23*pow(glow,12.)+0.56*pow(glow,350.));
+}
+
+fn grid(w:vec3f,n:vec3f,grad:vec3f)->f32{
+    let f = abs(fract(w-0.5)-0.5);
+    let edges = (1.-smoothstep(grad*0.15,grad*1.04,f)) *
+        (1.-smoothstep(vec3f(0.035),vec3f(0.12),grad)) * (1.-abs(n));
+    return max(edges.x,max(edges.y,edges.z));
+}
+
+fn finish(rgb:vec3f)->vec3f{
+    // Compress highlights past diffuse white without lifting dark channels.
+    let x=max(rgb,vec3f(0.));
+    let high=max(x-0.63,vec3f(0.));
+    return min(x,vec3f(0.63))+high/(1.+high*2.7);
+}
+
+@fragment
+fn fs(i: Varying) -> @location(0) vec4f {
+    let flags=i.params.z;
+    let is_box=(flags&BACKDROP)!=0u;
+    let is_sky=(flags&DISTANT)!=0u;
+    let textured=(flags&1u)!=0u;
+    let uv=i.uv.xy;
+    let dx=dpdx(i.uv);
+    let dy=dpdy(i.uv);
+    let grad=max(fwidth(i.world/96.),vec3f(0.00001));
+    var image=vec4f(1.);
+    if textured {
+        let layer=i32(i.params.x);
+        if is_box || (flags&12u)==12u{
+            image=textureSampleGrad(base,edge,uv,layer,dx.xy,dy.xy);
+        }else{
+            let pad=0.5/vec2f(textureDimensions(base));
+            let tc=select(uv,clamp(uv,pad,1.-pad),(vec2u(flags)&vec2u(4,8))!=vec2u(0));
+            image=textureSampleGrad(base,wrap,tc,layer,dx.xy,dy.xy);
+        }
+    }
+    if is_box {
+        if textured {return vec4f(image.rgb*i.tint.rgb,1.);}
+        return vec4f(sky(normalize(i.world)),1.);
+    }
+    if (flags&2u)!=0u{
+        let second=textureSampleGrad(detail,wrap,i.uv.zw,i32(i.params.y),dx.zw,dy.zw);
+        image=mix(image,second,clamp(i.normal.w,0.,1.));
+    }
+    if (flags&16u)!=0u && image.a < bitcast<f32>(i.params.w){ discard; }
+    let n=i.normal.xyz;
+    let v=view.eye.xyz-i.world;
+    let eye_distance=length(v);
+    let diffuse=max(dot(n,view.sun.xyz),0.);
+    let hemi=0.52+0.12*n.z+0.46*diffuse;
+    var ambient=vec3f(hemi);
+    if i.light.x>=0.{
+        let light=textureSampleLevel(charts,edge,i.light,0.).rgb;
+        ambient=vec3f(0.075)+light*light*(4.*view.eye.w);
+    }
+    if (flags&32u)!=0u{ambient=vec3f(1.);}
+    if (flags&128u)!=0u{ambient=mix(ambient,vec3f(1.),image.a);}
+    var c=image.rgb*i.tint.rgb*ambient;
+    var alpha=i.tint.a*select(1.,image.a,(flags&512u)!=0u);
+    if !textured {
+        let line=grid(i.world/96.,n,grad);
+        c *= (0.87+0.17*hemi)*(1.-0.19*line);
+    }
+    if (flags&64u)!=0u {
+        let d=v/max(eye_distance,0.01);
+        let fresnel=pow(1.-clamp(abs(dot(d,n)),0.,1.),4.);
+        c=mix(c*0.8,sky(reflect(-d,n)),0.13+0.58*fresnel);
+        alpha=max(alpha,0.56+0.31*fresnel);
+    }
+    let fog=select(view.fog,view.sky_fog,is_sky);
+    let range=select(view.distance,view.sky_distance,is_sky);
+    let mix_fog=select(clamp((eye_distance-range.x)*range.y,0.,fog.w),0.,(flags&256u)!=0u);
+    return vec4f(mix(finish(c),fog.rgb,mix_fog),alpha);
+}
+
+@vertex
+fn portal(@location(0) position:vec3f)->@builtin(position) vec4f {
+    return view.clip*vec4f(position,1.);
+}
+
+@fragment
+fn depth()->@location(0) vec4f { return vec4f(0.); }

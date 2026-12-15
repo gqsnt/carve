@@ -198,12 +198,16 @@ impl Scene {
                     counts.hidden += 1;
                     continue;
                 };
-                if info.flags & (SKY | SKY_2D | HIDDEN) != 0
-                    || (tex.name.starts_with("tools/")
-                        && !matches!(
-                            &*tex.name,
-                            "tools/toolsblack" | "tools/toolswhite" | "tools/toolsblocklight_color"
-                        ))
+                let portal = info.flags & (SKY | SKY_2D) != 0;
+                if !portal
+                    && (info.flags & HIDDEN != 0
+                        || (tex.name.starts_with("tools/")
+                            && !matches!(
+                                &*tex.name,
+                                "tools/toolsblack"
+                                    | "tools/toolswhite"
+                                    | "tools/toolsblocklight_color"
+                            )))
                 {
                     counts.hidden += 1;
                     continue;
@@ -213,13 +217,6 @@ impl Scene {
                     continue;
                 };
                 let normal = model.rotation * local_normal;
-                let material =
-                    library.resolve(assets.as_deref_mut(), &tex.name, tex.reflectivity)?;
-                let surface = library.entries[material as usize];
-                if surface.skip {
-                    counts.hidden += 1;
-                    continue;
-                }
                 let disp = usize::try_from(face.displacement)
                     .ok()
                     .and_then(|i| mesh.displacements.get(i));
@@ -250,6 +247,35 @@ impl Scene {
                         .locate(center)
                         .is_some_and(|l| l.area == area)
                 });
+                // Sky brushes are windows onto the separate backdrop. Write
+                // their depth before the local world so distant sections of
+                // the course cannot show through them, even with no PVS.
+                let (material, batch) = if portal {
+                    if is_sky {
+                        continue;
+                    }
+                    (
+                        0,
+                        Batch {
+                            pass: Pass::Mask,
+                            primary: 0,
+                            secondary: 0,
+                        },
+                    )
+                } else {
+                    let material =
+                        library.resolve(assets.as_deref_mut(), &tex.name, tex.reflectivity)?;
+                    let surface = library.entries[material as usize];
+                    if surface.skip {
+                        counts.hidden += 1;
+                        continue;
+                    }
+                    let mut batch = surface.batch;
+                    if is_sky {
+                        batch.pass = Pass::Sky;
+                    }
+                    (material, batch)
+                };
                 let id = material | if is_sky { SKY_WORLD } else { 0 };
                 let mut add = |flat: Vec3, local: Vec3, normal: Vec3, alpha: f32| {
                     let p = model.point(local);
@@ -302,7 +328,7 @@ impl Scene {
                     Members::Face(index)
                 };
                 plan.pieces.push(Piece {
-                    batch: surface.batch,
+                    batch,
                     center: bounds.center(),
                     radius: bounds.half_size().length(),
                     indices: first..plan.source.len() as u32,
@@ -341,7 +367,7 @@ impl Scene {
                 .library
                 .resolve(assets.as_deref_mut(), &name, Vec3::ONE)?;
             let mut batch = self.library.entries[layer as usize].batch;
-            batch.pass = Pass::Opaque;
+            batch.pass = Pass::Sky;
             let base = self.vertices.len() as u32;
             for (u, v) in [(0., 0.), (1., 0.), (1., 1.), (0., 1.)] {
                 let p = dir + right * (2. * u - 1.) + up * (1. - 2. * v);

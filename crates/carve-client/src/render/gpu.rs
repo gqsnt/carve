@@ -1,0 +1,144 @@
+use anyhow::{Context, Result, ensure};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
+use wgpu::*;
+
+pub struct Gpu {
+    pub adapter: Adapter,
+    pub device: Device,
+    pub queue: Queue,
+    faults: Arc<AtomicU32>,
+}
+
+impl Gpu {
+    pub fn new(
+        instance: &Instance,
+        surface: Option<&Surface<'_>>,
+        native_bc: bool,
+    ) -> Result<Self> {
+        let adapter = pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
+            power_preference: PowerPreference::HighPerformance,
+            compatible_surface: surface,
+            ..Default::default()
+        }))
+        .context("no compatible GPU")?;
+        let features = if native_bc {
+            adapter.features() & Features::TEXTURE_COMPRESSION_BC
+        } else {
+            Features::empty()
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
+            label: Some("Carve"),
+            required_features: features,
+            ..Default::default()
+        }))
+        .context("request device")?;
+        let faults = Arc::new(AtomicU32::new(0));
+        let counter = faults.clone();
+        device.on_uncaptured_error(Arc::new(move |err: wgpu::Error| {
+            if counter.fetch_add(1, Ordering::Relaxed) < 4 {
+                eprintln!("wgpu  {err}");
+            }
+        }));
+        Ok(Self {
+            adapter,
+            device,
+            queue,
+            faults,
+        })
+    }
+    pub fn bc(&self) -> bool {
+        self.device
+            .features()
+            .contains(Features::TEXTURE_COMPRESSION_BC)
+    }
+    pub fn errors(&self) -> u32 {
+        self.faults.load(Ordering::Relaxed)
+    }
+    pub fn check(&self) -> Result<()> {
+        ensure!(self.errors() == 0, "{} wgpu errors", self.errors());
+        Ok(())
+    }
+    pub fn drain(&self) -> Result<()> {
+        self.device.poll(PollType::wait_indefinitely())?;
+        self.check()
+    }
+    pub fn texture(
+        &self,
+        label: &str,
+        size: Extent3d,
+        mips: u32,
+        format: TextureFormat,
+        usage: TextureUsages,
+    ) -> Texture {
+        self.device.create_texture(&TextureDescriptor {
+            label: Some(label),
+            size,
+            mip_level_count: mips,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    }
+    pub fn depth(&self, width: u32, height: u32) -> TextureView {
+        self.texture(
+            "Reversed depth",
+            extent(width, height),
+            1,
+            super::DEPTH,
+            TextureUsages::RENDER_ATTACHMENT,
+        )
+        .create_view(&Default::default())
+    }
+    pub fn submit(&self, encoder: CommandEncoder) -> Result<SubmissionIndex> {
+        let index = self.queue.submit([encoder.finish()]);
+        self.check()?;
+        index.context("GPU submission failed")
+    }
+}
+pub(super) fn extent(width: u32, height: u32) -> Extent3d {
+    Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    }
+}
+pub(super) fn sampler(device: &Device, mode: AddressMode, anisotropy_clamp: u16) -> Sampler {
+    device.create_sampler(&SamplerDescriptor {
+        address_mode_u: mode,
+        address_mode_v: mode,
+        mag_filter: FilterMode::Linear,
+        min_filter: FilterMode::Linear,
+        mipmap_filter: MipmapFilterMode::Linear,
+        anisotropy_clamp,
+        ..Default::default()
+    })
+}
+
+pub(super) fn layout_entry(
+    binding: u32,
+    visibility: ShaderStages,
+    ty: BindingType,
+) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty,
+        count: None,
+    }
+}
+pub(super) fn binding(binding: u32, resource: BindingResource<'_>) -> BindGroupEntry<'_> {
+    BindGroupEntry { binding, resource }
+}
+pub(super) fn filtered(view_dimension: TextureViewDimension) -> BindingType {
+    BindingType::Texture {
+        sample_type: TextureSampleType::Float { filterable: true },
+        view_dimension,
+        multisampled: false,
+    }
+}

@@ -1,0 +1,211 @@
+//! Shared offscreen and native GPU resources.
+mod gpu;
+mod pipeline;
+mod target;
+mod upload;
+
+use crate::scene::{Camera, Fog, Paint, Plan, Scene, Sky, Stats};
+use anyhow::Result;
+use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
+use gpu::{binding, sampler};
+use pipeline::WorldPipelines;
+use wgpu::{
+    util::{BufferInitDescriptor, DeviceExt},
+    *,
+};
+
+pub use gpu::Gpu;
+pub use target::Target;
+const DEPTH: TextureFormat = TextureFormat::Depth32Float;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Frame {
+    clip: [[f32; 4]; 4],
+    eye: [f32; 4],
+    sun: [f32; 4],
+    fog: [f32; 4],
+    distance: [f32; 4],
+    sky_fog: [f32; 4],
+    sky_distance: [f32; 4],
+}
+impl Frame {
+    fn new(camera: Camera, sky: &Sky, exposure: f32) -> Self {
+        let color = |f: Fog| f.color.extend(f.density).to_array();
+        let range = |f: Fog| [f.start, (f.end - f.start).recip(), 0., 0.];
+        Self {
+            clip: camera.matrix().to_cols_array_2d(),
+            eye: camera.eye.extend(exposure).to_array(),
+            sun: sky.sun.extend(0.).to_array(),
+            fog: color(sky.world_fog),
+            distance: range(sky.world_fog),
+            sky_fog: color(sky.fog),
+            sky_distance: range(sky.fog),
+        }
+    }
+}
+
+pub struct World {
+    pub sky: Sky,
+    pub plan: Plan,
+    pub exposure: f32,
+    pub assets: Stats,
+    pub image_bytes: usize,
+    pub geometry_bytes: usize,
+    pipeline: WorldPipelines,
+    vertices: Buffer,
+    indices: Buffer,
+    params: Buffer,
+    frame: BindGroup,
+    arrays: Vec<BindGroup>,
+}
+
+impl World {
+    pub fn new(gpu: &Gpu, scene: Scene, format: TextureFormat) -> Result<Self> {
+        let Scene {
+            plan,
+            vertices,
+            atlas,
+            library,
+            sky,
+            ..
+        } = scene;
+        let d = &gpu.device;
+        let pipeline = WorldPipelines::new(d, format);
+        gpu.check()?;
+        let init = |label, usage, contents| {
+            d.create_buffer_init(&BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage,
+            })
+        };
+        let buffer = |label, usage, size| {
+            d.create_buffer(&BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: usage | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let params = buffer("Camera", BufferUsages::UNIFORM, size_of::<Frame>() as u64);
+        let paints: Vec<Paint> = library.entries.iter().map(|m| m.paint).collect();
+        let materials = init("Material table", BufferUsages::STORAGE, cast_slice(&paints));
+        let geometry_bytes = size_of_val(vertices.as_slice()) + 4 * plan.capacity();
+        let vertices = init(
+            "Static geometry",
+            BufferUsages::VERTEX,
+            cast_slice(&vertices),
+        );
+        let indices = buffer(
+            "Visible indices",
+            BufferUsages::INDEX,
+            4 * plan.capacity() as u64,
+        );
+        let wrap = sampler(d, AddressMode::Repeat, 4);
+        let clamp = sampler(d, AddressMode::ClampToEdge, 1);
+        let light = upload::lightmap(gpu, &atlas);
+        let mut image_bytes = atlas.data.len();
+        drop(atlas);
+        let frame = d.create_bind_group(&BindGroupDescriptor {
+            label: Some("World uniforms"),
+            layout: &pipeline.frame,
+            entries: &[
+                binding(0, params.as_entire_binding()),
+                binding(1, materials.as_entire_binding()),
+                binding(2, BindingResource::TextureView(&light)),
+                binding(3, BindingResource::Sampler(&wrap)),
+                binding(4, BindingResource::Sampler(&clamp)),
+            ],
+        });
+        let mut arrays = Vec::with_capacity(library.groups.len());
+        for group in library.groups {
+            arrays.push(upload::array(
+                gpu,
+                &pipeline.layer,
+                &group,
+                &mut image_bytes,
+            )?);
+        }
+        gpu.queue.submit([]);
+        gpu.check()?;
+        Ok(Self {
+            sky,
+            plan,
+            assets: library.stats,
+            image_bytes,
+            geometry_bytes,
+            pipeline,
+            vertices,
+            indices,
+            params,
+            frame,
+            arrays,
+            exposure: 2.0,
+        })
+    }
+
+    pub fn prepare(&mut self, gpu: &Gpu, camera: Camera) {
+        if self.plan.update(camera) {
+            gpu.queue
+                .write_buffer(&self.indices, 0, cast_slice(&self.plan.indices));
+        }
+        gpu.queue.write_buffer(
+            &self.params,
+            0,
+            bytes_of(&Frame::new(camera, &self.sky, self.exposure)),
+        );
+    }
+    pub fn draw(&self, pass: &mut RenderPass<'_>) {
+        pass.set_vertex_buffer(0, self.vertices.slice(..));
+        pass.set_index_buffer(self.indices.slice(..), IndexFormat::Uint32);
+        pass.set_bind_group(0, &self.frame, &[]);
+        let mut stage = None;
+        let mut first = u16::MAX;
+        let mut second = u16::MAX;
+        for draw in &self.plan.draws {
+            let batch = draw.batch;
+            if stage != Some(batch.pass) {
+                pass.set_pipeline(self.pipeline.select(batch.pass));
+                stage = Some(batch.pass);
+            }
+            if batch.primary != first {
+                first = batch.primary;
+                pass.set_bind_group(1, &self.arrays[usize::from(first)], &[]);
+            }
+            if batch.secondary != second {
+                second = batch.secondary;
+                pass.set_bind_group(2, &self.arrays[usize::from(second)], &[]);
+            }
+            pass.draw_indexed(draw.indices.clone(), 0, 0..1);
+        }
+    }
+}
+
+pub fn begin<'a>(
+    encoder: &'a mut CommandEncoder,
+    color: &TextureView,
+    depth: &TextureView,
+) -> RenderPass<'a> {
+    encoder.begin_render_pass(&RenderPassDescriptor {
+        label: Some("View"),
+        color_attachments: &[Some(RenderPassColorAttachment {
+            view: color,
+            depth_slice: None,
+            resolve_target: None,
+            ops: Operations {
+                load: LoadOp::Clear(Color::BLACK),
+                store: StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+            view: depth,
+            depth_ops: Some(Operations {
+                load: LoadOp::Clear(0.),
+                store: StoreOp::Discard,
+            }),
+            stencil_ops: None,
+        }),
+        ..Default::default()
+    })
+}
