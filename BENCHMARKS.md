@@ -1,0 +1,73 @@
+# Measurements
+
+## Host and reproduction
+
+Unless specifically marked otherwise, these are local **release** builds on an Intel Core i5-13600K (20 logical CPUs, normal scheduler, no affinity override), 30 GiB RAM, Ubuntu 26.04, Linux 7.0.0-48-generic x86_64, glibc 2.43, Rust 1.100.1, Cargo 1.100.1, GCC 15.2 and mold 2.40.4. The discrete GPU is an NVIDIA GeForce RTX 2060 SUPER with 8192 MiB, driver 595.112.07. Software Vulkan is Mesa 26.2.4 llvmpipe with LLVM 22.1.2. Nothing here measures interactive Wayland mouse feel or scanout. Local build flags and data paths for this machine follow. Commands below assume this shell setup, from the checkout root.
+
+```bash
+export CSS='/home/canarit/snap/steam/common/.local/share/Steam/steamapps/common/Counter-Strike Source'
+export MAPS="$CSS/cstrike/download/maps"
+export TMPDIR="$PWD/scratch/tmp" CARGO_HOME="$PWD/scratch/cargo" CARGO_TARGET_DIR="$PWD/target"
+export XDG_CACHE_HOME="$PWD/scratch/xdg" RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+export __GL_SHADER_DISK_CACHE_PATH="$XDG_CACHE_HOME" MESA_SHADER_CACHE_DIR="$XDG_CACHE_HOME"
+mkdir -p "$TMPDIR" "$CARGO_HOME" "$XDG_CACHE_HOME" artifacts/bench
+```
+
+The optional linker setting is local. For a toolchain without mold, omit RUSTFLAGS. Reports and generated fixtures under artifacts, scratch and carve-cache stay out of version control.
+
+## Dedicated server
+
+Measured at 976ff37 with the release profile above. No visual or model archive access, no prop supplement. Standard hull, default surf 15 ms (66⅔ Hz) and bhop 10 ms (100 Hz) settings. SQLite WAL, existing catalog and warm filesystem. Raw means every requested compressed byte stream is decoded on this launch. Cached still reads the source bytes and checks the corresponding on-disk expansion before parsing, building collision and compiling map logic. Uncompressed maps have no expansion cache. Each sample is a fresh process. Times are medians of nine launches per case. RSS is median steady resident memory after server and socket creation, peak is worst observed process high-water mark, both in KiB from Linux procfs. No subtraction for binary or libraries.
+
+```bash
+python3 tools/bench/server.py "$MAPS" --loads 9 --repeats 3 --ticks 12000 --idle 12
+cargo run --locked --release -p carve-bsp --example lump_cost -- "$MAPS/surf_4am.bsp" 7
+```
+
+The harness produces server-load.csv, server-active.csv and server-summary.txt under artifacts/bench. Map time runs from opening the BSP through completed gameplay compilation. The CSV also records time through opening the database, catalog and timer setup. Requested bytes exclude kernel readahead.
+
+| Map | Hz | BSP bytes | Raw ms | Cached ms | Raw RSS / peak KiB | Cached RSS / peak KiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| bhop_alos | 100 | 42,301 | 0.112 | 0.109 | 5852 / 5892 | 5836 / 5868 |
+| bhop_octagon | 100 | 299,607 | 0.695 | 0.692 | 6164 / 6212 | 6208 / 6244 |
+| bhop_lego2 | 100 | 5,348,631 | 7.851 | 8.869 | 8452 / 10768 | 8460 / 10748 |
+| bhop_challenjour_v2 | 100 | 5,465,511 | 7.003 | 8.013 | 9128 / 9812 | 9120 / 9936 |
+| surf_santorini_ksf | 66⅔ | 337,886 | 18.254 | 4.229 | 7668 / 7740 | 7584 / 7648 |
+| surf_classics2 | 66⅔ | 7,743,943 | 8.709 | 8.298 | 9132 / 10708 | 9080 / 10496 |
+| surf_me | 66⅔ | 7,127,614 | 8.014 | 7.816 | 8888 / 10888 | 8904 / 10820 |
+| surf_4am | 66⅔ | 2,160,744 | 99.583 | 12.127 | 9928 / 12552 | 9320 / 12304 |
+
+**The 25 ms target on surf_4am is missed on first load.** The 14 gameplay lumps expand to 10,063,606 cached bytes with headers. A separate raw profile measured the median level build at 98.478 ms, with 89.707 ms summed across individual read/decompression medians. Displacement vertices alone took 27.175 ms. The optional lzma-rust2 optimization feature yielded 98.922 ms for the same level, so it remains off. The first cache fill in an individual CLI check took 105.476 ms. With a populated cache the median passes. Peak RSS meets the 16 MiB goal both ways. All maps stay below 32 MiB idle. Ordinary timing variation can put raw 4am on either side of the general 100 ms goal.
+
+The idle test blocks on a socket for 12 seconds on surf_4am at 66⅔ Hz. During the 11.000 second observation after readiness, user plus kernel CPU accounting advanced 0 ticks at 100 Hz resolution and the server executed zero simulation ticks. The process showed 9284 KiB RSS and 11676 KiB peak. This is below the 1% target at the observed precision. It does not imply free startup or zero scheduling overhead.
+
+### Active sessions
+
+Same release host and default map profiles. Each cell reports the median of three fresh-process runs of 12,000 active ticks after 1,000 warm-up ticks. Percentiles use nearest rank on per-tick elapsed wall time from Instant, with no outlier trimming. Each runner receives independent heading corrections, side strafes, jumps, periodic ducks and restarts. The harness counts actual speed and fails if fewer than 80% of player ticks exceed 32 horizontal units/s. The initial benchmark incorrectly restarted falling pilots on surf_me. That workload showed zero jumps and was discarded. The corrected workload checks full velocity for stalls and steers relative to velocity. These are synthetic inputs on real maps, not completed human routes.
+
+| Map | Hz | Players | Timed path | p50 µs | p95 µs | p99 µs | Worst run p99 µs | RSS KiB | Moving % |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| surf_me | 66⅔ | 1 | simulation | 0.672 | 0.997 | 1.575 | 1.594 | 9124 | 96.33 |
+| surf_me | 66⅔ | 1 | with codecs | 0.884 | 1.510 | 1.795 | 1.842 | 9140 | 97.07 |
+| surf_me | 66⅔ | 32 | simulation | 25.064 | 28.575 | 31.218 | 39.590 | 9484 | 96.95 |
+| surf_me | 66⅔ | 32 | with codecs | 34.191 | 41.186 | 43.990 | 45.066 | 9516 | 97.04 |
+| bhop_lego2 | 100 | 1 | simulation | 0.789 | 1.127 | 1.218 | 1.228 | 8644 | 93.04 |
+| bhop_lego2 | 100 | 1 | with codecs | 1.014 | 1.414 | 1.540 | 1.545 | 8732 | 87.68 |
+| bhop_lego2 | 100 | 32 | simulation | 25.977 | 28.269 | 30.483 | 42.981 | 8864 | 93.31 |
+| bhop_lego2 | 100 | 32 | with codecs | 33.382 | 39.784 | 41.011 | 51.854 | 8760 | 95.53 |
+
+Simulation includes movement, entity logic, plugin hooks, timing, recording and restart commands. The second path adds redundant input decoding, a small input queue, delta snapshots and periodic remote pose lists. Input generation, socket system calls and client work are outside the timer. The queue changes feedback timing, so paths are not identical between modes. No input gaps, plugin errors or queue overflows in these measurements. Runs did not stress simultaneous record commits. Do not extrapolate RSS to fully populated save stacks or long recordings.
+
+Before keeping ordinary restarts off SQLite, the same harness at 4f72c5e measured 32-player simulation p99 of 70.579 µs on surf_me and 64.786 µs on bhop_lego2. Board changes and explicit lookups still query storage. Both populations pass their 20 / 200 µs and 32 MiB targets.
+
+### Transport and services
+
+```bash
+cargo test --locked --release -p carve-net -- --nocapture
+cargo test --locked --release -p carve-server -p carve-plugins -p carve-db
+cargo run --locked --release -p carve-lab --example ghost -- scratch/ref_demos/*.dem
+```
+
+On the same host, the network integration test uses a synthetic floor with delayed triggers, actual UDP loopback transfers and deterministic receive queues. It simulates 1–6 ticks of one-way delivery delay, reordering, duplication, random loss and blackouts, then resumes delivery. At each of 66⅔, 100 and 128 Hz, 111 of 1400 input packets and 169 of 1400 snapshots were dropped, with 109 duplicates across directions. The server filled 14 gaps. The client accepted 908 exact samples and made 11 corrections. All three finished with matching player, trigger and HUD state and no outstanding commands. Of 1,400 snapshots, 1,318 were deltas. Their mean datagram sizes were 103.4, 103.6 and 103.8 bytes at the respective rates. These are measurements of the test stream.
+
+Separate tests exercise two live dedicated client connections at 100 Hz, an empty scheduler, 600 identical local/direct steps and 1,400 zero-allocation local ticks. The practice test also counts allocations across ten restarts. Additional integration tests cover a swept checkpoint, a teleport skipping that same checkpoint, independent bonuses, stages, saved delayed outputs, styles, WR/PR ghosts and WAL reopen. No external game service is involved.
