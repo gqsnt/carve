@@ -84,7 +84,7 @@ cargo run --release -p carve-lab --example course_run -- "$MAPS/bhop_eazy_v2.bsp
 target/release/carve-client --no-config --game "$CSS" "$MAPS/bhop_eazy_v2.bsp" --db "$course_db" --command '!spec'
 ```
 
-18,532 ordinary movement commands, 179 jumps including takeoff before the clock, four room portals and three glass interactions. No respawn, block reset, practice command or state injection. The runner finished in 183,491,307,591 ns. The five stored sections lasted 35,327,842,226, 33,890,000,000, 34,940,000,000, 32,880,000,000 and 46,453,465,365 ns. The sum and all four cumulative splits matched exactly. After closing SQLite and reopening WAL, the same inputs produced identical end position, velocity, map I/O and time. The 74,579-byte full ghost has 18,350 frames. Both bots matched every frame including all four portal cuts. Maximum interior position error was 0.0078125 units per axis. The first and last samples were checked against interpolated timing boundaries. First-person WR playback kept the viewer's live player stationary and restored a ready start on exit. Visible brush state matched at every frame and when seeking backward over the three glass interactions at frames 16,896, 18,094 and 18,243. A 960×540 Lavapipe comparison with the prior format confirmed that the red panel disappeared at the crossing. Maximum eye offset error was 0.007729 units.
+18,532 ordinary movement commands, 179 jumps including takeoff before the clock, four room portals and three glass interactions. No respawn, block reset, practice command or state injection. The runner finished in 183,491,307,591 ns. The five stored sections lasted 35,327,842,226, 33,890,000,000, 34,940,000,000, 32,880,000,000 and 46,453,465,365 ns. The sum and all four cumulative splits matched exactly. After closing SQLite and reopening WAL, the same inputs produced identical end position, velocity, map I/O and time. The 37,110-byte full ghost has 18,350 frames. Both bots matched every frame including all four portal cuts. Maximum interior position error was 0.0078125 units per axis. The first and last samples were checked against interpolated timing boundaries. First-person WR playback kept the viewer's live player stationary and restored a ready start on exit. Visible brush state matched at every frame and when seeking backward over the three glass interactions at frames 16,896, 18,094 and 18,243. A 960×540 Lavapipe comparison with the prior format confirmed that the red panel disappeared at the crossing. Maximum eye offset error was 0.007729 units.
 
 ## Full staged surf run
 
@@ -108,7 +108,7 @@ The drive uses 11,123 generated user commands. It climbs, turns, crouches and fa
 | 4 | 8,255 | 28,304,263,496 | 121,280,044,824 |
 | 5 | 11,123 | 41,458,140,049 | 164,299,495,589 |
 
-The main clock keeps running for 7,188,245,842 ns inside the four later starts. Each section clock begins at its own launch boundary. A separate check interpolates the six known boundary crossings from player positions and uses the portal ticks to verify all five durations, the cumulative splits and total. After reopening WAL, all five records were reachable via the stage commands. Replaying the same inputs reproduced the entire final player and map I/O state. The 45,551-byte recording held 10,954 frames. Both ghosts matched every frame including all four portal cuts. Maximum interior position error was 0.0078125 units per axis. The first-person spectator test checked every pose, frozen live state and return to a ready start. Maximum eye offset error was 0.0078125 units.
+The main clock keeps running for 7,188,245,842 ns inside the four later starts. Each section clock begins at its own launch boundary. A separate check interpolates the six known boundary crossings from player positions and uses the portal ticks to verify all five durations, the cumulative splits and total. After reopening WAL, all five records were reachable via the stage commands. Replaying the same inputs reproduced the entire final player and map I/O state. The 20,862-byte recording held 10,954 frames. Both ghosts matched every frame including all four portal cuts. Maximum interior position error was 0.0078125 units per axis. The first-person spectator test checked every pose, frozen live state and return to a ready start. Maximum eye offset error was 0.0078125 units.
 
 ## Full linear bhop run
 
@@ -121,7 +121,7 @@ target/release/carve-client --no-config --game "$CSS" "$MAPS/bhop_lego2.bsp" --n
 
 On the i5-13600K at 100 Hz with the SJ preset and the local course, the controller completed bhop_lego2 in **596,854,649,850 ns**. It sampled 59,817 ordinary movement commands from spawn, made 630 jumps, spent 132 ticks attached to a ladder, dispatched 3,080 map actions and reached 718.018 u/s horizontally. No deaths, resets, teleports, I/O overflows, practice commands or writes to authoritative player state occurred. The route includes three-pin landings, crouch jumps, booster chains and a sustained run-up to the final high window. The rapid artificial turns can be uncomfortable in first person. The seek example skips to the last two seconds.
 
-The independent clock intersected the swept hull with the start plane at x=3792 on tick 131 and the goal plane at y=−8448 on tick 59,817. It matched the displayed clock's underlying nanoseconds and the saved record. After WAL reopen, the 282,500-byte recording matched both bots on all 59,687 frames. Both endpoint planes were exact and the maximum interior error was 0.0078125 units per axis. The replay of the original commands reproduced the complete player and I/O state. First-person viewing verified the ghost pose and buttons with a frozen runner through the terminal time. Maximum eye offset error was 0.0078125 units. A local Lavapipe seek check at 960×540 rendered the last jumps and finish with zero validation errors.
+The independent clock intersected the swept hull with the start plane at x=3792 on tick 131 and the goal plane at y=−8448 on tick 59,817. It matched the displayed clock's underlying nanoseconds and the saved record. After WAL reopen, the 143,694-byte recording matched both bots on all 59,687 frames. Both endpoint planes were exact and the maximum interior error was 0.0078125 units per axis. The replay of the original commands reproduced the complete player and I/O state. First-person viewing verified the ghost pose and buttons with a frozen runner through the terminal time. Maximum eye offset error was 0.0078125 units. A local Lavapipe seek check at 960×540 rendered the last jumps and finish with zero validation errors.
 
 ### Shared timed block on bhop_lego2
 
@@ -168,7 +168,60 @@ done
 
 | Map | Sum of 32 !spec calls, ms | p50 / p95 / p99 µs per tick | RSS KiB | Max HWM KiB |
 | --- | ---: | --- | ---: | ---: |
-| bhop_lego2 | 1.708 | 8.282 / 8.450 / 11.275 | 9,472 | 10,032 |
-| bhop_eazy_v2 | 1.013 | 8.673 / 8.862 / 11.316 | 8,236 | 8,324 |
+| bhop_lego2 | 3.196 | 9.278 / 9.424 / 11.579 | 9,324 | 10,108 |
+| bhop_eazy_v2 | 2.166 | 9.710 / 9.893 / 11.384 | 7,936 | 7,952 |
 
-Column medians except the maximum process high water mark. With a private recording per viewer, median RSS was 19,220 KiB for bhop_lego2 and 10,836 KiB for bhop_eazy_v2. Loading took 26.674 and 8.289 ms respectively. Sharing preserved the exact encoded byte totals of 28,861,792 and 28,866,276. These figures apply to viewers of one recording. Different personal records require their own payloads.
+Column medians except the maximum process high water mark. With the previous CGH2 encoding and a private recording per viewer, median RSS was 19,220 KiB for bhop_lego2 and 10,836 KiB for bhop_eazy_v2. Loading took 26.674 and 8.289 ms respectively. Sharing CGH2 dropped those load times to 1.708 and 1.013 ms. CGH3 decoding costs more CPU and keeps the recording smaller. All three builds preserved the exact encoded byte totals of 28,861,792 and 28,866,276. These figures apply to viewers of one recording. Different personal records require their own payloads.
+
+### Ghost codec comparison
+
+The release `ghost` example above runs on all measured local states with an available command, including stationary duplicates and gaps. On the i5-13600K it reproduced the CGH1 pose and button fields exactly and also stored the measured eye offset.
+
+| Clip map | Tick Hz | Poses | CGH1 B | CGH3 B | New B/frame | Max eye error |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| surf_quirky | 66⅔ | 7,311 | 39,929 | 34,148 | 4.671 | 0.0077667 |
+| bhop_strvfe02 | 100 | 10,344 | 73,540 | 60,690 | 5.867 | 0.0000610 |
+| bhop_eazy_v2 | 100 | 1,446 | 6,015 | 4,934 | 3.412 | 0.0000610 |
+
+The maximum position error per axis was 0.0078125 units on each clip. A separate local comparison between the CGH2 and CGH3 databases of the three full drives matched 117,821 decoded poses and eye heights, including section replays. The main recordings changed from 282,500 to 143,694 B on bhop_lego2, 74,579 to 37,110 B on bhop_eazy_v2, and 45,551 to 20,862 B on surf_me. These synthetic drives compress more than the real packet samples.
+
+### Synchronized finish stress test
+
+Each process loads the actual map on the i5-13600K in release, joins distinct names and feeds every runner the entire verified drive at the same time. This exercises the input codec, authority, plugin events, delta snapshots, pose lists and recording. It excludes socket calls and input file parsing. All ticks from spawn to the end of the drive count, including stages and the finish. After the last tick the example waits for all outstanding saves, closes SQLite, reopens it and verifies every time and ghost. No runner positions or records are injected.
+
+```bash
+mkdir -p artifacts/bench
+out=$(mktemp -d "$PWD/artifacts/bench/races-XXXXXXXX")
+cargo build --locked --release -p carve-lab --example course_run
+cargo build --locked --release -p carve-server --example race
+for m in bhop_lego2 bhop_eazy_v2 surf_me
+do
+  props=()
+  if [ "$m" = surf_me ]
+  then
+    target/release/carve-lab import-props "$MAPS/$m.bsp" "$out/$m.cvp" "$CSS"
+    props=("$out/$m.cvp")
+  fi
+  CARVE_INPUTS="$out/$m.txt" target/release/examples/course_run "$MAPS/$m.bsp" "$out/$m.sqlite" "${props[@]}"
+  for n in 1 32
+  do
+    for i in 1 2 3
+    do
+      target/release/examples/race "$MAPS/$m.bsp" "$out/$m.txt" "$out/$m-$n-$i.sqlite" "$n" "${props[@]}"
+    done
+  done
+done
+```
+
+| Map at Hz | Players | p50 / p95 / p99 µs | Finish tick µs | Remaining save wait ms | RSS before / after KiB | Max sampled / HWM KiB |
+| --- | ---: | --- | ---: | ---: | --- | --- |
+| bhop_lego2 100 | 1 | 0.641 / 0.862 / 1.096 | 18.406 | 6.869 | 8,796 / 9,088 | 8,816 / 10,024 |
+| bhop_lego2 100 | 32 | 18.467 / 22.605 / 26.307 | 327.660 | 31.279 | 13,856 / 10,324 | 14,024 / 14,640 |
+| bhop_eazy_v2 100 | 1 | 0.700 / 1.036 / 1.217 | 7.524 | 18.809 | 6,872 / 6,916 | 6,948 / 6,992 |
+| bhop_eazy_v2 100 | 32 | 19.990 / 22.829 / 24.743 | 218.246 | 11.346 | 10,240 / 8,972 | 10,404 / 10,080 |
+| surf_me 66⅔ | 1 | 0.867 / 1.674 / 2.515 | 7.958 | 21.424 | 10,084 / 10,136 | 10,256 / 10,876 |
+| surf_me 66⅔ | 32 | 22.058 / 38.377 / 48.573 | 183.972 | 10.169 | 11,680 / 11,976 | 11,868 / 12,088 |
+
+Three fresh processes per row. Column medians except the two maxima. Before and after refer to the penultimate command and the post-drain measurement. RSS sampled every 1,000 ticks and just before the last command, compared with Linux VmHWM at the end. Procfs counters are approximate and the sampled high can exceed reported HWM. The largest 32-player p99 across repetitions was 48.718 µs. Expect different numbers with longer or noisier runs, large practice stacks or concurrent distinct personal ghosts.
+
+The earlier synchronous FULL writer stalled a 32-player finish for 249.087 ms on bhop_lego2, 417.037 ms on bhop_eazy_v2 and 404.580 ms on surf_me. The current writer still waits for FULL durability before issuing records. This I/O runs concurrently with play. The final wait above includes any earlier queued stage saves because the benchmark runs far faster than wall time.

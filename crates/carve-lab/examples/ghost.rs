@@ -13,6 +13,7 @@ fn main() -> Result<()> {
             .find(|r| r.dt() == d.interval)
             .context("unknown tickrate")?;
         let mut r = Recorder::new(rate);
+        let mut compact = Recorder::new(rate);
         let mut last = None;
         let mut frames = vec![];
         for packet in &d.packets {
@@ -35,21 +36,35 @@ fn main() -> Result<()> {
             };
             last = Some(f.position);
             ensure!(r.push(f), "ghost capacity or range error");
-            frames.push(f);
+            ensure!(
+                compact.push_view(f, state.eye_height),
+                "invalid height {} on frame {}",
+                state.eye_height,
+                frames.len()
+            );
+            frames.push((f, state.eye_height));
         }
         let bytes = r.seal().context("missing frames")?;
         let mut g = Ghost::open(bytes.to_vec())?;
+        let packed = compact.seal().context("missing packed frames")?;
+        let mut g2 = Ghost::open(packed.to_vec())?;
+        let mut eye = 0.0_f32;
         let mut worst = 0_f32;
-        for (i, f) in frames.iter().enumerate() {
+        for (i, (f, height)) in frames.iter().enumerate() {
             let decoded = g.frame(i as u32).context("missing ghost frame")?;
             ensure!(
                 f.buttons == decoded.buttons
                     && f.teleport == decoded.teleport
                     && f.ducked == decoded.ducked
             );
+            ensure!(
+                g2.frame(i as u32) == Some(decoded),
+                "packed frame mismatch {i}"
+            );
+            eye = eye.max((f32::from(g2.eye()) / 64. - height).abs());
             worst = worst.max((f.position - decoded.position).abs().max_element());
         }
-        ensure!(worst <= 1. / 128.);
+        ensure!(worst <= 1. / 128. && eye <= 1. / 128.);
         println!(
             "{} {:.7}s measured={} bytes={} bytes/frame={:.3} max_axis_error={worst:.7}",
             d.map,
@@ -57,6 +72,12 @@ fn main() -> Result<()> {
             frames.len(),
             bytes.len(),
             bytes.len() as f64 / frames.len() as f64
+        );
+        println!(
+            "CGH3 bytes={} bytes/frame={:.3} max_eye_error={eye:.7} exact_poses={}",
+            packed.len(),
+            packed.len() as f64 / frames.len() as f64,
+            frames.len()
         );
     }
     Ok(())

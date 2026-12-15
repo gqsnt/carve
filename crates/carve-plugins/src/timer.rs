@@ -457,7 +457,7 @@ pub(super) struct Attempt {
     pub phase: Phase,
     pub stats: Stats,
     pub elapsed: u64,
-    pub splits: ArrayVec<Split, MAX_ZONES>,
+    pub splits: Vec<Split>,
     capture: Capture,
 }
 
@@ -467,7 +467,7 @@ impl Attempt {
             phase: Phase::Idle,
             stats: Stats::default(),
             elapsed: 0,
-            splits: ArrayVec::new(),
+            splits: Vec::new(),
             capture: Capture::new(cfg, record),
         }
     }
@@ -538,9 +538,11 @@ impl Attempt {
             elapsed_ns,
             speed: Some(speed(t.player)),
         };
-        self.splits
-            .try_push(split)
-            .map_err(|_| anyhow::anyhow!("too many splits"))?;
+        ensure!(
+            self.splits.len() < self.splits.capacity().min(MAX_ZONES),
+            "too many splits"
+        );
+        self.splits.push(split);
         Ok(Change::Split(split))
     }
 
@@ -609,10 +611,15 @@ impl Timer {
         self.set(if ready { Phase::Ready } else { Phase::Idle });
         self.stage = stage.max(1);
         self.stages = course.stages + 1;
+        // Bound each buffer by the course, not 512 entries per runner on a
+        // linear map with no checkpoints. Reset clears without shrinking.
+        ensure!(course.gates.len() <= MAX_ZONES, "too many gates");
+        self.main.splits.reserve_exact(course.gates.len());
         if course.stages > 0 && stage == 0 {
-            self.section.get_or_insert_with(|| {
+            let section = self.section.get_or_insert_with(|| {
                 Box::new(Attempt::new(cfg, self.main.capture.data.is_some()))
             });
+            section.splits.reserve_exact(course.gates.len());
         }
         Ok(())
     }

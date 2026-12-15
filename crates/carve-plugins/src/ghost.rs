@@ -1,6 +1,7 @@
 //! Compact render-only ghosts. Gameplay never consumes quantized positions.
 //! Positions are 1/64 unit, angles 1/128 degree. Second differences make
 //! long air arcs cheap. A discontinuity resets the predictor.
+mod pack;
 use anyhow::{Context, Result, ensure};
 use arrayvec::ArrayVec;
 use carve_db::{MAX_REPLAY, RecordId};
@@ -8,6 +9,7 @@ use carve_sim::{
     Player, TickRate, Vec3, buttons,
     game::{Map, MapState},
 };
+use pack::Pack;
 use std::sync::{Arc, Weak};
 
 // CGH2 reserves two bits unused by Source movement buttons. They prefix
@@ -98,7 +100,7 @@ fn read_var(src: &[u8], pos: &mut usize) -> Option<u32> {
 }
 
 impl Predictor {
-    fn encode(&mut self, f: Frame, flags: u32) -> Option<ArrayVec<u8, 31>> {
+    fn differences(&mut self, f: Frame, flags: u32) -> Option<[u32; 6]> {
         if !f.position.is_finite()
             || f.position.abs().max_element() > SPACE as f32 / POSITION
             || !f.pitch.is_finite()
@@ -128,6 +130,11 @@ impl Predictor {
         self.buttons = f.buttons;
         self.pitch = pitch;
         self.yaw = yaw;
+        Some(changes)
+    }
+
+    fn encode(&mut self, f: Frame, flags: u32) -> Option<ArrayVec<u8, 31>> {
+        let changes = self.differences(f, flags)?;
         let mut result = ArrayVec::new();
         // One mask and six varints, each at most five bytes.
         result.push((u8::from(f.teleport) << 7) | (u8::from(f.ducked) << 6));
@@ -149,14 +156,18 @@ impl Predictor {
         let mask = *data.get(*pos)?;
         *pos += 1;
         let teleport = mask & 128 != 0;
-        if teleport {
-            *self = Self::default();
-        }
         let mut bits = [0_u32; 6];
         for (i, x) in bits.iter_mut().enumerate() {
             if mask & (1 << i) != 0 {
                 *x = read_var(data, pos)?;
             }
+        }
+        self.apply(bits, teleport, mask & 64 != 0)
+    }
+
+    fn apply(&mut self, bits: [u32; 6], teleport: bool, ducked: bool) -> Option<(Frame, u32)> {
+        if teleport {
+            *self = Self::default();
         }
         for (i, x) in bits[..3].iter().enumerate() {
             let d = self.delta[i].checked_add(unsign(*x))?;
@@ -180,7 +191,7 @@ impl Predictor {
                 pitch: self.pitch as f32 / ANGLE,
                 yaw: self.yaw as f32 / ANGLE,
                 buttons: self.buttons,
-                ducked: mask & 64 != 0,
+                ducked,
                 teleport,
             },
             flags,
@@ -194,6 +205,7 @@ pub struct Recorder {
     data: Vec<u8>,
     count: u32,
     state: Predictor,
+    pack: Pack,
     eye: u16,
     brushes: Brushes,
     finished: bool,
@@ -210,6 +222,7 @@ impl Recorder {
             data: Vec::with_capacity(bytes.clamp(HEADER + 4, MAX_REPLAY)),
             count: 0,
             state: Predictor::default(),
+            pack: Pack::new(rate),
             eye: STANDING,
             brushes: Brushes::new(),
             finished: false,
@@ -231,6 +244,7 @@ impl Recorder {
         self.finished = false;
         self.failed = false;
         self.state = Predictor::default();
+        self.pack = Pack::new(rate);
     }
 
     pub fn frames(&self) -> u32 {
@@ -240,6 +254,11 @@ impl Recorder {
     /// Legacy input without a measured point of view.
     pub fn push(&mut self, frame: Frame) -> bool {
         self.write(frame, 0, &[])
+    }
+
+    /// Capture a measured first-person pose without any BSP edits.
+    pub fn push_view(&mut self, frame: Frame, eye: f32) -> bool {
+        self.capture_changes(frame, eye, std::iter::empty())
     }
 
     pub(crate) fn capture(&mut self, frame: Frame, eye: f32, map: &Map, io: &MapState) -> bool {
@@ -256,7 +275,12 @@ impl Recorder {
             self.failed = true;
             return false;
         }
-        self.data[3] = b'2';
+        if self.count == 0 {
+            self.data[3] = b'3';
+        } else if self.data.get(3) != Some(&b'3') {
+            self.failed = true;
+            return false;
+        }
         let mut flags = 0;
         // Two bytes for eye, one count and up to 64 five-byte varints.
         let mut tail = ArrayVec::<u8, 323>::new();
@@ -294,15 +318,30 @@ impl Recorder {
             return false;
         }
         frame.teleport |= self.count == 0;
-        let Some(encoded) = self.state.encode(frame, flags) else {
-            self.failed = true;
-            return false;
-        };
-        if self.data.len() + encoded.len() + tail.len() + 4 > self.data.capacity().min(MAX_REPLAY) {
+        if self.data[3] == b'3' {
+            if self
+                .pack
+                .encode(&mut self.data, &mut self.state, frame, flags)
+                .is_none()
+            {
+                self.failed = true;
+                return false;
+            }
+        } else {
+            let Some(encoded) = self.state.encode(frame, flags) else {
+                self.failed = true;
+                return false;
+            };
+            if self.data.len() + encoded.len() + 4 > self.data.capacity().min(MAX_REPLAY) {
+                self.failed = true;
+                return false;
+            }
+            self.data.extend_from_slice(&encoded);
+        }
+        if self.data.len() + tail.len() + 4 > self.data.capacity().min(MAX_REPLAY) {
             self.failed = true;
             return false;
         }
-        self.data.extend_from_slice(&encoded);
         self.data.extend_from_slice(tail);
         self.count += 1;
         true
@@ -334,6 +373,7 @@ impl Recorder {
 struct Cursor {
     pos: usize,
     state: Predictor,
+    pack: Pack,
     tick: u32,
     eye: u16,
     // Keep an offset rather than a full brush list at every seek key.
@@ -360,7 +400,11 @@ fn read_brushes(data: &[u8], pos: &mut usize) -> Option<Brushes> {
 
 impl Cursor {
     fn next(&mut self, data: &[u8]) -> Option<Frame> {
-        let (f, flags) = self.state.decode(data, &mut self.pos)?;
+        let (f, flags) = if data[3] == b'3' {
+            self.pack.decode(data, &mut self.pos, &mut self.state)?
+        } else {
+            self.state.decode(data, &mut self.pos)?
+        };
         if flags != 0 {
             if self.eye == 0 {
                 return None;
@@ -449,7 +493,7 @@ impl Ghost {
         };
         let end = data.len() - 4;
         ensure!(
-            matches!(&data[..4], b"CGH1" | b"CGH2")
+            matches!(&data[..4], b"CGH1" | b"CGH2" | b"CGH3")
                 && crc32fast::hash(&data[..end]) == u32_at(end)?,
             "invalid ghost signature or checksum"
         );
@@ -460,13 +504,15 @@ impl Ghost {
             .context("invalid ghost rate")?;
         let count = u32_at(8)?;
         ensure!(
-            (1..=MAX_FRAMES).contains(&count) && count as usize <= end - HEADER,
+            (1..=MAX_FRAMES).contains(&count)
+                && count as usize <= (end - HEADER) * 8 / if data[3] == b'3' { 6 } else { 8 },
             "invalid ghost count"
         );
         let mut keys = Vec::with_capacity((count as usize).div_ceil(KEY_INTERVAL));
         let cursor = Cursor {
             pos: HEADER,
-            eye: if data[3] == b'2' { STANDING } else { 0 },
+            eye: if data[3] == b'1' { 0 } else { STANDING },
+            pack: Pack::new(rate),
             ..Cursor::default()
         };
         let mut scan = cursor;
@@ -486,7 +532,10 @@ impl Ghost {
             }
             ensure!(i > 0 || frame.teleport, "missing initial keyframe");
         }
-        ensure!(scan.pos == end, "trailing ghost data");
+        ensure!(
+            scan.pos == end && scan.pack.padded(&data, end),
+            "trailing ghost data"
+        );
         Ok(Self {
             tape: Arc::new(Tape {
                 rate,
@@ -710,27 +759,104 @@ mod tests {
 
     #[test]
     fn view_extensions_are_validated_even_with_an_intact_checksum() -> Result<()> {
-        let mut r = Recorder::new(TickRate::Hundred);
-        assert!(r.capture_changes(Frame::default(), 47., [(1, false), (2, true)].into_iter()));
-        let blob = r.seal().context("missing replay")?;
-        assert_eq!(&blob[HEADER..blob.len() - 4], &[160, 65, 192, 11, 2, 2, 5]);
-        for (index, bad) in [
-            (3, b'1'),
-            (HEADER + 3, 255),
-            (HEADER + 4, 65),
-            (HEADER + 5, 0),
-            (HEADER + 6, 3),
-        ] {
-            let mut corrupted = blob.to_vec();
-            corrupted[index] = bad;
-            let end = corrupted.len() - 4;
-            let crc = crc32fast::hash(&corrupted[..end]);
-            corrupted[end..].copy_from_slice(&crc.to_le_bytes());
-            assert!(Ghost::open(corrupted).is_err());
+        for legacy in [true, false] {
+            let mut r = Recorder::new(TickRate::Hundred);
+            let expected: &[u8] = if legacy {
+                r.data[3] = b'2';
+                assert!(r.write(Frame::default(), EYE | BRUSHES, &[192, 11, 2, 2, 5]));
+                &[160, 65, 192, 11, 2, 2, 5]
+            } else {
+                assert!(r.capture_changes(
+                    Frame::default(),
+                    47.,
+                    [(1, false), (2, true)].into_iter()
+                ));
+                &[11, 20, 46, 192, 11, 2, 2, 5]
+            };
+            let blob = r.seal().context("missing replay")?;
+            assert_eq!(&blob[HEADER..blob.len() - 4], expected);
+            let mut ghost = Ghost::open(blob.to_vec())?;
+            assert!(ghost.frame(0).is_some());
+            assert_eq!(ghost.eye(), 47 * 64);
+            let start = HEADER + expected.len() - 5;
+            for (index, bad) in [
+                (3, b'1'),
+                (start + 1, 255),
+                (start + 2, 65),
+                (start + 3, 0),
+                (start + 4, 3),
+            ] {
+                let mut corrupted = blob.to_vec();
+                corrupted[index] = bad;
+                let end = corrupted.len() - 4;
+                let crc = crc32fast::hash(&corrupted[..end]);
+                corrupted[end..].copy_from_slice(&crc.to_le_bytes());
+                assert!(Ghost::open(corrupted).is_err());
+            }
         }
         let mut r = Recorder::with_budget(TickRate::Source, HEADER + 10);
         assert!(!r.capture_changes(Frame::default(), 47., [(1, false), (2, true)].into_iter()));
         assert!(r.seal().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn lossless_compared_with_legacy_on_wide_deltas_and_random_seeks() -> Result<()> {
+        let mut seed = 74835719u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        for rate in TickRate::ALL {
+            let mut legacy = Recorder::new(rate);
+            let mut compact = Recorder::new(rate);
+            let mut heights = Vec::new();
+            for i in 0..8192 {
+                let mut f = frame(i);
+                if i % 7 < 3 {
+                    let mut coordinate = || match random() % 4 {
+                        0 => 1_000_000.,
+                        1 => -1_000_000.,
+                        _ => random() as i32 as f32 * 0.0004,
+                    };
+                    f.position = Vec3::new(coordinate(), coordinate(), coordinate());
+                    f.pitch = if i % 3 == 0 { 90. } else { -90. };
+                    f.yaw = random() as i32 as f32 / 65536.;
+                    f.buttons = random() & buttons::ALL;
+                }
+                let eye = 64 + (random() % 8129) as u16;
+                heights.push(eye);
+                assert!(legacy.push(f) && compact.push_view(f, f32::from(eye) / 64.));
+            }
+            let mut a = Ghost::open(legacy.seal().context("legacy")?.to_vec())?;
+            let mut b = Ghost::open(compact.seal().context("packed")?.to_vec())?;
+            for i in (0..8192).chain((0..400).map(|_| random() % 8192)) {
+                let expected = a.frame(i).context("legacy frame")?;
+                assert_eq!(b.frame(i), Some(expected));
+                assert_eq!(b.eye(), heights[i as usize]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn short_codes_work_to_the_last_byte_and_reject_nonzero_padding() -> Result<()> {
+        let mut r = Recorder::new(TickRate::OneTwentyEight);
+        for _ in 0..8000 {
+            assert!(r.push_view(Frame::default(), 64.));
+        }
+        let blob = r.seal().context("empty")?;
+        assert_eq!(blob.len(), HEADER + (8000usize * 6 + 4).div_ceil(8) + 4);
+        let mut g = Ghost::open(blob.to_vec())?;
+        assert_eq!(g.frame(7999), Some(Frame::default()));
+        for b in 0..8 {
+            let mut bad = blob.to_vec();
+            let end = bad.len() - 4;
+            bad[end - 1] ^= 1 << b;
+            let crc = crc32fast::hash(&bad[..end]);
+            bad[end..].copy_from_slice(&crc.to_le_bytes());
+            assert!(Ghost::open(bad).is_err());
+        }
         Ok(())
     }
 
