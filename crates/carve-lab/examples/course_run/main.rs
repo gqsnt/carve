@@ -43,10 +43,10 @@ fn verify(
     let board = runner.board();
     let best = host.storage().best(board, None)?.context("missing WR")?;
     let splits = host.storage().splits(best.id)?;
-    let stages = if matches!(reference, Reference::Linear(..)) {
-        0
-    } else {
-        5_u16
+    let stages = match &reference {
+        Reference::Linear(..) => 0,
+        Reference::Easy => 5,
+        Reference::Surf(clock) => u16::try_from(clock.sections.len())?,
     };
     ensure!(
         splits.len() == usize::from(stages.saturating_sub(1))
@@ -77,11 +77,11 @@ fn verify(
         if let Reference::Surf(clock) = &reference {
             let i = usize::from(stage) - 1;
             ensure!(
-                rec.run.elapsed_ns == clock.arrivals[i] - clock.departures[i],
+                rec.run.elapsed_ns == clock.sections[i].1 - clock.sections[i].0,
                 "stage {stage} duration"
             );
             if i > 0 {
-                let delay = clock.departures[i] - clock.arrivals[i - 1];
+                let delay = clock.sections[i].0 - clock.sections[i - 1].1;
                 ensure!(delay > 0, "expected to spend time in the launch zone");
                 total += delay;
                 launch_time += delay;
@@ -107,7 +107,7 @@ fn verify(
     }
     ensure!(total == best.run.elapsed_ns, "lost time across portals");
     if matches!(reference, Reference::Surf(_)) {
-        println!("time in stages 2–5 launch zones {launch_time} ns");
+        println!("time in stages 2–{stages} launch zones {launch_time} ns");
     }
     let data = host.storage().replay(best.id)?;
     println!(
@@ -175,8 +175,8 @@ fn verify(
             if index == 0 || index == best.run.ticks {
                 // Both edges are interpolated to the exact hull crossing.
                 let (axis, plane) = match (&reference, index == 0) {
-                    (Reference::Surf(_), true) => (0, -12382.5),
-                    (Reference::Surf(_), false) => (0, -8368.),
+                    (Reference::Surf(clock), true) => clock.start,
+                    (Reference::Surf(clock), false) => clock.end,
                     (Reference::Easy, true) => (0, 272.),
                     (Reference::Easy, false) => (0, 4752.),
                     (Reference::Linear(route, _), true) => route.start,
@@ -280,7 +280,7 @@ fn verify(
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let path = args.next().context(
-        "course_run <bhop_eazy_v2.bsp|bhop_lego2.bsp|bhop_octagon.bsp|surf_me.bsp> <new.sqlite> [surf_me.cvp]",
+        "course_run <bhop_eazy_v2.bsp|bhop_lego2.bsp|bhop_octagon.bsp|surf_me.bsp|surf_santorini_ksf.bsp> <new.sqlite> [map.cvp]",
     )?;
     let out = args.next().context("provide a fresh test database")?;
     let props = args.next();
@@ -306,11 +306,15 @@ fn main() -> Result<()> {
             Ok((r, c, Reference::Linear(&linear::OCTAGON, t)))
         },
         ("surf_me", 0xac9640bd, true) => |map: &_, host, runner| {
-            let (r, c, t) = surf::complete(map, host, runner)?;
+            let (r, c, t) = surf::complete(&surf::ME, map, host, runner)?;
             Ok((r, c, Reference::Surf(t)))
         },
-        ("surf_me", 0xac9640bd, false) => {
-            anyhow::bail!("supply surf_me.cvp from carve-lab import-props")
+        ("surf_santorini_ksf", 0x0811edd6, true) => |map: &_, host, runner| {
+            let (r, c, t) = surf::complete(&surf::SANTORINI, map, host, runner)?;
+            Ok((r, c, Reference::Surf(t)))
+        },
+        ("surf_me", 0xac9640bd, false) | ("surf_santorini_ksf", 0x0811edd6, false) => {
+            anyhow::bail!("supply {}.cvp from carve-lab import-props", arena.name)
         }
         _ => anyhow::bail!("unexpected map, revision or supplement"),
     };

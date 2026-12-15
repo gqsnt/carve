@@ -110,6 +110,32 @@ The drive uses 11,123 generated user commands. It climbs, turns, crouches and fa
 
 The main clock keeps running for 7,188,245,842 ns inside the four later starts. Each section clock begins at its own launch boundary. A separate check interpolates the six known boundary crossings from player positions and uses the portal ticks to verify all five durations, the cumulative splits and total. After reopening WAL, all five records were reachable via the stage commands. Replaying the same inputs reproduced the entire final player and map I/O state. The 20,862-byte recording held 10,954 frames. Both ghosts matched every frame including all four portal cuts. Maximum interior position error was 0.0078125 units per axis. The first-person spectator test checked every pose, frozen live state and return to a ready start. Maximum eye offset error was 0.0078125 units.
 
+### Eight-stage Santorini
+
+`surf_santorini_ksf` revision 5064, directory 0811edd6, one runner, 15 ms ticks, CS:S KSF Normal, i5-13600K release. A fresh import produced the same 6,050 collision hulls as the local supplement. 135 of 256 solid prop placements have physics data. The importer reported 121 missing and zero invalid placements.
+
+```bash
+run_dir=$(mktemp -d "$PWD/artifacts/bench/santorini-XXXXXXXX")
+target/release/carve-lab import-props "$MAPS/surf_santorini_ksf.bsp" "$run_dir/map.cvp" "$CSS"
+cargo run --release -p carve-lab --example course_run -- "$MAPS/surf_santorini_ksf.bsp" "$run_dir/wr.sqlite" "$run_dir/map.cvp"
+target/release/carve-client --no-config --game "$CSS" "$MAPS/surf_santorini_ksf.bsp" --props "$run_dir/map.cvp" --db "$run_dir/wr.sqlite" --command '!spec' --command '!seek 57.75'
+```
+
+The generated test line used 5,715 normal movement commands including 22 jump edges. It took seven forward portals without a reset, hit 1,303.793 u/s and reached the north entrance via the final long ramp. The first clock started on the downward crossing of z = 698 at 338.23 u/s. The last clock stopped when the standing hull touched y = 13,182. Both locations are in map units. The fixture verifies the stage records against a separate set of known crossing planes and ticks. These times measure Carve's local timing rules. The automated strafes include abrupt camera turns and do not estimate a human record.
+
+| Stage | Depart tick | Arrival tick | Section ns | Cumulative ns |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 196 | 688 | 7,381,481,662 | 7,381,481,662 |
+| 2 | 804 | 1,306 | 7,544,432,278 | 16,651,481,662 |
+| 3 | 1,417 | 1,789 | 5,591,868,858 | 23,896,481,662 |
+| 4 | 1,922 | 2,578 | 9,849,287,194 | 35,731,481,662 |
+| 5 | 2,721 | 3,399 | 10,173,681,678 | 48,046,481,662 |
+| 6 | 3,554 | 4,204 | 9,759,101,508 | 60,121,481,662 |
+| 7 | 4,416 | 4,895 | 7,189,708,738 | 70,486,481,662 |
+| 8 | 5,049 | 5,715 | 9,989,140,304 | 82,779,242,461 |
+
+The full clock includes 15,300,540,241 ns in the later launch areas. After closing and reopening the file, the second run matched the first player state and pending map I/O exactly. All 5,520 frames of the 11,029-byte replay matched both racing bots and the first-person spectator. Worst interior axis and eye errors were 0.0078125 and 0.0073242188 units. Five 960×540 Lavapipe seeks on stages 1, 6 and 8 used 11–14 draws including the HUD and reported no validation errors.
+
 ## Full linear bhop run
 
 ```bash
