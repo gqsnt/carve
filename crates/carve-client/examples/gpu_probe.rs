@@ -62,7 +62,10 @@ fn main() -> Result<()> {
         readback
             .slice(..)
             .get_mapped_range()?
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
             .all(|p| p == [0, 255, 0, 255])
     );
     println!("64/64 pixels passed");

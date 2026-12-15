@@ -1,0 +1,370 @@
+//! Build render data from a separate client reader. A shaded load never
+//! needs a pakfile, a material definition, or a mounted installation.
+mod atlas;
+mod camera;
+mod materials;
+mod plan;
+
+use anyhow::{Context, Result, ensure};
+use bytemuck::{Pod, Zeroable};
+use carve_assets::Assets;
+use carve_bsp::{
+    Bounds, Bsp, Entities, Entity, Vec3, Visibility,
+    surface::{HIDDEN, SKY, SKY_2D},
+};
+use plan::{Members, Piece};
+use std::io::{Read, Seek};
+
+pub use atlas::Atlas;
+pub use camera::Camera;
+pub use materials::{Batch, Library, Paint, Pass, Sheets, Stats};
+pub use plan::{Draw, Plan};
+
+const SKY_BOX: u32 = 1 << 16;
+const SKY_WORLD: u32 = 1 << 17;
+const MAX_VERTICES: usize = 6_000_000;
+const MAX_INDICES: usize = 18_000_000;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct Vertex {
+    pub position: [f32; 3],
+    pub uv: [f32; 2],
+    pub light: [f32; 2],
+    pub normal: [i8; 4],
+    pub id: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Fog {
+    pub color: Vec3,
+    pub start: f32,
+    pub end: f32,
+    pub density: f32,
+}
+impl Fog {
+    fn new(e: Option<Entity<'_>>) -> Self {
+        let Some(e) = e.filter(|e| e.int("fogenable", 0) != 0) else {
+            return Self {
+                color: Vec3::ONE,
+                start: 0.,
+                end: 1.,
+                density: 0.,
+            };
+        };
+        let start = e.number("fogstart", 0.).clamp(-1e6, 1e6);
+        Self {
+            color: (e.vector("fogcolor").unwrap_or(Vec3::splat(200.)) / 255.)
+                .clamp(Vec3::ZERO, Vec3::ONE)
+                .powf(2.2),
+            start,
+            end: e.number("fogend", 20_000.).clamp(start + 1., 2e6),
+            density: e.number("fogmaxdensity", 1.).clamp(0., 1.),
+        }
+    }
+}
+
+pub struct Sky {
+    pub name: String,
+    pub sun: Vec3,
+    pub origin: Vec3,
+    pub scale: f32,
+    pub area: Option<u16>,
+    pub fog: Fog,
+    pub world_fog: Fog,
+}
+impl Sky {
+    fn read(e: &Entities, vis: &Visibility) -> Self {
+        let find = |class: &str| e.iter().find(|e| e.class() == class);
+        let name = e
+            .get(0)
+            .and_then(|e| e.get("skyname"))
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let camera = find("sky_camera");
+        let origin = camera.map_or(Vec3::ZERO, |e| e.origin());
+        let area = camera
+            .and_then(|_| vis.locate(origin))
+            .filter(|l| l.area != 0)
+            .map(|l| l.area);
+        let sun = find("light_environment").map_or(Vec3::new(-0.2, 0.5, 0.84).normalize(), |e| {
+            let yaw = e.angles().y.to_radians();
+            let pitch = -e.number("pitch", -45.).to_radians();
+            Vec3::new(
+                -yaw.cos() * pitch.cos(),
+                -yaw.sin() * pitch.cos(),
+                pitch.sin(),
+            )
+        });
+        Self {
+            name,
+            sun,
+            origin,
+            scale: camera.map_or(1., |e| e.number("scale", 16.).clamp(1., 256.)),
+            area,
+            fog: Fog::new(camera),
+            world_fog: Fog::new(find("env_fog_controller")),
+        }
+    }
+    fn position(&self, p: Vec3) -> Vec3 {
+        (p - self.origin) * self.scale
+    }
+}
+
+#[derive(Default)]
+pub struct Counts {
+    pub faces: usize,
+    pub displacements: usize,
+    pub sky_faces: usize,
+    pub hidden: usize,
+    pub hdr: bool,
+}
+
+pub struct Scene {
+    pub vertices: Vec<Vertex>,
+    pub plan: Plan,
+    pub atlas: Atlas,
+    pub library: Library,
+    pub sky: Sky,
+    pub counts: Counts,
+}
+
+fn renderable(e: Entity<'_>) -> bool {
+    let class = e.class();
+    !(class.starts_with("trigger_")
+        || class.starts_with("func_areaportal")
+        || matches!(
+            class,
+            "func_ladder"
+                | "func_dustmotes"
+                | "func_dustcloud"
+                | "func_occluder"
+                | "func_buyzone"
+                | "func_clip_vphysics"
+                | "func_noportal_volume"
+                | "func_precipitation"
+                | "func_fish_pool"
+                | "func_friction"
+        )
+        || e.int("rendermode", 0) == 10
+        || (e.int("rendermode", 0) != 0 && e.int("renderamt", 255) == 0)
+        || (class == "func_brush" && e.disabled()))
+}
+
+fn normal_bytes(n: Vec3, alpha: f32) -> [i8; 4] {
+    n.extend(alpha)
+        .to_array()
+        .map(|x| (x * 127.).round().clamp(-127., 127.) as i8)
+}
+
+impl Scene {
+    pub fn load(
+        bsp: &mut Bsp<impl Read + Seek>,
+        mut assets: Option<&mut Assets>,
+        limit: u32,
+    ) -> Result<Self> {
+        let entities = bsp.entities()?;
+        let models = bsp.models(&entities)?;
+        let surfaces = bsp.surfaces()?;
+        let light = bsp.lighting(false)?;
+        let mesh = bsp.geometry(light.hdr)?;
+        let vis = bsp.visibility(models[0].head, mesh.faces.len())?;
+        let sky = Sky::read(&entities, &vis);
+        let mut atlas = Atlas::new(&mesh, &surfaces, &light)?;
+        let mut counts = Counts {
+            hdr: light.hdr,
+            ..Counts::default()
+        };
+        drop(light);
+        let mut plan = Plan::new(vis);
+        let mut vertices = Vec::with_capacity(mesh.corners.len().min(MAX_VERTICES));
+        let mut library = Library::new(limit);
+        let mut seen = vec![false; mesh.faces.len()];
+        for (m, model) in models.iter().enumerate() {
+            if m != 0
+                && model
+                    .entity
+                    .and_then(|id| entities.get(id))
+                    .is_some_and(|e| !renderable(e))
+            {
+                continue;
+            }
+            for index in model.faces.clone() {
+                let face = mesh.faces.get(index).context("face outside mesh")?;
+                ensure!(!seen[index], "ambiguous render face membership");
+                seen[index] = true;
+                let Some((info, tex)) = surfaces.get(face) else {
+                    counts.hidden += 1;
+                    continue;
+                };
+                if info.flags & (SKY | SKY_2D | HIDDEN) != 0
+                    || (tex.name.starts_with("tools/")
+                        && !matches!(
+                            &*tex.name,
+                            "tools/toolsblack" | "tools/toolswhite" | "tools/toolsblocklight_color"
+                        ))
+                {
+                    counts.hidden += 1;
+                    continue;
+                }
+                let Some(local_normal) = surfaces.normal(face) else {
+                    counts.hidden += 1;
+                    continue;
+                };
+                let normal = model.rotation * local_normal;
+                let material =
+                    library.resolve(assets.as_deref_mut(), &tex.name, tex.reflectivity)?;
+                let surface = library.entries[material as usize];
+                if surface.skip {
+                    counts.hidden += 1;
+                    continue;
+                }
+                let disp = usize::try_from(face.displacement)
+                    .ok()
+                    .and_then(|i| mesh.displacements.get(i));
+                let n = disp.map_or_else(|| face.corners.len(), |d| d.vertices.len());
+                if n < 3 {
+                    continue;
+                }
+                ensure!(
+                    vertices.len() + n <= MAX_VERTICES && plan.source.len() + 6 * n <= MAX_INDICES,
+                    "mesh budget"
+                );
+                let mut bounds = Bounds::EMPTY;
+                let base = vertices.len() as u32;
+                let first = plan.source.len() as u32;
+                let leaves = plan.visibility.face(index);
+                let is_sky = sky.area.is_some_and(|area| {
+                    if !leaves.is_empty() {
+                        return leaves.iter().all(|l| l.area == area);
+                    }
+                    let center = if let Some(d) = disp {
+                        model.point(d.vertices[d.vertices.len() / 2].position) + normal
+                    } else if m > 0 {
+                        model.bounds.center()
+                    } else {
+                        model.point(mesh.polygon(face).sum::<Vec3>() / n as f32) + normal
+                    };
+                    plan.visibility
+                        .locate(center)
+                        .is_some_and(|l| l.area == area)
+                });
+                let id = material | if is_sky { SKY_WORLD } else { 0 };
+                let mut add = |flat: Vec3, local: Vec3, normal: Vec3, alpha: f32| {
+                    let p = model.point(local);
+                    let p = if is_sky { sky.position(p) } else { p };
+                    bounds = bounds.union(Bounds::point(p));
+                    vertices.push(Vertex {
+                        position: p.to_array(),
+                        uv: info.uv(flat, tex),
+                        light: atlas.uv(&mesh, index, info, flat),
+                        normal: normal_bytes(normal, alpha),
+                        id,
+                    });
+                };
+                if let Some(d) = disp {
+                    let mut normals = [Vec3::ZERO; 17 * 17];
+                    ensure!(n <= normals.len(), "invalid displacement size");
+                    for tri in d.triangles() {
+                        let [a, b, c] = tri.map(|k| d.vertices[k].position);
+                        let mut v = (b - a).cross(c - a);
+                        if v.dot(local_normal) < 0. {
+                            v = -v;
+                        }
+                        for k in tri {
+                            normals[k] += v;
+                            plan.source.push(base + k as u32);
+                        }
+                    }
+                    for (v, n) in d.vertices.iter().zip(normals) {
+                        add(
+                            v.flat,
+                            v.position,
+                            model.rotation * n.normalize_or(local_normal),
+                            v.alpha / 255.,
+                        );
+                    }
+                    counts.displacements += 1;
+                } else {
+                    for v in mesh.polygon(face) {
+                        add(v, v, normal, 0.);
+                    }
+                    ensure!(vertices.len() - base as usize == n, "incomplete polygon");
+                    for k in 2..n as u32 {
+                        plan.source.extend([base, base + k - 1, base + k]);
+                    }
+                }
+                ensure!(bounds.valid(), "invalid face bounds");
+                let members = if is_sky || m > 0 || leaves.is_empty() {
+                    Members::Free
+                } else {
+                    Members::Face(index)
+                };
+                plan.pieces.push(Piece {
+                    batch: surface.batch,
+                    center: bounds.center(),
+                    radius: bounds.half_size().length(),
+                    indices: first..plan.source.len() as u32,
+                    members,
+                });
+                counts.faces += 1;
+                counts.sky_faces += usize::from(is_sky);
+            }
+        }
+        atlas.finish();
+        let mut scene = Self {
+            vertices,
+            plan,
+            atlas,
+            library,
+            sky,
+            counts,
+        };
+        scene.background(assets)?;
+        scene.plan.pieces.sort_by_key(|p| p.batch);
+        Ok(scene)
+    }
+
+    fn background(&mut self, mut assets: Option<&mut Assets>) -> Result<()> {
+        for (suffix, dir, right) in [
+            ("rt", Vec3::X, -Vec3::Y),
+            ("lf", -Vec3::X, Vec3::Y),
+            ("bk", Vec3::Y, Vec3::X),
+            ("ft", -Vec3::Y, -Vec3::X),
+            ("up", Vec3::Z, -Vec3::Y),
+            ("dn", -Vec3::Z, -Vec3::Y),
+        ] {
+            let up = right.cross(dir);
+            let name = format!("skybox/{}{suffix}", self.sky.name);
+            let layer = self
+                .library
+                .resolve(assets.as_deref_mut(), &name, Vec3::ONE)?;
+            let mut batch = self.library.entries[layer as usize].batch;
+            batch.pass = Pass::Opaque;
+            let base = self.vertices.len() as u32;
+            for (u, v) in [(0., 0.), (1., 0.), (1., 1.), (0., 1.)] {
+                let p = dir + right * (2. * u - 1.) + up * (1. - 2. * v);
+                self.vertices.push(Vertex {
+                    position: p.to_array(),
+                    uv: [u, v],
+                    light: [-1.; 2],
+                    normal: [0; 4],
+                    id: layer | SKY_BOX,
+                });
+            }
+            let first = self.plan.source.len() as u32;
+            self.plan
+                .source
+                .extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+            self.plan.pieces.push(Piece {
+                center: Vec3::ZERO,
+                radius: f32::MAX,
+                indices: first..first + 6,
+                batch,
+                members: Members::Free,
+            });
+        }
+        Ok(())
+    }
+}

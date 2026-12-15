@@ -16,4 +16,5 @@ png.workspace = true
 pollster.workspace = true
 wgpu.workspace = true
 winit.workspace = true
-carve-server.workspace = true
+carve-assets.workspace = true
+carve-bsp.workspace = true
