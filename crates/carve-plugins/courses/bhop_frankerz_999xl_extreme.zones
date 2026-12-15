@@ -1,0 +1,4 @@
+# The north edge of the opening slab starts the clock. The full
+# height of the mapper's end portal accepts high-speed arrivals.
+0 start 0 -15872 -15872 14840 -13824 -15360 15040 350 -14848 -15640 14856 0 90
+0 end   0 12288 15360 1024 14336 15872 2048 0

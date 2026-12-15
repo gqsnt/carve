@@ -1,0 +1,4 @@
+# Head south, turn west, use the green launch strip, then return
+# east on the upper route to the illuminated credits platform.
+0 start 0  3392   208   56  3840   528 192 350 3616 288 72 0 270
+0 end   0 -9312 -2352 -132 -8640 -1216  32   0

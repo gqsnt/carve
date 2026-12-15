@@ -1,0 +1,8 @@
+# Five parallel lanes. Land on the east platform of each room, then
+# enter the center win trigger inside the particle ring on lane five.
+0 start 0 -192  -256 -8 192   256 144 350 -80     0 32 0 180
+0 stage 2 -192  -832 -8 192  -320 144   0   0  -576 32 0 180
+0 stage 3 -192 -1408 -8 192  -896 144   0   0 -1152 32 0 180
+0 stage 4 -192 -1984 -8 192 -1472 144   0   0 -1728 32 0 180
+0 stage 5 -192 -2544 -8 192 -2032 144   0   0 -2288 32 0 180
+0 end   0 -2608 -2336 0 -2512 -2240 128 0

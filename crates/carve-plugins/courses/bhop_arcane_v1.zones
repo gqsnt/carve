@@ -1,0 +1,4 @@
+# The first outdoor launch and the pedestal feeding end_stop in the
+# last hall. Other end_stop portals serve the side rooms.
+0 start 0 512 -1024 14392 1536 1024 14592 350 768 -144 14416 0 0
+0 end   0 -9792 -14912 -14160 -9664 -14784 -14032 0

@@ -1,0 +1,4 @@
+# Begin at the destination of the spawn drop. Enter the red room
+# through its low eastbound corridor before the long-jump practice pit.
+0 start 0 -9344 4768 -712 -9024 5216 -528 350 -9200 4992 -672 0 0
+0 end   0 6320 -4320 424 6736 -4064 624 0

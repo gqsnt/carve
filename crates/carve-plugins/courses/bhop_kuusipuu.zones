@@ -1,0 +1,7 @@
+# This is a circuit. The launch lip heads south and the finish faces
+# west on the same platform. Require the three distant corners in order.
+0 start 0 -416  -336    24   192  160 192 350 -112 16 40 0 270
+0 cp    1 -608 -6096   -16   624 -4432 768 0
+0 cp    2 -6976 -6112  -16 -5544 -4576 768 0
+0 cp    3 -6976 -256   -16 -5600  1472 768 0
+0 end   0 -832   256    24  -648  1456 224 0

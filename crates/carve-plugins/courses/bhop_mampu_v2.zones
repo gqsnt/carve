@@ -1,0 +1,4 @@
+# Begin on the first green course pad beyond the lobby. Finish
+# through the main gg portal, excluding the bonus return to gg.
+0 start 0 -384 1728 568 0 2112 736 350 -192 1920 584 0 0
+0 end   0 1344 5184 2848 1472 5312 2928 0
