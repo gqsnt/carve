@@ -1,0 +1,19 @@
+[package]
+name = "carve-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+carve-bsp.workspace = true
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+safe_arch = "1.2"
+
+[dev-dependencies]
+allocation-counter = "0.8"

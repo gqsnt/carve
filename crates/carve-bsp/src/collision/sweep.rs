@@ -164,6 +164,7 @@ fn triangle(ray: &Ray, item: &Item, [a, b, c]: [Vec3; 3], best: &mut Trace) {
             best.fraction = 0.0;
             best.normal = Vec3::ZERO;
             best.contents = item.contents;
+            best.displacement = true;
         }
     } else if enter >= 0.0 && enter <= exit {
         // At a shared diagonal the face and an edge axis can enter at
@@ -186,6 +187,7 @@ fn triangle(ray: &Ray, item: &Item, [a, b, c]: [Vec3; 3], best: &mut Trace) {
             best.fraction = fraction;
             best.entity = item.entity;
             best.contents = item.contents;
+            best.displacement = true;
         }
     }
 }

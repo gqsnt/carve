@@ -1,0 +1,306 @@
+//! Shared, fixed-step movement and map gameplay in Source coordinates.
+mod movement;
+
+pub use carve_bsp::{Bounds, Vec3};
+pub use movement::{MoveResult, TraceWorld, clip_velocity, move_player};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TickRate {
+    Source,
+    Hundred,
+    OneTwentyEight,
+}
+
+impl TickRate {
+    pub const ALL: [Self; 3] = [Self::Source, Self::Hundred, Self::OneTwentyEight];
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "66" | "66.666" | "66.67" => Some(Self::Source),
+            "100" => Some(Self::Hundred),
+            "128" => Some(Self::OneTwentyEight),
+            _ => None,
+        }
+    }
+
+    pub const fn interval(self) -> Duration {
+        Duration::from_nanos(match self {
+            Self::Source => 15_000_000,
+            Self::Hundred => 10_000_000,
+            Self::OneTwentyEight => 7_812_500,
+        })
+    }
+
+    pub const fn dt(self) -> f32 {
+        match self {
+            Self::Source => 0.015,
+            Self::Hundred => 0.010,
+            Self::OneTwentyEight => 1. / 128.,
+        }
+    }
+
+    pub fn ticks(self, seconds: f32) -> u32 {
+        (seconds / self.dt() + 0.5) as u32
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Physics {
+    pub rate: TickRate,
+    pub gravity: f32,
+    pub air_accel: f32,
+    pub accel: f32,
+    pub friction: f32,
+    pub stop_speed: f32,
+    pub max_velocity: f32,
+    pub run_speed: f32,
+    pub jump_impulse: f32,
+    pub step_size: f32,
+    pub autobhop: bool,
+    pub ramp_fix: bool,
+    pub noclip_speed: f32,
+    pub noclip_accel: f32,
+}
+
+impl Physics {
+    // The branch-neutral SDK's optimized jump uses a 45-unit jump. The
+    // multiplayer CS movement preset uses sqrt(2 * 800 * 57) instead.
+    pub const SHARED_JUMP: f32 = 268.328_16;
+    pub const CSS_JUMP: f32 = 301.993_38;
+
+    pub const SURF: Self = Self {
+        rate: TickRate::Source,
+        gravity: 800.,
+        air_accel: 150.,
+        accel: 10.,
+        friction: 4.,
+        stop_speed: 100.,
+        max_velocity: 3500.,
+        run_speed: 250.,
+        jump_impulse: Self::CSS_JUMP,
+        step_size: 18.,
+        autobhop: true,
+        ramp_fix: true,
+        noclip_speed: 5.,
+        noclip_accel: 5.,
+    };
+    pub const BHOP: Self = Self {
+        rate: TickRate::Hundred,
+        air_accel: 1000.,
+        accel: 5.,
+        stop_speed: 75.,
+        max_velocity: 10000.,
+        run_speed: 260.,
+        ..Self::SURF
+    };
+
+    pub fn for_map(name: &str) -> Self {
+        if name
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("surf_"))
+        {
+            Self::SURF
+        } else {
+            Self::BHOP
+        }
+    }
+}
+
+pub mod buttons {
+    pub const JUMP: u32 = 1 << 1;
+    pub const DUCK: u32 = 1 << 2;
+    pub const FORWARD: u32 = 1 << 3;
+    pub const BACK: u32 = 1 << 4;
+    pub const USE: u32 = 1 << 5;
+    pub const LEFT: u32 = 1 << 9;
+    pub const RIGHT: u32 = 1 << 10;
+    pub const SPEED: u32 = 1 << 17;
+    pub const ALL: u32 = JUMP | DUCK | FORWARD | BACK | USE | LEFT | RIGHT | SPEED;
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct UserCmd {
+    pub pitch: f32,
+    pub yaw: f32,
+    pub forward: f32,
+    pub side: f32,
+    pub up: f32,
+    pub buttons: u32,
+}
+
+impl UserCmd {
+    pub fn held(self, flag: u32) -> bool {
+        self.buttons & flag != 0
+    }
+    pub fn valid(self) -> bool {
+        self.pitch.abs() <= 90.
+            && self.yaw.abs() <= 36000.
+            && self.forward.abs() <= 1000.
+            && self.side.abs() <= 1000.
+            && self.up.abs() <= 1000.
+    }
+    pub fn axes(&self) -> (Vec3, Vec3) {
+        let (sy, cy) = self.yaw.to_radians().sin_cos();
+        let (sp, cp) = self.pitch.to_radians().sin_cos();
+        (Vec3::new(cp * cy, cp * sy, -sp), Vec3::new(sy, -cy, 0.))
+    }
+    pub fn look(pitch: f32, yaw: f32) -> Self {
+        Self {
+            pitch,
+            yaw,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Style {
+    #[default]
+    Normal,
+    Scroll,
+    Sideways,
+    HalfSideways,
+    WOnly,
+    LowGravity,
+}
+
+impl Style {
+    pub const ALL: [Self; 6] = [
+        Self::Normal,
+        Self::Scroll,
+        Self::Sideways,
+        Self::HalfSideways,
+        Self::WOnly,
+        Self::LowGravity,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "auto",
+            Self::Scroll => "scroll",
+            Self::Sideways => "sw",
+            Self::HalfSideways => "hsw",
+            Self::WOnly => "w-only",
+            Self::LowGravity => "low-grav",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "normal" => Some(Self::Normal),
+            "wonly" | "w" => Some(Self::WOnly),
+            "lg" | "lowgrav" => Some(Self::LowGravity),
+            _ => Self::ALL
+                .into_iter()
+                .find(|style| style.label().eq_ignore_ascii_case(s)),
+        }
+    }
+    pub fn restrict(self, cmd: &mut UserCmd) {
+        use buttons::*;
+        match self {
+            Self::Sideways => {
+                cmd.side = 0.;
+                cmd.buttons &= !(LEFT | RIGHT);
+            }
+            Self::HalfSideways if cmd.forward == 0. || cmd.side == 0. => {
+                cmd.forward = 0.;
+                cmd.side = 0.;
+                cmd.buttons &= !(FORWARD | BACK | LEFT | RIGHT);
+            }
+            Self::WOnly => {
+                cmd.side = 0.;
+                cmd.forward = cmd.forward.max(0.);
+                cmd.buttons &= !(BACK | LEFT | RIGHT);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MoveMode {
+    #[default]
+    Walk,
+    Ladder,
+    Noclip,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Player {
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub base_velocity: Vec3,
+    pub ground: Option<u32>,
+    pub pitch: f32,
+    pub yaw: f32,
+    pub old_buttons: u32,
+    pub mode: MoveMode,
+    pub style: Style,
+    pub gravity: f32,
+    pub surface_friction: f32,
+    pub ducked: bool,
+    pub ducking: bool,
+    pub duck_ms: f32,
+    pub eye_height: f32,
+    pub water_level: u8,
+    pub water_jump_ms: f32,
+    pub water_jump_velocity: Vec3,
+    pub ladder_normal: Vec3,
+}
+
+impl Default for Player {
+    fn default() -> Self {
+        Self {
+            position: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            base_velocity: Vec3::ZERO,
+            ground: None,
+            pitch: 0.,
+            yaw: 0.,
+            old_buttons: 0,
+            mode: MoveMode::Walk,
+            style: Style::Normal,
+            gravity: 1.,
+            surface_friction: 1.,
+            ducked: false,
+            ducking: false,
+            duck_ms: 0.,
+            eye_height: 64.,
+            water_level: 0,
+            water_jump_ms: 0.,
+            water_jump_velocity: Vec3::ZERO,
+            ladder_normal: Vec3::ZERO,
+        }
+    }
+}
+
+impl Player {
+    pub const STANDING: Bounds = Bounds {
+        min: Vec3::new(-16., -16., 0.),
+        max: Vec3::new(16., 16., 72.),
+    };
+    pub const CROUCHED: Bounds = Bounds {
+        min: Vec3::new(-16., -16., 0.),
+        max: Vec3::new(16., 16., 54.),
+    };
+    pub fn hull(&self) -> Bounds {
+        if self.ducked {
+            Self::CROUCHED
+        } else {
+            Self::STANDING
+        }
+    }
+    pub fn eye(&self) -> Vec3 {
+        self.position + Vec3::Z * self.eye_height
+    }
+    pub fn speed(&self) -> f32 {
+        self.velocity.truncate().length()
+    }
+    pub fn grounded(&self) -> bool {
+        self.ground.is_some()
+    }
+    pub fn look(&self) -> UserCmd {
+        UserCmd::look(self.pitch, self.yaw)
+    }
+}

@@ -1,0 +1,96 @@
+use super::*;
+
+impl<W: TraceWorld> Movement<'_, W> {
+    pub(super) fn duck(&mut self) {
+        let air = !self.p.grounded();
+        let held = self.cmd.held(DUCK);
+        let previous = self.p.old_buttons & DUCK != 0;
+        if self.p.ducked && !air {
+            let crop = 1.0 / 3.0;
+            self.cmd.forward *= crop;
+            self.cmd.side *= crop;
+            self.cmd.up *= crop;
+        }
+        if held {
+            if !previous && !self.p.ducked {
+                self.p.duck_ms = 1000.;
+                self.p.ducking = true;
+            }
+            if self.p.ducking {
+                let t = (1000. - self.p.duck_ms).max(0.) * 0.001;
+                if f64::from(t) > 0.4 || self.p.ducked || air {
+                    if !self.p.ducked {
+                        self.finish_duck(air);
+                    }
+                } else {
+                    self.eye_offset((f64::from(t) / 0.4) as f32);
+                }
+            }
+        } else if self.p.ducked || self.p.ducking {
+            if previous {
+                self.p.duck_ms = if self.p.ducked {
+                    1000.
+                } else {
+                    800. + (1000. - self.p.duck_ms) / 400. * 200.
+                };
+            }
+            let target = if air {
+                self.p.position - Vec3::Z * 18.
+            } else {
+                self.p.position
+            };
+            let stand = self
+                .world
+                .trace(self.p.position, target, Player::STANDING, PLAYER_SOLID);
+            if stand.start_solid || stand.fraction != 1. {
+                if self.p.duck_ms != 1000. {
+                    self.p.ducked = true;
+                    self.p.ducking = false;
+                    self.p.eye_height = 46.;
+                    self.p.duck_ms = 1000.;
+                }
+                return;
+            }
+            let t = (1000. - self.p.duck_ms).max(0.) * 0.001;
+            if f64::from(t) > 0.2 || air {
+                self.p.position = target;
+                self.p.ducked = false;
+                self.p.ducking = false;
+                self.p.duck_ms = 0.;
+                self.p.eye_height = 64.;
+                self.categorize();
+            } else {
+                self.eye_offset((1. - f64::from(t) / 0.2) as f32);
+                self.p.ducking = true;
+            }
+        } else if (self.p.eye_height - 64.).abs() > 0.1 {
+            self.p.eye_height = 64.;
+        }
+    }
+
+    fn eye_offset(&mut self, t: f32) {
+        let square = t * t;
+        let f = 3. * square - 2. * square * t;
+        self.p.eye_height = 46. * f + 64. * (1. - f);
+    }
+
+    fn finish_duck(&mut self, air: bool) {
+        self.p.ducked = true;
+        self.p.ducking = false;
+        self.p.eye_height = 46.;
+        if air {
+            self.p.position.z += 18.;
+        }
+        let start = self.p.position;
+        if self.trace(start, start).start_solid {
+            for z in 1..=36 {
+                let point = start + Vec3::Z * z as f32;
+                if !self.trace(point, point).start_solid {
+                    self.p.position = point;
+                    break;
+                }
+            }
+        }
+        self.categorize();
+    }
+}

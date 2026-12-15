@@ -34,6 +34,7 @@ pub struct Trace {
     pub all_solid: bool,
     pub entity: u32,
     pub contents: u32,
+    pub displacement: bool,
 }
 
 impl Trace {
@@ -46,6 +47,7 @@ impl Trace {
             all_solid: false,
             entity: 0,
             contents: 0,
+            displacement: false,
         }
     }
 
@@ -122,6 +124,7 @@ impl Collision {
             } else {
                 return;
             }
+            best.displacement = false;
             best.entity = item.entity;
             best.contents = item.contents;
         });
