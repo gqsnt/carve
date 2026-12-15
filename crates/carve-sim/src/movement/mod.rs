@@ -26,6 +26,9 @@ impl TraceWorld for Collision {
 pub struct MoveResult {
     pub jumped: bool,
     pub landed: bool,
+    /// Descent on an airborne approach that reached the two-unit ground
+    /// probe without a slide impact. Includes the second gravity half.
+    pub probe_velocity_z: f32,
     pub ramp_retries: u8,
     pub step_height: f32,
     pub blocked: bool,
@@ -236,12 +239,20 @@ impl<W: TraceWorld> Movement<'_, W> {
             self.accelerate(direction, speed, self.cfg.air_accel, true);
             self.slide_with_base();
         }
+        let incoming = self.p.velocity.z;
+        let airborne = !self.p.grounded();
         self.categorize();
         self.clamp_velocity();
         if self.p.water_level < 2 {
             self.finish_gravity();
         }
         if self.p.grounded() {
+            if airborne && incoming < 0. {
+                // Categorize zeroes the support velocity. At this point
+                // velocity.z therefore holds just the gravity correction.
+                self.out.probe_velocity_z =
+                    (incoming + self.p.velocity.z).max(-self.cfg.max_velocity);
+            }
             self.p.velocity.z = 0.;
         }
     }

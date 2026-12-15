@@ -398,6 +398,10 @@ impl<'a> Tick<'a> {
                 }) = self.map.nodes.get(pit as usize)
                 {
                     self.out.block_reset = true;
+                    // Re-touching the same block can trip mpbhop during
+                    // the ground probe, before the runner actually stops.
+                    // A standing timeout still has no vertical velocity.
+                    self.p.velocity.z = self.out.movement.probe_velocity_z;
                     self.teleport(*index);
                 }
             } else {

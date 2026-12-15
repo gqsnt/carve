@@ -198,7 +198,22 @@ fn separate_door_grace_double_landing_and_button() -> Result<()> {
             assert!(!map.step(&cfg, &mut q, &mut b, cmd).teleported);
         }
         assert_eq!(p.position.x, 400.);
+        assert_eq!(p.velocity.z, 0., "a dwell reset starts at rest");
         assert_eq!(q.position.x, 0.);
+        // After the grace window, a second approach reaches the two-unit
+        // support probe at z=1.1 without colliding with the block face.
+        for (z, vz) in [(4., -286.), (4.080_001, -294.)] {
+            let mut falling = Player {
+                position: Vec3::Z * z,
+                velocity: Vec3::Z * vz,
+                ..q
+            };
+            let step = map.step(&cfg, &mut falling, &mut b.clone(), UserCmd::default());
+            assert!(step.block_reset);
+            assert_eq!(falling.position, Vec3::new(400., 0., 16.));
+            assert_eq!(falling.velocity, Vec3::Z * (vz - 8.));
+            assert!(!falling.grounded());
+        }
         let mut repeated = false;
         for _ in 0..75 {
             if map
