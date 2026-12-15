@@ -227,6 +227,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "carve-lab"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "carve-bsp",
+ "carve-sim",
+]
+
+[[package]]
 name = "carve-sim"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,101 @@
+use anyhow::{Context, Result, bail, ensure};
+use carve_lab::demo::Demo;
+use std::path::Path;
+
+fn main() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let command = args.next().context("usage: carve-lab demo-info <path>")?;
+    if command == "demo-csv" {
+        return csv(Path::new(&args.next().context("missing path")?));
+    }
+    if command == "demo-info" {
+        let mut failed = 0;
+        for name in args {
+            if let Err(e) = info(Path::new(&name)) {
+                eprintln!("{e:#}");
+                failed += 1;
+            }
+        }
+        ensure!(failed == 0, "{failed} demos failed");
+    } else {
+        bail!("unknown command");
+    }
+    Ok(())
+}
+
+fn info(path: &Path) -> Result<()> {
+    let d = Demo::open(path)?;
+    println!(
+        "{} dt={} ticks={} frames={} player={} view={} schema={}/{} baselines={} commands={} packets={} states={} signons={}",
+        d.map,
+        d.interval,
+        d.ticks,
+        d.frames,
+        d.entity,
+        d.view_entity,
+        d.table_count,
+        d.class_count,
+        d.baseline_count,
+        d.commands.len(),
+        d.packets.len(),
+        d.packets.iter().filter(|p| p.player.is_some()).count(),
+        d.signons
+    );
+    println!("presets {:?}\nmessages {:?}", d.cvars, d.message_counts);
+    if let Some(packet) = d.packets.iter().find(|p| p.player.is_some()) {
+        println!("first {packet:?}");
+    }
+    Ok(())
+}
+
+fn csv(path: &Path) -> Result<()> {
+    use std::io::{BufWriter, Write};
+    let d = Demo::open(path)?;
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    writeln!(
+        out,
+        "tick,incoming,outgoing,server,parent,base,x,y,z,vx,vy,vz,bx,by,bz,flags,ground,mode,life,ducked,ducking,duck_ms,eye,gravity,maxspeed,stamina,water,modifier,viewx,viewy,viewz,pitch,yaw"
+    )?;
+    for p in d.packets {
+        let Some(s) = p.player else {
+            continue;
+        };
+        write!(
+            out,
+            "{},{},{},{},{},{}",
+            p.tick,
+            p.incoming,
+            p.outgoing,
+            p.server_tick.unwrap_or(0),
+            p.parent_tick.unwrap_or(0),
+            s.tick_base
+        )?;
+        for v in [s.origin, s.velocity, s.base_velocity] {
+            write!(out, ",{},{},{}", v.x, v.y, v.z)?;
+        }
+        write!(
+            out,
+            ",{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            s.flags,
+            s.ground,
+            s.move_type,
+            s.life_state,
+            u8::from(s.ducked),
+            u8::from(s.ducking),
+            s.duck_ms,
+            s.eye_height,
+            s.gravity,
+            s.max_speed,
+            s.stamina,
+            s.water_level,
+            s.velocity_modifier
+        )?;
+        writeln!(
+            out,
+            ",{},{},{},{},{}",
+            p.view.x, p.view.y, p.view.z, p.angles.x, p.angles.y
+        )?;
+    }
+    out.flush()?;
+    Ok(())
+}

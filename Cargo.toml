@@ -21,3 +21,4 @@ wgpu = { version = "31", default-features = false, features = ["std", "vulkan", 
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "x11"] }
 lzma-rust2 = { version = "0.26", default-features = false, features = ["std"] }
 carve-bsp = { path = "crates/carve-bsp" }
+carve-sim = { path = "crates/carve-sim" }
