@@ -48,6 +48,8 @@ fn load(s: &mut Services<'_>, r: &Runner, world: bool) -> Result<GhostBot> {
         replay,
         pose,
         world,
+        cursor: 0,
+        cut: 0,
         started,
     })
 }
@@ -61,10 +63,15 @@ impl GhostBot {
         } else if !matches!(phase, Phase::Running | Phase::Finished) {
             tick %= last + 1_000_000_000 / (self.replay.rate().interval().as_nanos() as u64);
         }
-        self.pose = self
-            .replay
-            .frame(tick.min(last) as u32)
-            .context("invalid ghost frame")?;
+        let next = tick.min(last) as u32;
+        if next != self.cursor {
+            let frame = self.replay.frame(next).context("invalid ghost frame")?;
+            if next < self.cursor || frame.teleport {
+                self.cut = self.cut.wrapping_add(1);
+            }
+            self.pose = frame;
+            self.cursor = next;
+        }
         Ok(())
     }
 }

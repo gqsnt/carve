@@ -126,7 +126,12 @@ impl Game {
         }
     }
     pub fn ghosts(&self) -> [Option<Avatar>; 2] {
-        let f = self.fraction();
+        // The predicting client's next input can occur before the next
+        // remote pose arrives. Do not rewind a ghost on that boundary.
+        let f = match &self.link {
+            Link::Local(_) => self.fraction(),
+            Link::Remote(r) => r.age().as_secs_f32() / self.physics.rate.dt(),
+        };
         std::array::from_fn(|i| {
             self.view.ghosts[i].map(|b| self.ghosts[i].map_or(b, |a| a.between(b, f)))
         })

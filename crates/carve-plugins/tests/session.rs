@@ -188,6 +188,7 @@ fn ranked_main_stage_bonus_styles_and_bots_across_wal_reopen() -> Result<()> {
             assert_eq!(ghost.pose.position.x, 533.);
         }
         assert!(r.notice.text.contains("Finish"));
+        let epoch = r.ghosts[1].as_ref().context("missing PR")?.cut;
         h.command(&map, &mut r, "!r")?;
         step(&mut h, &map, &mut r, 1)?;
         assert_eq!(
@@ -198,6 +199,15 @@ fn ranked_main_stage_bonus_styles_and_bots_across_wal_reopen() -> Result<()> {
                 .position
                 .x,
             48.
+        );
+        assert_eq!(
+            r.ghosts[1].as_ref().context("missing PR")?.cut,
+            epoch.wrapping_add(1)
+        );
+        step(&mut h, &map, &mut r, 2)?;
+        assert_eq!(
+            r.ghosts[1].as_ref().context("missing PR")?.cut,
+            epoch.wrapping_add(1)
         );
         h.command(&map, &mut r, "!bot off")?;
         assert!(r.ghosts.iter().all(Option::is_none));

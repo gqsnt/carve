@@ -221,13 +221,14 @@ impl Server {
         let s = self.session(id)?;
         let r = &s.runner;
         let ghosts = std::array::from_fn(|i| {
-            let f = r.ghosts[i].as_ref()?.pose;
+            let bot = r.ghosts[i].as_ref()?;
+            let f = bot.pose;
             Some(Avatar {
                 position: f.position,
                 pitch: f.pitch,
                 yaw: f.yaw,
                 ducked: f.ducked,
-                cut: u8::from(f.teleport),
+                cut: bot.cut,
             })
         });
         let notice = (!r.notice.text.is_empty()).then_some(Line {
