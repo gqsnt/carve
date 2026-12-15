@@ -92,6 +92,7 @@ enum Media {
 struct Index {
     entries: HashMap<Box<str>, Entry>,
     has_packed_models: bool,
+    has_packed_textures: bool,
     invalid: usize,
     bytes: usize,
 }
@@ -104,8 +105,9 @@ impl Index {
             "archive path expansion"
         );
         if let Some(name) = normalize(raw) {
-            if matches!(entry.source, Source::Pak { method: 14, .. }) && name.ends_with(".vvd") {
-                self.has_packed_models = true;
+            if matches!(entry.source, Source::Pak { method: 14, .. }) {
+                self.has_packed_models |= name.ends_with(".vvd");
+                self.has_packed_textures |= name.ends_with(".vtf");
             }
             self.entries.entry(name.into()).or_insert(entry);
         } else {
@@ -309,6 +311,39 @@ fn pak_prefix(file: &mut (impl Read + Seek), base: u64, len: u64) -> Result<Inde
     Ok(index)
 }
 
+fn zip_reader(compressed: &[u8], size: usize) -> Result<LzmaReader<&[u8]>> {
+    // ZIP method 14 prefixes the raw range-coded stream with the
+    // encoder version, property length, lc/lp/pb and dictionary.
+    let mut r = Bytes(compressed);
+    r.word()?;
+    ensure!(r.word()? == 5, "invalid ZIP LZMA properties");
+    let props = r.take(1)?[0];
+    let dict = r.dword()?;
+    ensure!(dict <= MAX_ASSET as u32, "oversized ZIP dictionary");
+    Ok(LzmaReader::new_with_props(
+        r.0,
+        size as u64,
+        props,
+        dict,
+        None,
+    )?)
+}
+
+struct Member {
+    method: u16,
+    payload: Vec<u8>,
+    len: usize,
+    crc: u32,
+}
+
+impl Member {
+    fn decode(self) -> Result<Vec<u8>> {
+        let data = unpack(self.method, self.payload, self.len)?;
+        ensure!(crc32fast::hash(&data) == self.crc, "CRC32 mismatch");
+        Ok(data)
+    }
+}
+
 fn unpack(method: u16, compressed: Vec<u8>, size: usize) -> Result<Vec<u8>> {
     ensure!(size <= MAX_ASSET, "oversized ZIP member");
     let mut out = vec![];
@@ -320,15 +355,7 @@ fn unpack(method: u16, compressed: Vec<u8>, size: usize) -> Result<Vec<u8>> {
                 .read_to_end(&mut out)?;
         }
         14 => {
-            // ZIP method 14 prefixes the raw range-coded stream with the
-            // encoder version, property length, lc/lp/pb and dictionary.
-            let mut r = Bytes(&compressed);
-            r.word()?;
-            ensure!(r.word()? == 5, "invalid ZIP LZMA properties");
-            let props = r.take(1)?[0];
-            let dict = r.dword()?;
-            ensure!(dict <= MAX_ASSET as u32, "oversized ZIP dictionary");
-            let mut reader = LzmaReader::new_with_props(r.0, size as u64, props, dict, None)?;
+            let mut reader = zip_reader(&compressed, size)?;
             out.resize(size, 0);
             reader.read_exact(&mut out)?;
         }
@@ -424,13 +451,13 @@ impl Assets {
     pub(crate) fn compressed_models(&self) -> bool {
         self.mounts.iter().any(|m| m.index.has_packed_models)
     }
-    pub(crate) fn fork(&self) -> Self {
+    fn fork(&self) -> Self {
         Self {
             mounts: self.mounts.clone(),
             stats: AssetStats::default(),
         }
     }
-    pub(crate) fn account(&mut self, stats: AssetStats) {
+    fn account(&mut self, stats: AssetStats) {
         self.stats.pak_hits += stats.pak_hits;
         self.stats.vpk_hits += stats.vpk_hits;
         self.stats.misses += stats.misses;
@@ -457,6 +484,36 @@ impl Assets {
     }
 
     pub(crate) fn load(&mut self, raw: &str, limit: usize) -> Result<Option<Vec<u8>>> {
+        let Some(member) = self.member(raw, limit)? else {
+            return Ok(None);
+        };
+        let bytes = member.decode()?;
+        self.stats.decoded_bytes += bytes.len() as u64;
+        Ok(Some(bytes))
+    }
+
+    pub(crate) fn surface(
+        &mut self,
+        path: &str,
+        frame: u16,
+        limit: u32,
+    ) -> Result<crate::vtf::Vtf> {
+        use crate::vtf::Vtf;
+        let m = self.member(path, MAX_ASSET)?.context("missing texture")?;
+        let size = m.len;
+        let layer = if m.method == 14 && size >= 1024 * 1024 {
+            Vtf::read_surface(zip_reader(&m.payload, size)?, size, m.crc, frame, limit)?
+        } else {
+            let v = Vtf::parse(m.decode()?)?;
+            let first = v.at_most(limit);
+            let frame = frame.min(v.frames() - 1);
+            v.into_surface(first, frame)?
+        };
+        self.stats.decoded_bytes += size as u64;
+        Ok(layer)
+    }
+
+    fn member(&mut self, raw: &str, limit: usize) -> Result<Option<Member>> {
         let key = normalize(raw).context("invalid asset path")?;
         for m in &mut self.mounts {
             let Some(&e) = m.index.entries.get(key.as_str()) else {
@@ -464,13 +521,13 @@ impl Assets {
             };
             ensure!(e.len as usize <= MAX_ASSET.min(limit), "oversized member");
             let offset = u64::from(e.offset);
-            // Parallel model readers share the directory and serialize
+            // Parallel readers share the directory and serialize
             // only the seek and read. Inflation happens after unlock.
             let mut media = m
                 .media
                 .lock()
                 .map_err(|_| anyhow::anyhow!("archive reader unavailable"))?;
-            let data = match (e.source, &mut *media) {
+            let (method, payload, len) = match (e.source, &mut *media) {
                 (Source::Pak { method, compressed }, Media::Pak { map, base, len }) => {
                     ensure!(offset + 30 <= *len, "local header outside pakfile");
                     let head = at(map, *base + offset, 30)?;
@@ -488,8 +545,7 @@ impl Assets {
                     let data = at(map, *base + pos, compressed as usize)?;
                     self.stats.compressed_bytes += u64::from(compressed);
                     self.stats.pak_hits += 1;
-                    drop(media);
-                    unpack(method, data, e.len as usize)?
+                    (method, data, e.len as usize)
                 }
                 (
                     Source::Vpk {
@@ -530,22 +586,145 @@ impl Assets {
                     }
                     self.stats.compressed_bytes += data.len() as u64;
                     self.stats.vpk_hits += 1;
-                    data
+                    let len = data.len();
+                    (0, data, len)
                 }
                 _ => bail!("inconsistent archive index"),
             };
-            ensure!(crc32fast::hash(&data) == e.crc, "CRC32 mismatch");
-            self.stats.decoded_bytes += data.len() as u64;
-            return Ok(Some(data));
+            ensure!(len <= limit.min(MAX_ASSET), "oversized member with preload");
+            return Ok(Some(Member {
+                method,
+                payload,
+                len,
+                crc: e.crc,
+            }));
         }
         self.stats.misses += 1;
         Ok(None)
     }
 }
 
+impl Assets {
+    pub(crate) fn compressed_textures(&self) -> bool {
+        self.mounts.iter().any(|m| m.index.has_packed_textures)
+    }
+    /// Range coding dominates the cost of large LZMA entries.
+    pub(crate) fn expansion_cost(&self, path: &str) -> usize {
+        for m in &self.mounts {
+            if let Some(e) = m.index.entries.get(path) {
+                return match e.source {
+                    Source::Pak {
+                        method: 14,
+                        compressed,
+                    } => compressed as usize + (e.len as usize) / 16,
+                    _ => 0,
+                };
+            }
+        }
+        0
+    }
+
+    /// Exact pre-inflation budget for a virtual path. Split VPK entries
+    /// include any bytes stored in the directory.
+    pub fn byte_len(&self, raw: &str) -> Option<usize> {
+        let key = normalize(raw)?;
+        let e = self
+            .mounts
+            .iter()
+            .find_map(|m| m.index.entries.get(key.as_str()))?;
+        let extra = if let Source::Vpk { extra, .. } = e.source {
+            usize::from(extra)
+        } else {
+            0
+        };
+        (e.len as usize).checked_add(extra)
+    }
+
+    /// Keep a strict limit on objects in flight. One slot per reader lets a
+    /// short decode overlap a longer one. Consume in original order.
+    pub(crate) fn ordered<K: Sync, T: Send>(
+        &mut self,
+        names: &[K],
+        limit: usize,
+        load: impl Fn(&mut Self, &K) -> T + Sync,
+        mut visit: impl FnMut(&mut Self, usize, T) -> Result<()>,
+    ) -> Result<()> {
+        use std::{sync::mpsc, thread};
+        let workers = if names.len() >= 8 && limit > 1 {
+            thread::available_parallelism()
+                .map_or(0, usize::from)
+                .saturating_sub(1)
+                .min(limit)
+        } else {
+            0
+        };
+        if workers < 2 {
+            for (index, name) in names.iter().enumerate() {
+                let item = load(self, name);
+                visit(self, index, item)?;
+            }
+            return Ok(());
+        }
+        thread::scope(|scope| {
+            let mut inputs = Vec::with_capacity(workers);
+            let load = &load;
+            for slot in 0..workers {
+                let mut reader = self.fork();
+                let (send, recv) = mpsc::sync_channel(1);
+                inputs.push(recv);
+                thread::Builder::new()
+                    .name(format!("asset-{slot}"))
+                    .spawn_scoped(scope, move || {
+                        for index in (slot..names.len()).step_by(workers) {
+                            let result = load(&mut reader, &names[index]);
+                            let counts = std::mem::take(&mut reader.stats);
+                            if send.send((counts, result)).is_err() {
+                                break;
+                            }
+                        }
+                    })?;
+            }
+            for index in 0..names.len() {
+                let (counts, item) = inputs[index % workers]
+                    .recv()
+                    .context("asset worker stopped")?;
+                self.account(counts);
+                visit(self, index, item)?;
+            }
+            Ok(())
+        })
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn readers_consume_in_order_and_cancel_on_sink_error() -> Result<()> {
+        let mut a = Assets::default();
+        let jobs: Vec<_> = (0..51).collect();
+        let load = |a: &mut Assets, &n: &usize| {
+            a.stats.pak_hits += 1;
+            n * n
+        };
+        let mut seen = 0;
+        a.ordered(&jobs, 3, load, |a, i, v| {
+            assert_eq!(seen, i);
+            assert_eq!(v, i * i);
+            seen += 1;
+            assert_eq!(a.stats.pak_hits, seen);
+            Ok(())
+        })?;
+        assert_eq!(seen, jobs.len());
+        let err = a
+            .ordered(&jobs, 3, load, |_, i, _| {
+                ensure!(i < 3, "test stop");
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(err.to_string(), "test stop");
+        Ok(())
+    }
+
     #[test]
     fn only_relative_virtual_paths() {
         for n in ["../bad.vtf", "a\\..\\b", "/path", "d:x", "\0", "."] {

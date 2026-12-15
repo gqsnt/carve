@@ -95,7 +95,8 @@ pub struct Library {
     pub groups: Vec<Sheets>,
     pub entries: Vec<Surface>,
     pub stats: Stats,
-    cache: HashMap<(String, u16), Option<ImageRef>>,
+    requests: HashMap<(String, u16), u16>,
+    fallback: Vec<[f32; 4]>,
     names: HashMap<String, u32>,
     limit: u32,
 }
@@ -114,47 +115,91 @@ impl Library {
             }],
             entries: Vec::new(),
             stats: Stats::default(),
-            cache: HashMap::new(),
+            requests: HashMap::new(),
+            fallback: Vec::new(),
             names: HashMap::new(),
             limit,
         }
     }
 
-    fn image(&mut self, a: &mut Assets, key: &str, frame: u16) -> Option<ImageRef> {
-        let id = (key.to_owned(), frame);
-        if let Some(&v) = self.cache.get(&id) {
+    // Before finish(), batch slots refer to requests, with zero
+    // reserved for the untextured layer. Budget before inflation.
+    fn request(&mut self, a: &Assets, key: String, frame: u16) -> u16 {
+        let id = (key, frame);
+        if let Some(&v) = self.requests.get(&id) {
             return v;
         }
-        let result = match self.add(a, key, frame) {
-            Ok(None) => {
-                self.stats.missing += 1;
-                self.stats.note(format!("missing {key}"));
-                None
-            }
-            Err(e) => {
-                self.stats.errors += 1;
-                self.stats.note(format!("{key} • {e:#}"));
-                None
-            }
-            Ok(Some(v)) => Some(v),
+        let Some(n) = a.byte_len(&id.0) else {
+            self.stats.missing += 1;
+            self.stats.note(format!("missing {}", id.0));
+            self.requests.insert(id, 0);
+            return 0;
         };
-        self.cache.insert(id, result);
-        result
+        if n > 384 * 1024 * 1024 - self.stats.bytes || self.requests.len() >= 4096 {
+            self.stats.errors += 1;
+            self.stats
+                .note(format!("texture budget reached for {}", id.0));
+            return 0;
+        }
+        let index = (self.requests.len() + 1) as u16;
+        self.stats.bytes += n;
+        self.requests.insert(id, index);
+        index
     }
 
-    fn add(&mut self, a: &mut Assets, key: &str, frame: u16) -> Result<Option<ImageRef>> {
-        let Some(data) = a.get(key)? else {
-            return Ok(None);
+    pub(super) fn finish(
+        &mut self,
+        assets: Option<&mut Assets>,
+        plan: &mut super::Plan,
+    ) -> Result<()> {
+        let mut images = vec![ImageRef::default(); self.requests.len() + 1];
+        if let Some(assets) = assets {
+            // The request order stays stable regardless of hash seeds or
+            // worker completion times. This also fixes array layer order.
+            let mut list = self
+                .requests
+                .drain()
+                .filter(|(_, id)| *id != 0)
+                .collect::<Vec<_>>();
+            list.sort_unstable_by_key(|(_, id)| *id);
+            let (requests, ids): (Vec<_>, Vec<_>) = list.into_iter().unzip();
+            assets.surfaces(&requests, self.limit, |i, result| {
+                match result.and_then(|v| self.add(v)) {
+                    Ok(image) => images[usize::from(ids[i])] = image,
+                    Err(e) => {
+                        self.stats.errors += 1;
+                        self.stats.note(format!("{} • {e:#}", requests[i].0));
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        let bind = |batch: &mut Batch| {
+            let a = images[usize::from(batch.primary)];
+            let b = images[usize::from(batch.secondary)];
+            batch.primary = a.sheet;
+            batch.secondary = b.sheet;
+            (a, b)
         };
-        let bytes = data.len();
-        ensure!(
-            bytes + self.stats.bytes <= 384 * 1024 * 1024 && self.stats.textures < 4096,
-            "texture budget"
-        );
-        let vtf = Vtf::parse(data)?;
-        let frame = frame.min(vtf.frames() - 1);
-        let start = vtf.at_most(self.limit);
-        let image = vtf.mip(start).context("invalid base mip")?;
+        for (entry, fallback) in self.entries.iter_mut().zip(self.fallback.drain(..)) {
+            let (a, b) = bind(&mut entry.batch);
+            entry.paint.params[0] = u32::from(a.layer);
+            entry.paint.params[1] = u32::from(b.layer);
+            entry.paint.params[2] |=
+                u32::from(a.sheet != 0) | (u32::from(b.sheet != 0) << 1) | a.clamp;
+            if a.sheet == 0 && !entry.skip {
+                entry.paint.tint = fallback;
+                self.stats.fallbacks += 1;
+            }
+        }
+        for piece in &mut plan.pieces {
+            bind(&mut piece.batch);
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, vtf: Vtf) -> Result<ImageRef> {
+        let image = vtf.mip(0).context("invalid base mip")?;
         ensure!(
             image.width().max(image.height()) <= 4096,
             "texture has no usable mip"
@@ -167,7 +212,7 @@ impl Library {
         let dimensions = Dimensions {
             width: image.width(),
             height: image.height(),
-            mips: vtf.levels() - start,
+            mips: vtf.levels(),
             block,
         };
         let sheet = self
@@ -190,12 +235,10 @@ impl Library {
             layer: layers.len() as u16,
             clamp: vtf.flags() & 12,
         };
-        let vtf = vtf.into_surface(start, frame)?;
         self.stats.retained += vtf.byte_len();
         layers.push(Layer { vtf });
         self.stats.textures += 1;
-        self.stats.bytes += bytes;
-        Ok(Some(reference))
+        Ok(reference)
     }
 
     pub fn resolve(
@@ -209,8 +252,8 @@ impl Library {
         }
         ensure!(self.entries.len() < 65536, "too many render materials");
         let mut mat = Material::default();
-        let mut a = ImageRef::default();
-        let mut b = ImageRef::default();
+        let mut a = 0;
+        let mut b = 0;
         self.stats.materials += 1;
         let textured = assets.is_some();
         if let Some(assets) = assets {
@@ -234,10 +277,10 @@ impl Library {
                     .clone()
                     .or_else(|| texture_path(name).filter(|k| assets.contains(k)));
                 if let Some(key) = base {
-                    a = self.image(assets, &key, mat.frame).unwrap_or_default();
+                    a = self.request(assets, key, mat.frame);
                 }
                 if let Some(key) = &mat.second {
-                    b = self.image(assets, key, mat.frame).unwrap_or_default();
+                    b = self.request(assets, key.clone(), mat.frame);
                 }
             }
         }
@@ -256,8 +299,11 @@ impl Library {
         };
         let unlit = matches!(mat.shader, Shader::Unlit | Shader::Sky);
         let mut tint = mat.tint;
-        if a.sheet == 0 && !mat.no_draw {
-            self.stats.fallbacks += 1;
+        if water {
+            tint[3] *= 0.72;
+        }
+        let mut fallback = tint;
+        if !mat.no_draw {
             let base = reflectivity.clamp(Vec3::splat(0.004), Vec3::splat(1.));
             // Use authored reflectivity to keep route markings distinct
             // even without installed art. Give black materials a soft floor.
@@ -273,18 +319,14 @@ impl Library {
                 base * 0.86 + Vec3::new(0.038, 0.048, 0.064)
             };
             for i in 0..3 {
-                tint[i] *= c[i];
+                fallback[i] *= c[i];
             }
         }
-        if water {
-            tint[3] *= 0.72;
-        } else if glass && a.sheet == 0 {
-            tint[3] *= 0.34;
+        if glass && !water {
+            fallback[3] *= 0.34;
         }
-        let flags = u32::from(a.sheet != 0)
-            | u32::from(b.sheet != 0) << 1
-            | a.clamp
-            | u32::from(alpha == Alpha::Cutout) << 4
+        self.fallback.push(fallback);
+        let flags = u32::from(alpha == Alpha::Cutout) << 4
             | u32::from(unlit) << 5
             | u32::from(water) << 6
             | u32::from(mat.self_illum) << 7
@@ -293,12 +335,7 @@ impl Library {
         let row = |[a, b, c]: [f32; 3]| [a, b, c, 0.];
         let paint = Paint {
             tint,
-            params: [
-                u32::from(a.layer),
-                u32::from(b.layer),
-                flags,
-                mat.cutoff.to_bits(),
-            ],
+            params: [0, 0, flags, mat.cutoff.to_bits()],
             u: row(mat.transform.0[0]),
             v: row(mat.transform.0[1]),
             u2: row(mat.second_transform.0[0]),
@@ -306,8 +343,8 @@ impl Library {
         };
         let surface = Surface {
             batch: Batch {
-                primary: a.sheet,
-                secondary: b.sheet,
+                primary: a,
+                secondary: b,
                 pass,
             },
             paint,

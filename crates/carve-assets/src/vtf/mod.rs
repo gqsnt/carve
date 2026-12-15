@@ -85,7 +85,14 @@ pub struct Image<'a> {
 
 impl Vtf {
     pub fn parse(data: Vec<u8>) -> Result<Self> {
-        ensure!((63..=LIMIT).contains(&data.len()), "VTF size invalid");
+        let size = data.len();
+        Self::header(data, size)
+    }
+
+    // Only the header and its resource directory need be resident to
+    // validate offsets and extents against a declared payload length.
+    fn header(data: Vec<u8>, size_on_disk: usize) -> Result<Self> {
+        ensure!((63..=LIMIT).contains(&size_on_disk), "VTF size invalid");
         let mut r = Bytes(&data);
         ensure!(
             r.take(4)? == b"VTF\0" && r.dword()? == 7,
@@ -94,7 +101,7 @@ impl Vtf {
         let minor = r.dword()?;
         ensure!(minor <= 5, "unsupported VTF 7.{minor}");
         let header = r.dword()? as usize;
-        ensure!((63..=data.len()).contains(&header), "VTF header size");
+        ensure!((63..=size_on_disk).contains(&header), "VTF header size");
         let w = u32::from(r.word()?);
         let h = u32::from(r.word()?);
         let flags = r.dword()?;
@@ -153,7 +160,7 @@ impl Vtf {
             header.checked_add(low).context("VTF thumbnail overflow")?
         };
         ensure!(
-            (header..data.len()).contains(&cursor),
+            (header..size_on_disk).contains(&cursor),
             "invalid VTF image offset"
         );
         let mut levels = [Level::default(); MAX_LEVELS];
@@ -175,7 +182,7 @@ impl Vtf {
                 .and_then(|v| v.checked_mul(frames as usize))
                 .and_then(|v| v.checked_add(cursor))
                 .context("VTF image size overflow")?;
-            ensure!(cursor <= data.len(), "truncated VTF mip {i}");
+            ensure!(cursor <= size_on_disk, "truncated VTF mip {i}");
         }
         Ok(Self {
             data,
@@ -186,6 +193,43 @@ impl Vtf {
             frames,
             faces,
         })
+    }
+
+    /// The smallest mips are first. Keep the required prefix and check
+    /// the trailing bytes with a fixed scratch buffer before exposing it.
+    pub(crate) fn read_surface(
+        mut stream: impl std::io::Read,
+        size: usize,
+        crc: u32,
+        frame: u16,
+        limit: u32,
+    ) -> Result<Self> {
+        // 80 byte fixed header and at most 4096 eight-byte resources.
+        let n = size.min(80 + 4096 * 8);
+        let mut bytes = vec![0; n];
+        stream.read_exact(&mut bytes)?;
+        let mut v = Self::header(bytes, size)?;
+        let first = v.at_most(limit);
+        let level = v.levels[usize::from(first)];
+        let frame = frame.min(v.frames() - 1);
+        let end = level.start
+            + level.length * (1 + usize::from(frame) * usize::from(v.faces) * level.depth as usize);
+        let stop = n.max(end);
+        ensure!(stop <= size, "invalid texture prefix");
+        v.data.resize(stop, 0);
+        stream.read_exact(&mut v.data[n..])?;
+        let mut sum = crc32fast::Hasher::new();
+        sum.update(&v.data);
+        let mut remaining = size - stop;
+        let mut scratch = [0u8; 65536];
+        while remaining > 0 {
+            let count = remaining.min(scratch.len());
+            stream.read_exact(&mut scratch[..count])?;
+            sum.update(&scratch[..count]);
+            remaining -= count;
+        }
+        ensure!(sum.finalize() == crc, "VTF CRC32 mismatch");
+        v.into_surface(first, frame)
     }
     pub fn width(&self) -> u32 {
         self.levels[0].w
@@ -297,6 +341,49 @@ impl<'a> Image<'a> {
     }
 }
 
+impl crate::Assets {
+    /// Decode requested 2D layers only, preserving stable sheet order.
+    pub fn surfaces(
+        &mut self,
+        requests: &[(String, u16)],
+        limit: u32,
+        mut visit: impl FnMut(usize, Result<Vtf>) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            requests.len() <= 4096
+                && requests
+                    .iter()
+                    .map(|(path, _)| self.byte_len(path).unwrap_or_default() as u64)
+                    .sum::<u64>()
+                    <= 384 * 1024 * 1024,
+            "texture batch budget"
+        );
+        let workers = if self.compressed_textures() { 6 } else { 0 };
+        let mut order: Vec<usize> = (0..requests.len()).collect();
+        if workers > 0 {
+            order.sort_by_cached_key(|&i| std::cmp::Reverse(self.expansion_cost(&requests[i].0)));
+        }
+        let mut layers = Vec::with_capacity(order.len());
+        self.ordered(
+            &order,
+            workers,
+            |reader, &i| {
+                let (path, frame) = &requests[i];
+                reader.surface(path, *frame, limit)
+            },
+            |_, i, image| {
+                layers.push((order[i], image));
+                Ok(())
+            },
+        )?;
+        layers.sort_unstable_by_key(|r| r.0);
+        for (i, image) in layers {
+            visit(i, image)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,6 +405,34 @@ mod tests {
             b[84] = 88;
         }
         b
+    }
+
+    #[test]
+    fn streamed_prefix_matches_full_read_and_checks_discarded_tail() -> Result<()> {
+        let mut b = file(4, 512, 512, 0, 4);
+        for i in (0..4).rev() {
+            for j in 0..(4 * (512 >> i) * (512 >> i)) {
+                b.push((71 * j + i) as u8);
+            }
+        }
+        let size = b.len();
+        let crc = crc32fast::hash(&b);
+        for cap in [2048, 512, 256, 64, 32] {
+            let full = Vtf::parse(b.clone())?;
+            let start = full.at_most(cap);
+            let part = Vtf::read_surface(&b[..], size, crc, 0, cap)?;
+            assert_eq!(part.levels(), full.levels() - start);
+            for i in 0..part.levels() {
+                assert_eq!(
+                    part.mip(i).unwrap().bytes(),
+                    full.mip(i + start).unwrap().bytes()
+                );
+            }
+        }
+        assert!(Vtf::read_surface(&b[..size - 1], size, crc, 0, 32).is_err());
+        b[size - 1] ^= 1;
+        assert!(Vtf::read_surface(&b[..], size, crc, 0, 32).is_err());
+        Ok(())
     }
 
     #[test]

@@ -281,55 +281,14 @@ impl Assets {
 
 impl Assets {
     /// Visit models in the request order. Three scoped readers overlap
-    /// LZMA model expansion with material lookup and texture loading.
-    /// Each worker owns at most one result. Unpacked maps stay serial.
+    /// LZMA model expansion with material lookup and placement.
+    /// One pending slot per reader. Unpacked maps stay serial.
     pub fn studios(
         &mut self,
         names: &[&str],
-        mut visit: impl FnMut(&mut Self, usize, Result<Option<Studio>>) -> Result<()>,
+        visit: impl FnMut(&mut Self, usize, Result<Option<Studio>>) -> Result<()>,
     ) -> Result<()> {
-        use std::{sync::mpsc, thread};
-        let workers = if names.len() >= 8 && self.compressed_models() {
-            thread::available_parallelism()
-                .map_or(0, usize::from)
-                .saturating_sub(1)
-                .min(3)
-        } else {
-            0
-        };
-        if workers < 2 {
-            for (index, name) in names.iter().enumerate() {
-                let mesh = self.studio(name);
-                visit(self, index, mesh)?;
-            }
-            return Ok(());
-        }
-        thread::scope(|scope| {
-            let mut inputs = Vec::with_capacity(workers);
-            for slot in 0..workers {
-                let mut reader = self.fork();
-                let (send, recv) = mpsc::sync_channel(0);
-                inputs.push(recv);
-                thread::Builder::new()
-                    .name(format!("model-{slot}"))
-                    .spawn_scoped(scope, move || {
-                        for index in (slot..names.len()).step_by(workers) {
-                            let result = reader.studio(names[index]);
-                            let counts = std::mem::take(&mut reader.stats);
-                            if send.send((counts, result)).is_err() {
-                                break;
-                            }
-                        }
-                    })?;
-            }
-            for index in 0..names.len() {
-                let (counts, model) = inputs[index % workers]
-                    .recv()
-                    .context("model worker stopped")?;
-                self.account(counts);
-                visit(self, index, model)?;
-            }
-            Ok(())
-        })
+        let workers = if self.compressed_models() { 3 } else { 0 };
+        self.ordered(names, workers, |reader, name| reader.studio(name), visit)
     }
 }

@@ -361,9 +361,10 @@ impl Scene {
             counts,
         };
         scene.background(assets.as_deref_mut())?;
-        if let Some(assets) = assets {
+        if let Some(assets) = assets.as_deref_mut() {
             scene.props(assets, bsp.static_props()?)?;
         }
+        scene.library.finish(assets, &mut scene.plan)?;
         scene.plan.pieces.sort_by_key(|p| p.batch);
         Ok(scene)
     }
