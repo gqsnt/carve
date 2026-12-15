@@ -348,14 +348,11 @@ impl Session {
                 self.lobby.error(format!("{e:#}"));
             } else if let Some(map) = play.game.changing_to() {
                 let name = map.to_owned();
-                if let Some(address) = self.lobby.options.connect {
-                    self.lobby.options.select_remote(address);
-                } else if let Err(e) = self.lobby.options.select_local(&name) {
+                if let Err(e) = self.lobby.options.follow(&name) {
                     self.home()?;
                     self.lobby.error(e);
                     return Ok(());
                 }
-                println!("Following changelevel  {name}");
                 self.load(name)?;
             }
         }

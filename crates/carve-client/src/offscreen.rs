@@ -5,7 +5,7 @@ use crate::{
     render::hud::Hud,
     render::{Gpu, Target},
 };
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use std::time::{Duration, Instant};
 use wgpu::{Instance, PollType};
 
@@ -61,47 +61,10 @@ pub fn run(o: &Options) -> Result<()> {
         save(o, &target, &gpu)?;
         return gpu.check();
     }
-    let mut play = Play::new(o, &gpu, Target::FORMAT, o.size)?;
-    gpu.drain()?;
-    println!("ready {:.3} ms", start.elapsed().as_secs_f64() * 1000.);
-    let online = o.connect.is_some();
-    play.game.controls.scores = o.scores;
-    let mut wall = Instant::now();
-    let mut advance = |play: &mut Play, dt: Duration| -> Result<()> {
-        if online {
-            let deadline = wall + dt;
-            let wait = deadline.saturating_duration_since(Instant::now());
-            if !wait.is_zero() {
-                std::thread::sleep(wait);
-            }
-            let now = Instant::now();
-            play.advance(now - wall, false)?;
-            wall = now;
-        } else {
-            play.advance(dt, false)?;
-        }
-        Ok(())
-    };
-    let step = play.game.physics.rate.interval();
-    let ticks = play.game.physics.rate.ticks(o.settle);
-    let press = |p: &mut Play, button: u32| {
-        if let Some(key) = o.binds.primary(button) {
-            p.game.controls.key(key, true);
-        }
-    };
-    if o.drive {
-        press(&mut play, carve_sim::buttons::FORWARD);
-    }
-    let mut running = 0;
-    for _ in 0..ticks {
-        if o.drive && play.game.view.player.grounded() {
-            running += 1;
-            if running == play.game.physics.rate.ticks(o.jump_after).max(1) {
-                press(&mut play, carve_sim::buttons::JUMP);
-            }
-        }
-        advance(&mut play, step)?;
-        play.actors.sample(&play.game);
+    let mut wall = o.connect.map(|_| Instant::now());
+    let mut play = settle(o.clone(), &gpu, &mut wall, start)?;
+    if o.benchmark == 0 {
+        play.game.disconnect();
     }
     if o.scores
         && let Some(board) = play.game.scores()
@@ -141,7 +104,11 @@ pub fn run(o: &Options) -> Result<()> {
         for index in 1..=o.benchmark {
             let before = Instant::now();
             let elapsed = Duration::from_nanos(index as u64 * 1_000_000_000 / u64::from(hz));
-            advance(&mut play, elapsed - last_delta)?;
+            advance(&mut play, &mut wall, elapsed - last_delta)?;
+            ensure!(
+                play.game.changing_to().is_none(),
+                "level changed during benchmark"
+            );
             last_delta = elapsed;
             let id = play.frame(&gpu, &target.color, &target.depth)?;
             if let Some(prev) = prior.replace(id) {
@@ -160,6 +127,7 @@ pub fn run(o: &Options) -> Result<()> {
         }
         gpu.drain()?;
         let dt = now.elapsed().as_secs_f64();
+        play.game.disconnect();
         times.sort_unstable();
         let pct = |p: usize| times[(times.len() * p).div_ceil(100) - 1].as_secs_f64() * 1000.;
         println!(
@@ -178,6 +146,70 @@ pub fn run(o: &Options) -> Result<()> {
     play.report(&gpu);
     gpu.check()
 }
+
+fn advance(play: &mut Play, wall: &mut Option<Instant>, dt: Duration) -> Result<()> {
+    let delta = if let Some(last) = wall {
+        let wait = (*last + dt).saturating_duration_since(Instant::now());
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
+        let now = Instant::now();
+        now - std::mem::replace(last, now)
+    } else {
+        dt
+    };
+    play.advance(delta, false)?;
+    Ok(())
+}
+
+/// Time spent loading a map does not count towards the requested play time.
+/// Sample at the new tick interval after each change and reapply held input.
+fn settle(
+    mut o: Options,
+    gpu: &Gpu,
+    wall: &mut Option<Instant>,
+    mut start: Instant,
+) -> Result<Play> {
+    let mut remaining = Duration::from_secs_f32(o.settle);
+    'level: loop {
+        let mut play = Play::new(&o, gpu, Target::FORMAT, o.size)?;
+        gpu.drain()?;
+        println!("ready {:.3} ms", start.elapsed().as_secs_f64() * 1000.);
+        if let Some(last) = wall {
+            *last = Instant::now();
+        }
+        play.game.controls.scores = o.scores;
+        let rate = play.game.physics.rate;
+        let step = rate.interval();
+        let press = |p: &mut Play, button: u32| {
+            if let Some(key) = o.binds.primary(button) {
+                p.game.controls.key(key, true);
+            }
+        };
+        if o.drive {
+            press(&mut play, carve_sim::buttons::FORWARD);
+        }
+        let mut running = 0;
+        for i in 1..=rate.ticks(remaining.as_secs_f32()) {
+            if o.drive && play.game.view.player.grounded() {
+                running += 1;
+                if running == rate.ticks(o.jump_after).max(1) {
+                    press(&mut play, carve_sim::buttons::JUMP);
+                }
+            }
+            advance(&mut play, wall, step)?;
+            if let Some(map) = play.game.changing_to() {
+                remaining = remaining.saturating_sub(i * step);
+                start = Instant::now();
+                o.follow(map)?;
+                continue 'level;
+            }
+            play.actors.sample(&play.game);
+        }
+        return Ok(play);
+    }
+}
+
 fn save(o: &Options, target: &Target, gpu: &Gpu) -> Result<()> {
     if let Some(file) = &o.render {
         if let Some(dir) = file.parent().filter(|p| !p.as_os_str().is_empty()) {

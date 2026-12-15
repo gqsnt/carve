@@ -517,6 +517,19 @@ impl Options {
         self.props = None;
     }
 
+    /// Keep a remote server authoritative across level changes. The next
+    /// query will resolve its current map even if it rotates again meanwhile.
+    pub fn follow(&mut self, name: &str) -> Result<()> {
+        if let Some(address) = self.connect {
+            self.select_remote(address);
+        } else {
+            self.select_local(name)?;
+        }
+        self.commands.clear();
+        println!("Following changelevel  {name}");
+        Ok(())
+    }
+
     /// The preflight runs on the loading worker. A local file is mandatory.
     /// No name from a datagram is passed to the filesystem as a path.
     pub fn resolve_level(&self, running: impl Fn() -> bool) -> Result<Level> {

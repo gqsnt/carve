@@ -165,6 +165,7 @@ impl Remote {
     /// Only call while the user is looking at the scoreboard. Movement
     /// snapshots and player interpolation have no dependency on this path.
     pub fn request_scores(&mut self) -> Result<()> {
+        ensure!(self.token != 0, "disconnected");
         let delay = if self.scores().is_some() { 500 } else { 250 };
         if self
             .score_request
@@ -188,6 +189,7 @@ impl Remote {
         self.last_snapshot.elapsed()
     }
     pub fn poll(&mut self, map: &Map) -> Result<Adjust> {
+        ensure!(self.token != 0, "disconnected");
         let mut buf = [0; MAX_PACKET + 1];
         let mut total = Adjust {
             matched: true,
@@ -251,6 +253,7 @@ impl Remote {
         Ok(total)
     }
     pub fn step(&mut self, map: &Map, cmd: UserCmd, command: Option<Text>) -> Result<Step> {
+        ensure!(self.token != 0, "disconnected");
         if let Some(line) = command {
             ensure!(
                 self.client.queue(&line),
@@ -273,11 +276,19 @@ impl Remote {
             ..self.client.authority
         }
     }
+    /// End the session as soon as the last input is sent. The final snapshot
+    /// remains readable during potentially slow frame capture and readback.
+    pub fn disconnect(&mut self) {
+        let token = std::mem::take(&mut self.token);
+        if token != 0
+            && let Some(p) = encode::bye(token)
+        {
+            let _ = self.socket.send(&p);
+        }
+    }
 }
 impl Drop for Remote {
     fn drop(&mut self) {
-        if let Some(p) = encode::bye(self.token) {
-            let _ = self.socket.send(&p);
-        }
+        self.disconnect();
     }
 }

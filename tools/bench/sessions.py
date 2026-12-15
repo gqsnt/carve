@@ -88,6 +88,11 @@ def exercise(temp, maps, game):
             expected=("dt 10ms  Css  air 1000  auto true", "phase: Running", "SSJ"))
     capture("sw", "bhop_octagon", "--settle", "1", "--drive", "--command", "sm_sw",
             expected=("Style SW",))
+    vote = ["--command", "!nominate surf_me", "--command", "!rtv", "--drive"]
+    switched = ("dt 10ms  Css  air 1000  auto true", "Following changelevel  surf_me",
+                "dt 15ms  Css  air 150  auto false", "phase: Running")
+    capture("local-vote", "bhop_lego2", *vote, "--settle", "2.72",
+            expected=(*switched, "180 ticks"))
 
     zones = temp / "sprint.zones"
     db = temp / "bhop.sqlite"
@@ -163,6 +168,22 @@ def exercise(temp, maps, game):
             if mode == "surf":
                 require(log, "ticks: 0", "queries: 1")
             print(mode, text.splitlines()[-1], flush=True)
+
+        mixed, log = spawn("server-auto", [
+            BIN / "carve-server", "--no-config", "--maps", maps,
+            "--map", "bhop_lego2", "--mapcycle", "bhop_lego2,surf_me",
+            "--db", temp / "mixed.sqlite", "--bind", "127.0.0.1:0",
+            "--cache", temp / "cache", "--console", "--seconds", "30"])
+        address = wait_for(mixed, log, r"UDP (127\.0\.0\.1:\d+) ready")[1]
+        capture("online-vote", "--connect", address, *vote, "--settle", "3.92",
+                expected=(*switched, "NetworkStats { inputs:", "invalid: 0"))
+        mixed.stdin.write(b"quit\n")
+        mixed.stdin.flush()
+        if mixed.wait(10):
+            raise RuntimeError(log.read_text()[-700:])
+        text = require(log, "switched to surf_me", "invalid: 0", "send_errors: 0",
+                       "io_overflows: 0", "plugin_errors: 0", "joined: 2", "levels: 1")
+        print("auto", text.splitlines()[-1], flush=True)
 
 
 if __name__ == "__main__":

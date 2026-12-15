@@ -123,6 +123,29 @@ fn two_players_actual_dedicated_sockets_chat_authority_and_timeout() -> Result<(
 }
 
 #[test]
+fn disconnect_releases_the_slot_once_and_keeps_the_last_frame() -> Result<()> {
+    let mut d = Dedicated::bind(common::server()?, "127.0.0.1:0".parse()?)?;
+    let mut a = connect(&mut d, "alpha", false)?;
+    let arena = d.server.arena.clone();
+    d.poll()?;
+    let before = d.traffic().received;
+    let last = a.view();
+    a.disconnect();
+    d.poll()?;
+    assert_eq!(d.server.online(), 0);
+    assert_eq!(a.view(), last);
+    assert!(a.poll(&arena.map).is_err());
+    assert!(a.step(&arena.map, UserCmd::default(), None).is_err());
+    assert!(a.request_scores().is_err());
+    a.disconnect();
+    drop(a);
+    d.poll()?;
+    assert_eq!(d.traffic().received, before + 1);
+    assert_eq!(d.traffic().invalid, 0);
+    Ok(())
+}
+
+#[test]
 fn idle_socket_wait_does_not_run_empty_ticks() -> Result<()> {
     let mut d = Dedicated::bind(common::server()?, "127.0.0.1:0".parse()?)?;
     let start = Instant::now();

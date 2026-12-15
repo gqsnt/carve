@@ -104,6 +104,12 @@ impl Game {
         }
     }
 
+    pub(crate) fn disconnect(&mut self) {
+        if let Link::Remote(r) = &mut self.link {
+            r.disconnect();
+        }
+    }
+
     pub(crate) fn map_state(&self) -> Option<&carve_sim::game::MapState> {
         match &self.link {
             Link::Local(l) => Some(&l.server.session(l.id())?.runner.io),
@@ -295,6 +301,9 @@ impl Game {
             self.elapsed -= self.interval;
             self.tick()?;
             n += 1;
+            if self.changing_to().is_some() {
+                break;
+            }
         }
         Ok(n)
     }
