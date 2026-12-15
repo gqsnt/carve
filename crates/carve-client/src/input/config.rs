@@ -1,6 +1,7 @@
 use super::{Action, Bindings, Key};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use carve_sim::buttons::*;
+use std::collections::BTreeMap;
 use std::{fs::File, io::Read, path::Path};
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -21,7 +22,13 @@ fn token(s: &str) -> Option<(&str, &str)> {
 }
 
 fn action(value: &str) -> Option<Action> {
-    let s = value.to_ascii_lowercase();
+    if value.contains(';')
+        || value.chars().any(char::is_control)
+        || value.len() > carve_net::TEXT - 1
+    {
+        return None;
+    }
+    let s = value.trim().to_ascii_lowercase();
     let flag = match s.as_str() {
         "+forward" => FORWARD,
         "+back" => BACK,
@@ -70,6 +77,19 @@ fn action(value: &str) -> Option<Action> {
                     | "ghost"
                     | "bot"
                     | "mapsleft"
+                    | "maps"
+                    | "mapinfo"
+                    | "wrb"
+                    | "wrs"
+                    | "top"
+                    | "rank"
+                    | "ssj"
+                    | "hide"
+                    | "spec"
+                    | "replay"
+                    | "rtv"
+                    | "nominate"
+                    | "nextmap"
                     | "style"
                     | "styles"
                     | "help"
@@ -83,7 +103,70 @@ fn action(value: &str) -> Option<Action> {
     Some(Action::Hold(flag))
 }
 
+impl Action {
+    fn name(&self) -> &str {
+        match self {
+            Self::Hold(FORWARD) => "+forward",
+            Self::Hold(BACK) => "+back",
+            Self::Hold(LEFT) => "+moveleft",
+            Self::Hold(RIGHT) => "+moveright",
+            Self::Hold(JUMP) => "+jump",
+            Self::Hold(DUCK) => "+duck",
+            Self::Hold(USE) => "+use",
+            Self::Hold(SPEED) => "+speed",
+            Self::Hold(_) => "",
+            Self::Chat => "messagemode",
+            Self::Console => "toggleconsole",
+            Self::Scores => "+showscores",
+            Self::Pause => "pause",
+            Self::Command(cmd) => cmd,
+        }
+    }
+}
+
 impl Bindings {
+    pub fn pairs(&self) -> BTreeMap<String, String> {
+        self.entries
+            .iter()
+            .filter_map(|e| Some((e.key.token()?, e.action.name().into())))
+            .collect()
+    }
+    pub fn set_pairs(&mut self, table: &BTreeMap<String, String>) -> Result<()> {
+        ensure!(table.len() <= 256, "too many key bindings");
+        let mut next = Self::default();
+        next.entries.clear();
+        for (name, cmd) in table {
+            let key = Key::parse(name).with_context(|| format!("unknown key {name}"))?;
+            ensure!(
+                !next.entries.iter().any(|e| e.key == key),
+                "duplicate key {name}"
+            );
+            let a = action(cmd).with_context(|| format!("invalid bind for {name}"))?;
+            next.set(key, a);
+        }
+        self.entries = next.entries;
+        Ok(())
+    }
+
+    pub fn action(&self, key: Key) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|e| e.key == key)
+            .map(|e| e.action.name())
+    }
+
+    pub fn rebind(&mut self, old: Option<Key>, new: Option<Key>, cmd: &str) -> Result<()> {
+        let a = action(cmd).context("unknown binding")?;
+        if let Some(new) = new {
+            ensure!(new.token().is_some(), "unsupported key");
+            self.set(new, a);
+        }
+        if old != new {
+            self.entries.retain(|e| Some(e.key) != old);
+        }
+        Ok(())
+    }
+
     /// Interpret a small data format. No includes, aliases, command chains
     /// or filesystem actions. Unsupported duplicate binds leave the last
     /// recognized assignment intact.

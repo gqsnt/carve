@@ -98,13 +98,21 @@ impl Bindings {
             down: false,
         });
     }
+    pub fn primary(&self, button: u32) -> Option<Key> {
+        self.entries
+            .iter()
+            .filter(|e| matches!(e.action,Action::Hold(k) if k==button))
+            .min_by_key(|e| match e.key {
+                Key::Code(_) => 0,
+                Key::Mouse(_) => 1,
+                _ => 2,
+            })
+            .map(|e| e.key)
+    }
+
     pub fn labels(&self) -> [String; 6] {
-        [FORWARD, LEFT, BACK, RIGHT, JUMP, DUCK].map(|button| {
-            self.entries
-                .iter()
-                .find(|e| matches!(e.action,Action::Hold(k) if k==button))
-                .map_or_else(|| "-".into(), |e| e.key.label())
-        })
+        [FORWARD, LEFT, BACK, RIGHT, JUMP, DUCK]
+            .map(|button| self.primary(button).map_or_else(|| "-".into(), Key::label))
     }
 }
 

@@ -243,6 +243,9 @@ dependencies = [
  "glam",
  "png",
  "pollster",
+ "serde",
+ "toml",
+ "toml_edit",
  "uzor-fonts",
  "wgpu",
  "winit",
@@ -1909,6 +1912,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

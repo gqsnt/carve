@@ -104,6 +104,27 @@ impl Key {
             .find(|(n, _)| *n == name)
             .map(|(_, code)| Self::Code(*code))
     }
+    /// Round-tripping config name, independent of abbreviated keycaps.
+    pub fn token(self) -> Option<String> {
+        match self {
+            Self::WheelUp => Some("mwheelup".into()),
+            Self::WheelDown => Some("mwheeldown".into()),
+            Self::Mouse(button) => MOUSE
+                .iter()
+                .find(|(_, b)| *b == button)
+                .map(|(s, _)| (*s).to_owned()),
+            Self::Code(k)
+                if LETTERS.contains(&k) || NUMBERS.contains(&k) || FUNCTION.contains(&k) =>
+            {
+                Some(self.label().to_ascii_lowercase())
+            }
+            Self::Code(k) => NAMED
+                .iter()
+                .find(|(_, key)| *key == k)
+                .map(|(s, _)| (*s).to_owned()),
+        }
+    }
+
     pub fn label(self) -> String {
         let Key::Code(k) = self else {
             return match self {
