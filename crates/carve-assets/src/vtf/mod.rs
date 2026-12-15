@@ -1,0 +1,369 @@
+//! VTF 7.x. Keep the original mip payloads for BC-capable GPUs. Only a
+//! selected image is expanded when an uncompressed upload is necessary.
+mod expand;
+use crate::bytes::Bytes;
+use anyhow::{Context, Result, bail, ensure};
+
+const LIMIT: usize = 64 * 1024 * 1024;
+const MAX_LEVELS: usize = 15;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Block {
+    Bc1,
+    Bc2,
+    Bc3,
+    Bc4,
+    Bc5,
+}
+
+impl Block {
+    pub fn bytes(self) -> usize {
+        match self {
+            Self::Bc1 | Self::Bc4 => 8,
+            _ => 16,
+        }
+    }
+}
+
+fn block(format: u32) -> Option<Block> {
+    match format {
+        13 | 20 | 39 => Some(Block::Bc1),
+        14 => Some(Block::Bc2),
+        15 | 40 => Some(Block::Bc3),
+        37 => Some(Block::Bc5),
+        38 => Some(Block::Bc4),
+        _ => None,
+    }
+}
+fn stride(format: u32) -> Result<usize> {
+    Ok(match format {
+        0 | 1 | 11 | 12 | 16 | 23 | 26 | 27 => 4,
+        2 | 3 | 9 | 10 => 3,
+        4 | 6 | 17 | 18 | 19 | 21 | 22 => 2,
+        5 | 8 => 1,
+        24 | 25 => 8,
+        28 => 12,
+        29 => 16,
+        _ => bail!("unsupported VTF format {format}"),
+    })
+}
+fn size(format: u32, w: usize, h: usize) -> Result<usize> {
+    if let Some(b) = block(format) {
+        return Ok(w.div_ceil(4) * h.div_ceil(4) * b.bytes());
+    }
+    (w * h)
+        .checked_mul(stride(format)?)
+        .context("VTF mip size overflow")
+}
+
+#[derive(Clone, Copy, Default)]
+struct Level {
+    start: usize,
+    length: usize,
+    w: u32,
+    h: u32,
+    depth: u32,
+}
+
+pub struct Vtf {
+    data: Vec<u8>,
+    levels: [Level; MAX_LEVELS],
+    count: u8,
+    format: u32,
+    flags: u32,
+    frames: u16,
+    faces: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Image<'a> {
+    width: u32,
+    height: u32,
+    format: u32,
+    bytes: &'a [u8],
+}
+
+impl Vtf {
+    pub fn parse(data: Vec<u8>) -> Result<Self> {
+        ensure!((63..=LIMIT).contains(&data.len()), "VTF size invalid");
+        let mut r = Bytes(&data);
+        ensure!(
+            r.take(4)? == b"VTF\0" && r.dword()? == 7,
+            "unsupported VTF version"
+        );
+        let minor = r.dword()?;
+        ensure!(minor <= 5, "unsupported VTF 7.{minor}");
+        let header = r.dword()? as usize;
+        ensure!((63..=data.len()).contains(&header), "VTF header size");
+        let w = u32::from(r.word()?);
+        let h = u32::from(r.word()?);
+        let flags = r.dword()?;
+        let frames = r.word()?;
+        let first = r.word()?;
+        let faces = if flags & 0x4000 == 0 {
+            1
+        } else if minor < 5 && first != u16::MAX {
+            7
+        } else {
+            6
+        };
+        ensure!(
+            (1..=16_384).contains(&w) && (1..=16_384).contains(&h) && frames > 0,
+            "invalid VTF dimensions"
+        );
+        r.take(24)?;
+        let format = r.dword()?;
+        let count = r.take(1)?[0];
+        let low_format = r.dword()?;
+        let [lw, lh] = *r.take(2)?.first_chunk().context("VTF thumbnail")?;
+        let depth = if minor >= 2 {
+            u32::from(r.word()?).max(1)
+        } else {
+            1
+        };
+        ensure!(
+            depth <= 2048 && (1..=1 + w.max(h).max(depth).ilog2()).contains(&u32::from(count)),
+            "invalid VTF mip or depth count"
+        );
+        let mut cursor = if minor >= 3 {
+            r.take(3)?;
+            let n = r.dword()? as usize;
+            ensure!(n <= 4096 && header >= 80 + n * 8, "bad VTF resource count");
+            r.take(8)?;
+            let mut image = None;
+            for _ in 0..n {
+                let tag = r.dword()?;
+                let offset = r.dword()? as usize;
+                if tag & 0xffffff == 0x30 {
+                    ensure!(
+                        tag >> 24 == 0 && image.is_none(),
+                        "invalid VTF image resource"
+                    );
+                    image = Some(offset);
+                }
+            }
+            image.context("VTF lacks image resource")?
+        } else {
+            ensure!(minor < 2 || header >= 65, "VTF depth missing");
+            let low = if lw == 0 || lh == 0 {
+                0
+            } else {
+                size(low_format, lw as usize, lh as usize)?
+            };
+            header.checked_add(low).context("VTF thumbnail overflow")?
+        };
+        ensure!(
+            (header..data.len()).contains(&cursor),
+            "invalid VTF image offset"
+        );
+        let mut levels = [Level::default(); MAX_LEVELS];
+        for i in (0..count).rev() {
+            let w = (w >> i).max(1);
+            let h = (h >> i).max(1);
+            let depth = (depth >> i).max(1);
+            let length = size(format, w as usize, h as usize)?;
+            levels[i as usize] = Level {
+                start: cursor,
+                length,
+                w,
+                h,
+                depth,
+            };
+            cursor = length
+                .checked_mul(depth as usize)
+                .and_then(|v| v.checked_mul(faces as usize))
+                .and_then(|v| v.checked_mul(frames as usize))
+                .and_then(|v| v.checked_add(cursor))
+                .context("VTF image size overflow")?;
+            ensure!(cursor <= data.len(), "truncated VTF mip {i}");
+        }
+        Ok(Self {
+            data,
+            levels,
+            count,
+            format,
+            flags,
+            frames,
+            faces,
+        })
+    }
+    pub fn width(&self) -> u32 {
+        self.levels[0].w
+    }
+    pub fn height(&self) -> u32 {
+        self.levels[0].h
+    }
+    pub fn format(&self) -> u32 {
+        self.format
+    }
+    pub fn block(&self) -> Option<Block> {
+        block(self.format)
+    }
+    pub fn flags(&self) -> u32 {
+        self.flags
+    }
+    pub fn frames(&self) -> u16 {
+        self.frames
+    }
+    pub fn faces(&self) -> u8 {
+        self.faces
+    }
+    pub fn levels(&self) -> u8 {
+        self.count
+    }
+    pub fn at_most(&self, limit: u32) -> u8 {
+        (0..self.count)
+            .find(|&i| (self.width().max(self.height()) >> i).max(1) <= limit)
+            .unwrap_or(self.count - 1)
+    }
+    pub fn mip(&self, i: u8) -> Option<Image<'_>> {
+        self.image(i, 0, 0, 0)
+    }
+    pub fn image(&self, i: u8, frame: u16, face: u8, z: u32) -> Option<Image<'_>> {
+        let l = self.levels.get(i as usize)?;
+        if frame >= self.frames || face >= self.faces || z >= l.depth {
+            return None;
+        }
+        let index =
+            (frame as usize * self.faces as usize + face as usize) * l.depth as usize + z as usize;
+        let pos = l.start + l.length * index;
+        Some(Image {
+            width: l.w,
+            height: l.h,
+            format: self.format,
+            bytes: self.data.get(pos..pos + l.length)?,
+        })
+    }
+}
+
+impl<'a> Image<'a> {
+    pub fn bytes(self) -> &'a [u8] {
+        self.bytes
+    }
+    pub fn width(self) -> u32 {
+        self.width
+    }
+    pub fn height(self) -> u32 {
+        self.height
+    }
+    pub fn block(self) -> Option<Block> {
+        block(self.format)
+    }
+    pub fn row_bytes(self) -> usize {
+        self.bytes.len()
+            / if self.block().is_some() {
+                self.height.div_ceil(4) as usize
+            } else {
+                self.height as usize
+            }
+    }
+    pub fn rgba8(self) -> Result<Vec<u8>> {
+        expand::rgba(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn file(minor: u8, w: u16, h: u16, format: u8, levels: u8) -> Vec<u8> {
+        let mut b = vec![0; if minor >= 3 { 88 } else { 80 }];
+        b[..4].copy_from_slice(b"VTF\0");
+        b[4] = 7;
+        b[8] = minor;
+        b[12] = b.len() as u8;
+        b[16..18].copy_from_slice(&w.to_le_bytes());
+        b[18..20].copy_from_slice(&h.to_le_bytes());
+        b[24] = 1;
+        b[52] = format;
+        b[56] = levels;
+        b[57] = 13;
+        if minor >= 3 {
+            b[68] = 1;
+            b[80] = 0x30;
+            b[84] = 88;
+        }
+        b
+    }
+
+    #[test]
+    fn small_block_mips_with_transparency() -> Result<()> {
+        let mut b = file(4, 4, 4, 13, 3);
+        b.extend([0, 0xf8, 0, 0, 0, 0, 0, 0]);
+        b.extend([0xe0, 7, 0, 0, 0, 0, 0, 0]);
+        b.extend([0, 0, 0xff, 0xff, 0b11_10_01_00, 0, 0, 0]);
+        let v = Vtf::parse(b)?;
+        assert_eq!(v.at_most(2), 1);
+        assert_eq!(v.mip(2).unwrap().rgba8()?, [255, 0, 0, 255]);
+        assert_eq!(v.mip(1).unwrap().rgba8()?, [0, 255, 0, 255].repeat(4));
+        let p = v.mip(0).unwrap().rgba8()?;
+        assert_eq!(
+            &p[..16],
+            &[
+                0, 0, 0, 255, 255, 255, 255, 255, 127, 127, 127, 255, 0, 0, 0, 0
+            ]
+        );
+        assert!(v.mip(3).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn dxt3_and_dxt5_half_blocks_and_thumbnail() -> Result<()> {
+        let mut b = file(2, 5, 3, 15, 1);
+        b[61] = 4;
+        b[62] = 4;
+        b.extend([0; 8]);
+        b.extend([
+            255,
+            0,
+            0b01_010_000,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0x1f,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        b.extend([12, 90, 0, 0, 0, 0, 0, 0, 0, 0xf8, 0, 0, 0, 0, 0, 0]);
+        let v = Vtf::parse(b.clone())?;
+        let p = v.mip(0).unwrap().rgba8()?;
+        assert_eq!(p.len(), 5 * 3 * 4);
+        assert_eq!(&p[..12], &[0, 0, 255, 255, 0, 0, 255, 218, 0, 0, 255, 0]);
+        assert_eq!(&p[16..20], &[255, 0, 0, 12]);
+        b[52] = 14;
+        b[88] = 0x1f;
+        let p = Vtf::parse(b)?.mip(0).unwrap().rgba8()?;
+        assert_eq!(p[3], 255);
+        assert_eq!(p[7], 17);
+        Ok(())
+    }
+
+    #[test]
+    fn frame_face_indexing_and_hostile_headers() -> Result<()> {
+        let mut b = file(5, 1, 1, 12, 1);
+        b[21] = 0x40;
+        b[24] = 2;
+        for i in 0..12 {
+            b.extend([33, 22, i, 44]);
+        }
+        let v = Vtf::parse(b.clone())?;
+        assert_eq!(v.faces(), 6);
+        assert_eq!(v.image(0, 1, 4, 0).unwrap().rgba8()?, [10, 22, 33, 44]);
+        assert!(v.image(0, 2, 0, 0).is_none());
+        for i in 0..b.len() {
+            assert!(Vtf::parse(b[..i].to_vec()).is_err());
+        }
+        for offset in [4, 8, 12, 17, 19, 25, 52, 56, 64, 68, 80, 83, 84] {
+            let mut bad = b.clone();
+            bad[offset] = 255;
+            assert!(Vtf::parse(bad).is_err(), "byte {offset}");
+        }
+        Ok(())
+    }
+}
