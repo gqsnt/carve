@@ -158,7 +158,10 @@ impl<W: TraceWorld> Movement<'_, W> {
         let probe = self.world.trace(
             origin,
             end,
-            self.p.hull().expand(Vec3::splat(-shrink)),
+            self.cfg
+                .body
+                .hull(self.p.ducked)
+                .expand(Vec3::splat(-shrink)),
             PLAYER_SOLID,
         );
         if probe.fraction >= 1. || probe.start_solid || suspect(probe.normal) {

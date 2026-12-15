@@ -187,3 +187,53 @@ fn identical_command_histories_without_allocations() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn css_hulls_crouch_and_takeoff_band() -> Result<()> {
+    for (body, stand, duck, eye, offset) in [
+        (Body::Standard, 72., 54., 46., 18.),
+        (Body::Css, 62., 45., 47., 8.5),
+    ] {
+        assert_eq!(body.hull(false).max.z, stand);
+        assert_eq!(body.hull(true).max.z, duck);
+        let mut p = Player {
+            position: Vec3::Z * 64.,
+            ..Player::default()
+        };
+        move_player(
+            &Collision::default(),
+            &Physics {
+                body,
+                ..Physics::BHOP
+            },
+            &mut p,
+            UserCmd {
+                buttons: DUCK,
+                ..UserCmd::default()
+            },
+        );
+        assert_eq!(p.eye_height, eye);
+        assert_eq!(p.position.z, 64. + offset - 0.04);
+    }
+    let world = floor()?;
+    let cfg = Physics {
+        jump_align: true,
+        ..Physics::BHOP.css()
+    };
+    for (gap, takeoff) in [(0., 0.49), (0.85, 0.85), (1.975, 1.5)] {
+        let mut p = grounded();
+        p.position.z += gap;
+        let jumped = move_player(
+            &world,
+            &cfg,
+            &mut p,
+            UserCmd {
+                buttons: JUMP,
+                ..UserCmd::default()
+            },
+        );
+        assert!(jumped.jumped);
+        assert!((p.position.z - (EPSILON + takeoff + 2.9399338)).abs() < 0.00001);
+    }
+    Ok(())
+}

@@ -128,7 +128,7 @@ impl Tables {
             let props = tables.flatten(&root)?;
             total += props.len();
             ensure!(total <= 1_000_000, "too many expanded properties");
-            if name == "CCSPlayer" && std::env::var_os("CARVE_TRACE_DEMO").is_some() {
+            if name == "CCSPlayer" && std::env::var_os("CARVE_TRACE_TABLES").is_some() {
                 for (i, &f) in props.iter().enumerate() {
                     eprintln!("{id}:{i} {:?}", tables.fields[f]);
                 }
@@ -380,6 +380,8 @@ impl NetworkPlayer {
         let x = v.vec.x;
         let i = v.integer;
         match name {
+            "m_vecMins" => self.hull_min = v.vec,
+            "m_vecMaxs" => self.hull_max = v.vec,
             "m_vecOrigin" => self.origin = v.vec,
             "m_vecOrigin[0]" => self.origin.x = x,
             "m_vecOrigin[1]" => self.origin.y = x,

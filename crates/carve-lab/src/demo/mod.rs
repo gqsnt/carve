@@ -28,6 +28,8 @@ pub struct Command {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NetworkPlayer {
     pub origin: Vec3,
+    pub hull_min: Vec3,
+    pub hull_max: Vec3,
     pub velocity: Vec3,
     pub base_velocity: Vec3,
     pub tick_base: u32,

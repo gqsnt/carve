@@ -45,8 +45,46 @@ impl TickRate {
     }
 }
 
+/// Standard SDK dimensions and the shorter hull pair actually transmitted
+/// by the staged CS:S recordings. Both use a feet origin and a 32-unit width.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Body {
+    #[default]
+    Standard,
+    Css,
+}
+
+impl Body {
+    pub fn hull(self, ducked: bool) -> Bounds {
+        let mut b = if ducked {
+            Player::CROUCHED
+        } else {
+            Player::STANDING
+        };
+        if self == Self::Css {
+            b.max.z = if ducked { 45. } else { 62. };
+        }
+        b
+    }
+    pub const fn duck_offset(self) -> f32 {
+        match self {
+            Self::Standard => 18.,
+            Self::Css => 8.5,
+        }
+    }
+    pub const fn duck_eye(self) -> f32 {
+        match self {
+            Self::Standard => 46.,
+            Self::Css => 47.,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Physics {
+    pub body: Body,
+    /// Optional takeoff height correction observed on SourceJump.
+    pub jump_align: bool,
     pub rate: TickRate,
     pub gravity: f32,
     pub air_accel: f32,
@@ -70,6 +108,8 @@ impl Physics {
     pub const CSS_JUMP: f32 = 301.993_38;
 
     pub const SURF: Self = Self {
+        body: Body::Standard,
+        jump_align: false,
         rate: TickRate::Source,
         gravity: 800.,
         air_accel: 150.,
@@ -91,6 +131,11 @@ impl Physics {
         noclip_speed: 5.,
         ..Self::SURF
     };
+
+    pub fn css(mut self) -> Self {
+        self.body = Body::Css;
+        self
+    }
 
     pub fn for_map(name: &str) -> Self {
         if name

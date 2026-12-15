@@ -8,7 +8,7 @@ impl<W: TraceWorld> Movement<'_, W> {
         let feet = water(1.);
         self.p.water_level = if feet == 0 {
             0
-        } else if water(self.p.hull().max.z * 0.5) == 0 {
+        } else if water(self.cfg.body.hull(self.p.ducked).max.z * 0.5) == 0 {
             1
         } else if water(self.p.eye_height) == 0 {
             2
@@ -88,7 +88,7 @@ impl<W: TraceWorld> Movement<'_, W> {
         if self.p.velocity.with_z(0.).dot(dir) < 0. {
             return;
         }
-        let mid = self.p.position + self.p.hull().center();
+        let mid = self.p.position + self.cfg.body.hull(self.p.ducked).center();
         let delta = dir * 24.;
         let wall = self.trace(mid, mid + delta);
         if wall.fraction == 1. {
@@ -161,9 +161,12 @@ impl<W: TraceWorld> Movement<'_, W> {
             return false;
         };
         let p = self.p.position;
-        let tr = self
-            .world
-            .trace(p, p + direction * 2., self.p.hull(), PLAYER_SOLID | LADDER);
+        let tr = self.world.trace(
+            p,
+            p + direction * 2.,
+            self.cfg.body.hull(self.p.ducked),
+            PLAYER_SOLID | LADDER,
+        );
         if tr.fraction == 1. || tr.contents & LADDER == 0 {
             self.p.mode = MoveMode::Walk;
             return false;

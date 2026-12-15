@@ -130,7 +130,8 @@ pub fn move_player<W: TraceWorld>(
 impl<W: TraceWorld> Movement<'_, W> {
     #[inline]
     fn trace(&self, from: Vec3, to: Vec3) -> Trace {
-        self.world.trace(from, to, self.p.hull(), PLAYER_SOLID)
+        self.world
+            .trace(from, to, self.cfg.body.hull(self.p.ducked), PLAYER_SOLID)
     }
 
     fn clamp_velocity(&mut self) {
@@ -188,8 +189,22 @@ impl<W: TraceWorld> Movement<'_, W> {
         if self.cmd.held(JUMP)
             && self.p.grounded()
             && (auto || !held)
-            && !(self.p.ducking && self.p.ducked)
+            && (self.cfg.body == crate::Body::Css || !(self.p.ducking && self.p.ducked))
         {
+            if self.cfg.jump_align {
+                // Some bhop servers keep the takeoff gap away from either
+                // edge of the two-unit ground probe. Trace from the current
+                // feet so the sweep epsilon is applied exactly once.
+                let feet = self.p.position;
+                let down = self.trace(feet, feet - Vec3::Z * 2.);
+                if down.hit() && !down.start_solid && down.normal.z >= 0.7 {
+                    let height = (feet.z - down.end.z).clamp(0.49, 1.5);
+                    let dest = down.end + Vec3::Z * height;
+                    if !self.trace(feet, dest).hit() {
+                        self.p.position = dest;
+                    }
+                }
+            }
             self.p.ground = None;
             if self.p.ducking || self.p.ducked {
                 self.p.velocity.z = self.cfg.jump_impulse;
@@ -305,7 +320,7 @@ impl<W: TraceWorld> Movement<'_, W> {
         // A completely clear full hull also proves that all four sub-hulls
         // miss. Retry only when a steep face could obscure a support.
         if hit.hit() && hit.normal.z < 0.7 {
-            let z = self.p.hull().max.z;
+            let z = self.cfg.body.hull(self.p.ducked).max.z;
             for (x, y) in [(-16., -16.), (0., 0.), (-16., 0.), (0., -16.)] {
                 let quadrant = Bounds::new(Vec3::new(x, y, 0.), Vec3::new(x + 16., y + 16., z));
                 hit = self.world.trace(p, end, quadrant, PLAYER_SOLID);

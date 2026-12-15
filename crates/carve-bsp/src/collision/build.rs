@@ -252,6 +252,18 @@ impl<R: Read + Seek> Bsp<R> {
                 builder.stats.non_axial += 1;
                 oriented_bounds(&convex).unwrap_or(model.bounds)
             };
+            // The observed solid submodels (e.g. moving doors and glass)
+            // contact half a unit inside their raw brush planes. Leave BSP
+            // solids, triggers and thin volumes at authored dimensions.
+            if owner != 0
+                && contents & PLAYER_SOLID != 0
+                && e.int("solidbsp", 0) == 0
+                && bounds.half_size().min_element() > 0.5
+            {
+                for plane in &mut convex {
+                    plane.distance -= 0.5;
+                }
+            }
             builder.add_volume(bounds, &convex, contents, e.id)?;
         }
         Ok(())
@@ -265,7 +277,7 @@ fn model_contents(e: Entity<'_>, raw: u32) -> u32 {
     }
     match c {
         "func_illusionary" | "func_detail" | "func_areaportal" | "func_occluder" => 0,
-        "func_brush"
+        "func_brush" | "func_reflective_glass"
             if e.int("Solidity", 0) == 1 || (e.disabled() && e.int("Solidity", 0) != 2) =>
         {
             0
@@ -275,9 +287,19 @@ fn model_contents(e: Entity<'_>, raw: u32) -> u32 {
         "func_rotating" if e.flags() & 64 != 0 => 0,
         "func_water_analog" => WATER & 0x20,
         "func_ladder" => LADDER | SOLID,
-        "func_brush" | "func_wall" | "func_wall_toggle" | "func_door" | "func_door_rotating"
-        | "func_button" | "func_rot_button" | "func_breakable" | "func_movelinear"
-        | "func_rotating" | "func_tracktrain" | "func_train" => {
+        "func_brush"
+        | "func_reflective_glass"
+        | "func_wall"
+        | "func_wall_toggle"
+        | "func_door"
+        | "func_door_rotating"
+        | "func_button"
+        | "func_rot_button"
+        | "func_breakable"
+        | "func_movelinear"
+        | "func_rotating"
+        | "func_tracktrain"
+        | "func_train" => {
             let contents = raw & (PLAYER_SOLID | LADDER | WATER);
             if contents == 0 { SOLID } else { contents }
         }

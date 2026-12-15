@@ -8,6 +8,31 @@ fn main() -> Result<()> {
     if command == "demo-csv" {
         return csv(Path::new(&args.next().context("missing path")?));
     }
+    if command == "demo-verify" {
+        let dir = args.next().context("demo-verify <maps> <demo>...")?;
+        let mut failures = 0;
+        let mut seen = 0;
+        for path in args {
+            let d = Demo::open(&path)?;
+            let mut file = if std::env::var_os("CARVE_TRACE_DEMO").is_some() {
+                let out = Path::new("artifacts/bench");
+                std::fs::create_dir_all(out)?;
+                Some(std::io::BufWriter::new(std::fs::File::create(
+                    out.join(format!("{}-errors.csv", d.map)),
+                )?))
+            } else {
+                None
+            };
+            let csv = file.as_mut().map(|w| w as &mut dyn std::io::Write);
+            failures += usize::from(!carve_lab::verify::verify(&d, Path::new(&dir), csv)?);
+            seen += 1;
+        }
+        ensure!(
+            seen > 0 && failures == 0,
+            "{failures}/{seen} demos missed a target"
+        );
+        return Ok(());
+    }
     if command == "demo-info" {
         let mut failed = 0;
         for name in args {
