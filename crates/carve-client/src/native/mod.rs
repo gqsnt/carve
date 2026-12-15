@@ -128,6 +128,38 @@ fn frame_period(fps: u32) -> Duration {
     }
 }
 
+/// Software Vulkan drivers may compile specializations only on first draw.
+/// Do that work on a small target while still loading, before capturing the
+/// pointer or advancing input. Account for the entire wait in "ready".
+fn prepare_cpu_renderer(play: &mut Play, gpu: &Gpu, format: wgpu::TextureFormat) -> Result<()> {
+    if gpu.adapter.get_info().device_type != wgpu::DeviceType::Cpu {
+        return Ok(());
+    }
+    let start = Instant::now();
+    let size = wgpu::Extent3d {
+        width: 64,
+        height: 36,
+        depth_or_array_layers: 1,
+    };
+    let color = gpu
+        .texture(
+            "Initial pipeline draw",
+            size,
+            1,
+            format,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        )
+        .create_view(&Default::default());
+    let depth = gpu.depth(size.width, size.height);
+    play.frame(gpu, &color, &depth)?;
+    gpu.drain()?;
+    println!(
+        "Software renderer first draw  {:.3} ms",
+        start.elapsed().as_secs_f64() * 1000.
+    );
+    Ok(())
+}
+
 impl Session {
     fn new(el: &ActiveEventLoop, o: &Options) -> Result<Self> {
         let start = Instant::now();
@@ -135,12 +167,13 @@ impl Session {
         el.listen_device_events(DeviceEvents::WhenFocused);
         let mut lobby = Lobby::new(o.clone());
         let screen = if o.path.is_some() && o.connect.is_none() {
-            let play = Box::new(Play::new(
+            let mut play = Box::new(Play::new(
                 o,
                 &display.gpu,
                 display.format(),
                 display.size(),
             )?);
+            prepare_cpu_renderer(&mut play, &display.gpu, display.format())?;
             display
                 .window
                 .set_title(&format!("Carve  ·  {}", play.game.arena.name));
@@ -242,9 +275,10 @@ impl Session {
             .name("carve-level".into())
             .stack_size(4 * 1024 * 1024)
             .spawn(move || {
-                let play = Play::load_while(&options, &gpu, format, size, || {
+                let mut play = Play::load_while(&options, &gpu, format, size, || {
                     !aborted.load(Ordering::Relaxed)
                 })?;
+                prepare_cpu_renderer(&mut play, &gpu, format)?;
                 Ok(Box::new(play))
             })?;
         self.worker = Some(Loading {

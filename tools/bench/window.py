@@ -17,7 +17,7 @@ from gi.repository import Gio, GLib
 
 @contextlib.contextmanager
 def process(args, env, log, **kwargs):
-    child = sp.Popen(args, env=env, stdin=sp.DEVNULL, stdout=log, **kwargs)
+    child = sp.Popen(args, env=env, stdin=kwargs.pop("stdin", sp.DEVNULL), stdout=log, **kwargs)
     try:
         yield child
     finally:
@@ -38,7 +38,8 @@ def wait_for(child, ready):
         time.sleep(0.05)
 
 
-def exercise(root):
+@contextlib.contextmanager
+def seat(root):
     # The test creates a one-off seat on this particular virtual monitor.
     # Never look up or inherit an ambient bus address.
     bus = Gio.DBusConnection.new_for_address_sync(
@@ -66,6 +67,14 @@ def exercise(root):
     iface += ".Session"
     send("Start")
     try:
+        yield key, motion, send
+    finally:
+        send("Stop")
+        bus.close_sync(None)
+
+
+def exercise(root):
+    with seat(root) as (key, motion, _):
         motion(4, 4)
         key(1, True)  # Dismiss the initial GNOME overview
         key(1, False)
@@ -85,12 +94,10 @@ def exercise(root):
         key(1, False)
         key(16, True)  # Q on the pause panel
         key(16, False)
-    finally:
-        send("Stop")
-        bus.close_sync(None)
 
 
-def run(root, logs, map_file):
+@contextlib.contextmanager
+def desktop(root, logs):
     address = f"unix:path={root}/bus"
     display = "carve-test"
     env = dict(PATH=os.environ["PATH"], LANG="C.UTF-8", HOME=str(root), TMPDIR=str(root),
@@ -103,8 +110,6 @@ def run(root, logs, map_file):
     config.write_text(f"""<busconfig><type>session</type><listen>{address}</listen>
         <policy context="default"><allow send_destination="*"/><allow receive_sender="*"/>
         <allow own="*"/></policy></busconfig>""")
-    client = logs / "client.log"
-    protocol = logs / "protocol.log"
     with contextlib.ExitStack() as stack:
         log = stack.enter_context((logs / "desktop.log").open("w"))
         bus = stack.enter_context(process(["dbus-daemon", f"--config-file={config}", "--nofork"],
@@ -114,11 +119,19 @@ def run(root, logs, map_file):
                                             "--virtual-monitor=1600x900@120", f"--wayland-display={display}"],
                                            env, log, stderr=sp.STDOUT))
         wait_for(desk, (root / display).is_socket)
+        yield env
+
+
+def run(root, logs, map_file):
+    client = logs / "client.log"
+    protocol = logs / "protocol.log"
+    with contextlib.ExitStack() as stack:
+        env = stack.enter_context(desktop(root, logs))
         out = stack.enter_context(client.open("w"))
         trace = stack.enter_context(protocol.open("w"))
         window = stack.enter_context(process(["target/release/carve-client", str(map_file),
                                               "--size", "960x540", "--db", str(root / "test.sqlite"),
-                                              "--frames", "600", "--vsync", "--no-cache"],
+                                              "--frames", "600", "--vsync", "--no-cache", "--no-config"],
                                              env | {"WAYLAND_DEBUG": "client"}, out, stderr=trace))
         wait_for(window, lambda: "ready  " in client.read_text())
         time.sleep(1.0)
