@@ -338,7 +338,7 @@ fn model_contents(e: Entity<'_>, raw: u32) -> u32 {
     }
 }
 
-fn axial_bounds(planes: &[Plane]) -> Option<Bounds> {
+pub(super) fn axial_bounds(planes: &[Plane]) -> Option<Bounds> {
     let mut b = Bounds::new(Vec3::splat(f32::NEG_INFINITY), Vec3::splat(f32::INFINITY));
     for plane in planes {
         let n = plane.normal;

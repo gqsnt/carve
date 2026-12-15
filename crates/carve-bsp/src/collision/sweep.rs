@@ -24,6 +24,7 @@ impl Ray {
 }
 
 pub(super) struct Hit {
+    pub leave: f32,
     pub fraction: f32,
     pub normal: Vec3,
     pub start: bool,
@@ -88,6 +89,7 @@ pub(super) fn clip_brush<const PROP: bool>(
         }
     }
     Some(Hit {
+        leave,
         fraction: if PROP { backed_off } else { enter }.max(0.0),
         normal,
         start,

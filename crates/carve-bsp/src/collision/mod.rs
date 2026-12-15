@@ -1,6 +1,8 @@
 //! Hull sweeps against convex map brushes (including bevels) and one-sided
 //! displacement triangles. Queries are read-only and use no scratch allocator.
 mod build;
+mod model;
+pub use model::{BrushModel, Intervals};
 mod props;
 pub use props::{Hull, read_hulls, write_hulls};
 mod sweep;
