@@ -138,6 +138,21 @@ fn orient(map: &Map, m: &Marker, track: u16, number: u16) -> Pose {
 
 fn named_bonus(name: &str) -> Option<(&str, ZoneKind)> {
     use ZoneKind::*;
+    // Quirky uses zone_bName and zone_bName_end with numbered ends
+    // for distinct physical routes. Only complete pairs become courses.
+    if let Some(tag) = name.strip_prefix("zone_b") {
+        let (id, kind) = if let Some((id, suffix)) = tag.rsplit_once("_end") {
+            if !suffix.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (id, Finish)
+        } else {
+            (tag, Start)
+        };
+        if !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return Some((id, kind));
+        }
+    }
     let (id, kind) = match name {
         "vaybonus" => ("vaybonus", Start),
         "vaybonusend" => ("vaybonus", Finish),
@@ -204,7 +219,12 @@ fn authored(m: &Marker) -> Option<(u16, ZoneKind, u16)> {
     Some((track, kind, number))
 }
 
-pub(super) fn discover(map: &Map) -> Result<Vec<Zone>> {
+pub(super) struct Discovery<'a> {
+    pub zones: Vec<Zone>,
+    pub bonuses: BTreeMap<&'a str, u16>,
+}
+
+pub(super) fn discover(map: &Map) -> Result<Discovery<'_>> {
     use MarkerKind as M;
     let mut zones = vec![];
     let native: std::collections::BTreeSet<_> = map
@@ -214,12 +234,28 @@ pub(super) fn discover(map: &Map) -> Result<Vec<Zone>> {
         .map(|(track, kind, _)| (track, kind))
         .collect();
     let bonuses = extra_bonuses(map);
+    let has = |name| {
+        map.markers
+            .iter()
+            .any(|m| m.kind == M::Trigger && m.name.as_ref() == name)
+    };
+    let fork = has("checkpoint_center") && has("checkpoint_left") && has("checkpoint_right");
     let mut stage_end = vec![];
     for m in &map.markers {
         let (track, kind, mut number) = if let Some(tag) = authored(m) {
             tag
         } else if m.kind == M::Trigger {
             let Some(t) = brush_name(&m.name).or_else(|| {
+                if fork {
+                    match m.name.as_ref() {
+                        "checkpoint_center" => return Some((0, ZoneKind::Checkpoint, 1)),
+                        "checkpoint_left" | "checkpoint_right" => {
+                            return Some((0, ZoneKind::Checkpoint, 2));
+                        }
+                        _ => {}
+                    }
+                }
+
                 let (name, kind) = named_bonus(&m.name)?;
                 Some((*bonuses.get(name)?, kind, 0))
             }) else {
@@ -328,7 +364,10 @@ pub(super) fn discover(map: &Map) -> Result<Vec<Zone>> {
         z.branch = result.iter().filter(|other| other.key() == z.key()).count() as u16;
         result.push(z);
     }
-    Ok(result)
+    Ok(Discovery {
+        zones: result,
+        bonuses,
+    })
 }
 
 #[cfg(test)]
@@ -355,5 +394,8 @@ mod tests {
         );
         assert_eq!(named_bonus("bonus_late_end"), Some(("bonus_late", Finish)));
         assert_eq!(named_bonus("bonus_late_sound"), None);
+        assert_eq!(named_bonus("zone_bjunichi"), Some(("junichi", Start)));
+        assert_eq!(named_bonus("zone_bjunichi_end2"), Some(("junichi", Finish)));
+        assert_eq!(named_bonus("zone_bjunichi_endbell"), None);
     }
 }

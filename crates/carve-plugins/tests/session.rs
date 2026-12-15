@@ -941,3 +941,58 @@ fn discovery_uses_a_stable_launch_without_editing_saved_or_airborne_starts() -> 
     assert_eq!(Some(launch(Source::Map, z)?), z.spawn);
     Ok(())
 }
+
+#[test]
+fn paired_named_bonuses_and_numbered_exits_share_one_board() -> Result<()> {
+    use carve_sim::game::{Marker, MarkerKind};
+    let mut m = map()?;
+    for (i, (name, x)) in [
+        ("zone_bjade_end2", 520.),
+        ("zone_bjade", 280.),
+        ("zone_bjade_end1", 360.),
+        ("zone_borphan", 400.),
+        ("bonus1_start", -250.),
+        ("bonus1_end", -90.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let p = Vec3::new(x, 0., 20.);
+        m.markers.push(Marker {
+            name: name.into(),
+            kind: MarkerKind::Trigger,
+            entity: i as u32 + 10,
+            pose: Pose {
+                position: p,
+                ..Pose::default()
+            },
+            bounds: Bounds::point(p).expand(Vec3::splat(18.)),
+            speed_limit: 0.,
+            track: 0,
+            number: 0,
+        });
+    }
+    let mut h = Host::new(
+        &m,
+        Physics::SURF,
+        Box::new(Sqlite::memory()?),
+        "surf_test",
+        0,
+        0,
+    )?;
+    assert_eq!(h.courses().tracks.len(), 3);
+    let c = h.courses().track(2).context("named bonus")?;
+    assert_eq!(c.zones.len(), 3);
+    let mut r = h.join(&m, "bonus", false)?;
+    h.command(&m, &mut r, "sm_b Jade")?;
+    assert_eq!(r.track(), 2);
+    assert_eq!(r.phase(), Phase::Ready);
+    h.command(&m, &mut r, "!wrb JADE")?;
+    assert!(r.notice.text.contains("Bonus 2"));
+    assert!(h.command(&m, &mut r, "!b orphan").is_err());
+    h.command(&m, &mut r, "!bonuses")?;
+    assert!(r.notice.text.contains("jade"));
+    h.command(&m, &mut r, "!b1")?;
+    assert_eq!(r.track(), 1);
+    Ok(())
+}

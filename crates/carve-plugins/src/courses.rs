@@ -22,6 +22,7 @@ pub enum Source {
 #[derive(Clone, Debug)]
 pub struct Course {
     pub track: u16,
+    pub name: Option<Box<str>>,
     pub spawn: Pose,
     pub zones: Vec<Zone>,
     /// Indices of required intermediate zones, in traversal order.
@@ -74,16 +75,44 @@ impl Courses {
             ("bhop_octagon", 0xcac91f69) => Some(include_str!("../courses/bhop_octagon.zones")),
             _ => None,
         };
+        let mut names = BTreeMap::new();
         let (source, zones) = if !saved.is_empty() {
             (Source::Saved, saved)
         } else if let Some(data) = local {
             (Source::Local, parse(data)?)
         } else {
-            let zones = discover(map)?;
+            let discovered = discover(map)?;
+            names = discovered.bonuses;
+            let zones = discovered.zones;
             let timer = zones.iter().any(|z| z.kind == ZoneKind::Finish);
             (if timer { Source::Map } else { Source::Practice }, zones)
         };
-        Self::compile(map, cfg, supplement, source, zones)
+        let mut courses = Self::compile(map, cfg, supplement, source, zones)?;
+        for (name, id) in names {
+            if name.len() <= 32
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                && let Some(track) = courses.tracks.iter_mut().find(|t| t.track == id)
+            {
+                track.name = Some(name.into());
+            }
+        }
+        Ok(courses)
+    }
+
+    pub(super) fn bonus_id(&self, input: &str) -> Result<u16> {
+        self.tracks
+            .iter()
+            .find(|t| {
+                t.track != 0
+                    && (input.parse::<u16>().ok() == Some(t.track)
+                        || t.name
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(input)))
+            })
+            .map(|t| t.track)
+            .context("No such bonus. Use !bonuses")
     }
 
     pub fn compile(
@@ -174,6 +203,7 @@ impl Courses {
             let fingerprint = rules(cfg, supplement, &zones);
             tracks.push(Course {
                 track,
+                name: None,
                 spawn,
                 zones,
                 gates,

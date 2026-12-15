@@ -20,11 +20,31 @@ pub(super) struct Navigation;
 impl Plugin for Navigation {
     fn commands(&self) -> &'static [&'static str] {
         &[
-            "r", "restart", "m", "main", "b", "bonus", "style", "styles", "s", "stage",
+            "r", "restart", "m", "main", "b", "bonus", "bonuses", "style", "styles", "s", "stage",
         ]
     }
     fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
         match cmd.name {
+            "bonuses" => {
+                let courses = &s.courses().tracks;
+                let count = courses.len().saturating_sub(1);
+                ensure!(count > 0, "No bonus routes on this map");
+                let page: usize = if cmd.args.is_empty() {
+                    1
+                } else {
+                    cmd.args.parse().context("!bonuses [page]")?
+                };
+                let pages = count.div_ceil(4);
+                ensure!((1..=pages).contains(&page), "Use !bonuses 1 to {pages}");
+                for t in courses.iter().skip(1 + (page - 1) * 4).take(4) {
+                    let route = t.name.as_deref().unwrap_or("bonus");
+                    let timing = if t.complete { "Timed" } else { "Practice" };
+                    r.notice(format_args!(
+                        "!b {}  •  {route}  •  {timing}  •  {page}/{pages}",
+                        t.track
+                    ));
+                }
+            }
             "r" | "restart" | "m" | "main" | "b" | "bonus" => {
                 let track = match cmd.name {
                     "m" | "main" => 0,
@@ -38,7 +58,7 @@ impl Plugin for Navigation {
                         })
                         .map(|t| t.track)
                         .context("no bonus start defined")?,
-                    "b" | "bonus" => cmd.args.parse::<u16>().context("!b [number]")?,
+                    "b" | "bonus" => s.courses().bonus_id(cmd.args)?,
                     _ => r.track,
                 };
                 let previous = r.board;
@@ -59,7 +79,11 @@ impl Plugin for Navigation {
                 } else if track == 0 {
                     r.notice(format_args!("Main • {style}"));
                 } else {
-                    r.notice(format_args!("Bonus {track} • {style}"));
+                    if let Some(name) = s.course(track)?.name.as_deref() {
+                        r.notice(format_args!("Bonus {track} • {name} • {style}"));
+                    } else {
+                        r.notice(format_args!("Bonus {track} • {style}"));
+                    }
                 }
             }
             "stage" | "s" => {
@@ -134,9 +158,13 @@ impl Plugin for Surf {
             )
         } else {
             let n = if cmd.args.is_empty() {
-                r.track.max(1)
+                if r.track == 0 {
+                    s.courses().tracks.get(1).context("No bonuses")?.track
+                } else {
+                    r.track
+                }
             } else {
-                cmd.args.parse()?
+                s.courses().bonus_id(cmd.args)?
             };
             ensure!(n > 0, "Use !wr for main");
             let t = s.course(n)?;

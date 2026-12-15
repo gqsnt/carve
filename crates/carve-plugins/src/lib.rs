@@ -622,7 +622,7 @@ impl Host {
                 Mode::Bhop => "!ssj",
             };
             runner.notice(format_args!(
-                "!r !m !b !style {mode} !maps !mapinfo !hide{}{}{}{}",
+                "!r !m !b !bonuses !style {mode} !maps !mapinfo !hide{}{}{}{}",
                 if f.zones {
                     " !wr !pr !top !rank !mapsleft !zone"
                 } else {
