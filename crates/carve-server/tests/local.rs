@@ -245,3 +245,107 @@ fn notice_history_is_bounded_and_serials_wrap() -> Result<()> {
     assert!(slot.notice_after(last).is_none());
     Ok(())
 }
+
+#[test]
+fn full_run_updates_both_section_boards_for_current_runners() -> Result<()> {
+    use carve_db::{Sqlite, Storage, Zone, ZoneKind};
+    use carve_plugins::Setup;
+    use carve_sim::{Bounds, Physics, Vec3, game::Pose};
+    let arena = common::arena()?;
+    let mut db = Sqlite::memory()?;
+    let map = db.map("test", 42)?;
+    let zone = |x, kind, number| {
+        let start = matches!(kind, ZoneKind::Start | ZoneKind::Stage);
+        Zone {
+            kind,
+            number,
+            track: 0,
+            speed_limit: 350.,
+            spawn: start.then_some(Pose {
+                position: Vec3::new(x, 0., 1.),
+                ..Pose::default()
+            }),
+            bounds: Bounds::point(Vec3::new(x, 0., 32.)).expand(Vec3::new(1., 60., 50.)),
+        }
+    };
+    db.replace_zones(
+        map,
+        &[
+            zone(0., ZoneKind::Start, 0),
+            zone(140., ZoneKind::Checkpoint, 1),
+            zone(300., ZoneKind::Stage, 2),
+            zone(550., ZoneKind::Finish, 0),
+        ],
+    )?;
+    let mut s = carve_server::Server::configured(
+        arena,
+        Physics::SURF,
+        Box::new(db),
+        Setup::for_map("surf_test"),
+    )?;
+    let full = s.join("Full", false)?;
+    let solo = s.join("First", false)?;
+    let last = s.join("Last", false)?;
+    let second = s.join("Second", false)?;
+    s.command(solo, "!s1")?;
+    s.command(last, "!s2")?;
+    let drive = |tick, view_epoch| TickInput {
+        tick,
+        input: Input {
+            view_epoch,
+            cmd: UserCmd {
+                forward: 400.,
+                ..Default::default()
+            },
+        },
+        line: None,
+        missing: false,
+    };
+    for t in 1..=180 {
+        let mut batch = [None; PLAYERS];
+        for i in [full, second] {
+            batch[i] = Some(drive(t, s.view(i, 0).context("view")?.view_epoch));
+        }
+        assert_eq!(s.tick(&batch).errors, 0);
+        if t == 100 {
+            assert_eq!(s.view(full, 0).context("full")?.hud.phase, Phase::Running);
+            assert!(s.view(solo, 0).context("solo")?.hud.wr_ns.is_some());
+            assert!(s.view(last, 0).context("last")?.hud.wr_ns.is_none());
+        }
+    }
+    for i in [solo, last] {
+        let view = s.view(i, 0).context("view")?;
+        assert!(view.hud.wr_ns.is_some() && view.hud.pr_ns.is_none());
+        let observer = s.session(i).context("session")?;
+        let mut id = None;
+        let mut received = vec![];
+        while let Some(line) = observer.notice_after(id) {
+            received.push(line.text);
+            id = Some(line.id);
+        }
+        assert!(
+            received
+                .iter()
+                .any(|text| text.contains("Full") && text.contains("New WR"))
+        );
+        assert!(
+            received
+                .iter()
+                .any(|text| text.contains("Second") && text.contains("New PR"))
+        );
+    }
+    for t in 1..=60 {
+        let mut batch = [None; PLAYERS];
+        batch[solo] = Some(drive(t, s.view(solo, 0).context("view")?.view_epoch));
+        assert_eq!(s.tick(&batch).errors, 0);
+    }
+    let cp = s
+        .view(solo, 0)
+        .context("solo")?
+        .hud
+        .comparison
+        .context("checkpoint")?;
+    assert_eq!(cp.world.context("active stage WR")?.millis, 0);
+    assert!(cp.personal.is_none());
+    Ok(())
+}

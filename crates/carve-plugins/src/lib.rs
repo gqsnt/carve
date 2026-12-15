@@ -21,7 +21,7 @@ use carve_sim::{
 };
 use courses::{Course, Courses};
 use ghost::{Frame, Ghost};
-pub use records::Time;
+pub use records::{Time, WorldRecord};
 use std::collections::VecDeque;
 use std::fmt::{self, Write};
 pub use timer::Stats;
@@ -47,11 +47,14 @@ pub enum Event {
 }
 
 #[derive(Default)]
-pub struct Events(ArrayVec<Event, 48>);
+pub struct Events {
+    pending: ArrayVec<Event, 48>,
+    worlds: ArrayVec<WorldRecord, 48>,
+}
 
 impl Events {
     pub fn emit(&mut self, event: Event) -> Result<()> {
-        self.0
+        self.pending
             .try_push(event)
             .map_err(|_| anyhow::anyhow!("too many simultaneous plugin events"))
     }
@@ -169,6 +172,7 @@ impl Services<'_> {
 pub struct Host {
     shared: Shared,
     plugins: Vec<Box<dyn Plugin>>,
+    events: Events,
 }
 
 pub struct GhostBot {
@@ -427,6 +431,7 @@ impl Host {
                 change: None,
             },
             plugins: vec![],
+            events: Events::default(),
         };
         host.register(mapvote::Maps)?;
         host.register(modes::Navigation)?;
@@ -451,6 +456,11 @@ impl Host {
     }
     pub fn setup(&self) -> &Setup {
         &self.shared.setup
+    }
+    /// Records committed by the most recent movement, including stages
+    /// inside a full run. Share them before advancing the next player.
+    pub fn world_records(&self) -> &[WorldRecord] {
+        &self.events.worlds
     }
     pub fn take_announcement(&mut self) -> Option<Announcement> {
         self.shared.announcement.take()
@@ -631,6 +641,8 @@ impl Host {
     /// The caller decides when a fixed tick occurs. A command has no
     /// control over tick duration or the number of steps performed.
     pub fn step(&mut self, map: &Map, runner: &mut Runner, input: UserCmd) -> Result<Step> {
+        self.events.pending.clear();
+        self.events.worlds.clear();
         let mut services = Services {
             map,
             shared: &mut self.shared,
@@ -667,7 +679,7 @@ impl Host {
             runner.notice(format_args!("Respawned"));
             return Ok(result);
         }
-        let mut events = Events::default();
+        let events = &mut self.events;
         if result.teleported {
             events.emit(Event::Teleport)?;
         }
@@ -677,12 +689,15 @@ impl Host {
             result,
         };
         for plugin in &mut self.plugins {
-            plugin.on_move(&mut services, runner, &movement, &mut events)?;
+            plugin.on_move(&mut services, runner, &movement, events)?;
         }
-        for event in events.0 {
+        for event in events.pending.drain(..) {
             for plugin in &mut self.plugins {
                 plugin.on_event(&mut services, runner, event)?;
             }
+        }
+        for record in &events.worlds {
+            record.apply(runner);
         }
         Ok(result)
     }

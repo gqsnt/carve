@@ -183,6 +183,12 @@ impl Capture {
             .map(|d| d.seal().context("incomplete replay"))
             .transpose()?;
         let outcome = db.submit(run, splits, frames)?;
+        if outcome.world_record {
+            events
+                .worlds
+                .try_push(WorldRecord::new(run, splits))
+                .map_err(|_| anyhow::anyhow!("too many simultaneous records"))?;
+        }
         events.emit(Event::Complete(run, outcome))
     }
 }

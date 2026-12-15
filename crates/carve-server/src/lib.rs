@@ -13,7 +13,7 @@ pub use local::{Local, LocalFrame};
 use anyhow::{Context, Result, ensure};
 use carve_db::{Sqlite, Storage};
 use carve_net::{Avatar, Line, PLAYERS, Peers, TickInput, View};
-use carve_plugins::{Host, Phase, Runner, Setup};
+use carve_plugins::{Host, Runner, Setup};
 use carve_sim::{Physics, game::Step};
 use std::{path::Path, sync::Arc};
 
@@ -254,7 +254,6 @@ impl Server {
                 continue;
             };
             let r = &mut s.runner;
-            let phase = r.phase();
             let cmd = input.input.applied(r.view_epoch, &r.player);
             s.last_tick = input.tick;
             stats.players += 1;
@@ -272,19 +271,11 @@ impl Server {
             }
             stats.teleports += u32::from(s.last.teleported);
             stats.overflows += u32::from(s.last.overflow);
-            if phase != Phase::Finished
-                && r.phase() == Phase::Finished
-                && let Some(wr) = r.wr_ns
-            {
-                let board = r.board();
-                let splits = r.world_splits();
-                for other in self
-                    .slots
-                    .iter_mut()
-                    .flatten()
-                    .filter(|v| v.runner.board() == board)
-                {
-                    other.runner.update_world(wr, splits.clone());
+            for record in self.host.world_records() {
+                for other in self.slots.iter_mut().flatten() {
+                    if other.runner.id != record.run.player {
+                        record.apply(&mut other.runner);
+                    }
                 }
             }
             self.announce();

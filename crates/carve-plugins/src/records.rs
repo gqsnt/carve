@@ -34,13 +34,31 @@ impl Runner {
         self.lines = Lines { world, personal };
         Ok(())
     }
+}
 
-    pub fn world_splits(&self) -> Option<Arc<[Split]>> {
-        self.lines.world.clone()
+/// Immutable, shared checkpoint line for runners on this exact board.
+/// A section may finish and get rearmed within a single movement.
+pub struct WorldRecord {
+    pub run: Run,
+    splits: Option<Arc<[Split]>>,
+}
+
+impl WorldRecord {
+    pub(super) fn new(run: Run, splits: &[Split]) -> Self {
+        Self {
+            run,
+            splits: (!splits.is_empty()).then(|| Arc::from(splits)),
+        }
     }
-    pub fn update_world(&mut self, time: u64, splits: Option<Arc<[Split]>>) {
-        self.wr_ns = Some(time);
-        self.lines.world = splits;
+
+    pub fn apply(&self, runner: &mut Runner) {
+        if runner.board == self.run.board {
+            runner.wr_ns = Some(self.run.elapsed_ns);
+            runner.lines.world.clone_from(&self.splits);
+            if runner.id == self.run.player {
+                runner.lines.personal.clone_from(&self.splits);
+            }
+        }
     }
 }
 
@@ -117,12 +135,9 @@ fn finish(r: &mut Runner, run: Run, result: Outcome) {
             .previous_personal_ns
             .map_or(run.elapsed_ns, |v| v.min(run.elapsed_ns)),
     );
-    if result.saved.is_some() {
+    if result.saved.is_some() && !result.world_record {
         r.lines.personal =
             (!r.timer.main.splits.is_empty()).then(|| Arc::from(r.timer.main.splits.as_slice()));
-        if result.world_record {
-            r.lines.world.clone_from(&r.lines.personal);
-        }
     }
 }
 
