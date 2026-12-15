@@ -225,3 +225,40 @@ done
 Three fresh processes per row. Column medians except the two maxima. Before and after refer to the penultimate command and the post-drain measurement. RSS sampled every 1,000 ticks and just before the last command, compared with Linux VmHWM at the end. Procfs counters are approximate and the sampled high can exceed reported HWM. The largest 32-player p99 across repetitions was 48.718 µs. Expect different numbers with longer or noisier runs, large practice stacks or concurrent distinct personal ghosts.
 
 The earlier synchronous FULL writer stalled a 32-player finish for 249.087 ms on bhop_lego2, 417.037 ms on bhop_eazy_v2 and 404.580 ms on surf_me. The current writer still waits for FULL durability before issuing records. This I/O runs concurrently with play. The final wait above includes any earlier queued stage saves because the benchmark runs far faster than wall time.
+
+## Transparent draw batching
+
+Local release, Lavapipe, 640×360, 154 maps, one HUD view per mode after 0.95 seconds of forward movement, 63 KSF ticks or 95 SJ ticks. Compared the renderer before this change (b3d3b60 with optional batch tracing disabled) with the fixed binding layout. All **154/154** textured views have identical RGB pixels and identical triangle counts. Eight original captures had unwanted non-opaque pixels across the two modes. All **308/308** new captures have full alpha, zero wgpu validation errors and zero I/O overflows.
+
+| View | Total draws | Median | p95 | Maximum | Views over 64 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Textured before | 2,870 | 10 | 76 | 310 | 9 |
+| Textured after | 1,495 | 9 | 17 | 42 | 0 |
+| Shaded after | 635 | 4 | 5 | 5 | 0 |
+
+Counts include HUD. The largest textured view was surf_fortum_fix. The other notable reductions were surf_demise 135 → 12 and bhop_eazy_v2 117 → 8. These are sample views, not upper bounds at arbitrary positions. To reproduce, run the following command at each revision with distinct names. Compare the RGB channels with Pillow, excluding the corrected output alpha.
+
+```bash
+export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
+cargo build --locked --release -p carve-client
+# For b3d3b60 use --name alpha-original --mode textured
+python3 tools/bench/capture.py "$MAPS" --name alpha-final
+python3 - <<'PY'
+from pathlib import Path
+from PIL import Image
+import csv
+root = Path("artifacts/renders")
+def textured(name):
+    rows = csv.DictReader(open(root / name / "frames.csv"))
+    return {r['map']:r for r in rows if r['mode']=='textured'}
+a, b = map(textured, ['alpha-original','alpha-final'])
+assert a.keys() == b.keys() and len(a) == 154
+for m in a:
+    path = m + '-start-textured.png'
+    before = Image.open(root / 'alpha-original' / path)
+    after = Image.open(root / 'alpha-final' / path)
+    assert a[m]['triangles'] == b[m]['triangles']
+    assert after.getchannel('A').getextrema() == (255,255)
+    assert before.convert('RGB').tobytes() == after.convert('RGB').tobytes(), m
+PY
+```

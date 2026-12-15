@@ -72,6 +72,10 @@ impl Target {
 
     pub fn save(&self, gpu: &Gpu, path: &Path) -> Result<()> {
         let pixels = self.pixels(gpu)?;
+        ensure!(
+            pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
+            "transparent pixels in the final frame"
+        );
         let size = self.texture.size();
         let file = std::fs::File::create(path)?;
         let mut png = png::Encoder::new(BufWriter::new(file), size.width, size.height);

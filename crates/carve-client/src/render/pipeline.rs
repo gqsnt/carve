@@ -8,7 +8,7 @@ pub(super) struct WorldPipelines {
     pub mask: RenderPipeline,
     pub opaque: RenderPipeline,
     pub blend: RenderPipeline,
-    pub add: RenderPipeline,
+    pub blend_sheets: BindGroupLayout,
 }
 impl WorldPipelines {
     pub fn new(device: &Device, format: TextureFormat) -> Self {
@@ -60,11 +60,36 @@ impl WorldPipelines {
             bind_group_layouts: &[Some(&frame), Some(&layer), Some(&layer)],
             immediate_size: 0,
         });
+        let extra: [_; crate::scene::BLEND_SHEETS] = std::array::from_fn(|i| {
+            layout_entry(
+                i as u32,
+                Stage::FRAGMENT,
+                filtered(TextureViewDimension::D2Array),
+            )
+        });
+        let blend_sheets = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("Common translucent sheets"),
+            entries: &extra,
+        });
+        let transparent = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("Translucent surfaces"),
+            bind_group_layouts: &[
+                Some(&frame),
+                Some(&layer),
+                Some(&layer),
+                Some(&blend_sheets),
+            ],
+            immediate_size: 0,
+        });
         let shader = device.create_shader_module(include_wgsl!("world.wgsl"));
         let pipeline = |label, mask: bool, blend: Option<BlendState>| {
             device.create_render_pipeline(&RenderPipelineDescriptor {
                 label: Some(label),
-                layout: Some(&layout),
+                layout: Some(if blend.is_some() {
+                    &transparent
+                } else {
+                    &layout
+                }),
                 vertex: VertexState {
                     module: &shader,
                     entry_point: Some(if mask { "portal" } else { "vs" }),
@@ -81,7 +106,13 @@ impl WorldPipelines {
                 }),
                 fragment: Some(FragmentState {
                     module: &shader,
-                    entry_point: Some(if mask { "depth" } else { "fs" }),
+                    entry_point: Some(if mask {
+                        "depth"
+                    } else if blend.is_some() {
+                        "translucent"
+                    } else {
+                        "fs"
+                    }),
                     compilation_options: Default::default(),
                     targets: &[Some(ColorTargetState {
                         format,
@@ -98,29 +129,24 @@ impl WorldPipelines {
                 cache: None,
             })
         };
-        let sum = BlendState {
-            color: BlendComponent {
-                src_factor: BlendFactor::SrcAlpha,
-                dst_factor: BlendFactor::One,
-                operation: BlendOperation::Add,
-            },
-            alpha: BlendComponent::OVER,
-        };
         Self {
             frame,
             layer,
             mask: pipeline("Sky portal", true, None),
             opaque: pipeline("World", false, None),
-            blend: pipeline("Translucent", false, Some(BlendState::ALPHA_BLENDING)),
-            add: pipeline("Additive", false, Some(sum)),
+            blend: pipeline(
+                "Translucent",
+                false,
+                Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            ),
+            blend_sheets,
         }
     }
     pub fn select(&self, pass: Pass) -> &RenderPipeline {
         match pass {
             Pass::Mask => &self.mask,
             Pass::Sky | Pass::Opaque => &self.opaque,
-            Pass::Blend => &self.blend,
-            Pass::Add => &self.add,
+            Pass::Blend | Pass::Add => &self.blend,
         }
     }
 }

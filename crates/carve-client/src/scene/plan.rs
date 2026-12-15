@@ -104,7 +104,7 @@ impl Plan {
             }
             let end = self.indices.len() as u32;
             if let Some(draw) = self.draws.last_mut()
-                && draw.batch == piece.batch
+                && draw.batch.join(piece.batch)
             {
                 draw.indices.end = end;
             } else {

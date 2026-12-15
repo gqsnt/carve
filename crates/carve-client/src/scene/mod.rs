@@ -19,7 +19,7 @@ use std::io::{Read, Seek};
 
 pub use atlas::Atlas;
 pub use camera::Camera;
-pub use materials::{Batch, Library, Paint, Pass, Sheets, Stats};
+pub use materials::{BLEND_SHEETS, Batch, Library, Paint, Pass, Sheets, Stats};
 pub use plan::{Draw, Plan};
 
 const SKY_BOX: u32 = 1 << 16;
@@ -376,6 +376,7 @@ impl Scene {
         }
         scene.library.finish(assets, &mut scene.plan)?;
         scene.plan.pieces.sort_by_key(|p| p.batch);
+        scene.library.group_blends(&mut scene.plan);
         Ok(scene)
     }
 

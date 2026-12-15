@@ -1,4 +1,4 @@
-use super::gpu::{Gpu, binding, extent};
+use super::gpu::{Gpu, extent};
 use crate::scene::{Atlas, Sheets};
 use anyhow::{Context, Result, ensure};
 use carve_assets::vtf::Block;
@@ -39,12 +39,7 @@ pub(super) fn lightmap(gpu: &Gpu, a: &Atlas) -> TextureView {
 
 /// Upload a whole native BC mip chain when available. Small mips still
 /// occupy a complete compression block, including a 1 by 1 tail.
-pub(super) fn array(
-    gpu: &Gpu,
-    layout: &BindGroupLayout,
-    s: &Sheets,
-    total: &mut usize,
-) -> Result<BindGroup> {
+pub(super) fn array(gpu: &Gpu, s: &Sheets, total: &mut usize) -> Result<TextureView> {
     let d = s.dimensions;
     let format = match d.block.filter(|_| gpu.bc()) {
         Some(Block::Bc1) => TextureFormat::Bc1RgbaUnormSrgb,
@@ -110,9 +105,5 @@ pub(super) fn array(
         ..Default::default()
     });
     gpu.check()?;
-    Ok(gpu.device.create_bind_group(&BindGroupDescriptor {
-        label: Some("Layered surfaces"),
-        layout,
-        entries: &[binding(0, BindingResource::TextureView(&view))],
-    }))
+    Ok(view)
 }

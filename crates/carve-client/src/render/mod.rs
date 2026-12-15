@@ -61,6 +61,7 @@ pub struct World {
     params: Buffer,
     frame: BindGroup,
     arrays: Vec<BindGroup>,
+    blend_sheets: BindGroup,
 }
 
 impl World {
@@ -130,15 +131,32 @@ impl World {
                 binding(6, transforms.as_entire_binding()),
             ],
         });
-        let mut arrays = Vec::with_capacity(library.groups.len());
+        let mut views = Vec::with_capacity(library.groups.len());
         for group in library.groups {
-            arrays.push(upload::array(
-                gpu,
-                &pipeline.layer,
-                &group,
-                &mut image_bytes,
-            )?);
+            views.push(upload::array(gpu, &group, &mut image_bytes)?);
         }
+        let arrays = views
+            .iter()
+            .map(|view| {
+                d.create_bind_group(&BindGroupDescriptor {
+                    label: Some("Layered surfaces"),
+                    layout: &pipeline.layer,
+                    entries: &[binding(0, BindingResource::TextureView(view))],
+                })
+            })
+            .collect();
+        let fixed = library.blend_sheets;
+        let entries: [_; crate::scene::BLEND_SHEETS] = std::array::from_fn(|i| {
+            binding(
+                i as u32,
+                BindingResource::TextureView(&views[usize::from(fixed[i])]),
+            )
+        });
+        let blend_sheets = d.create_bind_group(&BindGroupDescriptor {
+            label: Some("Translucent textures"),
+            layout: &pipeline.blend_sheets,
+            entries: &entries,
+        });
         gpu.queue.submit([]);
         gpu.check()?;
         Ok(Self {
@@ -152,6 +170,7 @@ impl World {
             params,
             frame,
             arrays,
+            blend_sheets,
             exposure: 2.0,
         })
     }
@@ -188,6 +207,9 @@ impl World {
             let batch = draw.batch;
             if stage != Some(batch.pass) {
                 pass.set_pipeline(self.pipeline.select(batch.pass));
+                if batch.pass >= crate::scene::Pass::Blend {
+                    pass.set_bind_group(3, &self.blend_sheets, &[]);
+                }
                 stage = Some(batch.pass);
             }
             if batch.primary != first {

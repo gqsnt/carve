@@ -48,8 +48,26 @@ pub struct Batch {
     pub secondary: u16,
 }
 
+impl Batch {
+    /// A zero slot is unused by this material. Both dynamic sheets can be
+    /// chosen by later pieces in the draw, until two actual reads conflict.
+    pub(super) fn join(&mut self, other: Self) -> bool {
+        if self.pass != other.pass {
+            return false;
+        }
+        let conflict = |a, b| a != 0 && b != 0 && a != b;
+        if conflict(self.primary, other.primary) || conflict(self.secondary, other.secondary) {
+            return false;
+        }
+        self.primary = self.primary.max(other.primary);
+        self.secondary = self.secondary.max(other.secondary);
+        true
+    }
+}
+
 /// Indexed by the vertex material id. Sampling layers are local to the
-/// two arrays bound by this batch. The CPU and GPU agree on 16-byte rows.
+/// selected arrays. The upper half of the base layer identifies a fixed
+/// translucent binding. The CPU and GPU agree on 16-byte rows.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct Paint {
@@ -91,7 +109,11 @@ impl Stats {
     }
 }
 
+/// Eight fixed views plus a spill sheet, detail and lightmap all fit
+/// WebGPU's base limits. No nonuniform binding array feature is needed.
+pub const BLEND_SHEETS: usize = 8;
 pub struct Library {
+    pub(crate) blend_sheets: [u16; BLEND_SHEETS],
     pub groups: Vec<Sheets>,
     pub entries: Vec<Surface>,
     pub stats: Stats,
@@ -104,6 +126,7 @@ pub struct Library {
 impl Library {
     pub fn new(limit: u32) -> Self {
         Self {
+            blend_sheets: [0; BLEND_SHEETS],
             groups: vec![Sheets {
                 dimensions: Dimensions {
                     width: 1,
@@ -196,6 +219,42 @@ impl Library {
             bind(&mut piece.batch);
         }
         Ok(())
+    }
+
+    /// Compute the small set of common primary sheets after the stable
+    /// scene sort. Keep each piece at its exact place in the alpha order.
+    /// Slot zero still samples the normal per-draw texture, so an arbitrary
+    /// number of rarer sheets needs no resizing or re-encoding.
+    pub(super) fn group_blends(&mut self, plan: &mut super::Plan) {
+        let mut counts = vec![0usize; self.groups.len()];
+        for p in &plan.pieces {
+            if p.batch.pass >= Pass::Blend {
+                counts[usize::from(p.batch.primary)] += 1;
+            }
+        }
+        let mut rank = (1..counts.len())
+            .filter(|&i| counts[i] > 0)
+            .collect::<Vec<_>>();
+        rank.sort_unstable_by_key(|&i| (std::cmp::Reverse(counts[i]), i));
+        let mut slots = vec![0u32; counts.len()];
+        for (i, sheet) in rank.into_iter().take(BLEND_SHEETS).enumerate() {
+            self.blend_sheets[i] = sheet as u16;
+            slots[sheet] = i as u32 + 1;
+        }
+        for m in &mut self.entries {
+            if m.batch.pass >= Pass::Blend {
+                m.paint.params[0] |= slots[usize::from(m.batch.primary)] << 16;
+                m.paint.params[2] |= u32::from(m.batch.pass == Pass::Add) << 10;
+            }
+        }
+        for p in &mut plan.pieces {
+            if p.batch.pass >= Pass::Blend {
+                if slots[usize::from(p.batch.primary)] != 0 {
+                    p.batch.primary = 0;
+                }
+                p.batch.pass = Pass::Blend;
+            }
+        }
     }
 
     fn add(&mut self, vtf: Vtf) -> Result<ImageRef> {
@@ -354,5 +413,100 @@ impl Library {
         self.entries.push(surface);
         self.names.insert(name.to_owned(), id);
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::{
+        Plan,
+        plan::{Members, Piece},
+    };
+    use carve_bsp::Bsp;
+    #[test]
+    fn only_sampled_dynamic_sheets_constrain_a_batch() {
+        let batch = |primary, secondary| Batch {
+            pass: Pass::Blend,
+            primary,
+            secondary,
+        };
+        let mut b = batch(0, 0);
+        assert!(b.join(batch(0, 2)));
+        assert!(b.join(batch(7, 0)));
+        assert!(b.join(batch(0, 0)));
+        assert_eq!(b, batch(7, 2));
+        for other in [
+            batch(7, 1),
+            batch(6, 2),
+            Batch {
+                pass: Pass::Opaque,
+                ..b
+            },
+        ] {
+            assert!(!b.join(other));
+            assert_eq!(b, batch(7, 2));
+        }
+    }
+
+    #[test]
+    fn alpha_order_is_stable_across_bank_overflow_and_additive_materials() -> Result<()> {
+        let mut header = vec![0; 1036];
+        header[..4].copy_from_slice(b"VBSP");
+        header[4..8].copy_from_slice(&20i32.to_le_bytes());
+        let mut bsp = Bsp::new(std::io::Cursor::new(header))?;
+        let mut plan = Plan::new(bsp.visibility(0, 0)?);
+        let mut library = Library::new(1024);
+        for id in 1..=12_u16 {
+            library.groups.push(Sheets {
+                dimensions: library.groups[0].dimensions,
+                layers: vec![],
+            });
+            let batch = Batch {
+                pass: if id % 2 == 0 { Pass::Blend } else { Pass::Add },
+                primary: id,
+                secondary: 0,
+            };
+            let mut paint = Paint::zeroed();
+            paint.params[0] = 42;
+            library.entries.push(Surface {
+                batch,
+                paint,
+                skip: false,
+            });
+            let start = plan.source.len() as u32;
+            plan.source.extend([u32::from(id); 3]);
+            plan.pieces.push(Piece {
+                batch,
+                center: Vec3::X * f32::from(id),
+                radius: 0.1,
+                indices: start..start + 3,
+                members: Members::Free,
+                instance: 0,
+            });
+        }
+        library.group_blends(&mut plan);
+        assert_eq!(library.blend_sheets, [1, 2, 3, 4, 5, 6, 7, 8]);
+        for (i, p) in library.entries.iter().enumerate() {
+            assert_eq!(p.paint.params[0] & 65535, 42);
+            assert_eq!(
+                p.paint.params[0] >> 16,
+                if i < 8 { i as u32 + 1 } else { 0 }
+            );
+            assert_eq!(p.paint.params[2] & (1 << 10) != 0, i % 2 == 0);
+        }
+        plan.update(crate::scene::Camera {
+            eye: Vec3::ZERO,
+            pitch: 0.,
+            yaw: 0.,
+            fov: 90.,
+            aspect: 1.6,
+        });
+        assert_eq!(plan.draws.len(), 4);
+        assert_eq!(
+            plan.indices,
+            (1..=12).rev().flat_map(|i| [i; 3]).collect::<Vec<_>>()
+        );
+        Ok(())
     }
 }

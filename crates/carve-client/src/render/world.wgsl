@@ -30,6 +30,15 @@ struct Placement {
 @group(1) @binding(0) var base: texture_2d_array<f32>;
 @group(2) @binding(0) var detail: texture_2d_array<f32>;
 
+@group(3) @binding(0) var alpha1: texture_2d_array<f32>;
+@group(3) @binding(1) var alpha2: texture_2d_array<f32>;
+@group(3) @binding(2) var alpha3: texture_2d_array<f32>;
+@group(3) @binding(3) var alpha4: texture_2d_array<f32>;
+@group(3) @binding(4) var alpha5: texture_2d_array<f32>;
+@group(3) @binding(5) var alpha6: texture_2d_array<f32>;
+@group(3) @binding(6) var alpha7: texture_2d_array<f32>;
+@group(3) @binding(7) var alpha8: texture_2d_array<f32>;
+
 struct Varying {
     @builtin(position) clip: vec4f,
     @location(0) world: vec3f,
@@ -100,27 +109,24 @@ fn finish(rgb:vec3f)->vec3f{
     return min(x,vec3f(0.63))+high/(1.+high*2.7);
 }
 
-@fragment
-fn fs(i: Varying) -> @location(0) vec4f {
+fn primary(sheet:texture_2d_array<f32>,i:Varying,dx:vec2f,dy:vec2f)->vec4f {
+    let flags=i.params.z;
+    let layer=i32(i.params.x&65535u);
+    let uv=i.uv.xy;
+    if (flags&BACKDROP)!=0u || (flags&12u)==12u {
+        return textureSampleGrad(sheet,edge,uv,layer,dx,dy);
+    }
+    let pad=0.5/vec2f(textureDimensions(sheet));
+    let tc=select(uv,clamp(uv,pad,1.-pad),(vec2u(flags)&vec2u(4,8))!=vec2u(0));
+    return textureSampleGrad(sheet,wrap,tc,layer,dx,dy);
+}
+
+fn color(i:Varying, texel:vec4f,dx:vec4f,dy:vec4f,grad:vec3f)->vec4f {
     let flags=i.params.z;
     let is_box=(flags&BACKDROP)!=0u;
     let is_sky=(flags&DISTANT)!=0u;
     let textured=(flags&1u)!=0u;
-    let uv=i.uv.xy;
-    let dx=dpdx(i.uv);
-    let dy=dpdy(i.uv);
-    let grad=max(fwidth(i.world/96.),vec3f(0.00001));
-    var image=vec4f(1.);
-    if textured {
-        let layer=i32(i.params.x);
-        if is_box || (flags&12u)==12u{
-            image=textureSampleGrad(base,edge,uv,layer,dx.xy,dy.xy);
-        }else{
-            let pad=0.5/vec2f(textureDimensions(base));
-            let tc=select(uv,clamp(uv,pad,1.-pad),(vec2u(flags)&vec2u(4,8))!=vec2u(0));
-            image=textureSampleGrad(base,wrap,tc,layer,dx.xy,dy.xy);
-        }
-    }
+    var image=texel;
     if is_box {
         if textured {return vec4f(image.rgb*i.tint.rgb,1.);}
         return vec4f(sky(normalize(i.world)),1.);
@@ -158,6 +164,44 @@ fn fs(i: Varying) -> @location(0) vec4f {
     let range=select(view.distance,view.sky_distance,is_sky);
     let mix_fog=select(clamp((eye_distance-range.x)*range.y,0.,fog.w),0.,(flags&256u)!=0u);
     return vec4f(mix(finish(c),fog.rgb,mix_fog),alpha);
+}
+
+@fragment
+fn fs(i: Varying) -> @location(0) vec4f {
+    let dx=dpdx(i.uv);
+    let dy=dpdy(i.uv);
+    let grad=max(fwidth(i.world/96.),vec3f(0.00001));
+    var image=vec4f(1.);
+    if (i.params.z&1u)!=0u {image=primary(base,i,dx.xy,dy.xy);}
+    // Opaque draws (including 3D sky) already cover the target. Material
+    // alpha can mask a light response, but must never punch through the frame.
+    return vec4f(color(i,image,dx,dy,grad).rgb,1.);
+}
+
+@fragment
+fn translucent(i: Varying) -> @location(0) vec4f {
+    let dx=dpdx(i.uv);
+    let dy=dpdy(i.uv);
+    let grad=max(fwidth(i.world/96.),vec3f(0.00001));
+    var image=vec4f(1.);
+    if (i.params.z&1u)!=0u {
+        switch (i.params.x>>16u) {
+            case 1u: { image=primary(alpha1,i,dx.xy,dy.xy); }
+            case 2u: { image=primary(alpha2,i,dx.xy,dy.xy); }
+            case 3u: { image=primary(alpha3,i,dx.xy,dy.xy); }
+            case 4u: { image=primary(alpha4,i,dx.xy,dy.xy); }
+            case 5u: { image=primary(alpha5,i,dx.xy,dy.xy); }
+            case 6u: { image=primary(alpha6,i,dx.xy,dy.xy); }
+            case 7u: { image=primary(alpha7,i,dx.xy,dy.xy); }
+            case 8u: { image=primary(alpha8,i,dx.xy,dy.xy); }
+            default: { image=primary(base,i,dx.xy,dy.xy); }
+        }
+    }
+    // Premultiplied normal and additive surfaces may share a draw in
+    // depth order. For additive light leave destination weight at one.
+    let c=color(i,image,dx,dy,grad);
+    let a=clamp(c.a,0.,1.);
+    return vec4f(c.rgb*a,select(a,0.,(i.params.z&1024u)!=0u));
 }
 
 @vertex
