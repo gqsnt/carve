@@ -21,8 +21,7 @@ impl Stats {
             (u64::from(self.synced) * 10_000 / u64::from(self.turns)) as u16
         }
     }
-    fn count(&mut self, t: &Trial<'_>) {
-        let m = t.movement;
+    fn count(&mut self, mode: Mode, p: &Player, m: &Movement) {
         self.jumps = self
             .jumps
             .saturating_add(u32::from(m.result.movement.jumped));
@@ -30,7 +29,6 @@ impl Stats {
             self.previous = None;
             return;
         }
-        let p = t.player;
         let cmd = m.before.style_input(m.input);
         let last = self.previous.replace([cmd.forward, cmd.side]);
         if p.grounded() || p.mode != MoveMode::Walk || p.water_level != 0 {
@@ -54,7 +52,7 @@ impl Stats {
         // Shavit samples the preceding input against this turn and the
         // resulting horizontal velocity. Compare the absolute projection
         // to the 22.5 and 67.5 degree boundaries, folding backwards motion.
-        let synced = if t.mode == Mode::Bhop {
+        let synced = if mode == Mode::Bhop {
             if last.is_none() {
                 return;
             }
@@ -509,16 +507,42 @@ impl Attempt {
         self.splits.clear();
     }
 
+    /// Keep a live movement display even without a timer. In a bhop
+    /// start, keep only the current airborne launch. Waiting or jumping
+    /// in place must not inflate the next run's counters.
+    pub(super) fn untimed(&mut self, mode: Mode, player: &Player, m: &Movement) {
+        if player.mode == MoveMode::Noclip {
+            return;
+        }
+        match self.phase {
+            Phase::Ready if mode == Mode::Bhop => {
+                if player.grounded() || m.result.teleported {
+                    self.stats = Stats::default();
+                } else if self.stats.jumps != 0 || m.result.movement.jumped {
+                    self.stats.count(mode, player, m);
+                }
+            }
+            Phase::Practice | Phase::Idle | Phase::Invalid => self.stats.count(mode, player, m),
+            _ => {}
+        }
+    }
+
     fn count(&mut self, t: &Trial<'_>) {
         if self.phase == Phase::Running {
-            self.stats.count(t);
+            self.stats.count(t.mode, t.player, t.movement);
         }
     }
 
     fn begin(&mut self, t: &Trial<'_>, edge: Crossing) -> Result<()> {
+        let launch = (self.phase == Phase::Ready && t.mode == Mode::Bhop && self.stats.jumps != 0)
+            .then_some(self.stats);
         self.set(Phase::Running);
         self.capture.begin(t, t.stamp(edge), t.pose(edge))?;
-        self.stats.count(t);
+        if let Some(stats) = launch {
+            self.stats = stats;
+        } else {
+            self.stats.count(t.mode, t.player, t.movement);
+        }
         Ok(())
     }
 
@@ -693,6 +717,7 @@ impl Timer {
                 events.emit(Event::Start)?;
                 if full_staged && let Some(section) = self.section.as_mut() {
                     section.begin(&t, edge)?;
+                    section.stats = self.main.stats;
                 }
                 continue;
             }

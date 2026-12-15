@@ -23,6 +23,18 @@ impl Plugin for Navigation {
             "r", "restart", "m", "main", "b", "bonus", "bonuses", "style", "styles", "s", "stage",
         ]
     }
+    fn on_move(
+        &mut self,
+        s: &mut Services<'_>,
+        r: &mut Runner,
+        m: &Movement,
+        _: &mut Events,
+    ) -> Result<()> {
+        if !r.watching() {
+            r.timer.main.untimed(s.setup().mode, &r.player, m);
+        }
+        Ok(())
+    }
     fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
         match cmd.name {
             "bonuses" => {

@@ -203,3 +203,7 @@ The BSP tree stays immutable. Active platforms mask the original object, then tr
 CGH4 adds exact scalar platform travel to the sparse list of visual brush changes. The high bit of the count signals that a platform list follows. Recording upgrades its header on the first moved platform. Ordinary runs still emit CGH3. The playback cursor retains a single offset per seek key, even with multiple moving platforms. The client receives the visible platform state of the watched ghost while the spectating player's own simulation remains frozen.
 
 Brush faces on a moving platform use the same GPU transform table as prop instances. Their indices are local to the moving mesh and the padded culling sphere covers the full travel. Updating a moving placement writes 64 bytes. One interpolation sample drives the view, ghost pose, platform transform and frame report. A correction or seek across a cut snaps both meshes and eyes together.
+
+## Movement counters
+
+A bhop run carries the jump that actually leaves the start platform, including any air strafes on the way out. Landing inside the start clears that provisional count. The sub-tick clock and the first recorded frame still begin on the gate crossing. SSJ retains its own consecutive-jump count. Free play, invalid runs and practice continue to show live movement stats until a reset. Noclip and spectators do not contribute. The practice counts never enter a timed board.

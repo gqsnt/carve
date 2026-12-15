@@ -88,7 +88,7 @@ def exercise(temp, maps, game):
     capture("bonus", "surf_santorini_ksf", "--settle", "2.9", "--drive", "--command", "!b3",
             expected=("phase: Running, track: 3",))
     capture("sj", "bhop_lego2", "--settle", "1.24", "--drive", "--command", "!ssj all",
-            expected=("dt 10ms  Css  air 1000  auto true", "phase: Running", "SSJ"))
+            expected=("dt 10ms  Css  air 1000  auto true", "phase: Running", ", jumps: 1,", "SSJ"))
     capture("sw", "bhop_octagon", "--settle", "1", "--drive", "--command", "sm_sw",
             expected=("Style SW",))
     vote = ["--command", "!nominate surf_me", "--command", "!rtv", "--drive"]

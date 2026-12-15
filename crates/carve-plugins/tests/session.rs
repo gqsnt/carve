@@ -1151,3 +1151,109 @@ fn compound_map_gate_times_only_the_brush_union_and_survives_other_edits() -> Re
     assert_ne!(boxes.join(&m, "four", false)?.board().rules, board.rules);
     Ok(())
 }
+
+#[test]
+fn keep_the_launch_jump_without_counting_unused_hops_or_changing_the_clock() -> Result<()> {
+    let m = map()?;
+    let mut h = host(&m)?;
+    let mut r = h.join(&m, "Kay", false)?;
+    h.command(&m, &mut r, "!ssj all")?;
+    h.step(&m, &mut r, UserCmd::default())?;
+    let jump = UserCmd {
+        buttons: buttons::JUMP,
+        ..Default::default()
+    };
+    let unused = h.step(&m, &mut r, jump)?;
+    assert!(unused.movement.jumped);
+    assert_eq!(r.readout().jumps, 1);
+    // Keep this first hop under the top face of the zone.
+    for _ in 0..87 {
+        h.step(&m, &mut r, UserCmd::default())?;
+    }
+    assert!(r.player.grounded());
+    assert_eq!(r.phase(), Phase::Ready);
+    assert_eq!(r.readout().jumps, 0);
+    step(&mut h, &m, &mut r, 16)?;
+    let takeoff = h.step(
+        &m,
+        &mut r,
+        UserCmd {
+            buttons: buttons::FORWARD | buttons::JUMP,
+            forward: 400.,
+            ..UserCmd::default()
+        },
+    )?;
+    assert!(takeoff.movement.jumped);
+    assert_eq!(r.phase(), Phase::Ready);
+    assert_eq!(r.readout().jumps, 1);
+    assert_eq!(r.readout().elapsed_ns, 0);
+    for _ in 0..60 {
+        step(&mut h, &m, &mut r, 1)?;
+        if r.phase() == Phase::Running {
+            assert_eq!(r.readout().jumps, 1);
+            assert!(r.readout().elapsed_ns <= 10_000_000);
+            break;
+        }
+    }
+    assert_eq!(r.phase(), Phase::Running);
+    step(&mut h, &m, &mut r, 300)?;
+    assert_eq!(r.phase(), Phase::Finished);
+    let read = r.readout();
+    assert_eq!(read.jumps, 1);
+    h.command(&m, &mut r, "!wr")?;
+    assert!(r.notice.text.contains("1 jump"));
+    h.command(&m, &mut r, "!r")?;
+    assert_eq!(r.readout().jumps, 0);
+    Ok(())
+}
+
+#[test]
+fn practice_and_untimed_maps_have_live_movement_counters() -> Result<()> {
+    let m = map()?;
+    for tracks in [true, false] {
+        let mut h = if tracks {
+            host(&m)?
+        } else {
+            let mut cfg = carve_plugins::Setup::for_map("test");
+            cfg.features = carve_plugins::Features::NONE;
+            Host::configured(
+                &m,
+                Physics::BHOP,
+                Box::new(Sqlite::memory()?),
+                "test",
+                42,
+                0,
+                cfg,
+            )?
+        };
+        let mut r = h.join(&m, "Una", false)?;
+        if tracks {
+            h.command(&m, &mut r, "!practice")?;
+        }
+        step(&mut h, &m, &mut r, 20)?;
+        let phase = r.phase();
+        assert_eq!(phase, if tracks { Phase::Practice } else { Phase::Idle });
+        for i in 0..5 {
+            let keys = if i == 0 { buttons::JUMP } else { 0 };
+            h.step(
+                &m,
+                &mut r,
+                UserCmd {
+                    buttons: keys | buttons::LEFT,
+                    side: -400.,
+                    yaw: i as f32,
+                    ..UserCmd::default()
+                },
+            )?;
+        }
+        let read = r.readout();
+        assert_eq!(read.jumps, 1);
+        assert_eq!(read.strafes, 1);
+        assert_eq!(read.sync, 10000);
+        assert_eq!(read.phase, phase);
+        assert_eq!(read.elapsed_ns, 0);
+        h.command(&m, &mut r, "!r")?;
+        assert_eq!(r.readout().strafes, 0);
+    }
+    Ok(())
+}
