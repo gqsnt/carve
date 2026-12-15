@@ -216,6 +216,41 @@ impl Vtf {
             .find(|&i| (self.width().max(self.height()) >> i).max(1) <= limit)
             .unwrap_or(self.count - 1)
     }
+    /// Keep a single 2D frame, omitting unused large mips, thumbnails
+    /// and other frames/faces. Level zero becomes the selected mip.
+    /// The input has already been checked in full, including archive CRC.
+    pub fn into_surface(mut self, start: u8, frame: u16) -> Result<Self> {
+        ensure!(
+            start < self.count && frame < self.frames,
+            "invalid 2D surface selection"
+        );
+        let mut retained = [Level::default(); MAX_LEVELS];
+        let mut cursor = 0;
+        // The file stores small images first. Moving forward in that order
+        // puts writes behind unread bytes even with multiple frames and faces.
+        for i in (start..self.count).rev() {
+            let l = self.levels[usize::from(i)];
+            let src = l.start
+                + l.length * (usize::from(frame) * usize::from(self.faces) * l.depth as usize);
+            self.data.copy_within(src..src + l.length, cursor);
+            retained[usize::from(i - start)] = Level {
+                start: cursor,
+                depth: 1,
+                ..l
+            };
+            cursor += l.length;
+        }
+        self.data.truncate(cursor);
+        self.data.shrink_to_fit();
+        self.levels = retained;
+        self.count -= start;
+        self.frames = 1;
+        self.faces = 1;
+        Ok(self)
+    }
+    pub fn byte_len(&self) -> usize {
+        self.data.len()
+    }
     pub fn mip(&self, i: u8) -> Option<Image<'_>> {
         self.image(i, 0, 0, 0)
     }
@@ -341,6 +376,40 @@ mod tests {
         let p = Vtf::parse(b)?.mip(0).unwrap().rgba8()?;
         assert_eq!(p[3], 255);
         assert_eq!(p[7], 17);
+        Ok(())
+    }
+
+    #[test]
+    fn trimmed_frame_retains_each_selected_mip_in_order() -> Result<()> {
+        let mut data = file(5, 8, 4, 0, 4);
+        data[21] = 0x40;
+        data[24] = 2;
+        for i in (0..4).rev() {
+            for layer in 0..12 {
+                data.extend(vec![
+                    layer + i * 12;
+                    ((8 >> i) as usize).max(1)
+                        * ((4 >> i) as usize).max(1)
+                        * 4
+                ]);
+            }
+        }
+        for start in 0..4 {
+            let v = Vtf::parse(data.clone())?.into_surface(start, 1)?;
+            assert_eq!(v.levels(), 4 - start);
+            assert_eq!((v.frames(), v.faces()), (1, 1));
+            let mut retained = 0;
+            for i in start..4 {
+                let img = v.mip(i - start).context("missing level")?;
+                assert_eq!(img.width(), (8u32 >> i).max(1));
+                assert!(img.bytes().iter().all(|&b| b == 6 + i * 12));
+                retained += img.bytes().len();
+            }
+            assert_eq!(v.byte_len(), retained);
+            assert!(v.mip(4 - start).is_none());
+        }
+        assert!(Vtf::parse(data.clone())?.into_surface(4, 0).is_err());
+        assert!(Vtf::parse(data)?.into_surface(0, 2).is_err());
         Ok(())
     }
 

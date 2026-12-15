@@ -18,8 +18,6 @@ pub struct Dimensions {
 
 pub struct Layer {
     pub vtf: Vtf,
-    pub frame: u16,
-    pub start: u8,
 }
 
 pub struct Sheets {
@@ -81,6 +79,7 @@ pub struct Stats {
     pub errors: usize,
     pub fallbacks: usize,
     pub bytes: usize,
+    pub retained: usize,
     pub notes: Vec<String>,
 }
 
@@ -191,7 +190,9 @@ impl Library {
             layer: layers.len() as u16,
             clamp: vtf.flags() & 12,
         };
-        layers.push(Layer { vtf, frame, start });
+        let vtf = vtf.into_surface(start, frame)?;
+        self.stats.retained += vtf.byte_len();
+        layers.push(Layer { vtf });
         self.stats.textures += 1;
         self.stats.bytes += bytes;
         Ok(Some(reference))

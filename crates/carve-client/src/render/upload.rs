@@ -77,10 +77,7 @@ pub(super) fn array(
     }
     for (z, l) in s.layers.iter().enumerate() {
         for level in 0..d.mips {
-            let image = l
-                .vtf
-                .image(l.start + level, l.frame, 0, 0)
-                .context("missing texture level")?;
+            let image = l.vtf.mip(level).context("missing texture level")?;
             let mip = u32::from(level);
             let z = z as u32;
             if blocks.0 == 4 {
