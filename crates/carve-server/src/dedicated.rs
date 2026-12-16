@@ -113,6 +113,19 @@ fn protected(
         stats.send_errors += 1;
     }
 }
+fn protected_in_place(
+    sock: &UdpSocket,
+    stats: &mut Traffic,
+    addr: SocketAddr,
+    channel: &mut auth::Session,
+    packet: &mut Packet,
+) {
+    if channel.seal_in_place(packet).is_some() {
+        transmit(sock, stats, addr, packet);
+    } else {
+        stats.send_errors += 1;
+    }
+}
 impl Dedicated {
     fn describe(server: &Server, name: ServerName) -> Result<ServerInfo> {
         server.auth.validate()?;
@@ -716,7 +729,7 @@ impl Dedicated {
         let result = peer
             .snapshots
             .send(peer.invite.token, &v, s.runner.view_io(), ack, |p| {
-                protected(
+                protected_in_place(
                     &self.socket,
                     &mut self.traffic,
                     peer.invite.addr,
@@ -775,13 +788,13 @@ impl Dedicated {
                 if self.server.session(i).is_some_and(|s| s.runner.hidden) {
                     continue;
                 }
-                if let Some(packet) = list.packet(p.invite.token, Some(i)) {
-                    protected(
+                if let Some(mut packet) = list.packet(p.invite.token, Some(i)) {
+                    protected_in_place(
                         &self.socket,
                         &mut self.traffic,
                         p.invite.addr,
                         &mut p.invite.security,
-                        &packet,
+                        &mut packet,
                     );
                 } else {
                     self.traffic.send_errors += 1;

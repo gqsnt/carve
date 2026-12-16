@@ -153,16 +153,17 @@ impl Client {
     }
 }
 
-/// At most 128 accepted but undelivered submissions are held by the host.
+/// The host bounds all accepted but undelivered submissions by CAPACITY.
 /// A worker can always publish every outstanding receipt on shutdown.
 pub struct BatchPort {
     queue: Arc<Queue>,
     rx: Receiver<Reply>,
 }
 impl BatchPort {
+    pub const CAPACITY: usize = DEPTH;
     pub fn dispatch(&self, batch: Vec<Submission>) -> Result<()> {
         ensure!(
-            !batch.is_empty() && batch.len() <= 128,
+            !batch.is_empty() && batch.len() <= Self::CAPACITY,
             "invalid batch length"
         );
         self.queue.send(Work::Batch(batch))

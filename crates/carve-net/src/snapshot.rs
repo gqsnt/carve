@@ -152,32 +152,48 @@ fn unhud(s: [u32; 22]) -> Option<Readout> {
     })
 }
 
-#[derive(Clone, Copy, Default)]
+// Keep the exact wire lanes for each acknowledged baseline. Storing
+// the aggregate a second time would require converting it every delta.
+#[derive(Clone)]
 struct Base {
     tick: u32,
-    player: Player,
-    hud: Readout,
-    widgets: Values,
+    player: [u32; 25],
+    hud: [u32; 22],
+    widgets: [u32; 6],
     notice_id: Option<u32>,
 }
-struct History(Box<[Option<Base>]>);
+impl Base {
+    fn new(v: &View) -> Self {
+        Self {
+            tick: v.tick,
+            player: player(v.player),
+            hud: hud(v.hud),
+            widgets: std::array::from_fn(|i| v.widgets.0[i / 3][i % 3] as u32),
+            notice_id: v.notice.map(|n| n.id),
+        }
+    }
+}
+struct History {
+    frames: Box<[Option<Base>]>,
+    keyframe: Base,
+}
 impl Default for History {
     fn default() -> Self {
-        Self(vec![None; HISTORY].into_boxed_slice())
+        Self {
+            frames: vec![None; HISTORY].into_boxed_slice(),
+            keyframe: Base::new(&View::default()),
+        }
     }
 }
 impl History {
-    fn get(&self, tick: u32) -> Option<Base> {
-        self.0[tick as usize % HISTORY].filter(|e| e.tick == tick)
+    fn get(&self, tick: u32) -> Option<&Base> {
+        self.frames[tick as usize % HISTORY]
+            .as_ref()
+            .filter(|e| e.tick == tick)
     }
-    fn save(&mut self, v: &View) {
-        self.0[v.tick as usize % HISTORY] = Some(Base {
-            tick: v.tick,
-            player: v.player,
-            hud: v.hud,
-            widgets: v.widgets,
-            notice_id: v.notice.map(|n| n.id),
-        });
+    fn save(&mut self, value: Base) {
+        let index = value.tick as usize % HISTORY;
+        self.frames[index] = Some(value);
     }
 }
 
@@ -185,13 +201,13 @@ fn write_state(
     b: &mut Buffer<MAX_STATE>,
     v: &View,
     io: &MapState,
-    base: Option<Base>,
+    delta: u8,
+    base: &Base,
+    next: &Base,
 ) -> Option<()> {
     b.u32(v.tick)?;
     b.u32(v.course_generation)?;
-    let delta = base.map_or(0, |p| v.tick.wrapping_sub(p.tick) as u8);
     b.u8(delta)?;
-    let base = base.unwrap_or_default();
     let mut flags = u8::from(v.view_epoch != 0) | u8::from(v.line_ack != 0) << 1;
     let notice = v.notice.filter(|n| Some(n.id) != base.notice_id);
     flags |= u8::from(notice.is_some()) << 2;
@@ -210,10 +226,9 @@ fn write_state(
     for &pose in v.ghosts.iter().flatten() {
         b.avatar(pose)?;
     }
-    b.lanes(player(v.player), player(base.player))?;
-    b.lanes(hud(v.hud), hud(base.hud))?;
-    let fields = |v: Values| -> [u32; 6] { std::array::from_fn(|i| v.0[i / 3][i % 3] as u32) };
-    b.lanes(fields(v.widgets), fields(base.widgets))?;
+    b.lanes(next.player, base.player)?;
+    b.lanes(next.hud, base.hud)?;
+    b.lanes(next.widgets, base.widgets)?;
     io.write_checkpoint(&mut b.0).ok()?;
     Some(())
 }
@@ -232,7 +247,7 @@ fn read_state(
         return None;
     }
     let base = if delta == 0 {
-        Base::default()
+        &history.keyframe
     } else {
         history.get(tick.wrapping_sub(delta))?
     };
@@ -256,9 +271,9 @@ fn read_state(
             *p = Some(r.avatar()?);
         }
     }
-    let player = unplayer(r.lanes(player(base.player))?)?;
-    let hud = unhud(r.lanes(hud(base.hud))?)?;
-    let fields = r.lanes::<6>(std::array::from_fn(|i| base.widgets.0[i / 3][i % 3] as u32))?;
+    let player = unplayer(r.lanes(base.player)?)?;
+    let hud = unhud(r.lanes(base.hud)?)?;
+    let fields = r.lanes(base.widgets)?;
     let widgets = Values(std::array::from_fn(|i| {
         std::array::from_fn(|j| fields[i * 3 + j] as i32)
     }));
@@ -310,7 +325,7 @@ impl Sender {
         v: &View,
         io: &MapState,
         ack: Option<u32>,
-        mut send: impl FnMut(&[u8]),
+        mut send: impl FnMut(&mut Packet),
     ) -> Option<Transmission> {
         let base = ack
             .filter(|&tick| {
@@ -319,16 +334,25 @@ impl Sender {
             })
             .and_then(|tick| self.history.get(tick));
         let mut b = Buffer::default();
-        write_state(&mut b, v, io, base)?;
+        let next = Base::new(v);
+        let delta = base.map_or(0, |p| v.tick.wrapping_sub(p.tick) as u8);
+        write_state(
+            &mut b,
+            v,
+            io,
+            delta,
+            base.unwrap_or(&self.history.keyframe),
+            &next,
+        )?;
         let data = &b.0;
         let mut result = Transmission {
             delta: base.is_some(),
             ..Default::default()
         };
-        let mut transmit = |packet: Packet| {
+        let mut transmit = |mut packet: Packet| {
             result.packets += 1;
             result.bytes += packet.len();
-            send(&packet);
+            send(&mut packet);
         };
         if data.len() <= codec::PAYLOAD {
             transmit(codec::packet(PacketKind::State, token, |b| b.bytes(data))?);
@@ -344,7 +368,7 @@ impl Sender {
                 })?);
             }
         }
-        self.history.save(v);
+        self.history.save(next);
         Some(result)
     }
 }
@@ -434,7 +458,7 @@ impl Receiver {
             _ => return None,
         };
         let value = read_state(map, state, &self.history, self.notice)?;
-        self.history.save(&value.view);
+        self.history.save(Base::new(&value.view));
         self.last = Some(value.view.tick);
         self.notice = value.view.notice;
         Some(value)

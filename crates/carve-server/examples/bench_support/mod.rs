@@ -1,26 +1,12 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use carve_net::{Inbox, Inputs, Packet, Sender, TickInput, decode, encode};
 use carve_server::Server;
 use std::hint::black_box;
 
-#[cfg(target_os = "linux")]
-pub fn memory() -> Result<(u64, u64)> {
-    let status = std::fs::read_to_string("/proc/self/status")?;
-    let kib = |key: &str| -> Result<u64> {
-        Ok(status
-            .lines()
-            .find_map(|s| s.strip_prefix(key))
-            .and_then(|s| s.split_ascii_whitespace().next())
-            .context("missing /proc RSS field")?
-            .parse()?)
-    };
-    Ok((kib("VmRSS:")?, kib("VmHWM:")?))
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn memory() -> Result<(u64, u64)> {
-    Ok((0, 0))
-}
+mod rss;
+mod secure;
+pub use rss::{daemon, memory, virtual_size};
+use secure::Protected;
 
 #[derive(Default)]
 pub struct Wire {
@@ -28,8 +14,22 @@ pub struct Wire {
     inbound: Packet,
     inbox: Inbox,
     sender: Sender,
+    protected: Option<Box<Protected>>,
 }
 impl Wire {
+    pub fn new(s: &Server, i: usize, secure: bool) -> Result<Self> {
+        Ok(Self {
+            protected: if secure {
+                Some(Box::new(Protected::new(s, i)?))
+            } else {
+                None
+            },
+            ..Self::default()
+        })
+    }
+    fn token(&self) -> u64 {
+        self.protected.as_ref().map_or(1, |p| p.server.token())
+    }
     pub fn prepare(&mut self, v: TickInput) -> Result<()> {
         self.backlog.acknowledged = v.tick.checked_sub(7);
         if self.backlog.commands.is_full() {
@@ -38,25 +38,64 @@ impl Wire {
         self.backlog.commands.push(v.input);
         self.backlog.first = v.tick + 1 - self.backlog.commands.len() as u32;
         self.backlog.line = v.line;
-        self.inbound = encode::inputs(1, &self.backlog).context("input encode")?;
+        let packet = encode::inputs(self.token(), &self.backlog).context("input encode")?;
+        self.inbound = if let Some(link) = self.protected.as_mut() {
+            link.prepare()?;
+            link.client.seal(&packet).context("input protection")?
+        } else {
+            packet
+        };
         Ok(())
     }
     pub fn read(&mut self) -> Result<Option<TickInput>> {
-        let batch = decode(black_box(&self.inbound))
-            .and_then(|p| p.inputs())
-            .context("input decode")?;
+        let bytes = black_box(&self.inbound);
+        let batch = if let Some(link) = self.protected.as_mut() {
+            link.acknowledge()?;
+            link.server.open(bytes)
+        } else {
+            decode(bytes)
+        }
+        .and_then(|p| p.inputs())
+        .context("input decode")?;
         self.inbox.push(&batch);
         Ok(self.inbox.advance())
     }
     pub fn send(&mut self, s: &Server, i: usize) -> Result<usize> {
-        let view = s.view(i, self.inbox.queued()).context("missing view")?;
+        let mut view = s.view(i, self.inbox.queued()).context("missing view")?;
         let io = s.session(i).context("missing session")?.runner.view_io();
-        let t = self
-            .sender
-            .send(1, &view, io, self.inbox.acknowledged(), |p| {
-                black_box(p);
-            })
-            .context("snapshot")?;
-        Ok(t.bytes)
+        let token = self.token();
+        let ack = self.inbox.acknowledged();
+        if let Some(link) = self.protected.as_mut() {
+            let (generation, mut bytes) = link.publish(s, i)?;
+            view.course_generation = generation;
+            let mut valid = true;
+            self.sender
+                .send(token, &view, io, ack, |p| match link.send(p) {
+                    Some(n) => bytes += n,
+                    None => valid = false,
+                })
+                .context("protected snapshot")?;
+            ensure!(valid, "oversize protected snapshot");
+            Ok(bytes)
+        } else {
+            let t = self
+                .sender
+                .send(token, &view, io, ack, |p| {
+                    black_box(p);
+                })
+                .context("snapshot")?;
+            Ok(t.bytes)
+        }
+    }
+    pub fn roster(&mut self, list: &encode::Roster, i: usize) -> Result<usize> {
+        let Some(link) = self.protected.as_mut() else {
+            return Ok(black_box(list.packet(i as u64 + 1, Some(i)))
+                .context("roster")?
+                .len());
+        };
+        let mut packet = list
+            .packet(link.server.token(), Some(i))
+            .context("roster")?;
+        link.send(&mut packet).context("protected roster")
     }
 }

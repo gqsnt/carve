@@ -25,31 +25,42 @@ def main():
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--ticks", type=int, default=12000)
     parser.add_argument("--idle", type=int, default=12)
+    parser.add_argument("--backend", choices=("sqlite", "postgres"), default="sqlite")
+    parser.add_argument("--suite", choices=("standard", "active", "memory"), default="standard",
+                        help="full v0.1 set plus secure, only the 32p cells, or B03 ten-minute runs")
     opts = parser.parse_args()
+    pg = opts.backend == "postgres"
+    if pg and ("CARVE_TEST_POSTGRES" not in os.environ or opts.suite == "standard"):
+        parser.error("Use tools/bench/pg-cluster.sh with --suite active or memory for PostgreSQL")
     if sys.platform != "linux":
         parser.error("Linux procfs is required for process accounting")
     if min(opts.repeats, opts.loads) < 1 or opts.ticks < 10000 or opts.idle < 5:
         parser.error("Use positive sample counts, >= 10000 ticks and >= 5 seconds idle")
     out = opts.out.resolve()
     out.mkdir(exist_ok=True, parents=True)
-    db = out / "measurement.sqlite"
+    db = out / ("pg" if pg else "measurement.sqlite")
     cache = out / "game-cache"
     target = pathlib.Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
     release = target / "release"
-    subprocess.run(["cargo", "build", "--locked", "--release", "-p", "carve-server",
-                    "--bin", "carve-server", "--example", "measure"], check=True, cwd=ROOT)
+    build = ["cargo", "build", "--locked", "--release", "-p", "carve-server",
+             "--bin", "carve-server", "--example", "measure"]
+    if pg:
+        build.extend(["--features", "postgres"])
+    subprocess.run(build, check=True, cwd=ROOT)
     cpu = next(s.split(":", 1)[-1].strip() for s in pathlib.Path("/proc/cpuinfo").read_text().splitlines()
                if s.startswith("model name"))
     output = [cpu, platform.platform(), subprocess.check_output(["rustc", "-V"], text=True).strip(),
-              "cargo build --locked --release", "RUSTFLAGS=" + os.environ.get("RUSTFLAGS", ""),
+              " ".join(build), f"backend={opts.backend} suite={opts.suite}", "RUSTFLAGS=" + os.environ.get("RUSTFLAGS", ""),
               "process CPU affinity " + str(sorted(os.sched_getaffinity(0))),
-              f"{opts.loads} load samples, {opts.repeats} active repetitions per cell, {opts.ticks} ticks after 1000 warmup"]
+              f"{opts.loads if opts.suite == 'standard' else 0} load samples, "
+              f"{opts.repeats if opts.suite != 'memory' else 1} active repetitions per cell, "
+              f"{'600 s' if opts.suite == 'memory' else str(opts.ticks) + ' ticks'} after 1000 warmup"]
     print("\n".join(output), flush=True)
 
-    def run(name, cached=False, players=0, mode="sim"):
+    def run(name, cached=False, players=0, mode="sim", ticks=opts.ticks):
         bsp = opts.maps / (name + ".bsp")
         result = subprocess.run([release / "examples/measure", bsp, db, str(players),
-                                 str(opts.ticks if players else 0), cache if cached else "raw", mode],
+                                 str(ticks if players else 0), cache if cached else "raw", mode, opts.backend],
                                 check=True, text=True, stdout=subprocess.PIPE)
         return next(csv.DictReader(result.stdout.splitlines()))
 
@@ -64,7 +75,7 @@ def main():
         output.append(msg)
 
     loads = []
-    for name in SUITE:
+    for name in (SUITE if opts.suite == "standard" else ()):
         run(name)
         run(name, True)
         for cached in (False, True):
@@ -77,21 +88,46 @@ def main():
             if any(int(r["writes"]) for r in rows):
                 raise RuntimeError(f"unprimed cache for {name}")
             emit(f"{name} dt={rows[0]['dt_us']}us {rows[0]['cache']} " + " ".join(columns))
-    save("server-load.csv", loads)
+    if loads:
+        save("server-load.csv", loads)
 
     active = []
     for name in ("surf_me", "bhop_lego2"):
-        for players in (1, 32):
-            for mode in ("sim", "wire"):
+        cells = [(1, "sim"), (1, "wire"), (32, "sim")] if loads else []
+        if opts.suite != "memory":
+            cells.append((32, "wire"))
+        cells.append((32, "capture" if opts.suite == "memory" else "secure"))
+        for players, mode in cells:
+            if opts.suite == "memory":
+                ticks = 40000 if name == "surf_me" else 60000
+                rows = [run(name, True, players, mode, ticks)]
+            else:
                 rows = [run(name, True, players, mode) for _ in range(opts.repeats)]
-                active.extend(rows)
-                med = [statistics.median(float(r[k]) for r in rows)
-                       for k in ("p50_us", "p95_us", "p99_us", "rss_kib", "moving_pct")]
-                worst = max(float(r["p99_us"]) for r in rows)
-                emit(f"{name} dt={rows[0]['dt_us']}us {players} {mode} p50/95/99 us "
-                     f"{med[0]:.3f}/{med[1]:.3f}/{med[2]:.3f} worst-p99={worst:.3f} "
-                     f"rss_kib={med[3]:.0f} moving={med[4]:.2f}%")
-    save("server-active.csv", active)
+            r = rows[0]
+            if opts.suite == "memory":
+                emit(f"{name} wall_ms={r['wall_ms']} warm_rss_kib={r['warm_rss_kib']} "
+                     f"vm_kib={r['vm_kib']} pg_sample_peak_kib={r['pg_sample_peak_kib']} "
+                     f"cin_growth={int(r['cin_bytes']) - int(r['warm_cin_bytes'])} B")
+            emit(f"{r['backend']} modules={r['modules']} mix={r['command_mix']} "
+                 f"extra_lines={r['extra_commands']} ticks={r['ticks']}")
+            active.extend(rows)
+            med = [statistics.median(float(r[k]) for r in rows)
+                   for k in ("p50_us", "p95_us", "p99_us", "rss_kib", "moving_pct")]
+            worst = max(float(r["p99_us"]) for r in rows)
+            emit(f"{name} dt={rows[0]['dt_us']}us {players} {mode} p50/95/99 us "
+                 f"{med[0]:.3f}/{med[1]:.3f}/{med[2]:.3f} worst-p99={worst:.3f} "
+                 f"rss_kib={med[3]:.0f} moving={med[4]:.2f}% "
+                 f"hwm_kib={max(int(r['hwm_kib']) for r in rows)} "
+                 f"pg_rss_kib={statistics.median(int(r['pg_rss_kib']) for r in rows)} "
+                 f"pg_pss_kib={statistics.median(int(r['pg_pss_kib']) for r in rows)} "
+                 f"cin_bytes={r['cin_bytes']} "
+                 f"flags_dropped/total={sum(int(r['dropped_flags']) for r in rows)}/"
+                 f"{sum(int(r['flags']) for r in rows)}")
+            save("server-active.csv", active)
+
+    if opts.suite != "standard":
+        (out / "server-summary.txt").write_text("\n".join(output) + "\n")
+        return
 
     cmd = [release / "carve-server", "--no-config", "--no-console", opts.maps / "surf_4am.bsp", "--bind", "127.0.0.1:0",
            "--db", db, "--cache", cache, "--seconds", str(opts.idle)]

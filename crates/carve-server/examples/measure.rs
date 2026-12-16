@@ -1,9 +1,9 @@
 //! Release benchmark for one map per process. See tools/bench/server.py.
 use anyhow::{Context, Result, ensure};
-use carve_db::Sqlite;
+use carve_db::{FileBlobStore, Sqlite, Storage};
 use carve_net::{Input, Line, PLAYERS, Text, TickInput, encode};
 use carve_server::{Arena, Dedicated, Server, TickBatch, catalog};
-use carve_sim::{Physics, UserCmd, buttons};
+use carve_sim::{Mode, Physics, UserCmd, buttons};
 use std::{hint::black_box, path::Path, time::Instant};
 
 mod bench_support;
@@ -111,8 +111,49 @@ impl Pilot {
     }
 }
 
+// One extra line per player per two seconds, staggered. A pilot's
+// original restart always wins a collision. Keep the movement in generate()
+// unchanged for the v0.1 comparison and both expanded storage backends.
+const MIX: [&str; 10] = [
+    "!wr",
+    "!top",
+    "!pr",
+    "!mapsleft",
+    "!style",
+    "!strafetrainer on",
+    "!rank",
+    "!mapinfo",
+    "!save",
+    "!ssj all",
+];
+impl Pilot {
+    fn mixed(&mut self, s: &Server, v: &mut TickInput) -> Result<bool> {
+        let span = s.host.physics().rate.ticks(2.);
+        let at = v.tick + self.id as u32 * span / PLAYERS as u32;
+        if v.line.is_some() || !at.is_multiple_of(span) {
+            return Ok(false);
+        }
+        let count = MIX.len() - usize::from(s.host.setup().mode == Mode::Surf);
+        self.line += 1;
+        v.line = Some(Line {
+            id: self.line,
+            text: MIX[(self.id + (at / span) as usize) % count].try_into()?,
+        });
+        Ok(true)
+    }
+}
+
 #[derive(Default)]
 struct Counters {
+    commands: u64,
+    capture: usize,
+    warm_bytes: usize,
+    wall_ms: u128,
+    warm_rss: u64,
+    vm_kib: u64,
+    pg_peak: u64,
+    signals: u64,
+    dropped: u64,
     moving: u64,
     airborne: u64,
     timed: u64,
@@ -126,26 +167,55 @@ struct Counters {
     rss: (u64, u64),
 }
 
-fn exercise(s: &mut Server, n: usize, ticks: u32, wire: bool) -> Result<(Vec<u64>, Counters)> {
+fn exercise(s: &mut Server, n: usize, ticks: u32, mode: &str) -> Result<(Vec<u64>, Counters)> {
     const WARM: u32 = 1000;
+    let wire = mode != "sim";
+    let paced = mode == "capture";
+    let expanded = mode == "secure" || paced;
+    let pg = s.host.storage().backend() == "postgres";
+    let dt = s.host.physics().rate.interval();
     let mut pilots = (0..n)
         .map(|id| Pilot::new(s, id))
         .collect::<Result<Vec<_>>>()?;
+    if expanded {
+        for i in 0..n {
+            s.command(i, "!strafetrainer on")?;
+            if s.host.setup().mode == Mode::Bhop {
+                s.command(i, "!ssj all")?;
+            }
+        }
+    }
     let mut connections = if wire {
-        (0..n).map(|_| Wire::default()).collect()
+        (0..n)
+            .map(|i| Wire::new(s, i, expanded))
+            .collect::<Result<Vec<_>>>()?
     } else {
         Vec::new()
     };
     let mut samples = Vec::with_capacity(ticks as usize);
     let mut c = Counters::default();
+    let mut skipped = [0u32; PLAYERS];
     let mut batch: TickBatch = [None; PLAYERS];
+    let mut measured = Instant::now();
+    let mut next = measured;
     for tick in 1..=WARM + ticks {
         if tick == WARM + 1 {
             c = Counters::default();
+            if paced {
+                for i in 0..n {
+                    c.warm_bytes += s.session(i).context("runner")?.runner.capture_bytes();
+                }
+                c.warm_rss = memory()?.0;
+                measured = Instant::now();
+                next = measured;
+            }
         }
         for (i, pilot) in pilots.iter_mut().enumerate() {
-            let v = pilot.generate(s, tick)?;
+            let mut v = pilot.generate(s, tick)?;
             c.restarts += u64::from(v.line.is_some());
+            if expanded && pilot.mixed(s, &mut v)? {
+                c.commands += 1;
+            }
             if wire {
                 connections[i].prepare(v)?;
             } else {
@@ -164,10 +234,8 @@ fn exercise(s: &mut Server, n: usize, ticks: u32, wire: bool) -> Result<(Vec<u64
         }
         if wire && n > 1 && tick.is_multiple_of(s.host.physics().rate.ticks(0.05)) {
             let list = encode::Roster::new(&s.peers()).context("pose list")?;
-            for i in 0..n {
-                c.bytes += black_box(list.packet(i as u64 + 1, Some(i)))
-                    .context("roster")?
-                    .len() as u64;
+            for (i, link) in connections.iter_mut().enumerate() {
+                c.bytes += link.roster(&list, i)? as u64;
             }
         }
         let ns = start.elapsed().as_nanos() as u64;
@@ -179,18 +247,39 @@ fn exercise(s: &mut Server, n: usize, ticks: u32, wire: bool) -> Result<(Vec<u64
         c.gaps += u64::from(t.gaps);
         c.errors += u64::from(t.errors);
         c.overflows += u64::from(t.overflows);
-        for id in 0..n {
+        for (id, skip) in skipped[..n].iter_mut().enumerate() {
             let session = s.session(id).context("lost bot")?;
+            *skip += u32::from(batch[id].is_none() || session.last.died);
             let p = session.runner.player;
             c.moving += u64::from(p.speed() > 32.);
             c.airborne += u64::from(!p.grounded());
             c.timed += u64::from(session.runner.readout().phase == carve_sim::game::Phase::Running);
             c.jumps += u64::from(session.last.movement.jumped);
         }
+        if paced {
+            if pg && tick.is_multiple_of(s.host.physics().rate.ticks(1.)) {
+                c.pg_peak = c.pg_peak.max(bench_support::daemon()?[0]);
+            }
+            next += dt;
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        }
     }
+    c.wall_ms = measured.elapsed().as_millis();
     // Account for inboxes, snapshot history and the sample buffer while
     // all connections are still live, before returning to the caller.
+    for (id, skip) in skipped[..n].iter().enumerate() {
+        let r = &s.session(id).context("session")?.runner;
+        c.capture += r.capture_bytes();
+        let stats = r.signals().context("missing telemetry")?;
+        c.signals += u64::from(stats.flags.into_iter().sum::<u32>());
+        c.dropped += u64::from(stats.dropped);
+        ensure!(
+            stats.samples + u64::from(*skip) == u64::from(ticks + WARM),
+            "runner {id} got {stats} and {skip} skipped hooks in {ticks}+{WARM} ticks"
+        );
+    }
     c.rss = memory()?;
+    c.vm_kib = bench_support::virtual_size()?;
     black_box((&connections, &pilots));
     Ok((samples, c))
 }
@@ -198,35 +287,64 @@ fn exercise(s: &mut Server, n: usize, ticks: u32, wire: bool) -> Result<(Vec<u64
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     ensure!(
-        args.len() == 6,
-        "measure MAP DB PLAYERS TICKS raw|cache-dir sim|wire"
+        matches!(args.len(), 6 | 7),
+        "measure MAP DB PLAYERS TICKS raw|cache-dir sim|wire|secure|capture [sqlite|postgres]"
     );
     let path = Path::new(&args[0]);
     let db = Path::new(&args[1]);
     let n: usize = args[2].parse()?;
     let ticks: u32 = args[3].parse()?;
     let cache = (args[4] != "raw").then(|| Path::new(&args[4]));
-    let wire = args[5] == "wire";
+    let mode = args[5].as_str();
+    let pg = match args.get(6).map(String::as_str) {
+        Some("postgres") => true,
+        Some("sqlite") | None => false,
+        _ => anyhow::bail!("unknown storage"),
+    };
     ensure!(
         n <= PLAYERS
             && ticks <= 1_000_000
             && ((n == 0) == (ticks == 0))
-            && (wire || args[5] == "sim")
+            && matches!(mode, "sim" | "wire" | "secure" | "capture")
     );
     let start = Instant::now();
     let arena = Arena::load(path, None, cache)?;
     let load_us = start.elapsed().as_micros();
     let cfg = Physics::for_map(&arena.name);
-    let mut store = Sqlite::open(db)?;
     let library = catalog(path.parent().context("missing map directory")?)?;
-    carve_db::Storage::catalog(&mut store, &library)?;
-    let mut server = Server::new(arena.clone(), cfg, Box::new(store))?;
+    let store: Box<dyn Storage> = if pg {
+        carve_db::serve_postgres(
+            &std::env::var("CARVE_TEST_POSTGRES")?,
+            FileBlobStore::for_db(db),
+            &arena.name,
+            arena.identity.directory,
+            &library,
+        )?
+    } else {
+        let mut store = Sqlite::open(db)?;
+        store.catalog(&library)?;
+        Box::new(store)
+    };
+    let mut server = Server::new(arena.clone(), cfg, store)?;
+    let backend = server.host.storage().backend();
+    let surf = server.host.setup().mode == Mode::Surf;
+    let mode_modules = if surf { "surf" } else { "bhop+ssj" };
+    let modules =
+        format!("{mode_modules}+practice+zones+replays+mapvote+admin+anticheat+strafetrainer");
+    let mix = if matches!(mode, "secure" | "capture") {
+        format!("!r+{}", MIX[..MIX.len() - usize::from(surf)].join("+"))
+    } else if n > 0 {
+        "!r".into()
+    } else {
+        "idle".into()
+    };
     let ready_us = start.elapsed().as_micros();
     let (mut samples, c) = if n > 0 {
-        exercise(&mut server, n, ticks, wire)?
+        exercise(&mut server, n, ticks, mode)?
     } else {
         (vec![], Counters::default())
     };
+    let [pg_rss, pg_hwm, pg_pss] = if pg { bench_support::daemon()? } else { [0; 3] };
     let (rss, peak) = if n == 0 {
         let service = Dedicated::bind(server, "127.0.0.1:0".parse()?)?;
         let pair = memory()?;
@@ -246,10 +364,10 @@ fn main() -> Result<()> {
     let stats = arena.reads;
     ensure!(!stats.read_assets() && stats.cache_errors == 0);
     println!(
-        "map,dt_us,players,ticks,mode,cache,map_us,ready_us,rss_kib,hwm_kib,bsp_bytes,cache_bytes,hits,writes,p50_us,p95_us,p99_us,max_us,mean_us,moving_pct,air_pct,timed_pct,jumps,restarts,teleports,wire_bytes,gaps,errors,overflows"
+        "map,dt_us,players,ticks,mode,cache,map_us,ready_us,rss_kib,hwm_kib,bsp_bytes,cache_bytes,hits,writes,p50_us,p95_us,p99_us,max_us,mean_us,moving_pct,air_pct,timed_pct,jumps,restarts,teleports,wire_bytes,gaps,errors,overflows,backend,modules,command_mix,extra_commands,cin_bytes,flags,dropped_flags,pg_rss_kib,pg_sum_hwm_kib,pg_pss_kib,warm_cin_bytes,warm_rss_kib,wall_ms,vm_kib,pg_sample_peak_kib"
     );
     println!(
-        "{},{},{n},{ticks},{},{},{load_us},{ready_us},{rss},{peak},{},{},{},{},{:.3},{:.3},{:.3},{:.3},{mean:.3},{:.2},{:.2},{:.2},{},{},{},{},{},{},{}",
+        "{},{},{n},{ticks},{},{},{load_us},{ready_us},{rss},{peak},{},{},{},{},{:.3},{:.3},{:.3},{:.3},{mean:.3},{:.2},{:.2},{:.2},{},{},{},{},{},{},{},{backend},{modules},{mix},{},{},{},{},{pg_rss},{pg_hwm},{pg_pss},{},{},{},{},{}",
         arena.name,
         cfg.rate.interval().as_micros(),
         args[5],
@@ -271,7 +389,16 @@ fn main() -> Result<()> {
         c.bytes,
         c.gaps,
         c.errors,
-        c.overflows
+        c.overflows,
+        c.commands,
+        c.capture,
+        c.signals,
+        c.dropped,
+        c.warm_bytes,
+        c.warm_rss,
+        c.wall_ms,
+        c.vm_kib,
+        c.pg_peak
     );
     ensure!(
         n == 0 || percent(c.moving) > 80.,

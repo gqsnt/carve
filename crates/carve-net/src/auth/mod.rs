@@ -239,20 +239,26 @@ impl Session {
         self.nonce
     }
     pub fn seal(&mut self, bytes: &[u8]) -> Option<Packet> {
-        if bytes.len() + OVERHEAD > MAX_PACKET {
+        let mut packet = Packet::try_from(bytes).ok()?;
+        self.seal_in_place(&mut packet)?;
+        Some(packet)
+    }
+
+    /// The sender owns this datagram until transmission, so append the
+    /// counter and tag directly, without copying a second MTU buffer.
+    pub fn seal_in_place(&mut self, packet: &mut Packet) -> Option<()> {
+        if packet.remaining_capacity() < OVERHEAD {
             return None;
         }
         self.sent = self.sent.checked_add(1)?;
-        let mut packet = Packet::try_from(bytes).ok()?;
         packet
             .try_extend_from_slice(&self.sent.to_le_bytes())
             .ok()?;
         let mut h = self.write.clone();
-        h.update(&packet);
+        h.update(packet);
         packet
             .try_extend_from_slice(&h.finalize().into_bytes()[..16])
-            .ok()?;
-        Some(packet)
+            .ok()
     }
     pub fn routing(bytes: &[u8]) -> Option<u64> {
         if !(17 + OVERHEAD..=MAX_PACKET).contains(&bytes.len()) {

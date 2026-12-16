@@ -143,10 +143,10 @@ impl<const N: usize> Buffer<N> {
             mask |= u32::from(values[i] != base[i]) << i;
         }
         self.bytes(&mask.to_le_bytes()[..K.div_ceil(8)])?;
-        for (i, &v) in values.iter().enumerate() {
-            if mask & (1 << i) != 0 {
-                self.u32(v)?;
-            }
+        // Visit just the changed fields, in their original wire order.
+        while mask != 0 {
+            self.u32(values[mask.trailing_zeros() as usize])?;
+            mask &= mask - 1;
         }
         Some(())
     }
@@ -257,14 +257,13 @@ impl<'a> Reader<'a> {
         }
         let mut bytes = [0u8; 4];
         bytes[..K.div_ceil(8)].copy_from_slice(self.take(K.div_ceil(8))?);
-        let mask = u32::from_le_bytes(bytes);
+        let mut mask = u32::from_le_bytes(bytes);
         if mask.checked_shr(K as u32).unwrap_or(0) != 0 {
             return None;
         }
-        for (i, v) in values.iter_mut().enumerate() {
-            if mask & (1 << i) != 0 {
-                *v = self.u32()?;
-            }
+        while mask != 0 {
+            *values.get_mut(mask.trailing_zeros() as usize)? = self.u32()?;
+            mask &= mask - 1;
         }
         Some(values)
     }

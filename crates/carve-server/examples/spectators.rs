@@ -1,5 +1,5 @@
 //! Stress one long world record with 32 independent first-person viewers.
-mod bench_support;
+pub mod bench_support;
 use anyhow::{Context, Result, ensure};
 use bench_support::{Wire, memory};
 use carve_net::{Input, PLAYERS, TickInput};

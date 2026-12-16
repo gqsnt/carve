@@ -45,3 +45,8 @@ ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-pr
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 carve-ext-abi = {path="crates/carve-ext-abi"}
 carve-extensions = {path="crates/carve-extensions"}
+
+# The authoritative loop crosses the server, plugin, simulation and
+# codec crates every tick. Optimize those boundaries in shipped binaries.
+[profile.release]
+lto = "thin"

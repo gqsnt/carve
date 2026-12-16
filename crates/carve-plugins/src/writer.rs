@@ -8,10 +8,10 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::mpsc::{self, Receiver, SyncSender};
 
-// Enough for a stage and main in the same tick for every runner, twice.
-// Count in-flight records through delivery. The worker always has room to
-// send its last receipt, even while the server is joining it at shutdown.
-const CAPACITY: usize = 128;
+// A synchronized five-stage finish can have 192 submissions outstanding.
+// Limit the entire pipeline, including delivered but unread receipts, to
+// exactly what the worker can drain even during shutdown.
+const CAPACITY: usize = BatchPort::CAPACITY;
 
 struct Pending {
     failed: Option<Arc<str>>,

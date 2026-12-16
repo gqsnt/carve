@@ -406,8 +406,10 @@ dependencies = [
  "carve-plugins",
  "carve-sim",
  "crc32fast",
+ "ed25519-dalek",
  "rusqlite",
  "serde",
+ "sha2 0.10.9",
  "toml",
 ]
 
