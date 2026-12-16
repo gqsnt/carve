@@ -88,7 +88,7 @@ impl Storage for Live {
         actor: AccountId,
         kind: &'static str,
         tick: u32,
-        data: admin::EvidenceSlice<'_>,
+        data: incident::Clip<'_>,
     ) -> bool {
         self.worker
             .as_ref()

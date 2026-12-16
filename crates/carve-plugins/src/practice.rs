@@ -162,6 +162,7 @@ impl Plugin for PracticeCommands {
                 let (player, io) = r.practice.transfer(delta, n)?;
                 r.player = player;
                 r.io = io;
+                r.inputs.restart();
                 r.view_epoch = r.view_epoch.wrapping_add(1);
                 r.timer.practice();
                 let (i, len) = r.practice.counts();
@@ -181,6 +182,7 @@ impl Plugin for PracticeCommands {
                 r.player.base_velocity = carve_sim::Vec3::ZERO;
                 r.player.ground = None;
                 r.io = MapState::default();
+                r.inputs.restart();
                 r.timer.practice();
                 r.notice(format_args!(
                     "Noclip {} • practice",
@@ -239,6 +241,7 @@ fn transfer(s: &Services<'_>, r: &mut Runner, pose: Pose, label: &str) -> Result
     ensure!(safe(s, &player, &io), "Destination obstructed");
     r.player = player;
     r.io = io;
+    r.inputs.restart();
     r.view_epoch = r.view_epoch.wrapping_add(1);
     r.timer.practice();
     r.notice(format_args!("Practice • {label} teleport"));

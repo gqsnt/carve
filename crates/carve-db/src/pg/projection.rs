@@ -109,11 +109,7 @@ pub(super) fn load(
         let key=RecordId(r.try_get("record")?);
         let rows=splits.entry(key).or_default();
         ensure!(rows.len()<MAX_ZONES,"too many splits");
-        rows.push(Split{
-            kind:kind(&r)?,number:r.try_get::<_,i32>("number")?.try_into()?,
-            tick:r.try_get::<_,i64>("tick")?.try_into()?,elapsed_ns:r.try_get::<_,i64>("elapsed_ns")?.try_into()?,
-            speed:r.try_get::<_,Option<i64>>("speed")?.map(u32::try_from).transpose()?
-        });
+        rows.push(split(&r)?);
     }
     let mut size = 0;
     for r in tx.query("SELECT r.*,p.display_name FROM records r JOIN players p ON p.id=r.player WHERE map=$1 AND r.status<>'legacy' ORDER BY elapsed_ns,r.id",&[&map.0])?{
@@ -129,4 +125,17 @@ pub(super) fn load(
         p.add(record,marks);
     }
     Ok(p)
+}
+
+pub(crate) fn split(r: &Row) -> Result<Split> {
+    Ok(Split {
+        kind: kind(r)?,
+        number: r.try_get::<_, i32>("number")?.try_into()?,
+        tick: r.try_get::<_, i64>("tick")?.try_into()?,
+        elapsed_ns: r.try_get::<_, i64>("elapsed_ns")?.try_into()?,
+        speed: r
+            .try_get::<_, Option<i64>>("speed")?
+            .map(u32::try_from)
+            .transpose()?,
+    })
 }

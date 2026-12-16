@@ -1,4 +1,5 @@
 //! Offline verification tooling. No dependency from either game binary.
+pub mod archive;
 pub mod cook;
 pub mod demo;
 pub mod import;

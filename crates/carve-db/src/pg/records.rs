@@ -1,7 +1,7 @@
 use super::*;
 use postgres::Row;
 
-pub(super) fn read(row: &Row) -> Result<Record> {
+pub(crate) fn read(row: &Row) -> Result<Record> {
     let id = RecordId(row.try_get("id")?);
     let b = Board {
         sim_version: SimVersion::parse(row.try_get("sim_version")?)

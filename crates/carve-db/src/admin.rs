@@ -187,16 +187,9 @@ impl EvidenceSlice<'_> {
 /// A flag uses a leased buffer returned even when publication fails.
 /// Ordinary explicit reports may instead own their own bytes.
 pub struct Evidence {
+    pub(crate) context: incident::ContextData,
     pub(crate) bytes: Vec<u8>,
     pub(crate) recycle: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
-}
-impl From<Vec<u8>> for Evidence {
-    fn from(bytes: Vec<u8>) -> Self {
-        Self {
-            bytes,
-            recycle: None,
-        }
-    }
 }
 impl Drop for Evidence {
     fn drop(&mut self) {
@@ -273,15 +266,16 @@ impl Decision {
         }
         Ok(())
     }
-    pub(crate) fn evidence(&self, blobs: Option<&FileBlobStore>) -> Result<Option<Hash>> {
-        let bytes = match &self.action {
-            Action::Report { evidence, .. } | Action::Flag { evidence, .. } => &evidence.bytes,
+    pub(crate) fn evidence(
+        &self,
+        blobs: Option<&FileBlobStore>,
+    ) -> Result<Option<incident::Prepared>> {
+        let evidence = match &self.action {
+            Action::Report { evidence, .. } | Action::Flag { evidence, .. } => evidence,
             _ => return Ok(None),
         };
         let store = blobs.context("evidence requires a persistent store")?;
-        Ok(Some(
-            store.put(Kind::Inputs, &blob::pack_inputs(bytes)?)?.sha256,
-        ))
+        Ok(Some(evidence.context.prepare(&evidence.bytes, store)?))
     }
     pub(crate) fn audit(&self) -> (&'static str, String) {
         let reason = &self.reason;

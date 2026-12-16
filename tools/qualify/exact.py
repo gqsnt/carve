@@ -172,3 +172,44 @@ def controls(r):
     r.metrics.update(negative=results, groups=8)
     r.measured("negative_controls")
     r.witness.update(completeness=True, perturbation=True)
+
+
+def storage(r):
+    """Run inside a fresh pg-cluster.sh. Cross-DB checks read from new connections."""
+    schema = r.compile("db", "test", "schema", "postgres")
+    admission = r.compile("server", "test", "dedicated", "postgres")
+    archive = r.compile("server", "test", "archive", "postgres")
+    auth = r.compile("net", "lib")
+    r.compile("lab", features="postgres")
+    r.begin()
+    version = r.execute(["psql", "-XAtc", "SHOW server_version_num"]).strip()
+    need(180000 <= int(version) < 190000, "PostgreSQL 18 required")
+    r.metrics["postgres_version"] = version
+    test(r, auth, "exact_key_selection_rotation_and_issuer_scoped_revocation")
+    migrations = []
+    incidents = []
+    proofs = []
+    for backend in ("sqlite", "postgres"):
+        ignored = backend == "postgres"
+        report = test(r, schema, backend + "_conformance", ignored=ignored)
+        for v in (6, 7):
+            found = re.search(rf"schema {v}->8 rows and SHA-256 preserved \[(.*?)\]", report)
+            need(found and "incompatible Hub rejected" in report, "migration evidence")
+            migrations.append(bytes(int(x, 16) for x in found[1].split(", ")).hex())
+        report = test(r, admission, backend + "_first_connection", ignored=ignored)
+        need("denied on connection #1" in report, "prejoin check")
+        report = test(r, archive, backend + "_incident_retention", ignored=ignored)
+        incidents.extend(re.findall(r"EVD1 unranked after GC visible=3000 resets=3 checkpoints=14 state=(\w+)", report))
+        report = test(r, archive, backend + "_portable", ignored=ignored)
+        proofs.extend(re.findall(r"VFY3 byte-identical across databases local_ids=absent tampered=8/8 ns=(\d+)", report))
+        r.measured(backend)
+    test(r, archive, "legacy_versions_remain_readable")
+    need("sealed CGH1 CGH2 CGH3 CGH4" in test(r, archive, "frozen_render_tapes"), "ghost compatibility")
+    test(r, admission, "stored_local_and_lossy_udp_inputs_reproduce_subtick_finishes")
+    need(len(incidents) == 4 and len(set(incidents)) == 1, "incident state mismatch")
+    need(len(migrations) == 4 and len(set(migrations)) == 1, "migration content mismatch")
+    need(proofs == ["1731091123"] * 2, "wrong proof time")
+    r.metrics.update(incidents=incidents, migrations=migrations, portable_ns=proofs, first_join_denied=2,
+                     rejected_portable_tampers=16, legacy=["VFY1", "VFY2", "CGH1", "CGH2", "CGH3", "CGH4"])
+    r.measured("reopen", "evidence")
+    r.witness.update(completeness=True, perturbation=True)

@@ -13,6 +13,7 @@ from evidence import BASE, LEDGER, ROWS, Receipt, Invalid, clean, fetch, need, p
 
 RUNNERS = {
     "exact": (exact.exact, closures.PROFILES, "LOCAL"),
+    "storage": (exact.storage, ["sqlite", "postgres", "postgres-lab"], "LOCAL"),
     "oracle": (exact.oracle, ["lab"], "LOCAL"),
     "controls": (exact.controls, ["client", "sqlite", "lab"], "LOCAL"),
     "floors": (probes.floors, ["client", "sqlite", "lab"], "DIAGNOSTIC"),

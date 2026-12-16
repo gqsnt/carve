@@ -5,8 +5,8 @@ use anyhow::{Context, bail};
 use postgres::{Client, Config, NoTls, Transaction, fallible_iterator::FallibleIterator};
 use std::time::{Duration, Instant};
 use worker::Backend;
-mod projection;
-mod records;
+pub(super) mod projection;
+pub(super) mod records;
 
 pub(super) struct Store {
     sql: Client,
@@ -41,7 +41,7 @@ fn transaction(sql: &mut Client) -> Result<Transaction<'_>> {
     tx.execute("SELECT changed()", &[])?;
     Ok(tx)
 }
-fn hash(data: &[u8]) -> Result<Hash> {
+pub(super) fn hash(data: &[u8]) -> Result<Hash> {
     data.try_into().context("corrupt SHA-256")
 }
 pub(super) fn migrate(sql: &mut Client, blobs: Option<&FileBlobStore>) -> Result<()> {

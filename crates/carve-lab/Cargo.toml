@@ -30,4 +30,5 @@ socket2.workspace = true
 carve-server.workspace = true
 
 [features]
+postgres = ["carve-db/postgres"]
 sdk-fixtures = ["carve-sim/sdk-fixtures"]

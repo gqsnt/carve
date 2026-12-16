@@ -154,7 +154,7 @@ impl Runner {
                     if s.db().backend() != "volatile"
                         && !r
                             .inputs
-                            .slice()
+                            .incident(r.board.content)
                             .is_ok_and(|data| s.db().flag(r.id, kind, sample.tick, data))
                     {
                         m.counts.dropped = m.counts.dropped.saturating_add(1);

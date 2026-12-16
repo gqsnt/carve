@@ -7,10 +7,7 @@ use carve_net::{
     Name, SessionId, Text,
     chat::{self, Span, bit},
 };
-use std::{
-    fmt::Write,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -46,7 +43,6 @@ impl Policy {
 struct Stamp {
     serial: u32,
     tag: Span,
-    source: Option<AccountId>,
 }
 pub(super) struct Seat {
     pub(super) key: String,
@@ -58,6 +54,9 @@ pub(super) struct Seat {
     last: Option<Instant>,
     credits: u8,
     tags: [Option<Stamp>; carve_plugins::NOTICE_HISTORY],
+    // History is independent of notices, which also include timer messages.
+    context: std::collections::VecDeque<(u32, Envelope)>,
+    evicted: u64,
 }
 impl Seat {
     pub(super) fn new(key: String, level: u8, policy: Policy) -> Self {
@@ -71,6 +70,8 @@ impl Seat {
             last: None,
             credits: policy.burst,
             tags: [None; carve_plugins::NOTICE_HISTORY],
+            context: Default::default(),
+            evicted: 0,
         }
     }
     pub(crate) fn follow(&mut self, old: &mut Self) {
@@ -79,6 +80,8 @@ impl Seat {
         self.refill = old.refill;
         self.last = old.last;
         self.credits = old.credits;
+        self.context = std::mem::take(&mut old.context);
+        self.evicted = old.evicted;
     }
     fn charge(&mut self, policy: Policy, now: Instant) -> Result<()> {
         let every = Duration::from_millis(u64::from(policy.refill_ms));
@@ -138,48 +141,60 @@ impl Session {
         }
         self.runner
             .notice(format_args!("{}{}{}", msg.name, chat::SEPARATOR, msg.body));
-        self.tag_notice(msg.tag, Some(msg.account));
+        self.tag_notice(msg.tag);
+        if self.chat.context.len() == 32 {
+            self.chat.context.pop_front();
+            self.chat.evicted = self.chat.evicted.saturating_add(1);
+        }
+        self.chat
+            .context
+            .push_back((self.runner.notice.serial, *msg));
     }
-    fn tag_notice(&mut self, tag: Span, source: Option<AccountId>) {
+    fn tag_notice(&mut self, tag: Span) {
         let serial = self.runner.notice.serial;
-        self.chat.tags[serial as usize % carve_plugins::NOTICE_HISTORY] = Some(Stamp {
-            serial,
-            tag,
-            source,
-        });
+        self.chat.tags[serial as usize % carve_plugins::NOTICE_HISTORY] =
+            Some(Stamp { serial, tag });
     }
     pub(crate) fn channel_notice(&mut self, channel: u8, text: &str) {
         if self.chat.sub_mask & bit(channel) != 0 {
             self.runner.notice(format_args!("{text}"));
-            self.tag_notice(
-                Span {
-                    channel,
-                    ..Default::default()
-                },
-                None,
-            );
+            self.tag_notice(Span {
+                channel,
+                ..Default::default()
+            });
         }
     }
     pub(super) fn report_context(&self, target: AccountId) -> String {
-        // Only lines that actually reached the reporter. Never read a
-        // subject's private inbox or somebody else's direct messages.
-        let mut out = String::new();
-        for n in self.runner.notices() {
-            let Some(stamp) = self.chat.stamp(n.serial) else {
-                continue;
-            };
-            if stamp.source != Some(target) {
+        // A server-side delivery log, not a claim about a client's display.
+        // Include only this recipient's authorized messages from the subject.
+        let mut lines = Vec::new();
+        let mut total = 0;
+        let mut omitted = 0;
+        for (serial, n) in self
+            .chat
+            .context
+            .iter()
+            .rev()
+            .filter(|(_, n)| n.account == target)
+        {
+            let line = format!(
+                "{serial}\t{}\t{}\t{}\t{}\n",
+                n.tag.channel, n.tag.author, n.name, n.body
+            );
+            if total + line.len() > 8000 || omitted != 0 {
+                omitted += 1;
                 continue;
             }
-            let tag = stamp.tag;
-            let Some((name, body)) = tag.parts(&n.text) else {
-                continue;
-            };
-            let _ = writeln!(
-                out,
-                "{}\t{}\t{}\t{}\t{}",
-                stamp.serial, tag.channel, tag.author, name, body
-            );
+            total += line.len();
+            lines.push(line);
+        }
+        let mut out = format!(
+            "CTX1 source=authorized scope=recipient window=32 evicted={} byte_omitted={omitted} included={}\n",
+            self.chat.evicted,
+            lines.len()
+        );
+        for line in lines.into_iter().rev() {
+            out.push_str(&line);
         }
         out
     }
@@ -253,6 +268,7 @@ impl Intent {
         }
     }
 }
+#[derive(Clone, Copy)]
 pub(super) struct Envelope {
     tag: Span,
     account: AccountId,

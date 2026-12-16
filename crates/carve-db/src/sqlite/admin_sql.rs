@@ -73,16 +73,18 @@ pub(super) fn apply(db: &mut Sqlite, d: Decision) -> Result<()> {
             chat_context,
             ..
         } => {
-            tx.execute(
-                "INSERT INTO reports(reporter,account_id,reason,cin_sha256,chat_context) VALUES(?,?,?,?,?)",
-                params![d.actor.0, target.0, d.reason, evidence,chat_context],
-            )?;
+            let ev = evidence.as_ref().context("missing report")?;
+            tx.execute("INSERT INTO reports(reporter,account_id,reason,cin_sha256,chat_context) VALUES(?,?,?,?,?)",
+                params![d.actor.0,target.0,d.reason,ev.cin,chat_context])?;
+            authority::Tx::Sqlite(&tx).pin(ev, Some(tx.last_insert_rowid()), None)?;
         }
         Action::Flag { tick, kind, .. } => {
+            let ev = evidence.as_ref().context("missing flag")?;
             tx.execute(
                 "INSERT INTO anticheat_flags(account_id,kind,tick,cin_sha256) VALUES(?,?,?,?)",
-                params![d.actor.0, kind, tick, evidence],
+                params![d.actor.0, kind, tick, ev.cin],
             )?;
+            authority::Tx::Sqlite(&tx).pin(ev, None, Some(tx.last_insert_rowid()))?;
         }
         Action::Tier { map, tier } => {
             tx.execute("INSERT INTO map_tiers VALUES(?,?,?) ON CONFLICT(map) DO UPDATE SET tier=excluded.tier,provenance=excluded.provenance",params![map.0,tier.tier,tier.provenance])?;

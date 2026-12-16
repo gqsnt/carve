@@ -752,10 +752,12 @@ fn golden_cin_wr_regression() -> Result<()> {
             data.len()
         );
         assert_eq!(verified.run, run);
-        assert_eq!(
-            carve_db::blob::unpack_inputs(&data)?,
-            carve_db::blob::unpack_inputs(&frozen)?
-        );
+        // Every lossless byte is frozen. Only the mandatory magic change
+        // distinguishes new database-local captures from archival VFY2.
+        let mut expected = carve_db::blob::unpack_inputs(&frozen)?;
+        assert_eq!(&expected[..4], b"VFY2");
+        expected[..4].copy_from_slice(b"LCL1");
+        assert_eq!(carve_db::blob::unpack_inputs(&data)?, expected);
         db.invalidate(best.id, run.player, "golden retention test")?;
         assert_eq!(db.gc(true)?, (0, 0));
         let raw = db.stored_revision(board.content)?;

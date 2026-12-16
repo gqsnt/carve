@@ -78,11 +78,12 @@ impl Pool {
             capacity,
         }
     }
-    fn lease(&self, len: usize) -> Option<admin::Evidence> {
+    fn lease(&self, len: usize, ctx: &incident::ContextData) -> Option<admin::Evidence> {
         if len > self.capacity {
             return None;
         }
         Some(admin::Evidence {
+            context: ctx.clone(),
             bytes: self.available.try_recv().ok()?,
             recycle: Some(self.recycle.clone()),
         })
@@ -101,16 +102,16 @@ impl Client {
         actor: AccountId,
         kind: &'static str,
         tick: u32,
-        data: admin::EvidenceSlice<'_>,
+        data: incident::Clip<'_>,
     ) -> bool {
         let Some(mut evidence) = self
             .buffers
             .iter()
-            .find_map(|pool| pool.lease(data.stream.len() + 12))
+            .find_map(|pool| pool.lease(data.data.stream.len() + 12, &data.context))
         else {
             return false;
         };
-        data.write(&mut evidence.bytes);
+        data.data.write(&mut evidence.bytes);
         let work = Work::Moderate(Decision {
             actor,
             reason: String::new(),

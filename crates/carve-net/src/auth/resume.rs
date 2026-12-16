@@ -19,12 +19,24 @@ impl ServerKey {
     pub fn generate() -> Result<Self> {
         Ok(Self(Arc::new(SigningKey::from_bytes(&random()?))))
     }
+    pub fn load(path: &Path) -> Result<Self> {
+        let b = credential::read(path)?;
+        Ok(Self(Arc::new(SigningKey::from_bytes(
+            b.as_slice().try_into().context("invalid Hub key length")?,
+        ))))
+    }
+    /// Sign a domain-separated digest, never an arbitrary network message.
+    pub fn sign_proof(&self, body: &[u8]) -> [u8; 64] {
+        self.0.sign(&proof_digest(body)).to_bytes()
+    }
+    pub fn verify_proof(trusted: Hash, body: &[u8], signature: &[u8; 64]) -> Result<()> {
+        VerifyingKey::from_bytes(&trusted)?
+            .verify_strict(&proof_digest(body), &Signature::from_bytes(signature))
+            .context("invalid ranked proof signature")
+    }
     pub fn open_or_create(path: &Path) -> Result<Self> {
         if path.try_exists()? {
-            let b = credential::read(path)?;
-            return Ok(Self(Arc::new(SigningKey::from_bytes(
-                b.as_slice().try_into().context("invalid Hub key length")?,
-            ))));
+            return Self::load(path);
         }
         let k = Self::generate()?;
         credential::write(path, &k.0.to_bytes())?;
@@ -201,6 +213,15 @@ impl Initiator {
         Ok((info, session, join, next))
     }
 }
+fn proof_digest(body: &[u8]) -> Hash {
+    use sha2::Digest;
+    Sha256::new()
+        .chain_update(b"carve/portable/VFY3\0")
+        .chain_update(body)
+        .finalize()
+        .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

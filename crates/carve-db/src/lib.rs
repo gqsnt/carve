@@ -1,9 +1,11 @@
 //! Typed persistence for time trials. Only the storage implementation knows SQL.
 //! Nothing here runs from the per-command movement path.
 pub mod admin;
+pub mod archive;
 pub mod authority;
 pub use authority::{Admission, Lookup, Principal};
 pub mod hub;
+pub mod incident;
 pub use admin::{Access, Action, Decision};
 pub mod blob;
 mod projection;
@@ -194,7 +196,7 @@ pub trait Storage: BatchWriter {
         _actor: AccountId,
         _kind: &'static str,
         _tick: u32,
-        _data: admin::EvidenceSlice<'_>,
+        _data: incident::Clip<'_>,
     ) -> bool {
         false
     }

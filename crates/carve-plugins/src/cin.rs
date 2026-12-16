@@ -91,6 +91,8 @@ fn digest(p: &Player, io: &MapState) -> Result<Hash> {
 }
 
 pub(crate) struct Stream {
+    history: carve_db::incident::History,
+    cfg: Physics,
     bytes: Vec<u8>,
     last: [u32; 6],
     recent: VecDeque<(u64, usize)>,
@@ -103,6 +105,8 @@ pub(crate) struct Stream {
 impl Stream {
     pub fn new(cfg: Physics) -> Self {
         Self {
+            history: Default::default(),
+            cfg,
             bytes: Vec::with_capacity(LIMIT),
             last: [0; 6],
             recent: VecDeque::with_capacity(MAX_RECENT),
@@ -112,6 +116,16 @@ impl Stream {
             count: 0,
             truncated: false,
         }
+    }
+    pub(super) fn select(&mut self, course: &Arc<CourseRules>) {
+        self.history.select(self.tick + 1, course);
+    }
+    pub(super) fn incident(
+        &self,
+        content: ContentIdentity,
+    ) -> Result<carve_db::incident::Clip<'_>> {
+        let &(tick, _) = self.recent.front().context("no commands yet")?;
+        Ok(self.history.clip(self.slice()?, tick, content, self.cfg))
     }
     pub fn restart(&mut self) {
         self.segment = self.bytes.len();
@@ -173,6 +187,7 @@ impl Stream {
     /// Prefix commands let an investigator start at a valid checkpoint.
     /// The evidence range itself excludes the prefix and is exactly 30 s
     /// (or all commands since joining a shorter session).
+    #[cfg(test)]
     pub fn evidence(&self) -> Result<Vec<u8>> {
         Ok(self.slice()?.to_vec())
     }
@@ -205,7 +220,9 @@ impl Stream {
             m.sim_version == m.physics.sim_version() && run.board.sim_version == m.sim_version,
             "wrong simulation version"
         );
-        out.extend_from_slice(b"VFY2");
+        // Private local capture. Public proofs are issued separately after
+        // replaying this body and checking the durable eligibility state.
+        out.extend_from_slice(b"LCL1");
         out.extend_from_slice(&SIM_VERSION.to_le_bytes());
         let tag = m.sim_version.name().as_bytes();
         out.push(tag.len() as u8);
@@ -362,10 +379,15 @@ pub fn verify_pair(map: &Map, cooked: &Map, bytes: &[u8]) -> Result<Verification
     );
     replay(map, Some(cooked), bytes)
 }
+mod portable;
+pub use portable::{Portable, export_proof, verify_proof};
+mod incident;
+pub use incident::{Incident, inspect_incident};
 mod timeline;
 pub(super) use timeline::{Cursor, Table};
 
 struct Header<'a> {
+    local_ids: usize,
     encoded: &'a [u8],
     manifest: VerificationManifest,
     course: Course,
@@ -377,10 +399,16 @@ struct Header<'a> {
 fn header<'a>(map: &Map, r: &mut Reader<'a>) -> Result<Header<'a>> {
     let format = r.bytes(4)?;
     ensure!(
-        (format == b"VFY1" || format == b"VFY2") && r.u16()? == SIM_VERSION,
-        "unsupported verifier version"
+        matches!(format, b"VFY1" | b"VFY2" | b"LCL1"),
+        "expected a local or archival capture, use verify-proof for portable files"
     );
-    let version = if format == b"VFY2" {
+    body(map, r, format != b"VFY1", false)
+}
+
+fn body<'a>(map: &Map, r: &mut Reader<'a>, versioned: bool, portable: bool) -> Result<Header<'a>> {
+    let start = r.0.len();
+    ensure!(r.u16()? == SIM_VERSION, "unsupported verifier version");
+    let version = if versioned {
         let n = usize::from(r.u8()?);
         Some(
             SimVersion::parse(std::str::from_utf8(r.bytes(n)?)?)
@@ -420,9 +448,10 @@ fn header<'a>(map: &Map, r: &mut Reader<'a>) -> Result<Header<'a>> {
     let entry_stage = r.u16()?;
     let stage = r.u16()?;
     let style = *Style::ALL.get(r.u8()? as usize).context("bad style")?;
+    let local_ids = start - r.0.len();
     let board = Board {
         sim_version,
-        map: MapId(r.u64()? as i64),
+        map: MapId(if portable { 0 } else { r.u64()? as i64 }),
         content,
         rules,
         track: course_rules.track,
@@ -431,7 +460,7 @@ fn header<'a>(map: &Map, r: &mut Reader<'a>) -> Result<Header<'a>> {
     };
     let run = Run {
         board,
-        player: AccountId(r.u64()? as i64),
+        player: AccountId(if portable { 0 } else { r.u64()? as i64 }),
         rate: physics.rate,
         ticks: r.u32()?,
         elapsed_ns: r.u64()?,
@@ -487,6 +516,7 @@ fn header<'a>(map: &Map, r: &mut Reader<'a>) -> Result<Header<'a>> {
         "rules fingerprint mismatch"
     );
     Ok(Header {
+        local_ids,
         encoded,
         manifest,
         course,
@@ -498,8 +528,16 @@ fn header<'a>(map: &Map, r: &mut Reader<'a>) -> Result<Header<'a>> {
 
 fn replay(map: &Map, paired: Option<&Map>, bytes: &[u8]) -> Result<Verification> {
     let raw = carve_db::blob::unpack_inputs(bytes)?;
-    let mut reader = Reader(&raw);
-    let r = &mut reader;
+    let mut r = Reader(&raw);
+    let fields = header(map, &mut r)?;
+    replay_stream(map, paired, &mut r, fields)
+}
+fn replay_stream(
+    map: &Map,
+    paired: Option<&Map>,
+    r: &mut Reader<'_>,
+    fields: Header<'_>,
+) -> Result<Verification> {
     let Header {
         encoded,
         manifest,
@@ -507,7 +545,8 @@ fn replay(map: &Map, paired: Option<&Map>, bytes: &[u8]) -> Result<Verification>
         run,
         splits,
         applied,
-    } = header(map, r)?;
+        ..
+    } = fields;
     let VerificationManifest {
         course_sha256,
         physics,

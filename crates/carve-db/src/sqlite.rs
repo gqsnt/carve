@@ -873,7 +873,7 @@ impl Sqlite {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut keep = std::collections::HashSet::new();
         {
-            let mut query=tx.prepare("SELECT cgh_sha256,cin_sha256 FROM runs UNION ALL SELECT NULL,cin_sha256 FROM reports UNION ALL SELECT NULL,cin_sha256 FROM anticheat_flags")?;
+            let mut query = tx.prepare(archive::PAYLOADS)?;
             let mut rows = query.query([])?;
             while let Some(row) = rows.next()? {
                 for (n, kind) in [Kind::Ghost, Kind::Inputs].into_iter().enumerate() {
@@ -885,7 +885,7 @@ impl Sqlite {
         }
         {
             // Invalidated attempts remain reproducible while their proof exists.
-            let mut query=tx.prepare("SELECT DISTINCT revision_sha256 FROM sim_revisions JOIN runs USING(map_sha256,supplement_sha256) WHERE cin_sha256 IS NOT NULL")?;
+            let mut query = tx.prepare(archive::REVISIONS)?;
             for sha256 in query.query_map([], |row| row.get::<_, Hash>(0))? {
                 keep.insert(Blob {
                     kind: Kind::Simulation,
@@ -893,7 +893,7 @@ impl Sqlite {
                 });
             }
             if delete {
-                tx.execute("DELETE FROM sim_revisions AS s WHERE NOT EXISTS (SELECT 1 FROM runs r WHERE r.map_sha256=s.map_sha256 AND r.supplement_sha256=s.supplement_sha256 AND r.cin_sha256 IS NOT NULL)",[])?;
+                tx.execute(archive::PRUNE, [])?;
             }
         }
         let result = store.gc(&keep, delete)?;

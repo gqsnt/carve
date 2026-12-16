@@ -20,6 +20,7 @@ PROFILES = {
     "sqlite+webhooks": ("server", ["--features", "webhooks"]),
     "postgres+webhooks": ("server", ["--features", "postgres,webhooks"]),
     "lab": ("lab", []),
+    "postgres-lab": ("lab", ["--features", "postgres"]),
     "abi": ("ext-abi", []),
     "extensions": ("extensions", []),
 }

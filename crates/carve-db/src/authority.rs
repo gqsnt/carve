@@ -189,6 +189,32 @@ impl Tx<'_, '_> {
         }
         Ok(())
     }
+    pub(crate) fn pin(
+        &mut self,
+        data: &incident::Prepared,
+        report: Option<i64>,
+        flag: Option<i64>,
+    ) -> Result<()> {
+        let c = data.pin.content;
+        exec!(
+            self,
+            "INSERT INTO sim_revisions VALUES($1,$2,$3) ON CONFLICT(map_sha256,supplement_sha256) DO UPDATE SET revision_sha256=excluded.revision_sha256",
+            c.map_sha256.as_slice(),
+            c.supplement_sha256.as_slice(),
+            data.revision.as_slice()
+        );
+        exec!(
+            self,
+            "INSERT INTO incident_pins(report,flag,map_sha256,supplement_sha256,rules_sha256,sim_version) VALUES($1,$2,$3,$4,$5,$6)",
+            report,
+            flag,
+            c.map_sha256.as_slice(),
+            c.supplement_sha256.as_slice(),
+            data.pin.rules.as_slice(),
+            data.pin.version.name()
+        );
+        Ok(())
+    }
     pub(crate) fn decision(&mut self, d: &Decision) -> Result<()> {
         let (action, body) = d.audit();
         let target = match d.action {

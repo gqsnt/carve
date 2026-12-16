@@ -323,6 +323,7 @@ name = "carve-db"
 version = "0.4.0"
 dependencies = [
  "anyhow",
+ "carve-bsp",
  "carve-sim",
  "postgres",
  "rusqlite",
@@ -399,6 +400,7 @@ dependencies = [
  "carve-db",
  "carve-ext-abi",
  "carve-extensions",
+ "carve-net",
  "carve-sim",
  "crc32fast",
  "libm",

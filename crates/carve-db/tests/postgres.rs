@@ -159,6 +159,34 @@ fn durable_ties_ghosts_zones_and_rollback() -> Result<()> {
             .is_err()
     );
     assert!(sql.execute("DELETE FROM carve.runs", &[]).is_err());
+    use carve_sim::game::{CourseRules, Map, Pose};
+    let mut hull = carve_bsp::collision::CollisionBuilder::default();
+    let bounds = Bounds::new(Vec3::splat(-200.), Vec3::new(200., 200., 0.));
+    hull.cuboid(bounds, carve_bsp::collision::SOLID, 0)?;
+    let mock = Map::compile(carve_bsp::collision::Level {
+        entities: carve_bsp::Entities::parse(br#"{ "classname" "worldspawn" }"#.to_vec())?,
+        collision: hull.finish(),
+        models: vec![carve_bsp::Model {
+            bounds,
+            entity: Some(0),
+            origin: Vec3::ZERO,
+            rotation: carve_bsp::Mat3::IDENTITY,
+            head: 0,
+            faces: 0..0,
+        }],
+    })?;
+    a.mount(mock.revision(123, 0))?;
+    let mut history = incident::History::default();
+    history.select(
+        1,
+        &std::sync::Arc::new(CourseRules::compile(
+            &mock,
+            0,
+            Pose::default(),
+            false,
+            vec![],
+        )?),
+    );
     let chat = "1\t1\t12\tAnna\tGood run!\n";
     a.moderate(Decision {
         actor: bob,
@@ -166,13 +194,18 @@ fn durable_ties_ghosts_zones_and_rollback() -> Result<()> {
         action: Action::Report {
             target: anna,
             chat_context: chat.into(),
-            evidence: admin::EvidenceSlice {
-                prefix: 0,
-                visible: 1,
-                stream: &[0],
-            }
-            .to_vec()
-            .into(),
+            evidence: history
+                .clip(
+                    admin::EvidenceSlice {
+                        prefix: 0,
+                        visible: 1,
+                        stream: &[0],
+                    },
+                    1,
+                    mock.collision.content,
+                    carve_sim::Physics::BHOP,
+                )
+                .capture(),
         },
     })?;
     wait(&mut *a, |_| {

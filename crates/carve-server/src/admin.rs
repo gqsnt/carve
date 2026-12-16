@@ -198,7 +198,7 @@ impl Server {
                     Action::Report {
                         target,
                         chat_context: self.session(id).context("reporter")?.report_context(target),
-                        evidence: evidence.into(),
+                        evidence,
                     },
                     args,
                 )

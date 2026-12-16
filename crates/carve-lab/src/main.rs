@@ -138,18 +138,10 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
-    if command == "gc-blobs" {
-        let db = args.next().context("gc-blobs <db.sqlite> [--delete]")?;
-        ensure!(Path::new(&db).is_file(), "database not found");
-        let flag = args.next();
-        ensure!(
-            flag.as_ref().is_none_or(|v| v == "--delete") && args.next().is_none(),
-            "unexpected option"
-        );
-        let delete = flag.is_some();
-        let (count, bytes) = carve_db::Sqlite::open(db)?.gc(delete)?;
-        println!("orphans={count} bytes={bytes} deleted={delete}");
-        return Ok(());
+    if let Some(action @ ("inspect-incident" | "export-proof" | "verify-proof" | "gc-blobs")) =
+        command.to_str()
+    {
+        return carve_lab::archive::run(action, args);
     }
     if command == "import-zones-bulk" {
         let maps = args
