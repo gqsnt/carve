@@ -94,6 +94,13 @@ pub enum Operation {
     Review(RecordId, Eligibility),
 }
 
+// Shared by the administrative path and the per-connection finish plan.
+#[cfg(feature = "postgres")]
+pub(super) const PG_PUBLISH: &str = "SELECT publish_change($1,$2)";
+pub(super) const REVISION: &str = "INSERT INTO sim_revisions VALUES($1,$2,$3)
+    ON CONFLICT(map_sha256,supplement_sha256) DO UPDATE SET revision_sha256=excluded.revision_sha256
+    WHERE sim_revisions.revision_sha256<>excluded.revision_sha256";
+
 // The same statements and transition order apply to both drivers.
 // Numbered parameters occur in ascending order for SQLite's binding rules.
 pub(crate) enum Tx<'a, 'b> {
@@ -128,7 +135,7 @@ impl Tx<'_, '_> {
             }
             #[cfg(feature = "postgres")]
             Self::Pg(c) => {
-                c.execute("SELECT publish_change($1,$2)", &[&scope, &id])?;
+                c.execute(PG_PUBLISH, &[&scope, &id])?;
             }
         }
         Ok(())
@@ -204,7 +211,7 @@ impl Tx<'_, '_> {
     pub(crate) fn revision(&mut self, c: ContentIdentity, digest: Hash) -> Result<()> {
         exec!(
             self,
-            "INSERT INTO sim_revisions VALUES($1,$2,$3) ON CONFLICT(map_sha256,supplement_sha256) DO UPDATE SET revision_sha256=excluded.revision_sha256 WHERE sim_revisions.revision_sha256<>excluded.revision_sha256",
+            REVISION,
             c.map_sha256.as_slice(),
             c.supplement_sha256.as_slice(),
             digest.as_slice()

@@ -109,7 +109,7 @@ impl Store {
                 outcomes.push(result);
             }
             for map in changed {
-                authority::Tx::Pg(&mut tx).publish(publication::SCORES, map.0)?;
+                tx.execute(&self.plan.publish, &[&publication::SCORES, &map.0])?;
             }
             #[cfg(feature = "test-support")]
             let prepared = start.elapsed().as_nanos() as u64;

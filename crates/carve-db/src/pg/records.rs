@@ -46,6 +46,8 @@ pub(crate) fn read(row: &Row) -> Result<Record> {
 // The advisory preflight is always repeated against committed standings.
 pub(super) struct Plan {
     pub lock: postgres::Statement,
+    pub publish: postgres::Statement,
+    revision: postgres::Statement,
     hint: postgres::Statement,
     standings: postgres::Statement,
     append: postgres::Statement,
@@ -55,6 +57,8 @@ impl Plan {
     pub fn new(db: &mut Client) -> Result<Self> {
         Ok(Self {
             lock: db.prepare("SELECT pg_current_xact_id()::text FROM meta FOR UPDATE")?,
+            publish: db.prepare(authority::PG_PUBLISH)?,
+            revision: db.prepare(authority::REVISION)?,
             hint: db.prepare(blob::PREFLIGHT)?,
             standings: db.prepare("WITH board AS NOT MATERIALIZED (
                   SELECT * FROM records WHERE map=$1 AND map_sha256=$2 AND supplement_sha256=$3
@@ -131,7 +135,14 @@ impl Plan {
             cgh, cin, revision, ..
         } = media.select(improved, || Ok(top))?;
         if let Some(hash) = revision {
-            authority::Tx::Pg(tx).revision(b.content, hash)?;
+            tx.execute(
+                &self.revision,
+                &[
+                    &b.content.map_sha256.as_slice(),
+                    &b.content.supplement_sha256.as_slice(),
+                    &hash.as_slice(),
+                ],
+            )?;
         }
         let retire = old.as_ref().filter(|_| improved).map(|p| p.id.0);
         let id = RecordId(
