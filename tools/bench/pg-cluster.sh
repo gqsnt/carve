@@ -17,9 +17,15 @@ if [[ ${1:-} == --million-rows ]]; then
 shared_buffers = 1GB
 max_wal_size = 4GB
 wal_buffers = 32MB
+# Avoid a second write of each WAL segment while seeding the SSD.
+# All WAL data must still reach durable storage before commit returns.
+wal_init_zero = off
+wal_sync_method = fdatasync
 wal_compression = lz4
 track_wal_io_timing = on
 track_io_timing = on
+log_autovacuum_min_duration = 0
+log_checkpoints = on
 PG
 fi
 function stop_carve_test_postgres() {

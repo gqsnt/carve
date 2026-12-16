@@ -51,7 +51,8 @@ def fields(line):
 
 def database_settings():
     settings = ("server_version", "shared_buffers", "max_wal_size", "wal_buffers", "wal_compression",
-                "wal_sync_method", "track_io_timing", "track_wal_io_timing",
+                "wal_init_zero", "wal_sync_method", "track_io_timing", "track_wal_io_timing",
+                "log_autovacuum_min_duration", "log_checkpoints",
                 "fsync", "synchronous_commit", "full_page_writes")
     values = pg("".join(f"SHOW {key};" for key in settings)).splitlines()
     need(len(values) == len(settings) and values[-3:] == ["on"] * 3, "missing durable PostgreSQL settings")

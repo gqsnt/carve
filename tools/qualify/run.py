@@ -80,6 +80,9 @@ def measurements(reports):
                     f"PostgreSQL {v['pg_durable']:,}. Worst PostgreSQL lock upper p99 "
                     f"{v['pg_max']['hold_ns']/1e6:.6f} ms. Outage {d['pg_down_ns']/1e9:.3f} s, "
                     f"{d['durable']:,}/{d['admitted']:,} durable, recovery {d['recovery_ns']/1e9:.3f} s."]
+            if "pg_peak_sampled_pss" in v:
+                out += ["", f"Peak sampled PSS · PostgreSQL processes {v['pg_peak_sampled_pss']:,} B, "
+                        f"two-Hub harness {v['harness_peak_sampled_pss']:,} B. These are separate maxima."]
     out += ["", "## T2 post-warmup samples", "",
             "| Cell | Simulated hours | Resource | Low B | Peak B | Final B | Slope B/h | 2× noise B/h |",
             "|---|---:|---|---:|---:|---:|---:|---:|"]
