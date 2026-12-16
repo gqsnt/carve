@@ -121,6 +121,18 @@ macro_rules! id {
 }
 
 impl Tx<'_, '_> {
+    pub(crate) fn publish(&mut self, scope: i32, id: i64) -> Result<()> {
+        match self {
+            Self::Sqlite(c) => {
+                c.execute(publication::MARK, rusqlite::params![scope, id])?;
+            }
+            #[cfg(feature = "postgres")]
+            Self::Pg(c) => {
+                c.execute("SELECT publish_change($1,$2)", &[&scope, &id])?;
+            }
+        }
+        Ok(())
+    }
     fn lookup(&mut self, p: &Principal) -> Result<Option<AccountId>> {
         p.validate()?;
         Ok(id!(
@@ -348,6 +360,8 @@ impl Tx<'_, '_> {
         exec!(self,"INSERT INTO personal_bests(id)
           SELECT r.id FROM runs r JOIN runs changed USING(map,map_sha256,supplement_sha256,rules_sha256,sim_version,track,stage,style,player)
           WHERE changed.id=$1 AND r.status IN ('active','restored','legacy') ORDER BY r.elapsed_ns,r.id LIMIT 1",id.0);
+        let map = id!(self, "SELECT map FROM runs WHERE id=$1", id.0).context("unknown record")?;
+        self.publish(publication::RESET, map)?;
         let label = if state == Eligibility::Invalidated {
             "invalidate"
         } else {
@@ -393,7 +407,7 @@ impl Tx<'_, '_> {
             "UPDATE players SET display_name='[erased]' WHERE id=$1",
             id
         );
-        Ok(())
+        self.publish(publication::RENAME, id)
     }
     fn apply(&mut self, op: Operation) -> Result<Option<AccountId>> {
         let console = AccountId(0);
@@ -480,7 +494,7 @@ pub fn manage(source: hub::Source, op: Operation) -> Result<Option<AccountId>> {
             pg::migrate(&mut sql, None)?;
             let mut tx = sql.transaction()?;
             if matches!(op, Operation::Review(..)) {
-                tx.execute("SELECT changed()", &[])?;
+                tx.execute("SELECT epoch FROM meta FOR UPDATE", &[])?;
             }
             let id = Tx::Pg(&mut tx).apply(op)?;
             tx.commit()?;

@@ -73,6 +73,9 @@ pub(super) fn apply(db: &mut Sqlite, d: Decision) -> Result<()> {
         }
         Action::Edit { map, zones } => write_zones(&tx, *map, zones)?,
     }
+    if let Action::Edit { map, .. } | Action::Tier { map, .. } = d.action {
+        authority::Tx::Sqlite(&tx).publish(publication::RULES, map.0)?;
+    }
     authority::Tx::Sqlite(&tx).decision(&d)?;
     tx.commit()?;
     Ok(())

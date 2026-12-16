@@ -5,7 +5,6 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, limits::
 use std::{path::Path, time::Duration};
 
 pub struct Sqlite {
-    policy_cursor: Option<i64>,
     pub(super) db: Connection,
     blobs: Option<FileBlobStore>,
 }
@@ -123,6 +122,7 @@ impl Sqlite {
                 );
             }
             hub::check_sqlite(&tx)?;
+            publication::install(&tx)?;
             tx.commit()?;
         }
         db.execute_batch("PRAGMA foreign_keys=ON")?;
@@ -135,26 +135,11 @@ impl Sqlite {
             db.execute_batch("PRAGMA synchronous=FULL;")?;
         }
         Ok(Self {
-            policy_cursor: None,
             db,
             blobs: path.as_deref().map(FileBlobStore::for_db),
         })
     }
 
-    /// Each Hub map has an independent projection. Its storage worker
-    /// advances this cursor for trusted moderation commits in other worlds.
-    pub fn share_policy(&mut self) -> Result<()> {
-        self.db.busy_timeout(Duration::from_secs(5))?;
-        self.policy_cursor = Some(self.audit_id()?);
-        Ok(())
-    }
-    fn audit_id(&self) -> Result<i64> {
-        Ok(self
-            .db
-            .query_row("SELECT COALESCE(max(id),0) FROM audit_log", [], |row| {
-                row.get(0)
-            })?)
-    }
     pub fn journal_mode(&self) -> Result<String> {
         Ok(self.db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?)
     }
@@ -318,6 +303,7 @@ fn insert(
         tx.execute("DELETE FROM personal_bests WHERE id=?", [record.id.0])?;
     }
     tx.execute("INSERT INTO personal_bests VALUES(?)", [id])?;
+    authority::Tx::Sqlite(tx).publish(publication::SCORES, b.map.0)?;
     Ok(outcome)
 }
 
@@ -424,7 +410,9 @@ impl Storage for Sqlite {
             )?,
             "account erased"
         );
-        tx.execute("INSERT INTO players(id,display_name) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name WHERE display_name<>excluded.display_name",params![id.0,name])?;
+        if tx.execute("INSERT INTO players(id,display_name) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name WHERE display_name<>excluded.display_name",params![id.0,name])?>0 && current.is_some() {
+            authority::Tx::Sqlite(&tx).publish(publication::RENAME,id.0)?;
+        }
         if current.is_none() {
             tx.execute(
                 "INSERT INTO identities VALUES('@device',?,?,?)",
@@ -456,7 +444,12 @@ impl Storage for Sqlite {
     }
     fn set_tier(&mut self, map: MapId, tier: MapTier) -> Result<()> {
         tier.validate()?;
-        self.db.execute("INSERT INTO map_tiers(map,tier,provenance) VALUES(?,?,?) ON CONFLICT(map) DO UPDATE SET tier=excluded.tier,provenance=excluded.provenance",params![map.0,tier.tier,tier.provenance])?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("INSERT INTO map_tiers(map,tier,provenance) VALUES(?,?,?) ON CONFLICT(map) DO UPDATE SET tier=excluded.tier,provenance=excluded.provenance",params![map.0,tier.tier,tier.provenance])?;
+        authority::Tx::Sqlite(&tx).publish(publication::RULES, map.0)?;
+        tx.commit()?;
         Ok(())
     }
     fn invalidate(&mut self, id: RecordId, actor: AccountId, reason: &str) -> Result<()> {
@@ -487,8 +480,10 @@ impl Storage for Sqlite {
             params![name, revision],
             |r| r.get(0),
         )?);
-        tx.execute("INSERT INTO catalog(name,current_id) VALUES (?1,?2)
-            ON CONFLICT(name) DO UPDATE SET current_id=excluded.current_id WHERE current_id IS NOT excluded.current_id",params![name,id.0])?;
+        if tx.execute("INSERT INTO catalog(name,current_id) VALUES (?1,?2)
+            ON CONFLICT(name) DO UPDATE SET current_id=excluded.current_id WHERE current_id IS NOT excluded.current_id",params![name,id.0])?>0{
+            authority::Tx::Sqlite(&tx).publish(publication::CATALOG,0)?;
+        }
         tx.commit()?;
         Ok(id)
     }
@@ -586,20 +581,29 @@ impl Storage for Sqlite {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         write_zones(&tx, map, zones)?;
+        authority::Tx::Sqlite(&tx).publish(publication::RULES, map.0)?;
         tx.commit()?;
         Ok(())
     }
 
-    fn shared_policy(&self) -> bool {
-        self.policy_cursor.is_some()
+    fn unmount(&mut self, c: ContentIdentity) {
+        if let Some(b) = &mut self.blobs {
+            b.unmount(c);
+        }
     }
-    fn policy_changed(&mut self) -> Result<bool> {
-        let Some(last) = self.policy_cursor else {
-            return Ok(false);
-        };
-        let next = self.audit_id()?;
-        self.policy_cursor = Some(next);
-        Ok(next != last)
+    fn cursor(&self) -> Result<i64> {
+        Ok(self
+            .db
+            .query_row("SELECT COALESCE(max(epoch),0) FROM publication", [], |r| {
+                r.get(0)
+            })?)
+    }
+    fn changes(&mut self, after: i64) -> Result<Vec<(i32, i64, i64)>> {
+        let mut q = self.db.prepare_cached(publication::CHANGES)?;
+        Ok(
+            q.query_map([after], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?,
+        )
     }
     fn backend(&self) -> &'static str {
         if self.blobs.is_some() {
@@ -608,87 +612,107 @@ impl Storage for Sqlite {
             "volatile"
         }
     }
-    fn project(&mut self, map: MapId) -> Result<Projection> {
+    fn refresh(&mut self, p: &mut Projection, scope: Refresh) -> Result<()> {
+        use std::sync::Arc;
         let tx = self.db.unchecked_transaction()?;
-        let mut p = Projection {
-            access: admin_sql::read(&tx)?,
-            tier: self.tier(map)?,
-            zones: self.zones(map)?,
-            ..Default::default()
-        };
-        {
-            let mut query=tx.prepare("SELECT p.id,i.provider,p.display_name FROM players p JOIN identities i ON i.account_id=p.id")?;
-            let mut rows = query.query([])?;
-            while let Some(r) = rows.next()? {
-                let provider: String = r.get(1)?;
-                let name: String = r.get(2)?;
-                ensure!(
-                    valid_text(&provider, 32) && valid_text(&name, 48),
-                    "bad identity"
-                );
-                p.identities.insert(AccountId(r.get(0)?), (provider, name));
-            }
-        }
-        {
-            let mut query = tx.prepare("SELECT name,current_id FROM catalog ORDER BY name")?;
-            let mut rows = query.query([])?;
-            while let Some(r) = rows.next()? {
-                let name: String = r.get(0)?;
-                ensure!(
-                    valid_text(&name, 256) && p.catalog.len() < 65536,
-                    "invalid catalog"
-                );
-                p.catalog
-                    .push((name, r.get::<_, Option<i64>>(1)?.map(MapId)));
-            }
-        }
-        {
-            let mut query = tx.prepare(
-                "SELECT DISTINCT player,style,map FROM records WHERE status<>'legacy' AND track=0 AND stage=0",
-            )?;
-            let mut rows = query.query([])?;
-            while let Some(r) = rows.next()? {
-                p.completed
-                    .insert((AccountId(r.get(0)?), r.get(1)?, MapId(r.get(2)?)));
-            }
-        }
-        {
-            let mut query=tx.prepare("SELECT r.id, r.player, p.display_name, r.tick_ns, r.ticks, r.elapsed_ns,
-           r.jumps, r.strafes, r.sync, r.finish_speed, r.map_sha256,r.supplement_sha256,r.rules_sha256,r.track,r.stage,r.style,r.sim_version
-            FROM records r JOIN players p ON p.id=r.player WHERE r.map=? AND r.status<>'legacy' ORDER BY r.elapsed_ns,r.id")?;
-            let mut rows = query.query([map.0])?;
-            let mut bytes = 0;
-            while let Some(r) = rows.next()? {
-                let b = Board {
-                    sim_version: SimVersion::parse(&r.get::<_, String>(16)?)
-                        .context("unknown simulation version")?,
-                    map,
-                    content: ContentIdentity {
-                        map_sha256: r.get(10)?,
-                        supplement_sha256: r.get(11)?,
-                    },
-                    rules: r.get(12)?,
-                    track: r.get(13)?,
-                    stage: r.get(14)?,
-                    style: *Style::ALL
-                        .get(usize::from(r.get::<_, u8>(15)?))
-                        .context("invalid style")?,
-                };
-                let rec = read_record(r, b)?;
-                if bytes < 4 * 1024 * 1024
-                    && p.ghosts.len() < 32
-                    && !p.boards.contains_key(&b)
-                    && let Ok(frames) = self.replay(rec.id)
-                {
-                    bytes += frames.len();
-                    p.remember(rec.id, frames);
+        match scope {
+            Refresh::Policy => p.access = Arc::new(admin_sql::read(&tx)?),
+            Refresh::Rules(map) => {
+                if let Some(tier) = self.tier(map)? {
+                    p.tier.insert(map, tier);
+                } else {
+                    p.tier.remove(&map);
                 }
-                let splits = self.splits(rec.id)?;
-                p.add(rec, splits);
+                p.zones.insert(map, Arc::new(self.zones(map)?));
+            }
+            Refresh::Name(id) => {
+                let name: String =
+                    tx.query_row("SELECT display_name FROM players WHERE id=?", [id.0], |r| {
+                        r.get(0)
+                    })?;
+                ensure!(valid_text(&name, 48), "bad display name");
+                Arc::make_mut(&mut p.renamed).insert(id, name);
+            }
+            Refresh::Directory => {
+                let mut query=tx.prepare("SELECT p.id,i.provider,p.display_name FROM players p JOIN identities i ON i.account_id=p.id")?;
+                let mut rows = query.query([])?;
+                while let Some(r) = rows.next()? {
+                    let provider: String = r.get(1)?;
+                    let name: String = r.get(2)?;
+                    ensure!(
+                        valid_text(&provider, 32) && valid_text(&name, 48),
+                        "bad identity"
+                    );
+                    Arc::make_mut(&mut p.identities).insert(AccountId(r.get(0)?), (provider, name));
+                }
+            }
+            Refresh::Catalog => {
+                p.catalog = Arc::default();
+                let mut query = tx.prepare("SELECT name,current_id FROM catalog ORDER BY name")?;
+                let mut rows = query.query([])?;
+                while let Some(r) = rows.next()? {
+                    let name: String = r.get(0)?;
+                    ensure!(
+                        valid_text(&name, 256) && p.catalog.len() < 65536,
+                        "invalid catalog"
+                    );
+                    Arc::make_mut(&mut p.catalog)
+                        .push((name, r.get::<_, Option<i64>>(1)?.map(MapId)));
+                }
+            }
+            Refresh::Completed(filter) => {
+                if let Some(m) = filter {
+                    p.completed.remove(&m);
+                } else {
+                    p.completed.clear();
+                }
+                let mut query=tx.prepare("SELECT DISTINCT player,style,map FROM records WHERE status<>'legacy' AND track=0 AND stage=0 AND (?1 IS NULL OR map=?1)")?;
+                let mut rows = query.query([filter.map(|m| m.0)])?;
+                while let Some(r) = rows.next()? {
+                    p.complete(MapId(r.get(2)?), AccountId(r.get(0)?), r.get(1)?);
+                }
+            }
+            Refresh::Scores(map, after) => {
+                let mut query=tx.prepare("SELECT r.id, r.player, p.display_name, r.tick_ns, r.ticks, r.elapsed_ns,
+           r.jumps, r.strafes, r.sync, r.finish_speed, r.map_sha256,r.supplement_sha256,r.rules_sha256,r.track,r.stage,r.style,r.sim_version
+            FROM records r JOIN players p ON p.id=r.player WHERE r.map=? AND r.id>? AND r.status<>'legacy' ORDER BY r.elapsed_ns,r.id")?;
+                let mut rows = query.query([map.0, after])?;
+                let mut bytes = 0;
+                while let Some(r) = rows.next()? {
+                    let b = Board {
+                        sim_version: SimVersion::parse(&r.get::<_, String>(16)?)
+                            .context("unknown simulation version")?,
+                        map,
+                        content: ContentIdentity {
+                            map_sha256: r.get(10)?,
+                            supplement_sha256: r.get(11)?,
+                        },
+                        rules: r.get(12)?,
+                        track: r.get(13)?,
+                        stage: r.get(14)?,
+                        style: *Style::ALL
+                            .get(usize::from(r.get::<_, u8>(15)?))
+                            .context("invalid style")?,
+                    };
+                    let rec = read_record(r, b)?;
+                    if bytes < 4 * 1024 * 1024
+                        && p.ghosts.len() < 32
+                        && p.board(b)
+                            .first()
+                            .is_none_or(|old| rec.run.elapsed_ns < old.run.elapsed_ns)
+                        && let Ok(frames) = self.replay(rec.id)
+                    {
+                        bytes += frames.len();
+                        p.remember(rec.id, frames);
+                    }
+                    let splits = self.splits(rec.id)?;
+                    validate_attempt(rec.run, &splits, None)?;
+                    p.add(rec, splits);
+                }
             }
         }
         tx.commit()?;
-        Ok(p)
+        Ok(())
     }
 
     fn submit(&mut self, run: Run, splits: &[Split], replay: Option<&[u8]>) -> Result<Outcome> {

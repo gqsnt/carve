@@ -123,6 +123,7 @@ pub(super) fn insert(
             tx.execute("DELETE FROM personal_bests WHERE id=$1", &[&previous.id.0])?;
         }
         tx.execute("INSERT INTO personal_bests VALUES($1)", &[&id.0])?;
+        authority::Tx::Pg(tx).publish(publication::SCORES, b.map.0)?;
     }
     Ok(result)
 }

@@ -5,36 +5,107 @@ use anyhow::{Context, bail};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
+#[derive(Clone, Default)]
+pub(crate) struct Scores {
+    pub rows: Vec<Record>,
+    by_player: HashMap<AccountId, usize>,
+    dirty: bool,
+}
+impl Scores {
+    fn index(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.rows.sort_unstable_by_key(|r| (r.run.elapsed_ns, r.id));
+        self.by_player.clear();
+        self.by_player
+            .extend(self.rows.iter().enumerate().map(|(i, r)| (r.run.player, i)));
+        self.dirty = false;
+    }
+}
+type Completed = HashMap<MapId, Arc<BTreeSet<(AccountId, u8)>>>;
+type Users = BTreeMap<AccountId, (String, String)>;
 #[derive(Default, Clone)]
 pub struct Projection {
-    pub(crate) access: Access,
-    pub(crate) identities: BTreeMap<AccountId, (String, String)>,
-    pub(crate) catalog: Vec<(String, Option<MapId>)>,
-    pub(crate) completed: BTreeSet<(AccountId, u8, MapId)>,
-    pub(crate) boards: HashMap<Board, Vec<Record>>,
-    pub(crate) splits: BTreeMap<RecordId, Arc<[Split]>>,
+    pub(crate) access: Arc<Access>,
+    pub(crate) identities: Arc<Users>,
+    pub(crate) renamed: Arc<HashMap<AccountId, String>>,
+    pub(crate) catalog: Arc<Vec<(String, Option<MapId>)>>,
+    pub(crate) completed: Completed,
+    pub(crate) boards: HashMap<Board, Arc<Scores>>,
+    pub(crate) splits: Arc<BTreeMap<RecordId, Arc<[Split]>>>,
     pub(crate) captures: VecDeque<(RecordId, Arc<[u8]>)>,
     pub(crate) ghosts: VecDeque<(RecordId, Arc<[u8]>)>,
-    pub(crate) tier: Option<MapTier>,
-    pub(crate) zones: Vec<Zone>,
+    pub(crate) tier: HashMap<MapId, MapTier>,
+    pub(crate) zones: HashMap<MapId, Arc<Vec<Zone>>>,
     pub(crate) newest: i64,
+    pub(crate) through: HashMap<MapId, i64>,
 }
-
 impl Projection {
+    pub(crate) fn clear_scores(&mut self, map: MapId) {
+        self.boards.retain(|b, rows| {
+            if b.map != map {
+                return true;
+            }
+            if !self.splits.is_empty() {
+                let splits = Arc::make_mut(&mut self.splits);
+                for r in &rows.rows {
+                    splits.remove(&r.id);
+                }
+            }
+            false
+        });
+        self.through.remove(&map);
+    }
+    pub(crate) fn indexed(&mut self) {
+        for rows in self.boards.values_mut() {
+            if rows.dirty {
+                Arc::make_mut(rows).index()
+            }
+        }
+    }
+    pub(crate) fn complete(&mut self, map: MapId, id: AccountId, style: u8) {
+        let set = self.completed.entry(map).or_default();
+        if !set.contains(&(id, style)) {
+            Arc::make_mut(set).insert((id, style));
+        }
+    }
     pub(crate) fn add(&mut self, record: Record, splits: Vec<Split>) {
-        self.newest = self.newest.max(record.id.0);
+        let id = record.id;
+        self.newest = self.newest.max(id.0);
         let b = record.run.board;
+        let through = self.through.entry(b.map).or_default();
+        *through = (*through).max(id.0);
+        let player = record.run.player;
         if b.stage == 0 && b.track == 0 {
-            self.completed
-                .insert((record.run.player, b.style as u8, b.map));
+            self.complete(b.map, player, b.style as u8)
         }
+        let table = Arc::make_mut(self.boards.entry(b).or_default());
+        if let Some(&i) = table.by_player.get(&player) {
+            let old = std::mem::replace(&mut table.rows[i], record);
+            if self.splits.contains_key(&old.id) {
+                Arc::make_mut(&mut self.splits).remove(&old.id);
+            }
+        } else {
+            table.by_player.insert(player, table.rows.len());
+            table.rows.push(record);
+        }
+        table.dirty = true;
         if !splits.is_empty() {
-            self.splits.insert(record.id, splits.into());
+            Arc::make_mut(&mut self.splits).insert(id, splits.into());
         }
-        let board = self.boards.entry(b).or_default();
-        let k = (record.run.elapsed_ns, record.id);
-        let at = board.partition_point(|r| (r.run.elapsed_ns, r.id) < k);
-        board.insert(at, record);
+    }
+    fn named(&self, r: &Record) -> Record {
+        let mut r = r.clone();
+        if let Some(name) = self.renamed.get(&r.run.player) {
+            r.name.clone_from(name);
+        }
+        r
+    }
+    fn at(&self, b: Board, id: AccountId) -> Option<(usize, Record)> {
+        let t = self.boards.get(&b)?;
+        let &i = t.by_player.get(&id)?;
+        Some((i + 1, self.named(t.rows.get(i)?)))
     }
     pub(crate) fn remember(&mut self, id: RecordId, bytes: Vec<u8>) {
         self.ghosts.retain(|(old, _)| *old != id);
@@ -47,8 +118,8 @@ impl Projection {
         }
         self.ghosts.push_back((id, bytes.into()));
     }
-    fn board(&self, b: Board) -> &[Record] {
-        self.boards.get(&b).map_or(&[], Vec::as_slice)
+    pub(crate) fn board(&self, b: Board) -> &[Record] {
+        self.boards.get(&b).map_or(&[], |t| t.rows.as_slice())
     }
 }
 
@@ -126,10 +197,14 @@ impl Storage for Live {
             }
         } else {
             let view = Arc::make_mut(&mut self.data);
-            view.access.apply(&d.action);
+            Arc::make_mut(&mut view.access).apply(&d.action);
             match d.action {
-                Action::Tier { tier, .. } => view.tier = Some(tier),
-                Action::Edit { zones, .. } => view.zones = zones,
+                Action::Tier { tier, map } => {
+                    view.tier.insert(map, tier);
+                }
+                Action::Edit { zones, map } => {
+                    view.zones.insert(map, Arc::new(zones));
+                }
                 Action::Report { .. } | Action::Flag { .. } => {
                     bail!("evidence requires persistent storage")
                 }
@@ -178,7 +253,7 @@ impl Storage for Live {
             let id = *self.directory.entry(p).or_insert(AccountId(next));
             let _ = tx.try_send(Ok(Admission {
                 id,
-                access: Arc::new(self.data.access.clone()),
+                access: self.data.access.clone(),
             }));
         }
         Ok(Lookup(rx))
@@ -217,7 +292,7 @@ impl Storage for Live {
             total: 0,
             preview: vec![],
         };
-        for (name, id) in &self.data.catalog {
+        for (name, id) in self.data.catalog.iter() {
             if !name
                 .get(..prefix.len())
                 .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
@@ -225,7 +300,12 @@ impl Storage for Live {
                 continue;
             }
             out.total += 1;
-            if id.is_none_or(|m| !self.data.completed.contains(&(p, style as u8, m))) {
+            if id.is_none_or(|m| {
+                self.data
+                    .completed
+                    .get(&m)
+                    .is_none_or(|s| !s.contains(&(p, style as u8)))
+            }) {
                 out.count += 1;
                 if out.preview.len() < 5 {
                     out.preview.push(name.clone())
@@ -236,7 +316,12 @@ impl Storage for Live {
     }
     fn zones(&self, map: MapId) -> Result<Vec<Zone>> {
         self.verify_map(map)?;
-        Ok(self.zone_edit.as_ref().unwrap_or(&self.data.zones).clone())
+        Ok(self
+            .zone_edit
+            .as_ref()
+            .or_else(|| self.data.zones.get(&map).map(Arc::as_ref))
+            .cloned()
+            .unwrap_or_default())
     }
     fn replace_zones(&mut self, map: MapId, zones: &[Zone]) -> Result<()> {
         self.verify_map(map)?;
@@ -245,13 +330,15 @@ impl Storage for Live {
             w.send(worker::Work::Zones(zones.to_vec()))?;
             self.zone_edit = Some(zones.to_vec());
         } else {
-            Arc::make_mut(&mut self.data).zones = zones.to_vec();
+            Arc::make_mut(&mut self.data)
+                .zones
+                .insert(map, Arc::new(zones.to_vec()));
         }
         Ok(())
     }
     fn tier(&self, map: MapId) -> Result<Option<MapTier>> {
         self.verify_map(map)?;
-        Ok(self.data.tier.clone())
+        Ok(self.data.tier.get(&map).cloned())
     }
     fn set_tier(&mut self, map: MapId, tier: MapTier) -> Result<()> {
         self.verify_map(map)?;
@@ -259,7 +346,7 @@ impl Storage for Live {
         if let Some(w) = &self.worker {
             w.send(worker::Work::Tier(tier))?
         } else {
-            Arc::make_mut(&mut self.data).tier = Some(tier);
+            Arc::make_mut(&mut self.data).tier.insert(map, tier);
         }
         Ok(())
     }
@@ -279,7 +366,10 @@ impl Storage for Live {
         let p = gone.run.player;
         let data = Arc::make_mut(&mut self.data);
         if let Some(rows) = data.boards.get_mut(&b) {
-            rows.retain(|r| r.run.player != p);
+            let rows = Arc::make_mut(rows);
+            rows.rows.retain(|r| r.run.player != p);
+            rows.dirty = true;
+            rows.index();
         }
         if let Some(next) = self
             .history
@@ -288,9 +378,13 @@ impl Storage for Live {
             .min_by_key(|r| (r.run.elapsed_ns, r.id))
         {
             data.add(next.clone(), vec![]);
-        } else if b.stage == 0 && b.track == 0 {
-            data.completed.remove(&(p, b.style as u8, b.map));
+        } else if b.stage == 0
+            && b.track == 0
+            && let Some(done) = data.completed.get_mut(&b.map)
+        {
+            Arc::make_mut(done).remove(&(p, b.style as u8));
         }
+        data.indexed();
         Ok(())
     }
     fn submit(&mut self, run: Run, splits: &[Split], replay: Option<&[u8]>) -> Result<Outcome> {
@@ -320,20 +414,16 @@ impl Storage for Live {
             data.remember(id, bytes.to_vec())
         }
         if v.saved.is_some() {
-            if let Some(rows) = data.boards.get_mut(&run.board) {
-                rows.retain(|r| r.run.player != p);
-            }
             data.add(record, splits.to_vec());
+            data.indexed();
         }
         Ok(v)
     }
     fn best(&self, b: Board, p: Option<AccountId>) -> Result<Option<Record>> {
-        Ok(self
-            .data
-            .board(b)
-            .iter()
-            .find(|r| p.is_none_or(|p| r.run.player == p))
-            .cloned())
+        Ok(match p {
+            Some(id) => self.data.at(b, id).map(|(_, r)| r),
+            None => self.data.board(b).first().map(|r| self.data.named(r)),
+        })
     }
     fn top(&self, b: Board, offset: usize, count: usize) -> Result<Vec<Record>> {
         ensure!((1..=100).contains(&count), "invalid page size");
@@ -343,18 +433,13 @@ impl Storage for Live {
             .iter()
             .skip(offset)
             .take(count)
-            .cloned()
+            .map(|r| self.data.named(r))
             .collect())
     }
     fn rank(&self, b: Board, p: AccountId) -> Result<Ranking> {
-        let rows = self.data.board(b);
         Ok(Ranking {
-            total: rows.len(),
-            personal: rows
-                .iter()
-                .enumerate()
-                .find(|(_, r)| r.run.player == p)
-                .map(|(i, r)| (i + 1, r.clone())),
+            total: self.data.board(b).len(),
+            personal: self.data.at(b, p),
         })
     }
     fn splits(&self, id: RecordId) -> Result<Vec<Split>> {

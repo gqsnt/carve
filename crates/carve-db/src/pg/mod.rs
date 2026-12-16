@@ -14,7 +14,6 @@ pub(super) struct Store {
     listener: Option<Client>,
     blobs: FileBlobStore,
     catalog: Vec<String>,
-    cursor: i64,
     reconcile: Instant,
     retry: Instant,
 }
@@ -38,7 +37,7 @@ fn transaction(sql: &mut Client) -> Result<Transaction<'_>> {
     let mut tx = sql.transaction()?;
     // Serialize writes before the PB/WR read. Sequence allocation alone
     // cannot impose commit order when two servers finish concurrently.
-    tx.execute("SELECT changed()", &[])?;
+    tx.execute("SELECT epoch FROM meta FOR UPDATE", &[])?;
     Ok(tx)
 }
 pub(super) fn hash(data: &[u8]) -> Result<Hash> {
@@ -90,6 +89,12 @@ pub(super) fn migrate(sql: &mut Client, blobs: Option<&FileBlobStore>) -> Result
             tx.batch_execute(include_str!("v8.sql"))?;
         }
         hub::check_pg(&mut tx)?;
+        if !tx
+            .query_one("SELECT to_regclass('carve.publication') IS NOT NULL", &[])?
+            .try_get::<_, bool>(0)?
+        {
+            tx.batch_execute(include_str!("publication.sql"))?;
+        }
         tx.commit()?;
     }
     Ok(())
@@ -98,14 +103,10 @@ impl Store {
     pub(super) fn open(
         dsn: String,
         blobs: FileBlobStore,
-        name: &str,
-        revision: u32,
         mut catalog: Vec<String>,
-    ) -> Result<(Self, MapId)> {
+    ) -> Result<Self> {
         ensure!(
-            valid_text(name, 256)
-                && catalog.len() <= 65536
-                && catalog.iter().all(|n| valid_text(n, 256)),
+            catalog.len() <= 65536 && catalog.iter().all(|n| valid_text(n, 256)),
             "bad map catalog"
         );
         let config: Config = dsn
@@ -113,28 +114,20 @@ impl Store {
             .context("invalid PostgreSQL connection configuration")?;
         let mut sql = connect(&config, "storage")?;
         migrate(&mut sql, Some(&blobs))?;
-        let mut tx = transaction(&mut sql)?;
-        let map=MapId(tx.query_one("INSERT INTO maps(name,revision) VALUES($1,$2) ON CONFLICT(name,revision) DO UPDATE SET name=excluded.name RETURNING id",&[&name,&i64::from(revision)])?.try_get(0)?);
-        tx.execute("INSERT INTO catalog(name,current_id) VALUES($1,$2) ON CONFLICT(name) DO UPDATE SET current_id=excluded.current_id",&[&name,&map.0])?;
-        tx.commit()?;
         catalog.sort_unstable();
         catalog.dedup();
         let listener = Some(listen(&config)?);
-        Ok((
-            Self {
-                config,
-                sql,
-                listener,
-                blobs,
-                catalog,
-                cursor: 0,
-                reconcile: Instant::now(),
-                retry: Instant::now(),
-            },
-            map,
-        ))
+        Ok(Self {
+            config,
+            sql,
+            listener,
+            blobs,
+            catalog,
+            reconcile: Instant::now(),
+            retry: Instant::now(),
+        })
     }
-    fn notified(&mut self) -> Result<bool> {
+    fn notified(&mut self, cursor: i64) -> Result<bool> {
         let Some(c) = self.listener.as_mut() else {
             return Ok(false);
         };
@@ -144,10 +137,7 @@ impl Store {
         let mut changed = false;
         for _ in 0..256 {
             let Some(note) = iter.next()? else { break };
-            changed |= note
-                .payload()
-                .parse::<i64>()
-                .map_or(true, |v| v > self.cursor);
+            changed |= note.payload().parse::<i64>().map_or(true, |v| v > cursor);
         }
         Ok(changed)
     }
@@ -200,24 +190,46 @@ impl Backend for Store {
     fn moderate(&mut self, d: Decision) -> Result<()> {
         admin_sql::apply(self, d)
     }
-    fn interval(&self) -> Option<Duration> {
-        Some(Duration::from_millis(25))
+    fn interval(&self) -> Duration {
+        Duration::from_millis(25)
     }
-    fn changed(&mut self) -> Result<bool> {
+    fn cursor(&mut self) -> Result<i64> {
+        Ok(self
+            .sql
+            .query_one("SELECT epoch FROM meta", &[])?
+            .try_get(0)?)
+    }
+    fn unmount(&mut self, c: ContentIdentity) {
+        self.blobs.unmount(c);
+    }
+    fn map(&mut self, name: &str, revision: u32) -> Result<MapId> {
+        ensure!(valid_text(name, 256), "invalid map");
+        let mut tx = transaction(&mut self.sql)?;
+        let map=MapId(tx.query_one("INSERT INTO maps(name,revision) VALUES($1,$2) ON CONFLICT(name,revision) DO UPDATE SET name=excluded.name RETURNING id",&[&name,&i64::from(revision)])?.try_get(0)?);
+        if tx.execute("INSERT INTO catalog(name,current_id) VALUES($1,$2) ON CONFLICT(name) DO UPDATE SET current_id=excluded.current_id WHERE catalog.current_id IS DISTINCT FROM excluded.current_id",&[&name,&map.0])?>0{
+            authority::Tx::Pg(&mut tx).publish(publication::CATALOG,0)?;
+        }
+        tx.commit()?;
+        Ok(map)
+    }
+    fn changes(&mut self, cursor: i64, force: bool) -> Result<Vec<(i32, i64, i64)>> {
         let now = Instant::now();
         if self.sql.is_closed() {
             if now < self.retry {
-                return Ok(false);
+                return Ok(vec![]);
             }
             self.retry = now + Duration::from_secs(1);
             self.sql = connect(&self.config, "storage")?;
             self.reconcile = now;
         }
-        let notified = self.notified();
+        let notified = self.notified(cursor);
         if notified.is_err() || self.listener.as_ref().is_some_and(Client::is_closed) {
             self.listener = None;
             self.retry = now + Duration::from_millis(350);
-            eprintln!("PostgreSQL LISTEN disconnected at cursor {}", self.cursor);
+            // Re-establish LISTEN before the catch-up snapshot. A failed
+            // reconnect still gets a bounded periodic SQL fallback.
+            self.reconcile = self.retry;
+            eprintln!("PostgreSQL LISTEN disconnected at cursor {}", cursor);
         }
         let mut restored = false;
         if self.listener.is_none() && now >= self.retry {
@@ -227,8 +239,8 @@ impl Backend for Store {
                 restored = true;
             }
         }
-        if !notified.unwrap_or(false) && !restored && now < self.reconcile {
-            return Ok(false);
+        if !force && !notified.unwrap_or(false) && !restored && now < self.reconcile {
+            return Ok(vec![]);
         }
         let current: i64 = self
             .sql
@@ -237,24 +249,29 @@ impl Backend for Store {
         if restored {
             eprintln!(
                 "PostgreSQL LISTEN restored, resync cursor {} -> {current}",
-                self.cursor
+                cursor
             );
         }
-        self.reconcile = now + Duration::from_secs(2);
-        Ok(current != self.cursor)
+        self.reconcile = now + Duration::from_millis(250);
+        if current == cursor {
+            return Ok(vec![]);
+        }
+        self.sql
+            .query(publication::CHANGES, &[&cursor])?
+            .iter()
+            .map(|r| Ok((r.try_get(0)?, r.try_get(1)?, r.try_get(2)?)))
+            .collect()
     }
-    fn project(&mut self, map: MapId) -> Result<Projection> {
+    fn refresh(&mut self, view: &mut Projection, scope: Refresh) -> Result<()> {
         let mut tx = self
             .sql
             .build_transaction()
             .isolation_level(postgres::IsolationLevel::RepeatableRead)
             .read_only(true)
             .start()?;
-        let cursor = tx.query_one("SELECT epoch FROM meta", &[])?.try_get(0)?;
-        let view = projection::load(&mut tx, map, &self.catalog, &self.blobs)?;
+        projection::load(&mut tx, view, scope, &self.catalog, &self.blobs)?;
         tx.commit()?;
-        self.cursor = cursor;
-        Ok(view)
+        Ok(())
     }
     fn resolve(&mut self, p: &Principal) -> Result<(AccountId, Access)> {
         let mut tx = self.sql.transaction()?;
@@ -274,7 +291,9 @@ impl Backend for Store {
             .is_none(),
             "account erased"
         );
-        tx.execute("INSERT INTO players(id,display_name) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name",&[&id.0,&name])?;
+        if tx.execute("INSERT INTO players(id,display_name) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name WHERE players.display_name<>excluded.display_name",&[&id.0,&name])?>0{
+            authority::Tx::Pg(&mut tx).publish(publication::RENAME,id.0)?;
+        }
         tx.execute(
             "INSERT INTO identities SELECT '@device',$1,$2,$3 WHERE NOT EXISTS (SELECT 1 FROM identities WHERE account_id=$3)",
             &[&provider, &id.0.to_string(), &id.0],
@@ -295,6 +314,7 @@ impl Backend for Store {
         tier.validate()?;
         let mut tx = transaction(&mut self.sql)?;
         tx.execute("INSERT INTO map_tiers VALUES($1,$2,$3) ON CONFLICT(map) DO UPDATE SET tier=excluded.tier, provenance=excluded.provenance",&[&map.0,&tier.tier.map(i32::from),&tier.provenance])?;
+        authority::Tx::Pg(&mut tx).publish(publication::RULES, map.0)?;
         tx.commit()?;
         Ok(())
     }
@@ -302,6 +322,7 @@ impl Backend for Store {
         validate_zones(zones)?;
         let mut tx = transaction(&mut self.sql)?;
         write_zones(&mut tx, map, zones)?;
+        authority::Tx::Pg(&mut tx).publish(publication::RULES, map.0)?;
         tx.commit()?;
         Ok(())
     }

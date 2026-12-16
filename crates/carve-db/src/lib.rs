@@ -9,13 +9,15 @@ pub mod incident;
 pub use admin::{Access, Action, Decision};
 pub mod blob;
 mod projection;
+mod publication;
 pub use blob::{Blob, BlobStore, FileBlobStore, Kind};
+pub use publication::Refresh;
 mod sqlite;
 mod worker;
 pub use projection::Projection;
+pub use worker::{BatchPort, Reply, StorageService, serve};
 #[cfg(feature = "test-support")]
-pub use worker::delayed;
-pub use worker::{BatchPort, Reply, serve};
+pub use worker::{Counters, delayed};
 
 use anyhow::{Result, ensure};
 pub use carve_sim::game::{MAX_ZONES, Zone, ZoneKind};
@@ -184,12 +186,20 @@ pub trait Storage: BatchWriter {
     fn request_media(&self, _job: archive::Request) -> Result<()> {
         anyhow::bail!("no archive worker")
     }
-    fn shared_policy(&self) -> bool {
-        false
+    #[doc(hidden)]
+    fn cursor(&self) -> Result<i64> {
+        Ok(0)
     }
-    fn policy_changed(&mut self) -> Result<bool> {
-        Ok(false)
+    #[doc(hidden)]
+    fn changes(&mut self, _after: i64) -> Result<Vec<(i32, i64, i64)>> {
+        Ok(vec![])
     }
+    #[doc(hidden)]
+    fn refresh(&mut self, _data: &mut Projection, _scope: Refresh) -> Result<()> {
+        anyhow::bail!("projection unavailable")
+    }
+    #[doc(hidden)]
+    fn unmount(&mut self, _content: ContentIdentity) {}
     fn mount(&mut self, _revision: Revision) -> Result<()> {
         Ok(())
     }
@@ -221,8 +231,20 @@ pub trait Storage: BatchWriter {
     fn poll(&mut self) -> Result<bool> {
         Ok(false)
     }
-    fn project(&mut self, _map: MapId) -> Result<Projection> {
-        anyhow::bail!("projection unavailable")
+    fn project(&mut self, map: MapId) -> Result<Projection> {
+        let mut p = Projection::default();
+        for r in [
+            Refresh::Policy,
+            Refresh::Directory,
+            Refresh::Catalog,
+            Refresh::Completed(None),
+            Refresh::Rules(map),
+            Refresh::Scores(map, 0),
+        ] {
+            self.refresh(&mut p, r)?;
+        }
+        p.indexed();
+        Ok(p)
     }
     /// Only the storage worker resolves a persistent identity. Game code
     /// uses lookup and polls the ticket without blocking.
@@ -342,10 +364,7 @@ pub fn serve_postgres(
     directory: u32,
     catalog: &[String],
 ) -> Result<Box<dyn Storage>> {
-    let (dsn, name, catalog) = (dsn.to_owned(), name.to_owned(), catalog.to_vec());
-    worker::launch("postgres", std::time::Duration::ZERO, move || {
-        pg::Store::open(dsn, blobs, &name, directory, catalog)
-    })
+    StorageService::postgres(dsn, blobs, catalog)?.world(name, directory)
 }
 
 #[cfg(not(feature = "postgres"))]

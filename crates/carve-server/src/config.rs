@@ -233,6 +233,7 @@ impl ServerConfig {
         self.mapcycle.clear();
         Ok(Rotation {
             config: self,
+            storage: None,
             library,
             features,
             first,
@@ -245,6 +246,7 @@ impl ServerConfig {
 pub struct Rotation {
     pub config: ServerConfig,
     pub first: String,
+    pub(crate) storage: Option<carve_db::StorageService>,
     library: Catalog,
     features: Features,
     props: Option<PathBuf>,
@@ -252,6 +254,26 @@ pub struct Rotation {
 }
 
 impl Rotation {
+    pub(crate) fn share_storage(&mut self) -> Result<()> {
+        let c = &self.config;
+        self.storage = Some(match (&c.postgres_env, &c.blob_dir) {
+            #[cfg(feature = "postgres")]
+            (Some(key), Some(dir)) => {
+                let dsn = std::env::var(key)
+                    .with_context(|| format!("missing PostgreSQL environment variable {key}"))?;
+                carve_db::StorageService::postgres(
+                    &dsn,
+                    carve_db::FileBlobStore::new(dir),
+                    &self.cycle,
+                )?
+            }
+            (None, None) => carve_db::StorageService::sqlite(&c.database, &self.cycle)?,
+            _ => anyhow::bail!(
+                "enable carve-server/postgres and configure postgres_env with blob_dir"
+            ),
+        });
+        Ok(())
+    }
     pub fn resolve(&self, name: &str) -> Result<&str> {
         Ok(&self.library.get(name)?.name)
     }
@@ -292,7 +314,9 @@ impl Rotation {
             features: self.features,
             rotation: self.cycle.clone(),
         };
-        let db: Box<dyn Storage> = if let (Some(key), Some(dir)) = (&c.postgres_env, &c.blob_dir) {
+        let db: Box<dyn Storage> = if let Some(service) = &self.storage {
+            service.world(name, arena.identity.directory)?
+        } else if let (Some(key), Some(dir)) = (&c.postgres_env, &c.blob_dir) {
             let dsn = std::env::var(key)
                 .with_context(|| format!("missing PostgreSQL environment variable {key}"))?;
             carve_db::serve_postgres(
@@ -304,9 +328,6 @@ impl Rotation {
             )?
         } else {
             let mut db = Sqlite::open(&c.database).context("open SQLite")?;
-            if c.hub.enabled {
-                db.share_policy()?;
-            }
             db.catalog(&self.cycle).context("load map catalog")?;
             Box::new(db)
         };

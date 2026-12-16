@@ -242,9 +242,10 @@ impl Traffic {
     }
 }
 impl Hub {
-    pub fn bind(rotation: Rotation) -> Result<Self> {
+    pub fn bind(mut rotation: Rotation) -> Result<Self> {
+        rotation.config.hub.validate()?;
+        rotation.share_storage()?;
         let c = &rotation.config;
-        c.hub.validate()?;
         let key = auth::ServerKey::open_or_create(&c.hub.key_file)?;
         // A fresh process must not systematically reuse the IDs held by
         // players returning with a lease from the previous process.

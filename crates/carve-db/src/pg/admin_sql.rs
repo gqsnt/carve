@@ -49,6 +49,9 @@ pub(super) fn apply(store: &mut Store, d: Decision) -> Result<()> {
         }
         Action::Edit { map, zones } => write_zones(&mut tx, *map, zones)?,
     }
+    if let Action::Edit { map, .. } | Action::Tier { map, .. } = d.action {
+        authority::Tx::Pg(&mut tx).publish(publication::RULES, map.0)?;
+    }
     authority::Tx::Pg(&mut tx).decision(&d)?;
     tx.commit()?;
     Ok(())

@@ -167,6 +167,9 @@ impl FileBlobStore {
         let _ = cached.set(hash);
         Ok(Some(hash))
     }
+    pub(super) fn unmount(&mut self, c: ContentIdentity) {
+        self.mounted.remove(&c);
+    }
     pub(super) fn mount(&mut self, revision: Revision) {
         self.mounted
             .entry(revision.content())

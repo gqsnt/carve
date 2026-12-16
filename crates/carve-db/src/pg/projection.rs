@@ -49,14 +49,22 @@ fn zone(r: &Row) -> Result<Zone> {
 
 pub(super) fn load(
     tx: &mut Transaction<'_>,
-    map: MapId,
+    p: &mut Projection,
+    scope: Refresh,
     catalog: &[String],
     blobs: &FileBlobStore,
-) -> Result<Projection> {
-    let mut p = Projection {
-        access: admin_sql::read(tx)?,
-        ..Default::default()
-    };
+) -> Result<()> {
+    use std::sync::Arc;
+    match scope{
+        Refresh::Policy=>p.access=Arc::new(admin_sql::read(tx)?),
+        Refresh::Name(id)=>{
+            let name:String=tx.query_one("SELECT display_name FROM players WHERE id=$1",&[&id.0])?.try_get(0)?;
+            ensure!(valid_text(&name,48),"bad display name");
+            Arc::make_mut(&mut p.renamed).insert(id,name);
+        }
+        Refresh::Rules(map)=>{
+        p.tier.remove(&map);
+        let mut zones=vec![];
     if let Some(row) = tx.query_opt(
         "SELECT tier,provenance FROM map_tiers WHERE map=$1",
         &[&map.0],
@@ -69,21 +77,27 @@ pub(super) fn load(
             provenance: row.try_get(1)?,
         };
         tier.validate()?;
-        p.tier = Some(tier);
+        p.tier.insert(map,tier);
     }
     for r in tx.query(
         "SELECT * FROM zones WHERE map=$1 ORDER BY track,kind,number,branch LIMIT $2",
         &[&map.0, &(MAX_ZONES as i64 + 1)],
     )? {
-        p.zones.push(zone(&r)?);
+        zones.push(zone(&r)?);
     }
-    validate_zones(&p.zones)?;
+    validate_zones(&zones)?;
+        p.zones.insert(map,Arc::new(zones));
+        }
+        Refresh::Directory=>{
     for r in tx.query("SELECT p.id,i.provider,p.display_name FROM players p JOIN identities i ON i.account_id=p.id",&[])?{
         let provider:String=r.try_get(1)?;
         let name:String=r.try_get(2)?;
         ensure!(valid_text(&name,48) && valid_text(&provider,32),"invalid identity");
-        p.identities.insert(AccountId(r.try_get(0)?),(provider,name));
+        Arc::make_mut(&mut p.identities).insert(AccountId(r.try_get(0)?),(provider,name));
     }
+        }
+        Refresh::Catalog=>{
+        p.catalog=Arc::default();
     let mut known = BTreeMap::new();
     for row in tx.query(
         "SELECT name,current_id FROM catalog WHERE name=ANY($1)",
@@ -92,31 +106,29 @@ pub(super) fn load(
         known.insert(row.try_get::<_, String>(0)?, MapId(row.try_get(1)?));
     }
     for name in catalog {
-        p.catalog.push((name.clone(), known.get(name).copied()));
+        Arc::make_mut(&mut p.catalog).push((name.clone(), known.get(name).copied()));
     }
-    for r in tx.query(
-        "SELECT DISTINCT player,style,map FROM records WHERE status<>'legacy' AND stage=0 AND track=0",
-        &[],
-    )? {
-        p.completed.insert((
-            AccountId(r.try_get(0)?),
-            r.try_get::<_, i32>(1)?.try_into()?,
-            MapId(r.try_get(2)?),
-        ));
-    }
+        }
+        Refresh::Completed(filter)=>{
+            if let Some(m)=filter{p.completed.remove(&m);}else{p.completed.clear();}
+            for r in tx.query("SELECT DISTINCT player,style,map FROM records WHERE status<>'legacy' AND stage=0 AND track=0 AND ($1::bigint IS NULL OR map=$1)",&[&filter.map(|m|m.0)])? {
+                p.complete(MapId(r.try_get(2)?),AccountId(r.try_get(0)?),r.try_get::<_,i32>(1)?.try_into()?);
+            }
+        }
+        Refresh::Scores(map,after)=>{
     let mut splits = BTreeMap::<RecordId, Vec<Split>>::new();
-    for r in tx.query("SELECT s.* FROM splits s JOIN records r ON r.id=s.record WHERE r.map=$1 ORDER BY record,ordinal",&[&map.0])?{
+    for r in tx.query("SELECT s.* FROM splits s JOIN records r ON r.id=s.record WHERE r.map=$1 AND r.id>$2 ORDER BY record,ordinal",&[&map.0,&after])?{
         let key=RecordId(r.try_get("record")?);
         let rows=splits.entry(key).or_default();
         ensure!(rows.len()<MAX_ZONES,"too many splits");
         rows.push(split(&r)?);
     }
     let mut size = 0;
-    for r in tx.query("SELECT r.*,p.display_name FROM records r JOIN players p ON p.id=r.player WHERE map=$1 AND r.status<>'legacy' ORDER BY elapsed_ns,r.id",&[&map.0])?{
+    for r in tx.query("SELECT r.*,p.display_name FROM records r JOIN players p ON p.id=r.player WHERE map=$1 AND r.id>$2 AND r.status<>'legacy' ORDER BY elapsed_ns,r.id",&[&map.0,&after])?{
         let record=records::read(&r)?;
         let marks=splits.remove(&record.id).unwrap_or_default();
         validate_attempt(record.run,&marks,None)?;
-        if size<4*1024*1024 && p.ghosts.len()<32 && !p.boards.contains_key(&record.run.board)
+        if size<4*1024*1024 && p.ghosts.len()<32 && p.board(record.run.board).first().is_none_or(|old|record.run.elapsed_ns<old.run.elapsed_ns)
             && let Some(data)=r.try_get::<_,Option<&[u8]>>("cgh_sha256")?
             && let Ok(Some(frames))=blobs.get(Blob{kind:Kind::Ghost,sha256:hash(data)?}) {
             size+=frames.len();
@@ -124,7 +136,9 @@ pub(super) fn load(
         }
         p.add(record,marks);
     }
-    Ok(p)
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn split(r: &Row) -> Result<Split> {
