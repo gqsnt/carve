@@ -63,6 +63,7 @@ pub const HOME: [(Action, &str); 5] = [
 
 pub struct Lobby {
     pub question: Option<crate::link::Link>,
+    pub map_issue: Option<crate::options::MapIssue>,
     pub options: Options,
     pub page: Page,
     pub in_game: bool,
@@ -102,6 +103,7 @@ impl Lobby {
             page: Page::Home,
             in_game: false,
             question: None,
+            map_issue: None,
             home: 0,
             selected: 0,
             offset: 0,
@@ -134,6 +136,18 @@ impl Lobby {
         menu.rescan();
         menu.open(page);
         menu
+    }
+    pub fn load_error(&mut self, error: anyhow::Error) {
+        if let Some(issue) = error.downcast_ref::<crate::options::MapIssue>() {
+            eprintln!("client  {error:#}");
+            self.hits.clear();
+            self.hover = None;
+            self.note = None;
+            self.console.panel = Panel::Play;
+            self.map_issue = Some(issue.clone());
+        } else {
+            self.error(format!("{error:#}"));
+        }
     }
     pub fn error(&mut self, err: impl std::fmt::Display) {
         let msg = err.to_string();
@@ -376,6 +390,14 @@ impl Lobby {
     }
 
     fn act(&mut self, a: Action) -> Result<Intent> {
+        if self.map_issue.is_some() {
+            if a == Action::Back {
+                self.map_issue = None;
+                self.hits.clear();
+                self.hover = None;
+            }
+            return Ok(Intent::None);
+        }
         if self.question.is_some() && !matches!(a, Action::Confirm(_)) {
             return Ok(Intent::None);
         }

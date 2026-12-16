@@ -374,7 +374,7 @@ impl Session {
         let mut play = match result {
             Ok(play) => play,
             Err(e) => {
-                self.lobby.error(format!("{e:#}"));
+                self.lobby.load_error(e);
                 self.grab();
                 return self.display.gpu.check();
             }

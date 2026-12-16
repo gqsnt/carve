@@ -29,8 +29,8 @@ pub const USAGE: &str = "carve-client [map.bsp] [options]   (no map opens the ma
   --name NAME        local record name or LAN display name
   --db PATH          SQLite WAL file for singleplayer, default carve.sqlite
   --connect IP:PORT  query server and open the matching local map
-  --cache DIR        cache expanded gameplay lumps, default carve-cache
-  --no-cache         skip the expansion cache
+  --cache DIR        cache local simulation and visual pairs, default carve-cache
+  --no-cache         skip local caching and FastDL
   --props FILE       load a matching collision-only .cvp supplement
   --no-props         no automatic model collision import for local play
   --preset NAME      auto, surf, surf_66, bhop, bhop_100 or sdk (SDK reference body)
@@ -76,6 +76,61 @@ pub enum Page {
     Binds,
 }
 
+/// An authenticated catalog supplies the two digests even when the server
+/// cannot distribute this map. Preserve them through the loading thread.
+#[derive(Debug, Clone)]
+pub struct MapIssue {
+    pub map: String,
+    pub expected: String,
+    pub supplement: Option<String>,
+    pub searched: Vec<String>,
+    pub mismatch: bool,
+}
+impl MapIssue {
+    pub(crate) fn new(
+        info: ServerInfo,
+        id: carve_sim::ContentIdentity,
+        checked: &[PathBuf],
+        mismatch: bool,
+    ) -> Self {
+        Self {
+            map: info.map.to_string(),
+            expected: carve_db::blob::hex(id.map_sha256),
+            supplement: (info.identity.supplement != 0)
+                .then(|| carve_db::blob::hex(id.supplement_sha256)),
+            searched: checked.iter().map(|p| p.display().to_string()).collect(),
+            mismatch,
+        }
+    }
+    pub fn title(&self) -> &'static str {
+        if self.mismatch {
+            "Map version differs"
+        } else {
+            "Map needed"
+        }
+    }
+}
+impl std::fmt::Display for MapIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}  {}.bsp  expected map SHA-256 {}",
+            self.title(),
+            self.map,
+            self.expected
+        )?;
+        if let Some(s) = &self.supplement {
+            write!(f, "  collision SHA-256 {s}")?;
+        }
+        write!(
+            f,
+            "  checked {}. Point maps_dir at the folder containing the matching CS:S map and reconnect.",
+            self.searched.join(", ")
+        )
+    }
+}
+impl std::error::Error for MapIssue {}
+
 pub struct Level {
     pub path: PathBuf,
     pub info: Option<ServerInfo>,
@@ -84,6 +139,8 @@ pub struct Level {
     pub props: Option<PathBuf>,
     pub auto_props: bool,
     pub(crate) decoded: crate::cache::Decoded,
+    pub(crate) expected: Option<carve_sim::ContentIdentity>,
+    pub(crate) checked: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -650,6 +707,27 @@ impl Options {
         } else {
             None
         };
+        // The small discovery packet contains CRCs. Only the authenticated
+        // preflight binds both canonical SHA-256 values before a local cook.
+        let manifest = info
+            .map(|i| -> Result<_> {
+                let addr = self.connect.context("missing server address")?;
+                let (bound, manifest) = carve_net::Remote::manifest(
+                    addr,
+                    &self.name,
+                    i.identity,
+                    self.ticket()?.as_ref(),
+                    &running,
+                )?;
+                ensure!(
+                    bound.identity == i.identity && bound.map == i.map,
+                    "server rotated before preflight"
+                );
+                Ok(manifest)
+            })
+            .transpose()?;
+        let expected = manifest.as_ref().map(|m| m.content);
+        let mut checked = vec![];
         let mut decoded = crate::cache::Decoded::default();
         let mut cooked = self.simulation.clone();
         let mut visual = self.visual.clone();
@@ -661,34 +739,45 @@ impl Options {
                     info.map
                 );
             }
+            checked.push(path.clone());
             path.clone()
         } else {
             let info = info.context("no map selected")?;
-            let catalog = if self.maps_dir.try_exists()? {
-                Catalog::scan(&self.maps_dir)?
-            } else {
-                Catalog::default()
-            };
-            let local = catalog.get(&info.map).ok().map(|f| f.path.clone());
+            let manifest = manifest.as_ref().context("missing map manifest")?;
+            let mut local = None;
+            let fallback = self.game.iter().flat_map(|root| {
+                [
+                    root.join("cstrike/download/maps"),
+                    root.join("cstrike/maps"),
+                ]
+            });
+            for dir in std::iter::once(self.maps_dir.clone()).chain(fallback) {
+                if checked.contains(&dir) {
+                    continue;
+                }
+                checked.push(dir.clone());
+                if dir.is_dir()
+                    && let Ok(entry) = Catalog::scan(&dir)?.get(&info.map)
+                {
+                    local = Some(entry.path.clone());
+                    break;
+                }
+            }
             let prefs = &self.profile.data.fastdl;
+            let has = |kind| manifest.files.iter().any(|f| f.format == kind);
+            let standalone = has(carve_net::Format::Bsp)
+                || (has(carve_net::Format::CvmapSim) && has(carve_net::Format::CvmapVis));
             if info.fastdl
                 && prefs.enabled
+                && (local.is_some() || standalone)
                 && let Some(cache) = &self.cache
             {
                 let address = self.connect.context("missing address")?;
-                let (bound, manifest) = carve_net::Remote::manifest(
-                    address,
-                    &self.name,
-                    info.identity,
-                    self.ticket()?.as_ref(),
-                    &running,
-                )?;
-                ensure!(bound.map == info.map, "server rotated before download");
                 let ready = prefs.fetch(
                     &cache.join("fastdl"),
                     local,
                     info,
-                    &manifest,
+                    manifest,
                     &running,
                     || {
                         if let Some(next) = destination {
@@ -708,33 +797,38 @@ impl Options {
                 decoded = ready.data;
                 ready.path
             } else {
-                local.with_context(|| {
-                    format!("Missing {}.bsp and no enabled FastDL source", info.map)
-                })?
+                local.ok_or_else(|| MapIssue::new(info, manifest.content, &checked, false))?
             }
         };
         let mut props = self.props.clone();
         let wants_props = cooked.is_none() && info.is_none_or(|i| i.identity.supplement != 0);
-        if wants_props
-            && self.auto_props
-            && props.is_none()
-            && let Some(dir) = &self.props_dir
-        {
-            let cvp = dir.join(format!("{}.cvp", map_name(&path)?));
-            if cvp.try_exists()? {
-                props = Some(cvp);
+        if wants_props && self.auto_props && props.is_none() {
+            let name = map_name(&path)?;
+            for cvp in self
+                .props_dir
+                .iter()
+                .map(|dir| dir.join(format!("{name}.cvp")))
+                .chain(std::iter::once(path.with_extension("cvp")))
+            {
+                checked.push(cvp.clone());
+                if cvp.is_file() {
+                    props = Some(cvp);
+                    break;
+                }
             }
         }
-        let auto_props =
-            self.auto_props && !self.no_game && !self.shaded && props.is_none() && wants_props;
-        if let Some(i) = info
+        let auto_props = self.auto_props
+            && !self.no_game
+            && (!self.shaded || info.is_some())
+            && props.is_none()
+            && wants_props;
+        if let (Some(i), Some(content)) = (info, expected)
             && i.identity.supplement != 0
+            && cooked.is_none()
+            && props.is_none()
+            && !auto_props
         {
-            ensure!(
-                cooked.is_some() || props.is_some() || auto_props,
-                "{} requires a matching .cvp or textured model collision",
-                i.map
-            );
+            return Err(MapIssue::new(i, content, &checked, true).into());
         }
         Ok(Level {
             path,
@@ -744,6 +838,8 @@ impl Options {
             props,
             auto_props,
             decoded,
+            expected,
+            checked,
         })
     }
 }

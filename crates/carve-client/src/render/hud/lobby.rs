@@ -148,7 +148,95 @@ impl Canvas<'_> {
         true
     }
 
+    fn map_help(&mut self, m: &mut Lobby) {
+        let Some(problem) = &m.map_issue else { return };
+        let [w, h] = self.size;
+        let width = (w - 32.).min(796.);
+        let col = width - 72.;
+        let left = (w - width) * 0.5;
+        let x = left + 36.;
+        let split = self.width(Mono, &problem.expected) > col;
+        let hashes = 1 + usize::from(problem.supplement.is_some());
+        let hash_h = if split { 77. } else { 57. };
+        let block = hash_h * hashes as f32;
+        let height = 355. + block + 23. * problem.searched.len() as f32;
+        let top = (h - height) * 0.5;
+        self.rect([0., 0., w, h], 0., [4, 11, 21, 159]);
+        self.rect([left, top, width, height], 17., PAPER);
+        self.text(Small, "CARVE    /    MAP LIBRARY", x, top + 34., MINT);
+        self.text(Title, problem.title(), x, top + 80., WHITE);
+        let name = format!("{}.bsp", problem.map);
+        self.text(Link, self.fit(Link, &name, col), x, top + 124., GOLD);
+        self.text(
+            Body,
+            "Use the server's version of this map from your CS:S installation.",
+            x,
+            top + 166.,
+            WHITE,
+        );
+        self.text(
+            Body,
+            "Set maps_dir in client.toml to its folder, then reconnect.",
+            x,
+            top + 191.,
+            DULL,
+        );
+        let mut y = top + 237.;
+        for (label, hash) in [
+            ("EXPECTED MAP SHA-256", Some(&problem.expected)),
+            ("EXPECTED COLLISION SHA-256", problem.supplement.as_ref()),
+        ] {
+            let Some(hex) = hash else { continue };
+            self.text(Small, label, x, y, MINT);
+            // Both strings are complete ASCII hex digests from the server manifest.
+            for (i, line) in hex
+                .as_bytes()
+                .chunks(if split { 32 } else { 64 })
+                .enumerate()
+            {
+                self.text(
+                    Mono,
+                    std::str::from_utf8(line).unwrap_or_default(),
+                    x,
+                    y + 24. + 20. * i as f32,
+                    WHITE,
+                );
+            }
+            y += hash_h;
+        }
+        self.text(Small, "CHECKED ON THIS COMPUTER", x, y + 4., MINT);
+        for path in &problem.searched {
+            y += 23.;
+            let mut shown = path.as_str();
+            if self.width(Mono, shown) > col {
+                let n = self.fit(Mono, shown, col - 23.).chars().count();
+                shown = &shown[shown
+                    .char_indices()
+                    .rev()
+                    .nth(n.saturating_sub(1))
+                    .map_or(0, |(i, _)| i)..];
+                self.text(Mono, "…", x, y + 7., DULL);
+                self.text(Mono, shown, x + 17., y + 7., DULL);
+            } else {
+                self.text(Mono, shown, x, y + 7., DULL);
+            }
+        }
+        let bounds = [left + width - 198., top + height - 74., 162., 46.];
+        let action = Action::Back;
+        self.rect(
+            bounds,
+            9.,
+            if m.hover == Some(action) { WHITE } else { MINT },
+        );
+        self.center(Body, "Esc    Back", bounds[0] + 81., bounds[1] + 23., INK);
+        m.hits.push(Hit { bounds, action });
+    }
+
     fn landing(&mut self, m: &mut Lobby) {
+        if m.map_issue.is_some() {
+            self.map_help(m);
+            return;
+        }
         let [w, h] = self.size;
         if let Some(label) = &m.loading {
             let x = (w * 0.082).clamp(56., 210.);

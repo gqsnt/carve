@@ -301,8 +301,8 @@ impl FastDl {
         let bsp = if local.is_none()
             && (find(Format::Bsp).is_some() || vis.is_none() || find(Format::CvmapSim).is_none())
         {
-            let spec =
-                find(Format::Bsp).context("No visual BSP in this library or download manifest")?;
+            let spec = find(Format::Bsp)
+                .context("This server needs a local CS:S map. Check maps_dir in client.toml.")?;
             Some(checked(spec)?)
         } else {
             None

@@ -33,7 +33,18 @@ pub struct Play {
     committed: Option<Instant>,
 }
 
-pub(crate) fn load(o: &Options, level: &mut Level) -> Result<(Scene, Arc<Arena>, Assets)> {
+#[cfg(test)]
+pub(crate) fn load(o: &Options, level: &mut Level) -> Result<crate::cache::Loaded> {
+    load_while(o, level, &|| true)
+}
+fn load_while(
+    o: &Options,
+    level: &mut Level,
+    running: &impl Fn() -> bool,
+) -> Result<crate::cache::Loaded> {
+    if level.cooked.is_none() && level.visual.is_none() {
+        return crate::cache::raw(o, level, running);
+    }
     let mut assets = Assets::default();
     let has_bsp = level
         .path
@@ -43,7 +54,7 @@ pub(crate) fn load(o: &Options, level: &mut Level) -> Result<(Scene, Arc<Arena>,
     if let (Some(dir), Some(bsp)) = (&o.cache, &mut render) {
         bsp.cache_gameplay(dir);
     }
-    if !o.shaded && !o.no_game {
+    if (!o.shaded && !o.no_game) || level.auto_props {
         if has_bsp && let Err(e) = assets.mount_bsp(&level.path) {
             eprintln!("embedded archive unavailable  {e:#}");
         }
@@ -146,31 +157,23 @@ pub(crate) fn load(o: &Options, level: &mut Level) -> Result<(Scene, Arc<Arena>,
             );
             if o.shaded || o.no_game {
                 scene.without_game(&arena.map.collision)?;
-            } else if !level.auto_props
-                && let Some(game) = &o.game
-            {
-                #[cfg(feature = "audio")]
-                let music = crate::audio::music_paths(&arena.map);
-                #[cfg(not(feature = "audio"))]
-                let music: Vec<String> = Vec::new();
-                assets.mount_references(
-                    game,
-                    scene
-                        .library
-                        .groups
-                        .iter()
-                        .flat_map(|s| s.layers.iter().map(|l| l.path.as_str()))
-                        .chain(music.iter().map(String::as_str)),
-                )?;
+            } else if !level.auto_props {
+                crate::cache::references(o, &mut assets, &scene, &arena)?;
             }
         }
         scene.complete_props(&arena.map.collision)?;
         Ok((scene, arena))
     })?;
-    println!(
-        "archive  {:?}  gameplay  {:?}",
-        assets.stats, result.1.reads
-    );
+    let id = result.1.identity;
+    crate::cache::verify(
+        level,
+        carve_bsp::collision::cooked::Source {
+            directory: id.directory,
+            gameplay: id.gameplay,
+            supplement: id.supplement,
+        },
+        result.1.map.collision.content,
+    )?;
     Ok((result.0, result.1, assets))
 }
 
@@ -193,7 +196,11 @@ impl InitialScene {
         let start = Instant::now();
         let mut level = o.resolve_world(destination, running)?;
         ensure!(running(), "Loading cancelled");
-        let (scene, arena, assets) = load(o, &mut level)?;
+        let (scene, arena, assets) = load_while(o, &mut level, running)?;
+        println!(
+            "map reads  {:?}  archive  {:?}  gameplay  {:?}",
+            level.decoded.reads, assets.stats, arena.reads
+        );
         Ok(Self {
             level,
             scene,

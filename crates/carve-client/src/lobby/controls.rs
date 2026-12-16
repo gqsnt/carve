@@ -6,6 +6,7 @@ impl Lobby {
     pub fn editing(&self) -> bool {
         self.loading.is_none()
             && self.question.is_none()
+            && self.map_issue.is_none()
             && (self.console.panel == Panel::Console
                 || self.edit.is_some()
                 || matches!(self.page, Page::Maps | Page::Connect))
@@ -50,6 +51,14 @@ impl Lobby {
         if self.loading.is_some() {
             return Intent::None;
         }
+        if self.map_issue.is_some() {
+            if button == MouseButton::Back
+                || (button == MouseButton::Left && self.hover == Some(Action::Back))
+            {
+                return self.action(Action::Back);
+            }
+            return Intent::None;
+        }
         if self.question.is_some() && button != MouseButton::Left {
             return Intent::None;
         }
@@ -79,7 +88,7 @@ impl Lobby {
         Intent::None
     }
     pub fn scroll(&mut self, delta: f64) {
-        if !delta.is_finite() || delta == 0. || self.loading.is_some() {
+        if !delta.is_finite() || delta == 0. || self.loading.is_some() || self.map_issue.is_some() {
             return;
         }
         if self.console.panel == Panel::Console {
@@ -190,7 +199,7 @@ impl Lobby {
     }
 
     pub fn insert(&mut self, s: &str) {
-        if self.loading.is_some() {
+        if self.loading.is_some() || self.map_issue.is_some() {
             return;
         }
         if self.console.panel == Panel::Console {
@@ -202,6 +211,13 @@ impl Lobby {
 
     pub fn key(&mut self, k: KeyCode, text: Option<&str>, ctrl: bool) -> Intent {
         use KeyCode::*;
+        if self.map_issue.is_some() {
+            return if matches!(k, Escape | Enter | NumpadEnter) {
+                self.action(Action::Back)
+            } else {
+                Intent::None
+            };
+        }
         if self.question.is_some() {
             return match k {
                 Enter | NumpadEnter => self.action(Action::Confirm(true)),

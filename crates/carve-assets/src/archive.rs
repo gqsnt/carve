@@ -386,12 +386,34 @@ impl Assets {
         let mut map = File::open(path)?;
         let bsp = Bsp::new(&mut map)?;
         let range = bsp.header().pak_prefix()?;
+        let missing = bsp.header().lumps[lump::PAK].range().end - range.end;
+        self.pak(map, range, missing)
+    }
+
+    /// The local cooker retains a validated archive range with the BSP digest.
+    /// A cache hit needs the ZIP directory, never a second BSP parse.
+    pub fn mount_pak(
+        &mut self,
+        path: &Path,
+        range: std::ops::Range<u64>,
+        missing: u64,
+    ) -> Result<()> {
+        self.pak(File::open(path)?, range, missing)
+    }
+
+    fn pak(&mut self, mut map: File, range: std::ops::Range<u64>, missing: u64) -> Result<()> {
+        ensure!(
+            range.start <= range.end
+                && range.end <= map.metadata()?.len()
+                && range.end <= 2 * u64::from(u32::MAX)
+                && missing <= u64::from(u32::MAX),
+            "invalid pakfile extent"
+        );
         if range.is_empty() {
             return Ok(());
         }
         let base = range.start;
         let len = range.end - range.start;
-        let missing = bsp.header().lumps[lump::PAK].range().end - range.end;
         let index = if missing == 0 {
             pak_index(&mut map, base, len)?
         } else {
@@ -460,12 +482,14 @@ impl Assets {
         }
         self.install(root, Some(&missing))
     }
+    /// Priority order is also part of a locally cooked scene's source hash.
+    pub const GAME_PACKS: [&'static str; 3] = [
+        "cstrike/cstrike_pak_dir.vpk",
+        "hl2/hl2_textures_dir.vpk",
+        "hl2/hl2_misc_dir.vpk",
+    ];
     fn install(&mut self, root: &Path, wanted: Option<&HashSet<String>>) -> Result<()> {
-        for name in [
-            "cstrike/cstrike_pak_dir.vpk",
-            "hl2/hl2_textures_dir.vpk",
-            "hl2/hl2_misc_dir.vpk",
-        ] {
+        for name in Self::GAME_PACKS {
             let path = root.join(name);
             if path.is_file() {
                 self.mount_filtered(&path, wanted)

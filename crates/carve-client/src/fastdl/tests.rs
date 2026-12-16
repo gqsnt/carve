@@ -10,6 +10,9 @@ use std::{
     time::Instant,
 };
 
+// Production permits one FastDL reservation at a time in this process.
+static DOWNLOAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Original one-leaf test arena, with no textures or external assets.
 fn floor() -> Vec<u8> {
     let mut dst = vec![0u8; 1036];
@@ -70,6 +73,7 @@ fn directory() -> Result<PathBuf> {
 
 #[test]
 fn empty_catalog_uses_verified_http_before_session() -> Result<()> {
+    let _reservation = DOWNLOAD.lock().unwrap();
     let root = directory()?;
     let raw = floor();
     let path = root.join("surf_test.bsp");
@@ -302,6 +306,7 @@ fn address_guard_limits_cancel_and_ownership() -> Result<()> {
 
 #[test]
 fn visual_pair_with_no_bsp_checks_rights_before_activation() -> Result<()> {
+    let _reservation = DOWNLOAD.lock().unwrap();
     use carve_vis::scene::{Scene, cooked as visual};
     let root = directory()?;
     let path = root.join("surf_test.bsp");
@@ -326,7 +331,7 @@ fn visual_pair_with_no_bsp_checks_rights_before_activation() -> Result<()> {
         Box::new(carve_db::Sqlite::memory()?),
     )?;
     let info = Dedicated::bind(s, "127.0.0.1:0".parse()?)?.info();
-    let cache = root.join("dl");
+    let cache = root.join("dl/fastdl");
     fs::create_dir_all(&cache)?;
     let spec = |format: Format, b: &[u8]| -> Result<Download> {
         let sha256 = Sha256::digest(b).into();
@@ -398,17 +403,48 @@ fn visual_pair_with_no_bsp_checks_rights_before_activation() -> Result<()> {
             let mut oversize = manifest.clone();
             oversize.files[0].rights = "é".repeat(96) + "x";
             assert!(oversize.encode().is_err());
+            let mut s = Server::new(
+                arena.clone(),
+                Physics::SURF,
+                Box::new(carve_db::Sqlite::memory()?),
+            )?;
+            s.auth.allow_guest = true;
+            s.downloads = manifest.files.clone();
+            let mut d = Dedicated::bind(s, "127.0.0.1:0".parse()?)?;
             let options = Options::parse(vec![
                 "--no-config".into(),
                 "--no-game".into(),
-                pair.path.into_os_string(),
-                "--sim".into(),
-                pair.cooked.context("sim")?.into_os_string(),
+                "--no-cfg".into(),
+                "--cache".into(),
+                root.join("dl").into(),
+                "--maps-dir".into(),
+                root.join("empty").into(),
+                "--connect".into(),
+                d.local_addr()?.to_string().into(),
             ])?
             .context("no opts")?;
             assert!(options.no_game && options.game.is_none());
-            let mut level = options.resolve_level(|| true)?;
-            level.decoded = pair.data;
+            let stop = AtomicBool::new(false);
+            let mut level = std::thread::scope(|scope| -> Result<_> {
+                let worker = scope.spawn(|| -> Result<()> {
+                    let start = Instant::now();
+                    while !stop.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(8)
+                    {
+                        d.poll()?;
+                        std::thread::sleep(Duration::from_micros(300));
+                    }
+                    Ok(())
+                });
+                let resolved = options.resolve_level(|| true);
+                stop.store(true, Ordering::Release);
+                worker
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("FastDL server stopped"))??;
+                resolved
+            })?;
+            assert_eq!(level.visual, pair.visual);
+            assert_eq!(level.cooked, pair.cooked);
+            assert!(level.decoded.sim.is_some() && level.decoded.vis.is_some());
             let (visual, loaded, mount) = play::load(&options, &mut level)?;
             assert_eq!((level.decoded.reads.sim, level.decoded.reads.vis), (1, 1));
             assert!(level.decoded.sim.is_none() && level.decoded.vis.is_none());
@@ -424,5 +460,199 @@ fn visual_pair_with_no_bsp_checks_rights_before_activation() -> Result<()> {
             ensure!(error.to_string().contains("provenance"), "{error:#}");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn private_pair_first_play_rejoin_and_changed_sources() -> Result<()> {
+    use crate::{lobby::Lobby, options::MapIssue};
+    let root = directory()?;
+    let maps = root.join("empty");
+    let path = maps.join("surf_test.bsp");
+    let original = floor();
+    fs::write(&path, &original)?;
+    let dir = root.join("cache");
+    let mut opts = Options::parse(vec![
+        "--no-config".into(),
+        "--no-game".into(),
+        "--no-cfg".into(),
+        "--maps-dir".into(),
+        maps.clone().into(),
+        "--cache".into(),
+        dir.clone().into(),
+        path.clone().into(),
+    ])?
+    .context("no options")?;
+    let mut initial = opts.resolve_level(|| true)?;
+    let (_, arena, _) = play::load(&opts, &mut initial)?;
+    let r = &initial.decoded.reads;
+    assert_eq!((r.cooks, r.bsp, r.sim, r.vis), (1, 1, 0, 0));
+    let entry = dir
+        .join("local-v1")
+        .read_dir()?
+        .next()
+        .context("missing local pair")??
+        .path();
+    let scene = entry.join("level.cvmap-vis");
+    assert_eq!(
+        cooked::open(&entry.join("level.cvmap-sim"))?.1.provenance,
+        cooked::Provenance::LocalCache
+    );
+    assert_eq!(
+        carve_vis::scene::cooked::open(&scene)?
+            .1
+            .identity
+            .provenance,
+        carve_vis::scene::cooked::Provenance::LocalCache
+    );
+    let mut game = Server::new(
+        arena.clone(),
+        Physics::SURF,
+        Box::new(carve_db::Sqlite::memory()?),
+    )?;
+    game.auth.allow_guest = true;
+    let mut host = Dedicated::bind(game, "127.0.0.1:0".parse()?)?;
+    assert!(!host.info().fastdl);
+    let addr = host.local_addr()?;
+    opts.select_remote(addr);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| -> Result<()> {
+        let worker = scope.spawn(|| -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while Instant::now() < deadline && !stop.load(Ordering::Acquire) {
+                host.poll()?;
+                std::thread::sleep(Duration::from_micros(300));
+            }
+            Ok(())
+        });
+        let result = (|| -> Result<()> {
+            let mut second = opts.resolve_level(|| true)?;
+            let (_, client, _) = play::load(&opts, &mut second)?;
+            let r = &second.decoded.reads;
+            assert_eq!((r.cooks, r.bsp, r.sim, r.vis), (0, 0, 1, 1));
+            let original_hash = arena.map.collision.content;
+            assert_eq!(second.expected, Some(original_hash));
+            assert_eq!(client.map.collision.content, original_hash);
+            let player =
+                Remote::connect_as(addr, &opts.name, client.identity, &client.map, None, || {
+                    true
+                })?;
+            drop(player);
+
+            // The compact discovery identity alone must never suffice.
+            let mut bad = opts.resolve_level(|| true)?;
+            bad.expected.as_mut().context("expected")?.supplement_sha256[0] ^= 1;
+            let error = play::load(&opts, &mut bad)
+                .err()
+                .context("accepted wrong supplement")?;
+            assert!(error.downcast_ref::<MapIssue>().is_some_and(|e| e.mismatch));
+
+            let mut broken = fs::read(&scene)?;
+            broken[18] ^= 1;
+            fs::write(&scene, broken)?;
+            let mut repair = opts.resolve_level(|| true)?;
+            play::load(&opts, &mut repair)?;
+            assert_eq!(repair.decoded.reads.cooks, 1);
+            carve_vis::scene::cooked::open(&scene)?;
+
+            let mut revision = original.clone();
+            let at = revision
+                .windows(5)
+                .position(|w| w == b"0 0 1")
+                .context("spawn")?;
+            revision[at + 4] = b'2';
+            fs::write(&path, &revision)?;
+            let mut updated = opts.resolve_level(|| true)?;
+            let error = play::load(&opts, &mut updated)
+                .err()
+                .context("accepted changed spawn")?;
+            assert!(error.downcast_ref::<MapIssue>().is_some_and(|e| e.mismatch));
+            assert_eq!(updated.decoded.reads.cooks, 0);
+            assert_eq!(updated.decoded.reads.bsp, 1);
+
+            fs::remove_file(&path)?;
+            let error = opts
+                .resolve_level(|| true)
+                .err()
+                .context("missing map accepted")?;
+            let issue = error
+                .downcast_ref::<MapIssue>()
+                .context("missing map screen")?;
+            assert!(!issue.mismatch);
+            assert_eq!(issue.map, "surf_test");
+            assert_eq!(
+                issue.expected,
+                carve_db::blob::hex(original_hash.map_sha256)
+            );
+            assert_eq!(issue.searched, [maps.display().to_string()]);
+            let mut lobby = Lobby::new(opts.clone());
+            lobby.load_error(error);
+            assert!(lobby.map_issue.is_some());
+            lobby.key(winit::keyboard::KeyCode::Escape, None, false);
+            assert!(lobby.map_issue.is_none());
+            assert!(!dir.join("fastdl").exists());
+            println!(
+                "LocalCache cooks=1 rejoin_bsp=0 repair=1 checked_sha=2 missing=1 mismatched=2 public=0"
+            );
+            Ok(())
+        })();
+        stop.store(true, Ordering::Release);
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("host stopped"))??;
+        result
+    })
+}
+
+#[test]
+#[ignore = "explicit headless GPU receipt"]
+fn map_help_render() -> Result<()> {
+    use crate::{
+        lobby::Lobby,
+        options::MapIssue,
+        render::{Gpu, Target, hud::Hud},
+    };
+    let output = PathBuf::from(std::env::var("CARVE_MAP_HELP_DIR")?);
+    fs::create_dir_all(&output)?;
+    let gpu = Gpu::new(&wgpu::Instance::default(), None, true)?;
+    let opts = Options::parse(vec![
+        "--no-config".into(),
+        "--no-game".into(),
+        "--no-cfg".into(),
+    ])?
+    .context("options")?;
+    let mut lobby = Lobby::new(opts);
+    for mismatch in [false, true] {
+        let (w, h) = if mismatch { (1280, 720) } else { (800, 450) };
+        let target = Target::new(&gpu, w, h)?;
+        let mut hud = Hud::menu(&gpu, Target::FORMAT, [w, h])?;
+        lobby.map_issue = Some(MapIssue {
+            map: "surf_example".into(),
+            expected: carve_db::blob::hex(Sha256::digest(b"map").into()),
+            supplement: mismatch.then(|| carve_db::blob::hex(Sha256::digest(b"props").into())),
+            searched: vec![
+                "maps".into(),
+                "Steam/steamapps/common/Counter-Strike Source/cstrike/download/maps".into(),
+                "Steam/steamapps/common/Counter-Strike Source/cstrike/maps".into(),
+            ],
+            mismatch,
+        });
+        hud.menu_frame(&gpu, &mut lobby, &target.color, &target.depth)?;
+        assert_eq!(lobby.hits.len(), 1);
+        target.save(
+            &gpu,
+            &output.join(if mismatch {
+                "mismatch.png"
+            } else {
+                "missing.png"
+            }),
+        )?;
+        let [x, y, _, _] = lobby.hits[0].bounds;
+        lobby.pointer(x + 3., y + 4.);
+        lobby.click(winit::event::MouseButton::Left);
+        assert!(lobby.map_issue.is_none());
+    }
+    gpu.check()?;
+    println!("Map help renders=2 errors={}", gpu.errors());
     Ok(())
 }
