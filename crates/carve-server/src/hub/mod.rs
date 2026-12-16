@@ -140,13 +140,10 @@ impl Realm {
             self.next = now;
             self.idle = false;
         }
-        // Never omit a simulation step. Yield to other worlds after a
-        // bounded catch-up burst, retaining the original deadline.
-        for _ in 0..4 {
-            let now = now + started.elapsed();
-            if now < self.next {
-                break;
-            }
+        // One release per world per round. The Hub drains new inputs and
+        // ACKs between catch-up rounds, retaining the original deadline.
+        let now = now + started.elapsed();
+        if now >= self.next {
             let behind = now.saturating_duration_since(self.next);
             if behind >= dt {
                 self.game.shed(2);
@@ -554,19 +551,33 @@ impl Hub {
     }
     pub fn step(&mut self, now: Instant) -> Result<()> {
         let started = Instant::now();
-        let slice = self
-            .worlds
-            .iter()
-            .filter(|w| !w.quarantined && w.population() > 0)
-            .map(|w| w.next.saturating_duration_since(now))
-            .min()
-            .unwrap_or(Duration::from_millis(2))
-            .clamp(Duration::from_micros(125), Duration::from_millis(2));
-        self.drain_until(now, started + slice)?;
-        // Include polling and all earlier siblings, even when the caller
-        // advances an explicit test clock.
-        for w in &mut self.worlds {
-            w.guard(|world| world.advance(now, started));
+        for round in 0..4 {
+            let available = now + started.elapsed();
+            let next = self
+                .worlds
+                .iter()
+                .filter(|w| !w.quarantined && w.population() > 0)
+                .map(|w| w.next)
+                .min();
+            if round != 0 && next.is_none_or(|t| t > available) {
+                break;
+            }
+            let cap = Duration::from_millis(2);
+            // Give accumulated datagrams a bounded share even after a
+            // missed deadline. Repeated 125 µs cuts alone cannot drain
+            // a roster-sized ACK burst between consecutive overdue ticks.
+            let slice = match next {
+                Some(t) if available.saturating_duration_since(t) < cap => t
+                    .saturating_duration_since(available)
+                    .clamp(Duration::from_micros(125), cap),
+                _ => cap,
+            };
+            self.drain_until(available, Instant::now() + slice)?;
+            // Include polling and all earlier siblings, even when the caller
+            // advances an explicit test clock.
+            for w in &mut self.worlds {
+                w.guard(|world| world.advance(now, started));
+            }
         }
         self.drain_commands(now);
         self.schedule(now)?;

@@ -1536,7 +1536,12 @@ impl Dedicated {
             }
             // Even while behind, service a short ingress slice. Keep the
             // original release so no simulation step or wall slot disappears.
-            self.drain_until(Instant::now() + step / 64)?;
+            let slice = if now.saturating_duration_since(next) >= step / 4 {
+                step / 4
+            } else {
+                step / 64
+            };
+            self.drain_until(Instant::now() + slice)?;
             self.released_tick(Instant::now(), next);
             next += step;
         }

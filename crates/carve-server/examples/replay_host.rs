@@ -125,7 +125,7 @@ fn main() -> Result<()> {
         println!("HDR {generation} {:?}", h.occupied().collect::<Vec<_>>());
     }
     println!(
-        "END inputs={} eligible={} admissions={} ticks={} gaps={} invalid={} io={} errors={} send_errors={} bytes={} late_resets={} over_budget={} streak={} drain_yields={} deadline_yields={}",
+        "END inputs={} eligible={} admissions={} ticks={} gaps={} invalid={} io={} errors={} send_errors={} bytes={} late_resets={} over_budget={} streak={} drain_yields={} deadline_yields={} event_packets={} event_overflow={}",
         t.input_packets,
         t.eligible_finishes,
         t.admissions,
@@ -140,7 +140,9 @@ fn main() -> Result<()> {
         t.over_budget,
         t.max_streak,
         t.drain_yields,
-        t.deadline_yields
+        t.deadline_yields,
+        t.event_packets,
+        t.event_overflow
     );
     Ok(())
 }
