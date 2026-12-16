@@ -59,6 +59,8 @@ pub struct Traffic {
     pub course_updates: u64,
     pub exchanges: u64,
     pub admissions: u64,
+    /// Rejected offers and logins, including unsuccessful world entries.
+    pub declined: u64,
     pub levels: u64,
 }
 
@@ -431,6 +433,7 @@ impl Dedicated {
         Some(())
     }
     fn reject(&mut self, addr: SocketAddr, nonce: u64, reason: &str) {
+        self.traffic.declined += 1;
         if let Some(packet) = encode::reject(nonce, reason) {
             transmit(&self.socket, &mut self.traffic, addr, &packet);
         }
@@ -564,6 +567,7 @@ impl Dedicated {
     }
 
     fn decline(&mut self, invite: &mut Invite, err: anyhow::Error) -> Option<()> {
+        self.traffic.declined += 1;
         let reason = err.to_string();
         let reject = encode::reject(
             invite.token,

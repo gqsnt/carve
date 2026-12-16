@@ -100,6 +100,7 @@ impl Hub {
 
 impl Dedicated {
     pub(super) fn stay(&mut self, p: usize, dest: Destination, err: anyhow::Error) {
+        self.traffic.declined += 1;
         let Some(peer) = self.peers[p].as_mut() else {
             return;
         };

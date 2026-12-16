@@ -697,3 +697,6 @@ impl Play {
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux", feature = "audio"))]
+mod mass;

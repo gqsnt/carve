@@ -160,8 +160,7 @@ impl Display {
         if self.config.present_mode == PresentMode::Fifo {
             self.window.pre_present_notify();
         }
-        self.gpu.queue.present(frame);
-        self.gpu.check()?;
+        self.gpu.present(frame)?;
         if suboptimal {
             self.resize(screen, self.window.inner_size())?;
         }

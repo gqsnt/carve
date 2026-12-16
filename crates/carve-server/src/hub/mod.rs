@@ -242,6 +242,7 @@ impl Traffic {
         self.course_updates += world.course_updates;
         self.exchanges += world.exchanges;
         self.admissions += world.admissions;
+        self.declined += world.declined;
         self.levels += world.levels;
     }
 }

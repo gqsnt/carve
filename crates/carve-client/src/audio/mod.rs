@@ -188,6 +188,10 @@ impl Audio {
             }
         }
     }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn device_thread(&self) -> Option<thread::ThreadId> {
+        self.worker.as_ref().map(thread::Thread::id)
+    }
     pub fn device_opens(&self) -> u32 {
         self.control.opens.load(Ordering::Acquire)
     }

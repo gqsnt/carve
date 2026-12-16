@@ -87,6 +87,10 @@ impl Gpu {
         ensure!(self.errors() == 0, "{} wgpu errors", self.errors());
         Ok(())
     }
+    pub fn present(&self, frame: SurfaceTexture) -> Result<()> {
+        self.queue.present(frame);
+        self.check()
+    }
     /// Close the same submission that drew the sampled input.
     pub fn wait(&self, id: SubmissionIndex) -> Result<()> {
         self.device.poll(PollType::Wait {
