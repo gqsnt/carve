@@ -1,0 +1,487 @@
+//! One UDP endpoint and one scheduling thread. Map loading and durable
+//! administration run on workers. A world always advances all its runners
+//! on one thread with an independent fixed deadline.
+use super::*;
+use carve_db::hub::{self as ledger, Control, Update};
+use carve_net::{
+    SessionId,
+    world::{self, Destination, HubSummary, Navigate, Phase, Role, WorldRow, WorldTransition},
+};
+pub(super) use state::Travel;
+pub use state::{Config, GRACE, Lifecycle, WorldId};
+use state::{RallyQueue, seconds};
+use std::{
+    collections::{HashMap, VecDeque},
+    panic::{AssertUnwindSafe, catch_unwind},
+    thread::{self, JoinHandle},
+};
+mod party;
+mod schedule;
+mod state;
+#[cfg(test)]
+mod tests;
+mod wire;
+
+pub(crate) struct Request {
+    from: SessionId,
+    action: Action,
+}
+enum Action {
+    Travel(Navigate),
+    Rally(Text),
+    Party(party::Action),
+}
+impl MapWorld {
+    pub(crate) fn hub_command(&mut self, slot: usize, text: &str) -> Result<bool> {
+        if self.hub_requests.is_none() {
+            return Ok(false);
+        }
+        let raw = text.trim_start_matches(['!', '/']);
+        let (op, arg) = raw
+            .strip_prefix("sm_")
+            .unwrap_or(raw)
+            .split_once(char::is_whitespace)
+            .map_or((raw, ""), |(op, a)| (op, a.trim()));
+        let target = || {
+            arg.trim_start_matches('#')
+                .parse::<u32>()
+                .ok()
+                .filter(|v| *v != 0)
+                .map(SessionId)
+        };
+        let action = match op {
+            "spec" | "spectate" if target().is_some_and(|id| self.lookup(id).is_none()) => {
+                Action::Travel(Navigate::Watch(target().context("session")?))
+            }
+            "follow" => Action::Travel(Navigate::Join(target().context("!follow #session")?)),
+            "world" => Action::Travel(Navigate::World(arg.parse().context("!world <generation>")?)),
+            "rally" => {
+                ensure!(carve_net::valid_stem(arg), "!rally <map>");
+                Action::Rally(Text::from(arg).ok().context("invalid map")?)
+            }
+            "party" => Action::Party(party::Action::read(arg)?),
+            _ => return Ok(false),
+        };
+        let from = self.session(slot).context("not connected")?.session;
+        if let Some(q) = &mut self.hub_requests {
+            ensure!(q.len() < self.capacity * 2, "Hub queue busy");
+            q.push_back(Request { from, action });
+        }
+        Ok(true)
+    }
+}
+
+struct Realm {
+    id: WorldId,
+    state: Lifecycle,
+    game: Dedicated,
+    next: Instant,
+    tick_micros: u64,
+    tick_peak: u64,
+    over_budget: u64,
+    quarantined: bool,
+}
+impl Realm {
+    fn epoch(&self) -> u32 {
+        self.id.generation
+    }
+    fn name(&self) -> &str {
+        &self.game.server.arena.name
+    }
+    fn population(&self) -> usize {
+        self.game.server.online()
+    }
+    fn guard(&mut self, action: impl FnOnce(&mut Self)) {
+        if self.quarantined {
+            return;
+        }
+        if catch_unwind(AssertUnwindSafe(|| action(self))).is_err() {
+            self.quarantined = true;
+            eprintln!(
+                "Hub quarantined {} generation {}",
+                self.name(),
+                self.epoch()
+            );
+        }
+    }
+    fn advance(&mut self, now: Instant) {
+        let dt = self.game.info.physics.rate.interval();
+        if self.population() == 0 {
+            self.next = now;
+            return;
+        }
+        // Never omit a simulation step. Yield to other worlds after a
+        // bounded catch-up burst, retaining the original deadline.
+        for _ in 0..4 {
+            if now < self.next {
+                break;
+            }
+            let start = Instant::now();
+            let behind = now.saturating_duration_since(self.next);
+            if behind >= dt {
+                self.game.shed(2);
+                self.over_budget += 1
+            }
+            self.game.tick(now);
+            self.next += dt;
+            let elapsed = start.elapsed().as_micros() as u64;
+            self.tick_micros = self.tick_micros.saturating_add(elapsed);
+            self.tick_peak = self.tick_peak.max(elapsed);
+        }
+        if let Some(course) = self.game.server.host.courses().track(0) {
+            self.id.course = course.digest();
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Purpose {
+    Rotate { ack: Option<i64>, due: Instant },
+    Rally(SessionId),
+}
+struct Job {
+    purpose: Purpose,
+    name: String,
+    worker: JoinHandle<Result<Server>>,
+}
+struct RotationPlan {
+    map: String,
+    due: Instant,
+    ack: Option<i64>,
+    ready: Option<u32>,
+}
+
+pub struct Hub {
+    rotation: Arc<Rotation>,
+    socket: UdpSocket,
+    key: auth::ServerKey,
+    control: Control,
+    worlds: Vec<Realm>,
+    next_generation: u32,
+    serial: u32,
+    job: Option<Job>,
+    planned: Option<RotationPlan>,
+    pending: Option<ledger::Command>,
+    rallies: RallyQueue,
+    parties: party::Parties,
+    global: ledger::Population,
+    housekeeping: Instant,
+    summary_at: Instant,
+    last_summary: Option<Box<HubSummary>>,
+    dirty: bool,
+    retiring: Vec<JoinHandle<()>>,
+    commands: VecDeque<Request>,
+    traffic: Traffic,
+}
+impl Traffic {
+    fn include_world(&mut self, world: Self) {
+        // Endpoint-level received and invalid include unrouteable datagrams.
+        self.avatar_shed += world.avatar_shed;
+        self.avatar_held += world.avatar_held;
+        self.feed_encodes += world.feed_encodes;
+        self.feed_recipients += world.feed_recipients;
+        self.sent += world.sent;
+        self.bytes_sent += world.bytes_sent;
+        self.send_errors += world.send_errors;
+        self.snapshots += world.snapshots;
+        self.deltas += world.deltas;
+        self.gaps += world.gaps;
+        self.ticks += world.ticks;
+        self.late_resets += world.late_resets;
+        self.plugin_errors += world.plugin_errors;
+        self.io_overflows += world.io_overflows;
+        self.joined += world.joined;
+        self.queries += world.queries;
+        self.scoreboards += world.scoreboards;
+        self.course_updates += world.course_updates;
+        self.exchanges += world.exchanges;
+        self.admissions += world.admissions;
+        self.levels += world.levels;
+    }
+}
+impl Hub {
+    pub fn bind(rotation: Rotation) -> Result<Self> {
+        let c = &rotation.config;
+        c.hub.validate()?;
+        let key = auth::ServerKey::open_or_create(&c.hub.key_file)?;
+        // A fresh process must not systematically reuse the IDs held by
+        // players returning with a lease from the previous process.
+        watch::reserve(auth::session_base()?);
+        let socket = UdpSocket::bind(c.bind)?;
+        socket.set_nonblocking(true)?;
+        let first = rotation.load(&rotation.first)?;
+        let source = match &c.postgres_env {
+            None => ledger::Source::Sqlite(c.database.clone()),
+            #[cfg(feature = "postgres")]
+            Some(name) => ledger::Source::Postgres(std::env::var(name)?),
+            #[cfg(not(feature = "postgres"))]
+            Some(_) => anyhow::bail!("enable carve-server/postgres"),
+        };
+        let identity = ledger::Identity {
+            hub: carve_db::blob::hex(key.public()),
+            label: c.name.clone(),
+            endpoint: c
+                .hub
+                .public_addr
+                .unwrap_or(socket.local_addr()?)
+                .to_string(),
+            capacity: c.hub.capacity as u16,
+        };
+        let control = Control::spawn(source, identity)?;
+        let now = Instant::now();
+        let capacity = c.hub.capacity;
+        let mut h = Self {
+            rotation: Arc::new(rotation),
+            socket,
+            key,
+            control,
+            worlds: vec![],
+            next_generation: 1,
+            serial: 0,
+            job: None,
+            planned: None,
+            pending: None,
+            rallies: Default::default(),
+            parties: Default::default(),
+            global: Default::default(),
+            housekeeping: now,
+            summary_at: now,
+            last_summary: None,
+            dirty: true,
+            retiring: vec![],
+            commands: VecDeque::with_capacity(capacity * 2),
+            traffic: Default::default(),
+        };
+        let mut state = Lifecycle::Preparing;
+        state.promote(now, h.config())?;
+        h.attach(first, state, now)?;
+        Ok(h)
+    }
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+    pub fn public_key(&self) -> carve_sim::Hash {
+        self.key.public()
+    }
+    fn config(&self) -> &Config {
+        &self.rotation.config.hub
+    }
+    fn attach(&mut self, mut server: MapWorld, state: Lifecycle, now: Instant) -> Result<u32> {
+        ensure!(self.worlds.len() < self.config().max_worlds, "world limit");
+        ensure!(
+            self.index(&server.arena.name).is_none(),
+            "map already loaded"
+        );
+        let epoch = self.next_generation;
+        self.next_generation = epoch.checked_add(1).context("out of generations")?;
+        server.world_epoch = epoch;
+        server.set_capacity(self.config().capacity)?;
+        server.hub_requests = Some(VecDeque::with_capacity(self.config().capacity * 2));
+        server.host.set_featured(state.featured());
+        let id = WorldId::of(&server, self.key.public())?;
+        ensure!(
+            !self
+                .worlds
+                .iter()
+                .any(|w| w.id.map == id.map || w.game.info.identity == server.arena.identity),
+            "map content already active"
+        );
+        let mut game =
+            Dedicated::on_socket(server, self.socket.try_clone()?, &self.rotation.config.name)?;
+        game.identify(self.key.clone(), self.config().min_version);
+        game.bandwidth(self.config().bytes_per_second)?;
+        println!(
+            "Hub generation {epoch}  {}  {:?}",
+            game.info.map,
+            state.role()
+        );
+        self.worlds.push(Realm {
+            id,
+            state,
+            game,
+            next: now,
+            tick_micros: 0,
+            tick_peak: 0,
+            over_budget: 0,
+            quarantined: false,
+        });
+        self.dirty = true;
+        Ok(epoch)
+    }
+    pub fn worlds(&self) -> impl Iterator<Item = (WorldId, Lifecycle, &str, usize)> {
+        self.worlds
+            .iter()
+            .map(|w| (w.id, w.state, w.name(), w.population()))
+    }
+    fn index(&self, map: &str) -> Option<usize> {
+        self.worlds
+            .iter()
+            .position(|w| w.name().eq_ignore_ascii_case(map))
+    }
+    fn find(&self, generation: u32) -> Option<usize> {
+        self.worlds
+            .iter()
+            .position(|w| w.epoch() == generation && !w.quarantined)
+    }
+    fn featured(&self) -> Option<usize> {
+        self.worlds
+            .iter()
+            .position(|w| w.state.featured() && !w.quarantined)
+    }
+    fn locate(&self, id: SessionId) -> Option<(usize, usize)> {
+        self.worlds
+            .iter()
+            .enumerate()
+            .find_map(|(i, w)| w.game.server.lookup(id).map(|p| (i, p)))
+    }
+    fn note(&mut self, id: SessionId, message: std::fmt::Arguments<'_>) {
+        if let Some((i, p)) = self.locate(id)
+            && let Some(s) = self.worlds[i].game.server.session_mut(p)
+        {
+            s.runner.notice(message)
+        }
+    }
+    pub fn population(&self) -> usize {
+        self.worlds.iter().map(Realm::population).sum()
+    }
+    pub fn traffic(&self) -> Traffic {
+        let mut totals = self.traffic;
+        for w in &self.worlds {
+            totals.include_world(w.game.traffic)
+        }
+        totals
+    }
+    pub fn request(&self, map: &str) -> Result<()> {
+        let name = self.rotation.resolve(map)?;
+        self.control.request(name.into())?;
+        println!("Requested  changelevel {name}");
+        Ok(())
+    }
+    fn drain_commands(&mut self, now: Instant) {
+        for w in &mut self.worlds {
+            if let Some(queue) = w.game.server.hub_requests.as_mut() {
+                self.commands.append(queue);
+            }
+        }
+        while let Some(Request { from, action }) = self.commands.pop_front() {
+            if self.locate(from).is_none() {
+                continue;
+            }
+            let result = match action {
+                Action::Travel(nav) => self.navigate(from, nav, now),
+                Action::Rally(map) => self.enqueue(from, &map, now),
+                Action::Party(command) => self.party(from, command, now),
+            };
+            if let Err(e) = result {
+                self.note(from, format_args!("{e}"))
+            }
+        }
+    }
+    pub fn metrics(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        for w in &self.worlds {
+            let t = w.game.traffic;
+            let role = w.state.role().map_or("Preparing", Role::label);
+            for (field, v) in [
+                ("runners", w.population() as u64),
+                ("ticks_total", t.ticks),
+                ("tick_microseconds_total", w.tick_micros),
+                ("tick_microseconds_max", w.tick_peak),
+                ("late_ticks_total", w.over_budget),
+                ("egress_bytes_total", t.bytes_sent),
+                ("ingress_packets_total", t.received),
+                ("egress_packets_total", t.sent),
+                ("avatar_shed_total", t.avatar_shed),
+                ("avatar_held_total", t.avatar_held),
+            ] {
+                let _ = writeln!(
+                    out,
+                    "carve_world_{field}{{generation=\"{}\",role=\"{role}\",map=\"{}\"}} {v}",
+                    w.epoch(),
+                    w.name().replace('\\', "\\\\").replace('"', "\\\"")
+                );
+            }
+        }
+        out
+    }
+    pub fn step(&mut self, now: Instant) -> Result<()> {
+        self.poll(now)?;
+        for w in &mut self.worlds {
+            w.guard(|world| world.advance(now));
+        }
+        self.drain_commands(now);
+        self.schedule(now)?;
+        self.transfers(now);
+        if self.dirty || now >= self.summary_at {
+            self.publish(now);
+            self.summary_at = now + seconds(1);
+            self.dirty = false;
+        }
+        Ok(())
+    }
+    pub fn serve(
+        &mut self,
+        limit: Option<Duration>,
+        console: Option<Receiver<String>>,
+    ) -> Result<()> {
+        let start = Instant::now();
+        while limit.is_none_or(|d| start.elapsed() < d) {
+            if let Some(line) = console.as_ref().and_then(|c| c.try_recv().ok()) {
+                let line = line.trim();
+                let (op, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+                match op {
+                    "quit" | "exit" => break,
+                    "metrics" | "status" => print!("{}", self.metrics()),
+                    "changelevel" | "map" => {
+                        if let Err(e) = self.request(args.trim()) {
+                            eprintln!("{e}")
+                        }
+                    }
+                    "say" => {
+                        for w in &mut self.worlds {
+                            w.game
+                                .server
+                                .broadcast(format_args!("Server  •  {}", args.trim()))
+                        }
+                    }
+                    "" => {}
+                    _ => println!(
+                        "Hub console  status  metrics  changelevel <map>  say <message>  quit"
+                    ),
+                }
+            }
+            self.step(Instant::now())?;
+            let idle = self.population() == 0;
+            let max = if idle {
+                Duration::from_millis(5)
+            } else {
+                Duration::from_millis(1)
+            };
+            let sleep = self
+                .worlds
+                .iter()
+                .filter(|w| w.population() > 0)
+                .map(|w| w.next.saturating_duration_since(Instant::now()))
+                .min()
+                .unwrap_or(max)
+                .min(max);
+            if !sleep.is_zero() {
+                thread::sleep(sleep)
+            }
+        }
+        for w in &mut self.worlds {
+            w.game.server.flush_records()?
+        }
+        Ok(())
+    }
+}
+impl Drop for Hub {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take() {
+            let _ = job.worker.join();
+        }
+        for task in self.retiring.drain(..) {
+            let _ = task.join();
+        }
+    }
+}

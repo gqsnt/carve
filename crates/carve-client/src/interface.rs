@@ -208,6 +208,7 @@ impl TextPane {
     }
 }
 pub struct Interface {
+    pub show_scores: bool,
     pub studio: studio::Studio,
     pub panel: Panel,
     pub hud: bool,
@@ -228,6 +229,7 @@ pub struct Interface {
 impl Default for Interface {
     fn default() -> Self {
         Self {
+            show_scores: false,
             studio: Default::default(),
             panel: Panel::Play,
             hud: true,

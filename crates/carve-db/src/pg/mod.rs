@@ -19,7 +19,7 @@ pub(super) struct Store {
     retry: Instant,
 }
 
-fn connect(config: &Config, kind: &str) -> Result<Client> {
+pub(super) fn connect(config: &Config, kind: &str) -> Result<Client> {
     let mut c = config.clone();
     c.application_name(&format!("carve-{kind}-{}", std::process::id()))
         .connect_timeout(Duration::from_secs(3));

@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, limits::
 use std::{path::Path, time::Duration};
 
 pub struct Sqlite {
+    policy_cursor: Option<i64>,
     db: Connection,
     blobs: Option<FileBlobStore>,
 }
@@ -34,7 +35,7 @@ impl Sqlite {
     }
 
     fn init(mut db: Connection, path: Option<std::path::PathBuf>) -> Result<Self> {
-        db.busy_timeout(Duration::from_millis(500))?;
+        db.busy_timeout(Duration::from_secs(5))?;
         db.set_limit(Limit::SQLITE_LIMIT_LENGTH, (MAX_REPLAY + 65536) as i32)?;
         db.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
         db.execute_batch(
@@ -117,11 +118,26 @@ impl Sqlite {
             db.execute_batch("PRAGMA synchronous=FULL;")?;
         }
         Ok(Self {
+            policy_cursor: None,
             db,
             blobs: path.as_deref().map(FileBlobStore::for_db),
         })
     }
 
+    /// Each Hub map has an independent projection. Its storage worker
+    /// advances this cursor for trusted moderation commits in other worlds.
+    pub fn share_policy(&mut self) -> Result<()> {
+        self.db.busy_timeout(Duration::from_secs(5))?;
+        self.policy_cursor = Some(self.audit_id()?);
+        Ok(())
+    }
+    fn audit_id(&self) -> Result<i64> {
+        Ok(self
+            .db
+            .query_row("SELECT COALESCE(max(id),0) FROM audit_log", [], |row| {
+                row.get(0)
+            })?)
+    }
     pub fn journal_mode(&self) -> Result<String> {
         Ok(self.db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?)
     }
@@ -437,7 +453,9 @@ impl Storage for Sqlite {
 
     fn map(&mut self, name: &str, revision: u32) -> Result<MapId> {
         ensure!(name_ok(name, 256), "invalid map name");
-        let tx = self.db.transaction()?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO maps(name,revision) VALUES (?1,?2) ON CONFLICT(name,revision) DO NOTHING",
             params![name, revision],
@@ -455,7 +473,9 @@ impl Storage for Sqlite {
 
     fn catalog(&mut self, names: &[String]) -> Result<()> {
         ensure!(names.len() <= 65_536, "excessive catalog");
-        let tx = self.db.transaction()?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let mut add =
                 tx.prepare("INSERT INTO catalog(name) VALUES (?1) ON CONFLICT(name) DO NOTHING")?;
@@ -540,12 +560,25 @@ impl Storage for Sqlite {
 
     fn replace_zones(&mut self, map: MapId, zones: &[Zone]) -> Result<()> {
         ensure!(zones.len() <= MAX_ZONES, "too many zones");
-        let tx = self.db.transaction()?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         write_zones(&tx, map, zones)?;
         tx.commit()?;
         Ok(())
     }
 
+    fn shared_policy(&self) -> bool {
+        self.policy_cursor.is_some()
+    }
+    fn policy_changed(&mut self) -> Result<bool> {
+        let Some(last) = self.policy_cursor else {
+            return Ok(false);
+        };
+        let next = self.audit_id()?;
+        self.policy_cursor = Some(next);
+        Ok(next != last)
+    }
     fn backend(&self) -> &'static str {
         if self.blobs.is_some() {
             "sqlite-wal"

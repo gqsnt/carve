@@ -256,13 +256,13 @@ impl Issuer {
         Ok(Ticket { key, cert: out.0 })
     }
 }
-fn read(path: &Path) -> Result<Vec<u8>> {
+pub(super) fn read(path: &Path) -> Result<Vec<u8>> {
     let mut b = Vec::new();
     std::fs::File::open(path)?.take(1025).read_to_end(&mut b)?;
     ensure!(b.len() <= 1024, "ticket exceeds size limit");
     Ok(b)
 }
-fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = std::fs::OpenOptions::new();
     file.write(true).create_new(true);
     #[cfg(unix)]

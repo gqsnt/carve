@@ -44,6 +44,8 @@ pub struct Remote {
 
 #[derive(Default)]
 struct Sync {
+    hub: Option<Box<world::HubSummary>>,
+    resume: Option<auth::Resume>,
     transition: Option<WorldTransition>,
     lane: Channel,
     widgets: Definitions,
@@ -68,6 +70,21 @@ impl Sync {
         }
         if let Some(u) = response.update {
             match u.key {
+                Key::Session => self
+                    .resume
+                    .as_mut()
+                    .context("unsigned Hub")?
+                    .update(u.value.as_deref().context("missing resume grant")?)?,
+                Key::Hub => {
+                    self.hub = u
+                        .value
+                        .map(|b| {
+                            world::HubSummary::decode(&b)
+                                .map(Box::new)
+                                .context("invalid Hub summary")
+                        })
+                        .transpose()?;
+                }
                 Key::Manifest => {
                     let m = u
                         .value
@@ -118,6 +135,7 @@ impl Sync {
     }
     fn ready(&self, generation: u32) -> bool {
         generation == self.generation
+            && self.resume.as_ref().is_none_or(auth::Resume::available)
             && self
                 .course
                 .as_ref()
@@ -158,6 +176,17 @@ impl Remote {
         ticket: Option<&Ticket>,
         running: impl Fn() -> bool,
     ) -> Result<Self> {
+        Self::connect_resume(address, name, identity, map, ticket, None, running)
+    }
+    pub fn connect_resume(
+        address: SocketAddr,
+        name: &str,
+        identity: Identity,
+        map: &Map,
+        ticket: Option<&Ticket>,
+        resume: Option<&auth::Resume>,
+        running: impl Fn() -> bool,
+    ) -> Result<Self> {
         let Welcome {
             socket,
             info,
@@ -165,7 +194,7 @@ impl Remote {
             receiver,
             mut sync,
             anchor,
-        } = Self::handshake(address, name, identity, Some(map), ticket, running)?;
+        } = Self::handshake(address, name, identity, Some(map), ticket, resume, running)?;
         let auth = anchor.context("no initial snapshot")?;
         let mut client = Client::new(info.physics, &auth);
         client.activate(map, sync.course.clone().context("missing initial course")?);
@@ -200,7 +229,7 @@ impl Remote {
         ticket: Option<&Ticket>,
         running: impl Fn() -> bool,
     ) -> Result<(ServerInfo, Manifest)> {
-        let mut w = Self::handshake(address, name, identity, None, ticket, running)?;
+        let mut w = Self::handshake(address, name, identity, None, ticket, None, running)?;
         if let Some(p) = encode::bye(w.security.token()) {
             let _ = send(&w.socket, &mut w.security, &p);
         }
@@ -212,6 +241,7 @@ impl Remote {
         identity: Identity,
         map: Option<&Map>,
         ticket: Option<&Ticket>,
+        resume: Option<&auth::Resume>,
         running: impl Fn() -> bool,
     ) -> Result<Welcome> {
         let socket = UdpSocket::bind(if address.is_ipv4() {
@@ -337,10 +367,11 @@ impl Remote {
                     if p.offer()
                         .is_some_and(|o| o.nonce == nonce && o.info.identity == identity) =>
                 {
-                    let (info, session, join) = init
+                    let (info, session, join, next) = init
                         .take()
                         .context("unexpected offer")?
-                        .accept(bytes, ticket)?;
+                        .accept_hub(bytes, ticket, resume)?;
+                    sync.resume = next;
                     auth = Some((info, session, Receiver::new(p.token)));
                     request = if map.is_none() {
                         let proof = decode(&join).context("proof size")?;
@@ -357,6 +388,12 @@ impl Remote {
         bail!("timed out connecting to {address}")
     }
     /// Local audio event namespace. Never display or serialize this handle.
+    pub fn hub(&self) -> Option<&world::HubSummary> {
+        self.sync.hub.as_deref()
+    }
+    pub fn resume(&self) -> Option<&auth::Resume> {
+        self.sync.resume.as_ref()
+    }
     pub fn audio_session(&self) -> u64 {
         self.token
     }

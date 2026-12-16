@@ -20,12 +20,15 @@ pub use scores::{Scoreboard, Standing};
 
 use arrayvec::{ArrayString, ArrayVec};
 use carve_sim::{Mode, Physics, Player, UserCmd, Vec3};
-pub use codec::{MAX_PACKET, Packet, PacketKind, PacketRef, decode, encode};
+pub use codec::{
+    MAX_PACKET, Packet, PacketKind, PacketRef, VERSION, decode, encode, upgrade_reply,
+};
 pub use prediction::{Adjust, Client, Inbox, PeerView, Position, TickInput};
 pub use snapshot::{Authoritative, Receiver, Sender, Transmission, View};
 
 /// Wire interest window, independent of world population.
 pub const VISIBLE_PEERS: usize = 32;
+pub const MAX_RUNNERS: usize = 512;
 pub const PLAYERS: usize = VISIBLE_PEERS;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default, Hash)]
 pub struct SessionId(pub u32);
@@ -62,6 +65,7 @@ pub struct Hello {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Offer {
+    pub signature: Option<([u8; 32], [u8; 64])>,
     pub key: [u8; 32],
     pub challenge: [u8; 32],
     pub nonce: u64,
@@ -77,8 +81,8 @@ pub struct ServerInfo {
     pub identity: Identity,
     pub physics: Physics,
     pub mode: Mode,
-    pub players: u8,
-    pub capacity: u8,
+    pub players: u16,
+    pub capacity: u16,
     pub practice: bool,
     pub zones: bool,
     pub replays: bool,
@@ -115,7 +119,7 @@ impl ServerInfo {
             && self.name.trim() == self.name.as_str()
             && !self.name.chars().any(char::is_control)
             && valid_stem(&self.map)
-            && (1..=PLAYERS as u8).contains(&self.capacity)
+            && (1..=MAX_RUNNERS as u16).contains(&self.capacity)
             && self.players <= self.capacity
     }
 }
@@ -193,6 +197,7 @@ impl Avatar {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Peers {
+    pub held: u32,
     pub tick: u32,
     pub world_epoch: u32,
     /// The logical occupant is also the generation tag. A wire index

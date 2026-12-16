@@ -20,6 +20,7 @@ use std::{
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
+    pub hub: crate::hub::Config,
     pub name: String,
     pub bind: SocketAddr,
     pub max_players: usize,
@@ -45,6 +46,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             name: "Carve".into(),
+            hub: Default::default(),
             bind: (Ipv4Addr::LOCALHOST, 27025).into(),
             max_players: PLAYERS,
             maps_dir: "maps".into(),
@@ -111,6 +113,7 @@ impl ServerConfig {
         let dir = path.parent().unwrap_or(Path::new("."));
         for field in [
             &mut config.database,
+            &mut config.hub.key_file,
             &mut config.maps_dir,
             &mut config.cache,
         ]
@@ -235,7 +238,7 @@ pub struct Rotation {
     library: Catalog,
     features: Features,
     props: Option<PathBuf>,
-    cycle: Arc<[String]>,
+    pub(crate) cycle: Arc<[String]>,
 }
 
 impl Rotation {
@@ -290,8 +293,11 @@ impl Rotation {
                 &self.cycle,
             )?
         } else {
-            let mut db = Sqlite::open(&c.database)?;
-            db.catalog(&self.cycle)?;
+            let mut db = Sqlite::open(&c.database).context("open SQLite")?;
+            if c.hub.enabled {
+                db.share_policy()?;
+            }
+            db.catalog(&self.cycle).context("load map catalog")?;
             Box::new(db)
         };
         println!("storage {}", db.backend());

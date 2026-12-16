@@ -1,6 +1,7 @@
 //! Typed persistence for time trials. Only the storage implementation knows SQL.
 //! Nothing here runs from the per-command movement path.
 pub mod admin;
+pub mod hub;
 pub use admin::{Access, Action, Decision};
 pub mod blob;
 mod projection;
@@ -173,6 +174,12 @@ pub trait BatchWriter: Send {
 /// New records, their splits and optional ghost frames must commit atomically.
 /// In-memory implementations can use synchronous submissions exclusively.
 pub trait Storage: BatchWriter {
+    fn shared_policy(&self) -> bool {
+        false
+    }
+    fn policy_changed(&mut self) -> Result<bool> {
+        Ok(false)
+    }
     fn mount(&mut self, _revision: Revision) -> Result<()> {
         Ok(())
     }

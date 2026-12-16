@@ -1,7 +1,7 @@
 //! CRV14 first verifies return reachability without allocating a slot or
 //! performing any public-key operation. An ephemeral X25519 exchange binds
 //! the possession proof to this transcript. It authenticates client identity
-//! to the server. It does not certify the game server or encrypt traffic.
+//! to the server. Hubs sign the transcript. Traffic remains unencrypted.
 use super::*;
 use crate::codec::{self, Buffer, Reader};
 use anyhow::{Context, Result, ensure};
@@ -15,7 +15,9 @@ use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 
 mod credential;
+mod resume;
 pub use credential::{Claim, Issuer, Policy, Ticket};
+pub use resume::{Reentry, Resume, ServerKey, session_base};
 type Mac256 = Hmac<Sha256>;
 pub const OVERHEAD: usize = 24;
 
@@ -102,15 +104,27 @@ pub struct Verified {
 }
 impl Verified {
     pub fn offer(self, info: ServerInfo) -> Result<(Session, Packet)> {
+        self.offer_as(info, None)
+    }
+    pub fn offer_as(
+        self,
+        info: ServerInfo,
+        signer: Option<&ServerKey>,
+    ) -> Result<(Session, Packet)> {
         let token = u64::from_le_bytes(random()?).max(1);
         let (private, key) = ephemeral()?;
-        let offer = Offer {
+        let mut offer = Offer {
+            signature: None,
             nonce: self.hello.nonce,
             info,
             key,
             challenge: random()?,
         };
-        let packet = encode::offer(token, offer).context("offer too long")?;
+        let mut packet = encode::offer(token, offer).context("offer too long")?;
+        if let Some(k) = signer {
+            offer.signature = Some(k.sign_offer(self.key, self.hello, &packet)?);
+            packet = encode::offer(token, offer).context("signed offer too long")?;
+        }
         let session = Session::derive(
             private, self.key, self.key, self.hello, &packet, token, true,
         )?;
@@ -145,6 +159,14 @@ impl Initiator {
         })
     }
     pub fn accept(
+        self,
+        packet: &[u8],
+        ticket: Option<&Ticket>,
+    ) -> Result<(ServerInfo, Session, Packet)> {
+        let (info, session, p, _) = self.accept_hub(packet, ticket, None)?;
+        Ok((info, session, p))
+    }
+    fn accept_plain(
         self,
         packet: &[u8],
         ticket: Option<&Ticket>,

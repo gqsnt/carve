@@ -91,7 +91,7 @@ struct Ballot {
 
 #[derive(Default)]
 pub(super) struct Vote {
-    voters: ArrayVec<Ballot, 32>,
+    voters: Vec<Ballot>,
     generation: u32,
 }
 
@@ -150,18 +150,12 @@ impl Plugin for Vote {
     }
 
     fn on_join(&mut self, _: &mut Services<'_>, r: &mut Runner) {
-        if self
-            .voters
-            .try_push(Ballot {
-                id: r.id,
-                nomination: None,
-                ready: false,
-                extend: false,
-            })
-            .is_err()
-        {
-            r.notice(format_args!("Vote capacity reached"));
-        }
+        self.voters.push(Ballot {
+            id: r.id,
+            nomination: None,
+            ready: false,
+            extend: false,
+        });
     }
 
     fn on_leave(&mut self, _: &mut Services<'_>, r: &Runner) {

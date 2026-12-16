@@ -283,6 +283,9 @@ impl Session {
     }
 
     fn load(&mut self, label: String) -> Result<()> {
+        self.load_with(label, None)
+    }
+    fn load_with(&mut self, label: String, lease: Option<carve_net::auth::Resume>) -> Result<()> {
         self.cancel_transfer();
         if self.worker.is_some() {
             return Ok(());
@@ -315,9 +318,28 @@ impl Session {
             .name("carve-level".into())
             .stack_size(4 * 1024 * 1024)
             .spawn(move || {
-                let mut play = Play::load_while(&options, &gpu, format, size, || {
-                    !aborted.load(Ordering::Relaxed)
-                })?;
+                let running = || !aborted.load(Ordering::Relaxed);
+                let mut play = if let Some(lease) = lease {
+                    // A planned restart may leave the port unavailable briefly.
+                    // Retry discovery only, and pin the original Hub on Join.
+                    let mut attempts = 0;
+                    while running()
+                        && attempts < 24
+                        && let Some(addr) = options.connect
+                    {
+                        if carve_net::query_while(addr, Duration::from_secs(1), running).is_ok() {
+                            break;
+                        }
+                        attempts += 1;
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                    carve_client::play::PreparedScene::load(
+                        &options, &gpu, format, size, None, running,
+                    )?
+                    .resume(&options, Some(&lease), running)?
+                } else {
+                    Play::load_while(&options, &gpu, format, size, running)?
+                };
                 prepare_cpu_renderer(&mut play, &gpu, format)?;
                 Ok(Box::new(play))
             })?;
@@ -384,6 +406,19 @@ impl Session {
         self.last_tick = now;
         if let Screen::Game(play) = &mut self.screen {
             if let Err(e) = play.advance(delta, !self.focused || play.paused()) {
+                let interrupted = e.to_string() == "server timed out"
+                    || e.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                        matches!(
+                            io.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionRefused
+                                | std::io::ErrorKind::TimedOut
+                        )
+                    });
+                if interrupted && let Some(lease) = play.game.resume().cloned() {
+                    self.load_with("Resuming Hub session".into(), Some(lease))?;
+                    return Ok(());
+                }
                 self.home()?;
                 self.lobby.error(format!("{e:#}"));
             } else if let Some(map) = play.game.changing_to() {

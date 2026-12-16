@@ -1,4 +1,6 @@
 use super::*;
+#[path = "hub/mod.rs"]
+pub mod hub;
 use arrayvec::ArrayVec;
 use carve_net::{
     ActiveCourse, Hello, Inbox, MAX_PACKET, Manifest, Packet, PacketKind, Sender, ServerInfo,
@@ -19,6 +21,8 @@ const CHALLENGE: Duration = Duration::from_secs(5);
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct Traffic {
+    pub avatar_shed: u64,
+    pub avatar_held: u64,
     pub feed_encodes: u64,
     pub feed_recipients: u64,
     pub received: u64,
@@ -54,6 +58,13 @@ struct Invite {
 }
 
 struct Peer {
+    travel: Option<hub::Travel>,
+    holder: Option<carve_sim::Hash>,
+    refresh: Instant,
+    last_active: Instant,
+    activity: (f32, f32),
+    slots: interest::Slots,
+    budget: interest::Budget,
     offer: Option<carve_net::WorldTransition>,
     ready: Option<carve_net::world::Prepared>,
     navigation: Option<carve_net::world::Navigate>,
@@ -83,16 +94,26 @@ struct Retired {
     retry: Instant,
 }
 
+type AdmissionFilter<'a> =
+    dyn FnMut(carve_db::AccountId, Option<carve_net::SessionId>, bool) -> Result<()> + 'a;
 pub struct Dedicated {
     pub server: Server,
+    signer: Option<auth::ServerKey>,
+    min_version: u8,
     socket: UdpSocket,
-    peers: [Option<Box<Peer>>; PLAYERS],
+    peers: Vec<Option<Box<Peer>>>,
+    routes: std::collections::HashMap<(SocketAddr, u64), usize>,
+    batch: Vec<Option<TickInput>>,
     pending: Vec<Invite>,
     info: ServerInfo,
     retired: ArrayVec<Retired, { PLAYERS * 2 }>,
     gate: Gate,
     traffic: Traffic,
     next_roster: u32,
+    grid: interest::Interest,
+    bps: u32,
+    frame: u32,
+    load: u8,
 }
 
 fn transmit(sock: &UdpSocket, stats: &mut Traffic, addr: SocketAddr, packet: &[u8]) {
@@ -145,7 +166,7 @@ impl Dedicated {
             mode: setup.mode,
             physics: server.host.physics(),
             players: 0,
-            capacity: server.capacity() as u8,
+            capacity: server.capacity() as u16,
             practice: setup.features.practice,
             zones: setup.features.zones,
             replays: setup.features.replays,
@@ -161,23 +182,38 @@ impl Dedicated {
     }
 
     pub fn named(server: Server, addr: SocketAddr, name: &str) -> Result<Self> {
+        Self::on_socket(server, UdpSocket::bind(addr)?, name)
+    }
+    pub fn on_socket(server: Server, socket: UdpSocket, name: &str) -> Result<Self> {
         let name = ServerName::from(name)
             .ok()
             .context("server name exceeds 80 bytes")?;
         let info = Self::describe(&server, name)?;
-        let socket = UdpSocket::bind(addr)?;
         socket.set_nonblocking(true)?;
+        let capacity = server.capacity();
         Ok(Self {
             server,
+            signer: None,
+            min_version: carve_net::VERSION,
             socket,
-            peers: Default::default(),
+            peers: (0..capacity).map(|_| None).collect(),
+            routes: Default::default(),
+            batch: vec![None; capacity],
             pending: vec![],
             retired: ArrayVec::new(),
             info,
             gate: Gate::new()?,
             traffic: Traffic::default(),
             next_roster: 0,
+            grid: interest::Interest::new(capacity),
+            bps: 64 * 1024,
+            frame: 0,
+            load: 0,
         })
+    }
+    pub fn identify(&mut self, signer: auth::ServerKey, min_version: u8) {
+        self.signer = Some(signer);
+        self.min_version = min_version;
     }
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
@@ -223,8 +259,8 @@ impl Dedicated {
 
     pub fn info(&self) -> ServerInfo {
         ServerInfo {
-            players: self.server.online() as u8,
-            capacity: self.server.capacity() as u8,
+            players: self.server.online() as u16,
+            capacity: self.server.capacity() as u16,
             ..self.info
         }
     }
@@ -268,6 +304,9 @@ impl Dedicated {
         self.pending.clear();
         self.next_roster = 0;
         next.world_epoch = self.server.world_epoch.wrapping_add(1).max(1);
+        self.routes.clear();
+        self.peers.resize_with(next.capacity(), || None);
+        self.batch.resize(next.capacity(), None);
         self.server = next;
         self.info = info;
         self.traffic.levels += 1;
@@ -318,11 +357,13 @@ impl Dedicated {
             return Some(());
         }
         self.pending.retain(|p| p.addr != addr);
-        if self.pending.len() >= 64 || self.server.online() >= self.server.capacity() {
+        if self.pending.len() >= 64
+            || (self.signer.is_none() && self.server.online() >= self.server.capacity())
+        {
             self.reject(addr, hello.nonce, "Server full");
             return Some(());
         }
-        let (security, response) = verified.offer(self.info()).ok()?;
+        let (security, response) = verified.offer_as(self.info(), self.signer.as_ref()).ok()?;
         self.traffic.exchanges += 1;
         transmit(&self.socket, &mut self.traffic, addr, &response);
         self.pending.push(Invite {
@@ -337,7 +378,13 @@ impl Dedicated {
         });
         Some(())
     }
-    fn join(&mut self, i: usize, bytes: &[u8], now: Instant) -> Option<()> {
+    fn join(
+        &mut self,
+        i: usize,
+        bytes: &[u8],
+        now: Instant,
+        check: &mut AdmissionFilter,
+    ) -> Option<()> {
         let pending = self.pending.get_mut(i)?;
         let packet = pending.security.open(bytes)?;
         let token = pending.token;
@@ -372,20 +419,36 @@ impl Dedicated {
         let addr = invite.addr;
         let hello = invite.hello;
         self.traffic.admissions += 1;
+        let mut holder = None;
         let result = (|| -> Result<Option<usize>> {
             ensure!(
                 !self.peers.iter().flatten().any(|p| p.invite.addr == addr),
                 "address already playing"
             );
+            let reentry = self
+                .signer
+                .as_ref()
+                .map(|k| k.unpack(packet.payload, invite.security.challenge(), auth::now()))
+                .transpose()?;
+            holder = reentry.as_ref().map(|r| r.client);
+            let restored = reentry.as_ref().and_then(|r| r.restored);
             let claim = self.server.auth.admit(
-                packet.payload,
+                reentry.as_ref().map_or(packet.payload, |r| r.proof),
                 &hello.name,
                 invite.security.challenge(),
                 auth::now(),
             )?;
             let (id, provider) = match &claim {
                 Some(c) => (carve_db::AccountId(c.account_id), c.provider.as_str()),
-                None => (carve_db::AccountId::guest(invite.token), "guest"),
+                None => (
+                    restored
+                        .filter(|v| carve_db::AccountId(v.1).unranked())
+                        .map_or_else(
+                            || carve_db::AccountId::guest(invite.token),
+                            |(_, id)| carve_db::AccountId(id),
+                        ),
+                    "guest",
+                ),
             };
             // Refresh even on a previously idle server. No slot or
             // artifact catalog is reserved before account and IP checks.
@@ -426,15 +489,55 @@ impl Dedicated {
                 invite.catalog = Some(state);
                 return Ok(None);
             }
-            self.server
-                .join_as(id, provider, &hello.name, false)
-                .map(Some)
+            ensure!(
+                restored.is_none_or(|(_, account)| account == id.0),
+                "session account mismatch"
+            );
+            let prior = restored.map(|(session, _)| session);
+            check(
+                id,
+                prior,
+                prior.is_some_and(|s| self.server.lookup(s).is_some()),
+            )?;
+            if let Some(session) = prior {
+                watch::reserve(session);
+                if let Some(slot) = self.server.lookup(session) {
+                    let s = self.server.session_mut(slot).context("runner")?;
+                    ensure!(
+                        s.runner.id == id && s.runner.name == hello.name.as_str(),
+                        "different session"
+                    );
+                    if let Some(old) = self.peers[slot].take() {
+                        self.routes.remove(&(old.invite.addr, old.invite.token));
+                    }
+                    s.last_tick = 0;
+                    s.line_ack = 0;
+                    s.feed.take();
+                    return Ok(Some(slot));
+                }
+            }
+            let slot = self.server.join_as(id, provider, &hello.name, false)?;
+            if let Some(session) = prior {
+                let s = self.server.session_mut(slot).context("missing session")?;
+                let temp = std::mem::replace(&mut s.session, session);
+                self.server.by_session.remove(&temp);
+                self.server.by_session.insert(session, slot);
+            }
+            Ok(Some(slot))
         })();
         match result {
             Ok(None) => self.pending.push(invite),
             Ok(Some(id)) => {
                 self.server.session_mut(id)?.address = Some(invite.addr.ip());
+                self.routes.insert((addr, token), id);
                 self.peers[id] = Some(Box::new(Peer {
+                    travel: None,
+                    holder,
+                    refresh: now,
+                    last_active: now,
+                    activity: (0., 0.),
+                    slots: Default::default(),
+                    budget: Default::default(),
                     offer: None,
                     ready: None,
                     navigation: None,
@@ -478,18 +581,18 @@ impl Dedicated {
         Some(())
     }
     fn peer(&self, addr: SocketAddr, token: u64) -> Option<usize> {
-        self.peers.iter().position(|p| {
-            p.as_ref()
-                .is_some_and(|p| p.invite.token == token && p.invite.addr == addr)
-        })
+        self.routes.get(&(addr, token)).copied()
     }
 
     fn disconnect_removed(&mut self) {
         for (i, p) in self.peers.iter_mut().enumerate() {
             if self.server.session(i).is_none()
                 && let Some(mut peer) = p.take()
-                && let Some(packet) = encode::bye(peer.invite.token)
             {
+                self.routes.remove(&(peer.invite.addr, peer.invite.token));
+                let Some(packet) = encode::bye(peer.invite.token) else {
+                    continue;
+                };
                 protected(
                     &self.socket,
                     &mut self.traffic,
@@ -501,7 +604,9 @@ impl Dedicated {
         }
     }
     fn leave(&mut self, id: usize) {
-        self.peers[id] = None;
+        if let Some(peer) = self.peers[id].take() {
+            self.routes.remove(&(peer.invite.addr, peer.invite.token));
+        }
         self.server.leave(id);
     }
     fn scores(&mut self, id: usize, now: Instant) -> Option<()> {
@@ -517,9 +622,21 @@ impl Dedicated {
         let addr = peer.invite.addr;
         let table = carve_net::Scoreboard {
             tick: self.server.clock(),
-            viewer: id as u8,
+            viewer: if self.server.capacity() <= PLAYERS {
+                id as u8
+            } else {
+                0
+            },
             slots: std::array::from_fn(|i| {
-                let p = self.peers[i].as_ref()?;
+                let i = if self.server.capacity() <= PLAYERS {
+                    i
+                } else if i == 0 {
+                    id
+                } else {
+                    self.server
+                        .lookup(self.peers[id].as_ref()?.slots.session(i)?)?
+                };
+                let p = self.peers.get(i)?.as_ref()?;
                 let s = self.server.session(i)?;
                 let r = &s.runner;
                 Some(carve_net::Standing::from_hud(
@@ -546,6 +663,15 @@ impl Dedicated {
         Some(())
     }
     fn handle(&mut self, addr: SocketAddr, bytes: &[u8], now: Instant) -> Option<()> {
+        self.handle_check(addr, bytes, now, &mut |_, _, _| Ok(()))
+    }
+    fn handle_check(
+        &mut self,
+        addr: SocketAddr,
+        bytes: &[u8],
+        now: Instant,
+        check: &mut AdmissionFilter,
+    ) -> Option<()> {
         if let Some(p) = decode(bytes) {
             match p.kind {
                 PacketKind::Query if p.is_query() => {
@@ -555,6 +681,14 @@ impl Dedicated {
                     return Some(());
                 }
                 PacketKind::Hello if p.token == 0 => {
+                    if let Some(nonce) = p.upgrade_nonce(self.min_version) {
+                        self.reject(
+                            addr,
+                            nonce,
+                            "Upgrade Carve • server requires a newer protocol",
+                        );
+                        return Some(());
+                    }
                     let reply = self.gate.cookie(addr, p.hello()?, auth::now())?;
                     transmit(&self.socket, &mut self.traffic, addr, &reply);
                     return Some(());
@@ -573,7 +707,7 @@ impl Dedicated {
                     && v.addr == addr
                     && now.saturating_duration_since(v.issued) < CHALLENGE
             }) {
-                return self.join(i, bytes, now);
+                return self.join(i, bytes, now, check);
             }
             return self.redirect(addr, token, bytes, now);
         };
@@ -708,7 +842,7 @@ impl Dedicated {
 
     /// Bound work per tick even if multiple connections are busy.
     pub fn poll(&mut self) -> io::Result<()> {
-        for _ in 0..PLAYERS * 8 {
+        for _ in 0..self.peers.len().max(PLAYERS) * 8 {
             if !self.receive()? {
                 break;
             }
@@ -720,6 +854,7 @@ impl Dedicated {
         let Some(peer) = &mut self.peers[id] else {
             return;
         };
+        let sent_before = self.traffic.bytes_sent;
         let Some(mut v) = self.server.view(id, peer.inbox.queued()) else {
             return;
         };
@@ -729,6 +864,16 @@ impl Dedicated {
         let Some(course) = self.server.host.courses().track(s.runner.track()) else {
             return;
         };
+        if let (Some(k), Some(key)) = (&self.signer, peer.holder)
+            && Instant::now() >= peer.refresh
+        {
+            let lease = k.issue(s.session, s.runner.id.0, key, auth::now());
+            if peer.state.publish(Key::Session, Some(lease)).is_err() {
+                self.traffic.send_errors += 1;
+                return;
+            }
+            peer.refresh = Instant::now() + Duration::from_secs(30 + u64::from(s.session.0 % 15));
+        }
         let digest = course.digest();
         if peer.active != Some(digest) {
             let next = ActiveCourse::new(v.tick, self.info.physics, course.rules.clone());
@@ -828,6 +973,7 @@ impl Dedicated {
                 );
             },
         );
+        peer.budget.debit(self.traffic.bytes_sent - sent_before);
         if let Some(sent) = result {
             if !force && v.tick % 64 == 1 {
                 peer.probe = Some((v.tick, Instant::now()));
@@ -839,17 +985,52 @@ impl Dedicated {
         }
     }
 
+    pub fn bandwidth(&mut self, bytes_per_second: u32) -> Result<()> {
+        ensure!(
+            (8192..=1024 * 1024).contains(&bytes_per_second),
+            "invalid bandwidth"
+        );
+        self.bps = bytes_per_second;
+        Ok(())
+    }
+    pub fn shed(&mut self, level: u8) {
+        self.load = level.min(2)
+    }
     pub fn tick(&mut self, now: Instant) -> TickStats {
-        let mut batch = [None; PLAYERS];
+        let start = Instant::now();
+        let dt = self.server.host.physics().rate.dt();
+        let mut batch = std::mem::take(&mut self.batch);
         for (i, dst) in batch.iter_mut().enumerate() {
+            *dst = None;
             let Some(p) = &mut self.peers[i] else {
                 continue;
             };
-            if now.saturating_duration_since(p.last) >= EXPIRY {
+            if now.saturating_duration_since(p.last)
+                >= if p.holder.is_some() {
+                    Duration::from_secs(125)
+                } else {
+                    EXPIRY
+                }
+            {
                 self.leave(i);
                 continue;
             }
+            p.budget.refill(self.bps, dt);
             *dst = p.inbox.advance();
+            if let Some(input) = dst
+                && !input.missing
+            {
+                let cmd = input.input.cmd;
+                if input.line.is_some()
+                    || cmd.buttons != 0
+                    || cmd.forward != 0.
+                    || cmd.side != 0.
+                    || p.activity != (cmd.pitch, cmd.yaw)
+                {
+                    p.last_active = now;
+                    p.activity = (cmd.pitch, cmd.yaw);
+                }
+            }
             if dst.as_ref().is_some_and(|v| v.line.is_some()) {
                 p.credits = p.credits.saturating_sub(1);
             }
@@ -861,25 +1042,49 @@ impl Dedicated {
         self.traffic.plugin_errors += u64::from(stats.errors);
         self.traffic.io_overflows += u64::from(stats.overflows);
         for (i, input) in batch.iter().enumerate() {
-            if input.is_some() {
+            if input.is_some()
+                && self.peers[i]
+                    .as_ref()
+                    .is_some_and(|p| now.saturating_duration_since(p.last) < EXPIRY)
+            {
                 self.snapshot(i, false);
             }
         }
+        self.batch = batch;
         let now = self.server.clock();
         if stats.players > 1 && !carve_net::after(self.next_roster, now) {
             self.next_roster = now.wrapping_add(self.server.host.physics().rate.ticks(0.05));
-            let Some(list) = encode::Roster::new(&self.server.peers()) else {
-                self.traffic.send_errors += 1;
-                return stats;
+            self.frame = self.frame.wrapping_add(1);
+            let common = if self.server.capacity() <= PLAYERS && self.load == 0 {
+                encode::Roster::new(&self.server.peers())
+            } else {
+                None
             };
+            if common.is_none() {
+                self.grid.rebuild(&self.server)
+            }
             for (i, p) in self.peers.iter_mut().enumerate() {
-                let Some(p) = p else {
-                    continue;
-                };
+                let Some(p) = p else { continue };
                 if self.server.session(i).is_some_and(|s| s.runner.hidden) {
                     continue;
                 }
-                if let Some(mut packet) = list.packet(p.invite.token, Some(i)) {
+                let candidate = if let Some(roster) = &common {
+                    roster.packet(p.invite.token, Some(i))
+                } else {
+                    let shed = if !p.budget.admits(800) { 2 } else { self.load };
+                    let list = self
+                        .grid
+                        .select(&self.server, i, &mut p.slots, shed, self.frame);
+                    self.traffic.avatar_held += u64::from(list.held.count_ones());
+                    encode::peers(p.invite.token, &list)
+                };
+                if let Some(mut packet) = candidate {
+                    let bytes = packet.len() + auth::OVERHEAD;
+                    if !p.budget.admits(bytes) {
+                        self.traffic.avatar_shed += 1;
+                        continue;
+                    }
+                    p.budget.debit(bytes as u64);
                     protected_in_place(
                         &self.socket,
                         &mut self.traffic,
@@ -891,6 +1096,11 @@ impl Dedicated {
                     self.traffic.send_errors += 1;
                 }
             }
+        }
+        if start.elapsed().as_secs_f32() > dt * 0.8 {
+            self.shed(self.load + 1)
+        } else if now.is_multiple_of(32) {
+            self.load = self.load.saturating_sub(1)
         }
         stats
     }

@@ -1,0 +1,29 @@
+# Use a private copy. Relative paths resolve beside this file.
+name = "Carve Hub"
+bind = "127.0.0.1:27025"
+maps_dir = "maps"
+mapcycle = ["surf_me", "bhop_lego2", "surf_ace", "bhop_octagon"]
+mode = "auto"
+database = "carve-hub.sqlite"
+props_dir = "props"
+plugins = ["practice", "zones", "replays", "mapvote", "admin", "anticheat"]
+
+[auth]
+allow_guest = true
+
+[hub]
+enabled = true
+key_file = "carve-hub.seed"
+capacity = 500
+max_worlds = 6
+featured_seconds = 1800
+countdown_seconds = 15
+rally_seconds = 1200
+rally_cooldown = 300
+afk_seconds = 300
+min_tier = 1
+max_tier = 8
+allow_unrated = true
+min_version = 14
+bytes_per_second = 65536
+# public_addr = "127.0.0.1:27025"

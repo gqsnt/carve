@@ -5,6 +5,9 @@ use carve_net::{LiveFeed, SessionId};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 static NEXT: AtomicU32 = AtomicU32::new(1000);
+pub(super) fn reserve(n: carve_net::SessionId) {
+    NEXT.fetch_max(n.0.saturating_add(1), Ordering::Relaxed);
+}
 pub(super) fn next_session() -> SessionId {
     SessionId(NEXT.fetch_add(1, Ordering::Relaxed).max(1))
 }
@@ -26,9 +29,7 @@ impl Session {
 }
 impl Server {
     pub fn lookup(&self, session: SessionId) -> Option<usize> {
-        self.slots
-            .iter()
-            .position(|s| s.as_ref().is_some_and(|s| s.session == session))
+        self.by_session.get(&session).copied()
     }
 
     pub fn focus(&self, id: usize) -> Option<&Session> {

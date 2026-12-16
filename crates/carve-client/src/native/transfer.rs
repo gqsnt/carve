@@ -29,6 +29,10 @@ impl Session {
     }
     fn prewarm(&mut self, offer: WorldTransition) -> Result<()> {
         let options = self.lobby.options.clone();
+        let lease = match &self.screen {
+            Screen::Game(p) => p.game.resume().cloned(),
+            _ => None,
+        };
         let size = self.display.size();
         let format = self.display.format();
         let gpu = self.display.gpu.clone();
@@ -47,7 +51,7 @@ impl Session {
                 ready.send(()).context("transfer cancelled")?;
                 go.recv().context("transfer cancelled")?;
                 ensure!(running(), "transfer cancelled");
-                let play = scene.join(&options, running)?;
+                let play = scene.resume(&options, lease.as_ref(), running)?;
                 ensure!(
                     play.game.view.world_epoch == offer.destination.world_epoch,
                     "Hub generation changed"

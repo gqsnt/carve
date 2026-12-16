@@ -12,6 +12,7 @@ const USAGE: &str = "carve-server [map.bsp|map.cvmap-sim] [options]
   --no-config          ignore server.toml
   --name NAME          server browser name
   --bind IP:PORT       listen address, default 127.0.0.1:27025
+  --hub                multi-world Hub, configured by [hub]
   --max-players N      player slots, 1..32
   --maps-dir DIR       directory containing BSP or cooked simulation files
   --map NAME           start here instead of the first mapcycle entry
@@ -94,6 +95,10 @@ fn main() -> Result<()> {
     while let Some(flag) = args.next() {
         let flag = flag.to_str().context("invalid option")?;
         match flag {
+            "--hub" => {
+                config.hub.enabled = true;
+                continue;
+            }
             "--console" => {
                 interactive = true;
                 continue;
@@ -169,6 +174,19 @@ fn main() -> Result<()> {
     let rotation = config
         .prepare(map.as_deref(), props)
         .context("preparing server, see --help")?;
+    if rotation.config.hub.enabled {
+        let mut hub = carve_server::hub::Hub::bind(rotation)?;
+        println!(
+            "carve-hub UDP {} ready in {:.3} ms  {}",
+            hub.local_addr()?,
+            start.elapsed().as_secs_f64() * 1000.,
+            carve_db::blob::hex(hub.public_key())
+        );
+        let rx = if interactive { Some(console()?) } else { None };
+        hub.serve(limit, rx)?;
+        println!("{:?}", hub.traffic());
+        return Ok(());
+    }
     let server = rotation.load(&rotation.first)?;
     let c = &rotation.config;
     let mut service = Dedicated::named(server, c.bind, &c.name)?;

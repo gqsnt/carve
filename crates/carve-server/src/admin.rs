@@ -94,7 +94,7 @@ impl Server {
     }
     pub(super) fn enforce(&mut self) {
         let t = now();
-        for i in 0..PLAYERS {
+        for i in 0..self.slots.len() {
             if let Some(s) = &self.slots[i]
                 && self
                     .host

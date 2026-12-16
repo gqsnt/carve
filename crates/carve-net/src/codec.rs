@@ -108,8 +108,8 @@ impl<const N: usize> Buffer<N> {
         self.string(&info.map)?;
         self.identity(info.identity)?;
         self.u8(u8::from(info.mode == Mode::Bhop))?;
-        self.u8(info.players)?;
-        self.u8(info.capacity)?;
+        self.u16(info.players)?;
+        self.u16(info.capacity)?;
         self.u8(u8::from(info.practice)
             | u8::from(info.zones) << 1
             | u8::from(info.replays) << 2
@@ -199,8 +199,8 @@ impl<'a> Reader<'a> {
         let map = self.string()?;
         let identity = self.identity()?;
         let mode = if self.flag()? { Mode::Bhop } else { Mode::Surf };
-        let players = self.u8()?;
-        let capacity = self.u8()?;
+        let players = self.u16()?;
+        let capacity = self.u16()?;
         let mask = self.u8()?;
         (mask <= 31).then_some(())?;
         let v = ServerInfo {
@@ -336,6 +336,18 @@ impl PacketRef<'_> {
         let v = f(&mut r)?;
         r.0.is_empty().then_some(v)
     }
+    pub fn upgrade_nonce(&self, min_version: u8) -> Option<u64> {
+        if self.kind != PacketKind::Hello || self.token != 0 || self.payload.len() != HELLO {
+            return None;
+        }
+        let mut r = Reader(self.payload);
+        let low = r.u8()?;
+        let high = r.u8()?;
+        let caps = r.u32()?;
+        let nonce = r.u64()?;
+        (nonce != 0 && (high < min_version.max(VERSION) || low > VERSION || caps & CAPS != CAPS))
+            .then_some(nonce)
+    }
     pub fn hello(&self) -> Option<Hello> {
         if !matches!(self.kind, PacketKind::Hello | PacketKind::Join) {
             return None;
@@ -367,6 +379,11 @@ impl PacketRef<'_> {
                 info: r.info(true)?,
                 key: r.take(32)?.try_into().ok()?,
                 challenge: r.take(32)?.try_into().ok()?,
+                signature: if r.0.is_empty() {
+                    None
+                } else {
+                    Some((r.take(32)?.try_into().ok()?, r.take(64)?.try_into().ok()?))
+                },
             })
         })
     }
@@ -433,10 +450,19 @@ impl PacketRef<'_> {
                 ..Peers::default()
             };
             let mask = r.u32()?;
+            out.held = r.u32()?;
+            if mask & out.held != 0 {
+                return None;
+            }
             for (i, slot) in out.poses.iter_mut().enumerate() {
                 if mask & (1 << i) != 0 {
                     out.occupants[i] = SessionId(r.u32()?);
                     *slot = Some(r.avatar()?);
+                } else if out.held & (1 << i) != 0 {
+                    out.occupants[i] = SessionId(r.u32()?);
+                    if out.occupants[i].0 == 0 {
+                        return None;
+                    }
                 }
             }
             Some(out)
@@ -476,7 +502,12 @@ pub mod encode {
             b.u64(o.nonce)?;
             b.info(o.info, true)?;
             b.bytes(&o.key)?;
-            b.bytes(&o.challenge)
+            b.bytes(&o.challenge)?;
+            if let Some((key, sig)) = o.signature {
+                b.bytes(&key)?;
+                b.bytes(&sig)?;
+            }
+            Some(())
         })
     }
     pub fn query(nonce: u64) -> Option<Packet> {
@@ -532,6 +563,7 @@ pub mod encode {
         world_epoch: u32,
         tick: u32,
         mask: u32,
+        held: u32,
         offsets: [u16; PLAYERS + 1],
         data: Packet,
     }
@@ -546,6 +578,8 @@ pub mod encode {
                     mask |= 1 << i;
                     data.u32(v.occupants[i].0)?;
                     data.avatar(p)?;
+                } else if v.held & (1 << i) != 0 {
+                    data.u32(v.occupants[i].0)?;
                 }
                 offsets[i + 1] = data.0.len() as u16;
             }
@@ -553,6 +587,7 @@ pub mod encode {
                 tick: v.tick,
                 world_epoch: v.world_epoch,
                 mask,
+                held: v.held,
                 offsets,
                 data: data.0,
             })
@@ -567,10 +602,12 @@ pub mod encode {
                         return None;
                     }
                     b.u32(self.mask & !(1 << i))?;
+                    b.u32(self.held & !(1 << i))?;
                     b.bytes(&self.data[..self.offsets[i] as usize])?;
                     b.bytes(&self.data[self.offsets[i + 1] as usize..])
                 } else {
                     b.u32(self.mask)?;
+                    b.u32(self.held)?;
                     b.bytes(&self.data)
                 }
             })
@@ -580,4 +617,30 @@ pub mod encode {
     pub fn peers(token: u64, v: &Peers) -> Option<Packet> {
         Roster::new(v)?.packet(token, None)
     }
+}
+
+/// CRV13 used the same padded Hello and length-prefixed rejection.
+/// Keep the old magic only for this small, stateless upgrade reply.
+pub fn upgrade_reply(bytes: &[u8]) -> Option<Packet> {
+    if bytes.len() != 17 + HELLO
+        || !bytes.starts_with(b"CRV\x0d")
+        || bytes[4] != PacketKind::Hello as u8
+        || bytes[5..13] != [0; 8]
+    {
+        return None;
+    }
+    let (data, crc) = bytes.split_last_chunk::<4>()?;
+    if u32::from_le_bytes(*crc) != crc32fast::hash(data) {
+        return None;
+    }
+    let nonce = u64::from_le_bytes(bytes[19..27].try_into().ok()?);
+    if nonce == 0 {
+        return None;
+    }
+    let mut reply = encode::reject(nonce, "Upgrade Carve • this Hub requires CRV14")?;
+    reply[3] = 13;
+    let n = reply.len() - 4;
+    let crc = crc32fast::hash(&reply[..n]);
+    reply[n..].copy_from_slice(&crc.to_le_bytes());
+    Some(reply)
 }

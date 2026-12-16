@@ -1,0 +1,596 @@
+use super::*;
+use carve_bsp::{
+    Entities, Mat3, Model,
+    collision::{
+        CollisionBuilder, Level, SOLID,
+        cooked::{self, Provenance, Source},
+    },
+};
+use carve_net::Remote;
+use carve_sim::{Bounds, UserCmd, Vec3, game::Pose};
+use std::{fs, path::PathBuf};
+
+struct Fixture(PathBuf);
+const MAPS: [&str; 4] = ["bhop_alpha", "bhop_beta", "surf_delta", "bhop_epsilon"];
+impl Fixture {
+    fn new() -> Result<Self> {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scratch")
+            .join(format!(
+                "hub-{}-{}",
+                std::process::id(),
+                std::time::UNIX_EPOCH.elapsed()?.as_nanos()
+            ));
+        fs::create_dir_all(&dir)?;
+        let mut db = Sqlite::open(dir.join("hub.sqlite"))?;
+        for (i, name) in MAPS.iter().enumerate() {
+            let directory = i as u32 + 42;
+            let mut b = CollisionBuilder::default();
+            let bounds = Bounds::new(Vec3::splat(-30000.), Vec3::new(30000., 30000., 0.));
+            b.cuboid(bounds, SOLID, 0)?;
+            let mut collision = b.finish();
+            collision.content.map_sha256 = [directory as u8; 32];
+            let level = Level {
+                collision,
+                entities: Entities::parse(
+                    br#"{ "classname" "worldspawn" }
+                { "classname" "info_player_terrorist" "origin" "0 0 1" }"#
+                        .to_vec(),
+                )?,
+                models: vec![Model {
+                    bounds,
+                    origin: Vec3::ZERO,
+                    rotation: Mat3::IDENTITY,
+                    head: -1,
+                    faces: 0..0,
+                    entity: Some(0),
+                }],
+            };
+            fs::write(
+                dir.join(format!("{name}.cvmap-sim")),
+                cooked::cook(
+                    &level,
+                    Source {
+                        directory,
+                        gameplay: 99,
+                        supplement: 0,
+                    },
+                    Provenance::LocalCache,
+                )?,
+            )?;
+            let map = db.map(name, directory)?;
+            use carve_db::{Zone, ZoneKind};
+            let zone = |x, kind| Zone {
+                kind,
+                number: u16::from(kind != ZoneKind::Start),
+                branch: 0,
+                track: 0,
+                brush: 0,
+                meta: Default::default(),
+                spawn: (kind == ZoneKind::Start).then_some(Pose {
+                    position: Vec3::Z,
+                    ..Pose::default()
+                }),
+                bounds: Bounds::point(Vec3::new(x, 0., 32.)).expand(Vec3::new(1., 60., 50.)),
+                speed_limit: 350.,
+            };
+            db.replace_zones(
+                map,
+                &[
+                    zone(0., ZoneKind::Start),
+                    zone(140., ZoneKind::Checkpoint),
+                    zone(1800., ZoneKind::Finish),
+                ],
+            )?;
+        }
+        Ok(Self(dir))
+    }
+    fn config(&self) -> ServerConfig {
+        ServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            database: self.0.join("hub.sqlite"),
+            maps_dir: self.0.clone(),
+            cache_enabled: false,
+            mapcycle: MAPS.map(str::to_owned).into(),
+            hub: Config {
+                enabled: true,
+                capacity: 128,
+                key_file: self.0.join("id.seed"),
+                featured_seconds: 3600,
+                countdown_seconds: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+    fn hub(&self) -> Result<Hub> {
+        Hub::bind(self.config().prepare(None, None)?)
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn add(h: &mut Hub, index: usize, state: Lifecycle) -> Result<u32> {
+    let s = h.rotation.load(MAPS[index])?;
+    h.attach(s, state, Instant::now())
+}
+fn connect(h: &mut Hub, i: usize, name: &str, prior: Option<&auth::Resume>) -> Result<Remote> {
+    let addr = h.local_addr()?;
+    let arena = h.worlds[i].game.server.arena.clone();
+    thread::scope(|s| {
+        let worker = s.spawn(move || {
+            Remote::connect_resume(addr, name, arena.identity, &arena.map, None, prior, || true)
+        });
+        let start = Instant::now();
+        while !worker.is_finished() {
+            h.step(Instant::now())?;
+            ensure!(start.elapsed() < seconds(7), "Hub connection timed out");
+            thread::yield_now()
+        }
+        worker.join().ok().context("client panicked")?
+    })
+}
+fn pump(h: &mut Hub, r: &mut Remote, ticks: u32, command: Option<&str>) -> Result<()> {
+    let i = h.index(&r.info.map).context("map")?;
+    let arena = h.worlds[i].game.server.arena.clone();
+    for n in 0..ticks {
+        r.step(
+            &arena.map,
+            UserCmd::default(),
+            if n == 0 {
+                command.and_then(|s| Text::from(s).ok())
+            } else {
+                None
+            },
+        )?;
+        let now = Instant::now();
+        for w in &mut h.worlds {
+            w.next = now
+        }
+        h.step(now)?;
+        r.poll(&arena.map)?;
+    }
+    Ok(())
+}
+fn await_ready(h: &mut Hub, id: u32, expected: bool) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        let now = Instant::now();
+        h.step(now)?;
+        if h.worlds.iter().any(|w| w.epoch() == id) == expected && h.job.is_none() {
+            break;
+        }
+        ensure!(start.elapsed() < seconds(5), "map worker did not finish");
+        thread::yield_now();
+    }
+    Ok(())
+}
+#[test]
+fn signed_transfer_cross_world_spectate_and_party_follow() -> Result<()> {
+    let dir = Fixture::new()?;
+    let mut hub = dir.hub()?;
+    add(
+        &mut hub,
+        1,
+        Lifecycle::Rally {
+            until: Instant::now() + seconds(60),
+        },
+    )?;
+    let mut runner = connect(&mut hub, 1, "athlete", None)?;
+    hub.worlds[1].state = Lifecycle::Overtime;
+    let target = runner.resume().unwrap().session_id().unwrap();
+    let mut watcher = connect(&mut hub, 0, "camera", None)?;
+    let session = watcher.resume().unwrap().session_id().unwrap();
+    let account = hub.worlds[0].game.server.session(0).unwrap().runner.id;
+    pump(
+        &mut hub,
+        &mut runner,
+        15,
+        Some(&format!("!party invite #{session}")),
+    )?;
+    pump(&mut hub, &mut watcher, 15, Some("!party accept"))?;
+    assert_eq!(watcher.hub().unwrap().party[0].session, target);
+    pump(
+        &mut hub,
+        &mut watcher,
+        12,
+        Some(&format!("!spec #{target}")),
+    )?;
+    let plan = watcher.transition().context("no Prepare")?;
+    assert_eq!(plan.phase, Phase::Prepare);
+    watcher.prepared(world::Prepared {
+        destination: plan.destination,
+        ready: true,
+    })?;
+    pump(&mut hub, &mut watcher, 7, None)?;
+    assert_eq!(watcher.transition().unwrap().phase, Phase::Commit);
+    let elapsed = Instant::now();
+    let mut joined = connect(&mut hub, 1, "camera", watcher.resume())?;
+    let cost = elapsed.elapsed();
+    println!(
+        "signed preloaded destination rejoin {:.3} ms",
+        cost.as_secs_f64() * 1000.
+    );
+    if !cfg!(debug_assertions) {
+        assert!(cost < Duration::from_millis(200))
+    }
+    drop(watcher);
+    pump(&mut hub, &mut joined, 14, None)?;
+    assert_eq!(joined.resume().unwrap().session_id().unwrap(), session);
+    assert_eq!(joined.view().focus, Some(target));
+    assert_eq!(hub.population(), 2);
+    assert!(hub.worlds[0].game.server.lookup(session).is_none());
+    assert_eq!(
+        hub.worlds[1].game.server.session(1).unwrap().runner.id,
+        account
+    );
+    assert_eq!(joined.hub().unwrap().party.len(), 2);
+    assert!(hub.metrics().contains("carve_world_egress_bytes_total"));
+    let stats = hub.traffic();
+    assert_eq!(stats.joined, 3);
+    assert!(
+        stats.snapshots > 20
+            && stats.sent > stats.snapshots
+            && stats.bytes_sent > 0
+            && stats.send_errors == 0
+    );
+    Ok(())
+}
+
+#[test]
+fn crash_rebind_and_persisted_key_rolling_restart() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut h = f.hub()?;
+    let mut r = connect(&mut h, 0, "traveller", None)?;
+    let session = r.resume().unwrap().session_id().unwrap();
+    let grant = r.resume().cloned().unwrap();
+    let slot = h.worlds[0].game.server.lookup(session).context("runner")?;
+    h.worlds[0]
+        .game
+        .server
+        .session_mut(slot)
+        .unwrap()
+        .runner
+        .player
+        .position
+        .x = 456.;
+    let prior = h.worlds[0].game.peers[slot].as_mut().unwrap();
+    prior.last = Instant::now() - seconds(119);
+    h.worlds[0].game.tick(Instant::now());
+    assert_eq!(h.population(), 1);
+    let again = connect(&mut h, 0, "traveller", Some(&grant))?;
+    assert_eq!(again.resume().unwrap().session_id().unwrap(), session);
+    assert_eq!(again.view().player.position.x, 456.);
+    r.disconnect();
+    h.step(Instant::now())?;
+    assert_eq!(h.population(), 1);
+    drop(h);
+    let mut backup = f.hub()?;
+    assert_eq!(backup.public_key(), grant.server());
+    let live = connect(&mut backup, 0, "traveller", again.resume())?;
+    assert_eq!(live.resume().unwrap().session_id().unwrap(), session);
+    let other = Fixture::new()?;
+    let mut wrong = other.hub()?;
+    assert!(connect(&mut wrong, 0, "traveller", Some(&grant)).is_err());
+    Ok(())
+}
+
+#[test]
+fn new_client_required_before_any_key_or_admission_work() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut c = f.config();
+    c.hub.min_version = carve_net::VERSION + 1;
+    let mut hub = Hub::bind(c.prepare(None, None)?)?;
+    let error = connect(&mut hub, 0, "old", None)
+        .err()
+        .context("old protocol accepted")?;
+    assert!(error.to_string().contains("Upgrade Carve"), "{error}");
+    assert_eq!(hub.worlds[0].game.traffic.exchanges, 0);
+    assert_eq!(hub.population(), 0);
+    Ok(())
+}
+
+#[test]
+fn rotate_back_to_occupied_overtime_promotes_existing_world_and_only_one_electorate() -> Result<()>
+{
+    let dir = Fixture::new()?;
+    let mut h = dir.hub()?;
+    let now = Instant::now();
+    let first = h.worlds[0].id;
+    let second = add(
+        &mut h,
+        1,
+        Lifecycle::Rally {
+            until: now + seconds(10),
+        },
+    )?;
+    let _a = connect(&mut h, 0, "grinder", None)?;
+    let _b = connect(&mut h, 1, "rally", None)?;
+    h.promote(1, now)?;
+    assert_eq!(h.worlds[0].state, Lifecycle::Overtime);
+    assert_eq!(h.worlds[1].id.generation, second);
+    let _ = h.worlds[0].game.server.command(0, "!rtv");
+    assert!(h.worlds[0].game.server.host.requested_change().is_none());
+    h.planned = Some(RotationPlan {
+        map: MAPS[0].into(),
+        due: now,
+        ack: None,
+        ready: None,
+    });
+    h.rotate(now)?;
+    h.rotate(now)?;
+    assert!(h.worlds[0].state.featured());
+    assert_eq!(h.worlds[0].id, first);
+    assert_eq!(h.worlds.len(), 2);
+    assert!(add(&mut h, 0, Lifecycle::Overtime).is_err());
+    assert_eq!(h.worlds.iter().filter(|w| w.state.featured()).count(), 1);
+    Ok(())
+}
+
+#[test]
+fn resource_ceiling_defers_load_and_invalid_map_rolls_back() -> Result<()> {
+    let dir = Fixture::new()?;
+    let mut c = dir.config();
+    c.hub.max_worlds = 2;
+    let mut h = Hub::bind(c.prepare(None, None)?)?;
+    let now = Instant::now();
+    add(&mut h, 1, Lifecycle::Draining { since: now })?;
+    h.planned = Some(RotationPlan {
+        map: MAPS[2].into(),
+        due: now,
+        ack: None,
+        ready: None,
+    });
+    h.schedule(now)?;
+    assert!(h.job.is_none() && h.planned.is_some());
+    fs::write(dir.0.join(format!("{}.cvmap-sim", MAPS[2])), b"corrupt")?;
+    h.schedule(now + GRACE)?;
+    assert!(h.job.is_some());
+    await_ready(&mut h, 3, false)?;
+    assert_eq!(h.featured(), Some(0));
+    assert_eq!(h.worlds.len(), 1);
+    assert!(h.planned.is_none());
+    Ok(())
+}
+
+#[test]
+fn two_rallies_drop_to_fourteen_finish_without_eviction() -> Result<()> {
+    let dir = Fixture::new()?;
+    let mut h = dir.hub()?;
+    let now = Instant::now();
+    for n in 0..61 {
+        h.worlds[0].game.server.join(&format!("runner{n}"), false)?;
+    }
+    for i in [0, 1] {
+        let id = h.worlds[0].game.server.session(i).unwrap().session;
+        h.enqueue(id, MAPS[i + 1], now)?;
+    }
+    h.rallies.budget(now - seconds(3), 61);
+    h.schedule(now)?;
+    await_ready(&mut h, 2, true)?;
+    await_ready(&mut h, 3, true)?;
+    assert_eq!(h.rally_count(), 2);
+    for n in 14..61 {
+        h.worlds[0].game.server.leave(n)
+    }
+    h.schedule(now + seconds(4))?;
+    assert_eq!(h.population(), 14);
+    assert_eq!(h.rally_count(), 2);
+    let expiry = h
+        .worlds
+        .iter()
+        .filter_map(|w| match w.state {
+            Lifecycle::Rally { until } => Some(until),
+            _ => None,
+        })
+        .max()
+        .context("missing Rally")?;
+    h.schedule(expiry - Duration::from_nanos(1))?;
+    assert!(h.rally_count() >= 1);
+    h.schedule(expiry)?;
+    assert_eq!(h.rally_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn disconnect_mid_transfer_and_failed_prepare_leave_source_intact() -> Result<()> {
+    let dir = Fixture::new()?;
+    let mut h = dir.hub()?;
+    let mut r = connect(&mut h, 0, "late", None)?;
+    add(
+        &mut h,
+        1,
+        Lifecycle::Rally {
+            until: Instant::now() + seconds(60),
+        },
+    )?;
+    let epoch = h.worlds[1].epoch();
+    r.navigate(Navigate::World(epoch))?;
+    pump(&mut h, &mut r, 12, None)?;
+    let transfer = r.transition().context("prepare")?;
+    r.prepared(world::Prepared {
+        destination: transfer.destination,
+        ready: false,
+    })?;
+    pump(&mut h, &mut r, 10, None)?;
+    assert!(r.transition().is_none());
+    assert_eq!(h.worlds[0].population(), 1);
+    r.navigate(Navigate::World(epoch))?;
+    pump(&mut h, &mut r, 12, None)?;
+    assert!(r.transition().is_some());
+    r.disconnect();
+    h.step(Instant::now())?;
+    assert_eq!(h.population(), 0);
+    Ok(())
+}
+
+#[test]
+fn afk_eviction_and_panic_quarantine_do_not_stop_another_world() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut h = f.hub()?;
+    let now = Instant::now();
+    add(
+        &mut h,
+        1,
+        Lifecycle::Rally {
+            until: now + seconds(500),
+        },
+    )?;
+    let mut active = connect(&mut h, 1, "active", None)?;
+    let _idle = connect(&mut h, 0, "idle", None)?;
+    h.worlds[0].game.peers[0].as_mut().unwrap().last_active = now - seconds(500);
+    h.housekeeping = now;
+    h.schedule(now)?;
+    assert_eq!(h.worlds[0].population(), 0);
+    h.worlds[0].guard(|_| panic!("intentional per-world panic fixture"));
+    pump(&mut h, &mut active, 10, None)?;
+    assert_eq!(h.worlds.len(), 1);
+    assert_eq!(h.featured(), Some(0));
+    assert_eq!(h.worlds[0].name(), MAPS[1]);
+    assert!(h.worlds[0].game.traffic.ticks >= 10);
+    Ok(())
+}
+
+#[test]
+fn active_run_blocks_auto_transfer_and_afk_then_live_zone_edit_changes_only_one_id() -> Result<()> {
+    let dir = Fixture::new()?;
+    let mut hub = dir.hub()?;
+    let mut r = connect(&mut hub, 0, "runner", None)?;
+    let _ = add(&mut hub, 1, Lifecycle::Preparing)?;
+    let arena = hub.worlds[0].game.server.arena.clone();
+    pump(&mut hub, &mut r, 12, None)?;
+    let other = hub.worlds[1].id;
+    let original = hub.worlds[0].id;
+    let now = Instant::now();
+    hub.prepare(0, 0, 1, true, None, now)?;
+    assert!(
+        hub.worlds[0].game.peers[0]
+            .as_ref()
+            .unwrap()
+            .travel
+            .is_some()
+    );
+    for _ in 0..50 {
+        r.step(
+            &arena.map,
+            UserCmd {
+                forward: 400.,
+                ..Default::default()
+            },
+            None,
+        )?;
+        let t = Instant::now();
+        hub.worlds[0].next = t;
+        hub.step(t)?;
+        r.poll(&arena.map)?;
+    }
+    let running = carve_sim::game::Phase::Running;
+    assert_eq!(
+        hub.worlds[0].game.server.session(0).unwrap().runner.phase(),
+        running
+    );
+    let p = hub.worlds[0].game.peers[0].as_mut().unwrap();
+    assert!(p.travel.is_none());
+    p.last_active = now - seconds(500);
+    hub.housekeeping = now;
+    hub.schedule(Instant::now())?;
+    assert_eq!(hub.population(), 1);
+    hub.promote(1, Instant::now())?;
+    assert_eq!(hub.worlds[0].state, Lifecycle::Overtime);
+    assert_eq!(
+        hub.worlds[0].game.server.session(0).unwrap().runner.phase(),
+        running
+    );
+    let src = &mut hub.worlds[0].game.server;
+    let mapper = src.join("mapper", true)?;
+    src.command(mapper, "!zone autobhop 1")?;
+    pump(&mut hub, &mut r, 20, None)?;
+    assert_ne!(original.course, hub.worlds[0].id.course);
+    assert_eq!(original.generation, hub.worlds[0].id.generation);
+    assert_ne!(
+        hub.worlds[0].game.server.session(0).unwrap().runner.phase(),
+        running
+    );
+    assert_eq!(hub.worlds[1].id, other);
+    Ok(())
+}
+#[test]
+fn committed_ban_mid_transfer_refuses_target_before_slot() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut h = f.hub()?;
+    let mut r = connect(&mut h, 0, "subject", None)?;
+    let g = add(
+        &mut h,
+        1,
+        Lifecycle::Rally {
+            until: Instant::now() + seconds(60),
+        },
+    )?;
+    r.navigate(Navigate::World(g))?;
+    pump(&mut h, &mut r, 10, None)?;
+    let offer = r.transition().context("missing Prepare")?;
+    r.prepared(world::Prepared {
+        destination: offer.destination,
+        ready: true,
+    })?;
+    pump(&mut h, &mut r, 10, None)?;
+    assert_eq!(r.transition().unwrap().phase, Phase::Commit);
+    let src = &mut h.worlds[0].game.server;
+    src.set_owners(&[55])?;
+    let owner = src.join_as(carve_db::AccountId(55), "issuer", "owner", false)?;
+    src.command(owner, "!ban subject 60s ip transfer test")?;
+    let start = Instant::now();
+    while src.session(0).is_some() {
+        src.poll_storage()?;
+        ensure!(start.elapsed() < seconds(3), "ban was not projected");
+        thread::yield_now()
+    }
+    let e = connect(&mut h, 1, "subject", r.resume())
+        .err()
+        .context("banned transfer admitted")?;
+    assert!(e.to_string().contains("banned"), "{e}");
+    assert_eq!(h.worlds[1].population(), 0);
+    Ok(())
+}
+
+#[test]
+fn persisted_rotation_and_preload_commit_are_live() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut h = f.hub()?;
+    let mut r = connect(&mut h, 0, "rider", None)?;
+    h.request(MAPS[1])?;
+    let start = Instant::now();
+    while r.transition().is_none() {
+        pump(&mut h, &mut r, 1, None)?;
+        ensure!(start.elapsed() < seconds(4), "no preload offer");
+        thread::sleep(Duration::from_millis(1));
+    }
+    let prepare = r.transition().unwrap();
+    assert_eq!(prepare.phase, Phase::Prepare);
+    let due = h.planned.as_ref().unwrap().due;
+    r.prepared(world::Prepared {
+        destination: prepare.destination,
+        ready: true,
+    })?;
+    pump(&mut h, &mut r, 6, None)?;
+    assert_eq!(r.transition().unwrap().phase, Phase::Prepare);
+    h.schedule(due)?;
+    h.transfers(due);
+    pump(&mut h, &mut r, 6, None)?;
+    assert_eq!(r.transition().unwrap().phase, Phase::Commit);
+    assert_eq!(h.featured(), Some(1));
+    let live = connect(&mut h, 1, "rider", r.resume())?;
+    assert_eq!(live.view().world_epoch, prepare.destination.world_epoch);
+    let db = rusqlite::Connection::open(f.0.join("hub.sqlite"))?;
+    loop {
+        let done:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM hub_commands WHERE outcome='applied' AND completed IS NOT NULL)",[],|r|r.get(0))?;
+        if done {
+            break;
+        }
+        ensure!(start.elapsed() < seconds(5), "missing durable Applied");
+        thread::yield_now()
+    }
+    Ok(())
+}

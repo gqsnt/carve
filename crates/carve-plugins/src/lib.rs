@@ -333,6 +333,9 @@ impl Runner {
         self.editor = grants.edit;
         self.administrator = grants.admin;
     }
+    pub fn stage(&self) -> u16 {
+        self.timer.stage
+    }
     pub fn track(&self) -> u16 {
         self.track
     }
@@ -676,6 +679,9 @@ impl Host {
     }
     pub fn physics(&self) -> Physics {
         self.shared.cfg
+    }
+    pub fn map_tier(&self) -> Option<u8> {
+        self.shared.db.tier(self.shared.map_id).ok().flatten()?.tier
     }
     pub fn storage(&mut self) -> &mut dyn Storage {
         self.shared.db.as_mut()

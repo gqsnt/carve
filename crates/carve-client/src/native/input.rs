@@ -3,7 +3,7 @@ use anyhow::Result;
 use carve_client::{
     input::{Event, Key},
     interface::{Intent, Panel},
-    render::hud::{Scrub, menu_item, plugin_item},
+    render::hud::{Scrub, menu_item, plugin_item, world_item},
 };
 use winit::{
     dpi::PhysicalPosition,
@@ -28,7 +28,7 @@ impl Session {
     pub fn grab(&mut self) {
         let w = &self.display.window;
         let capture = self.focused
-            && matches!(&self.screen,Screen::Game(p) if p.ui.panel==Panel::Play && !p.ui.studio.active && p.game.menu().is_none() && p.game.view.playback.is_none());
+            && matches!(&self.screen,Screen::Game(p) if p.ui.panel==Panel::Play && !p.ui.studio.active && !(p.game.controls.scores&&p.game.hub().is_some()) && p.game.menu().is_none() && p.game.view.playback.is_none());
         if self.captured != capture {
             if capture {
                 // Locked gives unbounded device deltas. X11 only supports
@@ -212,6 +212,29 @@ impl Session {
             ui.edit_hud();
             return Intent::None;
         }
+        if self.focused
+            && down
+            && !e.repeat
+            && game.controls.scores
+            && game.hub().is_some()
+            && ui.panel == Panel::Play
+        {
+            if k == F2 {
+                ui.show_scores = !ui.show_scores;
+                return Intent::None;
+            }
+            if !ui.show_scores
+                && k != Escape
+                && let Some(n) = ui.menu_keypress(k, true, false, false)
+                && let Some(row) = game.hub().and_then(|h| h.worlds.get(n as usize - 1))
+            {
+                let to = carve_net::world::Navigate::World(row.epoch);
+                if let Err(e) = game.navigate(to) {
+                    ui.message(&e.to_string())
+                }
+                return Intent::None;
+            }
+        }
         if down
             && game.menu().is_some()
             && let Some(n) = ui.menu_keypress(k, self.focused, e.repeat, game.controls.scores)
@@ -377,8 +400,7 @@ impl Session {
             && down
             && button == MouseButton::Left
             && ui.panel == Panel::Play
-            && ui.hud
-            && !game.controls.scores
+            && (ui.hud || game.controls.scores)
             && let Some(p) = self.cursor_pos
         {
             let size = play.hud.logical;
@@ -387,6 +409,17 @@ impl Session {
                 p.x as f32 * size[0] / s.width.max(1) as f32,
                 p.y as f32 * size[1] / s.height.max(1) as f32,
             ];
+            if game.controls.scores {
+                if !ui.show_scores
+                    && let Some(nav) = game
+                        .hub()
+                        .and_then(|h| world_item(size, point, h, game.view.world_epoch))
+                    && let Err(e) = game.navigate(nav)
+                {
+                    ui.message(&e.to_string())
+                }
+                return Intent::None;
+            }
             if let Some(menu) = game.menu() {
                 if let Some(digit) = plugin_item(size, point)
                     && menu.allows(digit)

@@ -20,10 +20,10 @@ carve-net.workspace = true
 carve-db.workspace = true
 carve-plugins.workspace = true
 crc32fast.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
-sha2.workspace = true
 carve-db = {workspace=true,features=["test-support"]}
 allocation-counter = "0.8"
 rusqlite = {version = "0.44", default-features = false,features=["bundled"]}

@@ -108,3 +108,131 @@ impl Navigate {
         }
     }
 }
+
+pub const WORLDS: usize = 12;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Role {
+    Featured,
+    Rally,
+    Overtime,
+    Draining,
+}
+impl Role {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Featured => "Featured",
+            Self::Rally => "Rally",
+            Self::Overtime => "Overtime",
+            Self::Draining => "Draining",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct WorldRow {
+    pub epoch: u32,
+    pub role: Role,
+    pub players: u16,
+    pub map: Text,
+    pub tier: Option<u8>,
+}
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Member {
+    pub session: SessionId,
+    pub name: Name,
+    pub epoch: u32,
+}
+#[derive(Default, Clone, PartialEq, Eq, Debug)]
+pub struct HubSummary {
+    pub total: u32,
+    pub recommended: ServerName,
+    pub address: ServerName,
+    pub worlds: ArrayVec<WorldRow, WORLDS>,
+    /// Leader first. A party is scoped to the current Hub.
+    pub party: ArrayVec<Member, 5>,
+}
+impl HubSummary {
+    pub fn encode(&self) -> Option<Arc<[u8]>> {
+        let mut b = Buffer::<4096>::default();
+        b.u32(self.total)?;
+        b.string(&self.recommended)?;
+        b.string(&self.address)?;
+        b.u8(self.worlds.len() as u8)?;
+        for w in &self.worlds {
+            b.u32(w.epoch)?;
+            b.u8(w.role as u8)?;
+            b.u16(w.players)?;
+            b.u8(w.tier.unwrap_or(0))?;
+            b.string(&w.map)?;
+        }
+        b.u8(self.party.len() as u8)?;
+        for p in &self.party {
+            b.u32(p.session.0)?;
+            b.u32(p.epoch)?;
+            b.string(&p.name)?;
+        }
+        Some(b.0.as_slice().into())
+    }
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut r = Reader(bytes);
+        let mut v = Self {
+            total: r.u32()?,
+            recommended: r.string()?,
+            address: r.string()?,
+            ..Default::default()
+        };
+        let mut featured = 0;
+        for _ in 0..r.u8()? {
+            let epoch = r.u32()?;
+            let role = *[Role::Featured, Role::Rally, Role::Overtime, Role::Draining]
+                .get(usize::from(r.u8()?))?;
+            featured += u8::from(role == Role::Featured);
+            let players = r.u16()?;
+            let tier = match r.u8()? {
+                0 => None,
+                i @ 1..=8 => Some(i),
+                _ => return None,
+            };
+            let map: Text = r.string()?;
+            if !valid_stem(&map)
+                || epoch == 0
+                || players as usize > MAX_RUNNERS
+                || v.worlds
+                    .iter()
+                    .any(|w| w.epoch == epoch || w.map.eq_ignore_ascii_case(&map))
+            {
+                return None;
+            }
+            v.worlds
+                .try_push(WorldRow {
+                    epoch,
+                    role,
+                    players,
+                    tier,
+                    map,
+                })
+                .ok()?;
+        }
+        for _ in 0..r.u8()? {
+            let session = SessionId(r.u32()?);
+            let epoch = r.u32()?;
+            let name: Name = r.string()?;
+            if name.trim().is_empty()
+                || session.0 == 0
+                || v.party.iter().any(|m| m.session == session)
+                || !v.worlds.iter().any(|w| w.epoch == epoch)
+            {
+                return None;
+            }
+            v.party
+                .try_push(Member {
+                    session,
+                    epoch,
+                    name,
+                })
+                .ok()?;
+        }
+        (featured == 1 && r.0.is_empty()).then_some(v)
+    }
+}

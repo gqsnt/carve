@@ -88,6 +88,7 @@ fn round_trip_control_inputs_and_peers() -> Result<()> {
     }
     for rate in TickRate::ALL {
         let o = Offer {
+            signature: None,
             key: [2; 32],
             challenge: [3; 32],
             nonce: h.nonce,
@@ -560,6 +561,7 @@ fn packet_readers_tolerate_truncated_and_damaged_payloads_with_valid_envelopes()
 fn roster_packets_match_individual_encoding_for_every_receiver() {
     for active in [0_u32, 1, 0x80000000, 0x79a24327, u32::MAX] {
         let p = Peers {
+            held: 0,
             tick: 77,
             world_epoch: 54,
             occupants: std::array::from_fn(|i| {
@@ -864,4 +866,32 @@ fn generation_stops_slot_blending_even_when_cut_byte_wraps() {
     p.poses[3].as_mut().unwrap().position = Vec3::X * 95.;
     peers.receive(p.clone());
     assert_eq!(peers.sample(0.25)[3], p.poses[3]);
+}
+
+#[test]
+fn padded_crv13_hello_receives_an_older_readable_upgrade_error() {
+    let mut h = encode::hello(
+        0,
+        Hello {
+            nonce: 4321,
+            identity: Identity::default(),
+            name: Name::from("runner").unwrap(),
+        },
+    )
+    .unwrap();
+    assert!(upgrade_reply(&h).is_none());
+    h[3] = 13;
+    h[13] = 13;
+    h[14] = 13;
+    h[15] = 31;
+    assert!(upgrade_reply(&h).is_none());
+    let n = h.len() - 4;
+    let crc = crc32fast::hash(&h[..n]);
+    h[n..].copy_from_slice(&crc.to_le_bytes());
+    let reply = upgrade_reply(&h).unwrap();
+    assert!(reply.len() <= h.len());
+    assert_eq!(&reply[..4], b"CRV\x0d");
+    assert_eq!(reply[4], PacketKind::Reject as u8);
+    assert_eq!(&reply[5..13], &4321u64.to_le_bytes());
+    assert!(reply.windows(7).any(|s| s == b"Upgrade"));
 }

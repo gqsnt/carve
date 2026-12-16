@@ -362,13 +362,23 @@ pub struct PeerView {
 }
 
 impl PeerView {
-    pub fn receive(&mut self, poses: Peers) -> bool {
+    pub fn receive(&mut self, mut poses: Peers) -> bool {
         if self
             .latest
             .as_ref()
             .is_some_and(|p| !after(poses.tick, p.tick))
         {
             return false;
+        }
+        if poses.held != 0
+            && let Some(old) = &self.latest
+            && old.world_epoch == poses.world_epoch
+        {
+            for i in 0..PLAYERS {
+                if poses.held & (1 << i) != 0 && old.occupants[i] == poses.occupants[i] {
+                    poses.poses[i] = old.poses[i];
+                }
+            }
         }
         self.previous = self.latest.replace(poses).unwrap_or_default();
         true

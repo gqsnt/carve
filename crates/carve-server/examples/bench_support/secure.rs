@@ -47,7 +47,7 @@ impl Protected {
             physics: s.host.physics(),
             mode: cfg.mode,
             players: 0,
-            capacity: s.capacity() as u8,
+            capacity: s.capacity() as u16,
             practice: cfg.features.practice,
             zones: cfg.features.zones,
             replays: cfg.features.replays,

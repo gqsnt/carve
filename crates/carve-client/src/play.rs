@@ -255,6 +255,14 @@ impl PreparedScene {
         })
     }
     pub fn join(self, o: &Options, running: impl Fn() -> bool) -> Result<Play> {
+        self.resume(o, None, running)
+    }
+    pub fn resume(
+        self,
+        o: &Options,
+        prior: Option<&carve_net::auth::Resume>,
+        running: impl Fn() -> bool,
+    ) -> Result<Play> {
         let Self {
             level,
             arena,
@@ -266,12 +274,13 @@ impl PreparedScene {
             soundscape,
         } = self;
         let mut game = if let Some(address) = o.connect {
-            let mut remote = Remote::connect_as(
+            let mut remote = Remote::connect_resume(
                 address,
                 &o.name,
                 arena.identity,
                 &arena.map,
                 o.ticket()?.as_ref(),
+                prior,
                 &running,
             )?;
             if let Some(info) = level.info {
@@ -280,10 +289,11 @@ impl PreparedScene {
                     "Server changed level during connection"
                 );
             }
-            if let Some(action) = o
-                .link
-                .filter(|l| l.address == address)
-                .and_then(|l| l.navigation())
+            if prior.is_none()
+                && let Some(action) = o
+                    .link
+                    .filter(|l| l.address == address)
+                    .and_then(|l| l.navigation())
             {
                 remote.navigate(action)?;
             }

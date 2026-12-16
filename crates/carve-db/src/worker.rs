@@ -272,6 +272,13 @@ pub(crate) trait Backend: Send + 'static {
     }
 }
 impl Backend for Box<dyn Storage> {
+    fn interval(&self) -> Option<std::time::Duration> {
+        self.shared_policy()
+            .then_some(std::time::Duration::from_millis(100))
+    }
+    fn changed(&mut self) -> Result<bool> {
+        self.policy_changed()
+    }
     fn mount(&mut self, revision: Revision) -> Result<()> {
         self.as_mut().mount(revision)
     }

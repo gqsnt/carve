@@ -318,4 +318,4 @@ impl Canvas<'_> {
     }
 }
 
-pub use layout::{Scrub, menu_item, plugin_item};
+pub use layout::{Scrub, menu_item, plugin_item, world_item};

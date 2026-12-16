@@ -31,6 +31,8 @@ macro_rules! label {
 }
 
 mod scoreboard;
+mod worlds;
+pub use worlds::world_item;
 mod scrub;
 mod studio;
 pub use scrub::Scrub;
@@ -673,7 +675,15 @@ impl Canvas<'_> {
             return;
         }
         if g.controls.scores && ui.panel == Panel::Play {
-            if let Some(server) = g.server_info() {
+            if !ui.show_scores
+                && let Some(hub) = g.hub()
+            {
+                self.worlds(
+                    hub,
+                    g.view.world_epoch,
+                    g.server_info().map_or("Carve Hub", |s| s.name.as_str()),
+                );
+            } else if let Some(server) = g.server_info() {
                 self.standings(g, server);
             } else {
                 self.scores(g);

@@ -26,6 +26,8 @@ pub enum CameraFeed {
     ReplayTimeline(carve_sim::game::ReplayTimeline),
 }
 pub struct Game {
+    #[cfg(test)]
+    pub(crate) test_hub: Option<Box<carve_net::world::HubSummary>>,
     link: Link,
     pub arena: Arc<Arena>,
     pub physics: Physics,
@@ -69,6 +71,8 @@ impl Game {
     }
     fn new(arena: Arc<Arena>, link: Link, physics: Physics, view: View, binds: Bindings) -> Self {
         Self {
+            #[cfg(test)]
+            test_hub: None,
             arena,
             link,
             physics,
@@ -93,6 +97,28 @@ impl Game {
         }
     }
 
+    pub fn hub(&self) -> Option<&carve_net::world::HubSummary> {
+        #[cfg(test)]
+        if let Some(h) = self.test_hub.as_deref() {
+            return Some(h);
+        }
+        match &self.link {
+            Link::Remote(r) => r.hub(),
+            _ => None,
+        }
+    }
+    pub fn navigate(&mut self, to: carve_net::world::Navigate) -> Result<()> {
+        if let Link::Remote(r) = &mut self.link {
+            r.navigate(to)?
+        }
+        Ok(())
+    }
+    pub fn resume(&self) -> Option<&carve_net::auth::Resume> {
+        match &self.link {
+            Link::Remote(r) => r.resume(),
+            _ => None,
+        }
+    }
     pub fn transition(&self) -> Option<carve_net::WorldTransition> {
         match &self.link {
             Link::Remote(r) => r.transition(),

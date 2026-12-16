@@ -5,12 +5,13 @@ mod catalog;
 mod config;
 pub use config::{Rotation, ServerConfig};
 mod dedicated;
+pub mod interest;
 mod local;
 mod menus;
 mod watch;
 pub use arena::{Arena, Rules, map_name};
 pub use catalog::{Catalog, MapFile, catalog};
-pub use dedicated::{Dedicated, Traffic};
+pub use dedicated::{Dedicated, Traffic, hub};
 pub use local::{Local, LocalFrame};
 pub use watch::SpectateTarget;
 
@@ -34,6 +35,7 @@ pub type TickBatch = [Option<TickInput>; PLAYERS];
 
 pub struct Session {
     pub session: carve_net::SessionId,
+    pub party: [carve_net::SessionId; 4],
     focus: Option<SpectateTarget>,
     feed: std::cell::OnceCell<Option<carve_net::LiveFeed>>,
     pub runner: Runner,
@@ -61,14 +63,16 @@ impl Session {
 /// and clock state. No runner physics or entity state is global.
 pub struct MapWorld {
     pub world_epoch: u32,
+    hub_requests: Option<std::collections::VecDeque<hub::Request>>,
     pub arena: Arc<Arena>,
     pub host: Host,
     pub downloads: Vec<carve_net::Download>,
     pub auth: carve_net::auth::Policy,
     admin: admin::Admin,
     anticheat: bool,
-    slots: [Option<Box<Session>>; PLAYERS],
-    generations: [u8; PLAYERS],
+    slots: Vec<Option<Box<Session>>>,
+    generations: Vec<u8>,
+    by_session: std::collections::HashMap<carve_net::SessionId, usize>,
     clock: u32,
     capacity: usize,
 }
@@ -100,14 +104,16 @@ impl MapWorld {
         host.start_writer()?;
         Ok(Self {
             world_epoch: 1,
+            hub_requests: None,
             arena,
             host,
             downloads: vec![],
             auth: Default::default(),
             admin: Default::default(),
             anticheat: true,
-            slots: Default::default(),
-            generations: [0; PLAYERS],
+            slots: (0..PLAYERS).map(|_| None).collect(),
+            generations: vec![0; PLAYERS],
+            by_session: Default::default(),
             clock: 0,
             capacity: PLAYERS,
         })
@@ -158,9 +164,12 @@ impl MapWorld {
 
     pub fn set_capacity(&mut self, n: usize) -> Result<()> {
         ensure!(
-            (1..=PLAYERS).contains(&n) && n >= self.online(),
+            (1..=carve_net::MAX_RUNNERS).contains(&n)
+                && self.slots.iter().skip(n).all(Option::is_none),
             "invalid player limit"
         );
+        self.slots.resize_with(n, || None);
+        self.generations.resize(n, 0);
         self.capacity = n;
         Ok(())
     }
@@ -191,7 +200,7 @@ impl MapWorld {
         self.slots.get_mut(id)?.as_deref_mut()
     }
     pub fn online(&self) -> usize {
-        self.slots.iter().flatten().count()
+        self.by_session.len()
     }
 
     pub fn join(&mut self, name: &str, editor: bool) -> Result<usize> {
@@ -228,9 +237,12 @@ impl MapWorld {
             .join_as(&self.arena.map, account, provider, name, editor)?;
         runner.enable_telemetry(self.anticheat);
         self.generations[id] = self.generations[id].wrapping_add(1);
+        let session = watch::next_session();
+        self.by_session.insert(session, id);
         self.slots[id] = Some(Box::new(Session {
             runner,
-            session: watch::next_session(),
+            session,
+            party: Default::default(),
             focus: None,
             feed: Default::default(),
             epoch: self.generations[id],
@@ -257,6 +269,7 @@ impl MapWorld {
                     signals.dropped
                 );
             }
+            self.by_session.remove(&s.session);
             self.generations[id] = s.epoch;
             self.host.leave(&self.arena.map, &s.runner);
         }
@@ -280,7 +293,8 @@ impl MapWorld {
                     .map_err(|_| anyhow::anyhow!("invalid player name"))?;
             self.broadcast(format_args!("{name}  ›  {words}"));
         } else {
-            if self.watch_command(id, line.unwrap_or(text))?
+            if self.hub_command(id, line.unwrap_or(text))?
+                || self.watch_command(id, line.unwrap_or(text))?
                 || self.admin_command(id, line.unwrap_or(text))?
                 || self.menu_command(id, line.unwrap_or(text))?
             {
@@ -353,7 +367,7 @@ impl MapWorld {
         Ok(())
     }
 
-    pub fn tick(&mut self, batch: &TickBatch) -> TickStats {
+    pub fn tick(&mut self, batch: &[Option<TickInput>]) -> TickStats {
         self.clock = self.clock.wrapping_add(1);
         if let Err(e) = self.poll_storage() {
             eprintln!("Storage update failed  {e:#}");
@@ -465,6 +479,7 @@ impl MapWorld {
     }
     pub fn peers(&self) -> Peers {
         Peers {
+            held: 0,
             tick: self.clock,
             world_epoch: self.world_epoch,
             occupants: std::array::from_fn(|i| {

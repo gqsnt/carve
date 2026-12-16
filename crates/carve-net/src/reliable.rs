@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 const PART: usize = 1024;
 const BURST: usize = 6;
-const KEYS: usize = 8;
+const KEYS: usize = 10;
+const _: () = assert!(KEYS <= u32::BITS as usize);
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Key {
@@ -19,6 +20,8 @@ pub enum Key {
     Transition,
     Prepared,
     Navigate,
+    Session,
+    Hub,
 }
 impl Key {
     const ALL: [Self; KEYS] = [
@@ -30,6 +33,8 @@ impl Key {
         Self::Transition,
         Self::Prepared,
         Self::Navigate,
+        Self::Session,
+        Self::Hub,
     ];
     fn read(b: u8) -> Option<Self> {
         Self::ALL.get(b as usize).copied()
@@ -40,7 +45,8 @@ impl Key {
             Self::Course => 72 * 1024,
             Self::Widgets | Self::Menu => 4096,
             Self::Select | Self::Prepared | Self::Navigate => 16,
-            Self::Transition => 512,
+            Self::Transition | Self::Session => 512,
+            Self::Hub => 4096,
         }
     }
 }
@@ -74,7 +80,7 @@ pub struct Channel {
     out: [Out; KEYS],
     incoming: [In; KEYS],
     cursor: usize,
-    pending: u8,
+    pending: u32,
 }
 #[derive(Debug)]
 pub struct Update {
