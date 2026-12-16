@@ -352,7 +352,7 @@ mod tests {
             for degree in -90..90 {
                 let angle = (degree as f32 + 0.125).to_radians();
                 let matrix = Mat3::from_rotation_z(angle);
-                let (s, c) = f64::from(angle).sin_cos();
+                let (s, c) = libm::sincos(f64::from(angle));
                 let mut points = vec![];
                 for v in &corners {
                     let p = v.as_dvec2();

@@ -9,12 +9,18 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+libm.workspace = true
+sha2.workspace = true
 anyhow.workspace = true
 arrayvec.workspace = true
 carve-bsp.workspace = true
 
-[target.'cfg(target_arch = "x86_64")'.dependencies]
-safe_arch = "1.2"
-
 [dev-dependencies]
 allocation-counter = "0.8"
+
+# Only for the original SDK differential and frozen v0.1 drive fixtures.
+[features]
+sdk-fixtures = ["dep:safe_arch"]
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+safe_arch = { version = "1.2", optional = true }

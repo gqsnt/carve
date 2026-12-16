@@ -103,6 +103,9 @@ impl Lines {
     }
     fn add(&mut self, world: &Collision, z: &Zone, work: &mut usize) {
         let color = match z.kind {
+            ZoneKind::AutoBhop => Vec3::new(0.01, 0.94, 1.),
+            ZoneKind::NoBhop => Vec3::new(1., 0.06, 0.12),
+            ZoneKind::AntiPrespeed => Vec3::new(1., 0.31, 0.025),
             ZoneKind::Start => MINT,
             ZoneKind::Finish => GOLD,
             ZoneKind::Checkpoint => BLUE,

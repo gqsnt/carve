@@ -120,7 +120,7 @@ pub(super) fn complete(
     mut host: Host,
     mut runner: Runner,
 ) -> Result<(Runner, Vec<UserCmd>, Reference)> {
-    ensure!(host.physics() == Physics::SURF);
+    ensure!(host.physics() == crate::fixture(Physics::SURF));
     let course = host.courses().track(0).context("no main track")?;
     let n = line.sections.len();
     let last = n - 1;

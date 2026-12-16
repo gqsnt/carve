@@ -1,9 +1,6 @@
 use super::*;
 use crate::codec::{self, Buffer, Reader};
-use carve_sim::{
-    MoveMode, Style,
-    game::{Comparison, Delta, Gate, Map, MapState, Phase, Readout, Watching},
-};
+use carve_sim::game::{Comparison, Delta, Gate, Map, MapState, Phase, Readout, Watching};
 
 const HISTORY: usize = 64;
 const KEY_INTERVAL: u32 = 32;
@@ -30,100 +27,11 @@ pub struct Authoritative {
     pub io: MapState,
 }
 
-// Encode changed 32-bit lanes. A sign bit on zero and the last bit of
-// each float survive a correction. Only independent display poses use
-// quantized angles.
 pub(super) fn player(p: Player) -> [u32; 25] {
-    let [x, y, z] = p.position.to_array().map(f32::to_bits);
-    let [vx, vy, vz] = p.velocity.to_array().map(f32::to_bits);
-    let [bx, by, bz] = p.base_velocity.to_array().map(f32::to_bits);
-    let [wx, wy, wz] = p.water_jump_velocity.to_array().map(f32::to_bits);
-    let [lx, ly, lz] = p.ladder_normal.to_array().map(f32::to_bits);
-    let flags = (p.mode as u32)
-        | ((p.style as u32) << 2)
-        | (u32::from(p.ducked) << 5)
-        | (u32::from(p.ducking) << 6)
-        | (u32::from(p.water_level) << 7);
-    [
-        x,
-        y,
-        z,
-        vx,
-        vy,
-        vz,
-        bx,
-        by,
-        bz,
-        p.pitch.to_bits(),
-        p.yaw.to_bits(),
-        p.old_buttons,
-        p.ground.unwrap_or(u32::MAX),
-        flags,
-        p.gravity.to_bits(),
-        p.surface_friction.to_bits(),
-        p.duck_ms.to_bits(),
-        p.eye_height.to_bits(),
-        p.water_jump_ms.to_bits(),
-        wx,
-        wy,
-        wz,
-        lx,
-        ly,
-        lz,
-    ]
+    p.words()
 }
-
 fn unplayer(s: [u32; 25]) -> Option<Player> {
-    let f = |i: usize| f32::from_bits(s[i]);
-    let v = |i: usize| Vec3::new(f(i), f(i + 1), f(i + 2));
-    let flags = s[13];
-    let p = Player {
-        position: v(0),
-        velocity: v(3),
-        base_velocity: v(6),
-        pitch: f(9),
-        yaw: f(10),
-        old_buttons: s[11],
-        ground: (s[12] != u32::MAX).then_some(s[12]),
-        mode: *[MoveMode::Walk, MoveMode::Ladder, MoveMode::Noclip].get((flags & 3) as usize)?,
-        style: *Style::ALL.get(((flags >> 2) & 7) as usize)?,
-        ducked: flags & 32 != 0,
-        ducking: flags & 64 != 0,
-        water_level: (flags >> 7) as u8,
-        gravity: f(14),
-        surface_friction: f(15),
-        duck_ms: f(16),
-        eye_height: f(17),
-        water_jump_ms: f(18),
-        water_jump_velocity: v(19),
-        ladder_normal: v(22),
-    };
-    if flags >> 9 != 0 || !p.look().valid() || p.old_buttons & !carve_sim::buttons::ALL != 0 {
-        return None;
-    }
-    for a in [
-        p.position,
-        p.velocity,
-        p.base_velocity,
-        p.water_jump_velocity,
-        p.ladder_normal,
-    ] {
-        if !a.is_finite() || a.abs().max_element() > 1e8 {
-            return None;
-        }
-    }
-    for a in [
-        p.gravity,
-        p.surface_friction,
-        p.duck_ms,
-        p.eye_height,
-        p.water_jump_ms,
-    ] {
-        if !a.is_finite() || a.abs() > 1e6 {
-            return None;
-        }
-    }
-    Some(p)
+    Player::from_words(s)
 }
 
 fn hud(r: Readout) -> [u32; 22] {

@@ -9,7 +9,9 @@ pub use directory::{Bsp, Header, Lump, ReadStats, lump};
 pub use entities::{Entities, Entity, Output, parse_vector};
 pub use glam::{Mat3, Vec3};
 mod geometry;
-pub use geometry::{Bounds, DispVertex, Displacement, Face, Geometry, Model, rotation};
+pub use geometry::{
+    Bounds, DispVertex, Displacement, Face, Geometry, Model, rotation, sin_cos_degrees,
+};
 pub mod collision;
 mod props;
 pub use props::{StaticProp, StaticProps};

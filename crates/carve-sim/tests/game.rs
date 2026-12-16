@@ -561,6 +561,7 @@ fn no_jump_and_speed_are_private_restorable_and_leave_the_clock_alone() -> Resul
         );
         let result = map.step(&cfg, &mut p, &mut io, cmd);
         assert!(!result.movement.jumped);
+        assert_ne!(p.old_buttons & buttons::JUMP, 0);
         assert_eq!(result, map.step(&cfg, &mut q, &mut replay, cmd));
         assert_eq!(p, q);
         assert_eq!(p.velocity.x, 5. * (0.01 * value) * 260.);
@@ -1235,5 +1236,121 @@ fn use_only_gates_reopen_on_obstruction_and_reject_invalid_ghost_angles() -> Res
             .replay_offsets(&mut state, &[(2, -45.)])
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn movement_rule_priority_takeoff_cap_and_overlap() -> Result<()> {
+    use ZoneKind::*;
+    use buttons::{DUCK, JUMP};
+    let map = test_map(
+        r#"{ "classname" "worldspawn" }"#,
+        &[(0, SOLID, slab(-16., 0.))],
+    )?;
+    let zone = |kind, number| Zone {
+        track: 0,
+        kind,
+        number,
+        branch: 0,
+        meta: Default::default(),
+        brush: 0,
+        bounds: slab(-4., 100.),
+        spawn: None,
+        speed_limit: 0.,
+    };
+    let compile = |zones| CourseRules::compile(&map, 0, Pose::default(), false, zones);
+    let auto = compile(vec![
+        zone(AutoBhop, 1),
+        zone(AutoBhop, 2),
+        zone(Stage, 2),
+        zone(Start, 0),
+        zone(Start, 1),
+    ])?;
+    let mut over = auto.zones.clone();
+    over.push(zone(NoBhop, 1));
+    let denied = compile(over)?;
+    assert_ne!(auto.digest(), denied.digest());
+    let enc = denied.encode();
+    assert_eq!(
+        CourseRules::decode(&map, &enc).map(|r| r.digest()),
+        Some(denied.digest())
+    );
+    for i in 0..enc.len() {
+        assert!(CourseRules::decode(&map, &enc[..i]).is_none());
+    }
+    assert!(compile(vec![zone(AutoBhop, 1); 2]).is_err());
+    let mut timer = zone(AntiPrespeed, 3);
+    timer.speed_limit = 100.;
+    let timer_only = compile(vec![timer])?;
+    timer.meta.phys_clamp = 175.;
+    let clamp = compile(vec![timer])?;
+    assert_ne!(timer_only.digest(), clamp.digest());
+    for rate in TickRate::ALL {
+        let cfg = Physics {
+            rate,
+            ..Physics::SURF
+        };
+        for (rules, style, held, duck, jump, speed) in [
+            (None, Style::Normal, false, false, true, 312.),
+            (None, Style::Normal, true, false, false, 0.),
+            (Some(&auto), Style::Normal, true, false, true, 800.),
+            (Some(&auto), Style::Normal, true, true, true, 800.),
+            (Some(&auto), Style::Scroll, true, false, false, 0.),
+            (Some(&auto), Style::Scroll, false, false, true, 300.),
+            (Some(&denied), Style::Normal, true, true, false, 0.),
+            (Some(&denied), Style::Normal, false, false, true, 312.),
+            (Some(&timer_only), Style::Normal, false, false, true, 312.),
+            (Some(&clamp), Style::Normal, false, false, true, 175.),
+        ] {
+            let cmd = UserCmd {
+                buttons: JUMP | if duck { DUCK } else { 0 },
+                ..Default::default()
+            };
+            let mut p = Player {
+                old_buttons: if held { cmd.buttons } else { 0 },
+                style,
+                ducked: duck,
+                velocity: Vec3::X * 800.,
+                ..runner()
+            };
+            let mut state = MapState::default();
+            let counts = allocation_counter::measure(|| {
+                let r = map.step_course(&cfg, rules, &mut p, &mut state, cmd);
+                assert_eq!(r.movement.jumped, jump, "{style:?} {held} {duck}");
+                assert_ne!(p.old_buttons & JUMP, 0);
+                if jump {
+                    // Source clamps the full vector after StartGravity.
+                    let len = Vec3::new(800., 0., -400. * cfg.rate.dt()).length();
+                    let expected = if speed == 312. || speed == 300. {
+                        800. * (speed / len)
+                    } else {
+                        speed
+                    };
+                    assert_eq!(p.speed(), expected);
+                } else {
+                    assert!(p.speed() < 312.)
+                }
+            });
+            assert_eq!(counts.count_total, 0);
+        }
+        let mut p = Player {
+            ground: None,
+            position: Vec3::Z * 32.,
+            velocity: Vec3::X * 800.,
+            ..runner()
+        };
+        let r = map.step_course(
+            &cfg,
+            Some(&auto),
+            &mut p,
+            &mut MapState::default(),
+            UserCmd {
+                buttons: JUMP,
+                ..Default::default()
+            },
+        );
+        assert!(!r.movement.jumped);
+        assert_eq!(p.speed(), 800.);
+    }
     Ok(())
 }

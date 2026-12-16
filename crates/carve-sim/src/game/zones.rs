@@ -1,7 +1,11 @@
 //! Timing volumes shared by persistence, timer plugins and network display.
-use super::Pose;
+use super::{Map, Pose};
 use crate::Bounds;
+use crate::{Hash, Vec3};
 use anyhow::{Result, ensure};
+use arrayvec::ArrayString;
+use carve_bsp::collision::{BrushModel, TRIGGER};
+use sha2::{Digest, Sha256};
 
 pub const MAX_ZONES: usize = 512;
 
@@ -12,6 +16,38 @@ pub enum ZoneKind {
     Finish,
     Stage,
     Checkpoint,
+    AutoBhop,
+    NoBhop,
+    AntiPrespeed,
+}
+
+impl ZoneKind {
+    pub fn from_code(code: u8) -> Option<Self> {
+        [
+            Self::Start,
+            Self::Finish,
+            Self::Stage,
+            Self::Checkpoint,
+            Self::AutoBhop,
+            Self::NoBhop,
+            Self::AntiPrespeed,
+        ]
+        .get(code as usize)
+        .copied()
+    }
+    pub const fn movement(self) -> bool {
+        matches!(self, Self::AutoBhop | Self::NoBhop | Self::AntiPrespeed)
+    }
+}
+
+/// Source row IDs need not be unique, even within one track. Keep the
+/// original label and ID independently from the persistent volume key.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ZoneMeta {
+    pub source_id: u32,
+    pub target: ArrayString<64>,
+    /// Horizontal velocity ceiling inside an AntiPrespeed volume.
+    pub phys_clamp: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -19,7 +55,10 @@ pub struct Zone {
     /// Zero is main, positive numbers are bonuses.
     pub track: u16,
     pub kind: ZoneKind,
+    /// Independent movement ID for non-timing volumes. Multiple starts
+    /// on the same track have distinct numbers, with zero the default.
     pub number: u16,
+    pub meta: ZoneMeta,
     /// Alternative volume of the same intermediate gate. Zero is primary.
     pub branch: u16,
     /// Entity index of an authored BSP brush union. Zero means an explicit
@@ -40,7 +79,33 @@ impl Zone {
         (self.track, self.kind, self.number, self.branch)
     }
 
-    pub fn validate(self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.meta.target.chars().any(char::is_control),
+            "invalid zone target"
+        );
+        ensure!(
+            (0.0..=1e6).contains(&self.meta.phys_clamp),
+            "bad prespeed clamp"
+        );
+        ensure!(
+            self.kind == ZoneKind::AntiPrespeed || self.meta.phys_clamp == 0.,
+            "clamp requires AntiPrespeed"
+        );
+        ensure!(
+            !self.kind.movement() || (self.spawn.is_none() && self.number > 0),
+            "bad movement volume ID or spawn"
+        );
+        ensure!(
+            !matches!(self.kind, ZoneKind::AutoBhop | ZoneKind::NoBhop) || self.speed_limit == 0.,
+            "hop policy cannot carry a timer limit"
+        );
+        if self.kind == ZoneKind::AntiPrespeed {
+            ensure!(
+                self.speed_limit > 0. || self.meta.phys_clamp > 0.,
+                "empty prespeed rule"
+            );
+        }
         ensure!(
             self.branch == 0
                 || (matches!(self.kind, ZoneKind::Stage | ZoneKind::Checkpoint)
@@ -65,5 +130,262 @@ impl Zone {
             );
         }
         Ok(())
+    }
+}
+
+/// Geometry stays in Map. A new snapshot is compiled for each track edit.
+/// All brushes and movement indices are resolved before the first tick.
+#[derive(Clone, Debug)]
+pub struct CourseRules {
+    pub track: u16,
+    pub spawn: Pose,
+    pub inferred_limit: bool,
+    pub zones: Vec<Zone>,
+    models: Vec<Option<BrushModel>>,
+    motion: Box<[u16]>,
+    digest: Hash,
+}
+
+#[derive(Default)]
+pub(super) struct ContactRules {
+    pub auto: bool,
+    pub denied: bool,
+    pub clamp: Option<f32>,
+}
+
+impl CourseRules {
+    pub fn compile(
+        map: &Map,
+        track: u16,
+        spawn: Pose,
+        inferred_limit: bool,
+        mut zones: Vec<Zone>,
+    ) -> Result<Self> {
+        ensure!(zones.len() <= MAX_ZONES, "too many zones");
+        ensure!(
+            spawn.position.is_finite()
+                && spawn.position.abs().max_element() < 1e6
+                && spawn.pitch.abs() <= 90.
+                && spawn.yaw.abs() <= 36000.,
+            "invalid start pose"
+        );
+        zones.sort_unstable_by_key(|z| z.volume());
+        let mut models = vec![];
+        let mut motion = vec![];
+        let mut brushes = std::collections::BTreeSet::new();
+        for (i, z) in zones.iter().enumerate() {
+            z.validate()?;
+            ensure!(
+                z.track == track && (i == 0 || zones[i - 1].volume() != z.volume()),
+                "duplicate or mixed track"
+            );
+            if z.branch > 0 {
+                ensure!(
+                    i > 0 && zones[i - 1].key() == z.key() && zones[i - 1].branch + 1 == z.branch,
+                    "invalid gate branch"
+                );
+            }
+            if z.kind.movement() {
+                motion.push(i as u16);
+            }
+            if z.brush != 0 {
+                let entity = u32::from(z.brush);
+                ensure!(
+                    brushes.insert(entity)
+                        && map
+                            .markers
+                            .iter()
+                            .any(|m| m.entity == entity && m.bounds == z.bounds),
+                    "unknown brush or bounds"
+                );
+                let model = map
+                    .collision
+                    .brush_model(z.bounds, TRIGGER, entity)
+                    .ok_or_else(|| anyhow::anyhow!("missing course brush"))?;
+                models.resize_with(i, || None);
+                models.push(Some(model));
+            }
+        }
+        let mut rules = Self {
+            track,
+            spawn,
+            inferred_limit,
+            zones,
+            models,
+            motion: motion.into(),
+            digest: [0; 32],
+        };
+        let mut h = Sha256::new();
+        h.update(rules.encode());
+        for (index, m) in rules.models.iter().enumerate() {
+            if let Some(model) = m {
+                h.update((index as u16).to_le_bytes());
+                h.update((model.parts().len() as u32).to_le_bytes());
+                for (_, planes) in model.parts() {
+                    h.update((planes.len() as u32).to_le_bytes());
+                    for p in planes {
+                        for v in p.normal.to_array().into_iter().chain([p.distance]) {
+                            h.update(v.to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+        rules.digest = h.finalize().into();
+        Ok(rules)
+    }
+
+    pub fn digest(&self) -> Hash {
+        self.digest
+    }
+    pub fn model(&self, index: usize) -> Option<&BrushModel> {
+        self.models.get(index)?.as_ref()
+    }
+    pub fn contains(&self, index: usize, p: Vec3, hull: Bounds) -> bool {
+        self.zones
+            .get(index)
+            .is_some_and(|z| z.bounds.overlaps(hull.translated(p)))
+            && self.model(index).is_none_or(|m| m.overlaps(p, hull))
+    }
+    pub fn starting(&self, position: Vec3, hull: Bounds) -> bool {
+        self.zones
+            .iter()
+            .enumerate()
+            .any(|(i, z)| z.kind == ZoneKind::Start && self.contains(i, position, hull))
+    }
+
+    pub(super) fn contacts(&self, p: Vec3, hull: Bounds) -> ContactRules {
+        let mut c = ContactRules::default();
+        for &idx in &self.motion {
+            let i = usize::from(idx);
+            if !self.contains(i, p, hull) {
+                continue;
+            }
+            let z = &self.zones[i];
+            match z.kind {
+                ZoneKind::AutoBhop => c.auto = true,
+                ZoneKind::NoBhop => c.denied = true,
+                ZoneKind::AntiPrespeed if z.meta.phys_clamp > 0. => {
+                    let max = z.meta.phys_clamp;
+                    c.clamp = Some(c.clamp.map_or(max, |old| old.min(max)));
+                }
+                _ => {}
+            }
+        }
+        c
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        fn put_pose(out: &mut Vec<u8>, p: Pose) {
+            for x in p.position.to_array().into_iter().chain([p.pitch, p.yaw]) {
+                out.extend(x.to_le_bytes());
+            }
+        }
+        let mut out = b"CRS1".to_vec();
+        out.extend(self.track.to_le_bytes());
+        put_pose(&mut out, self.spawn);
+        out.push(self.inferred_limit as u8);
+        out.extend((self.zones.len() as u16).to_le_bytes());
+        for z in &self.zones {
+            out.push(z.kind as u8);
+            for v in [z.number, z.branch, z.brush] {
+                out.extend(v.to_le_bytes());
+            }
+            for p in [z.bounds.min, z.bounds.max] {
+                for x in p.to_array() {
+                    out.extend(x.to_le_bytes());
+                }
+            }
+            out.push(z.spawn.is_some() as u8);
+            if let Some(p) = z.spawn {
+                put_pose(&mut out, p);
+            }
+            out.extend(z.speed_limit.to_le_bytes());
+            out.extend(z.meta.phys_clamp.to_le_bytes());
+            out.extend(z.meta.source_id.to_le_bytes());
+            out.push(z.meta.target.len() as u8);
+            out.extend(z.meta.target.as_bytes());
+        }
+        out
+    }
+
+    pub fn decode(map: &Map, mut data: &[u8]) -> Option<Self> {
+        fn take<const N: usize>(r: &mut &[u8]) -> Option<[u8; N]> {
+            let (v, rest) = r.split_first_chunk()?;
+            *r = rest;
+            Some(*v)
+        }
+        fn f(r: &mut &[u8]) -> Option<f32> {
+            Some(f32::from_le_bytes(take(r)?))
+        }
+        fn v(r: &mut &[u8]) -> Option<Vec3> {
+            Some(Vec3::new(f(r)?, f(r)?, f(r)?))
+        }
+        fn pose(r: &mut &[u8]) -> Option<Pose> {
+            Some(Pose {
+                position: v(r)?,
+                pitch: f(r)?,
+                yaw: f(r)?,
+            })
+        }
+        fn flag(r: &mut &[u8]) -> Option<bool> {
+            match take(r)? {
+                [0] => Some(false),
+                [1] => Some(true),
+                _ => None,
+            }
+        }
+        fn word(r: &mut &[u8]) -> Option<u16> {
+            Some(u16::from_le_bytes(take(r)?))
+        }
+        if take::<4>(&mut data)? != *b"CRS1" {
+            return None;
+        }
+        let track = word(&mut data)?;
+        let spawn = pose(&mut data)?;
+        let inferred = flag(&mut data)?;
+        let count = word(&mut data)? as usize;
+        if count > MAX_ZONES {
+            return None;
+        }
+        let mut zones = Vec::with_capacity(count);
+        for _ in 0..count {
+            let kind = ZoneKind::from_code(take::<1>(&mut data)?[0])?;
+            let number = word(&mut data)?;
+            let branch = word(&mut data)?;
+            let brush = word(&mut data)?;
+            let bounds = Bounds::new(v(&mut data)?, v(&mut data)?);
+            let spawn = if flag(&mut data)? {
+                Some(pose(&mut data)?)
+            } else {
+                None
+            };
+            let speed_limit = f(&mut data)?;
+            let phys_clamp = f(&mut data)?;
+            let source_id = u32::from_le_bytes(take(&mut data)?);
+            let n = take::<1>(&mut data)?[0];
+            let (text, rest) = data.split_at_checked(n as usize)?;
+            data = rest;
+            let target = ArrayString::from(std::str::from_utf8(text).ok()?).ok()?;
+            zones.push(Zone {
+                kind,
+                number,
+                branch,
+                brush,
+                track,
+                bounds,
+                spawn,
+                speed_limit,
+                meta: ZoneMeta {
+                    source_id,
+                    target,
+                    phys_clamp,
+                },
+            });
+        }
+        if !data.is_empty() {
+            return None;
+        }
+        Self::compile(map, track, spawn, inferred, zones).ok()
     }
 }

@@ -38,6 +38,7 @@ pub struct MoveResult {
     pub step_contact: u32,
     pub jumped: bool,
     pub landed: bool,
+    pub ramp_touch: bool,
     /// Descent on an airborne approach that reached the two-unit ground
     /// probe without a slide impact. Includes the second gravity half.
     pub probe_velocity_z: f32,
@@ -52,20 +53,23 @@ pub fn clip_velocity(input: Vec3, normal: Vec3, overbounce: f32) -> Vec3 {
     if inward < 0. { v - normal * inward } else { v }
 }
 
-// vector.h uses the SSE rsqrt estimate followed by a single Newton step on
-// Intel platforms. Keep the same evaluation order, including for zero input.
-#[inline]
-fn normalize(v: Vec3) -> (Vec3, f32) {
-    let square = v.length_squared() + 1.0e-10;
-    #[cfg(target_arch = "x86_64")]
-    let inverse = {
-        use safe_arch::{reciprocal_sqrt_m128_s, set_m128_s};
-        let r = reciprocal_sqrt_m128_s(set_m128_s(square)).to_array()[0];
-        r * ((3.0 - (r * r) * square) * 0.5)
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let inverse = square.sqrt().recip();
-    (v * inverse, square * inverse)
+// Keep the SDK epsilon and product order. The reciprocal is taken
+// after a rounded square root, independent of CPU estimate tables.
+impl Physics {
+    #[inline]
+    fn normalize(&self, v: Vec3) -> (Vec3, f32) {
+        let square = v.length_squared() + 1.0e-10;
+        let inverse = match self.arithmetic {
+            crate::Arithmetic::Portable => square.sqrt().recip(),
+            #[cfg(all(feature = "sdk-fixtures", target_arch = "x86_64"))]
+            crate::Arithmetic::IntelFixture => {
+                use safe_arch::{reciprocal_sqrt_m128_s, set_m128_s};
+                let r = reciprocal_sqrt_m128_s(set_m128_s(square)).to_array()[0];
+                r * ((3.0 - (r * r) * square) * 0.5)
+            }
+        };
+        (v * inverse, square * inverse)
+    }
 }
 
 /// Plane response is independent of crouch dimensions when comparing
@@ -186,7 +190,15 @@ fn integrate<W: TraceWorld>(
             cmd.up *= ratio;
         }
     }
-    let (forward, right) = cmd.axes();
+    let (forward, right) = match cfg.arithmetic {
+        crate::Arithmetic::Portable => cmd.axes(),
+        #[cfg(all(feature = "sdk-fixtures", target_arch = "x86_64"))]
+        crate::Arithmetic::IntelFixture => {
+            let (sy, cy) = cmd.yaw.to_radians().sin_cos();
+            let (sp, cp) = cmd.pitch.to_radians().sin_cos();
+            (Vec3::new(cp * cy, cp * sy, -sp), Vec3::new(sy, -cy, 0.))
+        }
+    };
     let mut m = Movement {
         world,
         cfg,
@@ -276,6 +288,19 @@ impl<W: TraceWorld> Movement<'_, W> {
             self.swim(water);
             return;
         }
+        // Momentum's PreventBunnyHopping scales the full vector, even
+        // before rejecting a repeated press. Airborne ramp contact alone
+        // does not constitute a takeoff.
+        if self.cmd.held(JUMP)
+            && self.p.grounded()
+            && let Some(factor) = self.cfg.bunnyhop_cap
+        {
+            let limit = factor * self.speed;
+            let speed = self.p.velocity.length();
+            if limit > 0. && speed > limit {
+                self.p.velocity *= limit / speed;
+            }
+        }
         let held = self.p.old_buttons & JUMP != 0;
         if self.cmd.held(JUMP)
             && self.p.grounded()
@@ -339,14 +364,14 @@ impl<W: TraceWorld> Movement<'_, W> {
         let mut f = self.forward;
         if air || f.z != 0. {
             f.z = 0.;
-            f = normalize(f).0;
+            f = self.cfg.normalize(f).0;
         }
         let r = if air {
-            normalize(self.right).0
+            self.cfg.normalize(self.right).0
         } else {
             self.right
         };
-        let (dir, speed) = normalize(f * self.cmd.forward + r * self.cmd.side);
+        let (dir, speed) = self.cfg.normalize(f * self.cmd.forward + r * self.cmd.side);
         (dir, speed.min(self.speed))
     }
 

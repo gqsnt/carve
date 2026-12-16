@@ -110,6 +110,7 @@ pub struct Rules {
     #[serde(skip)]
     pub rate: Option<TickRate>,
     pub autobhop: Option<bool>,
+    pub bunnyhop_cap: Option<f32>,
     pub jump_align: Option<bool>,
     pub ramp_fix: Option<bool>,
     pub run_speed: Option<f32>,
@@ -171,6 +172,10 @@ impl Rules {
         };
         p.rate = self.rate.unwrap_or(p.rate);
         p.autobhop = self.autobhop.unwrap_or(p.autobhop);
+        if let Some(cap) = self.bunnyhop_cap {
+            ensure!((0.0..=100.0).contains(&cap), "invalid bunnyhop cap");
+            p.bunnyhop_cap = (cap > 0.).then_some(cap);
+        }
         p.ramp_fix = self.ramp_fix.unwrap_or(p.ramp_fix);
         p.jump_align = self.jump_align.unwrap_or(p.jump_align);
         macro_rules! apply {

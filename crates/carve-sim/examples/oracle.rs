@@ -132,6 +132,7 @@ fn cases(n: usize, rate: TickRate, suite: Fixture) -> impl Iterator<Item = Case>
             Physics {
                 rate,
                 jump_align: false,
+                bunnyhop_cap: None,
                 autobhop: false,
                 ramp_fix: false,
                 ..if surf { Physics::SURF } else { Physics::BHOP }
@@ -149,6 +150,8 @@ fn cases(n: usize, rate: TickRate, suite: Fixture) -> impl Iterator<Item = Case>
                 ..Physics::SDK
             }
         };
+        #[cfg(all(feature = "sdk-fixtures", target_arch = "x86_64"))]
+        let cfg = cfg.intel_fixture();
         let mut p = Player {
             position: Vec3::new(
                 rng.float(-300., 300.),
@@ -327,6 +330,12 @@ fn run(
     } else {
         "scratch/oracle/reference"
     };
+    let intel = cfg!(all(feature = "sdk-fixtures", target_arch = "x86_64"));
+    let program = if intel {
+        format!("{program}-intel")
+    } else {
+        program.into()
+    };
     let mut cmd = Command::new(program)
         .args((rule == ContactRule::Crossing).then_some("--crossing"))
         .args((suite == Fixture::CssAxial).then_some("--axial"))
@@ -431,6 +440,10 @@ fn main() -> Result<()> {
         .transpose()?
         .unwrap_or(27_000);
     ensure!((9..=1_000_000).contains(&n));
+    println!(
+        "Intel SDK arithmetic: {}",
+        cfg!(all(feature = "sdk-fixtures", target_arch = "x86_64"))
+    );
     let mut failures = 0;
     for rule in [ContactRule::Padded, ContactRule::Crossing] {
         let worlds = (0..SCENARIOS.len())

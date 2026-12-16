@@ -9,7 +9,7 @@ mod play;
 pub use platforms::{MAX_MOVING, brush_travel, linear_travel};
 use platforms::{Motion, Platform};
 mod zones;
-pub use zones::{MAX_ZONES, Zone, ZoneKind};
+pub use zones::{CourseRules, MAX_ZONES, Zone, ZoneKind, ZoneMeta};
 
 use crate::{Bounds, MoveResult, Player, TraceWorld, Vec3};
 use anyhow::Result;
@@ -228,6 +228,9 @@ struct Filter {
 #[derive(Clone, Copy, Debug)]
 struct Portal {
     target: Pose,
+    // Source extent only for unconditional, initially enabled absolute
+    // returns to an unambiguous info_teleport_destination.
+    restart_source: Option<Bounds>,
     landmark: Option<Vec3>,
     preserve_angles: bool,
     clear_velocity: bool,
@@ -415,6 +418,18 @@ impl Map {
                     .then_some((entity as u32, portal.target))
             })
     }
+    pub fn restart_source(&self, entity: u32) -> Option<Bounds> {
+        let node = self.nodes.get(self.node_id(entity) as usize)?;
+        let Kind::Teleport(id) = node.kind else {
+            return None;
+        };
+        self.portals.get(id as usize)?.restart_source
+    }
+
+    pub fn referenced_destination(&self, pose: Pose) -> bool {
+        self.portals.iter().any(|p| p.target == pose)
+    }
+
     fn node_id(&self, entity: u32) -> Id {
         self.by_entity.get(entity as usize).copied().unwrap_or(NONE)
     }

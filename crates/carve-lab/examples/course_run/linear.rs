@@ -173,7 +173,7 @@ pub(super) fn complete(
     mut host: Host,
     mut runner: Runner,
 ) -> Result<(Runner, Vec<UserCmd>, u64)> {
-    ensure!(host.physics() == Physics::BHOP);
+    ensure!(host.physics() == crate::fixture(Physics::BHOP));
     let course = host.courses().track(0).context("no main track")?;
     ensure!(course.complete && course.stages == 0 && course.gates.is_empty());
     let mut commands = Vec::with_capacity(route.last);

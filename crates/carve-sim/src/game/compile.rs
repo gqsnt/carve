@@ -296,6 +296,7 @@ pub(super) fn compile(level: Level) -> Result<Map> {
                 let position =
                     bounds(e, &models).center() + e.vector("teleportoffset").unwrap_or_default();
                 map.portals.push(Portal {
+                    restart_source: None,
                     target: Pose {
                         position,
                         ..Pose::default()
@@ -326,6 +327,14 @@ pub(super) fn compile(level: Level) -> Result<Map> {
                     let portal = map.portals.len() as Id;
                     map.portals.push(Portal {
                         target: pose(target),
+                        restart_source: (node.enabled
+                            && node.clients
+                            && name.is_empty()
+                            && e.string("filtername").is_empty()
+                            && !target.disabled()
+                            && target.class() == "info_teleport_destination"
+                            && index.lookup(e.string("target")).len() == 1)
+                            .then(|| bounds(e, &models)),
                         landmark,
                         clear_velocity: false,
                         preserve_angles: e.flags() & 0x20 != 0 || on_self,

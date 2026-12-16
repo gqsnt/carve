@@ -11,15 +11,23 @@ use carve_server::Arena;
 use carve_sim::{Physics, UserCmd};
 use std::{io::Write, path::Path};
 
+// The v0.1 timings are frozen to the arithmetic of the original SDK.
+fn fixture(cfg: Physics) -> Physics {
+    #[cfg(all(feature = "sdk-fixtures", target_arch = "x86_64"))]
+    let cfg = cfg.intel_fixture();
+    cfg
+}
+
 fn session(arena: &Arena, db: &Path) -> Result<(Host, Runner)> {
     let mut host = Host::new(
         &arena.map,
-        Physics::for_map(&arena.name),
+        fixture(Physics::for_map(&arena.name)),
         Box::new(Sqlite::open(db)?),
         &arena.name,
         arena.identity.directory,
         arena.identity.supplement,
     )?;
+    println!("drive arithmetic {:?}", host.physics().arithmetic);
     let runner = host.join(&arena.map, "course drive", false)?;
     Ok((host, runner))
 }

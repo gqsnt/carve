@@ -59,6 +59,17 @@ impl Map {
     }
 
     pub fn step(&self, cfg: &Physics, p: &mut Player, io: &mut MapState, cmd: UserCmd) -> Step {
+        self.step_course(cfg, None, p, io, cmd)
+    }
+
+    pub fn step_course(
+        &self,
+        cfg: &Physics,
+        rules: Option<&CourseRules>,
+        p: &mut Player,
+        io: &mut MapState,
+        cmd: UserCmd,
+    ) -> Step {
         let mut tick = Tick::new(self, cfg, p, io);
         tick.prepare();
         let before_push = tick.p.position;
@@ -84,6 +95,7 @@ impl Map {
                 }
             }
         }
+        let blocked_jump = cmd.buttons & tick.io.suppressed & buttons::JUMP;
         cmd.buttons &= !tick.io.suppressed;
         let use_pressed = cmd.held(buttons::USE) && tick.p.old_buttons & buttons::USE == 0;
         // The estimate only chooses which queries can share a tree walk.
@@ -101,36 +113,44 @@ impl Map {
             switches: &tick.io.switches,
             moving: &tick.io.moving,
         };
-        // The contacts already belong to this runner's prediction snapshot.
-        // Consume a held jump only on a live, enabled automatic-hop volume.
-        let local;
-        let movement = if !cfg.autobhop
-            && self.stats.autohop_zones > 0
-            && cmd.held(buttons::JUMP)
-            && tick.p.grounded()
-            && tick.io.contacts.iter().any(|&id| {
-                self.nodes.get(id as usize).is_some_and(|n| {
-                    matches!(n.kind, Kind::AutoHop(_))
-                        && self.enabled(id, &tick.io.switches)
-                        && self.passes(n.filter, tick.io)
-                })
-            }) {
-            local = Physics {
-                autobhop: true,
-                ..*cfg
-            };
-            &local
-        } else {
-            cfg
+        let contact = rules
+            .map(|r| r.contacts(start, cfg.body.hull(tick.p.ducked)))
+            .unwrap_or_default();
+        let mut local = *cfg;
+        if contact.denied {
+            local.autobhop = false;
+            local.bunnyhop_cap = Some(cfg.bunnyhop_cap.unwrap_or(1.2));
+        } else if tick.p.style != crate::Style::Scroll
+            && (contact.auto
+                || (self.stats.autohop_zones > 0
+                    && cmd.held(buttons::JUMP)
+                    && tick.p.grounded()
+                    && tick.io.contacts.iter().any(|&id| {
+                        self.nodes.get(id as usize).is_some_and(|n| {
+                            matches!(n.kind, Kind::AutoHop(_))
+                                && self.enabled(id, &tick.io.switches)
+                                && self.passes(n.filter, tick.io)
+                        })
+                    })))
+        {
+            local.autobhop = true;
+            local.bunnyhop_cap = None;
+        }
+        let clamp = |p: &mut Player| {
+            if let Some(limit) = contact.clamp {
+                let speed = p.speed();
+                if speed > limit {
+                    let ratio = limit / speed;
+                    p.velocity.x *= ratio;
+                    p.velocity.y *= ratio;
+                }
+            }
         };
-        tick.out.movement = move_in_zone(
-            &view,
-            movement,
-            tick.p,
-            cmd,
-            tick.io.speed_scale,
-            allow_auto,
-        );
+        clamp(tick.p);
+        tick.out.movement =
+            move_in_zone(&view, &local, tick.p, cmd, tick.io.speed_scale, allow_auto);
+        clamp(tick.p);
+        tick.p.old_buttons |= blocked_jump;
         if cfg.body == crate::Body::Css {
             // The observed network view at the end of one user command
             // correlates with the ceiling over its *starting* origin.

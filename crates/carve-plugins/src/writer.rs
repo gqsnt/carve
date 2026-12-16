@@ -241,7 +241,11 @@ impl Host {
             shared: &mut self.shared,
         };
         for plugin in &mut self.plugins {
-            plugin.on_event(&mut services, r, Event::Complete(run, outcome))?;
+            let event = Event::Complete(run, outcome);
+            if let Some(cue) = event.cue() {
+                plugin.on_audio(r, cue);
+            }
+            plugin.on_event(&mut services, r, event)?;
         }
         Ok(())
     }

@@ -10,6 +10,9 @@ use carve_sim::{
 };
 use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
 
+mod community;
+pub use community::bulk;
+
 struct Row<'a> {
     keys: &'a csv::StringRecord,
     values: &'a csv::StringRecord,
@@ -157,6 +160,7 @@ fn boxes(text: &str, name: &str) -> Result<(Vec<Zone>, usize)> {
             .filter(|z| z.key() == (track, kind, number))
             .count() as u16;
         let z = Zone {
+            meta: Default::default(),
             brush: 0,
             branch,
             track,
@@ -198,26 +202,21 @@ pub fn import(path: &Path, source: &Path, out: Option<&Path>, replace: bool) -> 
         .file_stem()
         .and_then(|s| s.to_str())
         .context("invalid BSP file name")?;
-    let mut text = String::new();
-    const MAX: u64 = 16 * 1024 * 1024;
-    File::open(source)?
-        .take(MAX + 1)
-        .read_to_string(&mut text)?;
-    ensure!(text.len() <= MAX as usize, "zone export exceeds 16 MiB");
+    let text = community::read(source)?;
     let (zones, ignored) = match source.extension().and_then(|s| s.to_str()) {
         Some("zones") => (courses::parse(&text)?, 0),
         Some("csv") => boxes(&text, name)?,
-        _ => bail!("expected .zones or .csv data file"),
+        Some("json") => community::boxes_json(&text)?,
+        _ => bail!("expected .zones, .json or .csv data file"),
     };
     ensure!(!zones.is_empty(), "empty zone file");
-    let mut bsp = Bsp::open(path)?;
-    let directory = bsp.header().directory_id();
-    let map = Map::compile(bsp.level()?)?;
+    let world = community::World::read(path, name)?;
     let physics = Physics::for_map(name);
-    let courses = Courses::compile(&map, physics, 0, Source::Saved, zones)?;
+    let mut db = out.map(Sqlite::open).transpose()?;
+    let courses = world.apply(name, zones, db.as_mut(), replace)?;
     let zones = courses.zones();
     println!(
-        "{name}  {} timing volumes  {ignored} non-timing rows omitted",
+        "{name}  {} volumes  {ignored} unsupported rows omitted",
         zones.len()
     );
     for course in &courses.tracks {
@@ -230,14 +229,6 @@ pub fn import(path: &Path, source: &Path, out: Option<&Path>, replace: bool) -> 
         );
     }
     if let Some(out) = out {
-        let mut db = Sqlite::open(out)?;
-        let map = db.map(name, directory)?;
-        ensure!(
-            replace || db.zones(map)?.is_empty(),
-            "saved zones already exist, use --replace to change them"
-        );
-        db.replace_zones(map, &zones)?;
-        ensure!(db.zones(map)? == zones, "stored zone mismatch");
         println!("saved and verified in {}", out.display());
     }
     Ok(())

@@ -128,13 +128,7 @@ impl Zones {
             }
             let mut rows = ArrayVec::<Zone, PER_PAGE>::new();
             for _ in 0..(total - page * PER_PAGE).min(PER_PAGE) {
-                let kind = match r.u8()? {
-                    0 => ZoneKind::Start,
-                    1 => ZoneKind::Finish,
-                    2 => ZoneKind::Stage,
-                    3 => ZoneKind::Checkpoint,
-                    _ => return None,
-                };
+                let kind = ZoneKind::from_code(r.u8()?)?;
                 let number = r.u16()?;
                 let branch = r.u16()?;
                 let mut v = || -> Option<Vec3> {
@@ -145,6 +139,7 @@ impl Zones {
                     ))
                 };
                 let z = Zone {
+                    meta: Default::default(),
                     track,
                     kind,
                     number,
@@ -198,6 +193,7 @@ mod tests {
             .map(|i| {
                 let p = Vec3::new(i as f32 * -41.0, 12.0, 9.25);
                 Zone {
+                    meta: Default::default(),
                     kind: ZoneKind::Stage,
                     brush: (i as u16).wrapping_mul(711),
                     track,

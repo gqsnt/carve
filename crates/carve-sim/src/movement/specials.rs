@@ -39,13 +39,13 @@ impl<W: TraceWorld> Movement<'_, W> {
         } else {
             wish.z += self.cmd.up + (self.cmd.forward * self.forward.z * 2.).clamp(0., self.speed);
         }
-        let (_, mut speed) = normalize(wish);
+        let (_, mut speed) = self.cfg.normalize(wish);
         if speed > self.speed {
             wish *= self.speed / speed;
             speed = self.speed;
         }
         speed = (f64::from(speed) * 0.8) as f32;
-        let (_, old) = normalize(self.p.velocity);
+        let (_, old) = self.cfg.normalize(self.p.velocity);
         let mut new = old - self.dt * old * self.cfg.friction * self.p.surface_friction;
         if new < 0.1 {
             new = 0.;
@@ -56,7 +56,7 @@ impl<W: TraceWorld> Movement<'_, W> {
         if speed >= 0.1 && speed > new {
             let gain =
                 (self.cfg.accel * speed * self.dt * self.p.surface_friction).min(speed - new);
-            self.p.velocity += normalize(wish).0 * gain;
+            self.p.velocity += self.cfg.normalize(wish).0 * gain;
         }
         self.p.velocity += self.p.base_velocity;
         let end = self.p.position + self.p.velocity * self.dt;
@@ -89,7 +89,7 @@ impl<W: TraceWorld> Movement<'_, W> {
         if self.p.velocity.z < -180. {
             return;
         }
-        let (dir, _) = normalize(self.forward.with_z(0.));
+        let (dir, _) = self.cfg.normalize(self.forward.with_z(0.));
         if self.p.velocity.with_z(0.).dot(dir) < 0. {
             return;
         }
@@ -129,10 +129,10 @@ impl<W: TraceWorld> Movement<'_, W> {
         } else {
             factor
         };
-        let mut wish = normalize(self.forward).0 * (self.cmd.forward * factor)
-            + normalize(self.right).0 * (self.cmd.side * factor);
+        let mut wish = self.cfg.normalize(self.forward).0 * (self.cmd.forward * factor)
+            + self.cfg.normalize(self.right).0 * (self.cmd.side * factor);
         wish.z += self.cmd.up * factor;
-        let (dir, mut speed) = normalize(wish);
+        let (dir, mut speed) = self.cfg.normalize(wish);
         if speed > max_speed {
             wish *= max_speed / speed;
             speed = max_speed;
@@ -161,7 +161,9 @@ impl<W: TraceWorld> Movement<'_, W> {
         let direction = if self.p.mode == MoveMode::Ladder {
             -self.p.ladder_normal
         } else if self.cmd.forward != 0. || self.cmd.side != 0. {
-            normalize(self.forward * self.cmd.forward + self.right * self.cmd.side).0
+            self.cfg
+                .normalize(self.forward * self.cmd.forward + self.right * self.cmd.side)
+                .0
         } else {
             return false;
         };
@@ -189,13 +191,13 @@ impl<W: TraceWorld> Movement<'_, W> {
             200. * (i32::from(self.cmd.held(pos)) - i32::from(self.cmd.held(neg))) as f32
         };
         let v = self.forward * axis(FORWARD, BACK) + self.right * axis(RIGHT, LEFT);
-        let perp = normalize(Vec3::Z.cross(n)).0;
+        let perp = self.cfg.normalize(Vec3::Z.cross(n)).0;
         let normal = v.dot(n);
         let cross = n * normal;
         let mut lateral = v - cross;
         let vertical = n.cross(perp);
         let across = perp.dot(lateral);
-        let facing = normalize(perp * across + cross).0;
+        let facing = self.cfg.normalize(perp * across + cross).0;
         if facing.dot(n) < -0.707 {
             lateral = vertical * vertical.dot(lateral) + perp * 0.2 * across;
         }

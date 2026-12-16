@@ -56,12 +56,12 @@ impl Stats {
             if last.is_none() {
                 return;
             }
-            let (sin, cos) = cmd.yaw.to_radians().sin_cos();
+            let (sin, cos) = carve_bsp::sin_cos_degrees(cmd.yaw);
             let along = (v.x * cos + v.y * sin).abs();
             let speed = v.length();
-            if along > speed * std::f32::consts::FRAC_PI_8.cos() {
+            if along > speed * libm::cosf(std::f32::consts::FRAC_PI_8) {
                 (turn > 0. && side <= -100.) || (turn < 0. && side >= 100.)
-            } else if along < speed * std::f32::consts::FRAC_PI_8.sin() {
+            } else if along < speed * libm::sinf(std::f32::consts::FRAC_PI_8) {
                 forward.abs() >= 100.
             } else {
                 forward >= 100. || side >= 100.
@@ -338,10 +338,15 @@ impl Trial<'_> {
                 add(1., !last, true)?;
             }
         }
+        // An exit limit at the finish plane must invalidate the attempt
+        // before any result is submitted at that same sub-tick.
+        let priority =
+            |e: &Crossing| e.entering || self.course.zones[e.index].kind != ZoneKind::AntiPrespeed;
         edges.sort_unstable_by(|a, b| {
             a.fraction
                 .total_cmp(&b.fraction)
                 .then(a.arrival.cmp(&b.arrival))
+                .then_with(|| priority(a).cmp(&priority(b)))
                 .then(a.index.cmp(&b.index))
                 .then(b.entering.cmp(&a.entering))
         });
@@ -737,6 +742,17 @@ impl Timer {
                 number: z.number,
                 entered: edge.entering,
             })?;
+            if z.kind.movement() {
+                if z.kind == ZoneKind::AntiPrespeed
+                    && !edge.entering
+                    && z.speed_limit > 0.
+                    && t.player.speed() > z.speed_limit
+                    && matches!(self.main.phase, Phase::Running | Phase::Ready)
+                {
+                    self.set(Phase::Invalid);
+                }
+                continue;
+            }
             let change = self
                 .main
                 .crossing(&t, t.course.route(t.board.stage)?, edge)?;
@@ -852,10 +868,18 @@ impl Plugin for Timing {
         ensure!(r.editor, "only local course editors can place zones");
         let mut words = cmd.args.split_ascii_whitespace();
         let kind = courses::zone_kind(words.next().context("missing zone kind")?)?;
-        let (number, branch) = if matches!(kind, ZoneKind::Stage | ZoneKind::Checkpoint) {
-            courses::gate_id(words.next().context("missing zone number")?)?
+        let (number, branch) =
+            if kind.movement() || matches!(kind, ZoneKind::Stage | ZoneKind::Checkpoint) {
+                courses::gate_id(words.next().context("missing zone number")?)?
+            } else {
+                (0, 0)
+            };
+        let (timer_limit, phys_clamp) = if kind == ZoneKind::AntiPrespeed {
+            let limits = words.next().context("expected timer_limit/phys_clamp")?;
+            let (timer, clamp) = limits.split_once('/').unwrap_or((limits, "0"));
+            (timer.parse()?, clamp.parse()?)
         } else {
-            (0, 0)
+            (if kind == ZoneKind::Start { 350. } else { 0. }, 0.)
         };
         let track = words
             .next()
@@ -869,6 +893,10 @@ impl Plugin for Timing {
         let pose = Pose::from_player(&r.player);
         let half = Vec3::new(64., 64., 64.);
         let z = Zone {
+            meta: carve_sim::game::ZoneMeta {
+                phys_clamp,
+                ..Default::default()
+            },
             brush: 0,
             branch,
             kind,
@@ -876,7 +904,7 @@ impl Plugin for Timing {
             track,
             bounds: Bounds::point(pose.position + Vec3::Z * 48.).expand(half),
             spawn: matches!(kind, ZoneKind::Start | ZoneKind::Stage).then_some(pose),
-            speed_limit: if kind == ZoneKind::Start { 350. } else { 0. },
+            speed_limit: timer_limit,
         };
         if z.spawn.is_some() {
             ensure!(

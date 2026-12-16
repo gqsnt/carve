@@ -60,11 +60,22 @@ impl Bounds {
     }
 }
 
+/// Round radians to f32, then evaluate the pair in software at double
+/// precision before a single rounding of each component.
+#[inline]
+pub fn sin_cos_degrees(angle: f32) -> (f32, f32) {
+    let (s, c) = libm::sincos(f64::from(angle.to_radians()));
+    (s as f32, c as f32)
+}
+
 /// Source pitch/yaw/roll orientation in a right-handed, Z-up coordinate system.
 pub fn rotation(angles: Vec3) -> Mat3 {
-    Mat3::from_rotation_z(angles.y.to_radians())
-        * Mat3::from_rotation_y(angles.x.to_radians())
-        * Mat3::from_rotation_x(angles.z.to_radians())
+    let (sy, cy) = sin_cos_degrees(angles.y);
+    let (sp, cp) = sin_cos_degrees(angles.x);
+    let (sr, cr) = sin_cos_degrees(angles.z);
+    Mat3::from_cols(Vec3::new(cy, sy, 0.), Vec3::new(-sy, cy, 0.), Vec3::Z)
+        * Mat3::from_cols(Vec3::new(cp, 0., -sp), Vec3::Y, Vec3::new(sp, 0., cp))
+        * Mat3::from_cols(Vec3::X, Vec3::new(0., cr, sr), Vec3::new(0., -sr, cr))
 }
 
 #[derive(Clone, Debug)]

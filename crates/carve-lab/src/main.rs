@@ -5,10 +5,23 @@ use std::path::Path;
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let command = args.next().context("usage: carve-lab demo-info <path>")?;
-    if command == "import-zones" {
-        let path = args
+    if command == "import-zones-bulk" {
+        let maps = args
             .next()
-            .context("import-zones <map.bsp> <export.csv|course.zones> [db.sqlite [--replace]]")?;
+            .context("import-zones-bulk <maps> <pinned-source-root> [db.sqlite]")?;
+        let root = args.next().context("missing source root")?;
+        let db = args.next();
+        ensure!(args.next().is_none(), "unexpected option");
+        return carve_lab::zones::bulk(
+            Path::new(&maps),
+            Path::new(&root),
+            db.as_deref().map(Path::new),
+        );
+    }
+    if command == "import-zones" {
+        let path = args.next().context(
+            "import-zones <map.bsp> <export.csv|course.zones|map.json> [db.sqlite [--replace]]",
+        )?;
         let zones = args.next().context("missing zone file")?;
         let db = args.next();
         let flag = args.next();

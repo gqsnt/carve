@@ -5,12 +5,18 @@
 #include <cassert>
 #include <cmath>
 #include <cstddef>
+#ifdef CARVE_SDK_INTEL
 #include <immintrin.h>
+#endif
 #include "in_buttons.h"
 
 #define CLIENT_DLL
 #define CSTRIKE_DLL
+#ifdef CARVE_SDK_INTEL
 #define PLATFORM_INTEL
+#else
+#define FASTCALL
+#endif
 #define FORCEINLINE inline
 #define VPROF(...)
 #define DevMsg(...)
@@ -78,6 +84,16 @@ struct Vector {
 };
 using QAngle=Vector;
 #include "normalize.inc"
+#ifndef CARVE_SDK_INTEL
+// The unmodified non-Intel SDK path calls the engine's math function.
+// The portable policy rounds the square root before division.
+inline float (*pfVectorNormalize)(Vector&) = [](Vector& v) {
+    const float squared = v.LengthSqr() + 1.0e-10f;
+    const float scale = 1.0f / std::sqrt(squared);
+    v *= scale;
+    return squared * scale;
+};
+#endif
 inline float Vector::NormalizeInPlace(){return VectorNormalize(*this);}
 inline Vector operator*(float s,Vector a){return a*s;}
 inline void VectorScale(Vector v,float s,Vector& o){o=v*s;}
@@ -93,7 +109,13 @@ inline void CrossProduct(Vector a,Vector b,Vector& o){
 }
 inline void AngleVectors(Vector a,Vector* f,Vector* r=nullptr,Vector* u=nullptr){
     constexpr float rad=3.14159265358979323846f/180.f;
+#ifdef CARVE_SDK_INTEL
     float sy=sinf(a.y*rad), cy=cosf(a.y*rad), sp=sinf(a.x*rad), cp=cosf(a.x*rad);
+#else
+    // Independent host libm, f32 radians, round the f64 pair once.
+    double y = a.y*rad, p = a.x*rad;
+    float sy=std::sin(y), cy=std::cos(y), sp=std::sin(p), cp=std::cos(p);
+#endif
     *f={cp*cy,cp*sy,-sp};
     if(r) *r={sy,-cy,0};
     if(u) *u={sp*cy,sp*sy,cp};

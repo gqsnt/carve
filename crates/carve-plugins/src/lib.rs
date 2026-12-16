@@ -48,6 +48,38 @@ pub enum Event {
     Complete(Run, Outcome),
 }
 
+/// Optional consumers can map these edges to sounds. No resources are
+/// looked up or allocated by the simulation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AudioCue {
+    Jump,
+    Land,
+    RampTouch,
+    Zone(ZoneKind, u16, bool),
+    Start,
+    Split,
+    Finish,
+    PersonalBest,
+    WorldRecord,
+}
+impl Event {
+    fn cue(self) -> Option<AudioCue> {
+        Some(match self {
+            Event::Teleport => return None,
+            Event::Zone {
+                kind,
+                number,
+                entered,
+            } => AudioCue::Zone(kind, number, entered),
+            Event::Start => AudioCue::Start,
+            Event::Split(_) => AudioCue::Split,
+            Event::Complete(_, outcome) if outcome.world_record => AudioCue::WorldRecord,
+            Event::Complete(_, outcome) if outcome.saved.is_some() => AudioCue::PersonalBest,
+            Event::Complete(..) => AudioCue::Finish,
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct Events {
     writer: Option<writer::Writer>,
@@ -105,6 +137,7 @@ pub fn runner_commands(mode: Option<Mode>, f: Features) -> impl Iterator<Item = 
 }
 
 pub trait Plugin: Send {
+    fn on_audio(&mut self, _: &Runner, _: AudioCue) {}
     fn commands(&self) -> &'static [&'static str] {
         &[]
     }
@@ -711,8 +744,9 @@ impl Host {
         let result = if runner.watching() {
             Step::default()
         } else {
-            map.step(
+            map.step_course(
                 &services.physics(),
+                Some(&services.course(runner.track)?.rules),
                 &mut runner.player,
                 &mut runner.io,
                 input,
@@ -737,10 +771,23 @@ impl Host {
             result,
         };
         for plugin in &mut self.plugins {
+            let m = result.movement;
+            if m.jumped {
+                plugin.on_audio(runner, AudioCue::Jump);
+            }
+            if m.landed {
+                plugin.on_audio(runner, AudioCue::Land);
+            }
+            if m.ramp_touch {
+                plugin.on_audio(runner, AudioCue::RampTouch);
+            }
             plugin.on_move(&mut services, runner, &movement, events)?;
         }
         for event in events.pending.drain(..) {
             for plugin in &mut self.plugins {
+                if let Some(cue) = event.cue() {
+                    plugin.on_audio(runner, cue);
+                }
                 plugin.on_event(&mut services, runner, event)?;
             }
         }

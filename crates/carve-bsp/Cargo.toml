@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+libm.workspace = true
 anyhow.workspace = true
 arrayvec.workspace = true
 crc32fast.workspace = true

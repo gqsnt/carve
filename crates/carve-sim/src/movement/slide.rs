@@ -11,12 +11,14 @@ impl<W: TraceWorld> Movement<'_, W> {
         let from = self.p.position;
         let velocity = self.p.velocity;
         let initial_impact = self.out.impact;
+        let initial_ramp = self.out.ramp_touch;
         self.slide(Some((target, first)));
         if !self.allow_auto {
             return;
         }
         let low = self.p.position;
         let low_vel = self.p.velocity;
+        let low_ramp = std::mem::replace(&mut self.out.ramp_touch, initial_ramp);
         let low_impact = std::mem::replace(&mut self.out.impact, initial_impact);
         self.p.position = from;
         self.p.velocity = velocity;
@@ -36,6 +38,7 @@ impl<W: TraceWorld> Movement<'_, W> {
             self.p.velocity = low_vel;
             self.out.step_contact = self.out.impact.entity;
             self.out.impact = low_impact;
+            self.out.ramp_touch = low_ramp;
         } else {
             self.out.step_contact = low_impact.entity;
             self.p.velocity.z = low_vel.z;
@@ -140,6 +143,7 @@ impl<W: TraceWorld> Movement<'_, W> {
             if hit.fraction == 1. {
                 break;
             }
+            self.out.ramp_touch |= hit.normal.z > 0. && hit.normal.z < 0.7;
             if hit.entity != 0 && self.out.impact.entity == 0 {
                 self.out.impact = Impact {
                     entity: hit.entity,
@@ -182,7 +186,7 @@ impl<W: TraceWorld> Movement<'_, W> {
                     self.p.velocity.y = free.y;
                     break;
                 }
-                let (crease, _) = normalize(planes[0].cross(planes[1]));
+                let (crease, _) = self.cfg.normalize(planes[0].cross(planes[1]));
                 self.p.velocity = crease * crease.dot(self.p.velocity);
             }
             if self.p.velocity.dot(primal) <= 0. {

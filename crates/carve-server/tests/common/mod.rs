@@ -46,6 +46,7 @@ pub fn add_course(db: &mut carve_db::Sqlite) -> Result<()> {
     let zone = |x, kind| {
         let start = kind == ZoneKind::Start;
         Zone {
+            meta: Default::default(),
             brush: 0,
             branch: 0,
             kind,

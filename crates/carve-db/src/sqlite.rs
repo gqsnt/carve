@@ -1,5 +1,5 @@
 use super::*;
-use anyhow::{Context, bail};
+use anyhow::Context;
 use carve_sim::{Bounds, Vec3, game::Pose};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, limits::Limit, params};
 use std::{path::Path, time::Duration};
@@ -14,13 +14,7 @@ fn name_ok(s: &str, max: usize) -> bool {
 }
 
 fn kind(raw: u8) -> Result<ZoneKind> {
-    match raw {
-        0 => Ok(ZoneKind::Start),
-        1 => Ok(ZoneKind::Finish),
-        2 => Ok(ZoneKind::Stage),
-        3 => Ok(ZoneKind::Checkpoint),
-        _ => bail!("invalid zone kind"),
-    }
+    ZoneKind::from_code(raw).context("invalid zone kind")
 }
 
 fn point(r: &Row, i: usize) -> Result<Vec3> {
@@ -75,6 +69,12 @@ impl Sqlite {
             if version < 4 {
                 tx.execute_batch(include_str!("migrations/004.sql"))?;
             }
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS zone_meta (
+                map INTEGER NOT NULL,track INTEGER NOT NULL,kind INTEGER NOT NULL,number INTEGER NOT NULL,branch INTEGER NOT NULL,
+                source_id INTEGER NOT NULL,target TEXT NOT NULL,phys_clamp REAL NOT NULL,
+                PRIMARY KEY(map,track,kind,number,branch),
+                FOREIGN KEY(map,track,kind,number,branch) REFERENCES zones ON DELETE CASCADE
+            ) STRICT, WITHOUT ROWID;")?;
             tx.commit()?;
         }
         if path.is_some() {
@@ -309,7 +309,8 @@ impl Storage for Sqlite {
 
     fn zones(&self, map: MapId) -> Result<Vec<Zone>> {
         let mut query=self.db.prepare_cached("SELECT track,kind,number,x0,y0,z0,x1,y1,z1,
-            spawn_x,spawn_y,spawn_z,pitch,yaw,speed_limit,branch,brush FROM zones WHERE map=? ORDER BY track,kind,number,branch")?;
+            spawn_x,spawn_y,spawn_z,pitch,yaw,speed_limit,branch,brush,COALESCE(source_id,0),COALESCE(target,''),COALESCE(phys_clamp,0)
+             FROM zones LEFT JOIN zone_meta USING(map,track,kind,number,branch) WHERE map=? ORDER BY track,kind,number,branch")?;
         let mut rows = query.query([map.0])?;
         let mut zones = vec![];
         while let Some(row) = rows.next()? {
@@ -324,6 +325,15 @@ impl Storage for Sqlite {
                 None
             };
             let z = Zone {
+                meta: carve_sim::game::ZoneMeta {
+                    source_id: row.get(17)?,
+                    target: row
+                        .get::<_, String>(18)?
+                        .as_str()
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("target too long"))?,
+                    phys_clamp: row.get(19)?,
+                },
                 track: row.get(0)?,
                 kind: kind(row.get(1)?)?,
                 number: row.get(2)?,
@@ -346,6 +356,7 @@ impl Storage for Sqlite {
         {
             let mut add =
                 tx.prepare("INSERT INTO zones VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?;
+            let mut metadata = tx.prepare("INSERT INTO zone_meta VALUES (?,?,?,?,?,?,?,?)")?;
             for &z in zones {
                 z.validate()?;
                 let (a, b) = (z.bounds.min, z.bounds.max);
@@ -370,6 +381,18 @@ impl Storage for Sqlite {
                     z.branch,
                     z.brush
                 ])?;
+                if z.meta != Default::default() {
+                    metadata.execute(params![
+                        map.0,
+                        z.track,
+                        z.kind as u8,
+                        z.number,
+                        z.branch,
+                        z.meta.source_id,
+                        z.meta.target.as_str(),
+                        z.meta.phys_clamp
+                    ])?;
+                }
             }
         }
         tx.commit()?;
@@ -738,6 +761,7 @@ mod tests {
         let mut db = Sqlite::memory()?;
         let m = db.map("map", 2)?;
         let z = Zone {
+            meta: Default::default(),
             brush: 1,
             track: 1,
             kind: ZoneKind::Start,

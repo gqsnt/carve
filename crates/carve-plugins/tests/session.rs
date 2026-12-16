@@ -46,6 +46,7 @@ fn zone(track: u16, kind: ZoneKind, number: u16, x: f32) -> Zone {
     let p = Vec3::new(x, track as f32 * 300., EPSILON);
     let extent = Vec3::new(if kind == ZoneKind::Start { 32. } else { 1. }, 64., 60.);
     Zone {
+        meta: Default::default(),
         brush: 0,
         branch: 0,
         kind,
@@ -1366,5 +1367,109 @@ fn a_launch_boost_cannot_mask_prespeed_or_bypass_an_explicit_gate() -> Result<()
     r.player.velocity = Vec3::X * 260.;
     step(&mut h, &map, &mut r, 12)?;
     assert_eq!(r.phase(), Phase::Invalid);
+    Ok(())
+}
+
+#[test]
+fn unzoned_failure_return_over_lobby_and_invalid_targets() -> Result<()> {
+    use carve_plugins::courses::{Courses, SpawnTier};
+    let mut b = CollisionBuilder::default();
+    b.cuboid(
+        Bounds::new(Vec3::splat(-2000.), Vec3::new(2000., 2000., 0.)),
+        SOLID,
+        0,
+    )?;
+    let mut source = String::from(
+        r#"{ "classname" "worldspawn" }
+        { "classname" "info_player_terrorist" "origin" "0 0 1" }"#,
+    );
+    let model = carve_bsp::Model {
+        bounds: Bounds::new(Vec3::new(-512., -512., -128.), Vec3::new(512., 512., -96.)),
+        origin: Vec3::ZERO,
+        rotation: carve_bsp::Mat3::IDENTITY,
+        entity: None,
+        head: 0,
+        faces: 0..0,
+    };
+    for (name, x, attr) in [
+        ("s1", 100, r#""StartDisabled" "1""#),
+        ("stage1", 200, r#""filtername" "f""#),
+        ("tele1", 300, r#""landmark" "!activator""#),
+        ("bonus1", 400, ""),
+        ("stage2", 500, ""),
+        ("progress", 600, ""),
+        ("spawn_stage1_target", 3456, ""),
+        ("first_stage", 700, ""),
+    ] {
+        source.push_str(&format!(r#"{{ "classname" "info_teleport_destination" "targetname" "{name}" "origin" "{x} 0 16" }}"#));
+        for _ in 0..if x == 700 { 1 } else { 4 } {
+            source.push_str(&format!(r#"{{"classname" "trigger_teleport" "spawnflags" "1" "target" "{name}" "model" "*1" {attr} }}"#));
+        }
+    }
+    let map = Map::compile(Level {
+        collision: b.finish(),
+        entities: Entities::parse(source.into_bytes())?,
+        models: vec![model.clone(), model],
+    })?;
+    let c = Courses::discover(&map, Physics::SURF, "test", 42, 0, vec![])?;
+    let first = c.track(0).context("no track")?;
+    assert_eq!(first.spawn_tier, SpawnTier::FailureReturn);
+    assert_eq!(first.spawn.position.x, 700.);
+    let mut host = Host::new(
+        &map,
+        Physics::SURF,
+        Box::new(Sqlite::memory()?),
+        "test",
+        42,
+        0,
+    )?;
+    let mut r = host.join(&map, "alice", false)?;
+    r.player.position = Vec3::ZERO;
+    host.command(&map, &mut r, "!r")?;
+    assert_eq!(r.player.position, first.spawn.position);
+    Ok(())
+}
+
+#[test]
+fn movement_timer_exit_is_distinct_from_speed_clamp_and_emits_hooks() -> Result<()> {
+    use ZoneKind::*;
+    use carve_plugins::AudioCue;
+    struct Probe(Arc<AtomicUsize>);
+    impl Plugin for Probe {
+        fn on_audio(&mut self, _: &Runner, cue: AudioCue) {
+            let mask = match cue {
+                AudioCue::Jump => 1,
+                AudioCue::Land => 2,
+                AudioCue::Start => 4,
+                AudioCue::Zone(AntiPrespeed, 1, false) => 8,
+                _ => 0,
+            };
+            self.0.fetch_or(mask, Ordering::Relaxed);
+        }
+    }
+    let map = map()?;
+    let mut db = Sqlite::memory()?;
+    let id = db.map("test", 42)?;
+    let anti = Zone {
+        speed_limit: 100.,
+        bounds: Bounds::new(Vec3::new(-32., -80., -5.), Vec3::new(128., 80., 256.)),
+        ..zone(0, AntiPrespeed, 1, 0.)
+    };
+    db.replace_zones(id, &[zone(0, Start, 0, 0.), anti, zone(0, Finish, 0, 900.)])?;
+    let mut h = Host::new(&map, Physics::BHOP, Box::new(db), "test", 42, 0)?;
+    let observed = Arc::new(AtomicUsize::new(0));
+    h.register(Probe(observed.clone()))?;
+    let mut r = h.join(&map, "alice", false)?;
+    step(&mut h, &map, &mut r, 45)?;
+    assert_eq!(r.phase(), Phase::Running);
+    let cmd = UserCmd {
+        buttons: buttons::JUMP,
+        ..r.player.look()
+    };
+    h.step(&map, &mut r, cmd)?;
+    step(&mut h, &map, &mut r, 95)?;
+    assert_eq!(r.phase(), Phase::Invalid);
+    assert!(r.player.speed() > 100.);
+    assert_eq!(observed.load(Ordering::Relaxed), 15);
     Ok(())
 }

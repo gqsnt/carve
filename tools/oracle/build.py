@@ -7,6 +7,7 @@ the executable belong in releases. Fail closed if a selected definition moves.
 from pathlib import Path
 import hashlib
 import os
+import platform
 import re
 import subprocess
 
@@ -57,11 +58,19 @@ normalizers = []
 for fn in ("_SSE_RSqrtInline", "VectorNormalize"):
     start = vector.index("FORCEINLINE " + ("void " if fn.startswith("_") else "float ") + fn + "( ", vector.index("FORCEINLINE void _SSE_RSqrtInline"))
     normalizers.append(vector[start:vector.index("\n}", start)+2])
-for file, lines in [("declarations.inc", declarations), ("movement.inc", definitions), ("normalize.inc", normalizers)]:
+for file, lines in [("declarations.inc", declarations), ("movement.inc", definitions), ("normalize.inc", ["#ifdef CARVE_SDK_INTEL", normalizers[0], "#endif", normalizers[1]])]:
     (OUT / file).write_text("\n".join(lines)+"\n", encoding="latin1")
-subprocess.run(["g++", "-std=c++20", "-O2", "-ffp-contract=off", "-fno-fast-math",
-                "-I", str(SHARED), "-I", str(OUT), str(HERE / "driver.cpp"),
-                "-o", str(OUT / "reference")], check=True)
+def build(name, flags):
+    for math in ("portable", "intel"):
+        if math == "intel" and platform.machine() not in ("AMD64", "x86_64"):
+            continue
+        binary = name if math == "portable" else name + "-intel"
+        defines = [] if math == "portable" else ["-DCARVE_SDK_INTEL"]
+        subprocess.run(["g++", "-std=c++20", "-O2", "-ffp-contract=off", "-fno-fast-math",
+                        *flags, *defines, "-I", str(SHARED), "-I", str(OUT), str(HERE / "driver.cpp"),
+                        "-o", str(OUT / binary)], check=True)
+
+build("reference", [])
 print(f"compiled {len(definitions)} SDK movement definitions and {len(normalizers)} math functions")
 
 # A second executable retains CGameMovement's PlayerMove and gravity, but
@@ -97,7 +106,5 @@ for name in overrides:
 for file, lines in [("virtual.inc", virtuals), ("mom.inc", functions),
                     ("view.inc", [first(header, "float GetViewScale() override")])]:
     (OUT / file).write_text("\n".join(lines)+"\n", encoding="latin1")
-subprocess.run(["g++", "-std=c++20", "-O2", "-ffp-contract=off", "-fno-fast-math",
-                "-DCARVE_MOM_BODY", "-I", str(SHARED), "-I", str(OUT), str(HERE / "driver.cpp"),
-                "-o", str(OUT / "reference-css")], check=True)
+build("reference-css", ["-DCARVE_MOM_BODY"])
 print(f"compiled CS:S body fixture with 4 Momentum duck overrides and 2 game mode methods at {rev}")

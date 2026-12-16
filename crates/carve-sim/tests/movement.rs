@@ -419,3 +419,30 @@ fn scroll_acceleration_run_cap_and_low_grav_are_style_specific() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn held_jump_on_bevel_neither_takes_off_nor_clamps_air_speed() {
+    for old_buttons in [0, JUMP] {
+        let original = Player {
+            velocity: Vec3::X * 1000.,
+            old_buttons,
+            ..Default::default()
+        };
+        let mut reference = original;
+        let mut tested = original;
+        let cfg = Physics::SURF;
+        let result = move_player(
+            &Joint(true),
+            &cfg,
+            &mut tested,
+            UserCmd {
+                buttons: JUMP,
+                ..Default::default()
+            },
+        );
+        move_player(&Joint(true), &cfg, &mut reference, UserCmd::default());
+        assert!(!result.jumped && result.ramp_retries > 0);
+        assert_eq!(tested.velocity, reference.velocity);
+        assert_eq!(tested.position, reference.position);
+    }
+}

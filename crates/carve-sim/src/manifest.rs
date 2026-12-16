@@ -1,0 +1,219 @@
+//! Canonical state and rules. Explicit little-endian lanes are shared by
+//! prediction, verification and the durable recording format.
+use crate::{Arithmetic, Body, MoveMode, Physics, Player, Style, TickRate, Vec3, buttons};
+use sha2::{Digest, Sha256};
+
+pub type Hash = [u8; 32];
+pub const SIM_VERSION: u16 = 1;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct RulesManifest {
+    pub physics: Physics,
+    pub style: Style,
+    pub course: Hash,
+}
+
+impl RulesManifest {
+    pub fn profile(&self) -> &'static str {
+        match (
+            self.physics.arithmetic,
+            self.physics.body,
+            self.physics.autobhop,
+        ) {
+            (Arithmetic::Portable, Body::Standard, _) => "sdk_v1",
+            (Arithmetic::Portable, Body::Css, false) => "css_surf_v1",
+            (Arithmetic::Portable, Body::Css, true) => "css_bhop_v1",
+            #[cfg(all(feature = "sdk-fixtures", target_arch = "x86_64"))]
+            (Arithmetic::IntelFixture, _, _) => "intel_fixture_v01",
+        }
+    }
+
+    pub fn digest(&self) -> Hash {
+        let mut h = Sha256::new();
+        h.update(b"carve/rules\0");
+        h.update(SIM_VERSION.to_le_bytes());
+        h.update([self.profile().len() as u8]);
+        h.update(self.profile());
+        h.update(self.physics.bytes());
+        h.update([self.style as u8]);
+        h.update(self.course);
+        h.finalize().into()
+    }
+}
+
+impl Physics {
+    pub const WIDTH: usize = 51;
+    pub fn bytes(self) -> [u8; Self::WIDTH] {
+        let mut b = [0u8; Self::WIDTH];
+        b[0] = self.arithmetic as u8;
+        b[1] = self.rate as u8;
+        b[2] = u8::from(self.body == Body::Css)
+            | u8::from(self.autobhop) << 1
+            | u8::from(self.jump_align) << 2
+            | u8::from(self.ramp_fix) << 3;
+        let values = [
+            self.gravity,
+            self.air_accel,
+            self.accel,
+            self.friction,
+            self.stop_speed,
+            self.max_velocity,
+            self.run_speed,
+            self.jump_impulse,
+            self.step_size,
+            self.noclip_speed,
+            self.noclip_accel,
+            self.bunnyhop_cap.unwrap_or(0.),
+        ];
+        for (v, dst) in values.iter().zip(b[3..].as_chunks_mut::<4>().0) {
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
+        b
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        if b.len() != Self::WIDTH || b[2] > 15 {
+            return None;
+        }
+        let arithmetic = match b[0] {
+            0 => Arithmetic::Portable,
+            #[cfg(all(feature = "sdk-fixtures", target_arch = "x86_64"))]
+            1 => Arithmetic::IntelFixture,
+            _ => return None,
+        };
+        let rate = *TickRate::ALL.get(b[1] as usize)?;
+        let flags = b[2];
+        let mut values = b[3..].as_chunks::<4>().0.iter();
+        let mut next = |min: f32, max: f32| {
+            let v = f32::from_le_bytes(*values.next()?);
+            (min..=max).contains(&v).then_some(v)
+        };
+        Some(Self {
+            arithmetic,
+            rate,
+            body: if flags & 1 != 0 {
+                Body::Css
+            } else {
+                Body::Standard
+            },
+            autobhop: flags & 2 != 0,
+            jump_align: flags & 4 != 0,
+            ramp_fix: flags & 8 != 0,
+            gravity: next(0., 100000.)?,
+            air_accel: next(0., 100000.)?,
+            accel: next(0., 100000.)?,
+            friction: next(0., 1000.)?,
+            stop_speed: next(0., 1e5)?,
+            max_velocity: next(1., 1e7)?,
+            run_speed: next(1., 1e5)?,
+            jump_impulse: next(0., 1e5)?,
+            step_size: next(0., 1000.)?,
+            noclip_speed: next(0., 1000.)?,
+            noclip_accel: next(0., 1000.)?,
+            bunnyhop_cap: match next(0., 100.)? {
+                0. => None,
+                v => Some(v),
+            },
+        })
+    }
+}
+
+impl Player {
+    // Encode changed 32-bit lanes. A sign bit on zero and the last bit of
+    // each float survive a correction. Only independent display poses use
+    // quantized angles.
+    pub fn words(self) -> [u32; 25] {
+        let p = self;
+        let [x, y, z] = p.position.to_array().map(f32::to_bits);
+        let [vx, vy, vz] = p.velocity.to_array().map(f32::to_bits);
+        let [bx, by, bz] = p.base_velocity.to_array().map(f32::to_bits);
+        let [wx, wy, wz] = p.water_jump_velocity.to_array().map(f32::to_bits);
+        let [lx, ly, lz] = p.ladder_normal.to_array().map(f32::to_bits);
+        let flags = (p.mode as u32)
+            | ((p.style as u32) << 2)
+            | (u32::from(p.ducked) << 5)
+            | (u32::from(p.ducking) << 6)
+            | (u32::from(p.water_level) << 7);
+        [
+            x,
+            y,
+            z,
+            vx,
+            vy,
+            vz,
+            bx,
+            by,
+            bz,
+            p.pitch.to_bits(),
+            p.yaw.to_bits(),
+            p.old_buttons,
+            p.ground.unwrap_or(u32::MAX),
+            flags,
+            p.gravity.to_bits(),
+            p.surface_friction.to_bits(),
+            p.duck_ms.to_bits(),
+            p.eye_height.to_bits(),
+            p.water_jump_ms.to_bits(),
+            wx,
+            wy,
+            wz,
+            lx,
+            ly,
+            lz,
+        ]
+    }
+
+    pub fn from_words(s: [u32; 25]) -> Option<Player> {
+        let f = |i: usize| f32::from_bits(s[i]);
+        let v = |i: usize| Vec3::new(f(i), f(i + 1), f(i + 2));
+        let flags = s[13];
+        let p = Player {
+            position: v(0),
+            velocity: v(3),
+            base_velocity: v(6),
+            pitch: f(9),
+            yaw: f(10),
+            old_buttons: s[11],
+            ground: (s[12] != u32::MAX).then_some(s[12]),
+            mode: *[MoveMode::Walk, MoveMode::Ladder, MoveMode::Noclip]
+                .get((flags & 3) as usize)?,
+            style: *Style::ALL.get(((flags >> 2) & 7) as usize)?,
+            ducked: flags & 32 != 0,
+            ducking: flags & 64 != 0,
+            water_level: (flags >> 7) as u8,
+            gravity: f(14),
+            surface_friction: f(15),
+            duck_ms: f(16),
+            eye_height: f(17),
+            water_jump_ms: f(18),
+            water_jump_velocity: v(19),
+            ladder_normal: v(22),
+        };
+        if flags >> 9 != 0 || !p.look().valid() || p.old_buttons & !buttons::ALL != 0 {
+            return None;
+        }
+        for a in [
+            p.position,
+            p.velocity,
+            p.base_velocity,
+            p.water_jump_velocity,
+            p.ladder_normal,
+        ] {
+            if !a.is_finite() || a.abs().max_element() > 1e8 {
+                return None;
+            }
+        }
+        for a in [
+            p.gravity,
+            p.surface_friction,
+            p.duck_ms,
+            p.eye_height,
+            p.water_jump_ms,
+        ] {
+            if !a.is_finite() || a.abs() > 1e6 {
+                return None;
+            }
+        }
+        Some(p)
+    }
+}

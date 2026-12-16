@@ -275,6 +275,13 @@ fn settings(demo: &Demo) -> Result<Physics> {
             *value = n;
         }
     }
+    if let Some(value) = &demo.signon_bunnyhopping {
+        cfg.bunnyhop_cap = match value.as_str() {
+            "1" => None,
+            "0" => Some(1.2),
+            _ => anyhow::bail!("invalid sv_enablebunnyhopping"),
+        };
+    }
     Ok(cfg)
 }
 

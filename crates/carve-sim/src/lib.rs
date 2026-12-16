@@ -1,5 +1,7 @@
 //! Shared, fixed-step movement and map gameplay in Source coordinates.
 pub mod game;
+pub mod manifest;
+pub use manifest::{Hash, RulesManifest, SIM_VERSION};
 mod movement;
 
 pub use carve_bsp::{Bounds, Vec3, collision::PLAYER_SOLID};
@@ -158,8 +160,22 @@ impl Mode {
     }
 }
 
+/// Only Portable is admissible in a shipping configuration. The optional
+/// fixture profile keeps the independent 2013 Intel SDK regression runnable.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Arithmetic {
+    #[default]
+    Portable,
+    #[cfg(all(feature = "sdk-fixtures", target_arch = "x86_64"))]
+    IntelFixture,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Physics {
+    pub arithmetic: Arithmetic,
+    /// Optional maximum velocity multiple at takeoff. None permits bhopping.
+    pub bunnyhop_cap: Option<f32>,
     pub body: Body,
     /// Optional takeoff height correction observed on SourceJump.
     pub jump_align: bool,
@@ -186,6 +202,8 @@ impl Physics {
     pub const CSS_JUMP: f32 = 301.993_38;
 
     pub const SURF: Self = Self {
+        arithmetic: Arithmetic::Portable,
+        bunnyhop_cap: Some(1.2),
         body: Body::Css,
         jump_align: false,
         rate: TickRate::Source,
@@ -204,6 +222,7 @@ impl Physics {
         noclip_accel: 5.,
     };
     pub const BHOP: Self = Self {
+        bunnyhop_cap: None,
         rate: TickRate::Hundred,
         air_accel: 1000.,
         noclip_speed: 5.,
@@ -215,11 +234,21 @@ impl Physics {
 
     /// Opt in to the branch-neutral SDK hulls and movement paths.
     pub const SDK: Self = Self {
+        bunnyhop_cap: None,
         body: Body::Standard,
         jump_impulse: Self::SHARED_JUMP,
         ramp_fix: false,
         ..Self::SURF
     };
+
+    #[cfg(all(feature = "sdk-fixtures", target_arch = "x86_64"))]
+    pub fn intel_fixture(self) -> Self {
+        Self {
+            arithmetic: Arithmetic::IntelFixture,
+            bunnyhop_cap: None,
+            ..self
+        }
+    }
 
     pub fn for_map(name: &str) -> Self {
         Mode::for_map(name).physics()
@@ -260,8 +289,8 @@ impl UserCmd {
             && self.up.abs() <= 1000.
     }
     pub fn axes(&self) -> (Vec3, Vec3) {
-        let (sy, cy) = self.yaw.to_radians().sin_cos();
-        let (sp, cp) = self.pitch.to_radians().sin_cos();
+        let (sy, cy) = carve_bsp::sin_cos_degrees(self.yaw);
+        let (sp, cp) = carve_bsp::sin_cos_degrees(self.pitch);
         (Vec3::new(cp * cy, cp * sy, -sp), Vec3::new(sy, -cy, 0.))
     }
     pub fn look(pitch: f32, yaw: f32) -> Self {

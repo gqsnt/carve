@@ -1,5 +1,5 @@
 use super::*;
-use carve_sim::{Body, TickRate, buttons};
+use carve_sim::buttons;
 
 pub const MAX_PACKET: usize = 1200;
 const MAGIC: [u8; 4] = *b"CRV\x0c";
@@ -276,60 +276,14 @@ pub fn decode(bytes: &[u8]) -> Option<PacketRef<'_>> {
 }
 
 fn physics<const N: usize>(b: &mut Buffer<N>, p: Physics) -> Option<()> {
-    b.u8(p.rate as u8)?;
-    b.u8(u8::from(p.body == Body::Css)
-        | u8::from(p.autobhop) << 1
-        | u8::from(p.jump_align) << 2
-        | u8::from(p.ramp_fix) << 3)?;
-    for v in [
-        p.gravity,
-        p.air_accel,
-        p.accel,
-        p.friction,
-        p.stop_speed,
-        p.max_velocity,
-        p.run_speed,
-        p.jump_impulse,
-        p.step_size,
-        p.noclip_speed,
-        p.noclip_accel,
-    ] {
-        b.u32(v.to_bits())?;
-    }
-    Some(())
-}
-fn read_physics(r: &mut Reader<'_>) -> Option<Physics> {
-    let rate = *TickRate::ALL.get(r.u8()? as usize)?;
-    let flags = r.u8()?;
-    if flags > 15 {
+    if p.arithmetic != carve_sim::Arithmetic::Portable {
         return None;
     }
-    let mut next = |min: f32, max: f32| {
-        let v = f32::from_bits(r.u32()?);
-        (min..=max).contains(&v).then_some(v)
-    };
-    Some(Physics {
-        rate,
-        body: if flags & 1 != 0 {
-            Body::Css
-        } else {
-            Body::Standard
-        },
-        autobhop: flags & 2 != 0,
-        jump_align: flags & 4 != 0,
-        ramp_fix: flags & 8 != 0,
-        gravity: next(0., 100000.)?,
-        air_accel: next(0., 100000.)?,
-        accel: next(0., 100000.)?,
-        friction: next(0., 1000.)?,
-        stop_speed: next(0., 1e5)?,
-        max_velocity: next(1., 1e7)?,
-        run_speed: next(1., 1e5)?,
-        jump_impulse: next(0., 1e5)?,
-        step_size: next(0., 1000.)?,
-        noclip_speed: next(0., 1000.)?,
-        noclip_accel: next(0., 1000.)?,
-    })
+    b.bytes(&p.bytes())
+}
+fn read_physics(r: &mut Reader<'_>) -> Option<Physics> {
+    let p = Physics::from_bytes(r.take(Physics::WIDTH)?)?;
+    (p.arithmetic == carve_sim::Arithmetic::Portable).then_some(p)
 }
 
 fn command(input: Input) -> [u32; 7] {
