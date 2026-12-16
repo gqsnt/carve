@@ -55,16 +55,30 @@ impl Hub {
         });
         Ok(())
     }
-    fn outcome(&mut self, ack: Option<i64>, ok: bool) -> Result<()> {
+    fn outcome(&mut self, ack: Option<i64>, ok: bool) {
         if let Some(seq) = ack {
-            self.control.complete(seq, ok)?;
+            self.finished_seq = self.finished_seq.max(seq);
+            self.activation = None;
+            self.acknowledge = Some((seq, ok));
+            self.retry_control()
         }
-        Ok(())
+    }
+    fn retry_control(&mut self) {
+        if let Some((seq, ok)) = self.acknowledge
+            && self.control.complete(seq, ok).is_ok()
+        {
+            self.acknowledge = None;
+        }
+        if let Some(name) = &self.blocked_request
+            && self.control.request(name.clone()).is_ok()
+        {
+            self.blocked_request = None;
+        }
     }
     fn failed(&mut self, name: &str, now: Instant, why: anyhow::Error) -> Result<()> {
         eprintln!("Hub could not load {name}  {why:#}");
         if let Some(plan) = self.planned.take() {
-            self.outcome(plan.ack, false)?
+            self.outcome(plan.ack, false)
         }
         if let Some(i) = self.featured() {
             self.worlds[i]
@@ -181,6 +195,9 @@ impl Hub {
         Ok(())
     }
     pub(super) fn rotate(&mut self, now: Instant) -> Result<()> {
+        if self.acknowledge.is_some() {
+            return Ok(());
+        }
         if self.planned.is_none() {
             if let Some(cmd) = self.pending.take() {
                 match self.rotation.resolve(&cmd.map) {
@@ -192,7 +209,7 @@ impl Hub {
                             ready: None,
                         })
                     }
-                    Err(_) => self.outcome(Some(cmd.seq), false)?,
+                    Err(_) => self.outcome(Some(cmd.seq), false),
                 }
             } else if let Some(i) = self.featured() {
                 let w = &mut self.worlds[i];
@@ -225,13 +242,21 @@ impl Hub {
         }
         if let Some(plan) = &self.planned {
             if let Some(epoch) = plan.ready {
+                if let Some(seq) = plan.ack
+                    && self.activation != Some((seq, true))
+                {
+                    if self.activation.is_none() && self.control.activate(seq).is_ok() {
+                        self.activation = Some((seq, false));
+                    }
+                    return Ok(());
+                }
                 if now >= plan.due {
                     let plan = self.planned.take().context("missing plan")?;
                     if let Some(to) = self.find(epoch) {
                         self.promote(to, now)?;
-                        self.outcome(plan.ack, true)?;
+                        self.outcome(plan.ack, true);
                     } else {
-                        self.outcome(plan.ack, false)?
+                        self.outcome(plan.ack, false)
                     }
                 }
             } else if let Some(i) = self.index(&plan.map) {
@@ -242,7 +267,7 @@ impl Hub {
                     self.worlds[i].state = Lifecycle::Featured {
                         until: now + seconds(self.config().featured_seconds),
                     };
-                    self.outcome(ack, true)?;
+                    self.outcome(ack, true);
                 } else {
                     self.prewarm(self.worlds[i].epoch(), now)?;
                 }
@@ -329,10 +354,24 @@ impl Hub {
         Ok(())
     }
     pub(super) fn schedule(&mut self, now: Instant) -> Result<()> {
+        self.retry_control();
         while let Some(event) = self.control.poll() {
             match event {
                 Update::Persisted(seq) => println!("Persisted  {seq}"),
+                Update::Stale(seq) => {
+                    if self.planned.as_ref().and_then(|p| p.ack) == Some(seq) {
+                        self.planned = None;
+                        self.activation = None;
+                    }
+                    eprintln!("Control request {seq} already closed")
+                }
                 Update::Pending(command) => {
+                    if command.seq <= self.finished_seq {
+                        continue;
+                    }
+                    if command.activated {
+                        self.activation = Some((command.seq, true));
+                    }
                     if self.planned.as_ref().and_then(|p| p.ack) != Some(command.seq) {
                         self.pending = Some(command)
                     }

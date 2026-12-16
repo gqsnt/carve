@@ -626,6 +626,75 @@ fn committed_ban_mid_transfer_refuses_target_before_slot() -> Result<()> {
 }
 
 #[test]
+fn blocked_outbox_retries_ack_and_recovers_crash_after_promotion() -> Result<()> {
+    for crash in [true, false] {
+        let f = Fixture::new()?;
+        let mut h = f.hub()?;
+        let _r = connect(&mut h, 0, "witness", None)?;
+        h.request(MAPS[1])?;
+        let start = Instant::now();
+        while !matches!(h.activation, Some((_, true))) {
+            h.schedule(start)?;
+            ensure!(start.elapsed() < seconds(4), "no activation");
+            thread::yield_now()
+        }
+        let (seq, _) = h.activation.unwrap();
+        let db = rusqlite::Connection::open(f.0.join("hub.sqlite"))?;
+        let marker: i64 = db.query_row(
+            "SELECT activated FROM hub_commands WHERE seq=?",
+            [seq],
+            |r| r.get(0),
+        )?;
+        let due = h.planned.as_ref().unwrap().due;
+        db.execute_batch("BEGIN IMMEDIATE")?;
+        h.control.activate(seq)?;
+        // The worker is blocked in SQL, followed by a full queue.
+        // Require 64 queued heartbeats in addition to the blocked
+        // activation. An earlier Full can still include the activation.
+        for _ in 0..64 {
+            while h.control.population(1).is_err() {
+                ensure!(
+                    start.elapsed() < seconds(4),
+                    "worker did not dequeue activation"
+                );
+                thread::yield_now()
+            }
+        }
+        assert!(h.control.population(1).is_err());
+        h.schedule(due)?;
+        let ticks = h.worlds[0].game.traffic.ticks;
+        for i in 1..=24 {
+            h.step(due + Duration::from_millis(i * 10))?;
+        }
+        assert!(h.worlds[0].game.traffic.ticks >= ticks + 20);
+        assert_eq!(h.acknowledge, Some((seq, true)));
+        assert_eq!(h.featured(), Some(1));
+        db.execute_batch("COMMIT")?;
+        if crash {
+            // No ACK has reached the worker. Lose all volatile state.
+            drop(h);
+            h = f.hub()?;
+            assert_eq!(h.worlds.len(), 1);
+            assert_eq!(h.worlds[0].name(), MAPS[1]);
+            assert_eq!(h.next_generation, 2);
+        }
+        loop {
+            h.schedule(Instant::now())?;
+            let applied:i64=db.query_row("SELECT count(*) FROM hub_commands WHERE seq=? AND activated=? AND outcome='applied' AND completed IS NOT NULL",[seq,marker],|r|r.get(0))?;
+            if applied == 1 {
+                break;
+            }
+            ensure!(start.elapsed() < seconds(6), "applied ACK did not recover");
+            thread::yield_now()
+        }
+        assert_eq!(h.worlds[h.featured().unwrap()].name(), MAPS[1]);
+        assert!(h.planned.is_none() && h.pending.is_none());
+        println!("outbox crash={crash} sibling_ticks>=20 activation=1 ack=1");
+    }
+    Ok(())
+}
+
+#[test]
 fn persisted_rotation_and_preload_commit_are_live() -> Result<()> {
     let f = Fixture::new()?;
     let mut h = f.hub()?;
@@ -646,7 +715,14 @@ fn persisted_rotation_and_preload_commit_are_live() -> Result<()> {
     })?;
     pump(&mut h, &mut r, 6, None)?;
     assert_eq!(r.transition().unwrap().phase, Phase::Prepare);
-    h.schedule(due)?;
+    while h.featured() != Some(1) {
+        h.schedule(due)?;
+        ensure!(
+            start.elapsed() < seconds(4),
+            "durable rotation not activated"
+        );
+        thread::yield_now()
+    }
     h.transfers(due);
     pump(&mut h, &mut r, 6, None)?;
     assert_eq!(r.transition().unwrap().phase, Phase::Commit);

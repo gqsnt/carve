@@ -40,16 +40,7 @@ pub(super) fn apply(db: &mut Sqlite, d: Decision) -> Result<()> {
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
     match &d.action {
         Action::Kick { .. } => {}
-        Action::Ban {
-            target,
-            network,
-            until,
-        } => {
-            tx.execute(
-                "INSERT INTO bans(account_id,network,expires,reason) VALUES(?,?,?,?)",
-                params![target.0, network.map(|n| n.to_string()), until, d.reason],
-            )?;
-        }
+        Action::Ban { .. } | Action::Mute { .. } => authority::Tx::Sqlite(&tx).sanction(&d)?,
         Action::Unban { target } => {
             ensure!(
                 tx.execute(
@@ -58,15 +49,6 @@ pub(super) fn apply(db: &mut Sqlite, d: Decision) -> Result<()> {
                 )? > 0,
                 "no active ban"
             );
-        }
-        Action::Mute { target, until } => {
-            if target.unranked() {
-                tx.execute(
-                    "INSERT OR IGNORE INTO players(id,display_name) VALUES(?,'guest')",
-                    [target.0],
-                )?;
-            }
-            tx.execute("INSERT INTO mutes VALUES(?,?,?) ON CONFLICT(account_id) DO UPDATE SET expires=excluded.expires,reason=excluded.reason",params![target.0,until,d.reason])?;
         }
         Action::Report {
             target,

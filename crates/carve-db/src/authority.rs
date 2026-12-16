@@ -215,6 +215,92 @@ impl Tx<'_, '_> {
         );
         Ok(())
     }
+    /// One policy implementation for standalone worlds, operator requests
+    /// and durable Hub commands. Callers authorize before entering SQL.
+    pub(crate) fn sanction(&mut self, d: &Decision) -> Result<()> {
+        match d.action {
+            Action::Ban {
+                target,
+                network,
+                until,
+            } => {
+                exec!(
+                    self,
+                    "INSERT INTO bans(account_id,network,expires,reason) VALUES($1,$2,$3,$4)",
+                    target.0,
+                    network.map(|n| n.to_string()),
+                    until,
+                    d.reason
+                );
+            }
+            Action::Mute { target, until } => {
+                if target.unranked() {
+                    exec!(
+                        self,
+                        "INSERT INTO players(id,display_name) VALUES($1,'guest') ON CONFLICT DO NOTHING",
+                        target.0
+                    );
+                }
+                exec!(
+                    self,
+                    "INSERT INTO mutes VALUES($1,$2,$3) ON CONFLICT(account_id) DO UPDATE SET expires=excluded.expires,reason=excluded.reason",
+                    target.0,
+                    until,
+                    d.reason
+                );
+            }
+            _ => bail!("not a Hub sanction"),
+        }
+        Ok(())
+    }
+
+    /// The request key survives ambiguous commit/reconnect. For SQL-only
+    /// commands the mutation, audit and acknowledgement share this transaction.
+    /// No second copy of names, reasons or IPs is left in the outbox.
+    pub(crate) fn enqueue(
+        &mut self,
+        hub: &str,
+        key: &str,
+        map: &str,
+        now: i64,
+        policy: Option<&Decision>,
+    ) -> Result<(i64, bool)> {
+        let verb = match policy.map(|d| &d.action) {
+            None => "rotate",
+            Some(Action::Ban { .. }) => "ban",
+            Some(Action::Mute { .. }) => "mute",
+            _ => bail!("unsupported control request"),
+        };
+        let seq = id!(
+            self,
+            "INSERT INTO hub_commands(hub,request_key,map,submitted,verb)
+            VALUES($1,$2,$3,$4,$5) ON CONFLICT(hub,request_key) DO NOTHING RETURNING seq",
+            hub,
+            key,
+            map,
+            now,
+            verb
+        );
+        let Some(seq) = seq else {
+            let existing=id!(self,"SELECT seq FROM hub_commands WHERE hub=$1 AND request_key=$2 AND map=$3 AND verb=$4",hub,key,map,verb)
+                .context("conflicting control request")?;
+            return Ok((existing, false));
+        };
+        if let Some(d) = policy {
+            self.sanction(d)?;
+            self.decision(d)?;
+            ensure!(
+                exec!(
+                    self,
+                    "UPDATE hub_commands SET completed=$1,outcome='applied' WHERE seq=$2 AND completed IS NULL",
+                    now,
+                    seq
+                ) == 1,
+                "control claim lost"
+            );
+        }
+        Ok((seq, true))
+    }
     pub(crate) fn decision(&mut self, d: &Decision) -> Result<()> {
         let (action, body) = d.audit();
         let target = match d.action {

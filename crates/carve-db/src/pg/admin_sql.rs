@@ -24,24 +24,9 @@ pub(super) fn apply(store: &mut Store, d: Decision) -> Result<()> {
     let mut tx = transaction(&mut store.sql)?;
     match &d.action {
         Action::Kick { .. } => {}
-        Action::Ban {
-            target,
-            network,
-            until,
-        } => {
-            tx.execute(
-                "INSERT INTO bans(account_id,network,expires,reason) VALUES($1,$2,$3,$4)",
-                &[&target.0, &network.map(|n| n.to_string()), until, &d.reason],
-            )?;
-        }
+        Action::Ban { .. } | Action::Mute { .. } => authority::Tx::Pg(&mut tx).sanction(&d)?,
         Action::Unban { target } => {
             ensure!(tx.execute("UPDATE bans SET revoked=extract(epoch FROM now())::bigint WHERE account_id=$1 AND revoked IS NULL",&[&target.0])?>0,"no active ban");
-        }
-        Action::Mute { target, until } => {
-            if target.unranked() {
-                tx.execute("INSERT INTO players(id,display_name) VALUES($1,'guest') ON CONFLICT DO NOTHING",&[&target.0])?;
-            }
-            tx.execute("INSERT INTO mutes VALUES($1,$2,$3) ON CONFLICT(account_id) DO UPDATE SET expires=excluded.expires,reason=excluded.reason",&[&target.0,until,&d.reason])?;
         }
         Action::Report {
             target,

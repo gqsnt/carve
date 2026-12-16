@@ -1,11 +1,16 @@
-//! Low-frequency Hub control plane. Only durable, typed rotation
-//! requests cross this boundary. Presence is a renewable short lease.
+//! Typed control plane for durable rotations and authorized sanctions.
+//! One outbox. Presence is a renewable short lease.
 //! One worker owns all database connections, including LISTEN.
+use super::{Decision, authority::Tx};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     path::PathBuf,
-    sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, Receiver, SyncSender, TryRecvError},
+    },
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime},
 };
@@ -14,13 +19,32 @@ use std::{
 const PRESENCE: &str =
     "hub:text,label:text,endpoint:text,players:integer,capacity:integer,seen:bigint";
 const COMMANDS: &str = "hub:text,map:text,submitted:bigint,completed:bigint,outcome:text";
+const CONTROL: &str = ",request_key:text,activated:bigint,verb:text";
+const UPGRADE: &str = "
+ALTER TABLE hub_commands ADD COLUMN request_key TEXT;
+ALTER TABLE hub_commands ADD COLUMN activated BIGINT;
+ALTER TABLE hub_commands ADD COLUMN verb TEXT NOT NULL DEFAULT 'rotate';
+CREATE UNIQUE INDEX hub_request ON hub_commands(hub,request_key);";
 pub(super) fn check_sqlite(c: &Connection) -> Result<()> {
     for (table, shape, pk) in [
         ("hub_presence", PRESENCE.to_string(), "hub"),
         ("hub_commands", format!("seq:integer,{COMMANDS}"), "seq"),
     ] {
         let (actual,key):(String,String)=c.query_row("SELECT group_concat(name||':'||lower(type),',' ORDER BY cid),max(CASE WHEN pk=1 THEN name END) FROM pragma_table_info(?)",[table],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        ensure!(actual == shape && key == pk, "incompatible {table} schema");
+        ensure!(key == pk, "incompatible {table} primary key");
+        if table == "hub_commands" && actual == shape {
+            c.execute_batch(UPGRADE)?;
+        } else {
+            ensure!(
+                actual
+                    == if table == "hub_commands" {
+                        format!("{shape}{CONTROL}")
+                    } else {
+                        shape
+                    },
+                "incompatible {table} schema"
+            );
+        }
     }
     Ok(())
 }
@@ -33,10 +57,24 @@ pub(super) fn check_pg(tx: &mut postgres::Transaction<'_>) -> Result<()> {
         let row=tx.query_one("SELECT string_agg(a.attname||':'||format_type(a.atttypid,NULL),',' ORDER BY a.attnum),max(a.attname::text) FILTER(WHERE a.attnum=ANY(i.indkey))
             FROM pg_attribute a JOIN pg_index i ON i.indrelid=a.attrelid AND i.indisprimary AND i.indnkeyatts=1
             WHERE a.attrelid=to_regclass('carve.'||$1) AND a.attnum>0 AND NOT a.attisdropped",&[&table])?;
+        let actual = row.try_get::<_, &str>(0)?;
         ensure!(
-            row.try_get::<_, &str>(0)? == shape && row.try_get::<_, &str>(1)? == pk,
-            "incompatible {table} schema"
+            row.try_get::<_, &str>(1)? == pk,
+            "incompatible {table} primary key"
         );
+        if table == "hub_commands" && actual == shape {
+            tx.batch_execute(UPGRADE)?;
+        } else {
+            ensure!(
+                actual
+                    == if table == "hub_commands" {
+                        format!("{shape}{CONTROL}")
+                    } else {
+                        shape
+                    },
+                "incompatible {table} schema"
+            );
+        }
     }
     Ok(())
 }
@@ -44,9 +82,9 @@ const HEARTBEAT:&str="INSERT INTO hub_presence(hub,label,endpoint,players,capaci
 ON CONFLICT(hub) DO UPDATE SET label=excluded.label, endpoint=excluded.endpoint,players=excluded.players,capacity=excluded.capacity,seen=excluded.seen";
 const ONLINE: &str = "SELECT label,endpoint,players,capacity FROM hub_presence WHERE seen>=$1
 ORDER BY players DESC,hub LIMIT 4096";
-const COMMAND: &str = "INSERT INTO hub_commands(hub,map,submitted) VALUES ($1,$2,$3) RETURNING seq";
-const PENDING: &str =
-    "SELECT seq,map FROM hub_commands WHERE hub=$1 AND completed IS NULL ORDER BY seq LIMIT 1";
+const ACTIVATE: &str = "UPDATE hub_commands SET activated=COALESCE(activated,$1)
+WHERE hub=$2 AND seq=$3 AND verb='rotate' AND completed IS NULL";
+const PENDING: &str = "SELECT seq,map,activated IS NOT NULL FROM hub_commands WHERE hub=$1 AND verb='rotate' AND completed IS NULL ORDER BY seq LIMIT 1";
 const ACK: &str =
     "UPDATE hub_commands SET completed=$3,outcome=$4 WHERE hub=$1 AND seq=$2 AND completed IS NULL";
 
@@ -78,6 +116,7 @@ pub struct Population {
 pub struct Command {
     pub seq: i64,
     pub map: String,
+    pub activated: bool,
 }
 impl Ledger {
     fn connect(source: &Source) -> Result<Self> {
@@ -141,29 +180,43 @@ impl Ledger {
         }
         Ok(out)
     }
-    fn submit(&mut self, hub: &str, map: &str, now: i64) -> Result<i64> {
-        ensure!(
-            !map.is_empty() && map.len() <= 192 && !map.chars().any(char::is_control),
-            "invalid map"
-        );
-        let seq = match self {
+    fn submit(
+        &mut self,
+        hub: &str,
+        key: &str,
+        map: &str,
+        policy: Option<&Decision>,
+        now: i64,
+    ) -> Result<(i64, bool)> {
+        match self {
             Self::Sqlite(c) => {
-                let tx = c.transaction()?;
-                let num = tx.query_row(COMMAND, params![hub, map, now], |r| r.get(0))?;
+                let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let ack = Tx::Sqlite(&tx).enqueue(hub, key, map, now, policy)?;
                 tx.commit()?;
-                num
+                Ok(ack)
             }
             #[cfg(feature = "postgres")]
             Self::Postgres(c) => {
                 let mut tx = c.transaction()?;
                 tx.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&hub])?;
-                let num = tx.query_one(COMMAND, &[&hub, &map, &now])?.try_get(0)?;
-                tx.batch_execute("NOTIFY carve_hub_command")?;
+                if policy.is_some() {
+                    tx.execute("SELECT epoch FROM meta FOR UPDATE", &[])?;
+                }
+                let ack = Tx::Pg(&mut tx).enqueue(hub, key, map, now, policy)?;
+                if ack.1 && policy.is_none() {
+                    tx.batch_execute("NOTIFY carve_hub_command")?;
+                }
                 tx.commit()?;
-                num
+                Ok(ack)
             }
-        };
-        Ok(seq)
+        }
+    }
+    fn activate(&mut self, hub: &str, seq: i64, now: i64) -> Result<bool> {
+        Ok(match self {
+            Self::Sqlite(c) => c.execute(ACTIVATE, params![now, hub, seq])? == 1,
+            #[cfg(feature = "postgres")]
+            Self::Postgres(c) => c.execute(ACTIVATE, &[&now, &hub, &seq])? == 1,
+        })
     }
     fn next(&mut self, hub: &str) -> Result<Option<Command>> {
         let cmd = match self {
@@ -172,6 +225,7 @@ impl Ledger {
                     Ok(Command {
                         seq: r.get(0)?,
                         map: r.get(1)?,
+                        activated: r.get(2)?,
                     })
                 })
                 .optional()?,
@@ -181,6 +235,7 @@ impl Ledger {
                     Some(Command {
                         seq: r.try_get(0)?,
                         map: r.try_get(1)?,
+                        activated: r.try_get(2)?,
                     })
                 } else {
                     None
@@ -230,7 +285,12 @@ impl Ledger {
 
 enum Work {
     Count(u16),
-    Request(String),
+    Submit {
+        key: String,
+        map: String,
+        policy: Option<Box<Decision>>,
+    },
+    Activate(i64),
     Done(i64, bool),
 }
 #[derive(Debug)]
@@ -239,6 +299,7 @@ pub enum Update {
     Persisted(i64),
     Pending(Command),
     Applied(i64),
+    Stale(i64),
     Failed(i64),
     Error(String),
 }
@@ -246,12 +307,16 @@ pub struct Control {
     tx: Option<SyncSender<Work>>,
     rx: Receiver<Update>,
     handle: Option<JoinHandle<()>>,
+    stopping: Arc<AtomicBool>,
+    recovery: Option<Command>,
 }
 impl Control {
     pub fn spawn(source: Source, id: Identity) -> Result<Self> {
         let (tx, tasks) = mpsc::sync_channel(64);
         let (events, rx) = mpsc::sync_channel(128);
         let (ready, init) = mpsc::sync_channel(1);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stopped = stopping.clone();
         let handle = std::thread::Builder::new()
             .name("carve-hub-control".into())
             .spawn(move || {
@@ -262,77 +327,113 @@ impl Control {
                         return;
                     }
                 };
-                let _ = ready.send(Ok(()));
+                if ready.send(sql.next(&id.hub)).is_err() {
+                    return;
+                }
+                let emit = |mut event| {
+                    loop {
+                        match events.try_send(event) {
+                            Err(mpsc::TrySendError::Full(e))
+                                if !stopped.load(Ordering::Acquire) =>
+                            {
+                                event = e;
+                                std::thread::park_timeout(Duration::from_millis(2));
+                            }
+                            _ => break,
+                        }
+                    }
+                };
                 let mut count = 0;
                 let mut heartbeat = Instant::now();
                 let mut scan = heartbeat;
                 let mut current = None;
                 let mut retry = false;
+                let mut work = None;
                 loop {
-                    let work = match tasks.try_recv() {
-                        Ok(v) => Some(v),
-                        Err(TryRecvError::Disconnected) => break,
-                        Err(TryRecvError::Empty) => {
-                            std::thread::park_timeout(Duration::from_millis(40));
-                            None
-                        }
-                    };
+                    if work.is_none() {
+                        work = match tasks.try_recv() {
+                            Ok(v) => Some(v),
+                            Err(TryRecvError::Disconnected) => break,
+                            Err(TryRecvError::Empty) => {
+                                std::thread::park_timeout(Duration::from_millis(40));
+                                None
+                            }
+                        };
+                    }
                     let now = SystemTime::UNIX_EPOCH
                         .elapsed()
                         .unwrap_or_default()
                         .as_secs() as i64;
-                    let send = |event| events.try_send(event).is_ok();
+
                     let result = (|| -> Result<()> {
                         if retry {
                             sql = Ledger::connect(&source)?;
                             retry = false;
                             scan = Instant::now();
                         }
-                        match work {
-                            Some(Work::Count(n)) => {
-                                count = n;
+                        // Retain the same owned task (and key) even when
+                        // the connection vanishes during COMMIT.
+                        match work.as_ref() {
+                            Some(Work::Count(n)) => count = *n,
+                            Some(Work::Submit { key, map, policy }) => {
+                                let (seq, inserted) =
+                                    sql.submit(&id.hub, key, map, policy.as_deref(), now)?;
+                                emit(Update::Persisted(seq));
+                                if policy.is_some() && inserted {
+                                    emit(Update::Applied(seq));
+                                }
+                                scan = Instant::now();
                             }
-                            Some(Work::Request(map)) => {
-                                let seq = sql.submit(&id.hub, &map, now)?;
-                                send(Update::Persisted(seq));
+                            Some(Work::Activate(seq)) => {
+                                if !sql.activate(&id.hub, *seq, now)? {
+                                    emit(Update::Stale(*seq));
+                                }
                                 scan = Instant::now();
                             }
                             Some(Work::Done(seq, ok)) => {
-                                sql.complete(
+                                if sql.complete(
                                     &id.hub,
-                                    seq,
-                                    if ok { "applied" } else { "failed" },
+                                    *seq,
+                                    if *ok { "applied" } else { "failed" },
                                     now,
-                                )?;
-                                send(if ok {
-                                    Update::Applied(seq)
+                                )? {
+                                    emit(if *ok {
+                                        Update::Applied(*seq)
+                                    } else {
+                                        Update::Failed(*seq)
+                                    });
                                 } else {
-                                    Update::Failed(seq)
-                                });
+                                    emit(Update::Stale(*seq));
+                                }
                                 current = None;
                                 scan = Instant::now();
                             }
                             None => {}
                         }
+                        work = None;
                         if Instant::now() >= heartbeat {
-                            send(Update::Presence(sql.presence(&id, count, now)?));
+                            let _ =
+                                events.try_send(Update::Presence(sql.presence(&id, count, now)?));
                             heartbeat = Instant::now() + Duration::from_secs(2);
                         }
                         if sql.notified()? || Instant::now() >= scan {
                             if let Some(cmd) = sql.next(&id.hub)?
-                                && Some(cmd.seq) != current
+                                && Some((cmd.seq, cmd.activated)) != current
                             {
-                                let seq = cmd.seq;
-                                if send(Update::Pending(cmd)) {
-                                    current = Some(seq)
-                                }
+                                current = Some((cmd.seq, cmd.activated));
+                                emit(Update::Pending(cmd));
                             }
                             scan = Instant::now() + Duration::from_millis(500);
                         }
                         Ok(())
                     })();
                     if let Err(e) = result {
-                        send(Update::Error(e.to_string()));
+                        if stopped.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if !retry {
+                            let _ = events.try_send(Update::Error(e.to_string()));
+                        }
                         retry = true;
                         current = None;
                         std::thread::park_timeout(Duration::from_millis(200));
@@ -340,9 +441,11 @@ impl Control {
                 }
                 let _ = sql.offline(&id.hub);
             })?;
-        init.recv().context("Hub storage stopped")??;
+        let recovery = init.recv().context("Hub storage stopped")??;
         Ok(Self {
             tx: Some(tx),
+            stopping,
+            recovery,
             rx,
             handle: Some(handle),
         })
@@ -362,7 +465,41 @@ impl Control {
         self.queue(Work::Count(n))
     }
     pub fn request(&self, map: String) -> Result<()> {
-        self.queue(Work::Request(map))
+        ensure!(
+            !map.is_empty() && map.len() <= 192 && !map.chars().any(char::is_control),
+            "invalid map"
+        );
+        self.submit(map, None)
+    }
+    pub fn moderate(&self, d: Decision) -> Result<()> {
+        d.validate()?;
+        ensure!(
+            matches!(
+                d.action,
+                crate::Action::Ban { .. } | crate::Action::Mute { .. }
+            ),
+            "unsupported policy"
+        );
+        self.submit(String::new(), Some(Box::new(d)))
+    }
+    fn submit(&self, map: String, policy: Option<Box<Decision>>) -> Result<()> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let key = format!(
+            "{}-{}-{}",
+            SystemTime::UNIX_EPOCH.elapsed()?.as_nanos(),
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        self.queue(Work::Submit { key, map, policy })
+    }
+    pub fn recovering(&self) -> Option<&str> {
+        self.recovery
+            .as_ref()
+            .filter(|cmd| cmd.activated)
+            .map(|cmd| cmd.map.as_str())
+    }
+    pub fn activate(&self, seq: i64) -> Result<()> {
+        self.queue(Work::Activate(seq))
     }
     pub fn complete(&self, seq: i64, ok: bool) -> Result<()> {
         self.queue(Work::Done(seq, ok))
@@ -373,6 +510,7 @@ impl Control {
 }
 impl Drop for Control {
     fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
         self.tx.take();
         if let Some(h) = self.handle.take() {
             h.thread().unpark();
@@ -409,18 +547,53 @@ mod tests {
             }
         );
         assert_eq!(b.presence(&beta, 12, 14)?.total, 12);
-        let x = b.submit(&alpha.hub, "surf_one", 30)?;
-        let y = b.submit(&alpha.hub, "surf_two", 30)?;
+        let (x, new) = b.submit(&alpha.hub, "key-a", "surf_one", None, 30)?;
+        assert!(new);
+        assert_eq!(
+            a.submit(&alpha.hub, "key-a", "surf_one", None, 31)?,
+            (x, false)
+        );
+        let (y, _) = b.submit(&alpha.hub, "key-b", "surf_two", None, 30)?;
+        assert!(!b.next(&alpha.hub)?.unwrap().activated);
+        assert!(b.activate(&alpha.hub, x, 30)?);
+        assert!(b.activate(&alpha.hub, x, 31)?);
         assert_eq!(a.next(&alpha.hub)?.unwrap().seq, x);
         assert!(b.next(&beta.hub)?.is_none() && !b.complete(&beta.hub, x, "applied", 31)?);
         drop(a);
         let mut a = Ledger::connect(&src)?;
         assert_eq!(a.next(&alpha.hub)?.unwrap().seq, x);
+        assert!(a.next(&alpha.hub)?.unwrap().activated);
         assert!(a.complete(&alpha.hub, x, "applied", 31)?);
+        assert!(!b.activate(&alpha.hub, x, 32)?);
         assert!(!b.complete(&alpha.hub, x, "applied", 32)?);
         assert_eq!(a.next(&alpha.hub)?.unwrap().seq, y);
         a.complete(&alpha.hub, y, "failed", 33)?;
         assert!(a.next(&alpha.hub)?.is_none());
+        let d = Decision {
+            actor: crate::AccountId(52),
+            reason: "durability".into(),
+            action: crate::Action::Ban {
+                target: crate::AccountId(95),
+                network: None,
+                until: Some(3600),
+            },
+        };
+        let (seq, first) = b.submit(&alpha.hub, "key-c", "", Some(&d), 34)?;
+        assert!(first);
+        drop(b);
+        let mut b = Ledger::connect(&src)?;
+        assert_eq!(
+            b.submit(&alpha.hub, "key-c", "", Some(&d), 34)?,
+            (seq, false)
+        );
+        assert!(a.next(&alpha.hub)?.is_none());
+        let q = "SELECT count(*) FROM bans WHERE account_id=95 AND reason='durability'";
+        let count: i64 = match a {
+            Ledger::Sqlite(c) => c.query_row(q, [], |r| r.get(0))?,
+            #[cfg(feature = "postgres")]
+            Ledger::Postgres(mut c) => c.query_one(q, &[])?.try_get(0)?,
+        };
+        assert_eq!(count, 1);
         Ok(())
     }
     #[test]

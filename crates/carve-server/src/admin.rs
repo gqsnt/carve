@@ -217,7 +217,7 @@ impl Server {
                 } else {
                     String::new()
                 };
-                self.apply_online(Actor { id: actor, grants }, slot, cmd, args, context)?;
+                self.apply_online(Actor { id: actor, grants }, slot, cmd, args, context, None)?;
                 self.session_mut(id)
                     .context("not connected")?
                     .runner
@@ -246,6 +246,7 @@ impl Server {
         cmd: &str,
         args: &str,
         context: String,
+        control: Option<&carve_db::hub::Control>,
     ) -> Result<()> {
         let Actor { id: actor, grants } = who;
         let t = now();
@@ -335,11 +336,18 @@ impl Server {
             }
         };
         ensure!(!reason.is_empty(), "provide a reason");
-        self.host.storage().moderate(Decision {
+        let decision = Decision {
             actor,
             reason: reason.into(),
             action,
-        })?;
+        };
+        if let Some(control) = control
+            && matches!(decision.action, Action::Ban { .. } | Action::Mute { .. })
+        {
+            control.moderate(decision)?;
+        } else {
+            self.host.storage().moderate(decision)?;
+        }
         if let Some(slot) = kick {
             self.leave(slot);
         }

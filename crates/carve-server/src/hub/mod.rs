@@ -188,6 +188,12 @@ pub struct Hub {
     job: Option<Job>,
     planned: Option<RotationPlan>,
     pending: Option<ledger::Command>,
+    // At most one durable rotation is in flight. These are transient
+    // transitions of that command, never an independent durable queue.
+    blocked_request: Option<String>,
+    activation: Option<(i64, bool)>,
+    acknowledge: Option<(i64, bool)>,
+    finished_seq: i64,
     rallies: RallyQueue,
     parties: party::Parties,
     global: ledger::Population,
@@ -246,7 +252,6 @@ impl Hub {
         let socket = UdpSocket::bind(c.bind)?;
         let buffers = Buffers::configure(&socket, c.hub.capacity)?;
         socket.set_nonblocking(true)?;
-        let first = rotation.load(&rotation.first)?;
         let source = match &c.postgres_env {
             None => ledger::Source::Sqlite(c.database.clone()),
             #[cfg(feature = "postgres")]
@@ -265,6 +270,19 @@ impl Hub {
             capacity: c.hub.capacity as u16,
         };
         let control = Control::spawn(source, identity)?;
+        // Recover the durable desired state before accepting slots. A crash
+        // after activation (including after in-memory promotion) requires
+        // just one initial world and no second promotion.
+        let first = match control.recovering() {
+            Some(map) => rotation
+                .resolve(map)
+                .and_then(|name| rotation.load(name))
+                .or_else(|e| {
+                    eprintln!("Hub recovery for {map} failed  {e:#}");
+                    rotation.load(&rotation.first)
+                })?,
+            None => rotation.load(&rotation.first)?,
+        };
         let now = Instant::now();
         let capacity = c.hub.capacity;
         let mut h = Self {
@@ -280,6 +298,10 @@ impl Hub {
             job: None,
             planned: None,
             pending: None,
+            blocked_request: None,
+            activation: None,
+            acknowledge: None,
+            finished_seq: 0,
             rallies: Default::default(),
             parties: Default::default(),
             global: Default::default(),
@@ -406,9 +428,15 @@ impl Hub {
         }
         totals
     }
-    pub fn request(&self, map: &str) -> Result<()> {
+    pub fn request(&mut self, map: &str) -> Result<()> {
         let name = self.rotation.resolve(map)?;
-        self.control.request(name.into())?;
+        ensure!(
+            self.blocked_request.is_none(),
+            "control backlog full, try again"
+        );
+        if self.control.request(name.into()).is_err() {
+            self.blocked_request = Some(name.into());
+        }
         println!("Requested  changelevel {name}");
         Ok(())
     }
@@ -465,10 +493,14 @@ impl Hub {
         } else {
             String::new()
         };
-        self.worlds[world]
-            .game
-            .server
-            .apply_online(actor, id, cmd, args, context)?;
+        self.worlds[world].game.server.apply_online(
+            actor,
+            id,
+            cmd,
+            args,
+            context,
+            Some(&self.control),
+        )?;
         self.worlds[world].game.disconnect_removed();
         self.note(from, format_args!("{cmd} submitted for {who}"));
         Ok(())
