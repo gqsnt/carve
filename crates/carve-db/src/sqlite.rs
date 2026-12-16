@@ -7,6 +7,7 @@ use std::{path::Path, time::Duration};
 pub struct Sqlite {
     pub(super) db: Connection,
     blobs: Option<FileBlobStore>,
+    evidence: incident::Scratch,
 }
 
 fn name_ok(s: &str, max: usize) -> bool {
@@ -146,6 +147,7 @@ impl Sqlite {
         Ok(Self {
             db,
             blobs: path.as_deref().map(FileBlobStore::for_db),
+            evidence: incident::Scratch::default(),
         })
     }
 

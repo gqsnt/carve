@@ -20,7 +20,7 @@ pub(super) fn read(tx: &mut Transaction<'_>) -> Result<Access> {
 }
 pub(super) fn apply(store: &mut Store, d: Decision) -> Result<()> {
     d.validate()?;
-    let evidence = d.evidence(Some(&store.blobs))?;
+    let evidence = d.evidence(Some(&store.blobs), &mut store.evidence)?;
     let mut tx = transaction(&mut store.sql)?;
     match &d.action {
         Action::Kick { .. } => {}

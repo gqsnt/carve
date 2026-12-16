@@ -34,7 +34,7 @@ pub(super) fn read(tx: &Connection) -> Result<Access> {
 }
 pub(super) fn apply(db: &mut Sqlite, d: Decision) -> Result<()> {
     d.validate()?;
-    let evidence = d.evidence(db.blobs.as_ref())?;
+    let evidence = d.evidence(db.blobs.as_ref(), &mut db.evidence)?;
     let tx = db
         .db
         .transaction_with_behavior(TransactionBehavior::Immediate)?;

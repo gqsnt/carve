@@ -303,13 +303,14 @@ impl Decision {
     pub(crate) fn evidence(
         &self,
         blobs: Option<&FileBlobStore>,
+        scratch: &mut incident::Scratch,
     ) -> Result<Option<incident::Prepared>> {
         let evidence = match &self.action {
             Action::Report { evidence, .. } | Action::Flag { evidence, .. } => evidence,
             _ => return Ok(None),
         };
         let store = blobs.context("evidence requires a persistent store")?;
-        Ok(Some(evidence.context.prepare(&evidence.bytes, store)?))
+        Ok(Some(scratch.prepare(evidence, store)?))
     }
     pub(crate) fn audit(&self) -> (&'static str, String) {
         let reason = &self.reason;

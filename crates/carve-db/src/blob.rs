@@ -369,12 +369,28 @@ impl BlobStore for FileBlobStore {
 }
 
 pub fn pack_inputs(raw: &[u8]) -> Result<Vec<u8>> {
-    ensure!(!raw.is_empty() && raw.len() <= MAX_REPLAY, "input size");
-    let mut out = b"CIN1".to_vec();
-    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-    out.extend_from_slice(&zstd::bulk::compress(raw, 3)?);
-    ensure!(out.len() <= MAX_REPLAY, "input object too large");
+    let mut out = Vec::new();
+    encode_inputs(raw, &mut zstd::bulk::Compressor::new(3)?, &mut out)?;
     Ok(out)
+}
+
+/// Compress directly into a reusable allocation. Only move the initialized
+/// output when making room for the eight-byte envelope.
+pub(super) fn encode_inputs(
+    raw: &[u8],
+    codec: &mut zstd::bulk::Compressor<'_>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    ensure!(!raw.is_empty() && raw.len() <= MAX_REPLAY, "input size");
+    out.clear();
+    out.reserve(8 + zstd::zstd_safe::compress_bound(raw.len()));
+    let n = codec.compress_to_buffer(raw, out)?;
+    ensure!(n + 8 <= MAX_REPLAY, "input object too large");
+    out.resize(n + 8, 0);
+    out.copy_within(..n, 8);
+    out[..4].copy_from_slice(b"CIN1");
+    out[4..8].copy_from_slice(&(raw.len() as u32).to_le_bytes());
+    Ok(())
 }
 
 pub fn unpack_inputs(bytes: &[u8]) -> Result<Vec<u8>> {
@@ -394,6 +410,28 @@ pub fn unpack_inputs(bytes: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recycled_encoder_matches_fresh_cin1_frames() -> Result<()> {
+        let mut codec = zstd::bulk::Compressor::new(3)?;
+        let mut out = Vec::new();
+        let data: Vec<u8> = (0..400_000u32)
+            .map(|x| (x.wrapping_mul(2_654_435_761) >> (x % 18)) as u8)
+            .collect();
+        encode_inputs(&data, &mut codec, &mut out)?;
+        let capacity = out.capacity();
+        for n in [8, 3072, 309_228, 90_000, 32, data.len(), 1] {
+            let raw = &data[..n];
+            let mut reference = b"CIN1".to_vec();
+            reference.extend_from_slice(&(n as u32).to_le_bytes());
+            reference.extend_from_slice(&zstd::bulk::compress(raw, 3)?);
+            encode_inputs(raw, &mut codec, &mut out)?;
+            assert_eq!(out.capacity(), capacity);
+            assert!(reference == out);
+            assert_eq!(unpack_inputs(&out)?, raw);
+        }
+        Ok(())
+    }
+
     #[test]
     fn concurrent_install_corruption_missing_and_safe_gc() -> Result<()> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))

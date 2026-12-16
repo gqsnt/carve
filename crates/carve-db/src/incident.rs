@@ -81,8 +81,36 @@ pub(crate) struct Prepared {
     pub cin: Hash,
     pub revision: Hash,
 }
+/// One lazy scratch space per storage worker. Churning connections produce
+/// many slightly different clip sizes. Reuse the same pages and codec rather
+/// than growing the allocator's resident set with each size class.
+#[derive(Default)]
+pub(super) struct Scratch {
+    plain: Vec<u8>,
+    packed: Vec<u8>,
+    codec: Option<zstd::bulk::Compressor<'static>>,
+}
+impl Scratch {
+    pub(super) fn prepare(
+        &mut self,
+        evidence: &admin::Evidence,
+        store: &FileBlobStore,
+    ) -> Result<Prepared> {
+        let result = evidence.context.prepare(&evidence.bytes, store, self);
+        // Long, rare windows must not permanently pin their largest buffers.
+        if self.plain.capacity().max(self.packed.capacity()) > 1 << 20 {
+            *self = Self::default();
+        }
+        result
+    }
+}
 impl ContextData {
-    pub(crate) fn prepare(&self, raw: &[u8], store: &FileBlobStore) -> Result<Prepared> {
+    fn prepare(
+        &self,
+        raw: &[u8],
+        store: &FileBlobStore,
+        scratch: &mut Scratch,
+    ) -> Result<Prepared> {
         let head = raw.get(..12).context("missing evidence header")?;
         let prefix = u32::from_le_bytes(head[4..8].try_into()?);
         let visible = u32::from_le_bytes(head[8..].try_into()?);
@@ -95,7 +123,9 @@ impl ContextData {
             .start
             .checked_add(u64::from(prefix + visible))
             .context("incident range")?;
-        let mut bytes = Vec::with_capacity(raw.len() + 256);
+        let bytes = &mut scratch.plain;
+        bytes.clear();
+        bytes.reserve(raw.len() + 256);
         bytes.extend_from_slice(head);
         bytes.extend_from_slice(b"PIN1");
         bytes.extend_from_slice(&self.content.map_sha256);
@@ -142,7 +172,12 @@ impl ContextData {
         let revision = store
             .pin(self.content)?
             .context("missing incident simulation")?;
-        let cin = store.put(Kind::Inputs, &blob::pack_inputs(&bytes)?)?.sha256;
+        let codec = match &mut scratch.codec {
+            Some(codec) => codec,
+            None => scratch.codec.insert(zstd::bulk::Compressor::new(3)?),
+        };
+        blob::encode_inputs(bytes, codec, &mut scratch.packed)?;
+        let cin = store.put(Kind::Inputs, &scratch.packed)?.sha256;
         Ok(Prepared { pin, cin, revision })
     }
 }
