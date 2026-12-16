@@ -13,6 +13,8 @@ import subprocess as sp
 import tempfile
 import time
 
+from fixture import surf_fixture
+
 ROOT = Path(__file__).resolve().parents[2]
 BIN = ROOT / "target/release"
 OUT = ROOT / "artifacts/renders/sessions"
@@ -81,11 +83,11 @@ def exercise(temp, maps, game):
     for panel in ("menu", "settings", "binds"):
         capture("pause-" + panel, "bhop_lego2", "--drive", "--settle", "1.37",
                 "--panel", panel, expected=("phase: Running",))
-    capture("ksf", "surf_me", "--settle", "2.75", "--drive",
+    capture("surf", "surf_me", "--settle", "2.75", "--drive",
             expected=("dt 15ms  Css  air 150  auto false", "phase: Running"))
-    capture("stage", "surf_santorini_ksf", "--settle", "2.27", "--drive", "--command", "sm_s2",
+    capture("stage", surf_fixture(maps), "--settle", "2.27", "--drive", "--command", "sm_s2",
             expected=("phase: Running", "stage: 2, stages: 8, single_stage: true"))
-    capture("bonus", "surf_santorini_ksf", "--settle", "2.9", "--drive", "--command", "!b3",
+    capture("bonus", surf_fixture(maps), "--settle", "2.9", "--drive", "--command", "!b3",
             expected=("phase: Running, track: 3",))
     capture("sj", "bhop_lego2", "--settle", "1.24", "--drive", "--command", "!ssj all",
             expected=("dt 10ms  Css  air 1000  auto true", "phase: Running", ", jumps: 1,", "SSJ"))

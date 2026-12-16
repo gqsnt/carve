@@ -617,10 +617,10 @@ mod tests {
         l.key(KeyB, None, false);
         assert_eq!(l.page, Page::Binds);
         l.key(Enter, None, false);
-        l.key(KeyF, None, false);
+        l.key(KeyD, None, false);
         assert_eq!(
             l.options.binds.labels(),
-            ["F", "S", "D", "E", "SPACE", "CTRL"]
+            ["D", "A", "S", "W", "SPACE", "CTRL"]
         );
         assert_eq!(
             l.options.profile.data.bindings()?.pairs(),

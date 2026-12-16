@@ -302,9 +302,9 @@ fn verify(
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let path = args.next().context(
-        "course_run <bhop_eazy_v2.bsp|bhop_lego2.bsp|bhop_octagon.bsp|surf_me.bsp|surf_santorini_ksf.bsp> <new.sqlite> [map.cvp]",
-    )?;
+    let path = args
+        .next()
+        .context("course_run <calibration.bsp> <new.sqlite> [map.cvp]")?;
     let out = args.next().context("provide a fresh test database")?;
     let props = args.next();
     let db = Path::new(&out);
@@ -332,11 +332,13 @@ fn main() -> Result<()> {
             let (r, c, t) = surf::complete(&surf::ME, map, host, runner)?;
             Ok((r, c, Reference::Surf(t)))
         },
-        ("surf_santorini_ksf", 0x0811edd6, true) => |map: &_, host, runner| {
-            let (r, c, t) = surf::complete(&surf::SANTORINI, map, host, runner)?;
-            Ok((r, c, Reference::Surf(t)))
-        },
-        ("surf_me", 0xac9640bd, false) | ("surf_santorini_ksf", 0x0811edd6, false) => {
+        (name, 0x0811edd6, true) if name.starts_with("surf_santorini") => {
+            |map: &_, host, runner| {
+                let (r, c, t) = surf::complete(&surf::SANTORINI, map, host, runner)?;
+                Ok((r, c, Reference::Surf(t)))
+            }
+        }
+        ("surf_me", 0xac9640bd, false) | (_, 0x0811edd6, false) => {
             anyhow::bail!("supply {}.cvp from carve-lab import-props", arena.name)
         }
         _ => anyhow::bail!("unexpected map, revision or supplement"),

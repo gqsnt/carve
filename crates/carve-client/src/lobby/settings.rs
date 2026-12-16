@@ -313,7 +313,7 @@ impl Lobby {
         Ok(())
     }
     pub(super) fn reset_keys(&mut self) -> Result<()> {
-        const CONFIRM: &str = "Select Reset again to restore the default ESDF keys";
+        const CONFIRM: &str = "Select Reset again to restore the default WASD keys";
         if self.note.as_ref().is_none_or(|(s, _)| s != CONFIRM) {
             self.message(CONFIRM);
             return Ok(());
@@ -321,7 +321,7 @@ impl Lobby {
         let mut b = self.options.binds.clone();
         b.set_pairs(&Bindings::default().pairs())?;
         self.save_keys(b)?;
-        self.message("Default ESDF binds restored");
+        self.message("Default WASD binds restored");
         Ok(())
     }
     pub(super) fn bind_key(&mut self, key: Option<Key>) -> Result<()> {

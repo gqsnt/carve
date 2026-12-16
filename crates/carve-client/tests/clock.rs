@@ -45,7 +45,7 @@ fn presentation_at_360_and_47_hz_produces_the_same_ticks() -> Result<()> {
             let mut a = session(rate)?;
             let mut b = session(rate)?;
             for (fps, game) in [(360, &mut a), (47, &mut b)] {
-                game.controls.key(Key::Code(KeyCode::KeyE), true);
+                game.controls.key(Key::Code(KeyCode::KeyW), true);
 
                 let mut last = Duration::ZERO;
                 for i in 1..=fps * 6 {
@@ -79,7 +79,7 @@ fn presentation_at_360_and_47_hz_produces_the_same_ticks() -> Result<()> {
 #[test]
 fn restart_cuts_the_camera_while_small_steps_interpolate() -> Result<()> {
     let mut g = session(TickRate::Hundred)?;
-    g.controls.key(Key::Code(KeyCode::KeyE), true);
+    g.controls.key(Key::Code(KeyCode::KeyW), true);
     for _ in 0..50 {
         g.advance(Duration::from_millis(10), false)?;
     }

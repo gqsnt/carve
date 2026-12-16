@@ -25,7 +25,7 @@ pub const USAGE: &str = "carve-client [map.bsp] [options]   (no map opens the ma
   --sim FILE         load collision from .cvmap-sim
   --game DIR         installation root containing cstrike and hl2, or CARVE_GAME
   --cfg FILE         import movement, look and timer bindings from bhop.cfg
-  --no-cfg           keep built-in ESDF, Space, Ctrl, Shift and mouse bindings
+  --no-cfg           keep built-in WASD, Space, Ctrl, Shift and mouse bindings
   --name NAME        local record name or LAN display name
   --db PATH          SQLite WAL file for singleplayer, default carve.sqlite
   --connect IP:PORT  query server and open the matching local map
@@ -974,7 +974,11 @@ mod tests {
             "2.5",
             "--shaded",
         ])?;
-        assert_eq!(o.binds.labels(), ["E", "S", "D", "F", "SPACE", "CTRL"]);
+        assert_eq!(o.binds.labels(), ["W", "A", "S", "D", "SPACE", "CTRL"]);
+        let defaults = options(&["--no-config", "--no-cfg"])?;
+        assert_eq!(defaults.binds.labels(), o.binds.labels());
+        assert_eq!(o.profile.data.mouse.sensitivity, 3.);
+        assert_eq!(defaults.binds.sensitivity, o.profile.data.mouse.sensitivity);
         assert_eq!(o.name, "trial");
         assert_eq!(o.profile.data.name, "runner");
         assert_eq!(o.binds.sensitivity, 2.5);

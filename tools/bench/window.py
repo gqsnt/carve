@@ -86,9 +86,9 @@ def exercise(root):
         key(63, False)
         motion(200, -100)
         motion(250, 150)
-        key(18, True)  # E forward
+        key(17, True)  # W forward
         time.sleep(0.18)
-        key(18, False)
+        key(17, False)
         time.sleep(0.28)
         key(1, True)
         key(1, False)
@@ -131,7 +131,8 @@ def run(root, logs, map_file):
         trace = stack.enter_context(protocol.open("w"))
         window = stack.enter_context(process(["target/release/carve-client", str(map_file),
                                               "--size", "960x540", "--db", str(root / "test.sqlite"),
-                                              "--frames", "600", "--vsync", "--no-cache", "--no-config"],
+                                              "--frames", "600", "--vsync", "--no-cache", "--no-config",
+                                              "--no-cfg", "--sensitivity", "1.25"],
                                              env | {"WAYLAND_DEBUG": "client"}, out, stderr=trace))
         wait_for(window, lambda: "ready  " in client.read_text())
         time.sleep(1.0)

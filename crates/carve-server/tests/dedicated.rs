@@ -960,7 +960,7 @@ fn external_identities(source: carve_db::hub::Source) -> Result<()> {
     use carve_net::auth::{self, Issuer, IssuerKey};
     let aa = Issuer::generate()?;
     let bb = Issuer::generate()?;
-    let steam = 76561198000001272_u64;
+    let steam = 0x4000_ace0_0000_1272_u64;
     let subject = Principal::new("one", "steam", &steam.to_string())?;
     let a = manage(
         source.clone(),

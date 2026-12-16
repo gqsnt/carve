@@ -12,9 +12,14 @@ import subprocess
 import sys
 import time
 
-SUITE = ["bhop_alos", "bhop_octagon", "bhop_lego2", "bhop_challenjour_v2",
-         "surf_santorini_ksf", "surf_classics2", "surf_me", "surf_4am"]
+from fixture import surf_fixture
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+def suite(maps):
+    return ["bhop_alos", "bhop_octagon", "bhop_lego2", "bhop_challenjour_v2",
+            surf_fixture(maps), "surf_classics2", "surf_me", "surf_4am"]
 
 
 def main():
@@ -75,7 +80,7 @@ def main():
         output.append(msg)
 
     loads = []
-    for name in (SUITE if opts.suite == "standard" else ()):
+    for name in (suite(opts.maps) if opts.suite == "standard" else ()):
         run(name)
         run(name, True)
         for cached in (False, True):

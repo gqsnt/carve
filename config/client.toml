@@ -64,7 +64,7 @@ speed_delta_color = true
 scale = 1.0
 
 [mouse]
-sensitivity = 1.25
+sensitivity = 3.0
 yaw = 0.022
 pitch = 0.022
 cl_yawspeed = 210.0
@@ -73,10 +73,11 @@ cl_yawspeed = 210.0
 [binds]
 leftarrow = "+left"
 rightarrow = "+right"
-e = "+forward"
-s = "+moveleft"
-d = "+back"
-f = "+moveright"
+w = "+forward"
+a = "+moveleft"
+s = "+back"
+d = "+moveright"
+e = "+use"
 shift = "+speed"
 ctrl = "+duck"
 space = "+jump"

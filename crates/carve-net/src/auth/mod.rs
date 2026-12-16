@@ -374,6 +374,8 @@ mod tests {
     use super::*;
     #[test]
     fn credentials_and_challenge() {
+        // Non-account test value outside the public Steam universe.
+        const TEST_SUBJECT: u64 = 0x4000_face_0bad_cafe;
         let issuer = Issuer::generate().unwrap();
         let mut policy = Policy {
             issuer: issuer.public_key(),
@@ -391,7 +393,7 @@ mod tests {
                 "dev",
                 "carve",
                 200,
-                ("community", Some(76561198000000000)),
+                ("community", Some(TEST_SUBJECT)),
             )
             .unwrap()
             .prove([3; 32])
@@ -403,7 +405,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(claims.iss.as_str(), "community");
-        assert_eq!(claims.steam_id64, Some(76561198000000000));
+        assert_eq!(claims.steam_id64, Some(TEST_SUBJECT));
         policy.iss = "carve-dev".into();
         let mut proof = ticket.prove([3; 32]).unwrap();
         assert_eq!(
@@ -471,7 +473,7 @@ mod tests {
             strafetrainer: true,
             fastdl: false,
         })?;
-        let steam = 76561198000000042u64;
+        let steam = 0x4000_feed_abcd_0042u64;
         let ticket = Issuer::generate()?.mint_claims(
             42,
             "steam",

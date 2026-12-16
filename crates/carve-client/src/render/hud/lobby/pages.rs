@@ -717,7 +717,7 @@ impl Canvas<'_> {
                 m,
                 [a.end() - 163., y - 22., 163., 44.],
                 Action::Defaults,
-                "Reset ESDF",
+                "Reset WASD",
                 false,
             );
         } else {

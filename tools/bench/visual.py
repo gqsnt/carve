@@ -7,6 +7,8 @@ import re
 import subprocess as sp
 import tempfile
 
+from fixture import surf_fixture
+
 ROOT = Path(__file__).resolve().parents[2]
 BIN = ROOT / "target/release"
 
@@ -21,7 +23,7 @@ def run(log, tool, *args):
 
 
 def compare(game, maps, props, size, out):
-    cases = [("surf_santorini_ksf", "-11168 -10656 1104 10 180"),
+    cases = [(surf_fixture(maps), "-11168 -10656 1104 10 180"),
              ("bhop_lego2", "3310 -9936 211 12 193")]
     for name, camera in cases:
         bsp = maps / f"{name}.bsp"

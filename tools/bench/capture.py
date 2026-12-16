@@ -8,6 +8,8 @@ import re
 import subprocess as sp
 import sys
 
+from fixture import surf_fixture
+
 ROOT = Path(__file__).resolve().parents[2]
 CLIENT = ROOT / "target/release/carve-client"
 MODES = ("shaded", "textured")
@@ -63,7 +65,7 @@ def corpus(maps):
 
 def views(maps):
     cameras = {
-        "surf_santorini_ksf": ["-11168 -10656 1104 10 180", "-11900 -10656 900 20 180",
+        surf_fixture(maps): ["-11168 -10656 1104 10 180", "-11900 -10656 900 20 180",
                                "-10312 -9482 1850 27 227"],
         "surf_me": ["-12782.5 -3072 -704 10 0", "-11600 -3072 -1010 22 6",
                     "-13500 -3920 -85 34 31"],

@@ -95,8 +95,8 @@ sensitivity = 1.25  # desk
         wait_for(app, lambda: saved()["mouse"]["sensitivity"] == 1.5)
         tap(48)  # B, Binds
         tap(28)
-        tap(17)  # W replaces E
-        wait_for(app, lambda: saved().get("binds", {}).get("w") == "+forward")
+        tap(33)  # F replaces W
+        wait_for(app, lambda: saved().get("binds", {}).get("f") == "+forward")
         tap(1)
         tap(1)
         print("Saved name, mouse and binds", flush=True)
@@ -136,7 +136,9 @@ sensitivity = 1.25  # desk
         tap(15)  # Autocomplete to sm_ssj only on bhop
         tap(28)
         time.sleep(.16)
-        console("!nominate surf_me", False)
+        tap(41)  # Return to play. sm_ssj opens the speed-per-jump menu.
+        tap(3)  # Choose "first and every sixth jump" with the 2 key.
+        console("!nominate surf_me")
         console("!rtv", False)
         loaded("surf_me", "66.666")
         service.stdin.write(b"changelevel bhop_octagon\n")
@@ -152,7 +154,7 @@ sensitivity = 1.25  # desk
         tap(63)  # Save a local practice position
         time.sleep(.2)
         # Local play stays frozen. Reassign forward to mouse, then swap
-        # it with use on the wheel, then restore the physical E key.
+        # it with use on the wheel, then restore the physical W key.
         tap(1)
         tap(31)
         tap(48)
@@ -165,8 +167,8 @@ sensitivity = 1.25  # desk
         wait_for(app, lambda: saved()["binds"].get("mwheeldown") == "+forward")
         assert saved()["binds"]["mouse3"] == "+use"
         tap(28)
-        tap(18)
-        wait_for(app, lambda: saved()["binds"].get("e") == "+forward")
+        tap(17)
+        wait_for(app, lambda: saved()["binds"].get("w") == "+forward")
         tap(1)
         tap(1)
         expect("Applied settings", 2)
@@ -198,14 +200,14 @@ sensitivity = 1.25  # desk
     assert "RTV   changelevel surf_me" in stats and "io_overflows: 0" in stats
     assert data.count("Following changelevel") == 2 and data.count("validation errors 0") == 6
     assert data.count("0 stalls  0 I/O overflows") == 6 and "Saved location 1" in data
-    assert "1.5  yaw 0.022" in data and '["W", "S", "D", "F"' in data
+    assert "1.5  yaw 0.022" in data and '["F", "A", "S", "D"' in data
     assert "SSJ  •  first and every sixth jump" in data
     before = [int(i) for i in re.findall(r"Settings opened  tick (\d+)", data)]
     after = [int(i) for i in re.findall(r"Applied settings  tick (\d+)", data)]
     assert len(before) == len(after) == 2
     print("ticks in settings  network", after[0] - before[0], "local", after[1] - before[1])
     assert after[0] > before[0] + 30 and after[1] == before[1]
-    assert '["E", "S", "D", "F", "SPACE", "CTRL"]  sensitivity 2.25' in data
+    assert '["W", "A", "S", "D", "SPACE", "CTRL"]  sensitivity 2.25' in data
     assert len(saved()["recent"]) == 1 and len(saved()["favorites"]) == 1
     assert "# desk" in config.read_text() and "# Hand-edited" in config.read_text()
     print("PASS  local search, settings, rebind, favorites, recents, network, console, RTV, changelevel, pointer lock")

@@ -45,16 +45,17 @@ impl Default for Bindings {
         use KeyCode::*;
         let mut b = Self {
             entries: vec![],
-            sensitivity: 1.25,
+            sensitivity: 3.0,
             cl_yawspeed: 210.,
             yaw: 0.022,
             pitch: 0.022,
         };
         for (code, flag) in [
-            (KeyE, FORWARD),
-            (KeyD, BACK),
-            (KeyS, LEFT),
-            (KeyF, RIGHT),
+            (KeyW, FORWARD),
+            (KeyS, BACK),
+            (KeyA, LEFT),
+            (KeyD, RIGHT),
+            (KeyE, USE),
             (Space, JUMP),
             (ControlLeft, DUCK),
             (ShiftLeft, SPEED),
@@ -306,7 +307,9 @@ exec config
     }
     #[test]
     fn esdf_pulses_taps_and_focus_loss() {
-        let mut c = Controls::default();
+        let mut binds = Bindings::default();
+        binds.import("unbindall\nbind e +forward\nbind s +moveleft\nbind d +back\nbind f +moveright\nbind space +jump\nbind mwheelup +jump\nbind mwheeldown +use").unwrap();
+        let mut c = Controls::new(binds, 0., 0.);
         c.key(Key::Code(KeyE), true);
         c.key(Key::Code(KeyS), true);
         let first = c.sample(false, carve_sim::TickRate::Hundred);
@@ -363,7 +366,14 @@ exec config
 
     #[test]
     fn mouse_is_raw_and_render_look_does_not_consume_a_tick() {
-        let mut c = Controls::default();
+        let mut c = Controls::new(
+            Bindings {
+                sensitivity: 1.25,
+                ..Default::default()
+            },
+            0.,
+            0.,
+        );
         c.motion((10., -40.));
         c.motion((30., 0.));
         let [pitch, yaw] = c.look();
