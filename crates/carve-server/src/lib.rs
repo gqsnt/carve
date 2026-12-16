@@ -1,4 +1,5 @@
 //! Authoritative simulation shared by the dedicated binary and local client.
+mod admin;
 mod arena;
 mod catalog;
 mod config;
@@ -32,6 +33,8 @@ pub type TickBatch = [Option<TickInput>; PLAYERS];
 pub struct Session {
     pub runner: Runner,
     pub last: Step,
+    local_editor: bool,
+    address: Option<std::net::IpAddr>,
     open: Option<Box<menus::Open>>,
     menu_epoch: u32,
     line_ack: u32,
@@ -54,6 +57,8 @@ pub struct Server {
     pub host: Host,
     pub downloads: Vec<carve_net::Download>,
     pub auth: carve_net::auth::Policy,
+    admin: admin::Admin,
+    anticheat: bool,
     slots: [Option<Box<Session>>; PLAYERS],
     generations: [u8; PLAYERS],
     clock: u32,
@@ -89,6 +94,8 @@ impl Server {
             host,
             downloads: vec![],
             auth: Default::default(),
+            admin: Default::default(),
+            anticheat: true,
             slots: Default::default(),
             generations: [0; PLAYERS],
             clock: 0,
@@ -129,6 +136,12 @@ impl Server {
         Self::configured(arena, physics, Box::new(db), setup)
     }
 
+    pub fn set_anticheat(&mut self, enabled: bool) {
+        self.anticheat = enabled;
+        for s in self.slots.iter_mut().flatten() {
+            s.runner.enable_telemetry(enabled);
+        }
+    }
     pub fn capacity(&self) -> usize {
         self.capacity
     }
@@ -181,6 +194,7 @@ impl Server {
         name: &str,
         editor: bool,
     ) -> Result<usize> {
+        self.check_admission(account, None)?;
         ensure!(
             !self.slots.iter().flatten().any(|s| s.runner.id == account),
             "account already connected"
@@ -199,14 +213,17 @@ impl Server {
             .iter()
             .position(Option::is_none)
             .context("server full")?;
-        let runner = self
+        let mut runner = self
             .host
             .join_as(&self.arena.map, account, provider, name, editor)?;
+        runner.enable_telemetry(self.anticheat);
         self.generations[id] = self.generations[id].wrapping_add(1);
         self.slots[id] = Some(Box::new(Session {
             runner,
             epoch: self.generations[id],
             last: Step::default(),
+            local_editor: editor,
+            address: None,
             open: None,
             menu_epoch: 0,
             line_ack: 0,
@@ -219,6 +236,14 @@ impl Server {
         if let Some(slot) = self.slots.get_mut(id)
             && let Some(s) = slot.take()
         {
+            if let Some(signals) = s.runner.signals()
+                && signals.dropped > 0
+            {
+                eprintln!(
+                    "Telemetry evidence unavailable for {} events",
+                    signals.dropped
+                );
+            }
             self.generations[id] = s.epoch;
             self.host.leave(&self.arena.map, &s.runner);
         }
@@ -236,12 +261,15 @@ impl Server {
         if let Some(words) = line
             && !words.starts_with(['!', '/'])
         {
+            self.can_chat(id)?;
             let name =
                 carve_net::Name::from(&self.session(id).context("not connected")?.runner.name)
                     .map_err(|_| anyhow::anyhow!("invalid player name"))?;
             self.broadcast(format_args!("{name}  ›  {words}"));
         } else {
-            if self.menu_command(id, line.unwrap_or(text))? {
+            if self.admin_command(id, line.unwrap_or(text))?
+                || self.menu_command(id, line.unwrap_or(text))?
+            {
                 return Ok(());
             }
             let s = self
@@ -261,12 +289,18 @@ impl Server {
     }
 
     fn poll_storage(&mut self) -> Result<()> {
-        if self.host.storage().poll()? {
+        // The worker may publish a committed policy change and a failure
+        // from another request together. Apply the committed view in either case.
+        let result = self.host.storage().poll();
+        if !matches!(result, Ok(false)) {
+            self.enforce();
+            self.host
+                .refresh_courses(&self.arena.map, self.arena.identity.directory)?;
             for s in self.slots.iter_mut().flatten() {
                 self.host.refresh_ranks(&self.arena.map, &mut s.runner)?;
             }
         }
-        Ok(())
+        result.map(|_| ())
     }
 
     fn receipts(&mut self, wait: bool) -> u32 {
@@ -308,7 +342,8 @@ impl Server {
     pub fn tick(&mut self, batch: &TickBatch) -> TickStats {
         self.clock = self.clock.wrapping_add(1);
         if let Err(e) = self.poll_storage() {
-            self.broadcast(format_args!("{e}"));
+            eprintln!("Storage update failed  {e:#}");
+            self.broadcast(format_args!("Storage update failed. Check the server log."));
         }
         self.host.tick(&self.arena.map, self.clock);
         let mut stats = TickStats {

@@ -17,7 +17,7 @@ const USAGE: &str = "carve-server [map.bsp|map.cvmap-sim] [options]
   --map NAME           start here instead of the first mapcycle entry
   --mapcycle A,B,C     ordered vote rotation, defaults to matching maps
   --mode NAME          auto, surf, bhop, ksf, sj or sdk (SDK reference body)
-  --plugins LIST       comma-separated practice,zones,replays,mapvote
+  --plugins LIST       comma-separated practice,zones,replays,mapvote,admin,anticheat
   --db FILE            SQLite WAL database, default carve-server.sqlite
   --cache DIR          decoded gameplay cache, default carve-cache
   --no-cache           decompress every requested lump
@@ -173,10 +173,14 @@ fn main() -> Result<()> {
     let c = &rotation.config;
     let mut service = Dedicated::named(server, c.bind, &c.name)?;
     println!(
-        "UDP {} ready in {:.3} ms  SQLite WAL {}",
+        "UDP {} ready in {:.3} ms  {}",
         service.local_addr()?,
         start.elapsed().as_secs_f64() * 1000.,
-        c.database.display()
+        if c.postgres_env.is_some() {
+            "PostgreSQL".to_owned()
+        } else {
+            format!("SQLite WAL {}", c.database.display())
+        }
     );
     let rx = if interactive {
         println!("Admin   status   changelevel <map>   say <text>   quit");

@@ -1,5 +1,7 @@
 //! Typed persistence for time trials. Only the storage implementation knows SQL.
 //! Nothing here runs from the per-command movement path.
+pub mod admin;
+pub use admin::{Access, Action, Decision};
 pub mod blob;
 mod projection;
 pub use blob::{Blob, BlobStore, FileBlobStore, Kind};
@@ -174,6 +176,21 @@ pub trait Storage: BatchWriter {
         None
     }
     fn backend(&self) -> &'static str;
+    fn flag(
+        &mut self,
+        _actor: AccountId,
+        _kind: &'static str,
+        _tick: u32,
+        _data: admin::EvidenceSlice<'_>,
+    ) -> bool {
+        false
+    }
+    fn access(&self) -> Option<&Access> {
+        None
+    }
+    fn moderate(&mut self, _: Decision) -> Result<()> {
+        anyhow::bail!("administration unavailable")
+    }
     fn live(&self) -> bool {
         false
     }
@@ -270,4 +287,34 @@ fn outcome(run: Run, id: RecordId, old: Option<&Record>, wr: Option<&Record>) ->
         previous_world_speed: wr.and_then(|r| r.run.finish_speed),
         world_record: wr.is_none_or(|r| run.elapsed_ns < r.run.elapsed_ns),
     }
+}
+
+#[cfg(feature = "postgres")]
+mod pg;
+
+/// All connections, including boot and LISTEN, live in the storage worker.
+/// Plain local socket or private tunnel. No libpq or ambient TLS provider.
+#[cfg(feature = "postgres")]
+pub fn serve_postgres(
+    dsn: &str,
+    blobs: FileBlobStore,
+    name: &str,
+    directory: u32,
+    catalog: &[String],
+) -> Result<Box<dyn Storage>> {
+    let (dsn, name, catalog) = (dsn.to_owned(), name.to_owned(), catalog.to_vec());
+    worker::launch("postgres", std::time::Duration::ZERO, move || {
+        pg::Store::open(dsn, blobs, &name, directory, catalog)
+    })
+}
+
+#[cfg(not(feature = "postgres"))]
+pub fn serve_postgres(
+    _: &str,
+    _: FileBlobStore,
+    _: &str,
+    _: u32,
+    _: &[String],
+) -> Result<Box<dyn Storage>> {
+    anyhow::bail!("enable carve-db/postgres for PostgreSQL storage")
 }

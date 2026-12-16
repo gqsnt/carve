@@ -18,6 +18,7 @@ pub(super) enum Work {
     Account(AccountId, String, String),
     Tier(MapTier),
     Zones(Vec<Zone>),
+    Moderate(Decision),
     Batch(Vec<Submission>),
     Invalidate(RecordId, AccountId, String),
     Ghost(RecordId),
@@ -53,13 +54,73 @@ struct Updates {
     next: Option<Arc<Projection>>,
     errors: VecDeque<String>,
 }
+// Reserve scratch capacity for concurrent flags once per worker. Sparse
+// anchors normally fit in a small lease. Bursty restarts may need more.
+struct Pool {
+    recycle: SyncSender<Vec<u8>>,
+    available: Receiver<Vec<u8>>,
+    capacity: usize,
+}
+impl Pool {
+    fn new(n: usize, capacity: usize) -> Self {
+        let (recycle, available) = mpsc::sync_channel(n);
+        for _ in 0..n {
+            let _ = recycle.try_send(Vec::with_capacity(capacity));
+        }
+        Self {
+            recycle,
+            available,
+            capacity,
+        }
+    }
+    fn lease(&self, len: usize) -> Option<admin::Evidence> {
+        if len > self.capacity {
+            return None;
+        }
+        Some(admin::Evidence {
+            bytes: self.available.try_recv().ok()?,
+            recycle: Some(self.recycle.clone()),
+        })
+    }
+}
 pub(super) struct Client {
+    buffers: [Pool; 2],
     queue: Arc<Queue>,
     updates: Arc<Mutex<Updates>>,
     pub backend: &'static str,
 }
 
 impl Client {
+    pub fn flag(
+        &self,
+        actor: AccountId,
+        kind: &'static str,
+        tick: u32,
+        data: admin::EvidenceSlice<'_>,
+    ) -> bool {
+        let Some(mut evidence) = self
+            .buffers
+            .iter()
+            .find_map(|pool| pool.lease(data.stream.len() + 12))
+        else {
+            return false;
+        };
+        data.write(&mut evidence.bytes);
+        let work = Work::Moderate(Decision {
+            actor,
+            reason: String::new(),
+            action: Action::Flag {
+                tick,
+                kind,
+                evidence,
+            },
+        });
+        self.queue
+            .tx
+            .as_ref()
+            .is_some_and(|tx| tx.try_send(work).is_ok())
+    }
+
     pub fn send(&self, job: Work) -> Result<()> {
         self.queue.send(job)
     }
@@ -174,11 +235,74 @@ fn publish(updates: &Mutex<Updates>, view: Option<Arc<Projection>>, err: Option<
     }
 }
 
+fn publish_refresh(output: &Mutex<Updates>, view: &Arc<Projection>) {
+    if let Ok(mut u) = output.lock() {
+        u.refresh = true;
+        u.next = Some(view.clone());
+    }
+}
+
 pub fn serve(db: Box<dyn Storage>, name: &str, directory: u32) -> Result<Box<dyn Storage>> {
     if db.live() {
         return Ok(db);
     }
     start(db, name, directory, std::time::Duration::ZERO)
+}
+// The backend owns the connection. Networked implementations are created
+// and dropped inside this thread, including all of their runtime resources.
+pub(crate) trait Backend: Send + 'static {
+    fn moderate(&mut self, d: Decision) -> Result<()>;
+    fn project(&mut self, map: MapId) -> Result<Projection>;
+    fn account(&mut self, id: AccountId, provider: &str, name: &str) -> Result<()>;
+    fn set_tier(&mut self, map: MapId, tier: MapTier) -> Result<()>;
+    fn replace_zones(&mut self, map: MapId, zones: &[Zone]) -> Result<()>;
+    fn invalidate(&mut self, id: RecordId, actor: AccountId, reason: &str) -> Result<()>;
+    fn replay(&mut self, id: RecordId) -> Result<Vec<u8>>;
+    fn commit(&mut self, batch: &[Submission]) -> Result<Vec<Outcome>>;
+    fn interval(&self) -> Option<std::time::Duration> {
+        None
+    }
+    fn changed(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+}
+impl Backend for Box<dyn Storage> {
+    fn moderate(&mut self, d: Decision) -> Result<()> {
+        self.as_mut().moderate(d)
+    }
+    fn project(&mut self, map: MapId) -> Result<Projection> {
+        self.as_mut().project(map)
+    }
+    fn account(&mut self, id: AccountId, provider: &str, name: &str) -> Result<()> {
+        self.as_mut().account(id, provider, name)
+    }
+    fn set_tier(&mut self, map: MapId, tier: MapTier) -> Result<()> {
+        self.as_mut().set_tier(map, tier)
+    }
+    fn replace_zones(&mut self, map: MapId, zones: &[Zone]) -> Result<()> {
+        self.as_mut().replace_zones(map, zones)
+    }
+    fn invalidate(&mut self, id: RecordId, actor: AccountId, reason: &str) -> Result<()> {
+        self.as_mut().invalidate(id, actor, reason)
+    }
+    fn replay(&mut self, id: RecordId) -> Result<Vec<u8>> {
+        self.as_ref().replay(id)
+    }
+    fn commit(&mut self, batch: &[Submission]) -> Result<Vec<Outcome>> {
+        self.as_mut().commit(batch)
+    }
+}
+fn live(map: MapId, data: Arc<Projection>) -> Live {
+    Live {
+        worker: None,
+        data,
+        map,
+        port: None,
+        names: Default::default(),
+        zone_edit: None,
+        history: vec![],
+        dirty: false,
+    }
 }
 fn start(
     mut db: Box<dyn Storage>,
@@ -187,22 +311,26 @@ fn start(
     lag: std::time::Duration,
 ) -> Result<Box<dyn Storage>> {
     let backend = db.backend();
-    let map = db.map(name, directory)?;
-    let data = Arc::new(db.project(map)?);
-    let mut live = Live {
-        worker: None,
-        data: data.clone(),
-        map,
-        port: None,
-        names: Default::default(),
-        zone_edit: None,
-        history: vec![],
-        dirty: false,
-    };
     if backend == "volatile" && lag.is_zero() {
-        live.history = data.boards.values().flatten().cloned().collect();
+        let map = db.map(name, directory)?;
+        let mut live = live(map, Arc::new(db.project(map)?));
+        live.history = live.data.boards.values().flatten().cloned().collect();
         return Ok(Box::new(live));
     }
+    let name = name.to_owned();
+    launch(backend, lag, move || {
+        let map = db.map(&name, directory)?;
+        Ok((db, map))
+    })
+}
+
+pub(crate) fn launch<D: Backend>(
+    backend: &'static str,
+    lag: std::time::Duration,
+    init: impl FnOnce() -> Result<(D, MapId)> + Send + 'static,
+) -> Result<Box<dyn Storage>> {
+    use std::time::Instant;
+    let (ready, boot) = mpsc::sync_channel(1);
     let (tx, work) = mpsc::sync_channel(DEPTH);
     let (results, rx) = mpsc::sync_channel(DEPTH);
     let updates = Arc::new(Mutex::new(Updates::default()));
@@ -210,8 +338,51 @@ fn start(
     let thread = thread::Builder::new()
         .name("carve-storage".into())
         .spawn(move || {
-            let mut view = data;
-            for job in work {
+            let (mut db, map, mut view) = match init().and_then(|(mut db, map)| {
+                let view = Arc::new(db.project(map)?);
+                Ok((db, map, view))
+            }) {
+                Ok(started) => started,
+                Err(e) => {
+                    let _ = ready.send(Err(e));
+                    return;
+                }
+            };
+            if ready.send(Ok((map, view.clone()))).is_err() {
+                return;
+            }
+            let mut due = Instant::now();
+            let mut warn = due;
+            loop {
+                let job = if let Some(period) = db.interval() {
+                    if Instant::now() >= due {
+                        let refreshed = db.changed().and_then(|changed| {
+                            if !changed {
+                                return Ok(());
+                            }
+                            view = Arc::new(db.project(map)?);
+                            publish_refresh(&output, &view);
+                            Ok(())
+                        });
+                        if let Err(e) = refreshed
+                            && Instant::now() >= warn
+                        {
+                            warn = Instant::now() + std::time::Duration::from_secs(5);
+                            publish(&output, None, Some(e));
+                        }
+                        due = Instant::now() + period;
+                    }
+                    match work.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                        Ok(job) => job,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    }
+                } else {
+                    let Ok(job) = work.recv() else {
+                        break;
+                    };
+                    job
+                };
                 if !lag.is_zero() {
                     thread::sleep(lag);
                 }
@@ -238,13 +409,26 @@ fn start(
                             db.replace_zones(map, &zones)?;
                             Arc::make_mut(&mut view).zones = zones;
                         }
+                        Work::Moderate(d) => {
+                            let refresh = matches!(
+                                d.action,
+                                Action::Ban { .. }
+                                    | Action::Unban { .. }
+                                    | Action::Mute { .. }
+                                    | Action::Edit { .. }
+                                    | Action::Tier { .. }
+                            );
+                            db.moderate(d)?;
+                            if refresh {
+                                view = Arc::new(db.project(map)?);
+                                publish_refresh(&output, &view);
+                            }
+                            return Ok(());
+                        }
                         Work::Invalidate(id, actor, reason) => {
                             db.invalidate(id, actor, &reason)?;
                             view = Arc::new(db.project(map)?);
-                            if let Ok(mut u) = output.lock() {
-                                u.refresh = true;
-                                u.next = Some(view.clone())
-                            }
+                            publish_refresh(&output, &view);
                             return Ok(());
                         }
                         Work::Ghost(id) => {
@@ -259,7 +443,11 @@ fn start(
                                 match db.project(map) {
                                     Ok(data) => {
                                         view = Arc::new(data);
-                                        publish(&output, Some(view.clone()), None);
+                                        if db.interval().is_some() {
+                                            publish_refresh(&output, &view);
+                                        } else {
+                                            publish(&output, Some(view.clone()), None);
+                                        }
                                     }
                                     Err(e) => publish(&output, None, Some(e)),
                                 }
@@ -276,6 +464,8 @@ fn start(
                 }
             }
         })?;
+    let (map, data) = boot.recv().context("storage failed to initialize")??;
+    let mut live = live(map, data);
     let queue = Arc::new(Queue {
         tx: Some(tx),
         thread: Some(thread),
@@ -285,6 +475,10 @@ fn start(
         rx,
     });
     live.worker = Some(Client {
+        buffers: [
+            Pool::new(32, 256 * 1024),
+            Pool::new(2, 8 * 1024 * 1024 + 12),
+        ],
         queue,
         updates,
         backend,

@@ -499,3 +499,305 @@ fn standalone_and_fallback_cooked_arena() -> Result<()> {
     assert_eq!(recovered.reads.bytes, raw.reads.bytes);
     Ok(())
 }
+
+#[test]
+fn signed_roles_invalidation_zone_and_thirty_second_report() -> Result<()> {
+    use carve_db::{AccountId, Blob, BlobStore, Kind, Run, Sqlite, Storage};
+    use carve_server::Server;
+    use carve_sim::Physics;
+    use std::{
+        path::Path,
+        time::{Duration, Instant, SystemTime},
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
+    std::fs::create_dir_all(&root)?;
+    let path = root.join(format!(
+        "admin-{}-{}.db",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let make = || -> Result<Server> {
+        Server::new(
+            common::arena()?,
+            Physics::BHOP,
+            Box::new(Sqlite::open(&path)?),
+        )
+    };
+    let mut db = Sqlite::open(&path)?;
+    common::add_course(&mut db)?;
+    let names = [
+        "owner", "admin", "mod", "mapper", "runner", "expired", "other",
+    ];
+    for (i, name) in names.iter().enumerate() {
+        db.account(AccountId(i as i64 + 1), "issuer", name)?;
+    }
+    drop(db);
+    let sql = rusqlite::Connection::open(&path)?;
+    sql.execute_batch("INSERT INTO roles VALUES(2,'Admin',NULL),(3,'Moderator',NULL),(4,'ZoneMapper',NULL),(6,'Owner',1);
+        INSERT INTO bans(account_id,expires,reason) VALUES(5,1,'expired');
+        INSERT INTO mutes VALUES(5,1,'expired');")?;
+    let board = {
+        let mut s = make()?;
+        let i = s.join_as(AccountId(5), "issuer", "runner", false)?;
+        s.session(i).context("runner")?.runner.board()
+    };
+    let mut db = Sqlite::open(&path)?;
+    let mut add = |id, ticks| -> Result<_> {
+        let run = Run {
+            board,
+            player: AccountId(id),
+            rate: TickRate::Hundred,
+            ticks,
+            elapsed_ns: u64::from(ticks) * 10_000_000,
+            strafes: 1,
+            jumps: 1,
+            sync: 9900,
+            finish_speed: None,
+        };
+        db.submit(run, &[], None)?.saved.context("new PB")
+    };
+    let legit = add(5, 130)?;
+    let world = add(7, 120)?;
+    let fast = add(5, 100)?;
+    drop(db);
+    let mut s = make()?;
+    s.set_owners(&[1])?;
+    for (i, name) in names.iter().enumerate() {
+        assert_eq!(
+            s.join_as(AccountId(i as i64 + 1), "issuer", name, false)?,
+            i
+        );
+    }
+    let [owner, admin, moderator, mapper, runner, expired, other] = [0, 1, 2, 3, 4, 5, 6];
+    s.command(runner, "say allowed")?;
+    for i in [moderator, mapper, runner, expired] {
+        assert!(s.command(i, "say !DELWR unauthorized").is_err());
+        assert!(
+            s.command(i, &format!("sm_invalidate {} unauthorized", fast.0))
+                .is_err()
+        );
+    }
+    for i in [moderator, runner, expired] {
+        assert!(s.command(i, "!zone nobhop 1").is_err());
+        assert!(s.command(i, "!settier 2").is_err());
+    }
+    assert!(s.command(admin, "!kick owner").is_err());
+    assert!(s.command(moderator, "!ban other perm no").is_err());
+    assert!(s.command(moderator, "!mute runner 1dX invalid").is_err());
+    assert!(s.command(mapper, "!ban runner 60 no").is_err());
+    assert!(s.command(owner, "!settier 9").is_err());
+    let wait = |s: &mut Server, ready: &mut dyn FnMut(&mut Server) -> Result<bool>| -> Result<()> {
+        let now = Instant::now();
+        loop {
+            s.tick(&[None; PLAYERS]);
+            if ready(s)? {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                now.elapsed() < Duration::from_secs(3),
+                "publication timeout"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    s.command(admin, "!delwr invalid time")?;
+    wait(&mut s, &mut |s| {
+        Ok(s.session(runner).context("player")?.runner.wr_ns == Some(1_200_000_000))
+    })?;
+    let r = s.host.storage().rank(board, AccountId(5))?;
+    assert_eq!(r.personal.map(|(rank, pb)| (rank, pb.id)), Some((2, legit)));
+    s.command(owner, &format!("!invalidate {} second review", world.0))?;
+    wait(&mut s, &mut |s| {
+        Ok(s.session(runner).context("player")?.runner.wr_ns == Some(1_300_000_000))
+    })?;
+    assert_eq!(
+        s.host
+            .storage()
+            .rank(board, AccountId(5))?
+            .personal
+            .map(|p| p.0),
+        Some(1)
+    );
+    s.command(mapper, "!settier 4")?;
+    wait(&mut s, &mut |s| {
+        Ok(s.host
+            .storage()
+            .tier(board.map)?
+            .is_some_and(|t| t.tier == Some(4) && t.provenance == "account 4"))
+    })?;
+    let mut batch = [None; PLAYERS];
+    for tick in 1..=3210 {
+        let view_epoch = s.session(runner).context("player")?.runner.view_epoch;
+        batch[runner] = Some(TickInput {
+            tick,
+            input: Input {
+                view_epoch,
+                cmd: UserCmd::default(),
+            },
+            line: None,
+            missing: false,
+        });
+        assert_eq!(s.tick(&batch).errors, 0);
+    }
+    s.command(other, "!report runner inspect movement")?;
+    s.command(moderator, "!mute runner 10m spam")?;
+    wait(&mut s, &mut |s| {
+        Ok(s.command(runner, "say disallowed").is_err())
+    })?;
+    s.command(runner, "!pr")?;
+    let digest = sql.query_row(
+        "SELECT cin_sha256 FROM reports WHERE reporter=7 AND account_id=5",
+        [],
+        |row| row.get(0),
+    )?;
+    let store = carve_db::FileBlobStore::for_db(&path);
+    let packed = store
+        .get(Blob {
+            kind: Kind::Inputs,
+            sha256: digest,
+        })?
+        .context("missing evidence")?;
+    let raw = carve_db::blob::unpack_inputs(&packed)?;
+    assert_eq!(&raw[..4], b"EVD1");
+    assert_eq!(u32::from_le_bytes(raw[8..12].try_into()?), 3000);
+    println!(
+        "100 Hz, 3000 visible applied commands, {} bytes stored",
+        packed.len()
+    );
+    s.command(mapper, "!zone autobhop 1")?;
+    s.command(moderator, "!kick expired testing")?;
+    assert!(s.session(expired).is_none());
+    // A failed operation may share a publication with a committed ban.
+    s.command(owner, "!invalidate 999999 unknown")?;
+    s.command(admin, "!ban runner 60s conduct")?;
+    wait(&mut s, &mut |s| Ok(s.session(runner).is_none()))?;
+    assert!(s.join_as(AccountId(5), "issuer", "newname", false).is_err());
+    s.command(owner, "!unban #5 cleared")?;
+    wait(&mut s, &mut |s| {
+        Ok(s.join_as(AccountId(5), "issuer", "newname", false).is_ok())
+    })?;
+    drop(s);
+    assert_eq!(
+        sql.query_row("SELECT count(*) FROM audit_log", [], |r| r.get::<_, i64>(0))?,
+        9
+    );
+    assert!(sql.execute("UPDATE audit_log SET detail='no'", []).is_err());
+    assert!(sql.execute("DELETE FROM audit_log", []).is_err());
+    let mut db = Sqlite::open(&path)?;
+    assert!(
+        db.zones(board.map)?
+            .iter()
+            .any(|z| z.kind == carve_db::ZoneKind::AutoBhop)
+    );
+    assert_eq!(db.gc(false)?.0, 0);
+    Ok(())
+}
+
+#[test]
+fn log_only_flags_persist_one_bounded_slice_without_foreground_allocations() -> Result<()> {
+    use carve_db::{AccountId, Blob, BlobStore, Kind, Sqlite, Storage};
+    use carve_server::Server;
+    use carve_sim::Physics;
+    use std::{path::Path, time::SystemTime};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
+    std::fs::create_dir_all(&root)?;
+    for rate in TickRate::ALL {
+        let path = root.join(format!(
+            "signals-{}-{}.db",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let mut db = Sqlite::open(&path)?;
+        let account = AccountId(101);
+        db.account(account, "test", "runner")?;
+        let mut s = Server::new(
+            common::arena()?,
+            Physics {
+                rate,
+                ..Physics::BHOP
+            },
+            Box::new(db),
+        )?;
+        let id = s.join_as(account, "test", "runner", false)?;
+        let epoch = s.session(id).context("runner")?.runner.view_epoch;
+        let mut batch = [None; PLAYERS];
+        let time = rate.ticks(31.);
+        let stats = allocation_counter::measure(|| {
+            for tick in 1..=time + 60 {
+                let frame = tick.saturating_sub(time);
+                let cmd = UserCmd {
+                    yaw: if frame >= 52 { 160. } else { 0. },
+                    buttons: if (1..=31).contains(&frame) && frame % 3 == 1 {
+                        buttons::JUMP
+                    } else {
+                        0
+                    },
+                    side: if (3..=17).contains(&frame) {
+                        if frame % 2 == 0 { 400. } else { -400. }
+                    } else {
+                        0.
+                    },
+                    ..Default::default()
+                };
+                batch[id] = Some(TickInput {
+                    tick,
+                    input: Input {
+                        view_epoch: epoch,
+                        cmd,
+                    },
+                    line: None,
+                    missing: false,
+                });
+                let step = s.tick(&batch);
+                assert_eq!((step.players, step.errors), (1, 0));
+            }
+        });
+        let counts = s
+            .session(id)
+            .context("runner removed")?
+            .runner
+            .signals()
+            .context("monitor")?;
+        println!(
+            "synthetic {} Hz {counts} foreground allocations {}",
+            rate.label(),
+            stats.count_total
+        );
+        assert_eq!(counts.flags, [1, 1, 1]);
+        assert_eq!(counts.dropped, 0);
+        assert_eq!(stats.count_total, 0);
+        assert_eq!(s.online(), 1);
+        drop(s);
+        let sql = rusqlite::Connection::open(&path)?;
+        assert_eq!(
+            sql.query_row("SELECT count(*) FROM bans", [], |row| row.get::<_, i64>(0))?,
+            0
+        );
+        let mut query = sql.prepare(
+            "SELECT kind,cin_sha256 FROM anticheat_flags WHERE account_id=101 ORDER BY tick",
+        )?;
+        let mut rows = query.query([])?;
+        let store = carve_db::FileBlobStore::for_db(&path);
+        for kind in ["zero_tick_reversal", "jump_cadence", "yaw_snap"] {
+            let row = rows.next()?.context("missing flag")?;
+            assert_eq!(row.get::<_, String>(0)?, kind);
+            let blob = Blob {
+                kind: Kind::Inputs,
+                sha256: row.get(1)?,
+            };
+            let bytes = store.get(blob)?.context("missing signal evidence")?;
+            let slice = carve_db::blob::unpack_inputs(&bytes)?;
+            assert_eq!(&slice[..4], b"EVD1");
+            assert_eq!(
+                u128::from(u32::from_le_bytes(slice[8..12].try_into()?)),
+                30_000_000_000 / rate.interval().as_nanos()
+            );
+        }
+        assert!(rows.next()?.is_none());
+    }
+    Ok(())
+}

@@ -333,6 +333,15 @@ impl Dedicated {
                 Some(c) => (carve_db::AccountId(c.account_id), c.provider.as_str()),
                 None => (carve_db::AccountId::guest(invite.token), "guest"),
             };
+            // Refresh even on a previously idle server. No slot or
+            // artifact catalog is reserved before account and IP checks.
+            let storage = self.server.poll_storage();
+            self.disconnect_removed();
+            if let Err(e) = storage {
+                eprintln!("Storage update failed during admission  {e:#}");
+                anyhow::bail!("storage update failed, retry");
+            }
+            self.server.check_admission(id, Some(addr.ip()))?;
             if packet.kind == PacketKind::Catalog {
                 let course = self
                     .server
@@ -370,6 +379,7 @@ impl Dedicated {
         match result {
             Ok(None) => self.pending.push(invite),
             Ok(Some(id)) => {
+                self.server.session_mut(id)?.address = Some(invite.addr.ip());
                 self.peers[id] = Some(Box::new(Peer {
                     invite,
                     last: now,
@@ -417,6 +427,22 @@ impl Dedicated {
         })
     }
 
+    fn disconnect_removed(&mut self) {
+        for (i, p) in self.peers.iter_mut().enumerate() {
+            if self.server.session(i).is_none()
+                && let Some(mut peer) = p.take()
+                && let Some(packet) = encode::bye(peer.invite.token)
+            {
+                protected(
+                    &self.socket,
+                    &mut self.traffic,
+                    peer.invite.addr,
+                    &mut peer.invite.security,
+                    &packet,
+                );
+            }
+        }
+    }
     fn leave(&mut self, id: usize) {
         self.peers[id] = None;
         self.server.leave(id);
@@ -725,6 +751,7 @@ impl Dedicated {
             }
         }
         let stats = self.server.tick(&batch);
+        self.disconnect_removed();
         self.traffic.ticks += 1;
         self.traffic.gaps += u64::from(stats.gaps);
         self.traffic.plugin_errors += u64::from(stats.errors);

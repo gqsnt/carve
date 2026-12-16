@@ -174,15 +174,17 @@ impl Stream {
     /// The evidence range itself excludes the prefix and is exactly 30 s
     /// (or all commands since joining a shorter session).
     pub fn evidence(&self) -> Result<Vec<u8>> {
+        Ok(self.slice()?.to_vec())
+    }
+    pub(super) fn slice(&self) -> Result<carve_db::admin::EvidenceSlice<'_>> {
         let &(tick, offset) = self.recent.front().context("no commands yet")?;
         let visible = (self.tick + 1 - tick).min(self.window);
         let prefix = self.tick + 1 - tick - visible;
-        let mut out = Vec::with_capacity(self.bytes.len() - offset + 16);
-        out.extend_from_slice(b"EVD1");
-        out.extend_from_slice(&(prefix as u32).to_le_bytes());
-        out.extend_from_slice(&(visible as u32).to_le_bytes());
-        out.extend_from_slice(&self.bytes[offset..]);
-        Ok(out)
+        Ok(carve_db::admin::EvidenceSlice {
+            prefix: prefix as u32,
+            visible: visible as u32,
+            stream: &self.bytes[offset..],
+        })
     }
 
     pub(super) fn seal(
@@ -266,6 +268,7 @@ impl VerificationManifest {
     }
 }
 pub struct Verification {
+    pub signals: SignalCounts,
     pub run: Run,
     pub splits: Vec<Split>,
     pub manifest: VerificationManifest,
@@ -451,6 +454,7 @@ fn replay(map: &Map, paired: Option<&Map>, bytes: &[u8]) -> Result<Verification>
     let mut verifier = timer::Verifier::new(&course, &manifest, run, &p)?;
     let mut last = [0; 6];
     let mut checkpoints = 1;
+    let mut monitor = Monitor::default();
     for tick in 0..applied {
         if tick > 0 && tick.is_multiple_of(INTERVAL) {
             let (expected, expected_io) = r.anchor(map, false)?;
@@ -495,11 +499,13 @@ fn replay(map: &Map, paired: Option<&Map>, bytes: &[u8]) -> Result<Verification>
             input,
             result,
         };
+        monitor.record(tick + 1, physics, &p, &movement, false);
         verifier.observe(map, &p, &io, &movement, tick + 1 == applied, &splits)?;
     }
     ensure!(r.0.is_empty(), "trailing input bytes");
     ensure!(digest(&p, &io)? == finish_sha256, "finish state mismatch");
     Ok(Verification {
+        signals: monitor.counts,
         run,
         splits,
         manifest,

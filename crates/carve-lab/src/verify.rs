@@ -223,6 +223,19 @@ impl Playback<'_> {
         initial: &MapState,
         hold: u32,
     ) -> Option<(Player, MapState)> {
+        self.observe_inputs(start, end, initial, hold, None)
+    }
+    fn observe_inputs(
+        &self,
+        start: Sample,
+        end: u32,
+        initial: &MapState,
+        hold: u32,
+        mut monitor: Option<(&mut carve_plugins::Monitor, bool)>,
+    ) -> Option<(Player, MapState)> {
+        if end > start.ack {
+            self.command(end)?;
+        }
         let mut io = initial.clone();
         let mut p = self.observed(start, &io);
         let mut through = 0;
@@ -232,7 +245,21 @@ impl Playback<'_> {
                 cmd.pitch = p.pitch;
                 cmd.yaw = p.yaw;
             }
+            let before = p;
             let step = self.level.step(&self.cfg, &mut p, &mut io, cmd);
+            if let Some((m, cut)) = &mut monitor {
+                m.record(
+                    n,
+                    self.cfg,
+                    &p,
+                    &carve_plugins::Movement {
+                        before,
+                        input: cmd,
+                        result: step,
+                    },
+                    *cut,
+                );
+            }
             if step.reset_view {
                 through = n.saturating_add(hold);
             }
@@ -365,6 +392,7 @@ pub fn verify(d: &Demo, maps: &Path, mut details: Option<&mut dyn Write>) -> Res
         )?;
     }
     let mut counts = Counts::default();
+    let mut monitor = carve_plugins::Monitor::default();
     let mut one = Errors::default();
     let mut normal = Errors::default();
     let mut multi = Errors::default();
@@ -415,12 +443,13 @@ pub fn verify(d: &Demo, maps: &Path, mut details: Option<&mut dyn Write>) -> Res
             starts += 1;
         }
         let io = &seeds.back().context("missing hidden state")?.io;
-        let Some((p, mut next)) = game.replay(a, b.ack, io, 0) else {
+        let reset = b.discontinuity(a, cfg.rate.dt() * n as f32);
+        let Some((p, mut next)) = game.observe_inputs(a, b.ack, io, 0, Some((&mut monitor, reset)))
+        else {
             counts.missing_command += 1;
             seeds.clear();
             continue;
         };
-        let reset = b.discontinuity(a, cfg.rate.dt() * n as f32);
         counts.steps += n as usize;
         counts.discontinuities += usize::from(reset);
         // Re-anchor hidden contacts to each measured sweep *after* scoring
@@ -540,6 +569,11 @@ pub fn verify(d: &Demo, maps: &Path, mut details: Option<&mut dyn Write>) -> Res
         }
     }
     counts.no_endpoint = starts - closed.position.len();
+    ensure!(
+        monitor.counts.samples == counts.steps as u64,
+        "telemetry samples disagree with scored commands"
+    );
+    println!("demo telemetry {} {}", d.map, monitor.counts);
     println!("pairs {counts:?}, rollout_ticks={horizon}, units and units/s at p50 p95 p99 max");
     one.display("open-one-all", None);
     let pass_one = normal.display("open-one-continuous", Some((0.125, 2.)));

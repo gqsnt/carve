@@ -612,3 +612,39 @@ fn signed_menu_channel_pages_both_boards_and_rejects_stale_input() -> Result<()>
     assert_eq!(d.traffic().plugin_errors, 0);
     Ok(())
 }
+
+#[test]
+fn network_bans_cover_other_accounts_before_slot_reservation() -> Result<()> {
+    use carve_db::AccountId;
+    use carve_net::auth::{self, Issuer};
+    let mut s = common::server()?;
+    let issuer = Issuer::generate()?;
+    s.auth.issuer = issuer.public_key();
+    s.set_owners(&[1])?;
+    let ticket = issuer.mint(2, "issuer", "visitor", "dev", "carve", auth::now() + 60)?;
+    let mut d = Dedicated::bind(s, "127.0.0.1:0".parse()?)?;
+    let owner = d.server.join_as(AccountId(1), "issuer", "owner", false)?;
+    for scope in ["cidr=127.0.0.0/24", "ip"] {
+        let mut peer = connect_as(&mut d, "visitor", false, Some(&ticket))?;
+        assert_eq!(d.server.online(), 2);
+        assert!(
+            d.server
+                .command(owner, "!ban visitor 1h cidr=10.10.0.0/16 unrelated")
+                .is_err()
+        );
+        d.server
+            .command(owner, &format!("!ban visitor 1h {scope} conduct"))?;
+        d.tick(Instant::now());
+        assert!(peer.poll(&d.server.arena.map).is_err());
+        let before = d.traffic().joined;
+        assert!(
+            matches!(connect(&mut d,"another",false),Err(e) if e.to_string().contains("banned"))
+        );
+        assert!(connect_as(&mut d, "visitor", false, Some(&ticket)).is_err());
+        assert_eq!(d.traffic().joined, before);
+        assert_eq!(d.server.online(), 1);
+        d.server.command(owner, "!unban 2 reviewed")?;
+        d.tick(Instant::now());
+    }
+    Ok(())
+}

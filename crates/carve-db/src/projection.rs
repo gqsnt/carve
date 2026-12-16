@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 #[derive(Default, Clone)]
 pub struct Projection {
+    pub(crate) access: Access,
     pub(crate) identities: BTreeMap<AccountId, (String, String)>,
     pub(crate) catalog: Vec<(String, Option<MapId>)>,
     pub(crate) completed: BTreeSet<(AccountId, u8, MapId)>,
@@ -74,6 +75,50 @@ impl BatchWriter for Live {
     }
 }
 impl Storage for Live {
+    fn flag(
+        &mut self,
+        actor: AccountId,
+        kind: &'static str,
+        tick: u32,
+        data: admin::EvidenceSlice<'_>,
+    ) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|w| w.flag(actor, kind, tick, data))
+    }
+    fn access(&self) -> Option<&Access> {
+        Some(&self.data.access)
+    }
+    fn moderate(&mut self, d: Decision) -> Result<()> {
+        d.validate()?;
+        if let Action::Edit { map, .. } | Action::Tier { map, .. } = &d.action {
+            self.verify_map(*map)?;
+        }
+        if let Some(w) = &self.worker {
+            let zones = if let Action::Edit { zones, .. } = &d.action {
+                Some(zones.clone())
+            } else {
+                None
+            };
+            w.send(worker::Work::Moderate(d))?;
+            if let Some(zones) = zones {
+                self.zone_edit = Some(zones);
+            }
+        } else {
+            let view = Arc::make_mut(&mut self.data);
+            view.access.apply(&d.action);
+            match d.action {
+                Action::Tier { tier, .. } => view.tier = Some(tier),
+                Action::Edit { zones, .. } => view.zones = zones,
+                Action::Report { .. } | Action::Flag { .. } => {
+                    bail!("evidence requires persistent storage")
+                }
+                _ => {}
+            }
+            self.dirty = true;
+        }
+        Ok(())
+    }
     fn live(&self) -> bool {
         true
     }

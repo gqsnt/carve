@@ -29,12 +29,15 @@ pub struct ServerConfig {
     pub tickrate: Option<f64>,
     pub plugins: Vec<String>,
     pub database: PathBuf,
+    pub postgres_env: Option<String>,
+    pub blob_dir: Option<PathBuf>,
     pub props_dir: Option<PathBuf>,
     pub cooked_dir: Option<PathBuf>,
     pub cache: PathBuf,
     pub cache_enabled: bool,
     pub physics: Rules,
     pub auth: carve_net::auth::Policy,
+    pub owners: Vec<i64>,
     pub fastdl: Vec<Asset>,
 }
 
@@ -48,16 +51,26 @@ impl Default for ServerConfig {
             mapcycle: vec![],
             mode: "auto".into(),
             tickrate: None,
-            plugins: ["practice", "zones", "replays", "mapvote"]
-                .map(str::to_owned)
-                .into(),
+            plugins: [
+                "practice",
+                "zones",
+                "replays",
+                "mapvote",
+                "admin",
+                "anticheat",
+            ]
+            .map(str::to_owned)
+            .into(),
             database: "carve-server.sqlite".into(),
+            postgres_env: None,
+            blob_dir: None,
             props_dir: None,
             cooked_dir: None,
             cache: "carve-cache".into(),
             cache_enabled: true,
             physics: Rules::default(),
             auth: Default::default(),
+            owners: vec![],
             fastdl: vec![],
         }
     }
@@ -102,6 +115,7 @@ impl ServerConfig {
             &mut config.cache,
         ]
         .into_iter()
+        .chain(config.blob_dir.iter_mut())
         .chain(config.props_dir.iter_mut())
         .chain(config.cooked_dir.iter_mut())
         {
@@ -113,6 +127,18 @@ impl ServerConfig {
 
     fn validate(&mut self) -> Result<Features> {
         self.auth.validate()?;
+        ensure!(
+            self.postgres_env.is_some() == self.blob_dir.is_some(),
+            "configure postgres_env and blob_dir together"
+        );
+        if let Some(key) = &self.postgres_env {
+            ensure!(
+                !key.is_empty()
+                    && key.len() <= 96
+                    && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                "invalid PostgreSQL variable name"
+            );
+        }
         let mut files = HashSet::new();
         for f in &self.fastdl {
             f.download()?;
@@ -141,7 +167,21 @@ impl ServerConfig {
             );
         }
         self.physics.resolve("test")?;
-        Features::from_names(self.plugins.iter().map(String::as_str))
+        ensure!(
+            self.owners.len() <= 256 && self.owners.iter().all(|i| *i > 0),
+            "invalid owner accounts"
+        );
+        let mut seen = HashSet::new();
+        ensure!(
+            self.plugins.iter().all(|s| seen.insert(s)),
+            "duplicate plugin"
+        );
+        Features::from_names(
+            self.plugins
+                .iter()
+                .map(String::as_str)
+                .filter(|s| !matches!(*s, "admin" | "anticheat")),
+        )
     }
 
     /// The CLI may pick a starting level outside the voting cycle. All names
@@ -239,10 +279,27 @@ impl Rotation {
             features: self.features,
             rotation: self.cycle.clone(),
         };
-        let mut db = Sqlite::open(&c.database)?;
-        db.catalog(&self.cycle)?;
-        let mut server = Server::configured(arena, physics, Box::new(db), setup)?;
+        let db: Box<dyn Storage> = if let (Some(key), Some(dir)) = (&c.postgres_env, &c.blob_dir) {
+            let dsn = std::env::var(key)
+                .with_context(|| format!("missing PostgreSQL environment variable {key}"))?;
+            carve_db::serve_postgres(
+                &dsn,
+                carve_db::FileBlobStore::new(dir),
+                name,
+                arena.identity.directory,
+                &self.cycle,
+            )?
+        } else {
+            let mut db = Sqlite::open(&c.database)?;
+            db.catalog(&self.cycle)?;
+            Box::new(db)
+        };
+        println!("storage {}", db.backend());
+        let mut server = Server::configured(arena, physics, db, setup)?;
         server.auth = c.auth.clone();
+        server.set_anticheat(c.plugins.iter().any(|s| s == "anticheat"));
+        server.set_owners(&c.owners)?;
+        server.admin.enabled = c.plugins.iter().any(|s| s == "admin");
         server.downloads = c
             .fastdl
             .iter()

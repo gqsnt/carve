@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+postgres = {workspace=true, optional=true}
 zstd.workspace = true
 sha2.workspace = true
 anyhow.workspace = true
@@ -16,4 +17,5 @@ carve-sim.workspace = true
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache", "limits"] }
 
 [features]
+postgres = ["dep:postgres"]
 test-support = []

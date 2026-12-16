@@ -891,7 +891,7 @@ impl Plugin for Timing {
             return Ok(());
         }
         ensure!(!r.watching(), "Leave replay with !spec or !r");
-        ensure!(r.editor, "only local course editors can place zones");
+        ensure!(r.editor, "only authorized course editors can place zones");
         let mut words = cmd.args.split_ascii_whitespace();
         let kind = courses::zone_kind(words.next().context("missing zone kind")?)?;
         let (number, branch) =
@@ -949,7 +949,7 @@ impl Plugin for Timing {
         let mut zones = s.courses().zones();
         zones.retain(|v| v.volume() != z.volume());
         zones.push(z);
-        s.change_zones(zones)?;
+        s.change_zones(r.id, cmd.args.trim(), zones)?;
         // Let the editor move directly to the next mark. Their run is
         // invalid until an explicit restart, even if they are in a start.
         r.layout = s.shared.epoch;

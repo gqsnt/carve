@@ -7,6 +7,7 @@ use carve_extensions::{Ssj, StrafeTrainer};
 #[derive(Default)]
 pub(super) struct Runtime {
     ssj: Ssj,
+    monitor: Option<Monitor>,
     trainer: StrafeTrainer,
     defs: Definitions,
     values: Values,
@@ -15,6 +16,9 @@ pub(super) struct Runtime {
 impl Runtime {
     pub fn reset(&mut self) {
         self.handle(ExtEvent::Reset);
+        if let Some(m) = &mut self.monitor {
+            m.detector.dispatch(ExtEvent::Reset, &mut |_| {});
+        }
     }
     fn handle(&mut self, event: ExtEvent) -> Option<Message> {
         let mut note = None;
@@ -103,6 +107,18 @@ impl Plugin for Presentation {
         if !r.watching() {
             let sample = observe(r.clock as u32, s.physics(), &r.player, m);
             r.present(ExtEvent::Telemetry(sample));
+            if let Some(m) = &mut r.ext.monitor {
+                for kind in m.signal(sample) {
+                    if s.db().backend() != "volatile"
+                        && !r
+                            .inputs
+                            .slice()
+                            .is_ok_and(|data| s.db().flag(r.id, kind, sample.tick, data))
+                    {
+                        m.counts.dropped = m.counts.dropped.saturating_add(1);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -133,5 +149,73 @@ pub fn observe(tick: u32, cfg: Physics, player: &Player, m: &Movement) -> ExtTel
         forward: m.input.forward,
         speed: m.before.speed(),
         after: player.speed(),
+    }
+}
+
+/// Only the trusted host maps the numeric ABI codes to durable labels.
+/// Neither the policy engine nor the command router receives a flag.
+#[derive(Default, Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SignalCounts {
+    pub samples: u64,
+    pub flags: [u32; 3],
+    pub dropped: u32,
+}
+impl std::fmt::Display for SignalCounts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "samples={} cadence={} reversals={} yaw_snap={} dropped={}",
+            self.samples, self.flags[0], self.flags[1], self.flags[2], self.dropped
+        )
+    }
+}
+#[derive(Default)]
+pub struct Monitor {
+    detector: carve_extensions::anticheat::Anticheat,
+    pub counts: SignalCounts,
+}
+impl Monitor {
+    fn signal(&mut self, t: ExtTelemetry) -> ArrayVec<&'static str, 3> {
+        use carve_extensions::anticheat::*;
+        let mut flags = ArrayVec::new();
+        self.counts.samples += 1;
+        if self.detector.capabilities() != TELEMETRY_FLAG {
+            return flags;
+        }
+        self.detector
+            .dispatch(ExtEvent::Telemetry(t), &mut |effect| {
+                let ExtEffect::FlagTelemetry { code, tick, .. } = effect else {
+                    return;
+                };
+                if tick != t.tick {
+                    return;
+                }
+                let (i, label) = match code {
+                    CADENCE => (0, "jump_cadence"),
+                    REVERSALS => (1, "zero_tick_reversal"),
+                    YAW_SNAP => (2, "yaw_snap"),
+                    _ => return,
+                };
+                self.counts.flags[i] = self.counts.flags[i].saturating_add(1);
+                let _ = flags.try_push(label);
+            });
+        flags
+    }
+    /// Offline measurements use the same event adapter and detector. Mark
+    /// externally observed transit events independently of simulation.
+    pub fn record(&mut self, tick: u32, cfg: Physics, player: &Player, m: &Movement, cut: bool) {
+        let mut t = observe(tick, cfg, player, m);
+        if cut {
+            t.flags |= TELEPORT;
+        }
+        self.signal(t);
+    }
+}
+impl Runner {
+    pub fn enable_telemetry(&mut self, enable: bool) {
+        self.ext.monitor = enable.then(Monitor::default);
+    }
+    pub fn signals(&self) -> Option<SignalCounts> {
+        self.ext.monitor.as_ref().map(|m| m.counts)
     }
 }

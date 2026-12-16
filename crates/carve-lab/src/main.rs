@@ -91,6 +91,7 @@ fn main() -> Result<()> {
                 "capture differs from database record"
             );
         }
+        println!("input telemetry {}", v.signals);
         println!(
             "verified {:?} {} {:?} commands={} ticks={} ns={} finish_speed_centi={:?} splits={} checkpoints={} bytes={}",
             v.manifest.physics.arithmetic,

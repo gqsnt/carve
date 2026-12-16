@@ -244,7 +244,58 @@ fn insert(
     Ok(outcome)
 }
 
+fn write_zones(tx: &Connection, map: MapId, zones: &[Zone]) -> Result<()> {
+    tx.execute("DELETE FROM zones WHERE map=?", [map.0])?;
+    {
+        let mut add =
+            tx.prepare("INSERT INTO zones VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?;
+        let mut metadata = tx.prepare("INSERT INTO zone_meta VALUES (?,?,?,?,?,?,?,?)")?;
+        for &z in zones {
+            z.validate()?;
+            let (a, b) = (z.bounds.min, z.bounds.max);
+            let p = z.spawn;
+            add.execute(params![
+                map.0,
+                z.track,
+                z.kind as u8,
+                z.number,
+                a.x,
+                a.y,
+                a.z,
+                b.x,
+                b.y,
+                b.z,
+                p.map(|p| p.position.x),
+                p.map(|p| p.position.y),
+                p.map(|p| p.position.z),
+                p.map(|p| p.pitch),
+                p.map(|p| p.yaw),
+                z.speed_limit,
+                z.branch,
+                z.brush
+            ])?;
+            if z.meta != Default::default() {
+                metadata.execute(params![
+                    map.0,
+                    z.track,
+                    z.kind as u8,
+                    z.number,
+                    z.branch,
+                    z.meta.source_id,
+                    z.meta.target.as_str(),
+                    z.meta.phys_clamp
+                ])?;
+            }
+        }
+    }
+    Ok(())
+}
+mod admin_sql;
+
 impl Storage for Sqlite {
+    fn moderate(&mut self, d: Decision) -> Result<()> {
+        admin_sql::apply(self, d)
+    }
     fn account(&mut self, id: AccountId, provider: &str, name: &str) -> Result<()> {
         validate_account(id, provider, name)?;
         let tx = self
@@ -427,49 +478,7 @@ impl Storage for Sqlite {
     fn replace_zones(&mut self, map: MapId, zones: &[Zone]) -> Result<()> {
         ensure!(zones.len() <= MAX_ZONES, "too many zones");
         let tx = self.db.transaction()?;
-        tx.execute("DELETE FROM zones WHERE map=?", [map.0])?;
-        {
-            let mut add =
-                tx.prepare("INSERT INTO zones VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?;
-            let mut metadata = tx.prepare("INSERT INTO zone_meta VALUES (?,?,?,?,?,?,?,?)")?;
-            for &z in zones {
-                z.validate()?;
-                let (a, b) = (z.bounds.min, z.bounds.max);
-                let p = z.spawn;
-                add.execute(params![
-                    map.0,
-                    z.track,
-                    z.kind as u8,
-                    z.number,
-                    a.x,
-                    a.y,
-                    a.z,
-                    b.x,
-                    b.y,
-                    b.z,
-                    p.map(|p| p.position.x),
-                    p.map(|p| p.position.y),
-                    p.map(|p| p.position.z),
-                    p.map(|p| p.pitch),
-                    p.map(|p| p.yaw),
-                    z.speed_limit,
-                    z.branch,
-                    z.brush
-                ])?;
-                if z.meta != Default::default() {
-                    metadata.execute(params![
-                        map.0,
-                        z.track,
-                        z.kind as u8,
-                        z.number,
-                        z.branch,
-                        z.meta.source_id,
-                        z.meta.target.as_str(),
-                        z.meta.phys_clamp
-                    ])?;
-                }
-            }
-        }
+        write_zones(&tx, map, zones)?;
         tx.commit()?;
         Ok(())
     }
@@ -484,6 +493,7 @@ impl Storage for Sqlite {
     fn project(&mut self, map: MapId) -> Result<Projection> {
         let tx = self.db.unchecked_transaction()?;
         let mut p = Projection {
+            access: admin_sql::read(&tx)?,
             tier: self.tier(map)?,
             zones: self.zones(map)?,
             ..Default::default()

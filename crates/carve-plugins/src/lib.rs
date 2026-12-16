@@ -6,7 +6,7 @@ mod extensions;
 pub mod ghost;
 mod mapvote;
 mod modes;
-pub use extensions::observe;
+pub use extensions::{Monitor, SignalCounts, observe};
 mod practice;
 mod setup;
 pub use setup::{Announcement, Features, Setup};
@@ -200,7 +200,12 @@ impl Services<'_> {
         self.shared.map_id
     }
 
-    pub fn change_zones(&mut self, zones: Vec<carve_db::Zone>) -> Result<()> {
+    fn change_zones(
+        &mut self,
+        actor: PlayerId,
+        reason: &str,
+        zones: Vec<carve_db::Zone>,
+    ) -> Result<()> {
         let courses = Courses::compile(
             self.map,
             self.shared.cfg,
@@ -208,7 +213,14 @@ impl Services<'_> {
             courses::Source::Saved,
             zones.clone(),
         )?;
-        self.shared.db.replace_zones(self.shared.map_id, &zones)?;
+        self.shared.db.moderate(carve_db::Decision {
+            actor,
+            reason: reason.to_owned(),
+            action: carve_db::Action::Edit {
+                map: self.shared.map_id,
+                zones,
+            },
+        })?;
         self.shared.courses = courses;
         self.shared.epoch = self.shared.epoch.wrapping_add(1);
         Ok(())
@@ -270,7 +282,8 @@ pub struct Runner {
     pub io: MapState,
     pub notice: Notice,
     previous_notices: VecDeque<Notice>,
-    pub editor: bool,
+    editor: bool,
+    administrator: bool,
     pub hidden: bool,
     ext: extensions::Runtime,
     lines: records::Lines,
@@ -291,6 +304,10 @@ pub struct Runner {
 }
 
 impl Runner {
+    pub fn set_authority(&mut self, grants: carve_db::admin::Grants) {
+        self.editor = grants.edit;
+        self.administrator = grants.admin;
+    }
     pub fn track(&self) -> u16 {
         self.track
     }
@@ -629,6 +646,7 @@ impl Host {
             id,
             name: name.into(),
             editor,
+            administrator: editor,
             hidden: false,
             ext: Default::default(),
             lines: Default::default(),
@@ -675,6 +693,27 @@ impl Host {
         for plugin in &mut self.plugins {
             plugin.on_leave(&mut services, r);
         }
+    }
+    pub fn refresh_courses(&mut self, map: &Map, directory: u32) -> Result<()> {
+        let s = &mut self.shared;
+        if !s.setup.features.zones {
+            return Ok(());
+        }
+        let saved = s.db.zones(s.map_id)?;
+        if saved.is_empty() && s.courses.source != courses::Source::Saved {
+            return Ok(());
+        }
+        let courses = Courses::discover(map, s.cfg, &s.name, directory, s.supplement, saved)?;
+        if !courses.tracks.iter().map(|t| t.digest()).eq(s
+            .courses
+            .tracks
+            .iter()
+            .map(|t| t.digest()))
+        {
+            s.courses = courses;
+            s.epoch = s.epoch.wrapping_add(1);
+        }
+        Ok(())
     }
     pub fn refresh_ranks(&mut self, map: &Map, r: &mut Runner) -> Result<()> {
         let mut services = Services {
@@ -727,7 +766,7 @@ impl Host {
             shared: &mut self.shared,
         };
         if matches!(name, "delwr" | "invalidate") {
-            ensure!(runner.editor, "administrator permission required");
+            ensure!(runner.administrator, "administrator permission required");
             let (id, reason) = if name == "delwr" {
                 let wr = services
                     .db()

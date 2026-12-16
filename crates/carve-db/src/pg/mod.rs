@@ -1,0 +1,293 @@
+//! One worker, two local connections. LISTEN is a wakeup, never the source
+//! of truth. A repeatable-read projection includes the durable commit cursor.
+use super::*;
+use anyhow::{Context, bail};
+use postgres::{Client, Config, NoTls, Transaction, fallible_iterator::FallibleIterator};
+use std::time::{Duration, Instant};
+use worker::Backend;
+mod projection;
+mod records;
+
+pub(super) struct Store {
+    sql: Client,
+    config: Config,
+    listener: Option<Client>,
+    blobs: FileBlobStore,
+    catalog: Vec<String>,
+    cursor: i64,
+    reconcile: Instant,
+    retry: Instant,
+}
+
+fn connect(config: &Config, kind: &str) -> Result<Client> {
+    let mut c = config.clone();
+    c.application_name(&format!("carve-{kind}-{}", std::process::id()))
+        .connect_timeout(Duration::from_secs(3));
+    let mut sql = c.connect(NoTls)?;
+    sql.batch_execute(
+        "SET search_path=carve,pg_catalog; SET statement_timeout='10s'; SET lock_timeout='5s'",
+    )?;
+    Ok(sql)
+}
+fn listen(config: &Config) -> Result<Client> {
+    let mut c = connect(config, "listen")?;
+    c.batch_execute("LISTEN carve_changed")?;
+    Ok(c)
+}
+fn transaction(sql: &mut Client) -> Result<Transaction<'_>> {
+    let mut tx = sql.transaction()?;
+    // Serialize writes before the PB/WR read. Sequence allocation alone
+    // cannot impose commit order when two servers finish concurrently.
+    tx.execute("SELECT changed()", &[])?;
+    Ok(tx)
+}
+fn hash(data: &[u8]) -> Result<Hash> {
+    data.try_into().context("corrupt SHA-256")
+}
+impl Store {
+    pub(super) fn open(
+        dsn: String,
+        blobs: FileBlobStore,
+        name: &str,
+        revision: u32,
+        mut catalog: Vec<String>,
+    ) -> Result<(Self, MapId)> {
+        ensure!(
+            valid_text(name, 256)
+                && catalog.len() <= 65536
+                && catalog.iter().all(|n| valid_text(n, 256)),
+            "bad map catalog"
+        );
+        let config: Config = dsn
+            .parse()
+            .context("invalid PostgreSQL connection configuration")?;
+        let mut sql = connect(&config, "storage")?;
+        {
+            let mut tx = sql.transaction()?;
+            tx.execute("SELECT pg_advisory_xact_lock(48355911303211)", &[])?;
+            tx.batch_execute("CREATE SCHEMA IF NOT EXISTS carve")?;
+            if !tx
+                .query_one("SELECT to_regclass('carve.meta') IS NOT NULL", &[])?
+                .try_get::<_, bool>(0)?
+            {
+                tx.batch_execute(include_str!("schema.sql"))?;
+            }
+            ensure!(
+                tx.query_one("SELECT schema_version FROM meta", &[])?
+                    .try_get::<_, i32>(0)?
+                    == 5,
+                "unsupported PostgreSQL schema"
+            );
+            tx.commit()?;
+        }
+        let mut tx = transaction(&mut sql)?;
+        let map=MapId(tx.query_one("INSERT INTO maps(name,revision) VALUES($1,$2) ON CONFLICT(name,revision) DO UPDATE SET name=excluded.name RETURNING id",&[&name,&i64::from(revision)])?.try_get(0)?);
+        tx.execute("INSERT INTO catalog(name,current_id) VALUES($1,$2) ON CONFLICT(name) DO UPDATE SET current_id=excluded.current_id",&[&name,&map.0])?;
+        tx.commit()?;
+        catalog.sort_unstable();
+        catalog.dedup();
+        let listener = Some(listen(&config)?);
+        Ok((
+            Self {
+                config,
+                sql,
+                listener,
+                blobs,
+                catalog,
+                cursor: 0,
+                reconcile: Instant::now(),
+                retry: Instant::now(),
+            },
+            map,
+        ))
+    }
+    fn notified(&mut self) -> Result<bool> {
+        let Some(c) = self.listener.as_mut() else {
+            return Ok(false);
+        };
+        let mut notifications = c.notifications();
+        // A ready-only iter() never parks the current-thread reactor to service the socket.
+        let mut iter = notifications.timeout_iter(Duration::from_micros(100));
+        let mut changed = false;
+        for _ in 0..256 {
+            let Some(note) = iter.next()? else { break };
+            changed |= note
+                .payload()
+                .parse::<i64>()
+                .map_or(true, |v| v > self.cursor);
+        }
+        Ok(changed)
+    }
+}
+fn write_zones(tx: &mut Transaction<'_>, map: MapId, zones: &[Zone]) -> Result<()> {
+    tx.execute("DELETE FROM zones WHERE map=$1", &[&map.0])?;
+    let add = tx.prepare("INSERT INTO zones VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")?;
+    for z in zones {
+        let mut coords = z.bounds.min.to_array().to_vec();
+        coords.extend(z.bounds.max.to_array());
+        if let Some(s) = z.spawn {
+            coords.extend(s.position.to_array());
+            coords.extend([s.pitch, s.yaw]);
+        }
+        tx.execute(
+            &add,
+            &[
+                &map.0,
+                &i32::from(z.track),
+                &(z.kind as i32),
+                &i32::from(z.number),
+                &i32::from(z.branch),
+                &i32::from(z.brush),
+                &coords,
+                &z.speed_limit,
+                &z.meta.phys_clamp,
+                &i64::from(z.meta.source_id),
+                &z.meta.target.as_str(),
+            ],
+        )?;
+    }
+    Ok(())
+}
+mod admin_sql;
+impl Backend for Store {
+    fn moderate(&mut self, d: Decision) -> Result<()> {
+        admin_sql::apply(self, d)
+    }
+    fn interval(&self) -> Option<Duration> {
+        Some(Duration::from_millis(25))
+    }
+    fn changed(&mut self) -> Result<bool> {
+        let now = Instant::now();
+        if self.sql.is_closed() {
+            if now < self.retry {
+                return Ok(false);
+            }
+            self.retry = now + Duration::from_secs(1);
+            self.sql = connect(&self.config, "storage")?;
+            self.reconcile = now;
+        }
+        let notified = self.notified();
+        if notified.is_err() || self.listener.as_ref().is_some_and(Client::is_closed) {
+            self.listener = None;
+            self.retry = now + Duration::from_millis(350);
+            eprintln!("PostgreSQL LISTEN disconnected at cursor {}", self.cursor);
+        }
+        let mut restored = false;
+        if self.listener.is_none() && now >= self.retry {
+            self.retry = now + Duration::from_secs(1);
+            if let Ok(c) = listen(&self.config) {
+                self.listener = Some(c);
+                restored = true;
+            }
+        }
+        if !notified.unwrap_or(false) && !restored && now < self.reconcile {
+            return Ok(false);
+        }
+        let current: i64 = self
+            .sql
+            .query_one("SELECT epoch FROM meta", &[])?
+            .try_get(0)?;
+        if restored {
+            eprintln!(
+                "PostgreSQL LISTEN restored, resync cursor {} -> {current}",
+                self.cursor
+            );
+        }
+        self.reconcile = now + Duration::from_secs(2);
+        Ok(current != self.cursor)
+    }
+    fn project(&mut self, map: MapId) -> Result<Projection> {
+        let mut tx = self
+            .sql
+            .build_transaction()
+            .isolation_level(postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()?;
+        let cursor = tx.query_one("SELECT epoch FROM meta", &[])?.try_get(0)?;
+        let view = projection::load(&mut tx, map, &self.catalog, &self.blobs)?;
+        tx.commit()?;
+        self.cursor = cursor;
+        Ok(view)
+    }
+    fn account(&mut self, id: AccountId, provider: &str, name: &str) -> Result<()> {
+        validate_account(id, provider, name)?;
+        let mut tx = transaction(&mut self.sql)?;
+        tx.execute("INSERT INTO players(id,display_name) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name",&[&id.0,&name])?;
+        tx.execute(
+            "INSERT INTO identities VALUES($1,$2,$3) ON CONFLICT(account_id) DO NOTHING",
+            &[&provider, &id.0.to_string(), &id.0],
+        )?;
+        ensure!(
+            tx.query_one(
+                "SELECT provider FROM identities WHERE account_id=$1",
+                &[&id.0]
+            )?
+            .try_get::<_, &str>(0)?
+                == provider,
+            "account already bound to another provider"
+        );
+        tx.commit()?;
+        Ok(())
+    }
+    fn set_tier(&mut self, map: MapId, tier: MapTier) -> Result<()> {
+        tier.validate()?;
+        let mut tx = transaction(&mut self.sql)?;
+        tx.execute("INSERT INTO map_tiers VALUES($1,$2,$3) ON CONFLICT(map) DO UPDATE SET tier=excluded.tier, provenance=excluded.provenance",&[&map.0,&tier.tier.map(i32::from),&tier.provenance])?;
+        tx.commit()?;
+        Ok(())
+    }
+    fn replace_zones(&mut self, map: MapId, zones: &[Zone]) -> Result<()> {
+        validate_zones(zones)?;
+        let mut tx = transaction(&mut self.sql)?;
+        write_zones(&mut tx, map, zones)?;
+        tx.commit()?;
+        Ok(())
+    }
+    fn commit(&mut self, batch: &[Submission]) -> Result<Vec<Outcome>> {
+        ensure!(!batch.is_empty(), "empty record batch");
+        let mut tx = transaction(&mut self.sql)?;
+        let mut answers = Vec::with_capacity(batch.len());
+        for attempt in batch {
+            answers.push(records::insert(&mut tx, &self.blobs, attempt)?);
+        }
+        tx.commit()?;
+        Ok(answers)
+    }
+    fn invalidate(&mut self, id: RecordId, actor: AccountId, reason: &str) -> Result<()> {
+        ensure!(valid_text(reason, 512), "provide a reason");
+        let mut tx = transaction(&mut self.sql)?;
+        ensure!(
+            tx.execute(
+                "UPDATE runs SET status='invalidated' WHERE id=$1 AND status='active'",
+                &[&id.0]
+            )? == 1,
+            "unknown or invalidated run"
+        );
+        if tx.execute("DELETE FROM personal_bests WHERE id=$1", &[&id.0])? == 1 {
+            tx.execute("INSERT INTO personal_bests(id)
+                SELECT r.id FROM runs r JOIN runs bad USING(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player)
+                WHERE bad.id=$1 AND r.status='active' ORDER BY r.elapsed_ns,r.id LIMIT 1",&[&id.0])?;
+        }
+        tx.execute(
+            "INSERT INTO audit_log(actor,action,detail) VALUES($1,'invalidate',$2)",
+            &[&actor.0, &format!("{} {reason}", id.0)],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+    fn replay(&mut self, id: RecordId) -> Result<Vec<u8>> {
+        let r = self
+            .sql
+            .query_opt("SELECT cgh_sha256 FROM records WHERE id=$1", &[&id.0])?
+            .context("missing replay")?;
+        let Some(data): Option<&[u8]> = r.try_get(0)? else {
+            bail!("missing replay")
+        };
+        self.blobs
+            .get(Blob {
+                kind: Kind::Ghost,
+                sha256: hash(data)?,
+            })?
+            .context("missing ghost blob")
+    }
+}
