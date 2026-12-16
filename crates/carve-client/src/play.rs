@@ -33,7 +33,7 @@ pub struct Play {
     committed: Option<Instant>,
 }
 
-pub(crate) fn load(o: &Options, level: &Level) -> Result<(Scene, Arc<Arena>, Assets)> {
+pub(crate) fn load(o: &Options, level: &mut Level) -> Result<(Scene, Arc<Arena>, Assets)> {
     let mut assets = Assets::default();
     let has_bsp = level
         .path
@@ -77,24 +77,47 @@ pub(crate) fn load(o: &Options, level: &Level) -> Result<(Scene, Arc<Arena>, Ass
     };
     // Two independent readers. Only collision data crosses from the
     // asset-capable side to the server. No worker survives level load.
+    let transferred = level.decoded.sim.take();
+    let prechecked = level.decoded.vis.take();
+    let counts = &mut level.decoded.reads;
+    let sim_count = &mut counts.sim;
+    let path = &level.path;
+    let cooked = &level.cooked;
+    let props = &level.props;
     let result = std::thread::scope(|scope| -> Result<_> {
         let worker = std::thread::Builder::new()
             .name("carve-map".into())
             .spawn_scoped(scope, move || {
-                if let Some(source) = &level.cooked {
-                    Arena::load_cooked(source, None, None, None)
+                if let Some(source) = cooked {
+                    let (data, m) = match transferred {
+                        Some(pair) => *pair,
+                        None => crate::cache::Reads::simulation(sim_count, source)?,
+                    };
+                    Arena::from_level(
+                        source,
+                        data,
+                        m.source,
+                        carve_bsp::ReadStats {
+                            bytes: m.stored as u64,
+                            gameplay_crc: m.source.gameplay,
+                            ..Default::default()
+                        },
+                    )
                 } else if let Some(hulls) = hulls {
-                    let mut file = Bsp::open(&level.path)?;
+                    let mut file = Bsp::open(path)?;
                     if let Some(dir) = &o.cache {
                         file.cache_gameplay(dir);
                     }
-                    Arena::compile(&level.path, file, hulls)
+                    Arena::compile(path, file, hulls)
                 } else {
-                    Arena::load(&level.path, level.props.as_deref(), o.cache.as_deref())
+                    Arena::load(path, props.as_deref(), o.cache.as_deref())
                 }
             })?;
         let (mut scene, manifest) = if let Some(path) = &level.visual {
-            let (scene, manifest) = carve_vis::scene::cooked::open(path)?;
+            let (scene, manifest) = match prechecked {
+                Some(pair) => *pair,
+                None => crate::cache::Reads::visual(&mut counts.vis, path)?,
+            };
             (scene, Some(manifest))
         } else {
             (
@@ -168,9 +191,9 @@ impl InitialScene {
         running: &impl Fn() -> bool,
     ) -> Result<Self> {
         let start = Instant::now();
-        let level = o.resolve_world(destination, running)?;
+        let mut level = o.resolve_world(destination, running)?;
         ensure!(running(), "Loading cancelled");
-        let (scene, arena, assets) = load(o, &level)?;
+        let (scene, arena, assets) = load(o, &mut level)?;
         Ok(Self {
             level,
             scene,

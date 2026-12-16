@@ -83,6 +83,7 @@ pub struct Level {
     pub visual: Option<PathBuf>,
     pub props: Option<PathBuf>,
     pub auto_props: bool,
+    pub(crate) decoded: crate::cache::Decoded,
 }
 
 #[derive(Clone, Debug)]
@@ -649,6 +650,7 @@ impl Options {
         } else {
             None
         };
+        let mut decoded = crate::cache::Decoded::default();
         let mut cooked = self.simulation.clone();
         let mut visual = self.visual.clone();
         let path = if let Some(path) = &self.path {
@@ -703,6 +705,7 @@ impl Options {
                 )?;
                 cooked = ready.cooked;
                 visual = ready.visual;
+                decoded = ready.data;
                 ready.path
             } else {
                 local.with_context(|| {
@@ -740,6 +743,7 @@ impl Options {
             info,
             props,
             auto_props,
+            decoded,
         })
     }
 }

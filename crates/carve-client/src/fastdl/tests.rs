@@ -202,7 +202,7 @@ quota_mib=1
                 "expected rotation {err:#}"
             );
             assert_eq!(used(&cache)?, 0);
-            let level = options.resolve_level(|| true)?;
+            let mut level = options.resolve_level(|| true)?;
             assert_eq!(fs::read(&level.path)?, raw);
             assert_eq!(
                 fs::read(level.cooked.as_ref().context("missing cooked")?)?,
@@ -210,7 +210,8 @@ quota_mib=1
             );
             let cached = options.resolve_level(|| true)?;
             assert_eq!(cached.path, level.path);
-            let (_, client, _) = play::load(&options, &level)?;
+            let (_, client, _) = play::load(&options, &mut level)?;
+            assert_eq!(level.decoded.reads.sim, 1);
             assert_eq!(arena.identity, client.identity);
             let remote = Remote::connect_as(
                 addr,
@@ -274,35 +275,13 @@ fn address_guard_limits_cancel_and_ownership() -> Result<()> {
         .validate()
         .is_err()
     );
-    let manifest = Manifest {
-        content: Default::default(),
-        course: [0; 32],
-        rules: [0; 32],
-        files: vec![file.clone()],
-    };
     let root = directory()?;
-    let info = ServerInfo {
-        name: "test".try_into()?,
-        map: "old".try_into()?,
-        identity: Default::default(),
-        physics: Physics::SURF,
-        mode: carve_sim::Mode::Surf,
-        players: 0,
-        capacity: 8,
-        practice: false,
-        zones: false,
-        replays: false,
-        mapvote: false,
-        ssj: false,
-        strafetrainer: false,
-        fastdl: true,
-    };
     let mut dl = FastDl {
         enabled: true,
         allow_loopback: true,
         quota_mib: 0,
     };
-    assert!(dl.stage(&root, info, &manifest, &file, &|| true).is_err());
+    assert!(dl.stage(&root, &file, &|| true).is_err());
     dl.quota_mib = 1;
     std::thread::scope(|scope| -> Result<()> {
         let worker=scope.spawn(||->Result<()>{
@@ -312,7 +291,7 @@ fn address_guard_limits_cancel_and_ownership() -> Result<()> {
             Ok(())
         });
         let err = dl
-            .stage(&root, info, &manifest, &file, &|| true)
+            .stage(&root, &file, &|| true)
             .err()
             .context("accepted redirect")?;
         assert!(err.to_string().contains("redirect"), "{err:#}");
@@ -401,6 +380,24 @@ fn visual_pair_with_no_bsp_checks_rights_before_activation() -> Result<()> {
         let ready = prefs.fetch(&cache, None, info, &manifest, || true, || Ok(info));
         if valid {
             let pair = ready?;
+            let unlicensed = cooked::cook(&bsp.level()?, source, cooked::Provenance::LocalCache)?;
+            let mut unsafe_source = manifest.clone();
+            unsafe_source.files[0] = spec(Format::CvmapSim, &unlicensed)?;
+            let denied = prefs
+                .fetch(&cache, None, info, &unsafe_source, || true, || Ok(info))
+                .err()
+                .context("accepted local simulation")?;
+            ensure!(denied.to_string().contains("provenance"), "{denied:#}");
+            let mut wrong = manifest.clone();
+            wrong.content.supplement_sha256[0] ^= 1;
+            assert!(
+                prefs
+                    .fetch(&cache, None, info, &wrong, || true, || Ok(info))
+                    .is_err()
+            );
+            let mut oversize = manifest.clone();
+            oversize.files[0].rights = "é".repeat(96) + "x";
+            assert!(oversize.encode().is_err());
             let options = Options::parse(vec![
                 "--no-config".into(),
                 "--no-game".into(),
@@ -410,7 +407,15 @@ fn visual_pair_with_no_bsp_checks_rights_before_activation() -> Result<()> {
             ])?
             .context("no opts")?;
             assert!(options.no_game && options.game.is_none());
-            let (visual, loaded, mount) = play::load(&options, &options.resolve_level(|| true)?)?;
+            let mut level = options.resolve_level(|| true)?;
+            level.decoded = pair.data;
+            let (visual, loaded, mount) = play::load(&options, &mut level)?;
+            assert_eq!((level.decoded.reads.sim, level.decoded.reads.vis), (1, 1));
+            assert!(level.decoded.sim.is_none() && level.decoded.vis.is_none());
+            println!(
+                "FastDL activation sim_decodes={} visual_decodes={}",
+                level.decoded.reads.sim, level.decoded.reads.vis
+            );
             assert_eq!(mount.stats.indexed, 0);
             assert_eq!(visual.vertices.len(), scene.vertices.len());
             assert_eq!(loaded.identity, arena.identity);

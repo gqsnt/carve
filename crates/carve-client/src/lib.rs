@@ -1,6 +1,7 @@
 //! Native window and offscreen client for the Carve time trial engine.
 #[cfg(feature = "audio")]
 mod audio;
+mod cache;
 pub mod chat;
 pub mod config;
 mod fastdl;

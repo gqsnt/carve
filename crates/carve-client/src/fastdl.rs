@@ -1,5 +1,6 @@
 //! Download staging belongs to the cancellable loading worker. A remote
 //! name is never a cache path. Cached artifacts are immutable by digest.
+use crate::cache::{Decoded, Reads};
 use anyhow::{Context, Result, ensure};
 use carve_net::{Download, Format, Manifest, ServerInfo};
 use sha2::{Digest, Sha256};
@@ -138,7 +139,13 @@ fn transfer(
     );
     Ok(())
 }
-fn check(path: &Path, info: ServerInfo, manifest: &Manifest, file: &Download) -> Result<()> {
+fn check(
+    data: &mut Decoded,
+    path: &Path,
+    info: ServerInfo,
+    manifest: &Manifest,
+    file: &Download,
+) -> Result<()> {
     match file.format {
         Format::Bsp => {
             let bsp = carve_bsp::Bsp::open(path)?;
@@ -148,8 +155,8 @@ fn check(path: &Path, info: ServerInfo, manifest: &Manifest, file: &Download) ->
             );
         }
         Format::CvmapVis => {
-            let (_, m) = carve_vis::scene::cooked::open(path)?;
-            let id = m.identity;
+            let (scene, m) = Reads::visual(&mut data.reads.vis, path)?;
+            let id = &m.identity;
             ensure!(
                 id.provenance.distributable(&file.rights),
                 "FastDL visual requires matching distributable provenance"
@@ -161,10 +168,11 @@ fn check(path: &Path, info: ServerInfo, manifest: &Manifest, file: &Download) ->
                     && id.source.supplement == info.identity.supplement,
                 "downloaded visual identity mismatch"
             );
+            data.vis = Some(Box::new((scene, m)));
         }
         Format::CvmapSim => {
             use carve_bsp::collision::cooked;
-            let (level, m) = cooked::open(path)?;
+            let (level, m) = Reads::simulation(&mut data.reads.sim, path)?;
             ensure!(
                 matches!(m.provenance,cooked::Provenance::Distributable(ref s) if *s==file.rights),
                 "FastDL simulation requires matching distributable provenance"
@@ -176,6 +184,7 @@ fn check(path: &Path, info: ServerInfo, manifest: &Manifest, file: &Download) ->
                     && m.source.supplement == info.identity.supplement,
                 "downloaded simulation identity mismatch"
             );
+            data.sim = Some(Box::new((level, m)));
         }
     }
     Ok(())
@@ -206,16 +215,10 @@ pub struct Ready {
     pub path: PathBuf,
     pub cooked: Option<PathBuf>,
     pub visual: Option<PathBuf>,
+    pub(crate) data: Decoded,
 }
 impl FastDl {
-    fn stage(
-        &self,
-        dir: &Path,
-        info: ServerInfo,
-        manifest: &Manifest,
-        file: &Download,
-        running: &impl Fn() -> bool,
-    ) -> Result<Staged> {
+    fn stage(&self, dir: &Path, file: &Download, running: &impl Fn() -> bool) -> Result<Staged> {
         file.validate()?;
         ensure!(running(), "download cancelled");
         let digest = carve_db::blob::hex(file.sha256);
@@ -226,7 +229,6 @@ impl FastDl {
         if path.try_exists()? {
             ensure!(path.is_file(), "bad cache entry");
             transfer(File::open(&path)?, std::io::sink(), file, running)?;
-            check(&path, info, manifest, file)?;
             return Ok(Staged { temp: None, path });
         }
         ensure!(
@@ -265,7 +267,6 @@ impl FastDl {
         transfer(response.body_mut().as_reader(), &mut f, file, running)?;
         f.sync_all()?;
         drop(f);
-        check(&temp.0, info, manifest, file)?;
         Ok(Staged {
             temp: Some(temp),
             path,
@@ -289,21 +290,24 @@ impl FastDl {
         fs::create_dir_all(dir)?;
         ensure!(!dir.is_symlink(), "linked FastDL cache");
         let find = |kind| manifest.files.iter().find(|f| f.format == kind);
-        let vis = find(Format::CvmapVis)
-            .map(|spec| self.stage(dir, info, manifest, spec, &running))
-            .transpose()?;
+        let mut data = Decoded::default();
+        let mut checked = |file: &Download| -> Result<Staged> {
+            let item = self.stage(dir, file, &running)?;
+            let path = item.temp.as_ref().map_or(&item.path, |t| &t.0);
+            check(&mut data, path, info, manifest, file)?;
+            Ok(item)
+        };
+        let vis = find(Format::CvmapVis).map(&mut checked).transpose()?;
         let bsp = if local.is_none()
             && (find(Format::Bsp).is_some() || vis.is_none() || find(Format::CvmapSim).is_none())
         {
             let spec =
                 find(Format::Bsp).context("No visual BSP in this library or download manifest")?;
-            Some(self.stage(dir, info, manifest, spec, &running)?)
+            Some(checked(spec)?)
         } else {
             None
         };
-        let sim = find(Format::CvmapSim)
-            .map(|spec| self.stage(dir, info, manifest, spec, &running))
-            .transpose()?;
+        let sim = find(Format::CvmapSim).map(&mut checked).transpose()?;
         ensure!(running(), "download cancelled");
         let now = current()?;
         ensure!(
@@ -324,6 +328,7 @@ impl FastDl {
             path,
             cooked: sim.map(Staged::commit).transpose()?,
             visual,
+            data,
         })
     }
 }

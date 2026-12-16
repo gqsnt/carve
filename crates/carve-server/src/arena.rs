@@ -70,26 +70,16 @@ impl Arena {
                     );
                 }
             }
-            let extra_hulls = level.collision.stats.prop_hulls;
-            let name = map_name(path)?;
-            let identity = Identity {
-                directory: source.directory,
-                gameplay: source.gameplay,
-                supplement: source.supplement,
-            };
-            let reads = ReadStats {
-                bytes: manifest.stored as u64,
-                gameplay_crc: source.gameplay,
-                ..Default::default()
-            };
-            let map = Map::compile(level)?.with_gameplay_crc(identity.gameplay);
-            Ok(Arc::new(Self {
-                name,
-                map,
-                reads,
-                identity,
-                extra_hulls,
-            }))
+            Self::from_level(
+                path,
+                level,
+                source,
+                ReadStats {
+                    bytes: manifest.stored as u64,
+                    gameplay_crc: source.gameplay,
+                    ..Default::default()
+                },
+            )
         })();
         match (result, raw) {
             (Err(e), Some(p)) if p.extension().is_some_and(|s| s.eq_ignore_ascii_case("bsp")) => {
@@ -109,20 +99,36 @@ impl Arena {
     }
 
     pub fn compile(path: &Path, mut bsp: Bsp, hulls: Vec<Hull>) -> Result<Arc<Self>> {
-        let name = map_name(path)?;
         let supplement = fingerprint(&hulls);
-        let extra_hulls = hulls.len();
         let level = bsp.level_with_props(hulls)?;
         let reads = bsp.stats();
-        let identity = Identity {
+        let source = cooked::Source {
             directory: bsp.header().directory_id(),
             gameplay: reads.gameplay_crc,
             supplement,
         };
+        Self::from_level(path, level, source, reads)
+    }
+
+    /// Consume a validated level without reopening a staged file. The client
+    /// and dedicated server converge here before compiling the entity graph.
+    pub fn from_level(
+        path: &Path,
+        level: carve_bsp::collision::Level,
+        source: cooked::Source,
+        reads: ReadStats,
+    ) -> Result<Arc<Self>> {
         ensure!(
-            !reads.read_assets(),
-            "attempt to load visual data on server"
+            !reads.read_assets() && reads.gameplay_crc == source.gameplay,
+            "invalid gameplay read set"
         );
+        let name = map_name(path)?;
+        let extra_hulls = level.collision.stats.prop_hulls;
+        let identity = Identity {
+            directory: source.directory,
+            gameplay: source.gameplay,
+            supplement: source.supplement,
+        };
         let map = Map::compile(level)?.with_gameplay_crc(identity.gameplay);
         Ok(Arc::new(Self {
             name,
