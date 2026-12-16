@@ -98,6 +98,7 @@ fn info(path: &Path) -> Result<()> {
         d.packets.iter().filter(|p| p.player.is_some()).count(),
         d.signons
     );
+    println!("signon sv_enablebunnyhopping {:?}", d.signon_bunnyhopping);
     println!("presets {:?}\nmessages {:?}", d.cvars, d.message_counts);
     if let Some(packet) = d.packets.iter().find(|p| p.player.is_some()) {
         println!("first {packet:?}");

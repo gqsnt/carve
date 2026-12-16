@@ -1,5 +1,45 @@
 # Acceptance targets
 
+## v0.2 acceptance matrix
+
+The following gates govern the release. Preserve the v0.1 thresholds below unless explicitly superseded. Report evidence by ID. One baseline catalog pass is available for import validation, followed by one final paired corpus pass. Intermediate checks use selected fixtures. Do not edit the existing pilots or local course definitions beyond mechanical API changes.
+
+| Phase | MUST | Acceptance evidence |
+| --- | --- | --- |
+| P1 | M01 | Deterministic canonical math, versioned SHA-256 manifests, golden traces, audio hooks, 2,040,000 C++ comparisons, three demo gates and five full drives. |
+| P1 | M02 | Independent course rules and movement IDs, multiple starts, cap, AutoBhop, NoBhop, both AntiPrespeed effects, seven pad poses, ramp and input edge cases, F8 colors. |
+| P1 | M03 | Six-tier restart resolver with supported return poses, lobby fixture, surf_ace, surf_boring and surf_aether. |
+| P1 | M04 | Pinned wrldspawn and srcwr JSON, CSV and native import, provenance, all 154 dispositions and preserved main courses. |
+| P2 | M05 | SQLite v4 to v5, stable identities, SHA-256 board keys, sourced tiers and moderation tables. |
+| P2 | M06 | Immutable accepted runs and atomic invalidation restoring PB, WR and ranks. |
+| P2 | M07 | Bounded off-tick reads and batched writes. Inject slow storage with 32 active players. |
+| P3 | M08 | Crash-consistent content-addressed blobs, integrity, unavailable data handling and orphan GC. |
+| P3 | M09 | One applied-input stream, 30 s evidence, Top-10 payloads, exact local and lossy UDP verification. |
+| P4 | M10 | Versioned LE simulation cooker, SHA-256, bundled zstd, provenance, deterministic rebuild, bounded hostile input checks and direct loading. |
+| P4 | M11 | Paired raw and cooked execution of all five drives and one final 154-map sweep. |
+| P5 | M12 | CRV13 negotiation, ≤352 B discovery, manifest, bidirectional reliable recovery and MAC under lossy UDP at all three rates. |
+| P5 | M13 | Course activation tick, live zone invalidation and prediction parity on pad and restriction fixtures. |
+| P5 | M14 | Cookie first, issuer and nonce proof, guest isolation, mint command, negative admission tests. |
+| P5 | M15 | Empty-catalog FastDL with no Steam lookup, guarded download, quotas, cancellation, rotation and digest rejection. |
+| P5 | M16 | Isolated byte ABI, SSJ and StrafeTrainer, identical serialized dispatch with zero steady allocations. |
+| P5 | M17 | Declarative single-draw HUD, per-mode TOML persistence, two keyboard menus, stale/focus checks and four inspected opaque Lavapipe frames. |
+| P6 | M18 | Two live servers, private PostgreSQL 18.7 and shared blobs, concurrent ties, WR playback, ban sync and listener recovery. |
+| P6 | M19 | Trusted roles, pre-slot bans, moderation, reports, tiers, zone permissions, expiry and immutable audit. |
+| P6 | M20 | Zero-allocation log-only extension, 30 s evidence and separate synthetic anomaly, three human and five synthetic pilot reports. |
+| P7 | M21 | Strict formatting and Clippy, both workspace test graphs, release build, dependency and unsafe checks, oracle, demos, drives and final paired sweep. |
+| P7 | M22 | Reproducible B01–B04 reports with profiles, backend, modules, command mix, workload, hardware and daemon accounting. |
+
+| ID | MEASURE | MUST | STRETCH |
+| --- | --- | --- | --- |
+| B01 | surf_4am cold and warm cooked load, stored and decoded sizes | Warm median <15 ms | <5 ms |
+| B02 | 32 active players with codecs on surf_me 66⅔ Hz and bhop_lego2 100 Hz, baseline and expanded command mix on SQLite and PostgreSQL | Comparable v0.1 p99 <50 µs | Expanded p99 <55 µs |
+| B03 | 32-player steady and peak RSS during ordinary play, ten-minute capture and synchronized finishes, PostgreSQL daemon separately | Report all | None |
+| B04 | Ed25519 verification and post-cookie admission | Report both | <50 µs single verification and <150 µs total |
+
+Measure before optimization. Allow at most two evidence-driven passes per stretch and a final measurement. Record any remaining stretch as `MEASURED_MISS` and move on. Keep the 60% audit and 90% closeout deadlines in the ignored state file.
+
+## v0.1 baseline
+
 These are pre-implementation targets, not observed measurements. Record exact inputs, build, machine, tick interval, populations, failures and distribution summaries alongside results. Keep this baseline visible when a target is missed.
 
 | Area | Gate |

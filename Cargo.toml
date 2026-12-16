@@ -3,7 +3,7 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 publish = false
@@ -16,7 +16,7 @@ anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
 bytemuck = { version = "1", features = ["derive"] }
-glam = { version = "0.34", default-features = false, features = ["std"] }
+glam = { version = "=0.34.3", default-features = false, features = ["std"] }
 png = "0.18"
 pollster = "0.4"
 wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "dx12", "metal", "wgsl"] }
@@ -31,3 +31,15 @@ carve-db = { path = "crates/carve-db" }
 carve-plugins = { path = "crates/carve-plugins" }
 carve-net = { path = "crates/carve-net" }
 carve-server = { path = "crates/carve-server" }
+
+# v0.2 contracts. Inherit only on the owning side of each boundary.
+libm = "=0.2.16"
+sha2 = "0.10.9"
+serde_json = "1"
+zstd = { version = "0.13.6", default-features = false }
+postgres = "0.19.15"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "fast", "zeroize"] }
+hmac = "0.12.1"
+ring = "0.17.14"
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }

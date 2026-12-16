@@ -1,5 +1,35 @@
 # Carve design
 
+## v0.2 contracts
+
+This section supersedes earlier implementation notes where they differ. The baseline is `9d608cf`. [TARGETS.md](TARGETS.md) defines the acceptance gates. Implement changes in checkpoint order and keep the old measurements as historical evidence.
+
+### P1 · Simulation and courses
+
+The versioned simulation profiles are `css_surf_v1`, `css_bhop_v1` and `sdk_v1`. Pin glam 0.34.3 and libm 0.2.16. Use IEEE-754 square root then reciprocal and portable trigonometry. No host reciprocal estimate or native sine in ranked movement. Hash versioned, length-delimited little-endian inputs, including the resolved physical constants, switches, interval, style and course, with SHA-256. Golden traces freeze the bit patterns. The C++ comparison keeps the existing scenes, seeds, cases and error thresholds. Distinguish sharing the math contract from independently testing movement. Keep the two-second demo and five full-route checks independent. Typed movement and timer events expose audio cues without opening a device.
+
+Map owns immutable gameplay geometry and brush identity. Replace immutable course rules as a unit, including starts, gates, stable movement volume identities, resolved brush references, policies and digest. Changes invalidate active attempts and predictions on the prior rules. Resolve contacts against the runner hull before jump evaluation. Suppression and style restrictions outrank NoBhop, then AutoBhop, then server default. A denied held press stays latched. NoBhop prevents repeat gain. AutoBhop grants held jumps and exempts takeoff from the cap, subject to Scroll. Physical horizontal clamping changes both predictions and authoritative velocity. A timer exit limit only determines eligibility.
+
+The signon from `ref_ksf_surf_66_2.dem` explicitly sets `sv_enablebunnyhopping=1`. Neither staged SJ signon supplies it. Preserve the observed uncapped replay profile. A restricted policy uses `1.2 × max speed` on takeoff. Momentum a299840b, `mom_gamemovement.cpp` lines 1213–1226 and 1366–1371, measures the full velocity length and scales all components before the old-button test. This is separate evidence from the recording.
+
+Use the first valid spawn in deterministic priority order. Prefer explicit saved/imported pose, authored course or stage pose, verified first-section failure return, named start heuristic, clear player spawn, then a diagnosed practice fallback. Reject disabled, filtered, landmark, progression and bonus exits for the third tier. Check actual support including collision supplements. Preserve existing timing when importing movement-only zones. Track source revision, content digest and validation disposition. No per-map exceptions.
+
+### P2 and P3 · Durable attempts
+
+Use independent account identifiers and provider links. Legacy name-only identities stay distinct. Bind boards to SHA-256 map, prop and rules identity. In schema v5, accepted attempts retain history, splits and payload references. Invalidating an attempt and restoring the next eligible PB/WR is one transaction. A bounded worker owns blocking persistence. The simulation uses projections and polls results without waiting. Report backpressure and failed commits. Never announce a durable result before its transaction succeeds.
+
+Store immutable blobs by SHA-256 with a synced temporary file and atomic installation before linking it in SQL. Validate hashes on read and allow unreferenced blobs to be collected. Capture one compact applied-command stream per player after input de-duplication, gap fill and one-shot filtering. Include the takeoff, initial simulation state and verification manifest. Slice evidence from that stream. Persist qualifying inputs and ghosts and verify from authoritative inputs, exact checkpoints and finish time.
+
+### P4 to P6 · Distribution, sessions and trust
+
+The simulation cooker preserves the decoded gameplay identity across raw and cooked loads. Frame versioned sections explicitly, bound decompression and reject invalid geometry and indexes. Local cache is the default rights policy. Distribution requires affirmative provenance. The server continues to support raw maps. Keep client visual data out of the simulation format.
+
+CRV13 keeps discovery within the 352-byte budget. Challenge the endpoint before public-key work. Bind the issuer assertion to the client key and require a signature on a fresh challenge. Verify session traffic with a MAC. Keep unranked guests separate. Use one bounded reliable generation and acknowledgement mechanism for rules, UI and choices. Send map and course manifests after admission, apply changes at an agreed tick and invalidate stale menus. FastDL content must pass policy, size, digest, quota and current-generation checks before use.
+
+Keep the byte-coded extension interface independent of trusted player, persistence and server internals. Extensions consume fixed data and emit bounded effects. Trusted services own timing, permissions, admission, moderation and durable actions. Telemetry only records evidence. Keyboard menu selection respects input focus. The same HUD draw renders per-mode elements and server definitions. PostgreSQL is optional and confined to a worker, with notifications as hints and a durable change cursor as recovery. The default SQLite graph has no Tokio. Rust 2024, MSRV 1.89 and the workspace unsafe prohibition remain in force.
+
+## v0.1 baseline
+
 Carve is an original time-trial engine for bhop and surf. It reads a player's local maps and materials and runs its own movement, timing, multiplayer and practice sessions. The format readers, game code and visible interface live here. Reference SDK source, recordings, map files, texture data, and generated game footage stay outside Git. There is no combat or connection to Valve servers.
 
 ## Dependency and ownership boundaries

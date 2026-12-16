@@ -80,6 +80,7 @@ pub struct Demo {
     pub interval: f32,
     pub entity: u16,
     pub view_entity: u16,
+    pub signon_bunnyhopping: Option<String>,
     pub cvars: BTreeMap<String, String>,
     pub commands: Vec<Command>,
     pub packets: Vec<Packet>,
@@ -199,6 +200,7 @@ impl Demo {
                         ensure!(demo.packets.len() < 1_000_000, "too many packets");
                         demo.packets.push(packet);
                     } else {
+                        demo.signon_bunnyhopping = demo.cvars.get("sv_enablebunnyhopping").cloned();
                         demo.signons += 1;
                     }
                 }

@@ -96,7 +96,8 @@ impl Decoder {
                     let value = b.string()?;
                     if matches!(
                         name.as_str(),
-                        "sv_gravity"
+                        "sv_enablebunnyhopping"
+                            | "sv_gravity"
                             | "sv_airaccelerate"
                             | "sv_accelerate"
                             | "sv_friction"
