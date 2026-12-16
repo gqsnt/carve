@@ -183,7 +183,7 @@ pub enum Media {
     Record {
         record: Record,
         splits: Vec<Split>,
-        ghost: Vec<u8>,
+        ghost: std::sync::Arc<[u8]>,
         inputs: Option<std::sync::Arc<[u8]>>,
     },
     Report(Pin, Vec<u8>),
@@ -249,7 +249,7 @@ impl Reader<'_> {
         Ok(Media::Record {
             record,
             splits,
-            ghost,
+            ghost: ghost.into(),
             inputs: inputs.and_then(|p| blob::unpack_inputs(&p).ok().map(Into::into)),
         })
     }

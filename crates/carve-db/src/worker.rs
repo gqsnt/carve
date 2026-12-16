@@ -28,7 +28,6 @@ pub(super) enum Work {
     Batch(Staged),
     Invalidate(RecordId, AccountId, String),
     Ghost(RecordId),
-    Timeline(RecordId),
 }
 mod service;
 pub use service::StorageService;
@@ -416,7 +415,6 @@ pub(crate) trait Backend: Send + 'static {
     fn replace_zones(&mut self, map: MapId, zones: &[Zone]) -> Result<()>;
     fn invalidate(&mut self, id: RecordId, actor: AccountId, reason: &str) -> Result<()>;
     fn replay(&mut self, id: RecordId) -> Result<Vec<u8>>;
-    fn timeline(&mut self, id: RecordId) -> Option<Arc<[u8]>>;
     fn commit(&mut self, batch: &[Submission]) -> Result<Vec<Outcome>>;
     fn interval(&self) -> std::time::Duration {
         std::time::Duration::from_millis(100)
@@ -461,9 +459,6 @@ impl Backend for Box<dyn Storage> {
     }
     fn invalidate(&mut self, id: RecordId, actor: AccountId, reason: &str) -> Result<()> {
         self.as_mut().invalidate(id, actor, reason)
-    }
-    fn timeline(&mut self, id: RecordId) -> Option<Arc<[u8]>> {
-        self.as_ref().timeline(id, false)
     }
     fn replay(&mut self, id: RecordId) -> Result<Vec<u8>> {
         self.as_ref().replay(id)

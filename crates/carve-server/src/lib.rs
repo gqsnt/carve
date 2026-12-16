@@ -118,6 +118,7 @@ impl MapWorld {
             id.supplement,
             setup,
         )?;
+        host.set_playback_map(arena.clone());
         host.start_writer()?;
         Ok(Self {
             world_epoch: 1,

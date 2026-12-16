@@ -436,7 +436,7 @@ mod incident;
 pub(super) use incident::replay_incident;
 pub use incident::{Incident, inspect_incident};
 mod timeline;
-pub(super) use timeline::{Cursor, Table};
+pub(super) use timeline::Table;
 
 struct Header<'a> {
     local_ids: usize,

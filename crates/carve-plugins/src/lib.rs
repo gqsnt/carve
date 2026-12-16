@@ -13,6 +13,7 @@ mod setup;
 pub use setup::{Announcement, Features, Setup, Topic};
 mod records;
 mod replays;
+pub use replays::ReplayLoad;
 mod timer;
 pub use timer::Observation;
 mod writer;
@@ -187,6 +188,9 @@ pub trait Plugin: Send {
 }
 
 struct Shared {
+    prepared: Arc<std::sync::atomic::AtomicU64>,
+    seeks: u64,
+    playback_map: Option<replays::SharedMap>,
     name: String,
     setup: Setup,
     announcement: Option<Announcement>,
@@ -270,7 +274,9 @@ pub struct Host {
     events: Events,
 }
 
+#[derive(Clone)]
 pub struct GhostBot {
+    source: Option<ReplayLoad>,
     pub record: Record,
     replay: Ghost,
     preview: Option<Box<MapState>>,
@@ -278,7 +284,7 @@ pub struct GhostBot {
     rival: bool,
     brush_key: u32,
     // Keep this replay's original split line even if a faster WR arrives.
-    timeline: Box<[(u16, Split)]>,
+    timeline: Arc<[(u16, Split)]>,
     pub pose: Frame,
     pub world: bool,
     /// Persists across snapshots so loss of the exact teleport frame
@@ -329,7 +335,7 @@ pub struct Runner {
     pub ghosts: [Option<GhostBot>; 2],
     watching: Option<usize>,
     live: bool,
-    pending_rival: Option<Box<replays::Rivals>>,
+    pending_replay: Option<Box<replays::Pending>>,
     event_unranked: bool,
     timer: timer::Timer,
     inputs: cin::Stream,
@@ -449,7 +455,7 @@ impl Runner {
         self.inputs.clear();
         self.watching = None;
         self.ghosts = [None, None];
-        self.pending_rival = None;
+        self.pending_replay = None;
         self.repeat = None;
         self.timer.practice();
         self.view_epoch = self.view_epoch.wrapping_add(1);
@@ -552,6 +558,7 @@ impl Runner {
             );
         }
         self.live = false;
+        self.pending_replay = None;
         self.timer
             .reset(course, services.physics(), &player, stage)?;
         self.inputs.select(&course.rules);
@@ -575,7 +582,7 @@ impl Runner {
         }
         if self.board != board || self.layout != services.shared.epoch {
             self.ghosts = [None, None];
-            self.pending_rival = None;
+            self.pending_replay = None;
             self.wr_ns = None;
             self.pr_ns = None;
             self.lines = Default::default();
@@ -641,6 +648,9 @@ impl Host {
         let mode = setup.mode;
         let mut host = Self {
             shared: Shared {
+                prepared: Default::default(),
+                seeks: 0,
+                playback_map: None,
                 db,
                 courses: Arc::new(courses),
                 saved_digest,
@@ -826,7 +836,7 @@ impl Host {
             ghosts: [None, None],
             watching: None,
             live: false,
-            pending_rival: None,
+            pending_replay: None,
             repeat: None,
             wr_ns: None,
             pr_ns: None,
@@ -858,7 +868,7 @@ impl Host {
         r.player.style = carve_sim::Style::Normal;
         r.start(&services, 0, 0, 0)?;
         r.ghosts = [None, None];
-        r.pending_rival = None;
+        r.pending_replay = None;
         r.practice.clear();
         r.event_ranking(eligible);
         if r.board != old {

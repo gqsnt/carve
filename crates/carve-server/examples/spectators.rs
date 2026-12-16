@@ -25,10 +25,30 @@ fn main() -> Result<()> {
         let start = Instant::now();
         server.command(i, "!spec")?;
         *sample = start.elapsed().as_nanos() as u64;
+    }
+    let started = Instant::now();
+    while (0..DEFAULT_CAPACITY).any(|i| !server.session(i).is_some_and(|s| s.runner.watching())) {
+        ensure!(
+            started.elapsed().as_secs() < 30,
+            "replay preparation timeout"
+        );
+        let inputs: [_; DEFAULT_CAPACITY] = std::array::from_fn(|_| {
+            Some(TickInput {
+                tick: server.clock() + 1,
+                input: Input::default(),
+                line: None,
+                missing: false,
+            })
+        });
+        ensure!(server.tick(&inputs).errors == 0, "loading");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let ready = started.elapsed().as_secs_f64() * 1000.;
+    for i in 0..DEFAULT_CAPACITY {
         server.command(i, &format!("!seek {i}"))?;
     }
     println!(
-        "load-first-us={:.3} all-us={:.3} pre-kib={before} loaded-kib={}",
+        "request-first-us={:.3} all-us={:.3} wait-ms={ready:.3} pre-kib={before} loaded-kib={}",
         loads[0] as f64 / 1000.,
         loads.iter().sum::<u64>() as f64 / 1000.,
         memory()?.0

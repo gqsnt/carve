@@ -352,20 +352,6 @@ impl<D: Backend> Worker<D> {
                 publish(&world.output, &self.view, false);
                 return Ok(());
             }
-            Work::Timeline(id) => {
-                let bytes = self.db.timeline(id).unwrap_or_default();
-                let cache = &mut Arc::make_mut(&mut self.view).captures;
-                cache.retain(|(old, _)| *old != id);
-                cache.push_back((id, bytes));
-                while cache.len() > 8
-                    || (cache.len() > 1
-                        && cache.iter().map(|(_, b)| b.len()).sum::<usize>() > 8 * 1024 * 1024)
-                {
-                    cache.pop_front();
-                }
-                publish(&world.output, &self.view, false);
-                return Ok(());
-            }
         }
         self.reconcile(true)
     }

@@ -9,6 +9,7 @@ import closures
 import exact
 import durability
 import memory
+import seek
 import loopback
 import probes
 from evidence import BASE, LEDGER, ROWS, Receipt, Invalid, clean, fetch, need, packed
@@ -21,6 +22,7 @@ RUNNERS = {
     "durability": (durability.measure, ["sqlite", "postgres"], "LOCAL"),
     "protocol": (exact.protocol, ["client", "sqlite"], "LOCAL"),
     "wire": (exact.wire, ["sqlite"], "LOCAL"),
+    "seek": (seek.measure, ["sqlite"], "LOCAL FUNCTIONAL"),
     "load": (loopback.measure, ["lab", "postgres"], "LOCAL FUNCTIONAL"),
     "oracle": (exact.oracle, ["lab"], "LOCAL"),
     "controls": (exact.controls, ["client", "sqlite", "lab"], "LOCAL"),

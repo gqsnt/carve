@@ -249,3 +249,9 @@ impl Rules {
         Ok(p)
     }
 }
+
+impl AsRef<Map> for Arena {
+    fn as_ref(&self) -> &Map {
+        &self.map
+    }
+}

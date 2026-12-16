@@ -19,6 +19,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+type AcceptedInputs = fn(&MapWorld, &mut [Option<TickInput>]);
+
 const EXPIRY: Duration = Duration::from_secs(10);
 const CHALLENGE: Duration = Duration::from_secs(5);
 
@@ -172,6 +175,8 @@ pub struct Dedicated {
     traffic: Traffic,
     #[cfg(test)]
     planted_delay: Duration,
+    #[cfg(test)]
+    accepted: Option<AcceptedInputs>,
     next_roster: u32,
     grid: interest::Interest,
     bps: u32,
@@ -286,6 +291,8 @@ impl Dedicated {
             traffic: Traffic::default(),
             #[cfg(test)]
             planted_delay: Duration::ZERO,
+            #[cfg(test)]
+            accepted: None,
             next_roster: 0,
             grid: interest::Interest::new(capacity),
             bps: 64 * 1024,
@@ -1324,6 +1331,10 @@ impl Dedicated {
             if dst.as_ref().is_some_and(|v| v.line.is_some()) {
                 p.credits = p.credits.saturating_sub(1);
             }
+        }
+        #[cfg(test)]
+        if let Some(inject) = self.accepted {
+            inject(&self.server, &mut batch);
         }
         let eligible = self.server.host.eligible_finishes();
         let stats = self.server.tick(&batch);

@@ -34,7 +34,7 @@ pub struct Projection {
     pub(crate) completed: Completed,
     pub(crate) boards: HashMap<Board, Arc<Scores>>,
     pub(crate) splits: Arc<BTreeMap<RecordId, Arc<[Split]>>>,
-    pub(crate) captures: VecDeque<(RecordId, Arc<[u8]>)>,
+
     pub(crate) ghosts: VecDeque<(RecordId, Arc<[u8]>)>,
     pub(crate) tier: HashMap<MapId, MapTier>,
     pub(crate) zones: HashMap<MapId, Arc<Vec<Zone>>>,
@@ -149,10 +149,31 @@ impl BatchWriter for Live {
 }
 impl Storage for Live {
     fn request_media(&self, job: archive::Request) -> Result<()> {
-        self.worker
-            .as_ref()
-            .context("no archive worker")?
-            .send(worker::Work::Media(job))
+        if let Some(worker) = &self.worker {
+            return worker.send(worker::Work::Media(job));
+        }
+        let archive::MediaId::Record(id) = job.id else {
+            bail!("no incident archive")
+        };
+        let at = self
+            .history
+            .binary_search_by_key(&id.0, |row| row.id.0)
+            .ok()
+            .context("no volatile run")?;
+        let (_, frames) = self
+            .data
+            .ghosts
+            .iter()
+            .find(|(k, _)| *k == id)
+            .context("no volatile ghost")?;
+        let media = archive::Media::Record {
+            record: self.history[at].clone(),
+            splits: self.splits(id)?,
+            ghost: frames.clone(),
+            inputs: None,
+        };
+        (job.done)(Ok(media));
+        Ok(())
     }
     fn mount(&mut self, revision: Revision) -> Result<()> {
         if let Some(w) = &self.worker {
@@ -448,27 +469,6 @@ impl Storage for Live {
             .splits
             .get(&id)
             .map_or_else(Vec::new, |v| v.to_vec()))
-    }
-    fn timeline(&self, id: RecordId, request: bool) -> Option<Arc<[u8]>> {
-        if let Some((_, b)) = self.data.captures.iter().find(|(i, _)| *i == id) {
-            return Some(b.clone());
-        }
-        if request && let Some(w) = &self.worker {
-            let _ = w.send(worker::Work::Timeline(id));
-        }
-        None
-    }
-    fn ghost_ready(&self, id: RecordId, request: bool) -> Result<Option<bool>> {
-        if let Some((_, b)) = self.data.ghosts.iter().find(|(i, _)| *i == id) {
-            return Ok(Some(!b.is_empty()));
-        }
-        let Some(w) = &self.worker else {
-            return Ok(Some(false));
-        };
-        if request {
-            w.send(worker::Work::Ghost(id))?;
-        }
-        Ok(None)
     }
     fn replay(&self, id: RecordId) -> Result<Vec<u8>> {
         if let Some((_, frames)) = self.data.ghosts.iter().find(|(k, _)| *k == id) {

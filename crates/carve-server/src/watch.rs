@@ -1,12 +1,12 @@
 //! A lookup index is only a hint. A slot can be reused between any two
 //! commands. The session and its authenticated/guest account must both match.
 use super::*;
-use carve_db::archive::{MediaId, Request};
+use carve_db::archive::MediaId;
 use carve_net::{LiveFeed, SessionId};
-use carve_plugins::GhostBot;
+use carve_plugins::ReplayLoad;
 pub(super) struct Pending {
     review: bool,
-    reply: std::sync::mpsc::Receiver<Result<Box<GhostBot>>>,
+    reply: ReplayLoad,
 }
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -92,23 +92,11 @@ impl Server {
         ensure!(!s.in_event(), "Leave the event before watching");
         ensure!(s.archive.is_none(), "Playback already loading");
         let board = s.runner.board();
-        let arena = self.arena.clone();
-        let rate = self.host.physics().rate;
-        let (tx, reply) = std::sync::mpsc::sync_channel(1);
-        self.host.storage().request_media(Request {
-            id: media,
-            done: Box::new(move |result| {
-                let prepared = result
-                    .and_then(|m| GhostBot::from_archive(&arena.map, rate, board, m))
-                    .map(Box::new);
-                let _ = tx.try_send(prepared);
-            }),
-        })?;
+        let reply = self.host.archive(board, media)?;
         self.session_mut(id).context("not connected")?.archive = Some(Pending { review, reply });
         Ok(())
     }
     fn finish_archive(&mut self, id: usize) {
-        use std::sync::mpsc::TryRecvError;
         let Some(s) = self.session(id) else { return };
         let active = s.reviewing && s.runner.watching();
         let review = active || s.archive.as_ref().is_some_and(|job| job.review);
@@ -131,13 +119,17 @@ impl Server {
         if s.in_event() {
             return;
         }
-        match job.reply.try_recv() {
-            Ok(Ok(bot)) => {
+        let result = job.reply.poll(&self.host);
+        let Some(s) = self.session_mut(id) else {
+            return;
+        };
+        match result {
+            Ok(Some(bot)) => {
                 s.focus = None;
                 s.reviewing = job.review;
-                s.runner.watch_archive(*bot)
+                s.runner.watch_archive(bot)
             }
-            Err(TryRecvError::Empty) => s.archive = Some(job),
+            Ok(None) => s.archive = Some(job),
             _ => s.runner.notice(format_args!(
                 "Playback unavailable for this map revision and rate"
             )),

@@ -429,46 +429,45 @@ impl Cursor {
 struct Tape {
     rate: TickRate,
     count: u32,
-    data: Vec<u8>,
+    data: Arc<[u8]>,
     keys: Vec<Cursor>,
 }
 
 /// Session-local decoder. Seeking never changes any other viewer's cursor.
+#[derive(Clone)]
 pub struct Ghost {
     tape: Arc<Tape>,
     cursor: Cursor,
     last: Frame,
 }
 
-/// A record ID refers to one immutable submission for a map. The last
-/// viewer dropping its reader releases the payload and index immediately.
-#[derive(Default)]
-pub(super) struct Pool(Vec<(RecordId, Weak<Tape>)>);
+/// Cooperate from the instant of the first request (even while it is
+/// queued). Retain neither recording nor index after the last viewer.
+pub(super) struct Pool<T>(Vec<(RecordId, Weak<T>)>);
 
-impl Pool {
+impl<T> Default for Pool<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+impl<T> Pool<T> {
     pub(super) fn acquire(
         &mut self,
         id: RecordId,
-        map: &Map,
-        bytes: impl FnOnce() -> Result<Vec<u8>>,
-    ) -> Result<Ghost> {
-        self.0.retain(|(_, tape)| tape.strong_count() != 0);
-        if let Some(tape) = self
+        prepare: impl FnOnce() -> Result<Arc<T>>,
+    ) -> Result<Arc<T>> {
+        self.0.retain(|(_, ticket)| ticket.strong_count() != 0);
+        if let Some(ticket) = self
             .0
             .iter()
-            .find(|(key, _)| *key == id)
-            .and_then(|(_, tape)| tape.upgrade())
+            .find(|(k, _)| *k == id)
+            .and_then(|(_, w)| w.upgrade())
         {
-            let cursor = *tape.keys.first().context("missing initial ghost key")?;
-            return Ok(Ghost {
-                tape,
-                cursor,
-                last: Frame::default(),
-            });
+            return Ok(ticket);
         }
-        let ghost = Ghost::validate(bytes()?, Some(map))?;
-        self.0.push((id, Arc::downgrade(&ghost.tape)));
-        Ok(ghost)
+        let ticket = prepare()?;
+        self.0.push((id, Arc::downgrade(&ticket)));
+        Ok(ticket)
     }
 }
 
@@ -477,11 +476,15 @@ impl Ghost {
         Self::validate(data, None)
     }
 
-    pub(super) fn validate(data: Vec<u8>, map: Option<&Map>) -> Result<Self> {
+    pub(super) fn validate(
+        data: impl AsRef<[u8]> + Into<Arc<[u8]>>,
+        map: Option<&Map>,
+    ) -> Result<Self> {
         ensure!(
-            (HEADER + 5..=MAX_REPLAY).contains(&data.len()),
+            (HEADER + 5..=MAX_REPLAY).contains(&data.as_ref().len()),
             "invalid ghost length"
         );
+        let data = data.into();
         let u32_at = |offset: usize| -> Result<u32> {
             Ok(u32::from_le_bytes(
                 data.get(offset..offset + 4)
@@ -859,22 +862,30 @@ mod tests {
         }
         let data = r.seal().context("missing replay")?;
         let mut pool = Pool::default();
-        let mut a = pool.acquire(RecordId(1), &map, || Ok(data.to_vec()))?;
+        let first_ticket = pool.acquire(RecordId(1), || {
+            Ghost::validate(data.to_vec(), Some(&map)).map(Arc::new)
+        })?;
+        let mut a = (*first_ticket).clone();
         assert!(a.frame(234).is_some());
-        let mut b = pool.acquire(RecordId(1), &map, || anyhow::bail!("second read"))?;
+        let second_ticket = pool.acquire(RecordId(1), || anyhow::bail!("second read"))?;
+        let mut b = (*second_ticket).clone();
         assert!(Arc::ptr_eq(&a.tape, &b.tape));
         let first = b.frame(0);
         assert!(first.is_some() && first != a.frame(234));
         assert_eq!(a.frame(0), first);
-        let c = pool.acquire(RecordId(2), &map, || Ok(data.to_vec()))?;
+        let c = pool.acquire(RecordId(2), || {
+            Ghost::validate(data.to_vec(), Some(&map)).map(Arc::new)
+        })?;
         assert!(!Arc::ptr_eq(&a.tape, &c.tape));
         let weak = Arc::downgrade(&a.tape);
+        drop(first_ticket);
+        drop(second_ticket);
         drop(a);
         assert!(weak.upgrade().is_some());
         drop(b);
         assert!(weak.upgrade().is_none());
         assert!(
-            pool.acquire(RecordId(1), &map, || anyhow::bail!("record removed"))
+            pool.acquire(RecordId(1), || anyhow::bail!("record removed"))
                 .is_err()
         );
         assert_eq!(pool.0.len(), 1);

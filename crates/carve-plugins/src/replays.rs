@@ -1,23 +1,25 @@
 use super::*;
+use carve_db::archive::MediaId;
+mod prepare;
+pub use prepare::ReplayLoad;
+pub(super) use prepare::SharedMap;
+use prepare::Ticket;
 
 #[derive(Default)]
-pub(super) struct Replays(
-    ghost::Pool,
-    Vec<(carve_db::RecordId, std::sync::Weak<cin::Table>)>,
-);
+pub(super) struct Replays(ghost::Pool<Ticket>);
 
-pub(super) struct Rivals {
-    rows: Vec<Record>,
-    since: u64,
-    asked: bool,
+pub(super) enum Pending {
+    Spectate { world: bool, load: ReplayLoad },
+    Follow([Option<ReplayLoad>; 2]),
+    Rival { rows: Vec<Record>, load: ReplayLoad },
 }
 
+#[derive(Clone)]
 pub(super) struct Playback {
     rate: u8,
     paused: bool,
     trainer: i16,
-    inputs: Option<Box<cin::Cursor>>,
-    wait_until: u64,
+    inputs: Option<Arc<cin::Table>>,
 }
 impl Runner {
     pub fn playback(&self) -> Option<carve_sim::game::ReplayTimeline> {
@@ -34,8 +36,16 @@ impl Runner {
 }
 
 impl Replays {
-    fn load(&mut self, s: &mut Services<'_>, r: &Runner, world: bool) -> Result<GhostBot> {
-        let record = s
+    fn request(&mut self, rec: &Record) -> Result<ReplayLoad> {
+        self.0
+            .acquire(rec.id, || {
+                Ok(ReplayLoad::new(MediaId::Record(rec.id), rec.run.board).0)
+            })
+            .map(ReplayLoad)
+    }
+
+    fn load(&mut self, s: &mut Services<'_>, r: &Runner, world: bool) -> Result<ReplayLoad> {
+        let rec = s
             .db()
             .best(r.board, (!world).then_some(r.id))?
             .with_context(|| {
@@ -45,38 +55,122 @@ impl Replays {
                     "no personal record"
                 }
             })?;
-        self.open(s, r, record, world)
+        self.request(&rec)
     }
-    fn open(
-        &mut self,
+
+    fn viewer(
         s: &mut Services<'_>,
         r: &Runner,
-        record: Record,
+        job: &ReplayLoad,
         world: bool,
+        watching: bool,
     ) -> Result<GhostBot> {
-        let replay = self
-            .0
-            .acquire(record.id, s.map, || s.db().replay(record.id))?;
-        let started = if r.timer.main.phase == Phase::Running {
-            r.clock.saturating_sub(
-                r.timer.main.elapsed / (s.physics().rate.interval().as_nanos() as u64),
-            )
-        } else {
-            r.clock
+        let mut bot = job.viewer()?;
+        ensure!(
+            bot.record.run.board == r.board
+                && bot
+                    .timeline
+                    .last()
+                    .is_none_or(|(stage, _)| *stage <= r.timer.stages),
+            "wrong course"
+        );
+        let player = (!world).then_some(bot.record.run.player);
+        ensure!(
+            s.db()
+                .best(r.board, player)?
+                .is_some_and(|v| v.id == bot.record.id),
+            "record changed during load"
+        );
+        bot.world = world;
+        if !watching {
+            bot.playback = None;
+            bot.preview = None;
+            bot.started = if r.timer.main.phase == Phase::Running {
+                r.clock.saturating_sub(
+                    r.timer.main.elapsed / s.physics().rate.interval().as_nanos() as u64,
+                )
+            } else {
+                r.clock
+            };
+        }
+        Ok(bot)
+    }
+
+    fn poll(&mut self, s: &mut Services<'_>, r: &mut Runner) -> Result<()> {
+        let Some(mut pending) = r.pending_replay.take() else {
+            return Ok(());
         };
-        let splits = s.db().splits(record.id)?;
-        GhostBot::prepare(
-            record,
-            replay,
-            splits,
-            world,
-            s.physics().rate,
-            r.timer.stages,
-            started,
-        )
+        match pending.as_mut() {
+            Pending::Rival { rows, load } => loop {
+                if !load.ready(s)? {
+                    break;
+                }
+                if let Ok(mut bot) = Self::viewer(s, r, load, false, false) {
+                    bot.rival = true;
+                    r.notice(format_args!(
+                        "Rival  •  {}  •  {}",
+                        bot.record.name,
+                        Time(bot.record.run.elapsed_ns)
+                    ));
+                    r.ghosts = [None, Some(bot)];
+                    return Ok(());
+                }
+                rows.pop();
+                let Some(next) = rows.last() else {
+                    r.notice(format_args!("No faster ghost within three ranks"));
+                    return Ok(());
+                };
+                *load = self.request(next)?;
+            },
+            Pending::Spectate { world, load } => {
+                if load.ready(s)? {
+                    let bot = Self::viewer(s, r, load, *world, true)?;
+                    let label = if *world { "WR" } else { "PR" };
+                    r.notice(format_args!(
+                        "Watching {label}  •  {}  •  {}   |   !spec to leave",
+                        bot.record.name,
+                        Time(bot.record.run.elapsed_ns)
+                    ));
+                    let index = usize::from(!*world);
+                    r.ghosts = [None, None];
+                    r.ghosts[index] = Some(bot);
+                    r.inputs.clear();
+                    r.watching = Some(index);
+                    r.timer.practice();
+                    r.view_epoch = r.view_epoch.wrapping_add(1);
+                    return Ok(());
+                }
+            }
+            Pending::Follow(jobs) => {
+                let mut ready = true;
+                for job in jobs.iter().flatten() {
+                    ready &= job.ready(s)?;
+                }
+                if ready {
+                    let mut ghosts = [None, None];
+                    for (i, job) in jobs.iter().enumerate() {
+                        if let Some(job) = job {
+                            ghosts[i] = Some(Self::viewer(s, r, job, i == 0, false)?);
+                        }
+                    }
+                    if r.watching() {
+                        r.restart(s, r.track)?
+                    }
+                    let message = match jobs {
+                        [Some(_), Some(_)] => "WR and PR ghosts",
+                        [Some(_), _] => "WR ghost",
+                        _ => "PR ghost",
+                    };
+                    r.ghosts = ghosts;
+                    r.notice(format_args!("{message}"));
+                    return Ok(());
+                }
+            }
+        }
+        r.pending_replay = Some(pending);
+        Ok(())
     }
 }
-
 impl GhostBot {
     fn prepare(
         record: Record,
@@ -115,13 +209,14 @@ impl GhostBot {
         }
         let pose = replay.frame(0).context("empty ghost")?;
         Ok(GhostBot {
+            source: None,
             record,
             replay,
             preview: None,
             playback: None,
             rival: false,
             brush_key: 0,
-            timeline: timeline.into_boxed_slice(),
+            timeline: timeline.into(),
             pose,
             world,
             cursor: 0,
@@ -131,9 +226,9 @@ impl GhostBot {
         })
     }
 
-    /// Called only on an archive worker. A review is an isolated spectator
+    /// Live servers prepare this on the shared decoder. A review is an isolated spectator
     /// timeline. It never creates a leaderboard entry or copies chat data.
-    pub fn from_archive(
+    fn from_archive(
         map: &Map,
         rate: carve_sim::TickRate,
         board: Board,
@@ -164,7 +259,7 @@ impl GhostBot {
                     Ok(())
                 })?;
                 let ticks = result.visible;
-                let data = tape.seal().context("invalid review")?.to_vec();
+                let data: Arc<[u8]> = tape.seal().context("invalid review")?.into();
                 let run = Run {
                     board: Board {
                         rules: pin.rules,
@@ -195,9 +290,8 @@ impl GhostBot {
         };
         let replay = Ghost::validate(data, Some(map))?;
         let inputs = inputs
-            .map(|v| cin::Table::build(map, v, record.run))
-            .transpose()?
-            .map(cin::Cursor::new);
+            .map(|v| cin::Table::build(map, &v, record.run))
+            .transpose()?;
         let mut bot = Self::prepare(record, replay, splits, false, rate, u16::MAX, 0)?;
         bot.preview = Some(Box::default());
         bot.playback = Some(Box::new(Playback {
@@ -205,9 +299,8 @@ impl GhostBot {
             paused: false,
             trainer: 0,
             inputs,
-            wait_until: 0,
         }));
-        bot.sample(map, 0, false)?;
+        bot.sample(0, false)?;
         bot.sync_view(map)?;
         Ok(bot)
     }
@@ -223,71 +316,6 @@ impl Runner {
             bot.record.name
         ));
         self.ghosts[1] = Some(bot);
-    }
-}
-
-impl Replays {
-    fn inputs(&mut self, s: &mut Services<'_>, bot: &mut GhostBot, clock: u64, request: bool) {
-        let Some(p) = bot.playback.as_mut() else {
-            return;
-        };
-        if p.inputs.is_some() || p.wait_until < clock {
-            return;
-        }
-        let id = bot.record.id;
-        self.1.retain(|(_, table)| table.strong_count() > 0);
-        if let Some(data) = self
-            .1
-            .iter()
-            .find(|(k, _)| *k == id)
-            .and_then(|(_, w)| w.upgrade())
-        {
-            p.inputs = Some(cin::Cursor::new(data));
-        } else if let Some(bytes) = s.db().timeline(id, request) {
-            p.wait_until = 0;
-            if !bytes.is_empty()
-                && let Ok(data) = cin::Table::build(s.map, bytes, bot.record.run)
-            {
-                self.1.push((id, std::sync::Arc::downgrade(&data)));
-                p.inputs = Some(cin::Cursor::new(data));
-            }
-        }
-    }
-
-    fn poll_rival(&mut self, s: &mut Services<'_>, r: &mut Runner) -> Result<()> {
-        let Some(mut pending) = r.pending_rival.take() else {
-            return Ok(());
-        };
-        while let Some(record) = pending.rows.last() {
-            if r.board != record.run.board {
-                return Ok(());
-            }
-            match s.db().ghost_ready(record.id, !pending.asked)? {
-                None if r.clock.wrapping_sub(pending.since) < 256 => {
-                    pending.asked = true;
-                    r.pending_rival = Some(pending);
-                    return Ok(());
-                }
-                Some(true) if record.run.ticks > 0 => {
-                    if let Ok(mut bot) = self.open(s, r, record.clone(), false) {
-                        bot.rival = true;
-                        r.notice(format_args!(
-                            "Rival  •  {}  •  {}",
-                            record.name,
-                            Time(record.run.elapsed_ns)
-                        ));
-                        r.ghosts = [None, Some(bot)];
-                        return Ok(());
-                    }
-                }
-                _ => {}
-            }
-            pending.rows.pop();
-            pending.asked = false;
-            pending.since = r.clock;
-        }
-        r.notice(format_args!("No faster ghost within three ranks"));
-        Ok(())
     }
 }
 
@@ -314,7 +342,7 @@ impl GhostBot {
         (u64::from(self.cursor) * run.rate.interval().as_nanos() as u64).min(run.elapsed_ns)
     }
 
-    fn sample(&mut self, map: &Map, tick: u32, cut: bool) -> Result<()> {
+    fn sample(&mut self, tick: u32, cut: bool) -> Result<()> {
         let previous = if tick == self.cursor + 1 {
             self.pose
         } else {
@@ -336,14 +364,12 @@ impl GhostBot {
         };
         if let Some(p) = self.playback.as_mut() {
             use carve_sim::buttons;
-            if let Some(cursor) = p.inputs.as_mut() {
-                if let Ok((event, buttons)) = cursor.sample(map, tick) {
-                    self.pose.buttons = buttons;
-                    self.speed = (event.after * 100.).round() as u32;
-                    p.trainer = carve_extensions::StrafeTrainer::readout(event)[0] as i16;
-                    return Ok(());
-                }
-                p.inputs = None;
+            if let Some(table) = p.inputs.as_ref() {
+                let sample = table.sample(tick).context("missing telemetry")?;
+                self.pose.buttons = sample.buttons;
+                self.speed = sample.speed;
+                p.trainer = sample.trainer;
+                return Ok(());
             }
             let side = i32::from(frame.buttons & buttons::RIGHT != 0)
                 - i32::from(frame.buttons & buttons::LEFT != 0);
@@ -362,7 +388,7 @@ impl GhostBot {
         }
         Ok(())
     }
-    fn seek(&mut self, map: &Map, args: &str) -> Result<()> {
+    fn seek(&mut self, args: &str) -> Result<()> {
         let last = self.record.run.ticks;
         let p = self.playback.as_mut().context("missing playback")?;
         let next = match args {
@@ -423,10 +449,10 @@ impl GhostBot {
             }
         };
         self.started = u64::from(next) * 4;
-        self.sample(map, next, true)
+        self.sample(next, true)
     }
 
-    fn advance(&mut self, map: &Map, clock: u64, phase: Phase) -> Result<()> {
+    fn advance(&mut self, clock: u64, phase: Phase) -> Result<()> {
         let last = u64::from(self.replay.frames() - 1);
         if let Some(p) = self.playback.as_mut() {
             if p.paused {
@@ -441,7 +467,7 @@ impl GhostBot {
                 let cut = tick < self.cursor
                     || tick == self.cursor + 2
                         && self.replay.frame(tick - 1).is_some_and(|f| f.teleport);
-                self.sample(map, tick, cut)?;
+                self.sample(tick, cut)?;
             }
             return Ok(());
         }
@@ -478,7 +504,7 @@ impl Plugin for Replays {
     fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
         if cmd.name == "rival" {
             if cmd.args == "off" {
-                r.pending_rival = None;
+                r.pending_replay = None;
                 if r.ghosts[1].as_ref().is_some_and(|b| b.rival) {
                     r.ghosts[1] = None;
                 }
@@ -498,28 +524,31 @@ impl Plugin for Replays {
             if r.watching() {
                 r.restart(s, r.track)?
             }
-            r.pending_rival = Some(Box::new(Rivals {
-                rows,
-                since: r.clock,
-                asked: false,
-            }));
-            return self.poll_rival(s, r);
+            let load = self.request(rows.last().context("missing rival")?)?;
+            r.pending_replay = Some(Box::new(Pending::Rival { rows, load }));
+            return self.poll(s, r);
         }
         if cmd.name == "seek" {
             let bot = r
                 .watching
                 .and_then(|i| r.ghosts.get_mut(i)?.as_mut())
                 .context("Watch a replay with !spec first")?;
-            bot.seek(s.map, cmd.args)?;
+            bot.seek(cmd.args)?;
+            s.shared.seeks = s.shared.seeks.wrapping_add(1);
             bot.sync_view(s.map)?;
             let time = Time(bot.elapsed());
             r.view_epoch = r.view_epoch.wrapping_add(1);
             r.notice(format_args!("Replay  •  {time}"));
             return Ok(());
         }
-        r.pending_rival = None;
+        let pending = matches!(
+            r.pending_replay.take().as_deref(),
+            Some(Pending::Spectate { .. })
+        );
         let watching = cmd.name != "ghost";
-        let toggle = matches!(cmd.name, "spec" | "spectate") && cmd.args.is_empty() && r.watching();
+        let toggle = matches!(cmd.name, "spec" | "spectate")
+            && cmd.args.is_empty()
+            && (r.watching() || pending);
         if toggle || matches!(cmd.args, "off" | "none" | "stop") {
             if r.watching() {
                 r.restart(s, r.track)?;
@@ -534,47 +563,22 @@ impl Plugin for Replays {
                 "pr" | "pb" => false,
                 _ => bail!("!spec wr / pr / off"),
             };
-            let mut bot = self.load(s, r, world)?;
-            bot.preview = Some(Box::default());
-            bot.playback = Some(Box::new(Playback {
-                rate: 4,
-                paused: false,
-                trainer: 0,
-                inputs: None,
-                wait_until: r.clock.saturating_add(256),
+            r.pending_replay = Some(Box::new(Pending::Spectate {
+                world,
+                load: self.load(s, r, world)?,
             }));
-            self.inputs(s, &mut bot, r.clock, true);
-            bot.sample(s.map, 0, false)?;
-            bot.sync_view(s.map)?;
-            let label = if world { "WR" } else { "PR" };
-            r.notice(format_args!(
-                "Watching {label}  •  {}  •  {}   |   !spec to leave",
-                bot.record.name,
-                Time(bot.record.run.elapsed_ns)
-            ));
-            bot.started = 0;
-            let index = usize::from(!world);
-            r.ghosts = [None, None];
-            r.ghosts[index] = Some(bot);
-            r.inputs.clear();
-            r.watching = Some(index);
-            r.timer.practice();
-            r.view_epoch = r.view_epoch.wrapping_add(1);
         } else {
-            let (ghosts, message) = match cmd.args {
-                "" | "wr" => ([Some(self.load(s, r, true)?), None], "WR ghost"),
-                "pr" | "pb" => ([None, Some(self.load(s, r, false)?)], "PR ghost"),
-                "both" => (
-                    [Some(self.load(s, r, true)?), Some(self.load(s, r, false)?)],
-                    "WR and PR ghosts",
-                ),
+            let jobs = match cmd.args {
+                "" | "wr" => [Some(self.load(s, r, true)?), None],
+                "pr" | "pb" => [None, Some(self.load(s, r, false)?)],
+                "both" => [Some(self.load(s, r, true)?), Some(self.load(s, r, false)?)],
                 _ => bail!("!ghost wr / pr / both / off"),
             };
-            if r.watching() {
-                r.restart(s, r.track)?;
-            }
-            r.ghosts = ghosts;
-            r.notice(format_args!("{message}"));
+            r.pending_replay = Some(Box::new(Pending::Follow(jobs)));
+        }
+        self.poll(s, r)?;
+        if r.pending_replay.is_some() {
+            r.notice(format_args!("Loading replay…"));
         }
         Ok(())
     }
@@ -585,22 +589,21 @@ impl Plugin for Replays {
         _: &Movement,
         _: &mut Events,
     ) -> Result<()> {
-        if let Err(e) = self.poll_rival(s, r) {
-            r.notice(format_args!("Rival unavailable  •  {e}"))
+        if let Err(e) = self.poll(s, r) {
+            r.notice(format_args!("Replay unavailable  •  {e}"))
         }
         for bot in r.ghosts.iter_mut().flatten() {
-            self.inputs(s, bot, r.clock, false);
-            bot.advance(s.map, r.clock, r.timer.main.phase)?;
+            bot.advance(r.clock, r.timer.main.phase)?;
             bot.sync_view(s.map)?;
         }
         Ok(())
     }
 
-    fn on_event(&mut self, s: &mut Services<'_>, r: &mut Runner, event: Event) -> Result<()> {
+    fn on_event(&mut self, _: &mut Services<'_>, r: &mut Runner, event: Event) -> Result<()> {
         if let Event::Start = event {
             for bot in r.ghosts.iter_mut().flatten() {
                 bot.started = r.clock;
-                bot.advance(s.map, r.clock, r.timer.main.phase)?;
+                bot.advance(r.clock, r.timer.main.phase)?;
             }
         }
         Ok(())

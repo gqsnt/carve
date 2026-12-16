@@ -1,6 +1,7 @@
 #[cfg(feature = "postgres")]
 mod durability;
 mod floor_hub;
+mod seek;
 use super::*;
 use carve_bsp::{
     Entities, Mat3, Model,
