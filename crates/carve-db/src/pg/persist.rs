@@ -90,6 +90,10 @@ impl Store {
                 })
                 .collect::<Result<Vec<_>>>()?;
             let mut tx = self.sql.transaction()?;
+            // These fixed-shape, indexed board queries are reused across
+            // thousands of players. Avoid parameter-specific replanning
+            // while holding the cursor. Keep admission and reads on auto.
+            tx.batch_execute("SET LOCAL plan_cache_mode = force_generic_plan")?;
             #[cfg(feature = "test-support")]
             let start = Instant::now();
             let xid: String = tx.query_one(&self.plan.lock, &[])?.try_get(0)?;

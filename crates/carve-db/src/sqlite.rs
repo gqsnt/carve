@@ -34,7 +34,16 @@ impl Sqlite {
     }
 
     fn init(mut db: Connection, path: Option<std::path::PathBuf>) -> Result<Self> {
-        db.busy_timeout(Duration::from_secs(5))?;
+        // The default backoff reaches 100ms. On continuous WAL traffic
+        // a second Hub can repeatedly miss the short gaps between groups.
+        // Retry at the worker boundary. No busy loop on the game thread.
+        db.busy_handler(Some(|tries| {
+            if tries >= 5_000 {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            true
+        }))?;
         db.set_limit(Limit::SQLITE_LIMIT_LENGTH, (MAX_REPLAY + 65536) as i32)?;
         db.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
         db.execute_batch(
