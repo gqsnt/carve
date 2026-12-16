@@ -76,6 +76,7 @@ impl Writer {
         main: bool,
         splits: &[Split],
         replay: Option<Vec<u8>>,
+        inputs: Option<Vec<u8>>,
     ) -> Result<u64> {
         ensure!(
             self.pending.len() < CAPACITY,
@@ -97,6 +98,7 @@ impl Writer {
             run,
             splits,
             replay,
+            inputs,
         });
         Ok(self.next)
     }
@@ -273,14 +275,14 @@ mod tests {
         let (started, rx) = mpsc::sync_channel(2);
         let (tx, release) = mpsc::sync_channel(2);
         let mut writer = Writer::new(Box::new(Delayed { started, release }))?;
-        let first = writer.stage(item(), true, &[], None)?;
-        let second = writer.stage(item(), true, &[], None)?;
+        let first = writer.stage(item(), true, &[], None, None)?;
+        let second = writer.stage(item(), true, &[], None, None)?;
         writer.dispatch()?;
         assert_eq!(rx.recv_timeout(Duration::from_secs(3))?, 2);
         for _ in 0..1000 {
             assert!(writer.next(false).is_none());
         }
-        let third = writer.stage(item(), true, &[], None)?;
+        let third = writer.stage(item(), true, &[], None, None)?;
         writer.dispatch()?;
         tx.send(false)?;
         for id in [first, second] {
@@ -307,12 +309,12 @@ mod tests {
         let (tx, release) = mpsc::sync_channel(1);
         let mut writer = Writer::new(Box::new(Delayed { started, release }))?;
         for _ in 0..CAPACITY {
-            writer.stage(item(), true, &[], None)?;
+            writer.stage(item(), true, &[], None, None)?;
         }
         writer.dispatch()?;
         assert_eq!(rx.recv_timeout(Duration::from_secs(3))?, CAPACITY);
         tx.send(true)?;
-        assert!(writer.stage(item(), true, &[], None).is_err());
+        assert!(writer.stage(item(), true, &[], None, None).is_err());
         drop(writer);
         Ok(())
     }

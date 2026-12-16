@@ -6,7 +6,7 @@ use std::{path::Path, time::Duration};
 
 pub struct Sqlite {
     db: Connection,
-    path: Option<std::path::PathBuf>,
+    blobs: Option<FileBlobStore>,
 }
 
 fn name_ok(s: &str, max: usize) -> bool {
@@ -92,7 +92,10 @@ impl Sqlite {
             );
             db.execute_batch("PRAGMA synchronous=FULL;")?;
         }
-        Ok(Self { db, path })
+        Ok(Self {
+            db,
+            blobs: path.as_deref().map(FileBlobStore::for_db),
+        })
     }
 
     pub fn journal_mode(&self) -> Result<String> {
@@ -159,39 +162,58 @@ impl BatchWriter for Sqlite {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut results = Vec::with_capacity(batch.len());
         for v in batch {
-            results.push(insert(&tx, v.run, &v.splits, v.replay.as_deref())?);
+            results.push(insert(
+                &tx,
+                self.blobs.as_ref(),
+                v.run,
+                &v.splits,
+                v.replay.as_deref(),
+                v.inputs.as_deref(),
+            )?);
         }
         tx.commit()?;
         Ok(results)
     }
 }
 
-fn insert(tx: &Connection, run: Run, splits: &[Split], replay: Option<&[u8]>) -> Result<Outcome> {
-    run.validate()?;
-    ensure!(
-        replay.is_none_or(|v| !v.is_empty() && v.len() <= MAX_REPLAY),
-        "invalid replay length"
-    );
-    ensure!(splits.len() <= MAX_ZONES, "too many splits");
+fn insert(
+    tx: &Connection,
+    blobs: Option<&FileBlobStore>,
+    run: Run,
+    splits: &[Split],
+    replay: Option<&[u8]>,
+    inputs: Option<&[u8]>,
+) -> Result<Outcome> {
+    validate_attempt(run, splits, replay)?;
     let b = run.board;
     let old = best(tx, b, Some(run.player))?;
     let world = best(tx, b, None)?;
-    let mut outcome = Outcome {
-        saved: None,
-        previous_personal_ns: old.as_ref().map(|r| r.run.elapsed_ns),
-        previous_world_ns: world.as_ref().map(|r| r.run.elapsed_ns),
-        previous_personal_speed: old.as_ref().and_then(|r| r.run.finish_speed),
-        previous_world_speed: world.as_ref().and_then(|r| r.run.finish_speed),
-        world_record: false,
-    };
     let improved = old
         .as_ref()
         .is_none_or(|r| run.elapsed_ns < r.run.elapsed_ns);
-    tx.execute("INSERT INTO runs(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync,finish_speed)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![b.map.0,b.content.map_sha256,b.content.supplement_sha256,b.rules,b.track,b.stage,b.style as u8,
-            run.player.0,run.rate.interval().as_nanos() as i64, run.ticks, i64::try_from(run.elapsed_ns)?,run.jumps,run.strafes,run.sync,run.finish_speed])?;
+    let mut cgh = None;
+    let mut cin = None;
+    if let Some(store) = blobs
+        && improved
+    {
+        if let Some(frames) = replay {
+            cgh = Some(store.put(Kind::Ghost, frames)?.sha256);
+        }
+        if let Some(raw) = inputs {
+            let ahead:i64=tx.query_row("SELECT count(*) FROM records WHERE map=? AND map_sha256=? AND supplement_sha256=? AND rules_sha256=? AND track=? AND stage=? AND style=? AND elapsed_ns<=?",
+                params![b.map.0,b.content.map_sha256,b.content.supplement_sha256,b.rules,b.track,b.stage,b.style as u8,run.elapsed_ns as i64],|r|r.get(0))?;
+            if ahead < 10 {
+                cin = Some(store.put(Kind::Inputs, &blob::pack_inputs(raw)?)?.sha256);
+            }
+        }
+    }
+    tx.execute("INSERT INTO runs(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync,finish_speed,cgh_sha256,cin_sha256)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![b.map.0,b.content.map_sha256,b.content.supplement_sha256,b.rules,b.track,b.stage,b.style as u8,
+            run.player.0,run.rate.interval().as_nanos() as i64, run.ticks, i64::try_from(run.elapsed_ns)?,run.jumps,run.strafes,run.sync,run.finish_speed,cgh,cin])?;
     let id = tx.last_insert_rowid();
-    if let Some(frames) = replay {
+    if blobs.is_none()
+        && let Some(frames) = replay
+    {
         tx.execute(
             "INSERT INTO ghosts(record,frames) VALUES (?,?)",
             params![id, frames],
@@ -199,15 +221,7 @@ fn insert(tx: &Connection, run: Run, splits: &[Split], replay: Option<&[u8]>) ->
     }
     if !splits.is_empty() {
         let mut add = tx.prepare("INSERT INTO splits(record,ordinal,kind,number,tick,elapsed_ns,speed) VALUES (?,?,?,?,?,?,?)")?;
-        let mut last = (0, 0);
         for (i, s) in splits.iter().enumerate() {
-            ensure!(
-                s.tick >= last.0
-                    && s.tick <= run.ticks
-                    && s.elapsed_ns >= last.1
-                    && s.elapsed_ns <= run.elapsed_ns,
-                "unordered splits"
-            );
             add.execute(params![
                 id,
                 i as u32,
@@ -217,9 +231,9 @@ fn insert(tx: &Connection, run: Run, splits: &[Split], replay: Option<&[u8]>) ->
                 i64::try_from(s.elapsed_ns)?,
                 s.speed
             ])?;
-            last = (s.tick, s.elapsed_ns);
         }
     }
+    let outcome = outcome(run, RecordId(id), old.as_ref(), world.as_ref());
     if !improved {
         return Ok(outcome);
     }
@@ -227,10 +241,6 @@ fn insert(tx: &Connection, run: Run, splits: &[Split], replay: Option<&[u8]>) ->
         tx.execute("DELETE FROM personal_bests WHERE id=?", [record.id.0])?;
     }
     tx.execute("INSERT INTO personal_bests VALUES(?)", [id])?;
-    outcome.saved = Some(RecordId(id));
-    outcome.world_record = outcome
-        .previous_world_ns
-        .is_none_or(|ns| run.elapsed_ns < ns);
     Ok(outcome)
 }
 
@@ -465,7 +475,7 @@ impl Storage for Sqlite {
     }
 
     fn backend(&self) -> &'static str {
-        if self.path.is_some() {
+        if self.blobs.is_some() {
             "sqlite-wal"
         } else {
             "volatile"
@@ -552,10 +562,19 @@ impl Storage for Sqlite {
     }
 
     fn submit(&mut self, run: Run, splits: &[Split], replay: Option<&[u8]>) -> Result<Outcome> {
+        self.submit_capture(run, splits, replay, None)
+    }
+    fn submit_capture(
+        &mut self,
+        run: Run,
+        splits: &[Split],
+        replay: Option<&[u8]>,
+        inputs: Option<&[u8]>,
+    ) -> Result<Outcome> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = insert(&tx, run, splits, replay)?;
+        let result = insert(&tx, self.blobs.as_ref(), run, splits, replay, inputs)?;
         tx.commit()?;
         Ok(result)
     }
@@ -633,6 +652,23 @@ impl Storage for Sqlite {
     }
 
     fn replay(&self, record: RecordId) -> Result<Vec<u8>> {
+        if let Some(store) = &self.blobs
+            && let Some(sha256) = self
+                .db
+                .query_row(
+                    "SELECT cgh_sha256 FROM records WHERE id=? AND cgh_sha256 IS NOT NULL",
+                    [record.0],
+                    |r| r.get::<_, Hash>(0),
+                )
+                .optional()?
+        {
+            return store
+                .get(Blob {
+                    kind: Kind::Ghost,
+                    sha256,
+                })?
+                .context("missing ghost blob");
+        }
         self.db
             .query_row(
                 "SELECT frames FROM ghosts JOIN records ON record=records.id WHERE record=? AND length(frames) BETWEEN 1 AND ?",
@@ -641,6 +677,67 @@ impl Storage for Sqlite {
             )
             .optional()?
             .context("missing or oversized replay")
+    }
+}
+
+impl Sqlite {
+    pub fn blobs(&self) -> Result<&FileBlobStore> {
+        self.blobs
+            .as_ref()
+            .context("volatile database has no blob directory")
+    }
+    pub fn stored_inputs(&self, id: RecordId) -> Result<(Run, Vec<Split>, Vec<u8>)> {
+        let mut q=self.db.prepare("SELECT r.id,r.player,p.display_name,r.tick_ns,r.ticks,r.elapsed_ns,r.jumps,r.strafes,r.sync,r.finish_speed,
+            r.map,r.map_sha256,r.supplement_sha256,r.rules_sha256,r.track,r.stage,r.style,r.cin_sha256
+            FROM runs r JOIN players p ON p.id=r.player WHERE r.id=?")?;
+        let mut rows = q.query([id.0])?;
+        let row = rows.next()?.context("unknown run")?;
+        let board = Board {
+            map: MapId(row.get(10)?),
+            content: ContentIdentity {
+                map_sha256: row.get(11)?,
+                supplement_sha256: row.get(12)?,
+            },
+            rules: row.get(13)?,
+            track: row.get(14)?,
+            stage: row.get(15)?,
+            style: *Style::ALL
+                .get(usize::from(row.get::<_, u8>(16)?))
+                .context("invalid style")?,
+        };
+        let run = read_record(row, board)?.run;
+        let sha256 = row
+            .get::<_, Option<Hash>>(17)?
+            .context("no retained input stream for this run")?;
+        let bytes = self
+            .blobs()?
+            .get(Blob {
+                kind: Kind::Inputs,
+                sha256,
+            })?
+            .context("missing input blob")?;
+        Ok((run, self.splits(id)?, bytes))
+    }
+    pub fn gc(&mut self, delete: bool) -> Result<(usize, u64)> {
+        let store = self.blobs.as_ref().context("no store")?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut keep = std::collections::HashSet::new();
+        {
+            let mut query=tx.prepare("SELECT cgh_sha256,cin_sha256 FROM runs UNION ALL SELECT NULL,cin_sha256 FROM reports UNION ALL SELECT NULL,cin_sha256 FROM anticheat_flags")?;
+            let mut rows = query.query([])?;
+            while let Some(row) = rows.next()? {
+                for (n, kind) in [Kind::Ghost, Kind::Inputs].into_iter().enumerate() {
+                    if let Some(sha256) = row.get::<_, Option<Hash>>(n)? {
+                        keep.insert(Blob { kind, sha256 });
+                    }
+                }
+            }
+        }
+        let result = store.gc(&keep, delete)?;
+        tx.commit()?;
+        Ok(result)
     }
 }
 
@@ -683,6 +780,7 @@ mod tests {
         let z = db.player("z")?;
         let make = |player| Submission {
             run: test_run(b, player, 130),
+            inputs: None,
             splits: vec![].into(),
             replay: Some(vec![9]),
         };
@@ -1073,6 +1171,58 @@ mod tests {
                 .query_row("SELECT count(*) FROM audit_log", [], |r| r.get::<_, u32>(0))?,
             1
         );
+        Ok(())
+    }
+    #[test]
+    fn file_payloads_precede_commit_and_survive_missing_ghost() -> Result<()> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tests")
+            .join(format!(
+                "payload-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+        fs::create_dir_all(&dir)?;
+        let mut db = Sqlite::open(dir.join("db.sqlite"))?;
+        let b = board(db.map("test", 1)?);
+        let id = db.player("a")?;
+        db.db.execute_batch("CREATE TRIGGER reject_run BEFORE INSERT ON runs BEGIN SELECT RAISE(ABORT,'disk full'); END;")?;
+        assert!(
+            db.submit_capture(test_run(b, id, 100), &[], Some(b"ghost"), Some(b"payload"))
+                .is_err()
+        );
+        assert!(db.best(b, None)?.is_none());
+        assert_eq!(db.gc(false)?.0, 2);
+        assert_eq!(db.gc(true)?.0, 2);
+        db.db.execute_batch("DROP TRIGGER reject_run")?;
+        let mut last = None;
+        for i in 0..11 {
+            let runner = db.player(&format!("user{i}"))?;
+            let result = db.submit_capture(
+                test_run(b, runner, 100 + i),
+                &[],
+                Some(b"ghost"),
+                Some(b"payload"),
+            )?;
+            let rec = result.saved.context("saved")?;
+            assert_eq!(db.stored_inputs(rec).is_ok(), i < 10);
+            last = Some(rec);
+        }
+        let last = last.context("PB")?;
+        assert_eq!(db.gc(false)?.0, 0);
+        let store = db.blobs()?;
+        let id = store.put(Kind::Ghost, b"ghost")?;
+        fs::remove_file(store.path(id))?;
+        assert!(db.replay(last).is_err());
+        assert_eq!(db.top(b, 0, 20)?.len(), 11);
+        assert_eq!(
+            db.db
+                .query_row("SELECT count(*) FROM ghosts", [], |row| row
+                    .get::<_, u32>(0))?,
+            0
+        );
+        drop(db);
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 }

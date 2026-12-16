@@ -220,7 +220,19 @@ fn ranked_main_stage_bonus_styles_and_bots_across_wal_reopen() -> Result<()> {
         assert!(h.command(&map, &mut other, "!ghost pr").is_err());
         assert!(other.ghosts[0].is_some());
     }
+    {
+        let db = Sqlite::open(&file)?;
+        // Both automatically submitted stage attempts, the full route and
+        // the bonus must replay independently from the recorded inputs.
+        for n in 1..=4 {
+            let (run, splits, data) = db.stored_inputs(carve_db::RecordId(n))?;
+            let proof = carve_plugins::cin::verify(&map, &data)?;
+            assert_eq!(proof.run, run);
+            assert_eq!(proof.splits, splits);
+        }
+    }
     std::fs::remove_file(file)?;
+    std::fs::remove_dir_all(path.join("trial.db.blobs"))?;
     std::fs::remove_dir(path)?;
     assert_eq!(Time(60_007_900_000).to_string(), "1:00.007");
     Ok(())

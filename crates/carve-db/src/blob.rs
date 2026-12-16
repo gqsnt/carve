@@ -1,0 +1,262 @@
+//! Immutable objects. A database transaction can only point at a completely
+//! installed object. A failed transaction can therefore leave an orphan.
+use super::*;
+use anyhow::{Context, bail};
+use std::{
+    collections::HashSet,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Ghost,
+    Inputs,
+}
+impl Kind {
+    fn ext(self) -> &'static str {
+        match self {
+            Self::Ghost => "cgh",
+            Self::Inputs => "cin",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Blob {
+    pub kind: Kind,
+    pub sha256: Hash,
+}
+
+pub trait BlobStore: Send + Sync {
+    fn put(&self, kind: Kind, bytes: &[u8]) -> Result<Blob>;
+    fn get(&self, blob: Blob) -> Result<Option<Vec<u8>>>;
+}
+
+pub fn hex(hash: Hash) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(64);
+    for b in hash {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+pub fn parse_hash(s: &str) -> Result<Hash> {
+    ensure!(s.len() == 64 && s.is_ascii(), "invalid SHA-256");
+    let mut hash = [0; 32];
+    for (i, b) in hash.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)?;
+    }
+    Ok(hash)
+}
+#[derive(Clone, Debug)]
+pub struct FileBlobStore {
+    root: PathBuf,
+}
+impl FileBlobStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { root: path.into() }
+    }
+    pub fn for_db(path: &Path) -> Self {
+        let mut root = path.as_os_str().to_os_string();
+        root.push(".blobs");
+        Self::new(root)
+    }
+    pub fn path(&self, blob: Blob) -> PathBuf {
+        let hex = hex(blob.sha256);
+        self.root
+            .join(&hex[..2])
+            .join(format!("{hex}.{}", blob.kind.ext()))
+    }
+    /// Offline maintenance only. Never follow symlinks or remove foreign
+    /// files, malformed names, temporary uploads or a different shard.
+    pub fn gc(&self, keep: &HashSet<Blob>, delete: bool) -> Result<(usize, u64)> {
+        let mut count = 0;
+        let mut bytes = 0;
+        if !self.root.try_exists()? {
+            return Ok((0, 0));
+        }
+        for shard in fs::read_dir(&self.root)? {
+            let shard = shard?;
+            if !shard.file_type()?.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(shard.path())? {
+                let entry = entry?;
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let path = entry.path();
+                let kind = match path.extension().and_then(|s| s.to_str()) {
+                    Some("cgh") => Kind::Ghost,
+                    Some("cin") => Kind::Inputs,
+                    _ => continue,
+                };
+                let Some(sha256) = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|v| parse_hash(v).ok())
+                else {
+                    continue;
+                };
+                let blob = Blob { kind, sha256 };
+                if self.path(blob) != path || keep.contains(&blob) {
+                    continue;
+                }
+                count += 1;
+                bytes += entry.metadata()?.len();
+                if delete {
+                    fs::remove_file(path)?;
+                }
+            }
+        }
+        Ok((count, bytes))
+    }
+}
+#[cfg(unix)]
+fn sync_dir(p: &Path) -> Result<()> {
+    File::open(if p.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        p
+    })?
+    .sync_all()?;
+    Ok(())
+}
+#[cfg(not(unix))]
+fn sync_dir(_: &Path) -> Result<()> {
+    Ok(())
+}
+impl BlobStore for FileBlobStore {
+    fn put(&self, kind: Kind, bytes: &[u8]) -> Result<Blob> {
+        static UNIQUE: AtomicU64 = AtomicU64::new(0);
+        ensure!(
+            !bytes.is_empty() && bytes.len() <= MAX_REPLAY,
+            "invalid object length"
+        );
+        let blob = Blob {
+            kind,
+            sha256: Sha256::digest(bytes).into(),
+        };
+        if self.get(blob)?.is_some() {
+            return Ok(blob);
+        }
+        let target = self.path(blob);
+        let dir = target.parent().context("missing blob shard")?;
+        fs::create_dir_all(dir)?;
+        if let Some(parent) = self.root.parent() {
+            sync_dir(parent)?;
+        }
+        sync_dir(&self.root)?;
+        let (tmp, mut file) = loop {
+            let tmp = dir.join(format!(
+                ".{}-{}.tmp",
+                std::process::id(),
+                UNIQUE.fetch_add(1, Ordering::Relaxed)
+            ));
+            match OpenOptions::new().create_new(true).write(true).open(&tmp) {
+                Ok(f) => break (tmp, f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let result = (|| -> Result<()> {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            if let Err(e) = fs::rename(&tmp, &target) {
+                // Another server may have installed the identical object.
+                if self.get(blob)?.is_none() {
+                    return Err(e.into());
+                }
+                fs::remove_file(&tmp)?;
+            }
+            sync_dir(dir)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result?;
+        Ok(blob)
+    }
+    fn get(&self, blob: Blob) -> Result<Option<Vec<u8>>> {
+        let file = match File::open(self.path(blob)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let len = usize::try_from(file.metadata()?.len())?;
+        ensure!((1..=MAX_REPLAY).contains(&len), "invalid blob length");
+        let mut out = Vec::with_capacity(len);
+        file.take(MAX_REPLAY as u64 + 1).read_to_end(&mut out)?;
+        if len != out.len() || Hash::from(Sha256::digest(&out)) != blob.sha256 {
+            bail!("blob digest mismatch")
+        }
+        Ok(Some(out))
+    }
+}
+
+pub fn pack_inputs(raw: &[u8]) -> Result<Vec<u8>> {
+    ensure!(!raw.is_empty() && raw.len() <= MAX_REPLAY, "input size");
+    let mut out = b"CIN1".to_vec();
+    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    out.extend_from_slice(&zstd::bulk::compress(raw, 3)?);
+    ensure!(out.len() <= MAX_REPLAY, "input object too large");
+    Ok(out)
+}
+
+pub fn unpack_inputs(bytes: &[u8]) -> Result<Vec<u8>> {
+    ensure!(
+        (9..=MAX_REPLAY).contains(&bytes.len()) && bytes.starts_with(b"CIN1"),
+        "invalid CIN header"
+    );
+    let size = u32::from_le_bytes(bytes[4..8].try_into()?) as usize;
+    ensure!((1..=MAX_REPLAY).contains(&size), "excessive unpacked size");
+    let mut decoder = zstd::bulk::Decompressor::new()?;
+    decoder.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(24))?;
+    let out = decoder.decompress(&bytes[8..], size)?;
+    ensure!(out.len() == size, "truncated input");
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn concurrent_install_corruption_missing_and_safe_gc() -> Result<()> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tests")
+            .join(format!(
+                "blobs-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+        let store = FileBlobStore::new(&path);
+        let data = pack_inputs(b"applied")?;
+        let ids = std::thread::scope(|scope| {
+            (0..8)
+                .map(|_| scope.spawn(|| store.put(Kind::Inputs, &data)))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|t| t.join().map_err(|_| anyhow::anyhow!("publisher failed"))?)
+                .collect::<Result<Vec<_>>>()
+        })?;
+        let id = ids[0];
+        assert!(ids.iter().all(|i| *i == id));
+        assert_eq!(
+            unpack_inputs(&store.get(id)?.context("missing")?)?,
+            b"applied"
+        );
+        let other = store.put(Kind::Ghost, b"x")?;
+        let keep = HashSet::from([id]);
+        assert_eq!(store.gc(&keep, false)?, (1, 1));
+        assert_eq!(store.gc(&keep, true)?, (1, 1));
+        assert_eq!(store.get(other)?, None);
+        fs::write(store.path(id), b"broken")?;
+        assert!(store.get(id).is_err());
+        assert!(store.put(Kind::Inputs, &data).is_err());
+        fs::remove_dir_all(path)?;
+        Ok(())
+    }
+}

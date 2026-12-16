@@ -175,6 +175,7 @@ impl Capture {
         run: Run,
         main: bool,
         splits: &[Split],
+        inputs: Option<Vec<u8>>,
     ) -> Result<()> {
         if run.elapsed_ns == 0 {
             return Ok(());
@@ -185,7 +186,7 @@ impl Capture {
                 .as_mut()
                 .map(|d| d.take().context("incomplete replay"))
                 .transpose()?;
-            self.pending = Some(writer.stage(run, main, splits, replay)?);
+            self.pending = Some(writer.stage(run, main, splits, replay, inputs)?);
             return Ok(());
         }
         let frames = self
@@ -193,7 +194,7 @@ impl Capture {
             .as_mut()
             .map(|d| d.seal().context("incomplete replay"))
             .transpose()?;
-        let outcome = db.submit(run, splits, frames)?;
+        let outcome = db.submit_capture(run, splits, frames, inputs.as_deref())?;
         if outcome.world_record {
             events
                 .worlds
@@ -223,6 +224,7 @@ struct Trial<'a> {
     map: &'a Map,
     io: &'a MapState,
     movement: &'a Movement,
+    inputs: Option<&'a cin::Stream>,
 }
 
 #[derive(Clone, Copy)]
@@ -658,8 +660,28 @@ impl Attempt {
             return Ok(());
         }
         self.phase = Phase::Finished;
-        self.capture
-            .submit(db, events, run, stage == t.board.stage, &self.splits)
+        let inputs = t
+            .inputs
+            .map(|stream| {
+                let manifest = cin::VerificationManifest::new(
+                    t.cfg,
+                    t.mode,
+                    t.board.stage,
+                    t.course,
+                    t.player,
+                    t.io,
+                )?;
+                stream.seal(&manifest, t.course, run, &self.splits)
+            })
+            .transpose()?;
+        self.capture.submit(
+            db,
+            events,
+            run,
+            stage == t.board.stage,
+            &self.splits,
+            inputs,
+        )
     }
 
     fn append(&mut self, t: &Trial<'_>) -> Result<()> {
@@ -833,6 +855,7 @@ impl Plugin for Timing {
             map: s.map,
             io: &r.io,
             movement: m,
+            inputs: Some(&r.inputs),
         };
         if let Err(e) = r.timer.advance(trial, s.shared.db.as_mut(), events) {
             r.timer.set(Phase::Invalid);
@@ -941,6 +964,103 @@ impl Plugin for Timing {
         r.notice(format_args!(
             "Saved {kind:?} {number} on track {track}. Use !r when finished."
         ));
+        Ok(())
+    }
+}
+
+/// Verification replays the real crossing algorithm. A private, disposable
+/// scoreboard cannot feed poses, timings or comparisons to movement.
+pub(super) struct Verifier<'a> {
+    cfg: Physics,
+    mode: Mode,
+    board: Board,
+    course: &'a Course,
+    expected: Run,
+    timer: Timer,
+    clock: u64,
+    database: carve_db::Sqlite,
+    events: Events,
+}
+impl<'a> Verifier<'a> {
+    pub(super) fn new(
+        course: &'a Course,
+        m: &cin::VerificationManifest,
+        mut expected: Run,
+        p: &Player,
+    ) -> Result<Self> {
+        let mut database = carve_db::Sqlite::memory()?;
+        expected.board.map = database.map("verify", 0)?;
+        expected.player = database.player("verification")?;
+        let mut timer = Timer::new(m.physics, false);
+        timer.reset(course, m.physics, p, m.entry_stage)?;
+        let board = Board {
+            style: p.style,
+            stage: m.entry_stage,
+            rules: course.board_rules(m.mode, m.entry_stage, p.style),
+            ..expected.board
+        };
+        Ok(Self {
+            cfg: m.physics,
+            mode: m.mode,
+            board,
+            course,
+            expected,
+            timer,
+            clock: 0,
+            database,
+            events: Events::default(),
+        })
+    }
+    pub(super) fn observe(
+        &mut self,
+        map: &Map,
+        p: &Player,
+        io: &MapState,
+        movement: &Movement,
+        last: bool,
+        splits: &[Split],
+    ) -> Result<()> {
+        self.clock += 1;
+        self.events.pending.clear();
+        self.events.worlds.clear();
+        self.timer.main.untimed(self.mode, p, movement);
+        let trial = Trial {
+            mode: self.mode,
+            cfg: self.cfg,
+            course: self.course,
+            board: self.board,
+            id: self.expected.player,
+            clock: self.clock,
+            player: p,
+            map,
+            io,
+            movement,
+            inputs: None,
+        };
+        self.timer
+            .advance(trial, &mut self.database, &mut self.events)?;
+        if last {
+            let (run, saved) = self
+                .events
+                .pending
+                .iter()
+                .find_map(|e| match e {
+                    Event::Complete(run, result) if run.board == self.expected.board => {
+                        Some((*run, result.saved))
+                    }
+                    _ => None,
+                })
+                .context("did not finish on the recorded command")?;
+            ensure!(
+                run == self.expected,
+                "finish mismatch at command {}: got {:?}, expected {:?}",
+                self.clock,
+                run,
+                self.expected
+            );
+            let record = saved.context("missing completed attempt")?;
+            ensure!(self.database.splits(record)? == splits, "split mismatch");
+        }
         Ok(())
     }
 }

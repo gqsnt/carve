@@ -1,5 +1,6 @@
 //! Typed, compiled-in time trial plugins. The host owns shared services.
 //! All mutable runner state is slot-local, including map I/O and ghosts.
+pub mod cin;
 pub mod courses;
 pub mod ghost;
 mod mapvote;
@@ -272,6 +273,7 @@ pub struct Runner {
     pub ghosts: [Option<GhostBot>; 2],
     watching: Option<usize>,
     timer: timer::Timer,
+    inputs: cin::Stream,
     practice: practice::Practice,
     clock: u64,
     track: u16,
@@ -286,6 +288,13 @@ impl Runner {
     pub fn track(&self) -> u16 {
         self.track
     }
+    pub fn evidence(&self) -> Result<Vec<u8>> {
+        self.inputs.evidence()
+    }
+    pub fn capture_bytes(&self) -> usize {
+        self.inputs.len()
+    }
+
     pub fn clock(&self) -> u64 {
         self.clock
     }
@@ -424,6 +433,7 @@ impl Runner {
         }
         self.timer
             .reset(course, services.physics(), &player, stage)?;
+        self.inputs.restart();
         self.player = player;
         self.io = io;
         self.view_epoch = self.view_epoch.wrapping_add(1);
@@ -629,6 +639,7 @@ impl Host {
             clock: 0,
             view_epoch: 0,
             practice: practice::Practice::default(),
+            inputs: cin::Stream::new(services.physics()),
             timer: timer::Timer::new(
                 services.physics(),
                 services.setup().features.zones && services.setup().features.replays,
@@ -793,6 +804,7 @@ impl Host {
         runner.clock = runner.clock.wrapping_add(1);
         let before = runner.player;
         let input = if input.valid() { input } else { before.look() };
+        runner.inputs.push(&before, &runner.io, input)?;
         let result = if runner.watching() {
             Step::default()
         } else {

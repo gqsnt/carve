@@ -1,6 +1,8 @@
 //! Typed persistence for time trials. Only the storage implementation knows SQL.
 //! Nothing here runs from the per-command movement path.
+pub mod blob;
 mod projection;
+pub use blob::{Blob, BlobStore, FileBlobStore, Kind};
 mod sqlite;
 mod worker;
 pub use projection::Projection;
@@ -150,6 +152,7 @@ pub struct Submission {
     pub run: Run,
     pub splits: std::sync::Arc<[Split]>,
     pub replay: Option<Vec<u8>>,
+    pub inputs: Option<Vec<u8>>,
 }
 
 /// A batch is one transaction. Return outcomes in submission order, only
@@ -189,6 +192,15 @@ pub trait Storage: BatchWriter {
     fn zones(&self, map: MapId) -> Result<Vec<Zone>>;
     fn replace_zones(&mut self, map: MapId, zones: &[Zone]) -> Result<()>;
     fn submit(&mut self, run: Run, splits: &[Split], replay: Option<&[u8]>) -> Result<Outcome>;
+    fn submit_capture(
+        &mut self,
+        run: Run,
+        splits: &[Split],
+        replay: Option<&[u8]>,
+        _inputs: Option<&[u8]>,
+    ) -> Result<Outcome> {
+        self.submit(run, splits, replay)
+    }
     fn best(&self, board: Board, player: Option<PlayerId>) -> Result<Option<Record>>;
     fn top(&self, board: Board, offset: usize, count: usize) -> Result<Vec<Record>>;
     fn rank(&self, board: Board, player: PlayerId) -> Result<Ranking>;

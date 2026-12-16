@@ -370,3 +370,85 @@ fn overlay_is_opt_in_cached_and_obeys_feature_selection() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn stored_local_and_lossy_udp_inputs_reproduce_subtick_finishes() -> Result<()> {
+    use carve_db::{Sqlite, Storage};
+    use carve_plugins::cin;
+    use carve_server::{Local, Server};
+    use carve_sim::{Physics, buttons};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
+    std::fs::create_dir_all(&root)?;
+    let arena = common::arena()?;
+    for udp in [false, true] {
+        let file = root.join(format!(
+            "verify-{}-{udp}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let mut db = Sqlite::open(&file)?;
+        common::add_course(&mut db)?;
+        let server = Server::new(arena.clone(), Physics::BHOP, Box::new(db))?;
+        let cmd = |i| UserCmd {
+            forward: if i < 270 { 0. } else { 400. },
+            buttons: if i == 283 { buttons::JUMP } else { 0 },
+            pitch: if i % 2 == 0 { 1. } else { -1. },
+            ..Default::default()
+        };
+        let board;
+        let mut gaps = 0;
+        if udp {
+            let mut d = Dedicated::bind(server, "127.0.0.1:0".parse()?)?;
+            let mut a = connect(&mut d, "tester", false)?;
+            for i in 1..=620 {
+                a.step(&arena.map, cmd(i), None)?;
+                // Delay and supersede more than the entire redundancy
+                // window. The authoritative inbox must fill real gaps.
+                if !(326..=340).contains(&i) {
+                    d.poll()?;
+                }
+                let stats = d.tick(Instant::now());
+                assert_eq!(stats.errors, 0);
+                gaps += stats.gaps;
+                a.poll(&arena.map)?;
+            }
+            assert!(gaps > 0);
+            board = d.server.session(0).context("UDP runner")?.runner.board();
+            d.server.flush_records()?;
+        } else {
+            let mut l = Local::new(server, "tester")?;
+            for i in 1..=620 {
+                l.step(cmd(i), None)?;
+            }
+            board = l.server.session(l.id()).context("runner")?.runner.board();
+            l.server.flush_records()?;
+        }
+        let mut db = Sqlite::open(&file)?;
+        let best = db.best(board, None)?.context("missing finish")?;
+        let (run, splits, data) = db.stored_inputs(best.id)?;
+        let proof = cin::verify(&arena.map, &data)?;
+        assert_eq!(proof.run, run);
+        assert!(proof.applied > proof.run.ticks + 256);
+        assert!(proof.checkpoints >= 2 && run.elapsed_ns % 10_000_000 != 0);
+        assert_eq!(proof.splits, splits);
+        println!(
+            "verified UDP={udp} gap-fill={gaps} applied={} ticks={} ns={} bytes={} hashes={}",
+            proof.applied,
+            run.ticks,
+            run.elapsed_ns,
+            data.len(),
+            proof.checkpoints
+        );
+        let mut raw = carve_db::blob::unpack_inputs(&data)?;
+        let n = raw.len();
+        raw[n - 1] ^= 1;
+        assert!(cin::verify(&arena.map, &carve_db::blob::pack_inputs(&raw)?).is_err());
+        for len in [0, 4, 8, data.len() - 1] {
+            assert!(cin::verify(&arena.map, &data[..len]).is_err());
+        }
+        assert_eq!(db.gc(false)?, (0, 0));
+    }
+    Ok(())
+}

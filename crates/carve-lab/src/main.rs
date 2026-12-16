@@ -5,6 +5,68 @@ use std::path::Path;
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let command = args.next().context("usage: carve-lab demo-info <path>")?;
+    if command == "verify-run" {
+        let path=args.next().context("verify-run <map.bsp> <db.sqlite> <run-id> [props.cvp] or <map.bsp> <file.cin> [props.cvp]")?;
+        let source = args.next().context("missing payload source")?;
+        let source = Path::new(&source);
+        ensure!(source.is_file(), "missing input source");
+        let (bytes, expected) = if source.extension().is_some_and(|s| s == "cin") {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            std::fs::File::open(source)?
+                .take(carve_db::MAX_REPLAY as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            (bytes, None)
+        } else {
+            let key = args.next().context("missing record ID")?;
+            let id = carve_db::RecordId(key.to_str().context("bad ID")?.parse()?);
+            let db = carve_db::Sqlite::open(source)?;
+            let (run, splits, bytes) = db.stored_inputs(id)?;
+            (bytes, Some((run, splits)))
+        };
+        let mut bsp = carve_bsp::Bsp::open(path)?;
+        let hulls = if let Some(source) = args.next() {
+            carve_bsp::collision::read_hulls(bsp.header(), std::fs::File::open(source)?)?
+        } else {
+            vec![]
+        };
+        ensure!(args.next().is_none(), "unexpected option");
+        let map = carve_sim::game::Map::compile(bsp.level_with_props(hulls)?)?;
+        let v = carve_plugins::cin::verify(&map, &bytes)?;
+        if let Some((run, splits)) = expected {
+            ensure!(
+                v.run == run && v.splits == splits,
+                "capture differs from database record"
+            );
+        }
+        println!(
+            "verified {:?} {} {:?} commands={} ticks={} ns={} finish_speed_centi={:?} splits={} checkpoints={} bytes={}",
+            v.manifest.physics.arithmetic,
+            v.manifest.physics.rate.label(),
+            v.run.board.style,
+            v.applied,
+            v.run.ticks,
+            v.run.elapsed_ns,
+            v.run.finish_speed,
+            v.splits.len(),
+            v.checkpoints,
+            bytes.len()
+        );
+        return Ok(());
+    }
+    if command == "gc-blobs" {
+        let db = args.next().context("gc-blobs <db.sqlite> [--delete]")?;
+        ensure!(Path::new(&db).is_file(), "database not found");
+        let flag = args.next();
+        ensure!(
+            flag.as_ref().is_none_or(|v| v == "--delete") && args.next().is_none(),
+            "unexpected option"
+        );
+        let delete = flag.is_some();
+        let (count, bytes) = carve_db::Sqlite::open(db)?.gc(delete)?;
+        println!("orphans={count} bytes={bytes} deleted={delete}");
+        return Ok(());
+    }
     if command == "import-zones-bulk" {
         let maps = args
             .next()
