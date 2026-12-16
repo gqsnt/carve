@@ -185,9 +185,9 @@ fn write_zones(tx: &mut Transaction<'_>, map: MapId, zones: &[Zone]) -> Result<(
 }
 mod admin_sql;
 impl Backend for Store {
-    // A finish storm is dominated by WAL syncs. Share one durable commit
-    // among up to four submissions, still rechecking each under the cursor.
-    const TRANSACTION_ROWS: usize = 4;
+    // Keep serialized work short. Four-row groups increased both concurrent
+    // lock wait and the time from lock request through durable acknowledgement.
+    const TRANSACTION_ROWS: usize = 2;
     fn media(&mut self, id: archive::MediaId) -> Result<archive::Media> {
         archive::Reader::Postgres(&mut self.sql, &self.blobs).media(id)
     }

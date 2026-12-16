@@ -76,7 +76,7 @@ def measure(r):
     limits = {}
     observed = {}
     for backend in ("sqlite", "pg"):
-        pg = backend == "pg"
+        is_pg = backend == "pg"
         need(f"seed backend={backend} players=100000 attempts=1000000 PB=100000 maps=10" in text, "seed")
         need(f"silent backend={backend} epoch_delta=0 reloads=0 flags=1000 reports=1000 kicks=1000 "
              "unchanged_accounts=1000 remounts=1000" in text, "publication")
@@ -87,13 +87,13 @@ def measure(r):
         # record receipt handling, enqueue and the normal plugin clock.
         gates = {"burst_ns": 10_000_000_000, "healthy_ns": 1_000_000_000,
                  "policy_ns": 2_000_000_000, "tick_ns": 1_000_000}
-        if pg:
+        if is_pg:
             gates.update(hold_ns=5_000_000, wait_ns=5_000_000)
         for i, row in enumerate(data):
             need(row["index"] == i and row["arm"] == "ABBAABBAX"[i] and row["refused"] == 0 and
                  row["stages"] == 5+(i == 8) and row["admitted"] == row["durable"] == (3500 if i == 8 else 3000),
                  "unverified submissions")
-            need(not pg or (row["delay_count"] >= 4 and row["tx"] >= 750 and
+            need(not is_pg or (row["delay_count"] >= 4 and row["tx"] >= 750 and
                             0 < row["wait_ns"] <= row["hold_ns"]), "missing lock samples")
             for key, limit in gates.items():
                 need(row[key] > 0, "empty " + key)
