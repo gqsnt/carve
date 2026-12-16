@@ -130,16 +130,21 @@ fn bounded_rules_and_presets() -> Result<()> {
     assert!(bhop.autobhop && bhop.jump_align && !surf.autobhop && !surf.jump_align);
     assert_eq!(bhop.max_velocity, 999999.);
     assert_eq!(bhop.rate, TickRate::Hundred);
-    for (name, profile) in [("ksf", surf), ("surf", surf), ("sj", bhop), ("bhop", bhop)] {
+    for (name, profile) in [
+        ("surf_66", surf),
+        ("surf", surf),
+        ("bhop_100", bhop),
+        ("bhop", bhop),
+    ] {
         rules.set("--preset", name)?;
         assert_eq!(rules.resolve("test")?, profile);
     }
     rules.set("--preset", "sdk")?;
     assert_eq!(rules.resolve("bhop_lego2")?.body, Body::Standard);
     assert_eq!(rules.resolve("surf_me")?, carve_sim::Physics::SDK);
-    rules.set("--preset", "ksf_surf_66")?;
+    rules.set("--preset", "surf_66")?;
     assert!(!rules.resolve("test")?.autobhop);
-    rules.set("--preset", "sj")?;
+    rules.set("--preset", "bhop_100")?;
     rules.set("--tick", "128")?;
     rules.set("--ramp-fix", "off")?;
     rules.set("--speed", "250")?;

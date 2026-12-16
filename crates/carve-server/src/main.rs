@@ -16,7 +16,7 @@ const USAGE: &str = "carve-server [map.bsp|map.cvmap-sim] [options]
   --maps-dir DIR       directory containing BSP or cooked simulation files
   --map NAME           start here instead of the first mapcycle entry
   --mapcycle A,B,C     ordered vote rotation, defaults to matching maps
-  --mode NAME          auto, surf, bhop, ksf, sj or sdk (SDK reference body)
+  --mode NAME          auto, surf, surf_66, bhop, bhop_100 or sdk (SDK reference body)
   --plugins LIST       comma-separated practice,zones,replays,mapvote,admin,anticheat
   --db FILE            SQLite WAL database, default carve-server.sqlite
   --cache DIR          decoded gameplay cache, default carve-cache

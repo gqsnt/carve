@@ -1,5 +1,23 @@
 # Carve design
 
+## Wave 1 · v0.3 and v0.4
+
+The baseline is `01de909`. [TARGETS.md](TARGETS.md) records the release gates. The v0.2 text below is historical where a Wave 1 decision supersedes it.
+
+### P0 · W1-M01 · Distribution and build boundary
+
+Carve's first-party source is available under MIT or Apache-2.0 at the recipient's choice. [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE) contain the terms. This grant covers no third-party content. Archives, examples requiring specific community maps, reference recordings and verification provenance are independent of product branding. `auto` selects mode by map. `surf` and `surf_66` select the 15 ms CSS profile, `bhop` and `bhop_100` the 10 ms CSS profile, and `sdk` the explicit reference hull. HUD labels are SURF, BHOP and SDK.
+
+The host has stable Rust 1.100.1 for x86_64 Linux and `wasm32-unknown-unknown`. Rust 1.97.1 has the Windows GNU target. No installed Rust toolchain has an AArch64 target. QEMU AArch64, Wine and the MinGW compiler were absent. The initial Windows workspace check stopped at the C compiler. A repository-local Zig 0.14.1 compiler driver targeting `x86_64-windows-gnu` and llvm-ar-21 built the bundled C dependencies for a successful `cargo +1.97.1 check --target x86_64-pc-windows-gnu --workspace --locked`. The ABI pair compiled on both Windows and stable WASM. This is a compilation result only. Native execution is Linux x86-64.
+
+Keep Rust 2024, the inherited unsafe prohibition and the SQLite-only default server. Use the existing glyph rasterizer and bundled open font data. The audio probe used the safe Rust miniaudio wrapper with bundled implementation and pregenerated x86-64 bindings, no bindgen and runtime backend loading. Its Linux build and Windows target check both passed. The transitive C backend is client-only. First-party sound generation remains separable from output devices.
+
+### Ownership through the two releases
+
+- P1–P4 keep movement, recording identities and timing independent of graphics and platform services. Preserve old proofs when the capture format grows. Keep the visual cache a separately authenticated artifact. No baked VPK texels or local-only downloads. Game feedback consumes the same clock for audio, HUD, spectating and replay.
+- P5–P7 separate the logical session, world epoch and recipient's generation-tagged visible slots. One authority steps a world serially. Only prepared destination state can commit a transfer. Bound per-recipient discovery and traffic, even at a crowded start. The server owns authorization, deadlines, durability and per-session routing. The two event modes use a data-only extension boundary.
+- P8 repeats the frozen physics gates, measures the specified renderer and Hub workloads, inspects six fixed frames and reports platform limits. Existing pilots and local map-specific course data remain frozen.
+
 ## v0.2 contracts
 
 This section supersedes earlier implementation notes where they differ. The baseline is `9d608cf`. [TARGETS.md](TARGETS.md) defines the acceptance gates. The checkpoint decisions below apply to the release. The v0.1 notes are historical.

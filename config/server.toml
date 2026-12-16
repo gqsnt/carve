@@ -4,7 +4,7 @@ bind = "127.0.0.1:27025"
 max_players = 32
 maps_dir = "maps"
 # An empty cycle uses the maps in the selected mode. Auto mode scans both.
-mapcycle = ["surf_me", "surf_santorini_ksf", "bhop_lego2", "bhop_octagon"]
+mapcycle = ["surf_me", "surf_ace", "bhop_lego2", "bhop_octagon"]
 mode = "auto"
 plugins = ["practice", "zones", "replays", "mapvote", "admin", "anticheat"]
 owners = []  # Positive, signed account IDs only.

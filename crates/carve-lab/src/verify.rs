@@ -343,7 +343,7 @@ pub fn verify(d: &Demo, maps: &Path, mut details: Option<&mut dyn Write>) -> Res
         "non-consecutive usercmds"
     );
     // Shavit can hold teleport angles for the client's transit time
-    // (shavit_core_hijack_teleport_angles). The KSF clip retains stale
+    // (shavit_core_hijack_teleport_angles). The surf clip retains stale
     // command angles until the next issued command actually changes.
     let hold_angles = d.map.starts_with("bhop_");
     let mut fixed: Option<FixedView> = None;

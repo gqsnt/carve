@@ -378,9 +378,9 @@ impl Canvas<'_> {
             self.text(Link, self.fit(Link, name, end - left), left, t + 34., WHITE);
             self.rect([left, t + 65., end - left, 1.], 0., LINE);
             let profile = match (rules.body, mode) {
-                (Hull::Standard, _) => "SDK reference",
-                (_, Mode::Surf) => "KSF",
-                (_, Mode::Bhop) => "SourceJump",
+                (Hull::Standard, _) => "SDK",
+                (_, Mode::Surf) => "SURF",
+                (_, Mode::Bhop) => "BHOP",
             };
             let mid = r[3] > 448.;
             let step = ((r[3] - 196.) / if mid { 7. } else { 5. }).clamp(24., 41.);

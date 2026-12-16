@@ -1,5 +1,30 @@
 # Acceptance targets
 
+## Wave 1 gates
+
+Baseline `01de909`. One baseline sweep (154/154, 59,136 paired steps) was run at P0. Only the P8 paired sweep remains. Keep the original presets' physics cases, timer gates and five x86 SDK pilots. Count at most two evidence-driven optimization passes for each stretch after its baseline, followed by one final measurement. Carry remaining misses as `MEASURED_MISS`.
+
+| Checkpoint | IDs | Required evidence |
+| --- | --- | --- |
+| P0 | W1-M01 | Dual license, neutral product presets and UI, target inventory and dependency audit. |
+| P1 | W1-M02–M04 | Scalar and FP checks, versioned retained runs, portable golden CIN, complete POV and binary replay fixtures, control and cfg tests. |
+| P2 | W1-M05–M07 | Reproducible bounded visual cache, material references, proxies, fallbacks and glyphs, raw/cooked scene and image comparisons, incremental uploads. |
+| P3 | W1-M08 | Feature-gated sound, device recovery, channel settings, stable rollback identity and offline WAV gate. |
+| P4 | W1-M09–M12 | Replay controls, rival beyond top ten, live session spectating, HUD editing and menus, diagnostic opt-in, link confirmation and IPC, protocol and scene handoff. Commit v0.3. |
+| P5 | W1-M13–M15 | Hub lifecycle and protected transfers, twelve transition cases, bounded interest, overload, resume, party and shared presence, version, metrics and durable command acknowledgements. |
+| P6 | W1-M16 | Server-authorized chat, per-tab preferences, hostile mask tests, abuse controls, name policy, evidence and presence hook. |
+| P7 | W1-M17–M19 | Four generic primitives, ghost batching, ABI v2, actual wasm32 build, 32-runner race and knockout with elimination, reconnect and spectator checks. |
+| P8 | W1-M20–M24 | Strict build matrix, dependency and unsafe gates, two 2.04M suites, three demos, golden WR, five SDK drives, final catalog, six opaque Lavapipe frames with zero validation errors, Hub soak and operator handoff. Commit v0.4. |
+
+| ID | Measurement | Hard target | Stretch |
+| --- | --- | --- | --- |
+| W1-B01 | RTX 2060 SUPER, 1080p textured cooked surf_4am, first and controllable frame, slowest streaming frame and process peak RSS | First <500 ms, VmHWM <256 MiB | <250 ms, <200 MiB |
+| W1-B02 | Single-world tick p99, wire Mbps and RSS with 32, 64, 150 and 500 active runners, plus concentrated 500 | 32p baseline <50 µs | Report larger cells |
+| W1-B03 | 31 ghosts, 1080p RTX FPS and draw count | One instanced ghost draw | Measure |
+| W1-B04 | WAV render time and active race, knockout, SSJ, StrafeTrainer and telemetry | Zero steady tick allocations | Measure |
+
+P0 target inventory on Ubuntu 26.04.1 x86-64, i5-13600K, Rust 1.100.1 and mold 2.40.4. Native Linux, stable wasm32 ABI and Windows GNU workspace checks passed. Windows used Rust 1.97.1 and a local Zig 0.14.1 cross-compiler because MinGW was missing. No installed AArch64 Rust target, QEMU or Wine. No Windows execution or physical 360 Hz result can be inferred.
+
 ## v0.2 acceptance matrix
 
 The following gates govern the release. Preserve the v0.1 thresholds below unless explicitly superseded. Report evidence by ID. One baseline catalog pass is available for import validation, followed by one final paired corpus pass. Intermediate checks use selected fixtures. Do not edit the existing pilots or local course definitions beyond mechanical API changes.

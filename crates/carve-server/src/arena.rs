@@ -202,9 +202,9 @@ impl Rules {
     pub fn mode(&self, name: &str) -> Result<Mode> {
         match self.preset.as_deref().unwrap_or("auto") {
             "auto" | "sdk" => Ok(Mode::for_map(name)),
-            "surf" | "ksf" | "ksf_surf_66" => Ok(Mode::Surf),
-            "bhop" | "sj" | "sourcejump_bhop_100" => Ok(Mode::Bhop),
-            _ => bail!("expected auto, surf, bhop, ksf, sj or sdk"),
+            "surf" | "surf_66" => Ok(Mode::Surf),
+            "bhop" | "bhop_100" => Ok(Mode::Bhop),
+            _ => bail!("expected auto, surf, surf_66, bhop, bhop_100 or sdk"),
         }
     }
 

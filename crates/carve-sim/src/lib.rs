@@ -180,7 +180,7 @@ pub struct Physics {
     /// Optional maximum velocity multiple at takeoff. None permits bhopping.
     pub bunnyhop_cap: Option<f32>,
     pub body: Body,
-    /// Optional takeoff height correction observed on SourceJump.
+    /// Optional takeoff height correction observed in the 100 Hz recordings.
     pub jump_align: bool,
     pub rate: TickRate,
     pub gravity: f32,

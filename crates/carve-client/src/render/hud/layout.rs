@@ -45,22 +45,18 @@ impl Canvas<'_> {
         self.shape([x + 2., y - 2., 11., 4.], 1., 0., -0.8, PAPER);
     }
     fn heading(&mut self, g: &Game) {
-        use carve_sim::{Body as Hull, Mode, Physics};
+        use carve_sim::{Body as Hull, Mode};
         let s = g.view.hud;
         let course = if s.track == 0 {
             label!("MAIN")
         } else {
             label!("BONUS {}", s.track)
         };
-        let (mode, accent, profile) = match g.mode() {
-            Mode::Surf => ("SURF", MINT, (g.physics == Physics::SURF).then_some("KSF")),
-            Mode::Bhop => ("BHOP", SAND, (g.physics == Physics::BHOP).then_some("SJ")),
+        let (mode, accent) = match g.mode() {
+            Mode::Surf => ("SURF", MINT),
+            Mode::Bhop => ("BHOP", SAND),
         };
-        let profile = if g.physics.body == Hull::Standard {
-            Some("SDK")
-        } else {
-            profile
-        };
+        let profile = (g.physics.body == Hull::Standard).then_some("SDK");
         let rate = if g.physics.rate == carve_sim::TickRate::Source {
             "66.7"
         } else {

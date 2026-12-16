@@ -30,7 +30,7 @@ pub const USAGE: &str = "carve-client [map.bsp] [options]   (no map opens the ma
   --no-cache         skip the expansion cache
   --props FILE       load a matching collision-only .cvp supplement
   --no-props         no automatic model collision import for local play
-  --preset NAME      auto, surf, bhop, ksf, sj or sdk (SDK reference body)
+  --preset NAME      auto, surf, surf_66, bhop, bhop_100 or sdk (SDK reference body)
   --tick RATE        66.666, 100 or 128 Hz
   --auto on|off      automatic jump on landing
   --ramp-fix on|off  surf contact recovery
