@@ -312,8 +312,14 @@ impl<D: Backend> Worker<D> {
             }
             Work::Batch(batch) => {
                 let results = world.results.clone();
-                let quantum = if batch.atomic { batch.rows.len() } else { 4 };
+                let quantum = if batch.atomic {
+                    batch.rows.len()
+                } else {
+                    D::TRANSACTION_ROWS
+                };
                 let mut update = false;
+                let mut checkpoint = Instant::now();
+                let mut publication = Ok(());
                 let mut answers = Vec::new();
                 for chunk in batch.rows.chunks(quantum) {
                     let answer = self.db.commit(chunk);
@@ -321,9 +327,20 @@ impl<D: Backend> Worker<D> {
                         .as_ref()
                         .is_ok_and(|v| v.iter().any(|r| r.saved.is_some()));
                     answers.push((chunk.len(), answer));
+                    // A long burst must still publish remote moderation.
+                    // Never let a transient read error discard commit receipts.
+                    if checkpoint.elapsed() >= Duration::from_millis(200) {
+                        match self.reconcile(true) {
+                            Ok(()) => update = false,
+                            Err(e) => publication = Err(e),
+                        }
+                        checkpoint = Instant::now();
+                    }
                 }
                 drop(batch.rows);
-                let publication = if update { self.reconcile(true) } else { Ok(()) };
+                if update && let Err(e) = self.reconcile(true) {
+                    publication = Err(e)
+                }
                 let mut credits = batch.credits.into_iter();
                 for (n, result) in answers {
                     deliver(&results, credits.by_ref().take(n).collect(), result);

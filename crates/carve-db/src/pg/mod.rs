@@ -11,6 +11,7 @@ pub(super) mod records;
 
 pub(super) struct Store {
     sql: Client,
+    plan: records::Plan,
     config: Config,
     listener: Option<Client>,
     blobs: FileBlobStore,
@@ -120,6 +121,7 @@ impl Store {
         let listener = Some(listen(&config)?);
         Ok(Self {
             config,
+            plan: records::Plan::new(&mut sql)?,
             sql,
             listener,
             blobs,
@@ -127,6 +129,13 @@ impl Store {
             reconcile: Instant::now(),
             retry: Instant::now(),
         })
+    }
+    fn reconnect(&mut self) -> Result<()> {
+        let mut sql = connect(&self.config, "storage")?;
+        self.plan = records::Plan::new(&mut sql)?;
+        self.sql = sql;
+        self.reconcile = Instant::now();
+        Ok(())
     }
     fn notified(&mut self, cursor: i64) -> Result<bool> {
         let Some(c) = self.listener.as_mut() else {
@@ -174,6 +183,7 @@ fn write_zones(tx: &mut Transaction<'_>, map: MapId, zones: &[Zone]) -> Result<(
 }
 mod admin_sql;
 impl Backend for Store {
+    const TRANSACTION_ROWS: usize = 4;
     fn media(&mut self, id: archive::MediaId) -> Result<archive::Media> {
         archive::Reader::Postgres(&mut self.sql, &self.blobs).media(id)
     }
@@ -220,7 +230,7 @@ impl Backend for Store {
                 return Ok(vec![]);
             }
             self.retry = now + Duration::from_secs(1);
-            self.sql = connect(&self.config, "storage")?;
+            self.reconnect()?;
             self.reconcile = now;
         }
         let notified = self.notified(cursor);

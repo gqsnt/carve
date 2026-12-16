@@ -46,11 +46,8 @@ impl Store {
             }
             std::thread::sleep(delay);
             delay = (delay * 2).min(Duration::from_millis(500));
-            if self.sql.is_closed()
-                && let Ok(sql) = connect(&self.config, "storage")
-            {
-                self.sql = sql;
-                self.reconcile = Instant::now();
+            if self.sql.is_closed() {
+                let _ = self.reconnect();
             }
         }
     }
@@ -88,24 +85,27 @@ impl Store {
                         &v.splits,
                         v.replay.as_deref(),
                         v.inputs.as_deref(),
-                        || records::preflight(&mut self.sql, v.run, force),
+                        || self.plan.preflight(&mut self.sql, v.run, force),
                     )
                 })
                 .collect::<Result<Vec<_>>>()?;
             let mut tx = self.sql.transaction()?;
             #[cfg(feature = "test-support")]
             let start = Instant::now();
-            let xid: String = tx
-                .query_one(
-                    "SELECT pg_current_xact_id()::text FROM meta FOR UPDATE",
-                    &[],
-                )?
-                .try_get(0)?;
+            let xid: String = tx.query_one(&self.plan.lock, &[])?.try_get(0)?;
             #[cfg(feature = "test-support")]
             let wait = start.elapsed().as_nanos() as u64;
             let mut outcomes = Vec::with_capacity(batch.len());
+            let mut changed = std::collections::BTreeSet::new();
             for (attempt, media) in batch.iter().zip(staged) {
-                outcomes.push(records::insert(&mut tx, media, attempt)?);
+                let result = self.plan.insert(&mut tx, media, attempt)?;
+                if result.saved.is_some() {
+                    changed.insert(attempt.run.board.map);
+                }
+                outcomes.push(result);
+            }
+            for map in changed {
+                authority::Tx::Pg(&mut tx).publish(publication::SCORES, map.0)?;
             }
             #[cfg(feature = "test-support")]
             let prepared = start.elapsed().as_nanos() as u64;

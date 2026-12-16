@@ -41,70 +41,130 @@ pub(crate) fn read(row: &Row) -> Result<Record> {
     ensure!(valid_text(&name, 48), "invalid player name");
     Ok(Record { id, name, run })
 }
-fn best(tx: &mut Transaction<'_>, b: Board, player: Option<PlayerId>) -> Result<Option<Record>> {
-    tx.query_opt("SELECT r.*,p.display_name FROM records r JOIN players p ON p.id=r.player
-        WHERE map=$1 AND map_sha256=$2 AND supplement_sha256=$3 AND rules_sha256=$4 AND track=$5 AND stage=$6 AND style=$7
-        AND sim_version=$9 AND ($8::bigint IS NULL OR player=$8) ORDER BY elapsed_ns,r.id LIMIT 1",&[
-        &b.map.0,&b.content.map_sha256.as_slice(),&b.content.supplement_sha256.as_slice(),&b.rules.as_slice(),
-        &i32::from(b.track),&i32::from(b.stage),&(b.style as i32),&player.map(|p|p.0),&b.sim_version.name()
-    ])?.as_ref().map(read).transpose()
+// A plan belongs to one connection. Preparing outside the serialized
+// region keeps statement setup out of the PB / WR critical section.
+// The advisory preflight is always repeated against committed standings.
+pub(super) struct Plan {
+    pub lock: postgres::Statement,
+    hint: postgres::Statement,
+    standings: postgres::Statement,
+    append: postgres::Statement,
+    split: postgres::Statement,
 }
-pub(super) fn preflight(
-    db: &mut impl postgres::GenericClient,
-    run: Run,
-    force: bool,
-) -> Result<(bool, bool)> {
-    if force {
-        return Ok((true, true));
+impl Plan {
+    pub fn new(db: &mut Client) -> Result<Self> {
+        Ok(Self {
+            lock: db.prepare("SELECT pg_current_xact_id()::text FROM meta FOR UPDATE")?,
+            hint: db.prepare(blob::PREFLIGHT)?,
+            standings: db.prepare("WITH board AS NOT MATERIALIZED (
+                  SELECT * FROM records WHERE map=$1 AND map_sha256=$2 AND supplement_sha256=$3
+                    AND rules_sha256=$4 AND track=$5 AND stage=$6 AND style=$7 AND sim_version=$9),
+                leaders AS (
+                  (SELECT b.*,true mine FROM board b WHERE player=$10 ORDER BY elapsed_ns,id LIMIT 1)
+                  UNION ALL (SELECT b.*,false FROM board b ORDER BY elapsed_ns,id LIMIT 1))
+              SELECT l.*,p.display_name,
+                  NOT EXISTS(SELECT 1 FROM board WHERE elapsed_ns<=$8 LIMIT 1 OFFSET 9) qualifies
+              FROM leaders l JOIN players p ON p.id=l.player")?,
+            append: db.prepare("WITH attempt AS (
+                  INSERT INTO runs(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player,tick_ns,
+                       ticks,elapsed_ns,jumps,strafes,sync,finish_speed,cgh_sha256,cin_sha256,sim_version)
+                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING id),
+                retire AS (DELETE FROM personal_bests WHERE id=$19),
+                retain AS (INSERT INTO personal_bests SELECT id FROM attempt WHERE $20)
+              SELECT id FROM attempt")?,
+            split: db.prepare("INSERT INTO splits VALUES($1,$2,$3,$4,$5,$6,$7)")?,
+        })
     }
-    let b = run.board;
-    let row = db.query_one(
-        blob::PREFLIGHT,
-        &[
-            &b.map.0,
-            &b.content.map_sha256.as_slice(),
-            &b.content.supplement_sha256.as_slice(),
-            &b.rules.as_slice(),
-            &i32::from(b.track),
-            &i32::from(b.stage),
-            &(b.style as i32),
-            &i64::try_from(run.elapsed_ns)?,
-            &b.sim_version.name(),
-            &run.player.0,
-        ],
-    )?;
-    Ok((row.try_get(0)?, row.try_get(1)?))
-}
-pub(super) fn insert(
-    tx: &mut Transaction<'_>,
-    media: blob::Prepared,
-    attempt: &Submission,
-) -> Result<Outcome> {
-    let run = attempt.run;
-    let b = run.board;
-    let elapsed = i64::try_from(run.elapsed_ns)?;
-    let old = best(tx, b, Some(run.player))?;
-    let world = best(tx, b, None)?;
-    let improved = old
-        .as_ref()
-        .is_none_or(|r| run.elapsed_ns < r.run.elapsed_ns);
-    let blob::Prepared {
-        cgh, cin, revision, ..
-    } = media.select(improved, || Ok(preflight(tx, run, false)?.1))?;
-    if let Some(hash) = revision {
-        authority::Tx::Pg(tx).revision(b.content, hash)?;
+    fn query(
+        &self,
+        db: &mut impl postgres::GenericClient,
+        stmt: &postgres::Statement,
+        run: Run,
+    ) -> Result<Vec<Row>> {
+        let b = run.board;
+        Ok(db.query(
+            stmt,
+            &[
+                &b.map.0,
+                &b.content.map_sha256.as_slice(),
+                &b.content.supplement_sha256.as_slice(),
+                &b.rules.as_slice(),
+                &i32::from(b.track),
+                &i32::from(b.stage),
+                &(b.style as i32),
+                &i64::try_from(run.elapsed_ns)?,
+                &b.sim_version.name(),
+                &run.player.0,
+            ],
+        )?)
     }
-    let id=RecordId(tx.query_one("INSERT INTO runs(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync,finish_speed,cgh_sha256,cin_sha256,sim_version)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING id",
-           &[&b.map.0,&b.content.map_sha256.as_slice(),&b.content.supplement_sha256.as_slice(),&b.rules.as_slice(),
-              &i32::from(b.track),&i32::from(b.stage),&(b.style as i32),&run.player.0,&(run.rate.interval().as_nanos() as i64),
-              &i64::from(run.ticks),&elapsed,&i64::from(run.jumps),&i64::from(run.strafes),&i32::from(run.sync),&run.finish_speed.map(i64::from),
-              &cgh.as_ref().map(Hash::as_slice),&cin.as_ref().map(Hash::as_slice),&b.sim_version.name()])?.try_get(0)?);
-    if !attempt.splits.is_empty() {
-        let add = tx.prepare("INSERT INTO splits VALUES($1,$2,$3,$4,$5,$6,$7)")?;
+    pub fn preflight(&self, db: &mut Client, run: Run, force: bool) -> Result<(bool, bool)> {
+        if force {
+            return Ok((true, true));
+        }
+        let rows = self.query(db, &self.hint, run)?;
+        let row = rows.first().context("missing preflight")?;
+        Ok((row.try_get(0)?, row.try_get(1)?))
+    }
+    pub fn insert(
+        &self,
+        tx: &mut Transaction<'_>,
+        media: blob::Prepared,
+        attempt: &Submission,
+    ) -> Result<Outcome> {
+        let run = attempt.run;
+        let b = run.board;
+        let elapsed = i64::try_from(run.elapsed_ns)?;
+        let (mut old, mut world, mut top) = (None, None, true);
+        for row in self.query(tx, &self.standings, run)? {
+            if row.try_get("mine")? {
+                old = Some(read(&row)?)
+            } else {
+                world = Some(read(&row)?)
+            }
+            top = row.try_get("qualifies")?;
+        }
+        let improved = old
+            .as_ref()
+            .is_none_or(|r| run.elapsed_ns < r.run.elapsed_ns);
+        let blob::Prepared {
+            cgh, cin, revision, ..
+        } = media.select(improved, || Ok(top))?;
+        if let Some(hash) = revision {
+            authority::Tx::Pg(tx).revision(b.content, hash)?;
+        }
+        let retire = old.as_ref().filter(|_| improved).map(|p| p.id.0);
+        let id = RecordId(
+            tx.query_one(
+                &self.append,
+                &[
+                    &b.map.0,
+                    &b.content.map_sha256.as_slice(),
+                    &b.content.supplement_sha256.as_slice(),
+                    &b.rules.as_slice(),
+                    &i32::from(b.track),
+                    &i32::from(b.stage),
+                    &(b.style as i32),
+                    &run.player.0,
+                    &(run.rate.interval().as_nanos() as i64),
+                    &i64::from(run.ticks),
+                    &elapsed,
+                    &i64::from(run.jumps),
+                    &i64::from(run.strafes),
+                    &i32::from(run.sync),
+                    &run.finish_speed.map(i64::from),
+                    &cgh.as_ref().map(Hash::as_slice),
+                    &cin.as_ref().map(Hash::as_slice),
+                    &b.sim_version.name(),
+                    &retire,
+                    &improved,
+                ],
+            )?
+            .try_get(0)?,
+        );
         for (i, s) in attempt.splits.iter().enumerate() {
             tx.execute(
-                &add,
+                &self.split,
                 &[
                     &id.0,
                     &i32::try_from(i)?,
@@ -116,14 +176,6 @@ pub(super) fn insert(
                 ],
             )?;
         }
+        Ok(outcome(run, id, old.as_ref(), world.as_ref()))
     }
-    let result = outcome(run, id, old.as_ref(), world.as_ref());
-    if result.saved.is_some() {
-        if let Some(previous) = old {
-            tx.execute("DELETE FROM personal_bests WHERE id=$1", &[&previous.id.0])?;
-        }
-        tx.execute("INSERT INTO personal_bests VALUES($1)", &[&id.0])?;
-        authority::Tx::Pg(tx).publish(publication::SCORES, b.map.0)?;
-    }
-    Ok(result)
 }

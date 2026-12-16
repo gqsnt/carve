@@ -399,6 +399,9 @@ pub fn serve(db: Box<dyn Storage>, name: &str, directory: u32) -> Result<Box<dyn
 // The backend owns the connection. Networked implementations are created
 // and dropped inside this thread, including all of their runtime resources.
 pub(crate) trait Backend: Send + 'static {
+    // Amortize SQLite WAL FULL sync over one small group. Networked
+    // transactions have a separate lock hold budget.
+    const TRANSACTION_ROWS: usize = 32;
     fn media(&mut self, id: archive::MediaId) -> Result<archive::Media>;
     fn mount(&mut self, revision: Revision) -> Result<()>;
     fn moderate(&mut self, d: Decision) -> Result<()>;

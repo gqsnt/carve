@@ -152,8 +152,17 @@ const SCORES: &str = "SELECT r.id, r.player, p.display_name, r.tick_ns, r.ticks,
       AND r.map_sha256=?9 AND r.supplement_sha256=?10 AND r.sim_version=?11 AND (?6 IS NULL OR r.player=?6)
     ORDER BY r.elapsed_ns, r.id LIMIT ?7 OFFSET ?8";
 
+// An optional player expressed as an OR disables the personal_times
+// index in SQLite. An absent PB then scans the entire leaderboard.
+const PERSONAL: &str = "SELECT r.id, r.player, p.display_name, r.tick_ns, r.ticks, r.elapsed_ns,
+           r.jumps, r.strafes, r.sync, r.finish_speed
+    FROM records AS r INNER JOIN players AS p ON r.player=p.id
+    WHERE r.map=?1 AND r.rules_sha256=?2 AND r.track=?3 AND r.stage=?4 AND r.style=?5
+      AND r.map_sha256=?9 AND r.supplement_sha256=?10 AND r.sim_version=?11 AND r.player=?6
+    ORDER BY r.elapsed_ns, r.id LIMIT ?7 OFFSET ?8";
+
 fn best(db: &Connection, b: Board, player: Option<PlayerId>) -> Result<Option<Record>> {
-    let mut statement = db.prepare_cached(SCORES)?;
+    let mut statement = db.prepare_cached(if player.is_some() { PERSONAL } else { SCORES })?;
     let mut rows = statement.query(params![
         b.map.0,
         b.rules,
