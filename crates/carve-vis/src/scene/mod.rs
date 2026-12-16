@@ -208,8 +208,10 @@ impl Scene {
             if let Some(score) = scores.get_mut((vertex.id & 65535) as usize) {
                 self.plan.painted.push(vertex.id as u16);
                 let distance = (p.center.distance(eye) - p.radius).max(0.);
+                // The sky surrounds every camera. Its projected coverage
+                // is independent of the distance to the sky geometry.
                 *score = score.min(if vertex.id & SKY_BOX != 0 {
-                    512.
+                    -1.
                 } else {
                     distance
                 });

@@ -1,6 +1,6 @@
 use super::gpu::{Gpu, extent};
 use anyhow::{Result, ensure};
-use std::{io::BufWriter, path::Path, sync::mpsc};
+use std::{borrow::Cow, io::BufWriter, path::Path, sync::mpsc};
 use wgpu::*;
 
 pub struct Target {
@@ -35,6 +35,16 @@ impl Target {
     }
 
     pub fn pixels(&self, gpu: &Gpu) -> Result<Vec<u8>> {
+        self.with_pixels(gpu, |pixels| Ok(pixels.into_owned()))
+    }
+
+    /// Keep a tight image borrowed from the staging buffer. Comparisons
+    /// should not need a second owned 1080p frame for each sample.
+    pub(crate) fn with_pixels<T>(
+        &self,
+        gpu: &Gpu,
+        read: impl FnOnce(Cow<'_, [u8]>) -> Result<T>,
+    ) -> Result<T> {
         let size = self.texture.size();
         let stride = (4 * size.width).next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT);
         let transfer = gpu.device.create_buffer(&BufferDescriptor {
@@ -55,19 +65,22 @@ impl Target {
             },
             size,
         );
-        gpu.submit(encoder)?;
+        let id = gpu.submit(encoder)?;
         let (tx, rx) = mpsc::channel();
         transfer.slice(..).map_async(MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        gpu.drain()?;
-        rx.recv()??;
+        gpu.wait(id)?;
+        rx.recv_timeout(std::time::Duration::from_secs(5))??;
         let mapped = transfer.slice(..).get_mapped_range()?;
+        if stride == 4 * size.width {
+            return read(Cow::Borrowed(&mapped));
+        }
         let mut pixels = Vec::with_capacity((size.width * size.height * 4) as usize);
         for row in mapped.chunks_exact(stride as usize) {
             pixels.extend_from_slice(&row[..4 * size.width as usize]);
         }
-        Ok(pixels)
+        read(Cow::Owned(pixels))
     }
 
     pub fn save(&self, gpu: &Gpu, path: &Path) -> Result<()> {

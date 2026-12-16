@@ -91,19 +91,26 @@ impl Reference {
             .filter(|(a, b)| a[3] == 1 && delta(a, b) <= MATCH)
             .count())
     }
+    fn measure(&self, gpu: &Gpu, target: &Target) -> Result<usize> {
+        target.with_pixels(gpu, |p| self.matches(&p))
+    }
+    fn redraw(&self, play: &mut Play, gpu: &Gpu, target: &Target) -> Result<usize> {
+        gpu.wait(play.frame(gpu, &target.color, &target.depth)?)?;
+        self.measure(gpu, target)
+    }
     // Require a genuine replacement from another fully resident layer and
     // verify recovery after swapping back. Do this outside the timed interval.
     fn swap(&self, play: &mut Play, gpu: &Gpu, target: &Target, id: usize) -> Result<bool> {
         if !play.world.swap(gpu, id, true) {
             return Ok(false);
         }
-        let changed = pixels(play, gpu, target);
+        let changed = self.redraw(play, gpu, target);
         ensure!(play.world.swap(gpu, id, false), "failed to restore layer");
-        let n = self.matches(&changed?)?;
+        let n = changed?;
         if n * 100 >= self.count * 95 {
             return Ok(false);
         }
-        let restored = self.matches(&pixels(play, gpu, target)?)?;
+        let restored = self.redraw(play, gpu, target)?;
         ensure!(restored == self.count, "unstable reference after restore");
         println!(
             "material control id={id} matched={n} restored={restored} visible={} wrong_texture=REJECT",
@@ -113,7 +120,7 @@ impl Reference {
     }
     pub(super) fn verify(&self, play: &mut Play, gpu: &Gpu, target: &Target) -> Result<()> {
         ensure!(
-            self.matches(&target.pixels(gpu)?)? == self.count,
+            self.measure(gpu, target)? == self.count,
             "incomplete settled frame"
         );
         ensure!(
@@ -246,7 +253,7 @@ pub(super) fn startup(
             && last_revision.replace(play.world.published()) != Some(play.world.published())
         {
             let at = Instant::now();
-            let n = probe.matches(&target.pixels(gpu)?)?;
+            let n = probe.measure(gpu, target)?;
             let total = probe.count;
             checks += 1;
             readback_time += at.elapsed();
