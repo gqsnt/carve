@@ -275,36 +275,54 @@ impl CourseRules {
         c
     }
 
-    pub fn encode(&self) -> Vec<u8> {
-        fn put_pose(out: &mut Vec<u8>, p: Pose) {
-            for x in p.position.to_array().into_iter().chain([p.pitch, p.yaw]) {
+    fn put_pose(out: &mut Vec<u8>, p: Pose) {
+        for x in p.position.to_array().into_iter().chain([p.pitch, p.yaw]) {
+            out.extend(x.to_le_bytes());
+        }
+    }
+    fn put_zone(out: &mut Vec<u8>, z: &Zone) {
+        out.push(z.kind as u8);
+        for v in [z.number, z.branch, z.brush] {
+            out.extend(v.to_le_bytes());
+        }
+        for p in [z.bounds.min, z.bounds.max] {
+            for x in p.to_array() {
                 out.extend(x.to_le_bytes());
             }
         }
+        out.push(z.spawn.is_some() as u8);
+        if let Some(p) = z.spawn {
+            Self::put_pose(out, p);
+        }
+        out.extend(z.speed_limit.to_le_bytes());
+        out.extend(z.meta.phys_clamp.to_le_bytes());
+        out.extend(z.meta.source_id.to_le_bytes());
+        out.push(z.meta.target.len() as u8);
+        out.extend(z.meta.target.as_bytes());
+    }
+    /// Store-facing guard. Includes the original track and every zone
+    /// field, even when discovery fills an absent course from the map.
+    pub fn saved_digest(zones: &mut [Zone]) -> Hash {
+        zones.sort_unstable_by_key(|z| z.volume());
+        let mut h = Sha256::new();
+        h.update(b"carve/saved-zones/1");
+        let mut bytes = Vec::new();
+        for z in zones {
+            bytes.clear();
+            bytes.extend(z.track.to_le_bytes());
+            Self::put_zone(&mut bytes, z);
+            h.update(&bytes);
+        }
+        h.finalize().into()
+    }
+    pub fn encode(&self) -> Vec<u8> {
         let mut out = b"CRS1".to_vec();
         out.extend(self.track.to_le_bytes());
-        put_pose(&mut out, self.spawn);
+        Self::put_pose(&mut out, self.spawn);
         out.push(self.inferred_limit as u8);
         out.extend((self.zones.len() as u16).to_le_bytes());
         for z in &self.zones {
-            out.push(z.kind as u8);
-            for v in [z.number, z.branch, z.brush] {
-                out.extend(v.to_le_bytes());
-            }
-            for p in [z.bounds.min, z.bounds.max] {
-                for x in p.to_array() {
-                    out.extend(x.to_le_bytes());
-                }
-            }
-            out.push(z.spawn.is_some() as u8);
-            if let Some(p) = z.spawn {
-                put_pose(&mut out, p);
-            }
-            out.extend(z.speed_limit.to_le_bytes());
-            out.extend(z.meta.phys_clamp.to_le_bytes());
-            out.extend(z.meta.source_id.to_le_bytes());
-            out.push(z.meta.target.len() as u8);
-            out.extend(z.meta.target.as_bytes());
+            Self::put_zone(&mut out, z);
         }
         out
     }

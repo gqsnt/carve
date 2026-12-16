@@ -118,11 +118,28 @@ fn add(h: &mut Hub, index: usize, state: Lifecycle) -> Result<u32> {
     h.attach(s, state, Instant::now())
 }
 fn connect(h: &mut Hub, i: usize, name: &str, prior: Option<&auth::Resume>) -> Result<Remote> {
+    connect_with(h, i, name, prior, None)
+}
+fn connect_with(
+    h: &mut Hub,
+    i: usize,
+    name: &str,
+    prior: Option<&auth::Resume>,
+    ticket: Option<&auth::Ticket>,
+) -> Result<Remote> {
     let addr = h.local_addr()?;
     let arena = h.worlds[i].game.server.arena.clone();
     thread::scope(|s| {
         let worker = s.spawn(move || {
-            Remote::connect_resume(addr, name, arena.identity, &arena.map, None, prior, || true)
+            Remote::connect_resume(
+                addr,
+                name,
+                arena.identity,
+                &arena.map,
+                ticket,
+                prior,
+                || true,
+            )
         });
         let start = Instant::now();
         while !worker.is_finished() {
@@ -497,10 +514,14 @@ fn afk_eviction_and_panic_quarantine_do_not_stop_another_world() -> Result<()> {
 }
 
 #[test]
-fn active_run_blocks_auto_transfer_and_afk_then_live_zone_edit_changes_only_one_id() -> Result<()> {
+fn overtime_survives_zone_edit_afk_and_auto_transfer_and_verifies_original_proof() -> Result<()> {
     let dir = Fixture::new()?;
-    let mut hub = dir.hub()?;
-    let mut r = connect(&mut hub, 0, "runner", None)?;
+    let issuer = auth::Issuer::generate()?;
+    let mut config = dir.config();
+    config.auth.issuer = issuer.public_key();
+    let mut hub = Hub::bind(config.prepare(None, None)?)?;
+    let ticket = issuer.mint(77, "test", "runner", "dev", "carve", auth::now() + 60)?;
+    let mut r = connect_with(&mut hub, 0, "runner", None, Some(&ticket))?;
     let _ = add(&mut hub, 1, Lifecycle::Preparing)?;
     let arena = hub.worlds[0].game.server.arena.clone();
     pump(&mut hub, &mut r, 12, None)?;
@@ -547,16 +568,73 @@ fn active_run_blocks_auto_transfer_and_afk_then_live_zone_edit_changes_only_one_
         running
     );
     let src = &mut hub.worlds[0].game.server;
+    let board = src.session(0).unwrap().runner.board();
+    let course = src
+        .session(0)
+        .unwrap()
+        .runner
+        .active_course()
+        .unwrap()
+        .digest();
+    assert_eq!(r.client.course().unwrap().rules.digest(), course);
     let mapper = src.join("mapper", true)?;
     src.command(mapper, "!zone autobhop 1")?;
     pump(&mut hub, &mut r, 20, None)?;
     assert_ne!(original.course, hub.worlds[0].id.course);
     assert_eq!(original.generation, hub.worlds[0].id.generation);
-    assert_ne!(
-        hub.worlds[0].game.server.session(0).unwrap().runner.phase(),
-        running
+    let runner = &hub.worlds[0].game.server.session(0).unwrap().runner;
+    assert_eq!(runner.phase(), running);
+    assert_eq!(runner.active_layout(), original.course);
+    assert_eq!(runner.board(), board);
+    assert_eq!(r.client.course().unwrap().rules.digest(), course);
+    assert_eq!(hub.worlds[1].id, other);
+    for _ in 0..1100 {
+        r.step(
+            &arena.map,
+            UserCmd {
+                forward: 400.,
+                ..Default::default()
+            },
+            None,
+        )?;
+        let t = Instant::now();
+        hub.worlds[0].next = t;
+        hub.step(t)?;
+        r.poll(&arena.map)?;
+        if hub.worlds[0].game.server.session(0).unwrap().runner.phase()
+            == carve_plugins::Phase::Finished
+        {
+            break;
+        }
+    }
+    let src = &mut hub.worlds[0].game.server;
+    assert_eq!(
+        src.session(0).unwrap().runner.phase(),
+        carve_plugins::Phase::Finished
+    );
+    src.flush_records()?;
+    let db = Sqlite::open(dir.0.join("hub.sqlite"))?;
+    let best = db.best(board, None)?.context("missing protected finish")?;
+    let (run, splits, raw) = db.stored_inputs(best.id)?;
+    let proof = carve_plugins::cin::verify(&arena.map, &raw)?;
+    assert_eq!(run.board, board);
+    assert_eq!(proof.run, run);
+    assert_eq!(proof.splits, splits);
+    assert_eq!(proof.manifest.course_sha256, course);
+    assert_eq!(r.client.course().unwrap().rules.digest(), course);
+    pump(&mut hub, &mut r, 24, Some("!r"))?;
+    let runner = &hub.worlds[0].game.server.session(0).unwrap().runner;
+    assert_eq!(runner.active_layout(), hub.worlds[0].id.course);
+    assert_ne!(runner.board(), board);
+    assert_eq!(
+        r.client.course().unwrap().rules.digest(),
+        runner.active_course().unwrap().digest()
     );
     assert_eq!(hub.worlds[1].id, other);
+    println!(
+        "Overtime verified {} ns under original layout, {} anchored checks, new layout active after reset",
+        run.elapsed_ns, proof.checkpoints
+    );
     Ok(())
 }
 #[test]
@@ -1216,5 +1294,78 @@ fn delayed_preload_retirement_preserves_sibling_ticks() -> Result<()> {
         ensure!(l.poll()?.is_some(), "lost lookup");
     }
     println!("retired=3 delayed_ms=120 siblings=5 late=0 peak_ns={max} drained=3");
+    Ok(())
+}
+
+#[test]
+fn unchanged_saved_zones_skip_compile_and_deletion_compiles_once() -> Result<()> {
+    let dir = Fixture::new()?;
+    let mut hub = dir.hub()?;
+    let server = &mut hub.worlds[0].game.server;
+    for i in 0..5 {
+        assert_eq!(server.join(&format!("runner{i}"), false)?, i);
+    }
+    let board = server.session(0).unwrap().runner.board();
+    let mut batch = [None; 5];
+    for tick in 1..=10_000 {
+        if tick % 1000 == 1 {
+            for i in 0..5 {
+                server.command(i, "!r")?;
+            }
+        }
+        for (i, p) in batch.iter_mut().enumerate() {
+            *p = Some(carve_net::TickInput {
+                tick,
+                input: carve_net::Input {
+                    view_epoch: server.session(i).unwrap().runner.view_epoch,
+                    cmd: UserCmd {
+                        forward: 400.,
+                        ..Default::default()
+                    },
+                },
+                line: None,
+                missing: false,
+            });
+        }
+        let stats = server.tick(&batch);
+        assert_eq!((stats.players, stats.errors), (5, 0));
+    }
+    server.flush_records()?;
+    let file = dir.0.join("hub.sqlite");
+    let records = rusqlite::Connection::open(&file)?;
+    assert_eq!(
+        records.query_row(
+            "SELECT count(*) FROM runs WHERE map=? AND stage=0",
+            [board.map.0],
+            |r| r.get::<_, i64>(0)
+        )?,
+        50
+    );
+    let mut db = Sqlite::open(&file)?;
+    let zones = db.zones(board.map)?;
+    assert!(!zones.is_empty());
+    db.replace_zones(board.map, &zones)?;
+    server
+        .host
+        .refresh_courses(&server.arena.map, server.arena.identity.directory)?;
+    assert_eq!(server.host.courses_compiled(), 0);
+    db.replace_zones(board.map, &[])?;
+    let start = Instant::now();
+    while server.host.courses_compiled() == 0 {
+        server.poll_storage()?;
+        ensure!(start.elapsed() < seconds(2), "missing deletion");
+        thread::sleep(Duration::from_millis(2));
+    }
+    for _ in 0..16 {
+        server
+            .host
+            .refresh_courses(&server.arena.map, server.arena.identity.directory)?;
+    }
+    assert_eq!(server.host.courses_compiled(), 1);
+    assert_ne!(
+        server.host.courses().source,
+        carve_plugins::courses::Source::Saved
+    );
+    println!("ticks=10000 finishes=50 courses_compiled=0 deletion=1");
     Ok(())
 }

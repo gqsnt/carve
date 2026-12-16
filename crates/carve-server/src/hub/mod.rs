@@ -129,6 +129,10 @@ impl Realm {
         }
     }
     fn advance(&mut self, now: Instant, started: Instant) {
+        self.game
+            .server
+            .host
+            .set_overtime(matches!(self.state, Lifecycle::Overtime));
         let dt = self.game.info.physics.rate.interval();
         if self.population() == 0 {
             self.idle = true;

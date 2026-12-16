@@ -30,6 +30,7 @@ use ghost::{Frame, Ghost};
 pub use records::{Time, WorldRecord};
 use std::collections::VecDeque;
 use std::fmt::{self, Write};
+use std::sync::Arc;
 pub use timer::Stats;
 
 #[derive(Clone, Copy, Debug)]
@@ -194,7 +195,10 @@ struct Shared {
     extension_ticks: u32,
     extension_pending: bool,
     db: Box<dyn Storage>,
-    courses: Courses,
+    courses: Arc<Courses>,
+    saved_digest: carve_sim::Hash,
+    courses_compiled: u64,
+    overtime: bool,
     map_id: MapId,
     supplement: u32,
     cfg: Physics,
@@ -224,8 +228,12 @@ impl Services<'_> {
         &mut self,
         actor: PlayerId,
         reason: &str,
-        zones: Vec<carve_db::Zone>,
+        mut zones: Vec<carve_db::Zone>,
     ) -> Result<()> {
+        let digest = courses::CourseRules::saved_digest(&mut zones);
+        if digest == self.shared.saved_digest {
+            return Ok(());
+        }
         let courses = Courses::compile(
             self.map,
             self.shared.cfg,
@@ -241,7 +249,9 @@ impl Services<'_> {
                 zones,
             },
         })?;
-        self.shared.courses = courses;
+        self.shared.saved_digest = digest;
+        self.shared.courses_compiled += 1;
+        self.shared.courses = Arc::new(courses);
         self.shared.epoch = self.shared.epoch.wrapping_add(1);
         Ok(())
     }
@@ -328,6 +338,8 @@ pub struct Runner {
     track: u16,
     branch: u16,
     layout: u32,
+    active: Arc<Courses>,
+    pinned: bool,
     board: Board,
     pub wr_ns: Option<u64>,
     pub pr_ns: Option<u64>,
@@ -340,6 +352,12 @@ impl Runner {
     }
     pub fn stage(&self) -> u16 {
         self.timer.stage
+    }
+    pub fn active_course(&self) -> Option<&Course> {
+        self.active.track(self.track)
+    }
+    pub fn active_layout(&self) -> carve_sim::Hash {
+        self.active.layout_digest()
     }
     pub fn track(&self) -> u16 {
         self.track
@@ -484,6 +502,12 @@ impl Runner {
     }
 
     fn restart(&mut self, services: &Services<'_>, track: u16) -> Result<()> {
+        let track =
+            if self.layout != services.shared.epoch && services.courses().track(track).is_none() {
+                0
+            } else {
+                track
+            };
         let stage = if self.track == track && self.layout == services.shared.epoch {
             self.board.stage
         } else {
@@ -555,6 +579,8 @@ impl Runner {
             self.lines = Default::default();
             self.practice.clear();
         }
+        self.active = services.shared.courses.clone();
+        self.pinned = false;
         self.layout = services.shared.epoch;
         self.board = board;
         self.track = track;
@@ -599,8 +625,14 @@ impl Host {
         let id = db.map(name, directory)?;
         db.mount(map.revision(directory, supplement))?;
         let features = setup.features;
+        let mut saved = if features.zones {
+            db.zones(id)?
+        } else {
+            vec![]
+        };
+        let saved_digest = courses::CourseRules::saved_digest(&mut saved);
         let courses = if features.zones {
-            Courses::discover(map, cfg, name, directory, supplement, db.zones(id)?)?
+            Courses::discover(map, cfg, name, directory, supplement, saved)?
         } else {
             Courses::compile(map, cfg, supplement, courses::Source::Practice, vec![])?
         };
@@ -608,7 +640,10 @@ impl Host {
         let mut host = Self {
             shared: Shared {
                 db,
-                courses,
+                courses: Arc::new(courses),
+                saved_digest,
+                courses_compiled: 0,
+                overtime: false,
                 map_id: id,
                 supplement,
                 cfg,
@@ -765,6 +800,8 @@ impl Host {
             track: 0,
             branch: 0,
             layout: 0,
+            active: services.shared.courses.clone(),
+            pinned: false,
             board: Board {
                 map: services.map_id(),
                 sim_version: services.physics().sim_version(),
@@ -830,25 +867,29 @@ impl Host {
     pub fn layout_epoch(&self) -> u32 {
         self.shared.epoch
     }
+    pub fn courses_compiled(&self) -> u64 {
+        self.shared.courses_compiled
+    }
+    pub fn set_overtime(&mut self, protected: bool) {
+        self.shared.overtime = protected;
+    }
     pub fn refresh_courses(&mut self, map: &Map, directory: u32) -> Result<()> {
         let s = &mut self.shared;
         if !s.setup.features.zones {
             return Ok(());
         }
-        let saved = s.db.zones(s.map_id)?;
-        if saved.is_empty() && s.courses.source != courses::Source::Saved {
+        let mut zones = s.db.zones(s.map_id)?;
+        let digest = courses::CourseRules::saved_digest(&mut zones);
+        if digest == s.saved_digest {
             return Ok(());
         }
-        let courses = Courses::discover(map, s.cfg, &s.name, directory, s.supplement, saved)?;
-        if !courses.tracks.iter().map(|t| t.digest()).eq(s
-            .courses
-            .tracks
-            .iter()
-            .map(|t| t.digest()))
-        {
-            s.courses = courses;
+        let next = Courses::discover(map, s.cfg, &s.name, directory, s.supplement, zones)?;
+        s.courses_compiled += 1;
+        s.saved_digest = digest;
+        if s.courses.layout_digest() != next.layout_digest() {
             s.epoch = s.epoch.wrapping_add(1);
         }
+        s.courses = Arc::new(next);
         Ok(())
     }
     pub fn refresh_ranks(&mut self, map: &Map, r: &mut Runner) -> Result<()> {
@@ -1001,7 +1042,17 @@ impl Host {
             map,
             shared: &mut self.shared,
         };
-        if runner.layout != services.shared.epoch {
+        if runner.layout != services.shared.epoch
+            && services.shared.overtime
+            && runner.phase() == Phase::Running
+        {
+            runner.pinned = true;
+        }
+        // A protected attempt owns its exact movement, timer and proof
+        // layout. Keep the finish panel until a reset, even after promotion.
+        if runner.layout != services.shared.epoch
+            && !(runner.pinned && matches!(runner.phase(), Phase::Running | Phase::Finished))
+        {
             let track = if services.courses().track(runner.track).is_some() {
                 runner.track
             } else {
@@ -1026,7 +1077,13 @@ impl Host {
         } else {
             map.step_course(
                 &services.physics(),
-                Some(&services.course(runner.track)?.rules),
+                Some(
+                    &runner
+                        .active
+                        .track(runner.track)
+                        .context("missing active course")?
+                        .rules,
+                ),
                 &mut runner.player,
                 &mut runner.io,
                 input,

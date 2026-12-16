@@ -854,7 +854,7 @@ impl Plugin for Timing {
         let trial = Trial {
             mode: s.setup().mode,
             cfg: s.physics(),
-            course: s.shared.courses.track(r.track).context("missing track")?,
+            course: r.active.track(r.track).context("missing active track")?,
             board: r.board,
             id: r.id,
             clock: r.clock,
@@ -957,7 +957,11 @@ impl Plugin for Timing {
         s.change_zones(r.id, cmd.args.trim(), zones)?;
         // Let the editor move directly to the next mark. Their run is
         // invalid until an explicit restart, even if they are in a start.
+        r.active = s.shared.courses.clone();
+        r.pinned = false;
         r.layout = s.shared.epoch;
+        r.inputs.select(&s.course(r.track)?.rules);
+        r.inputs.restart();
         r.timer.practice();
         r.practice.clear();
         r.ghosts = [None, None];

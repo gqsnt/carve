@@ -1087,7 +1087,7 @@ impl Dedicated {
         let Some(s) = self.server.session(id) else {
             return;
         };
-        let Some(course) = self.server.host.courses().track(s.runner.track()) else {
+        let Some(course) = s.runner.active_course() else {
             return;
         };
         if let (Some(k), Some(key)) = (&self.signer, peer.holder)
