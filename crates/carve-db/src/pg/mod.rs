@@ -188,12 +188,13 @@ impl Backend for Store {
     }
     fn mount(&mut self, revision: Revision) -> Result<()> {
         let c = revision.content();
-        self.blobs.revision = Some(revision);
-        let mut tx = transaction(&mut self.sql)?;
-        if tx.query_opt("SELECT 1 FROM runs WHERE map_sha256=$1 AND supplement_sha256=$2 AND cin_sha256 IS NOT NULL LIMIT 1",&[&c.map_sha256.as_slice(),&c.supplement_sha256.as_slice()])?.is_some() {
-            records::pin_revision(&mut tx,&self.blobs,c)?;
+        self.blobs.mount(revision);
+        if self.sql.query_opt("SELECT 1 FROM runs WHERE map_sha256=$1 AND supplement_sha256=$2 AND cin_sha256 IS NOT NULL LIMIT 1",&[&c.map_sha256.as_slice(),&c.supplement_sha256.as_slice()])?.is_some() {
+            let hash=self.blobs.pin(c)?.context("missing mounted revision")?;
+            let mut tx=self.sql.transaction()?;
+            authority::Tx::Pg(&mut tx).revision(c,hash)?;
+            tx.commit()?;
         }
-        tx.commit()?;
         Ok(())
     }
     fn moderate(&mut self, d: Decision) -> Result<()> {
@@ -306,13 +307,28 @@ impl Backend for Store {
     }
     fn commit(&mut self, batch: &[Submission]) -> Result<Vec<Outcome>> {
         ensure!(!batch.is_empty(), "empty record batch");
-        let mut tx = transaction(&mut self.sql)?;
-        let mut answers = Vec::with_capacity(batch.len());
-        for attempt in batch {
-            answers.push(records::insert(&mut tx, &self.blobs, attempt)?);
-        }
-        tx.commit()?;
-        Ok(answers)
+        blob::staged(|force| {
+            let staged = batch
+                .iter()
+                .map(|v| {
+                    blob::Prepared::stage(
+                        Some(&self.blobs),
+                        v.run,
+                        &v.splits,
+                        v.replay.as_deref(),
+                        v.inputs.as_deref(),
+                        || records::preflight(&mut self.sql, v.run, force),
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut tx = transaction(&mut self.sql)?;
+            let mut answers = Vec::with_capacity(batch.len());
+            for (attempt, media) in batch.iter().zip(staged) {
+                answers.push(records::insert(&mut tx, media, attempt)?);
+            }
+            tx.commit()?;
+            Ok(answers)
+        })
     }
     fn invalidate(&mut self, id: RecordId, actor: AccountId, reason: &str) -> Result<()> {
         let mut tx = transaction(&mut self.sql)?;

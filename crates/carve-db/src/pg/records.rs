@@ -49,56 +49,50 @@ fn best(tx: &mut Transaction<'_>, b: Board, player: Option<PlayerId>) -> Result<
         &i32::from(b.track),&i32::from(b.stage),&(b.style as i32),&player.map(|p|p.0),&b.sim_version.name()
     ])?.as_ref().map(read).transpose()
 }
-pub(super) fn pin_revision(
-    tx: &mut Transaction<'_>,
-    blobs: &FileBlobStore,
-    c: ContentIdentity,
-) -> Result<()> {
-    if let Some(row) = tx.query_opt(
-        "SELECT revision_sha256 FROM sim_revisions WHERE map_sha256=$1 AND supplement_sha256=$2",
-        &[&c.map_sha256.as_slice(), &c.supplement_sha256.as_slice()],
-    )? && blobs
-        .path(Blob {
-            kind: Kind::Simulation,
-            sha256: hash(row.try_get(0)?)?,
-        })
-        .is_file()
-    {
-        return Ok(());
+pub(super) fn preflight(
+    db: &mut impl postgres::GenericClient,
+    run: Run,
+    force: bool,
+) -> Result<(bool, bool)> {
+    if force {
+        return Ok((true, true));
     }
-    if let Some(digest) = blobs.pin(c)? {
-        tx.execute("INSERT INTO sim_revisions VALUES($1,$2,$3) ON CONFLICT(map_sha256,supplement_sha256) DO UPDATE SET revision_sha256=excluded.revision_sha256",&[&c.map_sha256.as_slice(),&c.supplement_sha256.as_slice(),&digest.as_slice()])?;
-    }
-    Ok(())
+    let b = run.board;
+    let row = db.query_one(
+        blob::PREFLIGHT,
+        &[
+            &b.map.0,
+            &b.content.map_sha256.as_slice(),
+            &b.content.supplement_sha256.as_slice(),
+            &b.rules.as_slice(),
+            &i32::from(b.track),
+            &i32::from(b.stage),
+            &(b.style as i32),
+            &i64::try_from(run.elapsed_ns)?,
+            &b.sim_version.name(),
+            &run.player.0,
+        ],
+    )?;
+    Ok((row.try_get(0)?, row.try_get(1)?))
 }
 pub(super) fn insert(
     tx: &mut Transaction<'_>,
-    blobs: &FileBlobStore,
+    media: blob::Prepared,
     attempt: &Submission,
 ) -> Result<Outcome> {
     let run = attempt.run;
-    validate_attempt(run, &attempt.splits, attempt.replay.as_deref())?;
     let b = run.board;
+    let elapsed = i64::try_from(run.elapsed_ns)?;
     let old = best(tx, b, Some(run.player))?;
     let world = best(tx, b, None)?;
-    let mut cgh = None;
-    let mut cin = None;
-    let elapsed = i64::try_from(run.elapsed_ns)?;
-    if old
+    let improved = old
         .as_ref()
-        .is_none_or(|r| run.elapsed_ns < r.run.elapsed_ns)
-    {
-        if let Some(frames) = &attempt.replay {
-            cgh = Some(blobs.put(Kind::Ghost, frames)?.sha256);
-        }
-        if let Some(inputs) = &attempt.inputs {
-            let ahead:i64=tx.query_one("SELECT count(*) FROM records WHERE map=$1 AND map_sha256=$2 AND supplement_sha256=$3 AND rules_sha256=$4 AND track=$5 AND stage=$6 AND style=$7 AND elapsed_ns<=$8 AND sim_version=$9",&[
-                &b.map.0,&b.content.map_sha256.as_slice(),&b.content.supplement_sha256.as_slice(),&b.rules.as_slice(),&i32::from(b.track),&i32::from(b.stage),&(b.style as i32),&elapsed,&b.sim_version.name()])?.try_get(0)?;
-            if ahead < 10 {
-                cin = Some(blobs.put(Kind::Inputs, &blob::pack_inputs(inputs)?)?.sha256);
-                pin_revision(tx, blobs, b.content)?;
-            }
-        }
+        .is_none_or(|r| run.elapsed_ns < r.run.elapsed_ns);
+    let blob::Prepared {
+        cgh, cin, revision, ..
+    } = media.select(improved, || Ok(preflight(tx, run, false)?.1))?;
+    if let Some(hash) = revision {
+        authority::Tx::Pg(tx).revision(b.content, hash)?;
     }
     let id=RecordId(tx.query_one("INSERT INTO runs(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync,finish_speed,cgh_sha256,cin_sha256,sim_version)
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING id",

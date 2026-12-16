@@ -212,90 +212,85 @@ fn read_record(r: &Row, b: Board) -> Result<Record> {
     })
 }
 
+fn preflight(db: &Connection, run: Run, force: bool) -> Result<(bool, bool)> {
+    if force {
+        return Ok((true, true));
+    }
+    let b = run.board;
+    Ok(db.prepare_cached(blob::PREFLIGHT)?.query_row(
+        params![
+            b.map.0,
+            b.content.map_sha256,
+            b.content.supplement_sha256,
+            b.rules,
+            b.track,
+            b.stage,
+            b.style as u8,
+            i64::try_from(run.elapsed_ns)?,
+            b.sim_version.name(),
+            run.player.0
+        ],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?)
+}
 impl BatchWriter for Sqlite {
     fn commit(&mut self, batch: &[Submission]) -> Result<Vec<Outcome>> {
         ensure!(!batch.is_empty(), "empty record batch");
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut results = Vec::with_capacity(batch.len());
-        for v in batch {
-            results.push(insert(
-                &tx,
-                self.blobs.as_ref(),
-                v.run,
-                &v.splits,
-                v.replay.as_deref(),
-                v.inputs.as_deref(),
-            )?);
-        }
-        tx.commit()?;
-        Ok(results)
+        blob::staged(|force| {
+            let staged = batch
+                .iter()
+                .map(|v| {
+                    blob::Prepared::stage(
+                        self.blobs.as_ref(),
+                        v.run,
+                        &v.splits,
+                        v.replay.as_deref(),
+                        v.inputs.as_deref(),
+                        || preflight(&self.db, v.run, force),
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let tx = self
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut results = Vec::with_capacity(batch.len());
+            for (v, media) in batch.iter().zip(staged) {
+                let inline = if self.blobs.is_none() {
+                    v.replay.as_deref()
+                } else {
+                    None
+                };
+                results.push(insert(&tx, media, v.run, &v.splits, inline)?);
+            }
+            tx.commit()?;
+            Ok(results)
+        })
     }
-}
-
-fn pin_revision(tx: &Connection, store: &FileBlobStore, c: ContentIdentity) -> Result<()> {
-    let previous: Option<Hash> = tx
-        .query_row(
-            "SELECT revision_sha256 FROM sim_revisions WHERE map_sha256=? AND supplement_sha256=?",
-            params![c.map_sha256, c.supplement_sha256],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if previous.is_some_and(|sha256| {
-        store
-            .path(Blob {
-                kind: Kind::Simulation,
-                sha256,
-            })
-            .is_file()
-    }) {
-        return Ok(());
-    }
-    if let Some(hash) = store.pin(c)? {
-        tx.execute("INSERT INTO sim_revisions VALUES(?,?,?) ON CONFLICT(map_sha256,supplement_sha256) DO UPDATE SET revision_sha256=excluded.revision_sha256",params![c.map_sha256,c.supplement_sha256,hash])?;
-    }
-    Ok(())
 }
 fn insert(
-    tx: &Connection,
-    blobs: Option<&FileBlobStore>,
+    tx: &rusqlite::Transaction<'_>,
+    media: blob::Prepared,
     run: Run,
     splits: &[Split],
-    replay: Option<&[u8]>,
-    inputs: Option<&[u8]>,
+    inline: Option<&[u8]>,
 ) -> Result<Outcome> {
-    validate_attempt(run, splits, replay)?;
     let b = run.board;
     let old = best(tx, b, Some(run.player))?;
     let world = best(tx, b, None)?;
     let improved = old
         .as_ref()
         .is_none_or(|r| run.elapsed_ns < r.run.elapsed_ns);
-    let mut cgh = None;
-    let mut cin = None;
-    if let Some(store) = blobs
-        && improved
-    {
-        if let Some(frames) = replay {
-            cgh = Some(store.put(Kind::Ghost, frames)?.sha256);
-        }
-        if let Some(raw) = inputs {
-            let ahead:i64=tx.query_row("SELECT count(*) FROM records WHERE map=? AND map_sha256=? AND supplement_sha256=? AND rules_sha256=? AND track=? AND stage=? AND style=? AND elapsed_ns<=? AND sim_version=?",
-                params![b.map.0,b.content.map_sha256,b.content.supplement_sha256,b.rules,b.track,b.stage,b.style as u8,run.elapsed_ns as i64,b.sim_version.name()],|r|r.get(0))?;
-            if ahead < 10 {
-                cin = Some(store.put(Kind::Inputs, &blob::pack_inputs(raw)?)?.sha256);
-                pin_revision(tx, store, b.content)?;
-            }
-        }
+    let blob::Prepared {
+        cgh, cin, revision, ..
+    } = media.select(improved, || Ok(preflight(tx, run, false)?.1))?;
+    if let Some(hash) = revision {
+        authority::Tx::Sqlite(tx).revision(b.content, hash)?;
     }
     tx.execute("INSERT INTO runs(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync,finish_speed,cgh_sha256,cin_sha256,sim_version)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![b.map.0,b.content.map_sha256,b.content.supplement_sha256,b.rules,b.track,b.stage,b.style as u8,
             run.player.0,run.rate.interval().as_nanos() as i64, run.ticks, i64::try_from(run.elapsed_ns)?,run.jumps,run.strafes,run.sync,run.finish_speed,cgh,cin,b.sim_version.name()])?;
     let id = tx.last_insert_rowid();
-    if blobs.is_none()
-        && let Some(frames) = replay
-    {
+    if let Some(frames) = inline {
         tx.execute(
             "INSERT INTO ghosts(record,frames) VALUES (?,?)",
             params![id, frames],
@@ -381,12 +376,13 @@ impl Storage for Sqlite {
     fn mount(&mut self, revision: Revision) -> Result<()> {
         if let Some(store) = &mut self.blobs {
             let c = revision.content();
-            store.revision = Some(revision);
+            store.mount(revision);
             // A v5 proof can predate the archive. Backfill as soon as its
             // exact map and supplement are available, even without a new PB.
             if self.db.prepare_cached("SELECT 1 FROM runs WHERE map_sha256=? AND supplement_sha256=? AND cin_sha256 IS NOT NULL")?.exists(params![c.map_sha256,c.supplement_sha256])? {
+                let hash=store.pin(c)?.context("missing mounted revision")?;
                 let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                pin_revision(&tx,store,c)?;
+                authority::Tx::Sqlite(&tx).revision(c,hash)?;
                 tx.commit()?;
             }
         }
@@ -705,12 +701,19 @@ impl Storage for Sqlite {
         replay: Option<&[u8]>,
         inputs: Option<&[u8]>,
     ) -> Result<Outcome> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = insert(&tx, self.blobs.as_ref(), run, splits, replay, inputs)?;
-        tx.commit()?;
-        Ok(result)
+        blob::staged(|force| {
+            let media =
+                blob::Prepared::stage(self.blobs.as_ref(), run, splits, replay, inputs, || {
+                    preflight(&self.db, run, force)
+                })?;
+            let inline = if self.blobs.is_none() { replay } else { None };
+            let tx = self
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let result = insert(&tx, media, run, splits, inline)?;
+            tx.commit()?;
+            Ok(result)
+        })
     }
 
     fn best(&self, b: Board, player: Option<PlayerId>) -> Result<Option<Record>> {
@@ -1367,6 +1370,63 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn newly_eligible_after_staging_retries_without_losing_media() -> Result<()> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tests")
+            .join(format!(
+                "restage-{}-{}",
+                std::process::id(),
+                std::time::UNIX_EPOCH.elapsed()?.as_nanos()
+            ));
+        fs::create_dir_all(&dir)?;
+        let file = dir.join("db.sqlite");
+        let mut db = Sqlite::open(&file)?;
+        let mut other = Sqlite::open(&file)?;
+        let b = board(db.map("competing", 1)?);
+        let id = db.player("a")?;
+        let old = db
+            .submit(test_run(b, id, 80), &[], None)?
+            .saved
+            .context("first")?;
+        let run = test_run(b, id, 100);
+        let mut passes = 0;
+        let result = blob::staged(|force| {
+            passes += 1;
+            let media = blob::Prepared::stage(
+                db.blobs.as_ref(),
+                run,
+                &[],
+                Some(b"ghost"),
+                Some(b"input"),
+                || preflight(&db.db, run, force),
+            )?;
+            if !force {
+                assert!(media.cgh.is_none() && media.cin.is_none());
+                other.invalidate(old, id, "review")?;
+            }
+            let tx = db
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let result = insert(&tx, media, run, &[], None)?;
+            tx.commit()?;
+            Ok(result)
+        })?;
+        let new = result.saved.context("restaged PB")?;
+        assert_eq!(passes, 2);
+        assert_eq!(other.replay(new)?, b"ghost");
+        assert_eq!(blob::unpack_inputs(&other.stored_inputs(new)?.2)?, b"input");
+        assert_eq!(
+            other
+                .db
+                .query_row("SELECT count(*) FROM runs", [], |r| r.get::<_, i64>(0))?,
+            2
+        );
+        drop((db, other));
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     #[test]
     fn file_payloads_precede_commit_and_survive_missing_ghost() -> Result<()> {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))

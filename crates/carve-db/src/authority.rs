@@ -189,6 +189,16 @@ impl Tx<'_, '_> {
         }
         Ok(())
     }
+    pub(crate) fn revision(&mut self, c: ContentIdentity, digest: Hash) -> Result<()> {
+        exec!(
+            self,
+            "INSERT INTO sim_revisions VALUES($1,$2,$3) ON CONFLICT(map_sha256,supplement_sha256) DO UPDATE SET revision_sha256=excluded.revision_sha256 WHERE sim_revisions.revision_sha256<>excluded.revision_sha256",
+            c.map_sha256.as_slice(),
+            c.supplement_sha256.as_slice(),
+            digest.as_slice()
+        );
+        Ok(())
+    }
     pub(crate) fn pin(
         &mut self,
         data: &incident::Prepared,
@@ -196,13 +206,7 @@ impl Tx<'_, '_> {
         flag: Option<i64>,
     ) -> Result<()> {
         let c = data.pin.content;
-        exec!(
-            self,
-            "INSERT INTO sim_revisions VALUES($1,$2,$3) ON CONFLICT(map_sha256,supplement_sha256) DO UPDATE SET revision_sha256=excluded.revision_sha256",
-            c.map_sha256.as_slice(),
-            c.supplement_sha256.as_slice(),
-            data.revision.as_slice()
-        );
+        self.revision(c, data.revision)?;
         exec!(
             self,
             "INSERT INTO incident_pins(report,flag,map_sha256,supplement_sha256,rules_sha256,sim_version) VALUES($1,$2,$3,$4,$5,$6)",

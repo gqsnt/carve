@@ -3,10 +3,11 @@
 use super::*;
 use anyhow::{Context, bail};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::OnceLock,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -59,18 +60,117 @@ pub fn parse_hash(s: &str) -> Result<Hash> {
     }
     Ok(hash)
 }
+// A read-only hint avoids writing orphan recordings for every ordinary
+// non-PB. Only the serialized write makes the eligibility decision. If a
+// concurrent invalidation made omitted media eligible, roll back and stage
+// everything once without consulting the hint.
+pub(super) const PREFLIGHT:&str="WITH board AS NOT MATERIALIZED (
+ SELECT player FROM records WHERE map=$1 AND map_sha256=$2 AND supplement_sha256=$3 AND rules_sha256=$4
+ AND track=$5 AND stage=$6 AND style=$7 AND elapsed_ns<=$8 AND sim_version=$9)
+ SELECT NOT EXISTS(SELECT 1 FROM board WHERE player=$10), NOT EXISTS(SELECT 1 FROM board LIMIT 1 OFFSET 9)";
+#[derive(Default)]
+pub(super) struct Prepared {
+    pub cgh: Option<Hash>,
+    pub cin: Option<Hash>,
+    pub revision: Option<Hash>,
+    omitted_ghost: bool,
+    omitted_input: bool,
+}
+impl Prepared {
+    pub fn stage(
+        store: Option<&FileBlobStore>,
+        run: Run,
+        splits: &[Split],
+        frames: Option<&[u8]>,
+        inputs: Option<&[u8]>,
+        hint: impl FnOnce() -> Result<(bool, bool)>,
+    ) -> Result<Self> {
+        validate_attempt(run, splits, frames)?;
+        let mut data = Self::default();
+        let Some(store) = store else { return Ok(data) };
+        if frames.is_none() && inputs.is_none() {
+            return Ok(data);
+        }
+        let (pb, top) = hint()?;
+        if let Some(frames) = frames {
+            if pb {
+                data.cgh = Some(store.put(Kind::Ghost, frames)?.sha256)
+            } else {
+                data.omitted_ghost = true
+            }
+        }
+        if let Some(raw) = inputs {
+            if pb && top {
+                data.cin = Some(store.put(Kind::Inputs, &pack_inputs(raw)?)?.sha256);
+                data.revision = store.pin(run.board.content)?;
+            } else {
+                data.omitted_input = true
+            }
+        }
+        Ok(data)
+    }
+    pub fn select(mut self, pb: bool, top: impl FnOnce() -> Result<bool>) -> Result<Self> {
+        if !pb {
+            return Ok(Self::default());
+        }
+        if self.omitted_ghost {
+            bail!(Restage)
+        }
+        if self.cin.is_some() || self.omitted_input {
+            if !top()? {
+                self.cin = None;
+                self.revision = None;
+            } else if self.omitted_input {
+                bail!(Restage)
+            }
+        }
+        Ok(self)
+    }
+}
+#[derive(Debug)]
+struct Restage;
+impl std::fmt::Display for Restage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("eligibility changed during staging")
+    }
+}
+impl std::error::Error for Restage {}
+pub(super) fn staged<T>(mut f: impl FnMut(bool) -> Result<T>) -> Result<T> {
+    match f(false) {
+        Err(e) if e.is::<Restage>() => f(true),
+        other => other,
+    }
+}
+
 #[derive(Clone)]
 pub struct FileBlobStore {
-    pub(super) revision: Option<Revision>,
+    mounted: HashMap<ContentIdentity, (Revision, OnceLock<Hash>)>,
     root: PathBuf,
 }
 impl FileBlobStore {
     pub(super) fn pin(&self, content: ContentIdentity) -> Result<Option<Hash>> {
-        let Some(source) = &self.revision else {
+        let Some((source, cached)) = self.mounted.get(&content) else {
+            ensure!(self.mounted.is_empty(), "revision differs from run");
             return Ok(None);
         };
-        ensure!(source.content() == content, "revision differs from run");
-        Ok(Some(self.put(Kind::Simulation, &source.encode()?)?.sha256))
+        if let Some(&sha256) = cached.get()
+            && self
+                .path(Blob {
+                    kind: Kind::Simulation,
+                    sha256,
+                })
+                .is_file()
+        {
+            return Ok(Some(sha256));
+        }
+        let hash = self.put(Kind::Simulation, &source.encode()?)?.sha256;
+        let _ = cached.set(hash);
+        Ok(Some(hash))
+    }
+    pub(super) fn mount(&mut self, revision: Revision) {
+        self.mounted
+            .entry(revision.content())
+            .or_insert_with(|| (revision, OnceLock::new()));
     }
     /// Only promote a v5 board if a hash-checked proof identifies its exact rules.
     pub(super) fn legacy_version(&self, sha256: Hash, rules: Hash) -> Option<SimVersion> {
@@ -94,7 +194,7 @@ impl FileBlobStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             root: path.into(),
-            revision: None,
+            mounted: HashMap::new(),
         }
     }
     pub fn for_db(path: &Path) -> Self {
