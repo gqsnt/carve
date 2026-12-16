@@ -6,6 +6,8 @@ pub mod hud;
 mod pipeline;
 mod stream;
 mod target;
+mod timing;
+pub(crate) use timing::PassTimer;
 mod upload;
 
 use crate::scene::{Camera, Fog, Paint, Plan, Scene, Sky, Stats};
@@ -20,6 +22,7 @@ use wgpu::{
 
 pub use gpu::Gpu;
 pub use target::Target;
+pub(crate) use target::opaque_scene;
 const DEPTH: TextureFormat = TextureFormat::Depth32Float;
 
 #[repr(C)]
@@ -89,8 +92,17 @@ impl World {
     pub fn pending(&self) -> bool {
         self.stream.pending()
     }
-    pub fn textured(&self) -> bool {
-        self.stream.textured(&self.plan)
+    pub(crate) fn published(&self) -> usize {
+        self.stream.published
+    }
+    pub(crate) fn fallback(&self, gpu: &Gpu, on: bool) {
+        self.stream.fallback(gpu, on)
+    }
+    pub(crate) fn materials(&self) -> usize {
+        self.stream.materials()
+    }
+    pub(crate) fn swap(&self, gpu: &Gpu, i: usize, on: bool) -> bool {
+        self.plan.material_in_view(i) && self.stream.swap(gpu, i, on)
     }
     pub fn resident(&self) -> usize {
         self.stream.resident
@@ -334,8 +346,17 @@ pub fn begin<'a>(
     color: &TextureView,
     depth: &TextureView,
 ) -> RenderPass<'a> {
+    view_pass(encoder, color, depth, None)
+}
+pub(crate) fn view_pass<'a>(
+    encoder: &'a mut CommandEncoder,
+    color: &TextureView,
+    depth: &TextureView,
+    timestamp_writes: Option<RenderPassTimestampWrites<'_>>,
+) -> RenderPass<'a> {
     encoder.begin_render_pass(&RenderPassDescriptor {
         label: Some("View"),
+        timestamp_writes,
         color_attachments: &[Some(RenderPassColorAttachment {
             view: color,
             depth_slice: None,

@@ -2,7 +2,7 @@ use crate::{
     game::Game,
     interface::{Interface, Panel},
     options::{Level, Options},
-    render::{Gpu, World, actors::Actors, begin, hud::Hud},
+    render::{Gpu, PassTimer, World, actors::Actors, hud::Hud, view_pass},
     scene::{Camera, Scene},
 };
 use anyhow::{Context, Result, ensure};
@@ -573,6 +573,15 @@ impl Play {
         depth: &TextureView,
         settings: Option<&mut crate::lobby::Lobby>,
     ) -> Result<SubmissionIndex> {
+        self.draw_with_timer(gpu, color, depth, settings, None)
+    }
+
+    /// Carve-owned steady frame work, up to command encoder creation.
+    pub(crate) fn prepare_frame(
+        &mut self,
+        gpu: &Gpu,
+        settings: Option<&mut crate::lobby::Lobby>,
+    ) -> Result<()> {
         let camera = self.camera();
         self.world.sync_brushes(gpu, &self.game);
         self.world.prepare(gpu, camera);
@@ -585,9 +594,21 @@ impl Play {
             self.hud.prepare(gpu, &self.game, &self.ui);
         }
         self.ui.draws -= usize::from(!self.hud.visible());
+        Ok(())
+    }
+    pub(crate) fn draw_with_timer(
+        &mut self,
+        gpu: &Gpu,
+        color: &TextureView,
+        depth: &TextureView,
+        settings: Option<&mut crate::lobby::Lobby>,
+        timer: Option<&mut PassTimer>,
+    ) -> Result<SubmissionIndex> {
+        self.prepare_frame(gpu, settings)?;
+        let writes = timer.map(|t| t.stamp(gpu));
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
-            let mut pass = begin(&mut encoder, color, depth);
+            let mut pass = view_pass(&mut encoder, color, depth, writes);
             self.world.draw(&mut pass);
             self.actors.draw(&mut pass, &self.world);
             self.hud.draw(&mut pass);

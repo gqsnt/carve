@@ -149,12 +149,10 @@ fn wave1_ghosts() -> Result<()> {
     );
     assert_ne!(play.game.view.hud.phase, Phase::Practice);
     if std::env::var("CARVE_GHOST_BENCH").as_deref() == Ok("1") {
-        let mut warm = None;
         for _ in 0..48 {
-            window(&gpu, &mut warm, draw(&mut play)?)?;
+            gpu.wait(draw(&mut play)?)?;
         }
         gpu.drain()?;
-        let mut prior = None;
         let mut tick = 0;
         let mut samples = Vec::with_capacity(360);
         let dt = play.game.physics.rate.interval().as_nanos() as u64;
@@ -167,7 +165,7 @@ fn wave1_ghosts() -> Result<()> {
                 movement(&mut play, yaw, base + tick as u32)?;
             }
             let id = draw(&mut play)?;
-            window(&gpu, &mut prior, id)?;
+            gpu.wait(id)?;
             samples.push(before.elapsed());
         }
         gpu.drain()?;

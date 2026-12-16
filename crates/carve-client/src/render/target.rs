@@ -88,7 +88,7 @@ impl Target {
 }
 
 /// Alpha equality or a zero image diff alone cannot certify a render.
-fn opaque_scene(pixels: &[u8]) -> Result<()> {
+pub(crate) fn opaque_scene(pixels: &[u8]) -> Result<()> {
     let (rgba, tail) = pixels.as_chunks::<4>();
     ensure!(tail.is_empty() && !rgba.is_empty(), "invalid pixel payload");
     let mut lit = 0;

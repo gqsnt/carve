@@ -24,11 +24,11 @@ impl Gpu {
             ..Default::default()
         }))
         .context("no compatible GPU")?;
-        let features = if native_bc {
-            adapter.features() & Features::TEXTURE_COMPRESSION_BC
-        } else {
-            Features::empty()
-        };
+        let mut requested = Features::TIMESTAMP_QUERY;
+        if native_bc {
+            requested |= Features::TEXTURE_COMPRESSION_BC;
+        }
+        let features = adapter.features() & requested;
         let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
             label: Some("Carve"),
             required_features: features,
@@ -60,6 +60,14 @@ impl Gpu {
     pub fn check(&self) -> Result<()> {
         ensure!(self.errors() == 0, "{} wgpu errors", self.errors());
         Ok(())
+    }
+    /// Close the same submission that drew the sampled input.
+    pub fn wait(&self, id: SubmissionIndex) -> Result<()> {
+        self.device.poll(PollType::Wait {
+            submission_index: Some(id),
+            timeout: Some(std::time::Duration::from_secs(30)),
+        })?;
+        self.check()
     }
     pub fn drain(&self) -> Result<()> {
         self.device.poll(PollType::wait_indefinitely())?;

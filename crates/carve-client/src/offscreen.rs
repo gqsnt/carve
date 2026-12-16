@@ -1,3 +1,5 @@
+mod reference;
+use crate::render::PassTimer;
 use crate::{
     lobby::Lobby,
     options::Options,
@@ -7,19 +9,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use std::time::{Duration, Instant};
-use wgpu::{Instance, PollType, SubmissionIndex};
-
-/// Native presentation has its own surface backpressure. Offscreen draws
-/// need an explicit submission window, including all 48 warmup draws.
-fn window(gpu: &Gpu, prior: &mut Option<SubmissionIndex>, id: SubmissionIndex) -> Result<()> {
-    if let Some(prev) = prior.replace(id) {
-        gpu.device.poll(PollType::Wait {
-            submission_index: Some(prev),
-            timeout: None,
-        })?;
-    }
-    Ok(())
-}
+use wgpu::Instance;
 
 pub fn run(o: &Options) -> Result<()> {
     let start = Instant::now();
@@ -103,54 +93,17 @@ pub fn run(o: &Options) -> Result<()> {
         menu.overlay(&mut play, o.page);
         menu
     });
-    play.draw(&gpu, &target.color, &target.depth, settings.as_mut())?;
-    gpu.drain()?;
-    let first = start.elapsed();
-    let mut textured = play.world.textured().then_some(first);
-    println!(
-        "first controllable frame {:.3} ms  resident layers {}",
-        first.as_secs_f64() * 1000.,
-        play.world.resident()
-    );
-    let mut frames = 0;
-    let mut worst = Duration::ZERO;
-    while play.world.pending() {
-        let t = Instant::now();
-        play.draw(&gpu, &target.color, &target.depth, settings.as_mut())?;
-        gpu.drain()?;
-        worst = worst.max(t.elapsed());
-        frames += 1;
-        if textured.is_none() && play.world.textured() {
-            textured.get_or_insert_with(|| start.elapsed());
-        }
-        ensure!(
-            start.elapsed() < Duration::from_secs(180),
-            "stream did not settle"
-        );
-    }
-    println!(
-        "first textured frame {} ms  first complete frame {:.3} ms  streaming frames {frames}  worst {:.3} ms  resident layers {}  surface errors {}",
-        textured.map_or_else(
-            || "none".into(),
-            |t| format!("{:.3}", t.as_secs_f64() * 1000.)
-        ),
-        start.elapsed().as_secs_f64() * 1000.,
-        worst.as_secs_f64() * 1000.,
-        play.world.resident(),
-        play.world.assets.errors
-    );
+    reference::startup(o, &mut play, &gpu, &target, settings.as_mut(), start)?;
     memory("resident");
     if o.benchmark != 0 {
-        // A two-submission window includes CPU preparation, GPU work and
-        // final drain. No mapping or PNG encoding in the timed interval.
-        let mut warm = None;
+        // Acquire the exact frame fence on every draw, including warmup.
+        let mut timer = PassTimer::new(&gpu).ok();
         for _ in 0..48 {
             let id = play.draw(&gpu, &target.color, &target.depth, settings.as_mut())?;
-            window(&gpu, &mut warm, id)?;
+            gpu.wait(id)?;
         }
         gpu.drain()?;
         let mut times = Vec::with_capacity(o.benchmark);
-        let mut prior = None;
         let mut draws = (usize::MAX, 0);
         let mut tris = (usize::MAX, 0);
         let mut last_delta = Duration::ZERO;
@@ -165,8 +118,14 @@ pub fn run(o: &Options) -> Result<()> {
                 "level changed during benchmark"
             );
             last_delta = elapsed;
-            let id = play.draw(&gpu, &target.color, &target.depth, settings.as_mut())?;
-            window(&gpu, &mut prior, id)?;
+            let id = play.draw_with_timer(
+                &gpu,
+                &target.color,
+                &target.depth,
+                settings.as_mut(),
+                timer.as_mut(),
+            )?;
+            gpu.wait(id)?;
             let n = play.ui.draws;
             draws = (draws.0.min(n), draws.1.max(n));
             let triangles = play.world.plan.indices.len() / 3;
@@ -178,6 +137,19 @@ pub fn run(o: &Options) -> Result<()> {
         gpu.drain()?;
         let dt = now.elapsed().as_secs_f64();
         play.game.disconnect();
+        if let Some(timer) = timer {
+            let mut passes = timer.nanoseconds(&gpu)?;
+            ensure!(times.len() == passes.len(), "missing GPU samples");
+            passes.sort_unstable();
+            let rank = (times.len() * 999).div_ceil(1000) - 1;
+            println!(
+                "same-frame TIMESTAMP_QUERY  passes={} p50_ns={} p999_ns={} max_ns={}",
+                passes.len(),
+                passes[passes.len() / 2],
+                passes[rank],
+                passes[passes.len() - 1]
+            );
+        }
         times.sort_unstable();
         let pct = |p: usize| times[(times.len() * p).div_ceil(100) - 1].as_secs_f64() * 1000.;
         println!(

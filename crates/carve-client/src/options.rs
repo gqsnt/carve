@@ -62,6 +62,8 @@ pub const USAGE: &str = "carve-client [map.bsp] [options]   (no map opens the ma
   --settle SECONDS   advance the local simulation before capture, default 0.75
   --panel NAME       play, chat, menu, console, scores, home, maps, favorites, connect, settings or binds
   --benchmark N      time N offscreen frames after a warmup
+  --freeze-reference FILE   freeze fully textured pixels for a local benchmark
+  --reference FILE   qualify the first matching textured frame in a benchmark
   --drive            hold forward and jump during an offscreen run
   --jump-after SEC   jump after this much ground time in --drive, default 0.32";
 
@@ -185,6 +187,7 @@ pub struct Options {
     pub panel: Panel,
     pub scores: bool,
     pub benchmark: usize,
+    pub(crate) reference: Option<(PathBuf, bool)>,
     pub drive: bool,
     pub jump_after: f32,
 }
@@ -311,6 +314,7 @@ impl Options {
             scores: false,
             page: Page::Home,
             benchmark: 0,
+            reference: None,
             drive: false,
             jump_after: 0.32,
             profile,
@@ -406,6 +410,13 @@ impl Options {
                                 "jump delay outside range"
                             );
                         }
+                        "--freeze-reference" | "--reference" => {
+                            ensure!(
+                                o.reference.is_none(),
+                                "one benchmark reference per invocation"
+                            );
+                            o.reference = Some((value.into(), flag == "--freeze-reference"));
+                        }
                         "--benchmark" => {
                             o.benchmark = text()?.parse()?;
                             ensure!((1..=1_000_000).contains(&o.benchmark), "frame count");
@@ -475,6 +486,21 @@ impl Options {
                 && (0. ..=120.).contains(&o.settle),
             "render settings outside range"
         );
+        if let Some((file, freeze)) = &o.reference {
+            ensure!(
+                o.benchmark > 0
+                    && o.connect.is_none()
+                    && !o.shaded
+                    && !o.no_game
+                    && o.page == Page::Home
+                    && o.panel == Panel::Play,
+                "texture verification requires a local textured --benchmark in play view"
+            );
+            ensure!(
+                *freeze != file.try_exists()?,
+                "require a new freeze file or an existing --reference"
+            );
+        }
         ensure!(
             o.render
                 .as_ref()

@@ -113,6 +113,9 @@ pub(super) struct Stream {
     textures: Vec<Texture>,
     table: Buffer,
     paints: Vec<Paint>,
+    fallback: Vec<[f32; 4]>,
+    primary: Vec<u16>,
+    pub published: usize,
     dependencies: Vec<Vec<Vec<usize>>>,
     incomplete: Vec<u8>,
     ready: Vec<usize>,
@@ -156,6 +159,7 @@ impl Stream {
             }
             incomplete.push(n);
         }
+        let primary = library.entries.iter().map(|m| m.batch.primary).collect();
         let mut jobs = vec![];
         for (bank, sheet) in library.groups.into_iter().enumerate() {
             let native = textures[bank].format().block_dimensions().0 == 4;
@@ -191,14 +195,29 @@ impl Stream {
             std::thread::Builder::new()
                 .name("carve-surfaces".into())
                 .spawn(move || {
-                    for job in jobs {
+                    let profiled = std::env::var_os("CARVE_TRACE_STREAM").is_some();
+                    let epoch = std::time::Instant::now();
+                    for (n, job) in jobs.into_iter().enumerate() {
                         if stop.load(Ordering::Acquire) {
                             break;
+                        }
+                        if profiled {
+                            eprintln!(
+                                "layer n={n} t_us={} score={} dims={}x{} {}",
+                                epoch.elapsed().as_micros(),
+                                job.score,
+                                job.dimensions.width,
+                                job.dimensions.height,
+                                job.image.path
+                            );
                         }
                         if let Err(e) = produce(job, &mut assets, limit, &tx, &stop)
                             && tx.send(Err(e)).is_err()
                         {
                             break;
+                        }
+                        if profiled {
+                            eprintln!("layer completed n={n} t_us={}", epoch.elapsed().as_micros());
                         }
                     }
                 })?;
@@ -211,6 +230,9 @@ impl Stream {
                 textures,
                 table,
                 paints,
+                primary,
+                fallback: library.fallback,
+                published: 0,
                 dependencies,
                 incomplete,
                 ready: vec![],
@@ -219,12 +241,57 @@ impl Stream {
             library.stats,
         ))
     }
-    /// Count a textured frame only when a fully resident paint actually
-    /// belongs to the submitted PVS/frustum, independent of depth occlusion.
-    pub fn textured(&self, plan: &crate::scene::Plan) -> bool {
-        self.paints.iter().enumerate().any(|(i, p)| {
-            p.params[2] & 3 != 0 && self.incomplete[i] == 0 && plan.material_in_view(i)
-        })
+    /// Reproduce the actual start-of-stream table, hold all other inputs
+    /// constant, and isolate only the pixels changed by texture publication.
+    pub fn fallback(&self, gpu: &Gpu, enable: bool) {
+        for (i, p) in self.paints.iter().enumerate() {
+            if self.incomplete[i] != 0 || p.params[2] & 3 == 0 {
+                continue;
+            }
+            let mut paint = *p;
+            if enable {
+                paint.tint = self.fallback[i];
+                paint.params[2] &= !15;
+            }
+            self.write(gpu, i, paint);
+        }
+    }
+    fn write(&self, gpu: &Gpu, i: usize, p: Paint) {
+        gpu.queue.write_buffer(
+            &self.table,
+            (i * size_of::<Paint>()) as u64,
+            bytemuck::bytes_of(&p),
+        );
+    }
+    /// Use a different complete layer from the same texture array. Changing
+    /// a uniform or a screen overlay would not test the underlying sampler.
+    pub fn swap(&self, gpu: &Gpu, material: usize, enable: bool) -> bool {
+        let Some(mut p) = self.paints.get(material).copied() else {
+            return false;
+        };
+        if p.params[2] & 1 == 0 || self.incomplete[material] != 0 {
+            return false;
+        }
+        if enable {
+            let layer = (p.params[0] & 65535) as usize;
+            let Some(bank) = self.dependencies.get(self.primary[material] as usize) else {
+                return false;
+            };
+            let Some(other) = bank
+                .iter()
+                .enumerate()
+                .find(|(i, ids)| *i != layer && ids.iter().any(|&id| self.incomplete[id] == 0))
+                .map(|(i, _)| i)
+            else {
+                return false;
+            };
+            p.params[0] = (p.params[0] & 0xffff0000) | other as u32;
+        }
+        self.write(gpu, material, p);
+        true
+    }
+    pub fn materials(&self) -> usize {
+        self.paints.len()
     }
     pub fn pending(&self) -> bool {
         self.input.is_some()
@@ -243,6 +310,7 @@ impl Stream {
                     bytemuck::bytes_of(&self.paints[i]),
                 );
                 self.incomplete[i] = 0;
+                self.published += 1;
                 budget -= size_of::<Paint>();
                 continue;
             }
