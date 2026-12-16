@@ -41,6 +41,10 @@ impl Errors {
         }
         Ok((p, v))
     }
+    // Percentiles are diagnostics. Official verification checks every component separately.
+    fn distribution(&mut self, name: &str) {
+        self.display(name, None);
+    }
     fn display(&mut self, name: &str, gates: Option<(f32, f32)>) -> bool {
         if self.position.is_empty() {
             println!("{name}: n=0");

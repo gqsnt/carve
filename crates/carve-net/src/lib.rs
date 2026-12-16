@@ -83,6 +83,8 @@ pub struct ServerInfo {
     pub zones: bool,
     pub replays: bool,
     pub mapvote: bool,
+    pub ssj: bool,
+    pub strafetrainer: bool,
     pub fastdl: bool,
 }
 

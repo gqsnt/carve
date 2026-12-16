@@ -27,6 +27,9 @@ pub struct Command {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NetworkPlayer {
+    /// Quantization increments for origin xyz, velocity xyz and eye height,
+    /// inherited across delta packets. Zero denotes an unscaled f32.
+    pub precision: [f32; 7],
     pub origin: Vec3,
     pub hull_min: Vec3,
     pub hull_max: Vec3,

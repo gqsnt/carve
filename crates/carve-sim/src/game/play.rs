@@ -70,6 +70,8 @@ impl Map {
         io: &mut MapState,
         cmd: UserCmd,
     ) -> Step {
+        #[cfg(test)]
+        crate::torture::allocation_control();
         let mut tick = Tick::new(self, cfg, p, io);
         tick.prepare();
         let before_push = tick.p.position;
@@ -582,7 +584,8 @@ impl<'a> Tick<'a> {
             && self.map.enabled(support, &self.io.switches)
         {
             // The final two-unit support probe can land before a slide.
-            let speed_sq = self.p.velocity.length_squared() + movement.probe_velocity_z.powi(2);
+            let vz = movement.probe_velocity_z;
+            let speed_sq = self.p.velocity.length_squared() + vz * vz;
             if *touch > 0. && speed_sq >= touch * touch {
                 self.break_panel(support);
             } else if *pressure {

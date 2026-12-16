@@ -233,6 +233,9 @@ impl Game {
                 practice: r.info.practice,
                 replays: r.info.replays,
                 mapvote: r.info.mapvote,
+                ssj: r.info.ssj,
+                strafetrainer: r.info.strafetrainer,
+                anticheat: false,
             },
         }
     }

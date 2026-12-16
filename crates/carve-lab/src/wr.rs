@@ -7,7 +7,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "wr-verify <run.dem|run.rec> (--expected [H:][M:]S.nnnnnnnnn | --diagnose) [--maps dir --seed first_ack --end last_ack --zones course.zones --props file.cvp] [--against other.rec --tickrate Hz --sha256 digest]";
+const USAGE: &str = "wr-verify <run.dem> (--expected [H:][M:]S.nnnnnnnnn | --diagnose) --maps dir [--seed first_ack --end last_ack --zones course.zones --props file.cvp]";
+const REC: &str =
+    "rec-inspect <run.rec> [--expected time] [--against other.rec --tickrate Hz --sha256 digest]";
 
 #[derive(Default)]
 pub(crate) struct Options {
@@ -22,8 +24,9 @@ pub(crate) struct Options {
     sha256: Option<carve_sim::Hash>,
 }
 
-pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
-    let source = PathBuf::from(args.next().context(USAGE)?);
+pub fn run(mut args: impl Iterator<Item = OsString>, inspection: bool) -> Result<()> {
+    let usage = if inspection { REC } else { USAGE };
+    let source = PathBuf::from(args.next().context(usage)?);
     let mut opt = Options::default();
     let mut diagnose = false;
     while let Some(flag) = args.next() {
@@ -31,7 +34,7 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             diagnose = true;
             continue;
         }
-        let value = args.next().context(USAGE)?;
+        let value = args.next().context(usage)?;
         let text = || value.to_str().context("non-UTF8 option value");
         match flag.to_str() {
             Some("--maps") => opt.maps = Some(value.into()),
@@ -47,16 +50,20 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
                 opt.tickrate = Some(hz);
             }
             Some("--sha256") => opt.sha256 = Some(carve_db::blob::parse_hash(text()?)?),
-            _ => bail!(USAGE),
+            _ => bail!(usage),
         }
     }
-    ensure!(diagnose != opt.expected.is_some(), USAGE);
+    ensure!(
+        !(diagnose && opt.expected.is_some()) && (inspection || diagnose || opt.expected.is_some()),
+        usage
+    );
     if diagnose {
         println!("DIAGNOSTIC ONLY. No official time asserted.")
     }
-    if source
-        .extension()
-        .is_some_and(|s| s.eq_ignore_ascii_case("dem"))
+    if !inspection
+        && source
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("dem"))
     {
         ensure!(
             opt.against.is_none() && opt.tickrate.is_none() && opt.sha256.is_none(),
@@ -64,11 +71,13 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         );
         crate::verify::official::verify(&source, &opt)
     } else {
+        ensure!(inspection, "use rec-inspect for observations");
+        println!("DIAGNOSTIC ONLY. Bot observations cannot certify movement or timing parity.");
         ensure!(
             source
                 .extension()
                 .is_some_and(|s| s.eq_ignore_ascii_case("rec")),
-            USAGE
+            usage
         );
         ensure!(
             opt.maps.is_none()

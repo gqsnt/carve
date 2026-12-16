@@ -6,9 +6,10 @@ use carve_extensions::{Ssj, StrafeTrainer};
 
 #[derive(Default)]
 pub(super) struct Runtime {
-    ssj: Ssj,
+    dispatches: u64,
+    ssj: Option<Ssj>,
     monitor: Option<Monitor>,
-    trainer: StrafeTrainer,
+    trainer: Option<StrafeTrainer>,
     defs: Definitions,
     values: Values,
     generation: u32,
@@ -17,12 +18,14 @@ impl Runtime {
     pub fn reset(&mut self) {
         self.handle(ExtEvent::Reset);
         if let Some(m) = &mut self.monitor {
+            self.dispatches += 1;
             m.detector.dispatch(ExtEvent::Reset, &mut |_| {});
         }
     }
     fn handle(&mut self, event: ExtEvent) -> Option<Message> {
         let mut note = None;
         let mut dispatch = |ext: &mut dyn Extension| {
+            self.dispatches += 1;
             let granted = ext.capabilities() & (NOTICE | WIDGET);
             ext.dispatch(event, &mut |e| {
                 if granted & e.capability() == 0 {
@@ -44,12 +47,38 @@ impl Runtime {
                 }
             });
         };
-        dispatch(&mut self.ssj);
-        dispatch(&mut self.trainer);
+        // An off widget has no resident extension. A later command
+        // instantiates just its handler, without waking any other widget.
+        match event {
+            ExtEvent::Init { bhop: true } | ExtEvent::Command(Widget::Ssj, _) => {
+                dispatch(self.ssj.get_or_insert_default());
+                if self.defs.0[Widget::Ssj as usize].is_none() {
+                    self.ssj = None;
+                }
+            }
+            ExtEvent::Command(Widget::Trainer, _) => {
+                dispatch(self.trainer.get_or_insert_default());
+                if self.defs.0[Widget::Trainer as usize].is_none() {
+                    self.trainer = None;
+                }
+            }
+            ExtEvent::Reset | ExtEvent::Telemetry(_) => {
+                if let Some(ext) = &mut self.ssj {
+                    dispatch(ext);
+                }
+                if let Some(ext) = &mut self.trainer {
+                    dispatch(ext);
+                }
+            }
+            _ => {}
+        }
         note
     }
 }
 impl Runner {
+    pub fn extension_dispatch_count(&self) -> u64 {
+        self.ext.dispatches
+    }
     pub fn widgets(&self) -> &Definitions {
         &self.ext.defs
     }
@@ -66,18 +95,31 @@ impl Runner {
     }
 }
 
-pub(super) struct Presentation(pub Mode);
+pub(super) struct Presentation {
+    ssj: bool,
+    trainer: bool,
+}
+impl Presentation {
+    pub fn new(mode: Mode, f: Features) -> Self {
+        Self {
+            ssj: mode == Mode::Bhop && f.ssj,
+            trainer: f.strafetrainer,
+        }
+    }
+}
 impl Plugin for Presentation {
     fn commands(&self) -> &'static [&'static str] {
-        match self.0 {
-            Mode::Bhop => &["ssj", "strafetrainer"],
-            Mode::Surf => &["strafetrainer"],
+        match (self.ssj, self.trainer) {
+            (true, true) => &["ssj", "strafetrainer"],
+            (false, true) => &["strafetrainer"],
+            (true, false) => &["ssj"],
+            (false, false) => &[],
         }
     }
     fn on_join(&mut self, _: &mut Services<'_>, r: &mut Runner) {
-        r.present(ExtEvent::Init {
-            bhop: self.0 == Mode::Bhop,
-        });
+        if self.ssj {
+            r.present(ExtEvent::Init { bhop: true });
+        }
     }
     fn on_command(&mut self, _: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
         let w = if cmd.name == "ssj" {
@@ -97,17 +139,17 @@ impl Plugin for Presentation {
         r.present(ExtEvent::Command(w, arg));
         Ok(())
     }
-    fn on_move(
-        &mut self,
-        s: &mut Services<'_>,
-        r: &mut Runner,
-        m: &Movement,
-        _: &mut Events,
-    ) -> Result<()> {
-        if !r.watching() {
+}
+impl Runner {
+    pub(super) fn telemetry(&mut self, s: &mut Services<'_>, m: &Movement) {
+        let r = self;
+        if !r.watching()
+            && (r.ext.ssj.is_some() || r.ext.trainer.is_some() || r.ext.monitor.is_some())
+        {
             let sample = observe(r.clock as u32, s.physics(), &r.player, m);
             r.present(ExtEvent::Telemetry(sample));
             if let Some(m) = &mut r.ext.monitor {
+                r.ext.dispatches += 1;
                 for kind in m.signal(sample) {
                     if s.db().backend() != "volatile"
                         && !r
@@ -120,7 +162,6 @@ impl Plugin for Presentation {
                 }
             }
         }
-        Ok(())
     }
 }
 pub fn observe(tick: u32, cfg: Physics, player: &Player, m: &Movement) -> ExtTelemetry {

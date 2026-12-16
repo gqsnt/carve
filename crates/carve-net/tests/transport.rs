@@ -103,6 +103,8 @@ fn round_trip_control_inputs_and_peers() -> Result<()> {
                 zones: false,
                 replays: true,
                 mapvote: false,
+                ssj: false,
+                strafetrainer: false,
                 fastdl: false,
                 physics: Physics {
                     rate,
@@ -705,6 +707,8 @@ fn channels(rate: TickRate) -> Result<(auth::Session, auth::Session)> {
         zones: true,
         replays: true,
         mapvote: true,
+        ssj: true,
+        strafetrainer: true,
         fastdl: false,
     })?;
     let (_, mut client, join) = client.accept(&offer, None)?;

@@ -1,0 +1,55 @@
+# Install as verify.yml in the owner's GitHub Actions workflow directory.
+name: Verify
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: Native ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+      - run: python tools/qualify/closures.py
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets --features carve-server/postgres -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo test --locked --workspace --features carve-server/postgres
+      - name: Portable three-rate trace and retained input proofs
+        run: |
+          cargo test --locked --release -p carve-sim --lib torture_three_rates -- --nocapture
+          cargo test --locked --release -p carve-sim --test golden
+          cargo test --locked --release -p carve-server --test dedicated golden_cin_wr_regression
+          cargo test --locked --release -p carve-client --lib synthesized_wav_and_rollback_are_sample_exact -- --nocapture
+      - run: cargo build --locked --workspace --release
+      - run: cargo check --locked -p carve-client --no-default-features
+      - run: cargo check --locked -p carve-server --features postgres,webhooks
+  extensions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked --target wasm32-unknown-unknown -p carve-ext-abi -p carve-extensions
+      - run: python tools/qualify/closures.py --target wasm32-unknown-unknown --profile abi --profile extensions

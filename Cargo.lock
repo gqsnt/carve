@@ -302,6 +302,7 @@ dependencies = [
  "crc32fast",
  "fontdue",
  "glam",
+ "libm",
  "maudio",
  "om-fork-miniaudio",
  "png",

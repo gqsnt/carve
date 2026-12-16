@@ -397,6 +397,50 @@ pub struct MapState {
     pub overflows: u32,
 }
 
+impl MapState {
+    /// Wire reconciliation also distinguishes the sign of a zero. All
+    /// checkpoint floats are finite. Keep PartialEq for the discrete state.
+    pub fn bit_eq(&self, rhs: &Self) -> bool {
+        self == rhs
+            && self.impulse.to_array().map(f32::to_bits) == rhs.impulse.to_array().map(f32::to_bits)
+            && self.speed_scale.to_bits() == rhs.speed_scale.to_bits()
+            && self.health.to_bits() == rhs.health.to_bits()
+            && self
+                .moving
+                .iter()
+                .zip(&rhs.moving)
+                .all(|(a, b)| a.position.to_bits() == b.position.to_bits())
+    }
+}
+
+#[test]
+fn reconciliation_checks_signed_zero_in_all_map_floats() {
+    let mut a = MapState {
+        speed_scale: 0.,
+        health: 0.,
+        ..Default::default()
+    };
+    a.moving.push(Motion {
+        index: 0,
+        opening: false,
+        reversed: false,
+        position: 0.,
+    });
+    for i in 0..6 {
+        let mut b = a.clone();
+        let field = match i {
+            0..=2 => &mut b.impulse[i],
+            3 => &mut b.speed_scale,
+            4 => &mut b.health,
+            _ => &mut b.moving[0].position,
+        };
+        *field = -0.;
+        assert_eq!(a, b);
+        assert!(a.bit_eq(&a));
+        assert!(!a.bit_eq(&b));
+    }
+}
+
 impl Default for MapState {
     fn default() -> Self {
         Self {

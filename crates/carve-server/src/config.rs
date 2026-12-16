@@ -61,6 +61,8 @@ impl Default for ServerConfig {
                 "zones",
                 "replays",
                 "mapvote",
+                "ssj",
+                "strafetrainer",
                 "admin",
                 "anticheat",
                 "race",
@@ -191,7 +193,7 @@ impl ServerConfig {
             self.plugins
                 .iter()
                 .map(String::as_str)
-                .filter(|s| !matches!(*s, "admin" | "anticheat") && !events::known(s)),
+                .filter(|s| *s != "admin" && !events::known(s)),
         )
     }
 
@@ -318,7 +320,6 @@ impl Rotation {
             server.start_wr_webhook()?;
         }
         server.set_chat_policy(c.chat)?;
-        server.set_anticheat(c.plugins.iter().any(|s| s == "anticheat"));
         server.set_owners(&c.owners)?;
         server.admin.enabled = c.plugins.iter().any(|s| s == "admin");
         server.downloads = c

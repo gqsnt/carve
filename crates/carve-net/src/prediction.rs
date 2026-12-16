@@ -144,7 +144,7 @@ impl Position {
         self.tick == s.view.tick
             && self.view_epoch == s.view.view_epoch
             && snapshot::player(self.player) == snapshot::player(s.view.player)
-            && self.io == s.io
+            && self.io.bit_eq(&s.io)
     }
     fn step(
         &mut self,

@@ -143,7 +143,7 @@ pub fn runner_commands(mode: Option<Mode>, f: Features) -> impl Iterator<Item = 
         (true, modes::Navigation.commands()),
         (
             true,
-            extensions::Presentation(mode.unwrap_or(Mode::Bhop)).commands(),
+            extensions::Presentation::new(mode.unwrap_or(Mode::Bhop), f).commands(),
         ),
         (mode != Some(Mode::Bhop), modes::Surf.commands()),
         (mode != Some(Mode::Surf), modes::Bhop.commands()),
@@ -607,7 +607,10 @@ impl Host {
         };
         host.register(mapvote::Maps)?;
         host.register(modes::Navigation)?;
-        host.register(extensions::Presentation(mode))?;
+        let presentation = extensions::Presentation::new(mode, features);
+        if !presentation.commands().is_empty() {
+            host.register(presentation)?;
+        }
         match mode {
             Mode::Bhop => host.register(modes::Bhop)?,
             Mode::Surf => host.register(modes::Surf)?,
@@ -918,7 +921,8 @@ impl Host {
                 Mode::Surf if f.zones => "!s !wrs !wrb",
                 Mode::Surf if f.practice => "!s",
                 Mode::Surf => "",
-                Mode::Bhop => "!ssj",
+                Mode::Bhop if f.ssj => "!ssj",
+                Mode::Bhop => "",
             };
             runner.notice(format_args!(
                 "!r !m !b !bonuses !style {mode} !maps !mapinfo !hide{}{}{}{}",
@@ -1020,6 +1024,7 @@ impl Host {
             input,
             result,
         };
+        runner.telemetry(&mut services, &movement);
         for plugin in &mut self.plugins {
             let m = result.movement;
             if m.jumped {

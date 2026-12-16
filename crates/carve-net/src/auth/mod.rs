@@ -412,6 +412,8 @@ mod tests {
             zones: true,
             replays: true,
             mapvote: true,
+            ssj: true,
+            strafetrainer: true,
             fastdl: false,
         })?;
         let (_, mut client, join) = init.accept(&offer, None)?;

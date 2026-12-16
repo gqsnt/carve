@@ -447,18 +447,7 @@ fn header<'a>(map: &Map, r: &mut Reader<'a>) -> Result<Header<'a>> {
         course_sha256,
         finish_sha256,
     };
-    let mut gates: Vec<_> = course_rules
-        .zones
-        .iter()
-        .enumerate()
-        .filter(|(_, z)| z.branch == 0 && matches!(z.kind, ZoneKind::Checkpoint | ZoneKind::Stage))
-        .map(|(i, _)| i)
-        .collect();
-    gates.sort_unstable_by_key(|&i| (course_rules.zones[i].number, course_rules.zones[i].kind));
-    let stages = gates
-        .iter()
-        .filter(|&&i| course_rules.zones[i].kind == ZoneKind::Stage)
-        .count() as u16;
+    let (gates, stages) = courses::timing_gates(&course_rules.zones);
     let course = Course {
         name: None,
         spawn_tier: courses::SpawnTier::Saved,

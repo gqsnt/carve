@@ -6,7 +6,7 @@ maps_dir = "maps"
 # An empty cycle uses the maps in the selected mode. Auto mode scans both.
 mapcycle = ["surf_me", "surf_ace", "bhop_lego2", "bhop_octagon"]
 mode = "auto"
-plugins = ["practice", "zones", "replays", "mapvote", "admin", "anticheat"]
+plugins = ["practice", "zones", "replays", "mapvote", "strafetrainer", "ssj", "admin", "anticheat"]
 owners = []  # Positive, signed account IDs only.
 database = "carve-server.sqlite"
 # For PostgreSQL use both keys below and build with --features postgres.

@@ -114,7 +114,9 @@ impl<const N: usize> Buffer<N> {
             | u8::from(info.zones) << 1
             | u8::from(info.replays) << 2
             | u8::from(info.mapvote) << 3
-            | u8::from(info.fastdl) << 4)?;
+            | u8::from(info.fastdl) << 4
+            | u8::from(info.ssj) << 5
+            | u8::from(info.strafetrainer) << 6)?;
         if full {
             physics(self, info.physics)
         } else {
@@ -202,7 +204,7 @@ impl<'a> Reader<'a> {
         let players = self.u16()?;
         let capacity = self.u16()?;
         let mask = self.u8()?;
-        (mask <= 31).then_some(())?;
+        (mask <= 127).then_some(())?;
         let v = ServerInfo {
             name,
             map,
@@ -215,6 +217,8 @@ impl<'a> Reader<'a> {
             replays: mask & 4 != 0,
             mapvote: mask & 8 != 0,
             fastdl: mask & 16 != 0,
+            ssj: mask & 32 != 0,
+            strafetrainer: mask & 64 != 0,
             physics: if full {
                 read_physics(self)?
             } else {

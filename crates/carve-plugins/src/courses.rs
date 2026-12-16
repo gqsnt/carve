@@ -44,6 +44,22 @@ impl std::ops::Deref for Course {
     }
 }
 
+/// Timing order is identical for live play and archived command verification.
+pub(crate) fn timing_gates(zones: &[Zone]) -> (Vec<usize>, u16) {
+    let mut gates: Vec<usize> = zones
+        .iter()
+        .enumerate()
+        .filter(|(_, z)| z.branch == 0 && matches!(z.kind, ZoneKind::Stage | ZoneKind::Checkpoint))
+        .map(|(i, _)| i)
+        .collect();
+    gates.sort_unstable_by_key(|&i| (zones[i].number, zones[i].kind));
+    let stages = gates
+        .iter()
+        .filter(|&&i| zones[i].kind == ZoneKind::Stage)
+        .count() as u16;
+    (gates, stages)
+}
+
 pub struct Courses {
     pub source: Source,
     pub tracks: Vec<Course>,
@@ -204,19 +220,7 @@ impl Courses {
                 }
             }
             let (spawn, spawn_tier) = spawn::resolve(map, cfg, source, track, &zones, &models)?;
-            let mut gates: Vec<usize> = zones
-                .iter()
-                .enumerate()
-                .filter(|(_, z)| {
-                    z.branch == 0 && matches!(z.kind, ZoneKind::Stage | ZoneKind::Checkpoint)
-                })
-                .map(|(i, _)| i)
-                .collect();
-            gates.sort_unstable_by_key(|&i| (zones[i].number, zones[i].kind));
-            let stages = gates
-                .iter()
-                .filter(|&&i| zones[i].kind == ZoneKind::Stage)
-                .count() as u16;
+            let (gates, stages) = timing_gates(&zones);
             let complete = zones.iter().any(|z| z.kind == ZoneKind::Start)
                 && zones.iter().any(|z| z.kind == ZoneKind::Finish);
             let rules = Arc::new(CourseRules::compile(

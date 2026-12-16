@@ -501,6 +501,20 @@ fn modules_control_commands_capture_and_mode_hooks() -> Result<()> {
     assert!(a.readout().hidden);
     h.command(&m, &mut a, "!mapinfo")?;
     assert!(a.notice.text.contains("bhop") && a.notice.text.contains("100 Hz"));
+    assert!(h.command(&m, &mut a, "!ssj all").is_err());
+    assert!(h.command(&m, &mut a, "!strafetrainer").is_err());
+    for _ in 0..10 {
+        h.command(&m, &mut a, "!r")?;
+        step(&mut h, &m, &mut a, 100)?;
+    }
+    assert_eq!(a.extension_dispatch_count(), 0);
+    println!(
+        "plain-world extension_dispatch_count={}",
+        a.extension_dispatch_count()
+    );
+    let mut h = with_features(&m, Mode::Bhop, Features::from_names(["ssj"])?)?;
+    let mut a = h.join(&m, "Ben", false)?;
+    assert_eq!(a.extension_dispatch_count(), 1);
     h.command(&m, &mut a, "!ssj all")?;
     step(&mut h, &m, &mut a, 10)?;
     for _ in 0..110 {
@@ -511,6 +525,11 @@ fn modules_control_commands_capture_and_mode_hooks() -> Result<()> {
         h.step(&m, &mut a, cmd)?;
     }
     assert!(a.notice.text.contains("SSJ  2"), "{}", a.notice.text);
+    assert!(a.extension_dispatch_count() >= 122);
+    h.command(&m, &mut a, "!ssj off")?;
+    let dispatches = a.extension_dispatch_count();
+    step(&mut h, &m, &mut a, 10)?;
+    assert_eq!(a.extension_dispatch_count(), dispatches);
 
     let mut h = with_features(&m, Mode::Surf, Features::from_names(["zones"])?)?;
     let mut a = h.join(&m, "Lee", false)?;

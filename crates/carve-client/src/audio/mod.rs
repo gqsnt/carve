@@ -317,7 +317,7 @@ impl Audio {
         if let Some(poses) = peers
             && self.hear_peers
         {
-            let (s, c) = p.yaw.to_radians().sin_cos();
+            let (s, c) = libm::sincosf(p.yaw.to_radians());
             let right = Vec3::new(s, -c, 0.);
             for (i, avatar) in poses.iter().enumerate() {
                 if let (Some(a), Some(b)) = (*avatar, self.peers[i])

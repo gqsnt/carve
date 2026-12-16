@@ -329,6 +329,7 @@ fn exercise(s: &mut Server, n: usize, ticks: u32, mode: &str) -> Result<(Vec<u64
 }
 
 fn main() -> Result<()> {
+    eprintln!("Row 9 diagnostic only. Runner cost excludes the Hub schedule and the network.");
     let args: Vec<_> = std::env::args().skip(1).collect();
     ensure!(
         matches!(args.len(), 6 | 7),

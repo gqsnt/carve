@@ -173,6 +173,8 @@ impl Dedicated {
             zones: setup.features.zones,
             replays: setup.features.replays,
             mapvote: setup.features.mapvote,
+            ssj: setup.features.ssj,
+            strafetrainer: setup.features.strafetrainer,
             fastdl: !server.downloads.is_empty(),
         };
         ensure!(info.valid(), "invalid server or map name");

@@ -293,6 +293,8 @@ fn address_guard_limits_cancel_and_ownership() -> Result<()> {
         zones: false,
         replays: false,
         mapvote: false,
+        ssj: false,
+        strafetrainer: false,
         fastdl: true,
     };
     let mut dl = FastDl {

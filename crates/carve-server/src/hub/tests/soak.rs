@@ -1,3 +1,4 @@
+//! Row 9 diagnostic only. This synthetic clock cannot measure Hub deadlines.
 //! W1-M22. Real signed loopback clients, one authority thread. Advance
 //! the Hub clock by 10 ms per pass, independent of host scheduling. Every
 //! test world here is a 100 Hz synthetic flat course in the parent fixture.
@@ -245,6 +246,7 @@ fn line(text: &str) -> Option<Text> {
 #[test]
 #[ignore = "W1-M22. Real signed UDP and ephemeral SQLite worlds. Use --release."]
 fn hub_population_soak() -> Result<()> {
+    eprintln!("Row 9 diagnostic only, synthetic clock. No capacity or deadline claim.");
     for n in [32, 64, 150, 500] {
         let fixture = Fixture::new()?;
         let mut trial = Soak::new(&fixture, n)?;

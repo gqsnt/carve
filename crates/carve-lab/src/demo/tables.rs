@@ -250,7 +250,7 @@ impl Tables {
             if let Some(local) = player.as_deref_mut()
                 && class.name == "CCSPlayer"
             {
-                local.set(&p.name, value);
+                local.set(&p.name, value, p.codec.quantum());
             }
         }
         Ok(())
@@ -350,6 +350,21 @@ impl Codec {
         Ok(v)
     }
 
+    fn quantum(self) -> f32 {
+        match self.flags {
+            f if f & COORD != 0 => 1. / 32.,
+            f if f & INTEGRAL != 0 => 1.,
+            f if f & LOW != 0 => 1. / 8.,
+            f if f & MP != 0 => 1. / 32.,
+            f if f & NOSCALE != 0 => 0.,
+            f if f & NORMAL != 0 => 1. / 2047.,
+            _ if (1..=32).contains(&self.width) => {
+                (self.hi - self.lo).abs() / ((1u64 << self.width) - 1) as f32
+            }
+            _ => 0.,
+        }
+    }
+
     fn float(self, b: &mut Bits<'_>) -> Result<f32> {
         let flags = self.flags;
         if flags & COORD != 0 {
@@ -376,7 +391,19 @@ impl Codec {
 }
 
 impl NetworkPlayer {
-    fn set(&mut self, name: &str, v: Value) {
+    fn set(&mut self, name: &str, v: Value, increment: f32) {
+        match name {
+            "m_vecOrigin" => self.precision[0..3].fill(increment),
+            "m_vecVelocity" => self.precision[3..6].fill(increment),
+            "m_vecOrigin[0]" => self.precision[0] = increment,
+            "m_vecOrigin[1]" => self.precision[1] = increment,
+            "m_vecOrigin[2]" => self.precision[2] = increment,
+            "m_vecVelocity[0]" => self.precision[3] = increment,
+            "m_vecVelocity[1]" => self.precision[4] = increment,
+            "m_vecVelocity[2]" => self.precision[5] = increment,
+            "m_vecViewOffset[2]" => self.precision[6] = increment,
+            _ => {}
+        }
         let x = v.vec.x;
         let i = v.integer;
         match name {

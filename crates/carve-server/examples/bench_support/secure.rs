@@ -52,6 +52,8 @@ impl Protected {
             zones: cfg.features.zones,
             replays: cfg.features.replays,
             mapvote: cfg.features.mapvote,
+            ssj: cfg.features.ssj,
+            strafetrainer: cfg.features.strafetrainer,
             fastdl: false,
         };
         let (server, offer) = valid.offer(info)?;

@@ -186,6 +186,10 @@ impl<W: TraceWorld> Movement<'_, W> {
                     self.p.velocity.y = free.y;
                     break;
                 }
+                #[cfg(test)]
+                {
+                    self.out.crease = true;
+                }
                 let (crease, _) = self.cfg.normalize(planes[0].cross(planes[1]));
                 self.p.velocity = crease * crease.dot(self.p.velocity);
             }

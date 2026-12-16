@@ -54,7 +54,60 @@ pub(crate) fn verify(source: &Path, opt: &Options) -> Result<()> {
     report.check(opt.expected)
 }
 
+#[derive(Default)]
+struct PathGate {
+    checked: usize,
+    failed: usize,
+    first: Option<(u32, &'static str, f32, f32)>,
+}
+impl PathGate {
+    fn observe(&mut self, n: u32, p: &Player, s: NetworkPlayer) -> Result<()> {
+        // Allow one wire bin (some encoders truncate rather than round) plus
+        // one ULP for converting the decoded value to f32. No accumulated
+        // trajectory-error allowance and no exclusion of discontinuities.
+        let fields = ["x", "y", "z", "vx", "vy", "vz", "eye"];
+        let a = p
+            .position
+            .to_array()
+            .into_iter()
+            .chain(p.velocity.to_array())
+            .chain([p.eye_height]);
+        let b = s
+            .origin
+            .to_array()
+            .into_iter()
+            .chain(s.velocity.to_array())
+            .chain([s.eye_height]);
+        for ((field, q), (actual, want)) in fields.into_iter().zip(s.precision).zip(a.zip(b)) {
+            let tol = q + (want.abs().next_up() - want.abs());
+            ensure!(
+                tol.is_finite() && (0.0..=1.0).contains(&q) && actual.is_finite(),
+                "invalid {field} precision at {n}"
+            );
+            let error = (actual - want).abs();
+            self.checked += 1;
+            if error > tol {
+                self.failed += 1;
+                self.first.get_or_insert((n, field, error, tol));
+            }
+        }
+        Ok(())
+    }
+    fn check(&self) -> Result<()> {
+        ensure!(self.checked > 0, "missing trajectory observations");
+        if let Some((n, field, error, tol)) = self.first {
+            anyhow::bail!(
+                "trajectory mismatch at command {n} field {field}, error {error} > {tol} ({} of {} fields)",
+                self.failed,
+                self.checked
+            );
+        }
+        Ok(())
+    }
+}
+
 struct Report {
+    trajectory: PathGate,
     seed: u32,
     end: u32,
     samples: usize,
@@ -62,6 +115,10 @@ struct Report {
 }
 impl Report {
     fn check(&self, expected: Option<u64>) -> Result<()> {
+        self.trajectory.check()?;
+        self.check_finish(expected)
+    }
+    fn check_finish(&self, expected: Option<u64>) -> Result<()> {
         if let Some(expected) = expected {
             ensure!(
                 self.finishes.len() == 1,
@@ -128,6 +185,7 @@ fn roll(
     let mut timer = Observation::new(course, mode, game.cfg, &player)?;
     let mut stats = Errors::default();
     let mut report = Report {
+        trajectory: PathGate::default(),
         seed: seed.ack,
         end,
         samples: 0,
@@ -174,17 +232,55 @@ fn roll(
         while let Some(p) = measured.next_if(|p| p.outgoing <= n) {
             ensure!(p.outgoing == n, "reordered acknowledgements");
             if let Some(target) = p.player {
+                report.trajectory.observe(n, &player, target)?;
                 stats.record(&player, target)?;
                 report.samples += 1;
             }
         }
     }
-    stats.display("unbroken closed-loop incl. all cuts", None);
+    stats.distribution("unbroken closed-loop incl. all cuts");
+    println!(
+        "trajectory fields={} failed={} gate={}",
+        report.trajectory.checked,
+        report.trajectory.failed,
+        if report.trajectory.check().is_ok() {
+            "PASS"
+        } else {
+            "FAIL"
+        }
+    );
     Ok(report)
 }
 
 #[test]
 fn command_stream_runs_without_reseeding_to_analytic_subtick_finish() -> Result<()> {
+    let r = fixture(999.)?;
+    assert_eq!(r.finishes, vec![(30, 202_500_000)]);
+    r.check_finish(Some(202_500_000))?;
+    assert!(r.check_finish(Some(202_500_001)).is_err());
+    Ok(())
+}
+
+#[test]
+fn planted_999_rejected_despite_exact_time() -> Result<()> {
+    let r = fixture(999.)?;
+    assert_eq!(r.trajectory.failed, 1);
+    let error = r.check(Some(202_500_000)).unwrap_err();
+    assert!(error.to_string().contains("command 20 field x"), "{error}");
+    println!("NEGATIVE trajectory INVALID {error}");
+    Ok(())
+}
+
+#[test]
+fn quantized_analytic_path_and_subtick_time() -> Result<()> {
+    let r = fixture(38.)?;
+    r.check(Some(202_500_000))?;
+    assert!(r.check(Some(202_500_001)).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+fn fixture(middle: f32) -> Result<Report> {
     use crate::demo::Packet;
     use carve_bsp::{
         Entities,
@@ -218,8 +314,14 @@ fn command_stream_runs_without_reseeding_to_analytic_subtick_finish() -> Result<
         server_tick: None,
         parent_tick: None,
         player: Some(NetworkPlayer {
-            origin: Vec3::new(x, 0., 300.),
-            velocity: Vec3::X * 200.,
+            // Analytic ballistic fall from rest with g=800 and dt=10 ms.
+            origin: Vec3::new(
+                x,
+                0.,
+                ((300. - 0.04 * (n - 1) as f32 * (n - 1) as f32) * 32.).round() / 32.,
+            ),
+            velocity: Vec3::new(200., 0., -8. * (n - 1) as f32),
+            precision: [1. / 32.; 7],
             move_type: 2,
             gravity: 1.,
             eye_height: 64.,
@@ -227,7 +329,7 @@ fn command_stream_runs_without_reseeding_to_analytic_subtick_finish() -> Result<
             ..Default::default()
         }),
     };
-    d.packets = vec![packet(1, 0.), packet(20, 999.), packet(40, 78.)];
+    d.packets = vec![packet(1, 0.), packet(20, middle), packet(40, 78.)];
     d.interval = 0.01;
     let cfg = settings(&d)?;
     let mut b = CollisionBuilder::default();
@@ -252,9 +354,6 @@ fn command_stream_runs_without_reseeding_to_analytic_subtick_finish() -> Result<
     };
     let r = roll(&game, &d, Mode::Bhop, &courses, &Options::default())?;
     // The hull leaves at x=17 and enters the finish at x=57.5.
-    // 40.5 units at 200 u/s with a deliberately false middle sample.
-    assert_eq!(r.finishes, vec![(30, 202_500_000)]);
-    r.check(Some(202_500_000))?;
-    assert!(r.check(Some(202_500_001)).is_err());
-    Ok(())
+    // 40.5 units at 200 u/s, independent of later observations.
+    Ok(r)
 }

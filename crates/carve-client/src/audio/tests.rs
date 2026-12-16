@@ -77,7 +77,14 @@ fn render_wav(duplicates: bool) -> Vec<u8> {
 #[test]
 fn synthesized_wav_and_rollback_are_sample_exact() -> Result<()> {
     let bytes = render_wav(false);
+    use sha2::{Digest, Sha256};
     assert_eq!(bytes, render_wav(true));
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    assert_eq!(
+        digest,
+        "dbf53cfa68545805f82e7abb231dca4269337a5bb5e925dbd23b392f7658bbf7"
+    );
+    println!("WAV SHA-256={digest} rollback=sample-exact");
     assert_eq!(bytes.len(), 44 + RATE as usize * 12);
     assert_eq!(&bytes[..4], b"RIFF");
     assert!(bytes[44..].iter().any(|&v| v > 0));
@@ -205,7 +212,7 @@ fn map_music_uses_only_valid_ambient_references() -> Result<()> {
 }
 
 #[test]
-#[ignore = "W1-B04 release latency and WAV artifact"]
+#[ignore = "Row 9 offline WAV diagnostic only"]
 fn measure_wave_file() -> Result<()> {
     let mut samples = [0u128; 31];
     let mut output = vec![];
@@ -216,11 +223,12 @@ fn measure_wave_file() -> Result<()> {
         output = data;
     }
     samples.sort_unstable();
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/wave1/audio");
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/wave1_5/audio");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("cues.wav"), &output)?;
     println!(
-        "W1-B04 WAV 3 s stereo PCM16 48000 Hz 300 ticks at 100 Hz bytes={} samples=31 p50={} p95={} max={} ns, disk excluded",
+        "Row 9 diagnostic WAV 3 s stereo PCM16 48000 Hz 300 ticks at 100 Hz bytes={} samples=31 p50={} p95={} max={} ns, disk excluded",
         output.len(),
         samples[15],
         samples[29],

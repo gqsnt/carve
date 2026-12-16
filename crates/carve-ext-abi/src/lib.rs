@@ -1,4 +1,5 @@
 #![no_std]
+//! Internal-unstable until the public WASM boundary.
 //! Version 2 of the extension boundary. No engine handles, borrowed strings,
 //! platform-dependent layout, or authority to mutate simulation or storage.
 //! All integers and IEEE-754 fields use little-endian lanes. Reserved bytes

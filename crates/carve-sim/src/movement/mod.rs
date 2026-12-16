@@ -39,6 +39,8 @@ pub struct MoveResult {
     pub jumped: bool,
     pub landed: bool,
     pub ramp_touch: bool,
+    #[cfg(test)]
+    pub(crate) crease: bool,
     /// Descent on an airborne approach that reached the two-unit ground
     /// probe without a slide impact. Includes the second gravity half.
     pub probe_velocity_z: f32,
@@ -149,32 +151,27 @@ pub(crate) fn move_in_zone<W: TraceWorld>(
 
 /// Test actual operations, including the input side of flush-to-zero.
 /// Read no control registers and leave the caller's FP state untouched.
-#[cfg(debug_assertions)]
-fn check_environment() {
+pub fn check_environment() -> anyhow::Result<()> {
     use std::hint::black_box;
     let min = black_box(f32::MIN_POSITIVE);
     let half = black_box(f32::from_bits(0x0040_0000));
-    debug_assert_eq!(
-        (min * black_box(0.5)).to_bits(),
-        half.to_bits(),
-        "FP environment flushes subnormal results"
+    anyhow::ensure!(
+        (min * black_box(0.5)).to_bits() == half.to_bits(),
+        "FP environment flushes subnormal results (FTZ)"
     );
-    debug_assert_eq!(
-        (half * black_box(2.0)).to_bits(),
-        min.to_bits(),
-        "FP environment discards subnormal inputs"
+    anyhow::ensure!(
+        (half * black_box(2.0)).to_bits() == min.to_bits(),
+        "FP environment discards subnormal inputs (DAZ)"
     );
+    // Both ties are necessary. Rounding up fails on the even low bit,
+    // truncation or rounding down fails on the odd low bit.
     let midpoint = black_box(f32::EPSILON * 0.5);
-    debug_assert_eq!(
-        (black_box(1.0) + midpoint).to_bits(),
-        1.0f32.to_bits(),
-        "expected round-to-nearest-even"
+    anyhow::ensure!(
+        (black_box(1.0) + midpoint).to_bits() == 1.0f32.to_bits()
+            && (black_box(1.0 + f32::EPSILON) + midpoint).to_bits() == 1.0f32.to_bits() + 2,
+        "FP environment requires round-to-nearest-even"
     );
-    debug_assert_eq!(
-        (black_box(1.0 + f32::EPSILON) + midpoint).to_bits(),
-        1.0f32.to_bits() + 2,
-        "expected round-to-nearest-even"
-    );
+    Ok(())
 }
 
 fn integrate<W: TraceWorld>(
@@ -187,7 +184,7 @@ fn integrate<W: TraceWorld>(
     response: SlideRule,
 ) -> MoveResult {
     #[cfg(debug_assertions)]
-    check_environment();
+    debug_assert!(check_environment().is_ok());
     if !cmd.valid() {
         cmd = p.look();
     }

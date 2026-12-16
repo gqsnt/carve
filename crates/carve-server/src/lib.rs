@@ -99,6 +99,7 @@ impl MapWorld {
     ) -> Result<Self> {
         let id = arena.identity;
         let db = carve_db::serve(db, &arena.name, id.directory)?;
+        let anticheat = setup.features.anticheat;
         let mut host = Host::configured(
             &arena.map,
             physics,
@@ -120,7 +121,7 @@ impl MapWorld {
             downloads: vec![],
             auth: Default::default(),
             admin: Default::default(),
-            anticheat: true,
+            anticheat,
             slots: (0..PLAYERS).map(|_| None).collect(),
             generations: vec![0; PLAYERS],
             by_session: Default::default(),

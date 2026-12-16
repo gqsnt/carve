@@ -3,13 +3,16 @@ pub mod game;
 pub mod manifest;
 pub use manifest::{Hash, RulesManifest, SIM_VERSION, SimVersion};
 mod movement;
+#[cfg(test)]
+mod torture;
 
 pub use carve_bsp::{
     Bounds, Vec3,
     collision::{ContentIdentity, PLAYER_SOLID},
 };
 pub use movement::{
-    Impact, MoveResult, SlideRule, TraceWorld, clip_velocity, move_player, move_with_slide_rule,
+    Impact, MoveResult, SlideRule, TraceWorld, check_environment, clip_velocity, move_player,
+    move_with_slide_rule,
 };
 use std::time::Duration;
 

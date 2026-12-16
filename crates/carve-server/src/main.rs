@@ -18,7 +18,7 @@ const USAGE: &str = "carve-server [map.bsp|map.cvmap-sim] [options]
   --map NAME           start here instead of the first mapcycle entry
   --mapcycle A,B,C     ordered vote rotation, defaults to matching maps
   --mode NAME          auto, surf, surf_66, bhop, bhop_100 or sdk (SDK reference body)
-  --plugins LIST       comma-separated practice,zones,replays,mapvote,admin,anticheat,
+  --plugins LIST       comma-separated practice,zones,replays,mapvote,ssj,strafetrainer,admin,anticheat,
                        race,knockout,wrpace
   --db FILE            SQLite WAL database, default carve-server.sqlite
   --cache DIR          decoded gameplay cache, default carve-cache
@@ -63,6 +63,7 @@ fn console() -> Result<Receiver<String>> {
 }
 
 fn main() -> Result<()> {
+    carve_sim::check_environment()?;
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{USAGE}");

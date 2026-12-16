@@ -98,7 +98,9 @@ fn bell(t: f32, f: f32) -> f32 {
         return 0.;
     }
     let phase = TAU * f * t;
-    ((phase).sin() + 0.18 * (phase * 2.005).sin()) * (t * 400.).min(1.) * (-8.4 * t).exp()
+    (libm::sinf(phase) + 0.18 * libm::sinf(phase * 2.005))
+        * (t * 400.).min(1.)
+        * libm::expf(-8.4 * t)
 }
 impl Voice {
     fn sample(&mut self) -> [f32; 2] {
@@ -117,16 +119,20 @@ impl Voice {
                     Semantic::Water => (103., 0.83, 0.03),
                     _ => (104., 0.36, 0.025),
                 };
-                let thud = (phase * freq * (1. - 0.32 * x)).sin();
+                let thud = libm::sinf(phase * freq * (1. - 0.32 * x));
                 (0.32 * thud + rasp * (0.39 * n + 1.62 * self.lp)) * (1. - x)
-                    + ring * (phase * freq * 3.37).sin()
+                    + ring * libm::sinf(phase * freq * 3.37)
             }
-            Sound::Jump => 0.32 * (phase * (206. + 126. * x)).sin() + 0.38 * self.lp,
-            Sound::Land => 0.57 * (phase * (115. - 38. * x)).sin() + 0.55 * self.lp + 0.12 * n,
-            Sound::Water => 0.34 * n + 0.78 * self.lp + 0.11 * (phase * (610. + 1800. * x)).sin(),
+            Sound::Jump => 0.32 * libm::sinf(phase * (206. + 126. * x)) + 0.38 * self.lp,
+            Sound::Land => 0.57 * libm::sinf(phase * (115. - 38. * x)) + 0.55 * self.lp + 0.12 * n,
+            Sound::Water => {
+                0.34 * n + 0.78 * self.lp + 0.11 * libm::sinf(phase * (610. + 1800. * x))
+            }
             Sound::Ramp => 0.20 * self.lp + 0.08 * n,
-            Sound::Boost => x.sqrt() * (0.47 * (phase * (168. + 292. * x)).sin() + 0.24 * self.lp),
-            Sound::Teleport => 0.68 * self.lp + 0.19 * (phase * (622. - 296. * x)).sin(),
+            Sound::Boost => {
+                x.sqrt() * (0.47 * libm::sinf(phase * (168. + 292. * x)) + 0.24 * self.lp)
+            }
+            Sound::Teleport => 0.68 * self.lp + 0.19 * libm::sinf(phase * (622. - 296. * x)),
             Sound::Timer(k) => {
                 let (a, b, c) = match k {
                     TimerTone::Start => (523.25, 659.26, 0.),

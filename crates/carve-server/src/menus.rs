@@ -66,6 +66,7 @@ impl Server {
         } else if word.eq_ignore_ascii_case("maps") || word.eq_ignore_ascii_case("maplist") {
             Kind::Maps
         } else if self.host.setup().mode == carve_sim::Mode::Bhop
+            && self.host.setup().features.ssj
             && word.eq_ignore_ascii_case("ssj")
         {
             Kind::Ssj

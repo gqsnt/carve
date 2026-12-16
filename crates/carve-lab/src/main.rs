@@ -3,6 +3,7 @@ use carve_lab::demo::Demo;
 use std::path::Path;
 
 fn main() -> Result<()> {
+    carve_sim::check_environment()?;
     let mut args = std::env::args_os().skip(1);
     let command = args.next().context("usage: carve-lab demo-info <path>")?;
     if command == "mint-token" {
@@ -43,8 +44,8 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
-    if command == "wr-verify" {
-        return carve_lab::wr::run(args);
+    if command == "wr-verify" || command == "rec-inspect" {
+        return carve_lab::wr::run(args, command == "rec-inspect");
     }
     if command == "cook-vis" {
         return carve_lab::visual::cook(args);
