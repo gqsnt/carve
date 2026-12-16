@@ -10,6 +10,8 @@ publish.workspace = true
 workspace = true
 
 [features]
+# Replay capture test only. The client exposes no fixture physics preset.
+sdk-fixtures = ["carve-sim/sdk-fixtures"]
 default = ["audio"]
 audio = ["dep:maudio", "dep:miniaudio"]
 

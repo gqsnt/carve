@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "carve-assets"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "carve-bsp",
@@ -270,7 +270,7 @@ dependencies = [
 
 [[package]]
 name = "carve-bsp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "arrayvec",
@@ -284,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "carve-client"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "allocation-counter",
  "anyhow",
@@ -319,7 +319,7 @@ dependencies = [
 
 [[package]]
 name = "carve-db"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "carve-sim",
@@ -331,14 +331,14 @@ dependencies = [
 
 [[package]]
 name = "carve-ext-abi"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "arrayvec",
 ]
 
 [[package]]
 name = "carve-extensions"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "allocation-counter",
  "arrayvec",
@@ -348,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "carve-lab"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "carve-assets",
@@ -367,7 +367,7 @@ dependencies = [
 
 [[package]]
 name = "carve-net"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "allocation-counter",
  "anyhow",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "carve-plugins"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "allocation-counter",
  "anyhow",
@@ -404,7 +404,7 @@ dependencies = [
 
 [[package]]
 name = "carve-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "allocation-counter",
  "anyhow",
@@ -429,7 +429,7 @@ dependencies = [
 
 [[package]]
 name = "carve-sim"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "allocation-counter",
  "anyhow",
@@ -442,7 +442,7 @@ dependencies = [
 
 [[package]]
 name = "carve-vis"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bytemuck",

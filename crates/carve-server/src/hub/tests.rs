@@ -216,6 +216,7 @@ fn signed_transfer_cross_world_spectate_and_party_follow() -> Result<()> {
     if !cfg!(debug_assertions) {
         assert!(cost < Duration::from_millis(200))
     }
+    assert!(watcher.superseded_by(&joined));
     drop(watcher);
     pump(&mut hub, &mut joined, 14, None)?;
     assert_eq!(joined.resume().unwrap().session_id().unwrap(), session);
@@ -514,6 +515,33 @@ fn active_run_blocks_auto_transfer_and_afk_then_live_zone_edit_changes_only_one_
         running
     );
     assert_eq!(hub.worlds[1].id, other);
+    Ok(())
+}
+#[test]
+fn world_identity_includes_bonus_edits_even_when_main_is_unchanged() -> Result<()> {
+    let dir = Fixture::new()?;
+    let mut hub = dir.hub()?;
+    let mut r = connect(&mut hub, 0, "runner", None)?;
+    pump(&mut hub, &mut r, 12, None)?;
+    let old = hub.worlds[0].id;
+    let src = &mut hub.worlds[0].game.server;
+    let main = src.host.courses().track(0).unwrap().digest();
+    let mapper = src.join("mapper", true)?;
+    src.command(mapper, "!zone start 1")?;
+    pump(&mut hub, &mut r, 20, None)?;
+    let world = &hub.worlds[0];
+    let courses = world.game.server.host.courses();
+    assert!(courses.track(1).is_some());
+    assert_eq!(main, courses.track(0).unwrap().digest());
+    assert_ne!(world.id.course, old.course);
+    assert_eq!(
+        WorldId {
+            course: old.course,
+            ..world.id
+        },
+        old
+    );
+    assert_eq!(world.id, WorldId::of(&world.game.server, old.hub)?);
     Ok(())
 }
 #[test]
@@ -818,3 +846,5 @@ fn signed_32_full_race_and_knockout() -> Result<()> {
     );
     Ok(())
 }
+
+mod soak;

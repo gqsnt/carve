@@ -13,12 +13,13 @@ const USAGE: &str = "carve-server [map.bsp|map.cvmap-sim] [options]
   --name NAME          server browser name
   --bind IP:PORT       listen address, default 127.0.0.1:27025
   --hub                multi-world Hub, configured by [hub]
-  --max-players N      player slots, 1..32
+  --max-players N      single-map slots, 1..32 (Hub uses [hub].capacity)
   --maps-dir DIR       directory containing BSP or cooked simulation files
   --map NAME           start here instead of the first mapcycle entry
   --mapcycle A,B,C     ordered vote rotation, defaults to matching maps
   --mode NAME          auto, surf, surf_66, bhop, bhop_100 or sdk (SDK reference body)
-  --plugins LIST       comma-separated practice,zones,replays,mapvote,admin,anticheat
+  --plugins LIST       comma-separated practice,zones,replays,mapvote,admin,anticheat,
+                       race,knockout,wrpace
   --db FILE            SQLite WAL database, default carve-server.sqlite
   --cache DIR          decoded gameplay cache, default carve-cache
   --no-cache           decompress every requested lump

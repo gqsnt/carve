@@ -87,6 +87,11 @@ impl Wire {
             Ok(t.bytes)
         }
     }
+    pub fn peers(&mut self, selected: &carve_net::Peers) -> Result<usize> {
+        let link = self.protected.as_mut().context("missing MAC")?;
+        let mut packet = encode::peers(link.server.token(), selected).context("interest encode")?;
+        link.send(&mut packet).context("protected interest")
+    }
     pub fn roster(&mut self, list: &encode::Roster, i: usize) -> Result<usize> {
         let Some(link) = self.protected.as_mut() else {
             return Ok(black_box(list.packet(i as u64 + 1, Some(i)))

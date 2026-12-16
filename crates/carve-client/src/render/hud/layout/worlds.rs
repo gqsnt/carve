@@ -8,6 +8,7 @@ struct Grid {
     height: f32,
     split: f32,
     rows: f32,
+    rows_height: f32,
     step: f32,
     side: bool,
 }
@@ -15,7 +16,8 @@ impl Grid {
     fn new([w, h]: [f32; 2], hub: &HubSummary) -> Self {
         let side = w >= 855.;
         let width = (w - 32.).min(if side { 984. } else { 735. });
-        let count = (hub.worlds.len().max(if side { 5 } else { 3 })) as f32;
+        let party_rows = if side { hub.party.len() } else { 0 };
+        let count = hub.worlds.len().max(party_rows).max(3) as f32;
         let head = if h < 440. { 82. } else { 116. };
         let footer = if h < 440. { 35. } else { 65. };
         let step = ((h - 28. - head - footer) / count).clamp(12., 60.);
@@ -30,6 +32,7 @@ impl Grid {
             height,
             split,
             rows: y + head,
+            rows_height: count * step,
             step,
             side,
         }
@@ -69,6 +72,7 @@ impl Canvas<'_> {
             height,
             split,
             rows,
+            rows_height,
             step,
             side,
         } = Grid::new(self.size, hub);
@@ -157,11 +161,7 @@ impl Canvas<'_> {
             self.right(f, &label!("{}", map.players), split - 32., cy, PAPER);
         }
         if side {
-            self.rect(
-                [split, rows - 25., 1., rows + step * 5. - (rows - 25.)],
-                0.,
-                LINE,
-            );
+            self.rect([split, rows - 25., 1., rows_height + 25.], 0., LINE);
             self.text(Small, "PARTY", split + 23., title, SUB);
             if hub.party.is_empty() {
                 self.text(Body, "Running solo", split + 23., rows + step * 0.55, PAPER);

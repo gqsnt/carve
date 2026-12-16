@@ -47,9 +47,15 @@ impl std::ops::Deref for Course {
 pub struct Courses {
     pub source: Source,
     pub tracks: Vec<Course>,
+    layout_digest: carve_sim::Hash,
 }
 
 impl Courses {
+    /// World identity covers every track. A single run and its board
+    /// retain the narrower per-course digest used by the verifier.
+    pub fn layout_digest(&self) -> carve_sim::Hash {
+        self.layout_digest
+    }
     pub fn track(&self, id: u16) -> Option<&Course> {
         self.tracks
             .binary_search_by_key(&id, |c| c.track)
@@ -237,7 +243,19 @@ impl Courses {
                 fingerprint,
             });
         }
-        Ok(Self { source, tracks })
+        // The BTreeMap above supplies canonical ascending track order.
+        use sha2::{Digest, Sha256};
+        let mut layout = Sha256::new();
+        layout.update(b"carve/14/course-set");
+        for course in &tracks {
+            layout.update(course.track.to_le_bytes());
+            layout.update(course.digest());
+        }
+        Ok(Self {
+            source,
+            tracks,
+            layout_digest: layout.finalize().into(),
+        })
     }
 }
 

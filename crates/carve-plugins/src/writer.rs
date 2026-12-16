@@ -8,7 +8,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::mpsc::{self, Receiver, SyncSender};
 
-// A synchronized five-stage finish can have 192 submissions outstanding.
+// A full Hub world can finish a stage and main course on the same tick.
 // Limit the entire pipeline, including delivered but unread receipts, to
 // exactly what the worker can drain even during shutdown.
 const CAPACITY: usize = BatchPort::CAPACITY;

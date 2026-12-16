@@ -28,7 +28,7 @@ fn outfit(tag: &str, map: &str, game: bool) -> Result<Options> {
     Options::parse(args)?.context("missing options")
 }
 fn stage(o: Options, gpu: &Gpu, target: &Target) -> Result<Play> {
-    let mut play = settle(o, gpu, &mut None, Instant::now())?;
+    let mut play = settle(o, gpu, &mut None, Instant::now(), None)?;
     let t = Instant::now();
     while play.world.pending() {
         play.draw(gpu, &target.color, &target.depth, None)?;
@@ -149,8 +149,9 @@ fn wave1_ghosts() -> Result<()> {
     );
     assert_ne!(play.game.view.hud.phase, Phase::Practice);
     if std::env::var("CARVE_GHOST_BENCH").as_deref() == Ok("1") {
+        let mut warm = None;
         for _ in 0..48 {
-            draw(&mut play)?;
+            window(&gpu, &mut warm, draw(&mut play)?)?;
         }
         gpu.drain()?;
         let mut prior = None;
@@ -166,12 +167,7 @@ fn wave1_ghosts() -> Result<()> {
                 movement(&mut play, yaw, base + tick as u32)?;
             }
             let id = draw(&mut play)?;
-            if let Some(prev) = prior.replace(id) {
-                gpu.device.poll(PollType::Wait {
-                    submission_index: Some(prev),
-                    timeout: None,
-                })?;
-            }
+            window(&gpu, &mut prior, id)?;
             samples.push(before.elapsed());
         }
         gpu.drain()?;
@@ -186,4 +182,168 @@ fn wave1_ghosts() -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn capture(o: &Options, play: &mut Play, gpu: &Gpu, target: &Target) -> Result<()> {
+    play.draw(gpu, &target.color, &target.depth, None)?;
+    gpu.drain()?;
+    gpu.check()?;
+    ensure!(
+        play.hud.visible() && play.world.assets.errors == 0,
+        "HUD or material check"
+    );
+    save(o, target, gpu)?;
+    println!(
+        "W1-M21  {}  {:?}  {} draws  opaque  {} validation errors",
+        play.game.arena.name,
+        play.game.camera_feed(),
+        play.ui.draws,
+        gpu.errors()
+    );
+    Ok(())
+}
+
+#[cfg(all(feature = "sdk-fixtures", target_arch = "x86_64"))]
+#[test]
+#[ignore = "W1-M21. CARVE_DRIVE_DB points at a private copy of the SDK bhop_lego2 drive and sibling .blobs directory."]
+fn wave1_scrubber() -> Result<()> {
+    use crate::game::{CameraFeed, Game};
+    use carve_server::{Local, Server};
+    let gpu = Gpu::new(&Instance::default(), None, true)?;
+    let target = Target::new(&gpu, 1920, 1080)?;
+    let mut o = outfit("03-replay", "bhop_lego2", true)?;
+    o.auto_props = false;
+    let mut play = stage(o.clone(), &gpu, &target)?;
+    let db = PathBuf::from(std::env::var("CARVE_DRIVE_DB")?);
+    ensure!(db.is_file(), "missing replay database");
+    let server = Server::practice(
+        play.game.arena.clone(),
+        play.game.physics.intel_fixture(),
+        play.game.mode(),
+        Some(&db),
+        None,
+    )?;
+    play.game = Game::local(Local::new(server, "review")?, o.binds.clone())?;
+    let game = &mut play.game;
+    let local = game.fixture_local()?;
+    local.server.command(local.id(), "!spec wr")?;
+    for _ in 0..250 {
+        game.step(UserCmd::default())?;
+        if game.view.playback.is_some_and(|p| p.cin) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    ensure!(
+        game.view.playback.is_some_and(|p| p.cin),
+        "CIN input timeline unavailable"
+    );
+    for line in ["!seek tick 21515", "!seek speed 0.5"] {
+        assert!(game.enqueue(line));
+        game.step(UserCmd::default())?;
+    }
+    for _ in 0..6 {
+        game.step(UserCmd::default())?;
+    }
+    assert!(
+        matches!(game.camera_feed(),CameraFeed::ReplayTimeline(t) if t.cin&&t.tick>=21515&&t.quarters==2)
+    );
+    play.ui.update(game, Duration::ZERO);
+    capture(&o, &mut play, &gpu, &target)
+}
+
+#[test]
+#[ignore = "W1-M21. Real local maps, deterministic chat and directory data."]
+fn wave1_studio_and_worlds() -> Result<()> {
+    use carve_net::{
+        SessionId, chat,
+        world::{HubSummary, Member, Role, WorldRow},
+    };
+    let gpu = Gpu::new(&Instance::default(), None, true)?;
+    let target = Target::new(&gpu, 1920, 1080)?;
+    {
+        let o = outfit("04-studio", "bhop_lego2", true)?;
+        let mut play = stage(o.clone(), &gpu, &target)?;
+        super::fixtures::trainer(&mut play)?;
+        let ui = &mut play.ui;
+        ui.mode_hud.show_keypresses = true;
+        ui.message("Race grid open on bhop_lego2");
+        for (author, channel, name, body) in [
+            (2107, chat::HUB, "Nova", "Anyone up for a race?"),
+            (1105, chat::PARTY, "Саша", "Готов!"),
+            (2189, chat::WORLD, "André", "Meet you at the start."),
+        ] {
+            ui.tagged(
+                &format!("{name}{}{body}", chat::SEPARATOR),
+                chat::Span {
+                    author: SessionId(author),
+                    channel,
+                    name_len: name.len() as u8,
+                },
+            );
+        }
+        ui.edit_hud();
+        play.draw(&gpu, &target.color, &target.depth, None)?;
+        let [x, y, w, h] = play.hud.boxes[2];
+        let [chat_x, chat_y, chat_w, chat_h] = play.hud.boxes[3];
+        assert!(w > 0. && h > 0. && chat_w > 0. && chat_h > 0.);
+        assert!(chat_y + chat_h + 10. <= y, "stock HUD covers chat");
+        let at = [x + w * 0.5, y + h * 0.5];
+        let ui = &mut play.ui;
+        ui.studio.press(&play.hud.boxes, ui.mode_hud.layout, at);
+        ui.studio.drag(
+            &mut ui.mode_hud.layout,
+            play.hud.logical,
+            [chat_x + chat_w + 32. + w * 0.525, at[1] - 45.],
+        );
+        ui.studio.release();
+        ui.studio.scale(&mut ui.mode_hud.layout, 1.);
+        assert_eq!(
+            (ui.studio.selected, ui.mode_hud.layout.movement.percent),
+            (2, 105)
+        );
+        capture(&o, &mut play, &gpu, &target)?;
+        assert!(
+            play.hud.boxes[2][0] >= chat_x + chat_w + 10.,
+            "resized key overlay covers chat"
+        );
+    }
+    let o = outfit("05-hub", "surf_me", true)?;
+    let mut play = stage(o.clone(), &gpu, &target)?;
+    let mut listing = HubSummary {
+        total: 183,
+        recommended: "Coast".try_into()?,
+        ..Default::default()
+    };
+    let here = play.game.view.world_epoch;
+    for (role, map, epoch, players, tier) in [
+        (Role::Featured, "surf_me", here, 62, 1),
+        (Role::Overtime, "bhop_lego2", here + 1, 8, 2),
+        (Role::Rally, "surf_ace", here + 2, 24, 3),
+    ] {
+        listing.worlds.push(WorldRow {
+            epoch,
+            role,
+            players,
+            map: map.try_into()?,
+            tier: Some(tier),
+        });
+    }
+    for (id, name, epoch) in [
+        (2107, "Nova", here + 2),
+        (1105, "Саша", here + 1),
+        (2189, "André", here),
+    ] {
+        listing.party.push(Member {
+            session: SessionId(id),
+            name: name.try_into()?,
+            epoch,
+        });
+    }
+    let raw = listing.encode().context("world summary")?;
+    play.game.test_hub = Some(Box::new(
+        HubSummary::decode(&raw).context("summary round trip")?,
+    ));
+    play.game.controls.scores = true;
+    capture(&o, &mut play, &gpu, &target)
 }

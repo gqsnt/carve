@@ -356,3 +356,42 @@ fn full_standings_and_one_tick_mass_cutoff() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn full_world_registered_admission_and_synchronized_finish() -> Result<()> {
+    const COUNT: usize = carve_net::MAX_RUNNERS;
+    let mut s = world(COUNT, TickRate::Hundred)?;
+    assert_eq!(s.online(), COUNT);
+    let mut batch = vec![None; COUNT];
+    let mut finished = false;
+    for tick in 1..=230 {
+        for (i, p) in batch.iter_mut().enumerate() {
+            *p = Some(TickInput {
+                tick,
+                input: Input {
+                    cmd: UserCmd {
+                        forward: 400.,
+                        ..Default::default()
+                    },
+                    view_epoch: s.session(i).unwrap().runner.view_epoch,
+                },
+                missing: false,
+                line: None,
+            });
+        }
+        let stats = s.tick(&batch);
+        assert_eq!(stats.players as usize, COUNT);
+        assert_eq!((stats.errors, stats.overflows, stats.gaps), (0, 0, 0));
+        if s.session(0).unwrap().runner.phase() == Phase::Finished {
+            assert!((0..COUNT).all(|p| s.session(p).unwrap().runner.phase() == Phase::Finished));
+            finished = true;
+            break;
+        }
+    }
+    assert!(finished);
+    let last = &s.session(COUNT - 1).unwrap().runner;
+    let (board, account) = (last.board(), last.id);
+    s.flush_records()?;
+    assert_eq!(s.host.storage().rank(board, account)?.total as usize, COUNT);
+    Ok(())
+}

@@ -668,6 +668,21 @@ impl Remote {
             ..self.client.authority
         }
     }
+    /// A signed handoff atomically retires the old UDP route at admission.
+    /// Dropping that transport must not send a stale Leave to the old world.
+    pub fn superseded_by(&mut self, next: &Self) -> bool {
+        let Some((old, new)) = self.resume().zip(next.resume()) else {
+            return false;
+        };
+        if old.server() != new.server()
+            || old.session_id().is_none()
+            || old.session_id() != new.session_id()
+        {
+            return false;
+        }
+        self.token = 0;
+        true
+    }
     /// End the session as soon as the last input is sent. The final snapshot
     /// remains readable during potentially slow frame capture and readback.
     pub fn disconnect(&mut self) {

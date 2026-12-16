@@ -1,0 +1,400 @@
+//! W1-M22. Real signed loopback clients, one authority thread. Advance
+//! the Hub clock by 10 ms per pass, independent of host scheduling. Every
+//! test world here is a 100 Hz synthetic flat course in the parent fixture.
+use super::*;
+use carve_net::group::{Stage, Status};
+use carve_sim::game::Phase as RunPhase;
+
+struct Rider {
+    id: SessionId,
+    world: usize,
+    client: Remote,
+    accepted: Option<Destination>,
+}
+struct Soak {
+    hub: Hub,
+    riders: Vec<Rider>,
+    now: Instant,
+    frames: u64,
+    reconnects: usize,
+    transfers: usize,
+    max_commit: Duration,
+    max_probes: usize,
+}
+fn name(i: usize) -> String {
+    format!("Pilot{i:03}")
+}
+fn attach(
+    h: &mut Hub,
+    now: Instant,
+    i: usize,
+    target: usize,
+    prior: Option<&auth::Resume>,
+) -> Result<Rider> {
+    let addr = h.local_addr()?;
+    let arena = h.worlds[target].game.server.arena.clone();
+    let client = thread::scope(|s| -> Result<Remote> {
+        let worker = s.spawn(move || {
+            Remote::connect_resume(
+                addr,
+                &name(i),
+                arena.identity,
+                &arena.map,
+                None,
+                prior,
+                || true,
+            )
+        });
+        let start = Instant::now();
+        while !worker.is_finished() {
+            h.poll(now)?;
+            ensure!(start.elapsed() < seconds(7), "Hub connection timed out");
+            thread::yield_now()
+        }
+        worker.join().ok().context("driver crashed")?
+    })?;
+    let id = client
+        .resume()
+        .and_then(|r| r.session_id())
+        .context("no signed resume")?;
+    if let Some(old) = prior {
+        assert_eq!(Some(id), old.session_id());
+    }
+    Ok(Rider {
+        id,
+        world: target,
+        client,
+        accepted: None,
+    })
+}
+
+impl Soak {
+    fn new(f: &Fixture, n: usize) -> Result<Self> {
+        let mut cfg = f.config();
+        cfg.hub.capacity = n;
+        let mut hub = Hub::bind(cfg.prepare(None, None)?)?;
+        let now = Instant::now();
+        let mut riders = Vec::with_capacity(n);
+        for i in 0..n {
+            riders.push(
+                attach(&mut hub, now, i, 0, None).with_context(|| format!("join {}", i + 1))?,
+            );
+        }
+        assert_eq!(hub.population(), n);
+        Ok(Self {
+            hub,
+            riders,
+            now,
+            frames: 0,
+            reconnects: 0,
+            transfers: 0,
+            max_commit: Duration::ZERO,
+            max_probes: 0,
+        })
+    }
+    fn resume(&mut self, i: usize, bye: bool) -> Result<()> {
+        let r = &mut self.riders[i];
+        let prior = r.client.resume().cloned().context("grant")?;
+        if bye {
+            r.client.disconnect();
+            self.hub.poll(self.now)?;
+            assert_eq!(self.hub.population(), self.riders.len() - 1);
+        }
+        let target = self.riders[i].world;
+        let next = attach(&mut self.hub, self.now, i, target, Some(&prior))?;
+        assert!(self.riders[i].client.superseded_by(&next.client));
+        self.riders[i] = next;
+        self.reconnects += 1;
+        Ok(())
+    }
+    // Return the measured time in the Hub (including socket operations).
+    // Drain in chunks to avoid requiring any change to kernel UDP limits.
+    fn tick(&mut self, mut play: impl FnMut(usize) -> (UserCmd, Option<Text>)) -> Result<Duration> {
+        self.now += Duration::from_millis(10);
+        let mut server = Duration::ZERO;
+        let h = &mut self.hub;
+        for (i, r) in self.riders.iter_mut().enumerate() {
+            let (cmd, line) = play(i);
+            r.client
+                .step(&h.worlds[r.world].game.server.arena.map, cmd, line)?;
+            if i % 32 == 31 {
+                let begin = Instant::now();
+                h.poll(self.now)?;
+                server += begin.elapsed();
+            }
+        }
+        let start = Instant::now();
+        h.step(self.now)?;
+        server += start.elapsed();
+        self.frames += 1;
+        for w in &h.worlds {
+            assert!(!w.quarantined);
+            self.max_probes = self.max_probes.max(w.game.grid.probes);
+        }
+        for (i, r) in self.riders.iter_mut().enumerate() {
+            r.client.poll(&h.worlds[r.world].game.server.arena.map)?;
+            if let Some(t) = r.client.transition() {
+                match t.phase {
+                    Phase::Prepare if r.accepted != Some(t.destination) => {
+                        let target = h.find(t.destination.world_epoch).context("stale epoch")?;
+                        assert_eq!(h.worlds[target].game.info.identity, t.info.identity);
+                        r.client.prepared(world::Prepared {
+                            destination: t.destination,
+                            ready: true,
+                        })?;
+                        r.accepted = Some(t.destination);
+                    }
+                    Phase::Commit => {
+                        assert_eq!(r.accepted, Some(t.destination));
+                        let target = h.find(t.destination.world_epoch).context("commit lost")?;
+                        let then = Instant::now();
+                        let next = attach(h, self.now, i, target, r.client.resume())?;
+                        assert!(r.client.superseded_by(&next.client));
+                        *r = next;
+                        self.max_commit = self.max_commit.max(then.elapsed());
+                        self.transfers += 1;
+                    }
+                    _ => {}
+                }
+            }
+            if i % 32 == 31 {
+                let begin = Instant::now();
+                h.poll(self.now)?;
+                server += begin.elapsed();
+            }
+        }
+        assert_eq!(h.population(), self.riders.len());
+        Ok(server)
+    }
+    fn check(&self) {
+        let t = self.hub.traffic();
+        assert_eq!(
+            (
+                t.io_overflows,
+                t.plugin_errors,
+                t.invalid,
+                t.send_errors,
+                t.gaps
+            ),
+            (0, 0, 0, 0, 0),
+            "{t:?}"
+        );
+        for r in &self.riders {
+            let stats = r.client.stats();
+            assert_eq!((stats.invalid, stats.blocked), (0, 0), "{stats:?}");
+        }
+    }
+    fn single(&mut self) -> Result<()> {
+        let n = self.riders.len();
+        for _ in 0..200 {
+            self.tick(|_| (UserCmd::default(), None))?;
+        }
+        let map = &self.hub.worlds[0].game.server;
+        let origin = map.session(0).unwrap().runner.player.position;
+        for r in &self.riders {
+            let i = map.lookup(r.id).unwrap();
+            assert_eq!(map.session(i).unwrap().runner.player.position, origin);
+            let mut ids = r.client.peer_ids();
+            ids.sort_unstable();
+            assert_eq!(ids[0].0, 0);
+            assert!(ids.windows(2).all(|p| p[0] != p[1]));
+            assert!(!ids.contains(&r.id));
+            assert_eq!(r.client.peers().iter().flatten().count(), 31);
+        }
+        let dense = self.max_probes;
+        assert!(dense <= n * 64, "dense selection cost {dense}");
+        let mut samples = Vec::new();
+        let before = self.hub.traffic();
+        for t in 0..1200 {
+            let cost = self.tick(|i| {
+                let mut cmd = drive();
+                cmd.yaw = (((i + 3 * t / 50) % 31) as f32 - 15.) * 2.;
+                (cmd, None)
+            })?;
+            samples.push(cost.as_nanos() as u64);
+        }
+        let after = self.hub.traffic();
+        assert_eq!(after.ticks - before.ticks, 1200);
+        assert_eq!(after.snapshots - before.snapshots, 1200 * n as u64);
+        let map = &self.hub.worlds[0].game.server;
+        assert!((0..n).all(|i| map.session(i).unwrap().runner.player.speed() > 100.));
+        samples.sort_unstable();
+        let us = |pct: usize| samples[pct * samples.len() / 100 - 1] as f64 / 1000.;
+        let mbps = (after.bytes_sent - before.bytes_sent) as f64 * 8. / 12e6;
+        println!(
+            "single world {n}p, dense max {dense} probes, 1200 active ticks, signed UDP Hub p50/95/99 {:.3}/{:.3}/{:.3} us, {mbps:.4} Mbps, {} snapshots",
+            us(50),
+            us(95),
+            us(99),
+            after.snapshots - before.snapshots
+        );
+        self.check();
+        Ok(())
+    }
+}
+fn drive() -> UserCmd {
+    UserCmd {
+        forward: 400.,
+        ..Default::default()
+    }
+}
+fn line(text: &str) -> Option<Text> {
+    Some(Text::from(text).unwrap())
+}
+
+#[test]
+#[ignore = "W1-M22. Real signed UDP and ephemeral SQLite worlds. Use --release."]
+fn hub_population_soak() -> Result<()> {
+    for n in [32, 64, 150, 500] {
+        let fixture = Fixture::new()?;
+        let mut trial = Soak::new(&fixture, n)?;
+        trial.single()?;
+        trial.rotation()?;
+    }
+    Ok(())
+}
+
+impl Soak {
+    fn rotation(&mut self) -> Result<()> {
+        let n = self.riders.len();
+        let k = ((n - 4) / 2).min(200);
+        let (grinder, stay, watcher, rally) = (2 * k, n - 3, n - 2, n - 1);
+        let chase = format!("!spec #{}", self.riders[grinder].id);
+        let first = self.hub.worlds[0].epoch();
+        let mut turns = 0;
+        let mut request = None;
+        let mut next = 165;
+        let mut chase_at = None;
+        let mut watched = 0;
+        let mut elapsed = 0;
+        let mut concurrent = 0;
+        let mut overtime = 0;
+        let mut completed = false;
+        let mut seeded = false;
+        for t in 0..3600 {
+            if t == 118 {
+                self.resume(1, true)?;
+            }
+            if t == 155 {
+                self.resume(k + 1, false)?;
+            }
+            let beta = self.riders[stay].world != 0;
+            let spectate = self.riders[watcher].world != 0 && chase_at.is_none();
+            if spectate {
+                chase_at = Some(t);
+            }
+            if t >= next
+                && request.is_none()
+                && turns < 3
+                && self.riders[rally].world != 0
+                && (turns == 0 || watched > 0 && beta)
+            {
+                let target = MAPS[usize::from(turns != 1)];
+                self.hub.request(target)?;
+                request = Some(target);
+            }
+            self.tick(|i| {
+                let command = match (i, t) {
+                    (_, 0) => line("!r"),
+                    (_, 20) if i < k => line("!race"),
+                    (_, 20) if i < grinder => line("!knockout"),
+                    (0, 86) => line("!race start"),
+                    (_, 86) if i == k => line("!knockout start"),
+                    (_, 135) if i == rally => line("!rally bhop_epsilon"),
+                    _ if i == watcher && spectate => line(&chase),
+                    _ => None,
+                };
+                let cmd = if i < grinder && t >= 96 {
+                    drive()
+                } else if (grinder..stay).contains(&i) || (i == stay && beta) {
+                    UserCmd {
+                        forward: 400.,
+                        yaw: 135.,
+                        ..UserCmd::default()
+                    }
+                } else {
+                    UserCmd::default()
+                };
+                (cmd, command)
+            })
+            .with_context(|| format!("{n} players tick {t}"))?;
+            let featured = self.hub.featured().context("missing Featured")?;
+            if request == Some(self.hub.worlds[featured].name()) {
+                turns += 1;
+                next = t + 125;
+                request = None;
+            }
+            if t == 80 {
+                for r in &self.riders[..grinder] {
+                    let g = r.client.standings().context("missing grid")?;
+                    assert_eq!((g.rows.len(), g.phase), (k, Stage::Forming));
+                }
+            }
+            if t > 180 {
+                let w = &self.hub.worlds[0];
+                assert_eq!(w.epoch(), first);
+                let r = &self.riders[grinder];
+                assert!(
+                    r.world == 0 && r.client.transition().is_none(),
+                    "active run prompted"
+                );
+                let s = &w.game.server;
+                let id = s.lookup(r.id).unwrap();
+                let hud = s.view(id, 0).unwrap().hud;
+                assert_eq!(hud.phase, RunPhase::Running);
+                assert!(hud.elapsed_ns > elapsed, "run reset on {t}");
+                elapsed = hud.elapsed_ns;
+                if w.state == Lifecycle::Overtime {
+                    overtime += 1;
+                }
+                let a = self.riders[0]
+                    .client
+                    .standings()
+                    .context("lost running grid")?;
+                let b = self.riders[k]
+                    .client
+                    .standings()
+                    .context("lost knockout grid")?;
+                if a.phase == Stage::Running && b.phase == Stage::Running {
+                    concurrent += 1;
+                }
+                if a.phase == Stage::Complete {
+                    assert_eq!(a.rows[0].status, Status::Winner);
+                    assert!(
+                        a.rows
+                            .iter()
+                            .all(|p| matches!(p.status, Status::Winner | Status::Finished))
+                    );
+                    completed = true;
+                }
+                seeded |= b.round > 0 && b.rows.iter().any(|p| p.status == Status::Out);
+                if self.riders[watcher].client.view().focus == Some(r.id) {
+                    assert_eq!(self.riders[watcher].world, 0);
+                    watched += 1;
+                }
+            }
+        }
+        let t = self.hub.traffic();
+        println!(
+            "soak {n}p, {} frames, {turns} rotations, {overtime} Overtime ticks, {k}+{k} grid entries, {concurrent} concurrent race ticks, {} transfers, max preloaded reconnect {:.3} ms, {} resumes, {watched} cross-world viewing ticks, max {} probes, {t:?}",
+            self.frames,
+            self.transfers,
+            self.max_commit.as_secs_f64() * 1000.,
+            self.reconnects,
+            self.max_probes
+        );
+        assert!(completed && seeded);
+        assert_eq!((turns, self.transfers, self.reconnects), (3, 4, 2));
+        assert!(overtime > 1500 && watched > 1200 && concurrent > 500);
+        assert!(self.max_commit < Duration::from_millis(200));
+        assert_eq!(self.hub.worlds.len(), 3);
+        assert_eq!(self.hub.rally_count(), 1);
+        assert_eq!(self.hub.worlds[0].state, Lifecycle::Overtime);
+        assert_eq!(
+            self.hub.worlds[self.hub.featured().unwrap()].name(),
+            MAPS[1]
+        );
+        self.check();
+        Ok(())
+    }
+}

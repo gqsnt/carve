@@ -254,6 +254,11 @@ impl Game {
         Ok(())
     }
 
+    pub(crate) fn handoff(&mut self, next: &Self) {
+        if let (Link::Remote(old), Link::Remote(new)) = (&mut self.link, &next.link) {
+            old.superseded_by(new);
+        }
+    }
     pub(crate) fn disconnect(&mut self) {
         if let Link::Remote(r) = &mut self.link {
             r.disconnect();

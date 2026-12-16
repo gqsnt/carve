@@ -55,7 +55,7 @@ pub const USAGE: &str = "carve-client [map.bsp] [options]   (no map opens the ma
   --exposure N       lightmap exposure, default 2
   --stats            show frame and tick information
   --zones            show local timing zones
-  --no-hud           hide the movement overlay
+  --no-hud           hide the movement overlay (Ctrl+F7 opens HUD Studio)
   --command LINE     enqueue a console command at join, repeatable
   --render FILE.png  render one offscreen view, no window
   --camera 'X Y Z PITCH YAW'  override the offscreen eye
@@ -806,6 +806,32 @@ mod tests {
         assert!(remote.path.is_none());
         assert_eq!(remote.connect, Some("[::1]:27025".parse()?));
         assert!(options(&["--no-config", "--connect", "0.0.0.0:0"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn hub_switch_releases_initial_cache_pins() -> Result<()> {
+        let address = "127.0.0.1:27025".parse()?;
+        let mut o = options(&[
+            "--no-config",
+            "--no-cfg",
+            "--no-game",
+            "--connect",
+            "127.0.0.1:27025",
+            "--maps-dir",
+            "library",
+        ])?;
+        o.path = Some("first.bsp".into());
+        o.props = Some("first.cvp".into());
+        o.visual = Some("first.cvmap-vis".into());
+        o.simulation = Some("first.cvmap-sim".into());
+        o.select_remote(address);
+        assert!(
+            o.path.is_none() && o.props.is_none() && o.visual.is_none() && o.simulation.is_none()
+        );
+        assert_eq!(o.connect, Some(address));
+        assert_eq!(o.maps_dir, Path::new("library"));
+        assert!(o.no_game);
         Ok(())
     }
 

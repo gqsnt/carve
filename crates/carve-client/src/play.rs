@@ -150,6 +150,55 @@ pub(crate) fn load(o: &Options, level: &Level) -> Result<(Scene, Arc<Arena>, Ass
     Ok((result.0, result.1, assets))
 }
 
+/// A local cooked scene can decode during adapter and window creation.
+/// The window and GPU remain on the event-loop thread. A cold start uses
+/// the same identity checks and texture residency rules as map rotation.
+pub struct InitialScene {
+    level: Level,
+    scene: Scene,
+    arena: Arc<Arena>,
+    assets: Assets,
+    duration: Duration,
+}
+impl InitialScene {
+    fn decode(
+        o: &Options,
+        destination: Option<carve_net::ServerInfo>,
+        running: &impl Fn() -> bool,
+    ) -> Result<Self> {
+        let start = Instant::now();
+        let level = o.resolve_world(destination, running)?;
+        ensure!(running(), "Loading cancelled");
+        let (scene, arena, assets) = load(o, &level)?;
+        Ok(Self {
+            level,
+            scene,
+            arena,
+            assets,
+            duration: start.elapsed(),
+        })
+    }
+    pub fn alongside<T>(
+        o: &Options,
+        init: impl FnOnce() -> Result<T>,
+    ) -> Result<(T, Option<Self>)> {
+        if o.visual.is_none() || o.connect.is_some() || o.in_lobby() {
+            return Ok((init()?, None));
+        }
+        std::thread::scope(|scope| {
+            let task = std::thread::Builder::new()
+                .name("carve-scene".into())
+                .stack_size(4 << 20)
+                .spawn_scoped(scope, || Self::decode(o, None, &|| true))?;
+            let device = init();
+            let scene = task
+                .join()
+                .map_err(|_| anyhow::anyhow!("scene loader stopped"))?;
+            Ok((device?, Some(scene?)))
+        })
+    }
+}
+
 /// One prospective scene. The old Game stays authoritative until
 /// Commit. No second runner, audio device or DB is opened while warming.
 pub struct PreparedScene {
@@ -171,10 +220,24 @@ impl PreparedScene {
         destination: Option<carve_net::ServerInfo>,
         running: impl Fn() -> bool,
     ) -> Result<Self> {
-        let start = Instant::now();
-        let level = o.resolve_world(destination, &running)?;
-        ensure!(running(), "Loading cancelled");
-        let (mut scene, mut arena, assets) = load(o, &level)?;
+        let data = InitialScene::decode(o, destination, &running)?;
+        Self::upload(o, gpu, format, size, data, running)
+    }
+    fn upload(
+        o: &Options,
+        gpu: &Gpu,
+        format: TextureFormat,
+        size: [u32; 2],
+        data: InitialScene,
+        running: impl Fn() -> bool,
+    ) -> Result<Self> {
+        let InitialScene {
+            level,
+            mut arena,
+            mut scene,
+            assets,
+            duration,
+        } = data;
         ensure!(running(), "Loading cancelled");
         if let Some(info) = level.info {
             Arc::get_mut(&mut arena)
@@ -205,7 +268,7 @@ impl PreparedScene {
             scene.atlas.charts,
             scene.atlas.width,
             scene.atlas.height,
-            start.elapsed().as_secs_f64() * 1000.
+            duration.as_secs_f64() * 1000.
         );
         #[cfg(feature = "audio")]
         let soundscape =
@@ -378,11 +441,25 @@ impl Play {
         self.presence.update(&self.game, self.address);
         rx
     }
-    pub fn transfer_presence(&mut self, old: &mut Self) {
+    pub fn transfer_session(&mut self, old: &mut Self) {
+        old.game.handoff(&self.game);
         self.presence = std::mem::take(&mut old.presence);
         self.presence.update(&self.game, self.address);
     }
 
+    pub fn initial(
+        o: &Options,
+        gpu: &Gpu,
+        format: TextureFormat,
+        size: [u32; 2],
+        initial: Option<InitialScene>,
+    ) -> Result<Self> {
+        if let Some(data) = initial {
+            PreparedScene::upload(o, gpu, format, size, data, || true)?.join(o, || true)
+        } else {
+            Self::new(o, gpu, format, size)
+        }
+    }
     pub fn new(o: &Options, gpu: &Gpu, format: TextureFormat, size: [u32; 2]) -> Result<Self> {
         Self::load_while(o, gpu, format, size, || true)
     }

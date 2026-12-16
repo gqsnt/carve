@@ -38,6 +38,7 @@ exposure = 2
 shaded = false
 texture_limit = 1024
 
+# Press Ctrl+F7 during play to edit the active mode. Enter saves the layout.
 [hud]
 enabled = true
 stats = false

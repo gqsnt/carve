@@ -99,6 +99,8 @@ impl WorldId {
     pub fn of(server: &MapWorld, hub: Hash) -> Result<Self> {
         let content = server.arena.map.collision.content;
         let profile = server.host.physics();
+        let courses = server.host.courses();
+        courses.track(0).context("no main track")?;
         let mut h = Sha256::new();
         h.update(profile.sim_version().name());
         h.update(profile.bytes());
@@ -106,12 +108,7 @@ impl WorldId {
             hub,
             map: content.map_sha256,
             supplement: content.supplement_sha256,
-            course: server
-                .host
-                .courses()
-                .track(0)
-                .context("no main track")?
-                .digest(),
+            course: courses.layout_digest(),
             physics: h.finalize().into(),
             generation: server.world_epoch,
         })

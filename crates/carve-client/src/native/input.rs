@@ -203,7 +203,9 @@ impl Session {
         if down
             && self.focused
             && !e.repeat
+            // F7 alone belongs to the runner's bindings (usually !mapsleft).
             && k == F7
+            && self.ctrl
             && ui.panel == Panel::Play
             && game.menu().is_none()
             && game.view.playback.is_none()

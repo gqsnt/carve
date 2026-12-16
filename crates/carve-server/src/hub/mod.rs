@@ -139,9 +139,7 @@ impl Realm {
             self.tick_micros = self.tick_micros.saturating_add(elapsed);
             self.tick_peak = self.tick_peak.max(elapsed);
         }
-        if let Some(course) = self.game.server.host.courses().track(0) {
-            self.id.course = course.digest();
-        }
+        self.id.course = self.game.server.host.courses().layout_digest();
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

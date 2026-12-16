@@ -11,7 +11,9 @@ use std::{
     },
     thread::{self, JoinHandle},
 };
-const DEPTH: usize = 256;
+// A full 512-runner world can enqueue every account before the first
+// worker turn, or finish a stage and the main course on one tick.
+const DEPTH: usize = 1024;
 pub type Reply = Result<Outcome, Arc<str>>;
 
 pub(super) enum Work {

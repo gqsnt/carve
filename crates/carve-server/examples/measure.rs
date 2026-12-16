@@ -2,7 +2,10 @@
 use anyhow::{Context, Result, ensure};
 use carve_db::{FileBlobStore, Sqlite, Storage};
 use carve_net::{Input, Line, PLAYERS, Text, TickInput, encode};
-use carve_server::{Arena, Dedicated, Server, TickBatch, catalog};
+use carve_server::{
+    Arena, Dedicated, Server, catalog,
+    interest::{Budget, Interest, Slots},
+};
 use carve_sim::{Mode, Physics, UserCmd, buttons};
 use std::{hint::black_box, path::Path, time::Instant};
 
@@ -62,7 +65,7 @@ impl Pilot {
         let heading = self.yaw + ((seed + 11) % 23) as f32 - 11.;
         let mut cmd = UserCmd {
             yaw: heading,
-            // KSF requires a new jump edge. Hold space only on servers
+            // Surf requires a new jump edge. Hold space only on servers
             // that provide auto-bhop, otherwise press again on contact.
             buttons: if server.host.physics().autobhop || p.grounded() {
                 buttons::JUMP
@@ -129,7 +132,7 @@ const MIX: [&str; 10] = [
 impl Pilot {
     fn mixed(&mut self, s: &Server, v: &mut TickInput) -> Result<bool> {
         let span = s.host.physics().rate.ticks(2.);
-        let at = v.tick + self.id as u32 * span / PLAYERS as u32;
+        let at = v.tick + self.id as u32 * span / s.capacity() as u32;
         if v.line.is_some() || !at.is_multiple_of(span) {
             return Ok(false);
         }
@@ -161,6 +164,9 @@ struct Counters {
     restarts: u64,
     teleports: u64,
     bytes: u64,
+    shed: u64,
+    held: u64,
+    max_probes: usize,
     gaps: u64,
     errors: u64,
     overflows: u64,
@@ -171,7 +177,8 @@ fn exercise(s: &mut Server, n: usize, ticks: u32, mode: &str) -> Result<(Vec<u64
     const WARM: u32 = 1000;
     let wire = mode != "sim";
     let paced = mode == "capture";
-    let expanded = mode == "secure" || paced;
+    let hub = mode == "hub";
+    let expanded = mode == "secure" || paced || hub;
     let pg = s.host.storage().backend() == "postgres";
     let dt = s.host.physics().rate.interval();
     let mut pilots = (0..n)
@@ -194,8 +201,13 @@ fn exercise(s: &mut Server, n: usize, ticks: u32, mode: &str) -> Result<(Vec<u64
     };
     let mut samples = Vec::with_capacity(ticks as usize);
     let mut c = Counters::default();
-    let mut skipped = [0u32; PLAYERS];
-    let mut batch: TickBatch = [None; PLAYERS];
+    let mut skipped = vec![0u32; n];
+    let mut batch = vec![None; s.capacity()];
+    let mut grid = Interest::new(if hub && n > PLAYERS { n } else { 0 });
+    let mut recipients = (0..if hub { n } else { 0 })
+        .map(|_| (Slots::default(), Budget::default()))
+        .collect::<Vec<_>>();
+    let mut frame = 0u32;
     let mut measured = Instant::now();
     let mut next = measured;
     for tick in 1..=WARM + ticks {
@@ -229,14 +241,46 @@ fn exercise(s: &mut Server, n: usize, ticks: u32, mode: &str) -> Result<(Vec<u64
         let t = s.tick(black_box(&batch));
         for (i, link) in connections.iter_mut().enumerate() {
             if batch[i].is_some() {
-                c.bytes += link.send(s, i)? as u64;
+                let size = link.send(s, i)? as u64;
+                c.bytes += size;
+                if hub {
+                    let budget = &mut recipients[i].1;
+                    budget.refill(65_536, dt.as_secs_f32());
+                    budget.debit(size);
+                }
             }
         }
         if wire && n > 1 && tick.is_multiple_of(s.host.physics().rate.ticks(0.05)) {
-            let list = encode::Roster::new(&s.peers()).context("pose list")?;
+            // The same shared 32-slot path and per-recipient overflow
+            // selection as Dedicated::tick, at the same roster period.
+            frame += 1;
+            let common = if n <= PLAYERS {
+                Some(encode::Roster::new(&s.peers()).context("pose list")?)
+            } else {
+                grid.rebuild(s);
+                None
+            };
             for (i, link) in connections.iter_mut().enumerate() {
-                c.bytes += link.roster(&list, i)? as u64;
+                let sent = if let Some(roster) = &common {
+                    link.roster(roster, i)?
+                } else {
+                    let (slots, budget) = &mut recipients[i];
+                    let shed = if budget.admits(800) { 0 } else { 2 };
+                    let list = grid.select(s, i, slots, shed, frame);
+                    c.held += u64::from(list.held.count_ones());
+                    link.peers(&list)?
+                };
+                if hub {
+                    let budget = &mut recipients[i].1;
+                    if !budget.admits(sent) {
+                        c.shed += 1;
+                        continue;
+                    }
+                    budget.debit(sent as u64);
+                }
+                c.bytes += sent as u64;
             }
+            c.max_probes = c.max_probes.max(grid.probes);
         }
         let ns = start.elapsed().as_nanos() as u64;
         if tick > WARM {
@@ -280,7 +324,7 @@ fn exercise(s: &mut Server, n: usize, ticks: u32, mode: &str) -> Result<(Vec<u64
     }
     c.rss = memory()?;
     c.vm_kib = bench_support::virtual_size()?;
-    black_box((&connections, &pilots));
+    black_box((&connections, &pilots, &grid, &recipients));
     Ok((samples, c))
 }
 
@@ -288,7 +332,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     ensure!(
         matches!(args.len(), 6 | 7),
-        "measure MAP DB PLAYERS TICKS raw|cache-dir sim|wire|secure|capture [sqlite|postgres]"
+        "measure MAP DB PLAYERS TICKS raw|cache-dir sim|wire|secure|capture|hub [sqlite|postgres]"
     );
     let path = Path::new(&args[0]);
     let db = Path::new(&args[1]);
@@ -302,10 +346,11 @@ fn main() -> Result<()> {
         _ => anyhow::bail!("unknown storage"),
     };
     ensure!(
-        n <= PLAYERS
+        (n <= PLAYERS || mode == "hub" && n <= carve_net::MAX_RUNNERS)
+            && (mode != "hub" || n >= 2)
             && ticks <= 1_000_000
             && ((n == 0) == (ticks == 0))
-            && matches!(mode, "sim" | "wire" | "secure" | "capture")
+            && matches!(mode, "sim" | "wire" | "secure" | "capture" | "hub")
     );
     let start = Instant::now();
     let arena = Arena::load(path, None, cache)?;
@@ -326,12 +371,22 @@ fn main() -> Result<()> {
         Box::new(store)
     };
     let mut server = Server::new(arena.clone(), cfg, store)?;
+    if mode == "hub" {
+        server.set_capacity(n)?;
+        for name in ["race", "knockout", "wrpace"] {
+            server.enable_event(name)?;
+        }
+    }
     let backend = server.host.storage().backend();
     let surf = server.host.setup().mode == Mode::Surf;
     let mode_modules = if surf { "surf" } else { "bhop+ssj" };
-    let modules =
+    let mut modules =
         format!("{mode_modules}+practice+zones+replays+mapvote+admin+anticheat+strafetrainer");
-    let mix = if matches!(mode, "secure" | "capture") {
+    for plugin in server.event_names() {
+        modules.push('+');
+        modules.push_str(plugin);
+    }
+    let mix = if matches!(mode, "secure" | "capture" | "hub") {
         format!("!r+{}", MIX[..MIX.len() - usize::from(surf)].join("+"))
     } else if n > 0 {
         "!r".into()
@@ -364,10 +419,10 @@ fn main() -> Result<()> {
     let stats = arena.reads;
     ensure!(!stats.read_assets() && stats.cache_errors == 0);
     println!(
-        "map,dt_us,players,ticks,mode,cache,map_us,ready_us,rss_kib,hwm_kib,bsp_bytes,cache_bytes,hits,writes,p50_us,p95_us,p99_us,max_us,mean_us,moving_pct,air_pct,timed_pct,jumps,restarts,teleports,wire_bytes,gaps,errors,overflows,backend,modules,command_mix,extra_commands,cin_bytes,flags,dropped_flags,pg_rss_kib,pg_sum_hwm_kib,pg_pss_kib,warm_cin_bytes,warm_rss_kib,wall_ms,vm_kib,pg_sample_peak_kib"
+        "map,dt_us,players,ticks,mode,cache,map_us,ready_us,rss_kib,hwm_kib,bsp_bytes,cache_bytes,hits,writes,p50_us,p95_us,p99_us,max_us,mean_us,moving_pct,air_pct,timed_pct,jumps,restarts,teleports,wire_bytes,gaps,errors,overflows,backend,modules,command_mix,extra_commands,cin_bytes,flags,dropped_flags,pg_rss_kib,pg_sum_hwm_kib,pg_pss_kib,warm_cin_bytes,warm_rss_kib,wall_ms,vm_kib,pg_sample_peak_kib,udp_payload_mbps,avatar_shed,held_poses,max_probes"
     );
     println!(
-        "{},{},{n},{ticks},{},{},{load_us},{ready_us},{rss},{peak},{},{},{},{},{:.3},{:.3},{:.3},{:.3},{mean:.3},{:.2},{:.2},{:.2},{},{},{},{},{},{},{},{backend},{modules},{mix},{},{},{},{},{pg_rss},{pg_hwm},{pg_pss},{},{},{},{},{}",
+        "{},{},{n},{ticks},{},{},{load_us},{ready_us},{rss},{peak},{},{},{},{},{:.3},{:.3},{:.3},{:.3},{mean:.3},{:.2},{:.2},{:.2},{},{},{},{},{},{},{},{backend},{modules},{mix},{},{},{},{},{pg_rss},{pg_hwm},{pg_pss},{},{},{},{},{},{:.5},{},{},{}",
         arena.name,
         cfg.rate.interval().as_micros(),
         args[5],
@@ -398,7 +453,11 @@ fn main() -> Result<()> {
         c.warm_rss,
         c.wall_ms,
         c.vm_kib,
-        c.pg_peak
+        c.pg_peak,
+        c.bytes as f64 * 8. / (cfg.rate.interval().as_micros() as f64 * ticks.max(1) as f64),
+        c.shed,
+        c.held,
+        c.max_probes
     );
     ensure!(
         n == 0 || percent(c.moving) > 80.,

@@ -26,8 +26,8 @@ def main():
     parser.add_argument("--ticks", type=int, default=12000)
     parser.add_argument("--idle", type=int, default=12)
     parser.add_argument("--backend", choices=("sqlite", "postgres"), default="sqlite")
-    parser.add_argument("--suite", choices=("standard", "active", "memory"), default="standard",
-                        help="full v0.1 set plus secure, only the 32p cells, or B03 ten-minute runs")
+    parser.add_argument("--suite", choices=("standard", "active", "memory", "hub"), default="standard",
+                        help="full v0.1 set plus secure, only 32p, B03 ten-minute runs or Wave 1 Hub scaling")
     opts = parser.parse_args()
     pg = opts.backend == "postgres"
     if pg and ("CARVE_TEST_POSTGRES" not in os.environ or opts.suite == "standard"):
@@ -96,7 +96,10 @@ def main():
         cells = [(1, "sim"), (1, "wire"), (32, "sim")] if loads else []
         if opts.suite != "memory":
             cells.append((32, "wire"))
-        cells.append((32, "capture" if opts.suite == "memory" else "secure"))
+        if opts.suite == "hub":
+            cells.extend((n, "hub") for n in (32, 64, 150, 500))
+        else:
+            cells.append((32, "capture" if opts.suite == "memory" else "secure"))
         for players, mode in cells:
             if opts.suite == "memory":
                 ticks = 40000 if name == "surf_me" else 60000
@@ -123,6 +126,11 @@ def main():
                  f"cin_bytes={r['cin_bytes']} "
                  f"flags_dropped/total={sum(int(r['dropped_flags']) for r in rows)}/"
                  f"{sum(int(r['flags']) for r in rows)}")
+            if opts.suite == "hub":
+                emit(f"UDP payload Mbps={statistics.median(float(v['udp_payload_mbps']) for v in rows):.5f} "
+                     f"max_probes={max(int(v['max_probes']) for v in rows)} "
+                     f"shed={sum(int(v['avatar_shed']) for v in rows)} "
+                     f"held={sum(int(v['held_poses']) for v in rows)}")
             save("server-active.csv", active)
 
     if opts.suite != "standard":

@@ -10,7 +10,7 @@ use carve_client::{
     interface::{Intent, Panel},
     lobby::Lobby,
     options::{Options, Page},
-    play::Play,
+    play::{InitialScene, Play},
     render::{Gpu, hud::Hud},
 };
 use display::Display;
@@ -179,15 +179,16 @@ fn prepare_cpu_renderer(play: &mut Play, gpu: &Gpu, format: wgpu::TextureFormat)
 impl Session {
     fn new(el: &ActiveEventLoop, o: &Options) -> Result<Self> {
         let start = Instant::now();
-        let display = Display::new(el, o)?;
+        let (display, initial) = InitialScene::alongside(o, || Display::new(el, o))?;
         el.listen_device_events(DeviceEvents::WhenFocused);
         let mut lobby = Lobby::new(o.clone());
         let screen = if o.path.is_some() && o.connect.is_none() {
-            let mut play = Box::new(Play::new(
+            let mut play = Box::new(Play::initial(
                 o,
                 &display.gpu,
                 display.format(),
                 display.size(),
+                initial,
             )?);
             prepare_cpu_renderer(&mut play, &display.gpu, display.format())?;
             display

@@ -28,7 +28,11 @@ impl Session {
         self.tried = None;
     }
     fn prewarm(&mut self, offer: WorldTransition) -> Result<()> {
-        let options = self.lobby.options.clone();
+        let mut options = self.lobby.options.clone();
+        // An explicit CLI BSP or cache pins the initial join only.
+        // Retain the endpoint and map library across a world change.
+        let address = options.connect.context("missing Hub address")?;
+        options.select_remote(address);
         let lease = match &self.screen {
             Screen::Game(p) => p.game.resume().cloned(),
             _ => None,
@@ -156,7 +160,10 @@ impl Session {
                         .as_secs_f64()
                         * 1000.
                 );
-                next.transfer_presence(old);
+                next.transfer_session(old);
+                if let Some(address) = self.lobby.options.connect {
+                    self.lobby.options.select_remote(address);
+                }
                 self.screen = Screen::Game(next);
                 self.tried = None;
                 self.lobby.open(Page::Home);

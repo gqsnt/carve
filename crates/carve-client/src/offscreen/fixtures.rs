@@ -92,7 +92,7 @@ fn volumes(play: &mut Play) -> Result<()> {
     play.ui.zones = true;
     Ok(())
 }
-fn trainer(play: &mut Play) -> Result<()> {
+pub(super) fn trainer(play: &mut Play) -> Result<()> {
     let game = &mut play.game;
     let l = game.fixture_local()?;
     l.server.command(l.id(), "!strafetrainer on")?;
@@ -151,7 +151,7 @@ fn four_hud_frames() -> Result<()> {
         ])?
         .context("no options")?;
         assert!(o.offscreen() && o.db.is_none());
-        let mut play = settle(o.clone(), &gpu, &mut None, Instant::now())?;
+        let mut play = settle(o.clone(), &gpu, &mut None, Instant::now(), None)?;
         match tag {
             "bhop" => trainer(&mut play)?,
             "records" => records(&mut play)?,

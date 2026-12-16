@@ -241,7 +241,7 @@ impl Interest {
 /// Token bucket in bytes. Simulation and reliable transitions take
 /// priority, accruing debt against the next presentation frames.
 #[derive(Default)]
-pub(crate) struct Budget {
+pub struct Budget {
     credit: f32,
 }
 impl Budget {

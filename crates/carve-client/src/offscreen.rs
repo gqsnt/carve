@@ -1,17 +1,30 @@
 use crate::{
     lobby::Lobby,
     options::Options,
-    play::Play,
+    play::{InitialScene, Play},
     render::hud::Hud,
     render::{Gpu, Target},
 };
 use anyhow::{Result, ensure};
 use std::time::{Duration, Instant};
-use wgpu::{Instance, PollType};
+use wgpu::{Instance, PollType, SubmissionIndex};
+
+/// Native presentation has its own surface backpressure. Offscreen draws
+/// need an explicit submission window, including all 48 warmup draws.
+fn window(gpu: &Gpu, prior: &mut Option<SubmissionIndex>, id: SubmissionIndex) -> Result<()> {
+    if let Some(prev) = prior.replace(id) {
+        gpu.device.poll(PollType::Wait {
+            submission_index: Some(prev),
+            timeout: None,
+        })?;
+    }
+    Ok(())
+}
 
 pub fn run(o: &Options) -> Result<()> {
     let start = Instant::now();
-    let gpu = Gpu::new(&Instance::default(), None, o.native_bc)?;
+    let (gpu, initial) =
+        InitialScene::alongside(o, || Gpu::new(&Instance::default(), None, o.native_bc))?;
     let adapter = gpu.adapter.get_info();
     println!(
         "Offscreen  {} {:?}  {}  BC {}  {}x{}",
@@ -62,7 +75,7 @@ pub fn run(o: &Options) -> Result<()> {
         return gpu.check();
     }
     let mut wall = o.connect.map(|_| Instant::now());
-    let mut play = settle(o.clone(), &gpu, &mut wall, start)?;
+    let mut play = settle(o.clone(), &gpu, &mut wall, start, initial)?;
     if o.benchmark == 0 {
         play.game.disconnect();
     }
@@ -130,8 +143,10 @@ pub fn run(o: &Options) -> Result<()> {
     if o.benchmark != 0 {
         // A two-submission window includes CPU preparation, GPU work and
         // final drain. No mapping or PNG encoding in the timed interval.
+        let mut warm = None;
         for _ in 0..48 {
-            play.draw(&gpu, &target.color, &target.depth, settings.as_mut())?;
+            let id = play.draw(&gpu, &target.color, &target.depth, settings.as_mut())?;
+            window(&gpu, &mut warm, id)?;
         }
         gpu.drain()?;
         let mut times = Vec::with_capacity(o.benchmark);
@@ -151,12 +166,7 @@ pub fn run(o: &Options) -> Result<()> {
             );
             last_delta = elapsed;
             let id = play.draw(&gpu, &target.color, &target.depth, settings.as_mut())?;
-            if let Some(prev) = prior.replace(id) {
-                gpu.device.poll(PollType::Wait {
-                    submission_index: Some(prev),
-                    timeout: None,
-                })?;
-            }
+            window(&gpu, &mut prior, id)?;
             let n = play.ui.draws;
             draws = (draws.0.min(n), draws.1.max(n));
             let triangles = play.world.plan.indices.len() / 3;
@@ -224,10 +234,11 @@ fn settle(
     gpu: &Gpu,
     wall: &mut Option<Instant>,
     mut start: Instant,
+    mut initial: Option<InitialScene>,
 ) -> Result<Play> {
     let mut remaining = Duration::from_secs_f32(o.settle);
     'level: loop {
-        let mut play = Play::new(&o, gpu, Target::FORMAT, o.size)?;
+        let mut play = Play::initial(&o, gpu, Target::FORMAT, o.size, initial.take())?;
         gpu.drain()?;
         println!("ready {:.3} ms", start.elapsed().as_secs_f64() * 1000.);
         if let Some(last) = wall {
