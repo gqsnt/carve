@@ -59,6 +59,9 @@ impl<'a> Output<'a> {
 }
 
 impl Entities {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.text.as_bytes()
+    }
     pub fn parse(mut raw: Vec<u8>) -> Result<Self> {
         ensure!(raw.len() <= 16 * 1024 * 1024, "entity text too long");
         if let Some(end) = raw.iter().position(|&b| b == 0) {

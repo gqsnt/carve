@@ -7,13 +7,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-const USAGE: &str = "carve-server [map.bsp] [options]
+const USAGE: &str = "carve-server [map.bsp|map.cvmap-sim] [options]
   --config FILE        read server.toml (default in working directory if present)
   --no-config          ignore server.toml
   --name NAME          server browser name
   --bind IP:PORT       listen address, default 127.0.0.1:27025
   --max-players N      player slots, 1..32
-  --maps-dir DIR       directory containing BSP files
+  --maps-dir DIR       directory containing BSP or cooked simulation files
   --map NAME           start here instead of the first mapcycle entry
   --mapcycle A,B,C     ordered vote rotation, defaults to matching maps
   --mode NAME          auto, surf, bhop, ksf, sj or sdk (SDK reference body)
@@ -109,10 +109,9 @@ fn main() -> Result<()> {
             arg if !arg.starts_with('-') => {
                 ensure!(map.is_none(), "specify one starting map");
                 let path = Path::new(arg);
-                if path
-                    .extension()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("bsp"))
-                {
+                if path.extension().is_some_and(|s| {
+                    s.eq_ignore_ascii_case("bsp") || s.eq_ignore_ascii_case("cvmap-sim")
+                }) {
                     config.maps_dir = path
                         .parent()
                         .filter(|d| !d.as_os_str().is_empty())

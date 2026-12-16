@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+zstd.workspace = true
 sha2.workspace = true
 libm.workspace = true
 anyhow.workspace = true

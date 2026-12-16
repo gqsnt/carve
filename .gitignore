@@ -20,3 +20,7 @@ flamegraph.*
 
 /client.toml
 /server.toml
+*.cvmap-sim
+*.cin
+*.cgh
+*.blobs/

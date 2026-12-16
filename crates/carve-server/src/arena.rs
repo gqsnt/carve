@@ -1,7 +1,11 @@
 use anyhow::{Context, Result, bail, ensure};
 use carve_bsp::{
     Bsp, ReadStats,
-    collision::{Hull, read_hulls},
+    collision::{
+        Hull,
+        cooked::{self, fingerprint},
+        read_hulls,
+    },
 };
 use carve_net::Identity;
 use carve_sim::{Mode, Physics, TickRate, game::Map};
@@ -23,6 +27,14 @@ impl Arena {
     }
 
     pub fn load(path: &Path, supplement: Option<&Path>, cache: Option<&Path>) -> Result<Arc<Self>> {
+        if path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("cvmap-sim"))
+        {
+            let fallback = path.with_extension("bsp");
+            let raw = fallback.is_file().then_some(fallback.as_path());
+            return Self::load_cooked(path, raw, supplement, cache);
+        }
         let mut file = Bsp::open(path)?;
         if let Some(dir) = cache {
             file.cache_gameplay(dir);
@@ -33,6 +45,63 @@ impl Arena {
             vec![]
         };
         Self::compile(path, file, hulls)
+    }
+
+    pub fn load_cooked(
+        path: &Path,
+        raw: Option<&Path>,
+        supplement: Option<&Path>,
+        cache: Option<&Path>,
+    ) -> Result<Arc<Self>> {
+        let result = (|| -> Result<_> {
+            let (level, manifest) = cooked::open(path)?;
+            let source = manifest.source;
+            if let Some(raw) = raw {
+                let header = Bsp::open(raw)?;
+                ensure!(
+                    source.directory == header.header().directory_id(),
+                    "stale map directory"
+                );
+                if let Some(p) = supplement {
+                    let hulls = read_hulls(header.header(), File::open(p)?)?;
+                    ensure!(
+                        source.supplement == fingerprint(&hulls),
+                        "stale collision supplement"
+                    );
+                }
+            }
+            let extra_hulls = level.collision.stats.prop_hulls;
+            let name = map_name(path)?;
+            let identity = Identity {
+                directory: source.directory,
+                gameplay: source.gameplay,
+                supplement: source.supplement,
+            };
+            let reads = ReadStats {
+                bytes: manifest.stored as u64,
+                gameplay_crc: source.gameplay,
+                ..Default::default()
+            };
+            let map = Map::compile(level)?;
+            Ok(Arc::new(Self {
+                name,
+                map,
+                reads,
+                identity,
+                extra_hulls,
+            }))
+        })();
+        match (result, raw) {
+            (Err(e), Some(p)) if p.extension().is_some_and(|s| s.eq_ignore_ascii_case("bsp")) => {
+                eprintln!(
+                    "{} rejected ({e:#}). Loading {}",
+                    path.display(),
+                    p.display()
+                );
+                Self::load(p, supplement, cache)
+            }
+            (other, _) => other,
+        }
     }
 
     pub fn with_hulls(path: &Path, hulls: Vec<Hull>) -> Result<Arc<Self>> {
@@ -63,31 +132,6 @@ impl Arena {
             extra_hulls,
         }))
     }
-}
-
-fn fingerprint(hulls: &[Hull]) -> u32 {
-    if hulls.is_empty() {
-        return 0;
-    }
-    let mut hash = crc32fast::Hasher::new();
-    for h in hulls {
-        hash.update(&(h.planes.len() as u32).to_le_bytes());
-        for v in h
-            .bounds
-            .min
-            .to_array()
-            .into_iter()
-            .chain(h.bounds.max.to_array())
-        {
-            hash.update(&v.to_le_bytes());
-        }
-        for p in &h.planes {
-            for v in p.normal.to_array().into_iter().chain([p.distance]) {
-                hash.update(&v.to_le_bytes());
-            }
-        }
-    }
-    hash.finalize().max(1)
 }
 
 pub fn map_name(path: &Path) -> Result<String> {

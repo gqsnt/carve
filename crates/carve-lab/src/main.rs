@@ -5,7 +5,18 @@ use std::path::Path;
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let command = args.next().context("usage: carve-lab demo-info <path>")?;
-    if command == "verify-run" {
+    if command == "cook-sim" {
+        return carve_lab::cook::cook(args);
+    }
+    if command == "verify-run" || command == "pair-sim" {
+        let paired =
+            if command == "pair-sim" {
+                Some(args.next().context(
+                    "pair-sim <map.cvmap-sim> <map.bsp> <db.sqlite> <run-id> [props.cvp]",
+                )?)
+            } else {
+                None
+            };
         let path=args.next().context("verify-run <map.bsp> <db.sqlite> <run-id> [props.cvp] or <map.bsp> <file.cin> [props.cvp]")?;
         let source = args.next().context("missing payload source")?;
         let source = Path::new(&source);
@@ -32,7 +43,19 @@ fn main() -> Result<()> {
         };
         ensure!(args.next().is_none(), "unexpected option");
         let map = carve_sim::game::Map::compile(bsp.level_with_props(hulls)?)?;
-        let v = carve_plugins::cin::verify(&map, &bytes)?;
+        let v = if let Some(path) = paired {
+            let (level, info) = carve_bsp::collision::cooked::open(Path::new(&path))?;
+            let cooked = carve_sim::game::Map::compile(level)?;
+            let v = carve_plugins::cin::verify_pair(&map, &cooked, &bytes)?;
+            println!(
+                "paired={} profiles=recorded+portable canonical_sha256={}",
+                v.applied,
+                carve_db::blob::hex(info.sha256)
+            );
+            v
+        } else {
+            carve_plugins::cin::verify(&map, &bytes)?
+        };
         if let Some((run, splits)) = expected {
             ensure!(
                 v.run == run && v.splits == splits,

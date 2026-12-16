@@ -20,13 +20,35 @@ struct Totals {
     stats: MapStats,
 }
 
+fn checkpoint(s: &MapState) -> Result<Vec<u8>> {
+    let mut b = vec![];
+    s.write_checkpoint(&mut b)?;
+    Ok(b)
+}
 fn inspect(path: &Path, t: &mut Totals) -> Result<()> {
     let name = path
         .file_stem()
         .context("missing map name")?
         .to_string_lossy();
     let mut bsp = Bsp::open(path)?;
-    let map = Map::compile(bsp.level()?)?;
+    use carve_bsp::collision::cooked::{Provenance, Source, cook, decode};
+    let level = bsp.level()?;
+    let source = Source {
+        directory: bsp.header().directory_id(),
+        gameplay: bsp.stats().gameplay_crc,
+        supplement: 0,
+    };
+    let bytes = cook(&level, source, Provenance::LocalCache)?;
+    let (decoded, info) = decode(&bytes)?;
+    ensure!(info.source == source, "inconsistent cooked header");
+    let map = Map::compile(level)?;
+    let cooked = Map::compile(decoded)?;
+    ensure!(
+        map.stats == cooked.stats
+            && map.collision.content == cooked.collision.content
+            && map.spawns == cooked.spawns,
+        "cooked identity or entity mismatch"
+    );
     let header = bsp.header();
     let stats = map.stats;
     let geom = map.collision.stats;
@@ -74,9 +96,13 @@ fn inspect(path: &Path, t: &mut Totals) -> Result<()> {
                 up: 0.,
             };
             let a = map.step(&cfg, &mut player, &mut io, cmd);
-            let b = map.step(&cfg, &mut replica, &mut other, cmd);
+            let b = cooked.step(&cfg, &mut replica, &mut other, cmd);
             ensure!(
-                a == b && player == replica && io == other,
+                a == b
+                    && player.words() == replica.words()
+                    && player == replica
+                    && io == other
+                    && checkpoint(&io)? == checkpoint(&other)?,
                 "nondeterministic tick {n}"
             );
             ensure!(

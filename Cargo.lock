@@ -235,6 +235,7 @@ dependencies = [
  "libm",
  "lzma-rust2",
  "sha2",
+ "zstd",
 ]
 
 [[package]]

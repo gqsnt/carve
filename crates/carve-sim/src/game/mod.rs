@@ -146,7 +146,7 @@ pub struct Marker {
     pub number: u16,
 }
 
-#[derive(Default, Clone, Copy, Debug)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MapStats {
     pub entities: usize,
     pub triggers: usize,

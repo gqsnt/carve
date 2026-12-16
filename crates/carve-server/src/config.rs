@@ -30,6 +30,7 @@ pub struct ServerConfig {
     pub plugins: Vec<String>,
     pub database: PathBuf,
     pub props_dir: Option<PathBuf>,
+    pub cooked_dir: Option<PathBuf>,
     pub cache: PathBuf,
     pub cache_enabled: bool,
     pub physics: Rules,
@@ -50,6 +51,7 @@ impl Default for ServerConfig {
                 .into(),
             database: "carve-server.sqlite".into(),
             props_dir: None,
+            cooked_dir: None,
             cache: "carve-cache".into(),
             cache_enabled: true,
             physics: Rules::default(),
@@ -73,6 +75,7 @@ impl ServerConfig {
         ]
         .into_iter()
         .chain(config.props_dir.iter_mut())
+        .chain(config.cooked_dir.iter_mut())
         {
             ensure!(!field.as_os_str().is_empty(), "configuration path is empty");
             *field = dir.join(&*field);
@@ -109,7 +112,7 @@ impl ServerConfig {
     /// scoped to that starting level, never carried over to a different BSP.
     pub fn prepare(mut self, start: Option<&str>, props: Option<PathBuf>) -> Result<Rotation> {
         let features = self.validate()?;
-        let library = Catalog::scan(&self.maps_dir)?;
+        let library = Catalog::scan_server(&self.maps_dir)?;
         let mut cycle = vec![];
         if self.mapcycle.is_empty() {
             let automatic = matches!(self.mode.as_str(), "auto" | "sdk");
@@ -178,7 +181,20 @@ impl Rotation {
         }
         let start = Instant::now();
         let cache = c.cache_enabled.then_some(c.cache.as_path());
-        let arena = Arena::load(&file.path, props.as_deref(), cache)?;
+        let cooked = c
+            .cooked_dir
+            .as_ref()
+            .map(|dir| dir.join(format!("{name}.cvmap-sim")));
+        let arena = if let Some(source) = cooked.filter(|p| p.is_file())
+            && file
+                .path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("bsp"))
+        {
+            Arena::load_cooked(&source, Some(&file.path), props.as_deref(), cache)?
+        } else {
+            Arena::load(&file.path, props.as_deref(), cache)?
+        };
         let elapsed = start.elapsed();
         let physics = c.physics.resolve(name)?;
         let setup = Setup {

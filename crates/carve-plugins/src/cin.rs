@@ -319,6 +319,18 @@ impl<'a> Reader<'a> {
 }
 
 pub fn verify(map: &Map, bytes: &[u8]) -> Result<Verification> {
+    replay(map, None, bytes)
+}
+pub fn verify_pair(map: &Map, cooked: &Map, bytes: &[u8]) -> Result<Verification> {
+    ensure!(
+        map.stats == cooked.stats
+            && map.collision.content == cooked.collision.content
+            && map.spawns == cooked.spawns,
+        "cooked map identity or gameplay mismatch"
+    );
+    replay(map, Some(cooked), bytes)
+}
+fn replay(map: &Map, paired: Option<&Map>, bytes: &[u8]) -> Result<Verification> {
     let raw = carve_db::blob::unpack_inputs(bytes)?;
     let mut reader = Reader(&raw);
     let r = &mut reader;
@@ -343,7 +355,8 @@ pub fn verify(map: &Map, bytes: &[u8]) -> Result<Verification> {
     let course_sha256 = r.array()?;
     let rules = r.array()?;
     let len = r.u32()? as usize;
-    let course_rules = CourseRules::decode(map, r.bytes(len)?).context("invalid course")?;
+    let encoded = r.bytes(len)?;
+    let course_rules = CourseRules::decode(map, encoded).context("invalid course")?;
     ensure!(
         course_rules.digest() == course_sha256,
         "wrong course digest"
@@ -428,6 +441,13 @@ pub fn verify(map: &Map, bytes: &[u8]) -> Result<Verification> {
     );
     let (mut p, mut io) = r.anchor(map, true)?;
     ensure!(p.style == style, "style mismatch");
+    let mut pair = if let Some(other) = paired {
+        let rules = CourseRules::decode(other, encoded).context("invalid cooked course")?;
+        ensure!(rules.digest() == course_sha256, "wrong cooked digest");
+        Some((other, rules, p, io.clone(), p, io.clone(), p, io.clone()))
+    } else {
+        None
+    };
     let mut verifier = timer::Verifier::new(&course, &manifest, run, &p)?;
     let mut last = [0; 6];
     let mut checkpoints = 1;
@@ -448,6 +468,28 @@ pub fn verify(map: &Map, bytes: &[u8]) -> Result<Verification> {
             !result.died && !result.overflow,
             "invalid movement on command {tick}"
         );
+        if let Some((other, rules, q, state, a, ax, b, bx)) = &mut pair {
+            let second = other.step_course(&physics, Some(rules), q, state, input);
+            ensure!(
+                result == second
+                    && q.words() == p.words()
+                    && *state == io
+                    && digest(q, state)? == digest(&p, &io)?,
+                "cooked divergence at {tick}"
+            );
+            // Frozen pilots can depend on SDK arithmetic. Exercise the same
+            // complete command stream independently with the shipping preset.
+            let preset = mode.physics();
+            let raw = map.step_course(&preset, Some(&course), a, ax, input);
+            let cooked = other.step_course(&preset, Some(rules), b, bx, input);
+            ensure!(
+                raw == cooked
+                    && a.words() == b.words()
+                    && ax == bx
+                    && digest(a, ax)? == digest(b, bx)?,
+                "portable pair diverged at {tick}"
+            );
+        }
         let movement = Movement {
             before,
             input,

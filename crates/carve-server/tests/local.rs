@@ -474,3 +474,28 @@ fn latency_injected_worker_never_blocks_32_active_slots() -> Result<()> {
     server.flush_records()?;
     Ok(())
 }
+
+#[test]
+#[ignore = "requires MAPS and one CARVE_COOKED path without a supplement"]
+fn standalone_and_fallback_cooked_arena() -> Result<()> {
+    use carve_server::Arena;
+    use std::{env, path::PathBuf};
+    let file = PathBuf::from(env::var("CARVE_COOKED")?);
+    let source = PathBuf::from(env::var("MAPS")?)
+        .join(file.file_name().context("missing filename")?)
+        .with_extension("bsp");
+    let direct = Arena::open(&file, None)?;
+    let raw = Arena::open(&source, None)?;
+    assert_eq!(direct.identity, raw.identity);
+    assert_eq!(direct.reads.bytes, std::fs::metadata(&file)?.len());
+    assert!(!direct.reads.read_assets());
+    let recovered = Arena::load_cooked(
+        std::path::Path::new("Cargo.toml"),
+        Some(&source),
+        None,
+        None,
+    )?;
+    assert_eq!(recovered.identity, raw.identity);
+    assert_eq!(recovered.reads.bytes, raw.reads.bytes);
+    Ok(())
+}

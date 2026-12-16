@@ -4,16 +4,16 @@ use super::{Bounds, Item};
 /// both children on a miss. Each brush or displacement tile occurs once.
 #[derive(Default)]
 pub(super) struct Tree {
-    nodes: Vec<Node>,
-    items: Vec<Item>,
+    pub(super) nodes: Vec<Node>,
+    pub(super) items: Vec<Item>,
 }
 
-struct Node {
-    bounds: Bounds,
-    contents: u32,
-    escape: u32,
-    first: u32,
-    count: u32,
+pub(super) struct Node {
+    pub(super) bounds: Bounds,
+    pub(super) contents: u32,
+    pub(super) escape: u32,
+    pub(super) first: u32,
+    pub(super) count: u32,
 }
 
 impl Tree {

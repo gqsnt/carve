@@ -20,6 +20,12 @@ impl Catalog {
     /// Read directory entries only. Retain the actual file spelling for
     /// case-sensitive filesystems and don't follow symlinks out of the library.
     pub fn scan(dir: &Path) -> Result<Self> {
+        Self::read(dir, false)
+    }
+    pub fn scan_server(dir: &Path) -> Result<Self> {
+        Self::read(dir, true)
+    }
+    fn read(dir: &Path, sim: bool) -> Result<Self> {
         let mut files = vec![];
         for entry in dir
             .read_dir()
@@ -27,10 +33,9 @@ impl Catalog {
         {
             let entry = entry?;
             let path = entry.path();
-            if path
-                .extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("bsp"))
-                && entry.file_type()?.is_file()
+            if path.extension().is_some_and(|s| {
+                s.eq_ignore_ascii_case("bsp") || (sim && s.eq_ignore_ascii_case("cvmap-sim"))
+            }) && entry.file_type()?.is_file()
                 && let Ok(name) = map_name(&path)
                 && valid_stem(&name)
             {
@@ -42,7 +47,15 @@ impl Catalog {
                 });
             }
         }
-        files.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        let raw = |f: &MapFile| {
+            f.path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("bsp"))
+        };
+        files.sort_unstable_by(|a, b| a.name.cmp(&b.name).then_with(|| raw(a).cmp(&raw(b))));
+        if sim {
+            files.dedup_by(|a, b| a.name == b.name && raw(a) != raw(b));
+        }
         Ok(Self { files })
     }
 
@@ -55,7 +68,9 @@ impl Catalog {
     pub fn get(&self, request: &str) -> Result<&MapFile> {
         let key = request
             .rsplit_once('.')
-            .filter(|(_, ext)| ext.eq_ignore_ascii_case("bsp"))
+            .filter(|(_, ext)| {
+                ext.eq_ignore_ascii_case("bsp") || ext.eq_ignore_ascii_case("cvmap-sim")
+            })
             .map_or(request, |(stem, _)| stem);
         ensure!(valid_stem(key), "expected a map name");
         if let Ok(i) = self.files.binary_search_by(|m| m.name.as_str().cmp(key)) {
