@@ -15,7 +15,7 @@ import transfer
 import visual
 import loopback
 import probes
-from evidence import BASE, LEDGER, ROWS, Receipt, Invalid, clean, fetch, need, packed
+from evidence import CASES, LEDGER, ROWS, Receipt, Invalid, clean, fetch, need, packed
 
 RUNNERS = {
     "hygiene": (hygiene.check, ["client"], "LOCAL"),
@@ -40,9 +40,65 @@ RUNNERS = {
 }
 
 
+def measurements(reports):
+    """Report the paired arms, reserves and plateaus from the ledger itself."""
+    out = ["", "## T1 absolute measurements", "",
+           "Units follow the metric names. The reserve is twice the measured noise. "
+           "Interleaved arms exercise different conditions on this revision. "
+           "Only the sealed delta column compares revisions. Loopback measures local function only.",
+           "", "| Case | Metric | Median A | Median B | Reserve | Headroom | Stretch |",
+           "|---|---|---:|---:|---:|---:|---|"]
+    for name, row in reports.items():
+        if row["tier"] != "T1" or row["absolute_verdict"] == "INVALID":
+            continue
+        for key, v in row["metrics"].items():
+            if isinstance(v, dict) and "median_a" in v:
+                values = " | ".join("—" if v[k] is None else f"{v[k]:,.3f}"
+                                    for k in ("median_a", "median_b", "reserve", "headroom"))
+                out.append(f"| {name} | `{key}` | {values} | {v.get('stretch', '—')} |")
+    for name in ("render", "transfer", "load", "durability"):
+        row = reports.get(name)
+        if not row or row["absolute_verdict"] == "INVALID":
+            continue
+        v = row["metrics"]
+        if name == "render":
+            out += ["", "| Hz | Frames | Worst p99.9 ms | Misses | Streak | Headroom ms | Verdict |",
+                    "|---:|---:|---:|---:|---:|---:|---|"]
+            for rate in ("360", "540"):
+                s = v[rate]
+                out.append(f"| {rate} | {s['frames']:,} | {s['max_p999_ns']/1e6:.6f} | "
+                           f"{s['misses']} | {s['streak']} | {s['headroom_ns']/1e6:.6f} | {s['verdict']} |")
+        elif name == "transfer":
+            out += ["", f"Destination presentations {v['presentations']:,}/{v['sessions']:,}. "
+                    f"Worst p99 {v['worst_p99_us']/1000:.3f} ms."]
+        elif name == "load":
+            out += ["", f"Local UDP inputs {v['inputs']:,}, drops {v['drops']:,}, "
+                    f"durable finishes {v['durable']:,}. Late slots by arm {v['late_slots']}."]
+        else:
+            d = v["outage"]
+            out += ["", f"Submitted runs verified after reopen · SQLite {v['sqlite_durable']:,}, "
+                    f"PostgreSQL {v['pg_durable']:,}. Worst PostgreSQL lock upper p99 "
+                    f"{v['pg_max']['hold_ns']/1e6:.6f} ms. Outage {d['pg_down_ns']/1e9:.3f} s, "
+                    f"{d['durable']:,}/{d['admitted']:,} durable, recovery {d['recovery_ns']/1e9:.3f} s."]
+    out += ["", "## T2 post-warmup samples", "",
+            "| Cell | Simulated hours | Resource | Low B | Peak B | Final B | Slope B/h | 2× noise B/h |",
+            "|---|---:|---|---:|---:|---:|---:|---:|"]
+    for name in ("plateau", "churn"):
+        row = reports.get(name)
+        if not row or row["absolute_verdict"] == "INVALID":
+            continue
+        v = row["metrics"]
+        for key in ("pss", "allocator", "vram"):
+            s = v[key]
+            out.append(f"| {name} | {v['hours']:.4f} | {key} | {s['low']:,} | {s['peak']:,} | "
+                       f"{s['final']:,} | {s['bytes_per_hour']:+,.1f} | {2*s['noise']:,.1f} |")
+    return out
+
+
 def summary():
     head = clean()
     reports = {}
+    attempts = []
     for line in LEDGER.read_text().splitlines():
         row = json.loads(line)
         if row["sha"] == head:
@@ -50,8 +106,9 @@ def summary():
             need(packed(raw["receipt"]) == packed({k: v for k, v in row.items() if k != "raw_trace_sha256"}),
                  "ledger mismatch")
             reports[row["id"]] = row
-    from evidence import CASES
+            attempts.append(row)
     out = [f"# Local evidence for `{head}`", "",
+           "The first table uses the last receipt per case. Every attempt at this revision appears below.", "",
            "| Row | Domain | Receipts |", "|---|---|---|"]
     for i, label in ROWS.items():
         cells = []
@@ -68,12 +125,15 @@ def summary():
         out.append(f"| {i} | {label} | {' · '.join(cells)} |")
     out += ["", "## Absolute gates and sealed deltas", "",
             "| Case | Mode | Absolute | Delta | Reason |", "|---|---|---|---|---|"]
-    for rc in reports.values():
-        out.append(f"| {rc['id']} | {rc['mode']} | {rc['absolute_verdict']} | "
-                   f"{rc['delta_vs_sealed']} | {str(rc['reason']).splitlines()[:1] or ''} |")
+    for rc in attempts:
+        reason = str(rc["reason"]).partition("\n")[0].replace("|", "∣")
+        out.append(f"| [{rc['id']}](raw/{rc['raw_trace_sha256']}) | {rc['mode']} | "
+                   f"{rc['absolute_verdict']} | {rc['delta_vs_sealed']} | {reason} |")
+    out.extend(measurements(reports))
     content = "\n".join(out) + "\n"
-    (BASE / "summary.md").write_text(content)
+    (LEDGER.parent / "summary.md").write_text(content)
     print(content)
+    return all(reports.get(k, {}).get("absolute_verdict") == "PASS" for k in CASES)
 
 
 def main():
@@ -83,7 +143,7 @@ def main():
     passed = True
     for name in opt.cases:
         if name == "summary":
-            summary()
+            passed &= summary()
             continue
         action, profiles, mode = RUNNERS[name]
         passed &= Receipt(name, profiles, mode).run(action)
