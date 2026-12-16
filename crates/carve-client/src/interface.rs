@@ -84,7 +84,7 @@ pub struct TextPane {
     cycle: Option<completion::Cycle>,
     draft: Text,
     pub scroll: usize,
-    pub log: VecDeque<Text>,
+    pub log: VecDeque<crate::chat::Line>,
     history: VecDeque<Text>,
     browsing: Option<usize>,
 }
@@ -221,7 +221,7 @@ pub struct Interface {
     pub text: TextPane,
     pub menu: usize,
     pub pointer_error: bool,
-    notice_time: [Duration; 4],
+    pub chat: crate::chat::Chat,
     pub split_time: Duration,
     last_notice: Option<u32>,
     last_split: u64,
@@ -242,7 +242,7 @@ impl Default for Interface {
             text: TextPane::default(),
             menu: 0,
             pointer_error: false,
-            notice_time: [Duration::ZERO; 4],
+            chat: Default::default(),
             split_time: Duration::ZERO,
             last_notice: None,
             last_split: 0,
@@ -250,7 +250,7 @@ impl Default for Interface {
     }
 }
 
-fn push(queue: &mut VecDeque<Text>, line: Text, limit: usize) {
+fn push<T>(queue: &mut VecDeque<T>, line: T, limit: usize) {
     if queue.len() >= limit {
         queue.pop_front();
     }
@@ -283,36 +283,54 @@ impl Interface {
         }
     }
     pub fn message(&mut self, line: &str) {
+        self.tagged(line, Default::default())
+    }
+    pub fn tagged(&mut self, line: &str, span: carve_net::chat::Span) {
         if !line.is_empty()
             && let Ok(v) = Text::from(line)
         {
             if self.text.scroll > 0 {
                 self.text.scroll = (self.text.scroll + 1).min(63);
             }
-            push(&mut self.text.log, v, 64);
-            self.notice_time.rotate_right(1);
-            self.notice_time[0] = Duration::from_secs(5);
+            push(
+                &mut self.text.log,
+                crate::chat::Line {
+                    text: v,
+                    span,
+                    life: Duration::from_secs(5),
+                },
+                64,
+            );
         }
     }
-    pub fn recent(&self) -> impl Iterator<Item = &str> {
+    pub fn visible_lines(&self) -> impl Iterator<Item = &crate::chat::Line> {
         self.text
             .log
             .iter()
             .rev()
-            .zip(self.notice_time)
-            .take_while(|(_, t)| !t.is_zero())
-            .map(|(line, _)| line.as_str())
+            .filter(|line| self.chat.shows(line))
+    }
+    pub fn recent(&self) -> impl Iterator<Item = &crate::chat::Line> {
+        self.visible_lines()
+            .take_while(|line| !line.life.is_zero())
+            .take(4)
     }
 
     pub fn update(&mut self, game: &Game, delta: Duration) {
-        for t in &mut self.notice_time {
-            *t = t.saturating_sub(delta);
+        for line in self
+            .text
+            .log
+            .iter_mut()
+            .rev()
+            .take_while(|line| !line.life.is_zero())
+        {
+            line.life = line.life.saturating_sub(delta);
         }
         self.split_time = self.split_time.saturating_sub(delta);
         let view = &game.view;
         while let Some(line) = game.notice_after(self.last_notice) {
             self.last_notice = Some(line.id);
-            self.message(&line.text);
+            self.tagged(&line.text, game.span(line.id));
         }
         if view.hud.split_ns != self.last_split {
             self.last_split = view.hud.split_ns;
@@ -402,7 +420,11 @@ impl Interface {
                 let chat = self.panel == Panel::Chat;
                 let mut line = Text::new();
                 if chat && !command.starts_with(['!', '/']) {
-                    let _ = line.try_push_str("say ");
+                    let Some(prefix) = self.chat.active().send.prefix() else {
+                        self.message("Use /pm name message for a private message");
+                        return Intent::None;
+                    };
+                    let _ = line.try_push_str(prefix);
                 }
                 if line.try_push_str(command).is_err() {
                     self.message("Message too long");

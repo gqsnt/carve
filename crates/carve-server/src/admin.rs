@@ -65,7 +65,7 @@ impl Server {
         self.admin.owners = owners.to_vec();
         Ok(())
     }
-    fn grants(&mut self, actor: AccountId, local: bool, t: i64) -> Grants {
+    pub(super) fn grants(&mut self, actor: AccountId, local: bool, t: i64) -> Grants {
         if local {
             return Grants::OWNER;
         }
@@ -197,6 +197,7 @@ impl Server {
                 (
                     Action::Report {
                         target,
+                        chat_context: self.session(id).context("reporter")?.report_context(target),
                         evidence: evidence.into(),
                     },
                     args,

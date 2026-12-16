@@ -26,6 +26,8 @@ pub struct Play {
     pub size: [u32; 2],
     pub fov: f32,
     pub eye: Option<[f32; 5]>,
+    presence: crate::presence::Publisher,
+    address: Option<std::net::SocketAddr>,
     frames: u32,
     clock: Duration,
 }
@@ -345,6 +347,8 @@ impl PreparedScene {
         }
 
         let mut ui = Interface::default();
+        ui.chat.cfg = o.profile.data.chat.clone();
+        ui.chat.sync(&mut game)?;
         ui.mode_hud = o.profile.data.hud.mode(game.mode());
         ui.hud = o.hud;
         ui.crosshair = o.crosshair;
@@ -360,12 +364,25 @@ impl PreparedScene {
             size,
             fov: o.fov,
             eye: o.camera,
+            presence: Default::default(),
+            address: o.connect,
             frames: 0,
             clock: Duration::ZERO,
         })
     }
 }
 impl Play {
+    /// Subscribe a local adapter. Closing this stream clears presence.
+    pub fn rich_presence(&mut self) -> std::sync::mpsc::Receiver<crate::presence::RichPresence> {
+        let rx = self.presence.subscribe();
+        self.presence.update(&self.game, self.address);
+        rx
+    }
+    pub fn transfer_presence(&mut self, old: &mut Self) {
+        self.presence = std::mem::take(&mut old.presence);
+        self.presence.update(&self.game, self.address);
+    }
+
     pub fn new(o: &Options, gpu: &Gpu, format: TextureFormat, size: [u32; 2]) -> Result<Self> {
         Self::load_while(o, gpu, format, size, || true)
     }
@@ -398,7 +415,9 @@ impl Play {
         if self.ui.zones {
             self.game.request_zones()?;
         }
+        self.ui.chat.sync(&mut self.game)?;
         self.ui.update(&self.game, delta);
+        self.presence.update(&self.game, self.address);
         Ok(n)
     }
     pub fn frame(

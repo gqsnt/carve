@@ -2,6 +2,7 @@
 mod admin;
 mod arena;
 mod catalog;
+pub mod chat;
 mod config;
 pub use config::{Rotation, ServerConfig};
 mod dedicated;
@@ -34,6 +35,7 @@ pub struct TickStats {
 pub type TickBatch = [Option<TickInput>; PLAYERS];
 
 pub struct Session {
+    chat: chat::Seat,
     pub session: carve_net::SessionId,
     pub party: [carve_net::SessionId; 4],
     focus: Option<SpectateTarget>,
@@ -62,6 +64,8 @@ impl Session {
 /// Standalone and Hub worlds own independent map, rule, slot, plugin
 /// and clock state. No runner physics or entity state is global.
 pub struct MapWorld {
+    pub channels: carve_net::chat::Channels,
+    chat_policy: chat::Policy,
     pub world_epoch: u32,
     hub_requests: Option<std::collections::VecDeque<hub::Request>>,
     pub arena: Arc<Arena>,
@@ -104,6 +108,8 @@ impl MapWorld {
         host.start_writer()?;
         Ok(Self {
             world_epoch: 1,
+            channels: Default::default(),
+            chat_policy: Default::default(),
             hub_requests: None,
             arena,
             host,
@@ -184,7 +190,11 @@ impl MapWorld {
         if let Some(note) = self.host.take_announcement() {
             for s in self.slots.iter_mut().flatten() {
                 if Some(s.runner.id) != note.except {
-                    s.runner.notice(format_args!("{}", note.text));
+                    let channel = match note.topic {
+                        carve_plugins::Topic::Records => carve_net::chat::RECORDS,
+                        carve_plugins::Topic::Events => carve_net::chat::EVENTS,
+                    };
+                    s.channel_notice(channel, &note.text);
                 }
             }
         }
@@ -214,17 +224,14 @@ impl MapWorld {
         editor: bool,
     ) -> Result<usize> {
         self.check_admission(account, None)?;
+        let key = carve_net::chat::name_key(name)?;
         ensure!(
             !self.slots.iter().flatten().any(|s| s.runner.id == account),
             "account already connected"
         );
         ensure!(self.online() < self.capacity, "server full");
         ensure!(
-            !self
-                .slots
-                .iter()
-                .flatten()
-                .any(|s| s.runner.name.eq_ignore_ascii_case(name)),
+            !self.slots.iter().flatten().any(|s| s.chat.key == key),
             "name already in use"
         );
         let id = self
@@ -241,6 +248,7 @@ impl MapWorld {
         self.by_session.insert(session, id);
         self.slots[id] = Some(Box::new(Session {
             runner,
+            chat: chat::Seat::new(key, u8::from(account.0 > 0), self.chat_policy),
             session,
             party: Default::default(),
             focus: None,
@@ -284,15 +292,10 @@ impl MapWorld {
             "invalid command"
         );
         let line = text.strip_prefix("say ");
-        if let Some(words) = line
-            && !words.starts_with(['!', '/'])
+        if self.chat_command(id, text)? {
+            return Ok(());
+        }
         {
-            self.can_chat(id)?;
-            let name =
-                carve_net::Name::from(&self.session(id).context("not connected")?.runner.name)
-                    .map_err(|_| anyhow::anyhow!("invalid player name"))?;
-            self.broadcast(format_args!("{name}  ›  {words}"));
-        } else {
             if self.hub_command(id, line.unwrap_or(text))?
                 || self.watch_command(id, line.unwrap_or(text))?
                 || self.admin_command(id, line.unwrap_or(text))?
@@ -470,6 +473,7 @@ impl MapWorld {
             hud: r.readout(),
             widgets: r.widget_values(),
             ghosts,
+            span: notice.map_or_else(Default::default, |n| s.span(n.id)),
             notice,
         };
         if s.target().is_some() {

@@ -20,6 +20,7 @@ use std::{
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
+    pub chat: crate::chat::Policy,
     pub hub: crate::hub::Config,
     pub name: String,
     pub bind: SocketAddr,
@@ -46,6 +47,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             name: "Carve".into(),
+            chat: Default::default(),
             hub: Default::default(),
             bind: (Ipv4Addr::LOCALHOST, 27025).into(),
             max_players: PLAYERS,
@@ -130,6 +132,7 @@ impl ServerConfig {
 
     fn validate(&mut self) -> Result<Features> {
         self.auth.validate()?;
+        self.chat.validate()?;
         ensure!(
             self.postgres_env.is_some() == self.blob_dir.is_some(),
             "configure postgres_env and blob_dir together"
@@ -303,6 +306,7 @@ impl Rotation {
         println!("storage {}", db.backend());
         let mut server = Server::configured(arena, physics, db, setup)?;
         server.auth = c.auth.clone();
+        server.set_chat_policy(c.chat)?;
         server.set_anticheat(c.plugins.iter().any(|s| s == "anticheat"));
         server.set_owners(&c.owners)?;
         server.admin.enabled = c.plugins.iter().any(|s| s == "admin");

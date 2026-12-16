@@ -159,6 +159,30 @@ fn durable_ties_ghosts_zones_and_rollback() -> Result<()> {
             .is_err()
     );
     assert!(sql.execute("DELETE FROM carve.runs", &[]).is_err());
+    let chat = "1\t1\t12\tAnna\tGood run!\n";
+    a.moderate(Decision {
+        actor: bob,
+        reason: "chat review".into(),
+        action: Action::Report {
+            target: anna,
+            chat_context: chat.into(),
+            evidence: admin::EvidenceSlice {
+                prefix: 0,
+                visible: 1,
+                stream: &[0],
+            }
+            .to_vec()
+            .into(),
+        },
+    })?;
+    wait(&mut *a, |_| {
+        Ok(sql
+            .query_opt(
+                "SELECT chat_context FROM carve.reports WHERE reporter=$1 AND account_id=$2",
+                &[&bob.0, &anna.0],
+            )?
+            .is_some_and(|r| r.try_get::<_, &str>(0).ok() == Some(chat)))
+    })?;
     let row=sql.query_one("SELECT count(*),count(cin_sha256),count(*) FILTER(WHERE status='invalidated') FROM carve.runs WHERE map=$1",&[&map.0])?;
     assert_eq!(
         (

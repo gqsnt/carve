@@ -317,6 +317,7 @@ impl Plugin for PersonalBests {
                         write!(course, "Bonus {}", run.board.track)?;
                     }
                     s.announce(
+                        crate::Topic::Records,
                         Some(r.id),
                         format_args!(
                             "{status}  •  {}  {}  •  {course} / {}  •  {} jump{}",

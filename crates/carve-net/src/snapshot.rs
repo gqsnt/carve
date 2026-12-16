@@ -25,6 +25,7 @@ pub struct View {
     pub focus: Option<SessionId>,
     pub world_epoch: u32,
     pub notice: Option<Line>,
+    pub span: chat::Span,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -260,6 +261,7 @@ fn write_state(
     }
     if let Some(line) = notice {
         b.line(line)?;
+        v.span.write(b, &line.text)?;
     }
     if v.world_epoch != 0 {
         b.u32(v.world_epoch)?;
@@ -300,7 +302,7 @@ fn read_state(
     map: &Map,
     bytes: &[u8],
     history: &History,
-    prior: Option<Line>,
+    prior: Option<(Line, chat::Span)>,
 ) -> Option<Authoritative> {
     let mut r = Reader(bytes);
     let tick = r.u32()?;
@@ -321,12 +323,14 @@ fn read_state(
     let queued = r.u8()?;
     let view_epoch = if flags & 1 != 0 { r.u32()? } else { 0 };
     let line_ack = if flags & 2 != 0 { r.u32()? } else { 0 };
-    let notice = if flags & 4 != 0 {
-        Some(r.line()?)
+    let (notice, span) = if flags & 4 != 0 {
+        let line = r.line()?;
+        (Some(line), chat::Span::read(&mut r, &line.text)?)
     } else if let Some(id) = base.notice_id {
-        Some(prior.filter(|n| n.id == id)?)
+        let (line, span) = prior.filter(|n| n.0.id == id)?;
+        (Some(line), span)
     } else {
-        None
+        (None, chat::Span::default())
     };
     let world_epoch = if flags & 128 != 0 { r.u32()? } else { 0 };
     let player = unplayer(r.lanes(base.player)?)?;
@@ -415,6 +419,7 @@ fn read_state(
             playback,
             focus,
             notice,
+            span,
         },
         io,
     })
@@ -561,7 +566,7 @@ pub struct Receiver {
     history: History,
     parts: Box<[Parts]>,
     last: Option<u32>,
-    notice: Option<Line>,
+    notice: Option<(Line, chat::Span)>,
 }
 
 impl Receiver {
@@ -594,7 +599,7 @@ impl Receiver {
         let value = read_state(map, state, &self.history, self.notice)?;
         self.history.save(Base::new(&value.view));
         self.last = Some(value.view.tick);
-        self.notice = value.view.notice;
+        self.notice = value.view.notice.map(|n| (n, value.view.span));
         Some(value)
     }
 }

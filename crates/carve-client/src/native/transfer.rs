@@ -156,6 +156,7 @@ impl Session {
                         .as_secs_f64()
                         * 1000.
                 );
+                next.transfer_presence(old);
                 self.screen = Screen::Game(next);
                 self.tried = None;
                 self.lobby.open(Page::Home);

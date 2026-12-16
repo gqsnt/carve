@@ -44,6 +44,7 @@ pub struct Remote {
 
 #[derive(Default)]
 struct Sync {
+    channels: chat::Channels,
     hub: Option<Box<world::HubSummary>>,
     resume: Option<auth::Resume>,
     transition: Option<WorldTransition>,
@@ -84,6 +85,12 @@ impl Sync {
                                 .context("invalid Hub summary")
                         })
                         .transpose()?;
+                }
+                Key::ChatMap => {
+                    self.channels = chat::Channels::decode(
+                        u.value.as_deref().context("missing chat channel names")?,
+                    )
+                    .context("invalid chat channel names")?
                 }
                 Key::Manifest => {
                     let m = u
@@ -388,6 +395,15 @@ impl Remote {
         bail!("timed out connecting to {address}")
     }
     /// Local audio event namespace. Never display or serialize this handle.
+    pub fn channels(&self) -> &chat::Channels {
+        &self.sync.channels
+    }
+    pub fn subscribe(&mut self, mask: u64) -> Result<()> {
+        self.sync
+            .lane
+            .publish(Key::Subscribe, Some(chat::subscription(mask)))?;
+        Ok(())
+    }
     pub fn hub(&self) -> Option<&world::HubSummary> {
         self.sync.hub.as_deref()
     }

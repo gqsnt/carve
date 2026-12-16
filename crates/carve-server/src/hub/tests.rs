@@ -594,3 +594,70 @@ fn persisted_rotation_and_preload_commit_are_live() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn signed_chat_across_worlds_with_untrusted_subscriptions() -> Result<()> {
+    use carve_net::chat::{PARTY, WORLD, bit};
+    let f = Fixture::new()?;
+    let mut h = f.hub()?;
+    add(
+        &mut h,
+        1,
+        Lifecycle::Rally {
+            until: Instant::now() + seconds(60),
+        },
+    )?;
+    h.worlds[1].game.server.lease_channel("training")?;
+    let mut sender = connect(&mut h, 1, "Chris", None)?;
+    let mut mate = connect(&mut h, 0, "Sam", None)?;
+    let mut outsider = connect(&mut h, 0, "Alex", None)?;
+    let peer = mate.resume().unwrap().session_id().unwrap();
+    let author = sender.resume().unwrap().session_id().unwrap();
+    outsider.subscribe(u64::MAX)?;
+    pump(&mut h, &mut outsider, 12, None)?;
+    pump(
+        &mut h,
+        &mut sender,
+        14,
+        Some(&format!("!party invite #{peer}")),
+    )?;
+    assert_eq!(sender.channels().resolve("training"), Some(16));
+    pump(&mut h, &mut mate, 12, Some("say !party accept"))?;
+    assert_eq!(mate.hub().unwrap().party.len(), 2);
+    let saw = |h: &Hub, slot: usize, text: &str| {
+        h.worlds[0]
+            .game
+            .server
+            .session(slot)
+            .unwrap()
+            .runner
+            .notices()
+            .any(|n| n.text.contains(text))
+    };
+    pump(&mut h, &mut sender, 10, Some("say world only"))?;
+    assert!(!saw(&h, 0, "world only") && !saw(&h, 1, "world only"));
+    pump(&mut h, &mut sender, 10, Some("say /p confidential"))?;
+    assert!(saw(&h, 0, "confidential") && !saw(&h, 1, "confidential"));
+    pump(&mut h, &mut mate, 14, None)?;
+    let view = mate.view();
+    assert_eq!(view.span.author, author);
+    assert_eq!(view.span.channel, PARTY);
+    assert_eq!(
+        view.span.parts(&view.notice.context("party line")?.text),
+        Some(("Chris", "confidential"))
+    );
+    mate.subscribe(bit(WORLD))?;
+    pump(&mut h, &mut mate, 12, None)?;
+    assert_eq!(
+        h.worlds[0].game.server.session(0).unwrap().subscriptions(),
+        1 | bit(WORLD)
+    );
+    pump(&mut h, &mut sender, 8, Some("/hub broadcast"))?;
+    assert!(!saw(&h, 0, "broadcast") && saw(&h, 1, "broadcast"));
+    pump(&mut h, &mut mate, 8, Some("!party leave"))?;
+    mate.subscribe(u64::MAX)?;
+    pump(&mut h, &mut mate, 10, None)?;
+    pump(&mut h, &mut sender, 8, Some("/p old group"))?;
+    assert!(!saw(&h, 0, "old group") && !saw(&h, 1, "old group"));
+    Ok(())
+}

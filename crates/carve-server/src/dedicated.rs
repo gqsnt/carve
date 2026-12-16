@@ -59,6 +59,7 @@ struct Invite {
 
 struct Peer {
     travel: Option<hub::Travel>,
+    plugin_channels: usize,
     holder: Option<carve_sim::Hash>,
     refresh: Instant,
     last_active: Instant,
@@ -95,7 +96,7 @@ struct Retired {
 }
 
 type AdmissionFilter<'a> =
-    dyn FnMut(carve_db::AccountId, Option<carve_net::SessionId>, bool) -> Result<()> + 'a;
+    dyn FnMut(carve_db::AccountId, Option<carve_net::SessionId>, bool, &str) -> Result<()> + 'a;
 pub struct Dedicated {
     pub server: Server,
     signer: Option<auth::ServerKey>,
@@ -419,6 +420,7 @@ impl Dedicated {
         let addr = invite.addr;
         let hello = invite.hello;
         self.traffic.admissions += 1;
+        let mut level = 0;
         let mut holder = None;
         let result = (|| -> Result<Option<usize>> {
             ensure!(
@@ -438,6 +440,7 @@ impl Dedicated {
                 invite.security.challenge(),
                 auth::now(),
             )?;
+            level = claim.as_ref().map_or(0, |c| c.assurance.min(1));
             let (id, provider) = match &claim {
                 Some(c) => (carve_db::AccountId(c.account_id), c.provider.as_str()),
                 None => (
@@ -498,6 +501,7 @@ impl Dedicated {
                 id,
                 prior,
                 prior.is_some_and(|s| self.server.lookup(s).is_some()),
+                &hello.name,
             )?;
             if let Some(session) = prior {
                 watch::reserve(session);
@@ -529,9 +533,11 @@ impl Dedicated {
             Ok(None) => self.pending.push(invite),
             Ok(Some(id)) => {
                 self.server.session_mut(id)?.address = Some(invite.addr.ip());
+                self.server.session_mut(id)?.chat.level = level;
                 self.routes.insert((addr, token), id);
                 self.peers[id] = Some(Box::new(Peer {
                     travel: None,
+                    plugin_channels: 0,
                     holder,
                     refresh: now,
                     last_active: now,
@@ -663,7 +669,7 @@ impl Dedicated {
         Some(())
     }
     fn handle(&mut self, addr: SocketAddr, bytes: &[u8], now: Instant) -> Option<()> {
-        self.handle_check(addr, bytes, now, &mut |_, _, _| Ok(()))
+        self.handle_check(addr, bytes, now, &mut |_, _, _, _| Ok(()))
     }
     fn handle_check(
         &mut self,
@@ -728,6 +734,14 @@ impl Dedicated {
                     );
                 }
                 if let Some(update) = reply.update {
+                    if update.key == Key::Subscribe {
+                        self.server
+                            .session_mut(id)?
+                            .subscribe(carve_net::chat::read_subscription(
+                                update.value.as_deref()?,
+                            )?);
+                        return Some(());
+                    }
                     if update.key == Key::Prepared {
                         let ready = carve_net::world::Prepared::decode(update.value.as_deref()?)?;
                         if peer.offer.is_some_and(|t| {
@@ -922,6 +936,18 @@ impl Dedicated {
             }
             peer.widgets = epoch;
         }
+        let n = self.server.channels.plugin_count();
+        if peer.plugin_channels != n {
+            if peer
+                .state
+                .publish(Key::ChatMap, self.server.channels.encode())
+                .is_err()
+            {
+                self.traffic.send_errors += 1;
+                return;
+            }
+            peer.plugin_channels = n;
+        }
         v.course_generation = peer.state.generation(Key::Course);
         if !peer.state.settled() {
             let invite = &mut peer.invite;
@@ -949,6 +975,7 @@ impl Dedicated {
         }
         if v.notice.as_ref().map(|n| n.id) != peer.seen_notice {
             v.notice = s.notice_after(peer.seen_notice);
+            v.span = v.notice.map_or_else(Default::default, |n| s.span(n.id));
         }
         let live = target.and_then(|t| {
             if t.feed.get().is_none() {

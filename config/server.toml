@@ -54,3 +54,10 @@ revoked = []
 # sha256 = "<SHA-256 of exactly the downloaded bytes>"
 # url = "https://your-host.example/surf_example.bsp"
 # rights = "<distribution grant>"
+
+# Slow mode sets the minimum interval even when burst tokens are available.
+[chat]
+burst = 5
+refill_ms = 1000
+slow_ms = 0
+link_level = 1

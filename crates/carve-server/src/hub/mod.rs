@@ -27,11 +27,22 @@ pub(crate) struct Request {
     action: Action,
 }
 enum Action {
+    Chat(chat::Intent),
     Travel(Navigate),
     Rally(Text),
     Party(party::Action),
 }
 impl MapWorld {
+    pub(crate) fn route_chat(&mut self, slot: usize, intent: chat::Intent) -> Result<()> {
+        let from = self.session(slot).context("session")?.session;
+        let requests = self.hub_requests.as_mut().context("missing Hub")?;
+        ensure!(requests.len() < self.capacity * 2, "Hub queue busy");
+        requests.push_back(Request {
+            from,
+            action: Action::Chat(intent),
+        });
+        Ok(())
+    }
     pub(crate) fn hub_command(&mut self, slot: usize, text: &str) -> Result<bool> {
         if self.hub_requests.is_none() {
             return Ok(false);
@@ -356,6 +367,36 @@ impl Hub {
         println!("Requested  changelevel {name}");
         Ok(())
     }
+    fn send_chat(&mut self, from: SessionId, intent: chat::Intent, now: Instant) -> Result<()> {
+        let (i, p) = self.locate(from).context("sender left")?;
+        let target = intent
+            .target()
+            .map(|name| {
+                self.worlds
+                    .iter()
+                    .find_map(|w| w.game.server.find_chat(name))
+                    .context("player unavailable")
+            })
+            .transpose()?;
+        let source = &mut self.worlds[i].game.server;
+        let sender = source.session_mut(p).context("sender")?;
+        sender.party = Default::default();
+        for (dst, id) in sender
+            .party
+            .iter_mut()
+            .zip(self.parties.members(from).iter().filter(|v| **v != from))
+        {
+            *dst = *id;
+        }
+        if let Some(msg) = source.authorize(p, intent, target, now)? {
+            for w in &mut self.worlds {
+                if w.population() > 0 {
+                    w.game.server.deliver(&msg)
+                }
+            }
+        }
+        Ok(())
+    }
     fn drain_commands(&mut self, now: Instant) {
         for w in &mut self.worlds {
             if let Some(queue) = w.game.server.hub_requests.as_mut() {
@@ -368,6 +409,7 @@ impl Hub {
             }
             let result = match action {
                 Action::Travel(nav) => self.navigate(from, nav, now),
+                Action::Chat(intent) => self.send_chat(from, intent, now),
                 Action::Rally(map) => self.enqueue(from, &map, now),
                 Action::Party(command) => self.party(from, command, now),
             };

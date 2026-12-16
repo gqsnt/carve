@@ -57,7 +57,7 @@ impl Sqlite {
                 tx.execute_batch(include_str!("migrations/001.sql"))?;
             } else {
                 ensure!(
-                    id == 0x43525645 && (1..=6).contains(&version),
+                    id == 0x43525645 && (1..=7).contains(&version),
                     "unsupported database identity or version"
                 );
             }
@@ -106,6 +106,9 @@ impl Sqlite {
                     }
                 }
                 tx.execute_batch("CREATE TRIGGER immutable_profile BEFORE UPDATE OF sim_version ON runs BEGIN SELECT RAISE(ABORT,'immutable simulation version'); END;")?;
+            }
+            if version < 7 {
+                tx.execute_batch(include_str!("migrations/007.sql"))?;
             }
             tx.commit()?;
         }
@@ -1234,7 +1237,7 @@ mod tests {
         assert_eq!(
             db.db
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, u8>(0))?,
-            6
+            7
         );
         let b = board(MapId(1));
         assert_eq!(

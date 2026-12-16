@@ -104,3 +104,27 @@ address = "127.0.0.1:27025"
 [[favorites]]
 name = "Carve • Bhop"
 address = "127.0.0.1:27026"
+
+# Press Y to switch tabs or change their channel checkboxes.
+# 'send' chooses the destination of unprefixed messages. Direct requires /pm.
+[chat]
+active = 0
+
+[[chat.tabs]]
+title = "All"
+send = "world"
+all = true
+
+[[chat.tabs]]
+title = "Party"
+send = "party"
+channels = { party = true, events = true }
+
+[[chat.tabs]]
+title = "Direct"
+send = "direct"
+channels = { direct = true }
+
+[[chat.tabs]]
+title = "Records"
+channels = { records = true, events = true }

@@ -240,7 +240,11 @@ impl Plugin for Vote {
             _ => bail!("unknown vote command"),
         }
         r.notice(format_args!("{}", note.text));
-        s.announce(Some(r.id), format_args!("{}", note.text));
+        s.announce(
+            crate::Topic::Events,
+            Some(r.id),
+            format_args!("{}", note.text),
+        );
         Ok(())
     }
 }

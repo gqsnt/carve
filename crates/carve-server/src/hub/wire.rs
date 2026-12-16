@@ -64,13 +64,24 @@ impl Hub {
         let mut from = None;
         let mut check = |account: carve_db::AccountId,
                          prior: Option<SessionId>,
-                         existing: bool|
+                         existing: bool,
+                         name: &str|
          -> Result<()> {
+            let key = carve_net::chat::name_key(name)?;
             let mut total = usize::from(info.players);
             ensure!(kind.role().is_some(), "world is still preparing");
             for w in left.iter_mut().chain(right.iter_mut()) {
                 total += w.population();
                 w.game.server.check_admission(account, Some(addr.ip()))?;
+                ensure!(
+                    !w.game
+                        .server
+                        .slots
+                        .iter()
+                        .flatten()
+                        .any(|s| Some(s.session) != prior && s.chat.key == key),
+                    "name in use in another world"
+                );
                 if let Some(s) = prior
                     && let Some(slot) = w.game.server.lookup(s)
                 {
@@ -122,6 +133,11 @@ impl Hub {
                     .chain(right.iter_mut())
                     .find(|w| w.epoch() == origin)
                 {
+                    if let Some(prev) = source.game.server.session_mut(old_slot)
+                        && let Some(next) = target.game.server.session_mut(slot)
+                    {
+                        next.chat.follow(&mut prev.chat);
+                    }
                     source.game.leave(old_slot);
                 }
                 if let Some(watch) = travel.watch

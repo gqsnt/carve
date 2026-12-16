@@ -192,6 +192,7 @@ pub struct ClientConfig {
     pub auth_ticket: Option<PathBuf>,
     pub fastdl: crate::fastdl::FastDl,
     pub video: Video,
+    pub chat: crate::chat::Settings,
     pub audio: crate::volume::Volume,
     pub hud: HudSettings,
     pub mouse: Mouse,
@@ -219,6 +220,7 @@ impl Default for ClientConfig {
             auth_ticket: None,
             fastdl: Default::default(),
             video: Video::default(),
+            chat: Default::default(),
             audio: Default::default(),
             hud: HudSettings::default(),
             mouse: Mouse::default(),
@@ -243,13 +245,8 @@ impl ClientConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            !self.name.is_empty()
-                && self.name.trim() == self.name
-                && self.name.len() <= 48
-                && !self.name.chars().any(char::is_control),
-            "invalid player name"
-        );
+        carve_net::chat::name_key(&self.name)?;
+        self.chat.validate()?;
         ensure!(
             [self.hud.surf.scale, self.hud.bhop.scale]
                 .into_iter()

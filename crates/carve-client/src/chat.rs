@@ -1,0 +1,292 @@
+//! Local tabs contain channel names. The union is subscribed on the server,
+//! the selected tab is filtered locally. Leases may differ between worlds.
+use anyhow::{Result, ensure};
+use carve_net::{
+    Text,
+    chat::{self, Channels, Span, bit},
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, time::Duration};
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SendTo {
+    #[default]
+    World,
+    Hub,
+    Party,
+    Direct,
+    Staff,
+}
+impl SendTo {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::World => "World",
+            Self::Hub => "Hub",
+            Self::Party => "Party",
+            Self::Direct => "Direct",
+            Self::Staff => "Staff",
+        }
+    }
+    pub fn prefix(self) -> Option<&'static str> {
+        match self {
+            Self::World => Some("say "),
+            Self::Hub => Some("/hub "),
+            Self::Party => Some("/p "),
+            Self::Direct => None,
+            Self::Staff => Some("/staff "),
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tab {
+    pub title: String,
+    #[serde(default)]
+    pub send: SendTo,
+    #[serde(default)]
+    pub all: bool,
+    #[serde(default)]
+    pub channels: BTreeMap<String, bool>,
+}
+impl Tab {
+    pub fn shows(&self, name: &str) -> bool {
+        name == "system" || self.channels.get(name).copied().unwrap_or(self.all)
+    }
+    fn mask(&self, catalog: &Channels) -> u64 {
+        catalog
+            .all()
+            .filter(|(_, name)| self.shows(name))
+            .fold(1, |m, (id, _)| m | bit(id))
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    pub active: usize,
+    pub tabs: Vec<Tab>,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        let tab = |title: &str, send: SendTo, all: bool, channels: &[&str]| Tab {
+            title: title.into(),
+            send,
+            all,
+            channels: channels.iter().map(|&s| (s.into(), true)).collect(),
+        };
+        Self {
+            active: 0,
+            tabs: vec![
+                tab("All", SendTo::World, true, &[]),
+                tab("Party", SendTo::Party, false, &["party", "events"]),
+                tab("Direct", SendTo::Direct, false, &["direct"]),
+                tab("Records", SendTo::World, false, &["records", "events"]),
+            ],
+        }
+    }
+}
+impl Settings {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.tabs.len() <= 6 && self.active < self.tabs.len(),
+            "choose 1–6 chat tabs and a valid active tab"
+        );
+        for (i, t) in self.tabs.iter().enumerate() {
+            ensure!(
+                t.title.chars().count() <= 16
+                    && chat::clean(&t.title)
+                    && t.title == t.title.trim()
+                    && !self.tabs[..i]
+                        .iter()
+                        .any(|a| a.title.eq_ignore_ascii_case(&t.title)),
+                "invalid or duplicate chat tab title"
+            );
+            ensure!(
+                t.channels.len() <= 128
+                    && t.channels.keys().all(|s| chat::valid_channel(s))
+                    && t.channels.get("system") != Some(&false),
+                "use named channels and keep system enabled"
+            );
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone)]
+pub struct Line {
+    pub span: Span,
+    pub text: Text,
+    pub life: Duration,
+}
+impl Line {
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+}
+impl std::fmt::Display for Line {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+pub struct Chat {
+    pub cfg: Settings,
+    pub channels: Channels,
+    pub page: usize,
+    selected: u64,
+    subscribed: Option<u64>,
+}
+impl Default for Chat {
+    fn default() -> Self {
+        Self {
+            cfg: Default::default(),
+            channels: Default::default(),
+            page: 0,
+            selected: u64::MAX,
+            subscribed: None,
+        }
+    }
+}
+impl Chat {
+    pub fn active(&self) -> &Tab {
+        &self.cfg.tabs[self.cfg.active]
+    }
+    pub fn shows(&self, line: &Line) -> bool {
+        self.selected & bit(line.span.channel) != 0
+    }
+    pub fn sync(&mut self, game: &mut crate::game::Game) -> Result<()> {
+        // The channel map is append-only during a connection.
+        if self.subscribed.is_some()
+            && self.channels.plugin_count() == game.channels().plugin_count()
+        {
+            return Ok(());
+        }
+        self.channels.clone_from(game.channels());
+        self.refresh(game)
+    }
+    pub fn refresh(&mut self, game: &mut crate::game::Game) -> Result<()> {
+        self.selected = self.active().mask(&self.channels);
+        let all = self
+            .cfg
+            .tabs
+            .iter()
+            .fold(1, |m, t| m | t.mask(&self.channels));
+        if self.subscribed != Some(all) {
+            self.subscribed = None;
+            game.subscribe(all)?;
+            self.subscribed = Some(all);
+        }
+        Ok(())
+    }
+    pub fn pages(&self) -> usize {
+        (chat::CORE.len() + self.channels.plugin_count()).div_ceil(8)
+    }
+    pub fn click(&mut self, size: [f32; 2], p: [f32; 2]) -> bool {
+        let g = Geometry::new(size);
+        for i in 0..self.cfg.tabs.len() {
+            if hit(g.tab(i, self.cfg.tabs.len()), p) {
+                self.cfg.active = i;
+                return true;
+            }
+        }
+        if self.pages() > 1 && hit(g.more(), p) {
+            self.page = (self.page + 1) % self.pages();
+            return false;
+        }
+        for (i, (id, name)) in self.channels.all().skip(self.page * 8).take(8).enumerate() {
+            if id != chat::SYSTEM && hit(g.check(i), p) {
+                let t = &mut self.cfg.tabs[self.cfg.active];
+                let toggled = !t.shows(name);
+                if toggled == t.all {
+                    t.channels.remove(name);
+                } else {
+                    t.channels.insert(name.into(), toggled);
+                }
+                return true;
+            }
+        }
+        false
+    }
+}
+fn hit([x, y, w, h]: [f32; 4], p: [f32; 2]) -> bool {
+    (x..x + w).contains(&p[0]) && (y..y + h).contains(&p[1])
+}
+/// Shared by the HUD and hit-testing. The full panel is anchored while
+/// typing. The studio controls the collapsed feed used while running.
+pub struct Geometry {
+    pub rect: [f32; 4],
+}
+impl Geometry {
+    pub fn new([w, h]: [f32; 2]) -> Self {
+        let width = (w - 44.).min(562.);
+        let height = (h - 108.).clamp(184., 272.);
+        let y = (h - height - 117.).max(8.);
+        Self {
+            rect: [22., y, width, height],
+        }
+    }
+    pub fn tab(&self, i: usize, count: usize) -> [f32; 4] {
+        let [x, y, w, _] = self.rect;
+        let width = (w - 20.) / count as f32;
+        [x + 10. + i as f32 * width, y + 8., width - 2., 30.]
+    }
+    pub fn check(&self, i: usize) -> [f32; 4] {
+        let [x, y, w, _] = self.rect;
+        let col = (w - 64.) / 4.;
+        [
+            x + 14. + (i % 4) as f32 * col,
+            y + 44. + 22. * (i / 4) as f32,
+            col - 3.,
+            22.,
+        ]
+    }
+    pub fn more(&self) -> [f32; 4] {
+        let [x, y, w, _] = self.rect;
+        [x + w - 47., y + 44., 36., 44.]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Profile;
+    #[test]
+    fn names_rebind_tab_filters_and_survive_profile_save() -> Result<()> {
+        let mut c = Chat::default();
+        c.channels.lease("practice")?;
+        c.channels.lease("group")?;
+        let size = [1280., 720.];
+        let g = Geometry::new(size);
+        let point = |[x, y, _, _]: [f32; 4]| [x + 2., y + 2.];
+        assert!(c.click(size, point(g.tab(1, 4))));
+        assert!(!c.click(size, point(g.check(0))));
+        assert_eq!(c.active().send, SendTo::Party);
+        assert!(c.click(size, point(g.check(1))));
+        assert!(!c.click(size, point(g.more())));
+        assert!(c.click(size, point(g.check(1))));
+        assert_eq!(
+            c.active().mask(&c.channels),
+            1 | bit(1) | bit(3) | bit(7) | bit(17)
+        );
+        let mut map = Channels::default();
+        map.lease("group")?;
+        assert_eq!(
+            c.active().mask(&map),
+            1 | bit(1) | bit(3) | bit(7) | bit(16)
+        );
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../scratch/chat-{}.toml", std::process::id()));
+        std::fs::write(&path, "# preferences\nname='Ben'\n")?;
+        let mut profile = Profile::load(Some(path.clone()), true)?;
+        profile.update(|cfg| {
+            cfg.chat = c.cfg.clone();
+            Ok(())
+        })?;
+        let new = Profile::load(Some(path.clone()), true)?;
+        assert_eq!(new.data.chat, c.cfg);
+        assert!(std::fs::read_to_string(&path)?.starts_with("# preferences"));
+        std::fs::remove_file(path)?;
+        c.cfg.tabs[0].channels.insert("system".into(), false);
+        assert!(c.cfg.validate().is_err());
+        Ok(())
+    }
+}

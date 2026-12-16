@@ -650,12 +650,32 @@ fn signed_roles_invalidation_zone_and_thirty_second_report() -> Result<()> {
         });
         assert_eq!(s.tick(&batch).errors, 0);
     }
+    s.command(runner, "say hello there")?;
+    s.command(runner, "/pm admin private")?;
+    s.command(runner, "/pm other seen")?;
     s.command(other, "!report runner inspect movement")?;
     s.command(moderator, "!mute runner 10m spam")?;
     wait(&mut s, &mut |s| {
-        Ok(s.command(runner, "say disallowed").is_err())
+        Ok(s.command(runner, "say disallowed")
+            .is_err_and(|e| e.to_string() == "chat muted"))
     })?;
+    for text in ["/pm other muted", "/hub muted", "say /world muted"] {
+        assert_eq!(
+            s.command(runner, text).unwrap_err().to_string(),
+            "chat muted"
+        );
+    }
     s.command(runner, "!pr")?;
+    let context: String = sql.query_row(
+        "SELECT chat_context FROM reports WHERE reporter=7 AND account_id=5",
+        [],
+        |row| row.get(0),
+    )?;
+    assert!(
+        context.contains("\trunner\thello there\n") && context.contains("\trunner\tseen\n"),
+        "{context:?}"
+    );
+    assert!(!context.contains("private"));
     let digest = sql.query_row(
         "SELECT cin_sha256 FROM reports WHERE reporter=7 AND account_id=5",
         [],

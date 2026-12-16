@@ -151,6 +151,33 @@ impl Game {
         }
     }
 
+    pub fn channels(&self) -> &carve_net::chat::Channels {
+        match &self.link {
+            Link::Local(l) => &l.server.channels,
+            Link::Remote(r) => r.channels(),
+        }
+    }
+    pub fn subscribe(&mut self, mask: u64) -> Result<()> {
+        match &mut self.link {
+            Link::Local(l) => {
+                if let Some(s) = l.server.session_mut(l.id()) {
+                    s.subscribe(mask)
+                }
+                Ok(())
+            }
+            Link::Remote(r) => r.subscribe(mask),
+        }
+    }
+    pub fn span(&self, id: u32) -> carve_net::chat::Span {
+        match &self.link {
+            Link::Local(l) => l
+                .server
+                .session(l.id())
+                .map(|s| s.span(id))
+                .unwrap_or_default(),
+            Link::Remote(_) => self.view.span,
+        }
+    }
     pub fn notice_after(&self, seen: Option<u32>) -> Option<carve_net::Line> {
         match &self.link {
             Link::Local(l) => l.server.session(l.id())?.notice_after(seen),

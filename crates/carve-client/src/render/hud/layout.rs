@@ -33,6 +33,7 @@ macro_rules! label {
 mod scoreboard;
 mod worlds;
 pub use worlds::world_item;
+mod chat;
 mod scrub;
 mod studio;
 pub use scrub::Scrub;
@@ -550,7 +551,17 @@ impl Canvas<'_> {
         } else {
             94.
         };
-        for (index, mut s) in ui.recent().enumerate() {
+        for (index, line) in ui.recent().enumerate() {
+            if line.span.channel != carve_net::chat::SYSTEM {
+                let x = 22.;
+                if bottom - 40. < top {
+                    break;
+                }
+                let h = self.chat_line(ui, line, [x, bottom, limit + 36., top], true);
+                bottom -= h + 5.;
+                continue;
+            }
+            let mut s = line.as_str();
             let mut lines = [""; 5];
             let mut count = 0;
             let mut width = 0_f32;
@@ -705,10 +716,8 @@ impl Canvas<'_> {
                         self.scrub(t)
                     } else {
                         self.group(ui, boxes, 3, |c| {
-                            if ui.studio.active && ui.recent().next().is_none() {
-                                let y = c.size[1] - 165.;
-                                c.plate([22., y, 260., 40.]);
-                                c.text(Body, "Chat and notifications", 40., y + 20., SUB);
+                            if ui.studio.active {
+                                c.chat_panel(ui);
                             } else {
                                 c.message(ui)
                             }
@@ -729,7 +738,8 @@ impl Canvas<'_> {
         }
         match ui.panel {
             Panel::Menu => self.menu(ui, g),
-            Panel::Console | Panel::Chat => self.console(ui),
+            Panel::Console => self.console(ui),
+            Panel::Chat => self.chat_panel(ui),
             Panel::Play => {
                 if let Some(menu) = g.menu() {
                     self.plugin_menu(menu, g);
@@ -881,10 +891,12 @@ impl Canvas<'_> {
                 }
             }
         }
-        let prompt = if full { ">" } else { "SAY" };
-        let cy = y + height - 27.;
+        self.text_entry(ui, [x, y + height - 27., width], ">");
+    }
+
+    fn text_entry(&mut self, ui: &Interface, [x, cy, width]: [f32; 3], prompt: &str) {
         self.text(Body, prompt, x + 18., cy, MINT);
-        let tx = x + if full { 42. } else { 65. };
+        let tx = x + 32. + self.width(Body, prompt);
         let (mut text, suffix, selected) = ui.text.spans();
         let mut limit = x + width - tx - 28.;
         if let Some((index, total)) = ui.matches() {

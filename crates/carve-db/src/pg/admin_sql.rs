@@ -45,10 +45,14 @@ pub(super) fn apply(store: &mut Store, d: Decision) -> Result<()> {
             }
             tx.execute("INSERT INTO mutes VALUES($1,$2,$3) ON CONFLICT(account_id) DO UPDATE SET expires=excluded.expires,reason=excluded.reason",&[&target.0,until,&d.reason])?;
         }
-        Action::Report { target, .. } => {
+        Action::Report {
+            target,
+            chat_context,
+            ..
+        } => {
             tx.execute(
-                "INSERT INTO reports(reporter,account_id,reason,cin_sha256) VALUES($1,$2,$3,$4)",
-                &[&d.actor.0, &target.0, &d.reason, &evidence],
+                "INSERT INTO reports(reporter,account_id,reason,cin_sha256,chat_context) VALUES($1,$2,$3,$4,$5)",
+                &[&d.actor.0, &target.0, &d.reason, &evidence,chat_context],
             )?;
         }
         Action::Flag { tick, kind, .. } => {

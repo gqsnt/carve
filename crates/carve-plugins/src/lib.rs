@@ -9,7 +9,7 @@ mod modes;
 pub use extensions::{Monitor, SignalCounts, observe};
 mod practice;
 mod setup;
-pub use setup::{Announcement, Features, Setup};
+pub use setup::{Announcement, Features, Setup, Topic};
 mod records;
 mod replays;
 mod timer;
@@ -278,7 +278,7 @@ pub struct GhostBot {
 }
 
 pub const NOTICE_BYTES: usize = 192;
-const NOTICE_HISTORY: usize = 32;
+pub const NOTICE_HISTORY: usize = 32;
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Notice {
@@ -372,6 +372,11 @@ impl Runner {
 
     /// Oldest unseen line still in the ring. Several runners can finish
     /// or chat in the same tick. The last line stays available for views.
+    pub fn notices(&self) -> impl DoubleEndedIterator<Item = &Notice> {
+        self.previous_notices
+            .iter()
+            .chain(std::iter::once(&self.notice).filter(|n| !n.text.is_empty()))
+    }
     pub fn notice_after(&self, seen: Option<u32>) -> Option<&Notice> {
         let prior = &self.previous_notices;
         if self.notice.text.is_empty() || seen == Some(self.notice.serial) {

@@ -34,7 +34,7 @@ pub(super) struct Parties {
     leaders: HashMap<SessionId, SessionId>,
 }
 impl Parties {
-    fn members(&self, id: SessionId) -> &[SessionId] {
+    pub(super) fn members(&self, id: SessionId) -> &[SessionId] {
         self.leaders
             .get(&id)
             .and_then(|leader| self.groups.get(leader))

@@ -2,6 +2,7 @@
 //! No representation depends on endianness, padding or the Rust ABI.
 pub mod auth;
 mod browser;
+pub mod chat;
 pub mod reliable;
 pub use browser::{Browser, Reply, query, query_while};
 pub use carve_ext_abi::{Definitions, Values};

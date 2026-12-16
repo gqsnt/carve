@@ -60,7 +60,14 @@ impl Setup {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Topic {
+    Records,
+    Events,
+}
+
 pub struct Announcement {
+    pub topic: Topic,
     pub except: Option<PlayerId>,
     pub text: ArrayString<NOTICE_BYTES>,
 }
@@ -74,10 +81,16 @@ impl Services<'_> {
         &self.shared.name
     }
 
-    pub fn announce(&mut self, except: Option<PlayerId>, message: fmt::Arguments<'_>) {
+    pub fn announce(
+        &mut self,
+        topic: Topic,
+        except: Option<PlayerId>,
+        message: fmt::Arguments<'_>,
+    ) {
         let mut note = Notice::default();
         let _ = note.write_fmt(message);
         self.shared.announcement = Some(Announcement {
+            topic,
             except,
             text: note.text,
         });

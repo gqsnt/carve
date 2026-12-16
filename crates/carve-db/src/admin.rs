@@ -230,6 +230,7 @@ pub enum Action {
     },
     Report {
         target: AccountId,
+        chat_context: String,
         evidence: Evidence,
     },
     Flag {
@@ -252,6 +253,12 @@ impl Decision {
             matches!(self.action, Action::Flag { .. }) || valid_text(&self.reason, 512),
             "provide a valid reason"
         );
+        if let Action::Report { chat_context, .. } = &self.action {
+            ensure!(
+                chat_context.len() <= 8192 && !chat_context.contains('\0'),
+                "invalid report chat"
+            );
+        }
         match &self.action {
             Action::Tier { tier, .. } => tier.validate()?,
             Action::Edit { zones, .. } => validate_zones(zones)?,

@@ -399,8 +399,8 @@ impl Session {
             && self.focused
             && down
             && button == MouseButton::Left
-            && ui.panel == Panel::Play
-            && (ui.hud || game.controls.scores)
+            && matches!(ui.panel, Panel::Play | Panel::Chat)
+            && (ui.panel == Panel::Chat || ui.hud || game.controls.scores)
             && let Some(p) = self.cursor_pos
         {
             let size = play.hud.logical;
@@ -409,6 +409,23 @@ impl Session {
                 p.x as f32 * size[0] / s.width.max(1) as f32,
                 p.y as f32 * size[1] / s.height.max(1) as f32,
             ];
+            if ui.panel == Panel::Chat {
+                if ui.chat.click(size, point) {
+                    ui.text.scroll = 0;
+                    let profile = &mut self.lobby.options.profile;
+                    if let Err(e) = profile.update(|c| {
+                        c.chat = ui.chat.cfg.clone();
+                        Ok(())
+                    }) {
+                        ui.chat.cfg = profile.data.chat.clone();
+                        ui.message(&e.to_string());
+                    }
+                    if let Err(e) = ui.chat.refresh(game) {
+                        ui.message(&e.to_string())
+                    }
+                }
+                return Intent::None;
+            }
             if game.controls.scores {
                 if !ui.show_scores
                     && let Some(nav) = game
@@ -463,7 +480,7 @@ impl Session {
                     p.ui.event(&mut p.game, e);
                 }
             }
-            Screen::Game(p) if p.ui.panel == Panel::Console && y != 0. => {
+            Screen::Game(p) if matches!(p.ui.panel, Panel::Console | Panel::Chat) && y != 0. => {
                 p.ui.text.scroll_lines(if y > 0. { 1 } else { -1 });
             }
             _ => (),

@@ -75,7 +75,7 @@ impl Store {
             let version = tx
                 .query_one("SELECT schema_version FROM meta", &[])?
                 .try_get::<_, i32>(0)?;
-            ensure!(matches!(version, 5 | 6), "unsupported PostgreSQL schema");
+            ensure!(matches!(version, 5..=7), "unsupported PostgreSQL schema");
             if version == 5 {
                 tx.batch_execute(include_str!("v6.sql"))?;
                 // Exclusive DDL lock and transactional trigger restoration.
@@ -97,6 +97,9 @@ impl Store {
                     }
                 }
                 tx.batch_execute("ALTER TABLE runs ENABLE TRIGGER invalidation_only")?;
+            }
+            if version < 7 {
+                tx.batch_execute(include_str!("v7.sql"))?;
             }
             tx.commit()?;
         }
