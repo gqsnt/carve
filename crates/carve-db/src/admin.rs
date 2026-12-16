@@ -165,7 +165,7 @@ impl Access {
 /// record or leasing an evidence buffer.
 #[derive(Clone, Copy)]
 pub struct Fragmented<'a> {
-    pub blocks: &'a std::collections::VecDeque<Vec<u8>>,
+    pub blocks: &'a [Vec<u8>],
     pub tail: &'a [u8],
     pub skip: usize,
 }

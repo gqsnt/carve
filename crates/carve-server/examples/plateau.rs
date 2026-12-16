@@ -49,7 +49,7 @@ fn main() -> Result<()> {
     let arg = std::env::args().nth(1).context("plateau, churn or short")?;
     let (ticks, cycles, pace) = match arg.as_str() {
         "plateau" => (1800 * HZ, 16, false),
-        "churn" => (5 * HZ, 16, true),
+        "churn" => (30 * HZ, 21, true),
         "short" => (12 * HZ, 4, false),
         _ => anyhow::bail!("unknown cell"),
     };
@@ -91,6 +91,8 @@ fn main() -> Result<()> {
     let mut batch = [None; N];
     for cycle in 0..=cycles {
         let start = Instant::now();
+        // Keep full counters through warmup. At 8 joins/s the 1024-slot
+        // queue and leased flag buffers take longer to cycle than CIN.
         for t in 0..ticks {
             if pace {
                 std::thread::sleep(

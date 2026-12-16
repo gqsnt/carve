@@ -95,6 +95,67 @@ const ANCHOR_SPACE: usize = MapState::MAX_CHECKPOINT + 1 + 25 * 4 + 32 + 31;
 // The attempt and the evidence window overlap in one copy of the input.
 const RECENT_LIMIT: usize = MAX_RECENT * ANCHOR_SPACE + INTERVAL as usize * 31;
 const _: () = assert!(RECENT_LIMIT + 12 < carve_db::MAX_REPLAY);
+/// Reserve for a reset on every tick, but recycle slots within the
+/// actual high-water mark. Cycling a mostly-empty VecDeque through all
+/// 3,842 positions would fault in new pages for up to two hours.
+struct Anchors {
+    slots: Vec<(u64, u64)>,
+    head: usize,
+    count: usize,
+}
+impl Anchors {
+    fn new() -> Self {
+        Self {
+            slots: Vec::with_capacity(MAX_RECENT),
+            head: 0,
+            count: 0,
+        }
+    }
+    fn clear(&mut self) {
+        self.head = 0;
+        self.count = 0;
+    }
+    fn front(&self) -> Option<&(u64, u64)> {
+        if self.count == 0 {
+            None
+        } else {
+            self.slots.get(self.head)
+        }
+    }
+    fn advance(&mut self, now: u64, window: u64) {
+        while self.count > 1 {
+            let next = if self.head + 1 == self.slots.len() {
+                0
+            } else {
+                self.head + 1
+            };
+            if now - self.slots[next].0 < window - 1 {
+                break;
+            }
+            self.head = next;
+            self.count -= 1;
+        }
+    }
+    fn push(&mut self, point: (u64, u64)) {
+        if self.count == self.slots.len() {
+            if self.head != 0 {
+                self.slots.rotate_left(self.head);
+                self.head = 0;
+            }
+            // Reserve is fixed up front. Subsequent expansions of the
+            // occupied span are geometric, with no reallocations.
+            let n = (self.count * 2).clamp(16, MAX_RECENT);
+            self.slots.resize(n, (0, 0));
+        }
+        let mut i = self.head + self.count;
+        if i >= self.slots.len() {
+            i -= self.slots.len();
+        }
+        self.slots[i] = point;
+        self.count += 1;
+    }
+}
+
 pub(crate) struct Stream {
     pages: pages::Pages,
     history: carve_db::incident::History,
@@ -102,7 +163,7 @@ pub(crate) struct Stream {
     bytes: Vec<u8>,
     anchor: Vec<u8>,
     last: [u32; 6],
-    recent: VecDeque<(u64, u64)>,
+    recent: Anchors,
     window: u64,
     tick: u64,
     segment: u64,
@@ -110,16 +171,21 @@ pub(crate) struct Stream {
     truncated: bool,
     continuation: bool,
 }
+impl Drop for Stream {
+    fn drop(&mut self) {
+        pages::release(&mut self.bytes)
+    }
+}
 impl Stream {
     pub fn new(cfg: Physics) -> Self {
         Self {
             history: Default::default(),
             cfg,
             pages: pages::Pages::new(LIMIT + RECENT_LIMIT, ANCHOR_SPACE),
-            bytes: Vec::with_capacity(pages::PAGE),
+            bytes: pages::initial(),
             anchor: Vec::with_capacity(ANCHOR_SPACE),
             last: [0; 6],
-            recent: VecDeque::with_capacity(MAX_RECENT),
+            recent: Anchors::new(),
             window: (30_000_000_000 / cfg.rate.interval().as_nanos()) as u64,
             tick: 0,
             segment: 0,
@@ -203,16 +269,9 @@ impl Stream {
             "input page supply exhausted"
         );
         self.tick += 1;
-        while self
-            .recent
-            .get(1)
-            .is_some_and(|(tick, _)| self.tick - *tick >= self.window - 1)
-        {
-            self.recent.pop_front();
-        }
+        self.recent.advance(self.tick, self.window);
         if anchor {
-            self.recent
-                .push_back((self.tick, self.pages.end(&self.bytes)));
+            self.recent.push((self.tick, self.pages.end(&self.bytes)));
             self.bytes
                 .push(ANCHOR | u8::from(self.count == 0 && !self.continuation));
             self.bytes.extend_from_slice(&self.anchor);

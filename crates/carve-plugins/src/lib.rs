@@ -631,6 +631,7 @@ impl Host {
         supplement: u32,
         setup: Setup,
     ) -> Result<Self> {
+        pages::warmup();
         let id = db.map(name, directory)?;
         db.mount(map.revision(directory, supplement))?;
         let features = setup.features;

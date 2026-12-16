@@ -200,7 +200,7 @@ fn durable_ties_ghosts_zones_and_rollback() -> Result<()> {
                         prefix: 0,
                         visible: 1,
                         stream: admin::Fragmented {
-                            blocks: &Default::default(),
+                            blocks: &[],
                             tail: &[0],
                             skip: 0,
                         },

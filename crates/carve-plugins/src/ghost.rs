@@ -215,6 +215,11 @@ pub struct Recorder {
     failed: bool,
 }
 
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        super::pages::release(&mut self.data)
+    }
+}
 impl Recorder {
     pub fn new(rate: TickRate) -> Self {
         Self::with_budget(rate, RECORD_BYTES)
@@ -225,7 +230,7 @@ impl Recorder {
         let mut r = Self {
             pages: super::pages::Pages::new(limit, 1024),
             limit,
-            data: Vec::with_capacity(super::pages::PAGE),
+            data: super::pages::initial(),
             count: 0,
             state: Predictor::default(),
             pack: Pack::new(rate),
@@ -250,7 +255,7 @@ impl Recorder {
         self.data.clear();
         self.count = 0;
         if self.data.capacity() > super::pages::PAGE {
-            self.data = Vec::with_capacity(super::pages::PAGE);
+            self.data = super::pages::initial();
         }
     }
     pub fn reset(&mut self, rate: TickRate) {
@@ -366,7 +371,7 @@ impl Recorder {
     /// Gather a multi-page recording once at the cold finish boundary.
     pub(super) fn take(&mut self) -> Option<Vec<u8>> {
         self.seal()?;
-        let next = Vec::with_capacity(super::pages::PAGE);
+        let next = super::pages::initial();
         Some(std::mem::replace(&mut self.data, next))
     }
 
