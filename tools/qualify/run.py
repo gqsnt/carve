@@ -7,6 +7,7 @@ sys.dont_write_bytecode = True
 
 import closures
 import exact
+import hygiene
 import durability
 import memory
 import seek
@@ -17,6 +18,7 @@ import probes
 from evidence import BASE, LEDGER, ROWS, Receipt, Invalid, clean, fetch, need, packed
 
 RUNNERS = {
+    "hygiene": (hygiene.check, ["client"], "LOCAL"),
     "exact": (exact.exact, closures.PROFILES, "LOCAL"),
     "storage": (exact.storage, ["sqlite", "postgres", "postgres-lab"], "LOCAL"),
     "capture": (exact.capture, ["sqlite"], "LOCAL"),

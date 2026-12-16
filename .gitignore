@@ -31,3 +31,19 @@ flamegraph.*
 carve-diag.zip
 
 __pycache__/
+
+# Local content, calibration inputs and operator material
+*.bsp
+*.vpk
+*.dem
+*.rec
+*.cfg
+*.vtf
+*.vmt
+*.mdl
+*.phy
+*.wav
+*.mp3
+*.txr
+*.key
+*.pem

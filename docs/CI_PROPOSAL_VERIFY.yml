@@ -26,6 +26,7 @@ jobs:
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
       - run: python tools/qualify/closures.py
+      - run: python tools/qualify/hygiene.py
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo clippy --locked --workspace --all-targets --features carve-server/postgres -- -D warnings

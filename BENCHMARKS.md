@@ -32,7 +32,7 @@ tools/bench/pg-cluster.sh python3 tools/qualify/run.py churn
 
 # Carve v0.4 · Wave 1 measurements · 16 December 2026
 
-**WAVE1_COMPLETE_WITH_STRETCH_MISSES** · `codex/carve-wave1` · [Playtest and gate index](STATUS.md) · [Thresholds](TARGETS.md) · [Design](DESIGN.md)
+**WAVE1_COMPLETE_WITH_STRETCH_MISSES** · `v0.4` · [Playtest and gate index](STATUS.md) · [Thresholds](TARGETS.md) · [Design](DESIGN.md)
 
 The final code under test is `9054f59df71e20136f7e7e304febf3f8fa92a494`. The previous v0.3 boundary is `ac6da2a` and the starting point is `01de909`. Measurements below are local. Prior release data is preserved under the historical heading at the end.
 
@@ -50,10 +50,11 @@ All timed rows use **release with ThinLTO**, Ubuntu 26.04.1 x86-64, Linux 7.0.0-
 The local evidence root is `artifacts/wave1`. See `p8/final` for gates, `p8/physics` for oracles and drives, `p8/final-live` for service tests, `p8/b01-final` and `p8/b02-final` for per-process measurements and `renders` for the six fixed frames. Use Bash from this checkout with the read-only local SDK, game, demos, existing `props` and staged zone sources. Scratch inputs and outputs are intentionally absent from Git. The examples share these variables and use a fresh destination. The local mold setting is optional. Do not mix the legacy prop fixtures used by the frozen pilots with freshly imported playtest data.
 
 ```bash
-cd /home/canarit/projects/carve
+cd "$(git rev-parse --show-toplevel)"
 export ROOT="$PWD"
-export CSS='/home/canarit/snap/steam/common/.local/share/Steam/steamapps/common/Counter-Strike Source'
+export CSS='/path/to/Counter-Strike Source'
 export MAPS="$CSS/cstrike/download/maps" SDK="$ROOT/scratch/ref_sdk"
+export SURF_FIXTURE="$(python3 tools/bench/fixture.py "$MAPS")"
 export TMPDIR="$ROOT/scratch/tmp" CARGO_HOME="$ROOT/scratch/cargo" CARGO_TARGET_DIR="$ROOT/target"
 export XDG_CACHE_HOME="$ROOT/scratch/xdg" RUSTFLAGS="-C link-arg=-fuse-ld=mold"
 export __GL_SHADER_DISK_CACHE_PATH="$XDG_CACHE_HOME" MESA_SHADER_CACHE_DIR="$XDG_CACHE_HOME"
@@ -120,7 +121,7 @@ cargo tree --locked --workspace --all-features -e features -i ring >"$OUT/ring"
 ! grep -F 'zstd-sys feature "pkg-config"' "$OUT/zstd"
 grep -F 'rustls feature "ring"' "$OUT/ring"
 ! rg -w unsafe crates -g '*.rs'
-! rg -i 'ksf|sourcejump|\bsj\b' config crates/*/src
+python3 tools/qualify/hygiene.py
 ```
 
 ## W1-M02–M04 and W1-M20 · Physics, proofs and catalog
@@ -180,13 +181,13 @@ The SDK fixture ran five complete drives plus paired WR/PR playback and restart.
 | bhop_lego2 | 100 | 59,817 | 59,686 | 596,854,649,850 | 0 | 234 | 1 |
 | bhop_octagon | 100 | 7,207 | 7,064 | 70,641,988,296 | 0 | 29 | 1 |
 | surf_me | 66⅔ | 11,149 | 10,979 | 164,676,644,774 | 4 | 44 | 6 |
-| surf_santorini_ksf | 66⅔ | 5,715 | 5,577 | 83,660,359,031 | 7 | 23 | 9 |
+| Santorini (0811edd6) | 66⅔ | 5,715 | 5,577 | 83,660,359,031 | 7 | 23 | 9 |
 
 ```bash
 export DRIVE="$OUT/drives"
 mkdir -p "$DRIVE" "$OUT/pairs"
 cargo build --release -p carve-lab --features sdk-fixtures --example course_run
-for m in bhop_eazy_v2 bhop_lego2 bhop_octagon surf_me surf_santorini_ksf; do
+for m in bhop_eazy_v2 bhop_lego2 bhop_octagon surf_me $SURF_FIXTURE; do
   hull=()
   if [[ $m == surf_* ]]; then hull=("props/$m.cvp"); fi
   ./target/release/examples/course_run "$MAPS/$m.bsp" "$DRIVE/$m.sqlite" "${hull[@]}"
@@ -199,7 +200,7 @@ import os, sqlite3, subprocess
 lab = 'target/release/carve-lab'
 maps, drive, pairs = (Path(os.environ[k]) for k in ('MAPS','DRIVE','PAIRS'))
 count = 0
-for m in 'surf_4am surf_leet_xl_beta7z surf_whiteout surf_ace bhop_lego2 bhop_eazy_v2 bhop_octagon surf_me surf_santorini_ksf'.split():
+for m in 'surf_4am surf_leet_xl_beta7z surf_whiteout surf_ace bhop_lego2 bhop_eazy_v2 bhop_octagon surf_me'.split() + [os.environ['SURF_FIXTURE']]:
     bsp, prop = maps/(m+'.bsp'), Path('props')/(m+'.cvp')
     out, db = pairs/(m+'.cvmap-sim'), drive/(m+'.sqlite')
     hull = [prop] if prop.is_file() else []
@@ -236,8 +237,8 @@ At P2 and again on `9054f59`, raw vs. cooked PNG pairs were **byte-identical wit
 
 | Map and source | Lavapipe 960 × 540 | RTX 1280 × 720 |
 | --- | --- | --- |
-| surf_santorini_ksf installed | `7613363c5dc77eae` | `ec8a6293f503e373` |
-| surf_santorini_ksf free | `4ba866cc77d86e3c` | `8f22db25982291d8` |
+| Santorini (0811edd6) installed | `7613363c5dc77eae` | `ec8a6293f503e373` |
+| Santorini (0811edd6) free | `4ba866cc77d86e3c` | `8f22db25982291d8` |
 | bhop_lego2 installed | `cde758c00204dac8` | `8470e6d4faa18653` |
 | bhop_lego2 free | `ea1cd9a427c628bc` | `7ac8e3b47fabced9` |
 
@@ -262,7 +263,7 @@ All six final PNGs in `artifacts/wave1/renders` were opened and visually inspect
 
 | File | Scene and inspection | Draws | SHA-256 prefix |
 | --- | --- | ---: | --- |
-| 01-textured.png | `surf_santorini_ksf`, visible palms, windmill, ramp, bells and water. 686 model placements and 53 texture layers. | 13 | `4bce597c892451b8` |
+| 01-textured.png | `Santorini (0811edd6)`, visible palms, windmill, ramp, bells and water. 686 model placements and 53 texture layers. | 13 | `4bce597c892451b8` |
 | 02-cc0.png | Same view, zero indexed assets and zero texture layers, 6,050 hull proxies. Lit stairs and contrasting ramp edges. Missing decorative tower leaves suspended windmill blades. | 4 | `760873832b41b975` |
 | 03-replay.png | `bhop_lego2` stored CIN at tick 21,519 of 59,686. ½×, 282 u/s, Space active, trainer 0%. Keys and scrubber are separate. | 9 | `09144d1a9d528ea5` |
 | 04-studio.png | `bhop_lego2`, movement at 105%, handles and chat tabs, Latin and Cyrillic. Stock and edited bounds checked for overlap. | 7 | `25a574a33cf68fa7` |
@@ -270,7 +271,7 @@ All six final PNGs in `artifacts/wave1/renders` were opened and visually inspect
 | 06-race.png | `surf_me`, 32 entrants. Translucent moving bodies, bright rims, podium tints and nearer fading against a visible course. | 15 | `7a7bbdf5c6804d23` |
 
 ```bash
-m=surf_santorini_ksf
+m=$SURF_FIXTURE
 mkdir -p "$OUT/textured"
 "$LAB" cook-sim "$MAPS/$m.bsp" "$OUT/$m.cvmap-sim" --props "props/$m.cvp"
 "$LAB" cook-vis "$MAPS/$m.bsp" "$OUT/textured/$m.cvmap-vis" --props "props/$m.cvp" --game "$CSS" --check-repeat
@@ -420,14 +421,13 @@ SQLite and PostgreSQL passed the two-Hub outbox and presence tests. PostgreSQL 1
 ```bash
 python3 tools/bench/window.py "$MAPS"
 python3 tools/bench/handoff.py "$MAPS"
-(cd artifacts/wave1/playtest/local && sha256sum -c SHA256SUMS)
 ```
 
 These were private GNOME Wayland sessions, 1600 × 900 virtual output at 120 Hz, Lavapipe, 960 × 540 FIFO client. The input check used `bhop_lego2` at 100 Hz and the installed `bhop.cfg`. It observed Wayland pointer lock, 300 / 100 relative counts, yaw 171.75°, pitch 2.75°, movement and a successful F5 save. 146 frames over 3.326 s between presentation requests, 205 ticks, zero stalls, I/O overflows or validation errors. The test quits through the menu. A separate imported-profile check kept F7 bound to `!mapsleft` and used Ctrl+F7, wheel and Enter to persist 105% on just the bhop map widget. Surf settings and binds were unchanged.
 
 The handoff fixture starts with a pinned cache for `bhop_lego2`, then requests `surf_me` and `bhop_lego2`. With a 2 s countdown it measured background readiness in 109.8 / 73.1 ms, then **5.7 / 15.0 ms from Commit** for the preloaded changes. Both were below 200 ms. The host received both Applied acknowledgements. In 360 frames, with a 40 FPS cap, the client requested presentation at 30.40 FPS. Server totals were 1,107 snapshots and 1,070 deltas, with zero gaps, send errors, invalid packets, late resets, plugin errors or I/O overflows.
 
-[Playtest commands](STATUS.md) use the ordinary release build. A fresh copy of the profile loaded a 154-name lobby, `surf_me` and `bhop_lego2` using just the paired files, and those same maps plus `surf_santorini_ksf` installed. The two free loads indexed zero archive entries. All five fullscreen launch probes reached timed gameplay with a requested 360 FPS cap. The separate two-window check on `surf_me` used Rider with installed assets and Sky with procedural rendering. Both saw two entries for Race and then Knockout. It exercised grid formation, leaving full completion to the 32-client test. The native run recorded 831 snapshots, 803 deltas, seven gap fills, zero send errors and zero invalid packets. The untracked logs are `p8/final/{wayland-input,hud-input,handoff,playtest,fullscreen,two}.log` under the evidence root.
+[Playtest commands](STATUS.md) use the ordinary release build. A fresh copy of the profile loaded a 154-name lobby, `surf_me` and `bhop_lego2` using just the paired files, and those same maps plus `Santorini (0811edd6)` installed. The two free loads indexed zero archive entries. All five fullscreen launch probes reached timed gameplay with a requested 360 FPS cap. The separate two-window check on `surf_me` used Rider with installed assets and Sky with procedural rendering. Both saw two entries for Race and then Knockout. It exercised grid formation, leaving full completion to the 32-client test. The native run recorded 831 snapshots, 803 deltas, seven gap fills, zero send errors and zero invalid packets. The untracked logs are `p8/final/{wayland-input,hud-input,handoff,playtest,fullscreen,two}.log` under the evidence root.
 
 **UNTESTABLE_IN_LAB** for subjective 360 Hz pacing and physical mouse lock. Windows, ARM, macOS and real device hot-swap remain outside the observed native runs.
 
@@ -435,7 +435,7 @@ The handoff fixture starts with a pinned cache for `bhop_lego2`, then requests `
 
 # Historical Carve v0.2 measurements · 16 December 2026
 
-**Release code** `c5e46dd29ba37459ca6b07fe470f97ef73011510` on `codex/carve-v02`. The following commit updates documentation only. [Status and launch](STATUS.md) · [Acceptance matrix](TARGETS.md) · [Design](DESIGN.md)
+**Release code** `c5e46dd29ba37459ca6b07fe470f97ef73011510` on `v0.2`. The following commit updates documentation only. [Status and launch](STATUS.md) · [Acceptance matrix](TARGETS.md) · [Design](DESIGN.md)
 
 ## Environment and sample boundaries
 
@@ -444,9 +444,10 @@ Release measurements use an i5-13600K, 20 logical CPUs with normal Linux schedul
 Raw evidence is local and ignored. `artifacts/v02/p7/final` contains gate logs, captures, CSV files and individual repetition data. See also `artifacts/v02/p7/ten-0N5iju` for the four real-time capture processes, `artifacts/v02/p1/import.txt` for every import decision and `artifacts/v02/p5/renders` for the P7 redraws. Generated clips, credentials, map data, downloads and binaries stay outside Git. The commands below assume Bash from the checkout, the staged SDK, three demos, pinned zone archives and local props. Use a fresh output directory for each reproduction. The two permitted whole-catalog passes have already run. The matching commands below are retained for reproducibility.
 
 ```bash
-cd /home/canarit/projects/carve
-export CSS='/home/canarit/snap/steam/common/.local/share/Steam/steamapps/common/Counter-Strike Source'
+cd "$(git rev-parse --show-toplevel)"
+export CSS='/path/to/Counter-Strike Source'
 export MAPS="$CSS/cstrike/download/maps" SDK="$PWD/scratch/ref_sdk"
+export SURF_FIXTURE="$(python3 tools/bench/fixture.py "$MAPS")"
 export TMPDIR="$PWD/scratch/tmp" CARGO_HOME="$PWD/scratch/cargo" CARGO_TARGET_DIR="$PWD/target"
 export XDG_CACHE_HOME="$PWD/scratch/xdg" RUSTFLAGS="-C link-arg=-fuse-ld=mold"
 export __GL_SHADER_DISK_CACHE_PATH="$XDG_CACHE_HOME" MESA_SHADER_CACHE_DIR="$XDG_CACHE_HOME"
@@ -513,7 +514,7 @@ The portable C++ process matched **2,040,000 / 2,040,000** commands exactly. The
 
 The independent process uses staged SDK game movement and the earlier Momentum duck overrides. For the portable comparison the normalization shim uses single-precision square root, reciprocal, epsilon and multiplication in Rust's order. C++ computes trig in double from the f32 radian argument with the C++ standard library. Rust uses libm. The Intel build retains the original SSE calculation. The shared and CS:S test scenes, controls and thresholds are unchanged. The shared slide response differs from the live response in 68,284 of 540,000 CSS comparisons when deliberately substituted. Another 420,000 cases use the measured axial wall response in the C++ adapter. The live clips independently constrain this approximation. These comparisons do not establish parity with every behavior of the commercial DLL.
 
-The KSF signon contains `sv_enablebunnyhopping=1`. Neither SJ signon supplies it. These replays therefore use uncapped physics. The restricted surf preset separately follows the 1.2 factor in Momentum `a299840b`. The first SJ recording is `bhop_strvfe02` and the second is `bhop_eazy_v2`. The recordings supplied 7,316 / 10,346 / 1,450 commands, 7,312 / 10,345 / 1,449 packets and 7,312 / 10,345 / 1,447 states. There were zero missing commands. One-step checks use observed endpoints. Closed rollouts span 134 or 200 ticks. Quantiles are p50 / p95 / p99 / maximum in units and units/s.
+The surf signon contains `sv_enablebunnyhopping=1`. Neither bhop signon supplies it. These replays therefore use uncapped physics. The restricted surf preset separately follows the 1.2 factor in Momentum `a299840b`. The first bhop recording is `bhop_strvfe02` and the second is `bhop_eazy_v2`. The recordings supplied 7,316 / 10,346 / 1,450 commands, 7,312 / 10,345 / 1,449 packets and 7,312 / 10,345 / 1,447 states. There were zero missing commands. One-step checks use observed endpoints. Closed rollouts span 134 or 200 ticks. Quantiles are p50 / p95 / p99 / maximum in units and units/s.
 
 | Map | Window | n | Position | Velocity |
 | --- | --- | ---: | --- | --- |
@@ -530,7 +531,7 @@ The KSF signon contains `sv_enablebunnyhopping=1`. Neither SJ signon supplies it
 | bhop_eazy_v2 | closed all | 980 | 0.000011 / 9.659247 / 9.659247 / 9.659247 | 0.000000 / 8.082394 / 12.049473 / 45.424244 |
 | bhop_eazy_v2 | closed continuous | 447 | 0.000004 / 0.000017 / 0.000026 / 0.000038 | 0.000000 / 0.000016 / 0.000031 / 0.000031 |
 
-**All ten continuous gates passed.** The 9,940 one-command and 8,381 closed comparisons stayed within the original p99 limits of 0.125 units / 2 units/s open and 4 / 10 closed. Vertical view-offset p99 was 0.001163 on KSF, 0.001408 on its 1,013 low-standing observations and 0.000061 on both SJ clips, under 0.02. The KSF continuous one-step maximum of 9.239790 units and 615.983337 units/s remains an outlier. Including resets and plugin teleports gives very large errors. The logs report 25 / 7 / 3 discontinuities, seven inferred KSF exit events, 140 / 2,599 / 247 absent endpoints, 4 / 4,333 / 78 repeated observations and 0 / 157 / 142 inactive observations. The live clips are also calibration material.
+**All ten continuous gates passed.** The 9,940 one-command and 8,381 closed comparisons stayed within the original p99 limits of 0.125 units / 2 units/s open and 4 / 10 closed. Vertical view-offset p99 was 0.001163 on surf, 0.001408 on its 1,013 low-standing observations and 0.000061 on both bhop clips, under 0.02. The surf continuous one-step maximum of 9.239790 units and 615.983337 units/s remains an outlier. Including resets and plugin teleports gives very large errors. The logs report 25 / 7 / 3 discontinuities, seven inferred surf exit events, 140 / 2,599 / 247 absent endpoints, 4 / 4,333 / 78 repeated observations and 0 / 157 / 142 inactive observations. The live clips are also calibration material.
 
 ## M02–M04 and M13 · Courses, spawns and imports
 
@@ -589,7 +590,7 @@ Five original drives passed with the explicit x86-64 `sdk-fixtures` build, inclu
 | bhop_lego2 | 59,817 | 596,854,649,850 | 59,687 | 0 | Leg 99 timeout at tick 8,022 |
 | bhop_octagon | 7,207 | 70,641,988,296 | 7,065 | 0 | Leg 64 reset at tick 4,608 |
 | surf_me | 11,149 | 164,676,644,774 | 10,980 | 4 | Portal divergence at tick 3,799 |
-| surf_santorini_ksf | 5,715 | 83,660,359,031 | 5,578 | 7 | Portal divergence at tick 560 |
+| Santorini (0811edd6) | 5,715 | 83,660,359,031 | 5,578 | 7 | Portal divergence at tick 560 |
 
 **Interpretation.** Original pilot routes and assertions are frozen. The old timings depend on reciprocal estimates and an uncapped surf policy. Portable math already diverged on three pilots before adding the restricted surf cap. The current portable presets finish **one of five** when driven without adjustment. The five successful reference finishes belong to `intel_fixture_v01`, a separate non-shipping rules identity. Portable raw/cooked equality checks the two loaders against each other. It does not imply five portable finishes.
 
@@ -597,7 +598,7 @@ Five original drives passed with the explicit x86-64 `sdk-fixtures` build, inclu
 mkdir -p "$out/cooked" "$out/drives"
 cargo build --release -p carve-lab --features sdk-fixtures --example course_run
 cargo build --release -p carve-lab --features sdk-fixtures
-for m in surf_4am surf_leet_xl_beta7z surf_whiteout surf_ace bhop_lego2 bhop_eazy_v2 bhop_octagon surf_me surf_santorini_ksf; do
+for m in surf_4am surf_leet_xl_beta7z surf_whiteout surf_ace bhop_lego2 bhop_eazy_v2 bhop_octagon surf_me $SURF_FIXTURE; do
   (
     set -e
     set --
@@ -605,7 +606,7 @@ for m in surf_4am surf_leet_xl_beta7z surf_whiteout surf_ace bhop_lego2 bhop_eaz
     "$lab" cook-sim "$MAPS/$m.bsp" "$out/cooked/$m.cvmap-sim" --check-repeat "$@"
   )
 done
-for m in bhop_eazy_v2 bhop_lego2 bhop_octagon surf_me surf_santorini_ksf; do
+for m in bhop_eazy_v2 bhop_lego2 bhop_octagon surf_me $SURF_FIXTURE; do
   (
     set -e
     set --
@@ -689,7 +690,7 @@ The log-only extension detected all three injected patterns at all three rates. 
 | Synthetic pilot | bhop_lego2 | 59,817 | 0 | 0 | 110 | 1.839 |
 | Synthetic pilot | bhop_octagon | 7,207 | 0 | 0 | 14 | 1.943 |
 | Synthetic pilot | surf_me | 11,149 | 0 | 0 | 8 | 0.718 |
-| Synthetic pilot | surf_santorini_ksf | 5,715 | 0 | 0 | 11 | 1.925 |
+| Synthetic pilot | Santorini (0811edd6) | 5,715 | 0 | 0 | 11 | 1.925 |
 
 Totals were 5 / 18,803 human samples (0.266 per 1,000) and 173 / 102,381 synthetic pilot samples (1.690 per 1,000), all yaw signals. These observations cannot establish cheating. Real-time capacity and overload behavior are reported next.
 
@@ -722,7 +723,7 @@ The original eight-map control uses a warm filesystem, no players and a fresh pr
 | bhop_octagon | 0.598 / 0.664 | 1.615 / 1.639 | 7,312 / 7,292 | 7,336 / 7,344 |
 | bhop_lego2 | 9.633 / 9.764 | 10.783 / 10.810 | 9,632 / 9,028 | 10,592 / 10,572 |
 | bhop_challenjour_v2 | 9.868 / 9.526 | 10.970 / 10.605 | 10,388 / 10,360 | 10,492 / 10,404 |
-| surf_santorini_ksf | 19.301 / 4.768 | 20.537 / 5.955 | 8,960 / 8,856 | 9,004 / 8,876 |
+| Santorini (0811edd6) | 19.301 / 4.768 | 20.537 / 5.955 | 8,960 / 8,856 | 9,004 / 8,876 |
 | surf_classics2 | 12.115 / 12.194 | 13.423 / 13.279 | 10,252 / 10,572 | 10,528 / 10,628 |
 | surf_me | 10.902 / 10.835 | 12.174 / 12.032 | 10,092 / 10,124 | 10,720 / 10,728 |
 | surf_4am | 104.047 / 16.605 | 105.276 / 17.863 | 11,124 / 10,512 | 12,564 / 12,112 |
@@ -840,7 +841,7 @@ The initial medians were 24.221 and 105.342 µs. No B04 optimization pass was ne
 
 The remainder is the original v0.1 record. Use that revision for the old commands, protocol and workloads. Current v0.2 measurements end above.
 
-**Tested revision** `c838005570281c6fd8b514ecd5576bcf72c87635` on `codex/carve-engine`. The closeout commit changes documentation only. [Launch instructions and scope](STATUS.md) · [Acceptance targets](TARGETS.md) · [Design](DESIGN.md)
+**Tested revision** `c838005570281c6fd8b514ecd5576bcf72c87635` on `v0.1`. The closeout commit changes documentation only. [Launch instructions and scope](STATUS.md) · [Acceptance targets](TARGETS.md) · [Design](DESIGN.md)
 
 The final run passed all four build gates, 154/154 map builds, 2,040,000 reference comparisons, the continuous movement thresholds on all three recordings and both 32-player tick budgets. The largest map, `surf_4am`, missed the uncached server load and textured client startup targets. The tables below include these results and the discontinuous replay windows. The last part of this document preserves earlier experiments separately.
 
@@ -849,9 +850,10 @@ The final run passed all four build gates, 154/154 map builds, 2,040,000 referen
 Unless specifically marked otherwise, these are local **release** builds on an Intel Core i5-13600K (20 logical CPUs, normal scheduler, no affinity override), 30 GiB RAM, Ubuntu 26.04, Linux 7.0.0-48-generic x86_64, glibc 2.43, Rust 1.100.1, Cargo 1.100.1, GCC 15.2 and mold 2.40.4. The discrete GPU is an NVIDIA GeForce RTX 2060 SUPER with 8192 MiB, driver 595.112.07. Software Vulkan is Mesa 26.2.4 llvmpipe with LLVM 22.1.2. Nothing here measures interactive Wayland mouse feel or scanout. Local build flags and data paths for this machine follow. Commands below assume this shell setup, from the checkout root.
 
 ```bash
-cd /home/canarit/projects/carve
-export CSS='/home/canarit/snap/steam/common/.local/share/Steam/steamapps/common/Counter-Strike Source'
+cd "$(git rev-parse --show-toplevel)"
+export CSS='/path/to/Counter-Strike Source'
 export MAPS="$CSS/cstrike/download/maps"
+export SURF_FIXTURE="$(python3 tools/bench/fixture.py "$MAPS")"
 export TMPDIR="$PWD/scratch/tmp" CARGO_HOME="$PWD/scratch/cargo" CARGO_TARGET_DIR="$PWD/target"
 export XDG_CACHE_HOME="$PWD/scratch/xdg" RUSTFLAGS="-C link-arg=-fuse-ld=mold"
 export __GL_SHADER_DISK_CACHE_PATH="$XDG_CACHE_HOME" MESA_SHADER_CACHE_DIR="$XDG_CACHE_HOME"
@@ -892,7 +894,7 @@ Times are medians. Map includes opening the BSP, collision and gameplay compilat
 | bhop_octagon | 100 | 299,607 | 0.708 / 1.586 | 0.665 / 1.562 | 6572 / 6700 | 6604 / 6688 |
 | bhop_lego2 | 100 | 5,348,631 | 8.352 / 9.015 | 7.852 / 8.506 | 8920 / 10384 | 8224 / 10232 |
 | bhop_challenjour_v2 | 100 | 5,465,511 | 7.639 / 8.340 | 7.948 / 8.923 | 9488 / 9552 | 9552 / 9596 |
-| surf_santorini_ksf | 66⅔ | 337,886 | 19.087 / 19.840 | 3.821 / 4.513 | 8132 / 8208 | 8040 / 8100 |
+| Santorini (0811edd6) | 66⅔ | 337,886 | 19.087 / 19.840 | 3.821 / 4.513 | 8132 / 8208 | 8040 / 8100 |
 | surf_classics2 | 66⅔ | 7,743,943 | 8.306 / 8.974 | 8.692 / 9.348 | 9532 / 10204 | 9788 / 10236 |
 | surf_me | 66⅔ | 7,127,614 | 8.216 / 8.922 | 7.698 / 8.450 | 9348 / 10396 | 9316 / 10372 |
 | surf_4am | 66⅔ | 2,160,744 | 101.753 / 102.543 | 13.474 / 14.233 | 10328 / 12040 | 9744 / 11908 |
@@ -956,13 +958,13 @@ target/release/carve-lab demo-info scratch/ref_demos/*.dem
 CARVE_TRACE_DEMO=1 target/release/carve-lab demo-verify "$MAPS" scratch/ref_demos/*.dem >"$out/demo.txt" 2>"$out/demo.stderr"
 ```
 
-All three protocol 3/24 clips decoded, with 19,112 commands, 19,106 packets and 19,104 local player states. Two packets in `bhop_eazy_v2` lacked local state. No required command was missing. The KSF map supplied all 85 solid props from its embedded archive.
+All three protocol 3/24 clips decoded, with 19,112 commands, 19,106 packets and 19,104 local player states. Two packets in `bhop_eazy_v2` lacked local state. No required command was missing. The surf map supplied all 85 solid props from its embedded archive.
 
 | Recording | Map | Tick ms | Commands / packets / states | Inactive / repeat / clock gap | Discontinuities | Starts without exact endpoint |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| ref_ksf_surf_66_2.dem | surf_quirky | 15 | 7316 / 7312 / 7312 | 0 / 4 / 1 | 25 | 140 |
-| ref_sj_bhop_100.dem | bhop_strvfe02 | 10 | 10346 / 10345 / 10345 | 157 / 4333 / 0 | 7 | 2599 |
-| ref_sj_bhop_100_2.dem | bhop_eazy_v2 | 10 | 1450 / 1449 / 1447 | 142 / 78 / 0 | 3 | 247 |
+| Surf 66⅔ Hz | surf_quirky | 15 | 7316 / 7312 / 7312 | 0 / 4 / 1 | 25 | 140 |
+| Bhop 100 Hz A | bhop_strvfe02 | 10 | 10346 / 10345 / 10345 | 157 / 4333 / 0 | 7 | 2599 |
+| Bhop 100 Hz B | bhop_eazy_v2 | 10 | 1450 / 1449 / 1447 | 142 / 78 / 0 | 3 | 247 |
 
 Open-one seeds from the measured local state and advances one acknowledged command. Open-gap groups gaps of 2–8 commands separately. Closed advances 134 ticks (2.01 s) or 200 ticks (2 s) without feedback to an exactly observed endpoint. Continuous excludes intervals crossing an observed position jump greater than the larger endpoint speed times elapsed time plus 64 units. This test is independent of prediction error. All retains such intervals. Position and velocity errors are Euclidean distances in units and units/s.
 
@@ -989,13 +991,13 @@ Open-one seeds from the measured local state and advances one acknowledged comma
 | bhop_eazy_v2 | closed-estimated-transit-all | 980 | 0.000008 / 0.000026 / 0.000033 / 0.000040 | 0.000000 / 0.000031 / 0.000043 / 0.000068 |
 | bhop_eazy_v2 | closed-continuous | 447 | 0.000004 / 0.000016 / 0.000023 / 0.000040 | 0.000000 / 0.000034 / 0.000055 / 0.000068 |
 
-All three clips met the continuous p99 thresholds on **9,940 one-command** and **8,381 closed** comparisons in total. The largest per-clip p99 was 0.001245 units and 0.000244 units/s open, 1.390945 units and 0.399316 units/s closed. The gates are 0.125 and 2 open, 4 and 10 closed. Maximum errors are important here. Even within continuous one-command KSF gameplay there was a 9.239790-unit, 615.983337-unit/s outlier. Across all KSF windows, holding-room teleports and external plugin timing can displace an endpoint by 39,504.968750 units.
+All three clips met the continuous p99 thresholds on **9,940 one-command** and **8,381 closed** comparisons in total. The largest per-clip p99 was 0.001245 units and 0.000244 units/s open, 1.390945 units and 0.399316 units/s closed. The gates are 0.125 and 2 open, 4 and 10 closed. Maximum errors are important here. Even within continuous one-command surf gameplay there was a 9.239790-unit, 615.983337-unit/s outlier. Across all surf windows, holding-room teleports and external plugin timing can displace an endpoint by 39,504.968750 units.
 
-The verifier uses the observed view corrections for commands already in flight in 18 and 10 SJ packets respectively. The KSF stream used no such correction. Seven KSF exit events were inferred only for subsequent seeds after scoring the prior interval. The separate estimated-transit experiment adds a tick to positive seed command lead to estimate SJ transit. It does not contribute to any pass. See [DESIGN.md](DESIGN.md) for what the recordings can establish.
+The verifier uses the observed view corrections for commands already in flight in 18 and 10 bhop packets respectively. The surf stream used no such correction. Seven surf exit events were inferred only for subsequent seeds after scoring the prior interval. The separate estimated-transit experiment adds a tick to positive seed command lead to estimate bhop transit. It does not contribute to any pass. See [DESIGN.md](DESIGN.md) for what the recordings can establish.
 
 ### Eye offset
 
-Absolute vertical view-offset errors in units. The additional p99 gate is 0.02 for continuous open-one overall and for standing observations below 63.99 units. The low-standing KSF subset has 1,013 samples and p99 0.001408. Both SJ clips lack a low-standing subset. This check uses the supplied recordings for calibration and evaluation.
+Absolute vertical view-offset errors in units. The additional p99 gate is 0.02 for continuous open-one overall and for standing observations below 63.99 units. The low-standing surf subset has 1,013 samples and p99 0.001408. Both bhop clips lack a low-standing subset. This check uses the supplied recordings for calibration and evaluation.
 
 | Map | Sample | Subset | n | Eye p50 / p95 / p99 / max |
 | --- | ---: | ---: | ---: | ---: |
@@ -1024,7 +1026,7 @@ cargo build --release -p carve-lab --example courses --example gates --example s
 target/release/examples/courses "$MAPS"/*.bsp >"$out/courses.csv"
 target/release/examples/gates "$MAPS"/*.bsp >"$out/gates.csv"
 mkdir -p props
-for name in surf_whiteout surf_interstellar surf_me surf_santorini_ksf surf_quirky; do
+for name in surf_whiteout surf_interstellar surf_me $SURF_FIXTURE surf_quirky; do
   test -f "props/$name.cvp" || target/release/carve-lab import-props "$MAPS/$name.bsp" "props/$name.cvp" "$CSS"
 done
 CARVE_PROPS=props target/release/examples/starts "$MAPS"/*.bsp >"$out/starts-cvp.csv"
@@ -1053,7 +1055,7 @@ surf_1998 surf_activation surf_aether surf_ambient_njv surf_anzchamps
 surf_aura surf_believe surf_boring surf_chateau_fix surf_classics
 surf_classics2 surf_color_fix surf_commune_beta11 surf_cookiejar surf_deathstar
 surf_graphia surf_grassland surf_happyhands surf_kz_mix_journeys surf_leet_xl_beta7z
-surf_legends surf_lessons surf_lies_ksf surf_mesa_fixed surf_mesa_mine
+surf_legends surf_lessons surf_lies (local revision) surf_mesa_fixed surf_mesa_mine
 surf_noble surf_not_so_disaster surf_odyssey surf_presmon_fix surf_rookie
 surf_sandtrap surf_simpsons_source surf_skipalot surf_slobs surf_smart
 surf_spacejam surf_the_gloaming surf_tron_njv surf_utopia_njv surf_zor
@@ -1064,7 +1066,7 @@ surf_spacejam surf_the_gloaming surf_tron_njv surf_utopia_njv surf_zor
 ```bash
 mkdir -p "$out/gpu"
 for round in 1 2 3; do
-  for map in surf_santorini_ksf surf_me bhop_lego2 bhop_octagon surf_4am; do
+  for map in $SURF_FIXTURE surf_me bhop_lego2 bhop_octagon surf_4am; do
     for mode in shaded textured; do
       VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json \
         target/release/carve-client --no-config --no-cfg --game "$CSS" "$MAPS/$map.bsp" \
@@ -1078,8 +1080,8 @@ The primary four maps ran first. The same three rounds for `surf_4am` followed t
 
 | Map | Mode | Ready ms | First frame ms | FPS | Min FPS | p50 / p95 / p99 ms | Max ms | Draws |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| surf_santorini_ksf | shaded | 183.434 | 184.409 | 2661.31 | 2550.06 | 0.317 / 0.760 / 1.214 | 1.585 | 4–4 |
-| surf_santorini_ksf | textured | 553.870 | 555.891 | 1866.23 | 1783.92 | 0.462 / 1.307 / 1.345 | 1.799 | 13–13 |
+| Santorini (0811edd6) | shaded | 183.434 | 184.409 | 2661.31 | 2550.06 | 0.317 / 0.760 / 1.214 | 1.585 | 4–4 |
+| Santorini (0811edd6) | textured | 553.870 | 555.891 | 1866.23 | 1783.92 | 0.462 / 1.307 / 1.345 | 1.799 | 13–13 |
 | surf_me | shaded | 175.258 | 176.209 | 2619.44 | 2604.83 | 0.329 / 0.735 / 1.223 | 1.471 | 4–4 |
 | surf_me | textured | 199.578 | 200.792 | 2158.71 | 2127.52 | 0.394 / 1.057 / 1.286 | 1.465 | 15–15 |
 | bhop_lego2 | shaded | 167.607 | 168.737 | 2214.52 | 2194.22 | 0.381 / 1.252 / 1.280 | 1.552 | 4–4 |
@@ -1113,16 +1115,16 @@ done
 
 | Map | Shaded draws | Textured draws |
 | --- | ---: | ---: |
-| surf_santorini_ksf | 4 | 13 |
+| Santorini (0811edd6) | 4 | 13 |
 | surf_me | 4 | 14–15 |
 | bhop_lego2 | 4 | 7–8 |
 | bhop_octagon | 3 | 8 |
 
-**Lobby and play.** I also inspected Home, Favorites and the KSF and SJ HUDs. Favorites received two loopback replies, `surf_me` at 0/32 and `bhop_lego2` at 1/32. The surf info request created no session. Home and Favorites each used a cached background draw plus one UI draw. The session suite exercised 30 views spanning menus, rebinding, timers, green and red comparisons, PR and WR playback, player visibility, scores, zones and votes. Across its servers there were nine joins, zero input gaps and no plugin, validation or I/O errors.
+**Lobby and play.** I also inspected Home, Favorites and the surf and bhop HUDs. Favorites received two loopback replies, `surf_me` at 0/32 and `bhop_lego2` at 1/32. The surf info request created no session. Home and Favorites each used a cached background draw plus one UI draw. The session suite exercised 30 views spanning menus, rebinding, timers, green and red comparisons, PR and WR playback, player visibility, scores, zones and votes. Across its servers there were nine joins, zero input gaps and no plugin, validation or I/O errors.
 
 **Virtual monitor.** A private GNOME Shell 50 Wayland session provided a 1600 × 900 virtual output at 120 Hz. The 960 × 540 FIFO Lavapipe window on `bhop_lego2` at 100 Hz confirmed pointer lock after entry. Raw input of 300 horizontal and 100 vertical counts with sensitivity 1.25 and scale 0.022 produced yaw 171.75° and pitch 2.75°. E moved, F5 saved a location and the menu quit path worked. The client logged 148 frames over 3.340 s between first and last presentation requests (44.02 requests/s), 204 ticks and no stalls or validation errors.
 
-The lifecycle check confirmed eight locks, six sessions, four joins, local map search, settings and persistent rebinds, Favorites, recents and console map/connect/disconnect. RTV switched `bhop_lego2` to `surf_me` and admin changelevel switched to `bhop_octagon`. In Settings the network session advanced 58 ticks and local practice advanced zero. One input gap occurred, with zero invalid datagrams, send errors, late resets, plugin errors or I/O overflows. Physical 360 Hz scanout, lock behavior on the owner's desktop and subjective mouse feel remain **UNTESTABLE_IN_LAB**.
+The lifecycle check confirmed eight locks, six sessions, four joins, local map search, settings and persistent rebinds, Favorites, recents and console map/connect/disconnect. RTV switched `bhop_lego2` to `surf_me` and admin changelevel switched to `bhop_octagon`. In Settings the network session advanced 58 ticks and local practice advanced zero. One input gap occurred, with zero invalid datagrams, send errors, late resets, plugin errors or I/O overflows. Physical 360 Hz scanout, lock behavior on the player's desktop and subjective mouse feel remain **UNTESTABLE_IN_LAB**.
 
 ---
 
@@ -1132,7 +1134,7 @@ The sections below retain the original experiments, route proofs, profiling and 
 
 ## Full local bhop course
 
-`bhop_eazy_v2` revision 507, directory ec36e9ce, one runner, 100 Hz CS:S Normal, i5-13600K release. This is a deterministic integration test. Its synthetic inputs alternate directions much faster than a human would. The local timing volumes use the five colored rooms, and the finish is the last red platform. These are Carve times, independent of the SourceJump leaderboard and the demo differential.
+`bhop_eazy_v2` revision 507, directory ec36e9ce, one runner, 100 Hz CS:S Normal, i5-13600K release. This is a deterministic integration test. Its synthetic inputs alternate directions much faster than a human would. The local timing volumes use the five colored rooms, and the finish is the last red platform. These are Carve times, independent of the bhop leaderboard and the demo differential.
 
 ```bash
 mkdir -p artifacts/bench
@@ -1146,7 +1148,7 @@ target/release/carve-client --no-config --game "$CSS" "$MAPS/bhop_eazy_v2.bsp" -
 
 ## Full staged surf run
 
-`surf_me` revision 39, directory ac9640bd, one runner, 15 ms ticks (66⅔ Hz), CS:S KSF Normal, i5-13600K release. The fixture uses the map's own stage volumes and the same collision supplement as the client. A fresh database isolates these times from local player records.
+`surf_me` revision 39, directory ac9640bd, one runner, 15 ms ticks (66⅔ Hz), CS:S surf Normal, i5-13600K release. The fixture uses the map's own stage volumes and the same collision supplement as the client. A fresh database isolates these times from local player records.
 
 ```bash
 mkdir -p artifacts/bench
@@ -1156,7 +1158,7 @@ cargo run --release -p carve-lab --example course_run -- "$MAPS/surf_me.bsp" "$r
 target/release/carve-client --no-config --game "$CSS" "$MAPS/surf_me.bsp" --props "$run_dir/surf_me.cvp" --db "$run_dir/wr.sqlite" --command '!spec'
 ```
 
-The drive uses 11,149 generated user commands. It climbs, turns, crouches and falls through four portal cuts without a reset or a practice command. Peak horizontal speed reached 3,362.799 u/s. The alternating air strafes make very rapid camera turns. This is a deterministic stress test, separate from the KSF POV measurements.
+The drive uses 11,149 generated user commands. It climbs, turns, crouches and falls through four portal cuts without a reset or a practice command. Peak horizontal speed reached 3,362.799 u/s. The alternating air strafes make very rapid camera turns. This is a deterministic stress test, separate from the surf POV measurements.
 
 | Stage | Entered next stage / finished on tick | Section ns | Cumulative ns |
 |---|---:|---:|---:|
@@ -1172,13 +1174,13 @@ The old enclosing box would stop the timer at tick 11,123. The brush has two obl
 
 ### Eight-stage Santorini
 
-`surf_santorini_ksf` revision 5064, directory 0811edd6, one runner, 15 ms ticks, CS:S KSF Normal, i5-13600K release. A fresh import produced the same 6,050 collision hulls as the local supplement. 135 of 256 solid prop placements have physics data. The importer reported 121 missing and zero invalid placements.
+`Santorini (0811edd6)` revision 5064, directory 0811edd6, one runner, 15 ms ticks, CS:S surf Normal, i5-13600K release. A fresh import produced the same 6,050 collision hulls as the local supplement. 135 of 256 solid prop placements have physics data. The importer reported 121 missing and zero invalid placements.
 
 ```bash
 run_dir=$(mktemp -d "$PWD/artifacts/bench/santorini-XXXXXXXX")
-target/release/carve-lab import-props "$MAPS/surf_santorini_ksf.bsp" "$run_dir/map.cvp" "$CSS"
-cargo run --release -p carve-lab --example course_run -- "$MAPS/surf_santorini_ksf.bsp" "$run_dir/wr.sqlite" "$run_dir/map.cvp"
-target/release/carve-client --no-config --game "$CSS" "$MAPS/surf_santorini_ksf.bsp" --props "$run_dir/map.cvp" --db "$run_dir/wr.sqlite" --command '!spec' --command '!seek 57.75'
+target/release/carve-lab import-props "$MAPS/$SURF_FIXTURE.bsp" "$run_dir/map.cvp" "$CSS"
+cargo run --release -p carve-lab --example course_run -- "$MAPS/$SURF_FIXTURE.bsp" "$run_dir/wr.sqlite" "$run_dir/map.cvp"
+target/release/carve-client --no-config --game "$CSS" "$MAPS/$SURF_FIXTURE.bsp" --props "$run_dir/map.cvp" --db "$run_dir/wr.sqlite" --command '!spec' --command '!seek 57.75'
 ```
 
 The generated test line used 5,715 normal movement commands including 22 jump edges. It took seven forward portals without a reset, hit 1,303.793 u/s and reached the north entrance via the final long ramp. The first clock started as the hull cleared the cutout at x = −11,456 at 265.14 u/s. The last clock stopped when the standing hull touched y = 13,182. Both locations are in map units. The fixture verifies the stage records against a separate set of known crossing planes and ticks. These times measure Carve's local timing rules. The automated strafes include abrupt camera turns and do not estimate a human record.
@@ -1205,7 +1207,7 @@ cargo run --locked --release -p carve-lab --example course_run -- "$MAPS/bhop_le
 target/release/carve-client --no-config --game "$CSS" "$MAPS/bhop_lego2.bsp" --no-props --db "$run_dir/wr.sqlite" --command '!spec' --command '!seek 595'
 ```
 
-On the i5-13600K at 100 Hz with the SJ preset and the local course, the controller completed bhop_lego2 in **596,854,649,850 ns**. It sampled 59,817 ordinary movement commands from spawn, made 630 jumps, spent 132 ticks attached to a ladder, dispatched 3,080 map actions and reached 718.018 u/s horizontally. No deaths, resets, teleports, I/O overflows, practice commands or writes to authoritative player state occurred. The route includes three-pin landings, crouch jumps, booster chains and a sustained run-up to the final high window. The rapid artificial turns can be uncomfortable in first person. The seek example skips to the last two seconds.
+On the i5-13600K at 100 Hz with the bhop preset and the local course, the controller completed bhop_lego2 in **596,854,649,850 ns**. It sampled 59,817 ordinary movement commands from spawn, made 630 jumps, spent 132 ticks attached to a ladder, dispatched 3,080 map actions and reached 718.018 u/s horizontally. No deaths, resets, teleports, I/O overflows, practice commands or writes to authoritative player state occurred. The route includes three-pin landings, crouch jumps, booster chains and a sustained run-up to the final high window. The rapid artificial turns can be uncomfortable in first person. The seek example skips to the last two seconds.
 
 The independent clock intersected the swept hull with the start plane at x=3792 on tick 131 and the goal plane at y=−8448 on tick 59,817. It matched the displayed clock's underlying nanoseconds and the saved record. After WAL reopen, the 143,694-byte recording matched both bots on all 59,687 frames. Both endpoint planes were exact and the maximum interior error was 0.0078125 units per axis. The replay of the original commands reproduced the complete player and I/O state. First-person viewing verified the ghost pose and buttons with a frozen runner through the terminal time. Maximum eye offset error was 0.0078125 units. A local Lavapipe seek check at 960×540 rendered the last jumps and finish with zero validation errors.
 
@@ -1217,7 +1219,7 @@ cargo run --locked --release -p carve-lab --example course_run -- "$MAPS/bhop_oc
 target/release/carve-client --no-config --game "$CSS" "$MAPS/bhop_octagon.bsp" --no-props --db "$run_dir/wr.sqlite" --command '!spec' --command '!seek 36.88'
 ```
 
-The same controller completed the local bhop_octagon course at 100 Hz with SJ Normal, one runner, release on the i5-13600K. It used 7,207 commands and 98 jumps, reached 672.440 u/s and never touched a reset trigger. The route goes through the boost window and passes under the finish before climbing to its upper return. The start exit at y=−176 on tick 143 and finish entry at y=7648 on tick 7207 gave **70,641,988,296 ns**. After WAL reopen both bots and first-person playback matched all 7,065 frames in 17,514 bytes. Maximum position error was 0.0078125 per axis and maximum eye error 0.007676 units rounded up. Three Lavapipe seeks at 960×540 passed with zero validation errors.
+The same controller completed the local bhop_octagon course at 100 Hz with bhop Normal, one runner, release on the i5-13600K. It used 7,207 commands and 98 jumps, reached 672.440 u/s and never touched a reset trigger. The route goes through the boost window and passes under the finish before climbing to its upper return. The start exit at y=−176 on tick 143 and finish entry at y=7648 on tick 7207 gave **70,641,988,296 ns**. After WAL reopen both bots and first-person playback matched all 7,065 frames in 17,514 bytes. Maximum position error was 0.0078125 per axis and maximum eye error 0.007676 units rounded up. Three Lavapipe seeks at 960×540 passed with zero validation errors.
 
 ### Shared timed block on bhop_lego2
 
@@ -1304,7 +1306,7 @@ The earlier synchronous FULL writer stalled a 32-player finish for 249.087 ms on
 
 ## Transparent draw batching
 
-Local release, Lavapipe, 640×360, 154 maps, one HUD view per mode after 0.95 seconds of forward movement, 63 KSF ticks or 95 SJ ticks. Compared the renderer before this change (b3d3b60 with optional batch tracing disabled) with the fixed binding layout. All **154/154** textured views have identical RGB pixels and identical triangle counts. Eight original captures had unwanted non-opaque pixels across the two modes. All **308/308** new captures have full alpha, zero wgpu validation errors and zero I/O overflows.
+Local release, Lavapipe, 640×360, 154 maps, one HUD view per mode after 0.95 seconds of forward movement, 63 surf ticks or 95 bhop ticks. Compared the renderer before this change (b3d3b60 with optional batch tracing disabled) with the fixed binding layout. All **154/154** textured views have identical RGB pixels and identical triangle counts. Eight original captures had unwanted non-opaque pixels across the two modes. All **308/308** new captures have full alpha, zero wgpu validation errors and zero I/O overflows.
 
 | View | Total draws | Median | p95 | Maximum | Views over 64 |
 | --- | ---: | ---: | ---: | ---: | ---: |

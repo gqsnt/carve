@@ -1,6 +1,26 @@
 # Acceptance targets
 
-## Wave 1 gates
+## v0.4.5 qualification
+
+Frozen baseline `1355370`. Local checks, absolute hardware limits and comparable historical deltas are reported separately in [measurements](BENCHMARKS.md). A missing sensor, failed witness, wrong build, dirty source or more than 2% steal invalidates the run. All times are elapsed times. No floor subtraction or averaging away a failed arm.
+
+| Row | Domain | Contract |
+|---|---|---|
+| 1 | Occupied world | Scheduled release to completion p99.9 at most half an interval, 7.5 / 5 / 3.90625 ms. At most one miss per 100,000 ticks including skipped deadlines, streak at most one or two at 500 players. Zero skipped simulation steps or cut Overtime runs. Local scheduling and recovery here, target host capacity deferred. |
+| 2 | CPU and network | Effective socket limits verified, zero receive-buffer drops. On the external host at 150 players, Hub plus PostgreSQL at most 50% of vCPUs, peak at most 75%, egress p99 at most 30,000 B/s per player. |
+| 3 | Resource stability | Eight simulated hours and paced churn after warmup. PSS, live allocator and VRAM slopes within twice noise of zero and at most 1 MiB/h in magnitude. No net FD, thread or connection growth. |
+| 4 | Durable commits | Both backends, 100k players, 1M historical runs, 10 worlds and two Hubs. All 3,000 submissions plus a 60 s PostgreSQL outage. Healthy p99 ≤1 s, burst ≤10 s, tick stall ≤10%, cross-Hub policy p99 ≤2 s. PostgreSQL lock hold p99 <5 ms under 50 ms blob delay. At most four connections per Hub. Preserve incident replay across updates and collection. |
+| 5 | 1080p pacing | RTX 2060 SUPER, `surf_me`, 31 ghosts, HUD and audio. Input to same-frame GPU fence p99.9 ≤2.778 ms at 360 Hz, ≤0.1% misses, streak ≤2, timestamps and zero validation errors. 540 Hz at ≤1.852 ms is a stretch. |
+| 6 | Load and transition | On that GPU, 1080p cooked `surf_4am`, ≥95% visible texture coverage with perturbation, <500 ms and peak RSS <256 MiB. Stretch <250 ms and <200 MiB. Preloaded Commit to present p99 <200 ms at 50 ms RTT for 150 players, no refused transfers. |
+| 7 | Determinism and parity | Exact three-rate and retained command digests, two 2.04M C++ comparisons, quantized trajectory and exact finish gates, WAV digest and rollback deduplication. Separate human holdouts and four native platforms require external evidence. |
+| 8 | Release isolation | Zero steady allocations in the four named scopes. Zero forbidden dependencies, first-party unsafe code or disabled dispatches. One and 31 ghosts use equal draw counts ≤4. Clean tracked text, defaults and asset exclusions. |
+| 9 | Diagnostics only | Five mechanical floor probes below 150 nonblank lines each, historical SDK drives, `measure.rs`, bot observations, pass timing, offline audio, lock attribution and syscall context. |
+
+T0 checks exact invariants in under 60 s per case after compilation. T1 uses 4–15 interleaved pairs in under 30 minutes per case, reserving twice the measured noise. T2 samples full resource histories. Loopback and software graphics certify local function only. The historical thresholds below belong to their named releases.
+
+---
+
+## Historical Wave 1 gates
 
 Baseline `01de909`. P0 and P8 each used their sole catalog pass. Both returned 154/154 and 59,136 paired steps with byte-identical CSVs. Keep the original presets' physics cases, timer gates and five x86 SDK pilots. Count at most two evidence-driven optimization passes for each stretch after its baseline, followed by one final measurement. Carry remaining misses as `MEASURED_MISS`.
 
@@ -102,17 +122,17 @@ These are pre-implementation targets, not observed measurements. Record exact in
 | Server | On surf_me at 66⅔ Hz and bhop_lego2 at 100 Hz, 10,000+ active ticks after warmup per population. Report p50/p95/p99 and RSS for 1 and 32 runners. Aim for p99 < 20 µs and < 200 µs respectively and < 32 MiB steady RSS. Empty dedicated server < 1% of one logical CPU. |
 | Transport | Exercise real UDP, duplicate/reordered input, loss (≥ 5%), latency and jitter. No unbounded history. Eventual convergence after delivery resumes, with exact acknowledged state. Verify local channel play without encoding. |
 | Services | Integration tests for course and style separation, timer/zone transitions, practice restrictions and commands, simultaneous independent blocks, compact ghost round-trip, WR/PR and maps left after SQLite WAL reopen. |
-| Display | At least two distinct views each of surf_santorini_ksf, surf_me, bhop_lego2, bhop_octagon in both BSP-only and textured modes on Lavapipe. Inspect all 16+ PNGs. Zero wgpu validation errors. Aim for ≤ 8 shaded and ≤ 64 textured draws per view including HUD. |
+| Display | At least two distinct views each of Santorini (0811edd6), surf_me, bhop_lego2, bhop_octagon in both BSP-only and textured modes on Lavapipe. Inspect all 16+ PNGs. Zero wgpu validation errors. Aim for ≤ 8 shaded and ≤ 64 textured draws per view including HUD. |
 | Client | Aim for typical map startup < 1 s and sustained ≥ 360 fps at 1920×1080 on RTX 2060 SUPER. Report actual frame timing and scope, separately from software renders. Subjective Wayland lock, mouse feel and 360 Hz presentation remain UNTESTABLE_IN_LAB without a direct display playtest. |
 
 Use `cargo fmt --all -- --check`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` and a release build as final gates. Run local-data checks explicitly. Test fixtures in Git must be original or synthetic. Document unknown behavior and missed thresholds without adjusting the gates to observed results.
 
 ## Expanded playtest gates
 
-After the first measurements, the owner requested stricter server targets. Retain the original table. Also check **< 15 MiB** steady RSS for the release suite and active tests, and **< 50 µs** p99 for 32 players on surf_me and bhop_lego2 with CS:S defaults. Include measurements with codecs. Report excursions and peak RSS. Cold decompression on surf_4am remains a documented miss.
+After the first measurements, stricter server targets were added. Retain the original table. Also check **< 15 MiB** steady RSS for the release suite and active tests, and **< 50 µs** p99 for 32 players on surf_me and bhop_lego2 with CS:S defaults. Include measurements with codecs. Report excursions and peak RSS. Cold decompression on surf_4am remains a documented miss.
 
-Exercise typed feature selection, KSF and SourceJump commands, split comparisons, rankings, bot spectating, map nominations and a live level switch. Round-trip TOML including cfg import and favorites. Check that stateless info requests do not create players. Verify direct connection without a map argument, wrong local revision rejection, disconnect and reconnection. Visually inspect the native renderer's main menu, server favorites with real loopback status, and both movement HUDs on Lavapipe.
+Exercise typed feature selection, surf and bhop commands, split comparisons, rankings, bot spectating, map nominations and a live level switch. Round-trip TOML including cfg import and favorites. Check that stateless info requests do not create players. Verify direct connection without a map argument, wrong local revision rejection, disconnect and reconnection. Visually inspect the native renderer's main menu, server favorites with real loopback status, and both movement HUDs on Lavapipe.
 
 ## Additional camera check
 
-The KSF clip exposes variable standing view offsets in low tunnels. After inspecting geometry and before changing playback, set a supplementary open-loop target of p99 ≤ 0.02 units for continuous one-step vertical view-offset error, both overall and for standing observations below 63.99 units. This is a fit to the supplied data. Keep the shared movement and CSS hull C++ fixtures unchanged, and report discontinuities and two-second eye errors separately.
+The surf clip exposes variable standing view offsets in low tunnels. After inspecting geometry and before changing playback, set a supplementary open-loop target of p99 ≤ 0.02 units for continuous one-step vertical view-offset error, both overall and for standing observations below 63.99 units. This is a fit to the supplied data. Keep the shared movement and CSS hull C++ fixtures unchanged, and report discontinuities and two-second eye errors separately.
