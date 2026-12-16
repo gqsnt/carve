@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 const PART: usize = 1024;
 const BURST: usize = 6;
-const KEYS: usize = 12;
+const KEYS: usize = 13;
 const _: () = assert!(KEYS <= u32::BITS as usize);
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -24,6 +24,7 @@ pub enum Key {
     Hub,
     ChatMap,
     Subscribe,
+    Group,
 }
 impl Key {
     const ALL: [Self; KEYS] = [
@@ -39,6 +40,7 @@ impl Key {
         Self::Hub,
         Self::ChatMap,
         Self::Subscribe,
+        Self::Group,
     ];
     fn read(b: u8) -> Option<Self> {
         Self::ALL.get(b as usize).copied()
@@ -52,6 +54,7 @@ impl Key {
             Self::Transition | Self::Session => 512,
             Self::Hub | Self::ChatMap => 4096,
             Self::Subscribe => 8,
+            Self::Group => group::MAX_BYTES,
         }
     }
 }

@@ -196,9 +196,11 @@ impl Capture {
             .transpose()?;
         let outcome = db.submit_capture(run, splits, frames, inputs.as_deref())?;
         if outcome.world_record {
+            let mut record = WorldRecord::new(run, splits);
+            record.committed = outcome.saved;
             events
                 .worlds
-                .try_push(WorldRecord::new(run, splits))
+                .try_push(record)
                 .map_err(|_| anyhow::anyhow!("too many simultaneous records"))?;
         }
         events.emit(Event::Complete(run, outcome))
@@ -860,7 +862,7 @@ impl Plugin for Timing {
             io: &r.io,
             movement: m,
             inputs: Some(&r.inputs),
-            eligible: r.repeat.is_none_or(|v| !v.drill),
+            eligible: !r.event_unranked && r.repeat.is_none_or(|v| !v.drill),
         };
         if let Err(e) = r.timer.advance(trial, s.shared.db.as_mut(), events) {
             r.timer.set(Phase::Invalid);

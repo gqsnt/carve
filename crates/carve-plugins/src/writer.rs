@@ -29,6 +29,13 @@ pub struct Receipt {
 }
 
 impl Receipt {
+    pub fn durable_wr(&self) -> Option<(carve_db::RecordId, carve_db::Run)> {
+        let outcome = self.result.as_ref().ok()?;
+        if !outcome.world_record {
+            return None;
+        }
+        Some((outcome.saved?, self.pending.record.run))
+    }
     pub fn failure(&self) -> Option<&str> {
         self.result.as_ref().err().map(AsRef::as_ref)
     }
@@ -87,6 +94,7 @@ impl Writer {
         let splits: Arc<[Split]> = Arc::from(splits);
         self.next = self.next.wrapping_add(1);
         let record = WorldRecord {
+            committed: None,
             run,
             splits: (!splits.is_empty()).then(|| splits.clone()),
         };

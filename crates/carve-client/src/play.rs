@@ -441,7 +441,7 @@ impl Play {
         self.world.prepare(gpu, camera);
         self.actors
             .prepare(gpu, &self.game, camera, self.size[1], self.ui.zones);
-        self.ui.draws = self.world.plan.draws.len() + 1 + usize::from(self.actors.visible());
+        self.ui.draws = self.world.plan.draws.len() + 1 + self.actors.draws();
         if let Some(menu) = settings {
             self.hud.prepare_settings(gpu, menu)?;
         } else {
@@ -483,8 +483,11 @@ impl Play {
             println!("moved  {entity}  {translation:?}");
         }
         println!(
-            "actors  {} runners  {} zones",
-            self.actors.runners, self.actors.zones
+            "actors  {} runners  {} zones  {} translucent ghosts in {} draws",
+            self.actors.runners,
+            self.actors.zones,
+            self.actors.ghost_count,
+            self.actors.ghost_draws()
         );
         println!(
             "view  {:?}  cluster {}  {} draws ({} world)  {} triangles  {} geometry bytes  validation errors {}",

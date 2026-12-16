@@ -315,6 +315,7 @@ pub struct Runner {
     watching: Option<usize>,
     live: bool,
     pending_rival: Option<Box<replays::Rivals>>,
+    event_unranked: bool,
     timer: timer::Timer,
     inputs: cin::Stream,
     practice: practice::Practice,
@@ -346,6 +347,12 @@ impl Runner {
         self.inputs.len()
     }
 
+    pub fn split_count(&self) -> u16 {
+        self.timer.main.splits.len() as u16
+    }
+    pub fn event_ranking(&mut self, eligible: bool) {
+        self.event_unranked = !eligible;
+    }
     pub fn clock(&self) -> u64 {
         self.clock
     }
@@ -503,6 +510,7 @@ impl Runner {
         self.timer
             .reset(course, services.physics(), &player, stage)?;
         self.inputs.restart();
+        self.event_unranked = false;
         self.repeat = None;
         self.player = player;
         self.io = io;
@@ -742,6 +750,7 @@ impl Host {
             view_epoch: 0,
             practice: practice::Practice::default(),
             inputs: cin::Stream::new(services.physics()),
+            event_unranked: false,
             timer: timer::Timer::new(
                 services.physics(),
                 services.setup().features.zones && services.setup().features.replays,
@@ -769,6 +778,28 @@ impl Host {
         for plugin in &mut self.plugins {
             plugin.on_leave(&mut services, r);
         }
+    }
+    /// One authoritative start for an entire group, independent of every
+    /// participant's previous track, saved position, style or replay state.
+    pub fn sync_spawn(&mut self, map: &Map, r: &mut Runner, eligible: bool) -> Result<()> {
+        let mut services = Services {
+            map,
+            shared: &mut self.shared,
+        };
+        let old = r.board;
+        r.player.style = carve_sim::Style::Normal;
+        r.start(&services, 0, 0, 0)?;
+        r.ghosts = [None, None];
+        r.pending_rival = None;
+        r.practice.clear();
+        r.event_ranking(eligible);
+        if r.board != old {
+            r.ranks(services.db())?;
+        }
+        Ok(())
+    }
+    pub fn layout_epoch(&self) -> u32 {
+        self.shared.epoch
     }
     pub fn refresh_courses(&mut self, map: &Map, directory: u32) -> Result<()> {
         let s = &mut self.shared;

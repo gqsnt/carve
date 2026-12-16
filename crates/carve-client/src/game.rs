@@ -330,7 +330,27 @@ impl Game {
         }
         match &self.link {
             Link::Remote(r) => r.peers(),
+            Link::Local(l) if l.server.online() > 1 => {
+                let mut people = l.server.peers().poses;
+                if let Some(me) = people.get_mut(l.id()) {
+                    *me = None;
+                }
+                people
+            }
             Link::Local(_) => [None; PLAYERS],
+        }
+    }
+    pub fn peer_ids(&self) -> [carve_net::SessionId; PLAYERS] {
+        match &self.link {
+            Link::Remote(r) => r.peer_ids(),
+            Link::Local(l) if l.server.online() > 1 => l.server.peers().occupants,
+            Link::Local(_) => Default::default(),
+        }
+    }
+    pub fn standings(&self) -> Option<&carve_net::group::Table> {
+        match &self.link {
+            Link::Remote(r) => r.standings(),
+            Link::Local(l) => l.server.standings(l.id()),
         }
     }
     pub fn scores(&self) -> Option<&carve_net::Scoreboard> {

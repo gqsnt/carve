@@ -6,7 +6,10 @@ mapcycle = ["surf_me", "bhop_lego2", "surf_ace", "bhop_octagon"]
 mode = "auto"
 database = "carve-hub.sqlite"
 props_dir = "props"
-plugins = ["practice", "zones", "replays", "mapvote", "admin", "anticheat"]
+plugins = ["practice", "zones", "replays", "mapvote", "admin", "anticheat", "race", "knockout", "wrpace"]
+
+# Optional outbound hook requires the webhooks feature and CARVE_WR_WEBHOOK.
+discord_wr = false
 
 [auth]
 allow_guest = true

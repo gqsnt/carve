@@ -11,6 +11,7 @@ pub enum Kind {
     Styles,
     Maps,
     Ssj,
+    Extension,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Row {
@@ -51,7 +52,14 @@ impl Menu {
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader(bytes);
         let generation = r.u32()?;
-        let kind = *[Kind::Records, Kind::Styles, Kind::Maps, Kind::Ssj].get(r.u8()? as usize)?;
+        let kind = *[
+            Kind::Records,
+            Kind::Styles,
+            Kind::Maps,
+            Kind::Ssj,
+            Kind::Extension,
+        ]
+        .get(r.u8()? as usize)?;
         let page = r.u16()?;
         let pages = r.u16()?;
         (generation != 0 && (1..=pages).contains(&page)).then_some(())?;

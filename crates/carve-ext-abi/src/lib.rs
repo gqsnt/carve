@@ -1,11 +1,13 @@
 #![no_std]
-//! Version 1 of the extension boundary. No engine handles, borrowed strings,
+//! Version 2 of the extension boundary. No engine handles, borrowed strings,
 //! platform-dependent layout, or authority to mutate simulation or storage.
 //! All integers and IEEE-754 fields use little-endian lanes. Reserved bytes
 //! must be zero, so a value has just one valid wire representation.
 use arrayvec::ArrayString;
 
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
+pub mod world;
+pub use world::{AvatarStyle, SessionId};
 pub const EVENT_BYTES: usize = 40;
 pub const EFFECT_BYTES: usize = 112;
 pub const NOTICE: u8 = 1;

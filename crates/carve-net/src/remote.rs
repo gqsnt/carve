@@ -45,6 +45,7 @@ pub struct Remote {
 #[derive(Default)]
 struct Sync {
     channels: chat::Channels,
+    group: Option<Box<group::Table>>,
     hub: Option<Box<world::HubSummary>>,
     resume: Option<auth::Resume>,
     transition: Option<WorldTransition>,
@@ -83,6 +84,16 @@ impl Sync {
                             world::HubSummary::decode(&b)
                                 .map(Box::new)
                                 .context("invalid Hub summary")
+                        })
+                        .transpose()?;
+                }
+                Key::Group => {
+                    self.group = u
+                        .value
+                        .map(|b| {
+                            group::Table::decode(&b)
+                                .map(Box::new)
+                                .context("invalid group standings")
                         })
                         .transpose()?;
                 }
@@ -394,7 +405,17 @@ impl Remote {
         }
         bail!("timed out connecting to {address}")
     }
-    /// Local audio event namespace. Never display or serialize this handle.
+    pub fn peer_ids(&self) -> [SessionId; PLAYERS] {
+        self.peers.occupants()
+    }
+    pub fn standings(&self) -> Option<&group::Table> {
+        let v = &self.client.authority;
+        let g = v.group?;
+        self.sync
+            .group
+            .as_deref()
+            .filter(|t| t.epoch == v.world_epoch && t.id == g.id)
+    }
     pub fn channels(&self) -> &chat::Channels {
         &self.sync.channels
     }
@@ -410,6 +431,7 @@ impl Remote {
     pub fn resume(&self) -> Option<&auth::Resume> {
         self.sync.resume.as_ref()
     }
+    /// Local audio event namespace. Never display or serialize this handle.
     pub fn audio_session(&self) -> u64 {
         self.token
     }
@@ -628,6 +650,19 @@ impl Remote {
     }
     pub fn view(&self) -> View {
         View {
+            group: self.client.authority.group.map(|mut g| {
+                let ahead = self
+                    .client
+                    .current
+                    .tick
+                    .wrapping_sub(self.client.authority.tick)
+                    .min(128);
+                g.freeze_ticks = g.freeze_ticks.saturating_sub(ahead as u16);
+                if g.elapsed > 0 {
+                    g.elapsed = g.elapsed.saturating_add(ahead);
+                }
+                g
+            }),
             player: self.client.current.player,
             view_epoch: self.client.current.view_epoch,
             ..self.client.authority

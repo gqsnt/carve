@@ -19,8 +19,13 @@ carve-sim.workspace = true
 carve-net.workspace = true
 carve-db.workspace = true
 carve-plugins.workspace = true
+carve-ext-abi.workspace = true
+carve-extensions.workspace = true
 crc32fast.workspace = true
 sha2.workspace = true
+ureq = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
@@ -29,4 +34,5 @@ allocation-counter = "0.8"
 rusqlite = {version = "0.44", default-features = false,features=["bundled"]}
 
 [features]
+webhooks = ["dep:ureq", "dep:rustls", "dep:serde_json"]
 postgres = ["carve-db/postgres"]

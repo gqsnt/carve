@@ -26,6 +26,7 @@ pub struct View {
     pub world_epoch: u32,
     pub notice: Option<Line>,
     pub span: chat::Span,
+    pub group: Option<group::Membership>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -252,7 +253,13 @@ fn write_state(
     }
     flags |= u8::from(v.world_epoch != 0) << 7;
     b.u8(flags)?;
-    b.u8(v.queued)?;
+    if v.queued > 64 {
+        return None;
+    }
+    b.u8(v.queued | u8::from(v.group.is_some()) << 7)?;
+    if let Some(g) = v.group {
+        g.write(b)?;
+    }
     if v.view_epoch != 0 {
         b.u32(v.view_epoch)?;
     }
@@ -320,7 +327,16 @@ fn read_state(
     if flags & 64 != 0 && flags & 56 != 0 {
         return None;
     }
-    let queued = r.u8()?;
+    let word = r.u8()?;
+    let queued = word & 127;
+    if queued > 64 {
+        return None;
+    }
+    let group = if word & 128 != 0 {
+        Some(group::Membership::read(&mut r)?)
+    } else {
+        None
+    };
     let view_epoch = if flags & 1 != 0 { r.u32()? } else { 0 };
     let line_ack = if flags & 2 != 0 { r.u32()? } else { 0 };
     let (notice, span) = if flags & 4 != 0 {
@@ -410,6 +426,7 @@ fn read_state(
             view_epoch,
             line_ack,
             queued,
+            group,
             player,
             hud,
             widgets,

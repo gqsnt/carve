@@ -34,6 +34,7 @@ mod scoreboard;
 mod worlds;
 pub use worlds::world_item;
 mod chat;
+mod group;
 mod scrub;
 mod studio;
 pub use scrub::Scrub;
@@ -441,6 +442,7 @@ impl Canvas<'_> {
             Kind::Styles => ("Movement style", "Reset to Normal"),
             Kind::Maps => ("Map rotation", "Current map info"),
             Kind::Ssj => ("Speed per jump", "Reset SSJ"),
+            Kind::Extension => ("Event controls", "Close"),
         };
         let width = 334.;
         let h = (self.size[1] - 24.).min(355.);
@@ -712,6 +714,7 @@ impl Canvas<'_> {
             }
             if ui.panel == Panel::Play {
                 if g.menu().is_none() {
+                    self.group_bar(g, ui.debug);
                     if let Some(t) = g.view.playback {
                         self.scrub(t)
                     } else {

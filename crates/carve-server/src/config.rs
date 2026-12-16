@@ -1,6 +1,6 @@
 //! Configuration is resolved before binding the socket. Only the server core
 //! handles paths and creates arenas, database connections and plugin instances.
-use super::{Arena, Catalog, Rules, Server};
+use super::{Arena, Catalog, Rules, Server, events};
 use anyhow::{Context, Result, ensure};
 use carve_db::{Sqlite, Storage};
 use carve_net::PLAYERS;
@@ -32,6 +32,7 @@ pub struct ServerConfig {
     pub plugins: Vec<String>,
     pub database: PathBuf,
     pub postgres_env: Option<String>,
+    pub discord_wr: bool,
     pub blob_dir: Option<PathBuf>,
     pub props_dir: Option<PathBuf>,
     pub cooked_dir: Option<PathBuf>,
@@ -62,10 +63,14 @@ impl Default for ServerConfig {
                 "mapvote",
                 "admin",
                 "anticheat",
+                "race",
+                "knockout",
+                "wrpace",
             ]
             .map(str::to_owned)
             .into(),
             database: "carve-server.sqlite".into(),
+            discord_wr: false,
             postgres_env: None,
             blob_dir: None,
             props_dir: None,
@@ -186,7 +191,7 @@ impl ServerConfig {
             self.plugins
                 .iter()
                 .map(String::as_str)
-                .filter(|s| !matches!(*s, "admin" | "anticheat")),
+                .filter(|s| !matches!(*s, "admin" | "anticheat") && !events::known(s)),
         )
     }
 
@@ -306,6 +311,12 @@ impl Rotation {
         println!("storage {}", db.backend());
         let mut server = Server::configured(arena, physics, db, setup)?;
         server.auth = c.auth.clone();
+        for name in c.plugins.iter().filter(|p| events::known(p)) {
+            server.enable_event(name)?;
+        }
+        if c.discord_wr {
+            server.start_wr_webhook()?;
+        }
         server.set_chat_policy(c.chat)?;
         server.set_anticheat(c.plugins.iter().any(|s| s == "anticheat"));
         server.set_owners(&c.owners)?;

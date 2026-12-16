@@ -3,6 +3,7 @@
 pub mod auth;
 mod browser;
 pub mod chat;
+pub mod group;
 pub mod reliable;
 pub use browser::{Browser, Reply, query, query_while};
 pub use carve_ext_abi::{Definitions, Values};
@@ -31,13 +32,7 @@ pub use snapshot::{Authoritative, Receiver, Sender, Transmission, View};
 pub const VISIBLE_PEERS: usize = 32;
 pub const MAX_RUNNERS: usize = 512;
 pub const PLAYERS: usize = VISIBLE_PEERS;
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default, Hash)]
-pub struct SessionId(pub u32);
-impl std::fmt::Display for SessionId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
+pub use carve_ext_abi::{AvatarStyle, SessionId};
 pub use snapshot::LiveFeed;
 pub const REDUNDANCY: usize = 4;
 pub const TEXT: usize = 192;

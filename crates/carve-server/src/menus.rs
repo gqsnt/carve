@@ -9,10 +9,38 @@ use std::fmt::Write;
 pub(super) struct Open {
     pub spec: Menu,
     board: carve_db::Board,
+    extension: Option<usize>,
 }
 impl Session {
     pub fn menu(&self) -> Option<&Menu> {
         self.open.as_ref().map(|m| &m.spec)
+    }
+    pub(super) fn extension_menu(
+        &mut self,
+        plugin: usize,
+        labels: [carve_ext_abi::Caption; ROWS],
+    ) -> Result<()> {
+        let mut rows = arrayvec::ArrayVec::new();
+        for label in labels.iter().filter(|l| !l.is_empty()) {
+            rows.push(Row {
+                label: Name::from(label.as_str()).ok().context("extension label")?,
+                detail: Name::new(),
+            });
+        }
+        let generation = self.menu_epoch.wrapping_add(1).max(1);
+        self.menu_epoch = generation;
+        self.open = Some(Box::new(Open {
+            board: self.runner.board(),
+            extension: Some(plugin),
+            spec: Menu {
+                generation,
+                kind: Kind::Extension,
+                page: 1,
+                pages: 1,
+                rows,
+            },
+        }));
+        Ok(())
     }
     pub(super) fn dismiss(&mut self) {
         if self.open.take().is_some() {
@@ -110,6 +138,7 @@ impl Server {
                 }
                 rows.len()
             }
+            Kind::Extension => anyhow::bail!("menu belongs to an extension"),
             Kind::Styles => {
                 for style in Style::ALL.into_iter().skip(offset).take(ROWS) {
                     let detail = if style == board.style { "Active" } else { "" };
@@ -134,6 +163,7 @@ impl Server {
                 rows,
             },
             board,
+            extension: None,
         }));
         Ok(())
     }
@@ -148,6 +178,7 @@ impl Server {
                 && m.allows(digit),
             "stale or invalid menu choice"
         );
+        let extension = open.extension;
         let (page, kind) = (m.page, m.kind);
         if matches!(digit, 7 | 8) {
             return self.open_menu(id, kind, if digit == 7 { page - 1 } else { page + 1 });
@@ -156,6 +187,12 @@ impl Server {
         s.dismiss();
         if digit == 9 {
             return Ok(());
+        }
+        if let Some(plugin) = extension {
+            if digit == 6 {
+                return Ok(());
+            }
+            return self.event_choice(id, plugin, digit - 1);
         }
         if kind == Kind::Ssj {
             self.command(

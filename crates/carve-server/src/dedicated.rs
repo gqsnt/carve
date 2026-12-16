@@ -60,6 +60,7 @@ struct Invite {
 struct Peer {
     travel: Option<hub::Travel>,
     plugin_channels: usize,
+    table: Option<(u32, u32)>,
     holder: Option<carve_sim::Hash>,
     refresh: Instant,
     last_active: Instant,
@@ -526,6 +527,7 @@ impl Dedicated {
                 let temp = std::mem::replace(&mut s.session, session);
                 self.server.by_session.remove(&temp);
                 self.server.by_session.insert(session, slot);
+                self.server.event_resume(slot);
             }
             Ok(Some(slot))
         })();
@@ -538,6 +540,7 @@ impl Dedicated {
                 self.peers[id] = Some(Box::new(Peer {
                     travel: None,
                     plugin_channels: 0,
+                    table: None,
                     holder,
                     refresh: now,
                     last_active: now,
@@ -809,6 +812,7 @@ impl Dedicated {
                     let ms = ((us + 500) / 1000).min(u128::from(u16::MAX - 1)) as u32;
                     peer.ping_ms =
                         Some(peer.ping_ms.map_or(ms, |p| (u32::from(p) * 3 + ms + 2) / 4) as u16);
+                    self.server.session_mut(id)?.event.rtt_ms = peer.ping_ms.unwrap_or_default();
                     peer.probe = None;
                 }
             }
@@ -935,6 +939,15 @@ impl Dedicated {
                 return;
             }
             peer.widgets = epoch;
+        }
+        let tag = self.server.table_tag(id);
+        if peer.table != tag {
+            let bytes = self.server.table_bytes(id);
+            if peer.state.publish(Key::Group, bytes).is_err() {
+                self.traffic.send_errors += 1;
+                return;
+            }
+            peer.table = tag;
         }
         let n = self.server.channels.plugin_count();
         if peer.plugin_channels != n {

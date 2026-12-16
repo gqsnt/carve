@@ -226,7 +226,8 @@ impl Client {
                 &self.physics,
                 self.course.as_ref(),
                 p.input,
-                self.authority.hud.watching.is_some(),
+                self.authority.hud.watching.is_some()
+                    || self.authority.frozen(self.current.tick.wrapping_add(1)),
             );
             p.result.clone_from(&self.current);
         }
@@ -279,7 +280,8 @@ impl Client {
             &self.physics,
             self.course.as_ref(),
             input,
-            self.authority.hud.watching.is_some(),
+            self.authority.hud.watching.is_some()
+                || self.authority.frozen(self.current.tick.wrapping_add(1)),
         );
         if self.pending.len() == PREDICTIONS {
             self.pending.pop_front();
@@ -305,6 +307,13 @@ impl Client {
         if !after(tick, self.authority.tick) {
             return None;
         }
+        let release = |v: &View| {
+            v.group
+                .filter(|g| g.freeze_ticks > 0)
+                .map(|g| v.tick.wrapping_add(u32::from(g.freeze_ticks)))
+        };
+        // A countdown expiring on schedule does not change any pending input.
+        let changed = release(&self.authority).filter(|d| after(*d, tick)) != release(&s.view);
         self.authority = s.view;
         self.anchor.tick = tick;
         self.anchor.player = s.view.player;
@@ -325,7 +334,7 @@ impl Client {
                 matched = p.result.matches(s);
             }
         }
-        if matched {
+        if matched && !changed {
             return Some(Adjust {
                 matched: true,
                 ..Adjust::default()
@@ -382,6 +391,12 @@ impl PeerView {
         }
         self.previous = self.latest.replace(poses).unwrap_or_default();
         true
+    }
+    pub fn occupants(&self) -> [SessionId; PLAYERS] {
+        self.latest
+            .as_ref()
+            .map(|p| p.occupants)
+            .unwrap_or_default()
     }
     pub fn sample(&self, fraction: f32) -> [Option<Avatar>; PLAYERS] {
         let Some(latest) = &self.latest else {

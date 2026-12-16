@@ -6,7 +6,7 @@ mod pose;
 use super::{DEPTH, Gpu, World};
 use crate::{game::Game, scene::Camera};
 use bytemuck::{Pod, Zeroable, cast_slice};
-use carve_net::PLAYERS;
+use carve_net::{AvatarStyle, PLAYERS};
 use carve_sim::Vec3;
 use pose::Gait;
 use wgpu::{
@@ -24,6 +24,7 @@ struct Part {
     end: [f32; 4],
     width: [f32; 4],
     tint: [f32; 4],
+    fade_near: f32,
 }
 impl Part {
     fn new(a: Vec3, b: Vec3, r: [f32; 2], side: Vec3, aspect: f32, tint: Vec3, alpha: f32) -> Self {
@@ -32,6 +33,7 @@ impl Part {
             end: b.extend(r[1]).to_array(),
             width: side.extend(aspect).to_array(),
             tint: tint.extend(alpha).to_array(),
+            fade_near: 0.,
         }
     }
 }
@@ -64,6 +66,9 @@ fn indices() -> [u16; RING as usize * 12] {
 
 pub struct Actors {
     pipeline: RenderPipeline,
+    translucent: RenderPipeline,
+    solid_end: u32,
+    pub ghost_count: usize,
     mesh: Buffer,
     buffer: Buffer,
     parts: Vec<Part>,
@@ -91,54 +96,63 @@ impl Actors {
             bind_group_layouts: &[Some(&world.pipeline.frame)],
             immediate_size: 0,
         });
-        const INPUT: [VertexAttribute; 4] = vertex_attr_array![
-            0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4
+        const INPUT: [VertexAttribute; 5] = vertex_attr_array![
+            0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4,4=>Float32
         ];
-        let pipeline = d.create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("Runners and courses"),
-            layout: Some(&layout),
-            vertex: VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[Some(VertexBufferLayout {
-                    array_stride: size_of::<Part>() as u64,
-                    step_mode: VertexStepMode::Instance,
-                    attributes: &INPUT,
-                })],
-            },
-            primitive: PrimitiveState {
-                cull_mode: Some(Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(DepthStencilState {
-                format: DEPTH,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(CompareFunction::Greater),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            fragment: Some(FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(ColorTargetState {
-                    format,
-                    blend: Some(BlendState::ALPHA_BLENDING),
-                    write_mask: ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            multisample: MultisampleState::default(),
-            cache: None,
-        });
+        let pipeline = |ghost: bool| {
+            d.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some(if ghost {
+                    "Group ghost silhouettes"
+                } else {
+                    "Runners and courses"
+                }),
+                layout: Some(&layout),
+                vertex: VertexState {
+                    module: &shader,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(VertexBufferLayout {
+                        array_stride: size_of::<Part>() as u64,
+                        step_mode: VertexStepMode::Instance,
+                        attributes: &INPUT,
+                    })],
+                },
+                primitive: PrimitiveState {
+                    cull_mode: Some(Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: Some(DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: Some(!ghost),
+                    depth_compare: Some(CompareFunction::Greater),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                fragment: Some(FragmentState {
+                    module: &shader,
+                    entry_point: Some(if ghost { "fs_ghost" } else { "fs" }),
+                    compilation_options: Default::default(),
+                    targets: &[Some(ColorTargetState {
+                        format,
+                        blend: Some(BlendState::ALPHA_BLENDING),
+                        write_mask: ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                multisample: MultisampleState::default(),
+                cache: None,
+            })
+        };
         let mesh = d.create_buffer_init(&BufferInitDescriptor {
             label: Some("Unit tapered cylinder"),
             contents: cast_slice(&indices()),
             usage: BufferUsages::INDEX,
         });
         Self {
-            pipeline,
+            pipeline: pipeline(false),
+            translucent: pipeline(true),
+            solid_end: 0,
+            ghost_count: 0,
             mesh,
             buffer: stream(d, 128),
             parts: Vec::with_capacity(128),
@@ -172,7 +186,11 @@ impl Actors {
         self.parts.clear();
         self.zones = 0;
         self.runners = 0;
+        self.ghost_count = 0;
         self.sample(game);
+        let mut ghosts = arrayvec::ArrayVec::<_, RUNNERS>::new();
+        let table = game.standings();
+        let sessions = game.peer_ids();
         let front = cam.axes().0;
         for (i, motion) in self.motions.iter().enumerate() {
             let Some(p) = motion.last else {
@@ -196,6 +214,24 @@ impl Actors {
                 continue;
             }
 
+            let style = i
+                .checked_sub(2)
+                .and_then(|i| table?.participant(sessions[i]))
+                .map_or(AvatarStyle::Solid, |r| r.style);
+            match style {
+                AvatarStyle::Hidden => continue,
+                AvatarStyle::Ghost {
+                    tint,
+                    alpha,
+                    fade_near,
+                } => {
+                    if alpha > 0 {
+                        ghosts.push((diff.dot(front), i, p, hull.max.z, tint, alpha, fade_near));
+                    }
+                    continue;
+                }
+                AvatarStyle::Solid => {}
+            }
             self.runners += 1;
             motion.emit(
                 &mut self.parts,
@@ -210,6 +246,19 @@ impl Actors {
                 self.lines
                     .draw(&game.arena.map, game.zones(), cam, height, &mut self.parts);
         }
+        self.solid_end = self.parts.len() as u32;
+        // A bounded far-to-near sort, stable for equal depth by slot.
+        ghosts.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        for (_, i, p, height, tint, alpha, fade) in ghosts {
+            let begin = self.parts.len();
+            let tint = Vec3::from_array(tint.map(|c| f32::from(c) / 255.));
+            self.motions[i].emit(&mut self.parts, p, height, tint, f32::from(alpha) / 255.);
+            for part in &mut self.parts[begin..] {
+                part.fade_near = f32::from(fade);
+            }
+            self.ghost_count += 1;
+            self.runners += 1;
+        }
         if self.visible() {
             let bytes = cast_slice(&self.parts);
             if bytes.len() as u64 > self.buffer.size() {
@@ -221,14 +270,27 @@ impl Actors {
     pub fn visible(&self) -> bool {
         !self.parts.is_empty()
     }
+    pub fn ghost_draws(&self) -> usize {
+        usize::from(self.parts.len() > self.solid_end as usize)
+    }
+    pub fn draws(&self) -> usize {
+        usize::from(self.solid_end > 0) + self.ghost_draws()
+    }
     pub fn draw(&self, pass: &mut RenderPass<'_>, world: &World) {
         if !self.visible() {
             return;
         }
-        pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &world.frame, &[]);
         pass.set_index_buffer(self.mesh.slice(..), IndexFormat::Uint16);
         pass.set_vertex_buffer(0, self.buffer.slice(..));
-        pass.draw_indexed(0..u32::from(RING) * 12, 0, 0..self.parts.len() as u32);
+        let mesh = 0..u32::from(RING) * 12;
+        if self.solid_end != 0 {
+            pass.set_pipeline(&self.pipeline);
+            pass.draw_indexed(mesh.clone(), 0, 0..self.solid_end);
+        }
+        if self.ghost_draws() != 0 {
+            pass.set_pipeline(&self.translucent);
+            pass.draw_indexed(mesh, 0, self.solid_end..self.parts.len() as u32);
+        }
     }
 }

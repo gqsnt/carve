@@ -661,3 +661,160 @@ fn signed_chat_across_worlds_with_untrusted_subscriptions() -> Result<()> {
     assert!(!saw(&h, 0, "old group") && !saw(&h, 1, "old group"));
     Ok(())
 }
+
+#[test]
+fn signed_group_reconnect_retains_identity_and_release() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut hub = f.hub()?;
+    let mut a = connect(&mut hub, 0, "lead", None)?;
+    let mut b = connect(&mut hub, 0, "away", None)?;
+    let prior = b.resume().cloned().unwrap();
+    let user = prior.session_id().unwrap();
+    pump(&mut hub, &mut a, 12, Some("!race"))?;
+    pump(&mut hub, &mut b, 12, Some("!race"))?;
+    pump(&mut hub, &mut a, 18, Some("!race start"))?;
+    pump(&mut hub, &mut b, 8, None)?;
+    let before = b.view().group.context("missing grid")?;
+    assert!(before.freeze_ticks > 100);
+    b.disconnect();
+    pump(&mut hub, &mut a, 10, None)?;
+    assert_eq!(hub.population(), 1);
+    let status = |h: &Hub| {
+        h.worlds[0]
+            .game
+            .server
+            .standings(0)
+            .unwrap()
+            .participant(user)
+            .unwrap()
+            .status
+    };
+    assert_eq!(status(&hub), carve_net::group::Status::Away);
+    let mut restored = connect(&mut hub, 0, "away", Some(&prior))?;
+    pump(&mut hub, &mut restored, 16, None)?;
+    assert_eq!(status(&hub), carve_net::group::Status::Ready);
+    let current = restored.view().group.unwrap();
+    assert_eq!((current.id, current.user), (before.id, user));
+    assert!(current.freeze_ticks < before.freeze_ticks);
+    let ss = &hub.worlds[0].game.server;
+    assert_eq!(
+        ss.view(0, 0).unwrap().group.unwrap().freeze_ticks,
+        ss.view(1, 0).unwrap().group.unwrap().freeze_ticks
+    );
+    assert_eq!(
+        restored.standings().context("lost standings")?.rows.len(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "32 signed UDP clients, seeding plus every round. Run in release."]
+fn signed_32_full_race_and_knockout() -> Result<()> {
+    use carve_net::group::{Stage, Status};
+    let f = Fixture::new()?;
+    let mut h = f.hub()?;
+    let mut clients = Vec::new();
+    for i in 0..32 {
+        clients.push(connect(&mut h, 0, &format!("Rider{i}"), None)?);
+    }
+    let arena = h.worlds[0].game.server.arena.clone();
+    let mut played = 0u32;
+    let mut tick =
+        |h: &mut Hub, clients: &mut [Remote], op: Option<&str>, everyone: bool| -> Result<()> {
+            for (i, c) in clients.iter_mut().enumerate() {
+                let line = op
+                    .filter(|_| i == 0 || everyone)
+                    .and_then(|s| Text::from(s).ok());
+                let forward = if c.view().group.is_some() && played > 25 {
+                    400.
+                } else {
+                    0.
+                };
+                c.step(
+                    &arena.map,
+                    UserCmd {
+                        forward,
+                        ..UserCmd::default()
+                    },
+                    line,
+                )?;
+            }
+            let now = Instant::now();
+            h.worlds[0].next = now;
+            h.step(now)?;
+            for c in clients.iter_mut() {
+                c.poll(&arena.map)?;
+            }
+            played += 1;
+            Ok(())
+        };
+    for kind in ["race", "knockout"] {
+        tick(&mut h, &mut clients, Some(&format!("!{kind}")), true)?;
+        for _ in 0..35 {
+            tick(&mut h, &mut clients, None, false)?;
+        }
+        for c in &clients {
+            assert_eq!(c.standings().context("grid did not arrive")?.rows.len(), 32);
+        }
+        tick(&mut h, &mut clients, Some(&format!("!{kind} start")), false)?;
+        let mut observed = false;
+        let mut observed_seed = false;
+        let mut observed_round = 0;
+        for i in 0..22_000 {
+            tick(&mut h, &mut clients, None, false)?;
+            let c = &clients[0];
+            let g = c.standings().context("lost the grid")?;
+            if i == 100 {
+                assert!(
+                    clients
+                        .iter()
+                        .all(|c| c.view().group.is_some_and(|g| g.freeze_ticks > 0)
+                            && c.view().player.velocity.length_squared() == 0.)
+                );
+            }
+            if g.phase == Stage::Running && g.rows[0].gate > 0 {
+                observed = true;
+                observed_seed |= g.round == 0;
+                observed_round = observed_round.max(g.round);
+            }
+            if g.phase == Stage::Complete {
+                break;
+            }
+        }
+        for _ in 0..22 {
+            tick(&mut h, &mut clients, None, false)?;
+        }
+        let first = clients[0].standings().unwrap();
+        assert_eq!(first.phase, Stage::Complete);
+        assert!(observed);
+        assert_eq!(first.rows[0].status, Status::Winner);
+        let mut watching = 0;
+        for c in &clients {
+            assert_eq!(c.standings().unwrap(), first);
+            if c.view().focus == Some(first.rows[0].user) {
+                watching += 1;
+            }
+        }
+        if kind == "knockout" {
+            assert!(observed_seed);
+            assert_eq!((observed_round, watching), (9, 31));
+        }
+        println!(
+            "{kind} 32 signed UDP  round={observed_round} spectators={watching} winner={} ticks={}",
+            first.rows[0].user, first.rows[0].ticks
+        );
+        tick(&mut h, &mut clients, Some(&format!("!{kind} end")), false)?;
+        for _ in 0..8 {
+            tick(&mut h, &mut clients, None, false)?;
+        }
+        assert!(clients.iter().all(|c| c.standings().is_none()));
+    }
+    let t = h.traffic();
+    println!("{played} frames  {t:?}");
+    assert_eq!(
+        (t.io_overflows, t.plugin_errors, t.invalid, t.send_errors),
+        (0, 0, 0, 0)
+    );
+    Ok(())
+}

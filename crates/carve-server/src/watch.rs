@@ -40,6 +40,10 @@ impl Server {
     }
 
     pub fn watch(&mut self, viewer: usize, session: SessionId) -> Result<()> {
+        ensure!(
+            !self.session(viewer).is_some_and(Session::in_event),
+            "Leave the event before watching"
+        );
         ensure!(self.host.setup().features.replays, "Spectating disabled");
         let index = self.lookup(session).context("Session unavailable")?;
         ensure!(index != viewer, "Cannot spectate yourself");

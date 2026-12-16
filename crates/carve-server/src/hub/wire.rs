@@ -94,8 +94,7 @@ impl Hub {
                     let session = w.game.server.session(slot).context("runner disconnected")?;
                     ensure!(session.runner.id == account, "different account");
                     ensure!(
-                        !travel.automatic
-                            || session.runner.phase() != carve_sim::game::Phase::Running,
+                        !travel.automatic || !session.protected_run(),
                         "active run protected"
                     );
                     from = Some((w.epoch(), slot, s, travel));
@@ -228,10 +227,7 @@ impl Hub {
             .context("runner disconnected")?;
         if auto {
             let s = src.server.session(p).context("runner missing")?;
-            if s.runner.phase() == carve_sim::game::Phase::Running
-                || s.runner.watching()
-                || peer.travel.is_some()
-            {
+            if s.protected_run() || s.runner.watching() || peer.travel.is_some() {
                 return Ok(());
             }
         }
@@ -294,7 +290,7 @@ impl Hub {
                     .iter()
                     .find(|(id, _)| *id == travel.target)
                     .map(|p| p.1);
-                let running = s.runner.phase() == carve_sim::game::Phase::Running;
+                let running = s.protected_run();
                 let ready = peer.ready.map(|v| v.ready);
                 if to.is_none() || travel.abort(now, running, ready) {
                     peer.travel = None;

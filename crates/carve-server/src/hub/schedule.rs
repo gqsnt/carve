@@ -260,10 +260,10 @@ impl Hub {
                     if now.saturating_duration_since(peer.last_active) > away
                         && now.saturating_duration_since(peer.last) < EXPIRY
                         && peer.travel.is_none()
-                        && w.game.server.session(p).is_some_and(|s| {
-                            s.runner.phase() != carve_sim::game::Phase::Running
-                                && !s.runner.watching()
-                        })
+                        && w.game
+                            .server
+                            .session(p)
+                            .is_some_and(|s| !s.protected_run() && !s.runner.watching())
                     {
                         w.game.server.leave(p);
                     }

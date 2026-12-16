@@ -6,6 +6,7 @@ pub mod chat;
 mod config;
 pub use config::{Rotation, ServerConfig};
 mod dedicated;
+pub mod events;
 pub mod interest;
 mod local;
 mod menus;
@@ -36,6 +37,7 @@ pub type TickBatch = [Option<TickInput>; PLAYERS];
 
 pub struct Session {
     chat: chat::Seat,
+    event: events::Seat,
     pub session: carve_net::SessionId,
     pub party: [carve_net::SessionId; 4],
     focus: Option<SpectateTarget>,
@@ -66,6 +68,7 @@ impl Session {
 pub struct MapWorld {
     pub channels: carve_net::chat::Channels,
     chat_policy: chat::Policy,
+    events: events::Host,
     pub world_epoch: u32,
     hub_requests: Option<std::collections::VecDeque<hub::Request>>,
     pub arena: Arc<Arena>,
@@ -110,6 +113,7 @@ impl MapWorld {
             world_epoch: 1,
             channels: Default::default(),
             chat_policy: Default::default(),
+            events: Default::default(),
             hub_requests: None,
             arena,
             host,
@@ -248,6 +252,7 @@ impl MapWorld {
         self.by_session.insert(session, id);
         self.slots[id] = Some(Box::new(Session {
             runner,
+            event: Default::default(),
             chat: chat::Seat::new(key, u8::from(account.0 > 0), self.chat_policy),
             session,
             party: Default::default(),
@@ -266,6 +271,7 @@ impl MapWorld {
     }
 
     pub fn leave(&mut self, id: usize) {
+        self.event_depart(id);
         if let Some(slot) = self.slots.get_mut(id)
             && let Some(s) = slot.take()
         {
@@ -296,7 +302,8 @@ impl MapWorld {
             return Ok(());
         }
         {
-            if self.hub_command(id, line.unwrap_or(text))?
+            if self.event_command(id, line.unwrap_or(text))?
+                || self.hub_command(id, line.unwrap_or(text))?
                 || self.watch_command(id, line.unwrap_or(text))?
                 || self.admin_command(id, line.unwrap_or(text))?
                 || self.menu_command(id, line.unwrap_or(text))?
@@ -358,6 +365,9 @@ impl MapWorld {
             for s in self.slots.iter_mut().flatten() {
                 receipt.publish(&mut s.runner);
             }
+            if let Some((id, run)) = receipt.durable_wr() {
+                self.record_event(id, run);
+            }
             self.announce();
         }
         errors
@@ -381,6 +391,7 @@ impl MapWorld {
             errors: self.receipts(false),
             ..TickStats::default()
         };
+        self.event_tick();
         for (i, &packet) in batch.iter().enumerate() {
             let Some(input) = packet else {
                 continue;
@@ -408,6 +419,13 @@ impl MapWorld {
             s.last_tick = input.tick;
             stats.players += 1;
             stats.gaps += u32::from(input.missing);
+            if s.event.frozen(self.clock) {
+                s.last = Step::default();
+                continue;
+            }
+            if s.event.unranked() {
+                r.event_ranking(false);
+            }
             s.last = match self.host.step(&self.arena.map, r, cmd) {
                 Ok(result) => result,
                 Err(e) => {
@@ -421,14 +439,19 @@ impl MapWorld {
             }
             stats.teleports += u32::from(s.last.teleported);
             stats.overflows += u32::from(s.last.overflow);
-            for record in self.host.world_records() {
+            for ri in 0..self.host.world_records().len() {
+                let record = &self.host.world_records()[ri];
                 for other in self.slots.iter_mut().flatten() {
                     if other.runner.id != record.run.player {
                         record.apply(&mut other.runner);
                     }
                 }
+                if let Some(id) = record.committed {
+                    self.record_event(id, record.run);
+                }
             }
             self.announce();
+            self.event_observe(i);
         }
         self.finish_watches();
         if let Err(e) = self.host.dispatch_records() {
@@ -458,6 +481,7 @@ impl MapWorld {
         });
         let mut view = View {
             tick: s.last_tick,
+            group: s.event.membership(self.clock, s.session),
             focus: None,
             playback: r.playback(),
             world_epoch: self.world_epoch,

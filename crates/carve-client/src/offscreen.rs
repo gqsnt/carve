@@ -280,3 +280,5 @@ fn save(o: &Options, target: &Target, gpu: &Gpu) -> Result<()> {
 
 #[cfg(test)]
 mod fixtures;
+#[cfg(test)]
+mod wave1;

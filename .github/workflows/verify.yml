@@ -12,3 +12,16 @@ jobs:
       - uses: actions/checkout@v4
       - run: cargo test --locked --release -p carve-server --test dedicated golden_cin_wr_regression
       - run: cargo test --locked --release -p carve-client --lib --features audio audio::
+  extension-abi:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo check --locked --target wasm32-unknown-unknown -p carve-ext-abi -p carve-extensions
+      - run: cargo test --locked --release -p carve-ext-abi -p carve-extensions
+      - name: Check extension dependency boundary
+        shell: bash
+        run: |
+          set -eo pipefail
+          cargo tree --locked -p carve-ext-abi -p carve-extensions -e normal,build --prefix none > extension-tree.txt
+          if grep -Ev '^(carve-extensions|carve-ext-abi|arrayvec|libm) |^$' extension-tree.txt; then exit 1; fi

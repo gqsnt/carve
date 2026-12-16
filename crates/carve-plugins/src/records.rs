@@ -39,6 +39,7 @@ impl Runner {
 /// Immutable, shared checkpoint line for runners on this exact board.
 /// A section may finish and get rearmed within a single movement.
 pub struct WorldRecord {
+    pub committed: Option<carve_db::RecordId>,
     pub run: Run,
     pub(super) splits: Option<Arc<[Split]>>,
 }
@@ -47,6 +48,7 @@ impl WorldRecord {
     pub(super) fn new(run: Run, splits: &[Split]) -> Self {
         Self {
             run,
+            committed: None,
             splits: (!splits.is_empty()).then(|| Arc::from(splits)),
         }
     }
