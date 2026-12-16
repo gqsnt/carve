@@ -1,0 +1,130 @@
+//! Recovery stays on the owning storage thread. PostgreSQL's full XID
+//! identifies the one uncertain transaction even when the response to
+//! COMMIT never arrives. Never guess about a transaction of unknown status.
+use super::*;
+#[cfg(feature = "test-support")]
+use std::sync::atomic::Ordering;
+
+struct Attempt {
+    xid: String,
+    outcomes: Vec<Outcome>,
+}
+
+fn transient(e: &anyhow::Error) -> bool {
+    let Some(db) = e.downcast_ref::<postgres::Error>() else {
+        return false;
+    };
+    db.is_closed()
+        || db.code().is_some_and(|s| {
+            s.code().starts_with("08")
+                || matches!(
+                    s.code(),
+                    "57P01" | "57P02" | "57P03" | "55P03" | "40001" | "40P01"
+                )
+        })
+}
+impl Store {
+    pub(super) fn persist(&mut self, rows: &[Submission]) -> Result<Vec<Outcome>> {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut uncertain = None;
+        let mut delay = Duration::from_millis(25);
+        loop {
+            let result = self.attempt(rows, &mut uncertain);
+            match result {
+                Ok(v) => return Ok(v),
+                Err(e)
+                    if Instant::now() >= deadline
+                        || (!self.sql.is_closed() && !transient(&e) && uncertain.is_none()) =>
+                {
+                    return Err(e);
+                }
+                Err(_) => {}
+            }
+            #[cfg(feature = "test-support")]
+            if let Some(probe) = &self.blobs.probe {
+                probe.retries.fetch_add(1, Ordering::Relaxed);
+            }
+            std::thread::sleep(delay);
+            delay = (delay * 2).min(Duration::from_millis(500));
+            if self.sql.is_closed()
+                && let Ok(sql) = connect(&self.config, "storage")
+            {
+                self.sql = sql;
+                self.reconcile = Instant::now();
+            }
+        }
+    }
+
+    fn attempt(
+        &mut self,
+        batch: &[Submission],
+        uncertain: &mut Option<Attempt>,
+    ) -> Result<Vec<Outcome>> {
+        if let Some(previous) = uncertain {
+            let status: Option<String> = self
+                .sql
+                .query_one("SELECT pg_xact_status($1::text::xid8)", &[&previous.xid])?
+                .try_get(0)?;
+            match status.as_deref() {
+                Some("committed") => {
+                    #[cfg(feature = "test-support")]
+                    if let Some(probe) = &self.blobs.probe {
+                        probe.ambiguous_recovered.fetch_add(1, Ordering::Release);
+                    }
+                    return Ok(std::mem::take(&mut previous.outcomes));
+                }
+                Some("aborted") => *uncertain = None,
+                Some("in progress") => bail!("commit still in progress"),
+                _ => bail!("could not establish prior PostgreSQL commit status"),
+            }
+        }
+        blob::staged(|force| {
+            let staged = batch
+                .iter()
+                .map(|v| {
+                    blob::Prepared::stage(
+                        Some(&self.blobs),
+                        v.run,
+                        &v.splits,
+                        v.replay.as_deref(),
+                        v.inputs.as_deref(),
+                        || records::preflight(&mut self.sql, v.run, force),
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut tx = self.sql.transaction()?;
+            #[cfg(feature = "test-support")]
+            let start = Instant::now();
+            let xid: String = tx
+                .query_one(
+                    "SELECT pg_current_xact_id()::text FROM meta FOR UPDATE",
+                    &[],
+                )?
+                .try_get(0)?;
+            #[cfg(feature = "test-support")]
+            let wait = start.elapsed().as_nanos() as u64;
+            let mut outcomes = Vec::with_capacity(batch.len());
+            for (attempt, media) in batch.iter().zip(staged) {
+                outcomes.push(records::insert(&mut tx, media, attempt)?);
+            }
+            if let Err(e) = tx.commit() {
+                *uncertain = Some(Attempt { xid, outcomes });
+                return Err(e.into());
+            }
+            #[cfg(feature = "test-support")]
+            if let Some(probe) = &self.blobs.probe {
+                let upper = start.elapsed().as_nanos() as u64;
+                probe
+                    .locks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((wait, upper));
+                if probe.lose_next_ack.swap(false, Ordering::AcqRel) {
+                    *uncertain = Some(Attempt { xid, outcomes });
+                    bail!("injected loss of COMMIT acknowledgement")
+                }
+            }
+            Ok(outcomes)
+        })
+    }
+}

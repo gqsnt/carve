@@ -15,7 +15,7 @@ pub use publication::Refresh;
 mod sqlite;
 mod worker;
 pub use projection::Projection;
-pub use worker::{BatchPort, Reply, StorageService, serve};
+pub use worker::{BatchPort, Reply, Staged, StorageService, serve};
 #[cfg(feature = "test-support")]
 pub use worker::{Counters, delayed};
 

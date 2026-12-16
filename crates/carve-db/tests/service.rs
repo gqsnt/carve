@@ -71,3 +71,103 @@ fn sqlite_retry_after_failed_publication_without_another_write() -> Result<()> {
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[cfg(feature = "postgres")]
+#[test]
+#[ignore = "tools/bench/pg-cluster.sh"]
+fn committed_receipt_and_policy_epoch_are_exactly_once() -> Result<()> {
+    use carve_sim::{Style, TickRate};
+    use postgres::{Client, NoTls, fallible_iterator::FallibleIterator};
+    let root = PathBuf::from(std::env::var("PGHOST")?).canonicalize()?;
+    let scratch = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scratch")
+        .canonicalize()?;
+    let dsn = std::env::var("CARVE_TEST_POSTGRES")?;
+    ensure!(
+        root.parent() == Some(scratch.as_path())
+            && root.join("data/postmaster.pid").is_file()
+            && dsn
+                == format!(
+                    "host={} dbname=postgres user={}",
+                    root.display(),
+                    std::env::var("PGUSER")?
+                ),
+        "private test database only"
+    );
+    let probe = std::sync::Arc::<blob::Probe>::default();
+    let mut blobs = FileBlobStore::new(root.join("blobs"));
+    blobs.probe = Some(probe.clone());
+    let mut db = serve_postgres(&dsn, blobs, "concurrency", 9, &["concurrency".into()])?;
+    let map = db.map("concurrency", 9)?;
+    let player = AccountId(17);
+    db.account(player, "suite", "runner")?;
+    let mut sql = Client::connect(&dsn, NoTls)?;
+    let writer = db.writer().ok_or_else(|| anyhow::anyhow!("no port"))?;
+    let v = Submission {
+        run: Run {
+            player,
+            board: Board {
+                sim_version: SimVersion::BhopV1,
+                map,
+                content: ContentIdentity::default(),
+                rules: [9; 32],
+                track: 0,
+                stage: 0,
+                style: Style::Normal,
+            },
+            rate: TickRate::Hundred,
+            ticks: 100,
+            elapsed_ns: 1_000_000_000,
+            jumps: 1,
+            strafes: 1,
+            sync: 9900,
+            finish_speed: Some(1024),
+        },
+        replay: Some(vec![8; 66]),
+        inputs: Some(vec![6; 88]),
+        splits: [].into(),
+    };
+    probe.lose_next_ack.store(true, Ordering::Release);
+    let mut staged = Staged::default();
+    writer.admit(&mut staged, v)?;
+    assert!(writer.flush(&mut staged, false)?);
+    let ack = writer
+        .next(true)
+        .unwrap()
+        .map_err(|s| anyhow::anyhow!("{s}"))?;
+    assert!(ack.world_record && ack.saved.is_some());
+    assert_eq!(writer.charged(), 0);
+    assert_eq!(probe.ambiguous_recovered.load(Ordering::Acquire), 1);
+    assert_eq!(
+        sql.query_one("SELECT count(*) FROM carve.runs", &[])?
+            .try_get::<_, i64>(0)?,
+        1
+    );
+    sql.batch_execute("LISTEN carve_changed")?;
+    let cursor = |c: &mut Client| -> Result<i64> {
+        Ok(c.query_one("SELECT epoch FROM carve.meta", &[])?
+            .try_get(0)?)
+    };
+    let start = cursor(&mut sql)?;
+    db.moderate(Decision {
+        actor: player,
+        reason: "kick".into(),
+        action: Action::Kick {
+            target: AccountId(65),
+        },
+    })?;
+    db.moderate(sanctions(AccountId(65)))?;
+    let limit = Instant::now() + Duration::from_secs(2);
+    while !db.access().unwrap().banned(AccountId(65), None, 0) {
+        db.poll()?;
+        ensure!(Instant::now() < limit, "ban not visible");
+        std::thread::sleep(Duration::from_millis(1))
+    }
+    assert_eq!(cursor(&mut sql)?, start + 1);
+    let mut notes = sql.notifications();
+    let mut scan = notes.timeout_iter(Duration::from_millis(25));
+    assert_eq!(scan.next()?.unwrap().payload(), (start + 1).to_string());
+    assert!(scan.next()?.is_none());
+    println!("PG lost commit ACK recovered=1 rows=1 epoch_delta=1 NOTIFY=1");
+    Ok(())
+}

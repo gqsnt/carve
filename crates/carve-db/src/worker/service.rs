@@ -83,6 +83,7 @@ impl StorageService {
             queue: Arc::new(Queue {
                 tx: Some(tx),
                 thread: Some(thread),
+                charged: Arc::default(),
                 buffers: Mutex::new([
                     Pool::new(32, 256 * 1024),
                     Pool::new(2, 8 * 1024 * 1024 + 12),
@@ -98,7 +99,7 @@ impl StorageService {
     pub fn world(&self, name: &str, directory: u32) -> Result<Box<dyn Storage>> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let (results, rx) = mpsc::sync_channel(DEPTH);
+        let (results, rx) = mpsc::channel();
         let (ready, boot) = mpsc::sync_channel(1);
         let output = Arc::new(Mutex::new(Updates::default()));
         self.queue
@@ -134,7 +135,7 @@ impl StorageService {
 struct World {
     map: MapId,
     output: Delivery,
-    results: SyncSender<Reply>,
+    results: Replies,
     mounted: Option<ContentIdentity>,
 }
 
@@ -310,20 +311,24 @@ impl<D: Backend> Worker<D> {
                 }
             }
             Work::Batch(batch) => {
-                let n = batch.len();
                 let results = world.results.clone();
-                let answer = self.db.commit(&batch);
-                drop(batch);
-                let update = if answer
-                    .as_ref()
-                    .is_ok_and(|v| v.iter().any(|r| r.saved.is_some()))
-                {
-                    self.reconcile(true)
-                } else {
-                    Ok(())
-                };
-                deliver(&results, n, answer);
-                return update;
+                let quantum = if batch.atomic { batch.rows.len() } else { 4 };
+                let mut update = false;
+                let mut answers = Vec::new();
+                for chunk in batch.rows.chunks(quantum) {
+                    let answer = self.db.commit(chunk);
+                    update |= answer
+                        .as_ref()
+                        .is_ok_and(|v| v.iter().any(|r| r.saved.is_some()));
+                    answers.push((chunk.len(), answer));
+                }
+                drop(batch.rows);
+                let publication = if update { self.reconcile(true) } else { Ok(()) };
+                let mut credits = batch.credits.into_iter();
+                for (n, result) in answers {
+                    deliver(&results, credits.by_ref().take(n).collect(), result);
+                }
+                return publication;
             }
             Work::Ghost(id) => {
                 Arc::make_mut(&mut self.view).remember(id, self.db.replay(id).unwrap_or_default());

@@ -142,8 +142,21 @@ pub(super) fn staged<T>(mut f: impl FnMut(bool) -> Result<T>) -> Result<T> {
     }
 }
 
+#[cfg(feature = "test-support")]
+#[derive(Default)]
+pub struct Probe {
+    pub delay_ms: AtomicU64,
+    pub delayed: AtomicU64,
+    pub lose_next_ack: std::sync::atomic::AtomicBool,
+    pub ambiguous_recovered: AtomicU64,
+    pub retries: AtomicU64,
+    /// Wait (including query RTT), and hold upper bound (including wait).
+    pub locks: std::sync::Mutex<Vec<(u64, u64)>>,
+}
 #[derive(Clone)]
 pub struct FileBlobStore {
+    #[cfg(feature = "test-support")]
+    pub probe: Option<std::sync::Arc<Probe>>,
     mounted: HashMap<ContentIdentity, (Revision, OnceLock<Hash>)>,
     root: PathBuf,
 }
@@ -197,6 +210,8 @@ impl FileBlobStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             root: path.into(),
+            #[cfg(feature = "test-support")]
+            probe: None,
             mounted: HashMap::new(),
         }
     }
@@ -274,6 +289,14 @@ fn sync_dir(_: &Path) -> Result<()> {
 impl BlobStore for FileBlobStore {
     fn put(&self, kind: Kind, bytes: &[u8]) -> Result<Blob> {
         static UNIQUE: AtomicU64 = AtomicU64::new(0);
+        #[cfg(feature = "test-support")]
+        if let Some(probe) = &self.probe {
+            let delay = probe.delay_ms.load(Ordering::Acquire);
+            if delay > 0 {
+                probe.delayed.fetch_add(1, Ordering::Release);
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+        }
         ensure!(
             !bytes.is_empty() && bytes.len() <= kind.limit(),
             "invalid object length"

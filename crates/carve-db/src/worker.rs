@@ -3,6 +3,7 @@
 use super::*;
 use anyhow::{Context, bail};
 use projection::Live;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     collections::VecDeque,
     sync::{
@@ -24,7 +25,7 @@ pub(super) enum Work {
     Tier(MapTier),
     Zones(Vec<Zone>),
     Moderate(Decision),
-    Batch(Vec<Submission>),
+    Batch(Staged),
     Invalidate(RecordId, AccountId, String),
     Ghost(RecordId),
     Timeline(RecordId),
@@ -38,7 +39,7 @@ enum Message {
         id: u64,
         name: String,
         directory: u32,
-        results: SyncSender<Reply>,
+        results: Replies,
         output: Delivery,
         ready: SyncSender<Boot>,
     },
@@ -49,6 +50,7 @@ struct Queue {
     tx: Option<SyncSender<Message>>,
     thread: Option<JoinHandle<()>>,
     buffers: Mutex<[Pool; 2]>,
+    charged: Arc<AtomicUsize>,
     #[cfg(feature = "test-support")]
     counters: Arc<Counters>,
 }
@@ -207,20 +209,110 @@ impl Client {
     }
 }
 
-/// The host bounds all accepted but undelivered submissions by CAPACITY.
-/// A worker can always publish every outstanding receipt on shutdown.
+/// Credits cover every stage from initial admission to consumption of the
+/// durable receipt. Even a runner disconnect or a dropped world releases
+/// them. The 4 KiB floor bounds small-job and channel metadata as well.
+const FLOOR: usize = 4096;
+struct Credit {
+    charged: Arc<AtomicUsize>,
+    bytes: usize,
+}
+impl Drop for Credit {
+    fn drop(&mut self) {
+        self.charged.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+type Replies = mpsc::Sender<(Reply, Credit)>;
+#[derive(Default)]
+pub struct Staged {
+    rows: Vec<Submission>,
+    credits: Vec<Credit>,
+    atomic: bool,
+}
+impl Staged {
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+}
 pub struct BatchPort {
     endpoint: Arc<Endpoint>,
-    rx: Receiver<Reply>,
+    // This channel always carries a non-cloneable permit. At most
+    // BYTE_BUDGET/FLOOR results can exist across all worlds combined.
+    rx: Receiver<(Reply, Credit)>,
 }
 impl BatchPort {
-    pub const CAPACITY: usize = DEPTH;
+    pub const BYTE_BUDGET: usize = 256 * 1024 * 1024;
+    pub fn charged(&self) -> usize {
+        self.endpoint.queue.charged.load(Ordering::Relaxed)
+    }
+    pub fn admit(&self, staged: &mut Staged, mut v: Submission) -> Result<()> {
+        for bytes in [&mut v.replay, &mut v.inputs].into_iter().flatten() {
+            if bytes.capacity() > bytes.len().saturating_mul(2).max(FLOOR) {
+                bytes.shrink_to_fit();
+            }
+        }
+        let bytes = FLOOR
+            + std::mem::size_of_val(v.splits.as_ref())
+            + v.replay.as_ref().map_or(0, Vec::capacity)
+            + v.inputs.as_ref().map_or(0, Vec::capacity);
+        let charged = &self.endpoint.queue.charged;
+        let mut current = charged.load(Ordering::Relaxed);
+        loop {
+            let next = current
+                .checked_add(bytes)
+                .filter(|n| *n <= Self::BYTE_BUDGET)
+                .context("record byte budget exhausted, time not saved")?;
+            match charged.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(now) => current = now,
+            }
+        }
+        staged.credits.push(Credit {
+            charged: charged.clone(),
+            bytes,
+        });
+        staged.rows.push(v);
+        Ok(())
+    }
+    /// A full FIFO returns ownership for retry next tick. Only an explicit
+    /// teardown barrier may wait here.
+    pub fn flush(&self, staged: &mut Staged, wait: bool) -> Result<bool> {
+        if staged.is_empty() {
+            return Ok(true);
+        }
+        let tx = self.endpoint.queue.tx.as_ref().context("storage stopped")?;
+        let msg = Message::Job(self.endpoint.id, Work::Batch(std::mem::take(staged)));
+        if wait {
+            tx.send(msg)
+                .map_err(|_| anyhow::anyhow!("storage worker stopped"))?;
+            return Ok(true);
+        }
+        match tx.try_send(msg) {
+            Ok(()) => Ok(true),
+            Err(mpsc::TrySendError::Full(Message::Job(_, Work::Batch(batch)))) => {
+                *staged = batch;
+                Ok(false)
+            }
+            Err(_) => bail!("storage worker stopped"),
+        }
+    }
+    /// Direct callers request an atomic transaction. A server tick uses
+    /// independently admitted finishes, divided into small transactions.
     pub fn dispatch(&self, batch: Vec<Submission>) -> Result<()> {
-        ensure!(
-            !batch.is_empty() && batch.len() <= Self::CAPACITY,
-            "invalid batch length"
-        );
-        self.endpoint.send(Work::Batch(batch))
+        ensure!(!batch.is_empty(), "empty batch");
+        let mut staged = Staged {
+            atomic: true,
+            ..Staged::default()
+        };
+        for v in batch {
+            self.admit(&mut staged, v)?;
+        }
+        ensure!(self.flush(&mut staged, false)?, "storage queue full");
+        Ok(())
     }
     pub fn next(&self, wait: bool) -> Option<Reply> {
         let r = if wait {
@@ -232,18 +324,18 @@ impl BatchPort {
                 Err(TryRecvError::Disconnected) => None,
             }
         };
-        Some(r.unwrap_or_else(|| Err("storage stopped".into())))
+        Some(r.map_or_else(|| Err("storage stopped".into()), |(v, _)| v))
     }
     /// For an independently injected writer with no read backend.
     pub fn isolated(mut backend: Box<dyn BatchWriter>) -> Result<Self> {
         let (tx, work) = mpsc::sync_channel(DEPTH);
-        let (results, rx) = mpsc::sync_channel(DEPTH);
+        let (results, rx) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("carve-test-store".into())
             .spawn(move || {
                 for job in work {
                     if let Message::Job(_, Work::Batch(batch)) = job {
-                        deliver(&results, batch.len(), backend.commit(&batch));
+                        deliver(&results, batch.credits, backend.commit(&batch.rows));
                     }
                 }
             })?;
@@ -254,6 +346,7 @@ impl BatchPort {
                     tx: Some(tx),
                     thread: Some(thread),
                     buffers: Mutex::new([Pool::new(0, 0), Pool::new(0, 0)]),
+                    charged: Arc::default(),
                     #[cfg(feature = "test-support")]
                     counters: Arc::default(),
                 }),
@@ -262,20 +355,20 @@ impl BatchPort {
         })
     }
 }
-fn deliver(tx: &SyncSender<Reply>, count: usize, replies: Result<Vec<Outcome>>) {
-    match replies.and_then(|v| {
-        ensure!(v.len() == count, "wrong result count");
-        Ok(v)
+fn deliver(tx: &Replies, credits: Vec<Credit>, results: Result<Vec<Outcome>>) {
+    match results.and_then(|rows| {
+        ensure!(rows.len() == credits.len(), "wrong result count");
+        Ok(rows)
     }) {
-        Ok(values) => {
-            for v in values {
-                let _ = tx.send(Ok(v));
+        Ok(rows) => {
+            for (row, permit) in rows.into_iter().zip(credits) {
+                let _ = tx.send((Ok(row), permit));
             }
         }
         Err(e) => {
-            let reason: Arc<str> = format!("{e:#}").into();
-            for _ in 0..count {
-                let _ = tx.send(Err(reason.clone()));
+            let message: Arc<str> = format!("{e:#}").into();
+            for permit in credits {
+                let _ = tx.send((Err(message.clone()), permit));
             }
         }
     }

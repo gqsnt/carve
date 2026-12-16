@@ -83,6 +83,8 @@ pub struct MapWorld {
     slots: Vec<Option<Box<Session>>>,
     generations: Vec<u8>,
     by_session: std::collections::HashMap<carve_net::SessionId, usize>,
+    by_account: std::collections::HashMap<carve_db::AccountId, usize>,
+    deferred_errors: u32,
     clock: u32,
     capacity: usize,
 }
@@ -128,6 +130,8 @@ impl MapWorld {
             slots: (0..DEFAULT_CAPACITY).map(|_| None).collect(),
             generations: vec![0; DEFAULT_CAPACITY],
             by_session: Default::default(),
+            by_account: Default::default(),
+            deferred_errors: 0,
             clock: 0,
             capacity: DEFAULT_CAPACITY,
         })
@@ -196,14 +200,17 @@ impl MapWorld {
 
     fn announce(&mut self) {
         if let Some(note) = self.host.take_announcement() {
-            for s in self.slots.iter_mut().flatten() {
-                if Some(s.runner.id) != note.except {
-                    let channel = match note.topic {
-                        carve_plugins::Topic::Records => carve_net::chat::RECORDS,
-                        carve_plugins::Topic::Events => carve_net::chat::EVENTS,
-                    };
-                    s.channel_notice(channel, &note.text);
-                }
+            self.publish_note(&note);
+        }
+    }
+    fn publish_note(&mut self, note: &carve_plugins::Announcement) {
+        for s in self.slots.iter_mut().flatten() {
+            if Some(s.runner.id) != note.except {
+                let channel = match note.topic {
+                    carve_plugins::Topic::Records => carve_net::chat::RECORDS,
+                    carve_plugins::Topic::Events => carve_net::chat::EVENTS,
+                };
+                s.channel_notice(channel, &note.text);
             }
         }
     }
@@ -234,7 +241,7 @@ impl MapWorld {
         self.check_admission(account, None)?;
         let key = carve_net::chat::name_key(name)?;
         ensure!(
-            !self.slots.iter().flatten().any(|s| s.runner.id == account),
+            !self.by_account.contains_key(&account),
             "account already connected"
         );
         ensure!(self.online() < self.capacity, "server full");
@@ -254,6 +261,7 @@ impl MapWorld {
         self.generations[id] = self.generations[id].wrapping_add(1);
         let session = watch::next_session();
         self.by_session.insert(session, id);
+        self.by_account.insert(account, id);
         self.slots[id] = Some(Box::new(Session {
             runner,
             principal: None,
@@ -291,6 +299,7 @@ impl MapWorld {
                 );
             }
             self.by_session.remove(&s.session);
+            self.by_account.remove(&s.runner.id);
             self.generations[id] = s.epoch;
             self.host.leave(&self.arena.map, &s.runner);
         }
@@ -349,33 +358,55 @@ impl MapWorld {
     }
 
     fn receipts(&mut self, wait: bool) -> u32 {
+        // A synchronized finish can return thousands of receipts. Confirm
+        // owners in FIFO order and broadcast once for each bounded turn.
+        // The indexed projection already carries every committed WR and
+        // split line; no finish-by-slot product is needed.
         let mut errors = 0;
-        while let Some(receipt) = self.host.next_receipt(wait) {
-            if let Err(e) = self.poll_storage() {
-                eprintln!("Storage update failed  {e:#}");
-                errors += 1;
-            }
+        let mut note = None;
+        let mut count = 0;
+        let mut delivered = 0;
+        while wait || delivered < 128 {
+            let Some(receipt) = self.host.next_receipt(wait) else {
+                break;
+            };
+            delivered += 1;
             if let Some(s) = self
-                .slots
-                .iter_mut()
-                .flatten()
-                .find(|s| s.runner.id == receipt.player())
+                .by_account
+                .get(&receipt.player())
+                .and_then(|i| self.slots[*i].as_deref_mut())
             {
                 if let Err(e) = self.host.confirm(&self.arena.map, &mut s.runner, &receipt) {
                     eprintln!("Record confirmation error  {e:#}");
                     errors += 1;
                 }
+                receipt.publish(&mut s.runner);
             } else if let Some(e) = receipt.failure() {
                 eprintln!("Record save failed for disconnected runner  {e}");
                 errors += 1;
             }
-            for s in self.slots.iter_mut().flatten() {
-                receipt.publish(&mut s.runner);
-            }
             if let Some((id, run)) = receipt.durable_wr() {
                 self.record_event(id, run);
             }
-            self.announce();
+            if let Some(message) = self.host.take_announcement() {
+                count += 1;
+                note = Some(message);
+            }
+        }
+        if delivered > 0
+            && let Err(e) = self.poll_storage()
+        {
+            errors += 1;
+            eprintln!("Storage update failed  {e:#}");
+        }
+        if let Some(mut message) = note {
+            if count > 1 {
+                use std::fmt::Write;
+                message.except = None;
+                message.text.clear();
+                let _ = write!(message.text, "{count} finishes  •  !top for standings");
+            }
+            self.publish_note(&message);
         }
         errors
     }
@@ -389,13 +420,15 @@ impl MapWorld {
 
     pub fn tick(&mut self, batch: &[Option<TickInput>]) -> TickStats {
         self.clock = self.clock.wrapping_add(1);
+        let mut errors = std::mem::take(&mut self.deferred_errors);
         if let Err(e) = self.poll_storage() {
+            errors += 1;
             eprintln!("Storage update failed  {e:#}");
             self.broadcast(format_args!("Storage update failed. Check the server log."));
         }
         self.host.tick(&self.arena.map, self.clock);
         let mut stats = TickStats {
-            errors: self.receipts(false),
+            errors: errors + self.receipts(false),
             ..TickStats::default()
         };
         self.event_tick();
@@ -433,6 +466,7 @@ impl MapWorld {
             if s.event.unranked() {
                 r.event_ranking(false);
             }
+            let before = r.signals().map_or(0, |t| t.dropped);
             s.last = match self.host.step(&self.arena.map, r, cmd) {
                 Ok(result) => result,
                 Err(e) => {
@@ -441,6 +475,7 @@ impl MapWorld {
                     Step::default()
                 }
             };
+            stats.errors += r.signals().map_or(0, |t| t.dropped.saturating_sub(before));
             if epoch != r.view_epoch || s.last.teleported {
                 s.epoch = s.epoch.wrapping_add(1);
             }

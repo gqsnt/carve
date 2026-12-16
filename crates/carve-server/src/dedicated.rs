@@ -619,6 +619,7 @@ impl Dedicated {
             let (id, provider) = match (&principal, answer) {
                 (Some(p), Some(v)) => {
                     let a = v.map_err(|e| {
+                        self.server.deferred_errors = self.server.deferred_errors.saturating_add(1);
                         eprintln!("Account lookup failed  {e:#}");
                         anyhow::anyhow!("identity store unavailable")
                     })?;
@@ -644,6 +645,7 @@ impl Dedicated {
             let storage = self.server.poll_storage();
             self.disconnect_removed();
             if let Err(e) = storage {
+                self.server.deferred_errors = self.server.deferred_errors.saturating_add(1);
                 eprintln!("Storage update failed during admission  {e:#}");
                 anyhow::bail!("storage update failed, retry");
             }

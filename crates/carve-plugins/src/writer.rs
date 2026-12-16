@@ -3,15 +3,10 @@
 use super::*;
 #[cfg(test)]
 use carve_db::BatchWriter;
-use carve_db::{BatchPort, Reply, Submission};
+use carve_db::{BatchPort, Reply, Staged, Submission};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::mpsc::{self, Receiver, SyncSender};
-
-// A full Hub world can finish a stage and main course on the same tick.
-// Limit the entire pipeline, including delivered but unread receipts, to
-// exactly what the worker can drain even during shutdown.
-const CAPACITY: usize = BatchPort::CAPACITY;
 
 struct Pending {
     clock: u64,
@@ -61,7 +56,7 @@ pub(super) struct Writer {
     port: BatchPort,
     next: u64,
     pending: VecDeque<Pending>,
-    staged: Vec<Submission>,
+    staged: Staged,
 }
 
 impl Writer {
@@ -74,7 +69,7 @@ impl Writer {
             port,
             next: 0,
             pending: VecDeque::new(),
-            staged: Vec::new(),
+            staged: Staged::default(),
         }
     }
 
@@ -87,10 +82,6 @@ impl Writer {
         replay: Option<Vec<u8>>,
         inputs: Option<Vec<u8>>,
     ) -> Result<u64> {
-        ensure!(
-            self.pending.len() < CAPACITY,
-            "save queue full, time not saved"
-        );
         let splits: Arc<[Split]> = Arc::from(splits);
         self.next = self.next.wrapping_add(1);
         let record = WorldRecord {
@@ -98,6 +89,15 @@ impl Writer {
             run,
             splits: (!splits.is_empty()).then(|| splits.clone()),
         };
+        self.port.admit(
+            &mut self.staged,
+            Submission {
+                run,
+                splits,
+                replay,
+                inputs,
+            },
+        )?;
         self.pending.push_back(Pending {
             failed: None,
             id: self.next,
@@ -105,19 +105,16 @@ impl Writer {
             clock,
             record,
         });
-        self.staged.push(Submission {
-            run,
-            splits,
-            replay,
-            inputs,
-        });
         Ok(self.next)
     }
 
     fn dispatch(&mut self) -> Result<()> {
+        self.flush(false)
+    }
+    fn flush(&mut self, wait: bool) -> Result<()> {
         let count = self.staged.len();
         if count > 0
-            && let Err(e) = self.port.dispatch(std::mem::take(&mut self.staged))
+            && let Err(e) = self.port.flush(&mut self.staged, wait)
         {
             let msg: Arc<str> = format!("{e:#}").into();
             for p in self.pending.iter_mut().rev().take(count) {
@@ -129,6 +126,12 @@ impl Writer {
     }
 
     fn next(&mut self, wait: bool) -> Option<Receipt> {
+        if wait
+            && !self.staged.is_empty()
+            && let Err(e) = self.flush(true)
+        {
+            eprintln!("record dispatch failed  {e:#}");
+        }
         if self.pending.len() == self.staged.len() {
             return None;
         }
@@ -319,15 +322,69 @@ mod tests {
     }
 
     #[test]
+    fn saturated_worker_retries_owned_jobs_in_order_and_releases_bytes() -> Result<()> {
+        struct Paused {
+            first: Option<Receiver<()>>,
+        }
+        impl BatchWriter for Paused {
+            fn commit(&mut self, rows: &[Submission]) -> Result<Vec<Outcome>> {
+                if let Some(first) = self.first.take() {
+                    first.recv_timeout(Duration::from_secs(3))?;
+                }
+                Ok(rows
+                    .iter()
+                    .map(|r| Outcome {
+                        saved: Some(RecordId(r.run.player.0)),
+                        world_record: false,
+                        previous_personal_ns: None,
+                        previous_world_ns: None,
+                        previous_personal_speed: None,
+                        previous_world_speed: None,
+                    })
+                    .collect())
+            }
+        }
+        let (resume, rx) = mpsc::sync_channel(1);
+        let mut writer = Writer::new(Box::new(Paused { first: Some(rx) }))?;
+        for i in 1..=3000 {
+            let mut run = item();
+            run.player = PlayerId(i);
+            let section = (i - 1) % 6;
+            run.board.stage = section as u16;
+            writer.stage(run, section == 0, 0, &[], Some(vec![0; 128]), None)?;
+            writer.dispatch()?;
+        }
+        assert!(!writer.staged.is_empty(), "fixture did not saturate worker");
+        assert!(writer.port.charged() >= 3000 * (4096 + 128));
+        resume.send(())?;
+        for i in 1..=3000 {
+            assert_eq!(
+                writer
+                    .next(true)
+                    .context("no receipt")?
+                    .result
+                    .unwrap()
+                    .saved,
+                Some(RecordId(i))
+            );
+        }
+        assert_eq!(writer.port.charged(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn capacity_includes_delivered_but_unread_results_and_shutdown_drains() -> Result<()> {
         let (started, rx) = mpsc::sync_channel(1);
         let (tx, release) = mpsc::sync_channel(1);
         let mut writer = Writer::new(Box::new(Delayed { started, release }))?;
-        for _ in 0..CAPACITY {
-            writer.stage(item(), true, 0, &[], None, None)?;
+        let mut admitted = 0;
+        while writer.stage(item(), true, 0, &[], None, None).is_ok() {
+            admitted += 1;
         }
+        assert!(admitted >= 3000);
+        assert_eq!(writer.port.charged(), BatchPort::BYTE_BUDGET);
         writer.dispatch()?;
-        assert_eq!(rx.recv_timeout(Duration::from_secs(3))?, CAPACITY);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3))?, admitted);
         tx.send(true)?;
         assert!(writer.stage(item(), true, 0, &[], None, None).is_err());
         drop(writer);

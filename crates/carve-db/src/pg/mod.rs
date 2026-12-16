@@ -5,6 +5,7 @@ use anyhow::{Context, bail};
 use postgres::{Client, Config, NoTls, Transaction, fallible_iterator::FallibleIterator};
 use std::time::{Duration, Instant};
 use worker::Backend;
+mod persist;
 pub(super) mod projection;
 pub(super) mod records;
 
@@ -328,28 +329,7 @@ impl Backend for Store {
     }
     fn commit(&mut self, batch: &[Submission]) -> Result<Vec<Outcome>> {
         ensure!(!batch.is_empty(), "empty record batch");
-        blob::staged(|force| {
-            let staged = batch
-                .iter()
-                .map(|v| {
-                    blob::Prepared::stage(
-                        Some(&self.blobs),
-                        v.run,
-                        &v.splits,
-                        v.replay.as_deref(),
-                        v.inputs.as_deref(),
-                        || records::preflight(&mut self.sql, v.run, force),
-                    )
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let mut tx = transaction(&mut self.sql)?;
-            let mut answers = Vec::with_capacity(batch.len());
-            for (attempt, media) in batch.iter().zip(staged) {
-                answers.push(records::insert(&mut tx, media, attempt)?);
-            }
-            tx.commit()?;
-            Ok(answers)
-        })
+        self.persist(batch)
     }
     fn invalidate(&mut self, id: RecordId, actor: AccountId, reason: &str) -> Result<()> {
         let mut tx = transaction(&mut self.sql)?;
