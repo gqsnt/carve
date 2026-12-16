@@ -1,4 +1,407 @@
-# Carve v0.2 measurements · 16 December 2026
+# Carve v0.4 · Wave 1 measurements · 16 December 2026
+
+**WAVE1_COMPLETE_WITH_STRETCH_MISSES** · `codex/carve-wave1` · [Playtest and gate index](STATUS.md) · [Thresholds](TARGETS.md) · [Design](DESIGN.md)
+
+The final code under test is `9054f59df71e20136f7e7e304febf3f8fa92a494`. The previous v0.3 boundary is `ac6da2a` and the starting point is `01de909`. Measurements below are local. Prior release data is preserved under the historical heading at the end.
+
+| Workload | Key result |
+| --- | --- |
+| W1-B01 · `surf_4am` | Worst first textured frame 384.907 ms. **MEASURED_MISS** for 250 ms on launch one. Median 139.725 ms. Hard 500 ms and both memory goals met. |
+| W1-B02 · movement + codecs | 32p baseline p99 36.416 µs on `surf_me` and 27.729 µs on `bhop_lego2`. Expanded authenticated 500p p99 1.630 and 1.324 ms. Full socket results follow separately. |
+| W1-B03 · `surf_me` | 31 active ghosts in one instanced draw, 15 draws total, 1,973.65 offscreen FPS. |
+| W1-B04 · audio and extension cost | Median 6.407 ms per 3 s WAV. Zero foreground allocations in 1,024 measured runner steps with both events active. |
+
+## Environment and reproduction
+
+All timed rows use **release with ThinLTO**, Ubuntu 26.04.1 x86-64, Linux 7.0.0-48-generic, glibc 2.43, i5-13600K, 20 logical CPUs under normal scheduling, 30 GiB RAM, Rust/Cargo 1.100.1, GCC/G++ 15.2 and mold 2.40.4. Vulkan used either the RTX 2060 SUPER 8 GiB with 595.112.07 or Mesa 26.2.4 Lavapipe with LLVM 22.1.2. SQLite was bundled with file-backed WAL. The separate PostgreSQL tests used temporary socket-only 18.7 clusters. Unless specified, `surf_*` is 15 ms (66⅔ Hz) and `bhop_*` is 10 ms (100 Hz). Timing is elapsed wall time. Compile and correctness checks use their stated profiles.
+
+The local evidence root is `artifacts/wave1`. See `p8/final` for gates, `p8/physics` for oracles and drives, `p8/final-live` for service tests, `p8/b01-final` and `p8/b02-final` for per-process measurements and `renders` for the six fixed frames. Use Bash from this checkout with the read-only local SDK, game, demos, existing `props` and staged zone sources. Scratch inputs and outputs are intentionally absent from Git. The examples share these variables and use a fresh destination. The local mold setting is optional. Do not mix the legacy prop fixtures used by the frozen pilots with freshly imported playtest data.
+
+```bash
+cd /home/canarit/projects/carve
+export ROOT="$PWD"
+export CSS='/home/canarit/snap/steam/common/.local/share/Steam/steamapps/common/Counter-Strike Source'
+export MAPS="$CSS/cstrike/download/maps" SDK="$ROOT/scratch/ref_sdk"
+export TMPDIR="$ROOT/scratch/tmp" CARGO_HOME="$ROOT/scratch/cargo" CARGO_TARGET_DIR="$ROOT/target"
+export XDG_CACHE_HOME="$ROOT/scratch/xdg" RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+export __GL_SHADER_DISK_CACHE_PATH="$XDG_CACHE_HOME" MESA_SHADER_CACHE_DIR="$XDG_CACHE_HOME"
+export PATH="/usr/lib/postgresql/18/bin:$PATH" PYTHONDONTWRITEBYTECODE=1
+export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
+NVIDIA=/usr/share/vulkan/icd.d/nvidia_icd.json
+mkdir -p "$TMPDIR" "$CARGO_HOME" "$XDG_CACHE_HOME" artifacts/wave1
+OUT=$(mktemp -d "$ROOT/artifacts/wave1/repro-XXXXXX")
+LAB="$ROOT/target/release/carve-lab"
+CLIENT="$ROOT/target/release/carve-client"
+```
+
+## W1-M01, W1-M18 and W1-M20 · Build, portability and CI
+
+All commands below passed. The full default suite passed 288 tests and deferred 8 environment tests. With `carve-db/postgres` the counts were 288 and 10, with `carve-server/postgres` 288 and 11. The silent client passed 42 with three deferred. The release commands below and in later sections ran all eleven distinct environment tests explicitly, plus the SDK-only scrubber. No ignored result counts toward a pass.
+
+```bash
+cargo fmt --check
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --features carve-db/postgres -- -D warnings
+cargo clippy --workspace --all-targets --features carve-server/postgres -- -D warnings
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo clippy -p carve-client --all-targets --features audio -- -D warnings
+cargo clippy -p carve-client --all-targets --no-default-features -- -D warnings
+cargo test --workspace
+cargo test --workspace --features carve-db/postgres
+cargo test --workspace --features carve-server/postgres
+cargo test -p carve-client --no-default-features
+cargo build --release --workspace --locked
+cargo test --locked --release -p carve-server --test dedicated golden_cin_wr_regression
+cargo test --locked --release -p carve-ext-abi -p carve-extensions
+env -u RUSTFLAGS cargo check --locked --target wasm32-unknown-unknown -p carve-ext-abi -p carve-extensions
+env -u RUSTFLAGS cargo build --locked --release --target wasm32-unknown-unknown -p carve-ext-abi -p carve-extensions
+```
+
+The local Windows target check used the existing Rust 1.97.1 toolchain. The private `wincc` driver invokes local Zig 0.14.1 as `zig cc -target x86_64-windows-gnu`, removing a redundant `--target=…` supplied by the build tool. The stock MinGW compiler was unavailable.
+
+```bash
+rustup target list --installed
+rustup target list --installed --toolchain 1.97.1
+export ZIG_GLOBAL_CACHE_DIR="$ROOT/scratch/w1/zig-global" ZIG_LOCAL_CACHE_DIR="$ROOT/scratch/w1/zig-local"
+export CC_x86_64_pc_windows_gnu="$ROOT/scratch/w1/bin/wincc" AR_x86_64_pc_windows_gnu=llvm-ar-21
+env -u RUSTFLAGS cargo +1.97.1 check --target x86_64-pc-windows-gnu --workspace --locked --all-targets
+```
+
+The ABI dependency closure has only `carve-ext-abi`, `carve-extensions`, `arrayvec` and `libm`. Both crates compiled for wasm32. Native and serialized extension tests passed, including 200 entrants. [CI](.github/workflows/verify.yml) defines Linux, Windows and macOS replay/audio jobs plus the wasm32 compilation and dependency check. This session executed the native jobs on Linux only. No AArch64 target, QEMU or Wine was present. A metadata audit found no declared Linux dependency minimum above 1.89. This is separate from building under Rust 1.89.
+
+All 12 Rust 2024 crates inherit `unsafe_code = "forbid"`. A lexical audit of 262 first-party Rust files returned zero `unsafe` words. The default tree had 197 unique names, all features 228, SQLite server 71, core plus lab 81 and PostgreSQL server 111. Zero forbidden sys crates even in the lockfile. No GPU, window or audio package in either server or in core. Tokio was absent from default builds. The PostgreSQL worker brings it into the optional build. zstd uses bundled sources and rustls uses ring. The client uses bundled audio C code and pre-generated bindings. Building the bundled libraries requires a compiler.
+
+```bash
+cargo tree --locked --workspace -e normal,build,dev --prefix none >"$OUT/default"
+cargo tree --locked --workspace --all-features -e normal,build,dev --prefix none >"$OUT/all"
+cargo tree --locked -p carve-server -e normal,build --prefix none >"$OUT/server"
+cargo tree --locked -p carve-server --features postgres -e normal,build --prefix none >"$OUT/pg"
+cargo tree --locked -p carve-lab -p carve-assets -p carve-bsp -p carve-vis -p carve-sim -p carve-net \
+  -p carve-db -p carve-plugins -p carve-ext-abi -p carve-extensions -e normal,build --prefix none >"$OUT/core"
+cargo tree --locked -p carve-ext-abi -p carve-extensions -e normal,build
+cargo tree --locked --workspace --all-features -e features -i zstd-sys >"$OUT/zstd"
+cargo tree --locked --workspace --all-features -e features -i ring >"$OUT/ring"
+! grep -E 'libpq-sys|pq-sys|openssl-sys|alsa-sys|aws-lc-sys' "$OUT/all" Cargo.lock
+! grep -E '^(tokio|tokio-postgres|postgres) ' "$OUT/default" "$OUT/core" "$OUT/server"
+! grep -E '^(wgpu|wgpu-core|wgpu-hal|winit|wayland-client|x11-dl|maudio|maudio-sys|om-fork-.*miniaudio.*) ' "$OUT/server" "$OUT/core" "$OUT/pg"
+! grep -F 'zstd-sys feature "pkg-config"' "$OUT/zstd"
+grep -F 'rustls feature "ring"' "$OUT/ring"
+! rg -w unsafe crates -g '*.rs'
+! rg -i 'ksf|sourcejump|\bsj\b' config crates/*/src
+```
+
+## W1-M02–M04 and W1-M20 · Physics, proofs and catalog
+
+```bash
+python3 tools/oracle/build.py
+cargo run --release -p carve-sim --example oracle -- 90000
+cargo run --release -p carve-sim --features sdk-fixtures --example oracle -- 90000
+cargo build --release -p carve-lab
+CARVE_TRACE_DEMO=1 "$LAB" demo-verify "$MAPS" scratch/ref_demos/*.dem >"$OUT/demo.log" 2>"$OUT/demo.err"
+for d in scratch/ref_demos/*.dem; do
+  CARVE_GAME="$CSS" "$LAB" wr-verify "$d" --maps "$MAPS" --diagnose
+done
+cargo test --release -p carve-lab --lib -- --nocapture
+CARVE_PROPS="$ROOT/props" cargo test --release -p carve-lab --lib real_restarts -- --ignored --nocapture
+```
+
+The C++ reference and Rust matched **2,040,000 of 2,040,000** in portable math and **2,040,000 of 2,040,000** in the separate Intel fixture. For each profile 204 cells of 10,000 checks cover 1,080,000 shared and 960,000 CSS-body cases at 66⅔, 100 and 128 Hz. Seed `0x65b4f419b137da61`. Maximum position, velocity and eye component errors were zero. The SDK and Momentum source extractions remain separate from Rust. The portable C++ shim evaluates single-precision square root, reciprocal, epsilon and multiplication in the same order. It evaluates trig through the standard library from the f32 argument. Rust uses libm. The Intel fixture retains SSE normalization. The axial-wall subset uses a measured correction in the adapter. This test constrains the matched code paths and fixtures, with no general equivalence claim for a commercial binary.
+
+The golden test compared newly recorded uncompressed CIN against committed synthetic hex, including checkpoints, finish, board version and retained-map verification. At P1 a private copy of a legacy database also replayed six VFY1 proofs. The real `surf_ace` test passed seven pads, NoBhop, AntiPrespeed and two live edits over 513 snapshots with 132 drops and no unplanned corrections. Two unzoned controls resolved to supported failure returns. Turnbind exemptions affect only the yaw signal. The cfg migration and F7 check are described under native checks.
+
+### Three supplied POV recordings
+
+In filename order the `.dem` clips cover `surf_quirky` (7,316 commands), `bhop_strvfe02` (10,346) and `bhop_eazy_v2` (1,450). No commands were missing. The surf clip's signon enables bunnyhopping. These replay profiles all used no cap. Intervals marked continuous exclude intervals with an observed position discontinuity greater than endpoint speed × time plus 64 units. The gate runs one acknowledged command and 134 or 200 ticks of closed simulation. “All” includes the discontinuities. The separate `wr-verify` diagnostic uses one seed to the end of the selected interval, with no reseeding.
+
+Position in units and velocity in units/s, each **p50 / p95 / p99 / max**. Rows marked ✓ are the six existing movement gates. The four eye checks below also passed.
+
+| Map | Window | n | Position | Velocity |
+| --- | --- | ---: | --- | --- |
+| `surf_quirky` | open-one-all | 7300 | 0.000000 / 0.000004 / 0.001315 / 39504.800781 | 0.000000 / 0.000017 / 0.000122 / 1458.963135 |
+| `surf_quirky` | open-one-continuous ✓ | 7275 | 0.000000 / 0.000004 / 0.001245 / 9.239790 | 0.000000 / 0.000015 / 0.000122 / 615.983337 |
+| `surf_quirky` | closed-all | 7167 | 0.001016 / 12739.401367 / 17557.875000 / 39504.968750 | 0.000041 / 258.890839 / 862.112427 / 3771.405518 |
+| `surf_quirky` | closed-continuous ✓ | 5139 | 0.000061 / 0.003999 / 1.387320 / 2.514775 | 0.000008 / 0.000586 / 0.399250 / 8.111524 |
+| `bhop_strvfe02` | open-one-all | 1521 | 0.000000 / 0.000000 / 0.000031 / 0.000994 | 0.000000 / 0.000015 / 0.000061 / 0.000139 |
+| `bhop_strvfe02` | open-one-continuous ✓ | 1520 | 0.000000 / 0.000000 / 0.000031 / 0.000994 | 0.000000 / 0.000015 / 0.000061 / 0.000139 |
+| `bhop_strvfe02` | closed-all | 3256 | 0.000031 / 0.700933 / 33.584270 / 35.814354 | 0.000043 / 0.000691 / 12.241803 / 42.809772 |
+| `bhop_strvfe02` | closed-continuous ✓ | 2795 | 0.000015 / 0.000977 / 0.000986 / 0.200522 | 0.000061 / 0.000424 / 0.000563 / 0.000780 |
+| `bhop_eazy_v2` | open-one-all | 1148 | 0.000000 / 0.000008 / 0.000008 / 0.000008 | 0.000000 / 0.000002 / 0.000015 / 0.000043 |
+| `bhop_eazy_v2` | open-one-continuous ✓ | 1145 | 0.000000 / 0.000008 / 0.000008 / 0.000008 | 0.000000 / 0.000002 / 0.000015 / 0.000043 |
+| `bhop_eazy_v2` | closed-all | 980 | 0.000011 / 9.659247 / 9.659247 / 9.659247 | 0.000000 / 8.082394 / 12.049473 / 45.424244 |
+| `bhop_eazy_v2` | closed-continuous ✓ | 447 | 0.000004 / 0.000017 / 0.000026 / 0.000038 | 0.000000 / 0.000016 / 0.000031 / 0.000031 |
+| `surf_quirky` | one seed | 7310 | 1002.921875 / 16299.603516 / 16998.951172 / 39504.207031 | 148.668671 / 3159.662842 / 3337.035889 / 3384.485107 |
+| `bhop_strvfe02` | one seed | 10186 | 0.000977 / 28.590441 / 28.590452 / 28.590452 | 0.000034 / 0.000611 / 2.898054 / 401.220337 |
+| `bhop_eazy_v2` | one seed | 1304 | 1.268444 / 9.399193 / 9.399193 / 9.399193 | 0.000000 / 8.197850 / 12.110002 / 45.424095 |
+
+Maximum open-continuous eye errors were 0.001514 on surf (also 0.001514 over 1,013 low-standing observations) and 0.000061 on each bhop clip. The recordings contain 25 / 7 / 3 observed discontinuities and lack matching endpoints for 140 / 2,599 / 247 windows. The surf one-tick maximum includes a large velocity outlier even in continuous data. The log-only telemetry counted 3 / 1 / 1 yaw signals and no cadence or reversal signals over 18,803 human samples.
+
+The unbroken intervals used acknowledgments 9566–16881, 11946–22135 and 1919–3226. All yielded zero main finishes. The surf map has eight pushes and four missing teleport destinations. The recording includes view corrections. A lost portal or off-map service action can move the simulation onto a different part of a course. The errors above do not identify a unique cause or verify a WR. The analytic input-stream test instead matched 202,500,000 ns and rejected an assertion 1 ns away. The `.rec` fixture tests check every truncated prefix, non-finite poses and altered position, angle, button and flag lanes. The two 100 Hz synthetic CLI observations in [the handoff](STATUS.md#verify-a-recording) matched SHA-256 `d0e813fd56912d574ff98eb89275186f5b79a9053f1a4a6f9ffb6ae33cb67b87` in both directions. The 19 ms negative control failed for their 20 ms header. These are trajectory comparisons.
+
+### Five unchanged pilots, retained maps and the final pass
+
+The SDK fixture ran five complete drives plus paired WR/PR playback and restart. Maximum interior coordinate error from ghost quantization was 0.0078125 u. All **23/23** stored main and stage inputs verified both against the mounted BSP and with `--retained`. Nine repeat simulation cooks were deterministic. For each main, `pair-sim` stepped the entire applied stream in both recorded and portable profiles and found no raw/cooked mismatch. Paired stepping checks consistency for a given profile. It does not convert an Intel fixture into a portable finish.
+
+| Map | Hz | Applied commands | Scored ticks | Finish ns | Splits | CIN checkpoints | Proofs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| bhop_eazy_v2 | 100 | 18,493 | 18,349 | 183,491,307,591 | 4 | 73 | 6 |
+| bhop_lego2 | 100 | 59,817 | 59,686 | 596,854,649,850 | 0 | 234 | 1 |
+| bhop_octagon | 100 | 7,207 | 7,064 | 70,641,988,296 | 0 | 29 | 1 |
+| surf_me | 66⅔ | 11,149 | 10,979 | 164,676,644,774 | 4 | 44 | 6 |
+| surf_santorini_ksf | 66⅔ | 5,715 | 5,577 | 83,660,359,031 | 7 | 23 | 9 |
+
+```bash
+export DRIVE="$OUT/drives"
+mkdir -p "$DRIVE" "$OUT/pairs"
+cargo build --release -p carve-lab --features sdk-fixtures --example course_run
+for m in bhop_eazy_v2 bhop_lego2 bhop_octagon surf_me surf_santorini_ksf; do
+  hull=()
+  if [[ $m == surf_* ]]; then hull=("props/$m.cvp"); fi
+  ./target/release/examples/course_run "$MAPS/$m.bsp" "$DRIVE/$m.sqlite" "${hull[@]}"
+done
+cargo build --locked --release -p carve-lab --features sdk-fixtures
+export PAIRS="$OUT/pairs"
+python3 - <<'PY'
+from pathlib import Path
+import os, sqlite3, subprocess
+lab = 'target/release/carve-lab'
+maps, drive, pairs = (Path(os.environ[k]) for k in ('MAPS','DRIVE','PAIRS'))
+count = 0
+for m in 'surf_4am surf_leet_xl_beta7z surf_whiteout surf_ace bhop_lego2 bhop_eazy_v2 bhop_octagon surf_me surf_santorini_ksf'.split():
+    bsp, prop = maps/(m+'.bsp'), Path('props')/(m+'.cvp')
+    out, db = pairs/(m+'.cvmap-sim'), drive/(m+'.sqlite')
+    hull = [prop] if prop.is_file() else []
+    subprocess.run([lab,'cook-sim',bsp,out,'--check-repeat']+(['--props',prop] if hull else []),check=True)
+    if db.is_file():
+        with sqlite3.connect(db) as conn:
+            runs = list(conn.execute('select id,stage from runs where cin_sha256 is not null'))
+        for rid, stage in runs:
+            subprocess.run([lab,'verify-run',bsp,db,str(rid),*hull],check=True)
+            subprocess.run([lab,'verify-run','--retained',db,str(rid)],check=True)
+            if stage == 0:
+                subprocess.run([lab,'pair-sim',out,bsp,db,str(rid),*hull],check=True)
+            count += 1
+assert count == 23
+PY
+CARVE_COOKED="$PAIRS/surf_4am.cvmap-sim" cargo test --release -p carve-server --test local standalone_and_fallback -- --ignored --nocapture
+cargo build --locked --release --workspace
+```
+
+The two permitted catalog passes are **already consumed**. P0 and P8 CSVs compare byte-for-byte, SHA-256 `b2ff6db3eaa07f75e627210ae4e98c98206bd2c7b4b28868aecdbcea3c378356`. Exactly 154/154 passed, including one v19, 153 v20, 45 compressed and 77 displacement maps. The final pass covered 59,136 paired steps and 2,719,072 collision triangles. It found 15,590 clear spawn probes out of 15,632, one broken pak, 104,937 entities, 17,100 triggers, 12,104 teleports, 18 missing destinations, 86 missing filters and 31 unlinked blocks. Of 6,703 outputs the report includes 2 malformed, 1,608 unsupported and 158 unresolved, with 3,556 delayed actions. There were 31 unsupported triggers. No map was discarded.
+
+```bash
+# Recorded command for each of the two historical checkouts, once apiece.
+"$LAB" sweep "$MAPS" >"$OUT/sweep.csv" 2>"$OUT/sweep.log"
+# Compare the two already captured files without opening the maps.
+cmp artifacts/wave1/p0/sweep.csv artifacts/wave1/p8/final/sweep.csv
+```
+
+## W1-M05–M07, W1-M09–M11 and W1-M21 · Scenes and presentation
+
+At P2 all six installed/free visual files produced byte-equal repeated cooks and exact decoded scene round trips. The `surf_4am` installed cook was 8,382,326 bytes compressed and 33,659,110 bytes decoded. The cache stores material names and baked lighting, with no external VPK texture pixels. A simulation cache without that cook's 421 prop hulls correctly failed identity validation. The parser tests include 1,024 binary mutations and semantic failures with the digest recomputed. See the [parity matrix](DESIGN.md#visual-parity-matrix) for feature coverage.
+
+At P2 and again on `9054f59`, raw vs. cooked PNG pairs were **byte-identical within each adapter**. This implies zero changed pixels for each pair. The two resolutions are distinct and no cross-adapter equality is claimed. Final PNG SHA-256 prefixes follow.
+
+| Map and source | Lavapipe 960 × 540 | RTX 1280 × 720 |
+| --- | --- | --- |
+| surf_santorini_ksf installed | `7613363c5dc77eae` | `ec8a6293f503e373` |
+| surf_santorini_ksf free | `4ba866cc77d86e3c` | `8f22db25982291d8` |
+| bhop_lego2 installed | `cde758c00204dac8` | `8470e6d4faa18653` |
+| bhop_lego2 free | `ea1cd9a427c628bc` | `7ac8e3b47fabced9` |
+
+`bhop_lego2` covered 20 displacements, three moving brushes, 623 sky faces and fog. Additional P2 game-free checks on `surf_ace` and `surf_me` matched exactly, including two water materials on the latter. No checkerboard was visible. The tests have no independent commercial renderer ground truth.
+
+```bash
+python3 tools/bench/visual.py "$CSS" "$MAPS" --size 960x540
+VK_ICD_FILENAMES="$NVIDIA" python3 tools/bench/visual.py "$CSS" "$MAPS" --size 1280x720
+for m in surf_ace surf_me; do
+  hull=()
+  if test -f "props/$m.cvp"; then hull=(--props "props/$m.cvp"); fi
+  "$LAB" cook-vis "$MAPS/$m.bsp" "$OUT/$m.cvmap-vis" --no-game --check-repeat "${hull[@]}"
+  "$CLIENT" --no-config --no-game --size 960x540 "${hull[@]}" --render "$OUT/$m-raw.png" "$MAPS/$m.bsp"
+  "$CLIENT" --no-config --no-game --size 960x540 "${hull[@]}" --render "$OUT/$m-vis.png" --vis "$OUT/$m.cvmap-vis" "$MAPS/$m.bsp"
+  cmp "$OUT/$m-raw.png" "$OUT/$m-vis.png"
+done
+```
+
+### Six fixed Lavapipe captures
+
+All six final PNGs in `artifacts/wave1/renders` were opened and visually inspected. All are 1920 × 1080 RGBA. A separate read of every alpha channel gave minimum and maximum 255 in every image. **Zero validation errors** in all six. Draw counts include the HUD. The first pair used the same camera. The two views of the HUD editor and Hub use controlled chat, party and directory fixtures. The multiplayer tests exercise real packets separately.
+
+| File | Scene and inspection | Draws | SHA-256 prefix |
+| --- | --- | ---: | --- |
+| 01-textured.png | `surf_santorini_ksf`, visible palms, windmill, ramp, bells and water. 686 model placements and 53 texture layers. | 13 | `4bce597c892451b8` |
+| 02-cc0.png | Same view, zero indexed assets and zero texture layers, 6,050 hull proxies. Lit stairs and contrasting ramp edges. Missing decorative tower leaves suspended windmill blades. | 4 | `760873832b41b975` |
+| 03-replay.png | `bhop_lego2` stored CIN at tick 21,519 of 59,686. ½×, 282 u/s, Space active, trainer 0%. Keys and scrubber are separate. | 9 | `09144d1a9d528ea5` |
+| 04-studio.png | `bhop_lego2`, movement at 105%, handles and chat tabs, Latin and Cyrillic. Stock and edited bounds checked for overlap. | 7 | `25a574a33cf68fa7` |
+| 05-hub.png | `surf_me`, Featured, Overtime and Rally, party actions and active Hub recommendation. All three rows clear the footer. | 15 | `f90eab075827c9f5` |
+| 06-race.png | `surf_me`, 32 entrants. Translucent moving bodies, bright rims, podium tints and nearer fading against a visible course. | 15 | `7a7bbdf5c6804d23` |
+
+```bash
+m=surf_santorini_ksf
+mkdir -p "$OUT/textured"
+"$LAB" cook-sim "$MAPS/$m.bsp" "$OUT/$m.cvmap-sim" --props "props/$m.cvp"
+"$LAB" cook-vis "$MAPS/$m.bsp" "$OUT/textured/$m.cvmap-vis" --props "props/$m.cvp" --game "$CSS" --check-repeat
+"$LAB" cook-vis "$MAPS/$m.bsp" "$OUT/$m.cvmap-vis" --props "props/$m.cvp" --no-game --check-repeat
+"$CLIENT" --no-config --no-cfg --sim "$OUT/$m.cvmap-sim" --vis "$OUT/textured/$m.cvmap-vis" \
+  --game "$CSS" "$MAPS/$m.bsp" --render "$OUT/01-textured.png" --size 1920x1080 --camera "-11168 -10656 1104 10 180"
+"$CLIENT" --no-config --no-cfg --sim "$OUT/$m.cvmap-sim" --vis "$OUT/$m.cvmap-vis" \
+  --no-game --render "$OUT/02-cc0.png" --size 1920x1080 --camera "-11168 -10656 1104 10 180"
+cargo test --release -p carve-client --lib four_hud_frames -- --ignored --nocapture
+# The RTX ghost workload writes the same name. Run the fixed Lavapipe set last.
+mkdir -p "$OUT/playback"
+cp -r "$DRIVE"/bhop_lego2.sqlite* "$OUT/playback/"
+CARVE_DRIVE_DB="$OUT/playback/bhop_lego2.sqlite" cargo test --release --locked -p carve-client \
+  --lib --features sdk-fixtures wave1_ -- --ignored --nocapture --test-threads=1
+```
+
+## W1-M24 · Release measurements
+
+### W1-B01 · Cooked textured startup
+
+RTX 2060 SUPER, 1920 × 1080 offscreen Vulkan, `surf_4am` at 66⅔ Hz, single local player, a shared SQLite path within each three-process series. The timer begins before GPU initialization and decoding, after option parsing. The first controllable frame is the first completed playable draw. “Textured” requires a submitted surface in the visible set with its material ready. Frustum and PVS inclusion do not test per-pixel occlusion. “All” includes the wait for all 138 layers. Streaming timings include drawing and the per-frame GPU drain. A repeated process can reuse system and driver caches. No system cache was flushed. Launch one is a first launch in the series, with no claim of cold disk or shader cache.
+
+| Final launch | Controllable ms | Textured ms | All ms | Streaming draws | Worst streaming ms | Exit VmHWM KiB | Settled FPS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 383.787 | 384.907 | 3,574.211 | 6,534 | 1.618 | 177,172 | 2,300.47 |
+| 2 | 139.725 | 139.725 | 3,208.675 | 6,448 | 1.892 | 178,976 | 2,350.10 |
+| 3 | 136.426 | 136.426 | 3,194.104 | 6,556 | 1.458 | 178,636 | 2,322.28 |
+
+The 500 ms hard limit held on all launches. **MEASURED_MISS** for first texture under 250 ms on launch one. The median was 139.725 ms. `VmHWM` max 174.78 MiB met both the 256 MiB and 200 MiB limits. This is process high-water RSS. Device resources are separate. The renderer reported 78,576,872 image bytes and 20,243,340 geometry bytes. All three drew 292,413 triangles with 16 draws including HUD, zero surface errors and zero validation errors.
+
+| Series | Textured ms by process | Exit VmHWM KiB by process | Change |
+| --- | --- | --- | --- |
+| Baseline | 438.570 / 208.475 / 195.366 | 227348 / 205744 / 205052 | The original metric accepted any resident layer. It is less strict than the next three series. |
+| Pass 1 | 347.691 / 199.175 / 209.669 | 203428 / 205532 / 203036 | Index only referenced archive paths (40,131 → 2,364 entries), release upload staging earlier and require a submitted texture. |
+| Pass 2 | 373.904 / 128.545 / 135.584 | 206128 / 178812 / 178844 | Overlap local decode with GPU setup. Bound warmup to the same two submissions as settled timing. |
+| Final | 384.907 / 139.725 / 136.426 | 177172 / 178976 / 178636 | No further optimization. |
+
+```bash
+m=surf_4am
+mkdir -p "$OUT/textured" "$OUT/b01"
+"$LAB" import-props "$MAPS/$m.bsp" "$OUT/$m.cvp" "$CSS"
+"$LAB" cook-sim "$MAPS/$m.bsp" "$OUT/textured/$m.cvmap-sim" --props "$OUT/$m.cvp"
+"$LAB" cook-vis "$MAPS/$m.bsp" "$OUT/textured/$m.cvmap-vis" --game "$CSS" --check-repeat
+for i in 1 2 3; do
+  VK_ICD_FILENAMES="$NVIDIA" "$CLIENT" --no-config --game "$CSS" --no-cfg --db "$OUT/b01/b01.sqlite" \
+    --sim "$OUT/textured/$m.cvmap-sim" --vis "$OUT/textured/$m.cvmap-vis" "$MAPS/$m.bsp" \
+    --size 1920x1080 --benchmark 360 >"$OUT/b01/$i.log" 2>&1
+done
+```
+
+### W1-B02 · Single-world tick, outgoing payload and memory
+
+```bash
+python3 tools/bench/server.py "$MAPS" --out "$OUT/hub" --suite hub --repeats 3 --ticks 12000
+```
+
+This is the SQLite WAL single-world measurement from `carve-server/examples/measure.rs`. For each cell start three fresh processes. After 1,000 warmup ticks, time 12,000 ticks with every runner active. Generate pilot commands and client packets before timing. Include inbound decoding and queueing, world and plugin steps, delta snapshot production, and shared or interest-selected pose packets at the normal roster period. Exclude kernel socket operations from these rows. The Hub soak below measures sockets. Payload Mbps uses actual encoded outbound bytes divided by simulated seconds, excluding UDP/IP headers.
+
+- **wire** is the original 32-player comparison with codecs, restarts and the shared roster. It includes mode, practice, zones, replays, mapvote, admin, anticheat, StrafeTrainer and bhop SSJ. Baseline hard target <50 µs p99. All six repetitions met it.
+- **hub** adds the per-session MAC, reliable state acknowledgments, a 65,536 B/s recipient budget, generation-tagged interest above 32, and registered race, knockout and WR pace. The grids stay idle for this cell. The lifecycle soak and allocation test run active grids. Alongside `!r`, stagger `!wr`, `!top`, `!pr`, `!mapsleft`, `!style`, `!strafetrainer on`, `!rank`, `!mapinfo`, `!save` and bhop `!ssj all`. At 500p that adds 45,036 surf and 29,950 bhop command lines per process. Both expanded 32p p99s exceeded 50 µs. No B02 performance passes.
+
+Nearest-rank p50, p95 and p99 in µs are medians of the three per-process statistics. Worst p99 is the slowest process's p99. Memory is median end RSS / maximum VmHWM in KiB, including benchmark clients' crypto state, server inboxes, sample buffers, histories and pilots. Moving means speed above 32 u/s. The last column sums dropped / produced review signals across the three processes including warmup.
+
+| Map | Players | Mode | p50 | p95 | p99 | Worst p99 | Mbps | RSS / HWM KiB | Moving % | Flags dropped / produced |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `surf_me` | 32 | wire | 27.843 | 31.892 | 36.416 | 36.465 | 5.80620 | 15792 / 16024 | 97.37 | 3,296 / 3,477 |
+| `surf_me` | 32 | hub | 37.886 | 52.850 | 57.880 | 59.779 | 6.56035 | 18456 / 18560 | 97.37 | 3,240 / 3,477 |
+| `surf_me` | 64 | hub | 77.060 | 196.740 | 210.042 | 210.624 | 13.12039 | 24616 / 24640 | 97.39 | 6,750 / 7,137 |
+| `surf_me` | 150 | hub | 188.896 | 447.782 | 466.824 | 469.947 | 30.75035 | 41020 / 41100 | 97.46 | 15,834 / 16,959 |
+| `surf_me` | 500 | hub | 728.444 | 1562.130 | 1629.527 | 1660.484 | 102.49568 | 107648 / 107776 | 97.42 | 53,175 / 57,180 |
+| `bhop_lego2` | 32 | wire | 23.747 | 26.000 | 27.729 | 31.118 | 6.50771 | 14840 / 14852 | 97.27 | 2,952 / 3,159 |
+| `bhop_lego2` | 32 | hub | 33.751 | 48.276 | 50.302 | 52.549 | 7.58294 | 16704 / 16844 | 97.27 | 2,869 / 3,159 |
+| `bhop_lego2` | 64 | hub | 66.881 | 152.280 | 155.901 | 160.179 | 15.16391 | 21716 / 21772 | 97.22 | 5,932 / 6,390 |
+| `bhop_lego2` | 150 | hub | 163.096 | 362.593 | 375.003 | 378.063 | 35.53415 | 35052 / 35076 | 97.17 | 14,344 / 15,243 |
+| `bhop_lego2` | 500 | hub | 614.819 | 1293.234 | 1324.144 | 1330.766 | 118.42148 | 88960 / 89000 | 97.17 | 48,783 / 51,726 |
+
+All 30 rows reported zero input gaps, simulation errors, I/O overflows, held poses and avatar sheds. The accelerated run lost **157,175 of 167,907** optional telemetry submissions. The dropped counter covers an unavailable evidence slice or failed evidence enqueue. There is no lossless telemetry claim. This stress loop runs much faster than real time. The 500p end-of-run capture buffers alone occupied 33,184,170 bytes on surf and 30,332,041 bytes on bhop.
+
+The initial 500p admission failed at the 256-entry storage queue. Raising the bounded capacity to 1,024 and adding a 512-player registration, synchronized finish and rank-count regression repaired correctness. The first complete series after repair had 32p baseline p99 37.369 / 28.173 µs and expanded p99 58.166 / 50.498 µs. The final rows above include the new memory cost. Raw baseline failure, repaired series and final data live in `p8/b02-baseline`, `p8/b02-repaired` and `p8/b02-final`.
+
+### W1-B03 · Instanced race ghosts
+
+RTX 2060 SUPER, 1920 × 1080 offscreen Vulkan, `surf_me` textured at 66⅔ Hz, 32 local entrants. Every measured draw asserted 31 moving ghosts in **one instanced draw**, 15 total draws in the captured frame. Zero validation errors. 48 warmup draws, two submissions in flight, then 360 measured frames in **0.182403 s**, **1,973.65 FPS**, CPU submission interval p50 0.438 ms and p99 1.151 ms. The total includes final GPU drain and 66 ticks for each of 32 players. The 360 Hz simulation presentation clock is synthetic. Readback and PNG encoding occur outside timing.
+
+```bash
+VK_ICD_FILENAMES="$NVIDIA" CARVE_GHOST_BENCH=1 cargo test --release --locked -p carve-client \
+  --lib wave1_ghosts -- --ignored --nocapture
+cp artifacts/wave1/renders/06-race.png "$OUT/rtx-race.png"
+```
+
+### W1-B04 and W1-M08 · WAV and steady tick allocations
+
+Release client, synthetic material and movement cues at 100 Hz, 300 ticks, 48,000 Hz stereo PCM16. A 3 s WAV was 576,044 bytes. Across 31 renders, median **6.406882 ms**, p95 **6.999773 ms**, maximum **11.616934 ms** excluding file I/O. P3 median was 6.416152 ms. The output is `artifacts/wave1/audio/cues.wav`. The sample-exact replay test exercises rollback and event identity. A mounted synthetic archive drove map music. The device test reopens a null backend. Physical output latency and real device switching remain unmeasured.
+
+The separate server allocation test used the synthetic timed bhop fixture at 100 Hz and in-memory SQLite. 16 Race and 16 Knockout entrants with SSJ, StrafeTrainer, anticheat and WR pace active for 32 measured ticks yielded **zero allocation calls, zero bytes** on the foreground thread. This covers the steady runner loop only. Registration, record storage, networking buffers and renderer setup have separate costs.
+
+```bash
+cargo test --locked --release -p carve-client --lib --features audio audio:: -- --include-ignored --nocapture --test-threads=1
+cargo test --release -p carve-server --test events -- --nocapture
+```
+
+## W1-M12–M19 and W1-M22 · Hub and live services
+
+```bash
+cargo test --release -p carve-server --lib hub:: -- --nocapture
+cargo test --release -p carve-server --test interest -- --nocapture
+cargo test --release -p carve-server --test chat -- --nocapture
+cargo test --release -p carve-server --features webhooks --lib outbound
+cargo test --release -p carve-server --lib signed_32_full -- --ignored --nocapture
+cargo test --locked --release -p carve-server --lib hub_population_soak -- --ignored --nocapture
+tools/bench/pg-cluster.sh cargo test --release -p carve-db --features postgres --lib hub:: -- --include-ignored --nocapture
+tools/bench/pg-cluster.sh cargo test --release -p carve-db --features postgres --test postgres -- --ignored --nocapture
+tools/bench/pg-cluster.sh cargo test --release -p carve-server --features postgres --test cluster -- --ignored --nocapture
+cargo build --locked --release --workspace
+```
+
+The Hub filter passed 17 tests, with its two long tests run separately. Coverage includes simultaneous Rallies and a 61→14 population drop, AFK and run protection, 120 s draining grace, occupied Overtime promotion, world cap, fail/abort rollback, signed resume and rolling restart, ban during transfer, live main and bonus edits, Featured-only voting, panic isolation, version rejection, party follow, unauthorized chat masks and group reconnect. The authenticated preloaded synthetic rejoin took 0.432 ms on 100 Hz loopback. The eight event tests also exercised 200 participants, 199 DNFs in one tick, a freeze crossing tick wrap, no-slot spectators and the independent 512-registered-runner finish test. The webhook test used only a local fixture.
+
+### Full UDP measurement and lifecycle soak
+
+One real loopback socket per remote client against the Hub on synthetic, flat, timed bhop worlds at 100 Hz. The harness advances the Hub clock by 10 ms a frame independent of the host clock. It sums server poll time every 32 sends and the full Hub step, excluding client work. Each population spends the first 200 frames together, then 1,200 moving ticks measured in a single world, then 3,600 frames exercising multiple worlds. The 12 s bandwidth interval is simulated time. These costs include kernel datagrams and differ from the codec-only baseline. Peak RSS for the single-world server workload is reported in W1-B02. The socket harness also contains hundreds of clients in the same process.
+
+| Players | Coincident probes | Poll + step p50 / p95 / p99 µs | Outgoing Mbps | Snapshots in 1,200 ticks |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 992 | 65.754 / 112.225 / 129.030 | 6.2272 | 38,400 |
+| 64 | 1,984 | 145.306 / 310.834 / 328.136 | 12.4545 | 76,800 |
+| 150 | 4,650 | 319.434 / 690.031 / 714.418 | 29.1867 | 180,000 |
+| 500 | 15,500 | 1,493.034 / 2,889.117 / 2,982.330 | 97.3195 | 600,000 |
+
+Each 5,000-frame run completed three persisted rotations, a Rally, four transfers, two signed resumes and 699 overlapping event ticks. A timed runner remained in Overtime and an observer watched across worlds. All four runs had **zero** invalid packets, send failures, input gaps, late resets, plugin errors or I/O overflows. Under the first transfer fixture five stale Leave messages reached retired routes. Conditioning old-socket retirement on authenticated succession fixed that error before this run.
+
+| Players | Race + Knockout | Overtime ticks | Cross-world view ticks | Max reconnect ms | Max probes anywhere | Optional avatar sheds |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 14 + 14 | 2,918 | 3,173 | 0.546 | 992 | 2 |
+| 64 | 30 + 30 | 3,072 | 3,305 | 0.541 | 4,595 | 1 |
+| 150 | 73 + 73 | 3,084 | 3,316 | 0.582 | 6,956 | 3 |
+| 500 | 200 + 200 | 3,099 | 3,318 | 0.600 | 22,964 | 6 |
+
+The separate `signed_32_full` test completed a 32-person Race and Knockout seeding through round 9 on `bhop_alpha` at 100 Hz. It ended with one winner and 31 spectators. Over 15,658 frames the server emitted 501,024 snapshots and encoded 12,048 watched feeds for 266,846 recipients. Six optional avatar sends were shed, with zero input gaps, invalid packets, send failures, late resets, plugin errors and I/O overflows.
+
+### Durable coordination
+
+SQLite and PostgreSQL passed the two-Hub outbox and presence tests. PostgreSQL 18.7 also passed storage rollback and report evidence tests. On the synthetic 100 Hz `bhop_pair` fixture, two server processes shared the store, preserved account 71's tied 1,363,528,603 ns result, stored CIN and CGH, played the ghost on the other server, propagated a live ban, rejected a new slot and applied the unban. After listener interruption, cursor 16 advanced to 18 in 266.4 ms. This separate fixture recorded 117 and 80 gap fills. All three PostgreSQL clusters reported `server stopped`.
+
+## W1-M23 · Native and clean-profile checks
+
+```bash
+python3 tools/bench/window.py "$MAPS"
+python3 tools/bench/handoff.py "$MAPS"
+(cd artifacts/wave1/playtest/local && sha256sum -c SHA256SUMS)
+```
+
+These were private GNOME Wayland sessions, 1600 × 900 virtual output at 120 Hz, Lavapipe, 960 × 540 FIFO client. The input check used `bhop_lego2` at 100 Hz and the installed `bhop.cfg`. It observed Wayland pointer lock, 300 / 100 relative counts, yaw 171.75°, pitch 2.75°, movement and a successful F5 save. 146 frames over 3.326 s between presentation requests, 205 ticks, zero stalls, I/O overflows or validation errors. The test quits through the menu. A separate imported-profile check kept F7 bound to `!mapsleft` and used Ctrl+F7, wheel and Enter to persist 105% on just the bhop map widget. Surf settings and binds were unchanged.
+
+The handoff fixture starts with a pinned cache for `bhop_lego2`, then requests `surf_me` and `bhop_lego2`. With a 2 s countdown it measured background readiness in 109.8 / 73.1 ms, then **5.7 / 15.0 ms from Commit** for the preloaded changes. Both were below 200 ms. The host received both Applied acknowledgements. In 360 frames, with a 40 FPS cap, the client requested presentation at 30.40 FPS. Server totals were 1,107 snapshots and 1,070 deltas, with zero gaps, send errors, invalid packets, late resets, plugin errors or I/O overflows.
+
+[Playtest commands](STATUS.md) use the ordinary release build. A fresh copy of the profile loaded a 154-name lobby, `surf_me` and `bhop_lego2` using just the paired files, and those same maps plus `surf_santorini_ksf` installed. The two free loads indexed zero archive entries. All five fullscreen launch probes reached timed gameplay with a requested 360 FPS cap. The separate two-window check on `surf_me` used Rider with installed assets and Sky with procedural rendering. Both saw two entries for Race and then Knockout. It exercised grid formation, leaving full completion to the 32-client test. The native run recorded 831 snapshots, 803 deltas, seven gap fills, zero send errors and zero invalid packets. The untracked logs are `p8/final/{wayland-input,hud-input,handoff,playtest,fullscreen,two}.log` under the evidence root.
+
+**UNTESTABLE_IN_LAB** for subjective 360 Hz pacing and physical mouse lock. Windows, ARM, macOS and real device hot-swap remain outside the observed native runs.
+
+---
+
+# Historical Carve v0.2 measurements · 16 December 2026
 
 **Release code** `c5e46dd29ba37459ca6b07fe470f97ef73011510` on `codex/carve-v02`. The following commit updates documentation only. [Status and launch](STATUS.md) · [Acceptance matrix](TARGETS.md) · [Design](DESIGN.md)
 

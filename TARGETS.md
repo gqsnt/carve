@@ -2,7 +2,7 @@
 
 ## Wave 1 gates
 
-Baseline `01de909`. One baseline sweep (154/154, 59,136 paired steps) was run at P0. Only the P8 paired sweep remains. Keep the original presets' physics cases, timer gates and five x86 SDK pilots. Count at most two evidence-driven optimization passes for each stretch after its baseline, followed by one final measurement. Carry remaining misses as `MEASURED_MISS`.
+Baseline `01de909`. P0 and P8 each used their sole catalog pass. Both returned 154/154 and 59,136 paired steps with byte-identical CSVs. Keep the original presets' physics cases, timer gates and five x86 SDK pilots. Count at most two evidence-driven optimization passes for each stretch after its baseline, followed by one final measurement. Carry remaining misses as `MEASURED_MISS`.
 
 | Checkpoint | IDs | Required evidence |
 | --- | --- | --- |
@@ -25,9 +25,24 @@ Baseline `01de909`. One baseline sweep (154/154, 59,136 paired steps) was run at
 
 P0 target inventory on Ubuntu 26.04.1 x86-64, i5-13600K, Rust 1.100.1 and mold 2.40.4. Native Linux, stable wasm32 ABI and Windows GNU workspace checks passed. Windows used Rust 1.97.1 and a local Zig 0.14.1 cross-compiler because MinGW was missing. No installed AArch64 Rust target, QEMU or Wine. No Windows execution or physical 360 Hz result can be inferred.
 
-## v0.2 acceptance matrix
+### Wave 1 measured disposition
 
-The following gates govern the release. Preserve the v0.1 thresholds below unless explicitly superseded. Report evidence by ID. One baseline catalog pass is available for import validation, followed by one final paired corpus pass. Intermediate checks use selected fixtures. Do not edit the existing pilots or local course definitions beyond mechanical API changes.
+The [v0.4 test record](BENCHMARKS.md) covers tested code `9054f59`. The [handoff](STATUS.md) maps every gate to evidence. All mandatory gates passed. One time target had a `MEASURED_MISS`, so the outcome is `WAVE1_COMPLETE_WITH_STRETCH_MISSES`.
+
+| ID | Result on the release workload |
+| --- | --- |
+| W1-B01 | All three first textured draws met 500 ms. First launch 384.907 ms missed 250 ms, despite a 139.725 ms median. Peak 178,976 KiB (174.78 MiB) met both memory limits. Two optimization passes, then the final sample. |
+| W1-B02 | Comparable 32p wire p99 medians 36.416 and 27.729 µs. With authenticated packets, extra commands and Hub modules, 57.880 and 50.302 µs. Both expanded cells exceed 50 µs. Larger populations and socket costs are reported separately. |
+| W1-B03 | 31 ghosts in one draw. 1,973.65 offscreen FPS on the RTX at 1920 × 1080 on `surf_me`. |
+| W1-B04 | 3 s of stereo PCM in 6.407 ms median. Zero foreground allocations across 32 ticks of two active 16-player groups. |
+
+No B02–B04 performance optimization rounds. The queue correction addressed an admission failure. The evidence records its cost. Physical 360 Hz feedback and native Windows remain playtest items.
+
+---
+
+## Historical v0.2 acceptance matrix
+
+The following gates governed v0.2. Preserve the v0.1 thresholds below unless explicitly superseded. Report evidence by ID. One baseline catalog pass is available for import validation, followed by one final paired corpus pass. Intermediate checks use selected fixtures. Do not edit the existing pilots or local course definitions beyond mechanical API changes.
 
 | Phase | MUST | Acceptance evidence |
 | --- | --- | --- |
