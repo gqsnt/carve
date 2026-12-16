@@ -7,6 +7,7 @@ sys.dont_write_bytecode = True
 
 import closures
 import exact
+import memory
 import probes
 from evidence import BASE, LEDGER, ROWS, Receipt, Invalid, clean, fetch, need, packed
 
@@ -15,6 +16,8 @@ RUNNERS = {
     "oracle": (exact.oracle, ["lab"], "LOCAL"),
     "controls": (exact.controls, ["client", "sqlite", "lab"], "LOCAL"),
     "floors": (probes.floors, ["client", "sqlite", "lab"], "DIAGNOSTIC"),
+    "plateau": (memory.measure, ["sqlite"], "LOCAL"),
+    "churn": (memory.measure, ["postgres"], "LOCAL"),
 }
 
 

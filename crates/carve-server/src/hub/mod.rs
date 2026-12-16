@@ -89,6 +89,7 @@ struct Realm {
     next: Instant,
     tick_micros: u64,
     tick_peak: u64,
+    timings: carve_net::latency::Histogram,
     over_budget: u64,
     quarantined: bool,
 }
@@ -132,7 +133,9 @@ impl Realm {
                 self.game.shed(2);
                 self.over_budget += 1
             }
-            let elapsed = self.game.released_tick(now, self.next).as_micros() as u64;
+            let duration = self.game.released_tick(now, self.next);
+            self.timings.record(duration);
+            let elapsed = duration.as_micros() as u64;
             self.next += dt;
             self.tick_micros = self.tick_micros.saturating_add(elapsed);
             self.tick_peak = self.tick_peak.max(elapsed);
@@ -182,6 +185,8 @@ pub struct Hub {
 impl Traffic {
     fn include_world(&mut self, world: Self) {
         // Endpoint-level received and invalid include unrouteable datagrams.
+        self.input_packets += world.input_packets;
+        self.eligible_finishes += world.eligible_finishes;
         self.avatar_shed += world.avatar_shed;
         self.avatar_held += world.avatar_held;
         self.feed_encodes += world.feed_encodes;
@@ -308,6 +313,7 @@ impl Hub {
             next: now,
             tick_micros: 0,
             tick_peak: 0,
+            timings: Default::default(),
             over_budget: 0,
             quarantined: false,
         });
@@ -414,6 +420,10 @@ impl Hub {
             }
         }
     }
+    pub fn timings(&self) -> impl Iterator<Item = (u32, &carve_net::latency::Histogram)> {
+        self.worlds.iter().map(|w| (w.epoch(), &w.timings))
+    }
+
     pub fn metrics(&self) -> String {
         use std::fmt::Write;
         let mut out = String::new();
@@ -425,6 +435,9 @@ impl Hub {
                 ("ticks_total", t.ticks),
                 ("tick_microseconds_total", w.tick_micros),
                 ("tick_microseconds_max", w.tick_peak),
+                ("tick_nanoseconds_p999", w.timings.permille(999)),
+                ("eligible_finishes_total", t.eligible_finishes),
+                ("input_packets_total", t.input_packets),
                 ("late_ticks_total", w.over_budget),
                 ("egress_bytes_total", t.bytes_sent),
                 ("ingress_packets_total", t.received),

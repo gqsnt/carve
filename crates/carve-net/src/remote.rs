@@ -531,6 +531,15 @@ impl Remote {
         self.last_snapshot.elapsed()
     }
     pub fn poll(&mut self, map: &Map) -> Result<Adjust> {
+        self.poll_observed(map, |_| {})
+    }
+
+    /// Timestamp each accepted snapshot, including multiple arrivals in one poll.
+    pub fn poll_observed(
+        &mut self,
+        map: &Map,
+        mut on_snapshot: impl FnMut(Instant),
+    ) -> Result<Adjust> {
         ensure!(self.token != 0, "disconnected");
         let mut buf = [0; MAX_PACKET + 1];
         let mut total = Adjust {
@@ -600,6 +609,7 @@ impl Remote {
                 && let Some(adjust) = self.client.reconcile(map, &state)
             {
                 self.last_snapshot = Instant::now();
+                on_snapshot(self.last_snapshot);
                 self.stats.snapshots += 1;
                 self.stats.corrections += u64::from(!adjust.matched);
                 self.stats.replayed += adjust.replayed as u64;

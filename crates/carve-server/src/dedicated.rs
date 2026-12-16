@@ -26,6 +26,8 @@ pub struct Traffic {
     pub feed_encodes: u64,
     pub feed_recipients: u64,
     pub received: u64,
+    pub input_packets: u64,
+    pub eligible_finishes: u64,
     pub invalid: u64,
     pub sent: u64,
     pub bytes_sent: u64,
@@ -793,6 +795,7 @@ impl Dedicated {
             PacketKind::Input => {
                 let peer = self.peers[id].as_mut()?;
                 let mut packet = p.inputs()?;
+                self.traffic.input_packets += 1;
                 peer.last = now;
                 if let Some(line) = packet.line {
                     let interval = self.server.host.physics().rate.ticks(0.1);
@@ -1094,7 +1097,9 @@ impl Dedicated {
                 p.credits = p.credits.saturating_sub(1);
             }
         }
+        let eligible = self.server.host.eligible_finishes();
         let stats = self.server.tick(&batch);
+        self.traffic.eligible_finishes += self.server.host.eligible_finishes() - eligible;
         self.disconnect_removed();
         self.traffic.ticks += 1;
         self.traffic.gaps += u64::from(stats.gaps);

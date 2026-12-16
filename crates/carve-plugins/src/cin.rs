@@ -330,6 +330,26 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Off-tick load replay uses the same validated packet-independent inputs.
+/// Validate all anchors, finish and splits before opening any sockets.
+pub fn applied_commands(map: &Map, bytes: &[u8]) -> Result<(Verification, Vec<UserCmd>)> {
+    let verified = verify(map, bytes)?;
+    let raw = carve_db::blob::unpack_inputs(bytes)?;
+    let mut r = Reader(&raw);
+    let parsed = header(map, &mut r)?;
+    let mut commands = Vec::with_capacity(parsed.applied as usize);
+    let mut last = [0; 6];
+    for i in 0..parsed.applied {
+        if i.is_multiple_of(INTERVAL) {
+            last = [0; 6];
+            r.anchor(map, i == 0)?;
+        }
+        commands.push(decode(&mut r, &mut last)?);
+    }
+    ensure!(r.0.is_empty(), "trailing commands");
+    Ok((verified, commands))
+}
+
 pub fn verify(map: &Map, bytes: &[u8]) -> Result<Verification> {
     replay(map, None, bytes)
 }

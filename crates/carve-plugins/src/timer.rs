@@ -666,6 +666,7 @@ impl Attempt {
         if !t.eligible || run.player.unranked() {
             return Ok(());
         }
+        events.eligible += 1;
         let inputs = t
             .inputs
             .map(|stream| {

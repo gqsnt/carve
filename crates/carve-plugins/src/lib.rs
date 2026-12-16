@@ -99,6 +99,7 @@ impl Event {
 
 #[derive(Default)]
 pub struct Events {
+    eligible: u64,
     clock: u64,
     writer: Option<writer::Writer>,
     pending: ArrayVec<Event, 48>,
@@ -629,6 +630,10 @@ impl Host {
             host.register(mapvote::Vote::default())?;
         }
         Ok(host)
+    }
+    /// Count before sealing or enqueueing, independent of successful writes.
+    pub fn eligible_finishes(&self) -> u64 {
+        self.events.eligible
     }
     pub fn setup(&self) -> &Setup {
         &self.shared.setup

@@ -6,6 +6,9 @@ fn main() -> Result<()> {
     carve_sim::check_environment()?;
     let mut args = std::env::args_os().skip(1);
     let command = args.next().context("usage: carve-lab demo-info <path>")?;
+    if command == "replay-load" {
+        return carve_lab::load::replay(args);
+    }
     if command == "mint-token" {
         use carve_net::auth::{Issuer, now};
         let key=args.next().context("mint-token <issuer.seed> <client.ticket> <id> <provider> <display_name> <audience> [lifetime_seconds] [kid] [iss] [steam_id64]")?;

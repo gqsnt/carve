@@ -8,6 +8,7 @@ pub mod reliable;
 pub use browser::{Browser, Reply, query, query_while};
 pub use carve_ext_abi::{Definitions, Values};
 mod codec;
+pub mod latency;
 pub mod menu;
 mod prediction;
 mod remote;
