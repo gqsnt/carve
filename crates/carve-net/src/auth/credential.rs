@@ -7,15 +7,16 @@ use std::{
     path::Path,
 };
 
-const CERT: &[u8] = b"carve/issuer/v1\0";
-const PROOF: &[u8] = b"carve/proof/v1\0";
-const TICKET: &[u8] = b"CET1";
+const CERT: &[u8] = b"carve/issuer/v2\0";
+const PROOF: &[u8] = b"carve/proof/v2\0";
+const TICKET: &[u8] = b"CET2";
 
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
     pub allow_guest: bool,
     pub issuer: String,
+    pub iss: String,
     pub kid: String,
     pub audience: String,
     pub revoked: Vec<i64>,
@@ -26,6 +27,7 @@ impl Default for Policy {
         Self {
             allow_guest: true,
             issuer: String::new(),
+            iss: "carve-dev".into(),
             kid: "dev".into(),
             audience: "carve".into(),
             revoked: vec![],
@@ -40,7 +42,10 @@ impl Policy {
             "set an issuer or allow guests"
         );
         ensure!(
-            label(&self.kid, 32) && label(&self.audience, 80) && self.min_assurance > 0,
+            label(&self.iss, 64)
+                && label(&self.kid, 32)
+                && label(&self.audience, 80)
+                && self.min_assurance > 0,
             "invalid issuer policy"
         );
         if !self.issuer.is_empty() {
@@ -78,7 +83,8 @@ impl Policy {
             .context("missing issuer signature")?;
         let claim = Claim::read(payload).context("invalid certificate")?;
         ensure!(
-            claim.kid.as_str() == self.kid.as_str()
+            claim.iss.as_str() == self.iss.as_str()
+                && claim.kid.as_str() == self.kid.as_str()
                 && claim.aud.as_str() == self.audience.as_str()
                 && claim.assurance >= self.min_assurance
                 && claim.display_name.as_str() == name,
@@ -115,6 +121,8 @@ fn message(challenge: Hash, certificate: &[u8]) -> Hash {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Claim {
     pub account_id: i64,
+    pub iss: ArrayString<64>,
+    pub steam_id64: Option<u64>,
     pub provider: ArrayString<32>,
     pub display_name: Name,
     pub kid: ArrayString<32>,
@@ -128,6 +136,14 @@ impl Claim {
         let mut r = Reader(b);
         (r.take(CERT.len())? == CERT).then_some(())?;
         let account_id = i64::try_from(r.u64()?).ok()?;
+        let iss = r.string()?;
+        let steam_id64 = if r.flag()? {
+            let id = r.u64()?;
+            (id != 0).then_some(())?;
+            Some(id)
+        } else {
+            None
+        };
         let provider = r.string()?;
         let display_name = r.string()?;
         let kid = r.string()?;
@@ -138,6 +154,7 @@ impl Claim {
         (r.0.is_empty()
             && account_id > 0
             && assurance > 0
+            && label(&iss, 64)
             && label(&provider, 32)
             && !matches!(provider.as_str(), "guest" | "legacy" | "local" | "fixture")
             && label(&display_name, 48)
@@ -145,6 +162,8 @@ impl Claim {
             && label(&aud, 80))
         .then_some(Self {
             account_id,
+            iss,
+            steam_id64,
             provider,
             display_name,
             kid,
@@ -188,11 +207,40 @@ impl Issuer {
         aud: &str,
         expiry: u64,
     ) -> Result<Ticket> {
+        self.mint_claims(
+            account,
+            provider,
+            name,
+            kid,
+            aud,
+            expiry,
+            ("carve-dev", None),
+        )
+    }
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Explicit issuer context alongside the legacy mint interface"
+    )]
+    pub fn mint_claims(
+        &self,
+        account: i64,
+        provider: &str,
+        name: &str,
+        kid: &str,
+        aud: &str,
+        expiry: u64,
+        (iss, steam_id64): (&str, Option<u64>),
+    ) -> Result<Ticket> {
         let key = SigningKey::from_bytes(&random()?);
         let mut out = Buffer::<512>::default();
         (|| {
             out.bytes(CERT)?;
             out.u64(account.try_into().ok()?)?;
+            out.string(iss)?;
+            out.u8(u8::from(steam_id64.is_some()))?;
+            if let Some(id) = steam_id64 {
+                out.u64(id)?;
+            }
             for v in [provider, name, kid, aud] {
                 out.string(v)?;
             }

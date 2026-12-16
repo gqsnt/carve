@@ -5,10 +5,12 @@ use super::*;
 use carve_sim::{Style, game::Phase};
 
 const HALF: usize = PLAYERS / 2;
-const _: () = assert!(PLAYERS == 32 && 10 + HALF * (1 + 48 + 2 + 2 + 1 + 4 + 2) <= codec::PAYLOAD);
+const _: () =
+    assert!(PLAYERS == 32 && 10 + HALF * (4 + 1 + 48 + 2 + 2 + 1 + 4 + 2) <= codec::PAYLOAD);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Standing {
+    pub session: SessionId,
     pub name: Name,
     pub style: Style,
     pub phase: Phase,
@@ -22,12 +24,14 @@ pub struct Standing {
 
 impl Standing {
     pub fn from_hud(
+        session: SessionId,
         name: Name,
         style: Style,
         hud: carve_sim::game::Readout,
         ping_ms: Option<u16>,
     ) -> Self {
         Self {
+            session,
             name,
             style,
             ping_ms,
@@ -67,6 +71,7 @@ impl Scoreboard {
                 b.u32(mask)?;
                 b.u8(page as u8)?;
                 for row in rows.iter().flatten() {
+                    b.u32(row.session.0)?;
                     b.string(&row.name)?;
                     b.u16(row.track)?;
                     b.u16(row.stage)?;
@@ -113,6 +118,10 @@ impl Page {
                 if used & (1 << i) == 0 {
                     continue;
                 }
+                let session = SessionId(r.u32()?);
+                if session.0 == 0 {
+                    return None;
+                }
                 let name: Name = r.string()?;
                 if name.is_empty() || name.trim() != name.as_str() {
                     return None;
@@ -123,6 +132,7 @@ impl Page {
                 let elapsed_ms = r.u32()?;
                 let ping = r.u16()?;
                 *dst = Some(Standing {
+                    session,
                     name,
                     track,
                     stage,
@@ -213,6 +223,7 @@ mod tests {
         for (i, s) in b.slots.iter_mut().enumerate() {
             if mask & (1 << i) != 0 {
                 *s = Some(Standing {
+                    session: SessionId(700 + i as u32),
                     name: Name::from(&format!("{i:048}")).ok().context("long name")?,
                     style: Style::ALL[i % 6],
                     phase: Phase::ALL[(i / 2) % 6],
@@ -281,11 +292,11 @@ mod tests {
             (4, 32),
             (4, 1),
             (9, 2),
-            (10, 255),
-            (11, 0),
-            (11, 255),
-            (63, 7),
-            (63, 7 << 3),
+            (14, 255),
+            (15, 0),
+            (15, 255),
+            (67, 7),
+            (67, 7 << 3),
         ] {
             let mut payload = frame.payload.to_vec();
             payload[index] = value;

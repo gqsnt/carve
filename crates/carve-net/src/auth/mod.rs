@@ -1,4 +1,4 @@
-//! CRV13 first verifies return reachability without allocating a slot or
+//! CRV14 first verifies return reachability without allocating a slot or
 //! performing any public-key operation. An ephemeral X25519 exchange binds
 //! the possession proof to this transcript. It authenticates client identity
 //! to the server. It does not certify the game server or encrypt traffic.
@@ -58,7 +58,7 @@ impl Gate {
     }
     fn tag(&self, addr: SocketAddr, hello: Hello, bucket: u64) -> Option<Mac256> {
         let mut h = self.secret.clone();
-        h.update(b"carve/cookie/13");
+        h.update(b"carve/cookie/14");
         h.update(&bucket.to_le_bytes());
         h.update(&addr.port().to_le_bytes());
         match addr {
@@ -198,7 +198,7 @@ impl Session {
         server: bool,
     ) -> Result<Self> {
         let transcript = Sha256::new()
-            .chain_update(b"carve/13/x25519")
+            .chain_update(b"carve/14/x25519")
             .chain_update(encode::hello(0, hello).context("invalid hello")?.as_slice())
             .chain_update(client)
             .chain_update(offer)
@@ -306,6 +306,28 @@ mod tests {
         let ticket = issuer
             .mint(42, "issuer", "kite", "dev", "carve", 200)
             .unwrap();
+        let linked = issuer
+            .mint_claims(
+                42,
+                "issuer",
+                "kite",
+                "dev",
+                "carve",
+                200,
+                ("community", Some(76561198000000000)),
+            )
+            .unwrap()
+            .prove([3; 32])
+            .unwrap();
+        assert!(policy.admit(&linked, "kite", [3; 32], 199).is_err());
+        policy.iss = "community".into();
+        let claims = policy
+            .admit(&linked, "kite", [3; 32], 199)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claims.iss.as_str(), "community");
+        assert_eq!(claims.steam_id64, Some(76561198000000000));
+        policy.iss = "carve-dev".into();
         let mut proof = ticket.prove([3; 32]).unwrap();
         assert_eq!(
             policy

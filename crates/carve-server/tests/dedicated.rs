@@ -764,3 +764,172 @@ fn golden_cin_wr_regression() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn two_spectators_one_target_packet_and_no_slot_alias() -> Result<()> {
+    use carve_sim::buttons;
+    let mut d = Dedicated::bind(common::server()?, "127.0.0.1:0".parse()?)?;
+    let arena = d.server.arena.clone();
+    let mut target = connect(&mut d, "Pilot", false)?;
+    let mut watchers = [
+        connect(&mut d, "Blue", false)?,
+        connect(&mut d, "Mint", false)?,
+    ];
+    let id = d.server.session(0).context("pilot")?.session;
+    assert!(id.0 > 32);
+    assert!(d.server.command(1, "!spec 0").is_err());
+    let watch = Text::from(&format!("!spec {id}")).unwrap();
+    d.server.command(0, "!strafetrainer on")?;
+    for i in 0..96 {
+        target.step(
+            &arena.map,
+            UserCmd {
+                forward: 140.,
+                side: 250.,
+                buttons: buttons::JUMP | buttons::RIGHT,
+                yaw: i as f32 * 1.4,
+                ..Default::default()
+            },
+            None,
+        )?;
+        for w in &mut watchers {
+            w.step(&arena.map, UserCmd::default(), (i == 4).then_some(watch))?;
+        }
+        d.poll()?;
+        assert_eq!(d.tick(Instant::now()).errors, 0);
+        target.poll(&arena.map)?;
+        for w in &mut watchers {
+            w.poll(&arena.map)?;
+            if i >= 10 {
+                let v = w.view();
+                assert_eq!(v.focus, Some(id));
+                let info = v.hud.watching.context("lost focus")?;
+                assert_eq!(info.buttons, buttons::JUMP | buttons::RIGHT);
+                assert_eq!(v.widgets, target.view().widgets);
+                assert_eq!(v.hud.split_ns, target.view().hud.split_ns);
+                let live = d.server.session(0).context("pilot")?;
+                assert_eq!(v.hud.elapsed_ns, live.runner.readout().elapsed_ns);
+                assert!(
+                    v.ghosts[0]
+                        .context("target")?
+                        .position
+                        .distance(live.runner.player.position)
+                        < 0.05
+                );
+            }
+        }
+    }
+    let traffic = d.traffic();
+    assert!(traffic.feed_encodes > 80);
+    assert_eq!(traffic.feed_recipients, traffic.feed_encodes * 2);
+    assert_eq!(traffic.send_errors, 0);
+    assert!(
+        d.server
+            .watch(0, d.server.session(1).context("viewer")?.session)
+            .is_err()
+    );
+    target.disconnect();
+    d.poll()?;
+    let _next = connect(&mut d, "Other", false)?;
+    assert_ne!(id, d.server.session(0).context("replacement")?.session);
+    assert!(d.server.focus(1).is_none());
+    d.tick(Instant::now());
+    assert!(!d.server.session(1).context("viewer")?.runner.watching());
+    assert!(d.server.watch(1, id).is_err());
+    Ok(())
+}
+
+#[test]
+fn maps_and_ssj_menus_are_server_authorized() -> Result<()> {
+    use carve_net::menu::{Kind, Selection};
+    use carve_plugins::Setup;
+    let mut setup = Setup::for_map("bhop_test");
+    setup.rotation = (0..9).map(|i| format!("bhop_{i}")).collect();
+    let mut server = carve_server::Server::configured(
+        common::arena()?,
+        carve_sim::Physics::BHOP,
+        Box::new(carve_db::Sqlite::memory()?),
+        setup,
+    )?;
+    let id = server.join("Sam", false)?;
+    let choose = |s: &mut carve_server::Server, digit| -> Result<()> {
+        let generation = s.session(id).unwrap().menu().unwrap().generation;
+        s.select(id, Selection { generation, digit })
+    };
+    server.command(id, "!maps")?;
+    choose(&mut server, 8)?;
+    let menu = server.session(id).unwrap().menu().unwrap();
+    assert_eq!((menu.kind, menu.page, menu.pages), (Kind::Maps, 2, 2));
+    assert_eq!(
+        carve_net::menu::Menu::decode(&menu.encode().unwrap()).as_ref(),
+        Some(menu)
+    );
+    choose(&mut server, 1)?;
+    server.command(id, "sm_ssj")?;
+    let menu = server.session(id).unwrap().menu().unwrap();
+    assert_eq!(menu.kind, Kind::Ssj);
+    assert!(choose(&mut server, 5).is_err());
+    choose(&mut server, 3)?;
+    assert!(server.session(id).unwrap().runner.widgets().0[0].is_none());
+    Ok(())
+}
+
+#[test]
+fn signed_prepare_ready_commit_is_generation_bound() -> Result<()> {
+    use carve_net::{
+        WorldTransition,
+        world::{Destination, Phase, Prepared},
+    };
+    let mut d = Dedicated::bind(common::server()?, "127.0.0.1:0".parse()?)?;
+    let map = d.server.arena.clone();
+    let mut r = connect(&mut d, "Map preload", false)?;
+    let mut transition = WorldTransition {
+        destination: Destination {
+            serial: 65,
+            world_epoch: 9,
+        },
+        phase: Phase::Prepare,
+        info: r.info,
+    };
+    transition.info.map = Text::from("surf_stage").unwrap();
+    let mut commit = transition;
+    commit.phase = Phase::Commit;
+    let pump = |d: &mut Dedicated, r: &mut Remote| -> Result<()> {
+        for tick in 0..15 {
+            r.step(&map.map, UserCmd::default(), None)?;
+            d.poll()?;
+            d.tick(Instant::now());
+            if tick > 3 {
+                r.poll(&map.map)?;
+            }
+        }
+        Ok(())
+    };
+    assert!(d.transition(0, Some(commit)).is_err());
+    d.transition(0, Some(transition))?;
+    pump(&mut d, &mut r)?;
+    assert_eq!(r.transition(), Some(transition));
+    assert!(
+        r.prepared(Prepared {
+            destination: Destination {
+                serial: 64,
+                world_epoch: 9
+            },
+            ready: true
+        })
+        .is_err()
+    );
+    let ack = Prepared {
+        destination: transition.destination,
+        ready: true,
+    };
+    r.prepared(ack)?;
+    pump(&mut d, &mut r)?;
+    assert_eq!(d.prepared(0), Some(ack));
+    d.transition(0, Some(commit))?;
+    pump(&mut d, &mut r)?;
+    assert_eq!(r.transition(), Some(commit));
+    assert_ne!(r.info.map, transition.info.map);
+    assert_eq!(r.view().world_epoch, 1);
+    Ok(())
+}

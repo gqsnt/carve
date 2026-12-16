@@ -148,16 +148,16 @@ impl Interface {
         config: &ClientConfig,
         active: Option<(Mode, Features)>,
     ) {
-        let c = self.cycle.get_or_insert_with(|| Cycle {
-            original: self.input,
+        let c = self.text.cycle.get_or_insert_with(|| Cycle {
+            original: self.text.input,
             ..Cycle::default()
         });
-        self.input = c.next(self.panel == Panel::Chat, maps, config, active);
-        self.caret = self.input.len();
-        self.all = false;
+        self.text.input = c.next(self.panel == Panel::Chat, maps, config, active);
+        self.text.caret = self.text.input.len();
+        self.text.all = false;
     }
     pub fn matches(&self) -> Option<(usize, usize)> {
-        let c = self.cycle.as_ref()?;
+        let c = self.text.cycle.as_ref()?;
         Some((if c.index == 0 { c.count } else { c.index }, c.count))
     }
 }
@@ -184,20 +184,20 @@ mod tests {
         }
         cfg.toggle_favorite(cfg.recent[1].clone())?;
         let mut ui = Interface::default();
-        ui.insert("map _Me");
+        ui.text.insert("map _Me");
         for (i, name) in [(1, "surf_me"), (2, "surf_mellow"), (1, "surf_me")] {
             ui.complete(&maps, &cfg, None);
-            assert_eq!(ui.input.as_str(), format!("map {name}"));
+            assert_eq!(ui.text.input.as_str(), format!("map {name}"));
             assert_eq!(ui.matches(), Some((i, 2)));
         }
-        ui.text_key(KeyA, None, true);
-        ui.insert("connect car");
+        ui.text.text_key(KeyA, None, true);
+        ui.text.insert("connect car");
         for n in [1, 2, 1] {
             ui.complete(&maps, &cfg, None);
-            assert_eq!(ui.input.as_str(), format!("connect 127.0.0.1:2702{n}"));
+            assert_eq!(ui.text.input.as_str(), format!("connect 127.0.0.1:2702{n}"));
             assert_eq!(ui.matches(), Some((n, 2)));
         }
-        ui.insert("4");
+        ui.text.insert("4");
         assert_eq!(ui.matches(), None);
         Ok(())
     }
@@ -240,9 +240,9 @@ mod tests {
                 panel,
                 ..Default::default()
             };
-            ui.insert(input);
+            ui.text.insert(input);
             ui.complete(&[], &ClientConfig::default(), Some((mode, f)));
-            assert_eq!(ui.input.as_str(), result);
+            assert_eq!(ui.text.input.as_str(), result);
             if matches!(input, "!wrs" | "/wrb") {
                 assert_eq!(
                     ui.matches(),
@@ -259,31 +259,31 @@ mod tests {
     #[test]
     fn unicode_edits_capacity_scroll_and_draft_restore() {
         let mut ui = Interface::default();
-        ui.insert("hello éè🙂");
-        ui.text_key(ArrowLeft, None, false);
-        ui.text_key(Backspace, None, false);
-        ui.insert("λ");
-        assert_eq!(ui.spans(), ("hello éλ", "🙂", false));
-        ui.text_key(ArrowLeft, None, false);
-        ui.text_key(Delete, None, false);
-        assert_eq!(ui.spans(), ("hello é", "🙂", false));
-        ui.insert(&"a".repeat(300));
-        assert_eq!(ui.input.len(), 188);
-        assert_eq!(ui.spans().1, "🙂");
-        ui.remember(ui.input);
-        ui.insert("draft!");
-        ui.text_key(ArrowUp, None, false);
-        assert_eq!(ui.input.len(), 188);
-        ui.text_key(ArrowDown, None, false);
-        assert_eq!(ui.spans(), ("draft!", "", false));
+        ui.text.insert("hello éè🙂");
+        ui.text.text_key(ArrowLeft, None, false);
+        ui.text.text_key(Backspace, None, false);
+        ui.text.insert("λ");
+        assert_eq!(ui.text.spans(), ("hello éλ", "🙂", false));
+        ui.text.text_key(ArrowLeft, None, false);
+        ui.text.text_key(Delete, None, false);
+        assert_eq!(ui.text.spans(), ("hello é", "🙂", false));
+        ui.text.insert(&"a".repeat(300));
+        assert_eq!(ui.text.input.len(), 188);
+        assert_eq!(ui.text.spans().1, "🙂");
+        ui.text.remember(ui.text.input);
+        ui.text.insert("draft!");
+        ui.text.text_key(ArrowUp, None, false);
+        assert_eq!(ui.text.input.len(), 188);
+        ui.text.text_key(ArrowDown, None, false);
+        assert_eq!(ui.text.spans(), ("draft!", "", false));
         for _ in 0..99 {
             ui.message("ok");
         }
-        ui.scroll_lines(222);
-        assert_eq!(ui.scroll, 63);
-        ui.text_key(PageDown, None, false);
-        assert_eq!(ui.scroll, 60);
+        ui.text.scroll_lines(222);
+        assert_eq!(ui.text.scroll, 63);
+        ui.text.text_key(PageDown, None, false);
+        assert_eq!(ui.text.scroll, 60);
         ui.message("new");
-        assert_eq!(ui.scroll, 61);
+        assert_eq!(ui.text.scroll, 61);
     }
 }

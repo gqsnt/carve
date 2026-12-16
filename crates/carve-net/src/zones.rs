@@ -1,4 +1,4 @@
-//! CRV13 authoritative content identity and activation epochs. All variable
+//! CRV14 authoritative content identity and activation epochs. All variable
 //! state travels over reliable::Channel. A snapshot only names its generation.
 use super::*;
 use crate::codec::{Buffer, Reader};

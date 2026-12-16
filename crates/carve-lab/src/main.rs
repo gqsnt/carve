@@ -7,7 +7,7 @@ fn main() -> Result<()> {
     let command = args.next().context("usage: carve-lab demo-info <path>")?;
     if command == "mint-token" {
         use carve_net::auth::{Issuer, now};
-        let key=args.next().context("mint-token <issuer.seed> <client.ticket> <id> <provider> <display_name> <audience> [lifetime_seconds] [kid]")?;
+        let key=args.next().context("mint-token <issuer.seed> <client.ticket> <id> <provider> <display_name> <audience> [lifetime_seconds] [kid] [iss] [steam_id64]")?;
         let output = args.next().context("missing output ticket")?;
         let mut values = args.map(|v| {
             v.into_string()
@@ -24,12 +24,21 @@ fn main() -> Result<()> {
             .checked_add(values.next().transpose()?.map_or(Ok(3600), |s| s.parse())?)
             .context("invalid lifetime")?;
         let kid = values.next().transpose()?.unwrap_or_else(|| "dev".into());
+        let iss = values
+            .next()
+            .transpose()?
+            .unwrap_or_else(|| "carve-dev".into());
+        let steam = values
+            .next()
+            .transpose()?
+            .map(|s| s.parse::<u64>())
+            .transpose()?;
         ensure!(values.next().is_none(), "unexpected argument");
         let issuer = Issuer::open_or_create(Path::new(&key))?;
-        let ticket = issuer.mint(id, &provider, &name, &kid, &aud, expiry)?;
+        let ticket = issuer.mint_claims(id, &provider, &name, &kid, &aud, expiry, (&iss, steam))?;
         ticket.save(Path::new(&output))?;
         println!(
-            "issuer = {:?}\nkid = {kid:?}\naudience = {aud:?}\n# account {id} expires {expiry}",
+            "issuer = {:?}\niss = {iss:?}\nkid = {kid:?}\naudience = {aud:?}\n# account {id} expires {expiry}",
             issuer.public_key()
         );
         return Ok(());

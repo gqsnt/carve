@@ -104,8 +104,13 @@ impl Canvas<'_> {
                 // Keep our own time and style at movement snapshot frequency.
                 let current;
                 let p = if me {
-                    current =
-                        Standing::from_hud(p.name, g.view.player.style, g.view.hud, p.ping_ms);
+                    current = Standing::from_hud(
+                        p.session,
+                        p.name,
+                        g.view.player.style,
+                        g.view.hud,
+                        p.ping_ms,
+                    );
                     &current
                 } else {
                     p
@@ -128,12 +133,13 @@ impl Canvas<'_> {
                     }
                     PAPER
                 };
+                let label = label!("#{}  {}", p.session, p.name);
                 let limit = names.max(35.);
-                let fitted = self.fit(body, &p.name, limit);
-                if fitted.len() == p.name.len() {
-                    self.text(body, &p.name, l + 20., mid, name);
+                let fitted = self.fit(body, &label, limit);
+                if fitted.len() == label.len() {
+                    self.text(body, &label, l + 20., mid, name);
                 } else {
-                    let short = self.fit(body, &p.name, limit - self.width(body, "…"));
+                    let short = self.fit(body, &label, limit - self.width(body, "…"));
                     self.text(body, &label!("{short}…"), l + 20., mid, name);
                 }
                 if cw > 390. {

@@ -27,3 +27,5 @@ flamegraph.*
 *.blobs/
 *.seed
 *.ticket
+.carve-ipc/
+carve-diag.zip

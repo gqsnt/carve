@@ -728,6 +728,10 @@ impl Storage for Sqlite {
         Ok(result)
     }
 
+    fn timeline(&self, record: RecordId, _: bool) -> Option<std::sync::Arc<[u8]>> {
+        let (_, _, bytes) = self.stored_inputs(record).ok()?;
+        blob::unpack_inputs(&bytes).ok().map(Into::into)
+    }
     fn replay(&self, record: RecordId) -> Result<Vec<u8>> {
         if let Some(store) = &self.blobs
             && let Some(sha256) = self

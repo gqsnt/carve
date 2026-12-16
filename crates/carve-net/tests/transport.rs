@@ -561,6 +561,14 @@ fn roster_packets_match_individual_encoding_for_every_receiver() {
     for active in [0_u32, 1, 0x80000000, 0x79a24327, u32::MAX] {
         let p = Peers {
             tick: 77,
+            world_epoch: 54,
+            occupants: std::array::from_fn(|i| {
+                SessionId(if active & (1 << i) != 0 {
+                    4000 + i as u32
+                } else {
+                    0
+                })
+            }),
             poses: std::array::from_fn(|i| {
                 (active & (1 << i) != 0).then_some(Avatar {
                     position: Vec3::splat(i as f32 * -4.25),
@@ -576,6 +584,7 @@ fn roster_packets_match_individual_encoding_for_every_receiver() {
         for i in 0..p.poses.len() {
             let mut solo = p.clone();
             solo.poses[i] = None;
+            solo.occupants[i] = SessionId(0);
             let tx = list.packet(TOKEN, Some(i)).unwrap();
             assert_eq!(tx, encode::peers(TOKEN, &solo).unwrap());
             assert_eq!(decode(&tx).and_then(|v| v.peers()), Some(solo));
@@ -832,4 +841,27 @@ fn signed_bidirectional_generation_replacement_tombstones_and_recovery() -> Resu
         );
     }
     Ok(())
+}
+
+#[test]
+fn generation_stops_slot_blending_even_when_cut_byte_wraps() {
+    let mut peers = PeerView::default();
+    let mut p = Peers {
+        world_epoch: 12,
+        tick: 1,
+        ..Default::default()
+    };
+    p.occupants[3] = SessionId(40);
+    p.poses[3] = Some(Avatar::default());
+    peers.receive(p.clone());
+    p.tick += 1;
+    p.occupants[3] = SessionId(262);
+    p.poses[3].as_mut().unwrap().position = Vec3::X * 64.;
+    peers.receive(p.clone());
+    assert_eq!(peers.sample(0.25)[3], p.poses[3]);
+    p.tick += 1;
+    p.world_epoch += 1;
+    p.poses[3].as_mut().unwrap().position = Vec3::X * 95.;
+    peers.receive(p.clone());
+    assert_eq!(peers.sample(0.25)[3], p.poses[3]);
 }

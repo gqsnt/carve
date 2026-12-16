@@ -2,12 +2,12 @@ use super::*;
 use carve_sim::buttons;
 
 pub const MAX_PACKET: usize = 1200;
-const MAGIC: [u8; 4] = *b"CRV\x0d";
+const MAGIC: [u8; 4] = *b"CRV\x0e";
 // A response to an unconnected endpoint never exceeds the request.
 const REQUEST: usize = 352 - 17;
 const HELLO: usize = 432;
-pub const VERSION: u8 = 13;
-pub const CAPS: u32 = 0x1f; // MAC, full course, reliable state, widget/menu, manifest
+pub const VERSION: u8 = 14;
+pub const CAPS: u32 = 0x3f; // MAC, full course, reliable state, widget/menu, manifest, world epochs
 
 pub type Packet = ArrayVec<u8, MAX_PACKET>;
 pub(super) const PAYLOAD: usize = MAX_PACKET - 4 - 1 - 8 - 4 - auth::OVERHEAD;
@@ -429,11 +429,13 @@ impl PacketRef<'_> {
         self.parse(PacketKind::Peers, |r| {
             let mut out = Peers {
                 tick: r.u32()?,
+                world_epoch: r.u32()?,
                 ..Peers::default()
             };
             let mask = r.u32()?;
             for (i, slot) in out.poses.iter_mut().enumerate() {
                 if mask & (1 << i) != 0 {
+                    out.occupants[i] = SessionId(r.u32()?);
                     *slot = Some(r.avatar()?);
                 }
             }
@@ -527,6 +529,7 @@ pub mod encode {
     /// Quantize each avatar once per broadcast. A receiver gets the two
     /// spans on either side of their own slot, including any empty slots.
     pub struct Roster {
+        world_epoch: u32,
         tick: u32,
         mask: u32,
         offsets: [u16; PLAYERS + 1],
@@ -541,12 +544,14 @@ pub mod encode {
             for (i, &pose) in v.poses.iter().enumerate() {
                 if let Some(p) = pose {
                     mask |= 1 << i;
+                    data.u32(v.occupants[i].0)?;
                     data.avatar(p)?;
                 }
                 offsets[i + 1] = data.0.len() as u16;
             }
             Some(Self {
                 tick: v.tick,
+                world_epoch: v.world_epoch,
                 mask,
                 offsets,
                 data: data.0,
@@ -556,6 +561,7 @@ pub mod encode {
         pub fn packet(&self, token: u64, omit: Option<usize>) -> Option<Packet> {
             packet(PacketKind::Peers, token, |b| {
                 b.u32(self.tick)?;
+                b.u32(self.world_epoch)?;
                 if let Some(i) = omit {
                     if i >= PLAYERS {
                         return None;

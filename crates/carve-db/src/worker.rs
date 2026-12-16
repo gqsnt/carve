@@ -23,6 +23,7 @@ pub(super) enum Work {
     Batch(Vec<Submission>),
     Invalidate(RecordId, AccountId, String),
     Ghost(RecordId),
+    Timeline(RecordId),
 }
 struct Queue {
     tx: Option<SyncSender<Work>>,
@@ -261,6 +262,7 @@ pub(crate) trait Backend: Send + 'static {
     fn replace_zones(&mut self, map: MapId, zones: &[Zone]) -> Result<()>;
     fn invalidate(&mut self, id: RecordId, actor: AccountId, reason: &str) -> Result<()>;
     fn replay(&mut self, id: RecordId) -> Result<Vec<u8>>;
+    fn timeline(&mut self, id: RecordId) -> Option<Arc<[u8]>>;
     fn commit(&mut self, batch: &[Submission]) -> Result<Vec<Outcome>>;
     fn interval(&self) -> Option<std::time::Duration> {
         None
@@ -290,6 +292,9 @@ impl Backend for Box<dyn Storage> {
     }
     fn invalidate(&mut self, id: RecordId, actor: AccountId, reason: &str) -> Result<()> {
         self.as_mut().invalidate(id, actor, reason)
+    }
+    fn timeline(&mut self, id: RecordId) -> Option<Arc<[u8]>> {
+        self.as_ref().timeline(id, false)
     }
     fn replay(&mut self, id: RecordId) -> Result<Vec<u8>> {
         self.as_ref().replay(id)
@@ -437,6 +442,19 @@ pub(crate) fn launch<D: Backend>(
                             view = Arc::new(db.project(map)?);
                             publish_refresh(&output, &view);
                             return Ok(());
+                        }
+                        Work::Timeline(id) => {
+                            let data = db.timeline(id).unwrap_or_default();
+                            let cache = &mut Arc::make_mut(&mut view).captures;
+                            cache.retain(|(old, _)| *old != id);
+                            cache.push_back((id, data));
+                            while cache.len() > 8
+                                || (cache.len() > 1
+                                    && cache.iter().map(|(_, b)| b.len()).sum::<usize>()
+                                        > 8 * 1024 * 1024)
+                            {
+                                cache.pop_front();
+                            }
                         }
                         Work::Ghost(id) => {
                             let g = db.replay(id);

@@ -148,19 +148,29 @@ pub(crate) fn load(o: &Options, level: &Level) -> Result<(Scene, Arc<Arena>, Ass
     Ok((result.0, result.1, assets))
 }
 
-impl Play {
-    pub fn new(o: &Options, gpu: &Gpu, format: TextureFormat, size: [u32; 2]) -> Result<Self> {
-        Self::load_while(o, gpu, format, size, || true)
-    }
-    pub fn load_while(
+/// One prospective scene. The old Game stays authoritative until
+/// Commit. No second runner, audio device or DB is opened while warming.
+pub struct PreparedScene {
+    level: Level,
+    arena: Arc<Arena>,
+    world: World,
+    hud: Hud,
+    actors: Actors,
+    size: [u32; 2],
+    #[cfg(feature = "audio")]
+    soundscape: Option<crate::audio::Soundscape>,
+}
+impl PreparedScene {
+    pub fn load(
         o: &Options,
         gpu: &Gpu,
         format: TextureFormat,
         size: [u32; 2],
+        destination: Option<carve_net::ServerInfo>,
         running: impl Fn() -> bool,
     ) -> Result<Self> {
         let start = Instant::now();
-        let level = o.resolve_level(&running)?;
+        let level = o.resolve_world(destination, &running)?;
         ensure!(running(), "Loading cancelled");
         let (mut scene, mut arena, assets) = load(o, &level)?;
         ensure!(running(), "Loading cancelled");
@@ -220,8 +230,43 @@ impl Play {
         let actors = Actors::new(gpu, &world, format);
         gpu.check()?;
         ensure!(running(), "Loading cancelled");
+
+        let mode = if let Some(info) = level.info {
+            info.mode
+        } else {
+            o.rules.mode(&arena.name)?
+        };
+        let hud = Hud::new(
+            gpu,
+            format,
+            size,
+            labels,
+            o.profile.data.hud.mode(mode).scale,
+        )?;
+        Ok(Self {
+            level,
+            arena,
+            world,
+            hud,
+            actors,
+            size,
+            #[cfg(feature = "audio")]
+            soundscape,
+        })
+    }
+    pub fn join(self, o: &Options, running: impl Fn() -> bool) -> Result<Play> {
+        let Self {
+            level,
+            arena,
+            world,
+            hud,
+            actors,
+            size,
+            #[cfg(feature = "audio")]
+            soundscape,
+        } = self;
         let mut game = if let Some(address) = o.connect {
-            let remote = Remote::connect_as(
+            let mut remote = Remote::connect_as(
                 address,
                 &o.name,
                 arena.identity,
@@ -234,6 +279,13 @@ impl Play {
                     remote.info.map.eq_ignore_ascii_case(&info.map),
                     "Server changed level during connection"
                 );
+            }
+            if let Some(action) = o
+                .link
+                .filter(|l| l.address == address)
+                .and_then(|l| l.navigation())
+            {
+                remote.navigate(action)?;
             }
             Game::remote(arena, remote, o.binds.clone())
         } else {
@@ -276,19 +328,20 @@ impl Play {
         if let Some(scene) = soundscape {
             game.sound = crate::audio::Audio::start(scene, game.physics.rate, o.profile.data.audio)
                 .map(Box::new);
+            game.bind_audio();
         }
         for line in &o.commands {
             ensure!(game.enqueue(line), "invalid startup command");
         }
+
         let mut ui = Interface::default();
         ui.mode_hud = o.profile.data.hud.mode(game.mode());
-        let hud = Hud::new(gpu, format, size, labels, ui.mode_hud.scale)?;
         ui.hud = o.hud;
         ui.crosshair = o.crosshair;
         ui.debug = o.stats;
         ui.zones = o.zones;
         ui.panel = o.panel;
-        Ok(Self {
+        Ok(Play {
             game,
             ui,
             world,
@@ -300,6 +353,20 @@ impl Play {
             frames: 0,
             clock: Duration::ZERO,
         })
+    }
+}
+impl Play {
+    pub fn new(o: &Options, gpu: &Gpu, format: TextureFormat, size: [u32; 2]) -> Result<Self> {
+        Self::load_while(o, gpu, format, size, || true)
+    }
+    pub fn load_while(
+        o: &Options,
+        gpu: &Gpu,
+        format: TextureFormat,
+        size: [u32; 2],
+        running: impl Fn() -> bool,
+    ) -> Result<Self> {
+        PreparedScene::load(o, gpu, format, size, None, &running)?.join(o, running)
     }
     pub fn resize(&mut self, gpu: &Gpu, size: [u32; 2]) -> Result<()> {
         self.size = size;
@@ -409,7 +476,7 @@ impl Play {
             self.game.view.hud,
             self.game.network()
         );
-        for (i, line) in self.ui.log.iter().rev().take(8).enumerate() {
+        for (i, line) in self.ui.text.log.iter().rev().take(8).enumerate() {
             let label = if i == 0 { "latest" } else { "prior" };
             println!("{label}  {line}");
         }

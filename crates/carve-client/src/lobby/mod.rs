@@ -21,6 +21,7 @@ use std::{
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
+    Confirm(bool),
     Open(Page),
     Quit,
     Back,
@@ -61,6 +62,7 @@ pub const HOME: [(Action, &str); 5] = [
 ];
 
 pub struct Lobby {
+    pub question: Option<crate::link::Link>,
     pub options: Options,
     pub page: Page,
     pub in_game: bool,
@@ -99,6 +101,7 @@ impl Lobby {
             options,
             page: Page::Home,
             in_game: false,
+            question: None,
             home: 0,
             selected: 0,
             offset: 0,
@@ -159,7 +162,7 @@ impl Lobby {
         self.note = None;
         self.replace = false;
         self.console.panel = Panel::Play;
-        self.console.clear_input();
+        self.console.text.clear_input();
         if let Some(i) = HOME.iter().position(|(a, _)| *a == Action::Open(page)) {
             self.home = i;
         }
@@ -352,6 +355,16 @@ impl Lobby {
         }
     }
 
+    pub fn invitation(&mut self, link: crate::link::Link, in_game: bool) -> Intent {
+        if !in_game && self.favorite(link.address) {
+            return Intent::Link(link);
+        }
+        self.open(Page::Home);
+        self.in_game = in_game;
+        self.question = Some(link);
+        Intent::None
+    }
+
     pub fn action(&mut self, action: Action) -> Intent {
         match self.act(action) {
             Ok(intent) => intent,
@@ -363,7 +376,22 @@ impl Lobby {
     }
 
     fn act(&mut self, a: Action) -> Result<Intent> {
+        if self.question.is_some() && !matches!(a, Action::Confirm(_)) {
+            return Ok(Intent::None);
+        }
         match a {
+            Action::Confirm(yes) => {
+                let link = self.question.take().context("no pending invitation")?;
+                let playing = self.in_game;
+                self.open(Page::Home);
+                return Ok(if yes {
+                    Intent::Link(link)
+                } else if playing {
+                    Intent::Resume
+                } else {
+                    Intent::None
+                });
+            }
             Action::Back if self.in_game && self.page == Page::Settings => {
                 return Ok(Intent::Pause);
             }
@@ -377,7 +405,7 @@ impl Lobby {
             Action::Quit => return Ok(Intent::Quit),
             Action::Console => {
                 self.console.panel = Panel::Console;
-                self.console.clear_input();
+                self.console.text.clear_input();
             }
             Action::Volume(channel, percent) => {
                 self.options.profile.update(|c| {
@@ -456,6 +484,43 @@ mod tests {
     use super::*;
     use std::{fs, path::Path};
     use winit::keyboard::KeyCode::*;
+
+    #[test]
+    fn only_a_known_favorite_can_skip_link_consent_in_lobby() -> Result<()> {
+        use crate::link::Link;
+        let link = Link::parse("carve://v1/watch/127.0.0.1:27025/1200")?;
+        let mut lobby = Lobby::new(
+            Options::parse(vec![
+                "--no-config".into(),
+                "--no-cfg".into(),
+                link.to_string().into(),
+            ])?
+            .unwrap(),
+        );
+        assert_eq!(lobby.invitation(link, false), Intent::None);
+        assert!(lobby.options.connect.is_none());
+        assert_eq!(lobby.key(Backquote, None, false), Intent::None);
+        assert_eq!(lobby.key(Escape, None, false), Intent::None);
+        assert!(lobby.question.is_none());
+        assert_eq!(lobby.invitation(link, false), Intent::None);
+        assert_eq!(lobby.key(Enter, None, false), Intent::Link(link));
+        lobby.options.profile.data.favorites.push(Endpoint {
+            name: "Example".into(),
+            address: link.address,
+        });
+        assert_eq!(lobby.invitation(link, false), Intent::Link(link));
+        assert_eq!(lobby.invitation(link, true), Intent::None);
+        assert_eq!(lobby.key(Escape, None, false), Intent::Resume);
+        assert!(
+            Options::parse(vec![
+                link.to_string().into(),
+                "--command".into(),
+                "quit".into()
+            ])
+            .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn local_search_filters_and_console_work_with_case_sensitive_files() -> Result<()> {

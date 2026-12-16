@@ -100,6 +100,7 @@ pub struct Options {
     pub name: String,
     pub db: Option<PathBuf>,
     pub connect: Option<SocketAddr>,
+    pub link: Option<crate::link::Link>,
     pub cache: Option<PathBuf>,
     pub props: Option<PathBuf>,
     pub auto_props: bool,
@@ -224,6 +225,7 @@ impl Options {
             name: c.name.clone(),
             db: None,
             connect: None,
+            link: None,
             cache: c.cache_enabled.then(|| profile.resolve(&c.cache)),
             props: None,
             auto_props: c.auto_props,
@@ -259,6 +261,10 @@ impl Options {
         while let Some(flag) = args.next() {
             let flag = flag.to_str().context("invalid option")?;
             match flag {
+                arg if arg.starts_with("carve:") => {
+                    ensure!(o.link.is_none(), "only one invitation at a time");
+                    o.link = Some(crate::link::Link::parse(arg)?);
+                }
                 arg if !arg.starts_with('-') => {
                     ensure!(o.path.is_none(), "specify one map");
                     o.path = Some(arg.into());
@@ -453,6 +459,11 @@ impl Options {
             o.simulation.is_none() || o.path.is_some(),
             "--sim needs a BSP or visual cache"
         );
+        ensure!(
+            o.link.is_none()
+                || (o.in_lobby() && o.commands.is_empty() && !o.offscreen() && !import),
+            "invitations must be opened on their own"
+        );
         if o.no_game {
             ensure!(!explicit_game, "--no-game conflicts with --game");
             o.game = None;
@@ -611,7 +622,17 @@ impl Options {
     /// The preflight and optional verified transfer run on the loading worker.
     /// No name from a datagram is passed to the filesystem as a path.
     pub fn resolve_level(&self, running: impl Fn() -> bool) -> Result<Level> {
-        let info = if let Some(address) = self.connect {
+        self.resolve_world(None, running)
+    }
+
+    pub(crate) fn resolve_world(
+        &self,
+        destination: Option<ServerInfo>,
+        running: impl Fn() -> bool,
+    ) -> Result<Level> {
+        let info = if destination.is_some() {
+            destination
+        } else if let Some(address) = self.connect {
             let reply =
                 carve_net::query_while(address, std::time::Duration::from_secs(3), &running)?;
             println!(
@@ -668,6 +689,10 @@ impl Options {
                     &manifest,
                     &running,
                     || {
+                        if let Some(next) = destination {
+                            ensure!(running(), "World changed");
+                            return Ok(next);
+                        }
                         Ok(carve_net::query_while(
                             address,
                             std::time::Duration::from_secs(3),

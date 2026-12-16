@@ -21,6 +21,9 @@ pub struct View {
     pub widgets: Values,
     pub timer_tone: Option<(u32, carve_sim::game::TimerTone)>,
     pub ghosts: [Option<Avatar>; 2],
+    pub playback: Option<carve_sim::game::ReplayTimeline>,
+    pub focus: Option<SessionId>,
+    pub world_epoch: u32,
     pub notice: Option<Line>,
 }
 
@@ -202,6 +205,29 @@ impl History {
     }
 }
 
+/// A spectator's tick, notice ACK and command history stay private.
+/// Everything about the watched runner is encoded once per simulation tick.
+pub struct LiveFeed {
+    session: SessionId,
+    bytes: ArrayVec<u8, 192>,
+}
+impl LiveFeed {
+    pub fn encode(v: &View) -> Option<Self> {
+        let session = v.focus?;
+        let mut b = Buffer::default();
+        b.u32(session.0)?;
+        b.avatar(v.ghosts[0]?)?;
+        b.lanes(hud(v.hud), [0; 22])?;
+        b.lanes(
+            std::array::from_fn(|i| v.widgets.0[i / 3][i % 3] as u32),
+            [0; 6],
+        )?;
+        Some(Self {
+            session,
+            bytes: b.0,
+        })
+    }
+}
 fn write_state(
     b: &mut Buffer<MAX_STATE>,
     v: &View,
@@ -209,6 +235,7 @@ fn write_state(
     delta: u8,
     base: &Base,
     next: &Base,
+    live: Option<&LiveFeed>,
 ) -> Option<()> {
     b.u32(v.tick)?;
     b.u32(v.course_generation)?;
@@ -216,7 +243,13 @@ fn write_state(
     let mut flags = u8::from(v.view_epoch != 0) | u8::from(v.line_ack != 0) << 1;
     let notice = v.notice.filter(|n| Some(n.id) != base.notice_id);
     flags |= u8::from(notice.is_some()) << 2;
-    flags |= u8::from(v.ghosts[0].is_some()) << 3 | u8::from(v.ghosts[1].is_some()) << 4;
+    if v.focus.is_some() {
+        flags |= 64;
+    } else {
+        flags |= u8::from(v.ghosts[0].is_some()) << 3 | u8::from(v.ghosts[1].is_some()) << 4;
+        flags |= u8::from(v.playback.is_some()) << 5;
+    }
+    flags |= u8::from(v.world_epoch != 0) << 7;
     b.u8(flags)?;
     b.u8(v.queued)?;
     if v.view_epoch != 0 {
@@ -228,12 +261,37 @@ fn write_state(
     if let Some(line) = notice {
         b.line(line)?;
     }
-    for &pose in v.ghosts.iter().flatten() {
-        b.avatar(pose)?;
+    if v.world_epoch != 0 {
+        b.u32(v.world_epoch)?;
     }
     b.lanes(next.player, base.player)?;
-    b.lanes(next.hud, base.hud)?;
-    b.lanes(next.widgets, base.widgets)?;
+    if let Some(session) = v.focus {
+        let local;
+        let feed = if let Some(feed) = live.filter(|f| f.session == session) {
+            feed
+        } else {
+            local = LiveFeed::encode(v)?;
+            &local
+        };
+        b.bytes(&feed.bytes)?;
+        // Receipt clocks are local to the recipient.
+        b.u8(next.widgets[7] as u8)?;
+        if next.widgets[7] != 0 {
+            b.u32(next.widgets[6])?;
+        }
+    } else {
+        if let Some(t) = v.playback {
+            b.u32(t.tick)?;
+            b.u32(t.last)?;
+            b.u8(t.quarters | (u8::from(t.cin) << 7))?;
+            b.u16(t.trainer as u16)?;
+        }
+        for &pose in v.ghosts.iter().flatten() {
+            b.avatar(pose)?;
+        }
+        b.lanes(next.hud, base.hud)?;
+        b.lanes(next.widgets, base.widgets)?;
+    }
     io.write_checkpoint(&mut b.0).ok()?;
     Some(())
 }
@@ -257,7 +315,7 @@ fn read_state(
         history.get(tick.wrapping_sub(delta))?
     };
     let flags = r.u8()?;
-    if flags >= 32 {
+    if flags & 64 != 0 && flags & 56 != 0 {
         return None;
     }
     let queued = r.u8()?;
@@ -270,15 +328,62 @@ fn read_state(
     } else {
         None
     };
-    let mut ghosts = [None; 2];
-    for (i, p) in ghosts.iter_mut().enumerate() {
-        if flags & (8 << i) != 0 {
-            *p = Some(r.avatar()?);
-        }
-    }
+    let world_epoch = if flags & 128 != 0 { r.u32()? } else { 0 };
     let player = unplayer(r.lanes(base.player)?)?;
-    let hud = unhud(r.lanes(base.hud)?)?;
-    let fields = r.lanes(base.widgets)?;
+    let mut ghosts = [None; 2];
+    let mut focus = None;
+    let mut playback = None;
+    let (hud, fields) = if flags & 64 != 0 {
+        let id = r.u32()?;
+        if id == 0 {
+            return None;
+        }
+        focus = Some(SessionId(id));
+        ghosts[0] = Some(r.avatar()?);
+        let hud = unhud(r.lanes([0; 22])?)?;
+        if !hud.watching?.world {
+            return None;
+        }
+        let mut fields = [0; 8];
+        fields[..6].copy_from_slice(&r.lanes([0; 6])?);
+        fields[7] = u32::from(r.u8()?);
+        if fields[7] != 0 {
+            fields[6] = r.u32()?;
+        }
+        (hud, fields)
+    } else {
+        if flags & 32 != 0 {
+            let at = r.u32()?;
+            let last = r.u32()?;
+            let rate = r.u8()?;
+            let trainer = r.u16()? as i16;
+            if last == 0
+                || last > 4_000_000
+                || at > last
+                || !matches!(rate & 127, 0 | 1 | 2 | 4 | 8)
+                || !(-999..=999).contains(&trainer)
+            {
+                return None;
+            }
+            playback = Some(carve_sim::game::ReplayTimeline {
+                tick: at,
+                last,
+                quarters: rate & 127,
+                trainer,
+                cin: rate & 128 != 0,
+            });
+        }
+        for (i, p) in ghosts.iter_mut().enumerate() {
+            if flags & (8 << i) != 0 {
+                *p = Some(r.avatar()?);
+            }
+        }
+        let hud = unhud(r.lanes(base.hud)?)?;
+        if playback.is_some() {
+            ghosts[usize::from(!hud.watching?.world)]?;
+        }
+        (hud, r.lanes(base.widgets)?)
+    };
     let timer_tone = match fields[7] {
         0 if fields[6] == 0 => None,
         1..=5 if tick.wrapping_sub(fields[6]) < 256 => Some((
@@ -306,6 +411,9 @@ fn read_state(
             widgets,
             timer_tone,
             ghosts,
+            world_epoch,
+            playback,
+            focus,
             notice,
         },
         io,
@@ -339,6 +447,17 @@ impl Sender {
         v: &View,
         io: &MapState,
         ack: Option<u32>,
+        send: impl FnMut(&mut Packet),
+    ) -> Option<Transmission> {
+        self.send_cached(token, v, io, ack, None, send)
+    }
+    pub fn send_cached(
+        &mut self,
+        token: u64,
+        v: &View,
+        io: &MapState,
+        ack: Option<u32>,
+        live: Option<&LiveFeed>,
         mut send: impl FnMut(&mut Packet),
     ) -> Option<Transmission> {
         let base = ack
@@ -357,6 +476,7 @@ impl Sender {
             delta,
             base.unwrap_or(&self.history.keyframe),
             &next,
+            live,
         )?;
         let data = &b.0;
         let mut result = Transmission {

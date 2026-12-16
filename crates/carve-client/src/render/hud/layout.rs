@@ -31,6 +31,24 @@ macro_rules! label {
 }
 
 mod scoreboard;
+mod scrub;
+mod studio;
+pub use scrub::Scrub;
+
+pub fn plugin_item([w, h]: [f32; 2], [x, y]: [f32; 2]) -> Option<u8> {
+    if w < 630. || h < 315. || !(34. ..346.).contains(&x) {
+        return None;
+    }
+    let height = (h - 24.).min(355.);
+    let v = y - (h - height) * 0.5;
+    if (73. ..height - 49.).contains(&v) {
+        return Some((((v - 73.) * 6. / (height - 122.)) as u8).min(5) + 1);
+    }
+    if (height - 49. ..height).contains(&v) {
+        return Some(7 + ((x - 34.) / 104.) as u8);
+    }
+    None
+}
 
 impl Canvas<'_> {
     fn plate(&mut self, rect: [f32; 4]) {
@@ -98,7 +116,11 @@ impl Canvas<'_> {
 
     fn clock(&mut self, g: &Game, ui: &Interface) {
         let s = g.view.hud;
-        let (phase, color) = if let Some(watch) = s.watching {
+        let live;
+        let (phase, color) = if let Some(id) = g.view.focus {
+            live = label!("LIVE  #{id}");
+            (live.as_str(), MINT)
+        } else if let Some(watch) = s.watching {
             if watch.world {
                 ("WR BOT", MINT)
             } else {
@@ -214,18 +236,19 @@ impl Canvas<'_> {
     fn movement(&mut self, g: &Game, keys: &[String; 6], ui: &Interface) {
         use carve_ext_abi::Widget;
         let s = g.view.hud;
-        let prefs = ui.mode_hud;
+        let mut prefs = ui.mode_hud;
+        prefs.show_keypresses |= s.watching.is_some();
         let mut widgets = g.widgets().0;
         widgets.sort_unstable_by_key(|item| item.map(|d| d.order));
         let active = widgets.into_iter().flatten().filter(|d| {
-            s.watching.is_none()
+            g.view.playback.is_none()
                 && match d.kind {
                     Widget::Ssj => prefs.show_ssj,
                     Widget::Trainer => prefs.show_strafetrainer,
                 }
         });
         let keys_width = if prefs.show_keypresses { 128. } else { 0. };
-        let stats = s.watching.is_some() || prefs.show_sync || prefs.show_jumps;
+        let stats = g.view.playback.is_some() || prefs.show_sync || prefs.show_jumps;
         let cell = ((self.size[0] - 44. - keys_width)
             / (1 + usize::from(stats) + active.clone().count()) as f32)
             .min(146.);
@@ -307,9 +330,16 @@ impl Canvas<'_> {
         if stats {
             cx += cell;
             self.rect([cx - cell * 0.5, y - 23., 1., 46.], 0., LINE);
-            if s.watching.is_some() {
-                self.center(Small, "REPLAY", cx, y - 13., SUB);
-                self.center(Body, "!spec to exit", cx, y + 13., PAPER);
+            if let Some(t) = g.view.playback {
+                let prefix = if t.cin { "CIN" } else { "CGH" };
+                self.center(
+                    Small,
+                    &label!("{prefix}   /   {}", t.tick),
+                    cx,
+                    y - 13.,
+                    SUB,
+                );
+                self.center(Body, &label!("Strafe  {}%", t.trainer), cx, y + 13., PAPER);
                 return;
             }
             let mut metric = |name: &str, text: &str, dy: f32| {
@@ -406,6 +436,8 @@ impl Canvas<'_> {
         let (title, shortcut) = match m.kind {
             Kind::Records => ("World records", "Your personal best"),
             Kind::Styles => ("Movement style", "Reset to Normal"),
+            Kind::Maps => ("Map rotation", "Current map info"),
+            Kind::Ssj => ("Speed per jump", "Reset SSJ"),
         };
         let width = 334.;
         let h = (self.size[1] - 24.).min(355.);
@@ -626,7 +658,13 @@ impl Canvas<'_> {
         );
     }
 
-    pub(super) fn layout(&mut self, g: &Game, ui: &Interface, keys: &[String; 6]) {
+    pub(super) fn layout(
+        &mut self,
+        g: &Game,
+        ui: &Interface,
+        keys: &[String; 6],
+        boxes: &mut crate::interface::studio::Regions,
+    ) {
         let [w, h] = self.size;
         if w < 630. || h < 315. {
             if ui.hud && ui.crosshair {
@@ -644,16 +682,28 @@ impl Canvas<'_> {
         }
         if ui.hud {
             if w >= 890. {
-                self.heading(g);
+                self.group(ui, boxes, 0, |c| c.heading(g));
             }
-            self.clock(g, ui);
-            self.movement(g, keys, ui);
+            self.group(ui, boxes, 1, |c| c.clock(g, ui));
+            self.group(ui, boxes, 2, |c| c.movement(g, keys, ui));
             if ui.debug && w >= 940. {
                 self.performance(g, ui);
             }
             if ui.panel == Panel::Play {
                 if g.menu().is_none() {
-                    self.message(ui);
+                    if let Some(t) = g.view.playback {
+                        self.scrub(t)
+                    } else {
+                        self.group(ui, boxes, 3, |c| {
+                            if ui.studio.active && ui.recent().next().is_none() {
+                                let y = c.size[1] - 165.;
+                                c.plate([22., y, 260., 40.]);
+                                c.text(Body, "Chat and notifications", 40., y + 20., SUB);
+                            } else {
+                                c.message(ui)
+                            }
+                        });
+                    }
                 }
                 if ui.zones && w >= 890. {
                     self.rule_legend(ui);
@@ -662,6 +712,10 @@ impl Canvas<'_> {
                     self.crosshair();
                 }
             }
+        }
+        if ui.studio.active {
+            self.studio(ui, boxes);
+            return;
         }
         match ui.panel {
             Panel::Menu => self.menu(ui, g),
@@ -769,8 +823,8 @@ impl Canvas<'_> {
         self.plate([x, y, width, height]);
         if full {
             self.text(Body, "Console", x + 18., y + 24., MINT);
-            let tip = if ui.scroll > 0 {
-                label!("{} earlier    PgDn   Newer", ui.scroll)
+            let tip = if ui.text.scroll > 0 {
+                label!("{} earlier    PgDn   Newer", ui.text.scroll)
             } else {
                 label!("Tab   Complete     ↑ ↓   History     Esc   Close")
             };
@@ -778,7 +832,7 @@ impl Canvas<'_> {
             self.rect([x + 17., y + 47., width - 34., 1.], 0., LINE);
             self.rect([x + 17., y + height - 53., width - 34., 1.], 0., LINE);
             let mut ty = y + height - 75.;
-            if ui.log.is_empty() {
+            if ui.text.log.is_empty() {
                 for msg in [
                     "Type !help for commands.",
                     "Use !r to restart, !save to mark a spot and !tele to return.",
@@ -787,7 +841,7 @@ impl Canvas<'_> {
                     ty -= 23.;
                 }
             }
-            for line in ui.log.iter().rev().skip(ui.scroll) {
+            for line in ui.text.log.iter().rev().skip(ui.text.scroll) {
                 let mut pieces = [""; 8];
                 let mut input = line.as_str();
                 let mut n = 0;
@@ -821,7 +875,7 @@ impl Canvas<'_> {
         let cy = y + height - 27.;
         self.text(Body, prompt, x + 18., cy, MINT);
         let tx = x + if full { 42. } else { 65. };
-        let (mut text, suffix, selected) = ui.spans();
+        let (mut text, suffix, selected) = ui.text.spans();
         let mut limit = x + width - tx - 28.;
         if let Some((index, total)) = ui.matches() {
             let tip = if total > 0 {

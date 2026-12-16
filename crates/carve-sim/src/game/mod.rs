@@ -90,6 +90,16 @@ pub struct Comparison {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ReplayTimeline {
+    pub tick: u32,
+    pub last: u32,
+    /// Quarter ticks of playback per simulation tick. Zero holds the camera.
+    pub quarters: u8,
+    pub trainer: i16,
+    pub cin: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Watching {
     pub world: bool,
     pub speed: u32,

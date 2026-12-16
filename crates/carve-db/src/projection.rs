@@ -13,6 +13,7 @@ pub struct Projection {
     pub(crate) completed: BTreeSet<(AccountId, u8, MapId)>,
     pub(crate) boards: HashMap<Board, Vec<Record>>,
     pub(crate) splits: BTreeMap<RecordId, Arc<[Split]>>,
+    pub(crate) captures: VecDeque<(RecordId, Arc<[u8]>)>,
     pub(crate) ghosts: VecDeque<(RecordId, Arc<[u8]>)>,
     pub(crate) tier: Option<MapTier>,
     pub(crate) zones: Vec<Zone>,
@@ -323,6 +324,27 @@ impl Storage for Live {
             .splits
             .get(&id)
             .map_or_else(Vec::new, |v| v.to_vec()))
+    }
+    fn timeline(&self, id: RecordId, request: bool) -> Option<Arc<[u8]>> {
+        if let Some((_, b)) = self.data.captures.iter().find(|(i, _)| *i == id) {
+            return Some(b.clone());
+        }
+        if request && let Some(w) = &self.worker {
+            let _ = w.send(worker::Work::Timeline(id));
+        }
+        None
+    }
+    fn ghost_ready(&self, id: RecordId, request: bool) -> Result<Option<bool>> {
+        if let Some((_, b)) = self.data.ghosts.iter().find(|(i, _)| *i == id) {
+            return Ok(Some(!b.is_empty()));
+        }
+        let Some(w) = &self.worker else {
+            return Ok(Some(false));
+        };
+        if request {
+            w.send(worker::Work::Ghost(id))?;
+        }
+        Ok(None)
     }
     fn replay(&self, id: RecordId) -> Result<Vec<u8>> {
         if let Some((_, frames)) = self.data.ghosts.iter().find(|(k, _)| *k == id) {

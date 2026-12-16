@@ -1,5 +1,7 @@
 # Paths are relative to this file. Omit game and maps_dir for automatic discovery.
 name = "runner"
+# If opted in, remove a previous local report before collecting another.
+diagnostics = false
 # game = "/path/to/Counter-Strike Source"
 # maps_dir = "/path/to/Counter-Strike Source/cstrike/download/maps"
 database = "carve.sqlite"

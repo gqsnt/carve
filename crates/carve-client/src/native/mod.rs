@@ -2,6 +2,8 @@
 //! tick or presentation deadline. Device input can wake either one early.
 mod display;
 mod input;
+mod instance;
+mod transfer;
 
 use anyhow::Result;
 use carve_client::{
@@ -29,8 +31,18 @@ use winit::{
 };
 
 pub fn run(options: Options) -> Result<()> {
+    let instance = if let Some(path) = options.profile.path.as_deref() {
+        let Some(primary) = instance::Instance::open(path, options.link)? else {
+            println!("Sent to existing Carve window");
+            return Ok(());
+        };
+        Some(primary)
+    } else {
+        None
+    };
     let events = EventLoop::new()?;
     let mut app = App {
+        instance,
         options,
         session: None,
         error: None,
@@ -43,6 +55,7 @@ pub fn run(options: Options) -> Result<()> {
 }
 
 struct App {
+    instance: Option<instance::Instance>,
     options: Options,
     session: Option<Session>,
     error: Option<anyhow::Error>,
@@ -84,10 +97,13 @@ struct Loading {
 }
 
 struct Session {
+    poll_instance: Instant,
     display: Display,
     screen: Screen,
     lobby: Lobby,
     worker: Option<Loading>,
+    warm: Option<transfer::Warm>,
+    tried: Option<carve_net::world::Destination>,
     dirty: bool,
     ctrl: bool,
     cursor_pos: Option<winit::dpi::PhysicalPosition<f64>>,
@@ -193,10 +209,13 @@ impl Session {
             Pointer::Native
         };
         let mut s = Self {
+            poll_instance: now,
             display,
             screen,
             lobby,
             worker: None,
+            warm: None,
+            tried: None,
             dirty: true,
             ctrl: false,
             cursor_pos: None,
@@ -215,7 +234,9 @@ impl Session {
             frame_period: frame_period(o.fps),
         };
         s.focus(s.display.window.has_focus());
-        if let Some(addr) = o.connect {
+        if let Some(link) = s.lobby.options.link.take() {
+            s.invitation(link)?;
+        } else if let Some(addr) = o.connect {
             s.load(addr.to_string())?;
         } else {
             println!("ready  {:.3} ms", (now - start).as_secs_f64() * 1000.);
@@ -223,7 +244,21 @@ impl Session {
         Ok(s)
     }
 
+    fn invitation(&mut self, link: carve_client::link::Link) -> Result<()> {
+        let playing = if let Screen::Game(p) = &mut self.screen {
+            p.ui.open(&mut p.game, Panel::Menu);
+            true
+        } else {
+            false
+        };
+        let intent = self.lobby.invitation(link, playing);
+        self.dirty = true;
+        self.intent(intent)?;
+        Ok(())
+    }
     fn home(&mut self) -> Result<()> {
+        self.cancel_transfer();
+        self.lobby.question = None;
         if let Some(loading) = &self.worker {
             loading.cancel.store(true, Ordering::Relaxed);
             self.lobby.loading = Some("Cancelling…".into());
@@ -248,6 +283,7 @@ impl Session {
     }
 
     fn load(&mut self, label: String) -> Result<()> {
+        self.cancel_transfer();
         if self.worker.is_some() {
             return Ok(());
         }
@@ -259,6 +295,7 @@ impl Session {
             self.lobby.open(Page::Home);
         }
         let options = self.lobby.options.clone();
+        self.lobby.options.link = None;
         self.lobby.options.commands.clear();
         self.lobby.loading = Some(label.clone());
         self.lobby.console.panel = Panel::Play;
@@ -359,6 +396,7 @@ impl Session {
                 self.load(name)?;
             }
         }
+        self.grab();
         Ok(())
     }
     fn draw(&mut self) -> Result<()> {
@@ -391,11 +429,30 @@ impl Session {
         Ok(())
     }
 
-    fn schedule(&mut self, el: &ActiveEventLoop) -> Result<()> {
+    fn schedule(
+        &mut self,
+        el: &ActiveEventLoop,
+        instance: Option<&instance::Instance>,
+    ) -> Result<()> {
+        if let Some(ipc) = instance
+            && Instant::now() >= self.poll_instance
+        {
+            self.poll_instance = Instant::now() + Duration::from_millis(180);
+            if self.worker.is_none()
+                && self.lobby.question.is_none()
+                && let Some(message) = ipc.receive()
+            {
+                self.display.window.focus_window();
+                if let Some(link) = message {
+                    self.invitation(link)?;
+                }
+            }
+        }
         if self.pointer == Pointer::Entering {
             self.pointer = Pointer::Inside;
         }
         self.check_worker()?;
+        self.transfer()?;
         let now = Instant::now();
         self.advance(now)?;
         let mut deadline = match &self.screen {
@@ -425,6 +482,9 @@ impl Session {
             } else {
                 deadline = Some(deadline.map_or(self.next_frame, |at| at.min(self.next_frame)));
             }
+        }
+        if instance.is_some() {
+            deadline = Some(deadline.map_or(self.poll_instance, |at| at.min(self.poll_instance)))
         }
         el.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
         Ok(())
@@ -491,6 +551,7 @@ impl Session {
         self.intent(intent)
     }
     fn finish(&mut self) -> Result<()> {
+        self.cancel_transfer();
         self.focus(false);
         if let Some(w) = self.worker.take() {
             w.cancel.store(true, Ordering::Relaxed);
@@ -561,7 +622,7 @@ impl ApplicationHandler for App {
     }
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         if let Some(s) = &mut self.session
-            && let Err(e) = s.schedule(el)
+            && let Err(e) = s.schedule(el, self.instance.as_ref())
         {
             self.fail(el, e);
         }

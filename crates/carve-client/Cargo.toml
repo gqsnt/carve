@@ -21,6 +21,7 @@ maudio = { version = "=0.1.16", optional = true }
 miniaudio = { package = "om-fork-miniaudio", version = "=0.12.2", default-features = false, features = ["ma-log-level-error","ma-no-jack"], optional = true }
 
 [dependencies]
+crc32fast.workspace = true
 carve-ext-abi.workspace = true
 anyhow.workspace = true
 serde.workspace = true
@@ -48,5 +49,4 @@ rustls.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
-crc32fast.workspace = true
 allocation-counter = "0.8"

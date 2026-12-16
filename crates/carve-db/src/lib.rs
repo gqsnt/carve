@@ -233,6 +233,14 @@ pub trait Storage: BatchWriter {
     fn rank(&self, board: Board, player: PlayerId) -> Result<Ranking>;
     fn splits(&self, record: RecordId) -> Result<Vec<Split>>;
     fn replay(&self, record: RecordId) -> Result<Vec<u8>>;
+    /// Prefetch a cold PB. None means queued, Some(false) is a known miss.
+    fn ghost_ready(&self, _record: RecordId, _request: bool) -> Result<Option<bool>> {
+        Ok(Some(true))
+    }
+    /// Decompressed CIN data. Live storage resolves this on its worker.
+    fn timeline(&self, _record: RecordId, _request: bool) -> Option<std::sync::Arc<[u8]>> {
+        None
+    }
 }
 
 fn validate_account(id: AccountId, provider: &str, name: &str) -> Result<()> {

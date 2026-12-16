@@ -5,6 +5,7 @@ use winit::{event::MouseButton, keyboard::KeyCode};
 impl Lobby {
     pub fn editing(&self) -> bool {
         self.loading.is_none()
+            && self.question.is_none()
             && (self.console.panel == Panel::Console
                 || self.edit.is_some()
                 || matches!(self.page, Page::Maps | Page::Connect))
@@ -49,6 +50,9 @@ impl Lobby {
         if self.loading.is_some() {
             return Intent::None;
         }
+        if self.question.is_some() && button != MouseButton::Left {
+            return Intent::None;
+        }
         if self.capture.is_some() {
             return self.capture_key(Some(Key::Mouse(button)));
         }
@@ -79,7 +83,9 @@ impl Lobby {
             return;
         }
         if self.console.panel == Panel::Console {
-            self.console.scroll_lines(if delta > 0. { 1 } else { -1 });
+            self.console
+                .text
+                .scroll_lines(if delta > 0. { 1 } else { -1 });
         } else if self.capture.is_some() {
             self.capture_key(Some(if delta > 0. {
                 Key::WheelUp
@@ -121,23 +127,23 @@ impl Lobby {
         match k {
             Escape | Backquote => {
                 self.console.panel = Panel::Play;
-                self.console.clear_input();
+                self.console.text.clear_input();
             }
             Tab => self
                 .console
                 .complete(self.maps.files(), &self.options.profile.data, None),
             Enter | NumpadEnter => {
-                let raw = self.console.input;
+                let raw = self.console.text.input;
                 if raw.is_empty() {
                     self.console.panel = Panel::Play;
                 } else {
-                    self.console.remember(raw);
+                    self.console.text.remember(raw);
                     match client_command(&raw) {
                         Ok(Some(cmd)) => {
                             self.console.panel = Panel::Play;
                             return cmd;
                         }
-                        Ok(None) if raw.trim() == "clear" => self.console.log.clear(),
+                        Ok(None) if raw.trim() == "clear" => self.console.text.log.clear(),
                         Ok(None) => self
                             .console
                             .message("Use map <name>, connect <ip:port>, disconnect or quit"),
@@ -145,7 +151,7 @@ impl Lobby {
                     }
                 }
             }
-            _ => self.console.text_key(k, s, ctrl),
+            _ => self.console.text.text_key(k, s, ctrl),
         }
         Intent::None
     }
@@ -188,7 +194,7 @@ impl Lobby {
             return;
         }
         if self.console.panel == Panel::Console {
-            self.console.insert(s);
+            self.console.text.insert(s);
         } else {
             self.text_change(s, false);
         }
@@ -196,6 +202,13 @@ impl Lobby {
 
     pub fn key(&mut self, k: KeyCode, text: Option<&str>, ctrl: bool) -> Intent {
         use KeyCode::*;
+        if self.question.is_some() {
+            return match k {
+                Enter | NumpadEnter => self.action(Action::Confirm(true)),
+                Escape => self.action(Action::Confirm(false)),
+                _ => Intent::None,
+            };
+        }
         if self.loading.is_some() {
             return if k == Escape {
                 Intent::Disconnect

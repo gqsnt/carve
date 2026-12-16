@@ -49,6 +49,7 @@ impl Default for Video {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ModeHud {
+    pub layout: crate::interface::studio::Layout,
     pub show_sync: bool,
     pub show_jumps: bool,
     pub show_keypresses: bool,
@@ -60,6 +61,7 @@ pub struct ModeHud {
 impl Default for ModeHud {
     fn default() -> Self {
         Self {
+            layout: Default::default(),
             show_sync: false,
             show_jumps: false,
             show_keypresses: false,
@@ -177,6 +179,7 @@ impl Endpoint {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ClientConfig {
+    pub diagnostics: bool,
     pub name: String,
     pub game: Option<PathBuf>,
     pub maps_dir: Option<PathBuf>,
@@ -204,6 +207,7 @@ impl Default for ClientConfig {
     fn default() -> Self {
         Self {
             name: "runner".into(),
+            diagnostics: false,
             game: None,
             maps_dir: None,
             database: "carve.sqlite".into(),
@@ -251,6 +255,10 @@ impl ClientConfig {
                 .into_iter()
                 .all(|n| (0.7..=1.5).contains(&n)),
             "HUD scale must be 0.7 to 1.5"
+        );
+        ensure!(
+            self.hud.surf.layout.valid() && self.hud.bhop.layout.valid(),
+            "invalid HUD placement"
         );
         ensure!(self.audio.valid(), "audio levels must be between 0 and 100");
         let v = &self.video;

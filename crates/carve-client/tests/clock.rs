@@ -14,6 +14,9 @@ use std::{sync::Arc, time::Duration};
 use winit::keyboard::KeyCode;
 
 fn session(rate: TickRate) -> Result<Game> {
+    Game::local(local(rate)?, Bindings::default())
+}
+fn local(rate: TickRate) -> Result<Local> {
     let mut b = CollisionBuilder::default();
     b.cuboid(
         Bounds::new(Vec3::splat(-30000.), Vec3::new(30000., 30000., 0.)),
@@ -33,7 +36,7 @@ fn session(rate: TickRate) -> Result<Game> {
         },
         Box::new(Sqlite::memory()?),
     )?;
-    Game::local(Local::new(server, "player")?, Bindings::default())
+    Local::new(server, "player")
 }
 #[test]
 fn presentation_at_360_and_47_hz_produces_the_same_ticks() -> Result<()> {
@@ -100,5 +103,40 @@ fn restart_cuts_the_camera_while_small_steps_interpolate() -> Result<()> {
     assert_eq!(g.stalls, 0);
     assert_eq!(g.advance(Duration::from_secs(4), false)?, 25);
     assert_eq!(g.stalls, 1);
+    Ok(())
+}
+
+#[test]
+fn live_camera_interpolates_at_360_hz_across_yaw_wrap_and_stops_at_cuts() -> Result<()> {
+    use carve_client::game::CameraFeed;
+    for rate in TickRate::ALL {
+        let mut l = local(rate)?;
+        let other = l.server.join("Target", false)?;
+        let target = l.server.session_mut(other).unwrap();
+        target.runner.player.yaw = 359.;
+        let id = target.session;
+        l.server.watch(l.id(), id)?;
+        let mut g = Game::local(l, Bindings::default())?;
+        assert_eq!(g.camera_feed(), CameraFeed::LiveSpectate(id));
+        let initial = g.camera(1.6, 90.);
+        let pose = g.view.ghosts[0].as_mut().unwrap();
+        pose.position.x += 10.;
+        pose.yaw = 1.;
+        let mut frames = 0;
+        let mut prev = initial.eye.x;
+        let dt = Duration::from_secs_f64(1. / 360.);
+        while g.until_tick() > dt {
+            g.advance(dt, false)?;
+            let cam = g.camera(1.6, 90.);
+            assert!(cam.eye.x > prev && cam.eye.x < initial.eye.x + 10.);
+            assert!((359. ..=361.).contains(&cam.yaw));
+            prev = cam.eye.x;
+            frames += 1;
+        }
+        assert!(frames >= 2);
+        let pose = g.view.ghosts[0].as_mut().unwrap();
+        pose.cut = pose.cut.wrapping_add(1);
+        assert_eq!(g.camera(1.6, 90.).eye.x, initial.eye.x + 10.);
+    }
     Ok(())
 }

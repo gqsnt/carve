@@ -305,6 +305,21 @@ impl Backend for Store {
         tx.commit()?;
         Ok(())
     }
+    fn timeline(&mut self, id: RecordId) -> Option<std::sync::Arc<[u8]>> {
+        let row = self
+            .sql
+            .query_opt("SELECT cin_sha256 FROM runs WHERE id=$1", &[&id.0])
+            .ok()??;
+        let sha256 = hash(row.try_get(0).ok()?).ok()?;
+        let data = self
+            .blobs
+            .get(Blob {
+                kind: Kind::Inputs,
+                sha256,
+            })
+            .ok()??;
+        blob::unpack_inputs(&data).ok().map(Into::into)
+    }
     fn replay(&mut self, id: RecordId) -> Result<Vec<u8>> {
         let r = self
             .sql

@@ -342,10 +342,19 @@ pub fn verify_pair(map: &Map, cooked: &Map, bytes: &[u8]) -> Result<Verification
     );
     replay(map, Some(cooked), bytes)
 }
-fn replay(map: &Map, paired: Option<&Map>, bytes: &[u8]) -> Result<Verification> {
-    let raw = carve_db::blob::unpack_inputs(bytes)?;
-    let mut reader = Reader(&raw);
-    let r = &mut reader;
+mod timeline;
+pub(super) use timeline::{Cursor, Table};
+
+struct Header<'a> {
+    encoded: &'a [u8],
+    manifest: VerificationManifest,
+    course: Course,
+    run: Run,
+    splits: Vec<Split>,
+    applied: u32,
+}
+
+fn header<'a>(map: &Map, r: &mut Reader<'a>) -> Result<Header<'a>> {
     let format = r.bytes(4)?;
     ensure!(
         (format == b"VFY1" || format == b"VFY2") && r.u16()? == SIM_VERSION,
@@ -468,6 +477,36 @@ fn replay(map: &Map, paired: Option<&Map>, bytes: &[u8]) -> Result<Verification>
         course.board_rules(mode, stage, style) == rules,
         "rules fingerprint mismatch"
     );
+    Ok(Header {
+        encoded,
+        manifest,
+        course,
+        run,
+        splits,
+        applied,
+    })
+}
+
+fn replay(map: &Map, paired: Option<&Map>, bytes: &[u8]) -> Result<Verification> {
+    let raw = carve_db::blob::unpack_inputs(bytes)?;
+    let mut reader = Reader(&raw);
+    let r = &mut reader;
+    let Header {
+        encoded,
+        manifest,
+        course,
+        run,
+        splits,
+        applied,
+    } = header(map, r)?;
+    let VerificationManifest {
+        course_sha256,
+        physics,
+        mode,
+        finish_sha256,
+        ..
+    } = manifest;
+    let style = run.board.style;
     let (mut p, mut io) = r.anchor(map, true)?;
     ensure!(p.style == style, "style mismatch");
     let mut pair = if let Some(other) = paired {

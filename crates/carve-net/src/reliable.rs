@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 const PART: usize = 1024;
 const BURST: usize = 6;
-const KEYS: usize = 5;
+const KEYS: usize = 8;
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Key {
@@ -16,6 +16,9 @@ pub enum Key {
     Widgets,
     Menu,
     Select,
+    Transition,
+    Prepared,
+    Navigate,
 }
 impl Key {
     const ALL: [Self; KEYS] = [
@@ -24,6 +27,9 @@ impl Key {
         Self::Widgets,
         Self::Menu,
         Self::Select,
+        Self::Transition,
+        Self::Prepared,
+        Self::Navigate,
     ];
     fn read(b: u8) -> Option<Self> {
         Self::ALL.get(b as usize).copied()
@@ -33,7 +39,8 @@ impl Key {
             Self::Manifest => 4096,
             Self::Course => 72 * 1024,
             Self::Widgets | Self::Menu => 4096,
-            Self::Select => 16,
+            Self::Select | Self::Prepared | Self::Navigate => 16,
+            Self::Transition => 512,
         }
     }
 }
@@ -189,7 +196,10 @@ impl Channel {
             PacketKind::Reliable => {
                 let mut r = codec::Reader(p.payload);
                 let key = r.u8().and_then(Key::read).context("invalid key")?;
-                ensure!(server == (key == Key::Select), "wrong channel direction");
+                ensure!(
+                    server == matches!(key, Key::Select | Key::Prepared | Key::Navigate),
+                    "wrong channel direction"
+                );
                 let generation = r.u32().context("missing generation")?;
                 let len = r.u32().context("missing size")? as usize;
                 let start = usize::from(r.u8().context("missing fragment")?) * PART;

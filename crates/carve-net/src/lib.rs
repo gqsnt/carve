@@ -11,6 +11,8 @@ mod prediction;
 mod remote;
 pub use remote::{NetworkStats, Remote};
 mod scores;
+pub mod world;
+pub use world::WorldTransition;
 mod zones;
 pub use zones::{ActiveCourse, Download, Format, Manifest};
 mod snapshot;
@@ -22,7 +24,17 @@ pub use codec::{MAX_PACKET, Packet, PacketKind, PacketRef, decode, encode};
 pub use prediction::{Adjust, Client, Inbox, PeerView, Position, TickInput};
 pub use snapshot::{Authoritative, Receiver, Sender, Transmission, View};
 
-pub const PLAYERS: usize = 32;
+/// Wire interest window, independent of world population.
+pub const VISIBLE_PEERS: usize = 32;
+pub const PLAYERS: usize = VISIBLE_PEERS;
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default, Hash)]
+pub struct SessionId(pub u32);
+impl std::fmt::Display for SessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+pub use snapshot::LiveFeed;
 pub const REDUNDANCY: usize = 4;
 pub const TEXT: usize = 192;
 pub type Text = ArrayString<TEXT>;
@@ -182,5 +194,9 @@ impl Avatar {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Peers {
     pub tick: u32,
-    pub poses: [Option<Avatar>; PLAYERS],
+    pub world_epoch: u32,
+    /// The logical occupant is also the generation tag. A wire index
+    /// alone is never a suitable target for a camera or party.
+    pub occupants: [SessionId; VISIBLE_PEERS],
+    pub poses: [Option<Avatar>; VISIBLE_PEERS],
 }

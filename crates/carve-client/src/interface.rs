@@ -1,6 +1,7 @@
 //! Text entry never interprets map data or loads scripts. Server commands
 //! are forwarded over exactly the same ordered channel as bound actions.
 mod completion;
+pub mod studio;
 use crate::{game::Game, input::Event};
 use anyhow::{Context, Result, ensure};
 use carve_net::Text;
@@ -28,6 +29,7 @@ pub enum Intent {
     Disconnect,
     Map(Text),
     Connect(SocketAddr),
+    Link(crate::link::Link),
 }
 
 pub fn address(input: &str) -> Result<SocketAddr> {
@@ -73,15 +75,9 @@ pub fn client_command(line: &str) -> Result<Option<Intent>> {
     Ok(Some(intent))
 }
 
-pub struct Interface {
-    pub panel: Panel,
-    pub hud: bool,
-    pub mode_hud: crate::config::ModeHud,
-    pub crosshair: bool,
-    pub zones: bool,
-    pub debug: bool,
-    pub fps: f32,
-    pub draws: usize,
+/// The lobby console, in-game console and chat use the same bounded
+/// UTF-8 editor, IME caret, completion history and scrollback.
+pub struct TextPane {
     pub(crate) input: Text,
     caret: usize,
     all: bool,
@@ -89,26 +85,12 @@ pub struct Interface {
     draft: Text,
     pub scroll: usize,
     pub log: VecDeque<Text>,
-    pub menu: usize,
-    pub pointer_error: bool,
-    notice_time: [Duration; 4],
-    pub split_time: Duration,
-    last_notice: Option<u32>,
-    last_split: u64,
     history: VecDeque<Text>,
     browsing: Option<usize>,
 }
-impl Default for Interface {
+impl Default for TextPane {
     fn default() -> Self {
         Self {
-            panel: Panel::Play,
-            hud: true,
-            mode_hud: Default::default(),
-            crosshair: true,
-            zones: false,
-            debug: false,
-            fps: 0.,
-            draws: 0,
             input: Text::new(),
             caret: 0,
             all: false,
@@ -116,109 +98,12 @@ impl Default for Interface {
             draft: Text::new(),
             scroll: 0,
             log: VecDeque::with_capacity(64),
-            menu: 0,
-            pointer_error: false,
-            notice_time: [Duration::ZERO; 4],
-            split_time: Duration::ZERO,
-            last_notice: None,
-            last_split: 0,
             history: VecDeque::with_capacity(32),
             browsing: None,
         }
     }
 }
-
-fn push(queue: &mut VecDeque<Text>, line: Text, limit: usize) {
-    if queue.len() >= limit {
-        queue.pop_front();
-    }
-    queue.push_back(line);
-}
-impl Interface {
-    /// Never route a digit typed in chat, the console or the pause menu.
-    pub fn menu_keypress(
-        &self,
-        key: KeyCode,
-        focus: bool,
-        repeated: bool,
-        scores: bool,
-    ) -> Option<u8> {
-        use KeyCode::*;
-        if !focus || repeated || scores || self.panel != Panel::Play {
-            return None;
-        }
-        match key {
-            Digit1 | Numpad1 => Some(1),
-            Digit2 | Numpad2 => Some(2),
-            Digit3 | Numpad3 => Some(3),
-            Digit4 | Numpad4 => Some(4),
-            Digit5 | Numpad5 => Some(5),
-            Digit6 | Numpad6 => Some(6),
-            Digit7 | Numpad7 => Some(7),
-            Digit8 | Numpad8 => Some(8),
-            Digit9 | Numpad9 | Escape => Some(9),
-            _ => None,
-        }
-    }
-    pub fn message(&mut self, line: &str) {
-        if !line.is_empty()
-            && let Ok(v) = Text::from(line)
-        {
-            if self.scroll > 0 {
-                self.scroll = (self.scroll + 1).min(63);
-            }
-            push(&mut self.log, v, 64);
-            self.notice_time.rotate_right(1);
-            self.notice_time[0] = Duration::from_secs(5);
-        }
-    }
-    pub fn recent(&self) -> impl Iterator<Item = &str> {
-        self.log
-            .iter()
-            .rev()
-            .zip(self.notice_time)
-            .take_while(|(_, t)| !t.is_zero())
-            .map(|(line, _)| line.as_str())
-    }
-
-    pub fn update(&mut self, game: &Game, delta: Duration) {
-        for t in &mut self.notice_time {
-            *t = t.saturating_sub(delta);
-        }
-        self.split_time = self.split_time.saturating_sub(delta);
-        let view = &game.view;
-        while let Some(line) = game.notice_after(self.last_notice) {
-            self.last_notice = Some(line.id);
-            self.message(&line.text);
-        }
-        if view.hud.split_ns != self.last_split {
-            self.last_split = view.hud.split_ns;
-            let age = view.hud.elapsed_ns.saturating_sub(view.hud.split_ns);
-            self.split_time = if self.last_split == 0 {
-                Duration::ZERO
-            } else {
-                Duration::from_secs(3).saturating_sub(Duration::from_nanos(age))
-            };
-        }
-    }
-    pub fn open(&mut self, game: &mut Game, panel: Panel) {
-        game.controls.clear();
-        self.panel = panel;
-        self.clear_input();
-        self.menu = 0;
-    }
-    pub fn event(&mut self, game: &mut Game, event: Event) {
-        match event {
-            Event::Command(text) => {
-                if !game.enqueue(&text) {
-                    self.message("Command queue is full");
-                }
-            }
-            Event::Console => self.open(game, Panel::Console),
-            Event::Chat => self.open(game, Panel::Chat),
-            Event::Pause => self.open(game, Panel::Menu),
-        }
-    }
+impl TextPane {
     pub fn clear_input(&mut self) {
         self.input.clear();
         self.caret = 0;
@@ -300,6 +185,162 @@ impl Interface {
         }
         self.all = false;
     }
+    pub fn history(&mut self, key: KeyCode) {
+        use KeyCode::*;
+        if self.browsing.is_none() {
+            self.draft = self.input;
+        }
+        let prev = self.browsing.unwrap_or(self.history.len());
+        let i = if key == ArrowUp {
+            prev.saturating_sub(1)
+        } else {
+            (prev + 1).min(self.history.len())
+        };
+        self.browsing = Some(i);
+        self.input = self.history.get(i).copied().unwrap_or(self.draft);
+        self.caret = self.input.len();
+    }
+    pub fn remember(&mut self, raw: Text) {
+        if self.history.back() != Some(&raw) {
+            push(&mut self.history, raw, 32);
+        }
+        self.clear_input();
+    }
+}
+pub struct Interface {
+    pub studio: studio::Studio,
+    pub panel: Panel,
+    pub hud: bool,
+    pub mode_hud: crate::config::ModeHud,
+    pub crosshair: bool,
+    pub zones: bool,
+    pub debug: bool,
+    pub fps: f32,
+    pub draws: usize,
+    pub text: TextPane,
+    pub menu: usize,
+    pub pointer_error: bool,
+    notice_time: [Duration; 4],
+    pub split_time: Duration,
+    last_notice: Option<u32>,
+    last_split: u64,
+}
+impl Default for Interface {
+    fn default() -> Self {
+        Self {
+            studio: Default::default(),
+            panel: Panel::Play,
+            hud: true,
+            mode_hud: Default::default(),
+            crosshair: true,
+            zones: false,
+            debug: false,
+            fps: 0.,
+            draws: 0,
+            text: TextPane::default(),
+            menu: 0,
+            pointer_error: false,
+            notice_time: [Duration::ZERO; 4],
+            split_time: Duration::ZERO,
+            last_notice: None,
+            last_split: 0,
+        }
+    }
+}
+
+fn push(queue: &mut VecDeque<Text>, line: Text, limit: usize) {
+    if queue.len() >= limit {
+        queue.pop_front();
+    }
+    queue.push_back(line);
+}
+impl Interface {
+    /// Never route a digit typed in chat, the console or the pause menu.
+    pub fn menu_keypress(
+        &self,
+        key: KeyCode,
+        focus: bool,
+        repeated: bool,
+        scores: bool,
+    ) -> Option<u8> {
+        use KeyCode::*;
+        if !focus || repeated || scores || self.panel != Panel::Play {
+            return None;
+        }
+        match key {
+            Digit1 | Numpad1 => Some(1),
+            Digit2 | Numpad2 => Some(2),
+            Digit3 | Numpad3 => Some(3),
+            Digit4 | Numpad4 => Some(4),
+            Digit5 | Numpad5 => Some(5),
+            Digit6 | Numpad6 => Some(6),
+            Digit7 | Numpad7 => Some(7),
+            Digit8 | Numpad8 => Some(8),
+            Digit9 | Numpad9 | Escape => Some(9),
+            _ => None,
+        }
+    }
+    pub fn message(&mut self, line: &str) {
+        if !line.is_empty()
+            && let Ok(v) = Text::from(line)
+        {
+            if self.text.scroll > 0 {
+                self.text.scroll = (self.text.scroll + 1).min(63);
+            }
+            push(&mut self.text.log, v, 64);
+            self.notice_time.rotate_right(1);
+            self.notice_time[0] = Duration::from_secs(5);
+        }
+    }
+    pub fn recent(&self) -> impl Iterator<Item = &str> {
+        self.text
+            .log
+            .iter()
+            .rev()
+            .zip(self.notice_time)
+            .take_while(|(_, t)| !t.is_zero())
+            .map(|(line, _)| line.as_str())
+    }
+
+    pub fn update(&mut self, game: &Game, delta: Duration) {
+        for t in &mut self.notice_time {
+            *t = t.saturating_sub(delta);
+        }
+        self.split_time = self.split_time.saturating_sub(delta);
+        let view = &game.view;
+        while let Some(line) = game.notice_after(self.last_notice) {
+            self.last_notice = Some(line.id);
+            self.message(&line.text);
+        }
+        if view.hud.split_ns != self.last_split {
+            self.last_split = view.hud.split_ns;
+            let age = view.hud.elapsed_ns.saturating_sub(view.hud.split_ns);
+            self.split_time = if self.last_split == 0 {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(3).saturating_sub(Duration::from_nanos(age))
+            };
+        }
+    }
+    pub fn open(&mut self, game: &mut Game, panel: Panel) {
+        self.close_studio(false);
+        game.controls.clear();
+        self.panel = panel;
+        self.text.clear_input();
+        self.menu = 0;
+    }
+    pub fn event(&mut self, game: &mut Game, event: Event) {
+        match event {
+            Event::Command(text) => {
+                if !game.enqueue(&text) {
+                    self.message("Command queue is full");
+                }
+            }
+            Event::Console => self.open(game, Panel::Console),
+            Event::Chat => self.open(game, Panel::Chat),
+            Event::Pause => self.open(game, Panel::Menu),
+        }
+    }
     pub fn select(&mut self, game: &mut Game) -> Intent {
         match self.menu {
             0 => Intent::Resume,
@@ -340,27 +381,6 @@ impl Interface {
         }
         Intent::None
     }
-    pub fn history(&mut self, key: KeyCode) {
-        use KeyCode::*;
-        if self.browsing.is_none() {
-            self.draft = self.input;
-        }
-        let prev = self.browsing.unwrap_or(self.history.len());
-        let i = if key == ArrowUp {
-            prev.saturating_sub(1)
-        } else {
-            (prev + 1).min(self.history.len())
-        };
-        self.browsing = Some(i);
-        self.input = self.history.get(i).copied().unwrap_or(self.draft);
-        self.caret = self.input.len();
-    }
-    pub fn remember(&mut self, raw: Text) {
-        if self.history.back() != Some(&raw) {
-            push(&mut self.history, raw, 32);
-        }
-        self.clear_input();
-    }
     pub fn editor_key(
         &mut self,
         game: &mut Game,
@@ -372,10 +392,10 @@ impl Interface {
         match key {
             Escape | Backquote => return Intent::Resume,
             Enter | NumpadEnter => {
-                if self.input.trim().is_empty() {
+                if self.text.input.trim().is_empty() {
                     return Intent::Resume;
                 }
-                let raw = self.input;
+                let raw = self.text.input;
                 let command = raw.trim();
                 let chat = self.panel == Panel::Chat;
                 let mut line = Text::new();
@@ -386,7 +406,7 @@ impl Interface {
                     self.message("Message too long");
                     return Intent::None;
                 }
-                self.remember(raw);
+                self.text.remember(raw);
                 if !chat {
                     match client_command(command) {
                         Ok(Some(intent)) => return intent,
@@ -412,7 +432,7 @@ impl Interface {
                             return Intent::Resume;
                         }
                         "clear" => {
-                            self.log.clear();
+                            self.text.log.clear();
                             return Intent::None;
                         }
                         _ => {}
@@ -441,7 +461,7 @@ impl Interface {
                     return Intent::Resume;
                 }
             }
-            _ => self.text_key(key, text, ctrl),
+            _ => self.text.text_key(key, text, ctrl),
         }
         Intent::None
     }
@@ -497,11 +517,11 @@ mod tests {
     fn unicode_history_and_output_are_bounded() {
         let mut ui = Interface::default();
         for _ in 0..200 {
-            ui.insert("é\n");
+            ui.text.insert("é\n");
             ui.message("ok");
         }
-        assert_eq!(ui.input.len(), 188);
-        assert_eq!(ui.log.len(), 64);
-        assert!(!ui.input.contains('\n'));
+        assert_eq!(ui.text.input.len(), 188);
+        assert_eq!(ui.text.log.len(), 64);
+        assert!(!ui.text.input.contains('\n'));
     }
 }

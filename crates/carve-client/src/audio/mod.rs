@@ -167,6 +167,9 @@ impl Audio {
         }
         Some(audio)
     }
+    pub fn bind(&mut self, session: u64, epoch: u32) {
+        self.history = History::new(session, epoch);
+    }
     pub fn levels(&mut self, v: Volume) {
         self.hear_peers = v.peers != 0;
         self.control.levels(v);
@@ -264,7 +267,11 @@ impl Audio {
         if let Some(w) = current.hud.watching
             && let Some(bot) = current.ghosts[usize::from(!w.world)]
         {
-            self.focused(current.tick, bot, w.speed as f32);
+            if previous.focus != current.focus || previous.view_epoch != current.view_epoch {
+                self.focus = None;
+                self.rising = false;
+            }
+            self.focused(current.tick, bot, w.speed as f32 / 100.);
             return;
         }
         self.focus = None;

@@ -6,6 +6,7 @@ mod fastdl;
 pub mod game;
 pub mod input;
 pub mod interface;
+pub mod link;
 pub mod lobby;
 pub mod offscreen;
 pub mod options;

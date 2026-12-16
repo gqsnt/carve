@@ -19,6 +19,8 @@ const CHALLENGE: Duration = Duration::from_secs(5);
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct Traffic {
+    pub feed_encodes: u64,
+    pub feed_recipients: u64,
     pub received: u64,
     pub invalid: u64,
     pub sent: u64,
@@ -52,6 +54,9 @@ struct Invite {
 }
 
 struct Peer {
+    offer: Option<carve_net::WorldTransition>,
+    ready: Option<carve_net::world::Prepared>,
+    navigation: Option<carve_net::world::Navigate>,
     invite: Invite,
     last: Instant,
     inbox: Inbox,
@@ -60,7 +65,7 @@ struct Peer {
     last_board: Option<Instant>,
     state: Channel,
     active: Option<carve_sim::Hash>,
-    widgets: u32,
+    widgets: (carve_net::SessionId, u32),
     menu: u32,
     probe: Option<(u32, Instant)>,
     ping_ms: Option<u16>,
@@ -177,6 +182,41 @@ impl Dedicated {
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
     }
+    pub fn transition(
+        &mut self,
+        id: usize,
+        offer: Option<carve_net::WorldTransition>,
+    ) -> Result<()> {
+        let p = self
+            .peers
+            .get_mut(id)
+            .and_then(Option::as_mut)
+            .context("runner disconnected")?;
+        if let Some(t) = offer
+            && t.phase == carve_net::world::Phase::Commit
+        {
+            ensure!(
+                p.ready
+                    .is_some_and(|r| r.destination == t.destination && r.ready)
+                    && p.offer
+                        .is_some_and(|o| o.info == t.info && o.destination == t.destination),
+                "destination not prepared"
+            );
+        }
+        let bytes = offer
+            .map(|v| v.encode().context("invalid destination"))
+            .transpose()?;
+        p.state.publish(Key::Transition, bytes)?;
+        p.offer = offer;
+        p.ready = None;
+        Ok(())
+    }
+    pub fn prepared(&self, id: usize) -> Option<carve_net::world::Prepared> {
+        self.peers.get(id)?.as_ref()?.ready
+    }
+    pub fn take_navigation(&mut self, id: usize) -> Option<carve_net::world::Navigate> {
+        self.peers.get_mut(id)?.as_mut()?.navigation.take()
+    }
     pub fn traffic(&self) -> Traffic {
         self.traffic
     }
@@ -192,7 +232,7 @@ impl Dedicated {
     /// Build and validate the replacement before retiring *any* connection.
     /// The socket stays open. Inputs bearing a previous token can provoke a
     /// retransmit of Level, but can never reach the new simulation.
-    pub fn changelevel(&mut self, next: Server) -> Result<()> {
+    pub fn changelevel(&mut self, mut next: Server) -> Result<()> {
         let info = Self::describe(&next, self.info.name)?;
         self.server.flush_records()?;
         let now = Instant::now();
@@ -227,6 +267,7 @@ impl Dedicated {
         }
         self.pending.clear();
         self.next_roster = 0;
+        next.world_epoch = self.server.world_epoch.wrapping_add(1).max(1);
         self.server = next;
         self.info = info;
         self.traffic.levels += 1;
@@ -394,6 +435,9 @@ impl Dedicated {
             Ok(Some(id)) => {
                 self.server.session_mut(id)?.address = Some(invite.addr.ip());
                 self.peers[id] = Some(Box::new(Peer {
+                    offer: None,
+                    ready: None,
+                    navigation: None,
                     invite,
                     last: now,
                     inbox: Inbox::default(),
@@ -402,7 +446,7 @@ impl Dedicated {
                     last_board: None,
                     state: Channel::default(),
                     active: None,
-                    widgets: 0,
+                    widgets: Default::default(),
                     menu: 0,
                     probe: None,
                     ping_ms: None,
@@ -476,8 +520,10 @@ impl Dedicated {
             viewer: id as u8,
             slots: std::array::from_fn(|i| {
                 let p = self.peers[i].as_ref()?;
-                let r = &self.server.session(i)?.runner;
+                let s = self.server.session(i)?;
+                let r = &s.runner;
                 Some(carve_net::Standing::from_hud(
+                    s.session,
                     p.invite.hello.name,
                     r.player.style,
                     r.readout(),
@@ -548,6 +594,37 @@ impl Dedicated {
                     );
                 }
                 if let Some(update) = reply.update {
+                    if update.key == Key::Prepared {
+                        let ready = carve_net::world::Prepared::decode(update.value.as_deref()?)?;
+                        if peer.offer.is_some_and(|t| {
+                            t.destination == ready.destination
+                                && t.phase == carve_net::world::Phase::Prepare
+                        }) {
+                            peer.ready = Some(ready)
+                        }
+                        return Some(());
+                    }
+                    if update.key == Key::Navigate {
+                        use carve_net::world::Navigate;
+                        let action = Navigate::decode(update.value.as_deref()?)?;
+                        match action {
+                            Navigate::Watch(target) if self.server.lookup(target).is_some() => {
+                                if let Err(e) = self.server.watch(id, target) {
+                                    self.server
+                                        .session_mut(id)?
+                                        .runner
+                                        .notice(format_args!("{e}"))
+                                }
+                            }
+                            Navigate::Join(target) if self.server.lookup(target).is_some() => self
+                                .server
+                                .session_mut(id)?
+                                .runner
+                                .notice(format_args!("Joined runner #{target}")),
+                            _ => peer.navigation = Some(action),
+                        }
+                        return Some(());
+                    }
                     let choice = carve_net::menu::Selection::decode(update.value.as_deref()?)?;
                     if let Err(e) = self.server.select(id, choice)
                         && let Some(s) = self.server.session_mut(id)
@@ -684,9 +761,11 @@ impl Dedicated {
             }
             peer.menu = s.menu_epoch;
         }
-        let epoch = s.runner.widget_epoch();
+        let target = self.server.focus(id);
+        let source = target.unwrap_or(s);
+        let epoch = (source.session, source.runner.widget_epoch());
         if peer.widgets != epoch {
-            let defs = s.runner.widgets();
+            let defs = source.runner.widgets();
             let data = defs
                 .0
                 .iter()
@@ -726,9 +805,20 @@ impl Dedicated {
         if v.notice.as_ref().map(|n| n.id) != peer.seen_notice {
             v.notice = s.notice_after(peer.seen_notice);
         }
-        let result = peer
-            .snapshots
-            .send(peer.invite.token, &v, s.runner.view_io(), ack, |p| {
+        let live = target.and_then(|t| {
+            if t.feed.get().is_none() {
+                self.traffic.feed_encodes += 1;
+            }
+            self.traffic.feed_recipients += 1;
+            t.cached_feed(&v)
+        });
+        let result = peer.snapshots.send_cached(
+            peer.invite.token,
+            &v,
+            source.runner.view_io(),
+            ack,
+            live,
+            |p| {
                 protected_in_place(
                     &self.socket,
                     &mut self.traffic,
@@ -736,7 +826,8 @@ impl Dedicated {
                     &mut peer.invite.security,
                     p,
                 );
-            });
+            },
+        );
         if let Some(sent) = result {
             if !force && v.tick % 64 == 1 {
                 peer.probe = Some((v.tick, Instant::now()));

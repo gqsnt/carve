@@ -3,7 +3,7 @@ use anyhow::Result;
 use carve_client::{
     input::{Event, Key},
     interface::{Intent, Panel},
-    render::hud::menu_item,
+    render::hud::{Scrub, menu_item, plugin_item},
 };
 use winit::{
     dpi::PhysicalPosition,
@@ -27,8 +27,8 @@ impl Session {
     }
     pub fn grab(&mut self) {
         let w = &self.display.window;
-        let capture =
-            self.focused && matches!(&self.screen,Screen::Game(p) if p.ui.panel==Panel::Play);
+        let capture = self.focused
+            && matches!(&self.screen,Screen::Game(p) if p.ui.panel==Panel::Play && !p.ui.studio.active && p.game.menu().is_none() && p.game.view.playback.is_none());
         if self.captured != capture {
             if capture {
                 // Locked gives unbounded device deltas. X11 only supports
@@ -128,6 +128,12 @@ impl Session {
                     Screen::Menu(_) => self.lobby.error(err),
                 },
             },
+            Intent::Link(link) => {
+                self.lobby.options.select_remote(link.address);
+                self.lobby.options.commands.clear();
+                self.lobby.options.link = Some(link);
+                self.load(link.address.to_string())?;
+            }
             Intent::Connect(addr) => {
                 self.lobby.options.select_remote(addr);
                 self.load(addr.to_string())?;
@@ -167,12 +173,64 @@ impl Session {
         };
         let game = &mut p.game;
         let ui = &mut p.ui;
+        if ui.studio.active {
+            if down && self.focused && !e.repeat {
+                match k {
+                    F7 | Enter | NumpadEnter => {
+                        let layout = ui.mode_hud.layout;
+                        match self.lobby.options.profile.update(|c| {
+                            if game.mode() == carve_sim::Mode::Bhop {
+                                c.hud.bhop.layout = layout
+                            } else {
+                                c.hud.surf.layout = layout
+                            }
+                            Ok(())
+                        }) {
+                            Ok(()) => {
+                                ui.close_studio(true);
+                                ui.message("HUD layout saved");
+                            }
+                            Err(e) => ui.message(&e.to_string()),
+                        }
+                    }
+                    Home => ui.mode_hud.layout = Default::default(),
+                    Escape => ui.close_studio(false),
+                    _ => {}
+                }
+            }
+            return Intent::None;
+        }
+        if down
+            && self.focused
+            && !e.repeat
+            && k == F7
+            && ui.panel == Panel::Play
+            && game.menu().is_none()
+            && game.view.playback.is_none()
+        {
+            game.controls.clear();
+            ui.edit_hud();
+            return Intent::None;
+        }
         if down
             && game.menu().is_some()
             && let Some(n) = ui.menu_keypress(k, self.focused, e.repeat, game.controls.scores)
         {
             if let Err(e) = game.select(n) {
                 ui.message(&e.to_string());
+            }
+            return Intent::None;
+        }
+        if down
+            && self.focused
+            && ui.panel == Panel::Play
+            && !game.controls.scores
+            && game.menu().is_none()
+            && game.view.playback.is_some()
+            && let Some(action) = Scrub::key(k)
+        {
+            if !e.repeat || matches!(action, Scrub::Step | Scrub::Back) {
+                action.apply(game)
             }
             return Intent::None;
         }
@@ -227,7 +285,7 @@ impl Session {
 
     pub fn insert(&mut self, text: &str) {
         match &mut self.screen {
-            Screen::Game(p) if !self.lobby.in_game => p.ui.insert(text),
+            Screen::Game(p) if !self.lobby.in_game => p.ui.text.insert(text),
             _ => self.lobby.insert(text),
         }
     }
@@ -238,7 +296,9 @@ impl Session {
         }
         self.cursor_pos = Some(p);
         let [w, h] = match &self.screen {
-            Screen::Game(play) if play.ui.panel == Panel::Menu => play.hud.logical,
+            Screen::Game(play) if play.ui.panel == Panel::Menu || play.ui.studio.active => {
+                play.hud.logical
+            }
             Screen::Game(_) => return,
             Screen::Menu(hud) => hud.logical,
         };
@@ -246,6 +306,11 @@ impl Session {
         let x = p.x as f32 * w / s.width.max(1) as f32;
         let y = p.y as f32 * h / s.height.max(1) as f32;
         match &mut self.screen {
+            Screen::Game(play) if play.ui.studio.active => {
+                play.ui
+                    .studio
+                    .drag(&mut play.ui.mode_hud.layout, [w, h], [x, y]);
+            }
             Screen::Game(play) if !self.lobby.in_game => {
                 self.pointed = menu_item([w, h], x, y);
                 if let Some(i) = self.pointed {
@@ -285,7 +350,56 @@ impl Session {
         };
         let game = &mut play.game;
         let ui = &mut play.ui;
-        if self.captured {
+        if ui.studio.active {
+            if button == MouseButton::Left {
+                if down
+                    && self.focused
+                    && let Some(p) = self.cursor_pos
+                {
+                    let [w, h] = play.hud.logical;
+                    let s = self.display.window.inner_size();
+                    ui.studio.press(
+                        &play.hud.boxes,
+                        ui.mode_hud.layout,
+                        [
+                            p.x as f32 * w / s.width.max(1) as f32,
+                            p.y as f32 * h / s.height.max(1) as f32,
+                        ],
+                    );
+                } else {
+                    ui.studio.release();
+                }
+            }
+            return Intent::None;
+        }
+        if !self.captured
+            && self.focused
+            && down
+            && button == MouseButton::Left
+            && ui.panel == Panel::Play
+            && ui.hud
+            && !game.controls.scores
+            && let Some(p) = self.cursor_pos
+        {
+            let size = play.hud.logical;
+            let s = self.display.window.inner_size();
+            let point = [
+                p.x as f32 * size[0] / s.width.max(1) as f32,
+                p.y as f32 * size[1] / s.height.max(1) as f32,
+            ];
+            if let Some(menu) = game.menu() {
+                if let Some(digit) = plugin_item(size, point)
+                    && menu.allows(digit)
+                    && let Err(e) = game.select(digit)
+                {
+                    ui.message(&e.to_string());
+                }
+            } else if let Some(t) = game.view.playback
+                && let Some(action) = Scrub::hit(size, point, t)
+            {
+                action.apply(game);
+            }
+        } else if self.captured {
             if let Some(event) = game.controls.key(Key::Mouse(button), down) {
                 ui.event(game, event);
             }
@@ -308,13 +422,16 @@ impl Session {
         match &mut self.screen {
             _ if self.lobby.in_game => self.lobby.scroll(y),
             Screen::Menu(_) => self.lobby.scroll(y),
+            Screen::Game(p) if p.ui.studio.active => {
+                p.ui.studio.scale(&mut p.ui.mode_hud.layout, y)
+            }
             Screen::Game(p) if self.captured => {
                 if let Some(e) = p.game.controls.wheel(y) {
                     p.ui.event(&mut p.game, e);
                 }
             }
             Screen::Game(p) if p.ui.panel == Panel::Console && y != 0. => {
-                p.ui.scroll_lines(if y > 0. { 1 } else { -1 });
+                p.ui.text.scroll_lines(if y > 0. { 1 } else { -1 });
             }
             _ => (),
         }

@@ -139,6 +139,26 @@ pub struct StrafeTrainer {
     enabled: bool,
     last: [i32; 3],
 }
+impl StrafeTrainer {
+    pub fn readout(t: ExtTelemetry) -> [i32; 3] {
+        if t.has(AIR) && !t.has(TELEPORT) && t.has(WALK) && t.side.abs() > 1. && t.speed >= 1. {
+            // Pure side strafe at high air acceleration. Compare actual
+            // yaw per tick to the 30 u/s perpendicular impulse angle.
+            let target = libm::atan2f(30., t.speed).to_degrees();
+            let actual = if t.side > 0. {
+                -t.yaw_delta
+            } else {
+                t.yaw_delta
+            };
+            return [
+                libm::roundf(actual / target * 100.).clamp(-999., 999.) as i32,
+                libm::roundf(target * 100.) as i32,
+                libm::roundf(actual * 100.) as i32,
+            ];
+        }
+        [0; 3]
+    }
+}
 impl Extension for StrafeTrainer {
     fn capabilities(&self) -> u8 {
         NOTICE | WIDGET
@@ -166,26 +186,7 @@ impl Extension for StrafeTrainer {
             }
             ExtEvent::Reset => {}
             ExtEvent::Telemetry(t) if self.enabled => {
-                if t.has(AIR)
-                    && !t.has(TELEPORT)
-                    && t.has(WALK)
-                    && t.side.abs() > 1.
-                    && t.speed >= 1.
-                {
-                    // Pure side strafe at high air acceleration. Compare actual
-                    // yaw per tick to the 30 u/s perpendicular impulse angle.
-                    let target = libm::atan2f(30., t.speed).to_degrees();
-                    let actual = if t.side > 0. {
-                        -t.yaw_delta
-                    } else {
-                        t.yaw_delta
-                    };
-                    next = [
-                        libm::roundf(actual / target * 100.).clamp(-999., 999.) as i32,
-                        libm::roundf(target * 100.) as i32,
-                        libm::roundf(actual * 100.) as i32,
-                    ];
-                }
+                next = Self::readout(t);
             }
             _ => return,
         }

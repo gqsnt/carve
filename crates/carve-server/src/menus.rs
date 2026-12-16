@@ -35,6 +35,12 @@ impl Server {
                 .any(|k| word.eq_ignore_ascii_case(k))
         {
             Kind::Records
+        } else if word.eq_ignore_ascii_case("maps") || word.eq_ignore_ascii_case("maplist") {
+            Kind::Maps
+        } else if self.host.setup().mode == carve_sim::Mode::Bhop
+            && word.eq_ignore_ascii_case("ssj")
+        {
+            Kind::Ssj
         } else {
             return Ok(false);
         };
@@ -67,6 +73,42 @@ impl Server {
                     });
                 }
                 total
+            }
+            Kind::Maps => {
+                let setup = self.host.setup();
+                for name in setup.rotation.iter().skip(offset).take(ROWS) {
+                    let detail = if name == &self.arena.name {
+                        "Current"
+                    } else if setup.features.mapvote {
+                        "Nominate"
+                    } else {
+                        ""
+                    };
+                    let mut label = Name::new();
+                    for c in name.chars() {
+                        if label.try_push(c).is_err() {
+                            break;
+                        }
+                    }
+                    rows.push(Row {
+                        label,
+                        detail: detail.try_into()?,
+                    });
+                }
+                setup.rotation.len()
+            }
+            Kind::Ssj => {
+                for (title, hint) in [
+                    ("Every jump", "All"),
+                    ("Every sixth jump", "Default"),
+                    ("Hide SSJ", "Off"),
+                ] {
+                    rows.push(Row {
+                        label: title.try_into()?,
+                        detail: hint.try_into()?,
+                    });
+                }
+                rows.len()
             }
             Kind::Styles => {
                 for style in Style::ALL.into_iter().skip(offset).take(ROWS) {
@@ -115,7 +157,40 @@ impl Server {
         if digit == 9 {
             return Ok(());
         }
-        if kind == Kind::Styles {
+        if kind == Kind::Ssj {
+            self.command(
+                id,
+                match digit {
+                    1 => "!ssj all",
+                    3 => "!ssj off",
+                    _ => "!ssj 6",
+                },
+            )
+        } else if kind == Kind::Maps {
+            if digit == 6 {
+                return self.command(id, "!mapinfo");
+            }
+            let i = usize::from(page - 1) * ROWS + usize::from(digit - 1);
+            let name = self
+                .host
+                .setup()
+                .rotation
+                .get(i)
+                .context("map left rotation")?;
+            if *name == self.arena.name {
+                return self.command(id, "!mapinfo");
+            }
+            if self.host.setup().features.mapvote {
+                self.command(id, &format!("!nominate {name}"))
+            } else {
+                let text = format!("Map  •  {name}");
+                self.session_mut(id)
+                    .context("not connected")?
+                    .runner
+                    .notice(format_args!("{text}"));
+                Ok(())
+            }
+        } else if kind == Kind::Styles {
             let i = if digit == 6 {
                 0
             } else {

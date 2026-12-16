@@ -22,7 +22,8 @@ impl Hud {
     /// scene, render target, font upload or GPU pipeline is needed.
     pub fn prepare_settings(&mut self, gpu: &Gpu, menu: &mut Lobby) -> Result<()> {
         ensure!(
-            menu.in_game && matches!(menu.page, Page::Settings | Page::Binds),
+            menu.in_game
+                && (menu.question.is_some() || matches!(menu.page, Page::Settings | Page::Binds)),
             "expected in-game settings"
         );
         self.data.clear();
@@ -34,7 +35,9 @@ impl Hud {
         let [w, h] = self.logical;
         c.rect([0., 0., w, h], 0., [4, 13, 24, 246]);
         menu.hits.clear();
-        c.pages(menu);
+        if !c.confirm_link(menu) {
+            c.pages(menu);
+        }
         ensure!(c.data.len() < LIMIT, "settings overlay is full");
         gpu.queue
             .write_buffer(&self.buffer, 0, cast_slice(&self.data));
@@ -71,7 +74,9 @@ impl Hud {
             },
         });
         menu.hits.clear();
-        c.landing(menu);
+        if !c.confirm_link(menu) {
+            c.landing(menu);
+        }
         ensure!(c.data.len() < LIMIT, "menu overlay is full");
         gpu.queue
             .write_buffer(&self.buffer, 0, cast_slice(&self.data));
@@ -89,6 +94,48 @@ const ALERT: Color = [255, 151, 131, 255];
 const PAPER: Color = [11, 24, 39, 243];
 
 impl Canvas<'_> {
+    fn confirm_link(&mut self, m: &mut Lobby) -> bool {
+        let Some(link) = m.question else { return false };
+        let [w, h] = self.size;
+        self.rect([0., 0., w, h], 0., [4, 11, 21, 155]);
+        let l = (w - 20.).min(506.);
+        let x = (w - l) * 0.5;
+        let y = (h - 214.) * 0.5;
+        self.rect([x, y, l, 214.], 16., PAPER);
+        self.text(Small, "CARVE    /    INVITATION", x + 24., y + 26., MINT);
+        self.text(Label, link.label(), x + 24., y + 58., WHITE);
+        let addr = link.address.to_string();
+        self.text(Mono, &addr, x + 24., y + 91., WHITE);
+        let msg = if m.in_game {
+            "Connecting will leave your current session."
+        } else {
+            "This address is outside your favorites. Do you trust it?"
+        };
+        self.text(Body, self.fit(Body, msg, l - 44.), x + 24., y + 122., DULL);
+        for (i, title) in ["Esc    Cancel", "Enter    Connect"].iter().enumerate() {
+            let width = (l - 60.) * 0.5;
+            let bounds = [x + 24. + (width + 12.) * i as f32, y + 152., width, 40.];
+            let action = Action::Confirm(i == 1);
+            let fill = if m.hover == Some(action) {
+                WHITE
+            } else if i == 1 {
+                MINT
+            } else {
+                LINE
+            };
+            self.rect(bounds, 7., fill);
+            self.center(
+                Body,
+                title,
+                bounds[0] + width * 0.5,
+                y + 172.,
+                if fill == LINE { WHITE } else { INK },
+            );
+            m.hits.push(Hit { bounds, action });
+        }
+        true
+    }
+
     fn landing(&mut self, m: &mut Lobby) {
         let [w, h] = self.size;
         if let Some(label) = &m.loading {

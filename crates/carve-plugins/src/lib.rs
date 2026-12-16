@@ -262,6 +262,8 @@ pub struct GhostBot {
     pub record: Record,
     replay: Ghost,
     preview: Option<Box<MapState>>,
+    playback: Option<Box<replays::Playback>>,
+    rival: bool,
     brush_key: u32,
     // Keep this replay's original split line even if a faster WR arrives.
     timeline: Box<[(u16, Split)]>,
@@ -311,6 +313,8 @@ pub struct Runner {
     pub view_epoch: u32,
     pub ghosts: [Option<GhostBot>; 2],
     watching: Option<usize>,
+    live: bool,
+    pending_rival: Option<Box<replays::Rivals>>,
     timer: timer::Timer,
     inputs: cin::Stream,
     practice: practice::Practice,
@@ -382,7 +386,19 @@ impl Runner {
         self.timer.main.phase
     }
     pub fn watching(&self) -> bool {
-        self.watching.is_some()
+        self.watching.is_some() || self.live
+    }
+    pub fn live(&self) -> bool {
+        self.live
+    }
+    pub fn watch_live(&mut self) {
+        self.live = true;
+        self.watching = None;
+        self.ghosts = [None, None];
+        self.pending_rival = None;
+        self.repeat = None;
+        self.timer.practice();
+        self.view_epoch = self.view_epoch.wrapping_add(1);
     }
 
     /// First-person playback supplies an isolated display checkpoint,
@@ -475,6 +491,7 @@ impl Runner {
                 "Stage spawn obstructed"
             );
         }
+        self.live = false;
         self.timer
             .reset(course, services.physics(), &player, stage)?;
         self.inputs.restart();
@@ -496,6 +513,7 @@ impl Runner {
         }
         if self.board != board || self.layout != services.shared.epoch {
             self.ghosts = [None, None];
+            self.pending_rival = None;
             self.wr_ns = None;
             self.pr_ns = None;
             self.lines = Default::default();
@@ -719,6 +737,8 @@ impl Host {
             ),
             ghosts: [None, None],
             watching: None,
+            live: false,
+            pending_rival: None,
             repeat: None,
             wr_ns: None,
             pr_ns: None,
@@ -767,7 +787,9 @@ impl Host {
         };
         for i in 0..2 {
             if let Some(bot) = r.ghosts[i].as_ref() {
-                let record = services.db().best(r.board, (!bot.world).then_some(r.id))?;
+                let record = services
+                    .db()
+                    .best(r.board, (!bot.world).then_some(bot.record.run.player))?;
                 if record.as_ref().map(|v| v.id) != Some(bot.record.id) {
                     if r.watching == Some(i) {
                         r.restart(&services, r.track)?;
@@ -869,7 +891,7 @@ impl Host {
                     ""
                 },
                 if f.replays {
-                    " !spec !bot !ghost !seek"
+                    " !spec !bot !ghost !seek !rival"
                 } else {
                     ""
                 },

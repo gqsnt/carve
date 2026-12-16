@@ -17,6 +17,14 @@ enum Link {
     Remote(Box<Remote>),
 }
 
+/// Source of the render camera. A live target always has a logical
+/// session, even when it is outside this client's visible peer slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraFeed {
+    LocalRunner,
+    LiveSpectate(carve_net::SessionId),
+    ReplayTimeline(carve_sim::game::ReplayTimeline),
+}
 pub struct Game {
     link: Link,
     pub arena: Arc<Arena>,
@@ -85,6 +93,31 @@ impl Game {
         }
     }
 
+    pub fn transition(&self) -> Option<carve_net::WorldTransition> {
+        match &self.link {
+            Link::Remote(r) => r.transition(),
+            _ => None,
+        }
+    }
+    pub fn prepared(&mut self, reply: carve_net::world::Prepared) -> Result<()> {
+        if let Link::Remote(r) = &mut self.link {
+            r.prepared(reply)?;
+        }
+        Ok(())
+    }
+    #[cfg(feature = "audio")]
+    pub(crate) fn bind_audio(&mut self) {
+        if let Some(audio) = self.sound.as_mut() {
+            let session = match &self.link {
+                Link::Remote(r) => r.audio_session(),
+                Link::Local(l) => l
+                    .server
+                    .session(l.id())
+                    .map_or(0, |s| u64::from(s.session.0)),
+            };
+            audio.bind(session, self.view.world_epoch)
+        }
+    }
     pub fn server_info(&self) -> Option<&carve_net::ServerInfo> {
         match &self.link {
             Link::Local(_) => None,
@@ -126,7 +159,8 @@ impl Game {
         match &self.link {
             Link::Local(l) => l
                 .server
-                .session(l.id())
+                .focus(l.id())
+                .or_else(|| l.server.session(l.id()))
                 .map_or_else(Default::default, |s| *s.runner.widgets()),
             Link::Remote(r) => *r.widgets(),
         }
@@ -175,7 +209,13 @@ impl Game {
 
     pub(crate) fn map_state(&self) -> Option<&carve_sim::game::MapState> {
         match &self.link {
-            Link::Local(l) => Some(l.server.session(l.id())?.runner.view_io()),
+            Link::Local(l) => Some(
+                l.server
+                    .focus(l.id())
+                    .or_else(|| l.server.session(l.id()))?
+                    .runner
+                    .view_io(),
+            ),
             Link::Remote(r) => Some(&r.client.current.io),
         }
     }
@@ -275,8 +315,18 @@ impl Game {
     pub fn fraction(&self) -> f32 {
         (self.elapsed.as_secs_f32() / self.interval.as_secs_f32()).clamp(0., 1.)
     }
+    pub fn camera_feed(&self) -> CameraFeed {
+        if let Some(id) = self.view.focus {
+            CameraFeed::LiveSpectate(id)
+        } else if let Some(t) = self.view.playback {
+            CameraFeed::ReplayTimeline(t)
+        } else {
+            CameraFeed::LocalRunner
+        }
+    }
     pub fn camera(&self, aspect: f32, fov: f32) -> Camera {
-        if let Some(view) = self.view.hud.watching
+        if self.camera_feed() != CameraFeed::LocalRunner
+            && let Some(view) = self.view.hud.watching
             && let Some(bot) = self.ghosts()[usize::from(!view.world)]
         {
             let height = if view.eye == 0 {

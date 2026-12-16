@@ -44,6 +44,7 @@ pub struct Remote {
 
 #[derive(Default)]
 struct Sync {
+    transition: Option<WorldTransition>,
     lane: Channel,
     widgets: Definitions,
     menu: Option<Box<menu::Menu>>,
@@ -92,6 +93,12 @@ impl Sync {
                         }
                         None => Definitions::default(),
                     };
+                }
+                Key::Transition => {
+                    self.transition = u
+                        .value
+                        .map(|b| WorldTransition::decode(&b).context("invalid world transfer"))
+                        .transpose()?
                 }
                 Key::Course => {
                     if let Some(map) = map {
@@ -349,6 +356,31 @@ impl Remote {
         }
         bail!("timed out connecting to {address}")
     }
+    /// Local audio event namespace. Never display or serialize this handle.
+    pub fn audio_session(&self) -> u64 {
+        self.token
+    }
+    pub fn transition(&self) -> Option<WorldTransition> {
+        self.sync.transition
+    }
+    pub fn prepared(&mut self, ready: world::Prepared) -> Result<()> {
+        ensure!(
+            self.transition().is_some_and(
+                |t| t.destination == ready.destination && t.phase == world::Phase::Prepare
+            ),
+            "stale world offer"
+        );
+        self.sync
+            .lane
+            .publish(Key::Prepared, Some(ready.encode()))?;
+        Ok(())
+    }
+    pub fn navigate(&mut self, action: world::Navigate) -> Result<()> {
+        self.sync
+            .lane
+            .publish(Key::Navigate, Some(action.encode()))?;
+        Ok(())
+    }
     pub fn menu(&self) -> Option<&menu::Menu> {
         self.sync.menu.as_deref()
     }
@@ -461,6 +493,7 @@ impl Remote {
                 },
                 PacketKind::Peers => {
                     if let Some(peers) = p.peers()
+                        && peers.world_epoch == self.client.authority.world_epoch
                         && self.peers.receive(peers)
                     {
                         self.last_roster = Some(Instant::now());

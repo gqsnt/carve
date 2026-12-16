@@ -379,7 +379,13 @@ impl PeerView {
         };
         std::array::from_fn(|i| {
             let next = latest.poses[i]?;
-            let prev = self.previous.poses[i].unwrap_or(next);
+            let prev = if latest.occupants[i] == self.previous.occupants[i]
+                && latest.world_epoch == self.previous.world_epoch
+            {
+                self.previous.poses[i].unwrap_or(next)
+            } else {
+                next
+            };
             Some(prev.between(next, fraction))
         })
     }

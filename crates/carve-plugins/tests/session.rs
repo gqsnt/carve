@@ -1589,3 +1589,103 @@ fn stage_drill_rearms_without_leaking_a_ranked_time() -> Result<()> {
     assert_eq!(a.board().stage, 1);
     Ok(())
 }
+
+#[test]
+fn rival_finds_a_faster_saved_ghost_well_below_top_ten() -> Result<()> {
+    let m = map()?;
+    let mut h = host(&m)?;
+    for rank in 1..=15 {
+        let mut r = h.join(&m, &format!("Runner{rank}"), false)?;
+        for _ in 0..440 {
+            h.step(
+                &m,
+                &mut r,
+                UserCmd {
+                    forward: 252. - rank as f32 * 6.,
+                    buttons: buttons::FORWARD,
+                    ..Default::default()
+                },
+            )?;
+        }
+        let board = r.board();
+        assert_eq!(
+            h.storage()
+                .rank(board, r.id)?
+                .personal
+                .context("missing run")?
+                .0,
+            rank
+        );
+        if rank == 15 {
+            h.command(&m, &mut r, "!rival")?;
+            assert_eq!(
+                r.ghosts[1].as_ref().context("missing rival")?.record.name,
+                "Runner14"
+            );
+            h.refresh_ranks(&m, &mut r)?;
+            assert!(!r.watching());
+            h.command(&m, &mut r, "!r")?;
+            step(&mut h, &m, &mut r, 75)?;
+            assert!(r.ghosts[1].as_ref().context("rival")?.pose.position.x > 60.);
+            h.command(&m, &mut r, "!rival off")?;
+            assert!(r.ghosts.iter().all(Option::is_none));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn anchored_scrubber_holds_steps_and_jumps_across_stage_boundaries() -> Result<()> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/test-data")
+        .join(format!(
+            "scrub-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+    std::fs::create_dir_all(&path)?;
+    let mut db = Sqlite::open(path.join("trial.db"))?;
+    init(&mut db)?;
+    let id = db.map("test", 42)?;
+    db.replace_zones(
+        id,
+        &[
+            zone(0, ZoneKind::Start, 0, 0.),
+            zone(0, ZoneKind::Stage, 2, 900.),
+            zone(0, ZoneKind::Finish, 0, 1800.),
+        ],
+    )?;
+    let m = map()?;
+    let mut h = Host::new(&m, Physics::BHOP, Box::new(db), "test", 42, 0)?;
+    let mut r = h.join(&m, "Arrow", false)?;
+    step(&mut h, &m, &mut r, 850)?;
+    h.command(&m, &mut r, "!bot")?;
+    h.command(&m, &mut r, "!seek pause")?;
+    let cursor = |r: &Runner| r.playback().unwrap();
+    assert!(cursor(&r).cin);
+    for dest in [562, 18, 330, 640, 258] {
+        h.command(&m, &mut r, &format!("!seek tick {dest}"))?;
+        step(&mut h, &m, &mut r, 4)?;
+        assert_eq!(cursor(&r).tick, dest);
+        let frame = r.readout().watching.unwrap();
+        assert!(frame.speed > 22000);
+        assert_eq!(frame.buttons, buttons::FORWARD);
+        h.command(&m, &mut r, "!seek back")?;
+        assert_eq!(cursor(&r).tick, dest - 1);
+        h.command(&m, &mut r, "!seek step")?;
+        assert_eq!(r.readout().watching.unwrap(), frame);
+    }
+    h.command(&m, &mut r, "!seek stage 2")?;
+    assert_eq!(r.readout().stage, 2);
+    assert!(h.command(&m, &mut r, "!seek stage 3").is_err());
+    h.command(&m, &mut r, "!seek stage 1")?;
+    for (rate, per_four) in [("0.25", 1), ("0.5", 2), ("1", 4), ("2", 8)] {
+        let t = cursor(&r).tick;
+        h.command(&m, &mut r, &format!("!seek speed {rate}"))?;
+        step(&mut h, &m, &mut r, 4)?;
+        assert_eq!(cursor(&r).tick, t + per_four);
+    }
+    drop(h);
+    std::fs::remove_dir_all(path)?;
+    Ok(())
+}

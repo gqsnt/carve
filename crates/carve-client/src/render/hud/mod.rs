@@ -33,6 +33,7 @@ pub struct Hud {
     labels: [String; 6],
     data: Vec<Quad>,
     pub logical: [f32; 2],
+    pub boxes: crate::interface::studio::Regions,
     aspect: Option<f32>,
     multiplier: f32,
 }
@@ -180,6 +181,7 @@ impl Hud {
             labels,
             data: Vec::with_capacity(512),
             logical: [0.; 2],
+            boxes: Default::default(),
             aspect,
             multiplier,
         };
@@ -222,7 +224,8 @@ impl Hud {
             a: &self.atlas,
             size: self.logical,
         };
-        canvas.layout(game, ui, &self.labels);
+        self.boxes = Default::default();
+        canvas.layout(game, ui, &self.labels, &mut self.boxes);
         if !self.data.is_empty() {
             gpu.queue
                 .write_buffer(&self.buffer, 0, cast_slice(&self.data));
@@ -315,4 +318,4 @@ impl Canvas<'_> {
     }
 }
 
-pub use layout::menu_item;
+pub use layout::{Scrub, menu_item, plugin_item};

@@ -7,10 +7,12 @@ pub use config::{Rotation, ServerConfig};
 mod dedicated;
 mod local;
 mod menus;
+mod watch;
 pub use arena::{Arena, Rules, map_name};
 pub use catalog::{Catalog, MapFile, catalog};
 pub use dedicated::{Dedicated, Traffic};
 pub use local::{Local, LocalFrame};
+pub use watch::SpectateTarget;
 
 use anyhow::{Context, Result, ensure};
 use carve_db::{Sqlite, Storage};
@@ -31,6 +33,9 @@ pub struct TickStats {
 pub type TickBatch = [Option<TickInput>; PLAYERS];
 
 pub struct Session {
+    pub session: carve_net::SessionId,
+    focus: Option<SpectateTarget>,
+    feed: std::cell::OnceCell<Option<carve_net::LiveFeed>>,
     pub runner: Runner,
     pub last: Step,
     local_editor: bool,
@@ -52,7 +57,10 @@ impl Session {
     }
 }
 
-pub struct Server {
+/// Standalone and Hub worlds own independent map, rule, slot, plugin
+/// and clock state. No runner physics or entity state is global.
+pub struct MapWorld {
+    pub world_epoch: u32,
     pub arena: Arc<Arena>,
     pub host: Host,
     pub downloads: Vec<carve_net::Download>,
@@ -65,7 +73,8 @@ pub struct Server {
     capacity: usize,
 }
 
-impl Server {
+pub type Server = MapWorld;
+impl MapWorld {
     pub fn new(arena: Arc<Arena>, physics: Physics, db: Box<dyn Storage>) -> Result<Self> {
         let setup = Setup::for_map(&arena.name);
         Self::configured(arena, physics, db, setup)
@@ -90,6 +99,7 @@ impl Server {
         )?;
         host.start_writer()?;
         Ok(Self {
+            world_epoch: 1,
             arena,
             host,
             downloads: vec![],
@@ -220,6 +230,9 @@ impl Server {
         self.generations[id] = self.generations[id].wrapping_add(1);
         self.slots[id] = Some(Box::new(Session {
             runner,
+            session: watch::next_session(),
+            focus: None,
+            feed: Default::default(),
             epoch: self.generations[id],
             last: Step::default(),
             local_editor: editor,
@@ -267,7 +280,8 @@ impl Server {
                     .map_err(|_| anyhow::anyhow!("invalid player name"))?;
             self.broadcast(format_args!("{name}  ›  {words}"));
         } else {
-            if self.admin_command(id, line.unwrap_or(text))?
+            if self.watch_command(id, line.unwrap_or(text))?
+                || self.admin_command(id, line.unwrap_or(text))?
                 || self.menu_command(id, line.unwrap_or(text))?
             {
                 return Ok(());
@@ -399,6 +413,7 @@ impl Server {
             }
             self.announce();
         }
+        self.finish_watches();
         if let Err(e) = self.host.dispatch_records() {
             eprintln!("Record dispatch error  {e:#}");
             stats.errors += 1;
@@ -424,8 +439,11 @@ impl Server {
             id: r.notice.serial,
             text: r.notice.text,
         });
-        Some(View {
+        let mut view = View {
             tick: s.last_tick,
+            focus: None,
+            playback: r.playback(),
+            world_epoch: self.world_epoch,
             timer_tone: r.timer_tone.and_then(|(clock, tone)| {
                 let age = r.clock().wrapping_sub(clock);
                 (age < 256).then_some((s.last_tick.wrapping_sub(age as u32), tone))
@@ -439,11 +457,21 @@ impl Server {
             widgets: r.widget_values(),
             ghosts,
             notice,
-        })
+        };
+        if s.target().is_some() {
+            self.live_view(id, &mut view);
+        }
+        Some(view)
     }
     pub fn peers(&self) -> Peers {
         Peers {
             tick: self.clock,
+            world_epoch: self.world_epoch,
+            occupants: std::array::from_fn(|i| {
+                self.session(i)
+                    .filter(|s| !s.runner.watching())
+                    .map_or_else(Default::default, |s| s.session)
+            }),
             poses: std::array::from_fn(|i| {
                 let s = self.session(i)?;
                 (!s.runner.watching()).then(|| Avatar::player(&s.runner.player, s.epoch))
