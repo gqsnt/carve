@@ -37,6 +37,8 @@ const VERSION: u16 = 1;
 const N: usize = 5;
 const BASE: usize = 48 + N * 20;
 const MAX_DECODED: usize = 192 * 1024 * 1024;
+/// Shared UTF-8 byte limit in the two cookers, both readers and CRV15.
+pub const MAX_RIGHTS: usize = 192;
 pub const MAX_FILE: usize = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,7 +73,7 @@ fn policy(provenance: &Provenance, props: usize) -> Result<&str> {
             );
             ensure!(
                 !rights.trim().is_empty()
-                    && rights.len() <= 512
+                    && rights.len() <= MAX_RIGHTS
                     && !rights.chars().any(char::is_control),
                 "supply map redistribution provenance"
             );
@@ -408,6 +410,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Level, Manifest)> {
         let first_prop = m.u32()?;
         let scope = m.u16()?;
         let n = usize::from(m.u16()?);
+        ensure!(n <= MAX_RIGHTS, "provenance exceeds byte limit");
         let rights = std::str::from_utf8(m.bytes(n)?)?;
         let provenance = match scope {
             0 if rights.is_empty() => Provenance::LocalCache,
@@ -769,6 +772,11 @@ mod tests {
             s[index].data[at..at + 4].copy_from_slice(&word.to_le_bytes());
             assert!(decode(&pack(&s)?).is_err(), "accepted {index} {at} {word}");
         }
+        let limit = Provenance::Distributable("é".repeat(MAX_RIGHTS / 2));
+        let at_limit = cook(&l, Source::default(), limit.clone())?;
+        assert_eq!(decode(&at_limit)?.1.provenance, limit);
+        let too_long = Provenance::Distributable("é".repeat(MAX_RIGHTS / 2) + "x");
+        assert!(cook(&l, Source::default(), too_long).is_err());
         let rights = Provenance::Distributable("original test geometry".into());
         let granted = cook(&l, Source::default(), rights.clone())?;
         assert_eq!(decode(&granted)?.1.provenance, rights);

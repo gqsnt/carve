@@ -37,7 +37,9 @@ impl Provenance {
     fn check(&self) -> Result<()> {
         if let Some(s) = self.rights() {
             ensure!(
-                !s.trim().is_empty() && s.len() <= 192 && !s.chars().any(char::is_control),
+                !s.trim().is_empty()
+                    && s.len() <= carve_bsp::collision::cooked::MAX_RIGHTS
+                    && !s.chars().any(char::is_control),
                 "a rights statement is required"
             );
         }

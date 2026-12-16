@@ -184,6 +184,33 @@ mod tests {
     };
 
     #[test]
+    fn wrapped_yaw_reuses_the_visibility_plan() -> Result<()> {
+        let mut header = vec![0; 1036];
+        header[..4].copy_from_slice(b"VBSP");
+        header[4..8].copy_from_slice(&20i32.to_le_bytes());
+        let mut bsp = Bsp::new(std::io::Cursor::new(header))?;
+        let mut plan = Plan::new(bsp.visibility(0, 0)?);
+        let mut camera = Camera {
+            eye: Vec3::ZERO,
+            pitch: 0.,
+            yaw: 179.,
+            aspect: 1.75,
+            fov: 90.,
+        };
+        assert!(plan.update(camera));
+        let mut rebuilds = 0;
+        for yaw in [-179., 179., 181., -181.] {
+            camera.yaw = yaw;
+            rebuilds += u32::from(plan.update(camera));
+        }
+        assert_eq!(rebuilds, 0);
+        camera.yaw = -175.;
+        assert!(plan.update(camera));
+        println!("yaw crossings=4 rebuilds={rebuilds} large_turn=1");
+        Ok(())
+    }
+
+    #[test]
     fn switch_changes_and_rewinds_invalidate_a_stationary_view() -> Result<()> {
         let mut header = vec![0; 1036];
         header[..4].copy_from_slice(b"VBSP");

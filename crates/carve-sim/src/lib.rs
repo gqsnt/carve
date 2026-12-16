@@ -8,7 +8,7 @@ mod torture;
 
 pub use carve_bsp::{
     Bounds, Vec3,
-    collision::{ContentIdentity, PLAYER_SOLID},
+    collision::{ContentIdentity, PLAYER_SOLID, cooked::MAX_RIGHTS},
 };
 pub use movement::{
     Impact, MoveResult, SlideRule, TraceWorld, check_environment, clip_velocity, move_player,

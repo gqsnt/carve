@@ -52,7 +52,7 @@ impl Camera {
         self.aspect == other.aspect
             && self.fov == other.fov
             && self.eye.distance_squared(other.eye) < 48. * 48.
-            && (self.yaw - other.yaw).abs() < 4.
+            && ((self.yaw - other.yaw + 180.).rem_euclid(360.) - 180.).abs() < 4.
             && (self.pitch - other.pitch).abs() < 4.
     }
 }

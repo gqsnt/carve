@@ -4,7 +4,7 @@ use super::*;
 use crate::codec::{Buffer, Reader};
 use anyhow::{Context, Result, ensure};
 use carve_sim::{
-    ContentIdentity, Hash, RulesManifest, Style,
+    ContentIdentity, Hash, MAX_RIGHTS, RulesManifest, Style,
     game::{CourseRules, Map},
 };
 use std::sync::Arc;
@@ -48,7 +48,7 @@ impl Download {
         );
         ensure!(
             !self.rights.trim().is_empty()
-                && self.rights.len() <= 192
+                && self.rights.len() <= MAX_RIGHTS
                 && !self.rights.chars().any(char::is_control),
             "distributable provenance required"
         );
@@ -132,7 +132,7 @@ impl Manifest {
             let sha256 = r.take(32)?.try_into().ok()?;
             let len = r.u16()?;
             let url = std::str::from_utf8(r.take(len as usize)?).ok()?.to_string();
-            let rights = r.string::<192>()?.to_string();
+            let rights = r.string::<MAX_RIGHTS>()?.to_string();
             let f = Download {
                 format,
                 bytes,
