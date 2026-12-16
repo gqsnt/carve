@@ -107,6 +107,8 @@ impl Store {
             for (attempt, media) in batch.iter().zip(staged) {
                 outcomes.push(records::insert(&mut tx, media, attempt)?);
             }
+            #[cfg(feature = "test-support")]
+            let prepared = start.elapsed().as_nanos() as u64;
             if let Err(e) = tx.commit() {
                 *uncertain = Some(Attempt { xid, outcomes });
                 return Err(e.into());
@@ -118,7 +120,7 @@ impl Store {
                     .locks
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push((wait, upper));
+                    .push((wait, prepared, upper));
                 if probe.lose_next_ack.swap(false, Ordering::AcqRel) {
                     *uncertain = Some(Attempt { xid, outcomes });
                     bail!("injected loss of COMMIT acknowledgement")

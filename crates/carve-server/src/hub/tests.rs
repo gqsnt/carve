@@ -1,3 +1,5 @@
+#[cfg(feature = "postgres")]
+mod durability;
 mod floor_hub;
 use super::*;
 use carve_bsp::{
@@ -15,6 +17,9 @@ struct Fixture(PathBuf);
 const MAPS: [&str; 4] = ["bhop_alpha", "bhop_beta", "surf_delta", "bhop_epsilon"];
 impl Fixture {
     fn new() -> Result<Self> {
+        Self::with_maps(&MAPS)
+    }
+    fn with_maps(maps: &[&str]) -> Result<Self> {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../scratch")
             .join(format!(
@@ -24,7 +29,7 @@ impl Fixture {
             ));
         fs::create_dir_all(&dir)?;
         let mut db = Sqlite::open(dir.join("hub.sqlite"))?;
-        for (i, name) in MAPS.iter().enumerate() {
+        for (i, name) in maps.iter().enumerate() {
             let directory = i as u32 + 42;
             let mut b = CollisionBuilder::default();
             let bounds = Bounds::new(Vec3::splat(-30000.), Vec3::new(30000., 30000., 0.));

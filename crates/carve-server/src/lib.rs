@@ -31,6 +31,10 @@ pub struct TickStats {
     pub teleports: u32,
     pub overflows: u32,
     pub errors: u32,
+    #[cfg(test)]
+    storage_ns: u64,
+    #[cfg(test)]
+    publication_errors: u32,
 }
 
 pub const DEFAULT_CAPACITY: usize = 32;
@@ -420,8 +424,13 @@ impl MapWorld {
 
     pub fn tick(&mut self, batch: &[Option<TickInput>]) -> TickStats {
         self.clock = self.clock.wrapping_add(1);
+        #[cfg(test)]
+        let start = std::time::Instant::now();
         let mut errors = std::mem::take(&mut self.deferred_errors);
-        if let Err(e) = self.poll_storage() {
+        let publication = self.poll_storage();
+        #[cfg(test)]
+        let publication_errors = u32::from(publication.is_err());
+        if let Err(e) = publication {
             errors += 1;
             eprintln!("Storage update failed  {e:#}");
             self.broadcast(format_args!("Storage update failed. Check the server log."));
@@ -431,6 +440,11 @@ impl MapWorld {
             errors: errors + self.receipts(false),
             ..TickStats::default()
         };
+        #[cfg(test)]
+        {
+            stats.publication_errors = publication_errors;
+            stats.storage_ns = start.elapsed().as_nanos() as u64;
+        }
         self.event_tick();
         for (i, &packet) in batch.iter().enumerate() {
             let Some(input) = packet else {
@@ -496,9 +510,15 @@ impl MapWorld {
             self.event_observe(i);
         }
         self.finish_watches();
+        #[cfg(test)]
+        let start = std::time::Instant::now();
         if let Err(e) = self.host.dispatch_records() {
             eprintln!("Record dispatch error  {e:#}");
             stats.errors += 1;
+        }
+        #[cfg(test)]
+        {
+            stats.storage_ns += start.elapsed().as_nanos() as u64;
         }
         stats
     }

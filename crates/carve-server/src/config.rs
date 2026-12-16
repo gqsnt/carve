@@ -234,6 +234,8 @@ impl ServerConfig {
         Ok(Rotation {
             config: self,
             storage: None,
+            #[cfg(all(feature = "postgres", test))]
+            probe: None,
             library,
             features,
             first,
@@ -247,6 +249,8 @@ pub struct Rotation {
     pub config: ServerConfig,
     pub first: String,
     pub(crate) storage: Option<carve_db::StorageService>,
+    #[cfg(all(feature = "postgres", test))]
+    pub(crate) probe: Option<Arc<carve_db::blob::Probe>>,
     library: Catalog,
     features: Features,
     props: Option<PathBuf>,
@@ -261,11 +265,14 @@ impl Rotation {
             (Some(key), Some(dir)) => {
                 let dsn = std::env::var(key)
                     .with_context(|| format!("missing PostgreSQL environment variable {key}"))?;
-                carve_db::StorageService::postgres(
-                    &dsn,
-                    carve_db::FileBlobStore::new(dir),
-                    &self.cycle,
-                )?
+                let blobs = carve_db::FileBlobStore::new(dir);
+                #[cfg(test)]
+                let blobs = {
+                    let mut store = blobs;
+                    store.probe = self.probe.clone();
+                    store
+                };
+                carve_db::StorageService::postgres(&dsn, blobs, &self.cycle)?
             }
             (None, None) => carve_db::StorageService::sqlite(&c.database, &self.cycle)?,
             _ => anyhow::bail!(

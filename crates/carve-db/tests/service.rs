@@ -102,6 +102,9 @@ fn committed_receipt_and_policy_epoch_are_exactly_once() -> Result<()> {
     let player = AccountId(17);
     db.account(player, "suite", "runner")?;
     let mut sql = Client::connect(&dsn, NoTls)?;
+    let initial: i64 = sql
+        .query_one("SELECT count(*) FROM carve.runs", &[])?
+        .try_get(0)?;
     let writer = db.writer().ok_or_else(|| anyhow::anyhow!("no port"))?;
     let v = Submission {
         run: Run {
@@ -139,9 +142,14 @@ fn committed_receipt_and_policy_epoch_are_exactly_once() -> Result<()> {
     assert_eq!(writer.charged(), 0);
     assert_eq!(probe.ambiguous_recovered.load(Ordering::Acquire), 1);
     assert_eq!(
-        sql.query_one("SELECT count(*) FROM carve.runs", &[])?
+        sql.query_one("SELECT count(*) FROM carve.runs WHERE map=$1", &[&map.0])?
             .try_get::<_, i64>(0)?,
         1
+    );
+    assert_eq!(
+        sql.query_one("SELECT count(*) FROM carve.runs", &[])?
+            .try_get::<_, i64>(0)?,
+        initial + 1
     );
     sql.batch_execute("LISTEN carve_changed")?;
     let cursor = |c: &mut Client| -> Result<i64> {

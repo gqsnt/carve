@@ -274,3 +274,48 @@ def wire(r):
                      drain_recovered=256)
     r.measured("getsockopt", "scheduled", "packets", "recovery")
     r.witness.update(completeness=True, perturbation=True)
+
+
+def authority(r):
+    """Fault injection and twelve independently exercised lifecycle transitions."""
+    service = r.compile("db", "test", "service", "postgres,test-support")
+    db = r.compile("db", "lib")
+    server = r.compile("server", "lib")
+    plugins = r.compile("plugins", "lib")
+    r.begin()
+    test(r, db, "newly_eligible_after_staging_retries_without_losing_media")
+    test(r, db, "one_transaction_orders_a_tie_and_rolls_back_every_record_on_failure")
+    need("transient failure=1 retries=1 subscriptions=10 no further commit" in
+         test(r, service, "sqlite_retry_after_failed_publication_without_another_write"), "SQLite cursor")
+    need("PG lost commit ACK recovered=1 rows=1 epoch_delta=1 NOTIFY=1" in
+         test(r, service, "committed_receipt_and_policy_epoch_are_exactly_once", ignored=True), "PG commit ACK")
+    for test_name in ("slow_storage_cannot_block_a_tick", "saturated_worker_retries_owned_jobs_in_order",
+                      "capacity_includes_delivered_but_unread_results_and_shutdown_drains"):
+        test(r, plugins, test_name)
+    cases = (
+        "rotate_back_to_occupied_overtime_promotes_existing_world_and_only_one_electorate",
+        "two_rallies_drop_to_fourteen_finish_without_eviction",
+        "disconnect_mid_transfer_and_failed_prepare_leave_source_intact",
+        "cancelled_enter_rolls_back_on_original_route",
+        "afk_eviction_and_panic_quarantine_do_not_stop_another_world",
+        "crash_rebind_and_persisted_key_rolling_restart",
+        "world_identity_includes_bonus_edits_even_when_main_is_unchanged",
+        "committed_ban_mid_transfer_refuses_target_before_slot",
+        "resource_ceiling_defers_load_and_invalid_map_rolls_back",
+        "persisted_rotation_and_preload_commit_are_live",
+        "signed_transfer_cross_world_spectate_and_party_follow",
+        "overtime_survives_zone_edit_afk_and_auto_transfer_and_verifies_original_proof",
+    )
+    reports = [test(r, server, name) for name in cases]
+    finish = re.search(r"Overtime verified (\d+) ns under original layout, ([1-9]\d*) anchored checks", reports[-1])
+    need(finish and int(finish[1]) > 0, "protected proof")
+    busy = test(r, server, "blocked_outbox_retries_ack_and_recovers_crash_after_promotion")
+    for crash in ("false", "true"):
+        need(f"outbox crash={crash} sibling_ticks>=20 activation=1 ack=1" in busy, "busy control queue")
+    need("ticks=10000 finishes=50 courses_compiled=0 deletion=1" in
+         test(r, server, "unchanged_saved_zones_skip_compile_and_deletion_compiles_once"), "digest")
+    r.metrics.update(pg_ack_loss_recovered=1, sql_retry=1, transitions=cases, outbox_restarts=1,
+                     ticks=10000, finishes=50, unchanged=0, deletion=1,
+                     protected_ns=int(finish[1]), checkpoints=int(finish[2]))
+    r.measured("retry", "ACK", "transitions", "publication", "zones", "pressure")
+    r.witness.update(completeness=True, perturbation=True)

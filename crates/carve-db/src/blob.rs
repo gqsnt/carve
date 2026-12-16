@@ -150,8 +150,9 @@ pub struct Probe {
     pub lose_next_ack: std::sync::atomic::AtomicBool,
     pub ambiguous_recovered: AtomicU64,
     pub retries: AtomicU64,
-    /// Wait (including query RTT), and hold upper bound (including wait).
-    pub locks: std::sync::Mutex<Vec<(u64, u64)>>,
+    /// Elapsed ns at lock response, last DML and durable COMMIT response.
+    /// The last reading bounds the hold from above, including the wait.
+    pub locks: std::sync::Mutex<Vec<(u64, u64, u64)>>,
 }
 #[derive(Clone)]
 pub struct FileBlobStore {
