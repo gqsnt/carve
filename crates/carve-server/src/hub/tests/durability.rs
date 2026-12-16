@@ -143,6 +143,12 @@ impl Database {
                     .replace("SERIES", "generate_series(1,100000) as n(i)")
                     .replace("ZERO32", "decode(repeat('00',32),'hex')"),
             )?;
+            // Fence the million historical inserts. Otherwise the first
+            // arm alone inherits the bulk loader's pending checkpoint.
+            // Keep the fence in the overall T1 duration and the raw trace.
+            let fence = Instant::now();
+            db.query("CHECKPOINT")?;
+            println!("seed_fence backend=pg ns={}", ns(fence));
         } else {
             let db = rusqlite::Connection::open(db.file())?;
             assert_eq!(

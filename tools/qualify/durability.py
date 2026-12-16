@@ -54,6 +54,9 @@ def measure(r):
                                  outage_s=60, burst=3000, actors=500, blob_delay_ms=50)
     r.begin()
     text = collect(r, binary)
+    fence = fields(next(t for t in text.splitlines() if t.startswith("seed_fence backend=pg ")))
+    need(fence["ns"] > 0, "missing historical data checkpoint")
+    r.metrics["seed_checkpoint_ns"] = fence["ns"]
     limits = {}
     observed = {}
     for backend in ("sqlite", "pg"):
