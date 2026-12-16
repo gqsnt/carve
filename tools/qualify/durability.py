@@ -6,7 +6,7 @@ import subprocess as sp
 import tempfile
 
 from evidence import SCRATCH, need
-from resources import network, postgres, proc
+from resources import network, pg, postgres, proc
 
 
 def collect(r, binary):
@@ -48,12 +48,22 @@ def fields(line):
     return {k: (int(v) if v.isdigit() else v) for k, v in re.findall(r"(\w+)=(\w+)", line)}
 
 
+def database_settings():
+    settings = ("server_version", "shared_buffers", "max_wal_size", "wal_buffers", "wal_compression",
+                "wal_sync_method", "fsync", "synchronous_commit", "full_page_writes")
+    values = pg("".join(f"SHOW {key};" for key in settings)).splitlines()
+    need(len(values) == len(settings) and values[-3:] == ["on"] * 3, "missing durable PostgreSQL settings")
+    return dict(zip(settings, values))
+
+
 def measure(r):
     binary = r.compile("server", "lib", features="postgres")
     r.trace["parameters"].update(players=100000, runs=1000000, maps=10, hubs=2, rate=100,
-                                 outage_s=60, burst=3000, actors=500, blob_delay_ms=50)
+                                 outage_s=60, burst=3000, actors=500, blob_delay_ms=50,
+                                 postgres=database_settings())
     r.begin()
     text = collect(r, binary)
+    need(r.trace["parameters"]["postgres"] == database_settings(), "settings changed across recovery")
     fence = fields(next(t for t in text.splitlines() if t.startswith("seed_fence backend=pg ")))
     need(fence["ns"] > 0, "missing historical data checkpoint")
     r.metrics["seed_checkpoint_ns"] = fence["ns"]

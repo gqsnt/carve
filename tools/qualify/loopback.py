@@ -77,6 +77,9 @@ def load_once(r, binary, lab, players, workers=4):
     need(host.returncode == 0, "server failure " + detail["server_stderr"][-700:])
     need(out.strip(), "no client data " + err[-500:])
     client_data = json.loads(out.strip().splitlines()[-1])
+    need(client_data["tick_ns"] == 10_000_000 and client_data["applied"] == 462 and
+         client_data["players"] == players and client_data["workers"] == workers,
+         "unexpected replay rate, length, roster or generator")
     summary = re.search("^END (.+)", rest, re.M)
     need(summary, "no server readback")
     stats = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", summary[1])}
@@ -121,6 +124,8 @@ def measure(r):
     lab = r.compile("lab")
     unit = r.compile("server", "lib")
     r.begin()
+    r.trace["parameters"].update(players=[150, 500], workers=[4, 6], rate=100, pairs=4,
+                                 recorded=462, tail=32, resume_stride=32, profile="css_bhop_v1")
     from exact import test
     need("INVALID" in test(r, unit, "readback_rejects_small_kernel_buffer"), "no buffer perturbation")
     need("overrun=4 late_resets=4" in test(r, unit, "socket_limits_and_fair_scheduled_release", ignored=True),

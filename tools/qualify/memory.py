@@ -68,6 +68,11 @@ def observe(r, binary, mode):
 def measure(r):
     paced = r.case == "churn"
     binary = r.compile("server", "example", "plateau", "postgres" if paced else None)
+    r.trace["parameters"].update(players=32, rate=128, intervals=16,
+                                 interval_s=30 if paced else 1800,
+                                 warmup_s=180 if paced else 1800,
+                                 rejoins_per_s=8 if paced else 0,
+                                 backend="postgres" if paced else "sqlite")
     r.begin()
     all_samples = observe(r, binary, r.case)
     # First warm cycle spans one full queue at the measured flag rate.
