@@ -103,6 +103,42 @@ fn grid(w:vec3f,n:vec3f,grad:vec3f)->f32{
     return max(edges.x,max(edges.y,edges.z));
 }
 
+// Original procedural surfaces. Project the pattern in world units so
+// adjacent brushes and sloped faces do not change scale at a UV seam.
+fn architecture(base_color:vec3f, semantic:u32, p:vec3f, n:vec3f, d:vec3f, g:vec3f)->vec3f{
+    let tile=grid(p/128.,n,g*0.75);
+    let fresnel=pow(1.-clamp(abs(dot(n,d)),0.,1.),3.);
+    let close=1.-smoothstep(0.012,0.07,max(g.x,max(g.y,g.z)));
+    let course=select(p.x,p.y,abs(n.x)>abs(n.y));
+    let up=select(p.z,select(p.y,p.x,abs(n.x)>abs(n.y)),abs(n.z)>0.88);
+    let grain=sin(up*1.7+1.4*sin(0.13*course+up*0.02))*close;
+    let trim=semantic==1u;
+    let slope=n.z>0.06 && n.z<0.7;
+    var c=base_color;
+    if semantic==4u {
+        let boards=grid(p/vec3f(128.,24.,16.),n,g*vec3f(0.75,4.,6.));
+        c*=vec3f(1.13,0.90,0.71)*(0.98+grain*0.071-0.18*boards);
+    }else if semantic==3u {
+        c=c*vec3f(0.83,0.96,1.08)*(0.93-0.18*tile+0.03*grain)+vec3f(0.07,0.10,0.13)*fresnel;
+    }else if semantic==5u{
+        c+=vec3f(0.09,0.13,0.17)*fresnel;
+    }else if semantic==8u {
+        let marking=smoothstep(0.36,0.45,abs(fract((course+abs(up)*0.4)/36.)-0.5));
+        c=mix(c,vec3f(0.96,0.51,0.13),0.38+0.56*close*marking);
+    }else if semantic==9u {
+        c=mix(c,vec3f(0.20,0.42,0.54),0.4);
+    }else if trim{
+        c=c*vec3f(1.02,1.07,1.11)+vec3f(0.055,0.097,0.11);
+    }else if slope || semantic==0u {
+        let edge=grid(p/384.,n,g*0.25);
+        c=c*vec3f(0.71,1.04,1.14)*(1.-0.16*tile)+vec3f(0.014,0.055,0.075)+vec3f(0.09,0.25,0.31)*edge;
+    }else if semantic==2u {
+        let fine=sin(course*0.21+sin(up*0.37))*grain;
+        c*=1.-0.13*tile+fine*0.018;
+    }
+    return c;
+}
+
 fn finish(rgb:vec3f)->vec3f{
     // Compress highlights past diffuse white without lifting dark channels.
     let x=max(rgb,vec3f(0.));
@@ -152,8 +188,8 @@ fn color(i:Varying, texel:vec4f,dx:vec4f,dy:vec4f,grad:vec3f)->vec4f {
     var c=image.rgb*i.tint.rgb*ambient;
     var alpha=i.tint.a*select(1.,image.a,(flags&512u)!=0u);
     if !textured {
-        let line=grid(i.world/96.,n,grad);
-        c *= (0.87+0.17*hemi)*(1.-0.19*line);
+        c=architecture(i.tint.rgb,(flags>>12u)&15u,i.world,n,v/max(eye_distance,0.01),grad)
+            *ambient*(0.87+0.17*hemi);
     }
     if (flags&64u)!=0u {
         let d=v/max(eye_distance,0.01);

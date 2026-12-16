@@ -92,10 +92,41 @@ pub fn run(o: &Options) -> Result<()> {
     });
     play.draw(&gpu, &target.color, &target.depth, settings.as_mut())?;
     gpu.drain()?;
+    let first = start.elapsed();
+    let mut textured = play.world.textured().then_some(first);
     println!(
-        "first complete frame {:.3} ms",
-        start.elapsed().as_secs_f64() * 1000.
+        "first controllable frame {:.3} ms  resident layers {}",
+        first.as_secs_f64() * 1000.,
+        play.world.resident()
     );
+    let mut frames = 0;
+    let mut worst = Duration::ZERO;
+    while play.world.pending() {
+        let t = Instant::now();
+        play.draw(&gpu, &target.color, &target.depth, settings.as_mut())?;
+        gpu.drain()?;
+        worst = worst.max(t.elapsed());
+        frames += 1;
+        if textured.is_none() && play.world.textured() {
+            textured.get_or_insert_with(|| start.elapsed());
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(180),
+            "stream did not settle"
+        );
+    }
+    println!(
+        "first textured frame {} ms  first complete frame {:.3} ms  streaming frames {frames}  worst {:.3} ms  resident layers {}  surface errors {}",
+        textured.map_or_else(
+            || "none".into(),
+            |t| format!("{:.3}", t.as_secs_f64() * 1000.)
+        ),
+        start.elapsed().as_secs_f64() * 1000.,
+        worst.as_secs_f64() * 1000.,
+        play.world.resident(),
+        play.world.assets.errors
+    );
+    memory("resident");
     if o.benchmark != 0 {
         // A two-submission window includes CPU preparation, GPU work and
         // final drain. No mapping or PNG encoding in the timed interval.
@@ -153,7 +184,22 @@ pub fn run(o: &Options) -> Result<()> {
     }
     save(o, &target, &gpu)?;
     play.report(&gpu);
+    memory("exit");
     gpu.check()
+}
+
+fn memory(label: &str) {
+    #[cfg(target_os = "linux")]
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status
+            .lines()
+            .filter(|s| s.starts_with("VmHWM:") || s.starts_with("VmRSS:"))
+        {
+            println!("{label} {line}");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = label;
 }
 
 fn advance(play: &mut Play, wall: &mut Option<Instant>, dt: Duration) -> Result<()> {

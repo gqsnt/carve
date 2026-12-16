@@ -16,17 +16,17 @@ const MAX_PROPS: usize = 16384;
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 pub struct Placement {
-    x: [f32; 4],
-    y: [f32; 4],
-    z: [f32; 4],
+    pub(super) x: [f32; 4],
+    pub(super) y: [f32; 4],
+    pub(super) z: [f32; 4],
     pub(super) info: [u32; 4],
 }
 
 impl Placement {
-    pub(crate) fn translated(start: u32, shift: Vec3) -> Self {
+    pub fn translated(start: u32, shift: Vec3) -> Self {
         Self::transformed(start, carve_bsp::Mat3::IDENTITY, shift)
     }
-    pub(crate) fn transformed(start: u32, r: carve_bsp::Mat3, shift: Vec3) -> Self {
+    pub fn transformed(start: u32, r: carve_bsp::Mat3, shift: Vec3) -> Self {
         Self {
             x: r.row(0).extend(shift.x).to_array(),
             y: r.row(1).extend(shift.y).to_array(),

@@ -2,9 +2,11 @@
 //! needs a pakfile, a material definition, or a mounted installation.
 mod atlas;
 mod camera;
+pub mod cooked;
 mod materials;
 mod plan;
 mod props;
+mod proxy;
 pub use props::Placement;
 
 use anyhow::{Context, Result, ensure};
@@ -19,7 +21,10 @@ use std::io::{Read, Seek};
 
 pub use atlas::Atlas;
 pub use camera::Camera;
-pub use materials::{BLEND_SHEETS, Batch, Library, Paint, Pass, Sheets, Stats};
+pub use materials::{
+    BLEND_SHEETS, Batch, Dimensions, Layer, Library, MaterialRef, Paint, Pass, Semantic, Sheets,
+    Stats,
+};
 pub use plan::{Draw, Plan};
 
 const SKY_BOX: u32 = 1 << 16;
@@ -116,6 +121,7 @@ impl Sky {
 
 #[derive(Default)]
 pub struct Counts {
+    pub proxies: usize,
     pub faces: usize,
     pub displacements: usize,
     pub sky_faces: usize,
@@ -131,7 +137,7 @@ pub struct Counts {
 
 /// Dynamic brush placements occupy a prefix of the prop transform table.
 /// Their vertices are already in world space at the initial position.
-pub(crate) struct MovingBrush {
+pub struct MovingBrush {
     pub entity: u32,
     pub base: u32,
     pub scale: f32,
@@ -143,7 +149,7 @@ pub(crate) struct MovingBrush {
 pub struct Scene {
     pub vertices: Vec<Vertex>,
     pub placements: Vec<Placement>,
-    pub(crate) moving: Vec<MovingBrush>,
+    pub moving: Vec<MovingBrush>,
     pub plan: Plan,
     pub atlas: Atlas,
     pub library: Library,
@@ -179,6 +185,37 @@ fn normal_bytes(n: Vec3, alpha: f32) -> [i8; 4] {
 }
 
 impl Scene {
+    /// Nearest surface per material. Account for instanced geometry and
+    /// secondary texture banks before discarding the CPU vertices.
+    pub fn spawn_distances(&mut self, eye: Vec3) -> Vec<f32> {
+        let mut scores = vec![f32::INFINITY; self.library.entries.len()];
+        self.plan.visible.resize(scores.len(), false);
+        self.plan.painted.clear();
+        for p in &self.plan.pieces {
+            let Some(&v) = self.plan.source.get(p.indices.start as usize) else {
+                continue;
+            };
+            let base = p
+                .instance
+                .checked_sub(props::PROP_START)
+                .and_then(|i| self.placements.get((i >> 16) as usize))
+                .map_or(0, |x| x.info[0]);
+            let Some(vertex) = self.vertices.get(base.saturating_add(v) as usize) else {
+                continue;
+            };
+            if let Some(score) = scores.get_mut((vertex.id & 65535) as usize) {
+                self.plan.painted.push(vertex.id as u16);
+                let distance = (p.center.distance(eye) - p.radius).max(0.);
+                *score = score.min(if vertex.id & SKY_BOX != 0 {
+                    512.
+                } else {
+                    distance
+                });
+            }
+        }
+        scores
+    }
+
     pub fn load(
         bsp: &mut Bsp<impl Read + Seek>,
         mut assets: Option<&mut Assets>,

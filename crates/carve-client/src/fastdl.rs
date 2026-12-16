@@ -1,6 +1,6 @@
 //! Download staging belongs to the cancellable loading worker. A remote
 //! name is never a cache path. Cached artifacts are immutable by digest.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use carve_net::{Download, Format, Manifest, ServerInfo};
 use sha2::{Digest, Sha256};
 use std::{
@@ -147,6 +147,21 @@ fn check(path: &Path, info: ServerInfo, manifest: &Manifest, file: &Download) ->
                 "downloaded BSP has different directory"
             );
         }
+        Format::CvmapVis => {
+            let (_, m) = carve_vis::scene::cooked::open(path)?;
+            let id = m.identity;
+            ensure!(
+                id.provenance.distributable(&file.rights),
+                "FastDL visual requires matching distributable provenance"
+            );
+            ensure!(
+                id.content == manifest.content
+                    && id.source.directory == info.identity.directory
+                    && id.source.gameplay == info.identity.gameplay
+                    && id.source.supplement == info.identity.supplement,
+                "downloaded visual identity mismatch"
+            );
+        }
         Format::CvmapSim => {
             use carve_bsp::collision::cooked;
             let (level, m) = cooked::open(path)?;
@@ -190,6 +205,7 @@ impl Staged {
 pub struct Ready {
     pub path: PathBuf,
     pub cooked: Option<PathBuf>,
+    pub visual: Option<PathBuf>,
 }
 impl FastDl {
     fn stage(
@@ -273,7 +289,12 @@ impl FastDl {
         fs::create_dir_all(dir)?;
         ensure!(!dir.is_symlink(), "linked FastDL cache");
         let find = |kind| manifest.files.iter().find(|f| f.format == kind);
-        let bsp = if local.is_none() {
+        let vis = find(Format::CvmapVis)
+            .map(|spec| self.stage(dir, info, manifest, spec, &running))
+            .transpose()?;
+        let bsp = if local.is_none()
+            && (find(Format::Bsp).is_some() || vis.is_none() || find(Format::CvmapSim).is_none())
+        {
             let spec =
                 find(Format::Bsp).context("No visual BSP in this library or download manifest")?;
             Some(self.stage(dir, info, manifest, spec, &running)?)
@@ -293,14 +314,16 @@ impl FastDl {
             used(dir)? <= u64::from(self.quota_mib) << 20,
             "FastDL cache quota exceeded"
         );
+        let visual = vis.map(Staged::commit).transpose()?;
         let path = match (local, bsp) {
             (Some(p), _) => p,
             (_, Some(file)) => file.commit()?,
-            _ => bail!("missing map"),
+            _ => visual.clone().context("missing map")?,
         };
         Ok(Ready {
             path,
             cooked: sim.map(Staged::commit).transpose()?,
+            visual,
         })
     }
 }

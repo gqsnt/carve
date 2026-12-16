@@ -23,12 +23,13 @@ pub struct Glyph {
     pub advance: f32,
 }
 
+const GLYPHS: usize = 384 + 0x100;
 pub struct Atlas {
     pub scale: f32,
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<u8>,
-    glyphs: Vec<[Glyph; 256]>,
+    glyphs: Vec<[Glyph; GLYPHS]>,
 }
 fn index(c: char) -> usize {
     match c {
@@ -40,7 +41,8 @@ fn index(c: char) -> usize {
         '↓' => 5,
         '→' => 6,
         '←' => 7,
-        ' '..='~' | '\u{a0}'..='ÿ' => c as usize,
+        ' '..='~' | '\u{a0}'..='\u{17f}' => c as usize,
+        '\u{400}'..='\u{4ff}' => 384 + c as usize - 0x400,
         _ => b'?' as usize,
     }
 }
@@ -66,7 +68,7 @@ impl Atlas {
         let mono = face(uzor_fonts::JETBRAINS_MONO_REGULAR)?;
         let width = if scale <= 1.5 { 1024 } else { 2048 };
         let mut data = vec![0; 2 * width];
-        let mut glyphs = vec![[Glyph::default(); 256]; if menu { 9 } else { 6 }];
+        let mut glyphs = vec![[Glyph::default(); GLYPHS]; if menu { 9 } else { 6 }];
         let (mut x, mut y, mut h) = (1usize, 1usize, 0usize);
         for (f, px, font) in [
             (Face::Small, 12., &sans),
@@ -87,14 +89,27 @@ impl Atlas {
             let number = ('0'..='9')
                 .map(|c| font.metrics(c, size).advance_width)
                 .fold(0., f32::max);
-            for c in (' '..='~').chain('\u{a0}'..='ÿ').chain("…›•—↑↓→←".chars()) {
+            for c in (' '..='~')
+                .chain('\u{a0}'..='\u{17f}')
+                .chain('\u{400}'..='\u{4ff}')
+                .chain("…›•—↑↓→←".chars())
+            {
                 if matches!(f, Face::Time | Face::Speed) && !"0123456789:.+-".contains(c) {
                     continue;
                 }
                 if f == Face::Brand && !"carve".contains(c) {
                     continue;
                 }
-                let (m, p) = font.rasterize(c, size);
+                let selected = if font.lookup_glyph_index(c) == 0 {
+                    &sans
+                } else {
+                    font
+                };
+                if selected.lookup_glyph_index(c) == 0 && c != '?' {
+                    glyphs[f as usize][index(c)] = glyphs[f as usize][index('?')];
+                    continue;
+                }
+                let (m, p) = selected.rasterize(c, size);
                 let advance = if c.is_ascii_digit() {
                     number
                 } else {
@@ -145,5 +160,24 @@ impl Atlas {
     }
     pub fn glyph(&self, f: Face, c: char) -> Glyph {
         self.glyphs[f as usize][index(c)]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn extended_names_have_real_glyphs_at_menu_and_hud_scales() -> Result<()> {
+        for (size, menu) in [(0.8, false), (1.2, true), (2.25, true)] {
+            let atlas = Atlas::new(size, menu)?;
+            for c in "ČŁœŠŤŽБегунЯяЁёЇ".chars() {
+                for face in [Face::Body, Face::Mono] {
+                    let g = atlas.glyph(face, c);
+                    assert!(g.advance > 0. && g.size[0] > 0.);
+                    assert_ne!(g.uv, atlas.glyph(face, '?').uv, "{c}");
+                }
+            }
+        }
+        Ok(())
     }
 }

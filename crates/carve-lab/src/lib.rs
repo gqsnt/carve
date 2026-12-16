@@ -4,5 +4,6 @@ pub mod demo;
 pub mod import;
 pub mod sweep;
 pub mod verify;
+pub mod visual;
 pub mod wr;
 pub mod zones;

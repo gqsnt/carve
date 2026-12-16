@@ -19,7 +19,7 @@ impl Camera {
         let right = Vec3::new(sy, -cy, 0.);
         (front, right, right.cross(front))
     }
-    pub(crate) fn slope(self) -> f32 {
+    pub fn slope(self) -> f32 {
         0.75 * (0.5 * self.fov.clamp(30., 150.).to_radians()).tan()
     }
     pub fn matrix(self) -> Mat4 {

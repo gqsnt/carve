@@ -4,6 +4,7 @@ mod coast;
 mod gpu;
 pub mod hud;
 mod pipeline;
+mod stream;
 mod target;
 mod upload;
 
@@ -56,6 +57,7 @@ pub struct World {
     pub image_bytes: usize,
     pub geometry_bytes: usize,
     pipeline: WorldPipelines,
+    stream: stream::Stream,
 
     indices: Buffer,
     transforms: Buffer,
@@ -68,6 +70,39 @@ pub struct World {
 
 impl World {
     pub fn new(gpu: &Gpu, scene: Scene, format: TextureFormat) -> Result<Self> {
+        let mut world = Self::streaming(
+            gpu,
+            scene,
+            format,
+            Default::default(),
+            carve_bsp::Vec3::ZERO,
+        )?;
+        // Synchronous path for callers requesting a resident static scene.
+        while world.pending() {
+            world.stream.advance(gpu, &mut world.assets);
+            gpu.queue.submit([]);
+            gpu.drain()?;
+            std::thread::yield_now();
+        }
+        Ok(world)
+    }
+    pub fn pending(&self) -> bool {
+        self.stream.pending()
+    }
+    pub fn textured(&self) -> bool {
+        self.stream.textured(&self.plan)
+    }
+    pub fn resident(&self) -> usize {
+        self.stream.resident
+    }
+    pub fn streaming(
+        gpu: &Gpu,
+        mut scene: Scene,
+        format: TextureFormat,
+        assets: carve_assets::Assets,
+        spawn: carve_bsp::Vec3,
+    ) -> Result<Self> {
+        let distances = scene.spawn_distances(spawn);
         let Scene {
             plan,
             vertices,
@@ -97,8 +132,24 @@ impl World {
             })
         };
         let params = buffer("Camera", BufferUsages::UNIFORM, size_of::<Frame>() as u64);
-        let paints: Vec<Paint> = library.entries.iter().map(|m| m.paint).collect();
-        let materials = init("Material table", BufferUsages::STORAGE, cast_slice(&paints));
+        let paints: Vec<Paint> = library
+            .entries
+            .iter()
+            .zip(&library.fallback)
+            .map(|(m, &tint)| {
+                let mut paint = m.paint;
+                if paint.params[2] & 3 != 0 {
+                    paint.tint = tint;
+                    paint.params[2] &= !15;
+                }
+                paint
+            })
+            .collect();
+        let materials = init(
+            "Material table",
+            BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            cast_slice(&paints),
+        );
         if placements.is_empty() {
             placements.push(crate::scene::Placement::zeroed());
         }
@@ -111,11 +162,13 @@ impl World {
             BufferUsages::STORAGE | BufferUsages::COPY_DST
         };
         let transforms = init("Placements", usage, cast_slice(&placements));
-        let vertices = init(
+        let vertex_buffer = init(
             "Static geometry",
             BufferUsages::STORAGE,
             cast_slice(&vertices),
         );
+        drop(vertices);
+        drop(placements);
         let indices = buffer(
             "Visible indices",
             BufferUsages::INDEX,
@@ -135,14 +188,20 @@ impl World {
                 binding(2, BindingResource::TextureView(&light)),
                 binding(3, BindingResource::Sampler(&wrap)),
                 binding(4, BindingResource::Sampler(&clamp)),
-                binding(5, vertices.as_entire_binding()),
+                binding(5, vertex_buffer.as_entire_binding()),
                 binding(6, transforms.as_entire_binding()),
             ],
         });
         let mut views = Vec::with_capacity(library.groups.len());
-        for group in library.groups {
-            views.push(upload::array(gpu, &group, &mut image_bytes)?);
+        let mut textures = Vec::with_capacity(library.groups.len());
+        for group in &library.groups {
+            let (texture, view) = upload::array(gpu, group, &mut image_bytes)?;
+            textures.push(texture);
+            views.push(view);
         }
+        let fixed = library.blend_sheets;
+        let (stream, stats) =
+            stream::Stream::start(assets, library, distances, textures, materials)?;
         let arrays = views
             .iter()
             .map(|view| {
@@ -153,7 +212,6 @@ impl World {
                 })
             })
             .collect();
-        let fixed = library.blend_sheets;
         let entries: [_; crate::scene::BLEND_SHEETS] = std::array::from_fn(|i| {
             binding(
                 i as u32,
@@ -170,7 +228,8 @@ impl World {
         Ok(Self {
             sky,
             plan,
-            assets: library.stats,
+            assets: stats,
+            stream,
             image_bytes,
             geometry_bytes,
             pipeline,
@@ -220,6 +279,7 @@ impl World {
     }
 
     pub fn prepare(&mut self, gpu: &Gpu, camera: Camera) {
+        self.stream.advance(gpu, &mut self.assets);
         if self.plan.update(camera) {
             let bytes = 4 * self.plan.indices.len() as u64;
             if bytes > self.indices.size() {

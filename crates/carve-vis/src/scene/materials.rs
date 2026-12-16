@@ -17,7 +17,9 @@ pub struct Dimensions {
 }
 
 pub struct Layer {
-    pub vtf: Vtf,
+    pub path: String,
+    pub frame: u16,
+    pub vtf: Option<Vtf>,
 }
 
 pub struct Sheets {
@@ -112,15 +114,75 @@ impl Stats {
 /// Eight fixed views plus a spill sheet, detail and lightmap all fit
 /// WebGPU's base limits. No nonuniform binding array feature is needed.
 pub const BLEND_SHEETS: usize = 8;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Semantic {
+    Ramp,
+    Trim,
+    Concrete,
+    Metal,
+    Wood,
+    Glass,
+    Water,
+    Sky,
+    Booster,
+    Clip,
+}
+impl Semantic {
+    pub const ALL: [Self; 10] = [
+        Self::Ramp,
+        Self::Trim,
+        Self::Concrete,
+        Self::Metal,
+        Self::Wood,
+        Self::Glass,
+        Self::Water,
+        Self::Sky,
+        Self::Booster,
+        Self::Clip,
+    ];
+    fn classify(key: &str, water: bool, glass: bool) -> Self {
+        let name = key.to_ascii_lowercase();
+        let has = |words: &[&str]| words.iter().any(|k| name.contains(k));
+        if name.starts_with("skybox/") {
+            Self::Sky
+        } else if water || has(&["water/", "dev_water"]) {
+            Self::Water
+        } else if glass || has(&["glass", "window"]) {
+            Self::Glass
+        } else if has(&["boost", "speedup", "accelerat", "launch", "push"]) {
+            Self::Booster
+        } else if has(&["clip", "invisible"]) {
+            Self::Clip
+        } else if has(&["ramp", "surf_", "surf/", "slope"]) {
+            Self::Ramp
+        } else if has(&["trim", "border", "edge", "stripe", "light", "glow", "neon"]) {
+            Self::Trim
+        } else if has(&["wood", "plank", "timber", "tree"]) {
+            Self::Wood
+        } else if has(&["metal", "iron", "steel", "chrome", "alum", "prop"]) {
+            Self::Metal
+        } else {
+            Self::Concrete
+        }
+    }
+}
+pub struct MaterialRef {
+    pub path: String,
+    pub semantic: Semantic,
+}
+
 pub struct Library {
-    pub(crate) blend_sheets: [u16; BLEND_SHEETS],
+    pub blend_sheets: [u16; BLEND_SHEETS],
     pub groups: Vec<Sheets>,
     pub entries: Vec<Surface>,
     pub stats: Stats,
     requests: HashMap<(String, u16), u16>,
-    fallback: Vec<[f32; 4]>,
+    pub fallback: Vec<[f32; 4]>,
+    pub references: Vec<MaterialRef>,
     names: HashMap<String, u32>,
-    limit: u32,
+    pub limit: u32,
 }
 
 impl Library {
@@ -140,6 +202,7 @@ impl Library {
             stats: Stats::default(),
             requests: HashMap::new(),
             fallback: Vec::new(),
+            references: Vec::new(),
             names: HashMap::new(),
             limit,
         }
@@ -187,7 +250,7 @@ impl Library {
             list.sort_unstable_by_key(|(_, id)| *id);
             let (requests, ids): (Vec<_>, Vec<_>) = list.into_iter().unzip();
             assets.surfaces(&requests, self.limit, |i, result| {
-                match result.and_then(|v| self.add(v)) {
+                match result.and_then(|v| self.add(v, requests[i].clone())) {
                     Ok(image) => images[usize::from(ids[i])] = image,
                     Err(e) => {
                         self.stats.errors += 1;
@@ -204,7 +267,7 @@ impl Library {
             batch.secondary = b.sheet;
             (a, b)
         };
-        for (entry, fallback) in self.entries.iter_mut().zip(self.fallback.drain(..)) {
+        for (entry, fallback) in self.entries.iter_mut().zip(self.fallback.iter().copied()) {
             let (a, b) = bind(&mut entry.batch);
             entry.paint.params[0] = u32::from(a.layer);
             entry.paint.params[1] = u32::from(b.layer);
@@ -257,7 +320,7 @@ impl Library {
         }
     }
 
-    fn add(&mut self, vtf: Vtf) -> Result<ImageRef> {
+    fn add(&mut self, vtf: Vtf, (path, frame): (String, u16)) -> Result<ImageRef> {
         let image = vtf.mip(0).context("invalid base mip")?;
         ensure!(
             image.width().max(image.height()) <= 4096,
@@ -295,7 +358,11 @@ impl Library {
             clamp: vtf.flags() & 12,
         };
         self.stats.retained += vtf.byte_len();
-        layers.push(Layer { vtf });
+        layers.push(Layer {
+            path,
+            frame,
+            vtf: Some(vtf),
+        });
         self.stats.textures += 1;
         Ok(reference)
     }
@@ -384,8 +451,14 @@ impl Library {
         if glass && !water {
             fallback[3] *= 0.34;
         }
+        let semantic = Semantic::classify(name, water, glass);
+        self.references.push(MaterialRef {
+            path: name.to_owned(),
+            semantic,
+        });
         self.fallback.push(fallback);
-        let flags = u32::from(alpha == Alpha::Cutout) << 4
+        let flags = (semantic as u32) << 12
+            | u32::from(alpha == Alpha::Cutout) << 4
             | u32::from(unlit) << 5
             | u32::from(water) << 6
             | u32::from(mat.self_illum) << 7

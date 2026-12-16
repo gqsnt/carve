@@ -297,6 +297,7 @@ dependencies = [
  "carve-plugins",
  "carve-server",
  "carve-sim",
+ "carve-vis",
  "fontdue",
  "glam",
  "png",
@@ -352,6 +353,7 @@ dependencies = [
  "carve-plugins",
  "carve-server",
  "carve-sim",
+ "carve-vis",
  "csv",
  "serde",
  "serde_json",
@@ -424,6 +426,20 @@ dependencies = [
  "libm",
  "safe_arch",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "carve-vis"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "carve-assets",
+ "carve-bsp",
+ "carve-sim",
+ "glam",
+ "sha2 0.10.9",
+ "zstd",
 ]
 
 [[package]]

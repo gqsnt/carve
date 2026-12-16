@@ -37,6 +37,9 @@ fn main() -> Result<()> {
     if command == "wr-verify" {
         return carve_lab::wr::run(args);
     }
+    if command == "cook-vis" {
+        return carve_lab::visual::cook(args);
+    }
     if command == "cook-sim" {
         return carve_lab::cook::cook(args);
     }

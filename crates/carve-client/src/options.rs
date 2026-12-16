@@ -20,6 +20,9 @@ pub const USAGE: &str = "carve-client [map.bsp] [options]   (no map opens the ma
   --map NAME         local map by name
   --props-dir DIR    look for <map>.cvp collision data
   --import-cfg FILE  migrate known binds and mouse settings into client.toml
+  --no-game          procedural surfaces, no game archives or Steam discovery
+  --vis FILE         use a matching .cvmap-vis cache, optionally alongside a BSP
+  --sim FILE         load collision from .cvmap-sim
   --game DIR         installation root containing cstrike and hl2, or CARVE_GAME
   --cfg FILE         import movement, look and timer bindings from bhop.cfg
   --no-cfg           keep built-in ESDF, Space, Ctrl, Shift and mouse bindings
@@ -77,6 +80,7 @@ pub struct Level {
     pub path: PathBuf,
     pub info: Option<ServerInfo>,
     pub cooked: Option<PathBuf>,
+    pub visual: Option<PathBuf>,
     pub props: Option<PathBuf>,
     pub auto_props: bool,
 }
@@ -89,6 +93,9 @@ pub struct Options {
     pub props_dir: Option<PathBuf>,
     pub path: Option<PathBuf>,
     pub game: Option<PathBuf>,
+    pub no_game: bool,
+    pub visual: Option<PathBuf>,
+    pub simulation: Option<PathBuf>,
     pub binds: Bindings,
     pub name: String,
     pub db: Option<PathBuf>,
@@ -202,6 +209,9 @@ impl Options {
         let mut explicit_name = false;
         let mut options = Self {
             path: None,
+            visual: None,
+            simulation: None,
+            no_game: false,
             maps_dir: PathBuf::new(),
             props_dir: c.props_dir.as_deref().map(|d| profile.resolve(d)),
             game: c
@@ -261,6 +271,7 @@ impl Options {
                 }
                 "--no-cache" => o.cache = None,
                 "--no-props" => o.auto_props = false,
+                "--no-game" => o.no_game = true,
                 "--shaded" => o.shaded = true,
                 "--textured" => o.shaded = false,
                 "--rgba" => o.native_bc = false,
@@ -277,6 +288,8 @@ impl Options {
                         .with_context(|| format!("missing argument to {flag}"))?;
                     let text = || value.to_str().context("expected text");
                     match flag {
+                        "--vis" => o.visual = Some(value.into()),
+                        "--sim" => o.simulation = Some(value.into()),
                         "--game" => {
                             explicit_game = true;
                             o.game = Some(value.into());
@@ -413,6 +426,39 @@ impl Options {
             matches!(o.page, Page::Home | Page::Settings | Page::Binds) || o.in_lobby(),
             "lobby panels cannot open a map"
         );
+        if o.path
+            .as_ref()
+            .and_then(|p| p.extension())
+            .is_some_and(|s| s == "cvmap-vis")
+        {
+            ensure!(o.visual.is_none(), "specify one visual cache");
+            o.visual = o.path.take();
+        }
+        if let Some(vis) = &o.visual {
+            ensure!(vis.is_file(), "missing visual cache {}", vis.display());
+            let raw = vis.with_extension("bsp");
+            if o.path.is_none() {
+                o.path = Some(if raw.is_file() { raw } else { vis.clone() });
+            }
+            let sim = vis.with_extension("cvmap-sim");
+            if o.simulation.is_none() && sim.is_file() {
+                o.simulation = Some(sim);
+            }
+            ensure!(
+                o.simulation.is_some() || o.path.as_ref() != Some(vis),
+                "visual cache requires .cvmap-sim or a local BSP"
+            );
+        }
+        ensure!(
+            o.simulation.is_none() || o.path.is_some(),
+            "--sim needs a BSP or visual cache"
+        );
+        if o.no_game {
+            ensure!(!explicit_game, "--no-game conflicts with --game");
+            o.game = None;
+            auto_cfg = false;
+            o.shaded = true;
+        }
         ensure!(
             !o.in_lobby() || (o.camera.is_none() && !o.drive && !o.scores && o.benchmark == 0),
             "a gameplay capture needs a map or server"
@@ -425,7 +471,7 @@ impl Options {
             .validate()?;
         }
         o.game = o.game.take().or_else(|| {
-            if !o.profile.data.steam_autodiscovery {
+            if o.no_game || !o.profile.data.steam_autodiscovery {
                 return None;
             }
             o.path
@@ -528,6 +574,8 @@ impl Options {
         self.path = Some(Catalog::scan(&self.maps_dir)?.get(name)?.path.clone());
         self.connect = None;
         self.props = None;
+        self.visual = None;
+        self.simulation = None;
         Ok(())
     }
 
@@ -535,6 +583,8 @@ impl Options {
         self.path = None;
         self.connect = Some(address);
         self.props = None;
+        self.visual = None;
+        self.simulation = None;
     }
 
     /// Keep a remote server authoritative across level changes. The next
@@ -578,7 +628,8 @@ impl Options {
         } else {
             None
         };
-        let mut cooked = None;
+        let mut cooked = self.simulation.clone();
+        let mut visual = self.visual.clone();
         let path = if let Some(path) = &self.path {
             if let Some(info) = &info {
                 ensure!(
@@ -626,6 +677,7 @@ impl Options {
                     },
                 )?;
                 cooked = ready.cooked;
+                visual = ready.visual;
                 ready.path
             } else {
                 local.with_context(|| {
@@ -645,12 +697,13 @@ impl Options {
                 props = Some(cvp);
             }
         }
-        let auto_props = self.auto_props && !self.shaded && props.is_none() && wants_props;
+        let auto_props =
+            self.auto_props && !self.no_game && !self.shaded && props.is_none() && wants_props;
         if let Some(i) = info
             && i.identity.supplement != 0
         {
             ensure!(
-                props.is_some() || auto_props,
+                cooked.is_some() || props.is_some() || auto_props,
                 "{} requires a matching .cvp or textured model collision",
                 i.map
             );
@@ -658,6 +711,7 @@ impl Options {
         Ok(Level {
             path,
             cooked,
+            visual,
             info,
             props,
             auto_props,

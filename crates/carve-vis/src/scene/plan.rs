@@ -31,6 +31,8 @@ pub struct Plan {
     pub(super) prop_leaves: Vec<u16>,
     pub(super) source: Vec<u32>,
     pub indices: Vec<u32>,
+    pub(super) painted: Vec<u16>,
+    pub(super) visible: Vec<bool>,
     pub draws: Vec<Draw>,
     blend: Vec<(usize, f32)>,
     last: Option<(i16, Camera)>,
@@ -48,6 +50,8 @@ impl Plan {
             prop_leaves: vec![],
             source: vec![],
             indices: vec![],
+            painted: vec![],
+            visible: vec![],
             draws: vec![],
             blend: vec![],
             last: None,
@@ -59,6 +63,9 @@ impl Plan {
     }
     pub fn capacity(&self) -> usize {
         self.source.len()
+    }
+    pub fn material_in_view(&self, id: usize) -> bool {
+        self.visible.get(id).copied().unwrap_or(false)
     }
     pub fn cluster(&self) -> i16 {
         self.last.map_or(-1, |a| a.0)
@@ -90,6 +97,7 @@ impl Plan {
         }
         self.last = Some((cluster, camera));
         self.indices.clear();
+        self.visible.fill(false);
         self.draws.clear();
         self.blend.clear();
         let planes = camera.planes();
@@ -143,6 +151,9 @@ impl Plan {
                     }
                     _ => {}
                 }
+            }
+            if let Some(&id) = self.painted.get(i) {
+                self.visible[usize::from(id)] = true;
             }
             if p.batch.pass <= Pass::Opaque {
                 append(p);

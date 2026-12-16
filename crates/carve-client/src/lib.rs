@@ -9,4 +9,4 @@ pub mod offscreen;
 pub mod options;
 pub mod play;
 pub mod render;
-pub mod scene;
+pub use carve_vis::scene;

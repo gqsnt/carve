@@ -30,14 +30,18 @@ pub struct Play {
     clock: Duration,
 }
 
-pub(crate) fn load(o: &Options, level: &Level) -> Result<(Scene, Arc<Arena>)> {
+pub(crate) fn load(o: &Options, level: &Level) -> Result<(Scene, Arc<Arena>, Assets)> {
     let mut assets = Assets::default();
-    let mut render = Bsp::open(&level.path)?;
-    if let Some(dir) = &o.cache {
-        render.cache_gameplay(dir);
+    let has_bsp = level
+        .path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("bsp"));
+    let mut render = has_bsp.then(|| Bsp::open(&level.path)).transpose()?;
+    if let (Some(dir), Some(bsp)) = (&o.cache, &mut render) {
+        bsp.cache_gameplay(dir);
     }
-    if !o.shaded {
-        if let Err(e) = assets.mount_bsp(&level.path) {
+    if !o.shaded && !o.no_game {
+        if has_bsp && let Err(e) = assets.mount_bsp(&level.path) {
             eprintln!("embedded archive unavailable  {e:#}");
         }
         if assets.stats.truncated_bytes > 0 {
@@ -46,12 +50,20 @@ pub(crate) fn load(o: &Options, level: &Level) -> Result<(Scene, Arc<Arena>)> {
                 assets.stats.truncated_bytes, assets.stats.recovered
             );
         }
-        if let Some(game) = &o.game {
+        if (level.visual.is_none() || level.auto_props)
+            && let Some(game) = &o.game
+        {
             assets.mount_game(game)?;
         }
     }
     let hulls = if level.auto_props {
-        let (hulls, stats) = import_props(&mut assets, &render.static_props()?)?;
+        let (hulls, stats) = import_props(
+            &mut assets,
+            &render
+                .as_mut()
+                .context("prop import requires BSP")?
+                .static_props()?,
+        )?;
         println!(
             "model collision  {}/{} solid props  {} missing  {} invalid  {} hulls",
             stats.included, stats.solid, stats.missing, stats.invalid, stats.hulls
@@ -67,7 +79,7 @@ pub(crate) fn load(o: &Options, level: &Level) -> Result<(Scene, Arc<Arena>)> {
             .name("carve-map".into())
             .spawn_scoped(scope, move || {
                 if let Some(source) = &level.cooked {
-                    Arena::open(source, None)
+                    Arena::load_cooked(source, None, None, None)
                 } else if let Some(hulls) = hulls {
                     let mut file = Bsp::open(&level.path)?;
                     if let Some(dir) = &o.cache {
@@ -78,21 +90,57 @@ pub(crate) fn load(o: &Options, level: &Level) -> Result<(Scene, Arc<Arena>)> {
                     Arena::load(&level.path, level.props.as_deref(), o.cache.as_deref())
                 }
             })?;
-        let scene = Scene::load(
-            &mut render,
-            (!o.shaded).then_some(&mut assets),
-            o.texture_limit,
-        );
+        let (mut scene, manifest) = if let Some(path) = &level.visual {
+            let (scene, manifest) = carve_vis::scene::cooked::open(path)?;
+            (scene, Some(manifest))
+        } else {
+            (
+                Scene::load(
+                    render.as_mut().context("missing visual source")?,
+                    (!o.shaded && !o.no_game).then_some(&mut assets),
+                    o.texture_limit,
+                )?,
+                None,
+            )
+        };
         let arena = worker
             .join()
             .map_err(|_| anyhow::anyhow!("map loader stopped"))??;
-        Ok((scene?, arena))
+        if let Some(m) = manifest {
+            let id = m.identity;
+            ensure!(
+                id.content == arena.map.collision.content
+                    && id.source.directory == arena.identity.directory
+                    && id.source.gameplay == arena.identity.gameplay
+                    && id.source.supplement == arena.identity.supplement
+                    && render
+                        .as_ref()
+                        .is_none_or(|b| b.header().directory_id() == id.source.directory),
+                "visual cache and simulation identity mismatch"
+            );
+            if o.shaded || o.no_game {
+                scene.without_game(&arena.map.collision)?;
+            } else if !level.auto_props
+                && let Some(game) = &o.game
+            {
+                assets.mount_references(
+                    game,
+                    scene
+                        .library
+                        .groups
+                        .iter()
+                        .flat_map(|s| s.layers.iter().map(|l| l.path.as_str())),
+                )?;
+            }
+        }
+        scene.complete_props(&arena.map.collision)?;
+        Ok((scene, arena))
     })?;
     println!(
         "archive  {:?}  gameplay  {:?}",
         assets.stats, result.1.reads
     );
-    Ok(result)
+    Ok((result.0, result.1, assets))
 }
 
 impl Play {
@@ -109,7 +157,7 @@ impl Play {
         let start = Instant::now();
         let level = o.resolve_level(&running)?;
         ensure!(running(), "Loading cancelled");
-        let (mut scene, mut arena) = load(o, &level)?;
+        let (mut scene, mut arena, assets) = load(o, &level)?;
         ensure!(running(), "Loading cancelled");
         if let Some(info) = level.info {
             Arc::get_mut(&mut arena)
@@ -129,12 +177,13 @@ impl Play {
         }
         let c = &scene.counts;
         println!(
-            "scene  {} faces  {} displacements  {} props ({} missing, {} invalid)  {} unique model vertices  {} charts  {}x{}  {:.3} ms",
+            "scene  {} faces  {} displacements  {} props ({} missing, {} invalid)  {} proxies  {} unique model vertices  {} charts  {}x{}  {:.3} ms",
             c.faces,
             c.displacements,
             c.props,
             c.missing_props,
             c.invalid_props,
+            c.proxies,
             c.model_vertices,
             scene.atlas.charts,
             scene.atlas.width,
@@ -142,7 +191,13 @@ impl Play {
             start.elapsed().as_secs_f64() * 1000.
         );
         scene.plan.cull = o.cull;
-        let mut world = World::new(gpu, scene, format)?;
+        let mut world = World::streaming(
+            gpu,
+            scene,
+            format,
+            assets,
+            arena.map.spawns.first().map_or(Vec3::ZERO, |p| p.position),
+        )?;
         world.exposure = o.exposure;
         println!(
             "textures  {:?}  images {} B  geometry {} B",

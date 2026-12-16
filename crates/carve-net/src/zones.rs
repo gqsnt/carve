@@ -14,18 +14,21 @@ use std::sync::Arc;
 pub enum Format {
     Bsp,
     CvmapSim,
+    CvmapVis,
 }
 impl Format {
     pub fn extension(self) -> &'static str {
         match self {
             Self::Bsp => "bsp",
             Self::CvmapSim => "cvmap-sim",
+            Self::CvmapVis => "cvmap-vis",
         }
     }
     pub fn limit(self) -> u64 {
         match self {
             Self::Bsp => 512 << 20,
             Self::CvmapSim => 128 << 20,
+            Self::CvmapVis => 256 << 20,
         }
     }
 }
@@ -69,12 +72,16 @@ pub struct Manifest {
     pub files: Vec<Download>,
 }
 impl Manifest {
+    fn distinct(files: &[Download]) -> bool {
+        files.len() <= 3
+            && files
+                .iter()
+                .enumerate()
+                .all(|(i, f)| files[..i].iter().all(|p| p.format != f.format))
+    }
     pub fn encode(&self) -> Result<Arc<[u8]>> {
         let mut b = Buffer::<4096>::default();
-        ensure!(
-            self.files.len() <= 2 && self.files.windows(2).all(|p| p[0].format != p[1].format),
-            "duplicate downloads"
-        );
+        ensure!(Self::distinct(&self.files), "duplicate downloads");
         for file in &self.files {
             file.validate()?;
         }
@@ -112,13 +119,14 @@ impl Manifest {
         let course = r.take(32)?.try_into().ok()?;
         let rules = r.take(32)?.try_into().ok()?;
         let count = r.u8()?;
-        (count <= 2).then_some(())?;
+        (count <= 3).then_some(())?;
         let mut files = vec![];
         for _ in 0..count {
-            let format = if r.flag()? {
-                Format::CvmapSim
-            } else {
-                Format::Bsp
+            let format = match r.u8()? {
+                0 => Format::Bsp,
+                1 => Format::CvmapSim,
+                2 => Format::CvmapVis,
+                _ => return None,
             };
             let bytes = r.u64()?;
             let sha256 = r.take(32)?.try_into().ok()?;
@@ -135,7 +143,7 @@ impl Manifest {
             f.validate().ok()?;
             files.push(f);
         }
-        (r.0.is_empty() && files.windows(2).all(|p| p[0].format != p[1].format)).then_some(Self {
+        (r.0.is_empty() && Self::distinct(&files)).then_some(Self {
             content,
             course,
             rules,

@@ -210,7 +210,7 @@ quota_mib=1
             );
             let cached = options.resolve_level(|| true)?;
             assert_eq!(cached.path, level.path);
-            let (_, client) = play::load(&options, &level)?;
+            let (_, client, _) = play::load(&options, &level)?;
             assert_eq!(arena.identity, client.identity);
             let remote = Remote::connect_as(
                 addr,
@@ -316,5 +316,106 @@ fn address_guard_limits_cancel_and_ownership() -> Result<()> {
         assert!(err.to_string().contains("redirect"), "{err:#}");
         worker.join().unwrap()
     })?;
+    Ok(())
+}
+
+#[test]
+fn visual_pair_with_no_bsp_checks_rights_before_activation() -> Result<()> {
+    use carve_vis::scene::{Scene, cooked as visual};
+    let root = directory()?;
+    let path = root.join("surf_test.bsp");
+    fs::write(&path, floor())?;
+    let arena = Arena::open(&path, None)?;
+    let mut bsp = Bsp::open(&path)?;
+    let scene = Scene::load(&mut bsp, None, 1024)?;
+    let rights = "carve fixture";
+    let source = cooked::Source {
+        directory: arena.identity.directory,
+        gameplay: arena.identity.gameplay,
+        supplement: 0,
+    };
+    let sim = cooked::cook(
+        &bsp.level()?,
+        source,
+        cooked::Provenance::Distributable(rights.into()),
+    )?;
+    let s = Server::new(
+        arena.clone(),
+        Physics::SURF,
+        Box::new(carve_db::Sqlite::memory()?),
+    )?;
+    let info = Dedicated::bind(s, "127.0.0.1:0".parse()?)?.info();
+    let cache = root.join("dl");
+    fs::create_dir_all(&cache)?;
+    let spec = |format: Format, b: &[u8]| -> Result<Download> {
+        let sha256 = Sha256::digest(b).into();
+        fs::write(
+            cache.join(format!(
+                "{}.{}",
+                carve_db::blob::hex(sha256),
+                format.extension()
+            )),
+            b,
+        )?;
+        Ok(Download {
+            format,
+            bytes: b.len() as u64,
+            sha256,
+            url: "https://example.org/fixture".into(),
+            rights: rights.into(),
+        })
+    };
+    let prefs = FastDl {
+        enabled: true,
+        ..Default::default()
+    };
+    for (provenance, valid) in [
+        (visual::Provenance::LocalCache, false),
+        (visual::Provenance::ClearedCommunity("other".into()), false),
+        (visual::Provenance::OriginalCc0(rights.into()), true),
+    ] {
+        let content = arena.map.collision.content;
+        let vis = visual::encode(
+            &scene,
+            &visual::Identity {
+                source,
+                content,
+                provenance,
+            },
+        )?;
+        let manifest = Manifest {
+            content,
+            course: [0; 32],
+            rules: [0; 32],
+            files: vec![spec(Format::CvmapSim, &sim)?, spec(Format::CvmapVis, &vis)?],
+        };
+        assert_eq!(
+            Manifest::decode(&manifest.encode()?),
+            Some(manifest.clone())
+        );
+        let mut duplicate = manifest.clone();
+        duplicate.files.push(manifest.files[0].clone());
+        assert!(duplicate.encode().is_err());
+        let ready = prefs.fetch(&cache, None, info, &manifest, || true, || Ok(info));
+        if valid {
+            let pair = ready?;
+            let options = Options::parse(vec![
+                "--no-config".into(),
+                "--no-game".into(),
+                pair.path.into_os_string(),
+                "--sim".into(),
+                pair.cooked.context("sim")?.into_os_string(),
+            ])?
+            .context("no opts")?;
+            assert!(options.no_game && options.game.is_none());
+            let (visual, loaded, mount) = play::load(&options, &options.resolve_level(|| true)?)?;
+            assert_eq!(mount.stats.indexed, 0);
+            assert_eq!(visual.vertices.len(), scene.vertices.len());
+            assert_eq!(loaded.identity, arena.identity);
+        } else {
+            let error = ready.err().context("accepted local visual")?;
+            ensure!(error.to_string().contains("provenance"), "{error:#}");
+        }
+    }
     Ok(())
 }

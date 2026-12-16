@@ -1,0 +1,20 @@
+[package]
+name = "carve-vis"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+carve-bsp.workspace = true
+carve-assets.workspace = true
+carve-sim.workspace = true
+zstd.workspace = true
+sha2.workspace = true

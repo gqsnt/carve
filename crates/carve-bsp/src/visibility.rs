@@ -1,4 +1,5 @@
 //! Compact client-side BSP traversal, face membership and PVS zero runs.
+mod cache;
 use crate::{
     Bsp, Vec3,
     lump::*,

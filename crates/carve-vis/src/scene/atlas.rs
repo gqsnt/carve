@@ -8,7 +8,7 @@ pub struct Atlas {
     pub width: u32,
     pub height: u32,
     pub data: Vec<u8>,
-    positions: Vec<Option<[u16; 2]>>,
+    pub(super) positions: Vec<Option<[u16; 2]>>,
     pub charts: usize,
 }
 

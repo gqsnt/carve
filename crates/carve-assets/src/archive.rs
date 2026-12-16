@@ -4,7 +4,7 @@ use carve_bsp::{Bsp, lump};
 use flate2::read::DeflateDecoder;
 use lzma_rust2::LzmaReader;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -136,7 +136,7 @@ fn at(file: &mut File, offset: u64, len: usize) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-fn vpk_index(tree: &[u8], start: u32) -> Result<Index> {
+fn vpk_index(tree: &[u8], start: u32, wanted: Option<&HashSet<String>>) -> Result<Index> {
     let mut r = Bytes(tree);
     let mut index = Index::default();
     loop {
@@ -170,6 +170,11 @@ fn vpk_index(tree: &[u8], start: u32) -> Result<Index> {
                 if ext != " " {
                     key.push('.');
                     key.push_str(ext);
+                }
+                if let Some(paths) = wanted
+                    && !normalize(&key).is_some_and(|s| paths.contains(&s))
+                {
+                    continue;
                 }
                 index.add(
                     &key,
@@ -402,6 +407,9 @@ impl Assets {
     }
 
     pub fn mount_vpk(&mut self, path: &Path) -> Result<()> {
+        self.mount_filtered(path, None)
+    }
+    fn mount_filtered(&mut self, path: &Path, wanted: Option<&HashSet<String>>) -> Result<()> {
         let mut directory = File::open(path)?;
         let header = at(&mut directory, 0, 12)?;
         let mut r = Bytes(&header);
@@ -414,7 +422,7 @@ impl Assets {
         let size = r.dword()? as usize;
         ensure!(size <= MAX_INDEX, "VPK tree exceeds budget");
         let tree = at(&mut directory, start, size)?;
-        let index = vpk_index(&tree, start as u32)?;
+        let index = vpk_index(&tree, start as u32, wanted)?;
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -434,6 +442,25 @@ impl Assets {
     /// The map is mounted first, followed by installed game and base packs.
     /// No arbitrary loose-file access through a material name.
     pub fn mount_game(&mut self, root: &Path) -> Result<()> {
+        self.install(root, None)
+    }
+    /// In a cooked scene the complete reference set is known. Discard
+    /// unrelated index entries without changing mount priority.
+    pub fn mount_references<'a>(
+        &mut self,
+        root: &Path,
+        paths: impl Iterator<Item = &'a str>,
+    ) -> Result<()> {
+        let missing: HashSet<_> = paths
+            .filter(|s| !self.contains(s))
+            .filter_map(normalize)
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        self.install(root, Some(&missing))
+    }
+    fn install(&mut self, root: &Path, wanted: Option<&HashSet<String>>) -> Result<()> {
         for name in [
             "cstrike/cstrike_pak_dir.vpk",
             "hl2/hl2_textures_dir.vpk",
@@ -441,7 +468,7 @@ impl Assets {
         ] {
             let path = root.join(name);
             if path.is_file() {
-                self.mount_vpk(&path)
+                self.mount_filtered(&path, wanted)
                     .with_context(|| path.display().to_string())?;
             }
         }
@@ -492,12 +519,7 @@ impl Assets {
         Ok(Some(bytes))
     }
 
-    pub(crate) fn surface(
-        &mut self,
-        path: &str,
-        frame: u16,
-        limit: u32,
-    ) -> Result<crate::vtf::Vtf> {
+    pub fn surface(&mut self, path: &str, frame: u16, limit: u32) -> Result<crate::vtf::Vtf> {
         use crate::vtf::Vtf;
         let m = self.member(path, MAX_ASSET)?.context("missing texture")?;
         let size = m.len;
@@ -747,9 +769,9 @@ mod tests {
             data.extend(part);
         }
         for n in 0..data.len() {
-            assert!(vpk_index(&data[..n], 12).is_err());
+            assert!(vpk_index(&data[..n], 12, None).is_err());
         }
-        let index = vpk_index(&data, 12)?;
+        let index = vpk_index(&data, 12, None)?;
         assert!(matches!(
             index.entries["materials/tile.vtf"].source,
             Source::Vpk {

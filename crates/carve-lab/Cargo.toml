@@ -13,6 +13,7 @@ workspace = true
 anyhow.workspace = true
 carve-bsp.workspace = true
 carve-assets.workspace = true
+carve-vis.workspace = true
 carve-sim.workspace = true
 
 carve-net.workspace = true

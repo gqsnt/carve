@@ -113,6 +113,14 @@ pub struct Collision {
 }
 
 impl Collision {
+    /// World-space compact convex solids, excluding BSP brushes and grids.
+    pub fn prop_hulls(&self) -> impl Iterator<Item = (Bounds, &[Plane])> {
+        self.tree
+            .items
+            .iter()
+            .filter(|v| v.sides > 0 && v.start >= self.first_prop)
+            .map(|v| (v.bounds, self.planes(v)))
+    }
     pub fn trace(&self, from: Vec3, to: Vec3, hull: Bounds, mask: u32) -> Trace {
         self.trace_if(from, to, hull, mask, |id| {
             id == 0 || self.initially_off.binary_search(&id).is_err()
