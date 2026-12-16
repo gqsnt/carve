@@ -11,3 +11,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --locked --release -p carve-server --test dedicated golden_cin_wr_regression
+      - run: cargo test --locked --release -p carve-client --lib --features audio audio::

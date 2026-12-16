@@ -478,7 +478,7 @@ impl Assets {
     pub(crate) fn compressed_models(&self) -> bool {
         self.mounts.iter().any(|m| m.index.has_packed_models)
     }
-    fn fork(&self) -> Self {
+    pub fn fork(&self) -> Self {
         Self {
             mounts: self.mounts.clone(),
             stats: AssetStats::default(),

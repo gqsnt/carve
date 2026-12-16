@@ -286,6 +286,7 @@ dependencies = [
 name = "carve-client"
 version = "0.2.0"
 dependencies = [
+ "allocation-counter",
  "anyhow",
  "arrayvec",
  "bytemuck",
@@ -298,8 +299,11 @@ dependencies = [
  "carve-server",
  "carve-sim",
  "carve-vis",
+ "crc32fast",
  "fontdue",
  "glam",
+ "maudio",
+ "om-fork-miniaudio",
  "png",
  "pollster",
  "rustls",
@@ -1285,6 +1289,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
+name = "maudio"
+version = "0.1.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4891623bbd5f2eb701961d6760b7abd634b5d68e5dbb2cda44df679872341428"
+dependencies = [
+ "maudio-sys",
+]
+
+[[package]]
+name = "maudio-sys"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2030fedc90b53e3eeeb8e62ee51a4f4105ced3c43f7be011df17919776e2b713"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "md-5"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1730,6 +1752,27 @@ dependencies = [
  "objc2 0.5.3",
  "objc2-core-location",
  "objc2-foundation 0.2.2",
+]
+
+[[package]]
+name = "om-fork-ep-miniaudio-sys"
+version = "2.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b15275d28e354c1e3665940e8bd668817d6a6bafb6bdcb3860b49acf9358281f"
+dependencies = [
+ "bitflags 2.13.2",
+ "cc",
+ "libc",
+]
+
+[[package]]
+name = "om-fork-miniaudio"
+version = "0.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dec79816e1fe9db8c435cb3efac5cf470c4e7bde239ebcac22742412878aaeff"
+dependencies = [
+ "bitflags 2.13.2",
+ "om-fork-ep-miniaudio-sys",
 ]
 
 [[package]]

@@ -65,6 +65,16 @@ The original procedural material designs, sky gradient, beveled collision proxie
 | Fog | Separate world and sky color, density and range | Explicit nonzero fog round-trip fixture for both scopes. |
 | HDR | Same LDR-first lighting selection and packed atlas, HDR input when LDR is absent | Metadata and atlas round trip. Output is SDR. No HDR display claim. |
 
+### P3 · W1-M08 · Client sound
+
+The client enables `audio` by default. `cargo build --release -p carve-client --no-default-features` removes the output dependency. Both profiles accept the same seven percentage levels in `[audio]`. Other runners and wind start at zero. A spectated runner takes the foreground mix. `!stopsound` clears voices and silences map music locally. `!music on`, `!music off` and `!music` control ambient playback.
+
+The simulation produces movement observations. A client uses the predicted command tick for jumps, contact, water and impulse edges. Only an authoritative timer event produces a chime. Two spare lanes in the snapshot change mask carry the latest event kind and original tick for up to 256 ticks. Asynchronous records keep the finish clock through durable confirmation. Client deduplication binds a session and world generation to a 512-tick window with one bit per deterministic event lane. Older events cannot evict current history. Reconciliation never drives the mixer directly.
+
+The original procedural cues are available under CC0 1.0. A bounded command queue feeds 20 stereo voices at 48 kHz. The renderer supplies a bounded ground triangle index for material response. Map audio is separate from movement. A worker decodes normalized, mounted, initially active `ambient_generic` WAV/MP3 references up to 16 MiB each, respecting initial volume and the one-shot flag. It advances through audible tracks, looping a repeat track. The mixer receives eight queued PCM blocks. This music channel does not emulate arbitrary Hammer sound scripts or dynamic entity sound I/O.
+
+Use bundled miniaudio via `maudio` 0.1.16 with pregenerated bindings, including AArch64. GNU Windows uses `om-fork-miniaudio` 0.12.2 because `maudio` assumes signed MSVC sound flags for GNU's unsigned enum. One adapter compiles per target. The output supervisor retries a stopped device or lost heartbeat. Device tests exercise a real null-output callback twice. No hardware hot-swap is inferred.
+
 ## v0.2 contracts
 
 This section supersedes earlier implementation notes where they differ. The baseline is `9d608cf`. [TARGETS.md](TARGETS.md) defines the acceptance gates. The checkpoint decisions below apply to the release. The v0.1 notes are historical.

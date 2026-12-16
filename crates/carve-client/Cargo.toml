@@ -9,6 +9,17 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["audio"]
+audio = ["dep:maudio", "dep:miniaudio"]
+
+[target.'cfg(not(all(windows,target_env="gnu")))'.dependencies]
+maudio = { version = "=0.1.16", optional = true }
+
+# maudio 0.1.16 assumes the MSVC enum ABI on the GNU target.
+[target.'cfg(all(windows,target_env="gnu"))'.dependencies]
+miniaudio = { package = "om-fork-miniaudio", version = "=0.12.2", default-features = false, features = ["ma-log-level-error","ma-no-jack"], optional = true }
+
 [dependencies]
 carve-ext-abi.workspace = true
 anyhow.workspace = true
@@ -35,3 +46,7 @@ uzor-fonts = { version = "=1.5.59", default-features = false }
 ureq.workspace = true
 rustls.workspace = true
 sha2.workspace = true
+
+[dev-dependencies]
+crc32fast.workspace = true
+allocation-counter = "0.8"

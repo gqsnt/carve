@@ -1,5 +1,6 @@
 use super::*;
 use crate::input::Bindings;
+use crate::volume::Channel;
 use winit::keyboard::KeyCode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,9 +20,10 @@ pub enum Setting {
     Crosshair,
     Stats,
     Zones,
+    Volume(Channel),
 }
 impl Setting {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 22] = [
         Self::Name,
         Self::Sensitivity,
         Self::Yaw,
@@ -37,9 +39,17 @@ impl Setting {
         Self::Crosshair,
         Self::Stats,
         Self::Zones,
+        Self::Volume(Channel::Master),
+        Self::Volume(Channel::Footsteps),
+        Self::Volume(Channel::Movement),
+        Self::Volume(Channel::Timer),
+        Self::Volume(Channel::Music),
+        Self::Volume(Channel::Wind),
+        Self::Volume(Channel::Peers),
     ];
     pub fn label(self) -> &'static str {
         match self {
+            Self::Volume(c) => c.label(),
             Self::Name => "Player name",
             Self::Sensitivity => "Mouse sensitivity",
             Self::Yaw => "Yaw",
@@ -59,6 +69,8 @@ impl Setting {
     }
     pub fn hint(self) -> &'static str {
         match self {
+            Self::Volume(_) if !cfg!(feature = "audio") => "Audio disabled in this build",
+            Self::Volume(_) => "0 to 100 percent",
             Self::Name => "Record and server name",
             Self::Sensitivity => "Multiplier for raw mouse input",
             Self::Yaw => "Degrees per horizontal count",
@@ -85,6 +97,7 @@ impl Setting {
             }
         };
         match self {
+            Self::Volume(c) => c.percent(o.profile.data.audio).to_string(),
             Self::Name => o.name.clone(),
             Self::Sensitivity => o.binds.sensitivity.to_string(),
             Self::Yaw => o.binds.yaw.to_string(),
@@ -180,6 +193,10 @@ impl Lobby {
         play.hud.set_labels(self.options.binds.labels());
         play.fov = self.options.fov;
         play.world.exposure = self.options.exposure;
+        #[cfg(feature = "audio")]
+        if let Some(output) = &mut play.game.sound {
+            output.levels(self.options.profile.data.audio);
+        }
         play.ui.hud = self.options.hud;
         play.ui.debug = self.options.stats;
         play.ui.zones = self.options.zones;
@@ -222,6 +239,7 @@ impl Lobby {
                 Crosshair => c.hud.crosshair = !o.crosshair,
                 Stats => c.hud.stats = !o.stats,
                 Zones => c.hud.zones = !o.zones,
+                Volume(ch) => *ch.slider(&mut c.audio) = s.parse()?,
             }
             Ok(())
         })?;
@@ -242,6 +260,7 @@ impl Lobby {
             Crosshair => o.crosshair = c.hud.crosshair,
             Stats => o.stats = c.hud.stats,
             Zones => o.zones = c.hud.zones,
+            Volume(_) => {}
         }
         self.edit = None;
         self.replace = false;

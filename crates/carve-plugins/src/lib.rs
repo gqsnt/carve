@@ -66,6 +66,19 @@ pub enum AudioCue {
     PersonalBest,
     WorldRecord,
 }
+impl AudioCue {
+    fn timer(self) -> Option<carve_sim::game::TimerTone> {
+        use carve_sim::game::TimerTone;
+        Some(match self {
+            Self::Start => TimerTone::Start,
+            Self::Split => TimerTone::Split,
+            Self::Finish => TimerTone::Finish,
+            Self::PersonalBest => TimerTone::PersonalBest,
+            Self::WorldRecord => TimerTone::WorldRecord,
+            _ => return None,
+        })
+    }
+}
 impl Event {
     fn cue(self) -> Option<AudioCue> {
         Some(match self {
@@ -86,6 +99,7 @@ impl Event {
 
 #[derive(Default)]
 pub struct Events {
+    clock: u64,
     writer: Option<writer::Writer>,
     pending: ArrayVec<Event, 48>,
     worlds: ArrayVec<WorldRecord, 48>,
@@ -290,6 +304,7 @@ pub struct Runner {
     editor: bool,
     administrator: bool,
     pub hidden: bool,
+    pub timer_tone: Option<(u64, carve_sim::game::TimerTone)>,
     ext: extensions::Runtime,
     lines: records::Lines,
     /// Changed by explicit view/position resets. Clients discard stale look deltas.
@@ -694,6 +709,7 @@ impl Host {
                 track: 0,
             },
             clock: 0,
+            timer_tone: None,
             view_epoch: 0,
             practice: practice::Practice::default(),
             inputs: cin::Stream::new(services.physics()),
@@ -907,6 +923,7 @@ impl Host {
             input
         };
         runner.clock = runner.clock.wrapping_add(1);
+        self.events.clock = runner.clock;
         let before = runner.player;
         let input = if input.valid() { input } else { before.look() };
         runner.inputs.push(&before, &runner.io, input)?;
@@ -953,8 +970,12 @@ impl Host {
             plugin.on_move(&mut services, runner, &movement, events)?;
         }
         for event in events.pending.drain(..) {
+            let cue = event.cue();
+            if let Some(tone) = cue.and_then(AudioCue::timer) {
+                runner.timer_tone = Some((runner.clock, tone));
+            }
             for plugin in &mut self.plugins {
-                if let Some(cue) = event.cue() {
+                if let Some(cue) = cue {
                     plugin.on_audio(runner, cue);
                 }
                 plugin.on_event(&mut services, runner, event)?;

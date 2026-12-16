@@ -426,6 +426,10 @@ impl Server {
         });
         Some(View {
             tick: s.last_tick,
+            timer_tone: r.timer_tone.and_then(|(clock, tone)| {
+                let age = r.clock().wrapping_sub(clock);
+                (age < 256).then_some((s.last_tick.wrapping_sub(age as u32), tone))
+            }),
             course_generation: 0,
             view_epoch: r.view_epoch,
             line_ack: s.line_ack,

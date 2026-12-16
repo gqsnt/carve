@@ -2,6 +2,8 @@
 //! needs a pakfile, a material definition, or a mounted installation.
 mod atlas;
 mod camera;
+mod contact;
+pub use contact::Contacts;
 pub mod cooked;
 mod materials;
 mod plan;

@@ -21,6 +21,27 @@ type Id = u16;
 const NONE: Id = Id::MAX;
 const PLAYER: Id = 1;
 
+/// The latest server-confirmed timer edge. Its command tick is stable
+/// across retransmissions and independent of client wall-clock time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TimerTone {
+    Start = 1,
+    Split,
+    Finish,
+    PersonalBest,
+    WorldRecord,
+}
+impl TimerTone {
+    pub const ALL: [Self; 5] = [
+        Self::Start,
+        Self::Split,
+        Self::Finish,
+        Self::PersonalBest,
+        Self::WorldRecord,
+    ];
+}
+
 // Plain gameplay observations shared by local play, remote clients and timer plugins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[repr(u8)]

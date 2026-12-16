@@ -186,7 +186,7 @@ impl Capture {
                 .as_mut()
                 .map(|d| d.take().context("incomplete replay"))
                 .transpose()?;
-            self.pending = Some(writer.stage(run, main, splits, replay, inputs)?);
+            self.pending = Some(writer.stage(run, main, events.clock, splits, replay, inputs)?);
             return Ok(());
         }
         let frames = self

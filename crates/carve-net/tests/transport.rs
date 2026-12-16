@@ -208,6 +208,7 @@ fn trigger_storm_reassembles_only_complete_state_even_across_wrap() -> Result<()
     let m = world(240)?;
     let mut s = initial();
     s.view.tick = u32::MAX;
+    s.view.timer_tone = Some((u32::MAX, carve_sim::game::TimerTone::Start));
     s.view.notice = Some(line(37, "Ready"));
     s.view.hud.pr_ns = Some(377_555_812_321);
     s.view.hud.wr_ns = Some(297_555_002_321);
@@ -238,6 +239,9 @@ fn trigger_storm_reassembles_only_complete_state_even_across_wrap() -> Result<()
     );
     for n in 0..5 {
         s.view.tick = n;
+        if n == 2 {
+            s.view.timer_tone = Some((2, carve_sim::game::TimerTone::PersonalBest));
+        }
         s.view.player.position.z += 1.;
         packets.clear();
         let delta = send

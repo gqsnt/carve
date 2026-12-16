@@ -1,0 +1,301 @@
+use super::*;
+use anyhow::{Context, Result};
+use mixer::{BLOCK, RATE};
+use std::time::Instant;
+
+fn render_wav(duplicates: bool) -> Vec<u8> {
+    let (mut audio, mut mixer, _) = Audio::channel(
+        TickRate::Hundred,
+        Volume {
+            wind: 17,
+            ..Default::default()
+        },
+        Contacts::default(),
+    );
+    let mut wav = Vec::with_capacity(44 + RATE as usize * 4 * 3);
+    wav.extend(b"RIFF");
+    wav.extend((36 + RATE * 4 * 3).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    wav.extend(1u16.to_le_bytes());
+    wav.extend(2u16.to_le_bytes());
+    wav.extend(RATE.to_le_bytes());
+    wav.extend((RATE * 4).to_le_bytes());
+    wav.extend(4u16.to_le_bytes());
+    wav.extend(16u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend((RATE * 4 * 3).to_le_bytes());
+    let mut before = View::default();
+    let mut buf = [0.; 960];
+    for tick in 1..=300u32 {
+        let mut after = before;
+        after.tick = tick;
+        after.player.ground = (tick <= 40 || tick > 80).then_some(0);
+        after.player.velocity.x = if tick < 155 { 240. } else { 950. };
+        after.player.water_level = u8::from((87..102).contains(&tick));
+        let tone = match tick {
+            8 => Some(TimerTone::Start),
+            100 => Some(TimerTone::Split),
+            146 => Some(TimerTone::PersonalBest),
+            220 => Some(TimerTone::WorldRecord),
+            _ => None,
+        };
+        if let Some(t) = tone {
+            after.timer_tone = Some((tick, t));
+        }
+        let mut step = Step::default();
+        step.movement.jumped = tick == 41;
+        step.movement.landed = tick == 81;
+        step.movement.ramp_touch = tick == 62;
+        step.teleported = tick == 122;
+        if tick == 140 {
+            step.impulse_gain = 280.;
+        }
+        audio.step(tick, before, after, step, None);
+        if duplicates {
+            for _ in 0..3 {
+                audio.step(tick, before, after, step, None);
+                audio.timer(before.timer_tone);
+                if tick >= 50 {
+                    audio.local(41, 0, Sound::Jump, 0.9);
+                }
+                if tick >= 42 {
+                    audio.local(31, 2, Sound::Step(Semantic::Wood), 0.9);
+                }
+            }
+        }
+        mixer.render(&mut buf);
+        for s in buf {
+            assert!(s.is_finite() && s.abs() <= 1.);
+            wav.extend(((s * 32767.) as i16).to_le_bytes());
+        }
+        before = after;
+    }
+    wav
+}
+
+#[test]
+fn synthesized_wav_and_rollback_are_sample_exact() -> Result<()> {
+    let bytes = render_wav(false);
+    assert_eq!(bytes, render_wav(true));
+    assert_eq!(bytes.len(), 44 + RATE as usize * 12);
+    assert_eq!(&bytes[..4], b"RIFF");
+    assert!(bytes[44..].iter().any(|&v| v > 0));
+    let samples = bytes[44..].as_chunks::<2>().0;
+    let peak = samples
+        .iter()
+        .map(|&s| i16::from_le_bytes(s).unsigned_abs())
+        .max()
+        .context("samples")?;
+    assert!((2000..32000).contains(&peak));
+    for t in TimerTone::ALL {
+        let (mut output, mut mix, _) =
+            Audio::channel(TickRate::Source, Default::default(), Contacts::default());
+        let mut frames = [0.; BLOCK];
+        output.timer(Some((97, t)));
+        mix.render(&mut frames);
+        assert!(frames.iter().any(|&x| x != 0.));
+    }
+    Ok(())
+}
+
+#[test]
+fn seq_ids_survive_wrap_late_receipts_and_wrong_world() {
+    let mut h = History::new(7, 4);
+    let mut k = Key {
+        session: 7,
+        world_gen: 4,
+        tick: u32::MAX - 2,
+        event_seq: 6,
+    };
+    assert!(h.claim(k));
+    assert!(h.claim(Key { tick: 3, ..k }));
+    assert!(!h.claim(k));
+    k.event_seq += 1;
+    assert!(h.claim(k));
+    assert!(!h.claim(Key {
+        session: 3,
+        tick: 4,
+        ..k
+    }));
+    assert!(!h.claim(Key {
+        world_gen: 3,
+        tick: 5,
+        ..k
+    }));
+    assert!(h.claim(Key { tick: 1050, ..k }));
+    assert!(!h.claim(k));
+    assert!(History::new(7, 5).claim(Key { world_gen: 5, ..k }));
+}
+
+#[test]
+fn surface_timbres_music_mute_and_spectator_focus() -> Result<()> {
+    let sample = |s| {
+        let (mut output, mut mix, _) =
+            Audio::channel(TickRate::Source, Default::default(), Contacts::default());
+        let mut frames = [0.; BLOCK];
+        output.local(1, 2, Sound::Step(s), 1.);
+        mix.render(&mut frames);
+        frames
+    };
+    assert_ne!(sample(Semantic::Wood), sample(Semantic::Metal));
+    assert_ne!(sample(Semantic::Glass), sample(Semantic::Water));
+    let (mut output, mut mix, tx) =
+        Audio::channel(TickRate::Hundred, Default::default(), Contacts::default());
+    assert!(!output.peers());
+    let mut frames = [0.; BLOCK];
+    output.emit(
+        1,
+        16,
+        Cue {
+            sound: Sound::Jump,
+            gain: 1.,
+            pan: 0.,
+            peer: true,
+        },
+    );
+    mix.render(&mut frames);
+    assert_eq!(frames, [0.; BLOCK]);
+    let pose = Avatar {
+        position: Vec3::ZERO,
+        pitch: 0.,
+        yaw: 0.,
+        ducked: false,
+        cut: 1,
+    };
+    output.focused(2, pose, 0.);
+    output.focused(
+        3,
+        Avatar {
+            position: Vec3::Z * 2.,
+            ..pose
+        },
+        150.,
+    );
+    mix.render(&mut frames);
+    assert!(frames.iter().any(|&s| s != 0.));
+    assert!(output.command("!stopsound"));
+    tx.try_send([0.6; BLOCK])
+        .map_err(|_| anyhow::anyhow!("music input"))?;
+    mix.render(&mut frames);
+    assert_eq!(frames, [0.; BLOCK]);
+    assert!(output.command("!music on"));
+    mix.render(&mut frames);
+    assert!(frames.iter().all(|&s| s > 0.));
+    Ok(())
+}
+
+#[test]
+fn map_music_uses_only_valid_ambient_references() -> Result<()> {
+    let entities = carve_bsp::Entities::parse(
+        br##"
+        {"classname" "ambient_generic" "message" "#Music/Run.MP3"}
+        {"classname" "ambient_generic" "message" "../other.wav"}
+        {"classname" "ambient_generic" "message" "Sound/Sleep.wav" "spawnflags" "16"}
+        {"classname" "ambient_generic" "message" "sound/local.wav" "spawnflags" "32"}
+        {"classname" "ambient_generic" "message" "file.bin"}
+    "##
+        .to_vec(),
+    )?;
+    let tracks = music::tracks(&entities);
+    assert_eq!(tracks.len(), 2);
+    assert_eq!(tracks[0].path, "sound/music/run.mp3");
+    assert_eq!(tracks[1].path, "sound/local.wav");
+    Ok(())
+}
+
+#[test]
+#[ignore = "W1-B04 release latency and WAV artifact"]
+fn measure_wave_file() -> Result<()> {
+    let mut samples = [0u128; 31];
+    let mut output = vec![];
+    for slot in &mut samples {
+        let start = Instant::now();
+        let data = std::hint::black_box(render_wav(false));
+        *slot = start.elapsed().as_nanos();
+        output = data;
+    }
+    samples.sort_unstable();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/wave1/audio");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("cues.wav"), &output)?;
+    println!(
+        "W1-B04 WAV 3 s stereo PCM16 48000 Hz 300 ticks at 100 Hz bytes={} samples=31 p50={} p95={} max={} ns, disk excluded",
+        output.len(),
+        samples[15],
+        samples[29],
+        samples[30]
+    );
+    Ok(())
+}
+
+#[test]
+fn ambient_from_virtual_archive_decodes_into_music_bus() -> Result<()> {
+    use std::{fs, path::Path};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
+    fs::create_dir_all(&root)?;
+    let path = root.join(format!(
+        "music-{}-{}_dir.vpk",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let wave = render_wav(false);
+    let mut index = b"wav\0sound\0example\0".to_vec();
+    index.extend(crc32fast::hash(&wave).to_le_bytes());
+    index.extend(0u16.to_le_bytes());
+    index.extend(0x7fffu16.to_le_bytes());
+    index.extend(0u32.to_le_bytes());
+    index.extend((wave.len() as u32).to_le_bytes());
+    index.extend([255, 255, 0, 0, 0]);
+    let mut vpk = vec![];
+    for v in [0x55aa1234, 1, index.len() as u32] {
+        vpk.extend(v.to_le_bytes());
+    }
+    vpk.extend(index);
+    vpk.extend(wave);
+    fs::write(&path, vpk)?;
+    let mut assets = Assets::default();
+    assets.mount_vpk(&path)?;
+    let entities = carve_bsp::Entities::parse(
+        br#"{"classname" "ambient_generic" "message" "example.wav" "spawnflags" "32"}"#.to_vec(),
+    )?;
+    let control = Arc::new(Control::new(Volume::default()));
+    let (tx, rx) = mpsc::sync_channel(2);
+    let shared = control.clone();
+    let worker = thread::spawn(move || music::run(assets, music::tracks(&entities), tx, shared));
+    let mut audible = 0;
+    for _ in 0..110 {
+        let chunk = rx.recv_timeout(std::time::Duration::from_secs(2))?;
+        audible += chunk.iter().filter(|v| v.abs() > 0.001).count();
+    }
+    control.stop.store(true, Ordering::Release);
+    drop(rx);
+    worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("music worker failed"))?;
+    assert!(audible > 10000);
+    fs::remove_file(path)?;
+    Ok(())
+}
+
+#[test]
+fn movement_and_mix_no_steady_allocations() {
+    let (mut output, mut mix, _) =
+        Audio::channel(TickRate::Hundred, Volume::default(), Contacts::default());
+    let mut buf = [0.; 512];
+    let mut step = Step::default();
+    step.movement.jumped = true;
+    let v = View::default();
+    output.step(0, v, v, step, None);
+    mix.render(&mut buf);
+    let counts = allocation_counter::measure(|| {
+        for tick in 1..=128 {
+            output.step(tick, v, v, step, None);
+            output.step(tick, v, v, step, None);
+            mix.render(&mut buf);
+        }
+    });
+    assert_eq!(counts.count_total, 0);
+}

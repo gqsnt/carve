@@ -812,6 +812,28 @@ impl Canvas<'_> {
                     }
                     self.rect([right + 3., cy - 10., 2., 20.], 0., MINT);
                 }
+                if !active && let Setting::Volume(channel) = s {
+                    let width = (a.w * 0.14).min(135.);
+                    let x = right - width - 52.;
+                    let fraction = f32::from(channel.percent(m.options.profile.data.audio)) / 100.;
+                    self.rect([x, cy - 2., width, 4.], 2., SLATE);
+                    if fraction > 0. {
+                        self.rect([x, cy - 2., width * fraction, 4.], 2., MINT);
+                    }
+                    self.rect([x + width * fraction - 4., cy - 7., 8., 14.], 4., WHITE);
+                    for i in 0..=20u8 {
+                        self.hit(
+                            m,
+                            [
+                                x + (f32::from(i) - 0.5) * width / 20.,
+                                cy - 12.,
+                                width / 20.,
+                                24.,
+                            ],
+                            Action::Volume(channel, i * 5),
+                        );
+                    }
+                }
                 let font = if s.toggle() { Body } else { Mono };
                 self.right(
                     font,

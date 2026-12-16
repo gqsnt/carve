@@ -189,6 +189,7 @@ pub struct ClientConfig {
     pub auth_ticket: Option<PathBuf>,
     pub fastdl: crate::fastdl::FastDl,
     pub video: Video,
+    pub audio: crate::volume::Volume,
     pub hud: HudSettings,
     pub mouse: Mouse,
     /// When present, a full table including alternate keys for one action.
@@ -214,6 +215,7 @@ impl Default for ClientConfig {
             auth_ticket: None,
             fastdl: Default::default(),
             video: Video::default(),
+            audio: Default::default(),
             hud: HudSettings::default(),
             mouse: Mouse::default(),
             binds: None,
@@ -250,6 +252,7 @@ impl ClientConfig {
                 .all(|n| (0.7..=1.5).contains(&n)),
             "HUD scale must be 0.7 to 1.5"
         );
+        ensure!(self.audio.valid(), "audio levels must be between 0 and 100");
         let v = &self.video;
         ensure!(
             (320..=8192).contains(&v.width)
@@ -578,6 +581,9 @@ mod tests {
         assert!(saved.contains("[hud.bhop]") && saved.contains("[hud.surf]"));
         p.update(|d| {
             d.hud.bhop.show_sync = false;
+            d.audio.master = 41;
+            d.audio.wind = 21;
+            d.audio.peers = 22;
             d.hud.surf.speed_delta_color = false;
             Ok(())
         })?;
@@ -589,6 +595,7 @@ mod tests {
     fn bad_preferences_are_rejected() {
         for s in [
             "name=''",
+            "[audio]\nmaster=101",
             "[mouse]\npitch=0",
             "[mouse]\nsensitivity=nan",
             "[binds]\ne='+forward; exec'",

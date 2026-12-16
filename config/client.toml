@@ -15,6 +15,16 @@ enabled = true
 allow_loopback = false
 quota_mib = 2048
 
+# Per-channel gain in percent. Wind and nearby runners are opt-in.
+[audio]
+master = 65
+footsteps = 46
+movement = 54
+timer = 64
+music = 28
+wind = 0
+peers = 0
+
 [video]
 width = 1600
 height = 900

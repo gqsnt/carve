@@ -1,4 +1,6 @@
 //! Native window and offscreen client for the Carve time trial engine.
+#[cfg(feature = "audio")]
+mod audio;
 pub mod config;
 mod fastdl;
 pub mod game;
@@ -9,4 +11,5 @@ pub mod offscreen;
 pub mod options;
 pub mod play;
 pub mod render;
+pub mod volume;
 pub use carve_vis::scene;

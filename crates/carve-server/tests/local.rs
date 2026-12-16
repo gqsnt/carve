@@ -403,6 +403,10 @@ fn committed_world_records_survive_restart_disconnect_and_shutdown() -> Result<(
                     );
                 } else {
                     assert_eq!(after.phase, Phase::Finished);
+                    assert_eq!(
+                        s.view(runner, 0).context("runner")?.timer_tone,
+                        Some((next, carve_sim::game::TimerTone::WorldRecord))
+                    );
                     assert!(matches!(
                         after.comparison.map(|c| c.gate),
                         Some(carve_sim::game::Gate::Finish)

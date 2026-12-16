@@ -123,13 +123,18 @@ pub(crate) fn load(o: &Options, level: &Level) -> Result<(Scene, Arc<Arena>, Ass
             } else if !level.auto_props
                 && let Some(game) = &o.game
             {
+                #[cfg(feature = "audio")]
+                let music = crate::audio::music_paths(&arena.map);
+                #[cfg(not(feature = "audio"))]
+                let music: Vec<String> = Vec::new();
                 assets.mount_references(
                     game,
                     scene
                         .library
                         .groups
                         .iter()
-                        .flat_map(|s| s.layers.iter().map(|l| l.path.as_str())),
+                        .flat_map(|s| s.layers.iter().map(|l| l.path.as_str()))
+                        .chain(music.iter().map(String::as_str)),
                 )?;
             }
         }
@@ -190,6 +195,9 @@ impl Play {
             scene.atlas.height,
             start.elapsed().as_secs_f64() * 1000.
         );
+        #[cfg(feature = "audio")]
+        let soundscape =
+            (!o.offscreen()).then(|| crate::audio::Soundscape::new(&scene, &arena.map, &assets));
         scene.plan.cull = o.cull;
         let mut world = World::streaming(
             gpu,
@@ -264,6 +272,11 @@ impl Play {
             game.physics.ramp_fix,
             o.fps
         );
+        #[cfg(feature = "audio")]
+        if let Some(scene) = soundscape {
+            game.sound = crate::audio::Audio::start(scene, game.physics.rate, o.profile.data.audio)
+                .map(Box::new);
+        }
         for line in &o.commands {
             ensure!(game.enqueue(line), "invalid startup command");
         }

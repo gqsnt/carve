@@ -36,6 +36,7 @@ pub enum Action {
     Add,
     ToggleFavorite,
     Setting(usize),
+    Volume(crate::volume::Channel, u8),
     Bind(usize),
     Defaults,
     Scroll(isize),
@@ -377,6 +378,13 @@ impl Lobby {
             Action::Console => {
                 self.console.panel = Panel::Console;
                 self.console.clear_input();
+            }
+            Action::Volume(channel, percent) => {
+                self.options.profile.update(|c| {
+                    *channel.slider(&mut c.audio) = percent;
+                    Ok(())
+                })?;
+                self.message(format!("{}  {}%", channel.label(), percent));
             }
             Action::Refresh => self.refresh(),
             Action::Search => self.replace = true,

@@ -14,6 +14,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 const CAPACITY: usize = BatchPort::CAPACITY;
 
 struct Pending {
+    clock: u64,
     failed: Option<Arc<str>>,
     id: u64,
     main: bool,
@@ -74,6 +75,7 @@ impl Writer {
         &mut self,
         run: Run,
         main: bool,
+        clock: u64,
         splits: &[Split],
         replay: Option<Vec<u8>>,
         inputs: Option<Vec<u8>>,
@@ -92,6 +94,7 @@ impl Writer {
             failed: None,
             id: self.next,
             main,
+            clock,
             record,
         });
         self.staged.push(Submission {
@@ -206,8 +209,11 @@ impl Host {
             map,
             shared: &mut self.shared,
         };
+        let event = Event::Complete(run, outcome);
+        if let Some(tone) = event.cue().and_then(AudioCue::timer) {
+            r.timer_tone = Some((pending.clock, tone));
+        }
         for plugin in &mut self.plugins {
-            let event = Event::Complete(run, outcome);
             if let Some(cue) = event.cue() {
                 plugin.on_audio(r, cue);
             }
@@ -276,14 +282,14 @@ mod tests {
         let (started, rx) = mpsc::sync_channel(2);
         let (tx, release) = mpsc::sync_channel(2);
         let mut writer = Writer::new(Box::new(Delayed { started, release }))?;
-        let first = writer.stage(item(), true, &[], None, None)?;
-        let second = writer.stage(item(), true, &[], None, None)?;
+        let first = writer.stage(item(), true, 0, &[], None, None)?;
+        let second = writer.stage(item(), true, 0, &[], None, None)?;
         writer.dispatch()?;
         assert_eq!(rx.recv_timeout(Duration::from_secs(3))?, 2);
         for _ in 0..1000 {
             assert!(writer.next(false).is_none());
         }
-        let third = writer.stage(item(), true, &[], None, None)?;
+        let third = writer.stage(item(), true, 0, &[], None, None)?;
         writer.dispatch()?;
         tx.send(false)?;
         for id in [first, second] {
@@ -310,12 +316,12 @@ mod tests {
         let (tx, release) = mpsc::sync_channel(1);
         let mut writer = Writer::new(Box::new(Delayed { started, release }))?;
         for _ in 0..CAPACITY {
-            writer.stage(item(), true, &[], None, None)?;
+            writer.stage(item(), true, 0, &[], None, None)?;
         }
         writer.dispatch()?;
         assert_eq!(rx.recv_timeout(Duration::from_secs(3))?, CAPACITY);
         tx.send(true)?;
-        assert!(writer.stage(item(), true, &[], None, None).is_err());
+        assert!(writer.stage(item(), true, 0, &[], None, None).is_err());
         drop(writer);
         Ok(())
     }

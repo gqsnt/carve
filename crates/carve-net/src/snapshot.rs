@@ -19,6 +19,7 @@ pub struct View {
     pub player: Player,
     pub hud: Readout,
     pub widgets: Values,
+    pub timer_tone: Option<(u32, carve_sim::game::TimerTone)>,
     pub ghosts: [Option<Avatar>; 2],
     pub notice: Option<Line>,
 }
@@ -159,7 +160,7 @@ struct Base {
     tick: u32,
     player: [u32; 25],
     hud: [u32; 22],
-    widgets: [u32; 6],
+    widgets: [u32; 8],
     notice_id: Option<u32>,
 }
 impl Base {
@@ -168,7 +169,11 @@ impl Base {
             tick: v.tick,
             player: player(v.player),
             hud: hud(v.hud),
-            widgets: std::array::from_fn(|i| v.widgets.0[i / 3][i % 3] as u32),
+            widgets: std::array::from_fn(|i| match i {
+                6 => v.timer_tone.map_or(0, |(t, _)| t),
+                7 => v.timer_tone.map_or(0, |(_, k)| k as u32),
+                _ => v.widgets.0[i / 3][i % 3] as u32,
+            }),
             notice_id: v.notice.map(|n| n.id),
         }
     }
@@ -274,6 +279,14 @@ fn read_state(
     let player = unplayer(r.lanes(base.player)?)?;
     let hud = unhud(r.lanes(base.hud)?)?;
     let fields = r.lanes(base.widgets)?;
+    let timer_tone = match fields[7] {
+        0 if fields[6] == 0 => None,
+        1..=5 if tick.wrapping_sub(fields[6]) < 256 => Some((
+            fields[6],
+            carve_sim::game::TimerTone::ALL[fields[7] as usize - 1],
+        )),
+        _ => return None,
+    };
     let widgets = Values(std::array::from_fn(|i| {
         std::array::from_fn(|j| fields[i * 3 + j] as i32)
     }));
@@ -291,6 +304,7 @@ fn read_state(
             player,
             hud,
             widgets,
+            timer_tone,
             ghosts,
             notice,
         },

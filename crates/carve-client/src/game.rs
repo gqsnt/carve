@@ -23,6 +23,8 @@ pub struct Game {
     pub physics: Physics,
     pub controls: Controls,
     pub view: View,
+    #[cfg(feature = "audio")]
+    pub(crate) sound: Option<Box<crate::audio::Audio>>,
     pub last_input: UserCmd,
     pub last_step: Step,
     pub ticks: u64,
@@ -64,6 +66,8 @@ impl Game {
             physics,
             controls: Controls::new(binds, view.player.pitch, view.player.yaw),
             view,
+            #[cfg(feature = "audio")]
+            sound: None,
             last_input: view.player.look(),
             last_step: Step::default(),
             ticks: 0,
@@ -250,6 +254,10 @@ impl Game {
         }
     }
     pub fn enqueue(&mut self, line: &str) -> bool {
+        #[cfg(feature = "audio")]
+        if self.sound.as_ref().is_some_and(|s| s.command(line)) {
+            return true;
+        }
         if line.trim().is_empty() || line.chars().any(char::is_control) || self.commands.len() >= 16
         {
             return false;
@@ -355,6 +363,10 @@ impl Game {
             }
             let previous = self.view;
             self.view = r.view();
+            #[cfg(feature = "audio")]
+            if let Some(output) = &mut self.sound {
+                output.timer(self.view.timer_tone);
+            }
             self.interval = self.physics.rate.interval().mul_f64(r.client.pacing());
             if previous.tick != self.view.tick {
                 if let Some(old) = offsets {
@@ -406,6 +418,21 @@ impl Game {
                 };
                 self.last_step = remote.step(&self.arena.map, cmd, line)?;
                 self.view = remote.view();
+            }
+        }
+        #[cfg(feature = "audio")]
+        if self.sound.is_some() {
+            let tick = match &self.link {
+                Link::Remote(r) => r.client.current.tick,
+                Link::Local(_) => self.view.tick,
+            };
+            let peers = self
+                .sound
+                .as_ref()
+                .is_some_and(|s| s.peers())
+                .then(|| self.peers());
+            if let Some(output) = &mut self.sound {
+                output.step(tick, previous, self.view, self.last_step, peers);
             }
         }
         let reset = previous.view_epoch != self.view.view_epoch || self.last_step.reset_view;

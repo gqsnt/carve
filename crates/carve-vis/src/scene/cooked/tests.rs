@@ -76,6 +76,9 @@ fn collision_only_bevels_cover_every_face_and_repeat_exactly() -> Result<()> {
         density: 0.79,
     };
     assert_eq!(scene.counts.proxies, 1);
+    let contact = Contacts::new(&scene);
+    assert_eq!(contact.at(Vec3::Z * 16.), Semantic::Metal);
+    assert_eq!(contact.at(Vec3::Y * 55.), Semantic::Concrete);
     assert_eq!(scene.vertices.len(), 6 * 4 * 2);
     assert_eq!(scene.plan.source.len(), 6 * (4 * 6 + 6));
     for triangle in scene.plan.source.as_chunks::<3>().0 {
