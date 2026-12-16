@@ -31,6 +31,11 @@ const USAGE: &str = "carve-server [map.bsp|map.cvmap-sim] [options]
   --speed NUMBER       ground run speed
   --air-accel NUMBER   air acceleration
   --max-velocity NUM   per-axis velocity cap
+  --manage ACTION ISSUER PROVIDER SUBJECT [ROLE]
+                       offline reserve, ban, unban, mute, role, erase
+  --manage erase-local ID     erase an archived or local profile by database ID
+  --manage review RUN STATUS
+                       pending_review, active, invalidated, restored
   --console            read admin commands from stdin (automatic on a terminal)
   --no-console         ignore stdin
   --seconds NUMBER     exit after a fixed duration and print traffic counts";
@@ -60,6 +65,57 @@ fn console() -> Result<Receiver<String>> {
             }
         })?;
     Ok(rx)
+}
+
+fn manage(config: &ServerConfig, args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
+    use carve_db::{
+        Principal, RecordId,
+        authority::{Eligibility, Operation, Provision},
+        hub::Source,
+    };
+    let fields = args
+        .map(|arg| arg.into_string().ok().context("invalid operator argument"))
+        .collect::<Result<Vec<_>>>()?;
+    let fields: Vec<_> = fields.iter().map(String::as_str).collect();
+    let op = match fields.as_slice() {
+        ["erase-local", id] => Operation::EraseLocal(carve_db::AccountId(id.parse()?)),
+        ["review", id, state] => Operation::Review(
+            RecordId(id.parse()?),
+            match *state {
+                "pending_review" => Eligibility::PendingReview,
+                "active" => Eligibility::Active,
+                "invalidated" => Eligibility::Invalidated,
+                "restored" => Eligibility::Restored,
+                _ => bail!("unknown review state"),
+            },
+        ),
+        [action, iss, provider, subject, extra @ ..] => Operation::Account(
+            Principal::new(iss, provider, subject)?,
+            match (*action, extra) {
+                ("reserve", []) => Provision::Reserve,
+                ("ban", []) => Provision::Ban,
+                ("unban", []) => Provision::Unban,
+                ("mute", []) => Provision::Mute,
+                ("role", [role]) => Provision::Role(role.parse()?),
+                ("erase", []) => Provision::Erase,
+                _ => bail!("invalid operator action or arguments"),
+            },
+        ),
+        _ => bail!("see --help for --manage"),
+    };
+    let source = match &config.postgres_env {
+        None => Source::Sqlite(config.database.clone()),
+        #[cfg(feature = "postgres")]
+        Some(k) => Source::Postgres(std::env::var(k)?),
+        #[cfg(not(feature = "postgres"))]
+        Some(_) => bail!("requires the postgres feature"),
+    };
+    if let Some(id) = carve_db::authority::manage(source, op)? {
+        println!("Local account #{}", id.0);
+    } else {
+        println!("Review committed");
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -97,6 +153,7 @@ fn main() -> Result<()> {
     while let Some(flag) = args.next() {
         let flag = flag.to_str().context("invalid option")?;
         match flag {
+            "--manage" => return manage(&config, args),
             "--hub" => {
                 config.hub.enabled = true;
                 continue;

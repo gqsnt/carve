@@ -320,6 +320,12 @@ impl Rotation {
             server.start_wr_webhook()?;
         }
         server.set_chat_policy(c.chat)?;
+        ensure!(
+            c.owners
+                .iter()
+                .all(|&id| server.host.storage().provisioned(carve_db::AccountId(id))),
+            "owners require existing local IDs from --manage reserve"
+        );
         server.set_owners(&c.owners)?;
         server.admin.enabled = c.plugins.iter().any(|s| s == "admin");
         server.downloads = c

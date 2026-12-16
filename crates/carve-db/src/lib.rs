@@ -1,6 +1,8 @@
 //! Typed persistence for time trials. Only the storage implementation knows SQL.
 //! Nothing here runs from the per-command movement path.
 pub mod admin;
+pub mod authority;
+pub use authority::{Admission, Lookup, Principal};
 pub mod hub;
 pub use admin::{Access, Action, Decision};
 pub mod blob;
@@ -196,6 +198,9 @@ pub trait Storage: BatchWriter {
     ) -> bool {
         false
     }
+    fn provisioned(&self, _id: AccountId) -> bool {
+        false
+    }
     fn access(&self) -> Option<&Access> {
         None
     }
@@ -210,6 +215,14 @@ pub trait Storage: BatchWriter {
     }
     fn project(&mut self, _map: MapId) -> Result<Projection> {
         anyhow::bail!("projection unavailable")
+    }
+    /// Only the storage worker resolves a persistent identity. Game code
+    /// uses lookup and polls the ticket without blocking.
+    fn resolve(&mut self, _: &Principal) -> Result<(AccountId, Access)> {
+        anyhow::bail!("identity store unavailable")
+    }
+    fn lookup(&mut self, _: Principal) -> Result<Lookup> {
+        anyhow::bail!("identity worker unavailable")
     }
     fn account(&mut self, id: AccountId, provider: &str, display_name: &str) -> Result<()>;
     fn player(&mut self, name: &str) -> Result<PlayerId> {

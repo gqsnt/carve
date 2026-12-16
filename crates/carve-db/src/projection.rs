@@ -62,6 +62,7 @@ pub(crate) struct Live {
     pub(crate) names: BTreeMap<AccountId, (String, String)>,
     pub(crate) zone_edit: Option<Vec<Zone>>,
     pub(crate) dirty: bool,
+    pub(crate) directory: BTreeMap<Principal, AccountId>,
     pub(crate) history: Vec<Record>,
 }
 impl Live {
@@ -92,6 +93,12 @@ impl Storage for Live {
         self.worker
             .as_ref()
             .is_some_and(|w| w.flag(actor, kind, tick, data))
+    }
+    fn provisioned(&self, id: AccountId) -> bool {
+        self.data
+            .identities
+            .get(&id)
+            .is_some_and(|(provider, _)| provider != "legacy")
     }
     fn access(&self) -> Option<&Access> {
         Some(&self.data.access)
@@ -143,6 +150,32 @@ impl Storage for Live {
     }
     fn map(&mut self, _: &str, _: u32) -> Result<MapId> {
         Ok(self.map)
+    }
+    fn lookup(&mut self, p: Principal) -> Result<Lookup> {
+        p.validate()?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        if let Some(w) = &self.worker {
+            w.send(worker::Work::Resolve(p, tx))?;
+        } else {
+            // Volatile test and practice worlds do not have a SQL worker.
+            let next = self
+                .names
+                .keys()
+                .chain(self.data.identities.keys())
+                .chain(self.directory.values())
+                .map(|i| i.0)
+                .max()
+                .unwrap_or_default()
+                .max(0)
+                .checked_add(1)
+                .context("account space exhausted")?;
+            let id = *self.directory.entry(p).or_insert(AccountId(next));
+            let _ = tx.try_send(Ok(Admission {
+                id,
+                access: Arc::new(self.data.access.clone()),
+            }));
+        }
+        Ok(Lookup(rx))
     }
     fn account(&mut self, id: AccountId, provider: &str, name: &str) -> Result<()> {
         validate_account(id, provider, name)?;

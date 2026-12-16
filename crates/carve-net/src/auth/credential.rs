@@ -11,9 +11,22 @@ const CERT: &[u8] = b"carve/issuer/v2\0";
 const PROOF: &[u8] = b"carve/proof/v2\0";
 const TICKET: &[u8] = b"CET2";
 
+/// A key is selected by the exact (issuer, kid) pair. Rotating keys
+/// within an issuer preserves the subject namespace.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssuerKey {
+    pub iss: String,
+    pub kid: String,
+    pub issuer: String,
+    #[serde(default)]
+    pub revoked: Vec<i64>,
+}
+
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
+    pub keys: Vec<IssuerKey>,
     pub allow_guest: bool,
     pub issuer: String,
     pub iss: String,
@@ -25,6 +38,7 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
+            keys: vec![],
             allow_guest: true,
             issuer: String::new(),
             iss: "carve-dev".into(),
@@ -38,7 +52,7 @@ impl Default for Policy {
 impl Policy {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.allow_guest || !self.issuer.is_empty(),
+            self.allow_guest || !self.issuer.is_empty() || !self.keys.is_empty(),
             "set an issuer or allow guests"
         );
         ensure!(
@@ -48,18 +62,45 @@ impl Policy {
                 && self.min_assurance > 0,
             "invalid issuer policy"
         );
-        if !self.issuer.is_empty() {
-            self.verifier()?;
+        ensure!(self.keys.len() <= 64, "too many issuer keys");
+        let mut pairs = std::collections::BTreeSet::new();
+        for (iss, kid, key, _) in self.trusted() {
+            ensure!(
+                label(iss, 64)
+                    && !iss.starts_with('@')
+                    && label(kid, 32)
+                    && pairs.insert((iss, kid)),
+                "invalid or duplicate (issuer,kid)"
+            );
+            Self::verifier(key)?;
         }
         Ok(())
     }
-    fn verifier(&self) -> Result<VerifyingKey> {
+    fn trusted(&self) -> impl Iterator<Item = (&str, &str, &str, &[i64])> {
+        (!self.issuer.is_empty())
+            .then_some((
+                self.iss.as_str(),
+                self.kid.as_str(),
+                self.issuer.as_str(),
+                self.revoked.as_slice(),
+            ))
+            .into_iter()
+            .chain(self.keys.iter().map(|k| {
+                (
+                    k.iss.as_str(),
+                    k.kid.as_str(),
+                    k.issuer.as_str(),
+                    k.revoked.as_slice(),
+                )
+            }))
+    }
+    fn verifier(key: &str) -> Result<VerifyingKey> {
         ensure!(
-            self.issuer.len() == 64 && self.issuer.is_ascii(),
+            key.len() == 64 && key.is_ascii(),
             "expected issuer public key hex"
         );
         let mut bytes = [0; 32];
-        for (i, pair) in self.issuer.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        for (i, pair) in key.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             bytes[i] = u8::from_str_radix(std::str::from_utf8(pair)?, 16)?;
         }
         let k = VerifyingKey::from_bytes(&bytes)?;
@@ -83,18 +124,24 @@ impl Policy {
             .context("missing issuer signature")?;
         let claim = Claim::read(payload).context("invalid certificate")?;
         ensure!(
-            claim.iss.as_str() == self.iss.as_str()
-                && claim.kid.as_str() == self.kid.as_str()
-                && claim.aud.as_str() == self.audience.as_str()
+            claim.aud.as_str() == self.audience.as_str()
                 && claim.assurance >= self.min_assurance
                 && claim.display_name.as_str() == name,
             "wrong issuer, name, audience or assurance"
         );
+        let (_, _, key, _) = self
+            .trusted()
+            .find(|&(iss, kid, _, _)| iss == claim.iss.as_str() && kid == claim.kid.as_str())
+            .context("untrusted issuer or key id")?;
         ensure!(
-            now < claim.exp && !self.revoked.contains(&claim.account_id),
+            now < claim.exp
+                && !self
+                    .trusted()
+                    .any(|(iss, _, _, revoked)| iss == claim.iss.as_str()
+                        && revoked.contains(&claim.account_id)),
             "expired or revoked certificate"
         );
-        self.verifier()?
+        Self::verifier(key)?
             .verify_strict(payload, &Signature::from_bytes(signature))
             .context("invalid issuer signature")?;
         let client = VerifyingKey::from_bytes(&claim.client_pubkey)?;
@@ -309,5 +356,54 @@ impl Ticket {
         data.try_extend_from_slice(&signature.to_bytes())
             .map_err(|_| anyhow::anyhow!("proof too long"))?;
         Ok(data)
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    #[test]
+    fn exact_key_selection_rotation_and_issuer_scoped_revocation() -> Result<()> {
+        let a = Issuer::generate()?;
+        let b = Issuer::generate()?;
+        let rotated = Issuer::generate()?;
+        let mut policy = Policy {
+            allow_guest: false,
+            keys: vec![],
+            ..Default::default()
+        };
+        for (iss, kid, issuer) in [("A", "k", &a), ("B", "k", &b), ("A", "next", &rotated)] {
+            policy.keys.push(IssuerKey {
+                iss: iss.into(),
+                kid: kid.into(),
+                issuer: issuer.public_key(),
+                revoked: vec![],
+            });
+        }
+        policy.validate()?;
+        let verify = |policy: &Policy, issuer: &Issuer, iss: &str, kid: &str| -> Result<()> {
+            let proof = issuer
+                .mint_claims(42, "runner", "Zed", kid, "carve", 200, (iss, None))?
+                .prove([7; 32])?;
+            let claim = policy
+                .admit(&proof, "Zed", [7; 32], 99)?
+                .context("no claim")?;
+            ensure!(
+                claim.iss.as_str() == iss && claim.account_id == 42,
+                "wrong subject"
+            );
+            Ok(())
+        };
+        verify(&policy, &a, "A", "k")?;
+        verify(&policy, &b, "B", "k")?;
+        verify(&policy, &rotated, "A", "next")?;
+        assert!(verify(&policy, &a, "B", "k").is_err());
+        assert!(verify(&policy, &a, "A", "next").is_err());
+        policy.keys[0].revoked.push(42);
+        assert!(verify(&policy, &rotated, "A", "next").is_err());
+        verify(&policy, &b, "B", "k")?;
+        policy.keys.push(policy.keys[0].clone());
+        assert!(policy.validate().is_err());
+        Ok(())
     }
 }

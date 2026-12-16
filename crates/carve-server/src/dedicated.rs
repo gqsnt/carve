@@ -48,7 +48,16 @@ pub struct Traffic {
     pub levels: u64,
 }
 
+struct Login {
+    kind: PacketKind,
+    holder: Option<carve_sim::Hash>,
+    restored: Option<(carve_net::SessionId, i64)>,
+    principal: Option<carve_db::Principal>,
+    expires: u64,
+    lookup: Option<carve_db::Lookup>,
+}
 struct Invite {
+    login: Option<Box<Login>>,
     addr: SocketAddr,
     hello: Hello,
     token: u64,
@@ -377,6 +386,7 @@ impl Dedicated {
         self.traffic.exchanges += 1;
         transmit(&self.socket, &mut self.traffic, addr, &response);
         self.pending.push(Invite {
+            login: None,
             addr,
             hello,
             verified,
@@ -425,42 +435,140 @@ impl Dedicated {
         if !matches!(packet.kind, PacketKind::Catalog | PacketKind::Join) {
             return None;
         }
+        if pending.login.is_some() {
+            // A retry never re-runs signature checks or allocates another identity.
+            return Some(());
+        }
+        let hello = pending.hello;
+        self.traffic.admissions += 1;
+        let result = (|| -> Result<Login> {
+            let reentry = self
+                .signer
+                .as_ref()
+                .map(|k| k.unpack(packet.payload, pending.security.challenge(), auth::now()))
+                .transpose()?;
+            let claim = self.server.auth.admit(
+                reentry.as_ref().map_or(packet.payload, |r| r.proof),
+                &hello.name,
+                pending.security.challenge(),
+                auth::now(),
+            )?;
+            let principal = claim
+                .as_ref()
+                .map(|c| {
+                    let subject = if c.provider.as_str() == "steam" {
+                        c.steam_id64.unwrap_or(c.account_id as u64).to_string()
+                    } else {
+                        c.account_id.to_string()
+                    };
+                    carve_db::Principal::new(&c.iss, &c.provider, &subject)
+                })
+                .transpose()?;
+            let lookup = principal
+                .clone()
+                .map(|p| self.server.host.storage().lookup(p))
+                .transpose()?;
+            Ok(Login {
+                kind: packet.kind,
+                holder: reentry.as_ref().map(|r| r.client),
+                restored: reentry.as_ref().and_then(|r| r.restored),
+                principal,
+                expires: claim.map_or(u64::MAX, |c| c.exp),
+                lookup,
+            })
+        })();
+        match result {
+            Ok(v) => pending.login = Some(Box::new(v)),
+            Err(e) => {
+                let mut invite = self.pending.swap_remove(i);
+                return self.decline(&mut invite, e);
+            }
+        }
+        self.complete_login(i, now, check)
+    }
+
+    fn decline(&mut self, invite: &mut Invite, err: anyhow::Error) -> Option<()> {
+        let reason = err.to_string();
+        let reject = encode::reject(
+            invite.token,
+            if reason.len() < 160 {
+                &reason
+            } else {
+                "join declined"
+            },
+        )?;
+        protected(
+            &self.socket,
+            &mut self.traffic,
+            invite.addr,
+            &mut invite.security,
+            &reject,
+        );
+        Some(())
+    }
+
+    fn complete_login(
+        &mut self,
+        i: usize,
+        now: Instant,
+        check: &mut AdmissionFilter,
+    ) -> Option<()> {
+        let pending = self.pending.get(i)?;
+        let login = pending.login.as_ref()?;
+        if now.saturating_duration_since(pending.issued) >= CHALLENGE {
+            self.pending.swap_remove(i);
+            return None;
+        }
+        let answer = if let Some(lookup) = &login.lookup {
+            match lookup.poll() {
+                Ok(None) => return Some(()),
+                Ok(Some(v)) => Some(Ok(v)),
+                Err(e) => Some(Err(e)),
+            }
+        } else {
+            None
+        };
         let mut invite = self.pending.swap_remove(i);
+        let token = invite.token;
         let addr = invite.addr;
         let hello = invite.hello;
-        self.traffic.admissions += 1;
-        let mut level = 0;
-        let mut holder = None;
+        let Login {
+            holder,
+            restored,
+            kind,
+            principal,
+            expires,
+            ..
+        } = *invite.login.take()?;
+        let level = u8::from(principal.is_some());
         let result = (|| -> Result<Option<usize>> {
             ensure!(
                 !self.peers.iter().flatten().any(|p| p.invite.addr == addr),
                 "address already playing"
             );
-            let reentry = self
-                .signer
-                .as_ref()
-                .map(|k| k.unpack(packet.payload, invite.security.challenge(), auth::now()))
-                .transpose()?;
-            holder = reentry.as_ref().map(|r| r.client);
-            let restored = reentry.as_ref().and_then(|r| r.restored);
-            let claim = self.server.auth.admit(
-                reentry.as_ref().map_or(packet.payload, |r| r.proof),
-                &hello.name,
-                invite.security.challenge(),
-                auth::now(),
-            )?;
-            level = claim.as_ref().map_or(0, |c| c.assurance.min(1));
-            let (id, provider) = match &claim {
-                Some(c) => (carve_db::AccountId(c.account_id), c.provider.as_str()),
-                None => (
+            ensure!(auth::now() < expires, "expired certificate");
+            let (id, provider) = match (&principal, answer) {
+                (Some(p), Some(v)) => {
+                    let a = v.map_err(|e| {
+                        eprintln!("Account lookup failed  {e:#}");
+                        anyhow::anyhow!("identity store unavailable")
+                    })?;
+                    ensure!(
+                        !a.access.banned(a.id, Some(addr.ip()), auth::now() as i64),
+                        "account or network banned"
+                    );
+                    (a.id, p.provider.as_str())
+                }
+                (None, None) => (
                     restored
                         .filter(|v| carve_db::AccountId(v.1).unranked())
                         .map_or_else(
-                            || carve_db::AccountId::guest(invite.token),
+                            || carve_db::AccountId::guest(token),
                             |(_, id)| carve_db::AccountId(id),
                         ),
                     "guest",
                 ),
+                _ => anyhow::bail!("missing principal"),
             };
             // Refresh even on a previously idle server. No slot or
             // artifact catalog is reserved before account and IP checks.
@@ -471,7 +579,7 @@ impl Dedicated {
                 anyhow::bail!("storage update failed, retry");
             }
             self.server.check_admission(id, Some(addr.ip()))?;
-            if packet.kind == PacketKind::Catalog {
+            if kind == PacketKind::Catalog {
                 let course = self
                     .server
                     .host
@@ -542,6 +650,7 @@ impl Dedicated {
         match result {
             Ok(None) => self.pending.push(invite),
             Ok(Some(id)) => {
+                self.server.session_mut(id)?.principal = principal;
                 self.server.session_mut(id)?.address = Some(invite.addr.ip());
                 self.server.session_mut(id)?.chat.level = level;
                 self.routes.insert((addr, token), id);
@@ -576,24 +685,7 @@ impl Dedicated {
                 self.traffic.joined += 1;
                 self.snapshot(id, true);
             }
-            Err(err) => {
-                let reason = err.to_string();
-                let reject = encode::reject(
-                    invite.token,
-                    if reason.len() < 160 {
-                        &reason
-                    } else {
-                        "join declined"
-                    },
-                )?;
-                protected(
-                    &self.socket,
-                    &mut self.traffic,
-                    addr,
-                    &mut invite.security,
-                    &reject,
-                );
-            }
+            Err(err) => return self.decline(&mut invite, err),
         }
         Some(())
     }
@@ -867,8 +959,17 @@ impl Dedicated {
         }
     }
 
+    fn admissions(&mut self, now: Instant) {
+        for i in (0..self.pending.len()).rev() {
+            if self.pending[i].login.is_some() {
+                self.complete_login(i, now, &mut |_, _, _, _| Ok(()));
+            }
+        }
+    }
+
     /// Bound work per tick even if multiple connections are busy.
     pub fn poll(&mut self) -> io::Result<()> {
+        self.admissions(Instant::now());
         for _ in 0..self.peers.len().max(PLAYERS) * 8 {
             if !self.receive()? {
                 break;
@@ -1270,6 +1371,9 @@ impl Dedicated {
             }
             let step = self.server.host.physics().rate.interval();
             if self.server.online() == 0 {
+                self.admissions(now);
+            }
+            if self.server.online() == 0 {
                 // A disconnect can leave a final record in flight. Resolve
                 // that before sleeping indefinitely on the UDP socket.
                 if let Err(e) = self.server.flush_records() {
@@ -1279,6 +1383,12 @@ impl Dedicated {
                     .into_iter()
                     .chain(pending.as_ref().map(|(at, _)| *at))
                     .chain(console.as_ref().map(|_| now + Duration::from_millis(100)))
+                    .chain(
+                        self.pending
+                            .iter()
+                            .any(|v| v.login.is_some())
+                            .then_some(now + Duration::from_millis(2)),
+                    )
                     .min();
                 self.socket.set_read_timeout(deadline.map(|e| {
                     e.saturating_duration_since(now)

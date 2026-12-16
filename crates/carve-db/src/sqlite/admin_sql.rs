@@ -38,7 +38,6 @@ pub(super) fn apply(db: &mut Sqlite, d: Decision) -> Result<()> {
     let tx = db
         .db
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (label, detail) = d.audit();
     match &d.action {
         Action::Kick { .. } => {}
         Action::Ban {
@@ -90,10 +89,7 @@ pub(super) fn apply(db: &mut Sqlite, d: Decision) -> Result<()> {
         }
         Action::Edit { map, zones } => write_zones(&tx, *map, zones)?,
     }
-    tx.execute(
-        "INSERT INTO audit_log(actor,action,detail) VALUES(?,?,?)",
-        params![d.actor.0, label, detail],
-    )?;
+    authority::Tx::Sqlite(&tx).decision(&d)?;
     tx.commit()?;
     Ok(())
 }

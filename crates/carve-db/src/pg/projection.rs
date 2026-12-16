@@ -95,7 +95,7 @@ pub(super) fn load(
         p.catalog.push((name.clone(), known.get(name).copied()));
     }
     for r in tx.query(
-        "SELECT DISTINCT player,style,map FROM records WHERE stage=0 AND track=0",
+        "SELECT DISTINCT player,style,map FROM records WHERE status<>'legacy' AND stage=0 AND track=0",
         &[],
     )? {
         p.completed.insert((
@@ -116,7 +116,7 @@ pub(super) fn load(
         });
     }
     let mut size = 0;
-    for r in tx.query("SELECT r.*,p.display_name FROM records r JOIN players p ON p.id=r.player WHERE map=$1 ORDER BY elapsed_ns,r.id",&[&map.0])?{
+    for r in tx.query("SELECT r.*,p.display_name FROM records r JOIN players p ON p.id=r.player WHERE map=$1 AND r.status<>'legacy' ORDER BY elapsed_ns,r.id",&[&map.0])?{
         let record=records::read(&r)?;
         let marks=splits.remove(&record.id).unwrap_or_default();
         validate_attempt(record.run,&marks,None)?;

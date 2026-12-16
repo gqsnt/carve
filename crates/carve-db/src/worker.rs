@@ -17,6 +17,7 @@ const DEPTH: usize = 1024;
 pub type Reply = Result<Outcome, Arc<str>>;
 
 pub(super) enum Work {
+    Resolve(Principal, SyncSender<Result<Admission>>),
     Mount(Revision),
     Account(AccountId, String, String),
     Tier(MapTier),
@@ -259,6 +260,7 @@ pub(crate) trait Backend: Send + 'static {
     fn mount(&mut self, revision: Revision) -> Result<()>;
     fn moderate(&mut self, d: Decision) -> Result<()>;
     fn project(&mut self, map: MapId) -> Result<Projection>;
+    fn resolve(&mut self, p: &Principal) -> Result<(AccountId, Access)>;
     fn account(&mut self, id: AccountId, provider: &str, name: &str) -> Result<()>;
     fn set_tier(&mut self, map: MapId, tier: MapTier) -> Result<()>;
     fn replace_zones(&mut self, map: MapId, zones: &[Zone]) -> Result<()>;
@@ -290,6 +292,9 @@ impl Backend for Box<dyn Storage> {
     fn project(&mut self, map: MapId) -> Result<Projection> {
         self.as_mut().project(map)
     }
+    fn resolve(&mut self, p: &Principal) -> Result<(AccountId, Access)> {
+        self.as_mut().resolve(p)
+    }
     fn account(&mut self, id: AccountId, provider: &str, name: &str) -> Result<()> {
         self.as_mut().account(id, provider, name)
     }
@@ -320,6 +325,7 @@ fn live(map: MapId, data: Arc<Projection>) -> Live {
         port: None,
         names: Default::default(),
         zone_edit: None,
+        directory: Default::default(),
         history: vec![],
         dirty: false,
     }
@@ -408,6 +414,20 @@ pub(crate) fn launch<D: Backend>(
                 }
                 let result = (|| -> Result<()> {
                     match job {
+                        Work::Resolve(p, reply) => {
+                            let answer = db.resolve(&p).map(|(id, access)| {
+                                if view.access != access {
+                                    Arc::make_mut(&mut view).access = access.clone();
+                                    publish(&output, Some(view.clone()), None);
+                                }
+                                Admission {
+                                    id,
+                                    access: Arc::new(access),
+                                }
+                            });
+                            let _ = reply.try_send(answer);
+                            return Ok(());
+                        }
                         Work::Mount(revision) => db.mount(revision)?,
                         Work::Account(id, provider, name) => {
                             db.account(id, &provider, &name)?;

@@ -36,6 +36,7 @@ pub struct TickStats {
 pub type TickBatch = [Option<TickInput>; PLAYERS];
 
 pub struct Session {
+    pub principal: Option<carve_db::Principal>,
     chat: chat::Seat,
     event: events::Seat,
     pub session: carve_net::SessionId,
@@ -253,6 +254,7 @@ impl MapWorld {
         self.by_session.insert(session, id);
         self.slots[id] = Some(Box::new(Session {
             runner,
+            principal: None,
             event: Default::default(),
             chat: chat::Seat::new(key, u8::from(account.0 > 0), self.chat_policy),
             session,

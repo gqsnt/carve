@@ -232,6 +232,28 @@ fn two_servers_shared_finishes_ghost_and_listener_resync() -> Result<()> {
     );
     let arena = test_arena(&root)?;
     let issuer = Issuer::generate()?;
+    use carve_db::{
+        Principal,
+        authority::{Operation, Provision, manage},
+        hub::Source,
+    };
+    let reserve = |subject: &str| -> Result<i64> {
+        Ok(manage(
+            Source::Postgres(std::env::var("CARVE_TEST_POSTGRES")?),
+            Operation::Account(
+                Principal::new("carve-dev", "test", subject)?,
+                Provision::Reserve,
+            ),
+        )?
+        .context("missing local account")?
+        .0)
+    };
+    let anna = reserve("71")?;
+    let bob = reserve("72")?;
+    ensure!(
+        anna != 71 && bob != 72 && anna != bob,
+        "issuer numbers escaped into DB"
+    );
     fs::write(
         root.join("server.toml"),
         format!(
@@ -240,7 +262,7 @@ bind="127.0.0.1:0"
 maps_dir="."
 mode="bhop"
 cache_enabled=false
-owners=[71]
+owners=[{anna}]
 postgres_env="CARVE_TEST_POSTGRES"
 blob_dir="shared"
 [auth]
@@ -284,7 +306,11 @@ issuer="{}"
     assert_eq!(y.view().hud.wr_ns, Some(elapsed));
     assert_eq!(x.view().hud.pr_ns, Some(elapsed));
     assert_eq!(y.view().hud.pr_ns, Some(elapsed));
-    let expected = if winner == "71" { "Anna" } else { "Bob" };
+    let expected = if winner == anna.to_string() {
+        "Anna"
+    } else {
+        "Bob"
+    };
     for viewer in [&mut x, &mut y] {
         play(&arena, &mut [viewer], 14, 0., Some("!top"))?;
         let menu = viewer.menu().context("missing synchronized board")?;
@@ -295,7 +321,11 @@ issuer="{}"
             digit: 9,
         })?;
     }
-    let loser = if winner == "71" { &mut y } else { &mut x };
+    let loser = if winner == anna.to_string() {
+        &mut y
+    } else {
+        &mut x
+    };
     play(&arena, &mut [loser], 16, 0., Some("!bot"))?;
     ensure!(
         loser.view().hud.watching.is_some_and(|w| w.world),
@@ -330,12 +360,14 @@ issuer="{}"
     play(&arena, &mut [&mut x, &mut y], 15, 0., None)?;
     assert_eq!(
         query(
-            "SELECT count(*) FROM carve.anticheat_flags WHERE account_id=72 AND kind='yaw_snap' AND octet_length(cin_sha256)=32"
+            "SELECT count(*) FROM carve.anticheat_flags WHERE account_id=(SELECT account_id FROM carve.identities WHERE issuer='carve-dev' AND provider='test' AND subject='72') AND kind='yaw_snap' AND octet_length(cin_sha256)=32"
         )?,
         "1"
     );
     assert_eq!(
-        query("SELECT count(*) FROM carve.bans WHERE account_id=72")?,
+        query(
+            "SELECT count(*) FROM carve.bans WHERE account_id=(SELECT account_id FROM carve.identities WHERE issuer='carve-dev' AND provider='test' AND subject='72')"
+        )?,
         "0"
     );
     // A separate login on A provides a local subject for the moderator.
@@ -349,7 +381,9 @@ issuer="{}"
         Some("!report Bob example report"),
     )?;
     assert_eq!(
-        query("SELECT count(*) FROM carve.reports WHERE reporter=71 AND account_id=72")?,
+        query(
+            "SELECT count(*) FROM carve.reports WHERE reporter=(SELECT account_id FROM carve.identities WHERE issuer='carve-dev' AND provider='test' AND subject='71') AND account_id=(SELECT account_id FROM carve.identities WHERE issuer='carve-dev' AND provider='test' AND subject='72')"
+        )?,
         "1"
     );
     play(
@@ -366,7 +400,7 @@ issuer="{}"
         &mut [&mut x],
         16,
         0.,
-        Some("!unban 72 successful review"),
+        Some(&format!("!unban {bob} successful review")),
     )?;
     let mut y = open(&b, 72, "Bob")?;
     let mut other = open(&a, 72, "Bob")?;
@@ -395,7 +429,9 @@ issuer="{}"
         Some("!ban Bob perm during reconnect"),
     )?;
     ensure!(
-        query("SELECT count(*) FROM carve.bans WHERE account_id=72 AND revoked IS NULL")? == "1",
+        query(
+            "SELECT count(*) FROM carve.bans WHERE account_id=(SELECT account_id FROM carve.identities WHERE issuer='carve-dev' AND provider='test' AND subject='72') AND revoked IS NULL"
+        )? == "1",
         "moderation was not committed"
     );
     while start.elapsed() < Duration::from_millis(1500) {

@@ -23,7 +23,6 @@ pub(super) fn apply(store: &mut Store, d: Decision) -> Result<()> {
     let evidence = d.evidence(Some(&store.blobs))?;
     let evidence = evidence.as_ref().map(Hash::as_slice);
     let mut tx = transaction(&mut store.sql)?;
-    let (label, detail) = d.audit();
     match &d.action {
         Action::Kick { .. } => {}
         Action::Ban {
@@ -66,10 +65,7 @@ pub(super) fn apply(store: &mut Store, d: Decision) -> Result<()> {
         }
         Action::Edit { map, zones } => write_zones(&mut tx, *map, zones)?,
     }
-    tx.execute(
-        "INSERT INTO audit_log(actor,action,detail) VALUES($1,$2,$3)",
-        &[&d.actor.0, &label, &detail],
-    )?;
+    authority::Tx::Pg(&mut tx).decision(&d)?;
     tx.commit()?;
     Ok(())
 }

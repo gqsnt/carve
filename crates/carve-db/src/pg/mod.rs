@@ -44,6 +44,56 @@ fn transaction(sql: &mut Client) -> Result<Transaction<'_>> {
 fn hash(data: &[u8]) -> Result<Hash> {
     data.try_into().context("corrupt SHA-256")
 }
+pub(super) fn migrate(sql: &mut Client, blobs: Option<&FileBlobStore>) -> Result<()> {
+    {
+        let mut tx = sql.transaction()?;
+        tx.execute("SELECT pg_advisory_xact_lock(48355911303211)", &[])?;
+        tx.batch_execute("CREATE SCHEMA IF NOT EXISTS carve")?;
+        if !tx
+            .query_one("SELECT to_regclass('carve.meta') IS NOT NULL", &[])?
+            .try_get::<_, bool>(0)?
+        {
+            tx.batch_execute(include_str!("schema.sql"))?;
+        }
+        let version = tx
+            .query_one("SELECT schema_version FROM meta", &[])?
+            .try_get::<_, i32>(0)?;
+        ensure!(matches!(version, 5..=8), "unsupported PostgreSQL schema");
+        if version == 5 {
+            tx.batch_execute(include_str!("v6.sql"))?;
+            // Exclusive DDL lock and transactional trigger restoration.
+            tx.batch_execute("ALTER TABLE runs DISABLE TRIGGER invalidation_only")?;
+            let mut migrated = std::collections::HashSet::new();
+            for row in tx.query(
+                "SELECT rules_sha256,cin_sha256 FROM runs WHERE cin_sha256 IS NOT NULL",
+                &[],
+            )? {
+                let rules = hash(row.try_get(0)?)?;
+                if !migrated.contains(&rules)
+                    && let Some(v) = blobs
+                        .context("open the map store to migrate schema 5 proofs")?
+                        .legacy_version(hash(row.try_get(1)?)?, rules)
+                {
+                    tx.execute(
+                        "UPDATE runs SET sim_version=$1 WHERE rules_sha256=$2",
+                        &[&v.name(), &rules.as_slice()],
+                    )?;
+                    migrated.insert(rules);
+                }
+            }
+            tx.batch_execute("ALTER TABLE runs ENABLE TRIGGER invalidation_only")?;
+        }
+        if version < 7 {
+            tx.batch_execute(include_str!("v7.sql"))?;
+        }
+        if version < 8 {
+            tx.batch_execute(include_str!("v8.sql"))?;
+        }
+        hub::check_pg(&mut tx)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
 impl Store {
     pub(super) fn open(
         dsn: String,
@@ -62,47 +112,7 @@ impl Store {
             .parse()
             .context("invalid PostgreSQL connection configuration")?;
         let mut sql = connect(&config, "storage")?;
-        {
-            let mut tx = sql.transaction()?;
-            tx.execute("SELECT pg_advisory_xact_lock(48355911303211)", &[])?;
-            tx.batch_execute("CREATE SCHEMA IF NOT EXISTS carve")?;
-            if !tx
-                .query_one("SELECT to_regclass('carve.meta') IS NOT NULL", &[])?
-                .try_get::<_, bool>(0)?
-            {
-                tx.batch_execute(include_str!("schema.sql"))?;
-            }
-            let version = tx
-                .query_one("SELECT schema_version FROM meta", &[])?
-                .try_get::<_, i32>(0)?;
-            ensure!(matches!(version, 5..=7), "unsupported PostgreSQL schema");
-            if version == 5 {
-                tx.batch_execute(include_str!("v6.sql"))?;
-                // Exclusive DDL lock and transactional trigger restoration.
-                tx.batch_execute("ALTER TABLE runs DISABLE TRIGGER invalidation_only")?;
-                let mut migrated = std::collections::HashSet::new();
-                for row in tx.query(
-                    "SELECT rules_sha256,cin_sha256 FROM runs WHERE cin_sha256 IS NOT NULL",
-                    &[],
-                )? {
-                    let rules = hash(row.try_get(0)?)?;
-                    if !migrated.contains(&rules)
-                        && let Some(v) = blobs.legacy_version(hash(row.try_get(1)?)?, rules)
-                    {
-                        tx.execute(
-                            "UPDATE runs SET sim_version=$1 WHERE rules_sha256=$2",
-                            &[&v.name(), &rules.as_slice()],
-                        )?;
-                        migrated.insert(rules);
-                    }
-                }
-                tx.batch_execute("ALTER TABLE runs ENABLE TRIGGER invalidation_only")?;
-            }
-            if version < 7 {
-                tx.batch_execute(include_str!("v7.sql"))?;
-            }
-            tx.commit()?;
-        }
+        migrate(&mut sql, Some(&blobs))?;
         let mut tx = transaction(&mut sql)?;
         let map=MapId(tx.query_one("INSERT INTO maps(name,revision) VALUES($1,$2) ON CONFLICT(name,revision) DO UPDATE SET name=excluded.name RETURNING id",&[&name,&i64::from(revision)])?.try_get(0)?);
         tx.execute("INSERT INTO catalog(name,current_id) VALUES($1,$2) ON CONFLICT(name) DO UPDATE SET current_id=excluded.current_id",&[&name,&map.0])?;
@@ -242,12 +252,27 @@ impl Backend for Store {
         self.cursor = cursor;
         Ok(view)
     }
+    fn resolve(&mut self, p: &Principal) -> Result<(AccountId, Access)> {
+        let mut tx = self.sql.transaction()?;
+        let id = authority::Tx::Pg(&mut tx).resolve(p)?;
+        let access = admin_sql::read(&mut tx)?;
+        tx.commit()?;
+        Ok((id, access))
+    }
     fn account(&mut self, id: AccountId, provider: &str, name: &str) -> Result<()> {
         validate_account(id, provider, name)?;
         let mut tx = transaction(&mut self.sql)?;
+        ensure!(
+            tx.query_opt(
+                "SELECT 1 FROM erased_accounts WHERE account_id=$1",
+                &[&id.0]
+            )?
+            .is_none(),
+            "account erased"
+        );
         tx.execute("INSERT INTO players(id,display_name) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name",&[&id.0,&name])?;
         tx.execute(
-            "INSERT INTO identities VALUES($1,$2,$3) ON CONFLICT(account_id) DO NOTHING",
+            "INSERT INTO identities SELECT '@device',$1,$2,$3 WHERE NOT EXISTS (SELECT 1 FROM identities WHERE account_id=$3)",
             &[&provider, &id.0.to_string(), &id.0],
         )?;
         ensure!(
@@ -287,23 +312,12 @@ impl Backend for Store {
         Ok(answers)
     }
     fn invalidate(&mut self, id: RecordId, actor: AccountId, reason: &str) -> Result<()> {
-        ensure!(valid_text(reason, 512), "provide a reason");
         let mut tx = transaction(&mut self.sql)?;
-        ensure!(
-            tx.execute(
-                "UPDATE runs SET status='invalidated' WHERE id=$1 AND status='active'",
-                &[&id.0]
-            )? == 1,
-            "unknown or invalidated run"
-        );
-        if tx.execute("DELETE FROM personal_bests WHERE id=$1", &[&id.0])? == 1 {
-            tx.execute("INSERT INTO personal_bests(id)
-                SELECT r.id FROM runs r JOIN runs bad USING(map,map_sha256,supplement_sha256,rules_sha256,sim_version,track,stage,style,player)
-                WHERE bad.id=$1 AND r.status='active' ORDER BY r.elapsed_ns,r.id LIMIT 1",&[&id.0])?;
-        }
-        tx.execute(
-            "INSERT INTO audit_log(actor,action,detail) VALUES($1,'invalidate',$2)",
-            &[&actor.0, &format!("{} {reason}", id.0)],
+        authority::Tx::Pg(&mut tx).review(
+            id,
+            actor,
+            authority::Eligibility::Invalidated,
+            reason,
         )?;
         tx.commit()?;
         Ok(())

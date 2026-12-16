@@ -445,7 +445,14 @@ fn stored_local_and_lossy_udp_inputs_reproduce_subtick_finishes() -> Result<()> 
             )?;
             assert!(connect(&mut d, "tester", false).is_err());
             let mut a = connect_as(&mut d, "tester", false, Some(&cert))?;
-            assert_eq!(d.server.session(0).context("slot")?.runner.id.0, 8001);
+            let slot = d.server.session(0).context("slot")?;
+            let local:i64=rusqlite::Connection::open(&file)?.query_row("SELECT account_id FROM identities WHERE issuer='carve-dev' AND provider='issuer' AND subject='8001'",[],|r|r.get(0))?;
+            assert_eq!(slot.runner.id.0, local);
+            assert_ne!(local, 8001);
+            assert_eq!(
+                slot.principal.as_ref().context("verified subject")?.subject,
+                "8001"
+            );
 
             for i in 1..=620 {
                 a.step(&arena.map, cmd(i), None)?;
@@ -932,4 +939,109 @@ fn signed_prepare_ready_commit_is_generation_bound() -> Result<()> {
     assert_ne!(r.info.map, transition.info.map);
     assert_eq!(r.view().world_epoch, 1);
     Ok(())
+}
+
+fn external_identities(source: carve_db::hub::Source) -> Result<()> {
+    use carve_db::{
+        Principal, Sqlite, Storage,
+        admin::Role,
+        authority::{Operation, Provision, manage},
+        hub::Source,
+    };
+    use carve_net::auth::{self, Issuer, IssuerKey};
+    let aa = Issuer::generate()?;
+    let bb = Issuer::generate()?;
+    let steam = 76561198000001272_u64;
+    let subject = Principal::new("one", "steam", &steam.to_string())?;
+    let a = manage(
+        source.clone(),
+        Operation::Account(subject.clone(), Provision::Ban),
+    )?
+    .context("no id")?;
+    manage(
+        source.clone(),
+        Operation::Account(subject.clone(), Provision::Mute),
+    )?;
+    manage(
+        source.clone(),
+        Operation::Account(subject.clone(), Provision::Role(Role::ZoneMapper)),
+    )?;
+    let db: Box<dyn Storage> = match &source {
+        Source::Sqlite(path) => Box::new(Sqlite::open(path)?),
+        #[cfg(feature = "postgres")]
+        Source::Postgres(dsn) => carve_db::serve_postgres(
+            dsn,
+            carve_db::FileBlobStore::new(
+                std::path::PathBuf::from(std::env::var("PGHOST")?).join("prejoin-blobs"),
+            ),
+            "test",
+            42,
+            &[],
+        )?,
+    };
+    let mut server = carve_server::Server::new(common::arena()?, carve_sim::Physics::BHOP, db)?;
+    server.auth.allow_guest = false;
+    for (iss, key) in [("one", &aa), ("two", &bb)] {
+        server.auth.keys.push(IssuerKey {
+            iss: iss.into(),
+            issuer: key.public_key(),
+            kid: "a".into(),
+            revoked: vec![],
+        });
+    }
+    server.auth.validate()?;
+    let mut d = Dedicated::bind(server, "127.0.0.1:0".parse()?)?;
+    let exp = auth::now() + 60;
+    let first = aa.mint_claims(42, "steam", "one", "a", "carve", exp, ("one", Some(steam)))?;
+    let second = bb.mint_claims(42, "steam", "two", "a", "carve", exp, ("two", Some(steam)))?;
+    assert!(
+        matches!(connect_as(&mut d,"one",false,Some(&first)),Err(e) if e.to_string().contains("banned"))
+    );
+    assert_eq!((d.server.online(), d.traffic().joined), (0, 0));
+    let _peer = connect_as(&mut d, "two", false, Some(&second))?;
+    let b = d.server.session(0).context("missing seat")?.runner.id;
+    assert_ne!(a, b);
+    assert!(a.0 != 42 && b.0 != 42);
+    manage(source, Operation::Account(subject, Provision::Unban))?;
+    let _peer1 = connect_as(&mut d, "one", false, Some(&first))?;
+    assert_eq!(d.server.session(1).context("missing seat")?.runner.id, a);
+    let acl = d.server.host.storage().access().context("ACL")?;
+    assert!(acl.muted(a, 0) && acl.grants(a, 0).edit && !acl.banned(a, None, 0));
+    assert!(!acl.muted(b, 0) && !acl.grants(b, 0).edit && !acl.banned(b, None, 0));
+    println!(
+        "Steam subject denied on connection #1 before any slot, issuer isolation, unban + role + mute confirmed"
+    );
+    Ok(())
+}
+#[test]
+fn sqlite_first_connection() -> Result<()> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
+    std::fs::create_dir_all(&dir)?;
+    external_identities(carve_db::hub::Source::Sqlite(dir.join(format!(
+        "prejoin-{}-{}.db",
+        std::process::id(),
+        std::time::UNIX_EPOCH.elapsed()?.as_nanos()
+    ))))
+}
+#[cfg(feature = "postgres")]
+#[test]
+#[ignore = "tools/bench/pg-cluster.sh"]
+fn postgres_first_connection() -> Result<()> {
+    let host = std::path::PathBuf::from(std::env::var("PGHOST")?).canonicalize()?;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scratch")
+        .canonicalize()?;
+    let dsn = std::env::var("CARVE_TEST_POSTGRES")?;
+    anyhow::ensure!(
+        host.parent() == Some(&root)
+            && host.join("data/postmaster.pid").is_file()
+            && dsn
+                == format!(
+                    "host={} dbname=postgres user={}",
+                    host.display(),
+                    std::env::var("PGUSER")?
+                ),
+        "private test cluster required"
+    );
+    external_identities(carve_db::hub::Source::Postgres(dsn))
 }

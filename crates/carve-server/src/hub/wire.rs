@@ -54,6 +54,19 @@ impl Hub {
             self.traffic.queries += 1;
             return Some(());
         }
+        self.dispatch(i, addr, now, |game, check| {
+            game.traffic.received += 1;
+            game.handle_check(addr, bytes, now, check)
+        })
+    }
+
+    fn dispatch(
+        &mut self,
+        i: usize,
+        addr: SocketAddr,
+        now: Instant,
+        action: impl FnOnce(&mut Dedicated, &mut AdmissionFilter) -> Option<()>,
+    ) -> Option<()> {
         let max = self.config().capacity;
         let (left, rest) = self.worlds.split_at_mut(i);
         let (target, right) = rest.split_first_mut()?;
@@ -119,8 +132,7 @@ impl Hub {
         };
         let mut accepted = false;
         target.guard(|w| {
-            w.game.traffic.received += 1;
-            accepted = w.game.handle_check(addr, bytes, now, &mut check).is_some();
+            accepted = action(&mut w.game, &mut check).is_some();
         });
         if target.game.traffic.joined != old.joined {
             self.dirty = true;
@@ -155,6 +167,16 @@ impl Hub {
         accepted.then_some(())
     }
     pub(super) fn poll(&mut self, now: Instant) -> io::Result<()> {
+        for i in 0..self.worlds.len() {
+            for j in (0..self.worlds[i].game.pending.len()).rev() {
+                let invite = &self.worlds[i].game.pending[j];
+                if invite.login.is_some() {
+                    self.dispatch(i, invite.addr, now, |game, check| {
+                        game.complete_login(j, now, check)
+                    });
+                }
+            }
+        }
         let mut bytes = [0u8; MAX_PACKET + 1];
         for _ in 0..self.config().capacity.max(32) * 8 {
             match self.socket.recv_from(&mut bytes) {

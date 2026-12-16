@@ -9,14 +9,37 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime},
 };
-const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS hub_presence(
- hub TEXT PRIMARY KEY, label TEXT NOT NULL, endpoint TEXT NOT NULL,
- players INTEGER NOT NULL, capacity INTEGER NOT NULL, seen BIGINT NOT NULL);
-CREATE TABLE IF NOT EXISTS hub_commands(
- seq _ID_ PRIMARY KEY, hub TEXT NOT NULL, map TEXT NOT NULL, submitted BIGINT NOT NULL,
- completed BIGINT, outcome TEXT);
-CREATE INDEX IF NOT EXISTS hub_waiting ON hub_commands(hub,seq) WHERE completed IS NULL;";
+// These two shapes also cover v7 databases created by a standalone control
+// process. A table with a matching name alone is not a compatible schema.
+const PRESENCE: &str =
+    "hub:text,label:text,endpoint:text,players:integer,capacity:integer,seen:bigint";
+const COMMANDS: &str = "hub:text,map:text,submitted:bigint,completed:bigint,outcome:text";
+pub(super) fn check_sqlite(c: &Connection) -> Result<()> {
+    for (table, shape, pk) in [
+        ("hub_presence", PRESENCE.to_string(), "hub"),
+        ("hub_commands", format!("seq:integer,{COMMANDS}"), "seq"),
+    ] {
+        let (actual,key):(String,String)=c.query_row("SELECT group_concat(name||':'||lower(type),',' ORDER BY cid),max(CASE WHEN pk=1 THEN name END) FROM pragma_table_info(?)",[table],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        ensure!(actual == shape && key == pk, "incompatible {table} schema");
+    }
+    Ok(())
+}
+#[cfg(feature = "postgres")]
+pub(super) fn check_pg(tx: &mut postgres::Transaction<'_>) -> Result<()> {
+    for (table, shape, pk) in [
+        ("hub_presence", PRESENCE.to_string(), "hub"),
+        ("hub_commands", format!("seq:bigint,{COMMANDS}"), "seq"),
+    ] {
+        let row=tx.query_one("SELECT string_agg(a.attname||':'||format_type(a.atttypid,NULL),',' ORDER BY a.attnum),max(a.attname::text) FILTER(WHERE a.attnum=ANY(i.indkey))
+            FROM pg_attribute a JOIN pg_index i ON i.indrelid=a.attrelid AND i.indisprimary AND i.indnkeyatts=1
+            WHERE a.attrelid=to_regclass('carve.'||$1) AND a.attnum>0 AND NOT a.attisdropped",&[&table])?;
+        ensure!(
+            row.try_get::<_, &str>(0)? == shape && row.try_get::<_, &str>(1)? == pk,
+            "incompatible {table} schema"
+        );
+    }
+    Ok(())
+}
 const HEARTBEAT:&str="INSERT INTO hub_presence(hub,label,endpoint,players,capacity,seen) VALUES ($1,$2,$3,$4,$5,$6)
 ON CONFLICT(hub) DO UPDATE SET label=excluded.label, endpoint=excluded.endpoint,players=excluded.players,capacity=excluded.capacity,seen=excluded.seen";
 const ONLINE: &str = "SELECT label,endpoint,players,capacity FROM hub_presence WHERE seen>=$1
@@ -60,23 +83,13 @@ impl Ledger {
     fn connect(source: &Source) -> Result<Self> {
         match source {
             Source::Sqlite(path) => {
-                let sql = Connection::open(path)?;
-                sql.busy_timeout(Duration::from_secs(3))?;
-                sql.execute_batch(
-                    "PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PRAGMA trusted_schema=OFF;",
-                )?;
-                sql.execute_batch(&SCHEMA.replace("_ID_", "INTEGER"))?;
+                let sql = super::Sqlite::open(path)?.db;
                 Ok(Self::Sqlite(sql))
             }
             #[cfg(feature = "postgres")]
             Source::Postgres(dsn) => {
                 let mut sql = super::pg::connect(&dsn.parse()?, "hub")?;
-                let mut tx = sql.transaction()?;
-                tx.batch_execute(
-                    "SELECT pg_advisory_xact_lock(1942183); CREATE SCHEMA IF NOT EXISTS carve",
-                )?;
-                tx.batch_execute(&SCHEMA.replace("_ID_", "BIGSERIAL"))?;
-                tx.commit()?;
+                super::pg::migrate(&mut sql, None)?;
                 sql.batch_execute("LISTEN carve_hub_command")?;
                 Ok(Self::Postgres(Box::new(sql)))
             }

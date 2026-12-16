@@ -7,7 +7,7 @@ maps_dir = "maps"
 mapcycle = ["surf_me", "surf_ace", "bhop_lego2", "bhop_octagon"]
 mode = "auto"
 plugins = ["practice", "zones", "replays", "mapvote", "strafetrainer", "ssj", "admin", "anticheat"]
-owners = []  # Positive, signed account IDs only.
+owners = []  # Existing local IDs from --manage reserve only.
 database = "carve-server.sqlite"
 # For PostgreSQL use both keys below and build with --features postgres.
 # postgres_env = "CARVE_POSTGRES"

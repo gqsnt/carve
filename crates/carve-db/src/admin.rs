@@ -102,13 +102,13 @@ impl Grants {
     }
 }
 type Expiry = Option<i64>;
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Ban {
     pub target: Option<AccountId>,
     pub network: Option<Network>,
     pub until: Expiry,
 }
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Access {
     pub(crate) roles: BTreeMap<AccountId, Vec<(Role, Expiry)>>,
     pub(crate) mutes: BTreeMap<AccountId, Expiry>,

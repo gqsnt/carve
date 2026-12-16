@@ -6,7 +6,7 @@ use std::{path::Path, time::Duration};
 
 pub struct Sqlite {
     policy_cursor: Option<i64>,
-    db: Connection,
+    pub(super) db: Connection,
     blobs: Option<FileBlobStore>,
 }
 
@@ -39,7 +39,7 @@ impl Sqlite {
         db.set_limit(Limit::SQLITE_LIMIT_LENGTH, (MAX_REPLAY + 65536) as i32)?;
         db.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
         db.execute_batch(
-            "PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;
+            "PRAGMA foreign_keys=OFF; PRAGMA trusted_schema=OFF;
             PRAGMA temp_store=MEMORY; PRAGMA cache_size=-512;",
         )?;
         {
@@ -49,15 +49,17 @@ impl Sqlite {
             let id: i64 = tx.query_row("PRAGMA application_id", [], |r| r.get(0))?;
             let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
             if id == 0 && version == 0 {
-                let empty: bool =
-                    tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| {
-                        r.get(0)
-                    })?;
+                let empty: bool = tx.query_row(
+                    "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema
+                         WHERE tbl_name NOT IN ('hub_commands','hub_presence','sqlite_sequence'))",
+                    [],
+                    |r| r.get(0),
+                )?;
                 ensure!(empty, "database already contains unrelated tables");
                 tx.execute_batch(include_str!("migrations/001.sql"))?;
             } else {
                 ensure!(
-                    id == 0x43525645 && (1..=7).contains(&version),
+                    id == 0x43525645 && (1..=8).contains(&version),
                     "unsupported database identity or version"
                 );
             }
@@ -110,8 +112,20 @@ impl Sqlite {
             if version < 7 {
                 tx.execute_batch(include_str!("migrations/007.sql"))?;
             }
+            if version < 8 {
+                tx.execute_batch(include_str!("migrations/008.sql"))?;
+                ensure!(
+                    tx.prepare("PRAGMA foreign_key_check")?
+                        .query([])?
+                        .next()?
+                        .is_none(),
+                    "foreign key mismatch during migration"
+                );
+            }
+            hub::check_sqlite(&tx)?;
             tx.commit()?;
         }
+        db.execute_batch("PRAGMA foreign_keys=ON")?;
         if path.is_some() {
             let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
             ensure!(
@@ -378,6 +392,15 @@ impl Storage for Sqlite {
     fn moderate(&mut self, d: Decision) -> Result<()> {
         admin_sql::apply(self, d)
     }
+    fn resolve(&mut self, p: &Principal) -> Result<(AccountId, Access)> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = authority::Tx::Sqlite(&tx).resolve(p)?;
+        let access = admin_sql::read(&tx)?;
+        tx.commit()?;
+        Ok((id, access))
+    }
     fn account(&mut self, id: AccountId, provider: &str, name: &str) -> Result<()> {
         validate_account(id, provider, name)?;
         let tx = self
@@ -394,10 +417,18 @@ impl Storage for Sqlite {
             current.as_deref().is_none_or(|p| p == provider),
             "account already bound to another provider"
         );
+        ensure!(
+            !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM erased_accounts WHERE account_id=?)",
+                [id.0],
+                |r| r.get::<_, bool>(0)
+            )?,
+            "account erased"
+        );
         tx.execute("INSERT INTO players(id,display_name) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name WHERE display_name<>excluded.display_name",params![id.0,name])?;
         if current.is_none() {
             tx.execute(
-                "INSERT INTO identities VALUES(?,?,?)",
+                "INSERT INTO identities VALUES('@device',?,?,?)",
                 params![provider, id.0.to_string(), id.0],
             )?;
         }
@@ -430,25 +461,14 @@ impl Storage for Sqlite {
         Ok(())
     }
     fn invalidate(&mut self, id: RecordId, actor: AccountId, reason: &str) -> Result<()> {
-        ensure!(valid_text(reason, 512), "provide a reason");
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        ensure!(
-            tx.execute(
-                "UPDATE runs SET status='invalidated' WHERE id=? AND status='active'",
-                [id.0]
-            )? == 1,
-            "unknown or invalidated run"
-        );
-        if tx.execute("DELETE FROM personal_bests WHERE id=?", [id.0])? == 1 {
-            tx.execute("INSERT INTO personal_bests(id)
-                SELECT r.id FROM runs r JOIN runs bad USING(map,map_sha256,supplement_sha256,rules_sha256,sim_version,track,stage,style,player)
-                WHERE bad.id=? AND r.status='active' ORDER BY r.elapsed_ns,r.id LIMIT 1",[id.0])?;
-        }
-        tx.execute(
-            "INSERT INTO audit_log(actor,action,detail) VALUES(?,'invalidate',?)",
-            params![actor.0, format!("{} {reason}", id.0)],
+        authority::Tx::Sqlite(&tx).review(
+            id,
+            actor,
+            authority::Eligibility::Invalidated,
+            reason,
         )?;
         tx.commit()?;
         Ok(())
@@ -497,7 +517,7 @@ impl Storage for Sqlite {
             "bad prefix"
         );
         let mut query=self.db.prepare_cached("SELECT c.name, EXISTS (
-                SELECT 1 FROM records r WHERE r.map=c.current_id AND r.player=? AND r.style=? AND r.track=0 AND r.stage=0
+                SELECT 1 FROM records r WHERE r.status<>'legacy' AND r.map=c.current_id AND r.player=? AND r.style=? AND r.track=0 AND r.stage=0
             ) FROM catalog c WHERE instr(lower(c.name),lower(?))=1 ORDER BY c.name")?;
         let mut rows = query.query(params![player.0, style as u8, prefix])?;
         let mut remaining = Remaining {
@@ -625,7 +645,7 @@ impl Storage for Sqlite {
         }
         {
             let mut query = tx.prepare(
-                "SELECT DISTINCT player,style,map FROM records WHERE track=0 AND stage=0",
+                "SELECT DISTINCT player,style,map FROM records WHERE status<>'legacy' AND track=0 AND stage=0",
             )?;
             let mut rows = query.query([])?;
             while let Some(r) = rows.next()? {
@@ -636,7 +656,7 @@ impl Storage for Sqlite {
         {
             let mut query=tx.prepare("SELECT r.id, r.player, p.display_name, r.tick_ns, r.ticks, r.elapsed_ns,
            r.jumps, r.strafes, r.sync, r.finish_speed, r.map_sha256,r.supplement_sha256,r.rules_sha256,r.track,r.stage,r.style,r.sim_version
-            FROM records r JOIN players p ON p.id=r.player WHERE r.map=? ORDER BY r.elapsed_ns,r.id")?;
+            FROM records r JOIN players p ON p.id=r.player WHERE r.map=? AND r.status<>'legacy' ORDER BY r.elapsed_ns,r.id")?;
             let mut rows = query.query([map.0])?;
             let mut bytes = 0;
             while let Some(r) = rows.next()? {
@@ -1237,7 +1257,7 @@ mod tests {
         assert_eq!(
             db.db
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, u8>(0))?,
-            7
+            8
         );
         let b = board(MapId(1));
         assert_eq!(
