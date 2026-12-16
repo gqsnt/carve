@@ -1,4 +1,5 @@
 """Private, destructive two-Hub integration test. Start only in pg-cluster.sh."""
+import json
 import os
 from pathlib import Path
 import re
@@ -50,7 +51,8 @@ def fields(line):
 
 def database_settings():
     settings = ("server_version", "shared_buffers", "max_wal_size", "wal_buffers", "wal_compression",
-                "wal_sync_method", "fsync", "synchronous_commit", "full_page_writes")
+                "wal_sync_method", "track_io_timing", "track_wal_io_timing",
+                "fsync", "synchronous_commit", "full_page_writes")
     values = pg("".join(f"SHOW {key};" for key in settings)).splitlines()
     need(len(values) == len(settings) and values[-3:] == ["on"] * 3, "missing durable PostgreSQL settings")
     return dict(zip(settings, values))
@@ -64,6 +66,10 @@ def measure(r):
     r.begin()
     text = collect(r, binary)
     need(r.trace["parameters"]["postgres"] == database_settings(), "settings changed across recovery")
+    r.trace["wal_io"] = json.loads(pg("SELECT json_agg(i) FROM pg_stat_io i WHERE object='wal'"))
+    resources = r.trace["commands"][-1]["resources"]
+    r.metrics.update(pg_peak_sampled_pss=max(v["pg"]["pss"] for v in resources if "pg" in v),
+                     harness_peak_sampled_pss=max(v["test"]["pss"] for v in resources))
     fence = fields(next(t for t in text.splitlines() if t.startswith("seed_fence backend=pg ")))
     need(fence["ns"] > 0, "missing historical data checkpoint")
     r.metrics["seed_checkpoint_ns"] = fence["ns"]

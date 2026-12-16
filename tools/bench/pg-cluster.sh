@@ -9,6 +9,19 @@ cluster=$(mktemp -d "$PWD/scratch/pg-test-XXXXXXXX")
 export PGHOST="$cluster" PGDATABASE=postgres PGUSER="$(id -un)" PGPORT=5432
 export CARVE_TEST_POSTGRES="host=$PGHOST dbname=$PGDATABASE user=$PGUSER"
 initdb -D "$cluster/data" --no-locale -E UTF8 -A trust >"$cluster/init.log"
+# Separate opt-in profile for the seeded two-Hub workload. Keep initdb
+# defaults for ordinary suites and persist these settings across outage tests.
+if [[ ${1:-} == --million-rows ]]; then
+    shift
+    cat >> "$cluster/data/postgresql.conf" <<'PG'
+shared_buffers = 1GB
+max_wal_size = 4GB
+wal_buffers = 32MB
+wal_compression = lz4
+track_wal_io_timing = on
+track_io_timing = on
+PG
+fi
 function stop_carve_test_postgres() {
     if [[ -f "$cluster/data/postmaster.pid" ]]; then
         pg_ctl -D "$cluster/data" -m fast -w stop
