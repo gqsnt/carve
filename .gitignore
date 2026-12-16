@@ -29,3 +29,5 @@ flamegraph.*
 *.ticket
 .carve-ipc/
 carve-diag.zip
+
+__pycache__/

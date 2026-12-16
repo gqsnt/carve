@@ -111,6 +111,8 @@ pub struct Dedicated {
     retired: ArrayVec<Retired, { PLAYERS * 2 }>,
     gate: Gate,
     traffic: Traffic,
+    #[cfg(test)]
+    planted_delay: Duration,
     next_roster: u32,
     grid: interest::Interest,
     bps: u32,
@@ -208,6 +210,8 @@ impl Dedicated {
             info,
             gate: Gate::new()?,
             traffic: Traffic::default(),
+            #[cfg(test)]
+            planted_delay: Duration::ZERO,
             next_roster: 0,
             grid: interest::Interest::new(capacity),
             bps: 64 * 1024,
@@ -1038,8 +1042,21 @@ impl Dedicated {
     pub fn shed(&mut self, level: u8) {
         self.load = level.min(2)
     }
+    /// The caller supplies its scheduler time at entry. In tests it can
+    /// be a virtual clock. Body execution is always measured on the host.
+    fn released_tick(&mut self, now: Instant, release: Instant) -> Duration {
+        let start = Instant::now();
+        self.tick(now);
+        now.saturating_duration_since(release)
+            .saturating_add(start.elapsed())
+    }
+
     pub fn tick(&mut self, now: Instant) -> TickStats {
         let start = Instant::now();
+        #[cfg(test)]
+        if !self.planted_delay.is_zero() {
+            std::thread::sleep(self.planted_delay);
+        }
         let dt = self.server.host.physics().rate.dt();
         let mut batch = std::mem::take(&mut self.batch);
         for (i, dst) in batch.iter_mut().enumerate() {

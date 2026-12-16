@@ -43,6 +43,7 @@ postgres = "0.19.15"
 ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "fast", "zeroize"] }
 hmac = "0.12.1"
 ring = "0.17.14"
+socket2 = "0.6.7"
 ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 carve-ext-abi = {path="crates/carve-ext-abi"}

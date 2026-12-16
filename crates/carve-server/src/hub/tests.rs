@@ -1,3 +1,4 @@
+mod floor_hub;
 use super::*;
 use carve_bsp::{
     Entities, Mat3, Model,
@@ -848,3 +849,22 @@ fn signed_32_full_race_and_knockout() -> Result<()> {
 }
 
 mod soak;
+
+#[test]
+fn planted_delay_counts_from_release() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut hub = f.hub()?;
+    let world = &mut hub.worlds[0].game;
+    let now = Instant::now();
+    world.planted_delay = Duration::from_millis(1);
+    let sibling = Duration::from_micros(680);
+    let lag = world.released_tick(now, now - sibling);
+    assert!(lag >= world.planted_delay + sibling);
+    assert_eq!(world.traffic.ticks, 1);
+    println!(
+        "NEGATIVE delay INVALID release_to_completion_ns={} prior_ns={}",
+        lag.as_nanos(),
+        sibling.as_nanos()
+    );
+    Ok(())
+}

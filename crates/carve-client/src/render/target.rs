@@ -72,10 +72,7 @@ impl Target {
 
     pub fn save(&self, gpu: &Gpu, path: &Path) -> Result<()> {
         let pixels = self.pixels(gpu)?;
-        ensure!(
-            pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
-            "transparent pixels in the final frame"
-        );
+        opaque_scene(&pixels)?;
         let size = self.texture.size();
         let file = std::fs::File::create(path)?;
         let mut png = png::Encoder::new(BufWriter::new(file), size.width, size.height);
@@ -88,4 +85,28 @@ impl Target {
         out.finish()?;
         Ok(())
     }
+}
+
+/// Alpha equality or a zero image diff alone cannot certify a render.
+fn opaque_scene(pixels: &[u8]) -> Result<()> {
+    let (rgba, tail) = pixels.as_chunks::<4>();
+    ensure!(tail.is_empty() && !rgba.is_empty(), "invalid pixel payload");
+    let mut lit = 0;
+    for &[r, g, b, a] in rgba {
+        ensure!(a == 255, "transparent pixels in the final frame");
+        lit += usize::from(r.max(g).max(b) > 8);
+    }
+    ensure!(lit >= rgba.len().div_ceil(100), "black frame");
+    Ok(())
+}
+
+#[test]
+fn planted_opaque_black_pair_is_not_a_match() {
+    let reference = [0, 0, 0, 255].repeat(1920 * 1080);
+    let observed = reference.clone();
+    assert_eq!(observed, reference);
+    assert!(opaque_scene(&reference).is_err());
+    assert!(opaque_scene(&observed).is_err());
+    assert!(opaque_scene(&[12, 40, 52, 255]).is_ok());
+    println!("NEGATIVE black INVALID opaque pair");
 }

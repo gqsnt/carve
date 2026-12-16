@@ -127,15 +127,13 @@ impl Realm {
             if now < self.next {
                 break;
             }
-            let start = Instant::now();
             let behind = now.saturating_duration_since(self.next);
             if behind >= dt {
                 self.game.shed(2);
                 self.over_budget += 1
             }
-            self.game.tick(now);
+            let elapsed = self.game.released_tick(now, self.next).as_micros() as u64;
             self.next += dt;
-            let elapsed = start.elapsed().as_micros() as u64;
             self.tick_micros = self.tick_micros.saturating_add(elapsed);
             self.tick_peak = self.tick_peak.max(elapsed);
         }

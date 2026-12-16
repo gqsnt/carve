@@ -1,0 +1,174 @@
+"""Portable exact checks and deliberately broken controls."""
+from pathlib import Path
+import os
+import re
+import sqlite3
+import sys
+import tempfile
+
+import closures
+from evidence import (ROOT, SCRATCH, CASES, Invalid, clean, need, oracle_guard, valid,
+                      reconciliation, sha)
+
+
+def test(r, binary, name, minimum=1, ignored=False):
+    args = [binary, name, "--test-threads=1", "--nocapture"]
+    if ignored:
+        args.append("--ignored")
+    text = r.execute(args)
+    match = re.search(r"test result: ok\. (\d+) passed; 0 failed", text)
+    need(match and int(match[1]) >= minimum, "missing tests: " + name)
+    return text
+
+
+def floors_loc():
+    names = {"floor_" + s for s in ("present", "hub", "udp", "cvmap", "fsync")}
+    files = [*ROOT.glob("crates/**/floor_*.rs"), *ROOT.glob("tools/qualify/floor_*.py")]
+    sizes = {f.stem: sum(bool(s.strip()) for s in f.read_text().splitlines()) for f in files}
+    need(sizes.keys() == names and len(files) == 5 and max(sizes.values()) < 150, "floor LOC")
+    return sizes
+
+
+def exact(r):
+    sim = r.compile("sim", "lib")
+    golden = r.compile("sim", "test", "golden")
+    inputs = r.compile("server", "test", "dedicated")
+    session = r.compile("plugins", "test", "session")
+    events = r.compile("server", "test", "events")
+    lab = r.compile("lab")
+    client = r.compile("client", "lib")
+    r.execute(["cargo", "check", "--locked", "--target", "wasm32-unknown-unknown",
+               "-p", "carve-ext-abi", "-p", "carve-extensions"])
+    # Inject into this test process only. No FP register access in shipping code.
+    with tempfile.TemporaryDirectory(dir=SCRATCH) as tmp:
+        libs = {}
+        for mask in ("8000", "0040", "2000", "4000", "6000"):
+            path = Path(tmp) / (mask + ".so")
+            cpp = ("#include <xmmintrin.h>\n__attribute__((constructor)) void change()"
+                   "{_mm_setcsr(_mm_getcsr()|0x" + mask + ");}\n")
+            r.execute(["g++", "-shared", "-fPIC", "-x", "c++", "-", "-o", path], stdin=cpp.encode())
+            libs[mask] = str(path)
+        r.begin()
+        for mask, path in libs.items():
+            r.execute([lab, "--help"], env=dict(os.environ, LD_PRELOAD=path), ok=(1,))
+            need("FP environment" in r.trace["commands"][-1]["stderr"], "FP mask " + mask)
+        r.metrics["rejected_mxcsr"] = list(libs)
+    r.measured("FP")
+    r.metrics["probes_loc"] = floors_loc()
+    r.metrics["closures"] = {}
+    for triple in closures.TRIPLES:
+        status = r.execute([sys.executable, "tools/qualify/closures.py", "--target", triple])
+        need(len(status.splitlines()) == len(closures.PROFILES), "incomplete closure check")
+        r.metrics["closures"][triple] = len(status.splitlines())
+    r.measured("closures")
+    samples = test(r, sim, "torture_three_rates")
+    hashes = re.findall(r"torture \w+ ([a-f0-9]{64}) features=\[(?:true, ){9}true\] allocations=0", samples)
+    need(len(hashes) == 3, "missing torture interaction")
+    test(r, sim, "reconciliation_checks_signed_zero")
+    test(r, golden, "version_one_traces")
+    test(r, inputs, "golden_cin_wr_regression")
+    report = test(r, session, "modules_control_commands_capture_and_mode_hooks")
+    need("extension_dispatch_count=0" in report, "dispatch")
+    test(r, events, "event_tick_allocation_gate")
+    wav = test(r, client, "synthesized_wav_and_rollback_are_sample_exact")
+    test(r, client, "movement_and_mix_no_steady_allocations")
+    r.metrics.update(torture=hashes, sim_allocs=0, world_allocs=0, mixer_allocs=0, disabled_dispatch=0,
+                     wav=re.search(r"WAV SHA-256=(\w+) rollback=sample-exact", wav)[1])
+    r.measured("tests", "allocations", "goldens")
+    r.witness.update(completeness=True, perturbation=len(libs) == 5)
+
+
+def oracle(r):
+    lab = r.compile("lab")
+    unit = r.compile("lab", "lib")
+    examples = [r.compile("sim", "example", "oracle", f) for f in [None, "sdk-fixtures"]]
+    r.execute([sys.executable, "tools/oracle/build.py"])
+    r.trace["sdk_adapter"] = {p.name: sha(p) for p in (SCRATCH / "oracle").glob("reference*") if p.is_file()}
+    r.begin()
+    for i, path in enumerate(examples):
+        out = r.execute([path, "90000"])
+        need("compared 1080000 shared and 960000 CS:S body cases, 0 failures" in out, "oracle count")
+        need(f"Intel SDK arithmetic: {str(bool(i)).lower()}" in out, "wrong fixture")
+    r.metrics["cpp"] = [2040000, 2040000]
+    r.measured("cpp")
+    demos = sorted((SCRATCH / "ref_demos").glob("*.dem"))
+    maps = os.environ["MAPS"]
+    text = r.execute([lab, "demo-verify", maps, *demos], env=dict(os.environ, CARVE_TRACE_DEMO="1"))
+    need(len(demos) >= 3 and text.count("gate=PASS") >= 10 and "gate=FAIL" not in text, "demo calibration")
+    r.metrics.update(clips=len(demos), continuous=text.count("gate=PASS"))
+    r.measured("demo")
+    test(r, unit, "verify::official", 3)
+    test(r, unit, "both_binary_dialects_compare_each_channel_and_time")
+    diagnostic = []
+    for clip in demos:
+        out = r.execute([lab, "wr-verify", clip, "--diagnose", "--maps", maps],
+                        env=dict(os.environ, CARVE_GAME=os.environ["CSS"]), ok=(0, 1))
+        m = re.search(r"trajectory fields=(\d+) failed=(\d+) gate=(\w+)", out)
+        need(m and int(m[1]) > 0 and (m[3] == "PASS") == (int(m[2]) == 0) ==
+             (r.trace["commands"][-1]["code"] == 0), "diagnostic gate did not bind exit status")
+        diagnostic.append(dict(fields=int(m[1]), failed=int(m[2]), gate=m[3],
+                               finishes=re.search(r"finishes=(\[.*?\]) ns", out)[1]))
+    r.metrics.update(unbroken_diagnostic=diagnostic, human_official="OWNER_DEFERRED")
+    r.measured("trajectory")
+    r.witness.update(completeness=True, perturbation=examples[0] != examples[1])
+
+
+def controls(r):
+    units = {name: r.compile(name, "lib") for name in ("server", "sim", "lab", "client")}
+    r.begin()
+    results = {}
+
+    def reject(key, target, fn):
+        try:
+            fn()
+        except Invalid as exc:
+            need(target in str(exc), f"{key} failed for wrong reason {exc}")
+            results[key] = str(exc)
+        else:
+            raise Invalid(key + " accepted")
+
+    # Exercise the actual pre-publication gates with one fault at a time.
+    for case, sensor, mode in [("render", "TIMESTAMP_QUERY", "RTX 2060 SUPER"),
+                               ("load", "getsockopt", "LOCAL FUNCTIONAL"),
+                               ("plateau", "smaps_rollup", "LOCAL")]:
+        sensors = dict.fromkeys(["release_profile", *CASES[case][2]], True)
+        both = dict(completeness=True, perturbation=True)
+        valid(case, sensors, both, 0, mode)
+        reject("steal", "steal", lambda: valid(case, sensors, both, 2.01, mode))
+        reject("mode", "external", lambda: valid("plateau", dict(sensors, **dict.fromkeys(
+            CASES["plateau"][2], True)), both, 0, "VPS"))
+        reject("witness", "perturbation", lambda: valid(case, sensors, dict(both, perturbation=False), 0, mode))
+        reject("profile", "release_profile", lambda: valid(case, dict(sensors, release_profile=False), both, 0, mode))
+        del sensors[sensor]
+        reject(sensor, sensor, lambda: valid(case, sensors, both, 0, mode))
+    with tempfile.NamedTemporaryFile(dir=ROOT, prefix="qualification-dirty-"):
+        reject("dirty", "dirty checkout", clean)
+    clean()
+    fixture = dict(tracked={"adapter": "digest"}, local={"clip": "sha"})
+    oracle_guard(fixture, fixture, [])
+    reject("protected", "protected", lambda: oracle_guard(fixture, fixture, ["carve-oracles/sentinel"]))
+    reject("reduction", "fewer", lambda: oracle_guard(fixture, dict(fixture, local={}), []))
+    for label, unit, name in [
+        ("trajectory", "lab", "planted_999_rejected"),
+        ("black", "client", "planted_opaque_black"),
+        ("allocation", "sim", "planted_step_allocation"),
+        ("delay", "server", "planted_delay_counts")]:
+        text = test(r, units[unit], name)
+        results[label] = re.search("NEGATIVE " + label + r" INVALID [^\n]+", text)[0]
+    with tempfile.TemporaryDirectory(dir=SCRATCH) as tmp:
+        db = Path(tmp) / "probe.sqlite"
+        writer = sqlite3.connect(db)
+        writer.execute("create table finish (id integer primary key)")
+        writer.execute("insert into finish values (1)")
+        writer.commit()
+        writer.close()
+        reader = sqlite3.connect(db)
+        rows = reader.execute("select count(*) from finish").fetchone()[0]
+        reader.close()
+        reconciliation(100, 100, 0, 1, rows, 0, True)
+        reject("dropped", "finish mismatch", lambda: reconciliation(100, 100, 0, 2, rows, 0, True))
+        reject("unpaced", "unpaced", lambda: reconciliation(100, 100, 0, 1, rows, 0, False))
+        reject("lag", "late", lambda: reconciliation(100, 100, 0, 1, rows, 1001, True))
+    r.metrics.update(negative=results, groups=8)
+    r.measured("negative_controls")
+    r.witness.update(completeness=True, perturbation=True)
