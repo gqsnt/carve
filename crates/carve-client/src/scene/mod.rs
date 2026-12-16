@@ -136,6 +136,8 @@ pub(crate) struct MovingBrush {
     pub base: u32,
     pub scale: f32,
     pub previous: Vec3,
+    pub rotation: carve_bsp::Mat3,
+    pub origin: Vec3,
 }
 
 pub struct Scene {
@@ -209,7 +211,7 @@ impl Scene {
                 continue;
             }
             let travel = brush
-                .and_then(|e| carve_sim::game::linear_travel(e, model.bounds).map(|d| (e.id, d)));
+                .and_then(|e| carve_sim::game::brush_travel(e, model.bounds).map(|d| (e.id, d)));
             let mut active: Option<usize> = None;
             for index in model.faces.clone() {
                 let face = mesh.faces.get(index).context("face outside mesh")?;
@@ -376,6 +378,8 @@ impl Scene {
                             base,
                             scale,
                             previous: Vec3::ZERO,
+                            rotation: carve_bsp::Mat3::IDENTITY,
+                            origin: if is_sky { sky.origin } else { Vec3::ZERO },
                         });
                         active = Some(i);
                         i

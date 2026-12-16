@@ -293,6 +293,15 @@ impl Play {
         self.ui.panel == Panel::Menu
     }
     pub fn report(&self, gpu: &Gpu) {
+        if self.game.view.hud.watching.is_some() {
+            println!("spectator fraction  {:.8}", self.game.ghost_fraction());
+        }
+        for (entity, r) in self.world.rotated_brushes() {
+            println!(
+                "hinge  {entity}  {:?} {:?} {:?}",
+                r.x_axis, r.y_axis, r.z_axis
+            );
+        }
         for (entity, translation) in self.world.moved_brushes() {
             println!("moved  {entity}  {translation:?}");
         }

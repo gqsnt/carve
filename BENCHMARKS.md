@@ -344,3 +344,26 @@ The belt accelerates the runner after clearing the start on the first map. The s
 ### Contact panels on bhop_nextgen
 
 The same `portals` command exercises one isolated runner at each rate on the i5-13600K Linux host, release, with no external props. It starts at the approach to panel 14. A walk breaks the wall and the timed block resets the runner 6, 9 and 11 ticks later at 66⅔, 100 and 128 Hz. A jump on the second attempt passes through. From a separate drop at (−1390, −3935, 3264) the runner breaks panels 280 then 279 and arrives at (4683, −7309, 2760) via the actual level-three portal in 117, 174 and 222 ticks respectively. All three checkpoints round-trip, and a fresh runner retains all three solids. `cargo test -p carve-sim --test game` covers rejected step traces, low and high approach speeds, trigger-only panels, delayed support removal and a zero-allocation rewind.
+
+### Swing doors and linked turnstiles
+
+On the i5-13600K Linux host, release, one runner in each test, BSP collision only, no extra props.
+
+```bash
+cargo test --release -p carve-bsp hinge_sweeps
+cargo test -p carve-sim --test game
+cargo run --release -p carve-lab --example doors -- "$MAPS"
+cargo build --release --workspace
+python3 tools/bench/doors.py "$MAPS"
+python3 tools/bench/lifts.py "$MAPS"
+```
+
+All 15,120 sweeps matched an independent double-precision polygon expansion on a thin rectangle and triangular prism. The contact backoff error stayed below 0.002 units. The per-tick simulation test exercised both swing directions and checkpoint recovery with zero measured allocations. The corpus compiled 31 doors across eight maps, including six passable models.
+
+| Command interval | bhop_starlight door 30 / 166 first touch ticks | Peak angle | surf_subway all nine open at tick |
+|---|---:|---:|---:|
+| 15 ms | 26 / 26 | −90° | 62 |
+| 10 ms | 40 / 40 | −90° | 92 |
+| 7.8125 ms | 51 / 51 | −90° | 118 |
+
+Both doorways admitted the player and returned to their closed poses at every rate. Button 9 activated nine gates with one press at tick 2. A separate 100 Hz test on a short synthetic course around the first real door completed in 984,030,473 ns. Three repetitions each saved seven 800×450 textured Lavapipe views. I inspected the shut, −46° and fully open poses. The return frame matched the closed PNG, the local spectator matched −46° and the loopback runner matched the fully open image byte for byte. The live spectator angle matched its received replay clock and fractional interpolation within 0.001°. No packet gaps, I/O overflows, stalls or GPU validation errors occurred in these runs. The eight-view surf_nebula lift test also passed after sharing the transform path.

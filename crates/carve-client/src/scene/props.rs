@@ -24,10 +24,13 @@ pub struct Placement {
 
 impl Placement {
     pub(crate) fn translated(start: u32, shift: Vec3) -> Self {
+        Self::transformed(start, carve_bsp::Mat3::IDENTITY, shift)
+    }
+    pub(crate) fn transformed(start: u32, r: carve_bsp::Mat3, shift: Vec3) -> Self {
         Self {
-            x: [1., 0., 0., shift.x],
-            y: [0., 1., 0., shift.y],
-            z: [0., 0., 1., shift.z],
+            x: r.row(0).extend(shift.x).to_array(),
+            y: r.row(1).extend(shift.y).to_array(),
+            z: r.row(2).extend(shift.z).to_array(),
             info: [start, 0, 0, 0],
         }
     }

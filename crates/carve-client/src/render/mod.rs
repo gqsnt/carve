@@ -192,15 +192,24 @@ impl World {
             .map(|m| (m.entity, m.previous))
     }
 
+    pub(crate) fn rotated_brushes(&self) -> impl Iterator<Item = (u32, carve_bsp::Mat3)> + '_ {
+        self.moving
+            .iter()
+            .filter(|m| m.rotation != carve_bsp::Mat3::IDENTITY)
+            .map(|m| (m.entity, m.rotation))
+    }
+
     pub fn sync_brushes(&mut self, gpu: &Gpu, game: &crate::game::Game) {
         use crate::scene::Placement;
         let Some(io) = game.map_state() else { return };
         self.plan.sync_brushes(&game.arena.map, io);
         for (i, m) in self.moving.iter_mut().enumerate() {
-            let offset = game.brush_offset(m.entity, io) * m.scale;
-            if offset != m.previous {
+            let (r, shift) = game.brush_pose(m.entity, io);
+            let offset = (shift + (r * m.origin - m.origin)) * m.scale;
+            if offset != m.previous || r != m.rotation {
                 m.previous = offset;
-                let entry = Placement::translated(m.base, offset);
+                m.rotation = r;
+                let entry = Placement::transformed(m.base, r, offset);
                 gpu.queue.write_buffer(
                     &self.transforms,
                     (i * size_of::<Placement>()) as u64,

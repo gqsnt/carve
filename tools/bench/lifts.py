@@ -5,19 +5,39 @@ This uses a temporary vertical timing course on one lift in surf_nebula.
 The runner boards automatically. No forward motion or artificial velocities.
 """
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 import re
 import subprocess as sp
 import tempfile
 
-from sessions import BIN, require, stop, wait_for
+from sessions import BIN, ROOT, require, stop, wait_for
 
 OUT = ROOT / "artifacts/renders/lifts"
 MAP = "surf_nebula"
 ZONES = """0 start 0 -9592 -8 -3010 -9420 216 -2970 0 -9504 104 -3008.46875 70 0
 0 end 0 -9592 -8 -2740 -9420 216 -2630 0
 """
+
+
+@contextmanager
+def dedicated(temp, maps, name, db, out, joins):
+    with ExitStack() as stack:
+        path = out / "server.log"
+        log = stack.enter_context(path.open("w"))
+        server = sp.Popen([BIN / "carve-server", "--no-config", "--maps", maps, "--map",
+                            name, "--db", db, "--no-cache", "--bind", "127.0.0.1:0",
+                            "--console", "--seconds", "32"], cwd=temp,
+                           stdin=sp.PIPE, stdout=log, stderr=sp.STDOUT)
+        stack.callback(stop, server)
+        addr = wait_for(server, path, r"UDP (127\.0\.0\.1:\d+) ready")[1]
+        yield addr
+        server.stdin.write(b"quit\n")
+        server.stdin.flush()
+        if server.wait(10):
+            raise RuntimeError(path.read_text()[-700:])
+        print(require(path, "invalid: 0", "io_overflows: 0", f"joined: {joins}",
+                      "send_errors: 0", "plugin_errors: 0").splitlines()[-1])
 
 
 def run(temp, maps, game):
@@ -68,26 +88,12 @@ def run(temp, maps, game):
     require(OUT / "top.log", "phase: Finished", "elapsed_ns: 1680000000")
     capture("riding", 1.24)
     capture("watch", 1.54, watch=True)
-    with ExitStack() as stack:
-        path = OUT / "server.log"
-        log = stack.enter_context(path.open("w"))
-        server = sp.Popen([BIN / "carve-server", "--no-config", "--maps", maps, "--map",
-                            MAP, "--db", db, "--no-cache", "--bind", "127.0.0.1:0",
-                            "--console", "--seconds", "32"], cwd=temp,
-                           stdin=sp.PIPE, stdout=log, stderr=sp.STDOUT)
-        stack.callback(stop, server)
-        addr = wait_for(server, path, r"UDP (127\.0\.0\.1:\d+) ready")[1]
+    with dedicated(temp, maps, MAP, db, OUT, 3) as addr:
         capture("online", 2.1, online=addr)
         capture("online-watch", .9, online=addr, watch=True)
         rise, top = capture("online-top", 4.12, True, online=addr)
         if rise != 248 or top != (OUT / "top.png").read_bytes():
             raise RuntimeError("local and remote final lift poses differ")
-        server.stdin.write(b"quit\n")
-        server.stdin.flush()
-        if server.wait(10):
-            raise RuntimeError(path.read_text()[-700:])
-        print(require(path, "invalid: 0", "io_overflows: 0", "joined: 3",
-                      "send_errors: 0", "plugin_errors: 0").splitlines()[-1])
 
 
 if __name__ == "__main__":
