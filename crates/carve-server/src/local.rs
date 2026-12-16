@@ -22,7 +22,7 @@ pub struct Local {
 }
 impl Local {
     pub fn new(mut server: Server, name: &str) -> Result<Self> {
-        let id = server.join(name, true)?;
+        let id = server.join_as(carve_db::AccountId::LOCAL, "local", name, true)?;
         let epoch = server
             .session(id)
             .context("missing local player")?

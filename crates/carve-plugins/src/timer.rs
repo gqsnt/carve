@@ -446,21 +446,21 @@ impl Course {
         }
     }
 
-    pub(super) fn board_rules(&self, mode: Mode, stage: u16, style: Style) -> u64 {
-        // Do not mix exit-timed surf stages with older records measured
-        // from the instant of arrival (including time on the platform).
-        let mut rules = self.fingerprint;
-        if mode == Mode::Surf && stage > 1 {
-            rules ^= u64::from_le_bytes(*b"exit-v01");
-        }
-        // Only boards whose movement rules changed get a new key.
-        if matches!(
+    pub(super) fn board_rules(&self, mode: Mode, stage: u16, style: Style) -> carve_sim::Hash {
+        use sha2::{Digest, Sha256};
+        let digest = carve_sim::RulesManifest {
             style,
-            Style::Scroll | Style::Sideways | Style::HalfSideways | Style::WOnly
-        ) {
-            rules ^= u64::from_le_bytes(*b"keys-v02");
+            ..self.manifest
         }
-        rules
+        .digest();
+        if mode == Mode::Surf && stage > 1 {
+            let mut h = Sha256::new();
+            h.update(b"carve/exit-timed-stage/v1");
+            h.update(digest);
+            h.finalize().into()
+        } else {
+            digest
+        }
     }
 }
 

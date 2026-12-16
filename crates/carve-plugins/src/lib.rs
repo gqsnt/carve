@@ -429,6 +429,7 @@ impl Runner {
         self.view_epoch = self.view_epoch.wrapping_add(1);
         let board = Board {
             map: services.map_id(),
+            content: services.map.collision.content,
             rules: course.board_rules(services.setup().mode, stage, style),
             style,
             track,
@@ -587,11 +588,22 @@ impl Host {
     }
 
     pub fn join(&mut self, map: &Map, name: &str, editor: bool) -> Result<Runner> {
+        self.join_as(map, PlayerId::fixture(name), "fixture", name, editor)
+    }
+
+    pub fn join_as(
+        &mut self,
+        map: &Map,
+        id: PlayerId,
+        provider: &str,
+        name: &str,
+        editor: bool,
+    ) -> Result<Runner> {
         let mut services = Services {
             map,
             shared: &mut self.shared,
         };
-        let id = services.db().player(name)?;
+        services.db().account(id, provider, name)?;
         let mut runner = Runner {
             id,
             name: name.into(),
@@ -609,7 +621,8 @@ impl Host {
             board: Board {
                 map: services.map_id(),
                 style: Default::default(),
-                rules: 0,
+                content: map.collision.content,
+                rules: [0; 32],
                 stage: 0,
                 track: 0,
             },
@@ -640,6 +653,24 @@ impl Host {
         for plugin in &mut self.plugins {
             plugin.on_leave(&mut services, r);
         }
+    }
+    pub fn refresh_ranks(&mut self, map: &Map, r: &mut Runner) -> Result<()> {
+        let mut services = Services {
+            map,
+            shared: &mut self.shared,
+        };
+        for i in 0..2 {
+            if let Some(bot) = r.ghosts[i].as_ref() {
+                let record = services.db().best(r.board, (!bot.world).then_some(r.id))?;
+                if record.as_ref().map(|v| v.id) != Some(bot.record.id) {
+                    if r.watching == Some(i) {
+                        r.restart(&services, r.track)?;
+                    }
+                    r.ghosts[i] = None;
+                }
+            }
+        }
+        r.ranks(services.db())
     }
     pub fn tick(&mut self, map: &Map, clock: u32) {
         let mut services = Services {
@@ -673,6 +704,27 @@ impl Host {
             map,
             shared: &mut self.shared,
         };
+        if matches!(name, "delwr" | "invalidate") {
+            ensure!(runner.editor, "administrator permission required");
+            let (id, reason) = if name == "delwr" {
+                let wr = services
+                    .db()
+                    .best(runner.board, None)?
+                    .context("no record on this board")?;
+                (wr.id, args)
+            } else {
+                let (number, msg) = args.split_once(' ').unwrap_or((args, ""));
+                (carve_db::RecordId(number.parse()?), msg)
+            };
+            services.db().invalidate(
+                id,
+                runner.id,
+                if reason.is_empty() { name } else { reason },
+            )?;
+            runner.ranks(services.db())?;
+            runner.notice(format_args!("Invalidation requested for run {}", id.0));
+            return Ok(());
+        }
         if name == "help" || name == "commands" {
             let f = services.setup().features;
             let mode = match services.setup().mode {

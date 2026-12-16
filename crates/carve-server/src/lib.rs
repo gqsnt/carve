@@ -68,6 +68,7 @@ impl Server {
         setup: Setup,
     ) -> Result<Self> {
         let id = arena.identity;
+        let db = carve_db::serve(db, &arena.name, id.directory)?;
         let mut host = Host::configured(
             &arena.map,
             physics,
@@ -164,6 +165,19 @@ impl Server {
     }
 
     pub fn join(&mut self, name: &str, editor: bool) -> Result<usize> {
+        self.join_as(carve_db::AccountId::fixture(name), "fixture", name, editor)
+    }
+    pub fn join_as(
+        &mut self,
+        account: carve_db::AccountId,
+        provider: &str,
+        name: &str,
+        editor: bool,
+    ) -> Result<usize> {
+        ensure!(
+            !self.slots.iter().flatten().any(|s| s.runner.id == account),
+            "account already connected"
+        );
         ensure!(self.online() < self.capacity, "server full");
         ensure!(
             !self
@@ -178,7 +192,9 @@ impl Server {
             .iter()
             .position(Option::is_none)
             .context("server full")?;
-        let runner = self.host.join(&self.arena.map, name, editor)?;
+        let runner = self
+            .host
+            .join_as(&self.arena.map, account, provider, name, editor)?;
         self.generations[id] = self.generations[id].wrapping_add(1);
         self.slots[id] = Some(Box::new(Session {
             runner,
@@ -228,9 +244,22 @@ impl Server {
         Ok(())
     }
 
+    fn poll_storage(&mut self) -> Result<()> {
+        if self.host.storage().poll()? {
+            for s in self.slots.iter_mut().flatten() {
+                self.host.refresh_ranks(&self.arena.map, &mut s.runner)?;
+            }
+        }
+        Ok(())
+    }
+
     fn receipts(&mut self, wait: bool) -> u32 {
         let mut errors = 0;
         while let Some(receipt) = self.host.next_receipt(wait) {
+            if let Err(e) = self.poll_storage() {
+                eprintln!("Storage update failed  {e:#}");
+                errors += 1;
+            }
             if let Some(s) = self
                 .slots
                 .iter_mut()
@@ -262,6 +291,9 @@ impl Server {
 
     pub fn tick(&mut self, batch: &TickBatch) -> TickStats {
         self.clock = self.clock.wrapping_add(1);
+        if let Err(e) = self.poll_storage() {
+            self.broadcast(format_args!("{e}"));
+        }
         self.host.tick(&self.arena.map, self.clock);
         let mut stats = TickStats {
             errors: self.receipts(false),

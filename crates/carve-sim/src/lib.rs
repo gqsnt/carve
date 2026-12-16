@@ -4,7 +4,10 @@ pub mod manifest;
 pub use manifest::{Hash, RulesManifest, SIM_VERSION};
 mod movement;
 
-pub use carve_bsp::{Bounds, Vec3, collision::PLAYER_SOLID};
+pub use carve_bsp::{
+    Bounds, Vec3,
+    collision::{ContentIdentity, PLAYER_SOLID},
+};
 pub use movement::{
     Impact, MoveResult, SlideRule, TraceWorld, clip_velocity, move_player, move_with_slide_rule,
 };
@@ -302,7 +305,7 @@ impl UserCmd {
     }
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug, Hash)]
 #[repr(u8)]
 pub enum Style {
     #[default]

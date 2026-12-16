@@ -56,7 +56,7 @@ impl Sqlite {
                 tx.execute_batch(include_str!("migrations/001.sql"))?;
             } else {
                 ensure!(
-                    id == 0x43525645 && (1..=4).contains(&version),
+                    id == 0x43525645 && (1..=5).contains(&version),
                     "unsupported database identity or version"
                 );
             }
@@ -69,12 +69,19 @@ impl Sqlite {
             if version < 4 {
                 tx.execute_batch(include_str!("migrations/004.sql"))?;
             }
-            tx.execute_batch("CREATE TABLE IF NOT EXISTS zone_meta (
-                map INTEGER NOT NULL,track INTEGER NOT NULL,kind INTEGER NOT NULL,number INTEGER NOT NULL,branch INTEGER NOT NULL,
-                source_id INTEGER NOT NULL,target TEXT NOT NULL,phys_clamp REAL NOT NULL,
-                PRIMARY KEY(map,track,kind,number,branch),
-                FOREIGN KEY(map,track,kind,number,branch) REFERENCES zones ON DELETE CASCADE
-            ) STRICT, WITHOUT ROWID;")?;
+            if version < 5 {
+                tx.execute_batch("CREATE TEMP TABLE legacy_rules(rules INTEGER PRIMARY KEY,digest BLOB NOT NULL) STRICT;")?;
+                {
+                    let mut keys = tx.prepare("SELECT DISTINCT rules FROM records")?;
+                    let mut add = tx.prepare("INSERT INTO legacy_rules VALUES(?,?)")?;
+                    let mut rows = keys.query([])?;
+                    while let Some(row) = rows.next()? {
+                        let key: i64 = row.get(0)?;
+                        add.execute(params![key, legacy_rules(key as u64)])?;
+                    }
+                }
+                tx.execute_batch(include_str!("migrations/005.sql"))?;
+            }
             tx.commit()?;
         }
         if path.is_some() {
@@ -93,24 +100,26 @@ impl Sqlite {
     }
 }
 
-const SCORES: &str = "SELECT r.id, r.player, p.name, r.tick_ns, r.ticks, r.elapsed_ns,
+const SCORES: &str = "SELECT r.id, r.player, p.display_name, r.tick_ns, r.ticks, r.elapsed_ns,
            r.jumps, r.strafes, r.sync, r.finish_speed
     FROM records AS r INNER JOIN players AS p ON r.player=p.id
-    WHERE r.map=?1 AND r.rules=?2 AND r.track=?3 AND r.stage=?4 AND r.style=?5
-      AND (?6 IS NULL OR r.player=?6)
+    WHERE r.map=?1 AND r.rules_sha256=?2 AND r.track=?3 AND r.stage=?4 AND r.style=?5
+      AND r.map_sha256=?9 AND r.supplement_sha256=?10 AND (?6 IS NULL OR r.player=?6)
     ORDER BY r.elapsed_ns, r.id LIMIT ?7 OFFSET ?8";
 
 fn best(db: &Connection, b: Board, player: Option<PlayerId>) -> Result<Option<Record>> {
     let mut statement = db.prepare_cached(SCORES)?;
     let mut rows = statement.query(params![
         b.map.0,
-        b.rules as i64,
+        b.rules,
         b.track,
         b.stage,
         b.style as u8,
         player.map(|p| p.0),
         1,
-        0
+        0,
+        b.content.map_sha256,
+        b.content.supplement_sha256
     ])?;
     rows.next()?.map(|r| read_record(r, b)).transpose()
 }
@@ -175,14 +184,11 @@ fn insert(tx: &Connection, run: Run, splits: &[Split], replay: Option<&[u8]>) ->
         previous_world_speed: world.as_ref().and_then(|r| r.run.finish_speed),
         world_record: false,
     };
-    if let Some(record) = old {
-        if run.elapsed_ns >= record.run.elapsed_ns {
-            return Ok(outcome);
-        }
-        tx.execute("DELETE FROM records WHERE id=?", [record.id.0])?;
-    }
-    tx.execute("INSERT INTO records(map,rules,track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync,finish_speed)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",params![b.map.0,b.rules as i64,b.track,b.stage,b.style as u8,
+    let improved = old
+        .as_ref()
+        .is_none_or(|r| run.elapsed_ns < r.run.elapsed_ns);
+    tx.execute("INSERT INTO runs(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync,finish_speed)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![b.map.0,b.content.map_sha256,b.content.supplement_sha256,b.rules,b.track,b.stage,b.style as u8,
             run.player.0,run.rate.interval().as_nanos() as i64, run.ticks, i64::try_from(run.elapsed_ns)?,run.jumps,run.strafes,run.sync,run.finish_speed])?;
     let id = tx.last_insert_rowid();
     if let Some(frames) = replay {
@@ -214,6 +220,13 @@ fn insert(tx: &Connection, run: Run, splits: &[Split], replay: Option<&[u8]>) ->
             last = (s.tick, s.elapsed_ns);
         }
     }
+    if !improved {
+        return Ok(outcome);
+    }
+    if let Some(record) = old {
+        tx.execute("DELETE FROM personal_bests WHERE id=?", [record.id.0])?;
+    }
+    tx.execute("INSERT INTO personal_bests VALUES(?)", [id])?;
     outcome.saved = Some(RecordId(id));
     outcome.world_record = outcome
         .previous_world_ns
@@ -222,28 +235,80 @@ fn insert(tx: &Connection, run: Run, splits: &[Split], replay: Option<&[u8]>) ->
 }
 
 impl Storage for Sqlite {
-    fn player(&mut self, name: &str) -> Result<PlayerId> {
-        ensure!(
-            name_ok(name, 48),
-            "player name must contain 1 to 48 printable bytes"
-        );
-        // A returning player can join while the writer is committing records.
-        if let Some(id) = self
+    fn account(&mut self, id: AccountId, provider: &str, name: &str) -> Result<()> {
+        validate_account(id, provider, name)?;
+        let tx = self
             .db
-            .query_row("SELECT id FROM players WHERE name=?1", [name], |r| r.get(0))
-            .optional()?
-        {
-            return Ok(PlayerId(id));
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT provider FROM identities WHERE account_id=?",
+                [id.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        ensure!(
+            current.as_deref().is_none_or(|p| p == provider),
+            "account already bound to another provider"
+        );
+        tx.execute("INSERT INTO players(id,display_name) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name WHERE display_name<>excluded.display_name",params![id.0,name])?;
+        if current.is_none() {
+            tx.execute(
+                "INSERT INTO identities VALUES(?,?,?)",
+                params![provider, id.0.to_string(), id.0],
+            )?;
         }
-        self.db.execute(
-            "INSERT INTO players(name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
-            [name],
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn tier(&self, map: MapId) -> Result<Option<MapTier>> {
+        let v = self
+            .db
+            .query_row(
+                "SELECT tier,provenance FROM map_tiers WHERE map=?",
+                [map.0],
+                |row| {
+                    Ok(MapTier {
+                        tier: row.get(0)?,
+                        provenance: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(t) = &v {
+            t.validate()?;
+        }
+        Ok(v)
+    }
+    fn set_tier(&mut self, map: MapId, tier: MapTier) -> Result<()> {
+        tier.validate()?;
+        self.db.execute("INSERT INTO map_tiers(map,tier,provenance) VALUES(?,?,?) ON CONFLICT(map) DO UPDATE SET tier=excluded.tier,provenance=excluded.provenance",params![map.0,tier.tier,tier.provenance])?;
+        Ok(())
+    }
+    fn invalidate(&mut self, id: RecordId, actor: AccountId, reason: &str) -> Result<()> {
+        ensure!(valid_text(reason, 512), "provide a reason");
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(
+            tx.execute(
+                "UPDATE runs SET status='invalidated' WHERE id=? AND status='active'",
+                [id.0]
+            )? == 1,
+            "unknown or invalidated run"
+        );
+        if tx.execute("DELETE FROM personal_bests WHERE id=?", [id.0])? == 1 {
+            tx.execute("INSERT INTO personal_bests(id)
+                SELECT r.id FROM runs r JOIN runs bad USING(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player)
+                WHERE bad.id=? AND r.status='active' ORDER BY r.elapsed_ns,r.id LIMIT 1",[id.0])?;
+        }
+        tx.execute(
+            "INSERT INTO audit_log(actor,action,detail) VALUES(?,'invalidate',?)",
+            params![actor.0, format!("{} {reason}", id.0)],
         )?;
-        Ok(PlayerId(self.db.query_row(
-            "SELECT id FROM players WHERE name=?1",
-            [name],
-            |r| r.get(0),
-        )?))
+        tx.commit()?;
+        Ok(())
     }
 
     fn map(&mut self, name: &str, revision: u32) -> Result<MapId> {
@@ -399,11 +464,91 @@ impl Storage for Sqlite {
         Ok(())
     }
 
-    fn writer(&self) -> Result<Option<Box<dyn BatchWriter>>> {
-        let Some(path) = &self.path else {
-            return Ok(None);
+    fn backend(&self) -> &'static str {
+        if self.path.is_some() {
+            "sqlite-wal"
+        } else {
+            "volatile"
+        }
+    }
+    fn project(&mut self, map: MapId) -> Result<Projection> {
+        let tx = self.db.unchecked_transaction()?;
+        let mut p = Projection {
+            tier: self.tier(map)?,
+            zones: self.zones(map)?,
+            ..Default::default()
         };
-        Ok(Some(Box::new(Self::open(path)?)))
+        {
+            let mut query=tx.prepare("SELECT p.id,i.provider,p.display_name FROM players p JOIN identities i ON i.account_id=p.id")?;
+            let mut rows = query.query([])?;
+            while let Some(r) = rows.next()? {
+                let provider: String = r.get(1)?;
+                let name: String = r.get(2)?;
+                ensure!(
+                    valid_text(&provider, 32) && valid_text(&name, 48),
+                    "bad identity"
+                );
+                p.identities.insert(AccountId(r.get(0)?), (provider, name));
+            }
+        }
+        {
+            let mut query = tx.prepare("SELECT name,current_id FROM catalog ORDER BY name")?;
+            let mut rows = query.query([])?;
+            while let Some(r) = rows.next()? {
+                let name: String = r.get(0)?;
+                ensure!(
+                    valid_text(&name, 256) && p.catalog.len() < 65536,
+                    "invalid catalog"
+                );
+                p.catalog
+                    .push((name, r.get::<_, Option<i64>>(1)?.map(MapId)));
+            }
+        }
+        {
+            let mut query = tx.prepare(
+                "SELECT DISTINCT player,style,map FROM records WHERE track=0 AND stage=0",
+            )?;
+            let mut rows = query.query([])?;
+            while let Some(r) = rows.next()? {
+                p.completed
+                    .insert((AccountId(r.get(0)?), r.get(1)?, MapId(r.get(2)?)));
+            }
+        }
+        {
+            let mut query=tx.prepare("SELECT r.id, r.player, p.display_name, r.tick_ns, r.ticks, r.elapsed_ns,
+           r.jumps, r.strafes, r.sync, r.finish_speed, r.map_sha256,r.supplement_sha256,r.rules_sha256,r.track,r.stage,r.style
+            FROM records r JOIN players p ON p.id=r.player WHERE r.map=? ORDER BY r.elapsed_ns,r.id")?;
+            let mut rows = query.query([map.0])?;
+            let mut bytes = 0;
+            while let Some(r) = rows.next()? {
+                let b = Board {
+                    map,
+                    content: ContentIdentity {
+                        map_sha256: r.get(10)?,
+                        supplement_sha256: r.get(11)?,
+                    },
+                    rules: r.get(12)?,
+                    track: r.get(13)?,
+                    stage: r.get(14)?,
+                    style: *Style::ALL
+                        .get(usize::from(r.get::<_, u8>(15)?))
+                        .context("invalid style")?,
+                };
+                let rec = read_record(r, b)?;
+                if bytes < 4 * 1024 * 1024
+                    && p.ghosts.len() < 32
+                    && !p.boards.contains_key(&b)
+                    && let Ok(frames) = self.replay(rec.id)
+                {
+                    bytes += frames.len();
+                    p.remember(rec.id, frames);
+                }
+                let splits = self.splits(rec.id)?;
+                p.add(rec, splits);
+            }
+        }
+        tx.commit()?;
+        Ok(p)
     }
 
     fn submit(&mut self, run: Run, splits: &[Split], replay: Option<&[u8]>) -> Result<Outcome> {
@@ -424,13 +569,15 @@ impl Storage for Sqlite {
         let mut statement = self.db.prepare_cached(SCORES)?;
         let mut rows = statement.query(params![
             b.map.0,
-            b.rules as i64,
+            b.rules,
             b.track,
             b.stage,
             b.style as u8,
             Option::<i64>::None,
             count as i64,
-            i64::try_from(offset)?
+            i64::try_from(offset)?,
+            b.content.map_sha256,
+            b.content.supplement_sha256
         ])?;
         let mut result = Vec::new();
         while let Some(row) = rows.next()? {
@@ -443,17 +590,19 @@ impl Storage for Sqlite {
         let own = best(&self.db, b, Some(player))?;
         let mut query = self.db.prepare_cached(
             "SELECT count(*), count(*) FILTER (WHERE (elapsed_ns,id) < (?6,?7))
-             FROM records WHERE map=?1 AND rules=?2 AND track=?3 AND stage=?4 AND style=?5",
+             FROM records WHERE map=?1 AND rules_sha256=?2 AND track=?3 AND stage=?4 AND style=?5 AND map_sha256=?8 AND supplement_sha256=?9",
         )?;
         let (total, faster): (i64, i64) = query.query_row(
             params![
                 b.map.0,
-                b.rules as i64,
+                b.rules,
                 b.track,
                 b.stage,
                 b.style as u8,
                 own.as_ref().map(|r| r.run.elapsed_ns as i64),
-                own.as_ref().map(|r| r.id.0)
+                own.as_ref().map(|r| r.id.0),
+                b.content.map_sha256,
+                b.content.supplement_sha256
             ],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -486,7 +635,7 @@ impl Storage for Sqlite {
     fn replay(&self, record: RecordId) -> Result<Vec<u8>> {
         self.db
             .query_row(
-                "SELECT frames FROM ghosts WHERE record=? AND length(frames) BETWEEN 1 AND ?",
+                "SELECT frames FROM ghosts JOIN records ON record=records.id WHERE record=? AND length(frames) BETWEEN 1 AND ?",
                 params![record.0, MAX_REPLAY as u32],
                 |r| r.get(0),
             )
@@ -520,14 +669,15 @@ mod tests {
             track: 0,
             stage: 0,
             style: Style::Normal,
-            rules: u64::MAX,
+            content: Default::default(),
+            rules: legacy_rules(u64::MAX),
         }
     }
 
     #[test]
     fn one_transaction_orders_a_tie_and_rolls_back_every_record_on_failure() -> Result<()> {
         let mut db = Sqlite::memory()?;
-        assert!(db.writer()?.is_none());
+        assert!(db.writer().is_none());
         let b = board(db.map("course", 1)?);
         let a = db.player("a")?;
         let z = db.player("z")?;
@@ -612,7 +762,16 @@ mod tests {
         assert_eq!(personal.run, fast);
         assert_eq!(db.replay(personal.id)?, b"fast");
         assert_eq!(db.splits(personal.id)?, splits);
-        assert!(db.best(Board { rules: 1, ..main }, None)?.is_none());
+        assert!(
+            db.best(
+                Board {
+                    rules: [1; 32],
+                    ..main
+                },
+                None
+            )?
+            .is_none()
+        );
         assert!(
             db.best(
                 Board {
@@ -656,7 +815,13 @@ mod tests {
         assert!(db.submit(test_run(b, a, 40), &[], Some(b"new")).is_err());
         assert_eq!(db.best(b, None)?.context("original")?.id, id);
         assert_eq!(db.replay(id)?, b"original");
-        db.db.execute_batch("UPDATE records SET elapsed_ns=-1;")?;
+        assert!(
+            db.db
+                .execute_batch("UPDATE runs SET elapsed_ns=-1;")
+                .is_err()
+        );
+        // Emulate pre-existing disk corruption bypassing schema enforcement.
+        db.db.execute_batch("DROP TRIGGER immutable_run; PRAGMA ignore_check_constraints=ON; UPDATE runs SET elapsed_ns=-1;")?;
         assert!(db.best(b, None).is_err());
         assert!(db.player("bad\nname").is_err());
         Ok(())
@@ -792,6 +957,122 @@ mod tests {
         assert_eq!(db.zones(m)?, [z, end]);
         db.db.execute_batch("PRAGMA user_version=9;")?;
         assert!(Sqlite::init(db.db, None).is_err());
+        Ok(())
+    }
+    #[test]
+    fn v4_migration_separates_legacy_names_from_stable_signed_accounts() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        for migration in [
+            include_str!("migrations/001.sql"),
+            include_str!("migrations/002.sql"),
+            include_str!("migrations/003.sql"),
+            include_str!("migrations/004.sql"),
+        ] {
+            c.execute_batch(migration)?;
+        }
+        c.execute_batch("INSERT INTO players VALUES (1,'Rider');
+            INSERT INTO maps VALUES (1,'surf_test',123);
+            INSERT INTO records(map,rules,track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync)
+            VALUES (1,-1,0,0,0,1,10000000,120,1200000000,6,9,7511);")?;
+        let mut db = Sqlite::init(c, None)?;
+        assert_eq!(
+            db.db
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, u8>(0))?,
+            5
+        );
+        let b = board(MapId(1));
+        assert_eq!(
+            db.best(b, None)?.context("migrated")?.run.player,
+            AccountId(1)
+        );
+        assert!(db.account(AccountId(1), "issuer", "Rider").is_err());
+        assert_ne!(db.player("Rider")?, AccountId(1));
+        let id = AccountId(42);
+        db.account(id, "issuer", "Rider")?;
+        assert!(db.best(b, Some(id))?.is_none());
+        let mut current = b;
+        current.content.map_sha256 = [77; 32];
+        current.content.supplement_sha256 = [89; 32];
+        db.submit(test_run(current, id, 110), &[], None)?;
+        db.account(id, "issuer", "New Name")?;
+        assert_eq!(db.best(current, None)?.context("renamed")?.name, "New Name");
+        assert!(db.account(id, "other", "New Name").is_err());
+        for v in [None, Some(1), Some(8), Some(0), Some(9)] {
+            let tier = MapTier {
+                tier: v,
+                provenance: "test import".to_owned(),
+            };
+            let ok = v.is_none_or(|t| (1..=8).contains(&t));
+            assert_eq!(db.set_tier(current.map, tier.clone()).is_ok(), ok);
+            if ok {
+                assert_eq!(db.tier(current.map)?, Some(tier));
+            }
+        }
+        current.content.supplement_sha256[0] ^= 1;
+        assert!(db.best(current, None)?.is_none());
+        current.content.supplement_sha256[0] ^= 1;
+        current.content.map_sha256[0] ^= 1;
+        assert!(db.best(current, None)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn invalidation_restores_prior_pb_splits_ghost_and_ranks_atomically() -> Result<()> {
+        let mut db = Sqlite::memory()?;
+        let b = board(db.map("surf_test", 42)?);
+        let a = db.player("a")?;
+        let other = db.player("other")?;
+        let splits = [Split {
+            kind: ZoneKind::Stage,
+            number: 2,
+            tick: 30,
+            elapsed_ns: 300_000_000,
+            speed: None,
+        }];
+        let good = db
+            .submit(test_run(b, a, 150), &splits, Some(b"valid"))?
+            .saved
+            .context("first")?;
+        let winner = db
+            .submit(test_run(b, other, 125), &[], None)?
+            .saved
+            .context("winner")?;
+        assert!(db.submit(test_run(b, a, 165), &[], None)?.saved.is_none());
+        let bad = db
+            .submit(test_run(b, a, 60), &[], Some(b"cheat"))?
+            .saved
+            .context("bad")?;
+        assert_eq!(
+            db.db
+                .query_row("SELECT count(*) FROM runs", [], |r| r.get::<_, u32>(0))?,
+            4
+        );
+        assert_eq!(db.rank(b, a)?.personal.context("rank")?.0, 1);
+        db.db.execute_batch("CREATE TRIGGER reject_log BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT,'full'); END;")?;
+        assert!(db.invalidate(bad, other, "reject").is_err());
+        assert_eq!(db.best(b, None)?.context("before")?.id, bad);
+        db.db.execute_batch("DROP TRIGGER reject_log")?;
+        db.invalidate(bad, other, "confirmed")?;
+        assert!(db.invalidate(bad, other, "repeat").is_err());
+        assert_eq!(db.best(b, None)?.context("winner")?.id, winner);
+        let (place, pb) = db.rank(b, a)?.personal.context("restored")?;
+        assert_eq!((place, pb.id), (2, good));
+        assert_eq!(db.splits(good)?, splits);
+        assert_eq!(db.replay(good)?, b"valid");
+        assert!(db.replay(bad).is_err());
+        for sql in [
+            "DELETE FROM runs",
+            "UPDATE runs SET status='active'",
+            "DELETE FROM audit_log",
+            "UPDATE audit_log SET actor=0",
+        ] {
+            assert!(db.db.execute_batch(sql).is_err());
+        }
+        assert_eq!(
+            db.db
+                .query_row("SELECT count(*) FROM audit_log", [], |r| r.get::<_, u32>(0))?,
+            1
+        );
         Ok(())
     }
 }

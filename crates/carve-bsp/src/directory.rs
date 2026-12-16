@@ -144,6 +144,7 @@ impl ReadStats {
 }
 
 pub struct Bsp<R = File> {
+    gameplay: sha2::Sha256,
     reader: R,
     header: Header,
     stats: ReadStats,
@@ -189,6 +190,7 @@ impl<R: Read + Seek> Bsp<R> {
         };
         Ok(Self {
             reader,
+            gameplay: Default::default(),
             header,
             cache: None,
             stats: ReadStats {
@@ -248,7 +250,15 @@ impl<R: Read + Seek> Bsp<R> {
         Ok(raw)
     }
 
+    pub(crate) fn gameplay_digest(&self) -> [u8; 32] {
+        use sha2::Digest;
+        self.gameplay.clone().finalize().into()
+    }
     pub(crate) fn begin_level(&mut self) {
+        use sha2::Digest;
+        self.gameplay = sha2::Sha256::new();
+        self.gameplay.update(b"carve/gameplay/v1");
+        self.gameplay.update(self.header.version.to_le_bytes());
         self.stats.gameplay_crc = 0;
     }
 
@@ -294,6 +304,12 @@ impl<R: Read + Seek> Bsp<R> {
         h.update(&(data.len() as u32).to_le_bytes());
         h.update(&data);
         self.stats.gameplay_crc = h.finalize();
+        use sha2::Digest;
+        self.gameplay.update([id as u8]);
+        self.gameplay
+            .update(self.header.lumps[id].version.to_le_bytes());
+        self.gameplay.update((data.len() as u32).to_le_bytes());
+        self.gameplay.update(&data);
         Ok(data)
     }
 

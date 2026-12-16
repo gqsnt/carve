@@ -16,6 +16,14 @@ use tree::Tree;
 
 pub use build::{CollisionBuilder, CollisionStats, Level};
 
+/// The BSP digest covers only framed, decoded simulation lumps. Neither
+/// texture bytes nor a changed compression level should partition scores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+pub struct ContentIdentity {
+    pub map_sha256: [u8; 32],
+    pub supplement_sha256: [u8; 32],
+}
+
 pub const EPSILON: f32 = 1.0 / 32.0;
 pub const SOLID: u32 = 1;
 pub const WATER: u32 = 0x10 | 0x20;
@@ -93,6 +101,7 @@ pub enum ContactRule {
 
 #[derive(Default)]
 pub struct Collision {
+    pub content: ContentIdentity,
     rule: ContactRule,
     tree: Tree,
     initially_off: Vec<u32>,

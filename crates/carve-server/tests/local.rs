@@ -419,3 +419,58 @@ fn committed_world_records_survive_restart_disconnect_and_shutdown() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+fn latency_injected_worker_never_blocks_32_active_slots() -> Result<()> {
+    use carve_db::{Sqlite, delayed};
+    use std::time::{Duration, Instant};
+    let mut db = Sqlite::memory()?;
+    common::add_course(&mut db)?;
+    let latency = Duration::from_millis(50);
+    let worker = delayed(Box::new(db), "test", 42, latency)?;
+    let mut server = carve_server::Server::new(common::arena()?, carve_sim::Physics::BHOP, worker)?;
+    let mut worst = Duration::ZERO;
+    for slot in 0..32 {
+        let now = Instant::now();
+        assert_eq!(server.join(&format!("runner_{slot}"), slot == 0)?, slot);
+        worst = worst.max(now.elapsed());
+    }
+    for tick in 1..=256 {
+        let mut batch = [None; PLAYERS];
+        let now = Instant::now();
+        for (i, v) in batch.iter_mut().take(32).enumerate() {
+            let line = match (i, tick) {
+                (0, 1) => Some("!zone start"),
+                (1, 2) => Some("!style scroll"),
+                (2, 3) => Some("!mapsleft"),
+                (3, 4) => Some("!top"),
+                (4, 5) => Some("!wr"),
+                (5, 6) => Some("!pr"),
+                _ => None,
+            };
+            *v = Some(TickInput {
+                tick,
+                input: Input {
+                    view_epoch: server.session(i).context("runner")?.runner.view_epoch,
+                    cmd: UserCmd {
+                        forward: 400.,
+                        ..Default::default()
+                    },
+                },
+                line: line.map(|s| Line {
+                    id: 1,
+                    text: Text::from(s).unwrap_or_default(),
+                }),
+                missing: false,
+            });
+        }
+        let stats = server.tick(&batch);
+        worst = worst.max(now.elapsed());
+        assert_eq!(stats.players, 32);
+        assert_eq!(stats.errors, 0);
+    }
+    println!("32 joins + 256 ticks with 50ms/operation, longest foreground call {worst:?}");
+    assert!(worst < latency);
+    server.flush_records()?;
+    Ok(())
+}

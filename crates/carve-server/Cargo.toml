@@ -21,4 +21,5 @@ carve-plugins.workspace = true
 crc32fast.workspace = true
 
 [dev-dependencies]
+carve-db = {workspace=true,features=["test-support"]}
 allocation-counter = "0.8"

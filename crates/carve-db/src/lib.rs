@@ -1,26 +1,74 @@
 //! Typed persistence for time trials. Only the storage implementation knows SQL.
 //! Nothing here runs from the per-command movement path.
+mod projection;
 mod sqlite;
+mod worker;
+pub use projection::Projection;
+#[cfg(feature = "test-support")]
+pub use worker::delayed;
+pub use worker::{BatchPort, Reply, serve};
 
 use anyhow::{Result, ensure};
 pub use carve_sim::game::{MAX_ZONES, Zone, ZoneKind};
+pub use carve_sim::{ContentIdentity, Hash};
 use carve_sim::{Style, TickRate};
+use sha2::{Digest, Sha256};
 pub use sqlite::Sqlite;
 
 pub const MAX_REPLAY: usize = 16 * 1024 * 1024;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct PlayerId(pub i64);
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord)]
+pub struct AccountId(pub i64);
+pub use AccountId as PlayerId;
+impl AccountId {
+    /// A single offline installation owns the local practice identity.
+    pub const LOCAL: Self = Self(-1);
+    /// Offline tools address their synthetic profiles by label. The scope
+    /// is disjoint from both signed positive IDs and migrated legacy rows.
+    pub fn fixture(label: &str) -> Self {
+        let mut h = Sha256::new();
+        h.update(b"carve/fixture/v1");
+        h.update(label.to_ascii_lowercase());
+        let hash = h.finalize();
+        let key = i64::from_le_bytes(std::array::from_fn(|i| hash[i]));
+        Self((key | i64::MIN) & !1)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MapTier {
+    pub tier: Option<u8>,
+    pub provenance: String,
+}
+impl MapTier {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.tier.is_none_or(|t| (1..=8).contains(&t)) && valid_text(&self.provenance, 256),
+            "invalid map tier or provenance"
+        );
+        Ok(())
+    }
+}
+pub(crate) fn valid_text(s: &str, n: usize) -> bool {
+    !s.is_empty() && s.trim() == s && s.len() <= n && !s.chars().any(char::is_control)
+}
+fn legacy_rules(v: u64) -> Hash {
+    let mut sha = Sha256::new();
+    sha.update(b"carve/pre-v5/");
+    sha.update(v.to_le_bytes());
+    sha.finalize().into()
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord)]
 pub struct MapId(pub i64);
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord)]
 pub struct RecordId(pub i64);
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub struct Board {
     pub map: MapId,
-    /// Fingerprint of the physical rules, geometry supplement and course.
-    pub rules: u64,
+    pub content: ContentIdentity,
+    /// Full versioned SHA-256 of movement, style and course policies.
+    pub rules: Hash,
     pub track: u16,
     /// Zero is the full course. Positive numbers are individual stages.
     pub stage: u16,
@@ -66,7 +114,7 @@ pub struct Split {
     pub speed: Option<u32>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
     pub id: RecordId,
     pub name: String,
@@ -112,11 +160,29 @@ pub trait BatchWriter: Send {
 
 /// New records, their splits and optional ghost frames must commit atomically.
 /// In-memory implementations can use synchronous submissions exclusively.
-pub trait Storage: Send {
-    fn writer(&self) -> Result<Option<Box<dyn BatchWriter>>> {
-        Ok(None)
+pub trait Storage: BatchWriter {
+    fn writer(&mut self) -> Option<BatchPort> {
+        None
     }
-    fn player(&mut self, name: &str) -> Result<PlayerId>;
+    fn backend(&self) -> &'static str;
+    fn live(&self) -> bool {
+        false
+    }
+    fn poll(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+    fn project(&mut self, _map: MapId) -> Result<Projection> {
+        anyhow::bail!("projection unavailable")
+    }
+    fn account(&mut self, id: AccountId, provider: &str, display_name: &str) -> Result<()>;
+    fn player(&mut self, name: &str) -> Result<PlayerId> {
+        let id = AccountId::fixture(name);
+        self.account(id, "fixture", name)?;
+        Ok(id)
+    }
+    fn tier(&self, map: MapId) -> Result<Option<MapTier>>;
+    fn set_tier(&mut self, map: MapId, tier: MapTier) -> Result<()>;
+    fn invalidate(&mut self, id: RecordId, actor: AccountId, reason: &str) -> Result<()>;
     fn map(&mut self, name: &str, revision: u32) -> Result<MapId>;
     fn catalog(&mut self, names: &[String]) -> Result<()>;
     fn maps_left(&self, player: PlayerId, style: Style, prefix: &str) -> Result<Remaining>;
@@ -128,4 +194,62 @@ pub trait Storage: Send {
     fn rank(&self, board: Board, player: PlayerId) -> Result<Ranking>;
     fn splits(&self, record: RecordId) -> Result<Vec<Split>>;
     fn replay(&self, record: RecordId) -> Result<Vec<u8>>;
+}
+
+fn validate_account(id: AccountId, provider: &str, name: &str) -> Result<()> {
+    ensure!(
+        valid_text(name, 48) && valid_text(provider, 32),
+        "invalid account label"
+    );
+    ensure!(
+        match provider {
+            "legacy" => false,
+            "fixture" => id == AccountId::fixture(name),
+            "local" => id == AccountId::LOCAL,
+            "guest" => id.0 < -1 && id.0 & 1 == 1,
+            _ => id.0 > 0,
+        },
+        "invalid account namespace"
+    );
+    Ok(())
+}
+
+fn validate_zones(zones: &[Zone]) -> Result<()> {
+    ensure!(zones.len() <= MAX_ZONES, "too many zones");
+    let mut keys = std::collections::BTreeSet::new();
+    for z in zones {
+        z.validate()?;
+        ensure!(keys.insert(z.volume()), "duplicate zone")
+    }
+    Ok(())
+}
+fn validate_attempt(run: Run, splits: &[Split], replay: Option<&[u8]>) -> Result<()> {
+    run.validate()?;
+    ensure!(
+        replay.is_none_or(|r| !r.is_empty() && r.len() <= MAX_REPLAY),
+        "invalid replay length"
+    );
+    ensure!(splits.len() <= MAX_ZONES, "too many splits");
+    let mut last = (0, 0);
+    for s in splits {
+        ensure!(
+            (last.0..=run.ticks).contains(&s.tick)
+                && (last.1..=run.elapsed_ns).contains(&s.elapsed_ns),
+            "unordered splits"
+        );
+        last = (s.tick, s.elapsed_ns);
+    }
+    Ok(())
+}
+fn outcome(run: Run, id: RecordId, old: Option<&Record>, wr: Option<&Record>) -> Outcome {
+    Outcome {
+        saved: old
+            .is_none_or(|r| run.elapsed_ns < r.run.elapsed_ns)
+            .then_some(id),
+        previous_personal_ns: old.map(|r| r.run.elapsed_ns),
+        previous_world_ns: wr.map(|r| r.run.elapsed_ns),
+        previous_personal_speed: old.and_then(|r| r.run.finish_speed),
+        previous_world_speed: wr.and_then(|r| r.run.finish_speed),
+        world_record: wr.is_none_or(|r| run.elapsed_ns < r.run.elapsed_ns),
+    }
 }

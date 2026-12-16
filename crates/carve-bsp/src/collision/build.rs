@@ -133,11 +133,31 @@ impl CollisionBuilder {
     pub fn finish_with_props(mut self, hulls: Vec<super::Hull>) -> Result<Collision> {
         let first = self.planes.len() as u32;
         self.stats.prop_hulls = hulls.len();
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(b"carve/hulls/v1");
+        digest.update((hulls.len() as u32).to_le_bytes());
         for hull in hulls {
+            digest.update((hull.planes.len() as u32).to_le_bytes());
+            for v in hull
+                .bounds
+                .min
+                .to_array()
+                .into_iter()
+                .chain(hull.bounds.max.to_array())
+                .chain(
+                    hull.planes
+                        .iter()
+                        .flat_map(|p| p.normal.to_array().into_iter().chain([p.distance])),
+                )
+            {
+                digest.update(v.to_le_bytes());
+            }
             self.convex(hull.bounds, &hull.planes, SOLID, 0)?;
         }
         let mut world = self.finish();
         world.first_prop = first;
+        world.content.supplement_sha256 = digest.finalize().into();
         Ok(world)
     }
 
@@ -147,6 +167,7 @@ impl CollisionBuilder {
 
     pub fn finish_with_rule(self, rule: super::ContactRule) -> Collision {
         Collision {
+            content: Default::default(),
             rule,
             tree: Tree::build(self.items),
             initially_off: Vec::new(),
@@ -173,6 +194,7 @@ impl<R: Read + Seek> Bsp<R> {
         self.collision_grids(|d| builder.displacement(d))?;
         self.brushes(&models, &entities, &mut builder)?;
         let mut collision = builder.finish_with_props(hulls)?;
+        collision.content.map_sha256 = self.gameplay_digest();
         collision.initially_off = entities
             .iter()
             .filter(|e| match e.class() {

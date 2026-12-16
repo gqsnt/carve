@@ -1473,3 +1473,39 @@ fn movement_timer_exit_is_distinct_from_speed_clamp_and_emits_hooks() -> Result<
     assert_eq!(observed.load(Ordering::Relaxed), 15);
     Ok(())
 }
+
+#[test]
+fn admin_invalidation_commands_recover_old_times_and_recompute_ranks() -> Result<()> {
+    use carve_db::Run;
+    let map = map()?;
+    let mut h = host(&map)?;
+    let mut a = h.join(&map, "runner", true)?;
+    let other = h.join(&map, "second", false)?;
+    let b = a.board();
+    let run = |id, ticks| Run {
+        player: id,
+        board: b,
+        ticks,
+        rate: carve_sim::TickRate::Hundred,
+        elapsed_ns: u64::from(ticks) * 10_000_000,
+        jumps: 3,
+        strafes: 5,
+        sync: 8500,
+        finish_speed: None,
+    };
+    let d = h.storage();
+    d.submit(run(a.id, 180), &[], None)?;
+    d.submit(run(other.id, 160), &[], None)?;
+    d.submit(run(a.id, 130), &[], None)?;
+    let bad = d
+        .submit(run(a.id, 60), &[], None)?
+        .saved
+        .context("new WR")?;
+    h.command(&map, &mut a, &format!("!invalidate {} test", bad.0))?;
+    assert_eq!(a.pr_ns, Some(1_300_000_000));
+    h.command(&map, &mut a, "!delwr invalid run")?;
+    assert_eq!(a.pr_ns, Some(1_800_000_000));
+    assert_eq!(a.wr_ns, Some(1_600_000_000));
+    assert_eq!(h.storage().rank(b, a.id)?.personal.context("rank")?.0, 2);
+    Ok(())
+}

@@ -1,20 +1,20 @@
 //! Queue completed attempts by server tick. Ordinary movement never touches
 //! SQLite. A receipt is delivered in submission order, after durable commit.
 use super::*;
-use carve_db::{BatchWriter, Submission};
-use std::sync::{
-    Arc,
-    mpsc::{self, Receiver, SyncSender, TryRecvError},
-};
-use std::thread::{self, JoinHandle};
+#[cfg(test)]
+use carve_db::BatchWriter;
+use carve_db::{BatchPort, Reply, Submission};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::mpsc::{self, Receiver, SyncSender};
 
 // Enough for a stage and main in the same tick for every runner, twice.
 // Count in-flight records through delivery. The worker always has room to
 // send its last receipt, even while the server is joining it at shutdown.
 const CAPACITY: usize = 128;
-type Reply = Result<Outcome, Arc<str>>;
 
 struct Pending {
+    failed: Option<Arc<str>>,
     id: u64,
     main: bool,
     record: WorldRecord,
@@ -50,55 +50,24 @@ impl Receipt {
 }
 
 pub(super) struct Writer {
-    tx: Option<SyncSender<Vec<Submission>>>,
-    rx: Receiver<Reply>,
-    thread: Option<JoinHandle<()>>,
+    port: BatchPort,
     next: u64,
     pending: VecDeque<Pending>,
     staged: Vec<Submission>,
 }
 
 impl Writer {
-    fn new(mut db: Box<dyn BatchWriter>) -> Result<Self> {
-        let (tx, work) = mpsc::sync_channel::<Vec<Submission>>(CAPACITY);
-        let (results, rx) = mpsc::sync_channel(CAPACITY);
-        let thread = thread::Builder::new()
-            .name("carve-records".into())
-            .spawn(move || {
-                for batch in work {
-                    let count = batch.len();
-                    let committed = db.commit(&batch).and_then(|v| {
-                        ensure!(v.len() == count, "wrong number of save results");
-                        Ok(v)
-                    });
-                    drop(batch);
-                    match committed {
-                        Ok(outcomes) => {
-                            for outcome in outcomes {
-                                if results.send(Ok(outcome)).is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            let message: Arc<str> = format!("{e:#}").into();
-                            for _ in 0..count {
-                                if results.send(Err(message.clone())).is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
-            })?;
-        Ok(Self {
-            tx: Some(tx),
-            rx,
-            thread: Some(thread),
+    #[cfg(test)]
+    fn new(db: Box<dyn BatchWriter>) -> Result<Self> {
+        Ok(Self::from_port(BatchPort::isolated(db)?))
+    }
+    fn from_port(port: BatchPort) -> Self {
+        Self {
+            port,
             next: 0,
             pending: VecDeque::new(),
             staged: Vec::new(),
-        })
+        }
     }
 
     pub(super) fn stage(
@@ -119,6 +88,7 @@ impl Writer {
             splits: (!splits.is_empty()).then(|| splits.clone()),
         };
         self.pending.push_back(Pending {
+            failed: None,
             id: self.next,
             main,
             record,
@@ -132,12 +102,15 @@ impl Writer {
     }
 
     fn dispatch(&mut self) -> Result<()> {
-        if !self.staged.is_empty() {
-            self.tx
-                .as_ref()
-                .context("closed record writer")?
-                .try_send(std::mem::take(&mut self.staged))
-                .map_err(|_| anyhow::anyhow!("could not dispatch records"))?;
+        let count = self.staged.len();
+        if count > 0
+            && let Err(e) = self.port.dispatch(std::mem::take(&mut self.staged))
+        {
+            let msg: Arc<str> = format!("{e:#}").into();
+            for p in self.pending.iter_mut().rev().take(count) {
+                p.failed = Some(msg.clone());
+            }
+            return Err(e);
         }
         Ok(())
     }
@@ -146,16 +119,11 @@ impl Writer {
         if self.pending.len() == self.staged.len() {
             return None;
         }
-        let result = if wait {
-            self.rx.recv().ok()
+        let result = if let Some(e) = &self.pending.front()?.failed {
+            Err(e.clone())
         } else {
-            match self.rx.try_recv() {
-                Ok(v) => Some(v),
-                Err(TryRecvError::Empty) => return None,
-                Err(TryRecvError::Disconnected) => None,
-            }
-        }
-        .unwrap_or_else(|| Err("record writer stopped".into()));
+            self.port.next(wait)?
+        };
         Some(Receipt {
             pending: self.pending.pop_front()?,
             result,
@@ -168,10 +136,6 @@ impl Drop for Writer {
         if let Err(e) = self.dispatch() {
             eprintln!("Record dispatch failed  {e:#}");
         }
-        self.tx.take();
-        if self.thread.take().is_some_and(|t| t.join().is_err()) {
-            eprintln!("Record writer stopped unexpectedly");
-        }
         while let Some(item) = self.next(true) {
             if let Err(e) = item.result {
                 eprintln!("Record save failed  {e}");
@@ -181,14 +145,14 @@ impl Drop for Writer {
 }
 
 impl Host {
-    /// Servers opt in to a second connection. Standalone plugin harnesses
-    /// and in-memory stores keep the immediate submission path.
+    /// The server projection and record submissions use a single FIFO.
+    /// Standalone tools and volatile projections submit immediately.
     pub fn start_writer(&mut self) -> Result<()> {
         if self.shared.setup.features.zones
             && self.events.writer.is_none()
-            && let Some(db) = self.shared.db.writer()?
+            && let Some(port) = self.shared.db.writer()
         {
-            self.events.writer = Some(Writer::new(db)?);
+            self.events.writer = Some(Writer::from_port(port));
         }
         Ok(())
     }
@@ -287,7 +251,8 @@ mod tests {
         Run {
             board: Board {
                 map: MapId(1),
-                rules: 55,
+                content: Default::default(),
+                rules: [55; 32],
                 track: 0,
                 stage: 0,
                 style: Style::Normal,

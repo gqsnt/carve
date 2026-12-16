@@ -234,6 +234,7 @@ dependencies = [
  "glam",
  "libm",
  "lzma-rust2",
+ "sha2",
 ]
 
 [[package]]
@@ -269,6 +270,7 @@ dependencies = [
  "anyhow",
  "carve-sim",
  "rusqlite",
+ "sha2",
 ]
 
 [[package]]
