@@ -1,4 +1,125 @@
-# W15-05 · Local capture and replay verification · 16 December 2026
+# Carve v0.4.5 measurements
+
+## How to read the evidence
+
+[Targets](TARGETS.md) define nine rows. Use the local `artifacts/wave1_5/summary.md` for the results at the checked-out SHA. It lists every attempt and links to the hashed raw traces. The JSONL ledger and raw data stay outside Git. Only receipts generated after the source commit with a clean checkout qualify. The earlier checkpoints below document decisions, including failed attempts. The seal, local test data and private term list are required for an authoritative run. Reports for previous releases use different boundaries.
+
+All local release measurements use Linux x86-64 on a Core i5-13600K, 30 GiB RAM, Samsung 980 PRO 1 TB on ext4 and GeForce RTX 2060 SUPER. The system runs Ubuntu 26.04.1, Linux 7.0.0-48-generic, NVIDIA 595.112.07, Rust 1.100.1, release ThinLTO and PostgreSQL 18.7. Graphics tests name their adapter. A virtual Wayland output and Lavapipe test functionality. Neither measures physical scanout.
+
+The `1355370` baseline was sealed before implementation. Its original checkout lacks the new timing and completeness sensors. Its absolute qualification and all deltas against that seal remain `INVALID`. An interleaved comparison on one revision answers a different question. A passing absolute test establishes only its own stated scope.
+
+- T0 checks exact counters, hashes and adverse controls. Compilation is separate from the 60 s execution limit per case.
+- T1 uses alternating AB and BA pairs. The noise estimate is 1.4826 times the largest median absolute deviation among the A, B and paired B−A series. Reserve twice that estimate against the median under test. Each arm must also meet the applicable absolute gate. A negative margin cannot be made up in a different row.
+- T2 retains warmup data and reports post-warmup least-squares slopes. Noise is the greater of slope standard error and one measurement increment over the duration. Both the two-noise limit and 1 MiB/h ceiling apply. Headless workers have zero GPU residency.
+- Localhost networking, including the 150-session transfer, measures local behavior. The generator and Hub share a machine. No host capacity, packet-loss tolerance on the public internet or remote CPU budget follows from these results.
+
+## Reproduction on the qualification host
+
+Use a clean checkout with the original sealed ledger and locally authorized SDK, demos and content. Keep the existing frozen visible reference under the ignored artifact directory. Its SHA-256 begins with `066dc372995b` on this host. `scratch/private-terms.txt` holds the private distribution review terms, one literal per line, outside Git. The hygiene receipt records the list digest and count. A source-only checkout can run the public-pattern check and ordinary suites without access to the private ledger. Use an unprivileged user for the disposable clusters. Each cluster listens only on a fresh socket under `scratch`.
+
+```bash
+export CSS='/path/to/Counter-Strike Source'
+export MAPS="$CSS/cstrike/download/maps"
+export TMPDIR="$PWD/scratch/tmp" CARGO_TARGET_DIR="$PWD/target"
+export CARGO_HOME="$PWD/scratch/cargo" XDG_CACHE_HOME="$PWD/scratch/xdg"
+export PATH="/usr/lib/postgresql/18/bin:$PATH" PYTHONDONTWRITEBYTECODE=1
+export RUSTFLAGS='-C link-arg=-fuse-ld=mold'
+export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
+export NVIDIA=/usr/share/vulkan/icd.d/nvidia_icd.json
+export CARVE_RECEIPTS_OUT="$PWD/artifacts/wave1_5/receipts.jsonl"
+export CARVE_PRIVATE_TERMS="$PWD/scratch/private-terms.txt"
+mkdir -p "$TMPDIR" "$XDG_CACHE_HOME"
+export MESA_SHADER_CACHE_DIR="$XDG_CACHE_HOME" __GL_SHADER_DISK_CACHE_PATH="$XDG_CACHE_HOME"
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-targets --features carve-server/postgres -- -D warnings
+cargo test --locked --workspace
+tools/bench/pg-cluster.sh cargo test --locked --workspace --features carve-server/postgres -- --test-threads=1
+cargo build --locked --release --workspace
+python3 tools/qualify/closures.py
+python3 tools/qualify/hygiene.py
+
+export CARVE_FLOOR_MAPS="$(mktemp -d "$PWD/artifacts/wave1_5/rebuild-XXXXXXXX")"
+M="$MAPS/surf_4am.bsp"
+F="$CARVE_FLOOR_MAPS/surf_4am"
+LAB=target/release/carve-lab
+"$LAB" import-props "$M" "$F.cvp" "$CSS"
+"$LAB" cook-sim "$M" "$F.cvmap-sim" --props "$F.cvp" --check-repeat
+"$LAB" cook-vis "$M" "$F.cvmap-vis" --props "$F.cvp" --game "$CSS" --check-repeat
+
+Q=tools/qualify/run.py
+python3 "$Q" controls exact oracle protocol wire capture visual hygiene floors
+tools/bench/pg-cluster.sh python3 "$Q" storage
+tools/bench/pg-cluster.sh python3 "$Q" authority
+tools/bench/pg-cluster.sh --million-rows python3 "$Q" durability
+tools/bench/pg-cluster.sh python3 "$Q" load
+python3 "$Q" seek cold render transfer
+tools/bench/pg-cluster.sh python3 "$Q" plateau
+tools/bench/pg-cluster.sh python3 "$Q" churn
+python3 "$Q" summary
+```
+
+The `surf_4am` repro imported 421 hulls. The source reported 252 unresolved solid placements, including sky models. The resulting 1,002,238-byte simulation and 8,382,326-byte visual cache matched the pre-existing input files byte for byte. Their SHA-256 digests were `d898cc7b229c240baf89ae378c599ce320f065235f7974ffa603fa85bf70459b` and `5ba97977f5a0ceda0d62fca0e6f2239846668c7b5fe5ae9cdd936376a2c7b22c`.
+
+## Development checkpoints
+
+Each hash pair names a committed revision and the prefix of its independent raw trace. The final per-revision report takes precedence.
+
+| Test | Revision / trace | Observation |
+|---|---|---|
+| Controls and calibration | `52552b3 / 65865dcf, c0d7986a` | All eight adverse controls were caught. Two independent 2,040,000-command C++ comparisons returned zero differences. Ten continuous gates passed on three staged POV clips. All three strict unbroken diagnostics failed and had no timed finish. |
+| Identity and retention | `1c7d7e8 / f86eb345` | Both databases, incident playback after collection, portable proof tampering, issuer separation, sanctions and redaction. |
+| Real UDP, 100 Hz | `b4540e3 / c35a7d32` | 16 local repetitions. 2,568,800 inputs and 5,200 durable mains reconciled with no drops. Two 500-runner runs reported 3 and 8 late slots. Keep this failure of the external deadline target visible. |
+| 1080p cold launch, `surf_4am` at 66⅔ Hz | `69c42b4` → `485b98b` → `bdace40 / 0676f289` | The first coverage check exposed a roughly 2.25 s wait and 325 MiB peak. Prioritizing the playable spawn and using smaller GPU staging allocations brought the delay to 510–596 ms. Advancing the visible sky layer and comparing mapped pixels in place brought worst qualifying time to 232.72 ms and peak to 210.28 MiB. Two passes. The 200 MiB stretch was a `MEASURED_MISS`. |
+| 1080p paced, `surf_me` at 66⅔ Hz | `876f94a / c17529b4` | 31 moving ghosts, HUD, 48 kHz stereo null sink. At 360 Hz the worst p99.9 to fence was 1.715950 ms, zero misses in 6,480 frames. At 540 Hz it was 1.893092 ms with 8 misses in 9,720 frames, longest streak one. `MEASURED_MISS` at 540 Hz. |
+| Local Hub transfer | `c9cd13f / 4e87d2c6` | `bhop_eazy_v2` to `bhop_strvfe02`, 100 Hz, 50 ms RTT, 150 independent client sessions and surfaces sharing a GPU. All 1,200 destination frames presented. Worst p99 185.091 ms. |
+| Control traffic | `8526afc / c7cd8c1d` | 66⅔, 100 and 128 Hz. The tests covered a 500-entry hidden roster and an encrypted, ordered in-session transfer with one audio device and zero reconnects. |
+| Authority | `82f6b85 / 8402d6c3` | Twelve Hub transitions, one recovered PostgreSQL acknowledgement loss, SQLite publication retry, crash recovery and the unchanged-course guard over 10,000 ticks and 50 finishes. The protected Overtime attempt verified at 6,953,279,463 ns. |
+| Client checks | `876f94a / 769132ea` | One sim decode and one visual decode, no repeat cook on hit, no visibility rebuilds in four angle wraps. One instanced draw at both one and 31 ghosts. |
+| Mechanical floors | `52552b3 / 2bad1079` | Five probes of 42–109 lines. The UDP cases received 130,944 echoes with zero receive-buffer errors. The two databases each completed 32 commits. These checks do not reduce application latency figures. |
+
+### Client measurement boundaries
+
+- Cold load uses four pairs of fresh processes. Arm A warms file data. Arm B requests eviction of only the private copies' pages. The OS may retain pages. The timer includes startup through readback of a frame matching at least 95% of the frozen visible textured region. The RTX reference has 1,898,939 pixels distinguishable from the procedural fallback. Replacing a visible layer lowered the full match count to 1,662,937. Restoring it recovered all reference pixels.
+- The allocation gate covers steady Carve frame preparation. Over each 60-frame sample there were zero allocations in that code and 724 allocations inside `wgpu` writes, counted separately. The ghost draw count excludes the map and HUD. The paced run uses six alternating pairs at 360 and 540 Hz, same-frame GPU completion, pass timestamps and null audio output. Device-to-photon timing remains unmeasured.
+- The transfer fixture uses four pairs with 150 sessions, separate 720×405 Wayland surfaces, procedural materials, no prop supplement and a shared RTX device. Each latency ends at the destination present call. Arm B injects an extra 8 ms before present. The private virtual display establishes functional presentation, without measuring scanout or external Hub capacity.
+
+### Persistence and memory
+
+A fresh private PostgreSQL 18.7 cluster runs with `fsync`, `synchronous_commit` and `full_page_writes` enabled. Each backend starts with 100,000 players and 1,000,000 historical runs on ten maps. Two Hubs each keep ten worlds open. Four pairs alternate the busy Hub. Each arm submits 500 main finishes and five stages per player at 100 Hz. A separate six-stage control raises the count to 3,500. Readback uses a fresh connection. Outage recovery submits another 3,000 while PostgreSQL is stopped.
+
+Early lock timings failed. At `04bc919 / 4ddc6a2d` one PostgreSQL arm took 5.074 ms at p99 from before the lock request through durable acknowledgement. All runs survived, including the outage. Wait alone stayed below 5 ms. Retain the single ordered cursor. Prepare the publication and revision statements on connection setup. Compression and durable file writes run outside the serialized transaction.
+
+The first paced run failed on PSS. A second (`94114e7 / 55dfa3f5`) rose by 64 KiB after warmup and then leveled out, for a fitted +361,713 B/h against a 155,574 B/h two-noise limit. Mapping-level diagnostics identified repeated incident compression allocations. A worker now reuses the encoder and bounded buffers. The resident cost of reuse counts in the total. The paced test retains the original pre-drain allocator gate and adds a second reading with the entire storage FIFO drained, including flag and account writes. Neither measurement subtracts queue, instrumentation or library memory.
+
+**Seeded storage, `84ed921 / 7745e14f`.** On this SSD the qualifying private cluster used 1 GiB shared buffers, 4 GiB maximum WAL, 32 MiB WAL buffers, LZ4 page compression, `fdatasync` and `wal_init_zero=off`. The last setting skips the initial zero-fill of new WAL segments. All commit data still goes through durable sync. The probe now records the settings before and after the outage. Use `--million-rows` only for this workload on a PostgreSQL 18 build supporting LZ4. The option changes the disposable cluster under `scratch`. It has no effect on a deployed database.
+
+| Worst observed per arm, including the 3,500 control | SQLite | PostgreSQL |
+|---|---:|---:|
+| Verified submissions, all arms | 27,500 | 27,500 |
+| Longest burst through readback | 6.230 s | 7.005 s |
+| Healthy finish p99 | 92.750 ms | 234.094 ms |
+| Policy p99 | 608.137 ms | 209.188 ms |
+| Tick storage p99 | 4.507 µs | 4.122 µs |
+| Tick storage maximum | 228.864 µs | 245.081 µs |
+
+PostgreSQL used three connections per Hub. Peak sampled PSS was 943,484,928 bytes across the PostgreSQL processes and 337,991,680 bytes for the two-Hub harness. Lock wait p99 reached 0.095 ms. Lock time through commit reached 4.035 ms p99, with 0.454 ms of headroom after reserving 1.237 ms for noise against the B median. The server admitted and recovered all 3,000 additional submissions through a 60.005 s outage, with zero refusals. Recovery took 5.609 s.
+
+This timing is sensitive to storage configuration and device load. With the larger cache and zero-fill enabled, `7c141580`, `9efdf9ec` and `2a3cff63` still missed one or more lock limits. The four-row experiment (`163ff4f / e9ac9073`) had an `INVALID` receipt due to a report variable shadowing the SQL helper. Its diagnostic samples also showed worse contention. The worker returned to two-row transactions and the report was corrected. No cursor change, asynchronous commit or subtraction of the disk floor was used. The passing profile establishes a local observation. It does not isolate a causal effect for any one database setting.
+
+**Paced memory, `84ed921 / 11ff903c`.** The 32-runner 128 Hz PostgreSQL soak on the synthetic `test` arena passed. It measured 3,840 rejoins and 3,508 new flags over 480 simulated seconds after 180 seconds of warmup. Including warmup, the fixture ran 84,480 ticks, 828,960 restarts and 5,280 joins. Server peak RSS was 29,597,696 bytes. The separately sampled PostgreSQL PSS peaked at 46,657,536 bytes. Server FD, thread and database connection counts held at 11, 3 and 2. GPU residency stayed at zero.
+
+| Server metric | Range in bytes | Fitted B/h | Twice noise in B/h |
+|---|---:|---:|---:|
+| PSS | 27,194,368–27,195,392 | 0 | 61,440 |
+| Rust allocator before drain | 60,362,711–60,363,383 | −675.3 | 3,077.2 |
+| Rust allocator after drain | 60,362,903–60,363,175 | +240.0 | 1,639.5 |
+
+The live allocator measures requested bytes across all Rust threads. Reserved pages need not be resident. PSS includes proportional shared mappings, native allocations and stacks. Neither value should be subtracted from the other.
+
+---
+
+## Earlier W15-05 checkpoint · Local capture and replay verification · 16 December 2026
 
 Tested `c7e0eb68a71c6cd8e78a7d207ac839c5c8c5ee86` on Ubuntu 26.04.1 x86-64, Core i5-13600K, 30 GiB RAM and RTX 2060 SUPER, with Rust 1.100.1, `--locked --release` and local `mold`. These synthetic tests measure local scheduling and memory. VPS capacity remains unmeasured. Deltas against the sealed release are `INVALID` because it lacked these sensors.
 
@@ -21,7 +142,7 @@ Tested `c7e0eb68a71c6cd8e78a7d207ac839c5c8c5ee86` on Ubuntu 26.04.1 x86-64, Core
 
 A separate mapping-level profiling run on the same revision saw one anonymous region grow 32 KiB after warmup. Its overall PSS slope was +222,268 B/h against a 61,440 B/h noise bound, then PSS leveled off. That diagnostic run is separate from the qualification receipt.
 
-**The paced test failed the PSS slope gate.** The server gained 19 KiB from the first measured sample to the last. Its fitted slope stayed below 1 MiB/h but exceeded twice the measured noise. PostgreSQL processes peaked separately at 46,442,496 bytes of combined PSS.
+**The paced test at this earlier checkpoint failed the PSS slope gate.** The server gained 19 KiB from the first measured sample to the last. Its fitted slope stayed below 1 MiB/h but exceeded twice the measured noise. PostgreSQL processes peaked separately at 46,442,496 bytes of combined PSS.
 
 Run from a clean checkout after sealing the baseline. The ignored `artifacts/wave1_5/receipts.jsonl` indexes all four raw traces by SHA-256.
 

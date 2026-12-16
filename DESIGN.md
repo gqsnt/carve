@@ -18,6 +18,8 @@ Schema 8 separates issuer, provider and subject from mutable names. Reserve role
 
 One storage service per Hub owns blocking work. Immutable projections are scoped by affected keys. The publication cursor advances after successful refresh. In PostgreSQL the locked `meta.epoch` row orders commit visibility. Notifications only wake consumers. Evidence-only writes do not advance board epochs. Stage compression, durable blob installation and revision pins before taking the write lock. Recheck eligibility inside the transaction. Byte credits follow a submitted finish through delivery. The single command outbox uses durable state and conditional acknowledgement for recovery.
 
+PostgreSQL prepares revision and publication statements when connecting. Small transaction groups share a durable flush. Lock timing deliberately includes acquisition, all ordered SQL and the durable commit acknowledgement. Measure waiting separately so that a slow storage device does not imply contention at the cursor. The disposable million-row profile sizes the cache for the history and compresses WAL page images. It preserves synchronous commit, full-page writes and fsync. [Measurements](BENCHMARKS.md) record the extra resident memory separately.
+
 Each world steps serially and retains per-runner contacts and entity outputs. A protected Overtime attempt retains its course, physics and identity through a live edit. New attempts see the replacement. Rejected preloads retire away from the scheduler.
 
 ### Sessions and playback · W15-03, W15-05, W15-06
@@ -27,6 +29,8 @@ CRV15 provides version discovery, a cookie exchange, authenticated ephemeral key
 A prepared world switch reuses the authenticated session, socket and audio device. World-local replication resets when entering the destination. Measure the transition from Commit to the first presented destination frame. The shared socket is sized and read back at startup. The scheduler records every late release against its original deadline, including sibling wait. See [UDP operation](docs/UDP.md).
 
 Page-backed streams keep the active attempt and an anchored 30 seconds for evidence. Keep the 3,842-command bound at 128 Hz. Spectators stop recording. A worker validates ghosts and indexes telemetry once per shared replay. A seek reads indexed state without advancing the simulation.
+
+The storage worker recycles bounded scratch space to encode incident evidence. Its retained capacity counts toward memory usage. The offline churn probe takes a live reading after finish receipts, then waits for the entire worker FIFO, including flag and account writes. The observer releases the worker even if sampling fails. This fence exists only with test support.
 
 ### Local content and client defaults · W15-07, W15-10
 

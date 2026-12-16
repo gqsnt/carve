@@ -1,19 +1,23 @@
 # Carve v0.4.5 · Local verification
 
-**Qualification in progress.** [Measurements](BENCHMARKS.md) and [the nine acceptance rows](TARGETS.md) distinguish release evidence from diagnostics. This handoff supersedes earlier profile and launch instructions.
+**CHECKPOINT_EXTERNAL** · Ready for the external playtest. [Measurements](BENCHMARKS.md) explain the hardware, workload and [nine acceptance rows](TARGETS.md). Run `python3 tools/qualify/run.py summary` on the measured checkout to verify its local ledger and regenerate `artifacts/wave1_5/summary.md`. A Git checkout alone has no receipts. The release gate requires 19 passing cases on the same clean revision.
+
+Use only the cleaned snapshot for any future public root. Exclude private history, caches and captures. Review [content provenance](docs/PROVENANCE.md) before distribution. No history rewrite or publication is part of this checkpoint.
 
 | Work | Local evidence |
 |---|---|
 | W15-01 · Identity | SQLite and PostgreSQL migration, namespaced identities, pre-admission policy, review and erasure. |
 | W15-02 · Retention | Incident replay after updates and collection, chat visibility, signed portable proofs, scoped invitations and tampering tests. |
 | W15-03 · Multiplayer | CRV15 compatibility rejection, authenticated traffic, ordered notices, 500-entry scoreboard, 300-vote threshold and in-place transfers. |
-| W15-04 · Storage | Scoped publication, outbox recovery, Overtime completion, seeded durability and 60 s PostgreSQL outage. Lock timing still under review. |
-| W15-05 · Memory and replay | Anchored evidence through restart and eviction, spectator capture, concurrent seeking and eight simulated hours. Paced churn still under review. |
+| W15-04 · Storage | Scoped publication, outbox recovery, Overtime completion, seeded durability and 60 s PostgreSQL outage. The million-row profile and lock-time failures on other settings are documented separately. |
+| W15-05 · Memory and replay | Anchored evidence through restart and eviction, spectator capture, concurrent seeking and eight simulated hours. Paced churn includes 3,840 measured rejoins and both live and drained readings. |
 | W15-06 · Scheduling | Socket limits, scheduled deadlines, retirement and local 150/500-player packet reconciliation. |
 | W15-07 · Client | Private cache, paired decode, missing-map help, texture witness, 360 Hz GPU fence and 150-client present. |
 | W15-08 · Release isolation | FP environment, three-rate torture traces, startup and dispatch guards, per-profile dependency closures. |
 | W15-09 · Measurement | Sealed baseline, per-commit receipts, eight negative controls, five floor probes, external load generator and separate trajectory and finish checks. |
 | W15-10 · Public snapshot | Neutral controls, public instructions, [provenance](docs/PROVENANCE.md), tracked-file scan and content exclusions. |
+
+The 360 Hz result ends at the GPU fence. The 540 Hz and 200 MiB goals are stretches. Earlier measurements missed both. Loopback runs include late releases under load. Keep those observations separate from the external capacity decision.
 
 Three existing POV calibration clips pass the ten continuous checks. All three fail the strict unbroken trajectory diagnostic and none establishes a timed official finish. The synthetic time and corrupt-trajectory controls exercise independent gates. A passing Carve proof says nothing about an unseen CS:S run.
 
@@ -32,7 +36,7 @@ export P="$(mktemp -d "$PWD/artifacts/holdout-XXXXXXXX")"
 export DB="$P/play.sqlite"
 cp config/client.toml "$P/client.toml"
 git rev-parse HEAD > "$P/revision.txt"
-printf 'Keep this directory: %s\n' "$P"
+printf 'Keep this directory %s\n' "$P"
 ```
 
 Optionally import a local config. This invocation prints the compatibility report, backs up the profile and exits.
