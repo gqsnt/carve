@@ -275,11 +275,36 @@ impl<'a> Tick<'a> {
                             continue;
                         }
                     }
+                } else if platform.hinge.is_some() && !motion.opening {
+                    self.motion(motion.index, true, None);
                 }
             }
             i += 1;
         }
         self.dispatch();
+    }
+
+    fn motion(&mut self, index: Id, open: bool, activator: Option<Vec3>) {
+        if self.map.request_motion(self.io, index, open, activator) {
+            let platform = &self.map.platforms[index as usize];
+            if platform.hinge.is_some() {
+                // A manual close or an obstruction supersedes this door's
+                // automatic return. Keep other delayed outputs in order.
+                self.io.pending.retain(|pending| {
+                    !matches!(
+                    self.map.outputs.get(pending.action as usize).map(|o|o.op),
+                    Some(Op::Return(i)) if i==index)
+                });
+                self.fire(
+                    platform.node,
+                    if open { Event::Press } else { Event::Closing },
+                );
+            }
+        }
+    }
+
+    fn opening(&self, index: Id) -> bool {
+        self.io.moving.iter().any(|m| m.index == index && m.opening)
     }
 
     fn switch(&mut self, id: Id, enabled: bool) {
@@ -399,12 +424,19 @@ impl<'a> Tick<'a> {
                     self.out.teleported = true;
                 }
                 Op::Break(id) => self.break_panel(id),
+                Op::Return(index) => self.motion(index, false, None),
                 Op::Door(id, open) => {
-                    if let Kind::Linear(index) = self.map.nodes[id as usize].kind {
-                        self.map.request_motion(self.io, index, open);
+                    if let Kind::Mover(index) = self.map.nodes[id as usize].kind {
+                        self.motion(index, open, None);
                     } else {
                         self.switch(id, !open);
                     }
+                }
+                Op::Switch(id, None)
+                    if let Kind::Mover(index) = self.map.nodes[id as usize].kind
+                        && self.map.platforms[index as usize].hinge.is_some() =>
+                {
+                    self.motion(index, !self.opening(index), None);
                 }
                 Op::Switch(id, set) => {
                     let enabled = set.unwrap_or_else(|| !self.map.enabled(id, &self.io.switches));
@@ -598,6 +630,27 @@ impl<'a> Tick<'a> {
         }) = self.map.nodes.get(pressed as usize)
         {
             self.break_panel(pressed);
+        }
+        if self.map.stats.rotating_doors != 0 {
+            let impact = self.map.node_id(self.out.movement.impact.entity);
+            let alternate = self.map.node_id(self.out.movement.step_contact);
+            let hits = [impact, alternate, support];
+            for (i, id) in hits.into_iter().chain([pressed]).enumerate() {
+                if id == NONE || hits[..i].contains(&id) {
+                    continue;
+                }
+                if let Some(Node {
+                    kind: Kind::Mover(index),
+                    ..
+                }) = self.map.nodes.get(id as usize)
+                    && self.map.enabled(id, &self.io.switches)
+                    && let Some(h) = &self.map.platforms[*index as usize].hinge
+                    && let Some(open) =
+                        h.interact(id == pressed, i < hits.len(), self.opening(*index))
+                {
+                    self.motion(*index, open, Some(self.p.position));
+                }
+            }
         }
         for id in [support, pressed] {
             if let Some(Node {

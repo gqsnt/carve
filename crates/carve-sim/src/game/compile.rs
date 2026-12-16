@@ -194,6 +194,7 @@ pub(super) fn compile(level: Level) -> Result<Map> {
                 e.class(),
                 "func_button"
                     | "func_door"
+                    | "func_door_rotating"
                     | "func_movelinear"
                     | "func_conveyor"
                     | "func_brush"
@@ -370,6 +371,14 @@ pub(super) fn compile(level: Level) -> Result<Map> {
             }
             "trigger_gravity" => Kind::Gravity(e.number("gravity", 1.).clamp(-100., 100.)),
             "trigger_hurt" => Kind::Hurt(e.number("damage", 10.).clamp(-1e6, 1e6)),
+            "func_door_rotating" if Hinge::active(e) => {
+                let i = map.platforms.len() as Id;
+                let model = e.model().and_then(|i| models.get(i)).map(|m| m.bounds);
+                map.platforms
+                    .push(Platform::door(id, e, model, &map.collision)?);
+                map.stats.rotating_doors += 1;
+                Kind::Mover(i)
+            }
             "func_movelinear" => {
                 if let Some(brush) = Platform::read(
                     id,
@@ -379,7 +388,7 @@ pub(super) fn compile(level: Level) -> Result<Map> {
                     let index = map.platforms.len() as Id;
                     map.platforms.push(brush);
                     map.stats.linear_movers += 1;
-                    Kind::Linear(index)
+                    Kind::Mover(index)
                 } else {
                     Kind::Solid
                 }
@@ -429,6 +438,20 @@ pub(super) fn compile(level: Level) -> Result<Map> {
         };
         node.first = map.outputs.len() as u32;
         compile_outputs(&mut map, &index, &mut names, id, e)?;
+        if let Kind::Mover(i) = node.kind
+            && let Some(delay) = map.platforms[usize::from(i)]
+                .hinge
+                .as_ref()
+                .and_then(|h| h.wait)
+        {
+            ensure!(map.outputs.len() < 131072, "excessive I/O expansion");
+            map.outputs.push(Output {
+                event: Event::Opened,
+                delay,
+                op: Op::Return(i),
+                limit: -1,
+            });
+        }
         if let Kind::Breakable { pressure: true, .. } = node.kind {
             // Schedule once on first support. Reuse the normal ordered
             // queue so pending panels survive a prediction rewind.
@@ -520,8 +543,15 @@ fn compile_outputs(
             "onstarttouch" | "onstarttouchall" => Event::Start,
             "onendtouch" | "onendtouchall" => Event::End,
             "ontrigger" => Event::Trigger,
-            "onfullyopen" if entity.class() == "func_movelinear" => Event::Opened,
-            "onfullyclosed" if entity.class() == "func_movelinear" => Event::Closed,
+            "onfullyopen" if matches!(entity.class(), "func_movelinear" | "func_door_rotating") => {
+                Event::Opened
+            }
+            "onfullyclosed"
+                if matches!(entity.class(), "func_movelinear" | "func_door_rotating") =>
+            {
+                Event::Closed
+            }
+            "onclose" if entity.class() == "func_door_rotating" => Event::Closing,
             "onpressed" | "onopen" | "onbreak" => Event::Press,
             _ => {
                 map.stats.unsupported_outputs += 1;

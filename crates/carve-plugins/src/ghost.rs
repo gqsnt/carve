@@ -638,6 +638,53 @@ mod tests {
     }
 
     #[test]
+    fn signed_door_positions_validate_against_the_current_mover() -> Result<()> {
+        use carve_bsp::{
+            Entities,
+            collision::{CollisionBuilder, Level},
+        };
+        let map = Map::compile(Level {
+            collision: CollisionBuilder::default().finish(),
+            models: vec![],
+            entities: Entities::parse(
+                br#"
+            {"classname" "worldspawn"}
+            {"classname" "func_door_rotating" "distance" "90"}
+            {"classname" "func_movelinear" "movedistance" "512"}
+            {"classname" "func_door_rotating" "distance" "90" "spawnflags" "16"}
+            "#
+                .to_vec(),
+            )?,
+        })?;
+        let mut r = Recorder::new(TickRate::Hundred);
+        let mut io = MapState::default();
+        for n in 0..=180 {
+            map.replay_offsets(&mut io, &[(1, n as f32 - 90.), (2, 20.), (3, 10.)])?;
+            assert!(r.capture(frame(n), 64., &map, &io));
+        }
+        let blob = r.seal().context("missing door ghost")?;
+        let mut ghost = Ghost::validate(blob.to_vec(), Some(&map))?;
+        let mut previous = 0;
+        for i in [180, 90, 8, 179, 1, 122, 16, 0] {
+            assert!(ghost.frame(i).is_some());
+            ghost.sync_brushes(&map, &mut io, &mut previous)?;
+            assert!(
+                map.moved_brushes(&io)
+                    .eq([(1, i as f32 - 90.), (2, 20.), (3, 10.)]
+                        .into_iter()
+                        .filter(|x| x.1 != 0.))
+            );
+        }
+        for item in [(1, -91.), (2, -1.), (3, -1.)] {
+            let mut r = Recorder::new(TickRate::Hundred);
+            assert!(r.capture_changes(frame(0), 64., std::iter::empty(), [item].into_iter()));
+            let blob = r.seal().context("missing invalid door fixture")?;
+            assert!(Ghost::validate(blob.to_vec(), Some(&map)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn exact_platform_distance_survives_reversals_empty_lists_and_seeks() -> Result<()> {
         use carve_bsp::{
             Entities,

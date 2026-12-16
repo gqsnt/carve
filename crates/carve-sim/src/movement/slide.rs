@@ -34,8 +34,10 @@ impl<W: TraceWorld> Movement<'_, W> {
         if down.normal.z < 0.7 || distance(low) > distance(self.p.position) {
             self.p.position = low;
             self.p.velocity = low_vel;
+            self.out.step_contact = self.out.impact.entity;
             self.out.impact = low_impact;
         } else {
+            self.out.step_contact = low_impact.entity;
             self.p.velocity.z = low_vel.z;
         }
         self.out.step_height += (self.p.position.z - from.z).max(0.);

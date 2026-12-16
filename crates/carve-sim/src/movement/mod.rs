@@ -33,6 +33,9 @@ pub struct Impact {
 #[derive(Default, Debug, Clone, Copy, PartialEq)]
 pub struct MoveResult {
     pub impact: Impact,
+    /// TryPlayerMove registers a touch on both StepMove attempts, even
+    /// if the alternate path is later discarded. Used by touch doors.
+    pub step_contact: u32,
     pub jumped: bool,
     pub landed: bool,
     /// Descent on an airborne approach that reached the two-unit ground

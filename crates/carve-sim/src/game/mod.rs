@@ -2,9 +2,11 @@
 //! Prediction can rewind a runner without rewinding the rest of the map.
 mod checkpoint;
 mod compile;
+mod doors;
+use doors::Hinge;
 mod platforms;
 mod play;
-pub use platforms::{MAX_MOVING, linear_travel};
+pub use platforms::{MAX_MOVING, brush_travel, linear_travel};
 use platforms::{Motion, Platform};
 mod zones;
 pub use zones::{MAX_ZONES, Zone, ZoneKind};
@@ -168,6 +170,7 @@ pub struct MapStats {
     pub fragile_panes: usize,
     pub contact_panels: usize,
     pub linear_movers: usize,
+    pub rotating_doors: usize,
     pub conveyors: usize,
     pub filters: usize,
     pub unsupported_triggers: usize,
@@ -180,6 +183,7 @@ enum Event {
     Trigger,
     Press,
     Pressure,
+    Closing,
     Opened,
     Closed,
 }
@@ -193,6 +197,7 @@ enum Op {
     Move(Vec3),
     Switch(Id, Option<bool>),
     Door(Id, bool),
+    Return(Id),
     Break(Id),
     Relay(Id),
 }
@@ -254,7 +259,7 @@ enum Kind {
     Hurt(f32),
     Button(f32),
     Block(Id),
-    Linear(Id),
+    Mover(Id),
     Conveyor(Vec3),
     Solid,
     Relay,

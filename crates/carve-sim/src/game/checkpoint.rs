@@ -113,7 +113,7 @@ impl MapState {
             for m in &self.moving {
                 w.write_all(&m.index.to_le_bytes())?;
                 w.write_all(&m.position.to_le_bytes())?;
-                w.write_all(&[u8::from(m.opening)])?;
+                w.write_all(&[u8::from(m.opening) | (u8::from(m.reversed) << 1)])?;
             }
         }
         Ok(())
@@ -244,7 +244,10 @@ impl Map {
                 let index = u16::from_le_bytes(take(r)?);
                 let position = f32::from_le_bytes(take(r)?);
                 let p = self.platforms.get(index as usize)?;
-                if !(0. ..=p.length).contains(&position)
+                let flags = byte(r)?;
+                let reversed = flags & 2 != 0;
+                if flags > 3
+                    || !p.valid_position(position, reversed)
                     || state.moving.iter().any(|m| m.index == index)
                 {
                     return None;
@@ -254,7 +257,8 @@ impl Map {
                     .try_push(Motion {
                         index,
                         position,
-                        opening: boolean(r)?,
+                        opening: flags & 1 != 0,
+                        reversed,
                     })
                     .ok()?;
             }
@@ -327,6 +331,7 @@ mod tests {
                 .push(Platform::read(0, fixtures.get(0).unwrap(), None).unwrap());
             io.moving.push(Motion {
                 index: i as u16,
+                reversed: false,
                 position: 1.75,
                 opening: i % 2 == 0,
             });

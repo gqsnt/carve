@@ -64,7 +64,7 @@ impl Brushes {
             let n = out.len();
             out.push(0);
             for (id, travel) in positions {
-                if id == 0 || !(0. ..=131072.).contains(&travel) {
+                if id == 0 || !(-131072. ..=131072.).contains(&travel) {
                     return None;
                 }
                 self.moving.try_push((id, travel)).ok()?;
@@ -103,7 +103,7 @@ impl Brushes {
                 let position = f32::from_le_bytes(data.get(*pos..*pos + 4)?.try_into().ok()?);
                 *pos += 4;
                 if id == 0
-                    || !(0. ..=131072.).contains(&position)
+                    || !(-131072. ..=131072.).contains(&position)
                     || list.moving.iter().any(|&(e, _)| e == id)
                 {
                     return None;

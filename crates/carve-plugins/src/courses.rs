@@ -274,6 +274,9 @@ impl Courses {
             if map.stats.contact_panels != 0 {
                 fingerprint ^= u64::from_le_bytes(*b"breakpan");
             }
+            if map.stats.rotating_doors != 0 {
+                fingerprint ^= u64::from_le_bytes(*b"hinges01");
+            }
             tracks.push(Course {
                 track,
                 name: None,

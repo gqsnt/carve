@@ -1061,3 +1061,179 @@ fn break_touch_uses_only_the_chosen_slide_and_preclip_speed() -> Result<()> {
     assert_eq!(m.brush_changes(&io).next(), None);
     Ok(())
 }
+
+fn gate(flags: u32) -> Result<Map> {
+    test_map(
+        &format!(
+            r#"
+    {{"classname" "worldspawn"}}
+    {{"classname" "func_door_rotating" "origin" "0 -40 0" "spawnflags" "{flags}"
+      "speed" "500" "distance" "90" "wait" "0.12"
+      "OnOpen" "!activator,AddOutput,targetname opening,0,-1"
+      "OnFullyOpen" "!activator,AddOutput,targetname open,0,-1"
+      "OnClose" "!activator,AddOutput,targetname closing,0,-1"
+      "OnFullyClosed" "!activator,AddOutput,targetname shut,0,-1" }}
+    "#
+        ),
+        &[
+            (0, SOLID, slab(-8., 0.)),
+            (
+                1,
+                SOLID,
+                Bounds::new(Vec3::new(-1., -40., 0.), Vec3::new(1., 40., 80.)),
+            ),
+        ],
+    )
+}
+#[test]
+fn doors_swing_away_from_either_side_then_return_with_exact_rewind() -> Result<()> {
+    let map = gate(1024)?;
+    assert_eq!(map.stats.rotating_doors, 1);
+    let mut buffer = Vec::with_capacity(MapState::MAX_CHECKPOINT);
+    for side in [-1., 1.] {
+        let mut p = Player {
+            position: Vec3::new(side * 17.125, 0., EPSILON),
+            velocity: Vec3::X * (-200. * side),
+            ..runner()
+        };
+        let mut state = MapState::default();
+        let other = state.clone();
+        let ray = |s: &MapState| {
+            map.world(s).trace(
+                Vec3::new(-64., 0., 42.),
+                Vec3::new(64., 0., 42.),
+                Bounds::point(Vec3::ZERO),
+                PLAYER_SOLID,
+            )
+        };
+        assert_eq!(ray(&state).entity, 1);
+        let info = allocation_counter::measure(|| {
+            for t in 0..=50 {
+                let step = map.step(&Physics::BHOP, &mut p, &mut state, UserCmd::default());
+                assert!(!step.overflow);
+                let angle = match t {
+                    0..=18 => 5. * t as f32,
+                    19..=29 => 90.,
+                    30..=47 => 5. * (47 - t) as f32,
+                    _ => 0.,
+                } * side;
+                assert_eq!(
+                    map.moved_brushes(&state).next(),
+                    (angle != 0.).then_some((1, angle)),
+                    "t {t}"
+                );
+                assert_eq!(
+                    state.targetname(&map),
+                    match t {
+                        0..=17 => "opening",
+                        18..=29 => "open",
+                        30..=46 => "closing",
+                        _ => "shut",
+                    },
+                    "t {t}"
+                );
+                if t == 18 {
+                    assert_eq!(ray(&state).fraction, 1.);
+                    let (r, shift) = map.brush_pose(1, None, &state, 1.);
+                    assert!(
+                        (r * Vec3::new(0., 40., 0.) + shift - Vec3::new(-80. * side, -40., 0.))
+                            .length()
+                            < 0.0001
+                    );
+                    let (r, shift) = map.brush_pose(1, None, &state, 0.5);
+                    let tip = r * Vec3::new(0., 40., 0.) + shift;
+                    assert!((tip.distance(Vec3::new(0., -40., 0.)) - 80.).abs() < 0.0001);
+                    assert_eq!(
+                        map.world(&state)
+                            .trace(
+                                Vec3::new(-40. * side, -80., 42.),
+                                Vec3::new(-40. * side, 0., 42.),
+                                Bounds::point(Vec3::ZERO),
+                                PLAYER_SOLID
+                            )
+                            .entity,
+                        1
+                    );
+                }
+                assert_eq!(ray(&other).entity, 1);
+                buffer.clear();
+                state.write_checkpoint(&mut buffer).unwrap();
+                let restored = map.read_checkpoint(&mut buffer.as_slice()).unwrap();
+                assert_eq!(restored, state);
+                state = restored;
+            }
+        });
+        assert_eq!(info.count_total, 0);
+        assert_eq!(ray(&state), ray(&other));
+    }
+    Ok(())
+}
+
+#[test]
+fn use_only_gates_reopen_on_obstruction_and_reject_invalid_ghost_angles() -> Result<()> {
+    let map = gate(256)?;
+    let mut state = MapState::default();
+    let mut p = Player {
+        position: Vec3::new(-23., 0., EPSILON),
+        velocity: Vec3::X * 200.,
+        ..runner()
+    };
+    for _ in 0..30 {
+        map.step(
+            &Physics::BHOP,
+            &mut p,
+            &mut state,
+            UserCmd {
+                forward: 400.,
+                ..UserCmd::default()
+            },
+        );
+    }
+    assert!(p.position.x < -17.);
+    assert_eq!(state.targetname(&map), "");
+    let activate = UserCmd {
+        buttons: buttons::USE,
+        ..UserCmd::default()
+    };
+    map.step(&Physics::BHOP, &mut p, &mut state, activate);
+    assert_eq!(state.targetname(&map), "opening");
+    for _ in 0..18 {
+        map.step(&Physics::BHOP, &mut p, &mut state, UserCmd::default());
+    }
+    assert_eq!(map.moved_brushes(&state).next(), Some((1, -90.)));
+    p.position.x = 0.;
+    let mut reopened = false;
+    for _ in 0..70 {
+        map.step(&Physics::BHOP, &mut p, &mut state, UserCmd::default());
+        let overlap = map.world(&state).trace(
+            p.position,
+            p.position,
+            Physics::BHOP.body.hull(false),
+            PLAYER_SOLID,
+        );
+        assert!(!overlap.start_solid);
+        reopened |= state.targetname(&map) == "opening";
+    }
+    assert!(reopened);
+    p.position.x = -61.;
+    for _ in 0..70 {
+        map.step(&Physics::BHOP, &mut p, &mut state, UserCmd::default());
+    }
+    assert_eq!(state.targetname(&map), "shut");
+    map.replay_offsets(&mut state, &[(1, -90.)])?;
+    assert_eq!(map.moved_brushes(&state).next(), Some((1, -90.)));
+    for angle in [91., -90.1, f32::NAN] {
+        assert!(map.replay_offsets(&mut state, &[(1, angle)]).is_err());
+    }
+    assert!(
+        gate(256 | 16)?
+            .replay_offsets(&mut state, &[(1, -45.)])
+            .is_err()
+    );
+    assert!(
+        elevator(100., 180.)?
+            .replay_offsets(&mut state, &[(2, -45.)])
+            .is_err()
+    );
+    Ok(())
+}
