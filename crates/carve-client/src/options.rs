@@ -477,7 +477,14 @@ impl Options {
                 .binds
                 .read(&file)
                 .with_context(|| file.display().to_string())?;
-            println!("cfg {}  {imported:?}", file.display());
+            println!(
+                "cfg {}  supported {} binds, {} settings  |  skipped {} binds, {} other lines (unsupported, chained or invalid)",
+                file.display(),
+                imported.binds,
+                imported.settings,
+                imported.ignored_binds,
+                imported.ignored_lines
+            );
         }
         if let Some(v) = sens {
             ensure!((0.001..=100.).contains(&v), "invalid sensitivity");
@@ -490,7 +497,12 @@ impl Options {
                 .clone()
                 .context("--import-cfg requires a config destination")?;
             let abs = |p: &Path| std::path::absolute(p).map_err(anyhow::Error::from);
-            o.profile.update(|c| {
+            print!(
+                "Compatibility diff relative to {}\n{}",
+                dest.display(),
+                o.binds.diff(&o.profile.data.bindings()?)
+            );
+            o.profile.migrate(|c| {
                 c.binds = Some(o.binds.pairs());
                 c.mouse = Mouse::from(&o.binds);
                 if explicit_name {
@@ -661,6 +673,50 @@ mod tests {
             .context("expected launch options")
     }
 
+    #[test]
+    fn migration_is_versioned_and_backed_up_before_each_change() -> Result<()> {
+        use std::{
+            fs,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tests")
+            .join(format!(
+                "import-{}-{}",
+                std::process::id(),
+                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+            ));
+        fs::create_dir_all(&dir)?;
+        let config = dir.join("client.toml");
+        let cfg = dir.join("bhop.cfg");
+        let initial = "# retain me\n[mouse]\nsensitivity=2.1\n";
+        fs::write(&config, initial)?;
+        let migrate = || {
+            Options::parse(vec![
+                "--config".into(),
+                config.clone().into_os_string(),
+                "--import-cfg".into(),
+                cfg.clone().into_os_string(),
+            ])
+        };
+        fs::write(&cfg, "cl_yawspeed 360\nbind x +right\nexec unknown\n")?;
+        assert!(migrate()?.is_none());
+        let next = fs::read_to_string(&config)?;
+        assert!(next.contains("# retain me"));
+        let saved = Profile::load(Some(config.clone()), true)?;
+        let b = saved.data.bindings()?;
+        assert_eq!(b.cl_yawspeed, 360.);
+        assert!(b.diff(&Bindings::default()).contains("+right"));
+        fs::write(&cfg, "cl_yawspeed 45")?;
+        migrate()?;
+        assert_eq!(fs::read_to_string(dir.join("client.toml.bak"))?, initial);
+        assert_eq!(fs::read_to_string(dir.join("client.toml.bak.1"))?, next);
+        assert_eq!(
+            Profile::load(Some(config), true)?.data.mouse.cl_yawspeed,
+            45.
+        );
+        Ok(())
+    }
     #[test]
     fn browser_and_direct_launch_do_not_require_a_positional_map() -> Result<()> {
         let home = options(&["--no-config", "--no-cfg"])?;

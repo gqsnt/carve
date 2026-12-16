@@ -30,6 +30,8 @@ fn action(value: &str) -> Option<Action> {
     }
     let s = value.trim().to_ascii_lowercase();
     let flag = match s.as_str() {
+        "+left" => TURN_LEFT,
+        "+right" => TURN_RIGHT,
         "+forward" => FORWARD,
         "+back" => BACK,
         "+moveleft" => LEFT,
@@ -61,6 +63,8 @@ fn action(value: &str) -> Option<Action> {
 impl Action {
     fn name(&self) -> &str {
         match self {
+            Self::Hold(TURN_LEFT) => "+left",
+            Self::Hold(TURN_RIGHT) => "+right",
             Self::Hold(FORWARD) => "+forward",
             Self::Hold(BACK) => "+back",
             Self::Hold(LEFT) => "+moveleft",
@@ -80,6 +84,36 @@ impl Action {
 }
 
 impl Bindings {
+    pub fn diff(&self, before: &Self) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        for (setting, a, b) in [
+            ("sensitivity", before.sensitivity, self.sensitivity),
+            ("m_yaw", before.yaw, self.yaw),
+            ("m_pitch", before.pitch, self.pitch),
+            ("cl_yawspeed", before.cl_yawspeed, self.cl_yawspeed),
+        ] {
+            if a != b {
+                let _ = writeln!(out, "  {setting}  {a} -> {b}");
+            }
+        }
+        let a = before.pairs();
+        let b = self.pairs();
+        let keys = a
+            .keys()
+            .chain(b.keys())
+            .collect::<std::collections::BTreeSet<_>>();
+        for key in keys {
+            if a.get(key) != b.get(key) {
+                let name = |s: Option<&String>| s.cloned().unwrap_or_else(|| "unbound".into());
+                let _ = writeln!(out, "  {key}  {} -> {}", name(a.get(key)), name(b.get(key)));
+            }
+        }
+        if out.is_empty() {
+            out.push_str("  No binding or mouse changes.\n");
+        }
+        out
+    }
     pub fn pairs(&self) -> BTreeMap<String, String> {
         self.entries
             .iter()
@@ -185,6 +219,14 @@ impl Bindings {
                 "sensitivity" => {
                     if let Some(v) = number().filter(|v| (0.001..=100.).contains(v)) {
                         self.sensitivity = v;
+                        report.settings += 1;
+                    } else {
+                        report.ignored_lines += 1;
+                    }
+                }
+                "cl_yawspeed" => {
+                    if let Some(v) = number().filter(|v| v.abs() <= 100_000.) {
+                        self.cl_yawspeed = v;
                         report.settings += 1;
                     } else {
                         report.ignored_lines += 1;

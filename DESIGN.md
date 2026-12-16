@@ -18,6 +18,29 @@ Keep Rust 2024, the inherited unsafe prohibition and the SQLite-only default ser
 - P5–P7 separate the logical session, world epoch and recipient's generation-tagged visible slots. One authority steps a world serially. Only prepared destination state can commit a transfer. Bound per-recipient discovery and traffic, even at a crowded start. The server owns authorization, deadlines, durability and per-session routing. The two event modes use a data-only extension boundary.
 - P8 repeats the frozen physics gates, measures the specified renderer and Hub workloads, inspects six fixed frames and reports platform limits. Existing pilots and local map-specific course data remain frozen.
 
+### P1 · W1-M02–M04 · Physics and evidence contracts
+
+A version identifies one scalar arithmetic and movement contract. The exact rules digest additionally binds the configured physics bytes, style and course. Pin `glam` to 0.34.3 with `scalar-math` workspace-wide so collision and movement agree. Portable movement uses `sqrt().recip()` and the existing libm trig path. Debug integration checks subnormal input, subnormal output and round-to-nearest-even using runtime operands. The optional Intel fixture remains a separate test profile. The CI job in `.github/workflows/verify.yml` replays the committed synthetic hex-encoded CIN1 objects and compares newly captured **uncompressed** proof bytes, intermediate state anchors, splits and exact finish times. Bitwise results on other architectures require running those jobs.
+
+CIN1 carries VFY2 with an explicit length-prefixed `sim_version`. VFY1 is still readable. Schema 6 makes that label a distinct leaderboard dimension in SQLite and PostgreSQL. Migration recovers v5 profiles from hash-checked VFY1 objects matching the board's rules digest. Unknown rows stay isolated under `legacy`. The storage worker shares the immutable level, archives one local-only CVMAPSIM per map and supplement pair on the first retained input, and repairs missing archives on a matching mount. A retained input pins its revision across invalidation and `gc-blobs --delete`. Older attempts need one subsequent mount of their source to acquire this archive. `verify-run --retained DB ID` needs no original BSP.
+
+| Policy | Canonical behavior |
+|---|---|
+| Bunnyhopping | Surf caps the full velocity vector at 1.2 times effective speed on grounded jump before the repeated-press check. Bhop removes the cap. NoBhop and AutoBhop change takeoff rules locally. Demo signon overrides the default. |
+| Pushes | Once-only volumes impart an impulse. Continuous pushes accumulate base velocity, with the Source exit impulse. No per-map multiplier. |
+| Telehops | Drop ground ownership and preserve velocity unless the portal clears it. Landmarks preserve relative offset and angles. A teleport cuts timer interpolation. The verifier uses only seed latency for in-flight angle hold. |
+| Ramp bugs and RNGFix | The configured air-contact recovery retries invalid planes. No external RNGFix plugin or hidden post-teleport correction is assumed. The SDK profile keeps the four-bump path. |
+| Velocity | Per-axis `sv_maxvelocity` defaults to 10,000 for surf and 999,999 for bhop. Bind the actual value in proofs and use demo cvars when available. |
+| Timing | Sweep the player hull using the timer's real gate intervals. Round each crossing fraction to nanoseconds before subtraction. An official POV assertion needs one timed main-course finish in the selected command range. No seed resets inside that range. |
+
+`wr-verify` takes an exact decimal time in seconds, M:SS or H:MM:SS with up to nine fractional digits. `--diagnose` makes no official-time assertion. Select a contiguous POV attempt with `--seed` and `--end` (acknowledged command numbers). `--zones` accepts native zone text. A seed comes from observed player state and arrival contacts, so plugin actions or earlier pending I/O outside the recording can invalidate parity. Unbroken error statistics include discontinuities.
+
+The two bot observation readers follow the staged Shavit `replay-file.inc` FINAL 7–12 and [SurfTimer v2 frame layout](https://github.com/surftimer/SurfTimer/blob/b9c860942b8a55b7e36c244264f53c4e6d13a32b/addons/sourcemod/scripting/surftimer/replay.sp#L590-L638). Check timing at its stored precision (Shavit f32 seconds or SurfTimer's displayed decimal), structure, bounds and finite poses. `--against other.rec` compares positions, pitch, yaw, buttons, flags and movement type frame by frame. `--sha256` checks the concatenated 32-byte observation lanes, including pre/post frames. A bare recording provides no independent reference trajectory or complete applied input history.
+
+Turn binds use the SDK [AdjustYaw convention](https://github.com/ValveSoftware/source-sdk-2013/blob/master/src/game/client/in_main.cpp), including partial key states, the 0.67 walk multiplier and `[mouse].cl_yawspeed` (210°/s). The input turn bit exempts that sample from the advisory yaw signal only. Maintain vertical projection slope `0.75 × tan(fov / 2)` for every aspect ratio. Import reports changed bindings, settings and skipped counts. It exclusively creates a sibling `.bak` or numbered backup before replacing an existing profile.
+
+With surf practice enabled, `!sN` times the initial stage and re-arms an unranked drill 1.5 s after a finish or invalidation. `!sN p` starts unranked immediately. `!stage N` remains single-attempt, `!r` retries and `!m` leaves. Featured-only nomination, RTV and five-minute extension ballots use the active electorate. Changing the Featured role invalidates old ballots.
+
 ## v0.2 contracts
 
 This section supersedes earlier implementation notes where they differ. The baseline is `9d608cf`. [TARGETS.md](TARGETS.md) defines the acceptance gates. The checkpoint decisions below apply to the release. The v0.1 notes are historical.

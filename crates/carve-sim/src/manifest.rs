@@ -13,19 +13,52 @@ pub struct RulesManifest {
     pub course: Hash,
 }
 
+/// Stable labels in proofs and leaderboard keys. Old rows with no
+/// recoverable profile are isolated until their provenance is known.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum SimVersion {
+    Legacy,
+    SurfV1,
+    BhopV1,
+    SdkV1,
+    IntelFixture,
+}
+impl SimVersion {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::SurfV1 => "css_surf_v1",
+            Self::BhopV1 => "css_bhop_v1",
+            Self::SdkV1 => "sdk_v1",
+            Self::IntelFixture => "intel_fixture_v01",
+        }
+    }
+    pub fn parse(name: &str) -> Option<Self> {
+        [
+            Self::Legacy,
+            Self::SurfV1,
+            Self::BhopV1,
+            Self::SdkV1,
+            Self::IntelFixture,
+        ]
+        .into_iter()
+        .find(|v| v.name() == name)
+    }
+}
+impl Physics {
+    pub const fn sim_version(self) -> SimVersion {
+        match (self.arithmetic, self.body, self.autobhop) {
+            (Arithmetic::Portable, Body::Standard, _) => SimVersion::SdkV1,
+            (Arithmetic::Portable, Body::Css, false) => SimVersion::SurfV1,
+            (Arithmetic::Portable, Body::Css, true) => SimVersion::BhopV1,
+            #[cfg(all(feature = "sdk-fixtures", target_arch = "x86_64"))]
+            (Arithmetic::IntelFixture, _, _) => SimVersion::IntelFixture,
+        }
+    }
+}
 impl RulesManifest {
     pub fn profile(&self) -> &'static str {
-        match (
-            self.physics.arithmetic,
-            self.physics.body,
-            self.physics.autobhop,
-        ) {
-            (Arithmetic::Portable, Body::Standard, _) => "sdk_v1",
-            (Arithmetic::Portable, Body::Css, false) => "css_surf_v1",
-            (Arithmetic::Portable, Body::Css, true) => "css_bhop_v1",
-            #[cfg(all(feature = "sdk-fixtures", target_arch = "x86_64"))]
-            (Arithmetic::IntelFixture, _, _) => "intel_fixture_v01",
-        }
+        self.physics.sim_version().name()
     }
 
     pub fn digest(&self) -> Hash {

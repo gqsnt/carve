@@ -244,3 +244,61 @@ fn transfer(s: &Services<'_>, r: &mut Runner, pose: Pose, label: &str) -> Result
     r.notice(format_args!("Practice • {label} teleport"));
     Ok(())
 }
+
+/// A shorthand stage selection keeps its first legitimate ranked attempt.
+/// Explicit drills and automatic retries never write to the board.
+#[derive(Clone, Copy)]
+pub(super) struct Repeat {
+    pub drill: bool,
+    held: u32,
+}
+impl Repeat {
+    pub fn fresh(drill: bool) -> Self {
+        Self { drill, held: 0 }
+    }
+}
+pub(super) fn repeat(s: &mut Services<'_>, r: &mut Runner, args: &str, drill: bool) -> Result<()> {
+    let (stage, branch) = courses::gate_id(args)?;
+    ensure!(stage > 0, "Stage numbers start at 1");
+    let previous = r.board;
+    r.start(s, r.track, stage, branch)?;
+    r.repeat = Some(Repeat::fresh(drill));
+    if previous != r.board {
+        r.ranks(s.db())?;
+    }
+    r.notice(format_args!(
+        "Stage {stage}  •  {}  •  !m to exit",
+        if drill {
+            "practice repeat"
+        } else {
+            "timed, then practice repeats"
+        }
+    ));
+    Ok(())
+}
+pub(super) fn retry(s: &Services<'_>, r: &mut Runner) -> Result<bool> {
+    let Some(mut repeat) = r.repeat else {
+        return Ok(false);
+    };
+    if r.watching() || r.phase() == Phase::Practice {
+        r.repeat = None;
+        return Ok(false);
+    }
+    if matches!(r.phase(), Phase::Finished | Phase::Invalid) {
+        repeat.held += 1;
+        if repeat.held >= s.physics().rate.ticks(1.5) {
+            let stage = r.board.stage;
+            r.restart(s, r.track)?;
+            r.repeat = Some(Repeat {
+                drill: true,
+                held: 0,
+            });
+            r.notice(format_args!("Practice  •  Stage {stage}  •  !m to exit"));
+            return Ok(true);
+        }
+    } else {
+        repeat.held = 0;
+    }
+    r.repeat = Some(repeat);
+    Ok(false)
+}

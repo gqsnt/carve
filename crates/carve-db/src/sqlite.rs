@@ -56,7 +56,7 @@ impl Sqlite {
                 tx.execute_batch(include_str!("migrations/001.sql"))?;
             } else {
                 ensure!(
-                    id == 0x43525645 && (1..=5).contains(&version),
+                    id == 0x43525645 && (1..=6).contains(&version),
                     "unsupported database identity or version"
                 );
             }
@@ -81,6 +81,30 @@ impl Sqlite {
                     }
                 }
                 tx.execute_batch(include_str!("migrations/005.sql"))?;
+            }
+            if version < 6 {
+                tx.execute_batch(include_str!("migrations/006.sql"))?;
+                if let Some(path) = path.as_deref() {
+                    let store = FileBlobStore::for_db(path);
+                    let mut migrated = std::collections::HashSet::new();
+                    let mut q = tx.prepare(
+                        "SELECT rules_sha256,cin_sha256 FROM runs WHERE cin_sha256 IS NOT NULL",
+                    )?;
+                    let mut rows = q.query([])?;
+                    while let Some(row) = rows.next()? {
+                        let rules: Hash = row.get(0)?;
+                        if !migrated.contains(&rules)
+                            && let Some(v) = store.legacy_version(row.get(1)?, rules)
+                        {
+                            tx.execute(
+                                "UPDATE runs SET sim_version=? WHERE rules_sha256=?",
+                                params![v.name(), rules],
+                            )?;
+                            migrated.insert(rules);
+                        }
+                    }
+                }
+                tx.execute_batch("CREATE TRIGGER immutable_profile BEFORE UPDATE OF sim_version ON runs BEGIN SELECT RAISE(ABORT,'immutable simulation version'); END;")?;
             }
             tx.commit()?;
         }
@@ -107,7 +131,7 @@ const SCORES: &str = "SELECT r.id, r.player, p.display_name, r.tick_ns, r.ticks,
            r.jumps, r.strafes, r.sync, r.finish_speed
     FROM records AS r INNER JOIN players AS p ON r.player=p.id
     WHERE r.map=?1 AND r.rules_sha256=?2 AND r.track=?3 AND r.stage=?4 AND r.style=?5
-      AND r.map_sha256=?9 AND r.supplement_sha256=?10 AND (?6 IS NULL OR r.player=?6)
+      AND r.map_sha256=?9 AND r.supplement_sha256=?10 AND r.sim_version=?11 AND (?6 IS NULL OR r.player=?6)
     ORDER BY r.elapsed_ns, r.id LIMIT ?7 OFFSET ?8";
 
 fn best(db: &Connection, b: Board, player: Option<PlayerId>) -> Result<Option<Record>> {
@@ -122,7 +146,8 @@ fn best(db: &Connection, b: Board, player: Option<PlayerId>) -> Result<Option<Re
         1,
         0,
         b.content.map_sha256,
-        b.content.supplement_sha256
+        b.content.supplement_sha256,
+        b.sim_version.name()
     ])?;
     rows.next()?.map(|r| read_record(r, b)).transpose()
 }
@@ -176,6 +201,29 @@ impl BatchWriter for Sqlite {
     }
 }
 
+fn pin_revision(tx: &Connection, store: &FileBlobStore, c: ContentIdentity) -> Result<()> {
+    let previous: Option<Hash> = tx
+        .query_row(
+            "SELECT revision_sha256 FROM sim_revisions WHERE map_sha256=? AND supplement_sha256=?",
+            params![c.map_sha256, c.supplement_sha256],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if previous.is_some_and(|sha256| {
+        store
+            .path(Blob {
+                kind: Kind::Simulation,
+                sha256,
+            })
+            .is_file()
+    }) {
+        return Ok(());
+    }
+    if let Some(hash) = store.pin(c)? {
+        tx.execute("INSERT INTO sim_revisions VALUES(?,?,?) ON CONFLICT(map_sha256,supplement_sha256) DO UPDATE SET revision_sha256=excluded.revision_sha256",params![c.map_sha256,c.supplement_sha256,hash])?;
+    }
+    Ok(())
+}
 fn insert(
     tx: &Connection,
     blobs: Option<&FileBlobStore>,
@@ -200,16 +248,17 @@ fn insert(
             cgh = Some(store.put(Kind::Ghost, frames)?.sha256);
         }
         if let Some(raw) = inputs {
-            let ahead:i64=tx.query_row("SELECT count(*) FROM records WHERE map=? AND map_sha256=? AND supplement_sha256=? AND rules_sha256=? AND track=? AND stage=? AND style=? AND elapsed_ns<=?",
-                params![b.map.0,b.content.map_sha256,b.content.supplement_sha256,b.rules,b.track,b.stage,b.style as u8,run.elapsed_ns as i64],|r|r.get(0))?;
+            let ahead:i64=tx.query_row("SELECT count(*) FROM records WHERE map=? AND map_sha256=? AND supplement_sha256=? AND rules_sha256=? AND track=? AND stage=? AND style=? AND elapsed_ns<=? AND sim_version=?",
+                params![b.map.0,b.content.map_sha256,b.content.supplement_sha256,b.rules,b.track,b.stage,b.style as u8,run.elapsed_ns as i64,b.sim_version.name()],|r|r.get(0))?;
             if ahead < 10 {
                 cin = Some(store.put(Kind::Inputs, &blob::pack_inputs(raw)?)?.sha256);
+                pin_revision(tx, store, b.content)?;
             }
         }
     }
-    tx.execute("INSERT INTO runs(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync,finish_speed,cgh_sha256,cin_sha256)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![b.map.0,b.content.map_sha256,b.content.supplement_sha256,b.rules,b.track,b.stage,b.style as u8,
-            run.player.0,run.rate.interval().as_nanos() as i64, run.ticks, i64::try_from(run.elapsed_ns)?,run.jumps,run.strafes,run.sync,run.finish_speed,cgh,cin])?;
+    tx.execute("INSERT INTO runs(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync,finish_speed,cgh_sha256,cin_sha256,sim_version)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![b.map.0,b.content.map_sha256,b.content.supplement_sha256,b.rules,b.track,b.stage,b.style as u8,
+            run.player.0,run.rate.interval().as_nanos() as i64, run.ticks, i64::try_from(run.elapsed_ns)?,run.jumps,run.strafes,run.sync,run.finish_speed,cgh,cin,b.sim_version.name()])?;
     let id = tx.last_insert_rowid();
     if blobs.is_none()
         && let Some(frames) = replay
@@ -293,6 +342,20 @@ fn write_zones(tx: &Connection, map: MapId, zones: &[Zone]) -> Result<()> {
 mod admin_sql;
 
 impl Storage for Sqlite {
+    fn mount(&mut self, revision: Revision) -> Result<()> {
+        if let Some(store) = &mut self.blobs {
+            let c = revision.content();
+            store.revision = Some(revision);
+            // A v5 proof can predate the archive. Backfill as soon as its
+            // exact map and supplement are available, even without a new PB.
+            if self.db.prepare_cached("SELECT 1 FROM runs WHERE map_sha256=? AND supplement_sha256=? AND cin_sha256 IS NOT NULL")?.exists(params![c.map_sha256,c.supplement_sha256])? {
+                let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                pin_revision(&tx,store,c)?;
+                tx.commit()?;
+            }
+        }
+        Ok(())
+    }
     fn moderate(&mut self, d: Decision) -> Result<()> {
         admin_sql::apply(self, d)
     }
@@ -361,7 +424,7 @@ impl Storage for Sqlite {
         );
         if tx.execute("DELETE FROM personal_bests WHERE id=?", [id.0])? == 1 {
             tx.execute("INSERT INTO personal_bests(id)
-                SELECT r.id FROM runs r JOIN runs bad USING(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player)
+                SELECT r.id FROM runs r JOIN runs bad USING(map,map_sha256,supplement_sha256,rules_sha256,sim_version,track,stage,style,player)
                 WHERE bad.id=? AND r.status='active' ORDER BY r.elapsed_ns,r.id LIMIT 1",[id.0])?;
         }
         tx.execute(
@@ -536,12 +599,14 @@ impl Storage for Sqlite {
         }
         {
             let mut query=tx.prepare("SELECT r.id, r.player, p.display_name, r.tick_ns, r.ticks, r.elapsed_ns,
-           r.jumps, r.strafes, r.sync, r.finish_speed, r.map_sha256,r.supplement_sha256,r.rules_sha256,r.track,r.stage,r.style
+           r.jumps, r.strafes, r.sync, r.finish_speed, r.map_sha256,r.supplement_sha256,r.rules_sha256,r.track,r.stage,r.style,r.sim_version
             FROM records r JOIN players p ON p.id=r.player WHERE r.map=? ORDER BY r.elapsed_ns,r.id")?;
             let mut rows = query.query([map.0])?;
             let mut bytes = 0;
             while let Some(r) = rows.next()? {
                 let b = Board {
+                    sim_version: SimVersion::parse(&r.get::<_, String>(16)?)
+                        .context("unknown simulation version")?,
                     map,
                     content: ContentIdentity {
                         map_sha256: r.get(10)?,
@@ -606,7 +671,8 @@ impl Storage for Sqlite {
             count as i64,
             i64::try_from(offset)?,
             b.content.map_sha256,
-            b.content.supplement_sha256
+            b.content.supplement_sha256,
+            b.sim_version.name()
         ])?;
         let mut result = Vec::new();
         while let Some(row) = rows.next()? {
@@ -619,7 +685,7 @@ impl Storage for Sqlite {
         let own = best(&self.db, b, Some(player))?;
         let mut query = self.db.prepare_cached(
             "SELECT count(*), count(*) FILTER (WHERE (elapsed_ns,id) < (?6,?7))
-             FROM records WHERE map=?1 AND rules_sha256=?2 AND track=?3 AND stage=?4 AND style=?5 AND map_sha256=?8 AND supplement_sha256=?9",
+             FROM records WHERE map=?1 AND rules_sha256=?2 AND track=?3 AND stage=?4 AND style=?5 AND map_sha256=?8 AND supplement_sha256=?9 AND sim_version=?10",
         )?;
         let (total, faster): (i64, i64) = query.query_row(
             params![
@@ -631,7 +697,8 @@ impl Storage for Sqlite {
                 own.as_ref().map(|r| r.run.elapsed_ns as i64),
                 own.as_ref().map(|r| r.id.0),
                 b.content.map_sha256,
-                b.content.supplement_sha256
+                b.content.supplement_sha256,
+                b.sim_version.name()
             ],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -698,11 +765,13 @@ impl Sqlite {
     }
     pub fn stored_inputs(&self, id: RecordId) -> Result<(Run, Vec<Split>, Vec<u8>)> {
         let mut q=self.db.prepare("SELECT r.id,r.player,p.display_name,r.tick_ns,r.ticks,r.elapsed_ns,r.jumps,r.strafes,r.sync,r.finish_speed,
-            r.map,r.map_sha256,r.supplement_sha256,r.rules_sha256,r.track,r.stage,r.style,r.cin_sha256
+            r.map,r.map_sha256,r.supplement_sha256,r.rules_sha256,r.track,r.stage,r.style,r.cin_sha256,r.sim_version
             FROM runs r JOIN players p ON p.id=r.player WHERE r.id=?")?;
         let mut rows = q.query([id.0])?;
         let row = rows.next()?.context("unknown run")?;
         let board = Board {
+            sim_version: SimVersion::parse(&row.get::<_, String>(18)?)
+                .context("invalid simulation version")?,
             map: MapId(row.get(10)?),
             content: ContentIdentity {
                 map_sha256: row.get(11)?,
@@ -728,6 +797,15 @@ impl Sqlite {
             .context("missing input blob")?;
         Ok((run, self.splits(id)?, bytes))
     }
+    pub fn stored_revision(&self, content: ContentIdentity) -> Result<Vec<u8>> {
+        let sha256:Hash=self.db.query_row("SELECT revision_sha256 FROM sim_revisions WHERE map_sha256=? AND supplement_sha256=?",params![content.map_sha256,content.supplement_sha256], |r|r.get(0)).optional()?.context("no archived revision, supply original map")?;
+        self.blobs()?
+            .get(Blob {
+                kind: Kind::Simulation,
+                sha256,
+            })?
+            .context("archived revision unavailable")
+    }
     pub fn gc(&mut self, delete: bool) -> Result<(usize, u64)> {
         let store = self.blobs.as_ref().context("no store")?;
         let tx = self
@@ -743,6 +821,19 @@ impl Sqlite {
                         keep.insert(Blob { kind, sha256 });
                     }
                 }
+            }
+        }
+        {
+            // Invalidated attempts remain reproducible while their proof exists.
+            let mut query=tx.prepare("SELECT DISTINCT revision_sha256 FROM sim_revisions JOIN runs USING(map_sha256,supplement_sha256) WHERE cin_sha256 IS NOT NULL")?;
+            for sha256 in query.query_map([], |row| row.get::<_, Hash>(0))? {
+                keep.insert(Blob {
+                    kind: Kind::Simulation,
+                    sha256: sha256?,
+                });
+            }
+            if delete {
+                tx.execute("DELETE FROM sim_revisions AS s WHERE NOT EXISTS (SELECT 1 FROM runs r WHERE r.map_sha256=s.map_sha256 AND r.supplement_sha256=s.supplement_sha256 AND r.cin_sha256 IS NOT NULL)",[])?;
             }
         }
         let result = store.gc(&keep, delete)?;
@@ -772,6 +863,7 @@ mod tests {
 
     fn board(map: MapId) -> Board {
         Board {
+            sim_version: SimVersion::Legacy,
             map,
             track: 0,
             stage: 0,
@@ -803,6 +895,25 @@ mod tests {
         assert!(saved[1].saved.is_some());
         assert_eq!(saved[1].previous_world_ns, Some(1_300_000_000));
         assert_eq!(db.best(b, None)?.context("WR")?.run.player, a);
+        let another = Board {
+            sim_version: SimVersion::BhopV1,
+            ..b
+        };
+        assert!(db.best(another, None)?.is_none());
+        let mut v = make(z);
+        v.run.board = another;
+        v.run.ticks += 1;
+        v.run.elapsed_ns += 10_000_000;
+        assert!(db.commit(&[v])?[0].world_record);
+        assert!(
+            db.db
+                .execute("UPDATE runs SET sim_version='other'", [])
+                .is_err()
+        );
+        assert_eq!(
+            db.best(another, None)?.context("versioned WR")?.run.player,
+            z
+        );
         Ok(())
     }
 
@@ -1086,7 +1197,7 @@ mod tests {
         assert_eq!(
             db.db
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, u8>(0))?,
-            5
+            6
         );
         let b = board(MapId(1));
         assert_eq!(

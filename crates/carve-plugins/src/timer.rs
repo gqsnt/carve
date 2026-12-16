@@ -225,6 +225,7 @@ struct Trial<'a> {
     io: &'a MapState,
     movement: &'a Movement,
     inputs: Option<&'a cin::Stream>,
+    eligible: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -660,7 +661,7 @@ impl Attempt {
             return Ok(());
         }
         self.phase = Phase::Finished;
-        if run.player.unranked() {
+        if !t.eligible || run.player.unranked() {
             return Ok(());
         }
         let inputs = t
@@ -859,6 +860,7 @@ impl Plugin for Timing {
             io: &r.io,
             movement: m,
             inputs: Some(&r.inputs),
+            eligible: r.repeat.is_none_or(|v| !v.drill),
         };
         if let Err(e) = r.timer.advance(trial, s.shared.db.as_mut(), events) {
             r.timer.set(Phase::Invalid);
@@ -973,16 +975,85 @@ impl Plugin for Timing {
 
 /// Verification replays the real crossing algorithm. A private, disposable
 /// scoreboard cannot feed poses, timings or comparisons to movement.
-pub(super) struct Verifier<'a> {
+pub struct Observation<'a> {
     cfg: Physics,
     mode: Mode,
     board: Board,
     course: &'a Course,
-    expected: Run,
+    player: PlayerId,
     timer: Timer,
     clock: u64,
     database: carve_db::Sqlite,
     events: Events,
+}
+impl<'a> Observation<'a> {
+    pub fn new(course: &'a Course, mode: Mode, cfg: Physics, p: &Player) -> Result<Self> {
+        Self::at(course, mode, cfg, p, 0)
+    }
+    fn at(course: &'a Course, mode: Mode, cfg: Physics, p: &Player, stage: u16) -> Result<Self> {
+        let mut database = carve_db::Sqlite::memory()?;
+        let player = database.player("verification")?;
+        let board = Board {
+            map: database.map("verify", 0)?,
+            track: course.track,
+            style: p.style,
+            stage,
+            sim_version: cfg.sim_version(),
+            content: Default::default(),
+            rules: course.board_rules(mode, stage, p.style),
+        };
+        let mut timer = Timer::new(cfg, false);
+        timer.reset(course, cfg, p, stage)?;
+        Ok(Self {
+            cfg,
+            mode,
+            board,
+            course,
+            player,
+            timer,
+            clock: 0,
+            database,
+            events: Events::default(),
+        })
+    }
+    /// Observe one simulated tick and surface the exact timer crossing, if any.
+    pub fn advance(
+        &mut self,
+        map: &Map,
+        p: &Player,
+        io: &MapState,
+        movement: &Movement,
+    ) -> Result<Option<u64>> {
+        self.clock += 1;
+        self.events.pending.clear();
+        self.events.worlds.clear();
+        self.timer.main.untimed(self.mode, p, movement);
+        let trial = Trial {
+            mode: self.mode,
+            cfg: self.cfg,
+            course: self.course,
+            board: self.board,
+            id: self.player,
+            clock: self.clock,
+            player: p,
+            map,
+            io,
+            movement,
+            inputs: None,
+            eligible: true,
+        };
+        self.timer
+            .advance(trial, &mut self.database, &mut self.events)?;
+        Ok(self.events.pending.iter().find_map(|e| match e {
+            Event::Complete(run, _) if run.board.stage == self.board.stage => Some(run.elapsed_ns),
+            _ => None,
+        }))
+    }
+}
+
+pub(super) struct Verifier<'a> {
+    expected: Run,
+    observation: Observation<'a>,
 }
 impl<'a> Verifier<'a> {
     pub(super) fn new(
@@ -991,27 +1062,13 @@ impl<'a> Verifier<'a> {
         mut expected: Run,
         p: &Player,
     ) -> Result<Self> {
-        let mut database = carve_db::Sqlite::memory()?;
-        expected.board.map = database.map("verify", 0)?;
-        expected.player = database.player("verification")?;
-        let mut timer = Timer::new(m.physics, false);
-        timer.reset(course, m.physics, p, m.entry_stage)?;
-        let board = Board {
-            style: p.style,
-            stage: m.entry_stage,
-            rules: course.board_rules(m.mode, m.entry_stage, p.style),
-            ..expected.board
-        };
+        let mut observation = Observation::at(course, m.mode, m.physics, p, m.entry_stage)?;
+        observation.board.content = expected.board.content;
+        expected.board.map = observation.board.map;
+        expected.player = observation.player;
         Ok(Self {
-            cfg: m.physics,
-            mode: m.mode,
-            board,
-            course,
             expected,
-            timer,
-            clock: 0,
-            database,
-            events: Events::default(),
+            observation,
         })
     }
     pub(super) fn observe(
@@ -1023,27 +1080,10 @@ impl<'a> Verifier<'a> {
         last: bool,
         splits: &[Split],
     ) -> Result<()> {
-        self.clock += 1;
-        self.events.pending.clear();
-        self.events.worlds.clear();
-        self.timer.main.untimed(self.mode, p, movement);
-        let trial = Trial {
-            mode: self.mode,
-            cfg: self.cfg,
-            course: self.course,
-            board: self.board,
-            id: self.expected.player,
-            clock: self.clock,
-            player: p,
-            map,
-            io,
-            movement,
-            inputs: None,
-        };
-        self.timer
-            .advance(trial, &mut self.database, &mut self.events)?;
+        let observer = &mut self.observation;
+        observer.advance(map, p, io, movement)?;
         if last {
-            let (run, saved) = self
+            let (run, saved) = observer
                 .events
                 .pending
                 .iter()
@@ -1057,12 +1097,15 @@ impl<'a> Verifier<'a> {
             ensure!(
                 run == self.expected,
                 "finish mismatch at command {}: got {:?}, expected {:?}",
-                self.clock,
+                observer.clock,
                 run,
                 self.expected
             );
             let record = saved.context("missing completed attempt")?;
-            ensure!(self.database.splits(record)? == splits, "split mismatch");
+            ensure!(
+                observer.database.splits(record)? == splits,
+                "split mismatch"
+            );
         }
         Ok(())
     }

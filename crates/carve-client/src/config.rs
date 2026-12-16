@@ -128,6 +128,7 @@ impl Default for HudSettings {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Mouse {
+    pub cl_yawspeed: f32,
     pub sensitivity: f32,
     pub yaw: f32,
     pub pitch: f32,
@@ -137,6 +138,7 @@ impl From<&Bindings> for Mouse {
         Self {
             sensitivity: b.sensitivity,
             yaw: b.yaw,
+            cl_yawspeed: b.cl_yawspeed,
             pitch: b.pitch,
         }
     }
@@ -229,6 +231,7 @@ impl ClientConfig {
         }
         b.sensitivity = self.mouse.sensitivity;
         b.yaw = self.mouse.yaw;
+        b.cl_yawspeed = self.mouse.cl_yawspeed;
         b.pitch = self.mouse.pitch;
         Ok(b)
     }
@@ -263,6 +266,7 @@ impl ClientConfig {
         );
         ensure!(
             (0.001..=100.).contains(&self.mouse.sensitivity)
+                && self.mouse.cl_yawspeed.abs() <= 100_000.
                 && [self.mouse.yaw, self.mouse.pitch]
                     .iter()
                     .all(|v| (0.00001..=1.).contains(&v.abs())),
@@ -420,6 +424,27 @@ fn replace(path: &Path, text: &str) -> Result<()> {
     result
 }
 
+// Exclusive creation also protects previous imports and symlink targets.
+fn backup(path: &Path, raw: &str) -> Result<PathBuf> {
+    for i in 0..1000 {
+        let mut file = path.as_os_str().to_os_string();
+        file.push(".bak");
+        if i > 0 {
+            file.push(format!(".{i}"));
+        }
+        let file = PathBuf::from(file);
+        let mut out = match OpenOptions::new().create_new(true).write(true).open(&file) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        };
+        out.set_permissions(path.metadata()?.permissions())?;
+        out.write_all(raw.as_bytes())?;
+        out.sync_all()?;
+        return Ok(file);
+    }
+    anyhow::bail!("no free configuration backup name")
+}
 impl Profile {
     pub fn load(path: Option<PathBuf>, required: bool) -> Result<Self> {
         let mut data = ClientConfig::default();
@@ -439,6 +464,16 @@ impl Profile {
             .map_or_else(|| path.to_owned(), |p| p.join(path))
     }
     pub fn update<T>(&mut self, f: impl FnOnce(&mut ClientConfig) -> Result<T>) -> Result<T> {
+        self.apply(false, f)
+    }
+    pub fn migrate<T>(&mut self, f: impl FnOnce(&mut ClientConfig) -> Result<T>) -> Result<T> {
+        self.apply(true, f)
+    }
+    fn apply<T>(
+        &mut self,
+        importing: bool,
+        f: impl FnOnce(&mut ClientConfig) -> Result<T>,
+    ) -> Result<T> {
         let (old, raw) = if let Some(path) = &self.path
             && (self.loaded || path.try_exists()?)
         {
@@ -457,6 +492,12 @@ impl Profile {
                 text.len() <= LIMIT && toml::from_str::<ClientConfig>(&text)? == data,
                 "settings did not round-trip"
             );
+            if importing && path.try_exists()? {
+                println!(
+                    "Previous configuration saved to {}",
+                    backup(path, &raw)?.display()
+                );
+            }
             replace(path, &text).with_context(|| format!("saving {}", path.display()))?;
             self.loaded = true;
         }

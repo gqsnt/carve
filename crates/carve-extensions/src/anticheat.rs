@@ -95,7 +95,7 @@ impl Anticheat {
             }
         }
         p.side = side;
-        if adjacent && t.yaw_delta.abs() >= 120. {
+        if adjacent && !t.has(TURN_KEY) && t.yaw_delta.abs() >= 120. {
             flag(YAW_SNAP, libm::roundf(t.yaw_delta * 100.) as i32);
         }
     }
@@ -116,6 +116,31 @@ impl Extension for Anticheat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn turn_keys_exempt_yaw_only() {
+        let mut detector = Anticheat::default();
+        let mut signals = [(0, 0); 2];
+        let mut len = 0;
+        for tick in 1..=12 {
+            let t = ExtTelemetry {
+                tick,
+                flags: WALK | AIR | if tick < 12 { TURN_KEY } else { 0 },
+                dt_ns: 10_000_000,
+                yaw_delta: 140.,
+                side: if tick % 2 == 0 { 400. } else { -400. },
+                ..Default::default()
+            };
+            let event = ExtEvent::Telemetry(t);
+            assert_eq!(ExtEvent::decode(&event.encode()), Some(event));
+            detector.dispatch(event, &mut |e| {
+                if let ExtEffect::FlagTelemetry { code, tick, .. } = e {
+                    signals[len] = (code, tick);
+                    len += 1;
+                }
+            });
+        }
+        assert_eq!(signals, [(REVERSALS, 7), (YAW_SNAP, 12)]);
+    }
     #[test]
     fn signals_are_byte_identical_allocation_free_and_log_only() {
         for dt_ns in [15_000_000, 10_000_000, 7_812_500] {

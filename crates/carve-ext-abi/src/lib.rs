@@ -17,6 +17,7 @@ pub const TELEPORT: u16 = 4;
 pub const WALK: u16 = 8;
 pub const PRESSED: u16 = 16;
 pub const AIR: u16 = 32;
+pub const TURN_KEY: u16 = 64;
 pub const MAX_WIDGETS: usize = 2;
 pub type Caption = ArrayString<20>;
 pub type Message = ArrayString<96>;
@@ -139,7 +140,7 @@ impl ExtEvent {
                     speed: scalar(24)?,
                     after: scalar(28)?,
                 };
-                (t.flags < 64
+                (t.flags < 128
                     && t.speed >= 0.
                     && t.after >= 0.
                     && t.yaw_delta.abs() <= 180.

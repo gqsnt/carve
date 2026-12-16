@@ -1,5 +1,6 @@
 //! Replay diagnostics anchored to the command acknowledgment, independent
 //! of the renderer and of counterfactual intermediate states between packets.
+pub(crate) mod official;
 use crate::demo::{Command, Demo, FixedView, NetworkPlayer};
 use anyhow::{Context, Result, ensure};
 use carve_bsp::{Bsp, Vec3, collision::PLAYER_SOLID};

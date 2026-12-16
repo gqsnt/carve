@@ -75,6 +75,12 @@ impl BatchWriter for Live {
     }
 }
 impl Storage for Live {
+    fn mount(&mut self, revision: Revision) -> Result<()> {
+        if let Some(w) = &self.worker {
+            w.send(worker::Work::Mount(revision))?;
+        }
+        Ok(())
+    }
     fn flag(
         &mut self,
         actor: AccountId,

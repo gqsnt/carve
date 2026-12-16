@@ -13,6 +13,7 @@ pub use setup::{Announcement, Features, Setup};
 mod records;
 mod replays;
 mod timer;
+pub use timer::Observation;
 mod writer;
 pub use writer::Receipt;
 
@@ -173,6 +174,10 @@ struct Shared {
     setup: Setup,
     announcement: Option<Announcement>,
     change: Option<usize>,
+    featured: bool,
+    ballot_generation: u32,
+    extension_ticks: u32,
+    extension_pending: bool,
     db: Box<dyn Storage>,
     courses: Courses,
     map_id: MapId,
@@ -294,6 +299,7 @@ pub struct Runner {
     timer: timer::Timer,
     inputs: cin::Stream,
     practice: practice::Practice,
+    repeat: Option<practice::Repeat>,
     clock: u64,
     track: u16,
     branch: u16,
@@ -457,11 +463,13 @@ impl Runner {
         self.timer
             .reset(course, services.physics(), &player, stage)?;
         self.inputs.restart();
+        self.repeat = None;
         self.player = player;
         self.io = io;
         self.view_epoch = self.view_epoch.wrapping_add(1);
         let board = Board {
             map: services.map_id(),
+            sim_version: services.physics().sim_version(),
             content: services.map.collision.content,
             rules: course.board_rules(services.setup().mode, stage, style),
             style,
@@ -520,6 +528,7 @@ impl Host {
         setup: Setup,
     ) -> Result<Self> {
         let id = db.map(name, directory)?;
+        db.mount(map.revision(directory, supplement))?;
         let features = setup.features;
         let courses = if features.zones {
             Courses::discover(map, cfg, name, directory, supplement, db.zones(id)?)?
@@ -539,6 +548,10 @@ impl Host {
                 setup,
                 announcement: None,
                 change: None,
+                featured: true,
+                ballot_generation: 0,
+                extension_ticks: 0,
+                extension_pending: false,
             },
             plugins: vec![],
             events: Events::default(),
@@ -575,6 +588,20 @@ impl Host {
     }
     pub fn take_announcement(&mut self) -> Option<Announcement> {
         self.shared.announcement.take()
+    }
+    /// Hand off the electorate atomically with the Featured role.
+    pub fn set_featured(&mut self, active: bool) {
+        let s = &mut self.shared;
+        if s.featured != active {
+            s.featured = active;
+            s.ballot_generation = s.ballot_generation.wrapping_add(1);
+            s.change = None;
+            s.extension_ticks = 0;
+            s.extension_pending = false;
+        }
+    }
+    pub fn take_extension(&mut self) -> Option<std::time::Duration> {
+        std::mem::take(&mut self.shared.extension_pending).then_some(mapvote::EXTENSION)
     }
     pub fn requested_change(&self) -> Option<&str> {
         self.shared
@@ -659,6 +686,7 @@ impl Host {
             layout: 0,
             board: Board {
                 map: services.map_id(),
+                sim_version: services.physics().sim_version(),
                 style: Default::default(),
                 content: map.collision.content,
                 rules: [0; 32],
@@ -675,6 +703,7 @@ impl Host {
             ),
             ghosts: [None, None],
             watching: None,
+            repeat: None,
             wr_ns: None,
             pr_ns: None,
         };
@@ -734,6 +763,7 @@ impl Host {
         r.ranks(services.db())
     }
     pub fn tick(&mut self, map: &Map, clock: u32) {
+        self.shared.extension_ticks = self.shared.extension_ticks.saturating_sub(1);
         let mut services = Services {
             map,
             shared: &mut self.shared,
@@ -755,9 +785,13 @@ impl Host {
             .context("command too long")?;
         word.make_ascii_lowercase();
         let name = word.strip_prefix("sm_").unwrap_or(&word);
+        let short = shorthand(name);
+        let repeat = matches!(short, Some(("s", _)))
+            && matches!(args.trim(), "" | "p" | "practice" | "repeat");
+        let drill = repeat && !args.trim().is_empty();
         // Common short forms such as !s3 and sm_b2.
-        let (name, args) = if args.is_empty() {
-            shorthand(name).unwrap_or((name, args))
+        let (name, args) = if args.is_empty() || repeat {
+            short.unwrap_or((name, args))
         } else {
             (name, args)
         };
@@ -765,6 +799,18 @@ impl Host {
             map,
             shared: &mut self.shared,
         };
+        if repeat
+            && services.setup().features.practice
+            && services.setup().features.zones
+            && services.setup().mode == Mode::Surf
+            && services.course(runner.track)?.stages > 0
+        {
+            return practice::repeat(&mut services, runner, args, drill);
+        }
+        ensure!(
+            !drill,
+            "Stage repeat requires a staged surf course and practice"
+        );
         if matches!(name, "delwr" | "invalidate") {
             ensure!(runner.administrator, "administrator permission required");
             let (id, reason) = if name == "delwr" {
@@ -811,7 +857,11 @@ impl Host {
                 } else {
                     ""
                 },
-                if f.mapvote { " !rtv !nominate" } else { "" }
+                if f.mapvote {
+                    " !rtv !nominate !extend"
+                } else {
+                    ""
+                }
             ));
             return Ok(());
         }
@@ -851,6 +901,11 @@ impl Host {
             runner.ranks(services.db())?;
             runner.notice(format_args!("Course updated. Run reset."));
         }
+        let input = if practice::retry(&services, runner)? {
+            runner.player.look()
+        } else {
+            input
+        };
         runner.clock = runner.clock.wrapping_add(1);
         let before = runner.player;
         let input = if input.valid() { input } else { before.look() };

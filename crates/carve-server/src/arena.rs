@@ -82,7 +82,7 @@ impl Arena {
                 gameplay_crc: source.gameplay,
                 ..Default::default()
             };
-            let map = Map::compile(level)?;
+            let map = Map::compile(level)?.with_gameplay_crc(identity.gameplay);
             Ok(Arc::new(Self {
                 name,
                 map,
@@ -123,7 +123,7 @@ impl Arena {
             !reads.read_assets(),
             "attempt to load visual data on server"
         );
-        let map = Map::compile(level)?;
+        let map = Map::compile(level)?.with_gameplay_crc(identity.gameplay);
         Ok(Arc::new(Self {
             name,
             identity,

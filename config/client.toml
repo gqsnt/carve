@@ -54,9 +54,12 @@ scale = 1.0
 sensitivity = 1.25
 yaw = 0.022
 pitch = 0.022
+cl_yawspeed = 210.0
 
 # This table replaces the built-ins. Multiple keys may share an action.
 [binds]
+leftarrow = "+left"
+rightarrow = "+right"
 e = "+forward"
 s = "+moveleft"
 d = "+back"

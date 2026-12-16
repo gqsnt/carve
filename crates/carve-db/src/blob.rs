@@ -14,12 +14,21 @@ use std::{
 pub enum Kind {
     Ghost,
     Inputs,
+    Simulation,
 }
 impl Kind {
+    fn limit(self) -> usize {
+        if self == Self::Simulation {
+            Revision::LIMIT
+        } else {
+            MAX_REPLAY
+        }
+    }
     fn ext(self) -> &'static str {
         match self {
             Self::Ghost => "cgh",
             Self::Inputs => "cin",
+            Self::Simulation => "cvmap-sim",
         }
     }
 }
@@ -50,13 +59,43 @@ pub fn parse_hash(s: &str) -> Result<Hash> {
     }
     Ok(hash)
 }
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct FileBlobStore {
+    pub(super) revision: Option<Revision>,
     root: PathBuf,
 }
 impl FileBlobStore {
+    pub(super) fn pin(&self, content: ContentIdentity) -> Result<Option<Hash>> {
+        let Some(source) = &self.revision else {
+            return Ok(None);
+        };
+        ensure!(source.content() == content, "revision differs from run");
+        Ok(Some(self.put(Kind::Simulation, &source.encode()?)?.sha256))
+    }
+    /// Only promote a v5 board if a hash-checked proof identifies its exact rules.
+    pub(super) fn legacy_version(&self, sha256: Hash, rules: Hash) -> Option<SimVersion> {
+        let data = self
+            .get(Blob {
+                kind: Kind::Inputs,
+                sha256,
+            })
+            .ok()??;
+        let raw = unpack_inputs(&data).ok()?;
+        let end = 7 + carve_sim::Physics::WIDTH;
+        if !raw.starts_with(b"VFY1\x01\0") || raw.get(end + 96..end + 128)? != rules {
+            return None;
+        }
+        let p = raw.get(7..end)?;
+        if p[0] == 1 {
+            return Some(SimVersion::IntelFixture);
+        }
+        Some(carve_sim::Physics::from_bytes(p)?.sim_version())
+    }
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { root: path.into() }
+        Self {
+            root: path.into(),
+            revision: None,
+        }
     }
     pub fn for_db(path: &Path) -> Self {
         let mut root = path.as_os_str().to_os_string();
@@ -91,6 +130,7 @@ impl FileBlobStore {
                 let kind = match path.extension().and_then(|s| s.to_str()) {
                     Some("cgh") => Kind::Ghost,
                     Some("cin") => Kind::Inputs,
+                    Some("cvmap-sim") => Kind::Simulation,
                     _ => continue,
                 };
                 let Some(sha256) = path
@@ -132,7 +172,7 @@ impl BlobStore for FileBlobStore {
     fn put(&self, kind: Kind, bytes: &[u8]) -> Result<Blob> {
         static UNIQUE: AtomicU64 = AtomicU64::new(0);
         ensure!(
-            !bytes.is_empty() && bytes.len() <= MAX_REPLAY,
+            !bytes.is_empty() && bytes.len() <= kind.limit(),
             "invalid object length"
         );
         let blob = Blob {
@@ -187,9 +227,13 @@ impl BlobStore for FileBlobStore {
             Err(e) => return Err(e.into()),
         };
         let len = usize::try_from(file.metadata()?.len())?;
-        ensure!((1..=MAX_REPLAY).contains(&len), "invalid blob length");
+        ensure!(
+            (1..=blob.kind.limit()).contains(&len),
+            "invalid blob length"
+        );
         let mut out = Vec::with_capacity(len);
-        file.take(MAX_REPLAY as u64 + 1).read_to_end(&mut out)?;
+        file.take(blob.kind.limit() as u64 + 1)
+            .read_to_end(&mut out)?;
         if len != out.len() || Hash::from(Sha256::digest(&out)) != blob.sha256 {
             bail!("blob digest mismatch")
         }

@@ -14,8 +14,8 @@ pub use worker::{BatchPort, Reply, serve};
 
 use anyhow::{Result, ensure};
 pub use carve_sim::game::{MAX_ZONES, Zone, ZoneKind};
-pub use carve_sim::{ContentIdentity, Hash};
-use carve_sim::{Style, TickRate};
+pub use carve_sim::{ContentIdentity, Hash, SimVersion};
+use carve_sim::{Style, TickRate, game::Revision};
 use sha2::{Digest, Sha256};
 pub use sqlite::Sqlite;
 
@@ -75,6 +75,7 @@ pub struct RecordId(pub i64);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub struct Board {
+    pub sim_version: SimVersion,
     pub map: MapId,
     pub content: ContentIdentity,
     /// Full versioned SHA-256 of movement, style and course policies.
@@ -172,6 +173,9 @@ pub trait BatchWriter: Send {
 /// New records, their splits and optional ghost frames must commit atomically.
 /// In-memory implementations can use synchronous submissions exclusively.
 pub trait Storage: BatchWriter {
+    fn mount(&mut self, _revision: Revision) -> Result<()> {
+        Ok(())
+    }
     fn writer(&mut self) -> Option<BatchPort> {
         None
     }

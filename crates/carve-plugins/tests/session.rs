@@ -29,6 +29,9 @@ fn map() -> Result<Map> {
         TRIGGER,
         1,
     )?;
+    build_fixture(b)
+}
+fn build_fixture(b: CollisionBuilder) -> Result<Map> {
     let source = br#"
         { "classname" "worldspawn" }
         { "classname" "trigger_multiple" "spawnflags" "1"
@@ -1064,7 +1067,6 @@ fn spectating_uses_recorded_splits_and_seeks_without_advancing_live_state() -> R
 #[test]
 fn compound_map_gate_times_only_the_brush_union_and_survives_other_edits() -> Result<()> {
     use carve_sim::game::{Marker, MarkerKind};
-    let mut m = map()?;
     let mut b = CollisionBuilder::default();
     let slab = |x, y, u, v| Bounds::new(Vec3::new(x, y, 0.), Vec3::new(u, v, 96.));
     b.cuboid(
@@ -1082,7 +1084,7 @@ fn compound_map_gate_times_only_the_brush_union_and_survives_other_edits() -> Re
     }
     let finish = slab(224., -24., 240., 96.);
     b.cuboid(finish, TRIGGER, 11)?;
-    m.collision = b.finish();
+    let mut m = build_fixture(b)?;
     for (entity, kind, bounds) in [
         (10, MarkerKind::Start, slab(-32., -24., 128., 96.)),
         (11, MarkerKind::Finish, finish),
@@ -1519,5 +1521,71 @@ fn admin_invalidation_commands_recover_old_times_and_recompute_ranks() -> Result
     assert_eq!(a.pr_ns, Some(1_800_000_000));
     assert_eq!(a.wr_ns, Some(1_600_000_000));
     assert_eq!(h.storage().rank(b, a.id)?.personal.context("rank")?.0, 2);
+    Ok(())
+}
+
+#[test]
+fn featured_electorate_resets_and_extends_once() -> Result<()> {
+    let m = map()?;
+    let mut h = with_features(&m, carve_sim::Mode::Surf, carve_plugins::Features::ALL)?;
+    let mut a = h.join(&m, "Alex", false)?;
+    let mut b = h.join(&m, "Jo", false)?;
+    h.command(&m, &mut a, "!extend")?;
+    h.command(&m, &mut a, "sm_extend")?;
+    assert!(h.take_extension().is_none());
+    h.set_featured(false);
+    for cmd in ["!extend", "!rtv", "!nominate blue"] {
+        assert!(h.command(&m, &mut b, cmd).is_err());
+    }
+    h.set_featured(true);
+    h.command(&m, &mut b, "!extend")?;
+    assert!(h.take_extension().is_none());
+    h.command(&m, &mut a, "!extend")?;
+    assert_eq!(
+        h.take_extension(),
+        Some(std::time::Duration::from_secs(300))
+    );
+    assert!(h.take_extension().is_none());
+    assert!(h.command(&m, &mut a, "!rtv").is_err());
+    for i in 0..h.physics().rate.ticks(300.) {
+        h.tick(&m, i);
+    }
+    h.command(&m, &mut a, "!rtv")?;
+    Ok(())
+}
+
+#[test]
+fn stage_drill_rearms_without_leaking_a_ranked_time() -> Result<()> {
+    let m = map()?;
+    let mut h = with_features(&m, carve_sim::Mode::Surf, carve_plugins::Features::ALL)?;
+    let mut a = h.join(&m, "Jo", false)?;
+    h.command(&m, &mut a, "!s2 p")?;
+    let board = a.board();
+    assert_eq!(board.stage, 2);
+    step(&mut h, &m, &mut a, 110)?;
+    assert_eq!(a.phase(), Phase::Finished);
+    let epoch = a.view_epoch;
+    for _ in 0..105 {
+        h.step(&m, &mut a, UserCmd::default())?;
+    }
+    assert_ne!(a.view_epoch, epoch);
+    assert_eq!(a.phase(), Phase::Ready);
+    assert_eq!(a.player.position.x, 300.);
+    step(&mut h, &m, &mut a, 110)?;
+    assert!(h.storage().best(board, None)?.is_none());
+    h.command(&m, &mut a, "!m")?;
+    assert_eq!(a.board().stage, 0);
+    h.command(&m, &mut a, "!s1")?;
+    let selected = a.view_epoch;
+    for _ in 0..225 {
+        step(&mut h, &m, &mut a, 1)?;
+        if a.view_epoch != selected {
+            break;
+        }
+    }
+    assert!(a.notice.text.contains("Practice"));
+    assert_ne!(selected, a.view_epoch);
+    assert_eq!(a.phase(), Phase::Ready);
+    assert_eq!(a.board().stage, 1);
     Ok(())
 }

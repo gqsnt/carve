@@ -134,6 +134,11 @@ pub fn observe(tick: u32, cfg: Physics, player: &Player, m: &Movement) -> ExtTel
         ),
         (player.mode == carve_sim::MoveMode::Walk, WALK),
         (m.input.held(carve_sim::buttons::JUMP), PRESSED),
+        (
+            m.input.held(carve_sim::buttons::TURN_LEFT)
+                ^ m.input.held(carve_sim::buttons::TURN_RIGHT),
+            TURN_KEY,
+        ),
         (!player.grounded() && player.water_level == 0, AIR),
     ] {
         if test {

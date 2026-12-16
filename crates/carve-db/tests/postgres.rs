@@ -49,6 +49,7 @@ fn durable_ties_ghosts_zones_and_rollback() -> Result<()> {
     let mut b = load()?;
     let map = a.map("unit", 123)?;
     let board = Board {
+        sim_version: carve_sim::SimVersion::BhopV1,
         map,
         content: ContentIdentity {
             map_sha256: [3; 32],

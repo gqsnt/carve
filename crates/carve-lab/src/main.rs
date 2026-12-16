@@ -34,6 +34,9 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
+    if command == "wr-verify" {
+        return carve_lab::wr::run(args);
+    }
     if command == "cook-sim" {
         return carve_lab::cook::cook(args);
     }
@@ -46,7 +49,7 @@ fn main() -> Result<()> {
             } else {
                 None
             };
-        let path=args.next().context("verify-run <map.bsp> <db.sqlite> <run-id> [props.cvp] or <map.bsp> <file.cin> [props.cvp]")?;
+        let path=args.next().context("verify-run <map.bsp|map.cvmap-sim|--retained> <db.sqlite> <run-id> [props.cvp] or <map.bsp> <file.cin> [props.cvp]")?;
         let source = args.next().context("missing payload source")?;
         let source = Path::new(&source);
         ensure!(source.is_file(), "missing input source");
@@ -64,14 +67,26 @@ fn main() -> Result<()> {
             let (run, splits, bytes) = db.stored_inputs(id)?;
             (bytes, Some((run, splits)))
         };
-        let mut bsp = carve_bsp::Bsp::open(path)?;
-        let hulls = if let Some(source) = args.next() {
-            carve_bsp::collision::read_hulls(bsp.header(), std::fs::File::open(source)?)?
+        let path = Path::new(&path);
+        let level = if path == Path::new("--retained") {
+            let (run, _) = expected
+                .as_ref()
+                .context("--retained requires a database and run ID")?;
+            let db = carve_db::Sqlite::open(source)?;
+            carve_bsp::collision::cooked::decode(&db.stored_revision(run.board.content)?)?.0
+        } else if path.extension().is_some_and(|s| s == "cvmap-sim") {
+            carve_bsp::collision::cooked::open(path)?.0
         } else {
-            vec![]
+            let mut bsp = carve_bsp::Bsp::open(path)?;
+            let hulls = if let Some(source) = args.next() {
+                carve_bsp::collision::read_hulls(bsp.header(), std::fs::File::open(source)?)?
+            } else {
+                vec![]
+            };
+            bsp.level_with_props(hulls)?
         };
         ensure!(args.next().is_none(), "unexpected option");
-        let map = carve_sim::game::Map::compile(bsp.level_with_props(hulls)?)?;
+        let map = carve_sim::game::Map::compile(level)?;
         let v = if let Some(path) = paired {
             let (level, info) = carve_bsp::collision::cooked::open(Path::new(&path))?;
             let cooked = carve_sim::game::Map::compile(level)?;

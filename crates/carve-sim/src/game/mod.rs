@@ -14,7 +14,8 @@ pub use zones::{CourseRules, MAX_ZONES, Zone, ZoneKind, ZoneMeta};
 use crate::{Bounds, MoveResult, Player, TraceWorld, Vec3};
 use anyhow::Result;
 use arrayvec::ArrayVec;
-use carve_bsp::collision::{Collision, Level, Queries, Trace};
+use carve_bsp::collision::{Collision, Level, Queries, Trace, cooked};
+use std::sync::Arc;
 
 type Id = u16;
 const NONE: Id = Id::MAX;
@@ -280,8 +281,46 @@ struct Node {
     clients: bool,
 }
 
+/// Shared input for off-thread archival on the first retained proof.
+#[derive(Clone)]
+pub struct Revision {
+    level: Arc<Level>,
+    source: cooked::Source,
+}
+impl Revision {
+    pub const LIMIT: usize = cooked::MAX_FILE;
+    pub fn content(&self) -> crate::ContentIdentity {
+        self.level.collision.content
+    }
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        cooked::cook(&self.level, self.source, cooked::Provenance::LocalCache)
+    }
+}
+impl std::ops::Deref for Map {
+    type Target = Level;
+    fn deref(&self) -> &Level {
+        &self.level
+    }
+}
+impl Map {
+    pub fn with_gameplay_crc(mut self, gameplay: u32) -> Self {
+        self.gameplay = gameplay;
+        self
+    }
+    pub fn revision(&self, directory: u32, supplement: u32) -> Revision {
+        Revision {
+            level: self.level.clone(),
+            source: cooked::Source {
+                directory,
+                gameplay: self.gameplay,
+                supplement,
+            },
+        }
+    }
+}
 pub struct Map {
-    pub collision: Collision,
+    level: Arc<Level>,
+    gameplay: u32,
     pub spawns: Vec<Pose>,
     pub markers: Vec<Marker>,
     pub stats: MapStats,

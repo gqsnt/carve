@@ -36,6 +36,7 @@ struct Entry {
 pub struct Bindings {
     entries: Vec<Entry>,
     pub sensitivity: f32,
+    pub cl_yawspeed: f32,
     pub yaw: f32,
     pub pitch: f32,
 }
@@ -45,6 +46,7 @@ impl Default for Bindings {
         let mut b = Self {
             entries: vec![],
             sensitivity: 1.25,
+            cl_yawspeed: 210.,
             yaw: 0.022,
             pitch: 0.022,
         };
@@ -56,6 +58,8 @@ impl Default for Bindings {
             (Space, JUMP),
             (ControlLeft, DUCK),
             (ShiftLeft, SPEED),
+            (ArrowLeft, TURN_LEFT),
+            (ArrowRight, TURN_RIGHT),
         ] {
             b.set(Key::Code(code), Action::Hold(flag));
         }
@@ -218,8 +222,8 @@ impl Controls {
     }
     /// The SDK distinguishes a partial press, a quick tap, and a release
     /// followed by a re-press before the next sampled movement command.
-    pub fn sample(&mut self, noclip: bool) -> UserCmd {
-        let [pitch, yaw] = self.look();
+    pub fn sample(&mut self, noclip: bool, rate: carve_sim::TickRate) -> UserCmd {
+        let [pitch, mut yaw] = self.look();
         let held = |bit| self.held & bit != 0;
         let movement = |bit| match (self.pressed & bit != 0, self.released & bit != 0, held(bit)) {
             (true, true, true) => 300.,
@@ -228,6 +232,14 @@ impl Controls {
             (false, false, true) => 400.,
             _ => 0.,
         };
+        // Source AdjustYaw samples the two turn keys independently. Mouse
+        // motion remains a raw displacement, never multiplied by tick time.
+        let step = rate.dt() * if held(SPEED) { 0.67 } else { 1. } * self.bindings.cl_yawspeed;
+        yaw -= step * (movement(TURN_RIGHT) / 400.);
+        yaw += step * (movement(TURN_LEFT) / 400.);
+        if yaw.abs() > 180. {
+            yaw = (yaw + 180.).rem_euclid(360.) - 180.;
+        }
         let buttons = self.held | (self.pressed & !(FORWARD | LEFT | BACK | RIGHT));
         let cmd = UserCmd {
             pitch,
@@ -297,29 +309,58 @@ exec config
         let mut c = Controls::default();
         c.key(Key::Code(KeyE), true);
         c.key(Key::Code(KeyS), true);
-        let first = c.sample(false);
+        let first = c.sample(false, carve_sim::TickRate::Hundred);
         assert_eq!(
             (first.forward, first.side, first.buttons),
             (200., -200., FORWARD | LEFT)
         );
-        assert_eq!(c.sample(false).forward, 400.);
+        assert_eq!(c.sample(false, carve_sim::TickRate::Hundred).forward, 400.);
         c.key(Key::Code(KeyE), false);
         c.key(Key::Code(KeyE), true);
-        assert_eq!(c.sample(false).forward, 300.);
+        assert_eq!(c.sample(false, carve_sim::TickRate::Hundred).forward, 300.);
         c.key(Key::Code(KeyF), true);
         c.key(Key::Code(KeyF), false);
-        assert_eq!(c.sample(false).side, -300.);
+        assert_eq!(c.sample(false, carve_sim::TickRate::Hundred).side, -300.);
         c.wheel(1.);
-        assert!(c.sample(false).held(JUMP));
-        assert!(!c.sample(false).held(JUMP));
+        assert!(c.sample(false, carve_sim::TickRate::Hundred).held(JUMP));
+        assert!(!c.sample(false, carve_sim::TickRate::Hundred).held(JUMP));
         c.key(Key::Code(Space), true);
         c.wheel(1.);
-        assert_eq!(c.sample(true).up, 320.);
+        assert_eq!(c.sample(true, carve_sim::TickRate::Hundred).up, 320.);
         c.wheel(-1.);
-        assert!(c.sample(false).held(USE));
+        assert!(c.sample(false, carve_sim::TickRate::Hundred).held(USE));
         c.clear();
-        assert_eq!(c.sample(false), UserCmd::default());
+        assert_eq!(
+            c.sample(false, carve_sim::TickRate::Hundred),
+            UserCmd::default()
+        );
     }
+    #[test]
+    fn turnbinds_are_rate_aware_and_do_not_strafe() -> Result<()> {
+        for rate in carve_sim::TickRate::ALL {
+            let mut bindings = Bindings::default();
+            bindings.import("bind j +left\nbind k +right\ncl_yawspeed 300")?;
+            let mut c = Controls::new(bindings, 0., 0.);
+            let left = Key::Code(KeyJ);
+            c.key(left, true);
+            let first = c.sample(false, rate);
+            assert!(first.held(TURN_LEFT));
+            assert_eq!(first.side, 0.);
+            let step = 300. * rate.dt();
+            assert_eq!(first.yaw, step * 0.5);
+            assert_eq!(c.sample(false, rate).yaw, step * 1.5);
+            c.key(left, false);
+            c.key(Key::Code(KeyK), true);
+            c.key(Key::Code(ShiftLeft), true);
+            let r = c.sample(false, rate);
+            assert!(r.held(TURN_RIGHT));
+            assert!((r.yaw - step * (1.5 - 0.335)).abs() < 1e-5);
+            c.clear();
+            assert_eq!(c.sample(false, rate).yaw, r.yaw);
+        }
+        Ok(())
+    }
+
     #[test]
     fn mouse_is_raw_and_render_look_does_not_consume_a_tick() {
         let mut c = Controls::default();
@@ -328,7 +369,10 @@ exec config
         let [pitch, yaw] = c.look();
         assert!((pitch + 1.1).abs() < 0.00001);
         assert_eq!(c.look(), [pitch, yaw]);
-        assert_eq!(c.sample(false), UserCmd::look(pitch, yaw));
+        assert_eq!(
+            c.sample(false, carve_sim::TickRate::Hundred),
+            UserCmd::look(pitch, yaw)
+        );
         c.motion((f64::NAN, -1e10));
         assert_eq!(c.look(), [-89., yaw]);
         c.aim(0., 172.);

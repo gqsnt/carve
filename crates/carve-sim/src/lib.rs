@@ -1,7 +1,7 @@
 //! Shared, fixed-step movement and map gameplay in Source coordinates.
 pub mod game;
 pub mod manifest;
-pub use manifest::{Hash, RulesManifest, SIM_VERSION};
+pub use manifest::{Hash, RulesManifest, SIM_VERSION, SimVersion};
 mod movement;
 
 pub use carve_bsp::{
@@ -264,10 +264,13 @@ pub mod buttons {
     pub const FORWARD: u32 = 1 << 3;
     pub const BACK: u32 = 1 << 4;
     pub const USE: u32 = 1 << 5;
+    pub const TURN_LEFT: u32 = 1 << 7;
+    pub const TURN_RIGHT: u32 = 1 << 8;
     pub const LEFT: u32 = 1 << 9;
     pub const RIGHT: u32 = 1 << 10;
     pub const SPEED: u32 = 1 << 17;
-    pub const ALL: u32 = JUMP | DUCK | FORWARD | BACK | USE | LEFT | RIGHT | SPEED;
+    pub const ALL: u32 =
+        JUMP | DUCK | FORWARD | BACK | USE | TURN_LEFT | TURN_RIGHT | LEFT | RIGHT | SPEED;
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]

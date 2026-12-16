@@ -2,7 +2,7 @@
 //! also provide evidence cut points. No raw second copy of recent commands.
 use super::*;
 use carve_db::{AccountId, ContentIdentity, Split};
-use carve_sim::{Hash, RulesManifest, SIM_VERSION, Style, buttons, game::CourseRules};
+use carve_sim::{Hash, RulesManifest, SIM_VERSION, SimVersion, Style, buttons, game::CourseRules};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
@@ -201,8 +201,15 @@ impl Stream {
         let course = course.encode();
         let data = &self.bytes[self.segment..];
         let mut out = Vec::with_capacity(course.len() + data.len() + 384 + splits.len() * 20);
-        out.extend_from_slice(b"VFY1");
+        ensure!(
+            m.sim_version == m.physics.sim_version() && run.board.sim_version == m.sim_version,
+            "wrong simulation version"
+        );
+        out.extend_from_slice(b"VFY2");
         out.extend_from_slice(&SIM_VERSION.to_le_bytes());
+        let tag = m.sim_version.name().as_bytes();
+        out.push(tag.len() as u8);
+        out.extend_from_slice(tag);
         out.push(m.mode as u8);
         out.extend_from_slice(&m.physics.bytes());
         out.extend_from_slice(&run.board.content.map_sha256);
@@ -243,6 +250,7 @@ impl Stream {
 
 #[derive(Clone, Debug)]
 pub struct VerificationManifest {
+    pub sim_version: SimVersion,
     pub physics: Physics,
     pub mode: Mode,
     pub entry_stage: u16,
@@ -259,6 +267,7 @@ impl VerificationManifest {
         io: &MapState,
     ) -> Result<Self> {
         Ok(Self {
+            sim_version: cfg.sim_version(),
             physics: cfg,
             mode,
             entry_stage,
@@ -337,16 +346,31 @@ fn replay(map: &Map, paired: Option<&Map>, bytes: &[u8]) -> Result<Verification>
     let raw = carve_db::blob::unpack_inputs(bytes)?;
     let mut reader = Reader(&raw);
     let r = &mut reader;
+    let format = r.bytes(4)?;
     ensure!(
-        r.bytes(4)? == b"VFY1" && r.u16()? == SIM_VERSION,
+        (format == b"VFY1" || format == b"VFY2") && r.u16()? == SIM_VERSION,
         "unsupported verifier version"
     );
+    let version = if format == b"VFY2" {
+        let n = usize::from(r.u8()?);
+        Some(
+            SimVersion::parse(std::str::from_utf8(r.bytes(n)?)?)
+                .context("unknown simulation profile")?,
+        )
+    } else {
+        None
+    };
     let mode = match r.u8()? {
         0 => Mode::Surf,
         1 => Mode::Bhop,
         _ => bail!("bad mode"),
     };
     let physics = Physics::from_bytes(r.bytes(Physics::WIDTH)?).context("bad physics")?;
+    let sim_version = physics.sim_version();
+    ensure!(
+        version.is_none_or(|v| v == sim_version),
+        "simulation version mismatch"
+    );
     let content = ContentIdentity {
         map_sha256: r.array()?,
         supplement_sha256: r.array()?,
@@ -368,6 +392,7 @@ fn replay(map: &Map, paired: Option<&Map>, bytes: &[u8]) -> Result<Verification>
     let stage = r.u16()?;
     let style = *Style::ALL.get(r.u8()? as usize).context("bad style")?;
     let board = Board {
+        sim_version,
         map: MapId(r.u64()? as i64),
         content,
         rules,
@@ -406,6 +431,7 @@ fn replay(map: &Map, paired: Option<&Map>, bytes: &[u8]) -> Result<Verification>
     );
     let finish_sha256 = r.array()?;
     let manifest = VerificationManifest {
+        sim_version,
         physics,
         mode,
         entry_stage,

@@ -142,13 +142,11 @@ fn marker(e: Entity<'_>, models: &[Model], index: &Index<'_>) -> Option<Marker> 
 }
 
 pub(super) fn compile(level: Level) -> Result<Map> {
-    let Level {
-        entities,
-        models,
-        collision,
-    } = level;
+    let level = Arc::new(level);
+    let entities = &level.entities;
+    let models = &level.models;
     let mut index = Index {
-        entities: &entities,
+        entities,
         targets: HashMap::new(),
         filters: HashMap::new(),
     };
@@ -162,7 +160,8 @@ pub(super) fn compile(level: Level) -> Result<Map> {
         },
         spawns: vec![],
         markers: vec![],
-        collision,
+        level: level.clone(),
+        gameplay: 0,
         by_entity: vec![NONE; entities.len()],
         nodes: vec![],
         portals: vec![],
@@ -263,7 +262,7 @@ pub(super) fn compile(level: Level) -> Result<Map> {
         {
             map.spawns.push(pose(e));
         }
-        if let Some(m) = marker(e, &models, &index) {
+        if let Some(m) = marker(e, models, &index) {
             map.markers.push(m);
         }
         let id = map.node_id(e.id);
@@ -294,7 +293,7 @@ pub(super) fn compile(level: Level) -> Result<Map> {
                 map.stats.teleports += 1;
                 let portal = map.portals.len() as Id;
                 let position =
-                    bounds(e, &models).center() + e.vector("teleportoffset").unwrap_or_default();
+                    bounds(e, models).center() + e.vector("teleportoffset").unwrap_or_default();
                 map.portals.push(Portal {
                     restart_source: None,
                     target: Pose {
@@ -334,7 +333,7 @@ pub(super) fn compile(level: Level) -> Result<Map> {
                             && !target.disabled()
                             && target.class() == "info_teleport_destination"
                             && index.lookup(e.string("target")).len() == 1)
-                            .then(|| bounds(e, &models)),
+                            .then(|| bounds(e, models)),
                         landmark,
                         clear_velocity: false,
                         preserve_angles: e.flags() & 0x20 != 0 || on_self,
@@ -410,7 +409,7 @@ pub(super) fn compile(level: Level) -> Result<Map> {
                     && (e.flags() & 1024 != 0
                         || (e.class() == "func_button" && e.flags() & 256 != 0))
                 {
-                    blocks.push((id, bounds(e, &models)));
+                    blocks.push((id, bounds(e, models)));
                 }
                 if e.class() == "func_button" {
                     Kind::Button(repeat)

@@ -252,6 +252,7 @@ mod tests {
     fn item() -> Run {
         Run {
             board: Board {
+                sim_version: carve_sim::SimVersion::BhopV1,
                 map: MapId(1),
                 content: Default::default(),
                 rules: [55; 32],

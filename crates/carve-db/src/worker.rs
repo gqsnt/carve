@@ -15,6 +15,7 @@ const DEPTH: usize = 256;
 pub type Reply = Result<Outcome, Arc<str>>;
 
 pub(super) enum Work {
+    Mount(Revision),
     Account(AccountId, String, String),
     Tier(MapTier),
     Zones(Vec<Zone>),
@@ -252,6 +253,7 @@ pub fn serve(db: Box<dyn Storage>, name: &str, directory: u32) -> Result<Box<dyn
 // The backend owns the connection. Networked implementations are created
 // and dropped inside this thread, including all of their runtime resources.
 pub(crate) trait Backend: Send + 'static {
+    fn mount(&mut self, revision: Revision) -> Result<()>;
     fn moderate(&mut self, d: Decision) -> Result<()>;
     fn project(&mut self, map: MapId) -> Result<Projection>;
     fn account(&mut self, id: AccountId, provider: &str, name: &str) -> Result<()>;
@@ -268,6 +270,9 @@ pub(crate) trait Backend: Send + 'static {
     }
 }
 impl Backend for Box<dyn Storage> {
+    fn mount(&mut self, revision: Revision) -> Result<()> {
+        self.as_mut().mount(revision)
+    }
     fn moderate(&mut self, d: Decision) -> Result<()> {
         self.as_mut().moderate(d)
     }
@@ -389,6 +394,7 @@ pub(crate) fn launch<D: Backend>(
                 }
                 let result = (|| -> Result<()> {
                     match job {
+                        Work::Mount(revision) => db.mount(revision)?,
                         Work::Account(id, provider, name) => {
                             db.account(id, &provider, &name)?;
                             let p = Arc::make_mut(&mut view);

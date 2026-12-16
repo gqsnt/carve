@@ -494,6 +494,11 @@ fn stored_local_and_lossy_udp_inputs_reproduce_subtick_finishes() -> Result<()> 
             assert!(cin::verify(&arena.map, &data[..len]).is_err());
         }
         assert_eq!(db.gc(false)?, (0, 0));
+        assert_eq!(db.gc(true)?, (0, 0));
+        let archived = db.stored_revision(board.content)?;
+        let (level, _) = carve_bsp::collision::cooked::decode(&archived)?;
+        let restored = carve_sim::game::Map::compile(level)?;
+        assert_eq!(cin::verify(&restored, &data)?.run, run);
     }
     Ok(())
 }
@@ -645,6 +650,117 @@ fn network_bans_cover_other_accounts_before_slot_reservation() -> Result<()> {
         assert_eq!(d.server.online(), 1);
         d.server.command(owner, "!unban 2 reviewed")?;
         d.tick(Instant::now());
+    }
+    Ok(())
+}
+
+/// A signed-in, local, synthetic WR on the same flat course at both native
+/// rates. Compare decompressed bytes so a zstd encoder upgrade is harmless.
+#[test]
+fn golden_cin_wr_regression() -> Result<()> {
+    use carve_db::{Sqlite, Storage};
+    use carve_server::{Local, Server};
+    use carve_sim::{Physics, buttons};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
+    std::fs::create_dir_all(&root)?;
+    let arena = common::arena()?;
+    for (cfg, expected_ns, fixture) in [
+        (
+            Physics::BHOP,
+            1_731_471_996,
+            include_str!("golden/css_bhop_v1.cin.hex"),
+        ),
+        (
+            Physics::SURF,
+            1_602_785_997,
+            include_str!("golden/css_surf_v1.cin.hex"),
+        ),
+        (
+            Physics::SDK,
+            1_578_313_560,
+            include_str!("golden/sdk_v1.cin.hex"),
+        ),
+    ] {
+        let hex = fixture.trim();
+        assert!(hex.is_ascii() && hex.len().is_multiple_of(2));
+        let frozen = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
+            .collect::<Result<Vec<_>, _>>()?;
+        let verified = carve_plugins::cin::verify(&arena.map, &frozen)?;
+        assert_eq!(verified.run.elapsed_ns, expected_ns);
+        assert!(verified.checkpoints >= 2);
+        let version = cfg.sim_version();
+        let file = root.join(format!(
+            "golden-{}-{}-{}.db",
+            version.name(),
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let mut db = Sqlite::open(&file)?;
+        common::add_course(&mut db)?;
+        let mut local = Local::new(Server::new(arena.clone(), cfg, Box::new(db))?, "golden")?;
+        for i in 1..=620 {
+            local.step(
+                UserCmd {
+                    forward: if i < 270 { 0. } else { 400. },
+                    buttons: match i {
+                        283 | 346 | 424 => buttons::JUMP,
+                        300..=312 => buttons::DUCK,
+                        _ => 0,
+                    },
+                    yaw: match i {
+                        275..=303 => 3.125,
+                        304..=326 => -4.25,
+                        _ => 0.,
+                    },
+                    pitch: if i % 2 == 0 { 1. } else { -1. },
+                    ..Default::default()
+                },
+                None,
+            )?;
+        }
+        let board = local
+            .server
+            .session(local.id())
+            .context("runner")?
+            .runner
+            .board();
+        assert_eq!(board.sim_version, version);
+        local.server.flush_records()?;
+        drop(local);
+        let mut db = Sqlite::open(&file)?;
+        let best = db.best(board, None)?.context("missing WR")?;
+        let (run, splits, data) = db.stored_inputs(best.id)?;
+        let proof = carve_plugins::cin::verify(&arena.map, &data)?;
+        assert_eq!(proof.run, run);
+        assert_eq!(proof.splits, splits);
+        println!(
+            "{} applied={} ns={} bytes={}",
+            version.name(),
+            proof.applied,
+            run.elapsed_ns,
+            data.len()
+        );
+        assert_eq!(verified.run, run);
+        assert_eq!(
+            carve_db::blob::unpack_inputs(&data)?,
+            carve_db::blob::unpack_inputs(&frozen)?
+        );
+        db.invalidate(best.id, run.player, "golden retention test")?;
+        assert_eq!(db.gc(true)?, (0, 0));
+        let raw = db.stored_revision(board.content)?;
+        let store = db.blobs()?;
+        let key = carve_db::BlobStore::put(store, carve_db::Kind::Simulation, &raw)?;
+        std::fs::remove_file(store.path(key))?;
+        assert!(db.stored_revision(board.content).is_err());
+        db.mount(arena.map.revision(42, 0))?;
+        assert_eq!(db.stored_revision(board.content)?, raw);
+        let level = carve_bsp::collision::cooked::decode(&raw)?.0;
+        let restored = carve_sim::game::Map::compile(level)?;
+        assert_eq!(carve_plugins::cin::verify(&restored, &data)?.run, run);
     }
     Ok(())
 }

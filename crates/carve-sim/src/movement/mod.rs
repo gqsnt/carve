@@ -147,6 +147,36 @@ pub(crate) fn move_in_zone<W: TraceWorld>(
     )
 }
 
+/// Test actual operations, including the input side of flush-to-zero.
+/// Read no control registers and leave the caller's FP state untouched.
+#[cfg(debug_assertions)]
+fn check_environment() {
+    use std::hint::black_box;
+    let min = black_box(f32::MIN_POSITIVE);
+    let half = black_box(f32::from_bits(0x0040_0000));
+    debug_assert_eq!(
+        (min * black_box(0.5)).to_bits(),
+        half.to_bits(),
+        "FP environment flushes subnormal results"
+    );
+    debug_assert_eq!(
+        (half * black_box(2.0)).to_bits(),
+        min.to_bits(),
+        "FP environment discards subnormal inputs"
+    );
+    let midpoint = black_box(f32::EPSILON * 0.5);
+    debug_assert_eq!(
+        (black_box(1.0) + midpoint).to_bits(),
+        1.0f32.to_bits(),
+        "expected round-to-nearest-even"
+    );
+    debug_assert_eq!(
+        (black_box(1.0 + f32::EPSILON) + midpoint).to_bits(),
+        1.0f32.to_bits() + 2,
+        "expected round-to-nearest-even"
+    );
+}
+
 fn integrate<W: TraceWorld>(
     world: &W,
     cfg: &Physics,
@@ -156,6 +186,8 @@ fn integrate<W: TraceWorld>(
     allow_auto: bool,
     response: SlideRule,
 ) -> MoveResult {
+    #[cfg(debug_assertions)]
+    check_environment();
     if !cmd.valid() {
         cmd = p.look();
     }

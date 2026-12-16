@@ -1,6 +1,7 @@
 //! Votes contain catalog indices only. The server owns loading and switching.
 use super::*;
 
+pub(super) const EXTENSION: std::time::Duration = std::time::Duration::from_secs(300);
 pub(super) struct Maps;
 
 fn page<'a>(args: &'a str, default: &'a str) -> (&'a str, usize) {
@@ -85,11 +86,13 @@ struct Ballot {
     id: PlayerId,
     nomination: Option<usize>,
     ready: bool,
+    extend: bool,
 }
 
 #[derive(Default)]
 pub(super) struct Vote {
     voters: ArrayVec<Ballot, 32>,
+    generation: u32,
 }
 
 fn choose(s: &Services<'_>, args: &str) -> Result<usize> {
@@ -143,7 +146,7 @@ impl Vote {
 
 impl Plugin for Vote {
     fn commands(&self) -> &'static [&'static str] {
-        &["rtv", "rockthevote", "nominate", "nom", "nextmap"]
+        &["rtv", "rockthevote", "nominate", "nom", "nextmap", "extend"]
     }
 
     fn on_join(&mut self, _: &mut Services<'_>, r: &mut Runner) {
@@ -153,6 +156,7 @@ impl Plugin for Vote {
                 id: r.id,
                 nomination: None,
                 ready: false,
+                extend: false,
             })
             .is_err()
         {
@@ -165,7 +169,23 @@ impl Plugin for Vote {
     }
 
     fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
+        ensure!(s.shared.featured, "Voting is limited to Featured");
+        if self.generation != s.shared.ballot_generation {
+            self.generation = s.shared.ballot_generation;
+            for v in &mut self.voters {
+                v.nomination = None;
+                v.ready = false;
+                v.extend = false;
+            }
+        }
         ensure!(s.shared.change.is_none(), "Map change already pending");
+        if matches!(cmd.name, "extend" | "rtv" | "rockthevote") {
+            ensure!(
+                s.shared.extension_ticks == 0,
+                "Featured extended, voting reopens in {}s",
+                (s.shared.extension_ticks as f32 * s.physics().rate.dt()).ceil()
+            );
+        }
         let winner = self.winner(s).context("No other maps in rotation")?;
         let voter = self
             .voters
@@ -185,7 +205,26 @@ impl Plugin for Vote {
                 voter.nomination = Some(i);
                 write!(note, "{} nominated {map}", r.name)?;
             }
+            "extend" => {
+                ensure!(cmd.args.is_empty(), "Use !extend");
+                voter.ready = false;
+                voter.extend = true;
+                let votes = self.voters.iter().filter(|v| v.extend).count();
+                let needed = (self.voters.len() * 3).div_ceil(5);
+                if votes >= needed {
+                    s.shared.extension_ticks = s.physics().rate.ticks(EXTENSION.as_secs_f32());
+                    s.shared.extension_pending = true;
+                    for v in &mut self.voters {
+                        v.extend = false;
+                        v.ready = false;
+                    }
+                    write!(note, "Featured extended by 5 min  •  {votes}/{needed}")?;
+                } else {
+                    write!(note, "{} voted to extend  •  {votes}/{needed}", r.name)?;
+                }
+            }
             "rtv" | "rockthevote" => {
+                voter.extend = false;
                 voter.ready = true;
                 let votes = self.voters.iter().filter(|v| v.ready).count();
                 let needed = (self.voters.len() * 3).div_ceil(5);

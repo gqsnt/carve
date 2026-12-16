@@ -29,7 +29,14 @@ pub fn arena() -> Result<Arc<Arena>> {
         map: Map::compile(Level {
             collision: b.finish(),
             entities: Entities::parse(source.to_vec())?,
-            models: vec![],
+            models: vec![carve_bsp::Model {
+                bounds: Bounds::new(Vec3::splat(-30000.), Vec3::splat(30000.)),
+                entity: Some(0),
+                origin: Vec3::ZERO,
+                rotation: carve_bsp::Mat3::IDENTITY,
+                head: 0,
+                faces: 0..0,
+            }],
         })?,
         reads: Default::default(),
         extra_hulls: 0,

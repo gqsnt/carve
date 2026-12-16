@@ -75,7 +75,11 @@ impl Plugin for Navigation {
                 };
                 let previous = r.board;
                 if matches!(cmd.name, "r" | "restart") {
+                    let drill = r.repeat;
                     r.restart(s, track)?;
+                    if let Some(repeat) = drill.filter(|_| r.board.stage > 0) {
+                        r.repeat = Some(practice::Repeat::fresh(repeat.drill));
+                    }
                 } else {
                     r.start(s, track, 0, 0)?;
                 }

@@ -72,12 +72,32 @@ impl Store {
             {
                 tx.batch_execute(include_str!("schema.sql"))?;
             }
-            ensure!(
-                tx.query_one("SELECT schema_version FROM meta", &[])?
-                    .try_get::<_, i32>(0)?
-                    == 5,
-                "unsupported PostgreSQL schema"
-            );
+            let version = tx
+                .query_one("SELECT schema_version FROM meta", &[])?
+                .try_get::<_, i32>(0)?;
+            ensure!(matches!(version, 5 | 6), "unsupported PostgreSQL schema");
+            if version == 5 {
+                tx.batch_execute(include_str!("v6.sql"))?;
+                // Exclusive DDL lock and transactional trigger restoration.
+                tx.batch_execute("ALTER TABLE runs DISABLE TRIGGER invalidation_only")?;
+                let mut migrated = std::collections::HashSet::new();
+                for row in tx.query(
+                    "SELECT rules_sha256,cin_sha256 FROM runs WHERE cin_sha256 IS NOT NULL",
+                    &[],
+                )? {
+                    let rules = hash(row.try_get(0)?)?;
+                    if !migrated.contains(&rules)
+                        && let Some(v) = blobs.legacy_version(hash(row.try_get(1)?)?, rules)
+                    {
+                        tx.execute(
+                            "UPDATE runs SET sim_version=$1 WHERE rules_sha256=$2",
+                            &[&v.name(), &rules.as_slice()],
+                        )?;
+                        migrated.insert(rules);
+                    }
+                }
+                tx.batch_execute("ALTER TABLE runs ENABLE TRIGGER invalidation_only")?;
+            }
             tx.commit()?;
         }
         let mut tx = transaction(&mut sql)?;
@@ -150,6 +170,16 @@ fn write_zones(tx: &mut Transaction<'_>, map: MapId, zones: &[Zone]) -> Result<(
 }
 mod admin_sql;
 impl Backend for Store {
+    fn mount(&mut self, revision: Revision) -> Result<()> {
+        let c = revision.content();
+        self.blobs.revision = Some(revision);
+        let mut tx = transaction(&mut self.sql)?;
+        if tx.query_opt("SELECT 1 FROM runs WHERE map_sha256=$1 AND supplement_sha256=$2 AND cin_sha256 IS NOT NULL LIMIT 1",&[&c.map_sha256.as_slice(),&c.supplement_sha256.as_slice()])?.is_some() {
+            records::pin_revision(&mut tx,&self.blobs,c)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
     fn moderate(&mut self, d: Decision) -> Result<()> {
         admin_sql::apply(self, d)
     }
@@ -265,7 +295,7 @@ impl Backend for Store {
         );
         if tx.execute("DELETE FROM personal_bests WHERE id=$1", &[&id.0])? == 1 {
             tx.execute("INSERT INTO personal_bests(id)
-                SELECT r.id FROM runs r JOIN runs bad USING(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player)
+                SELECT r.id FROM runs r JOIN runs bad USING(map,map_sha256,supplement_sha256,rules_sha256,sim_version,track,stage,style,player)
                 WHERE bad.id=$1 AND r.status='active' ORDER BY r.elapsed_ns,r.id LIMIT 1",&[&id.0])?;
         }
         tx.execute(

@@ -61,6 +61,34 @@ impl Camera {
 mod tests {
     use super::*;
     #[test]
+    fn source_vertical_fov_is_independent_of_aspect() {
+        for fov in [60., 90., 110.] {
+            let half_y = 0.75 * (f64::from(fov).to_radians() / 2.).tan();
+            for aspect in [1., 4. / 3., 16. / 10., 16. / 9., 21. / 9., 32. / 9.] {
+                let c = Camera {
+                    eye: Vec3::ZERO,
+                    pitch: 0.,
+                    yaw: 0.,
+                    fov,
+                    aspect,
+                };
+                let m = c.matrix();
+                let edge = m.project_point3(Vec3::new(1., -aspect * half_y as f32, half_y as f32));
+                assert!(edge.abs_diff_eq(Vec3::ONE, 0.000001));
+                if fov == 90. {
+                    assert!((2. * c.slope().atan().to_degrees() - 73.739_79).abs() < 0.00001);
+                    if aspect == 16. / 9. {
+                        assert!(
+                            (2. * (c.slope() * aspect).atan().to_degrees() - 106.260_21).abs()
+                                < 0.00001
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn projection_has_correct_axes_and_infinite_depth() {
         let c = Camera {
             eye: Vec3::new(-144., 32., -19.),

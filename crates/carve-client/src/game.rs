@@ -377,7 +377,7 @@ impl Game {
     pub fn tick(&mut self) -> Result<()> {
         let cmd = self
             .controls
-            .sample(self.view.player.mode == MoveMode::Noclip);
+            .sample(self.view.player.mode == MoveMode::Noclip, self.physics.rate);
         self.step(cmd)
     }
     pub fn step(&mut self, cmd: UserCmd) -> Result<()> {
