@@ -1,3 +1,35 @@
+# W15-05 · Local capture and replay verification · 16 December 2026
+
+Tested `c7e0eb68a71c6cd8e78a7d207ac839c5c8c5ee86` on Ubuntu 26.04.1 x86-64, Core i5-13600K, 30 GiB RAM and RTX 2060 SUPER, with Rust 1.100.1, `--locked --release` and local `mold`. These synthetic tests measure local scheduling and memory. VPS capacity remains unmeasured. Deltas against the sealed release are `INVALID` because it lacked these sensors.
+
+**T0 capture passed.** Both 128 Hz cases decoded 3,840 visible commands with exact hashes and zero allocations in `Stream::push`. One restarted every tick for 12,000 ticks. The other forced proof eviction over 500,005 ticks and retained a 37-command anchor prefix. Live and ghost spectators accumulated zero capture bytes over 24,000 ticks. The reopened takeoff proof verified at 2,121,687,949 ns.
+
+**T1 seeking passed.** Four alternating AB/BA pairs per rate delivered 6,600,000 accepted seeks. Each arm shared one replay preparation. The equally due 32-runner sibling world ran second and missed zero deadlines. The table shows its worst per-arm p99.9 from scheduled release to completion in ms on `bhop_alpha` and `bhop_beta`. Headroom uses the 500-viewer median after reserving twice the measured noise. A 2 ms delay in the first world registered in the sibling.
+
+| Hz | 50 viewers | 500 viewers | Limit | Headroom |
+|---|---:|---:|---:|---:|
+| 66.666 | 0.5530 | 3.0638 | 7.5 | 4.3659 |
+| 100 | 0.5140 | 3.1388 | 5 | 1.7646 |
+| 128 | 0.5771 | 3.0638 | 3.90625 | 0.7865 |
+
+**T2 memory** used 32 runners at 128 Hz on the synthetic `test` arena. SQLite ran eight simulated hours after a 30-minute warmup. PostgreSQL 18.7 ran eight paced minutes after a three-minute warmup, with 3,840 measured rejoins and 3,513 additional flags. The trace retains all warmup samples. The slope columns give server-wide bytes/h followed by twice the measured noise. VRAM stayed at zero. File descriptors, threads and database connections had zero net growth.
+
+| Cell | PSS range (bytes) | PSS slope / 2× noise | Live allocator slope / 2× noise | Final FDs / threads / connections | Gate |
+|---|---:|---:|---:|---:|---|
+| SQLite | 20,092,928 throughout | +0.0 / 1,024.0 | +321.3 / 371.0 | 3 / 2 / 0 | PASS |
+| PostgreSQL | 26,095,616–26,116,096 | +116,555.3 / 73,499.4 | -18,262.4 / 80,763.0 | 11 / 3 / 2 | FAIL |
+
+A separate mapping-level profiling run on the same revision saw one anonymous region grow 32 KiB after warmup. Its overall PSS slope was +222,268 B/h against a 61,440 B/h noise bound, then PSS leveled off. That diagnostic run is separate from the qualification receipt.
+
+**The paced test failed the PSS slope gate.** The server gained 19 KiB from the first measured sample to the last. Its fitted slope stayed below 1 MiB/h but exceeded twice the measured noise. PostgreSQL processes peaked separately at 46,442,496 bytes of combined PSS.
+
+Run from a clean checkout after sealing the baseline. The ignored `artifacts/wave1_5/receipts.jsonl` indexes all four raw traces by SHA-256.
+
+```sh
+tools/bench/pg-cluster.sh python3 tools/qualify/run.py capture seek plateau
+tools/bench/pg-cluster.sh python3 tools/qualify/run.py churn
+```
+
 # Carve v0.4 · Wave 1 measurements · 16 December 2026
 
 **WAVE1_COMPLETE_WITH_STRETCH_MISSES** · `codex/carve-wave1` · [Playtest and gate index](STATUS.md) · [Thresholds](TARGETS.md) · [Design](DESIGN.md)
