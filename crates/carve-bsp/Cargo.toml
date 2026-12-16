@@ -12,5 +12,5 @@ workspace = true
 anyhow.workspace = true
 arrayvec.workspace = true
 crc32fast.workspace = true
-glam.workspace = true
+glam = { workspace = true, features = ["f64"] }
 lzma-rust2.workspace = true

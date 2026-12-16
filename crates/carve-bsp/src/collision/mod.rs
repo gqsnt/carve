@@ -3,6 +3,8 @@
 mod build;
 mod model;
 pub use model::{BrushModel, Intervals};
+mod rotor;
+pub use rotor::Rotor;
 mod props;
 pub use props::{Hull, read_hulls, write_hulls};
 mod sweep;

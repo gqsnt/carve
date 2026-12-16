@@ -14,6 +14,7 @@ pub struct BrushModel {
 struct Brush {
     bounds: Bounds,
     planes: Box<[Plane]>,
+    contents: u32,
 }
 
 impl Collision {
@@ -29,6 +30,7 @@ impl Collision {
                 parts.push(Brush {
                     bounds: item.bounds,
                     planes: self.planes(item).into(),
+                    contents: item.contents,
                 });
             }
         });
@@ -42,6 +44,10 @@ impl Collision {
 pub type Intervals = ArrayVec<(f32, f32), 32>;
 
 impl BrushModel {
+    pub(super) fn solids(&self) -> impl Iterator<Item = (u32, &[Plane])> {
+        self.parts.iter().map(|b| (b.contents, b.planes.as_ref()))
+    }
+
     pub fn parts(&self) -> impl ExactSizeIterator<Item = (Bounds, &[Plane])> {
         self.parts.iter().map(|b| (b.bounds, b.planes.as_ref()))
     }

@@ -40,6 +40,16 @@ pub(super) fn clip_brush<const PROP: bool>(
     epsilon: f32,
     rule: ContactRule,
 ) -> Option<Hit> {
+    clip_planes::<PROP>(ray, planes.iter().copied(), epsilon, rule)
+}
+
+#[inline]
+pub(super) fn clip_planes<const PROP: bool>(
+    ray: &Ray,
+    planes: impl Iterator<Item = Plane>,
+    epsilon: f32,
+    rule: ContactRule,
+) -> Option<Hit> {
     // A prop is a convex mesh leaf, not a BSP brush. Compute the
     // intersection on the actual shape before backing off from the contact
     // plane. Padding each interval first creates spurious corner contacts.
