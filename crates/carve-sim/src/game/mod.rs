@@ -166,6 +166,7 @@ pub struct MapStats {
     pub speed_modifiers: usize,
     pub movement_zones: usize,
     pub fragile_panes: usize,
+    pub contact_panels: usize,
     pub linear_movers: usize,
     pub conveyors: usize,
     pub filters: usize,
@@ -178,6 +179,7 @@ enum Event {
     End,
     Trigger,
     Press,
+    Pressure,
     Opened,
     Closed,
 }
@@ -191,6 +193,7 @@ enum Op {
     Move(Vec3),
     Switch(Id, Option<bool>),
     Door(Id, bool),
+    Break(Id),
     Relay(Id),
 }
 
@@ -229,11 +232,24 @@ struct Portal {
 enum Kind {
     Multi(f32),
     AutoHop(f32),
-    StartLimit { wait: f32, limit: f32 },
-    Pane,
-    Movement { duck: bool, manual: bool },
+    StartLimit {
+        wait: f32,
+        limit: f32,
+    },
+    Breakable {
+        touch: f32,
+        pressure: bool,
+        manual: bool,
+    },
+    Movement {
+        duck: bool,
+        manual: bool,
+    },
     Teleport(Id),
-    Push { velocity: Vec3, once: bool },
+    Push {
+        velocity: Vec3,
+        once: bool,
+    },
     Gravity(f32),
     Hurt(f32),
     Button(f32),

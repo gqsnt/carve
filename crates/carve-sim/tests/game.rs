@@ -927,3 +927,137 @@ fn conveyors_accept_an_active_push_and_respect_visual_and_default_speeds() -> Re
     }
     Ok(())
 }
+
+#[test]
+fn pressure_delay_survives_rewind_and_releases_only_one_runner() -> Result<()> {
+    let map = test_map(
+        r#"
+        { "classname" "worldspawn" }
+        { "classname" "func_breakable" "material" "1" "health" "1" "spawnflags" "4"
+          "pressuredelay" "0.10" "OnBreak" "!activator,AddOutput,gravity 0.25,0,-1" }
+    "#,
+        &[(1, SOLID, slab(-16., 0.))],
+    )?;
+    assert_eq!(map.stats.contact_panels, 1);
+    for rate in TickRate::ALL {
+        let cfg = Physics {
+            rate,
+            ..Physics::BHOP
+        };
+        let mut p = Player {
+            ground: Some(1),
+            ..runner()
+        };
+        let mut io = MapState::default();
+        for _ in 0..rate.ticks(0.10) {
+            let step = map.step(&cfg, &mut p, &mut io, UserCmd::default());
+            assert_eq!(step.fired, 0);
+            assert_eq!(p.ground, Some(1));
+        }
+        let mut data = vec![];
+        io.write_checkpoint(&mut data)?;
+        let mut corrected = map
+            .read_checkpoint(&mut data.as_slice())
+            .ok_or_else(|| anyhow::anyhow!("pressure checkpoint"))?;
+        let mut other = p;
+        let info = allocation_counter::measure(|| {
+            for i in 0..48 {
+                let cmd = UserCmd::default();
+                let a = map.step(&cfg, &mut p, &mut io, cmd);
+                let b = map.step(&cfg, &mut other, &mut corrected, cmd);
+                assert_eq!(a, b);
+                assert_eq!(a.fired, if i == 0 { 2 } else { 0 });
+                assert_eq!(io, corrected);
+                assert_eq!(p, other);
+                assert_eq!(p.gravity, 0.25);
+                assert_eq!(p.ground, None);
+            }
+        });
+        assert_eq!(info.count_total, 0);
+        assert!(p.position.z < -1.);
+        assert_eq!(map.brush_changes(&io).next(), Some((1, false)));
+        let separate = MapState::default();
+        assert_eq!(map.brush_changes(&separate).next(), None);
+        assert!(
+            map.world(&separate)
+                .trace(Vec3::Z, -Vec3::Z, cfg.body.hull(false), PLAYER_SOLID)
+                .hit()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn break_touch_uses_only_the_chosen_slide_and_preclip_speed() -> Result<()> {
+    for (flags, health, height, speed, opens) in [
+        (2, 1, 80., 260., true),
+        (2, 2, 80., 260., true),
+        (2, 1, 80., 70., false),
+        (2, 3, 80., 260., false),
+        (3, 1, 80., 260., false),
+        (4, 1, 80., 260., false),
+        // A step landing on the breakable itself counts as a touch.
+        (2, 1, 12., 260., true),
+    ] {
+        let map = test_map(
+            &format!(
+                r#"
+            {{ "classname" "worldspawn" }}
+            {{ "classname" "func_breakable" "material" "1" "health" "{health}" "spawnflags" "{flags}" }}
+        "#
+            ),
+            &[
+                (0, SOLID, slab(-16., 0.)),
+                (
+                    1,
+                    SOLID,
+                    Bounds::new(Vec3::new(17., -90., 0.), Vec3::new(21., 90., height)),
+                ),
+            ],
+        )?;
+        let mut io = MapState::default();
+        let mut p = Player {
+            velocity: Vec3::X * speed,
+            ..runner()
+        };
+        for _ in 0..3 {
+            map.step(&Physics::BHOP, &mut p, &mut io, UserCmd::default());
+        }
+        assert_eq!(
+            map.brush_changes(&io).next().is_some(),
+            opens,
+            "{flags} {health} {height} {speed}"
+        );
+    }
+    // Low path hits the panel, high path lands on a taller solid behind
+    // it. Neither the final hull nor the successful path touches the panel.
+    let m = test_map(
+        r#"
+        { "classname" "worldspawn" }
+        { "classname" "func_breakable" "material" "1" "health" "1" "spawnflags" "2" }
+        "#,
+        &[
+            (0, SOLID, slab(-16., 0.)),
+            (
+                1,
+                SOLID,
+                Bounds::new(Vec3::new(17., -90., 0.), Vec3::new(18., 90., 12.)),
+            ),
+            (
+                0,
+                SOLID,
+                Bounds::new(Vec3::new(18., -90., 0.), Vec3::new(64., 90., 14.)),
+            ),
+        ],
+    )?;
+    let mut p = Player {
+        velocity: Vec3::X * 260.,
+        ..runner()
+    };
+    let mut io = MapState::default();
+    let step = m.step(&Physics::BHOP, &mut p, &mut io, UserCmd::default());
+    assert!(p.position.z >= 14. && p.position.x >= 2.);
+    assert_eq!(step.movement.impact.entity, 0);
+    assert_eq!(m.brush_changes(&io).next(), None);
+    Ok(())
+}

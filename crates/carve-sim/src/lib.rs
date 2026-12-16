@@ -4,7 +4,7 @@ mod movement;
 
 pub use carve_bsp::{Bounds, Vec3, collision::PLAYER_SOLID};
 pub use movement::{
-    MoveResult, SlideRule, TraceWorld, clip_velocity, move_player, move_with_slide_rule,
+    Impact, MoveResult, SlideRule, TraceWorld, clip_velocity, move_player, move_with_slide_rule,
 };
 use std::time::Duration;
 

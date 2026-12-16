@@ -271,6 +271,9 @@ impl Courses {
             if map.stats.conveyors != 0 {
                 fingerprint ^= u64::from_le_bytes(*b"conveyor");
             }
+            if map.stats.contact_panels != 0 {
+                fingerprint ^= u64::from_le_bytes(*b"breakpan");
+            }
             tracks.push(Course {
                 track,
                 name: None,

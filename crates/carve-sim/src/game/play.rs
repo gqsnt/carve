@@ -398,6 +398,7 @@ impl<'a> Tick<'a> {
                     self.p.ground = None;
                     self.out.teleported = true;
                 }
+                Op::Break(id) => self.break_panel(id),
                 Op::Door(id, open) => {
                     if let Kind::Linear(index) = self.map.nodes[id as usize].kind {
                         self.map.request_motion(self.io, index, open);
@@ -496,9 +497,54 @@ impl<'a> Tick<'a> {
         }
     }
 
+    fn break_panel(&mut self, id: Id) {
+        if matches!(self.map.nodes[id as usize].kind, Kind::Breakable { .. })
+            && self.map.enabled(id, &self.io.switches)
+        {
+            self.switch(id, false);
+            if self.p.ground.is_some_and(|e| self.map.node_id(e) == id) {
+                self.p.ground = None;
+            }
+            self.fire(id, Event::Press);
+        }
+    }
+
+    fn panels(&mut self, support: Id) {
+        let movement = self.out.movement;
+        let hit = self.map.node_id(movement.impact.entity);
+        if let Some(Node {
+            kind: Kind::Breakable { touch, .. },
+            ..
+        }) = self.map.nodes.get(hit as usize)
+            && *touch > 0.
+            && movement.impact.speed_sq >= touch * touch
+        {
+            self.break_panel(hit);
+        }
+        if let Some(Node {
+            kind: Kind::Breakable {
+                touch, pressure, ..
+            },
+            ..
+        }) = self.map.nodes.get(support as usize)
+            && self.map.enabled(support, &self.io.switches)
+        {
+            // The final two-unit support probe can land before a slide.
+            let speed_sq = self.p.velocity.length_squared() + movement.probe_velocity_z.powi(2);
+            if *touch > 0. && speed_sq >= touch * touch {
+                self.break_panel(support);
+            } else if *pressure {
+                self.fire(support, Event::Pressure);
+            }
+        }
+    }
+
     fn solid_contact(&mut self, use_pressed: bool) {
         let now = self.io.clock;
         let support = self.p.ground.map(|e| self.map.node_id(e)).unwrap_or(NONE);
+        if self.map.stats.contact_panels != 0 {
+            self.panels(support);
+        }
         let kind = self.map.nodes.get(support as usize).map(|node| node.kind);
         if let Some(Kind::Block(pit)) = kind {
             // Classic multi-player blocks stay still. The last contacted
@@ -547,12 +593,11 @@ impl<'a> Tick<'a> {
             NONE
         };
         if let Some(Node {
-            kind: Kind::Pane, ..
+            kind: Kind::Breakable { manual: true, .. },
+            ..
         }) = self.map.nodes.get(pressed as usize)
-            && self.map.enabled(pressed, &self.io.switches)
         {
-            self.switch(pressed, false);
-            self.fire(pressed, Event::Press);
+            self.break_panel(pressed);
         }
         for id in [support, pressed] {
             if let Some(Node {

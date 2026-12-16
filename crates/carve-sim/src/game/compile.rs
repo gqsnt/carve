@@ -402,11 +402,22 @@ pub(super) fn compile(level: Level) -> Result<Map> {
             }
             // Time trials have no combat actions. Make one-health,
             // non-trigger-only glass directly openable with +use.
-            "func_breakable"
-                if e.int("material", 0) == 0 && e.int("health", 0) == 1 && e.flags() & 1 == 0 =>
-            {
-                map.stats.fragile_panes += 1;
-                Kind::Pane
+            "func_breakable" if e.int("material", 0) != 7 => {
+                let health = e.int("health", 0);
+                let manual = e.flags() & 1 == 0 && health == 1 && e.int("material", 0) == 0;
+                let pressure = e.flags() & 5 == 4;
+                let touch = if e.flags() & 3 == 2 && health > 0 {
+                    health as f32 * 100.
+                } else {
+                    0.
+                };
+                map.stats.fragile_panes += usize::from(manual);
+                map.stats.contact_panels += usize::from(touch > 0. || pressure);
+                Kind::Breakable {
+                    touch,
+                    pressure,
+                    manual,
+                }
             }
             "logic_relay" => Kind::Relay,
             c if c.starts_with("func_") => Kind::Solid,
@@ -418,6 +429,17 @@ pub(super) fn compile(level: Level) -> Result<Map> {
         };
         node.first = map.outputs.len() as u32;
         compile_outputs(&mut map, &index, &mut names, id, e)?;
+        if let Kind::Breakable { pressure: true, .. } = node.kind {
+            // Schedule once on first support. Reuse the normal ordered
+            // queue so pending panels survive a prediction rewind.
+            ensure!(map.outputs.len() < 131072, "excessive I/O expansion");
+            map.outputs.push(Output {
+                event: Event::Pressure,
+                delay: e.number("pressuredelay", 0.).clamp(0., 86400.),
+                op: Op::Break(id),
+                limit: 1,
+            });
+        }
         node.end = map.outputs.len() as u32;
         map.nodes[id as usize] = node;
     }
@@ -586,6 +608,7 @@ fn compile_outputs(
             let mut add = |other: Id| {
                 if other != NONE {
                     map.outputs.push(output(match action {
+                        Some(_) if input == "break" => Op::Break(other),
                         Some(_) if input == "close" || input == "open" => {
                             Op::Door(other, input == "open")
                         }

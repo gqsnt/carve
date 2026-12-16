@@ -23,7 +23,16 @@ impl TraceWorld for Collision {
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq)]
+pub struct Impact {
+    /// Brush entity of the first non-world contact on the selected slide.
+    /// Zero if no submodel was hit.
+    pub entity: u32,
+    pub speed_sq: f32,
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
 pub struct MoveResult {
+    pub impact: Impact,
     pub jumped: bool,
     pub landed: bool,
     /// Descent on an airborne approach that reached the two-unit ground

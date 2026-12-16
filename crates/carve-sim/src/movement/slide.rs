@@ -10,12 +10,14 @@ impl<W: TraceWorld> Movement<'_, W> {
     pub(super) fn step_move(&mut self, target: Vec3, first: Trace) {
         let from = self.p.position;
         let velocity = self.p.velocity;
+        let initial_impact = self.out.impact;
         self.slide(Some((target, first)));
         if !self.allow_auto {
             return;
         }
         let low = self.p.position;
         let low_vel = self.p.velocity;
+        let low_impact = std::mem::replace(&mut self.out.impact, initial_impact);
         self.p.position = from;
         self.p.velocity = velocity;
         let lift = Vec3::Z * (self.cfg.step_size + EPSILON);
@@ -32,6 +34,7 @@ impl<W: TraceWorld> Movement<'_, W> {
         if down.normal.z < 0.7 || distance(low) > distance(self.p.position) {
             self.p.position = low;
             self.p.velocity = low_vel;
+            self.out.impact = low_impact;
         } else {
             self.p.velocity.z = low_vel.z;
         }
@@ -134,6 +137,12 @@ impl<W: TraceWorld> Movement<'_, W> {
             }
             if hit.fraction == 1. {
                 break;
+            }
+            if hit.entity != 0 && self.out.impact.entity == 0 {
+                self.out.impact = Impact {
+                    entity: hit.entity,
+                    speed_sq: self.p.velocity.length_squared(),
+                };
             }
             self.out.blocked = true;
             remaining -= remaining * hit.fraction;

@@ -6,7 +6,7 @@ use carve_db::Sqlite;
 use carve_plugins::{Host, Phase, Runner};
 use carve_sim::{
     Physics, TickRate, UserCmd, Vec3, buttons,
-    game::{Map, Pose},
+    game::{Map, MapState, Pose},
 };
 
 fn drive(h: &mut Host, map: &Map, r: &mut Runner, yaw: f32, n: u32) -> Result<u32> {
@@ -32,6 +32,7 @@ fn drive(h: &mut Host, map: &Map, r: &mut Runner, yaw: f32, n: u32) -> Result<u3
 
 fn main() -> Result<()> {
     let dir = std::path::PathBuf::from(std::env::args_os().nth(1).context("portals MAPS")?);
+    nextgen(&dir)?;
     let name = "bhop_bihopfun2";
     let (map, id) = support::level(&dir.join(format!("{name}.bsp")), name)?;
     for rate in TickRate::ALL {
@@ -93,6 +94,114 @@ fn main() -> Result<()> {
             rate.label(),
             r.phase(),
             splits.len()
+        );
+    }
+    Ok(())
+}
+
+fn nextgen(dir: &std::path::Path) -> Result<()> {
+    let name = "bhop_nextgen";
+    let (map, _) = support::level(&dir.join(format!("{name}.bsp")), name)?;
+    ensure!(map.stats.contact_panels == 3);
+    for rate in TickRate::ALL {
+        let cfg = Physics {
+            rate,
+            ..Physics::BHOP
+        };
+        let mut io = MapState::default();
+        let mut p = Pose {
+            position: Vec3::new(-5347., -3830., 369.),
+            ..Pose::default()
+        }
+        .spawn();
+        let run = UserCmd {
+            forward: 400.,
+            buttons: buttons::FORWARD,
+            ..Default::default()
+        };
+        let mut side = 0;
+        for i in 1..=rate.ticks(2.) {
+            let step = map.step(&cfg, &mut p, &mut io, run);
+            ensure!(
+                !step.teleported && !step.overflow && !step.died,
+                "side approach failed at {i}"
+            );
+            if map.brush_changes(&io).any(|x| x == (14, false)) {
+                side = i;
+                break;
+            }
+        }
+        ensure!(side != 0, "side panel at {:?}", p.position);
+        // A runner who walks across the timed block is reset. The broken
+        // panel must stay gone for this runner on their second approach.
+        let mut reset = 0;
+        for i in 1..=rate.ticks(0.3) {
+            let step = map.step(&cfg, &mut p, &mut io, run);
+            ensure!(!step.overflow && !step.died);
+            if step.teleported {
+                reset = i;
+                break;
+            }
+        }
+        ensure!(
+            reset > 0 && p.position.distance(Vec3::new(-5346.78, -3929.85, 369.)) < 0.1,
+            "timed block reset {reset} {:?}",
+            p.position
+        );
+        let mut jumped = false;
+        for _ in 0..rate.ticks(2.) {
+            let mut input = run;
+            if p.position.x >= -5228. {
+                input.buttons |= buttons::JUMP;
+            }
+            let step = map.step(&cfg, &mut p, &mut io, input);
+            ensure!(
+                !step.teleported && !step.overflow && !step.died,
+                "second approach {step:?}"
+            );
+            jumped |= step.movement.jumped;
+            if p.position.x > -5130. {
+                break;
+            }
+        }
+        ensure!(
+            jumped && p.position.x > -5130.,
+            "could not pass first panel, {:?}",
+            p.position
+        );
+        // Place at the smoke column just above the two-panel drop shaft.
+        // Fall through both panels into the actual level-three portal.
+        p = Pose {
+            position: Vec3::new(-1390., -3935., 3264.),
+            ..Pose::default()
+        }
+        .spawn();
+        let mut fall = 0;
+        for i in 1..=rate.ticks(2.) {
+            let step = map.step(&cfg, &mut p, &mut io, UserCmd::default());
+            ensure!(!step.died && !step.overflow);
+            if step.teleported {
+                fall = i;
+                break;
+            }
+        }
+        let changes = map.brush_changes(&io).collect::<Vec<_>>();
+        ensure!(
+            changes == [(14, false), (280, false), (279, false)]
+                && fall > 0
+                && p.position == Vec3::new(4683., -7309., 2760.),
+            "shaft {fall} position {:?} changes {changes:?}",
+            p.position
+        );
+        let mut data = vec![];
+        io.write_checkpoint(&mut data)?;
+        ensure!(map.read_checkpoint(&mut data.as_slice()) == Some(io));
+        ensure!(map.brush_changes(&MapState::default()).next().is_none());
+        println!(
+            "{name} {} Hz side={side} reset=+{reset} shaft={fall} panels={} arrival={:?}",
+            rate.label(),
+            changes.len(),
+            p.position
         );
     }
     Ok(())
