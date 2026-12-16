@@ -6,7 +6,7 @@ mod pose;
 use super::{DEPTH, Gpu, World};
 use crate::{game::Game, scene::Camera};
 use bytemuck::{Pod, Zeroable, cast_slice};
-use carve_net::{AvatarStyle, PLAYERS};
+use carve_net::{AvatarStyle, VISIBLE_PEERS};
 use carve_sim::Vec3;
 use pose::Gait;
 use wgpu::{
@@ -14,7 +14,7 @@ use wgpu::{
     *,
 };
 
-const RUNNERS: usize = PLAYERS + 2;
+const RUNNERS: usize = VISIBLE_PEERS + 2;
 const RING: u16 = 8;
 
 #[repr(C)]

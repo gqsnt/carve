@@ -2,18 +2,21 @@ use super::*;
 use carve_sim::buttons;
 
 pub const MAX_PACKET: usize = 1200;
-const MAGIC: [u8; 4] = *b"CRV\x0e";
+// Version 0 identifies the permanent discovery / negotiation envelope.
+// It is parsed before any version-specific game messages.
+const CONTROL: [u8; 4] = *b"CRV\0";
+pub(super) const MAGIC: [u8; 4] = [b'C', b'R', b'V', VERSION];
 // A response to an unconnected endpoint never exceeds the request.
 const REQUEST: usize = 352 - 17;
 const HELLO: usize = 432;
-pub const VERSION: u8 = 14;
-pub const CAPS: u32 = 0x3f; // MAC, full course, reliable state, widget/menu, manifest, world epochs
+pub const VERSION: u8 = 15;
+pub const CAPS: u32 = 0xff; // CRV15 includes authenticated encryption, ordered events and page cursors
 
 pub type Packet = ArrayVec<u8, MAX_PACKET>;
-pub(super) const PAYLOAD: usize = MAX_PACKET - 4 - 1 - 8 - 4 - auth::OVERHEAD;
+pub(super) const PAYLOAD: usize = MAX_PACKET - 13 - auth::OVERHEAD;
 
 /// The token is only a routing hint. A session must verify the direction,
-/// sequence number and MAC before allowing any mutation.
+/// sequence number and AEAD tag before allowing any mutation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PacketKind {
@@ -37,9 +40,25 @@ pub enum PacketKind {
     Ack,
     Recover,
     Catalog,
+    Events,
+    EventsAck,
+    Enter,
+    Stay,
 }
 impl PacketKind {
-    fn parse(n: u8) -> Option<Self> {
+    fn clear(self) -> bool {
+        matches!(
+            self,
+            Self::Hello
+                | Self::Query
+                | Self::Info
+                | Self::Reject
+                | Self::Cookie
+                | Self::Prove
+                | Self::Offer
+        )
+    }
+    pub(super) fn parse(n: u8) -> Option<Self> {
         use PacketKind::*;
         [
             Hello,
@@ -62,6 +81,10 @@ impl PacketKind {
             Ack,
             Recover,
             Catalog,
+            Events,
+            EventsAck,
+            Enter,
+            Stay,
         ]
         .get(n.checked_sub(1)? as usize)
         .copied()
@@ -279,27 +302,34 @@ pub(super) fn packet(
     f: impl FnOnce(&mut Buffer<MAX_PACKET>) -> Option<()>,
 ) -> Option<Packet> {
     let mut b = Buffer::default();
-    b.bytes(&MAGIC)?;
+    b.bytes(if kind.clear() { &CONTROL } else { &MAGIC })?;
     b.u8(kind as u8)?;
     b.u64(token)?;
     f(&mut b)?;
-    b.u32(crc32fast::hash(&b.0))?;
+    if kind.clear() {
+        b.u32(crc32fast::hash(&b.0))?;
+    }
     Some(b.0)
 }
 
+/// Decode discovery packets or *local* messages passed by codecs.
+/// A sealed datagram has its high bit set and can only be opened by Session.
 pub fn decode(bytes: &[u8]) -> Option<PacketRef<'_>> {
-    if !(17..=MAX_PACKET).contains(&bytes.len()) || !bytes.starts_with(&MAGIC) {
+    if !(13..=MAX_PACKET).contains(&bytes.len()) {
         return None;
     }
-    let (data, crc) = bytes.split_last_chunk::<4>()?;
-    if u32::from_le_bytes(*crc) != crc32fast::hash(data) {
-        return None;
-    }
-    let mut r = Reader(&data[4..]);
+    let kind = PacketKind::parse(bytes[4])?;
+    let data = if kind.clear() {
+        let (prefix, crc) = bytes.split_last_chunk::<4>()?;
+        (prefix.starts_with(&CONTROL) && u32::from_le_bytes(*crc) == crc32fast::hash(prefix))
+            .then_some(prefix)?
+    } else {
+        bytes.starts_with(&MAGIC).then_some(bytes)?
+    };
     Some(PacketRef {
-        kind: PacketKind::parse(r.u8()?)?,
-        token: r.u64()?,
-        payload: r.0,
+        kind,
+        token: u64::from_le_bytes(data.get(5..13)?.try_into().ok()?),
+        payload: &data[13..],
     })
 }
 
@@ -341,7 +371,14 @@ impl PacketRef<'_> {
         r.0.is_empty().then_some(v)
     }
     pub fn upgrade_nonce(&self, min_version: u8) -> Option<u64> {
-        if self.kind != PacketKind::Hello || self.token != 0 || self.payload.len() != HELLO {
+        if self.kind == PacketKind::Query && self.token != 0 && self.payload.len() == REQUEST {
+            let (&low, tail) = self.payload.split_first()?;
+            let (&high, _) = tail.split_first()?;
+            return (high < min_version.max(VERSION) || low > VERSION).then_some(self.token);
+        }
+        // The first fourteen payload bytes of Hello are frozen even
+        // when a future client pads the body or changes its layout.
+        if self.kind != PacketKind::Hello || self.token != 0 || self.payload.len() < 64 {
             return None;
         }
         let mut r = Reader(self.payload);
@@ -392,13 +429,23 @@ impl PacketRef<'_> {
         })
     }
     pub fn is_query(&self) -> bool {
-        self.kind == PacketKind::Query && self.token != 0 && self.payload == [0; REQUEST]
+        self.kind == PacketKind::Query
+            && self.token != 0
+            && self.payload.len() == REQUEST
+            && self.payload[0] <= VERSION
+            && self.payload[1] >= VERSION
+            && self.payload[2..].iter().all(|&b| b == 0)
     }
     pub fn info(&self) -> Option<ServerInfo> {
         if self.token == 0 || !matches!(self.kind, PacketKind::Info | PacketKind::Level) {
             return None;
         }
-        self.parse(self.kind, |r| r.info(self.kind == PacketKind::Level))
+        self.parse(self.kind, |r| {
+            if self.kind == PacketKind::Info {
+                (r.u8()? == VERSION).then_some(())?;
+            }
+            r.info(self.kind == PacketKind::Level)
+        })
     }
     pub fn rejection(&self) -> Option<Text> {
         self.parse(PacketKind::Reject, |r| r.string())
@@ -516,10 +563,17 @@ pub mod encode {
     }
     pub fn query(nonce: u64) -> Option<Packet> {
         (nonce != 0).then_some(())?;
-        packet(PacketKind::Query, nonce, |b| b.bytes(&[0; REQUEST]))
+        packet(PacketKind::Query, nonce, |b| {
+            b.u8(VERSION)?;
+            b.u8(VERSION)?;
+            b.bytes(&[0; REQUEST - 2])
+        })
     }
     pub fn info(nonce: u64, info: ServerInfo) -> Option<Packet> {
-        packet(PacketKind::Info, nonce, |b| b.info(info, false))
+        packet(PacketKind::Info, nonce, |b| {
+            b.u8(VERSION)?;
+            b.info(info, false)
+        })
     }
     pub fn level(token: u64, info: ServerInfo) -> Option<Packet> {
         packet(PacketKind::Level, token, |b| b.info(info, true))
@@ -530,8 +584,9 @@ pub mod encode {
         }
         packet(PacketKind::Reject, nonce, |b| b.string(text))
     }
-    pub fn score_request(token: u64) -> Option<Packet> {
-        packet(PacketKind::ScoreRequest, token, |_| Some(()))
+    pub fn score_request(token: u64, page: u8) -> Option<Packet> {
+        (page < SCORE_PAGES).then_some(())?;
+        packet(PacketKind::ScoreRequest, token, |b| b.u8(page))
     }
 
     pub fn bye(token: u64) -> Option<Packet> {
@@ -568,14 +623,14 @@ pub mod encode {
         tick: u32,
         mask: u32,
         held: u32,
-        offsets: [u16; PLAYERS + 1],
+        offsets: [u16; VISIBLE_PEERS + 1],
         data: Packet,
     }
 
     impl Roster {
         pub fn new(v: &Peers) -> Option<Self> {
             let mut data = Buffer::default();
-            let mut offsets = [0; PLAYERS + 1];
+            let mut offsets = [0; VISIBLE_PEERS + 1];
             let mut mask = 0;
             for (i, &pose) in v.poses.iter().enumerate() {
                 if let Some(p) = pose {
@@ -602,7 +657,7 @@ pub mod encode {
                 b.u32(self.tick)?;
                 b.u32(self.world_epoch)?;
                 if let Some(i) = omit {
-                    if i >= PLAYERS {
+                    if i >= VISIBLE_PEERS {
                         return None;
                     }
                     b.u32(self.mask & !(1 << i))?;
@@ -623,26 +678,26 @@ pub mod encode {
     }
 }
 
-/// CRV13 used the same padded Hello and length-prefixed rejection.
-/// Keep the old magic only for this small, stateless upgrade reply.
+/// Frozen, checksummed v13/v14 outer headers. Never interpret old claims
+/// or snapshots. A rejection stays smaller than the original padded request.
 pub fn upgrade_reply(bytes: &[u8]) -> Option<Packet> {
-    if bytes.len() != 17 + HELLO
-        || !bytes.starts_with(b"CRV\x0d")
-        || bytes[4] != PacketKind::Hello as u8
-        || bytes[5..13] != [0; 8]
-    {
+    if !bytes.starts_with(b"CRV") || !matches!(bytes.get(3), Some(13 | 14)) {
         return None;
     }
     let (data, crc) = bytes.split_last_chunk::<4>()?;
-    if u32::from_le_bytes(*crc) != crc32fast::hash(data) {
-        return None;
-    }
-    let nonce = u64::from_le_bytes(bytes[19..27].try_into().ok()?);
-    if nonce == 0 {
-        return None;
-    }
-    let mut reply = encode::reject(nonce, "Upgrade Carve • this Hub requires CRV14")?;
-    reply[3] = 13;
+    let token = u64::from_le_bytes(data.get(5..13)?.try_into().ok()?);
+    let nonce = match PacketKind::parse(data[4])? {
+        PacketKind::Hello if token == 0 && data.len() == 13 + HELLO => {
+            u64::from_le_bytes(data[19..27].try_into().ok()?)
+        }
+        PacketKind::Query if data.len() == 13 + REQUEST && data[13..].iter().all(|&x| x == 0) => {
+            token
+        }
+        _ => return None,
+    };
+    (nonce != 0 && u32::from_le_bytes(*crc) == crc32fast::hash(data)).then_some(())?;
+    let mut reply = encode::reject(nonce, "Upgrade Carve • this Hub requires CRV15")?;
+    reply[3] = bytes[3];
     let n = reply.len() - 4;
     let crc = crc32fast::hash(&reply[..n]);
     reply[n..].copy_from_slice(&crc.to_le_bytes());

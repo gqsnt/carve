@@ -4,9 +4,12 @@
 use super::*;
 use carve_sim::{Style, game::Phase};
 
-const HALF: usize = PLAYERS / 2;
+/// Page capacity is unrelated to spatial interest or player limits.
+pub const SCORE_PAGE: usize = 32;
+pub const SCORE_PAGES: u8 = MAX_RUNNERS.div_ceil(SCORE_PAGE) as u8;
+const HALF: usize = SCORE_PAGE / 2;
 const _: () =
-    assert!(PLAYERS == 32 && 10 + HALF * (4 + 1 + 48 + 2 + 2 + 1 + 4 + 2) <= codec::PAYLOAD);
+    assert!(SCORE_PAGE == 32 && 17 + HALF * (4 + 1 + 48 + 2 + 2 + 1 + 4 + 2) <= codec::PAYLOAD);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Standing {
@@ -48,18 +51,42 @@ impl Standing {
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Scoreboard {
     pub tick: u32,
+    /// Page-local viewer index, or u8::MAX when the viewer is on another page.
     pub viewer: u8,
-    pub slots: [Option<Standing>; PLAYERS],
+    pub total: u16,
+    pub requested: u8,
+    pub world_epoch: u32,
+    pub slots: [Option<Standing>; SCORE_PAGE],
 }
 
 impl Scoreboard {
+    pub fn pages(&self) -> u8 {
+        usize::from(self.total).div_ceil(SCORE_PAGE).max(1) as u8
+    }
+    pub fn page(&self) -> u8 {
+        self.requested.min(self.pages() - 1)
+    }
+    fn valid(&self, mask: u32) -> bool {
+        let total = usize::from(self.total);
+        let local = total
+            .saturating_sub(usize::from(self.page()) * SCORE_PAGE)
+            .min(SCORE_PAGE);
+        (1..=MAX_RUNNERS).contains(&total)
+            && self.requested < SCORE_PAGES
+            && local == mask.count_ones() as usize
+            && if self.viewer == u8::MAX {
+                total > local
+            } else {
+                usize::from(self.viewer) < SCORE_PAGE && mask & (1 << self.viewer) != 0
+            }
+    }
     pub fn send(&self, token: u64, mut send: impl FnMut(&Packet)) -> Option<usize> {
         let mask = self
             .slots
             .iter()
             .enumerate()
             .fold(0_u32, |mask, (i, s)| mask | (u32::from(s.is_some()) << i));
-        self.slots.get(self.viewer as usize)?.as_ref()?;
+        self.valid(mask).then_some(())?;
         let mut count = 0;
         for (page, rows) in self.slots.as_chunks::<HALF>().0.iter().enumerate() {
             if rows.iter().all(Option::is_none) {
@@ -82,7 +109,9 @@ impl Scoreboard {
                     b.u32(row.elapsed_ms)?;
                     b.u16(row.ping_ms.unwrap_or(u16::MAX))?;
                 }
-                Some(())
+                b.u32(self.world_epoch)?;
+                b.u8(self.requested)?;
+                b.u16(self.total)
             })?;
             send(&packet);
             count += 1;
@@ -95,6 +124,9 @@ struct Page {
     tick: u32,
     viewer: u8,
     mask: u32,
+    requested: u8,
+    total: u16,
+    world_epoch: u32,
     number: usize,
     rows: [Option<Standing>; HALF],
 }
@@ -106,7 +138,7 @@ impl Page {
             let viewer = r.u8()?;
             let mask = r.u32()?;
             let number = r.u8()? as usize;
-            if number > 1 || viewer as usize >= PLAYERS || mask & (1 << viewer) == 0 {
+            if number > 1 {
                 return None;
             }
             let used = (mask >> (number * HALF)) as u16;
@@ -144,8 +176,24 @@ impl Page {
                     ping_ms: (ping != u16::MAX).then_some(ping),
                 });
             }
+            let world_epoch = r.u32()?;
+            let requested = r.u8()?;
+            let total = r.u16()?;
+            (Scoreboard {
+                tick,
+                viewer,
+                total,
+                requested,
+                world_epoch,
+                ..Default::default()
+            })
+            .valid(mask)
+            .then_some(())?;
             Some(Self {
                 tick,
+                world_epoch,
+                requested,
+                total,
                 viewer,
                 mask,
                 number,
@@ -164,11 +212,24 @@ impl Page {
 pub(super) struct Scores {
     partial: Option<Page>,
     pub current: Option<Scoreboard>,
+    pub request: u8,
+    pub world_epoch: u32,
 }
 
 impl Scores {
+    pub fn select(&mut self, page: u8, epoch: u32) {
+        if self.request != page || self.world_epoch != epoch {
+            self.partial = None;
+            self.current = None;
+            self.request = page;
+            self.world_epoch = epoch;
+        }
+    }
     pub fn receive(&mut self, p: &PacketRef<'_>) -> Option<bool> {
         let page = Page::parse(p)?;
+        if page.requested != self.request || page.world_epoch != self.world_epoch {
+            return Some(false);
+        }
         if self
             .current
             .as_ref()
@@ -183,12 +244,20 @@ impl Scores {
         let mut board = Scoreboard {
             tick: page.tick,
             viewer: page.viewer,
+            requested: page.requested,
+            world_epoch: page.world_epoch,
+            total: page.total,
             ..Default::default()
         };
         if page.mask as u16 != 0 && page.mask >> HALF != 0 {
             match self.partial.as_ref() {
                 Some(first) if first.tick == page.tick => {
-                    if first.mask != page.mask || first.viewer != page.viewer {
+                    if first.mask != page.mask
+                        || first.viewer != page.viewer
+                        || first.requested != page.requested
+                        || first.total != page.total
+                        || first.world_epoch != page.world_epoch
+                    {
                         return None;
                     }
                     if first.number == page.number {
@@ -218,6 +287,7 @@ mod tests {
         let mut b = Scoreboard {
             tick,
             viewer: mask.trailing_zeros() as u8,
+            total: mask.count_ones() as u16,
             ..Scoreboard::default()
         };
         for (i, s) in b.slots.iter_mut().enumerate() {

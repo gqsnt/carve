@@ -12,6 +12,26 @@ pub struct Destination {
     pub world_epoch: u32,
 }
 impl Destination {
+    fn packet(self, token: u64, kind: PacketKind) -> Option<Packet> {
+        codec::packet(kind, token, |b| {
+            b.u32(self.serial)?;
+            b.u32(self.world_epoch)
+        })
+    }
+    pub fn enter(self, token: u64) -> Option<Packet> {
+        self.packet(token, PacketKind::Enter)
+    }
+    pub fn stay(self, token: u64) -> Option<Packet> {
+        self.packet(token, PacketKind::Stay)
+    }
+    pub fn read_packet(p: &PacketRef<'_>) -> Option<Self> {
+        if !matches!(p.kind, PacketKind::Enter | PacketKind::Stay) {
+            return None;
+        }
+        let mut r = Reader(p.payload);
+        let dest = Self::read(&mut r)?;
+        r.0.is_empty().then_some(dest)
+    }
     fn read(r: &mut Reader<'_>) -> Option<Self> {
         let serial = r.u32()?;
         let world_epoch = r.u32()?;

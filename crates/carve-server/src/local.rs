@@ -19,6 +19,7 @@ pub struct Local {
     epoch: u32,
     line: u32,
     next: u32,
+    batch: Box<[Option<TickInput>]>,
 }
 impl Local {
     pub fn new(mut server: Server, name: &str) -> Result<Self> {
@@ -29,6 +30,7 @@ impl Local {
             .runner
             .view_epoch;
         Ok(Self {
+            batch: vec![None; server.capacity()].into_boxed_slice(),
             server,
             id,
             requests: sync_channel(1),
@@ -73,9 +75,8 @@ impl Local {
     }
     fn pump(&mut self) -> Result<()> {
         let request = self.requests.1.try_recv().context("local input missing")?;
-        let mut batch = [None; PLAYERS];
-        batch[self.id] = Some(request);
-        self.server.tick(&batch);
+        self.batch[self.id] = Some(request);
+        self.server.tick(&self.batch);
         let result = self
             .server
             .session(self.id)

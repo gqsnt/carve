@@ -51,9 +51,12 @@ pub(super) fn run(
     tracks: Vec<Track>,
     output: SyncSender<Music>,
     control: Arc<Control>,
+    scene: u32,
 ) {
+    let playing =
+        || !control.stop.load(Ordering::Acquire) && control.scene.load(Ordering::Acquire) == scene;
     for track in tracks {
-        if control.stop.load(Ordering::Acquire) {
+        if !playing() {
             return;
         }
         if !matches!(assets.byte_len(&track.path), Some(1..=16_777_216)) {
@@ -67,7 +70,7 @@ pub(super) fn run(
         };
         let mut started = false;
         loop {
-            if control.stop.load(Ordering::Acquire) {
+            if !playing() {
                 return;
             }
             let mut chunk = [0.; BLOCK];
@@ -87,8 +90,8 @@ pub(super) fn run(
                     0.
                 };
             }
-            while !control.stop.load(Ordering::Acquire) {
-                match output.try_send(chunk) {
+            while playing() {
+                match output.try_send((scene, chunk)) {
                     Ok(()) => break,
                     Err(TrySendError::Disconnected(_)) => return,
                     Err(TrySendError::Full(_)) => thread::park_timeout(Duration::from_millis(8)),

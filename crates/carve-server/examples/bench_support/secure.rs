@@ -8,7 +8,7 @@ use carve_net::{
     reliable::{Channel, Key},
 };
 use carve_server::Server;
-use std::{hint::black_box, sync::Arc};
+use std::hint::black_box;
 
 pub struct Protected {
     pub client: Session,
@@ -82,8 +82,8 @@ impl Protected {
     }
 
     pub fn prepare(&mut self) -> Result<()> {
-        for p in self.flight.drain(..) {
-            let frame = self.client.open(&p).context("client MAC")?;
+        for mut p in self.flight.drain(..) {
+            let frame = self.client.open(&mut p).context("client AEAD")?;
             let ack = self
                 .incoming
                 .receive(&frame, false)?
@@ -94,8 +94,8 @@ impl Protected {
         Ok(())
     }
     pub fn acknowledge(&mut self) -> Result<()> {
-        for p in self.acks.drain(..) {
-            let frame = self.server.open(&p).context("server MAC")?;
+        for mut p in self.acks.drain(..) {
+            let frame = self.server.open(&mut p).context("server AEAD")?;
             self.outgoing.receive(&frame, true)?;
         }
         Ok(())
@@ -114,7 +114,8 @@ impl Protected {
                 .0
                 .iter()
                 .any(Option::is_some)
-                .then(|| Arc::<[u8]>::from(defs.encode()));
+                .then(|| carve_net::Definitions::from(defs).encode())
+                .flatten();
             self.outgoing.publish(Key::Widgets, data)?;
             self.widgets = v.runner.widget_epoch();
         }

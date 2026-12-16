@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use carve_db::Zone;
-use carve_net::{Avatar, NetworkStats, PLAYERS, Remote, Text, View};
+use carve_net::{Avatar, NetworkStats, Remote, Text, VISIBLE_PEERS, View};
 use carve_server::{Arena, Local};
 use carve_sim::{MoveMode, Physics, UserCmd, Vec3, game::Step};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
@@ -175,16 +175,16 @@ impl Game {
                 .session(l.id())
                 .map(|s| s.span(id))
                 .unwrap_or_default(),
-            Link::Remote(_) => self.view.span,
+            Link::Remote(r) => r
+                .events()
+                .event(id)
+                .map_or_else(Default::default, |e| e.span),
         }
     }
     pub fn notice_after(&self, seen: Option<u32>) -> Option<carve_net::Line> {
         match &self.link {
             Link::Local(l) => l.server.session(l.id())?.notice_after(seen),
-            Link::Remote(_) => self
-                .view
-                .notice
-                .filter(|n| seen.is_none_or(|id| carve_net::after(n.id, id))),
+            Link::Remote(r) => r.events().after(seen).map(|e| e.line),
         }
     }
 
@@ -208,14 +208,14 @@ impl Game {
             Link::Remote(r) => r.select(choice),
         }
     }
-    pub fn widgets(&self) -> carve_ext_abi::Definitions {
+    pub fn widgets(&self) -> carve_net::Definitions {
         match &self.link {
             Link::Local(l) => l
                 .server
                 .focus(l.id())
                 .or_else(|| l.server.session(l.id()))
-                .map_or_else(Default::default, |s| *s.runner.widgets()),
-            Link::Remote(r) => *r.widgets(),
+                .map_or_else(Default::default, |s| s.runner.widgets().into()),
+            Link::Remote(r) => r.widgets().clone(),
         }
     }
     pub fn mode(&self) -> carve_sim::Mode {
@@ -257,10 +257,37 @@ impl Game {
         Ok(())
     }
 
-    pub(crate) fn handoff(&mut self, next: &Self) {
-        if let (Link::Remote(old), Link::Remote(new)) = (&mut self.link, &next.link) {
-            old.superseded_by(new);
+    pub(crate) fn poll_commit(
+        &mut self,
+        arena: &Arc<Arena>,
+        offer: carve_net::WorldTransition,
+    ) -> Result<bool> {
+        let Link::Remote(r) = &mut self.link else {
+            anyhow::bail!("no Hub connection")
+        };
+        ensure!(offer.info.identity == arena.identity, "destination changed");
+        if !r.poll_commit(&arena.map, offer)? {
+            return Ok(false);
         }
+        self.arena = arena.clone();
+        self.physics = r.physics;
+        self.view = r.view();
+        self.interval = self.physics.rate.interval();
+        self.elapsed = Duration::ZERO;
+        self.commands.clear();
+        self.remote_fraction = 1.;
+        self.last_input = self.view.player.look();
+        self.last_step = Step::default();
+        self.controls.clear();
+        self.cut(true);
+        Ok(true)
+    }
+    pub fn device_opens(&self) -> u32 {
+        #[cfg(feature = "audio")]
+        if let Some(audio) = self.sound.as_ref() {
+            return audio.device_opens();
+        }
+        0
     }
     pub(crate) fn disconnect(&mut self) {
         if let Link::Remote(r) = &mut self.link {
@@ -332,9 +359,9 @@ impl Game {
         }
         Ok(())
     }
-    pub fn peers(&self) -> [Option<Avatar>; PLAYERS] {
+    pub fn peers(&self) -> [Option<Avatar>; VISIBLE_PEERS] {
         if self.view.hud.hidden {
-            return [None; PLAYERS];
+            return [None; VISIBLE_PEERS];
         }
         match &self.link {
             Link::Remote(r) => r.peers(),
@@ -345,10 +372,10 @@ impl Game {
                 }
                 people
             }
-            Link::Local(_) => [None; PLAYERS],
+            Link::Local(_) => [None; VISIBLE_PEERS],
         }
     }
-    pub fn peer_ids(&self) -> [carve_net::SessionId; PLAYERS] {
+    pub fn peer_ids(&self) -> [carve_net::SessionId; VISIBLE_PEERS] {
         match &self.link {
             Link::Remote(r) => r.peer_ids(),
             Link::Local(l) if l.server.online() > 1 => l.server.peers().occupants,
@@ -359,6 +386,11 @@ impl Game {
         match &self.link {
             Link::Remote(r) => r.standings(),
             Link::Local(l) => l.server.standings(l.id()),
+        }
+    }
+    pub fn turn_scores(&mut self, forward: bool) {
+        if let Link::Remote(r) = &mut self.link {
+            r.turn_scores(forward)
         }
     }
     pub fn scores(&self) -> Option<&carve_net::Scoreboard> {
@@ -582,7 +614,9 @@ impl Game {
     /// The client changes wall-clock spacing only. Each physics step always
     /// advances by the rate's exact integer number of nanoseconds.
     pub fn advance(&mut self, delta: Duration, paused: bool) -> Result<u32> {
-        if paused && matches!(self.link, Link::Local(_)) {
+        if paused && matches!(self.link, Link::Local(_))
+            || matches!(&self.link,Link::Remote(r) if r.committing())
+        {
             return Ok(0);
         }
         self.poll()?;

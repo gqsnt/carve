@@ -238,7 +238,7 @@ impl Canvas<'_> {
     }
 
     fn movement(&mut self, g: &Game, keys: &[String; 6], ui: &Interface) {
-        use carve_ext_abi::Widget;
+        use carve_net::HudSlot;
         let s = g.view.hud;
         let mut prefs = ui.mode_hud;
         prefs.show_keypresses |= s.watching.is_some();
@@ -246,9 +246,10 @@ impl Canvas<'_> {
         widgets.sort_unstable_by_key(|item| item.map(|d| d.order));
         let active = widgets.into_iter().flatten().filter(|d| {
             g.view.playback.is_none()
-                && match d.kind {
-                    Widget::Ssj => prefs.show_ssj,
-                    Widget::Trainer => prefs.show_strafetrainer,
+                && match d.slot {
+                    HudSlot::SSJ => prefs.show_ssj,
+                    HudSlot::TRAINER => prefs.show_strafetrainer,
+                    _ => true,
                 }
         });
         let keys_width = if prefs.show_keypresses { 128. } else { 0. };
@@ -368,8 +369,8 @@ impl Canvas<'_> {
         for d in active {
             cx += cell;
             self.rect([cx - cell * 0.5, y - 23., 1., 46.], 0., LINE);
-            let [n, b, c] = g.view.widgets.0[d.kind as usize];
-            let title = if d.kind == Widget::Ssj && n > 0 {
+            let [n, b, c] = g.view.widgets.get(d.slot);
+            let title = if d.slot == HudSlot::SSJ && n > 0 {
                 label!("{}   #{n}", d.caption)
             } else {
                 label!("{}", d.caption)
@@ -379,13 +380,13 @@ impl Canvas<'_> {
                 2 => SAND,
                 _ => SUB,
             };
-            let (body, ink) = match d.kind {
-                Widget::Ssj if n > 1 => (
+            let (body, ink) = match d.slot {
+                HudSlot::SSJ if n > 1 => (
                     label!("{:.0}  {:+.1}", f64::from(b) * 0.01, f64::from(c) * 0.01),
                     if c < 0 { RED } else { PAPER },
                 ),
-                Widget::Ssj if n == 1 => (label!("{:.1} u/s", f64::from(b) * 0.01), PAPER),
-                Widget::Trainer if b > 0 => (
+                HudSlot::SSJ if n == 1 => (label!("{:.1} u/s", f64::from(b) * 0.01), PAPER),
+                HudSlot::TRAINER if b > 0 => (
                     label!("{n}%"),
                     if (90..=110).contains(&n) {
                         MINT
@@ -395,7 +396,8 @@ impl Canvas<'_> {
                         PAPER
                     },
                 ),
-                _ => (label!("—"), SUB),
+                HudSlot::SSJ | HudSlot::TRAINER => (label!("—"), SUB),
+                _ => (label!("{n}"), PAPER),
             };
             self.center(
                 Small,

@@ -84,8 +84,42 @@ struct In {
     len: usize,
     got: u128,
 }
+/// RTT and deviation in 1/256 ticks. The echo in each selective
+/// acknowledgement identifies the transmission, even after a retry.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Rto {
+    mean: u32,
+    dev: u32,
+}
+impl Rto {
+    pub fn sample(&mut self, elapsed: u32) {
+        if elapsed > 256 {
+            return;
+        }
+        let x = elapsed.max(1) * 256;
+        if self.mean == 0 {
+            self.mean = x;
+            self.dev = x / 2;
+        } else {
+            self.dev = (3 * self.dev + self.mean.abs_diff(x) + 2) / 4;
+            self.mean = (7 * self.mean + x + 4) / 8;
+        }
+    }
+    pub fn ticks(self) -> u32 {
+        if self.mean == 0 {
+            8
+        } else {
+            (self.mean + (4 * self.dev).max(256))
+                .div_ceil(256)
+                .clamp(2, 128)
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Channel {
+    rto: Rto,
+    clock: u32,
     out: [Out; KEYS],
     incoming: [In; KEYS],
     cursor: usize,
@@ -125,7 +159,13 @@ impl Channel {
     pub fn recover(token: u64) -> Option<Packet> {
         codec::packet(PacketKind::Recover, token, |_| Some(()))
     }
-    /// At most one burst per call. Selective resends wait several ticks.
+    pub fn rto(&self) -> u32 {
+        self.rto.ticks()
+    }
+    pub fn observe_rtt(&mut self, ticks: u32) {
+        self.rto.sample(ticks)
+    }
+    /// At most one burst per call. Selective resends wait for the measured RTT and jitter.
     pub fn emit(
         &mut self,
         token: u64,
@@ -133,6 +173,7 @@ impl Channel {
         force: bool,
         mut send: impl FnMut(&Packet),
     ) -> Option<()> {
+        self.clock = tick;
         if self.settled() {
             return Some(());
         }
@@ -168,17 +209,21 @@ impl Channel {
                 b.u32(s.generation)?;
                 b.u32(data.len() as u32)?;
                 b.u8(part as u8)?;
+                b.u32(tick)?;
                 b.bytes(&data[start..end])
             })?;
             send(&p);
             s.sent |= 1 << part;
-            s.retry = tick.wrapping_add(5);
+            s.retry = tick.wrapping_add(self.rto.ticks());
             remaining -= 1;
             idle = 0;
         }
         Some(())
     }
     pub fn receive(&mut self, p: &PacketRef<'_>, server: bool) -> Result<Response> {
+        self.receive_at(p, server, self.clock)
+    }
+    pub fn receive_at(&mut self, p: &PacketRef<'_>, server: bool, tick: u32) -> Result<Response> {
         let mut response = Response::default();
         match p.kind {
             PacketKind::Recover => {
@@ -191,17 +236,19 @@ impl Channel {
                 }
             }
             PacketKind::Ack => {
-                let (key, generation, got) = p
+                let (key, generation, got, sent) = p
                     .parse(p.kind, |r| {
                         Some((
                             Key::read(r.u8()?)?,
                             r.u32()?,
                             u128::from_le_bytes(r.take(16)?.try_into().ok()?),
+                            r.u32()?,
                         ))
                     })
                     .context("invalid ack")?;
                 let s = &mut self.out[key as usize];
-                if s.generation == generation {
+                if s.generation == generation && s.missing & got != 0 {
+                    self.rto.sample(tick.wrapping_sub(sent));
                     s.missing &= !got;
                     if s.missing == 0 {
                         self.pending &= !(1 << key as u8);
@@ -222,6 +269,7 @@ impl Channel {
                 let generation = r.u32().context("missing generation")?;
                 let len = r.u32().context("missing size")? as usize;
                 let start = usize::from(r.u8().context("missing fragment")?) * PART;
+                let sent = r.u32().context("missing sent clock")?;
                 ensure!(
                     generation != 0
                         && len <= key.cap()
@@ -255,7 +303,8 @@ impl Channel {
                 response.ack = codec::packet(PacketKind::Ack, p.token, |b| {
                     b.u8(key as u8)?;
                     b.u32(generation)?;
-                    b.bytes(&s.got.to_le_bytes())
+                    b.bytes(&s.got.to_le_bytes())?;
+                    b.u32(sent)
                 });
             }
             _ => anyhow::bail!("unexpected packet"),

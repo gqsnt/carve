@@ -86,7 +86,7 @@ impl Resolver for PublicOnly {
 }
 #[expect(
     deprecated,
-    reason = "CRV14 pins the ring provider. Rustls deprecates it for lacking post-quantum suites."
+    reason = "CRV15 pins the ring provider. Rustls deprecates it for lacking post-quantum suites."
 )]
 fn agent(loopback: bool) -> Agent {
     let tls = TlsConfig::builder()

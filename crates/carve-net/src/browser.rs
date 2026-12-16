@@ -1,6 +1,6 @@
 //! Direct, user-selected endpoints only. No master list, account, or background
 //! service. Both forms use the same request and verify its source and nonce.
-use super::{MAX_PACKET, PacketKind, ServerInfo, decode, encode};
+use super::{MAX_PACKET, PacketKind, ServerInfo, VERSION, decode, encode};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     hash::{BuildHasher, RandomState},
@@ -221,6 +221,17 @@ pub fn query_while(
         socket.set_read_timeout(Some(wait))?;
         match socket.recv_from(&mut bytes) {
             Ok((n, from)) => {
+                if from == address
+                    && let Some(p) = decode(&bytes[..n])
+                    && pending.iter().any(|q| q.nonce == p.token)
+                {
+                    if let Some(reason) = p.rejection() {
+                        bail!("Server declined query • {reason}")
+                    }
+                    if p.kind == PacketKind::Info && p.payload.first() != Some(&VERSION) {
+                        bail!("Upgrade Carve • different server protocol")
+                    }
+                }
                 if let Some(reply) = pending.iter().find_map(|p| p.reply(&bytes[..n], from)) {
                     return Ok(reply);
                 }

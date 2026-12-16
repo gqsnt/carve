@@ -20,6 +20,7 @@ mod schedule;
 mod state;
 #[cfg(test)]
 mod tests;
+mod transfer;
 mod wire;
 
 pub(crate) struct Request {
@@ -28,6 +29,7 @@ pub(crate) struct Request {
 }
 enum Action {
     Chat(chat::Intent),
+    Moderate(Text),
     Travel(Navigate),
     Rally(Text),
     Party(party::Action),
@@ -61,6 +63,16 @@ impl MapWorld {
                 .map(SessionId)
         };
         let action = match op {
+            "ban" | "mute" | "kick" | "report"
+                if arg.starts_with(['#', '@'])
+                    || arg.starts_with("session:")
+                    || arg.starts_with("account:") =>
+            {
+                Action::Moderate(
+                    Text::from(raw.strip_prefix("sm_").unwrap_or(raw))
+                        .map_err(|_| anyhow::anyhow!("action too long"))?,
+                )
+            }
             "spec" | "spectate" if target().is_some_and(|id| self.lookup(id).is_none()) => {
                 Action::Travel(Navigate::Watch(target().context("session")?))
             }
@@ -186,6 +198,9 @@ impl Traffic {
     fn include_world(&mut self, world: Self) {
         // Endpoint-level received and invalid include unrouteable datagrams.
         self.input_packets += world.input_packets;
+        self.event_drops += world.event_drops;
+        self.event_overflow += world.event_overflow;
+        self.event_packets += world.event_packets;
         self.eligible_finishes += world.eligible_finishes;
         self.avatar_shed += world.avatar_shed;
         self.avatar_held += world.avatar_held;
@@ -202,6 +217,7 @@ impl Traffic {
         self.plugin_errors += world.plugin_errors;
         self.io_overflows += world.io_overflows;
         self.joined += world.joined;
+        self.transfers += world.transfers;
         self.queries += world.queries;
         self.scoreboards += world.scoreboards;
         self.course_updates += world.course_updates;
@@ -399,6 +415,37 @@ impl Hub {
         }
         Ok(())
     }
+    fn moderate(&mut self, from: SessionId, text: &str) -> Result<()> {
+        let (origin, slot) = self.locate(from).context("session expired")?;
+        let (cmd, args) = crate::admin::split(text);
+        let (who, args) = crate::admin::split(args);
+        let actor = self.worlds[origin].game.server.moderator(slot)?;
+        let mut found = None;
+        for (i, w) in self.worlds.iter().enumerate() {
+            if let Some((id, account)) = w.game.server.target(who)? {
+                ensure!(found.is_none(), "ambiguous target, specify #session");
+                found = Some((i, id, account));
+            }
+        }
+        let (world, id, account) = found.context("player not found")?;
+        let context = if cmd == "report" {
+            self.worlds[origin]
+                .game
+                .server
+                .session(slot)
+                .context("reporter left")?
+                .report_context(account)
+        } else {
+            String::new()
+        };
+        self.worlds[world]
+            .game
+            .server
+            .apply_online(actor, id, cmd, args, context)?;
+        self.worlds[world].game.disconnect_removed();
+        self.note(from, format_args!("{cmd} submitted for {who}"));
+        Ok(())
+    }
     fn drain_commands(&mut self, now: Instant) {
         for w in &mut self.worlds {
             if let Some(queue) = w.game.server.hub_requests.as_mut() {
@@ -411,6 +458,7 @@ impl Hub {
             }
             let result = match action {
                 Action::Travel(nav) => self.navigate(from, nav, now),
+                Action::Moderate(text) => self.moderate(from, &text),
                 Action::Chat(intent) => self.send_chat(from, intent, now),
                 Action::Rally(map) => self.enqueue(from, &map, now),
                 Action::Party(command) => self.party(from, command, now),
@@ -432,6 +480,9 @@ impl Hub {
             let role = w.state.role().map_or("Preparing", Role::label);
             for (field, v) in [
                 ("runners", w.population() as u64),
+                ("event_drops", t.event_drops),
+                ("event_overflow", t.event_overflow),
+                ("event_packets", t.event_packets),
                 ("ticks_total", t.ticks),
                 ("tick_microseconds_total", w.tick_micros),
                 ("tick_microseconds_max", w.tick_peak),

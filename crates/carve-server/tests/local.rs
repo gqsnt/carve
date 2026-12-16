@@ -1,6 +1,7 @@
 mod common;
 use anyhow::{Context, Result};
-use carve_net::{Input, Line, PLAYERS, Text, TickInput};
+use carve_net::{Input, Line, Text, TickInput};
+use carve_server::DEFAULT_CAPACITY;
 use carve_server::{Local, Rules};
 use carve_sim::{Body, TickRate, UserCmd, buttons, game::Phase};
 use common::server;
@@ -35,7 +36,7 @@ fn same_host_with_typed_channels_and_direct_input() -> Result<()> {
         }
         .map(|s| Text::from(s).unwrap());
         let cmd = command(tick);
-        let mut batch = [None; PLAYERS];
+        let mut batch = [None; DEFAULT_CAPACITY];
         let view_epoch = remote.view(id, 0).context("not connected")?.view_epoch;
         let line = text.map(|text| {
             serial += 1;
@@ -184,7 +185,7 @@ fn connected_runners_receive_finishes_and_active_board_splits() -> Result<()> {
         missing: false,
     };
     for t in 1..=200 {
-        let mut batch = [None; PLAYERS];
+        let mut batch = [None; DEFAULT_CAPACITY];
         batch[a] = Some(input(t));
         assert_eq!(s.tick(&batch).errors, 0);
     }
@@ -195,7 +196,7 @@ fn connected_runners_receive_finishes_and_active_board_splits() -> Result<()> {
     let announcement = second.notice.context("announcement")?;
     assert!(announcement.text.contains("Ace") && announcement.text.contains("New WR"));
     for t in 1..=90 {
-        let mut batch = [None; PLAYERS];
+        let mut batch = [None; DEFAULT_CAPACITY];
         batch[b] = Some(input(t));
         assert_eq!(s.tick(&batch).errors, 0);
     }
@@ -225,6 +226,7 @@ fn notice_history_is_bounded_and_serials_wrap() -> Result<()> {
         last = Some(line.id);
     }
     assert_eq!(last, Some(19));
+    assert!(slot.runner.history_evicted >= 18);
     assert!(slot.notice_after(last).is_none());
     Ok(())
 }
@@ -288,7 +290,7 @@ fn full_run_updates_both_section_boards_for_current_runners() -> Result<()> {
         missing: false,
     };
     for t in 1..=180 {
-        let mut batch = [None; PLAYERS];
+        let mut batch = [None; DEFAULT_CAPACITY];
         for i in [full, second] {
             batch[i] = Some(drive(t, s.view(i, 0).context("view")?.view_epoch));
         }
@@ -321,7 +323,7 @@ fn full_run_updates_both_section_boards_for_current_runners() -> Result<()> {
         );
     }
     for t in 1..=60 {
-        let mut batch = [None; PLAYERS];
+        let mut batch = [None; DEFAULT_CAPACITY];
         batch[solo] = Some(drive(t, s.view(solo, 0).context("view")?.view_epoch));
         assert_eq!(s.tick(&batch).errors, 0);
     }
@@ -356,7 +358,7 @@ fn committed_world_records_survive_restart_disconnect_and_shutdown() -> Result<(
         let board = s.session(runner).context("runner")?.runner.board();
         let mut next = 1;
         loop {
-            let mut batch = [None; PLAYERS];
+            let mut batch = [None; DEFAULT_CAPACITY];
             batch[runner] = Some(TickInput {
                 tick: next,
                 input: Input {
@@ -445,7 +447,7 @@ fn latency_injected_worker_never_blocks_32_active_slots() -> Result<()> {
         worst = worst.max(now.elapsed());
     }
     for tick in 1..=256 {
-        let mut batch = [None; PLAYERS];
+        let mut batch = [None; DEFAULT_CAPACITY];
         let now = Instant::now();
         for (i, v) in batch.iter_mut().take(32).enumerate() {
             let line = match (i, tick) {
@@ -600,7 +602,7 @@ fn signed_roles_invalidation_zone_and_thirty_second_report() -> Result<()> {
     let wait = |s: &mut Server, ready: &mut dyn FnMut(&mut Server) -> Result<bool>| -> Result<()> {
         let now = Instant::now();
         loop {
-            s.tick(&[None; PLAYERS]);
+            s.tick(&[None; DEFAULT_CAPACITY]);
             if ready(s)? {
                 return Ok(());
             }
@@ -636,7 +638,7 @@ fn signed_roles_invalidation_zone_and_thirty_second_report() -> Result<()> {
             .tier(board.map)?
             .is_some_and(|t| t.tier == Some(4) && t.provenance == "account 4"))
     })?;
-    let mut batch = [None; PLAYERS];
+    let mut batch = [None; DEFAULT_CAPACITY];
     for tick in 1..=3210 {
         let view_epoch = s.session(runner).context("player")?.runner.view_epoch;
         batch[runner] = Some(TickInput {
@@ -753,7 +755,7 @@ fn log_only_flags_persist_one_bounded_slice_without_foreground_allocations() -> 
         )?;
         let id = s.join_as(account, "test", "runner", false)?;
         let epoch = s.session(id).context("runner")?.runner.view_epoch;
-        let mut batch = [None; PLAYERS];
+        let mut batch = [None; DEFAULT_CAPACITY];
         let time = rate.ticks(31.);
         let stats = allocation_counter::measure(|| {
             for tick in 1..=time + 60 {

@@ -2,7 +2,8 @@
 pub mod bench_support;
 use anyhow::{Context, Result, ensure};
 use bench_support::{Wire, memory};
-use carve_net::{Input, PLAYERS, TickInput};
+use carve_net::{Input, TickInput};
+use carve_server::DEFAULT_CAPACITY;
 use carve_server::{Arena, Server};
 use carve_sim::{Physics, UserCmd};
 use std::{hint::black_box, path::Path, time::Instant};
@@ -14,12 +15,12 @@ fn main() -> Result<()> {
     let physics = Physics::for_map(&arena.name);
     let mut server = Server::open(arena, physics, Path::new(&args[1]), None)?;
     let mut links = Vec::new();
-    for i in 0..PLAYERS {
+    for i in 0..DEFAULT_CAPACITY {
         ensure!(server.join(&format!("viewer-{i}"), false)? == i);
         links.push(Wire::default());
     }
     let before = memory()?.0;
-    let mut loads = [0u64; PLAYERS];
+    let mut loads = [0u64; DEFAULT_CAPACITY];
     for (i, sample) in loads.iter_mut().enumerate() {
         let start = Instant::now();
         server.command(i, "!spec")?;
@@ -34,7 +35,7 @@ fn main() -> Result<()> {
     );
     // Each viewer starts exactly one second apart. No inputs or reads are
     // synchronized across viewers beyond the common server tick.
-    let mut batch = [None; PLAYERS];
+    let mut batch = [None; DEFAULT_CAPACITY];
     let mut samples = Vec::with_capacity(12000);
     let mut bytes = 0;
     let dt = physics.rate.interval().as_nanos() as u64;
@@ -71,12 +72,13 @@ fn main() -> Result<()> {
         }
         let ns = start.elapsed().as_nanos() as u64;
         ensure!(
-            stats.players as usize == PLAYERS && stats.gaps + stats.errors + stats.overflows == 0
+            stats.players as usize == DEFAULT_CAPACITY
+                && stats.gaps + stats.errors + stats.overflows == 0
         );
         if tick > 1000 {
             samples.push(ns);
         }
-        for i in 0..PLAYERS {
+        for i in 0..DEFAULT_CAPACITY {
             let r = &server.session(i).context("lost viewer")?.runner;
             let hud = r.readout();
             ensure!(
@@ -89,7 +91,7 @@ fn main() -> Result<()> {
     let us = |pct: usize| samples[samples.len() * pct / 100 - 1] as f64 / 1000.;
     let (rss, hwm) = memory()?;
     println!(
-        "{} 100t {PLAYERS} viewers wire 12000 ticks p50={:.3} p95={:.3} p99={:.3} us rss={rss} KiB hwm={hwm} KiB {bytes} B across 13000 ticks",
+        "{} 100t {DEFAULT_CAPACITY} viewers wire 12000 ticks p50={:.3} p95={:.3} p99={:.3} us rss={rss} KiB hwm={hwm} KiB {bytes} B across 13000 ticks",
         server.arena.name,
         us(50),
         us(95),

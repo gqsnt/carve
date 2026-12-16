@@ -19,7 +19,7 @@ pub use watch::SpectateTarget;
 
 use anyhow::{Context, Result, ensure};
 use carve_db::{Sqlite, Storage};
-use carve_net::{Avatar, Line, PLAYERS, Peers, TickInput, View};
+use carve_net::{Avatar, Line, Peers, TickInput, VISIBLE_PEERS, View};
 use carve_plugins::{Host, Runner, Setup};
 use carve_sim::{Physics, game::Step};
 use std::{path::Path, sync::Arc};
@@ -33,7 +33,7 @@ pub struct TickStats {
     pub errors: u32,
 }
 
-pub type TickBatch = [Option<TickInput>; PLAYERS];
+pub const DEFAULT_CAPACITY: usize = 32;
 
 pub struct Session {
     pub principal: Option<carve_db::Principal>,
@@ -125,11 +125,11 @@ impl MapWorld {
             auth: Default::default(),
             admin: Default::default(),
             anticheat,
-            slots: (0..PLAYERS).map(|_| None).collect(),
-            generations: vec![0; PLAYERS],
+            slots: (0..DEFAULT_CAPACITY).map(|_| None).collect(),
+            generations: vec![0; DEFAULT_CAPACITY],
             by_session: Default::default(),
             clock: 0,
-            capacity: PLAYERS,
+            capacity: DEFAULT_CAPACITY,
         })
     }
 
@@ -502,7 +502,7 @@ impl MapWorld {
             queued,
             player: r.player,
             hud: r.readout(),
-            widgets: r.widget_values(),
+            widgets: r.widget_values().into(),
             ghosts,
             span: notice.map_or_else(Default::default, |n| s.span(n.id)),
             notice,

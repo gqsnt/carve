@@ -3,7 +3,7 @@
 use super::{Arena, Catalog, Rules, Server, events};
 use anyhow::{Context, Result, ensure};
 use carve_db::{Sqlite, Storage};
-use carve_net::PLAYERS;
+use carve_net::MAX_RUNNERS;
 use carve_plugins::{Features, Setup};
 use carve_sim::{Mode, TickRate};
 use serde::Deserialize;
@@ -51,7 +51,7 @@ impl Default for ServerConfig {
             chat: Default::default(),
             hub: Default::default(),
             bind: (Ipv4Addr::LOCALHOST, 27025).into(),
-            max_players: PLAYERS,
+            max_players: crate::DEFAULT_CAPACITY,
             maps_dir: "maps".into(),
             mapcycle: vec![],
             mode: "auto".into(),
@@ -168,8 +168,8 @@ impl ServerConfig {
             "invalid server name"
         );
         ensure!(
-            (1..=PLAYERS).contains(&self.max_players),
-            "max_players must be between 1 and {PLAYERS}"
+            (1..=MAX_RUNNERS).contains(&self.max_players),
+            "max_players must be between 1 and {MAX_RUNNERS}"
         );
         self.physics.preset = Some(self.mode.clone());
         if self.physics.rate.is_none()
@@ -417,11 +417,20 @@ run_speed = 260.0
         Ok(())
     }
     #[test]
+    fn large_servers_are_independent_of_the_visible_window() -> Result<()> {
+        for n in [33, 150, 500, 512] {
+            let mut cfg: ServerConfig = toml::from_str(&format!("max_players={n}"))?;
+            cfg.validate()?;
+            assert_eq!(cfg.max_players, n);
+        }
+        Ok(())
+    }
+    #[test]
     fn bad_settings_fail_before_opening_a_map() {
         for text in [
             "tickrate=90",
             "max_players=0",
-            "max_players=33",
+            "max_players=513",
             "plugins=['bad']",
             "plugins=['zones','zones']",
             "[physics]\nrun_speed=nan",

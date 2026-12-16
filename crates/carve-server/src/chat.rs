@@ -39,11 +39,6 @@ impl Policy {
         Ok(())
     }
 }
-#[derive(Clone, Copy)]
-struct Stamp {
-    serial: u32,
-    tag: Span,
-}
 pub(super) struct Seat {
     pub(super) key: String,
     pub(super) level: u8,
@@ -53,7 +48,6 @@ pub(super) struct Seat {
     refill: Instant,
     last: Option<Instant>,
     credits: u8,
-    tags: [Option<Stamp>; carve_plugins::NOTICE_HISTORY],
     // History is independent of notices, which also include timer messages.
     context: std::collections::VecDeque<(u32, Envelope)>,
     evicted: u64,
@@ -69,7 +63,6 @@ impl Seat {
             refill: Instant::now(),
             last: None,
             credits: policy.burst,
-            tags: [None; carve_plugins::NOTICE_HISTORY],
             context: Default::default(),
             evicted: 0,
         }
@@ -107,9 +100,6 @@ impl Seat {
         self.last = Some(now);
         Ok(())
     }
-    fn stamp(&self, serial: u32) -> Option<Stamp> {
-        self.tags[serial as usize % self.tags.len()].filter(|s| s.serial == serial)
-    }
     fn toggle(&mut self, target: AccountId) -> Result<bool> {
         if let Some(i) = self.ignored.iter().position(|v| *v == target) {
             self.ignored.swap_remove(i);
@@ -131,7 +121,11 @@ impl Session {
         self.chat.sub_mask
     }
     pub fn span(&self, id: u32) -> Span {
-        self.chat.stamp(id).map_or_else(Default::default, |s| s.tag)
+        self.runner
+            .notices()
+            .rev()
+            .find(|n| n.serial == id)
+            .map_or_else(Default::default, |n| n.span)
     }
     fn receive_chat(&mut self, msg: &Envelope) {
         if self.chat.sub_mask & bit(msg.tag.channel) == 0
@@ -139,9 +133,10 @@ impl Session {
         {
             return;
         }
-        self.runner
-            .notice(format_args!("{}{}{}", msg.name, chat::SEPARATOR, msg.body));
-        self.tag_notice(msg.tag);
+        self.runner.tagged(
+            msg.tag,
+            format_args!("{}{}{}", msg.name, chat::SEPARATOR, msg.body),
+        );
         if self.chat.context.len() == 32 {
             self.chat.context.pop_front();
             self.chat.evicted = self.chat.evicted.saturating_add(1);
@@ -150,18 +145,15 @@ impl Session {
             .context
             .push_back((self.runner.notice.serial, *msg));
     }
-    fn tag_notice(&mut self, tag: Span) {
-        let serial = self.runner.notice.serial;
-        self.chat.tags[serial as usize % carve_plugins::NOTICE_HISTORY] =
-            Some(Stamp { serial, tag });
-    }
     pub(crate) fn channel_notice(&mut self, channel: u8, text: &str) {
         if self.chat.sub_mask & bit(channel) != 0 {
-            self.runner.notice(format_args!("{text}"));
-            self.tag_notice(Span {
-                channel,
-                ..Default::default()
-            });
+            self.runner.tagged(
+                Span {
+                    channel,
+                    ..Default::default()
+                },
+                format_args!("{text}"),
+            );
         }
     }
     pub(super) fn report_context(&self, target: AccountId) -> String {
@@ -189,8 +181,12 @@ impl Session {
             lines.push(line);
         }
         let mut out = format!(
-            "CTX1 source=authorized scope=recipient window=32 evicted={} byte_omitted={omitted} included={}\n",
+            "CTX1 source=authorized scope=recipient window=32 evicted={} lane_dropped={} byte_omitted={omitted} included={}\n",
             self.chat.evicted,
+            self.runner
+                .ordered
+                .as_ref()
+                .map_or(0, |q| q.counters.dropped),
             lines.len()
         );
         for line in lines.into_iter().rev() {

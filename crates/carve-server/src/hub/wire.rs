@@ -54,7 +54,7 @@ impl Hub {
             self.traffic.queries += 1;
             return Some(());
         }
-        self.dispatch(i, addr, now, |game, check| {
+        self.dispatch(i, addr, |game, check| {
             game.traffic.received += 1;
             game.handle_check(addr, bytes, now, check)
         })
@@ -64,17 +64,14 @@ impl Hub {
         &mut self,
         i: usize,
         addr: SocketAddr,
-        now: Instant,
         action: impl FnOnce(&mut Dedicated, &mut AdmissionFilter) -> Option<()>,
     ) -> Option<()> {
         let max = self.config().capacity;
         let (left, rest) = self.worlds.split_at_mut(i);
         let (target, right) = rest.split_first_mut()?;
-        let epoch = target.epoch();
         let kind = target.state;
         let info = target.game.info();
         let old = target.game.traffic;
-        let mut from = None;
         let mut check = |account: carve_db::AccountId,
                          prior: Option<SessionId>,
                          existing: bool,
@@ -95,23 +92,11 @@ impl Hub {
                         .any(|s| Some(s.session) != prior && s.chat.key == key),
                     "name in use in another world"
                 );
-                if let Some(s) = prior
-                    && let Some(slot) = w.game.server.lookup(s)
-                {
-                    let peer = w.game.peers[slot].as_ref().context("stale session")?;
-                    let travel = peer.travel.context("request a world transfer first")?;
-                    ensure!(
-                        travel.target == epoch && travel.commit.is_some(),
-                        "transfer has not committed"
-                    );
-                    let session = w.game.server.session(slot).context("runner disconnected")?;
-                    ensure!(session.runner.id == account, "different account");
-                    ensure!(
-                        !travel.automatic || !session.protected_run(),
-                        "active run protected"
-                    );
-                    from = Some((w.epoch(), slot, s, travel));
-                } else if !account.unranked() {
+                ensure!(
+                    prior.is_none_or(|s| w.game.server.lookup(s).is_none()),
+                    "session already active in another world"
+                );
+                if !account.unranked() {
                     ensure!(
                         !w.game
                             .server
@@ -123,7 +108,7 @@ impl Hub {
                     )
                 }
             }
-            ensure!(total < max || from.is_some() || existing, "Hub full");
+            ensure!(total < max || existing, "Hub full");
             ensure!(
                 !matches!(kind, Lifecycle::Draining { .. }) || prior.is_some(),
                 "world is draining"
@@ -136,33 +121,6 @@ impl Hub {
         });
         if target.game.traffic.joined != old.joined {
             self.dirty = true;
-            if let Some((origin, old_slot, session, travel)) = from
-                && let Some(slot) = target.game.server.lookup(session)
-            {
-                if let Some(source) = left
-                    .iter_mut()
-                    .chain(right.iter_mut())
-                    .find(|w| w.epoch() == origin)
-                {
-                    if let Some(prev) = source.game.server.session_mut(old_slot)
-                        && let Some(next) = target.game.server.session_mut(slot)
-                    {
-                        next.chat.follow(&mut prev.chat);
-                    }
-                    source.game.leave(old_slot);
-                }
-                if let Some(watch) = travel.watch
-                    && let Err(e) = target.game.server.watch(slot, watch)
-                    && let Some(s) = target.game.server.session_mut(slot)
-                {
-                    s.runner.notice(format_args!("{e}"))
-                }
-                let elapsed = now.saturating_duration_since(travel.commit.unwrap_or(now));
-                println!(
-                    "Transferred #{session}  {origin} → {epoch}  {:.3} ms after commit",
-                    elapsed.as_secs_f64() * 1000.
-                );
-            }
         }
         accepted.then_some(())
     }
@@ -171,7 +129,7 @@ impl Hub {
             for j in (0..self.worlds[i].game.pending.len()).rev() {
                 let invite = &self.worlds[i].game.pending[j];
                 if invite.login.is_some() {
-                    self.dispatch(i, invite.addr, now, |game, check| {
+                    self.dispatch(i, invite.addr, |game, check| {
                         game.complete_login(j, now, check)
                     });
                 }
@@ -290,7 +248,8 @@ impl Hub {
                 destinations.push((w.epoch(), w.state))
             }
         }
-        for w in &mut self.worlds {
+        let mut enters = Vec::new();
+        for (i, w) in self.worlds.iter_mut().enumerate() {
             let g = &mut w.game;
             if g.server.online() == 0 {
                 continue;
@@ -302,6 +261,9 @@ impl Hub {
                 let Some(s) = g.server.session(p) else {
                     continue;
                 };
+                if let Some(d) = peer.enter.take() {
+                    enters.push((i, p, d));
+                }
                 if let Some(nav) = peer.navigation.take() {
                     self.commands.push_back(Request {
                         from: s.session,
@@ -334,6 +296,11 @@ impl Hub {
                 {
                     t.commit = Some(now)
                 }
+            }
+        }
+        for (i, p, dest) in enters {
+            if let Err(e) = self.enter(i, p, dest, now) {
+                self.worlds[i].game.stay(p, dest, e);
             }
         }
     }

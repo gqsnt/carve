@@ -242,7 +242,7 @@ impl Server {
             buttons: r.player.old_buttons & carve_sim::buttons::ALL,
         });
         v.hud = hud;
-        v.widgets = r.widget_values();
+        v.widgets = r.widget_values().into();
         v.ghosts = [Some(Avatar::player(&r.player, target.epoch)), None];
         v.timer_tone = r.timer_tone.and_then(|(clock, tone)| {
             let age = r.clock().wrapping_sub(clock);

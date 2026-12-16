@@ -78,7 +78,7 @@ fn main() -> Result<()> {
         );
         for _ in sent..stats.sent {
             let n = socket.recv(&mut buf)?;
-            client.open(&buf[..n]).context("invalid server reply")?;
+            client.open(&mut buf[..n]).context("invalid server reply")?;
         }
         let bye = encode::bye(client.token()).context("bye")?;
         socket.send(&client.seal(&bye).context("disconnect")?)?;

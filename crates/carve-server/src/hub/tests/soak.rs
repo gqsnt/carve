@@ -149,9 +149,11 @@ impl Soak {
                         assert_eq!(r.accepted, Some(t.destination));
                         let target = h.find(t.destination.world_epoch).context("commit lost")?;
                         let then = Instant::now();
-                        let next = attach(h, self.now, i, target, r.client.resume())?;
-                        assert!(r.client.superseded_by(&next.client));
-                        *r = next;
+                        let token = r.client.audio_session();
+                        complete(h, &mut r.client, || self.now)?;
+                        assert_eq!(token, r.client.audio_session());
+                        r.world = target;
+                        r.accepted = None;
                         self.max_commit = self.max_commit.max(then.elapsed());
                         self.transfers += 1;
                     }

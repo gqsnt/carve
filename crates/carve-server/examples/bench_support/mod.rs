@@ -48,7 +48,7 @@ impl Wire {
         Ok(())
     }
     pub fn read(&mut self) -> Result<Option<TickInput>> {
-        let bytes = black_box(&self.inbound);
+        let bytes = black_box(&mut self.inbound);
         let batch = if let Some(link) = self.protected.as_mut() {
             link.acknowledge()?;
             link.server.open(bytes)

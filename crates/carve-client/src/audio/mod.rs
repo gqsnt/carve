@@ -13,7 +13,7 @@ use crate::{
     volume::{Channel, Volume},
 };
 use carve_assets::Assets;
-use carve_net::{Avatar, PLAYERS, View};
+use carve_net::{Avatar, VISIBLE_PEERS, View};
 use carve_sim::{
     TickRate, Vec3,
     game::{Map, Step, TimerTone},
@@ -103,8 +103,9 @@ pub(crate) struct Audio {
     contacts: Contacts,
     control: Arc<Control>,
     output: SyncSender<Cue>,
+    music: SyncSender<mixer::Music>,
     worker: Option<thread::Thread>,
-    peers: [Option<Avatar>; PLAYERS],
+    peers: [Option<Avatar>; VISIBLE_PEERS],
     focus: Option<Avatar>,
     rising: bool,
     hear_peers: bool,
@@ -136,8 +137,9 @@ impl Audio {
                 contacts,
                 control,
                 output,
+                music: sink.clone(),
                 worker: None,
-                peers: [None; PLAYERS],
+                peers: [None; VISIBLE_PEERS],
                 focus: None,
                 rising: false,
                 hear_peers: levels.peers != 0,
@@ -148,24 +150,54 @@ impl Audio {
         )
     }
     pub fn start(scene: Soundscape, rate: TickRate, levels: Volume) -> Option<Self> {
-        let (mut audio, mixer, tx) = Self::channel(rate, levels, scene.contacts);
+        Self::with_sink(scene, rate, levels, false)
+    }
+    fn with_sink(
+        scene: Soundscape,
+        rate: TickRate,
+        levels: Volume,
+        test_sink: bool,
+    ) -> Option<Self> {
+        let (mut audio, mixer, _) = Self::channel(rate, levels, scene.contacts);
         let shared = audio.control.clone();
         let worker = thread::Builder::new()
             .name("carve-audio".into())
-            .spawn(move || device::run(mixer, shared))
+            .spawn(move || device::run(mixer, shared, test_sink))
             .map_err(|e| eprintln!("Audio disabled ({e})"))
             .ok()?;
         audio.worker = Some(worker.thread().clone());
-        if let Some(assets) = scene.assets {
-            let shared = audio.control.clone();
+        audio.play(scene.assets, scene.tracks, 0);
+        Some(audio)
+    }
+    fn play(&self, assets: Option<Assets>, tracks: Vec<music::Track>, generation: u32) {
+        if let Some(assets) = assets {
+            let shared = self.control.clone();
+            let tx = self.music.clone();
             if let Err(e) = thread::Builder::new()
                 .name("carve-music".into())
-                .spawn(move || music::run(assets, scene.tracks, tx, shared))
+                .spawn(move || music::run(assets, tracks, tx, shared, generation))
             {
                 eprintln!("Map music unavailable ({e})");
             }
         }
-        Some(audio)
+    }
+    pub fn device_opens(&self) -> u32 {
+        self.control.opens.load(Ordering::Acquire)
+    }
+    pub fn retarget(&mut self, scene: Soundscape, rate: TickRate) {
+        let generation = self
+            .control
+            .scene
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        self.control.speed.store(0, Ordering::Relaxed);
+        self.control.reset.fetch_add(1, Ordering::Release);
+        self.rising = false;
+        self.focus = None;
+        self.peers.fill(None);
+        self.interval = rate.ticks(0.31).max(1);
+        self.contacts = scene.contacts;
+        self.play(scene.assets, scene.tracks, generation);
     }
     pub fn bind(&mut self, session: u64, epoch: u32) {
         self.history = History::new(session, epoch);
@@ -261,7 +293,7 @@ impl Audio {
         previous: View,
         current: View,
         result: Step,
-        peers: Option<[Option<Avatar>; PLAYERS]>,
+        peers: Option<[Option<Avatar>; VISIBLE_PEERS]>,
     ) {
         self.timer(current.timer_tone);
         if let Some(w) = current.hud.watching

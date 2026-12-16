@@ -30,6 +30,7 @@ pub struct Play {
     address: Option<std::net::SocketAddr>,
     frames: u32,
     clock: Duration,
+    committed: Option<Instant>,
 }
 
 pub(crate) fn load(o: &Options, level: &Level) -> Result<(Scene, Arc<Arena>, Assets)> {
@@ -319,6 +320,36 @@ impl PreparedScene {
             soundscape,
         })
     }
+    /// The caller holds this scene until the Hub confirms activation.
+    pub fn poll_commit(&self, game: &mut Game, offer: carve_net::WorldTransition) -> Result<bool> {
+        ensure!(
+            self.level.info == Some(offer.info),
+            "prepared scene changed"
+        );
+        game.poll_commit(&self.arena, offer)
+    }
+    pub fn activate(self, play: &mut Play, o: &Options, commit: Instant) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(&play.game.arena, &self.arena),
+            "wrong destination"
+        );
+        play.world = self.world;
+        play.hud = self.hud;
+        play.actors = self.actors;
+        play.size = self.size;
+        play.ui.mode_hud = o.profile.data.hud.mode(play.game.mode());
+        play.ui.show_scores = false;
+        play.ui.split_time = Duration::ZERO;
+        play.ui.chat.sync(&mut play.game)?;
+        play.presence.update(&play.game, play.address);
+        #[cfg(feature = "audio")]
+        if let (Some(a), Some(scene)) = (play.game.sound.as_mut(), self.soundscape) {
+            a.retarget(scene, play.game.physics.rate);
+            play.game.bind_audio();
+        }
+        play.committed = Some(commit);
+        Ok(())
+    }
     pub fn join(self, o: &Options, running: impl Fn() -> bool) -> Result<Play> {
         self.resume(o, None, running)
     }
@@ -431,6 +462,7 @@ impl PreparedScene {
             address: o.connect,
             frames: 0,
             clock: Duration::ZERO,
+            committed: None,
         })
     }
 }
@@ -443,11 +475,6 @@ impl Play {
         let rx = self.presence.subscribe();
         self.presence.update(&self.game, self.address);
         rx
-    }
-    pub fn transfer_session(&mut self, old: &mut Self) {
-        old.game.handoff(&self.game);
-        self.presence = std::mem::take(&mut old.presence);
-        self.presence.update(&self.game, self.address);
     }
 
     pub fn initial(
@@ -538,6 +565,14 @@ impl Play {
         gpu.submit(encoder)
     }
     pub fn presented(&mut self, dt: Duration) {
+        if let Some(then) = self.committed.take() {
+            println!(
+                "Transferred  {}  {:.1} ms from Commit  device_opens={}",
+                self.game.arena.name,
+                then.elapsed().as_secs_f64() * 1000.,
+                self.game.device_opens()
+            );
+        }
         self.frames += 1;
         self.clock += dt;
         if self.clock >= Duration::from_millis(330) {

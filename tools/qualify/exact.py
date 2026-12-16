@@ -219,3 +219,39 @@ def storage(r):
                      rejected_portable_tampers=16, legacy=["VFY1", "VFY2", "CGH1", "CGH2", "CGH3", "CGH4"])
     r.measured("reopen", "evidence")
     r.witness.update(completeness=True, perturbation=True)
+
+
+def protocol(r):
+    net = r.compile("net", "lib")
+    transport = r.compile("net", "test", "transport")
+    server = r.compile("server", "lib")
+    dedicated = r.compile("server", "test", "dedicated")
+    client = r.compile("client", "lib")
+    r.begin()
+    capture = test(r, net, "echo_before_keys_mac_replay_and_reorder")
+    match = re.search(r"wire capture packets=(\d+) clear_private_fields=0", capture)
+    need(match and int(match[1]) >= 6, "missing private datagram capture")
+    report = test(r, transport, "", 16)
+    for check in ("frozen_crv14_query", "third_widget_is_independent", "spaced_samples_survive",
+                  "selective_retries_follow", "actual_udp_loss_jitter_bursts"):
+        need(check in report, "missing protocol test " + check)
+    complete = re.findall(r"ordered (\S+) delivered=1000 lost=(\d+)/(\d+) resent=(\d+) overflow=19/19", report)
+    need(len(complete) == 3 and all(int(row[-1]) > 0 and int(row[1]) > 0 for row in complete),
+         "incomplete event delivery or perturbation")
+    test(r, dedicated, "same_tick_broadcasts_arrive_in_order_across_a_lost_snapshot_window")
+    for case in ("moderation_across_worlds_separates_session_and_account_numbers",
+                 "persisted_rotation_and_preload_commit_are_live", "cancelled_enter_rolls_back",
+                 "committed_ban_mid_transfer_refuses_target_before_slot",
+                 "crash_rebind_and_persisted_key_rolling_restart"):
+        test(r, server, case)
+    need("route_unchanged=true" in test(r, server, "signed_transfer_cross_world_spectate_and_party_follow"),
+         "transfer opened new route")
+    roster = test(r, server, "featured_500_hidden_last_page_and_300_votes")
+    need("500/500 hidden=true page=16/16 RTV 299=false 300=true" in roster, "incomplete roster")
+    sound = test(r, client, "commit_retargets_soundscape_without_reopening_the_device")
+    need("soundscape_switches=150 device_opens=1" in sound, "audio handle lost")
+    test(r, client, "transfer_silences_queued_old_map_music")
+    r.metrics.update(version=15, encrypted_capture=int(match[1]), plaintext_private=0, ordered=complete,
+                     hidden_roster=500, rtv=300, commits_reconnected=0, audio_null_device_opens=1)
+    r.measured("packets", "recovery", "device")
+    r.witness.update(completeness=True, perturbation=True)

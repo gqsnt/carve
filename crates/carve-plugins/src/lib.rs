@@ -283,6 +283,7 @@ pub const NOTICE_HISTORY: usize = 32;
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Notice {
+    pub span: carve_net::chat::Span,
     pub serial: u32,
     pub text: ArrayString<NOTICE_BYTES>,
 }
@@ -304,6 +305,8 @@ pub struct Runner {
     pub io: MapState,
     pub notice: Notice,
     previous_notices: VecDeque<Notice>,
+    pub history_evicted: u64,
+    pub ordered: Option<Box<carve_net::ordered::Outbox>>,
     editor: bool,
     administrator: bool,
     pub hidden: bool,
@@ -360,8 +363,19 @@ impl Runner {
     pub fn board(&self) -> Board {
         self.board
     }
+    pub fn begin_delivery(&mut self) {
+        let mut lane = Box::<carve_net::ordered::Outbox>::default();
+        for n in self.notices() {
+            lane.push(n.text, n.span);
+        }
+        self.ordered = Some(lane);
+    }
     pub fn notice(&mut self, message: fmt::Arguments<'_>) {
+        self.tagged(Default::default(), message)
+    }
+    pub fn tagged(&mut self, span: carve_net::chat::Span, message: fmt::Arguments<'_>) {
         let mut next = Notice {
+            span,
             serial: self.notice.serial.wrapping_add(1),
             ..Notice::default()
         };
@@ -372,8 +386,12 @@ impl Runner {
         if !self.notice.text.is_empty() {
             if self.previous_notices.len() == NOTICE_HISTORY - 1 {
                 self.previous_notices.pop_front();
+                self.history_evicted = self.history_evicted.saturating_add(1);
             }
             self.previous_notices.push_back(self.notice);
+        }
+        if let Some(lane) = &mut self.ordered {
+            lane.push(next.text, span);
         }
         self.notice = next;
     }
@@ -742,6 +760,8 @@ impl Host {
             io: MapState::default(),
             notice: Notice::default(),
             previous_notices: VecDeque::with_capacity(NOTICE_HISTORY - 1),
+            history_evicted: 0,
+            ordered: None,
             track: 0,
             branch: 0,
             layout: 0,

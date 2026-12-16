@@ -32,6 +32,9 @@ pub struct Traffic {
     pub sent: u64,
     pub bytes_sent: u64,
     pub send_errors: u64,
+    pub event_drops: u64,
+    pub event_overflow: u64,
+    pub event_packets: u64,
     pub snapshots: u64,
     pub deltas: u64,
     pub gaps: u64,
@@ -40,6 +43,7 @@ pub struct Traffic {
     pub plugin_errors: u64,
     pub io_overflows: u64,
     pub joined: u64,
+    pub transfers: u64,
     pub queries: u64,
     pub scoreboards: u64,
     pub course_updates: u64,
@@ -69,6 +73,7 @@ struct Invite {
 }
 
 struct Peer {
+    enter: Option<carve_net::world::Destination>,
     travel: Option<hub::Travel>,
     plugin_channels: usize,
     table: Option<(u32, u32)>,
@@ -85,7 +90,7 @@ struct Peer {
     last: Instant,
     inbox: Inbox,
     snapshots: Sender,
-    seen_notice: Option<u32>,
+    event_counts: (u64, u64),
     last_board: Option<Instant>,
     state: Channel,
     active: Option<carve_sim::Hash>,
@@ -97,6 +102,40 @@ struct Peer {
     // wait for a credit, while movement still advances at the normal rate.
     refill: u32,
     credits: u8,
+}
+
+impl Peer {
+    fn new(invite: Invite, holder: Option<carve_sim::Hash>, now: Instant, clock: u32) -> Self {
+        Self {
+            enter: None,
+            travel: None,
+            plugin_channels: 0,
+            table: None,
+            holder,
+            refresh: now,
+            last_active: now,
+            activity: (0., 0.),
+            slots: Default::default(),
+            budget: Default::default(),
+            offer: None,
+            ready: None,
+            navigation: None,
+            invite,
+            last: now,
+            inbox: Inbox::default(),
+            snapshots: Sender::default(),
+            event_counts: (0, 0),
+            last_board: None,
+            state: Channel::default(),
+            active: None,
+            widgets: Default::default(),
+            menu: 0,
+            probe: None,
+            ping_ms: None,
+            refill: clock,
+            credits: 4,
+        }
+    }
 }
 
 struct Retired {
@@ -119,7 +158,7 @@ pub struct Dedicated {
     batch: Vec<Option<TickInput>>,
     pending: Vec<Invite>,
     info: ServerInfo,
-    retired: ArrayVec<Retired, { PLAYERS * 2 }>,
+    retired: ArrayVec<Retired, { VISIBLE_PEERS * 2 }>,
     gate: Gate,
     traffic: Traffic,
     #[cfg(test)]
@@ -338,7 +377,8 @@ impl Dedicated {
             .retired
             .iter_mut()
             .find(|r| r.addr == addr && r.token == token && now < r.until)?;
-        let p = old.security.open(bytes)?;
+        let mut plain = Packet::new();
+        let p = old.security.open_into(bytes, &mut plain)?;
         if p.kind == PacketKind::Bye {
             old.until = now;
         } else if now >= old.retry {
@@ -406,7 +446,8 @@ impl Dedicated {
         check: &mut AdmissionFilter,
     ) -> Option<()> {
         let pending = self.pending.get_mut(i)?;
-        let packet = pending.security.open(bytes)?;
+        let mut plain = Packet::new();
+        let packet = pending.security.open_into(bytes, &mut plain)?;
         let token = pending.token;
         let addr = pending.addr;
         if let Some(state) = pending.catalog.as_mut() {
@@ -653,35 +694,14 @@ impl Dedicated {
                 self.server.session_mut(id)?.principal = principal;
                 self.server.session_mut(id)?.address = Some(invite.addr.ip());
                 self.server.session_mut(id)?.chat.level = level;
+                self.server.session_mut(id)?.runner.begin_delivery();
                 self.routes.insert((addr, token), id);
-                self.peers[id] = Some(Box::new(Peer {
-                    travel: None,
-                    plugin_channels: 0,
-                    table: None,
-                    holder,
-                    refresh: now,
-                    last_active: now,
-                    activity: (0., 0.),
-                    slots: Default::default(),
-                    budget: Default::default(),
-                    offer: None,
-                    ready: None,
-                    navigation: None,
+                self.peers[id] = Some(Box::new(Peer::new(
                     invite,
-                    last: now,
-                    inbox: Inbox::default(),
-                    snapshots: Sender::default(),
-                    seen_notice: None,
-                    last_board: None,
-                    state: Channel::default(),
-                    active: None,
-                    widgets: Default::default(),
-                    menu: 0,
-                    probe: None,
-                    ping_ms: None,
-                    refill: self.server.clock(),
-                    credits: 4,
-                }));
+                    holder,
+                    now,
+                    self.server.clock(),
+                )));
                 self.traffic.joined += 1;
                 self.snapshot(id, true);
             }
@@ -718,7 +738,7 @@ impl Dedicated {
         }
         self.server.leave(id);
     }
-    fn scores(&mut self, id: usize, now: Instant) -> Option<()> {
+    fn scores(&mut self, id: usize, now: Instant, page: u8) -> Option<()> {
         let peer = self.peers[id].as_mut()?;
         if peer
             .last_board
@@ -729,34 +749,9 @@ impl Dedicated {
         peer.last_board = Some(now);
         let token = peer.invite.token;
         let addr = peer.invite.addr;
-        let table = carve_net::Scoreboard {
-            tick: self.server.clock(),
-            viewer: if self.server.capacity() <= PLAYERS {
-                id as u8
-            } else {
-                0
-            },
-            slots: std::array::from_fn(|i| {
-                let i = if self.server.capacity() <= PLAYERS {
-                    i
-                } else if i == 0 {
-                    id
-                } else {
-                    self.server
-                        .lookup(self.peers[id].as_ref()?.slots.session(i)?)?
-                };
-                let p = self.peers.get(i)?.as_ref()?;
-                let s = self.server.session(i)?;
-                let r = &s.runner;
-                Some(carve_net::Standing::from_hud(
-                    s.session,
-                    p.invite.hello.name,
-                    r.player.style,
-                    r.readout(),
-                    p.ping_ms,
-                ))
-            }),
-        };
+        let table = self
+            .server
+            .score_page(id, page, |i| self.peers.get(i)?.as_ref()?.ping_ms)?;
         table.send(token, |packet| {
             if let Some(p) = self.peers[id].as_mut() {
                 protected(
@@ -781,7 +776,17 @@ impl Dedicated {
         now: Instant,
         check: &mut AdmissionFilter,
     ) -> Option<()> {
+        if let Some(reply) = carve_net::upgrade_reply(bytes) {
+            transmit(&self.socket, &mut self.traffic, addr, &reply);
+            return Some(());
+        }
         if let Some(p) = decode(bytes) {
+            if p.kind == PacketKind::Query
+                && let Some(nonce) = p.upgrade_nonce(self.min_version)
+            {
+                self.reject(addr, nonce, "Upgrade Carve • incompatible server protocol");
+                return Some(());
+            }
             match p.kind {
                 PacketKind::Query if p.is_query() => {
                     let reply = encode::info(p.token, self.info())?;
@@ -821,12 +826,34 @@ impl Dedicated {
             return self.redirect(addr, token, bytes, now);
         };
         let peer = self.peers[id].as_mut()?;
-        let p = peer.invite.security.open(bytes)?;
+        let mut plain = Packet::new();
+        let p = peer.invite.security.open_into(bytes, &mut plain)?;
         match p.kind {
             PacketKind::Join => self.snapshot(id, true),
-            PacketKind::ScoreRequest if p.payload.is_empty() => self.scores(id, now)?,
+            PacketKind::Enter if self.signer.is_some() => {
+                let dest = carve_net::world::Destination::read_packet(&p)?;
+                if peer.invite.security.world() == dest.serial
+                    && self.server.world_epoch == dest.world_epoch
+                {
+                    self.snapshot(id, true)
+                } else {
+                    peer.enter = Some(dest);
+                }
+            }
+            PacketKind::EventsAck => self
+                .server
+                .session_mut(id)?
+                .runner
+                .ordered
+                .as_mut()?
+                .ack(&p)?,
+            PacketKind::ScoreRequest
+                if p.payload.len() == 1 && p.payload[0] < carve_net::SCORE_PAGES =>
+            {
+                self.scores(id, now, p.payload[0])?
+            }
             PacketKind::Reliable | PacketKind::Ack | PacketKind::Recover => {
-                let reply = peer.state.receive(&p, true).ok()?;
+                let reply = peer.state.receive_at(&p, true, self.server.clock()).ok()?;
                 if let Some(ack) = reply.ack {
                     protected(
                         &self.socket,
@@ -941,6 +968,8 @@ impl Dedicated {
                 {
                     let us = now.saturating_duration_since(at).as_micros();
                     let ms = ((us + 500) / 1000).min(u128::from(u16::MAX - 1)) as u32;
+                    let period = self.server.host.physics().rate.interval().as_micros();
+                    peer.state.observe_rtt(us.div_ceil(period).min(257) as u32);
                     peer.ping_ms =
                         Some(peer.ping_ms.map_or(ms, |p| (u32::from(p) * 3 + ms + 2) / 4) as u16);
                     self.server.session_mut(id)?.event.rtt_ms = peer.ping_ms.unwrap_or_default();
@@ -1000,7 +1029,7 @@ impl Dedicated {
     /// Bound work per tick even if multiple connections are busy.
     pub fn poll(&mut self) -> io::Result<()> {
         self.admissions(Instant::now());
-        for _ in 0..self.peers.len().max(PLAYERS) * 8 {
+        for _ in 0..self.peers.len().max(VISIBLE_PEERS) * 8 {
             if !self.receive()? {
                 break;
             }
@@ -1073,7 +1102,8 @@ impl Dedicated {
                 .0
                 .iter()
                 .any(Option::is_some)
-                .then(|| Arc::<[u8]>::from(defs.encode()));
+                .then(|| carve_net::Definitions::from(defs).encode())
+                .flatten();
             if peer.state.publish(Key::Widgets, data).is_err() {
                 self.traffic.send_errors += 1;
                 return;
@@ -1120,16 +1150,9 @@ impl Dedicated {
         } else {
             peer.inbox.acknowledged()
         };
-        // Only advance the message cursor on a received snapshot ACK.
-        // Do not lose an earlier line when two notices arrive together,
-        // a packet drops, or the movement baseline ages out.
-        if let Some(id) = ack.and_then(|tick| peer.snapshots.notice_at(tick)) {
-            peer.seen_notice = Some(id);
-        }
-        if v.notice.as_ref().map(|n| n.id) != peer.seen_notice {
-            v.notice = s.notice_after(peer.seen_notice);
-            v.span = v.notice.map_or_else(Default::default, |n| s.span(n.id));
-        }
+        // A movement delta or a lost baseline cannot consume a message.
+        v.notice = None;
+        v.span = Default::default();
         let live = target.and_then(|t| {
             if t.feed.get().is_none() {
                 self.traffic.feed_encodes += 1;
@@ -1153,6 +1176,34 @@ impl Dedicated {
                 );
             },
         );
+        let tick = self.server.clock();
+        if !force
+            && let Some(lane) = self
+                .server
+                .session_mut(id)
+                .and_then(|s| s.runner.ordered.as_mut())
+        {
+            self.traffic.event_drops += lane.counters.dropped.saturating_sub(peer.event_counts.0);
+            self.traffic.event_overflow +=
+                lane.counters.overflow.saturating_sub(peer.event_counts.1);
+            peer.event_counts = (lane.counters.dropped, lane.counters.overflow);
+            if lane.pending() != 0
+                && lane
+                    .emit(peer.invite.token, tick, peer.state.rto(), |packet| {
+                        self.traffic.event_packets += 1;
+                        protected_in_place(
+                            &self.socket,
+                            &mut self.traffic,
+                            peer.invite.addr,
+                            &mut peer.invite.security,
+                            packet,
+                        );
+                    })
+                    .is_none()
+            {
+                self.traffic.send_errors += 1;
+            }
+        }
         peer.budget.debit(self.traffic.bytes_sent - sent_before);
         if let Some(sent) = result {
             if !force && v.tick % 64 == 1 {
@@ -1250,7 +1301,7 @@ impl Dedicated {
         if stats.players > 1 && !carve_net::after(self.next_roster, now) {
             self.next_roster = now.wrapping_add(self.server.host.physics().rate.ticks(0.05));
             self.frame = self.frame.wrapping_add(1);
-            let common = if self.server.capacity() <= PLAYERS && self.load == 0 {
+            let common = if self.server.capacity() <= VISIBLE_PEERS && self.load == 0 {
                 encode::Roster::new(&self.server.peers())
             } else {
                 None
@@ -1455,5 +1506,51 @@ impl Drop for Dedicated {
                 let _ = self.socket.send_to(&packet, p.invite.addr);
             }
         }
+    }
+}
+
+impl Server {
+    /// Enumerate occupied simulation slots, without reading peer interest,
+    /// distance, hide flags or a previously sent roster.
+    pub fn score_page(
+        &self,
+        viewer: usize,
+        requested: u8,
+        ping: impl Fn(usize) -> Option<u16>,
+    ) -> Option<carve_net::Scoreboard> {
+        use carve_net::{Name, SCORE_PAGE, SCORE_PAGES, Scoreboard, Standing};
+        self.session(viewer)?;
+        (requested < SCORE_PAGES).then_some(())?;
+        let mut board = Scoreboard {
+            tick: self.clock(),
+            viewer: u8::MAX,
+            requested,
+            world_epoch: self.world_epoch,
+            total: self.online().try_into().ok()?,
+            ..Default::default()
+        };
+        let start = usize::from(board.page()) * SCORE_PAGE;
+        for (index, (id, s)) in self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(id, slot)| Some((id, slot.as_ref()?)))
+            .skip(start)
+            .take(SCORE_PAGE)
+            .enumerate()
+        {
+            if id == viewer {
+                board.viewer = index as u8;
+            }
+            let r = &s.runner;
+            board.slots[index] = Some(Standing::from_hud(
+                s.session,
+                Name::from(&r.name).ok()?,
+                r.player.style,
+                r.readout(),
+                ping(id),
+            ));
+        }
+        Some(board)
     }
 }

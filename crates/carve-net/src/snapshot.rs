@@ -165,7 +165,8 @@ struct Base {
     tick: u32,
     player: [u32; 25],
     hud: [u32; 22],
-    widgets: [u32; 8],
+    widgets: [u32; hud::WORDS],
+    timer: [u32; 2],
     notice_id: Option<u32>,
 }
 impl Base {
@@ -174,11 +175,8 @@ impl Base {
             tick: v.tick,
             player: player(v.player),
             hud: hud(v.hud),
-            widgets: std::array::from_fn(|i| match i {
-                6 => v.timer_tone.map_or(0, |(t, _)| t),
-                7 => v.timer_tone.map_or(0, |(_, k)| k as u32),
-                _ => v.widgets.0[i / 3][i % 3] as u32,
-            }),
+            widgets: v.widgets.lanes(),
+            timer: v.timer_tone.map_or([0, 0], |(t, k)| [t, k as u32]),
             notice_id: v.notice.map(|n| n.id),
         }
     }
@@ -211,7 +209,7 @@ impl History {
 /// Everything about the watched runner is encoded once per simulation tick.
 pub struct LiveFeed {
     session: SessionId,
-    bytes: ArrayVec<u8, 192>,
+    bytes: ArrayVec<u8, 256>,
 }
 impl LiveFeed {
     pub fn encode(v: &View) -> Option<Self> {
@@ -220,10 +218,7 @@ impl LiveFeed {
         b.u32(session.0)?;
         b.avatar(v.ghosts[0]?)?;
         b.lanes(hud(v.hud), [0; 22])?;
-        b.lanes(
-            std::array::from_fn(|i| v.widgets.0[i / 3][i % 3] as u32),
-            [0; 6],
-        )?;
+        b.lanes(v.widgets.lanes(), [0; hud::WORDS])?;
         Some(Self {
             session,
             bytes: b.0,
@@ -283,11 +278,6 @@ fn write_state(
             &local
         };
         b.bytes(&feed.bytes)?;
-        // Receipt clocks are local to the recipient.
-        b.u8(next.widgets[7] as u8)?;
-        if next.widgets[7] != 0 {
-            b.u32(next.widgets[6])?;
-        }
     } else {
         if let Some(t) = v.playback {
             b.u32(t.tick)?;
@@ -301,6 +291,7 @@ fn write_state(
         b.lanes(next.hud, base.hud)?;
         b.lanes(next.widgets, base.widgets)?;
     }
+    b.lanes(next.timer, base.timer)?;
     io.write_checkpoint(&mut b.0).ok()?;
     Some(())
 }
@@ -364,12 +355,7 @@ fn read_state(
         if !hud.watching?.world {
             return None;
         }
-        let mut fields = [0; 8];
-        fields[..6].copy_from_slice(&r.lanes([0; 6])?);
-        fields[7] = u32::from(r.u8()?);
-        if fields[7] != 0 {
-            fields[6] = r.u32()?;
-        }
+        let fields = r.lanes([0; hud::WORDS])?;
         (hud, fields)
     } else {
         if flags & 32 != 0 {
@@ -404,17 +390,15 @@ fn read_state(
         }
         (hud, r.lanes(base.widgets)?)
     };
-    let timer_tone = match fields[7] {
-        0 if fields[6] == 0 => None,
-        1..=5 if tick.wrapping_sub(fields[6]) < 256 => Some((
-            fields[6],
-            carve_sim::game::TimerTone::ALL[fields[7] as usize - 1],
-        )),
+    let [when, kind] = r.lanes(base.timer)?;
+    let timer_tone = match kind {
+        0 if when == 0 => None,
+        1..=5 if tick.wrapping_sub(when) < 256 => {
+            Some((when, carve_sim::game::TimerTone::ALL[kind as usize - 1]))
+        }
         _ => return None,
     };
-    let widgets = Values(std::array::from_fn(|i| {
-        std::array::from_fn(|j| fields[i * 3 + j] as i32)
-    }));
+    let widgets = Values::from_lanes(fields);
     let io = map.read_checkpoint(&mut r.0)?;
     if !r.0.is_empty() {
         return None;

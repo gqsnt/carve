@@ -219,6 +219,17 @@ impl Session {
             && down
             && !e.repeat
             && game.controls.scores
+            && ui.panel == Panel::Play
+            && (game.hub().is_none() || ui.show_scores)
+            && matches!(k, PageUp | PageDown)
+        {
+            game.turn_scores(k == PageDown);
+            return Intent::None;
+        }
+        if self.focused
+            && down
+            && !e.repeat
+            && game.controls.scores
             && game.hub().is_some()
             && ui.panel == Panel::Play
         {

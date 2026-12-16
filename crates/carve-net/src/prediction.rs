@@ -366,7 +366,9 @@ impl Client {
 
 #[derive(Default)]
 pub struct PeerView {
-    previous: Peers,
+    previous: [Option<Avatar>; VISIBLE_PEERS],
+    sampled: [u32; VISIBLE_PEERS],
+    span: [u32; VISIBLE_PEERS],
     latest: Option<Peers>,
 }
 
@@ -375,43 +377,57 @@ impl PeerView {
         if self
             .latest
             .as_ref()
-            .is_some_and(|p| !after(poses.tick, p.tick))
+            .is_some_and(|p| p.world_epoch == poses.world_epoch && !after(poses.tick, p.tick))
         {
             return false;
         }
-        if poses.held != 0
-            && let Some(old) = &self.latest
-            && old.world_epoch == poses.world_epoch
-        {
-            for i in 0..PLAYERS {
-                if poses.held & (1 << i) != 0 && old.occupants[i] == poses.occupants[i] {
-                    poses.poses[i] = old.poses[i];
-                }
+        for i in 0..VISIBLE_PEERS {
+            let same = self.latest.as_ref().filter(|old| {
+                old.world_epoch == poses.world_epoch && old.occupants[i] == poses.occupants[i]
+            });
+            if poses.held & (1 << i) != 0
+                && let Some(old) = same
+            {
+                poses.poses[i] = old.poses[i];
+                continue;
             }
+            self.previous[i] = same.and_then(|old| old.poses[i]);
+            self.span[i] = poses.tick.wrapping_sub(self.sampled[i]).max(1);
+            self.sampled[i] = poses.tick;
         }
-        self.previous = self.latest.replace(poses).unwrap_or_default();
+        self.latest = Some(poses);
         true
     }
-    pub fn occupants(&self) -> [SessionId; PLAYERS] {
+    pub fn occupants(&self) -> [SessionId; VISIBLE_PEERS] {
         self.latest
             .as_ref()
             .map(|p| p.occupants)
             .unwrap_or_default()
     }
-    pub fn sample(&self, fraction: f32) -> [Option<Avatar>; PLAYERS] {
+    pub fn sample(&self, fraction: f32) -> [Option<Avatar>; VISIBLE_PEERS] {
+        self.interpolate(None, fraction, Physics::SURF)
+    }
+    pub fn at_elapsed(&self, seconds: f32, physics: Physics) -> [Option<Avatar>; VISIBLE_PEERS] {
+        self.interpolate(Some(seconds), 0., physics)
+    }
+    fn interpolate(
+        &self,
+        elapsed: Option<f32>,
+        fraction: f32,
+        physics: Physics,
+    ) -> [Option<Avatar>; VISIBLE_PEERS] {
         let Some(latest) = &self.latest else {
-            return [None; PLAYERS];
+            return [None; VISIBLE_PEERS];
         };
+        let dt = physics.rate.dt();
         std::array::from_fn(|i| {
             let next = latest.poses[i]?;
-            let prev = if latest.occupants[i] == self.previous.occupants[i]
-                && latest.world_epoch == self.previous.world_epoch
-            {
-                self.previous.poses[i].unwrap_or(next)
-            } else {
-                next
-            };
-            Some(prev.between(next, fraction))
+            let prev = self.previous[i].unwrap_or(next);
+            let seconds = self.span[i] as f32 * dt;
+            let f = elapsed.map_or(fraction, |wall| {
+                (wall + latest.tick.wrapping_sub(self.sampled[i]) as f32 * dt) / seconds
+            });
+            Some(prev.between_samples(next, f, seconds, physics.max_velocity))
         })
     }
 }

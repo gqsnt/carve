@@ -30,6 +30,7 @@ pub struct Remote {
     pub client: Client,
     receiver: Receiver,
     stats: NetworkStats,
+    events: ordered::Inbox,
     peers: PeerView,
     scores: scores::Scores,
     score_request: Option<Instant>,
@@ -40,6 +41,17 @@ pub struct Remote {
     last_board: Option<Instant>,
     last_roster: Option<Instant>,
     last_snapshot: Instant,
+    handoff: Option<Box<Handoff>>,
+}
+
+struct Handoff {
+    destination: world::Destination,
+    previous: u32,
+    started: Instant,
+    retry: Instant,
+    sync: Sync,
+    receiver: Receiver,
+    anchor: Option<Authoritative>,
 }
 
 #[derive(Default)]
@@ -65,8 +77,9 @@ impl Sync {
         p: &PacketRef<'_>,
         map: Option<&Map>,
         cfg: Physics,
+        tick: u32,
     ) -> Result<()> {
-        let response = self.lane.receive(p, false)?;
+        let response = self.lane.receive_at(p, false, tick)?;
         if let Some(ack) = response.ack {
             send(socket, security, &ack)?;
         }
@@ -226,6 +239,7 @@ impl Remote {
             client,
             receiver,
             stats: NetworkStats::default(),
+            events: Default::default(),
             peers: PeerView::default(),
             scores: scores::Scores::default(),
             score_request: None,
@@ -236,6 +250,7 @@ impl Remote {
             last_board: None,
             last_roster: None,
             last_snapshot: Instant::now(),
+            handoff: None,
         })
     }
     /// Missing-map preflight uses exactly the same post-cookie admission.
@@ -323,7 +338,7 @@ impl Remote {
             };
             let bytes = &buf[..n];
             if let Some((info, session, receiver)) = &mut auth {
-                let Some(p) = session.open(bytes) else {
+                let Some(p) = session.open(&mut buf[..n]) else {
                     continue;
                 };
                 match p.kind {
@@ -332,7 +347,7 @@ impl Remote {
                         p.rejection().context("bad rejection")?
                     ),
                     PacketKind::Reliable | PacketKind::Ack | PacketKind::Recover => {
-                        if let Err(e) = sync.receive(&socket, session, &p, map, info.physics) {
+                        if let Err(e) = sync.receive(&socket, session, &p, map, info.physics, 0) {
                             if let Some(bye) = encode::bye(session.token()) {
                                 let _ = send(&socket, session, &bye);
                             }
@@ -405,7 +420,7 @@ impl Remote {
         }
         bail!("timed out connecting to {address}")
     }
-    pub fn peer_ids(&self) -> [SessionId; PLAYERS] {
+    pub fn peer_ids(&self) -> [SessionId; VISIBLE_PEERS] {
         self.peers.occupants()
     }
     pub fn standings(&self) -> Option<&group::Table> {
@@ -435,8 +450,139 @@ impl Remote {
     pub fn audio_session(&self) -> u64 {
         self.token
     }
+    pub fn committing(&self) -> bool {
+        self.handoff.is_some()
+    }
     pub fn transition(&self) -> Option<WorldTransition> {
         self.sync.transition
+    }
+    /// Advance a committed, preloaded world without opening a new socket.
+    /// The old view stays visible while waiting for an authenticated baseline.
+    /// If Enter or its reply is lost, re-send Enter with a fresh AEAD counter.
+    pub fn poll_commit(&mut self, map: &Map, offer: WorldTransition) -> Result<bool> {
+        ensure!(
+            offer.phase == world::Phase::Commit
+                && self.transition() == Some(offer)
+                && self.token != 0,
+            "stale world commit"
+        );
+        let dest = offer.destination;
+        let now = Instant::now();
+        if self.handoff.is_none() {
+            let resume = self.sync.resume.clone().context("unsigned Hub")?;
+            self.handoff = Some(Box::new(Handoff {
+                destination: dest,
+                previous: self.security.world(),
+                started: now,
+                retry: now,
+                sync: Sync {
+                    resume: Some(resume),
+                    ..Default::default()
+                },
+                receiver: Receiver::new(self.token),
+                anchor: None,
+            }));
+            self.security.enter_world(dest.serial);
+        }
+        let h = self.handoff.as_mut().context("missing transfer")?;
+        ensure!(h.destination == dest, "transfer in progress");
+        ensure!(
+            now.duration_since(h.started) < Duration::from_secs(8),
+            "destination timed out"
+        );
+        if now >= h.retry {
+            let enter = dest.enter(self.token).context("invalid destination")?;
+            match send(&self.socket, &mut self.security, &enter) {
+                Ok(_) => h.retry = now + Duration::from_millis(40),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => self.stats.blocked += 1,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let mut buf = [0; MAX_PACKET + 1];
+        for _ in 0..128 {
+            let n = match self.socket.recv(&mut buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                #[cfg(windows)]
+                Err(e) if e.raw_os_error() == Some(10040) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            self.stats.received += 1;
+            let Some(p) = self.security.open(&mut buf[..n]) else {
+                continue;
+            };
+            match p.kind {
+                PacketKind::Stay if world::Destination::read_packet(&p) == Some(dest) => {
+                    self.security.enter_world(h.previous);
+                    self.handoff = None;
+                    self.sync.transition = None;
+                    return Ok(false);
+                }
+                PacketKind::Reliable | PacketKind::Recover | PacketKind::Ack => {
+                    h.sync.receive(
+                        &self.socket,
+                        &mut self.security,
+                        &p,
+                        Some(map),
+                        offer.info.physics,
+                        0,
+                    )?;
+                }
+                PacketKind::State | PacketKind::Fragment => {
+                    if let Some(state) = h.receiver.accept(map, &p)
+                        && state.view.world_epoch == dest.world_epoch
+                    {
+                        h.anchor = Some(state);
+                    }
+                }
+                PacketKind::Events => {
+                    if let Some(ack) = self.events.receive(&p) {
+                        send(&self.socket, &mut self.security, &ack)?;
+                    }
+                }
+                PacketKind::Bye if p.payload.is_empty() => bail!("server closed the connection"),
+                _ => {}
+            }
+            if h.anchor
+                .as_ref()
+                .is_some_and(|s| h.sync.ready(s.view.course_generation))
+            {
+                break;
+            }
+        }
+        if !h
+            .anchor
+            .as_ref()
+            .is_some_and(|s| h.sync.ready(s.view.course_generation))
+        {
+            return Ok(false);
+        }
+        let mut done = self.handoff.take().context("missing destination")?;
+        let anchor = done.anchor.context("missing destination baseline")?;
+        self.info = offer.info;
+        self.physics = self.info.physics;
+        self.client = Client::new(self.physics, &anchor);
+        self.client.activate(
+            map,
+            done.sync
+                .course
+                .clone()
+                .context("missing destination rules")?,
+        );
+        done.sync.installed = done.sync.generation;
+        self.sync = done.sync;
+        self.receiver = done.receiver;
+        self.peers = Default::default();
+        self.scores = Default::default();
+        self.score_request = None;
+        self.waiting = None;
+        self.last_board = None;
+        self.last_roster = None;
+        self.show = None;
+        self.last_snapshot = Instant::now();
+        self.stats.snapshots += 1;
+        Ok(true)
     }
     pub fn prepared(&mut self, ready: world::Prepared) -> Result<()> {
         ensure!(
@@ -474,19 +620,38 @@ impl Remote {
     pub fn stats(&self) -> NetworkStats {
         self.stats
     }
-    pub fn peers(&self) -> [Option<Avatar>; PLAYERS] {
+    pub fn peers(&self) -> [Option<Avatar>; VISIBLE_PEERS] {
         let Some(last) = self.last_roster else {
-            return [None; PLAYERS];
+            return [None; VISIBLE_PEERS];
         };
         if last.elapsed() > Duration::from_millis(500) {
-            return [None; PLAYERS];
+            return [None; VISIBLE_PEERS];
         }
-        let period = self.physics.rate.dt() * self.physics.rate.ticks(0.05) as f32;
-        self.peers.sample(last.elapsed().as_secs_f32() / period)
+        self.peers
+            .at_elapsed(last.elapsed().as_secs_f32(), self.physics)
     }
     /// Only call while the user is looking at the scoreboard. Movement
     /// snapshots and player interpolation have no dependency on this path.
+    pub fn score_page(&mut self, page: u8) -> Result<()> {
+        ensure!(page < SCORE_PAGES, "page out of range");
+        self.scores.select(page, self.client.authority.world_epoch);
+        self.score_request = None;
+        self.request_scores()
+    }
+    pub fn turn_scores(&mut self, forward: bool) {
+        if let Some(board) = self.scores() {
+            let page = if forward {
+                (board.page() + 1) % board.pages()
+            } else {
+                (board.page() + board.pages() - 1) % board.pages()
+            };
+            self.scores.select(page, self.client.authority.world_epoch);
+            self.score_request = None;
+        }
+    }
     pub fn request_scores(&mut self) -> Result<()> {
+        self.scores
+            .select(self.scores.request, self.client.authority.world_epoch);
         ensure!(self.token != 0, "disconnected");
         let delay = if self.scores().is_some() { 500 } else { 250 };
         if self
@@ -495,7 +660,8 @@ impl Remote {
         {
             return Ok(());
         }
-        let packet = encode::score_request(self.token).context("could not encode score request")?;
+        let packet = encode::score_request(self.token, self.scores.request)
+            .context("could not encode score request")?;
         match send(&self.socket, &mut self.security, &packet) {
             Ok(_) => self.score_request = Some(Instant::now()),
             Err(e) if e.kind() == ErrorKind::WouldBlock => self.stats.blocked += 1,
@@ -540,6 +706,12 @@ impl Remote {
         map: &Map,
         mut on_snapshot: impl FnMut(Instant),
     ) -> Result<Adjust> {
+        if self.handoff.is_some() {
+            return Ok(Adjust {
+                matched: true,
+                ..Default::default()
+            });
+        }
         ensure!(self.token != 0, "disconnected");
         let mut buf = [0; MAX_PACKET + 1];
         let mut total = Adjust {
@@ -556,7 +728,7 @@ impl Remote {
                 Err(e) => return Err(e.into()),
             };
             self.stats.received += 1;
-            let Some(p) = self.security.open(&buf[..n]) else {
+            let Some(p) = self.security.open(&mut buf[..n]) else {
                 self.stats.invalid += 1;
                 continue;
             };
@@ -568,7 +740,19 @@ impl Remote {
                         &p,
                         Some(map),
                         self.physics,
+                        self.client.current.tick,
                     )?;
+                }
+                PacketKind::Events => {
+                    let Some(ack) = self.events.receive(&p) else {
+                        self.stats.invalid += 1;
+                        continue;
+                    };
+                    match send(&self.socket, &mut self.security, &ack) {
+                        Ok(_) => {}
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => self.stats.blocked += 1,
+                        Err(e) => return Err(e.into()),
+                    }
                 }
                 PacketKind::Scores => match self.scores.receive(&p) {
                     Some(true) => self.last_board = Some(Instant::now()),
@@ -627,6 +811,9 @@ impl Remote {
     }
     pub fn step(&mut self, map: &Map, cmd: UserCmd, command: Option<Text>) -> Result<Step> {
         ensure!(self.token != 0, "disconnected");
+        if self.handoff.is_some() {
+            return Ok(Step::default());
+        }
         if let Some(line) = command {
             ensure!(
                 self.client.queue(&line),
@@ -658,8 +845,14 @@ impl Remote {
         }
         Ok(self.client.last_step)
     }
+    pub fn events(&self) -> &ordered::Inbox {
+        &self.events
+    }
     pub fn view(&self) -> View {
+        let latest = self.events.latest();
         View {
+            notice: latest.map(|e| e.line),
+            span: latest.map_or_else(Default::default, |e| e.span),
             group: self.client.authority.group.map(|mut g| {
                 let ahead = self
                     .client

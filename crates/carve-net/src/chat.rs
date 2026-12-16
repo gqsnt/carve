@@ -166,7 +166,7 @@ impl Span {
         let (name, body) = s.split_at_checked(self.name_len as usize)?;
         Some((name, body.strip_prefix(SEPARATOR)?))
     }
-    fn valid(self, s: &str) -> bool {
+    pub(super) fn valid(self, s: &str) -> bool {
         if self.author.0 == 0 {
             return self.name_len == 0
                 && matches!(self.channel, SYSTEM | RECORDS | EVENTS | 16..=63);

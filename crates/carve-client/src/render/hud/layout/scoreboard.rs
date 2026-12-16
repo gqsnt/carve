@@ -44,14 +44,21 @@ impl Canvas<'_> {
         );
         self.right(
             Label,
-            &label!("{n} / {}", server.capacity),
+            &label!(
+                "{} / {}",
+                scores.map_or(server.players, |s| s.total),
+                server.capacity
+            ),
             x + width - 26.,
             y + header * 0.5 - 9.,
             PAPER,
         );
+        let page = scores
+            .filter(|s| s.pages() > 1)
+            .map(|s| label!("PGUP / PGDN    {} / {}", s.page() + 1, s.pages()));
         self.right(
             Small,
-            "PLAYERS",
+            page.as_ref().map_or("WORLD PLAYERS", |p| p.as_str()),
             x + width - 26.,
             y + header * 0.5 + 12.,
             SUB,

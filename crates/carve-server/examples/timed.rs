@@ -2,8 +2,9 @@
 //! No position or server state edits. Every player uses only movement inputs.
 use anyhow::{Context, Result, ensure};
 use carve_db::Sqlite;
-use carve_net::{Input, PLAYERS, TickInput};
-use carve_server::{Arena, Server, TickBatch};
+use carve_net::{Input, TickInput};
+use carve_server::DEFAULT_CAPACITY;
+use carve_server::{Arena, Server};
 use carve_sim::{Physics, Player, UserCmd, Vec3, buttons, game::Phase};
 use std::path::Path;
 
@@ -57,11 +58,11 @@ fn pilot(tick: u32, kind: usize, h: &mut Hops, p: &Player) -> UserCmd {
     cmd
 }
 
-fn play(server: &mut Server) -> Result<[Hops; PLAYERS]> {
-    let mut hops: [_; PLAYERS] = std::array::from_fn(|_| Hops::default());
-    let mut contacts = [0_u16; PLAYERS];
-    let mut previous_z = [0.; PLAYERS];
-    let mut batch: TickBatch = [None; PLAYERS];
+fn play(server: &mut Server) -> Result<[Hops; DEFAULT_CAPACITY]> {
+    let mut hops: [_; DEFAULT_CAPACITY] = std::array::from_fn(|_| Hops::default());
+    let mut contacts = [0_u16; DEFAULT_CAPACITY];
+    let mut previous_z = [0.; DEFAULT_CAPACITY];
+    let mut batch = [None; DEFAULT_CAPACITY];
     for tick in 1..=TICKS {
         for (i, slot) in batch.iter_mut().enumerate() {
             let r = &server.session(i).context("lost runner")?.runner;
@@ -79,7 +80,8 @@ fn play(server: &mut Server) -> Result<[Hops; PLAYERS]> {
         }
         let stats = server.tick(&batch);
         ensure!(
-            stats.players as usize == PLAYERS && stats.gaps + stats.errors + stats.overflows == 0,
+            stats.players as usize == DEFAULT_CAPACITY
+                && stats.gaps + stats.errors + stats.overflows == 0,
             "tick {tick}: {stats:?}"
         );
         for (i, h) in hops.iter_mut().enumerate() {
@@ -150,18 +152,18 @@ fn main() -> Result<()> {
         "unknown bhop_lego2 revision"
     );
     let mut server = Server::new(arena, Physics::BHOP, Box::new(Sqlite::memory()?))?;
-    for i in 0..PLAYERS {
+    for i in 0..DEFAULT_CAPACITY {
         ensure!(server.join(&format!("runner-{i}"), false)? == i);
     }
     let mut result = None;
     let alloc = allocation_counter::measure(|| result = Some(play(&mut server)));
     let hops = result.context("no result")??;
     println!(
-        "bhop_lego2 100 Hz {PLAYERS} players {TICKS} ticks, allocations={} bytes={}",
+        "bhop_lego2 100 Hz {DEFAULT_CAPACITY} players {TICKS} ticks, allocations={} bytes={}",
         alloc.count_total, alloc.bytes_total
     );
     for (sample, label) in hops.iter().zip(["held", "3 ticks", "6 ticks", "linger"]) {
-        println!("{label} x{} {sample:?}", PLAYERS / 4);
+        println!("{label} x{} {sample:?}", DEFAULT_CAPACITY / 4);
     }
     for (i, h) in hops.iter().enumerate() {
         if i % 4 == 3 {

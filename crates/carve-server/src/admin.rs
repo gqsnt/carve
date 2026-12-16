@@ -24,7 +24,7 @@ impl Default for Admin {
 fn now() -> i64 {
     carve_net::auth::now() as i64
 }
-fn split(s: &str) -> (&str, &str) {
+pub(crate) fn split(s: &str) -> (&str, &str) {
     s.trim()
         .split_once(' ')
         .map_or((s.trim(), ""), |(a, b)| (a, b.trim()))
@@ -51,11 +51,15 @@ fn expiry(s: &str, time: i64) -> Result<Option<i64>> {
     ))
 }
 fn account(s: &str) -> Result<AccountId> {
-    let id = AccountId(s.trim_start_matches('#').parse()?);
+    let id = AccountId(s.parse()?);
     ensure!(id.0 != 0, "invalid account ID");
     Ok(id)
 }
 
+pub(crate) struct Actor {
+    id: AccountId,
+    grants: Grants,
+}
 impl Server {
     pub fn set_owners(&mut self, owners: &[i64]) -> Result<()> {
         ensure!(
@@ -118,23 +122,38 @@ impl Server {
         );
         Ok(())
     }
-    fn target(&self, s: &str) -> Result<(usize, AccountId)> {
-        ensure!(!s.is_empty(), "specify a player or #account");
-        let account = if s.starts_with('#') {
-            Some(account(s)?)
-        } else {
-            None
-        };
-        self.slots
-            .iter()
-            .enumerate()
-            .find_map(|(i, slot)| {
-                let r = &slot.as_ref()?.runner;
-                account
-                    .map_or_else(|| r.name.eq_ignore_ascii_case(s), |a| a == r.id)
-                    .then_some((i, r.id))
-            })
-            .context("player not found")
+    pub(crate) fn moderator(&mut self, slot: usize) -> Result<Actor> {
+        let s = self.session(slot).context("not connected")?;
+        let (id, local) = (s.runner.id, s.local_editor);
+        ensure!(local || self.admin.enabled, "administration disabled");
+        Ok(Actor {
+            id,
+            grants: self.grants(id, local, now()),
+        })
+    }
+    pub(crate) fn target(&self, s: &str) -> Result<Option<(usize, AccountId)>> {
+        ensure!(!s.is_empty(), "specify a player, #session or @account");
+        if let Some(raw) = s.strip_prefix('#').or_else(|| s.strip_prefix("session:")) {
+            let id = carve_net::SessionId(raw.parse().context("invalid session")?);
+            ensure!(id.0 != 0, "invalid session");
+            return Ok(self
+                .lookup(id)
+                .and_then(|i| Some((i, self.session(i)?.runner.id))));
+        }
+        let account = s
+            .strip_prefix('@')
+            .or_else(|| s.strip_prefix("account:"))
+            .map(account)
+            .transpose()?;
+        let mut found = self.slots.iter().enumerate().filter_map(|(i, slot)| {
+            let r = &slot.as_ref()?.runner;
+            account
+                .map_or_else(|| r.name.eq_ignore_ascii_case(s), |a| a == r.id)
+                .then_some((i, r.id))
+        });
+        let result = found.next();
+        ensure!(found.next().is_none(), "ambiguous target, specify #session");
+        Ok(result)
     }
     pub(super) fn admin_command(&mut self, id: usize, line: &str) -> Result<bool> {
         let t = now();
@@ -159,7 +178,6 @@ impl Server {
         }
         ensure!(self.admin.enabled || local, "administration disabled");
         let (who, args) = split(args);
-        let mut kick = None;
         let (action, reason) = match cmd {
             "settier" => {
                 ensure!(grants.edit, "mapper permission required");
@@ -180,14 +198,65 @@ impl Server {
             }
             "unban" => {
                 ensure!(grants.admin, "administrator permission required");
-                let target = account(who)?;
+                // Unban only takes an account. Retain the old #id spelling
+                // for this offline-only operation.
+                let target = account(
+                    who.strip_prefix("account:")
+                        .or_else(|| who.strip_prefix(['@', '#']))
+                        .unwrap_or(who),
+                )?;
                 (
                     Action::Unban { target },
                     if args.is_empty() { "review" } else { args },
                 )
             }
+            _ => {
+                let (slot, target) = self.target(who)?.context("player not found")?;
+                let context = if cmd == "report" {
+                    self.session(id).context("reporter")?.report_context(target)
+                } else {
+                    String::new()
+                };
+                self.apply_online(Actor { id: actor, grants }, slot, cmd, args, context)?;
+                self.session_mut(id)
+                    .context("not connected")?
+                    .runner
+                    .notice(format_args!("{cmd} submitted for {who}"));
+                return Ok(true);
+            }
+        };
+        ensure!(!reason.is_empty(), "provide a reason");
+        self.host.storage().moderate(Decision {
+            actor,
+            reason: reason.into(),
+            action,
+        })?;
+        self.session_mut(id)
+            .context("not connected")?
+            .runner
+            .notice(format_args!("{cmd} submitted for {who}"));
+        Ok(true)
+    }
+    /// The Hub resolves a live session, then calls the same service as a
+    /// standalone world. Evidence and target permissions come from its world.
+    pub(crate) fn apply_online(
+        &mut self,
+        who: Actor,
+        slot: usize,
+        cmd: &str,
+        args: &str,
+        context: String,
+    ) -> Result<()> {
+        let Actor { id: actor, grants } = who;
+        let t = now();
+        ensure!(
+            matches!(cmd, "kick" | "mute" | "ban" | "report"),
+            "unsupported action"
+        );
+        let target = self.session(slot).context("player left")?.runner.id;
+        let mut kick = None;
+        let (action, reason) = match cmd {
             "report" => {
-                let (slot, target) = self.target(who)?;
                 ensure!(
                     target != actor && !args.is_empty(),
                     "!report <player> <reason>"
@@ -197,7 +266,7 @@ impl Server {
                 (
                     Action::Report {
                         target,
-                        chat_context: self.session(id).context("reporter")?.report_context(target),
+                        chat_context: context,
                         evidence,
                     },
                     args,
@@ -205,7 +274,6 @@ impl Server {
             }
             _ => {
                 ensure!(grants.moderate, "moderator permission required");
-                let (slot, target) = self.target(who)?;
                 let trusted = self.session(slot).is_some_and(|s| s.local_editor);
                 ensure!(
                     grants.level() > self.grants(target, trusted, t).level(),
@@ -275,10 +343,6 @@ impl Server {
         if let Some(slot) = kick {
             self.leave(slot);
         }
-        self.session_mut(id)
-            .context("not connected")?
-            .runner
-            .notice(format_args!("{cmd} submitted for {who}"));
-        Ok(true)
+        Ok(())
     }
 }

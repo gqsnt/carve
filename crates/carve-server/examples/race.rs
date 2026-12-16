@@ -4,8 +4,9 @@ pub mod bench_support;
 use anyhow::{Context, Result, ensure};
 use bench_support::{Wire, memory};
 use carve_db::{Sqlite, Storage};
-use carve_net::{Input, PLAYERS, TickInput, encode};
+use carve_net::{Input, TickInput, encode};
 use carve_plugins::{Phase, ghost::Ghost};
+use carve_server::DEFAULT_CAPACITY;
 use carve_server::{Arena, Server};
 use carve_sim::{Physics, UserCmd};
 use std::{
@@ -53,7 +54,7 @@ fn main() -> Result<()> {
     let ticks = fields[3].parse::<u32>()?;
     let expected = fields[4].parse::<u64>()?;
     let n = args[3].to_str().context("players")?.parse::<usize>()?;
-    ensure!((1..=PLAYERS).contains(&n) && (1..=1_000_000).contains(&ticks));
+    ensure!((1..=DEFAULT_CAPACITY).contains(&n) && (1..=1_000_000).contains(&ticks));
     let path = Path::new(&args[2]);
     let mut server = if pg {
         std::fs::create_dir(path)?;
@@ -85,7 +86,7 @@ fn main() -> Result<()> {
         wire.push(Wire::new(&server, i, secure)?);
     }
     let board = server.session(0).context("runner")?.runner.board();
-    let mut batch = [None; PLAYERS];
+    let mut batch = [None; DEFAULT_CAPACITY];
     let mut samples = Vec::with_capacity(ticks as usize);
     let mut finish = 0;
     let mut bytes = 0;

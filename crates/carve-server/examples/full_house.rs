@@ -2,7 +2,8 @@
 //! client joins the last slot and captures the real two-page scoreboard.
 use anyhow::{Context, Result, ensure};
 use carve_db::Sqlite;
-use carve_net::{PLAYERS, Remote, Text};
+use carve_net::{Remote, Text};
+use carve_server::DEFAULT_CAPACITY;
 use carve_server::{Arena, Dedicated, Server};
 use carve_sim::{Physics, UserCmd, buttons};
 use std::{
@@ -13,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const NAMES: [&str; PLAYERS - 1] = [
+const NAMES: [&str; DEFAULT_CAPACITY - 1] = [
     "Keel",
     "Mesa",
     "Beacon",
@@ -118,8 +119,8 @@ fn main() -> Result<()> {
             players.push(Remote::connect(addr, name, arena.identity, &arena.map)?);
         }
         let frames = scope.spawn(|| -> Result<()> {
-            capture(addr, maps, "standings", "1280x720", PLAYERS)?;
-            capture(addr, maps, "standings-small", "640x360", PLAYERS)
+            capture(addr, maps, "standings", "1280x720", DEFAULT_CAPACITY)?;
+            capture(addr, maps, "standings-small", "640x360", DEFAULT_CAPACITY)
         });
         let mut next = Instant::now();
         let mut tick = 0;

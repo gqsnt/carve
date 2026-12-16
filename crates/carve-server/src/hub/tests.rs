@@ -133,6 +133,54 @@ fn connect(h: &mut Hub, i: usize, name: &str, prior: Option<&auth::Resume>) -> R
         worker.join().ok().context("client panicked")?
     })
 }
+fn complete(h: &mut Hub, r: &mut Remote, now: impl Fn() -> Instant) -> Result<()> {
+    let offer = r.transition().context("missing commit")?;
+    let i = h
+        .find(offer.destination.world_epoch)
+        .context("destination lost")?;
+    let arena = h.worlds[i].game.server.arena.clone();
+    let start = Instant::now();
+    loop {
+        if r.poll_commit(&arena.map, offer)? {
+            return Ok(());
+        }
+        h.poll(now())?;
+        h.transfers(now());
+        ensure!(start.elapsed() < seconds(2), "commit timed out");
+        thread::yield_now()
+    }
+}
+
+#[test]
+fn cancelled_enter_rolls_back_on_original_route() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut h = f.hub()?;
+    add(&mut h, 1, Lifecycle::Overtime)?;
+    let mut r = connect(&mut h, 0, "guest", None)?;
+    let token = r.audio_session();
+    h.prepare(0, 0, 1, false, None, Instant::now())?;
+    pump(&mut h, &mut r, 6, None)?;
+    let destination = r.transition().context("prepare")?.destination;
+    r.prepared(world::Prepared {
+        destination,
+        ready: true,
+    })?;
+    pump(&mut h, &mut r, 6, None)?;
+    let offer = r.transition().context("commit")?;
+    let arena = h.worlds[1].game.server.arena.clone();
+    assert!(!r.poll_commit(&arena.map, offer)?);
+    h.worlds[0].game.peers[0].as_mut().unwrap().travel = None;
+    h.poll(Instant::now())?;
+    h.transfers(Instant::now());
+    assert!(!r.poll_commit(&arena.map, offer)?);
+    assert!(r.transition().is_none());
+    let before = r.stats().snapshots;
+    pump(&mut h, &mut r, 6, None)?;
+    assert!(r.stats().snapshots > before);
+    assert_eq!(h.traffic().transfers, 0);
+    assert_eq!(token, r.audio_session());
+    Ok(())
+}
 fn pump(h: &mut Hub, r: &mut Remote, ticks: u32, command: Option<&str>) -> Result<()> {
     let i = h.index(&r.info.map).context("map")?;
     let arena = h.worlds[i].game.server.arena.clone();
@@ -207,18 +255,11 @@ fn signed_transfer_cross_world_spectate_and_party_follow() -> Result<()> {
     })?;
     pump(&mut hub, &mut watcher, 7, None)?;
     assert_eq!(watcher.transition().unwrap().phase, Phase::Commit);
-    let elapsed = Instant::now();
-    let mut joined = connect(&mut hub, 1, "camera", watcher.resume())?;
-    let cost = elapsed.elapsed();
-    println!(
-        "signed preloaded destination rejoin {:.3} ms",
-        cost.as_secs_f64() * 1000.
-    );
-    if !cfg!(debug_assertions) {
-        assert!(cost < Duration::from_millis(200))
-    }
-    assert!(watcher.superseded_by(&joined));
-    drop(watcher);
+    let mut joined = watcher;
+    let route = joined.audio_session();
+    complete(&mut hub, &mut joined, Instant::now)?;
+    assert_eq!(route, joined.audio_session());
+    println!("signed commit session={session} route_unchanged=true");
     pump(&mut hub, &mut joined, 14, None)?;
     assert_eq!(joined.resume().unwrap().session_id().unwrap(), session);
     assert_eq!(joined.view().focus, Some(target));
@@ -231,7 +272,7 @@ fn signed_transfer_cross_world_spectate_and_party_follow() -> Result<()> {
     assert_eq!(joined.hub().unwrap().party.len(), 2);
     assert!(hub.metrics().contains("carve_world_egress_bytes_total"));
     let stats = hub.traffic();
-    assert_eq!(stats.joined, 3);
+    assert_eq!((stats.joined, stats.transfers, stats.exchanges), (2, 1, 2));
     assert!(
         stats.snapshots > 20
             && stats.sent > stats.snapshots
@@ -610,7 +651,18 @@ fn persisted_rotation_and_preload_commit_are_live() -> Result<()> {
     pump(&mut h, &mut r, 6, None)?;
     assert_eq!(r.transition().unwrap().phase, Phase::Commit);
     assert_eq!(h.featured(), Some(1));
-    let live = connect(&mut h, 1, "rider", r.resume())?;
+    let mut live = r;
+    let map = h.worlds[1].game.server.arena.clone();
+    h.poll(Instant::now())?;
+    assert!(!live.poll_commit(&map.map, live.transition().unwrap())?);
+    let mut lost = [0; MAX_PACKET + 1];
+    let (n, _) = h.socket.recv_from(&mut lost)?;
+    assert_eq!(
+        auth::Session::routing(&lost[..n]),
+        Some(live.audio_session())
+    );
+    complete(&mut h, &mut live, Instant::now)?;
+    assert_eq!((h.traffic().joined, h.traffic().transfers), (1, 1));
     assert_eq!(live.view().world_epoch, prepare.destination.world_epoch);
     let db = rusqlite::Connection::open(f.0.join("hub.sqlite"))?;
     loop {
@@ -866,5 +918,91 @@ fn planted_delay_counts_from_release() -> Result<()> {
         lag.as_nanos(),
         sibling.as_nanos()
     );
+    Ok(())
+}
+
+#[test]
+fn featured_500_hidden_last_page_and_300_votes() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut cfg = f.config();
+    cfg.hub.capacity = 500;
+    let mut hub = Hub::bind(cfg.prepare(None, None)?)?;
+    let mut remote = connect(&mut hub, 0, "reader", None)?;
+    let server = &mut hub.worlds[0].game.server;
+    for n in 2..=500 {
+        server.join(&format!("run-{n}"), false)?;
+    }
+    assert_eq!(server.online(), 500);
+    server.command(0, "!hide on")?;
+    assert!(server.view(0, 0).context("viewer")?.hud.hidden);
+    let mut ids = std::collections::BTreeSet::new();
+    for page in 0..16 {
+        let scores = server
+            .score_page(0, page, |_| None)
+            .context("missing page")?;
+        assert_eq!((scores.page(), scores.total), (page, 500));
+        for row in scores.slots.iter().flatten() {
+            assert!(ids.insert(row.session.0));
+        }
+    }
+    assert_eq!(ids.len(), 500);
+    let last = server.session(499).context("last runner")?.session;
+    remote.score_page(15)?;
+    pump(&mut hub, &mut remote, 3, None)?;
+    let board = remote.scores().context("lost last page")?;
+    assert_eq!((board.page(), board.pages(), board.total), (15, 16, 500));
+    assert_eq!(board.viewer, u8::MAX);
+    assert_eq!(board.slots.iter().flatten().count(), 20);
+    assert_eq!(board.slots[19].context("500th entry")?.session, last);
+    let server = &mut hub.worlds[0].game.server;
+    for n in 0..299 {
+        server.command(n, "!rtv")?;
+    }
+    assert!(server.host.requested_change().is_none());
+    server.command(299, "!rtv")?;
+    assert!(server.host.requested_change().is_some());
+    println!("Featured roster 500/500 hidden=true page=16/16 RTV 299=false 300=true");
+    Ok(())
+}
+
+#[test]
+fn moderation_across_worlds_separates_session_and_account_numbers() -> Result<()> {
+    use carve_db::AccountId;
+    let f = Fixture::new()?;
+    let mut hub = f.hub()?;
+    add(&mut hub, 1, Lifecycle::Overtime)?;
+    let owner = hub.worlds[0]
+        .game
+        .server
+        .join_as(AccountId(1), "issuer", "owner", false)?;
+    hub.worlds[0].game.server.set_owners(&[1])?;
+    let first = hub.worlds[1]
+        .game
+        .server
+        .join_as(AccountId(2), "issuer", "first", false)?;
+    let id = hub.worlds[1]
+        .game
+        .server
+        .session(first)
+        .context("first")?
+        .session;
+    let second =
+        hub.worlds[1]
+            .game
+            .server
+            .join_as(AccountId(id.0.into()), "issuer", "second", false)?;
+    let guest = hub.worlds[0].game.server.join("ordinary", false)?;
+    let send = |hub: &mut Hub, slot, cmd: &str| -> Result<()> {
+        hub.worlds[0].game.server.command(slot, cmd)?;
+        hub.drain_commands(Instant::now());
+        Ok(())
+    };
+    send(&mut hub, guest, &format!("!kick #{id} invalid"))?;
+    assert_eq!(hub.worlds[1].population(), 2);
+    send(&mut hub, owner, &format!("!kick @{id} account"))?;
+    assert!(hub.worlds[1].game.server.session(first).is_some());
+    assert!(hub.worlds[1].game.server.session(second).is_none());
+    send(&mut hub, owner, &format!("!kick #{id} session"))?;
+    assert!(hub.worlds[1].game.server.session(first).is_none());
     Ok(())
 }

@@ -9,7 +9,7 @@ use std::sync::{
 
 pub(super) const RATE: u32 = 48_000;
 pub(super) const BLOCK: usize = 1024;
-pub(super) type Music = [f32; BLOCK];
+pub(super) type Music = (u32, [f32; BLOCK]);
 pub(super) const QUEUE: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +59,8 @@ pub(super) struct Control {
     pub muted: AtomicBool,
     pub speed: AtomicU32,
     pub reset: AtomicU32,
+    pub scene: AtomicU32,
+    pub opens: AtomicU32,
     channels: [AtomicU32; 7],
 }
 impl Control {
@@ -68,6 +70,8 @@ impl Control {
             muted: AtomicBool::new(false),
             speed: AtomicU32::new(0),
             reset: AtomicU32::new(0),
+            scene: AtomicU32::new(0),
+            opens: AtomicU32::new(0),
             channels: Channel::ALL.map(|c| AtomicU32::new(c.percent(levels).into())),
         }
     }
@@ -151,7 +155,7 @@ impl Voice {
 pub(super) struct Mixer {
     input: Receiver<Cue>,
     music: Receiver<Music>,
-    block: Music,
+    block: [f32; BLOCK],
     at: usize,
     voices: [Option<Voice>; 20],
     control: Arc<Control>,
@@ -207,6 +211,7 @@ impl Mixer {
         if cleared {
             self.reset = reset;
             self.voices.fill(None);
+            self.at = BLOCK;
             self.air = 0.;
         }
         for _ in 0..QUEUE {
@@ -225,6 +230,7 @@ impl Mixer {
             self.control.gain(Channel::Music)
         };
         let mut available = music > 0.;
+        let scene = self.control.scene.load(Ordering::Acquire);
         let (stereo, tail) = buffer.as_chunks_mut::<2>();
         tail.fill(0.);
         for frame in stereo {
@@ -233,11 +239,19 @@ impl Mixer {
             frame.fill(self.wind * self.air);
             if available {
                 if self.at == BLOCK {
-                    if let Ok(data) = self.music.try_recv() {
-                        self.block = data;
-                        self.at = 0;
-                    } else {
-                        available = false;
+                    // A previous map's decoder can race a switch. Never
+                    // let its queued samples bleed into the new soundscape.
+                    available = false;
+                    for _ in 0..8 {
+                        let Ok((id, data)) = self.music.try_recv() else {
+                            break;
+                        };
+                        if id == scene {
+                            self.block = data;
+                            self.at = 0;
+                            available = true;
+                            break;
+                        }
                     }
                 }
                 if available {

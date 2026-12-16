@@ -1,7 +1,7 @@
 //! Release benchmark for one map per process. See tools/bench/server.py.
 use anyhow::{Context, Result, ensure};
 use carve_db::{FileBlobStore, Sqlite, Storage};
-use carve_net::{Input, Line, PLAYERS, Text, TickInput, encode};
+use carve_net::{Input, Line, Text, TickInput, VISIBLE_PEERS, encode};
 use carve_server::{
     Arena, Dedicated, Server, catalog,
     interest::{Budget, Interest, Slots},
@@ -203,7 +203,7 @@ fn exercise(s: &mut Server, n: usize, ticks: u32, mode: &str) -> Result<(Vec<u64
     let mut c = Counters::default();
     let mut skipped = vec![0u32; n];
     let mut batch = vec![None; s.capacity()];
-    let mut grid = Interest::new(if hub && n > PLAYERS { n } else { 0 });
+    let mut grid = Interest::new(if hub && n > VISIBLE_PEERS { n } else { 0 });
     let mut recipients = (0..if hub { n } else { 0 })
         .map(|_| (Slots::default(), Budget::default()))
         .collect::<Vec<_>>();
@@ -254,7 +254,7 @@ fn exercise(s: &mut Server, n: usize, ticks: u32, mode: &str) -> Result<(Vec<u64
             // The same shared 32-slot path and per-recipient overflow
             // selection as Dedicated::tick, at the same roster period.
             frame += 1;
-            let common = if n <= PLAYERS {
+            let common = if n <= VISIBLE_PEERS {
                 Some(encode::Roster::new(&s.peers()).context("pose list")?)
             } else {
                 grid.rebuild(s);
@@ -347,7 +347,7 @@ fn main() -> Result<()> {
         _ => anyhow::bail!("unknown storage"),
     };
     ensure!(
-        (n <= PLAYERS || mode == "hub" && n <= carve_net::MAX_RUNNERS)
+        (n <= VISIBLE_PEERS || mode == "hub" && n <= carve_net::MAX_RUNNERS)
             && (mode != "hub" || n >= 2)
             && ticks <= 1_000_000
             && ((n == 0) == (ticks == 0))

@@ -1,13 +1,14 @@
-//! CRV14 first verifies return reachability without allocating a slot or
+//! CRV15 first verifies return reachability without allocating a slot or
 //! performing any public-key operation. An ephemeral X25519 exchange binds
 //! the possession proof to this transcript. It authenticates client identity
-//! to the server. Hubs sign the transcript. Traffic remains unencrypted.
+//! to the server. Hubs sign the transcript. The first Join and all session traffic use directional AEAD.
 use super::*;
 use crate::codec::{self, Buffer, Reader};
 use anyhow::{Context, Result, ensure};
 use carve_sim::Hash;
 use hmac::{Hmac, Mac};
 use ring::{
+    aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey},
     agreement::{self, EphemeralPrivateKey, X25519},
     rand::{SecureRandom, SystemRandom},
 };
@@ -62,7 +63,7 @@ impl Gate {
     }
     fn tag(&self, addr: SocketAddr, hello: Hello, bucket: u64) -> Option<Mac256> {
         let mut h = self.secret.clone();
-        h.update(b"carve/cookie/14");
+        h.update(b"carve/cookie/15");
         h.update(&bucket.to_le_bytes());
         h.update(&addr.port().to_le_bytes());
         match addr {
@@ -205,11 +206,12 @@ impl Initiator {
 pub struct Session {
     token: u64,
     nonce: Hash,
-    write: Mac256,
-    read: Mac256,
+    write: LessSafeKey,
+    read: LessSafeKey,
     sent: u64,
     high: u64,
     seen: u128,
+    world: u32,
 }
 impl Session {
     fn derive(
@@ -222,7 +224,7 @@ impl Session {
         server: bool,
     ) -> Result<Self> {
         let transcript = Sha256::new()
-            .chain_update(b"carve/14/x25519")
+            .chain_update(b"carve/15/x25519")
             .chain_update(encode::hello(0, hello).context("invalid hello")?.as_slice())
             .chain_update(client)
             .chain_update(offer)
@@ -241,8 +243,14 @@ impl Session {
             k.update(&[1]);
             Ok(k.finalize().into_bytes().into())
         };
-        let mut write = mac(&expand(b"client to server")?)?;
-        let mut read = mac(&expand(b"server to client")?)?;
+        let cipher = |info: &[u8]| -> Result<LessSafeKey> {
+            let secret = expand(info)?;
+            let raw = UnboundKey::new(&CHACHA20_POLY1305, &secret)
+                .map_err(|_| anyhow::anyhow!("session key"))?;
+            Ok(LessSafeKey::new(raw))
+        };
+        let mut write = cipher(b"client to server")?;
+        let mut read = cipher(b"server to client")?;
         if server {
             std::mem::swap(&mut write, &mut read);
         }
@@ -254,6 +262,7 @@ impl Session {
             sent: 0,
             high: 0,
             seen: 0,
+            world: 0,
         })
     }
     pub fn token(&self) -> u64 {
@@ -268,41 +277,85 @@ impl Session {
         Some(packet)
     }
 
-    /// The sender owns this datagram until transmission, so append the
-    /// counter and tag directly, without copying a second MTU buffer.
-    pub fn seal_in_place(&mut self, packet: &mut Packet) -> Option<()> {
-        if packet.remaining_capacity() < OVERHEAD {
-            return None;
+    /// Separate authenticated domains reject delayed inputs, snapshots and
+    /// reliable ACKs from the previous world, even inside the replay window.
+    pub fn enter_world(&mut self, serial: u32) {
+        self.world = serial;
+    }
+    pub fn world(&self) -> u32 {
+        self.world
+    }
+
+    // Each direction has an independent X25519/HKDF-derived key. This
+    // counter never rolls back, even for retries or in-place world changes.
+    fn nonce(&self, seq: u64, kind: PacketKind) -> Nonce {
+        let mut value = [0; 12];
+        // The confirmation and its negative acknowledgement must work on
+        // either side of the atomic move, including after a lost reply.
+        if !matches!(kind, PacketKind::Enter | PacketKind::Stay) {
+            value[..4].copy_from_slice(&self.world.to_le_bytes());
         }
+        value[4..].copy_from_slice(&seq.to_le_bytes());
+        Nonce::assume_unique_for_key(value)
+    }
+
+    pub fn seal_in_place(&mut self, packet: &mut Packet) -> Option<()> {
+        let plain = decode(packet)?;
+        (plain.token == self.token && packet.remaining_capacity() >= OVERHEAD).then_some(())?;
+        let size = 13 + plain.payload.len();
+        let kind = plain.kind;
+        // Reject can occur both before and after the key exchange. Drop
+        // discovery framing, including its CRC, before encrypting it.
+        packet.truncate(size);
+        packet[..4].copy_from_slice(&codec::MAGIC);
+        packet[4] |= 0x80;
         self.sent = self.sent.checked_add(1)?;
-        packet
-            .try_extend_from_slice(&self.sent.to_le_bytes())
+        let (header, body) = packet.split_at_mut(13);
+        let tag = self
+            .write
+            .seal_in_place_separate_tag(self.nonce(self.sent, kind), Aad::from(&*header), body)
             .ok()?;
-        let mut h = self.write.clone();
-        h.update(packet);
-        packet
-            .try_extend_from_slice(&h.finalize().into_bytes()[..16])
-            .ok()
+        packet.try_extend_from_slice(tag.as_ref()).ok()?;
+        packet.try_extend_from_slice(&self.sent.to_le_bytes()).ok()
     }
     pub fn routing(bytes: &[u8]) -> Option<u64> {
-        if !(17 + OVERHEAD..=MAX_PACKET).contains(&bytes.len()) {
+        if !(13 + OVERHEAD..=MAX_PACKET).contains(&bytes.len())
+            || !bytes.starts_with(&codec::MAGIC)
+            || bytes[4] & 0x80 == 0
+        {
             return None;
         }
-        Some(u64::from_le_bytes(bytes.get(5..13)?.try_into().ok()?))
+        Some(u64::from_le_bytes(bytes[5..13].try_into().ok()?))
     }
-    pub fn open<'a>(&mut self, bytes: &'a [u8]) -> Option<PacketRef<'a>> {
+    /// Read-only datagram adapter, using caller-provided inline storage.
+    pub fn open_into<'a>(
+        &mut self,
+        bytes: &[u8],
+        scratch: &'a mut Packet,
+    ) -> Option<PacketRef<'a>> {
+        scratch.clear();
+        scratch.try_extend_from_slice(bytes).ok()?;
+        self.open(scratch)
+    }
+    pub fn open<'a>(&mut self, bytes: &'a mut [u8]) -> Option<PacketRef<'a>> {
         (Self::routing(bytes)? == self.token).then_some(())?;
-        let (signed, tag) = bytes.split_last_chunk::<16>()?;
-        let (data, serial) = signed.split_last_chunk::<8>()?;
-        let seq = u64::from_le_bytes(*serial);
+        let (sealed, counter) = bytes.split_last_chunk_mut::<8>()?;
+        let seq = u64::from_le_bytes(*counter);
         let age = self.high.saturating_sub(seq);
         if seq == 0 || age >= 128 || (seq <= self.high && self.seen & (1 << age) != 0) {
             return None;
         }
-        let mut h = self.read.clone();
-        h.update(signed);
-        h.verify_truncated_left(tag).ok()?;
-        let packet = decode(data)?;
+        let (header, ciphertext) = sealed.split_at_mut(13);
+        let kind = PacketKind::parse(header[4] & 0x7f)?;
+        let payload = self
+            .read
+            .open_in_place(self.nonce(seq, kind), Aad::from(&*header), ciphertext)
+            .ok()?;
+        let packet = PacketRef {
+            kind,
+            token: self.token,
+            payload,
+        };
         if seq > self.high {
             self.seen = if seq - self.high >= 128 {
                 0
@@ -418,22 +471,112 @@ mod tests {
             strafetrainer: true,
             fastdl: false,
         })?;
-        let (_, mut client, join) = init.accept(&offer, None)?;
+        let steam = 76561198000000042u64;
+        let ticket = Issuer::generate()?.mint_claims(
+            42,
+            "steam",
+            "guest",
+            "dev",
+            "carve",
+            200,
+            ("test", Some(steam)),
+        )?;
+        let (_, mut client, join) = init.accept(&offer, Some(&ticket))?;
+        let protected_join = client.seal(&join).context("seal Join")?;
+        let phrase = "/pm 7 private note";
+        let mut input = Inputs {
+            line: Some(Line {
+                id: 2,
+                text: phrase.try_into()?,
+            }),
+            ..Default::default()
+        };
+        input.commands.push(Input::default());
+        let chat = encode::inputs(client.token(), &input).context("encode")?;
+        let protected_chat = client.seal(&chat).context("encrypt chat")?;
+        let invite = ServerKey::generate()?.invite(world::Navigate::Report(2), 22, 20)?;
+        let mut channel = reliable::Channel::default();
+        channel.publish(
+            reliable::Key::Navigate,
+            Some(world::Navigate::Invite(invite).encode()),
+        )?;
+        let mut sent = vec![];
+        channel
+            .emit(client.token(), 1, false, |p| {
+                sent.push(client.seal(p).unwrap())
+            })
+            .context("invite")?;
+        assert!(!sent.is_empty());
+        assert!(join.windows(8).any(|p| p == steam.to_le_bytes()));
+        assert!(chat.windows(phrase.len()).any(|p| p == phrase.as_bytes()));
+        let mut capture = vec![cookie, reply, offer, protected_join, protected_chat];
+        capture.extend(sent);
+        let a = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let b = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        b.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
+        for (i, frame) in capture.iter().enumerate() {
+            a.send_to(frame, b.local_addr()?)?;
+            let mut raw = [0; MAX_PACKET];
+            let n = b.recv(&mut raw)?;
+            assert_eq!(frame.as_slice(), &raw[..n]);
+            for needle in [b"/pm ".as_slice(), &steam.to_le_bytes(), invite.bytes()] {
+                assert!(!raw[..n].windows(needle.len()).any(|p| p == needle))
+            }
+            if i >= 3 {
+                assert!(decode(&raw[..n]).is_none());
+                let clear = server.open(&mut raw[..n]).context("recipient")?;
+                match i {
+                    3 => assert_eq!(clear.payload, decode(&join).unwrap().payload),
+                    4 => assert_eq!(clear.inputs(), Some(input.clone())),
+                    _ => assert!(
+                        clear
+                            .payload
+                            .windows(invite.bytes().len())
+                            .any(|p| p == invite.bytes())
+                    ),
+                }
+            }
+        }
+        println!(
+            "wire capture packets={} clear_private_fields=0",
+            capture.len()
+        );
         assert_eq!(server.challenge(), client.challenge());
-        let a = client.seal(&join).unwrap();
-        let b = client.seal(&join).unwrap();
+        let mut a = client.seal(&join).unwrap();
+        let mut b = client.seal(&join).unwrap();
         let mut corrupt = b.clone();
         corrupt[15] ^= 1;
-        assert!(server.open(&corrupt).is_none());
-        assert!(client.open(&b).is_none());
-        assert!(server.open(&b).is_some());
-        assert!(server.open(&a).is_some());
-        assert!(server.open(&a).is_none());
-        let c = client.seal(&join).unwrap();
+        assert!(server.open(&mut corrupt).is_none());
+        assert!(client.open(&mut b.clone()).is_none());
+        assert!(server.open(&mut b).is_some());
+        assert!(server.open(&mut a).is_some());
+        assert!(server.open(&mut a).is_none());
+        let mut c = client.seal(&join).unwrap();
         for _ in 0..128 {
-            assert!(server.open(&client.seal(&join).unwrap()).is_some());
+            assert!(server.open(&mut client.seal(&join).unwrap()).is_some());
         }
-        assert!(server.open(&c).is_none());
+        assert!(server.open(&mut c).is_none());
+
+        // Valid packets within the replay window must still be rejected
+        // across a world change, including the second in-place move.
+        for serial in [1, 2] {
+            let dest = world::Destination {
+                serial,
+                world_epoch: 22 + serial,
+            };
+            let mut late = client.seal(&chat).context("old input")?;
+            let mut old = server.seal(&chat).context("old state")?;
+            client.enter_world(serial);
+            let mut enter = client.seal(&dest.enter(client.token()).unwrap()).unwrap();
+            assert_eq!(
+                world::Destination::read_packet(&server.open(&mut enter).unwrap()),
+                Some(dest)
+            );
+            assert!(client.open(&mut old).is_none());
+            server.enter_world(serial);
+            assert!(server.open(&mut late).is_none());
+            assert!(server.open(&mut client.seal(&chat).unwrap()).is_some());
+        }
         Ok(())
     }
 }

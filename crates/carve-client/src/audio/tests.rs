@@ -182,7 +182,7 @@ fn surface_timbres_music_mute_and_spectator_focus() -> Result<()> {
     mix.render(&mut frames);
     assert!(frames.iter().any(|&s| s != 0.));
     assert!(output.command("!stopsound"));
-    tx.try_send([0.6; BLOCK])
+    tx.try_send((0, [0.6; BLOCK]))
         .map_err(|_| anyhow::anyhow!("music input"))?;
     mix.render(&mut frames);
     assert_eq!(frames, [0.; BLOCK]);
@@ -272,10 +272,11 @@ fn ambient_from_virtual_archive_decodes_into_music_bus() -> Result<()> {
     let control = Arc::new(Control::new(Volume::default()));
     let (tx, rx) = mpsc::sync_channel(2);
     let shared = control.clone();
-    let worker = thread::spawn(move || music::run(assets, music::tracks(&entities), tx, shared));
+    let worker = thread::spawn(move || music::run(assets, music::tracks(&entities), tx, shared, 0));
     let mut audible = 0;
     for _ in 0..110 {
-        let chunk = rx.recv_timeout(std::time::Duration::from_secs(2))?;
+        let (scene, chunk) = rx.recv_timeout(std::time::Duration::from_secs(2))?;
+        assert_eq!(scene, 0);
         audible += chunk.iter().filter(|v| v.abs() > 0.001).count();
     }
     control.stop.store(true, Ordering::Release);
@@ -306,4 +307,63 @@ fn movement_and_mix_no_steady_allocations() {
         }
     });
     assert_eq!(counts.count_total, 0);
+}
+
+#[test]
+fn commit_retargets_soundscape_without_reopening_the_device() -> Result<()> {
+    let empty = || Soundscape {
+        contacts: Contacts::default(),
+        tracks: Vec::new(),
+        assets: None,
+    };
+    let mut audio = Audio::with_sink(empty(), TickRate::Source, Volume::default(), true)
+        .context("null device supervisor")?;
+    let limit = Instant::now() + std::time::Duration::from_secs(2);
+    while audio.device_opens() == 0 && Instant::now() < limit {
+        thread::yield_now();
+    }
+    assert_eq!(audio.device_opens(), 1);
+    let worker = audio.worker.as_ref().unwrap().id();
+    audio.bind(77, 1);
+    for epoch in 2..=151 {
+        audio.retarget(empty(), TickRate::Hundred);
+        audio.bind(77, epoch);
+        assert_eq!(audio.history.session, 77);
+        assert_eq!(audio.history.world_gen, epoch);
+        assert_eq!(audio.worker.as_ref().unwrap().id(), worker);
+    }
+    assert_eq!(audio.device_opens(), 1);
+    println!(
+        "soundscape_switches=150 device_opens={}",
+        audio.device_opens()
+    );
+    Ok(())
+}
+
+#[test]
+fn transfer_silences_queued_old_map_music() -> Result<()> {
+    let (mut audio, mut mixer, tx) =
+        Audio::channel(TickRate::Source, Volume::default(), Contacts::default());
+    tx.try_send((0, [0.7; BLOCK]))
+        .map_err(|_| anyhow::anyhow!("old track"))?;
+    let mut frames = [0.; 128];
+    mixer.render(&mut frames);
+    assert!(frames.iter().all(|&v| v > 0.));
+    audio.retarget(
+        Soundscape {
+            contacts: Contacts::default(),
+            assets: None,
+            tracks: Vec::new(),
+        },
+        TickRate::Hundred,
+    );
+    tx.try_send((0, [0.9; BLOCK]))
+        .map_err(|_| anyhow::anyhow!("stale track"))?;
+    mixer.render(&mut frames);
+    assert_eq!(frames, [0.; 128]);
+    tx.try_send((1, [-0.7; BLOCK]))
+        .map_err(|_| anyhow::anyhow!("new track"))?;
+    mixer.render(&mut frames);
+    assert!(frames.iter().all(|&v| v < 0.));
+    Ok(())
 }

@@ -133,7 +133,7 @@ fn round_trip_control_inputs_and_peers() -> Result<()> {
                 })
             );
             for len in 0..v.len() {
-                assert!(decode(&v[..len]).is_none());
+                assert!(decode(&v[..len]).and_then(|packet| packet.info()).is_none());
             }
         }
         for bad in [
@@ -166,11 +166,24 @@ fn round_trip_control_inputs_and_peers() -> Result<()> {
     let packet = encode::inputs(TOKEN, &x).unwrap();
     assert_eq!(decode(&packet).and_then(|v| v.inputs()), Some(x.clone()));
     for i in 0..packet.len() {
-        assert!(decode(&packet[..i]).is_none());
-        let mut damaged = packet.clone();
-        damaged[i] ^= 7;
-        assert!(decode(&damaged).is_none());
+        assert!(decode(&packet[..i]).and_then(|p| p.inputs()).is_none());
     }
+    // Integrity is a property of the wire envelope. Corrupt and truncate
+    // every byte here, including the route, sequence, and authentication tag.
+    let (mut receive, mut send) = channels(TickRate::ALL[0])?;
+    let encoded = encode::inputs(send.token(), &x).unwrap();
+    let mut sealed = send.seal(&encoded).unwrap();
+    assert_eq!(sealed.len(), encoded.len() + auth::OVERHEAD);
+    for i in 0..sealed.len() {
+        assert!(receive.open(&mut sealed.clone()[..i]).is_none());
+        let mut damaged = sealed.clone();
+        damaged[i] ^= 7;
+        assert!(receive.open(&mut damaged).is_none());
+    }
+    assert_eq!(
+        receive.open(&mut sealed).and_then(|p| p.inputs()),
+        Some(x.clone())
+    );
     x.commands[3].cmd.forward = f32::NAN;
     assert!(
         decode(&encode::inputs(TOKEN, &x).unwrap())
@@ -712,8 +725,8 @@ fn channels(rate: TickRate) -> Result<(auth::Session, auth::Session)> {
         fastdl: false,
     })?;
     let (_, mut client, join) = client.accept(&offer, None)?;
-    let protected = client.seal(&join).unwrap();
-    assert_eq!(server.open(&protected).unwrap().kind, PacketKind::Join);
+    let mut protected = client.seal(&join).unwrap();
+    assert_eq!(server.open(&mut protected).unwrap().kind, PacketKind::Join);
     Ok((server, client))
 }
 
@@ -784,7 +797,8 @@ fn signed_bidirectional_generation_replacement_tombstones_and_recovery() -> Resu
                 if *due > tick {
                     return true;
                 }
-                let Some(p) = client.open(data) else {
+                let mut plain = Packet::new();
+                let Some(p) = client.open_into(data, &mut plain) else {
                     replays += 1;
                     return false;
                 };
@@ -813,7 +827,8 @@ fn signed_bidirectional_generation_replacement_tombstones_and_recovery() -> Resu
                 if *due > tick {
                     return true;
                 }
-                let Some(p) = server.open(data) else {
+                let mut plain = Packet::new();
+                let Some(p) = server.open_into(data, &mut plain) else {
                     replays += 1;
                     return false;
                 };
@@ -898,4 +913,292 @@ fn padded_crv13_hello_receives_an_older_readable_upgrade_error() {
     assert_eq!(reply[4], PacketKind::Reject as u8);
     assert_eq!(&reply[5..13], &4321u64.to_le_bytes());
     assert!(reply.windows(7).any(|s| s == b"Upgrade"));
+}
+
+#[test]
+fn frozen_crv14_query_and_hello_both_get_readable_rejection() -> Result<()> {
+    for (kind, len) in [(1, 449usize), (10, 352)] {
+        // Fixed v14 byte offsets, independent of today's encoder.
+        let mut raw = vec![0u8; len];
+        raw[..4].copy_from_slice(b"CRV\x0e");
+        raw[4] = kind;
+        let pos = if kind == 1 {
+            raw[13..19].copy_from_slice(&[14, 14, 63, 0, 0, 0]);
+            raw[39..44].copy_from_slice(b"\x04Kite");
+            19
+        } else {
+            5
+        };
+        raw[pos..pos + 8].copy_from_slice(&987u64.to_le_bytes());
+        let hash = crc32fast::hash(&raw[..len - 4]);
+        raw[len - 4..].copy_from_slice(&hash.to_le_bytes());
+        let reply = upgrade_reply(&raw).context("legacy upgrade")?;
+        assert!(reply.len() < raw.len());
+        let (header, sum) = reply.split_last_chunk::<4>().context("v14 crc")?;
+        assert_eq!(crc32fast::hash(header).to_le_bytes(), *sum);
+        assert_eq!(&header[..5], b"CRV\x0e\x04");
+        assert_eq!(&header[5..13], &987u64.to_le_bytes());
+        assert_eq!(usize::from(header[13]), header.len() - 14);
+        assert!(std::str::from_utf8(&header[14..])?.contains("requires CRV15"));
+        raw[11] ^= 1;
+        assert!(upgrade_reply(&raw).is_none());
+    }
+    for mut raw in [
+        encode::query(23).unwrap(),
+        encode::hello(
+            0,
+            Hello {
+                nonce: 23,
+                identity: Identity::default(),
+                name: "kite".try_into()?,
+            },
+        )
+        .unwrap(),
+    ] {
+        assert_eq!(&raw[..4], b"CRV\0");
+        raw[13..15].copy_from_slice(&[16, 17]);
+        let len = raw.len() - 4;
+        let sum = crc32fast::hash(&raw[..len]);
+        raw[len..].copy_from_slice(&sum.to_le_bytes());
+        let nonce = decode(&raw)
+            .and_then(|p| p.upgrade_nonce(VERSION))
+            .context("future negotiation")?;
+        assert_eq!(nonce, 23);
+        let reply = encode::reject(nonce, "Upgrade Carve").unwrap();
+        assert_eq!(&reply[..4], b"CRV\0");
+        assert_eq!(
+            decode(&reply).and_then(|p| p.rejection()).unwrap().as_str(),
+            "Upgrade Carve"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn spaced_samples_survive_shedding_loss_and_wrap() {
+    for rate in TickRate::ALL {
+        let physics = Physics {
+            rate,
+            ..Physics::SURF
+        };
+        let step = rate.ticks(0.05);
+        let mut stream = PeerView::default();
+        let mut batch = Peers {
+            tick: u32::MAX - step,
+            world_epoch: 4,
+            ..Default::default()
+        };
+        batch.occupants[2] = SessionId(10);
+        batch.poses[2] = Some(Avatar::default());
+        stream.receive(batch.clone());
+        batch.tick = batch.tick.wrapping_add(step);
+        batch.held = 1 << 2;
+        batch.poses[2] = None;
+        stream.receive(batch.clone());
+        // Lose the subsequent 10 Hz update, hold again, then deliver.
+        batch.tick = batch.tick.wrapping_add(step * 2);
+        stream.receive(batch.clone());
+        batch.tick = batch.tick.wrapping_add(step);
+        batch.held = 0;
+        let span = 4. * step as f32 * rate.dt();
+        let pos = span * 9100.;
+        assert!(pos > 512.);
+        batch.poses[2] = Some(Avatar {
+            position: Vec3::X * pos,
+            ..Default::default()
+        });
+        stream.receive(batch.clone());
+        let sample = |s: &PeerView, t: f32| s.at_elapsed(t, physics)[2].unwrap().position.x;
+        assert_eq!(sample(&stream, span * 0.5), pos * 0.5);
+        batch.tick = batch.tick.wrapping_add(step);
+        batch.held = 1 << 2;
+        batch.poses[2] = None;
+        stream.receive(batch.clone());
+        assert_eq!(sample(&stream, span * 0.25), pos * 0.5);
+        batch.tick = batch.tick.wrapping_add(step);
+        batch.held = 0;
+        batch.poses[2] = Some(Avatar {
+            cut: 1,
+            ..Default::default()
+        });
+        stream.receive(batch.clone());
+        assert_eq!(sample(&stream, 0.), 0.);
+    }
+}
+#[test]
+fn selective_retries_follow_measured_echoes_across_wrap() -> Result<()> {
+    use reliable::{Channel, Key};
+    let mut tx = Channel::default();
+    let mut rx = Channel::default();
+    let mut tick = u32::MAX - 20;
+    for delay in [12, 2, 20, 1] {
+        for _ in 0..40 {
+            tx.publish(Key::Widgets, Some(vec![7; 8].into()))?;
+            let mut receipt = None;
+            tx.emit(TOKEN, tick, false, |p| {
+                receipt = rx.receive(&decode(p).unwrap(), false).unwrap().ack
+            })
+            .unwrap();
+            tick = tick.wrapping_add(delay);
+            tx.receive_at(&decode(&receipt.unwrap()).unwrap(), true, tick)?;
+            assert!(tx.settled());
+        }
+        assert!(
+            (delay + 1..=delay + 3).contains(&tx.rto()),
+            "{} {}",
+            delay,
+            tx.rto()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn third_widget_is_independent_of_audio_for_spectator_and_runner() -> Result<()> {
+    use carve_sim::game::{TimerTone, Watching};
+    let slot = HudSlot::new(2).context("third slot")?;
+    let mut defs = Definitions::default();
+    defs.set(hud::Definition {
+        slot,
+        order: 7,
+        caption: "TELEMETRY".try_into()?,
+        accent: 2,
+    });
+    let raw = defs.encode().context("encode")?;
+    assert_eq!(Definitions::decode(&raw), Some(defs));
+    for n in 0..raw.len() {
+        assert!(Definitions::decode(&raw[..n]).is_none())
+    }
+    assert!(HudSlot::new(hud::SLOTS as u8).is_none());
+    let m = world(0)?;
+    let mut state = initial();
+    let mut writer = Sender::default();
+    let mut reader = Receiver::new(TOKEN);
+    for tick in 1..12 {
+        let v = &mut state.view;
+        v.tick = tick;
+        if tick == 5 {
+            v.focus = Some(SessionId(123));
+            v.hud.watching = Some(Watching {
+                world: true,
+                eye: 4096,
+                speed: 6688,
+                buttons: buttons::JUMP,
+            });
+            v.ghosts[0] = Some(Avatar::default());
+        }
+        v.widgets.set(slot, [-23, tick as i32, i32::MAX]);
+        v.timer_tone = (tick % 3 != 0).then_some((tick, TimerTone::WorldRecord));
+        let mut got = None;
+        writer
+            .send(TOKEN, v, &state.io, reader.last(), |packet| {
+                got = reader.accept(&m, &decode(packet).unwrap());
+            })
+            .context("write")?;
+        let got = got.context("read")?.view;
+        assert_eq!(got.widgets, v.widgets);
+        assert_eq!(got.timer_tone, v.timer_tone);
+    }
+    Ok(())
+}
+
+#[test]
+fn thousand_ordered_events_with_loss_reorder_and_explicit_overflow() -> Result<()> {
+    use ordered::{Inbox, LIMIT, Outbox};
+    for rate in TickRate::ALL {
+        let (mut server, mut client) = channels(rate)?;
+        let mut tx = Outbox::default();
+        let mut rx = Inbox::default();
+        let tag = chat::Span {
+            channel: chat::EVENTS,
+            ..Default::default()
+        };
+        for i in 0..1000 {
+            assert!(tx.push(line(0, &format!("announcement {i}")).text, tag));
+        }
+        let mut down = Vec::new();
+        let mut up = Vec::new();
+        let mut sent = 0;
+        let mut acks = 0;
+        let mut seen = None;
+        let mut received = 0;
+        for tick in 1..2000 {
+            tx.emit(server.token(), tick, rate.ticks(0.060), |p| {
+                sent += 1;
+                server.seal_in_place(p).unwrap();
+                // One in five flights lost. Reverse pairs and duplicate some.
+                if sent % 5 != 0 {
+                    down.push((tick + (sent * 7) % 4, p.clone()));
+                    if sent % 7 == 0 {
+                        down.push((tick + 5, p.clone()));
+                    }
+                }
+            })
+            .unwrap();
+            for i in (0..down.len()).rev() {
+                if down[i].0 > tick {
+                    continue;
+                }
+                let (_, mut packet) = down.swap_remove(i);
+                let Some(p) = client.open(&mut packet) else {
+                    continue;
+                };
+                let ack = rx.receive(&p).context("event delivery")?;
+                acks += 1;
+                if acks % 5 != 0 {
+                    up.push((tick + acks % 3, client.seal(&ack).unwrap()));
+                }
+            }
+            for i in (0..up.len()).rev() {
+                if up[i].0 > tick {
+                    continue;
+                }
+                let (_, mut packet) = up.swap_remove(i);
+                let p = server.open(&mut packet).context("protected ack")?;
+                tx.ack(&p).context("ack")?;
+            }
+            while let Some(e) = rx.after(seen) {
+                assert_eq!(
+                    e.line,
+                    line(received + 1, &format!("announcement {received}"))
+                );
+                assert_eq!(e.span, tag);
+                received += 1;
+                seen = Some(e.line.id);
+            }
+            if tx.pending() == 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            (
+                received,
+                tx.pending(),
+                tx.counters.delivered,
+                rx.counters.delivered
+            ),
+            (1000, 0, 1000, 1000)
+        );
+        assert!(tx.counters.resent > 0);
+        assert_eq!(
+            (
+                tx.counters.dropped,
+                rx.counters.dropped,
+                rx.counters.evicted
+            ),
+            (0, 0, 0)
+        );
+        for n in 0..LIMIT + 19 {
+            assert_eq!(tx.push(line(0, "pressure").text, tag), n < LIMIT)
+        }
+        assert_eq!((tx.counters.overflow, tx.counters.dropped), (19, 19));
+        println!(
+            "ordered {}t delivered={received} lost={}/{} resent={} overflow=19/19",
+            rate.label(),
+            sent / 5,
+            sent,
+            tx.counters.resent
+        );
+    }
+    Ok(())
 }

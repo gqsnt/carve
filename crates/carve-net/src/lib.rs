@@ -4,9 +4,11 @@ pub mod auth;
 mod browser;
 pub mod chat;
 pub mod group;
+pub mod ordered;
 pub mod reliable;
 pub use browser::{Browser, Reply, query, query_while};
-pub use carve_ext_abi::{Definitions, Values};
+pub mod hud;
+pub use hud::{Definitions, HudSlot, Values};
 mod codec;
 pub mod latency;
 pub mod menu;
@@ -19,7 +21,7 @@ pub use world::WorldTransition;
 mod zones;
 pub use zones::{ActiveCourse, Download, Format, Manifest};
 mod snapshot;
-pub use scores::{Scoreboard, Standing};
+pub use scores::{SCORE_PAGE, SCORE_PAGES, Scoreboard, Standing};
 
 use arrayvec::{ArrayString, ArrayVec};
 use carve_sim::{Mode, Physics, Player, UserCmd, Vec3};
@@ -32,7 +34,6 @@ pub use snapshot::{Authoritative, Receiver, Sender, Transmission, View};
 /// Wire interest window, independent of world population.
 pub const VISIBLE_PEERS: usize = 32;
 pub const MAX_RUNNERS: usize = 512;
-pub const PLAYERS: usize = VISIBLE_PEERS;
 pub use carve_ext_abi::{AvatarStyle, SessionId};
 pub use snapshot::LiveFeed;
 pub const REDUNDANCY: usize = 4;
@@ -181,7 +182,13 @@ impl Avatar {
         }
     }
     pub fn between(self, to: Self, fraction: f32) -> Self {
-        if self.cut != to.cut || self.position.distance_squared(to.position) > 512. * 512. {
+        self.between_samples(to, fraction, 0., 0.)
+    }
+    fn between_samples(self, to: Self, fraction: f32, seconds: f32, limit: f32) -> Self {
+        // Velocity limits apply to components. A 10 Hz distant feed can
+        // legitimately cover more than 512 units, especially after loss.
+        let reach = (seconds * limit * 3f32.sqrt() + 1.).max(512.);
+        if self.cut != to.cut || self.position.distance_squared(to.position) > reach * reach {
             return to;
         }
         let f = fraction.clamp(0., 1.);

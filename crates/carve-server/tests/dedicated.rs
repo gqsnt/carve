@@ -294,7 +294,7 @@ fn same_tick_broadcasts_arrive_in_order_across_a_lost_snapshot_window() -> Resul
     let mut state = carve_net::reliable::Channel::default();
     loop {
         let n = socket.recv(&mut data)?;
-        let p = security.open(&data[..n]).context("unauthenticated")?;
+        let p = security.open(&mut data[..n]).context("unauthenticated")?;
         if p.kind == carve_net::PacketKind::Reliable {
             let reply = state.receive(&p, false)?;
             socket.send(
@@ -308,7 +308,9 @@ fn same_tick_broadcasts_arrive_in_order_across_a_lost_snapshot_window() -> Resul
         }
     }
     let mut delivered = vec![];
+    let mut events = carve_net::ordered::Inbox::default();
     for t in 1..=142 {
+        let sent = server.traffic().sent;
         let mut input = Inputs {
             first: t,
             acknowledged: receiver.last(),
@@ -326,24 +328,29 @@ fn same_tick_broadcasts_arrive_in_order_across_a_lost_snapshot_window() -> Resul
                 server.server.broadcast(format_args!("finish {n}"));
             }
         }
-        let stats = server.tick(Instant::now());
-        if stats.players == 0 {
-            continue;
-        }
-        let n = socket.recv(&mut data)?;
-        // Outlast the 64-frame delta history and drop every other
-        // response outside the blackout. Movement must keep advancing.
-        if (8..=85).contains(&t) || t % 2 == 0 {
-            continue;
-        }
-        let packet = security.open(&data[..n]).context("packet")?;
-        if let Some(state) = receiver.accept(&arena.map, &packet)
-            && let Some(line) = state.view.notice
-            && delivered.last() != Some(&line)
-        {
-            delivered.push(line);
+        server.tick(Instant::now());
+        for _ in sent..server.traffic().sent {
+            let n = socket.recv(&mut data)?;
+            // Outlast the 64-frame delta history and drop every other
+            // response outside the blackout. Movement must keep advancing.
+            if (8..=85).contains(&t) || t % 2 == 0 {
+                continue;
+            }
+            let p = security.open(&mut data[..n]).context("protected packet")?;
+            if p.kind == carve_net::PacketKind::Events {
+                let ack = events.receive(&p).context("events")?;
+                socket.send(&security.seal(&ack).context("event ack")?)?;
+                while let Some(e) = events.after(delivered.last().map(|l: &carve_net::Line| l.id)) {
+                    delivered.push(e.line)
+                }
+            } else if let Some(state) = receiver.accept(&arena.map, &p) {
+                assert!(state.view.notice.is_none());
+            }
         }
     }
+    assert!(receiver.last().is_some_and(|t| t > 122));
+    assert_eq!(events.counters.delivered, 10);
+    assert_eq!(server.traffic().event_drops, 0);
     assert_eq!(delivered.len(), 10);
     for (i, line) in delivered.iter().enumerate() {
         assert_eq!(line.text.as_str(), format!("finish {}", i + 1));

@@ -40,13 +40,14 @@ fn open(
     })
 }
 
-pub(super) fn run(mixer: Mixer, control: Arc<Control>) {
+pub(super) fn run(mixer: Mixer, control: Arc<Control>, test_sink: bool) {
     let mixer = Arc::new(Mutex::new(mixer));
     let beat = Arc::new(AtomicBool::new(false));
     let mut notified = false;
     while !control.stop.load(Ordering::Acquire) {
-        match open(mixer.clone(), beat.clone(), false) {
+        match open(mixer.clone(), beat.clone(), test_sink) {
             Ok(mut device) => {
+                control.opens.fetch_add(1, Ordering::Release);
                 let mut monitor = Monitor { quiet: 0 };
                 notified = false;
                 while !control.stop.load(Ordering::Acquire)
