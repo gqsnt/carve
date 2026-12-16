@@ -34,6 +34,7 @@ pub struct Hud {
     data: Vec<Quad>,
     pub logical: [f32; 2],
     aspect: Option<f32>,
+    multiplier: f32,
 }
 
 fn group(
@@ -67,17 +68,25 @@ fn group(
     })
 }
 
+fn overlay_scale(w: u32, h: u32, scale: f32) -> f32 {
+    (atlas::scale(w, h) * scale)
+        .min(w as f32 / 630.)
+        .min(h as f32 / 338.)
+        .clamp(0.35, 2.25)
+}
+
 impl Hud {
     pub fn new(
         gpu: &Gpu,
         format: TextureFormat,
         size: [u32; 2],
         labels: [String; 6],
+        multiplier: f32,
     ) -> Result<Self> {
-        Self::create(gpu, format, size, labels, false)
+        Self::create(gpu, format, size, labels, false, multiplier)
     }
     pub fn menu(gpu: &Gpu, format: TextureFormat, size: [u32; 2]) -> Result<Self> {
-        Self::create(gpu, format, size, Default::default(), true)
+        Self::create(gpu, format, size, Default::default(), true, 1.)
     }
     fn create(
         gpu: &Gpu,
@@ -85,6 +94,7 @@ impl Hud {
         size: [u32; 2],
         labels: [String; 6],
         menu: bool,
+        multiplier: f32,
     ) -> Result<Self> {
         let d = &gpu.device;
         let layout = d.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -156,7 +166,7 @@ impl Hud {
         let scale = if menu {
             atlas::menu_scale(size[0], size[1])
         } else {
-            atlas::scale(size[0], size[1])
+            overlay_scale(size[0], size[1], multiplier)
         };
         let mut atlas = Atlas::new(scale, menu)?;
         let group = group(gpu, &layout, &resolution, &mut atlas, art.as_ref());
@@ -171,6 +181,7 @@ impl Hud {
             data: Vec::with_capacity(512),
             logical: [0.; 2],
             aspect,
+            multiplier,
         };
         hud.resize(gpu, size)?;
         gpu.check()?;
@@ -182,7 +193,7 @@ impl Hud {
         let scale = if menu {
             atlas::menu_scale(w, h)
         } else {
-            atlas::scale(w, h)
+            overlay_scale(w, h, self.multiplier)
         };
         let ratio = w as f32 / h.max(1) as f32;
         if scale != self.atlas.scale || self.aspect.is_some_and(|a| (a - ratio).abs() > 0.05) {

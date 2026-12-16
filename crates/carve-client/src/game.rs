@@ -98,6 +98,35 @@ impl Game {
         }
     }
 
+    pub fn menu(&self) -> Option<&carve_net::menu::Menu> {
+        match &self.link {
+            Link::Local(l) => l.server.session(l.id())?.menu(),
+            Link::Remote(r) => r.menu(),
+        }
+    }
+    pub fn select(&mut self, digit: u8) -> Result<()> {
+        let menu = self.menu().ok_or_else(|| anyhow::anyhow!("menu closed"))?;
+        if !menu.allows(digit) {
+            return Ok(());
+        }
+        let choice = carve_net::menu::Selection {
+            generation: menu.generation,
+            digit,
+        };
+        match &mut self.link {
+            Link::Local(l) => l.server.select(l.id(), choice),
+            Link::Remote(r) => r.select(choice),
+        }
+    }
+    pub fn widgets(&self) -> carve_ext_abi::Definitions {
+        match &self.link {
+            Link::Local(l) => l
+                .server
+                .session(l.id())
+                .map_or_else(Default::default, |s| *s.runner.widgets()),
+            Link::Remote(r) => *r.widgets(),
+        }
+    }
     pub fn mode(&self) -> carve_sim::Mode {
         match &self.link {
             Link::Local(l) => l.server.host.setup().mode,
@@ -418,5 +447,15 @@ impl Game {
             }
         }
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+impl Game {
+    pub(crate) fn fixture_local(&mut self) -> Result<&mut Local> {
+        match &mut self.link {
+            Link::Local(l) => Ok(l),
+            _ => anyhow::bail!("this fixture requires local practice"),
+        }
     }
 }

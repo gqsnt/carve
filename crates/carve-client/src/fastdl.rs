@@ -1,0 +1,309 @@
+//! Download staging belongs to the cancellable loading worker. A remote
+//! name is never a cache path. Cached artifacts are immutable by digest.
+use anyhow::{Context, Result, bail, ensure};
+use carve_net::{Download, Format, Manifest, ServerInfo};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    net::IpAddr,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use ureq::{
+    Agent,
+    config::Config,
+    http::Uri,
+    tls::TlsConfig,
+    unversioned::{
+        resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
+        transport::{DefaultConnector, NextTimeout},
+    },
+};
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FastDl {
+    pub enabled: bool,
+    pub quota_mib: u32,
+    pub allow_loopback: bool,
+}
+impl Default for FastDl {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            quota_mib: 2048,
+            allow_loopback: false,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PublicOnly(bool);
+impl PublicOnly {
+    fn permits(&self, addr: IpAddr) -> bool {
+        let addr = addr.to_canonical();
+        if addr.is_loopback() {
+            return self.0;
+        }
+        match addr {
+            IpAddr::V4(ip) => {
+                let [a, b, c, _] = ip.octets();
+                !ip.is_private()
+                    && !ip.is_link_local()
+                    && !ip.is_documentation()
+                    && a != 0
+                    && a < 224
+                    && !(a == 100 && (64..128).contains(&b))
+                    && !(a == 192 && ((b == 0 && c == 0) || (b == 88 && c == 99)))
+                    && !(a == 198 && (18..20).contains(&b))
+            }
+            IpAddr::V6(ip) => {
+                let [a, b, ..] = ip.segments();
+                (0x2000..=0x3fff).contains(&a)
+                    && a != 0x2002
+                    && !(a == 0x2001 && (b <= 0x01ff || b == 0x0db8))
+                    && a != 0x3fff
+            }
+        }
+    }
+}
+impl Resolver for PublicOnly {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        config: &Config,
+        timeout: NextTimeout,
+    ) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
+        // Check the actual addresses consumed by the connector. Never
+        // validate one DNS answer and then connect using a second lookup.
+        let addrs = DefaultResolver::default().resolve(uri, config, timeout)?;
+        if addrs.is_empty() || addrs.iter().any(|a| !self.permits(a.ip())) {
+            return Err(ureq::Error::HostNotFound);
+        }
+        Ok(addrs)
+    }
+}
+#[expect(
+    deprecated,
+    reason = "CRV13 pins the ring provider. Rustls deprecates it for lacking post-quantum suites."
+)]
+fn agent(loopback: bool) -> Agent {
+    let tls = TlsConfig::builder()
+        .unversioned_rustls_crypto_provider(rustls::crypto::ring::default_provider().into())
+        .build();
+    let config = Agent::config_builder()
+        .tls_config(tls)
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_resolve(Some(Duration::from_secs(3)))
+        .timeout_connect(Some(Duration::from_secs(4)))
+        .timeout_per_read(Some(Duration::from_secs(5)))
+        .timeout_global(Some(Duration::from_secs(120)))
+        .build();
+    Agent::with_parts(config, DefaultConnector::new(), PublicOnly(loopback))
+}
+
+struct Temp(PathBuf);
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+fn transfer(
+    input: impl Read,
+    mut out: impl Write,
+    file: &Download,
+    running: &impl Fn() -> bool,
+) -> Result<()> {
+    let mut hash = Sha256::new();
+    let mut buf = [0; 32 * 1024];
+    let mut input = input.take(file.bytes + 1);
+    let mut total = 0;
+    loop {
+        ensure!(running(), "download cancelled");
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        ensure!(total <= file.bytes, "FastDL size exceeded");
+        hash.update(&buf[..n]);
+        out.write_all(&buf[..n])?;
+    }
+    ensure!(total == file.bytes, "FastDL incomplete body");
+    ensure!(
+        <[u8; 32]>::from(hash.finalize()) == file.sha256,
+        "FastDL SHA-256 mismatch"
+    );
+    Ok(())
+}
+fn check(path: &Path, info: ServerInfo, manifest: &Manifest, file: &Download) -> Result<()> {
+    match file.format {
+        Format::Bsp => {
+            let bsp = carve_bsp::Bsp::open(path)?;
+            ensure!(
+                bsp.header().directory_id() == info.identity.directory,
+                "downloaded BSP has different directory"
+            );
+        }
+        Format::CvmapSim => {
+            use carve_bsp::collision::cooked;
+            let (level, m) = cooked::open(path)?;
+            ensure!(
+                matches!(m.provenance,cooked::Provenance::Distributable(ref s) if *s==file.rights),
+                "FastDL simulation requires matching distributable provenance"
+            );
+            ensure!(
+                level.collision.content == manifest.content
+                    && m.source.directory == info.identity.directory
+                    && m.source.gameplay == info.identity.gameplay
+                    && m.source.supplement == info.identity.supplement,
+                "downloaded simulation identity mismatch"
+            );
+        }
+    }
+    Ok(())
+}
+fn used(dir: &Path) -> Result<u64> {
+    let mut size = 0u64;
+    for entry in dir.read_dir()? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            size = size.saturating_add(entry.metadata()?.len());
+        }
+    }
+    Ok(size)
+}
+struct Staged {
+    temp: Option<Temp>,
+    path: PathBuf,
+}
+impl Staged {
+    fn commit(self) -> Result<PathBuf> {
+        if let Some(t) = self.temp {
+            fs::rename(&t.0, &self.path)?;
+        }
+        Ok(self.path)
+    }
+}
+pub struct Ready {
+    pub path: PathBuf,
+    pub cooked: Option<PathBuf>,
+}
+impl FastDl {
+    fn stage(
+        &self,
+        dir: &Path,
+        info: ServerInfo,
+        manifest: &Manifest,
+        file: &Download,
+        running: &impl Fn() -> bool,
+    ) -> Result<Staged> {
+        file.validate()?;
+        ensure!(running(), "download cancelled");
+        let digest = carve_db::blob::hex(file.sha256);
+        let path = dir.join(format!("{}.{}", digest, file.format.extension()));
+        let quota = u64::from(self.quota_mib) << 20;
+        ensure!(file.bytes <= quota, "FastDL cache quota exceeded");
+        ensure!(!path.is_symlink(), "linked cache entry");
+        if path.try_exists()? {
+            ensure!(path.is_file(), "bad cache entry");
+            transfer(File::open(&path)?, std::io::sink(), file, running)?;
+            check(&path, info, manifest, file)?;
+            return Ok(Staged { temp: None, path });
+        }
+        ensure!(
+            used(dir)?.saturating_add(file.bytes) <= quota,
+            "FastDL cache quota exceeded"
+        );
+        let uri = file.url.parse::<Uri>()?;
+        let authority = uri.authority().context("missing authority")?;
+        ensure!(
+            !authority.as_str().contains('@')
+                && !file.url.contains(['#', '\\'])
+                && uri.host().is_some(),
+            "bad FastDL endpoint"
+        );
+        let mut response = agent(self.allow_loopback).get(uri).call()?;
+        ensure!(
+            response.status() == 200,
+            "FastDL rejected redirect or unexpected status"
+        );
+        if let Some(header) = response.headers().get("content-length") {
+            ensure!(
+                header.to_str()?.parse::<u64>()? == file.bytes,
+                "FastDL size mismatch"
+            );
+        }
+        ensure!(
+            !response.headers().contains_key("content-encoding"),
+            "unexpected transfer encoding"
+        );
+        let target = dir.join(format!(".{digest}.{}.part", std::process::id()));
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)?;
+        let temp = Temp(target);
+        transfer(response.body_mut().as_reader(), &mut f, file, running)?;
+        f.sync_all()?;
+        drop(f);
+        check(&temp.0, info, manifest, file)?;
+        Ok(Staged {
+            temp: Some(temp),
+            path,
+        })
+    }
+    pub fn fetch(
+        &self,
+        dir: &Path,
+        local: Option<PathBuf>,
+        info: ServerInfo,
+        manifest: &Manifest,
+        running: impl Fn() -> bool,
+        current: impl FnOnce() -> Result<ServerInfo>,
+    ) -> Result<Ready> {
+        ensure!(self.enabled, "FastDL disabled");
+        // Only one loading task may reserve this process's cache quota.
+        static RESERVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _reservation = RESERVE
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("FastDL cache busy"))?;
+        fs::create_dir_all(dir)?;
+        ensure!(!dir.is_symlink(), "linked FastDL cache");
+        let find = |kind| manifest.files.iter().find(|f| f.format == kind);
+        let bsp = if local.is_none() {
+            let spec =
+                find(Format::Bsp).context("No visual BSP in this library or download manifest")?;
+            Some(self.stage(dir, info, manifest, spec, &running)?)
+        } else {
+            None
+        };
+        let sim = find(Format::CvmapSim)
+            .map(|spec| self.stage(dir, info, manifest, spec, &running))
+            .transpose()?;
+        ensure!(running(), "download cancelled");
+        let now = current()?;
+        ensure!(
+            running() && now.identity == info.identity && now.map == info.map,
+            "map changed during download"
+        );
+        ensure!(
+            used(dir)? <= u64::from(self.quota_mib) << 20,
+            "FastDL cache quota exceeded"
+        );
+        let path = match (local, bsp) {
+            (Some(p), _) => p,
+            (_, Some(file)) => file.commit()?,
+            _ => bail!("missing map"),
+        };
+        Ok(Ready {
+            path,
+            cooked: sim.map(Staged::commit).transpose()?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

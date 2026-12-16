@@ -9,10 +9,16 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+carve-ext-abi.workspace = true
 anyhow.workspace = true
 carve-sim.workspace = true
 arrayvec.workspace = true
 crc32fast.workspace = true
+ed25519-dalek.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+ring.workspace = true
+serde.workspace = true
 
 [dev-dependencies]
 allocation-counter = "0.8"

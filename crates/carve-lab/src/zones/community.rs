@@ -544,10 +544,12 @@ mod tests {
             assert!(main.zones.iter().any(|z| z.kind == ZoneKind::Stage
                 && z.number == 2
                 && z.bounds.overlaps(pads[0].bounds)));
+            let mut poses = vec![];
             for (index, pad) in pads.into_iter().enumerate() {
                 assert_eq!(pad.meta.target.as_str(), format!("a{}", index + 1));
                 assert!(zones.contains(pad));
                 let at = inject(map, main, pad)?;
+                poses.push(at);
                 for (rules, style) in [
                     (None, Style::Normal),
                     (Some(main.rules.as_ref()), Style::Scroll),
@@ -573,6 +575,7 @@ mod tests {
             let movement = zones.into_iter().filter(|z| z.kind.movement()).collect();
             let edited = world.apply(name, movement, Some(&mut db), true)?;
             assert_eq!(edited.track(0).context("main")?.digest(), main.digest());
+            super::super::udp::exercise(&maps.join(format!("{name}.bsp")), db, &poses)?;
         }
         Ok(())
     }

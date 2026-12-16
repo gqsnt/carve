@@ -1,0 +1,263 @@
+#![no_std]
+//! Version 1 of the extension boundary. No engine handles, borrowed strings,
+//! platform-dependent layout, or authority to mutate simulation or storage.
+//! All integers and IEEE-754 fields use little-endian lanes. Reserved bytes
+//! must be zero, so a value has just one valid wire representation.
+use arrayvec::ArrayString;
+
+pub const VERSION: u8 = 1;
+pub const EVENT_BYTES: usize = 40;
+pub const EFFECT_BYTES: usize = 112;
+pub const NOTICE: u8 = 1;
+pub const WIDGET: u8 = 2;
+pub const TELEMETRY_FLAG: u8 = 4;
+pub const GROUND: u16 = 1;
+pub const JUMP: u16 = 2;
+pub const TELEPORT: u16 = 4;
+pub const WALK: u16 = 8;
+pub const PRESSED: u16 = 16;
+pub const AIR: u16 = 32;
+pub const MAX_WIDGETS: usize = 2;
+pub type Caption = ArrayString<20>;
+pub type Message = ArrayString<96>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Widget {
+    Ssj,
+    Trainer,
+}
+impl Widget {
+    pub const ALL: [Self; MAX_WIDGETS] = [Self::Ssj, Self::Trainer];
+    fn get(id: u8) -> Option<Self> {
+        Self::ALL.get(id as usize).copied()
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WidgetDef {
+    pub kind: Widget,
+    pub order: u8,
+    pub caption: Caption,
+    pub accent: u8,
+}
+/// These scalar lanes are the only routinely replicated extension data.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Values(pub [[i32; 3]; MAX_WIDGETS]);
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Definitions(pub [Option<WidgetDef>; MAX_WIDGETS]);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ExtTelemetry {
+    pub tick: u32,
+    pub dt_ns: u32,
+    pub flags: u16,
+    pub yaw_delta: f32,
+    pub side: f32,
+    pub forward: f32,
+    pub speed: f32,
+    pub after: f32,
+}
+impl ExtTelemetry {
+    pub fn has(self, flag: u16) -> bool {
+        self.flags & flag != 0
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ExtEvent {
+    Init { bhop: bool },
+    Reset,
+    Telemetry(ExtTelemetry),
+    Command(Widget, u8),
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtEffect {
+    Notice(Widget, Message),
+    UpsertWidgetDef(WidgetDef),
+    RemoveWidget(Widget),
+    UpdateWidgetVal(Widget, [i32; 3]),
+    FlagTelemetry { code: u8, tick: u32, value: i32 },
+}
+pub trait Extension {
+    fn capabilities(&self) -> u8;
+    fn dispatch(&mut self, event: ExtEvent, emit: &mut dyn FnMut(ExtEffect));
+}
+fn word(buf: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(buf.get(at..at + 4)?.try_into().ok()?))
+}
+impl ExtEvent {
+    pub fn encode(self) -> [u8; EVENT_BYTES] {
+        let mut b = [0; EVENT_BYTES];
+        b[0] = VERSION;
+        match self {
+            Self::Init { bhop } => {
+                b[1] = 1;
+                b[2] = bhop.into();
+            }
+            Self::Reset => b[1] = 2,
+            Self::Command(w, arg) => {
+                b[1] = 3;
+                b[2] = w as u8;
+                b[3] = arg;
+            }
+            Self::Telemetry(t) => {
+                b[1] = 4;
+                b[2..4].copy_from_slice(&t.flags.to_le_bytes());
+                let lanes = [
+                    t.tick,
+                    t.dt_ns,
+                    t.yaw_delta.to_bits(),
+                    t.side.to_bits(),
+                    t.forward.to_bits(),
+                    t.speed.to_bits(),
+                    t.after.to_bits(),
+                ];
+                for (out, v) in b[4..].as_chunks_mut::<4>().0.iter_mut().zip(lanes) {
+                    *out = v.to_le_bytes();
+                }
+            }
+        }
+        b
+    }
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let b: &[u8; EVENT_BYTES] = bytes.try_into().ok()?;
+        let event = match b[1] {
+            1 => Self::Init { bhop: b[2] != 0 },
+            2 => Self::Reset,
+            3 => Self::Command(Widget::get(b[2])?, b[3]),
+            4 => {
+                let scalar = |i| {
+                    let v = f32::from_bits(word(b, i)?);
+                    (v.abs() <= 1e8).then_some(v)
+                };
+                let t = ExtTelemetry {
+                    tick: word(b, 4)?,
+                    dt_ns: word(b, 8)?,
+                    flags: u16::from_le_bytes([b[2], b[3]]),
+                    yaw_delta: scalar(12)?,
+                    side: scalar(16)?,
+                    forward: scalar(20)?,
+                    speed: scalar(24)?,
+                    after: scalar(28)?,
+                };
+                (t.flags < 64
+                    && t.speed >= 0.
+                    && t.after >= 0.
+                    && t.yaw_delta.abs() <= 180.
+                    && (1..=1_000_000_000).contains(&t.dt_ns))
+                .then_some(())?;
+                Self::Telemetry(t)
+            }
+            _ => return None,
+        };
+        (event.encode() == *b).then_some(event)
+    }
+}
+impl ExtEffect {
+    pub fn capability(self) -> u8 {
+        match self {
+            Self::Notice(..) => NOTICE,
+            Self::FlagTelemetry { .. } => TELEMETRY_FLAG,
+            _ => WIDGET,
+        }
+    }
+    pub fn encode(self) -> [u8; EFFECT_BYTES] {
+        let mut b = [0; EFFECT_BYTES];
+        b[0] = VERSION;
+        let mut label = None;
+        match self {
+            Self::Notice(w, text) => {
+                b[1] = 1;
+                b[2] = w as u8;
+                label = Some(text);
+            }
+            Self::UpsertWidgetDef(d) => {
+                b[1] = 2;
+                b[2] = d.kind as u8;
+                b[3] = d.order;
+                b[4] = d.accent;
+                label = Message::from(d.caption.as_str()).ok();
+            }
+            Self::RemoveWidget(w) => {
+                b[1] = 3;
+                b[2] = w as u8;
+            }
+            Self::UpdateWidgetVal(w, values) => {
+                b[1] = 4;
+                b[2] = w as u8;
+                for (out, v) in b[4..].as_chunks_mut::<4>().0.iter_mut().zip(values) {
+                    *out = v.to_le_bytes();
+                }
+            }
+            Self::FlagTelemetry { code, tick, value } => {
+                b[1] = 5;
+                b[2] = code;
+                b[4..8].copy_from_slice(&tick.to_le_bytes());
+                b[8..12].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        if let Some(text) = label {
+            b[5] = text.len() as u8;
+            b[6..6 + text.len()].copy_from_slice(text.as_bytes());
+        }
+        b
+    }
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let b: &[u8; EFFECT_BYTES] = bytes.try_into().ok()?;
+        let label = || {
+            let s = core::str::from_utf8(b.get(6..6 + b[5] as usize)?).ok()?;
+            (!s.is_empty() && !s.chars().any(char::is_control)).then_some(())?;
+            Some(s)
+        };
+        let effect = match b[1] {
+            1 => Self::Notice(Widget::get(b[2])?, Message::from(label()?).ok()?),
+            2 if b[4] <= 3 => Self::UpsertWidgetDef(WidgetDef {
+                kind: Widget::get(b[2])?,
+                order: b[3],
+                accent: b[4],
+                caption: Caption::from(label()?).ok()?,
+            }),
+            3 => Self::RemoveWidget(Widget::get(b[2])?),
+            4 => Self::UpdateWidgetVal(
+                Widget::get(b[2])?,
+                [word(b, 4)? as i32, word(b, 8)? as i32, word(b, 12)? as i32],
+            ),
+            5 => Self::FlagTelemetry {
+                code: b[2],
+                tick: word(b, 4)?,
+                value: word(b, 8)? as i32,
+            },
+            _ => return None,
+        };
+        (effect.encode() == *b).then_some(effect)
+    }
+}
+impl Definitions {
+    pub fn encode(self) -> [u8; EFFECT_BYTES * MAX_WIDGETS] {
+        let mut result = [0; EFFECT_BYTES * MAX_WIDGETS];
+        for (def, dst) in self
+            .0
+            .into_iter()
+            .zip(result.as_chunks_mut::<EFFECT_BYTES>().0)
+        {
+            if let Some(def) = def {
+                *dst = ExtEffect::UpsertWidgetDef(def).encode();
+            }
+        }
+        result
+    }
+    pub fn decode(data: &[u8]) -> Option<Self> {
+        (data.len() == EFFECT_BYTES * MAX_WIDGETS).then_some(())?;
+        let mut result = Self::default();
+        for (i, p) in data.as_chunks::<EFFECT_BYTES>().0.iter().enumerate() {
+            if *p == [0; EFFECT_BYTES] {
+                continue;
+            }
+            let ExtEffect::UpsertWidgetDef(d) = ExtEffect::decode(p)? else {
+                return None;
+            };
+            (d.kind as usize == i).then_some(())?;
+            result.0[i] = Some(d);
+        }
+        Some(result)
+    }
+}

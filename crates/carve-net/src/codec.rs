@@ -2,14 +2,18 @@ use super::*;
 use carve_sim::buttons;
 
 pub const MAX_PACKET: usize = 1200;
-const MAGIC: [u8; 4] = *b"CRV\x0c";
+const MAGIC: [u8; 4] = *b"CRV\x0d";
 // A response to an unconnected endpoint never exceeds the request.
-const REQUEST: usize = 352;
-pub type Packet = ArrayVec<u8, MAX_PACKET>;
-pub(super) const PAYLOAD: usize = MAX_PACKET - 4 - 1 - 8 - 4;
+const REQUEST: usize = 352 - 17;
+const HELLO: usize = 432;
+pub const VERSION: u8 = 13;
+pub const CAPS: u32 = 0x1f; // MAC, full course, reliable state, widget/menu, manifest
 
-/// The token identifies this connection on this address. This is a trusted
-/// LAN protocol. Its checksum detects damaged packets, not impersonation.
+pub type Packet = ArrayVec<u8, MAX_PACKET>;
+pub(super) const PAYLOAD: usize = MAX_PACKET - 4 - 1 - 8 - 4 - auth::OVERHEAD;
+
+/// The token is only a routing hint. A session must verify the direction,
+/// sequence number and MAC before allowing any mutation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PacketKind {
@@ -27,8 +31,12 @@ pub enum PacketKind {
     Level,
     Scores,
     ScoreRequest,
-    ZoneRequest,
-    Zones,
+    Cookie,
+    Prove,
+    Reliable,
+    Ack,
+    Recover,
+    Catalog,
 }
 impl PacketKind {
     fn parse(n: u8) -> Option<Self> {
@@ -48,8 +56,12 @@ impl PacketKind {
             Level,
             Scores,
             ScoreRequest,
-            ZoneRequest,
-            Zones,
+            Cookie,
+            Prove,
+            Reliable,
+            Ack,
+            Recover,
+            Catalog,
         ]
         .get(n.checked_sub(1)? as usize)
         .copied()
@@ -90,7 +102,7 @@ impl<const N: usize> Buffer<N> {
         self.u32(id.gameplay)?;
         self.u32(id.supplement)
     }
-    pub fn info(&mut self, info: ServerInfo) -> Option<()> {
+    pub fn info(&mut self, info: ServerInfo, full: bool) -> Option<()> {
         info.valid().then_some(())?;
         self.string(&info.name)?;
         self.string(&info.map)?;
@@ -101,8 +113,13 @@ impl<const N: usize> Buffer<N> {
         self.u8(u8::from(info.practice)
             | u8::from(info.zones) << 1
             | u8::from(info.replays) << 2
-            | u8::from(info.mapvote) << 3)?;
-        physics(self, info.physics)
+            | u8::from(info.mapvote) << 3
+            | u8::from(info.fastdl) << 4)?;
+        if full {
+            physics(self, info.physics)
+        } else {
+            self.u8(info.physics.rate as u8)
+        }
     }
     pub fn line(&mut self, v: Line) -> Option<()> {
         self.u32(v.id)?;
@@ -177,7 +194,7 @@ impl<'a> Reader<'a> {
             supplement: self.u32()?,
         })
     }
-    pub fn info(&mut self) -> Option<ServerInfo> {
+    pub fn info(&mut self, full: bool) -> Option<ServerInfo> {
         let name = self.string()?;
         let map = self.string()?;
         let identity = self.identity()?;
@@ -185,7 +202,7 @@ impl<'a> Reader<'a> {
         let players = self.u8()?;
         let capacity = self.u8()?;
         let mask = self.u8()?;
-        (mask <= 15).then_some(())?;
+        (mask <= 31).then_some(())?;
         let v = ServerInfo {
             name,
             map,
@@ -197,7 +214,15 @@ impl<'a> Reader<'a> {
             zones: mask & 2 != 0,
             replays: mask & 4 != 0,
             mapvote: mask & 8 != 0,
-            physics: read_physics(self)?,
+            fastdl: mask & 16 != 0,
+            physics: if full {
+                read_physics(self)?
+            } else {
+                Physics {
+                    rate: *carve_sim::TickRate::ALL.get(self.u8()? as usize)?,
+                    ..mode.physics()
+                }
+            },
         };
         v.valid().then_some(v)
     }
@@ -317,6 +342,7 @@ impl PacketRef<'_> {
             return None;
         }
         self.parse(self.kind, |r| {
+            (r.u8()? <= VERSION && r.u8()? >= VERSION && r.u32()? & CAPS == CAPS).then_some(())?;
             let nonce = r.u64()?;
             let identity = r.identity()?;
             let name: Name = r.string()?;
@@ -324,7 +350,7 @@ impl PacketRef<'_> {
                 return None;
             }
             if self.kind == PacketKind::Hello {
-                (self.payload.len() == REQUEST && r.0.iter().all(|&b| b == 0)).then_some(())?;
+                (self.payload.len() == HELLO && r.0.iter().all(|&b| b == 0)).then_some(())?;
                 r.0 = &[];
             }
             Some(Hello {
@@ -336,9 +362,12 @@ impl PacketRef<'_> {
     }
     pub fn offer(&self) -> Option<Offer> {
         self.parse(PacketKind::Offer, |r| {
+            (r.u8()? == VERSION && r.u32()? == CAPS).then_some(())?;
             Some(Offer {
                 nonce: r.u64()?,
-                info: r.info()?,
+                info: r.info(true)?,
+                key: r.take(32)?.try_into().ok()?,
+                challenge: r.take(32)?.try_into().ok()?,
             })
         })
     }
@@ -349,7 +378,7 @@ impl PacketRef<'_> {
         if self.token == 0 || !matches!(self.kind, PacketKind::Info | PacketKind::Level) {
             return None;
         }
-        self.parse(self.kind, |r| r.info())
+        self.parse(self.kind, |r| r.info(self.kind == PacketKind::Level))
     }
     pub fn rejection(&self) -> Option<Text> {
         self.parse(PacketKind::Reject, |r| r.string())
@@ -426,11 +455,14 @@ pub mod encode {
             token,
             |b| {
                 let start = b.0.len();
+                b.u8(VERSION)?;
+                b.u8(VERSION)?;
+                b.u32(CAPS)?;
                 b.u64(h.nonce)?;
                 b.identity(h.identity)?;
                 b.string(&h.name)?;
                 if token == 0 {
-                    b.bytes(&[0; REQUEST][b.0.len() - start..])?;
+                    b.bytes(&[0; HELLO][b.0.len() - start..])?;
                 }
                 Some(())
             },
@@ -438,8 +470,12 @@ pub mod encode {
     }
     pub fn offer(token: u64, o: Offer) -> Option<Packet> {
         packet(PacketKind::Offer, token, |b| {
+            b.u8(VERSION)?;
+            b.u32(CAPS)?;
             b.u64(o.nonce)?;
-            b.info(o.info)
+            b.info(o.info, true)?;
+            b.bytes(&o.key)?;
+            b.bytes(&o.challenge)
         })
     }
     pub fn query(nonce: u64) -> Option<Packet> {
@@ -447,10 +483,10 @@ pub mod encode {
         packet(PacketKind::Query, nonce, |b| b.bytes(&[0; REQUEST]))
     }
     pub fn info(nonce: u64, info: ServerInfo) -> Option<Packet> {
-        packet(PacketKind::Info, nonce, |b| b.info(info))
+        packet(PacketKind::Info, nonce, |b| b.info(info, false))
     }
     pub fn level(token: u64, info: ServerInfo) -> Option<Packet> {
-        packet(PacketKind::Level, token, |b| b.info(info))
+        packet(PacketKind::Level, token, |b| b.info(info, true))
     }
     pub fn reject(nonce: u64, text: &str) -> Option<Packet> {
         if text.len() > TEXT {

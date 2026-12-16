@@ -204,28 +204,11 @@ impl Plugin for Surf {
     }
 }
 
-#[derive(Default)]
-pub(super) struct JumpStats {
-    interval: u32,
-    count: u32,
-    ground: u32,
-    previous: f32,
-}
-impl JumpStats {
-    pub fn reset(&mut self) {
-        *self = Self {
-            interval: self.interval,
-            ..Self::default()
-        };
-    }
-}
-
 pub(super) struct Bhop;
 impl Plugin for Bhop {
     fn commands(&self) -> &'static [&'static str] {
         // !n remains the established noclip shortcut.
         &[
-            "ssj",
             "normal",
             "nm",
             "auto",
@@ -247,63 +230,7 @@ impl Plugin for Bhop {
         ]
     }
     fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
-        if cmd.name != "ssj" {
-            ensure!(cmd.args.is_empty(), "use !styles for style help");
-            return change_style(s, r, cmd.name);
-        }
-        let n = match cmd.args {
-            "" if r.jumps.interval != 0 => 0,
-            "" | "on" | "6" => 6,
-            "off" | "0" => 0,
-            "all" | "1" => 1,
-            _ => bail!("!ssj [6 / all / off]"),
-        };
-        r.jumps.interval = n;
-        r.jumps.reset();
-        r.notice(format_args!(
-            "SSJ  •  {}",
-            match n {
-                0 => "off",
-                1 => "every jump",
-                _ => "first and every sixth jump",
-            }
-        ));
-        Ok(())
-    }
-
-    fn on_move(
-        &mut self,
-        s: &mut Services<'_>,
-        r: &mut Runner,
-        m: &Movement,
-        _: &mut Events,
-    ) -> Result<()> {
-        let j = &mut r.jumps;
-        if j.interval == 0 {
-            return Ok(());
-        }
-        if m.result.teleported || r.player.mode != carve_sim::MoveMode::Walk {
-            j.reset();
-        } else if m.result.movement.jumped {
-            let speed = m.before.speed();
-            let gain = speed - j.previous;
-            j.previous = speed;
-            j.ground = 0;
-            j.count = j.count.saturating_add(1);
-            let count = j.count;
-            if count == 1 {
-                r.notice(format_args!("SSJ  1  •  {speed:.2} u/s"));
-            } else if count.is_multiple_of(j.interval) {
-                r.notice(format_args!(
-                    "SSJ  {count}  •  {speed:.2} u/s  •  {gain:+.2} gain"
-                ));
-            }
-        } else if r.player.grounded() && j.count != 0 {
-            j.ground += 1;
-            if j.ground >= s.physics().rate.ticks(0.1) {
-                j.reset();
-            }
-        }
-        Ok(())
+        ensure!(cmd.args.is_empty(), "use !styles for style help");
+        change_style(s, r, cmd.name)
     }
 }

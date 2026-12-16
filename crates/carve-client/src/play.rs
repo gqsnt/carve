@@ -30,7 +30,7 @@ pub struct Play {
     clock: Duration,
 }
 
-fn load(o: &Options, level: &Level) -> Result<(Scene, Arc<Arena>)> {
+pub(crate) fn load(o: &Options, level: &Level) -> Result<(Scene, Arc<Arena>)> {
     let mut assets = Assets::default();
     let mut render = Bsp::open(&level.path)?;
     if let Some(dir) = &o.cache {
@@ -66,7 +66,9 @@ fn load(o: &Options, level: &Level) -> Result<(Scene, Arc<Arena>)> {
         let worker = std::thread::Builder::new()
             .name("carve-map".into())
             .spawn_scoped(scope, move || {
-                if let Some(hulls) = hulls {
+                if let Some(source) = &level.cooked {
+                    Arena::open(source, None)
+                } else if let Some(hulls) = hulls {
                     let mut file = Bsp::open(&level.path)?;
                     if let Some(dir) = &o.cache {
                         file.cache_gameplay(dir);
@@ -107,9 +109,12 @@ impl Play {
         let start = Instant::now();
         let level = o.resolve_level(&running)?;
         ensure!(running(), "Loading cancelled");
-        let (mut scene, arena) = load(o, &level)?;
+        let (mut scene, mut arena) = load(o, &level)?;
         ensure!(running(), "Loading cancelled");
         if let Some(info) = level.info {
+            Arc::get_mut(&mut arena)
+                .context("shared preflight arena")?
+                .name = info.map.to_string();
             ensure!(
                 info.identity.directory == arena.identity.directory
                     && info.identity.gameplay == arena.identity.gameplay,
@@ -148,13 +153,19 @@ impl Play {
             "controls  {labels:?}  sensitivity {}  yaw {}  pitch {}",
             o.binds.sensitivity, o.binds.yaw, o.binds.pitch
         );
-        let hud = Hud::new(gpu, format, size, labels)?;
+
         let actors = Actors::new(gpu, &world, format);
         gpu.check()?;
         ensure!(running(), "Loading cancelled");
         let mut game = if let Some(address) = o.connect {
-            let remote =
-                Remote::connect_while(address, &o.name, arena.identity, &arena.map, &running)?;
+            let remote = Remote::connect_as(
+                address,
+                &o.name,
+                arena.identity,
+                &arena.map,
+                o.ticket()?.as_ref(),
+                &running,
+            )?;
             if let Some(info) = level.info {
                 ensure!(
                     remote.info.map.eq_ignore_ascii_case(&info.map),
@@ -202,6 +213,8 @@ impl Play {
             ensure!(game.enqueue(line), "invalid startup command");
         }
         let mut ui = Interface::default();
+        ui.mode_hud = o.profile.data.hud.mode(game.mode());
+        let hud = Hud::new(gpu, format, size, labels, ui.mode_hud.scale)?;
         ui.hud = o.hud;
         ui.crosshair = o.crosshair;
         ui.debug = o.stats;

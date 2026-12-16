@@ -76,6 +76,7 @@ pub fn client_command(line: &str) -> Result<Option<Intent>> {
 pub struct Interface {
     pub panel: Panel,
     pub hud: bool,
+    pub mode_hud: crate::config::ModeHud,
     pub crosshair: bool,
     pub zones: bool,
     pub debug: bool,
@@ -102,6 +103,7 @@ impl Default for Interface {
         Self {
             panel: Panel::Play,
             hud: true,
+            mode_hud: Default::default(),
             crosshair: true,
             zones: false,
             debug: false,
@@ -133,6 +135,31 @@ fn push(queue: &mut VecDeque<Text>, line: Text, limit: usize) {
     queue.push_back(line);
 }
 impl Interface {
+    /// Never route a digit typed in chat, the console or the pause menu.
+    pub fn menu_keypress(
+        &self,
+        key: KeyCode,
+        focus: bool,
+        repeated: bool,
+        scores: bool,
+    ) -> Option<u8> {
+        use KeyCode::*;
+        if !focus || repeated || scores || self.panel != Panel::Play {
+            return None;
+        }
+        match key {
+            Digit1 | Numpad1 => Some(1),
+            Digit2 | Numpad2 => Some(2),
+            Digit3 | Numpad3 => Some(3),
+            Digit4 | Numpad4 => Some(4),
+            Digit5 | Numpad5 => Some(5),
+            Digit6 | Numpad6 => Some(6),
+            Digit7 | Numpad7 => Some(7),
+            Digit8 | Numpad8 => Some(8),
+            Digit9 | Numpad9 | Escape => Some(9),
+            _ => None,
+        }
+    }
     pub fn message(&mut self, line: &str) {
         if !line.is_empty()
             && let Ok(v) = Text::from(line)
@@ -423,6 +450,31 @@ impl Interface {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gameplay_menu_focus_and_repeat_guard() {
+        let mut ui = Interface::default();
+        for panel in [Panel::Chat, Panel::Console, Panel::Menu, Panel::Play] {
+            ui.panel = panel;
+            assert_eq!(
+                ui.menu_keypress(KeyCode::Digit4, true, false, false),
+                (panel == Panel::Play).then_some(4)
+            );
+            for (focus, repeat, scores) in [
+                (false, false, false),
+                (true, true, false),
+                (true, false, true),
+            ] {
+                assert!(
+                    ui.menu_keypress(KeyCode::Digit1, focus, repeat, scores)
+                        .is_none()
+                );
+            }
+        }
+        assert_eq!(
+            ui.menu_keypress(KeyCode::Escape, true, false, false),
+            Some(9)
+        );
+    }
     #[test]
     fn lifecycle_commands_are_not_forwarded_as_chat() -> Result<()> {
         assert_eq!(client_command("quit")?, Some(Intent::Quit));

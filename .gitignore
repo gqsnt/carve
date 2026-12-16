@@ -24,3 +24,5 @@ flamegraph.*
 *.cin
 *.cgh
 *.blobs/
+*.seed
+*.ticket

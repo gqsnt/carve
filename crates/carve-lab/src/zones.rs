@@ -11,6 +11,8 @@ use carve_sim::{
 use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
 
 mod community;
+#[cfg(test)]
+mod udp;
 pub use community::bulk;
 
 struct Row<'a> {

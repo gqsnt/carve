@@ -88,6 +88,8 @@ fn round_trip_control_inputs_and_peers() -> Result<()> {
     }
     for rate in TickRate::ALL {
         let o = Offer {
+            key: [2; 32],
+            challenge: [3; 32],
             nonce: h.nonce,
             info: ServerInfo {
                 name: ServerName::from(&"x".repeat(80)).unwrap(),
@@ -100,6 +102,7 @@ fn round_trip_control_inputs_and_peers() -> Result<()> {
                 zones: false,
                 replays: true,
                 mapvote: false,
+                fastdl: false,
                 physics: Physics {
                     rate,
                     jump_align: true,
@@ -114,8 +117,18 @@ fn round_trip_control_inputs_and_peers() -> Result<()> {
         assert!(decode(&q).unwrap().is_query());
         for v in [encode::info(TOKEN, o.info), encode::level(TOKEN, o.info)] {
             let v = v.unwrap();
-            assert!(v.len() <= q.len());
-            assert_eq!(decode(&v).unwrap().info(), Some(o.info));
+            let protected = decode(&v).unwrap().kind == PacketKind::Level;
+            if !protected {
+                assert!(v.len() <= q.len() && q.len() <= 352);
+            }
+            assert_eq!(
+                decode(&v).unwrap().info(),
+                Some(if protected {
+                    o.info
+                } else {
+                    o.info.advertised()
+                })
+            );
             for len in 0..v.len() {
                 assert!(decode(&v[..len]).is_none());
             }
@@ -646,6 +659,173 @@ fn a_delayed_snapshot_rewinds_a_reversing_platform_and_its_rider() -> Result<()>
         }
         assert!(map.brush_offsets(&auth.io).next().is_none());
         assert_eq!(auth.view.player.position.z, EPSILON);
+    }
+    Ok(())
+}
+
+fn channels(rate: TickRate) -> Result<(auth::Session, auth::Session)> {
+    let addr = "127.0.0.1:1024".parse()?;
+    let gate = auth::Gate::new()?;
+    let hello = Hello {
+        nonce: 123,
+        identity: Identity::default(),
+        name: "peer".try_into()?,
+    };
+    let client = auth::Initiator::new(hello)?;
+    let cookie = gate.cookie(addr, hello, 100).unwrap();
+    let reply = client.answer(&decode(&cookie).unwrap()).unwrap();
+    let verified = gate.validate(addr, &decode(&reply).unwrap(), 100).unwrap();
+    let (mut server, offer) = verified.offer(ServerInfo {
+        name: "server".try_into()?,
+        map: "course".try_into()?,
+        identity: hello.identity,
+        physics: Physics {
+            rate,
+            ..Physics::SURF
+        },
+        mode: carve_sim::Mode::Surf,
+        players: 0,
+        capacity: 32,
+        practice: true,
+        zones: true,
+        replays: true,
+        mapvote: true,
+        fastdl: false,
+    })?;
+    let (_, mut client, join) = client.accept(&offer, None)?;
+    let protected = client.seal(&join).unwrap();
+    assert_eq!(server.open(&protected).unwrap().kind, PacketKind::Join);
+    Ok((server, client))
+}
+
+#[test]
+fn signed_bidirectional_generation_replacement_tombstones_and_recovery() -> Result<()> {
+    use reliable::{Channel, Key};
+    for rate in TickRate::ALL {
+        let (mut server, mut client) = channels(rate)?;
+        let token = server.token();
+        let mut a = Channel::default();
+        let mut b = Channel::default();
+        let mut down = Link::new(0x65325)?;
+        let mut up = Link::new(0x9993)?;
+        let mut current = vec![];
+        let mut menu = None;
+        let mut chosen = None;
+        let mut recovered = 0;
+        let mut replays = 0;
+        let mut replaced = false;
+        assert!(
+            a.publish(Key::Course, Some(vec![0; 72 * 1024 + 1].into()))
+                .is_err()
+        );
+        for tick in 0..rate.ticks(20.0) {
+            match tick {
+                0 => {
+                    a.publish(Key::Course, Some(vec![1; 72 * 1024].into()))?;
+                    a.publish(Key::Menu, Some(vec![1; 1203].into()))?;
+                }
+                7 => {
+                    a.publish(Key::Course, Some(vec![2; 72003].into()))?;
+                }
+                180 => {
+                    assert_eq!(current, vec![2; 72003]);
+                    assert_eq!(menu.as_deref(), Some(vec![1; 1203].as_slice()));
+                    b.publish(Key::Select, Some(vec![7; 9].into()))?;
+                }
+                280 => {
+                    assert_eq!(chosen.as_deref(), Some(vec![7; 9].as_slice()));
+                    a.publish(Key::Menu, None)?;
+                }
+                500 => {
+                    assert!(menu.is_none());
+                    b = Channel::default();
+                    current.clear();
+                }
+                501..=650 if tick % 15 == 1 && current.is_empty() => {
+                    up.send(
+                        tick,
+                        &client.seal(&Channel::recover(token).unwrap()).unwrap(),
+                        false,
+                    );
+                }
+                _ => {}
+            }
+            let mut burst = 0;
+            a.emit(token, tick, false, |data| {
+                down.send(tick, &server.seal(data).unwrap(), (12..=23).contains(&tick));
+                burst += 1;
+            })
+            .unwrap();
+            assert!(burst <= 6);
+            b.emit(token, tick, false, |data| {
+                up.send(tick, &client.seal(data).unwrap(), false)
+            })
+            .unwrap();
+            down.queue.retain(|(due, data)| {
+                if *due > tick {
+                    return true;
+                }
+                let Some(p) = client.open(data) else {
+                    replays += 1;
+                    return false;
+                };
+                let r = b.receive(&p, false).unwrap();
+                if let Some(ack) = r.ack {
+                    up.send(tick, &client.seal(&ack).unwrap(), false);
+                }
+                if let Some(v) = r.update {
+                    match v.key {
+                        Key::Course => {
+                            let value = v.value.unwrap();
+                            assert!(value.iter().all(|&x| x == 2));
+                            replaced = true;
+                            current = value;
+                            if tick > 500 {
+                                recovered += 1;
+                            }
+                        }
+                        Key::Menu => menu = v.value,
+                        _ => panic!("unexpected update"),
+                    }
+                }
+                false
+            });
+            up.queue.retain(|(due, data)| {
+                if *due > tick {
+                    return true;
+                }
+                let Some(p) = server.open(data) else {
+                    replays += 1;
+                    return false;
+                };
+                let r = a.receive(&p, true).unwrap();
+                if let Some(ack) = r.ack {
+                    down.send(tick, &server.seal(&ack).unwrap(), false);
+                }
+                if let Some(v) = r.update {
+                    assert_eq!(v.key, Key::Select);
+                    chosen = v.value;
+                }
+                false
+            });
+        }
+        assert!(
+            replaced
+                && recovered > 0
+                && replays > 0
+                && down.lost > 0
+                && up.lost > 0
+                && a.settled()
+                && b.settled()
+        );
+        assert_eq!(current, vec![2; 72003]);
+        assert!(menu.is_none());
+        println!(
+            "{} Hz reliable up/down loss {}/{} duplicate rejects {replays}, full recoveries {recovered}",
+            rate.label(),
+            up.lost,
+            down.lost
+        );
     }
     Ok(())
 }

@@ -231,3 +231,6 @@ fn save(o: &Options, target: &Target, gpu: &Gpu) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod fixtures;

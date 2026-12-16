@@ -34,6 +34,8 @@ pub struct ServerConfig {
     pub cache: PathBuf,
     pub cache_enabled: bool,
     pub physics: Rules,
+    pub auth: carve_net::auth::Policy,
+    pub fastdl: Vec<Asset>,
 }
 
 impl Default for ServerConfig {
@@ -55,10 +57,36 @@ impl Default for ServerConfig {
             cache: "carve-cache".into(),
             cache_enabled: true,
             physics: Rules::default(),
+            auth: Default::default(),
+            fastdl: vec![],
         }
     }
 }
 
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Asset {
+    pub map: String,
+    pub format: carve_net::Format,
+    pub bytes: u64,
+    pub sha256: String,
+    pub rights: String,
+    pub url: String,
+}
+impl Asset {
+    fn download(&self) -> Result<carve_net::Download> {
+        ensure!(carve_net::valid_stem(&self.map), "invalid artifact map");
+        let asset = carve_net::Download {
+            format: self.format,
+            bytes: self.bytes,
+            sha256: carve_db::blob::parse_hash(&self.sha256)?,
+            rights: self.rights.clone(),
+            url: self.url.clone(),
+        };
+        asset.validate()?;
+        Ok(asset)
+    }
+}
 impl ServerConfig {
     pub fn read(path: &Path) -> Result<Self> {
         let mut text = String::new();
@@ -84,6 +112,15 @@ impl ServerConfig {
     }
 
     fn validate(&mut self) -> Result<Features> {
+        self.auth.validate()?;
+        let mut files = HashSet::new();
+        for f in &self.fastdl {
+            f.download()?;
+            ensure!(
+                files.insert((f.map.as_str(), f.format.extension())),
+                "duplicate artifact"
+            );
+        }
         ensure!(
             self.name.trim() == self.name
                 && !self.name.is_empty()
@@ -205,6 +242,13 @@ impl Rotation {
         let mut db = Sqlite::open(&c.database)?;
         db.catalog(&self.cycle)?;
         let mut server = Server::configured(arena, physics, Box::new(db), setup)?;
+        server.auth = c.auth.clone();
+        server.downloads = c
+            .fastdl
+            .iter()
+            .filter(|f| f.map == *name)
+            .map(Asset::download)
+            .collect::<Result<_>>()?;
         server.set_capacity(c.max_players)?;
         let arena = &server.arena;
         let courses = server.host.courses();

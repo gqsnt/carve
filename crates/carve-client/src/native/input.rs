@@ -167,6 +167,15 @@ impl Session {
         };
         let game = &mut p.game;
         let ui = &mut p.ui;
+        if down
+            && game.menu().is_some()
+            && let Some(n) = ui.menu_keypress(k, self.focused, e.repeat, game.controls.scores)
+        {
+            if let Err(e) = game.select(n) {
+                ui.message(&e.to_string());
+            }
+            return Intent::None;
+        }
         if down && !e.repeat {
             match k {
                 F8 => {

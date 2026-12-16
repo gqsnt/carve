@@ -25,6 +25,12 @@ pub use AccountId as PlayerId;
 impl AccountId {
     /// A single offline installation owns the local practice identity.
     pub const LOCAL: Self = Self(-1);
+    pub fn guest(token: u64) -> Self {
+        Self(((token as i64) | i64::MIN | 1) & !2)
+    }
+    pub fn unranked(self) -> bool {
+        self.0 < -1 && self.0 & 1 == 1
+    }
     /// Offline tools address their synthetic profiles by label. The scope
     /// is disjoint from both signed positive IDs and migrated legacy rows.
     pub fn fixture(label: &str) -> Self {

@@ -1,5 +1,7 @@
 use super::*;
+use crate::reliable::{Channel, Key};
 use anyhow::{Context, Result, bail, ensure};
+use auth::{Initiator, Session, Ticket};
 use carve_sim::game::{Map, Step};
 use std::{
     hash::{BuildHasher, RandomState},
@@ -31,15 +33,104 @@ pub struct Remote {
     peers: PeerView,
     scores: scores::Scores,
     score_request: Option<Instant>,
-    zones: zones::Zones,
-    zone_request: Option<Instant>,
+    security: Session,
+    sync: Sync,
+    show: Option<u16>,
+    waiting: Option<Authoritative>,
     last_board: Option<Instant>,
     last_roster: Option<Instant>,
     last_snapshot: Instant,
 }
 
+#[derive(Default)]
+struct Sync {
+    lane: Channel,
+    widgets: Definitions,
+    menu: Option<Box<menu::Menu>>,
+    manifest: Option<Manifest>,
+    course: Option<ActiveCourse>,
+    generation: u32,
+    installed: u32,
+}
+impl Sync {
+    fn receive(
+        &mut self,
+        socket: &UdpSocket,
+        security: &mut Session,
+        p: &PacketRef<'_>,
+        map: Option<&Map>,
+        cfg: Physics,
+    ) -> Result<()> {
+        let response = self.lane.receive(p, false)?;
+        if let Some(ack) = response.ack {
+            send(socket, security, &ack)?;
+        }
+        if let Some(u) = response.update {
+            match u.key {
+                Key::Manifest => {
+                    let m = u
+                        .value
+                        .as_deref()
+                        .and_then(Manifest::decode)
+                        .context("invalid content manifest")?;
+                    ensure!(
+                        map.is_none_or(|v| v.collision.content == m.content),
+                        "map or supplement SHA-256 mismatch"
+                    );
+                    self.manifest = Some(m);
+                }
+                Key::Menu => {
+                    self.menu = u
+                        .value
+                        .map(|b| menu::Menu::decode(&b).map(Box::new).context("invalid menu"))
+                        .transpose()?;
+                }
+                Key::Widgets => {
+                    self.widgets = match u.value {
+                        Some(bytes) => {
+                            Definitions::decode(&bytes).context("invalid widget definitions")?
+                        }
+                        None => Definitions::default(),
+                    };
+                }
+                Key::Course => {
+                    if let Some(map) = map {
+                        self.course = Some(
+                            u.value
+                                .as_deref()
+                                .and_then(|v| ActiveCourse::decode(map, cfg, v))
+                                .context("invalid course rules")?,
+                        );
+                        self.generation = u.generation;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    fn ready(&self, generation: u32) -> bool {
+        generation == self.generation
+            && self
+                .course
+                .as_ref()
+                .zip(self.manifest.as_ref())
+                .is_some_and(|(c, m)| c.matches(m))
+    }
+}
+fn send(socket: &UdpSocket, security: &mut Session, plain: &Packet) -> std::io::Result<usize> {
+    socket.send(&security.seal(plain).ok_or(ErrorKind::InvalidInput)?)
+}
+struct Welcome {
+    socket: UdpSocket,
+    info: ServerInfo,
+    security: Session,
+    receiver: Receiver,
+    sync: Sync,
+    anchor: Option<Authoritative>,
+}
+
 impl Remote {
-    /// Game startup only. The live connection uses nonblocking I/O.
     pub fn connect(address: SocketAddr, name: &str, identity: Identity, map: &Map) -> Result<Self> {
         Self::connect_while(address, name, identity, map, || true)
     }
@@ -50,6 +141,72 @@ impl Remote {
         map: &Map,
         running: impl Fn() -> bool,
     ) -> Result<Self> {
+        Self::connect_as(address, name, identity, map, None, running)
+    }
+    pub fn connect_as(
+        address: SocketAddr,
+        name: &str,
+        identity: Identity,
+        map: &Map,
+        ticket: Option<&Ticket>,
+        running: impl Fn() -> bool,
+    ) -> Result<Self> {
+        let Welcome {
+            socket,
+            info,
+            security,
+            receiver,
+            mut sync,
+            anchor,
+        } = Self::handshake(address, name, identity, Some(map), ticket, running)?;
+        let auth = anchor.context("no initial snapshot")?;
+        let mut client = Client::new(info.physics, &auth);
+        client.activate(map, sync.course.clone().context("missing initial course")?);
+        sync.installed = sync.generation;
+        Ok(Self {
+            socket,
+            token: security.token(),
+            physics: info.physics,
+            info,
+            change: None,
+            client,
+            receiver,
+            stats: NetworkStats::default(),
+            peers: PeerView::default(),
+            scores: scores::Scores::default(),
+            score_request: None,
+            security,
+            sync,
+            show: None,
+            waiting: None,
+            last_board: None,
+            last_roster: None,
+            last_snapshot: Instant::now(),
+        })
+    }
+    /// Missing-map preflight uses exactly the same post-cookie admission.
+    /// An authenticated catalog request never takes a runner slot.
+    pub fn manifest(
+        address: SocketAddr,
+        name: &str,
+        identity: Identity,
+        ticket: Option<&Ticket>,
+        running: impl Fn() -> bool,
+    ) -> Result<(ServerInfo, Manifest)> {
+        let mut w = Self::handshake(address, name, identity, None, ticket, running)?;
+        if let Some(p) = encode::bye(w.security.token()) {
+            let _ = send(&w.socket, &mut w.security, &p);
+        }
+        Ok((w.info, w.sync.manifest.context("no asset manifest")?))
+    }
+    fn handshake(
+        address: SocketAddr,
+        name: &str,
+        identity: Identity,
+        map: Option<&Map>,
+        ticket: Option<&Ticket>,
+        running: impl Fn() -> bool,
+    ) -> Result<Welcome> {
         let socket = UdpSocket::bind(if address.is_ipv4() {
             "0.0.0.0:0"
         } else {
@@ -57,7 +214,9 @@ impl Remote {
         })?;
         socket.connect(address)?;
         socket.set_read_timeout(Some(Duration::from_millis(100)))?;
-        let nonce = RandomState::new().hash_one((address, socket.local_addr()?, Instant::now()));
+        let nonce = RandomState::new()
+            .hash_one((address, socket.local_addr()?, Instant::now()))
+            .max(1);
         let hello = Hello {
             nonce,
             identity,
@@ -67,24 +226,31 @@ impl Remote {
             !name.is_empty() && name.trim() == name && !name.chars().any(char::is_control),
             "invalid player name"
         );
+        let mut init = Some(Initiator::new(hello)?);
+        let mut request = encode::hello(0, hello).context("hello")?;
+        let mut auth: Option<(ServerInfo, Session, Receiver)> = None;
+        let mut sync = Sync::default();
+        let mut anchor: Option<Authoritative> = None;
         let start = Instant::now();
-        let mut token = 0;
-        let mut welcome = None;
         let mut retry = start;
         let mut buf = [0; MAX_PACKET + 1];
-        while start.elapsed() < Duration::from_secs(5) {
+        while start.elapsed() < Duration::from_secs(8) {
             if !running() {
-                if token != 0
-                    && let Some(p) = encode::bye(token)
+                if let Some((_, session, _)) = auth.as_mut()
+                    && let Some(p) = encode::bye(session.token())
                 {
-                    let _ = socket.send(&p);
+                    let _ = send(&socket, session, &p);
                 }
                 bail!("Connection cancelled");
             }
             let now = Instant::now();
             if now >= retry {
-                socket.send(&encode::hello(token, hello).context("invalid connection request")?)?;
-                retry = now + Duration::from_millis(150);
+                if let Some((_, session, _)) = auth.as_mut() {
+                    send(&socket, session, &request)?;
+                } else {
+                    socket.send(&request)?;
+                }
+                retry = now + Duration::from_millis(120);
             }
             let n = match socket.recv(&mut buf) {
                 Ok(n) => n,
@@ -100,7 +266,52 @@ impl Remote {
                 Err(e) if e.raw_os_error() == Some(10040) => continue,
                 Err(e) => return Err(e.into()),
             };
-            let Some(p) = decode(&buf[..n]) else {
+            let bytes = &buf[..n];
+            if let Some((info, session, receiver)) = &mut auth {
+                let Some(p) = session.open(bytes) else {
+                    continue;
+                };
+                match p.kind {
+                    PacketKind::Reject => bail!(
+                        "server declined connection • {}",
+                        p.rejection().context("bad rejection")?
+                    ),
+                    PacketKind::Reliable | PacketKind::Ack | PacketKind::Recover => {
+                        if let Err(e) = sync.receive(&socket, session, &p, map, info.physics) {
+                            if let Some(bye) = encode::bye(session.token()) {
+                                let _ = send(&socket, session, &bye);
+                            }
+                            return Err(e);
+                        }
+                    }
+                    PacketKind::State | PacketKind::Fragment => {
+                        if let Some(a) = map.and_then(|m| receiver.accept(m, &p)) {
+                            anchor = Some(a);
+                        }
+                    }
+                    PacketKind::Level | PacketKind::Bye => bail!("map changed during handshake"),
+                    _ => {}
+                }
+                if (map.is_none() && sync.manifest.is_some())
+                    || anchor
+                        .as_ref()
+                        .is_some_and(|s| sync.ready(s.view.course_generation))
+                {
+                    socket.set_read_timeout(None)?;
+                    socket.set_nonblocking(true)?;
+                    let (info, security, receiver) = auth.context("missing admission")?;
+                    return Ok(Welcome {
+                        socket,
+                        info,
+                        security,
+                        receiver,
+                        sync,
+                        anchor,
+                    });
+                }
+                continue;
+            }
+            let Some(p) = decode(bytes) else {
                 continue;
             };
             match p.kind {
@@ -109,49 +320,49 @@ impl Remote {
                         bail!("server declined connection • {reason}");
                     }
                 }
-                PacketKind::Offer if p.token != 0 && token == 0 => {
-                    let Some(offer) = p
-                        .offer()
-                        .filter(|o| o.nonce == nonce && o.info.identity == identity)
-                    else {
-                        continue;
-                    };
-                    token = p.token;
-                    welcome = Some((offer.info, Receiver::new(token)));
-                    retry = now;
-                }
-                PacketKind::State | PacketKind::Fragment => {
-                    if let Some((info, receiver)) = &mut welcome
-                        && let Some(auth) = receiver.accept(map, &p)
-                    {
-                        socket.set_read_timeout(None)?;
-                        socket.set_nonblocking(true)?;
-                        let client = Client::new(info.physics, &auth);
-                        let (info, receiver) = welcome.context("missing welcome")?;
-                        return Ok(Self {
-                            socket,
-                            token,
-                            physics: info.physics,
-                            info,
-                            change: None,
-                            client,
-                            receiver,
-                            stats: NetworkStats::default(),
-                            peers: PeerView::default(),
-                            scores: scores::Scores::default(),
-                            score_request: None,
-                            zones: zones::Zones::default(),
-                            zone_request: None,
-                            last_board: None,
-                            last_roster: None,
-                            last_snapshot: Instant::now(),
-                        });
+                PacketKind::Cookie => {
+                    if let Some(answer) = init.as_ref().and_then(|c| c.answer(&p)) {
+                        request = answer;
+                        retry = now;
                     }
+                }
+                PacketKind::Offer
+                    if p.offer()
+                        .is_some_and(|o| o.nonce == nonce && o.info.identity == identity) =>
+                {
+                    let (info, session, join) = init
+                        .take()
+                        .context("unexpected offer")?
+                        .accept(bytes, ticket)?;
+                    auth = Some((info, session, Receiver::new(p.token)));
+                    request = if map.is_none() {
+                        let proof = decode(&join).context("proof size")?;
+                        codec::packet(PacketKind::Catalog, p.token, |b| b.bytes(proof.payload))
+                            .context("catalog request")?
+                    } else {
+                        join
+                    };
+                    retry = now;
                 }
                 _ => {}
             }
         }
         bail!("timed out connecting to {address}")
+    }
+    pub fn menu(&self) -> Option<&menu::Menu> {
+        self.sync.menu.as_deref()
+    }
+    pub fn select(&mut self, choice: menu::Selection) -> Result<()> {
+        let m = self.menu().context("menu closed")?;
+        ensure!(
+            choice.generation == m.generation && m.allows(choice.digit),
+            "invalid selection"
+        );
+        self.sync.lane.publish(Key::Select, Some(choice.encode()))?;
+        Ok(())
+    }
+    pub fn widgets(&self) -> &Definitions {
+        &self.sync.widgets
     }
     pub fn stats(&self) -> NetworkStats {
         self.stats
@@ -178,7 +389,7 @@ impl Remote {
             return Ok(());
         }
         let packet = encode::score_request(self.token).context("could not encode score request")?;
-        match self.socket.send(&packet) {
+        match send(&self.socket, &mut self.security, &packet) {
             Ok(_) => self.score_request = Some(Instant::now()),
             Err(e) if e.kind() == ErrorKind::WouldBlock => self.stats.blocked += 1,
             Err(e) => return Err(e.into()),
@@ -189,32 +400,25 @@ impl Remote {
         (self.last_board?.elapsed() < Duration::from_secs(2)).then_some(())?;
         self.scores.current.as_ref()
     }
-    /// Fetch just the active course while the overlay is enabled. Keep the
-    /// completed copy for this level until another track is requested.
+    /// The overlay references the exact generation used by prediction.
     pub fn request_zones(&mut self, track: u16) -> Result<()> {
         ensure!(self.token != 0, "disconnected");
-        if self.change.is_some()
-            || !self.info.zones
-            || self.zones.current(track).is_some()
-            || self
-                .zone_request
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(200))
-        {
-            return Ok(());
-        }
-        let packet = self
-            .zones
-            .request(self.token, track)
-            .context("could not encode zone request")?;
-        match self.socket.send(&packet) {
-            Ok(_) => self.zone_request = Some(Instant::now()),
-            Err(e) if e.kind() == ErrorKind::WouldBlock => self.stats.blocked += 1,
-            Err(e) => return Err(e.into()),
-        }
+        self.show = self.info.zones.then_some(track);
         Ok(())
     }
     pub fn zones(&self, track: u16) -> &[carve_sim::game::Zone] {
-        self.zones.current(track).unwrap_or_default()
+        self.client
+            .course()
+            .filter(|c| self.show == Some(track) && c.rules.track == track)
+            .map_or(&[], |c| &c.rules.zones)
+    }
+    pub fn request_full_state(&mut self) -> Result<()> {
+        send(
+            &self.socket,
+            &mut self.security,
+            &Channel::recover(self.token).context("recovery packet")?,
+        )?;
+        Ok(())
     }
     pub fn age(&self) -> Duration {
         self.last_snapshot.elapsed()
@@ -236,15 +440,19 @@ impl Remote {
                 Err(e) => return Err(e.into()),
             };
             self.stats.received += 1;
-            let Some(p) = decode(&buf[..n]).filter(|p| p.token == self.token) else {
+            let Some(p) = self.security.open(&buf[..n]) else {
                 self.stats.invalid += 1;
                 continue;
             };
             match p.kind {
-                PacketKind::Zones => {
-                    if self.zones.receive(&p).is_none() {
-                        self.stats.invalid += 1;
-                    }
+                PacketKind::Reliable | PacketKind::Ack | PacketKind::Recover => {
+                    self.sync.receive(
+                        &self.socket,
+                        &mut self.security,
+                        &p,
+                        Some(map),
+                        self.physics,
+                    )?;
                 }
                 PacketKind::Scores => match self.scores.receive(&p) {
                     Some(true) => self.last_board = Some(Instant::now()),
@@ -259,17 +467,8 @@ impl Remote {
                     }
                 }
                 PacketKind::State | PacketKind::Fragment => {
-                    if let Some(state) = self.receiver.accept(map, &p)
-                        && let Some(adjust) = self.client.reconcile(map, &state)
-                    {
-                        self.last_snapshot = Instant::now();
-                        self.stats.snapshots += 1;
-                        self.stats.corrections += u64::from(!adjust.matched);
-                        self.stats.replayed += adjust.replayed as u64;
-                        total.offset += adjust.offset;
-                        total.cut |= adjust.cut;
-                        total.matched &= adjust.matched;
-                        total.replayed += adjust.replayed;
+                    if let Some(state) = self.receiver.accept(map, &p) {
+                        self.waiting = Some(state);
                     }
                 }
                 PacketKind::Level => {
@@ -280,6 +479,26 @@ impl Remote {
                 }
                 PacketKind::Bye if p.payload.is_empty() => bail!("server closed the connection"),
                 _ => {}
+            }
+            if self.sync.installed != self.sync.generation && self.sync.ready(self.sync.generation)
+            {
+                self.client
+                    .activate(map, self.sync.course.clone().context("course missing")?);
+                self.sync.installed = self.sync.generation;
+            }
+            if let Some(state) = self
+                .waiting
+                .take_if(|s| self.sync.installed == s.view.course_generation)
+                && let Some(adjust) = self.client.reconcile(map, &state)
+            {
+                self.last_snapshot = Instant::now();
+                self.stats.snapshots += 1;
+                self.stats.corrections += u64::from(!adjust.matched);
+                self.stats.replayed += adjust.replayed as u64;
+                total.offset += adjust.offset;
+                total.cut |= adjust.cut;
+                total.matched &= adjust.matched;
+                total.replayed += adjust.replayed;
             }
         }
         ensure!(
@@ -296,9 +515,25 @@ impl Remote {
                 "too many commands awaiting acknowledgment"
             );
         }
+        if !self.sync.lane.settled() {
+            let mut failed = None;
+            self.sync
+                .lane
+                .emit(self.token, self.client.current.tick, false, |p| {
+                    if let Err(e) = send(&self.socket, &mut self.security, p) {
+                        failed = Some(e);
+                    }
+                })
+                .context("selection")?;
+            if let Some(e) = failed
+                && e.kind() != ErrorKind::WouldBlock
+            {
+                return Err(e.into());
+            }
+        }
         let batch = self.client.predict(map, cmd);
         let packet = encode::inputs(self.token, &batch).context("invalid movement batch")?;
-        match self.socket.send(&packet) {
+        match send(&self.socket, &mut self.security, &packet) {
             Ok(_) => self.stats.inputs += 1,
             Err(e) if e.kind() == ErrorKind::WouldBlock => self.stats.blocked += 1,
             Err(e) => return Err(e.into()),
@@ -319,7 +554,7 @@ impl Remote {
         if token != 0
             && let Some(p) = encode::bye(token)
         {
-            let _ = self.socket.send(&p);
+            let _ = send(&self.socket, &mut self.security, &p);
         }
     }
 }

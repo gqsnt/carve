@@ -1,14 +1,18 @@
 //! Native fixed-step time trial protocol. Only Carve peers use this format.
 //! No representation depends on endianness, padding or the Rust ABI.
+pub mod auth;
 mod browser;
+pub mod reliable;
 pub use browser::{Browser, Reply, query, query_while};
+pub use carve_ext_abi::{Definitions, Values};
 mod codec;
+pub mod menu;
 mod prediction;
 mod remote;
 pub use remote::{NetworkStats, Remote};
 mod scores;
 mod zones;
-pub use zones::ZoneRequest;
+pub use zones::{ActiveCourse, Download, Format, Manifest};
 mod snapshot;
 pub use scores::{Scoreboard, Standing};
 
@@ -46,6 +50,8 @@ pub struct Hello {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Offer {
+    pub key: [u8; 32],
+    pub challenge: [u8; 32],
     pub nonce: u64,
     pub info: ServerInfo,
 }
@@ -65,6 +71,7 @@ pub struct ServerInfo {
     pub zones: bool,
     pub replays: bool,
     pub mapvote: bool,
+    pub fastdl: bool,
 }
 
 /// Only a stem may cross the wire. Resolve it by matching a local catalog
@@ -79,6 +86,18 @@ pub fn valid_stem(s: &str) -> bool {
         && !s.chars().any(char::is_control)
 }
 impl ServerInfo {
+    /// Unconnected browser replies only carry mode and tick interval.
+    /// Full custom physics are negotiated as part of the bound offer.
+    pub fn advertised(self) -> Self {
+        Self {
+            physics: Physics {
+                rate: self.physics.rate,
+                ..self.mode.physics()
+            },
+            ..self
+        }
+    }
+
     pub fn valid(&self) -> bool {
         !self.name.is_empty()
             && self.name.trim() == self.name.as_str()

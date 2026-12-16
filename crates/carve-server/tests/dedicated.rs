@@ -6,6 +6,14 @@ use carve_sim::{MoveMode, UserCmd, game::Phase};
 use std::time::{Duration, Instant};
 
 fn connect(service: &mut Dedicated, name: &str, wrong: bool) -> Result<Remote> {
+    connect_as(service, name, wrong, None)
+}
+fn connect_as(
+    service: &mut Dedicated,
+    name: &str,
+    wrong: bool,
+    ticket: Option<&carve_net::auth::Ticket>,
+) -> Result<Remote> {
     let addr = service.local_addr()?;
     let arena = service.server.arena.clone();
     let mut id = arena.identity;
@@ -13,7 +21,7 @@ fn connect(service: &mut Dedicated, name: &str, wrong: bool) -> Result<Remote> {
         id.supplement = 123;
     }
     std::thread::scope(|s| {
-        let join = s.spawn(move || Remote::connect(addr, name, id, &arena.map));
+        let join = s.spawn(move || Remote::connect_as(addr, name, id, &arena.map, ticket, || true));
         let start = Instant::now();
         while !join.is_finished() {
             service.poll()?;
@@ -174,7 +182,7 @@ fn discovery_never_reserves_a_slot_or_starts_the_clock() -> Result<()> {
             std::thread::yield_now();
         }
         let reply = reply.context("missing info")?;
-        assert_eq!(reply.info, d.info());
+        assert_eq!(reply.info, d.info().advertised());
         assert_eq!(reply.address, addr);
     }
     assert_eq!(d.traffic().queries, 96);
@@ -194,7 +202,7 @@ fn discovery_never_reserves_a_slot_or_starts_the_clock() -> Result<()> {
         }
         q.join().ok().context("query thread failed")?
     })?;
-    assert_eq!(reply.info, d.info());
+    assert_eq!(reply.info, d.info().advertised());
     assert_eq!(reply.info.players, 1);
     assert_eq!(d.traffic().ticks, 0);
     Ok(())
@@ -267,16 +275,38 @@ fn same_tick_broadcasts_arrive_in_order_across_a_lost_snapshot_window() -> Resul
     socket.send(&encode::hello(0, hello).context("hello")?)?;
     server.poll()?;
     let n = socket.recv(&mut data)?;
+    let init = carve_net::auth::Initiator::new(hello)?;
+    socket.send(
+        &init
+            .answer(&decode(&data[..n]).context("cookie")?)
+            .context("answer")?,
+    )?;
+    assert_eq!(server.traffic().exchanges, 0);
+    server.poll()?;
+    let n = socket.recv(&mut data)?;
     let offer = decode(&data[..n]).context("bad packet")?;
     assert_eq!(offer.offer().context("missing offer")?.nonce, hello.nonce);
     let token = offer.token;
     let mut receiver = Receiver::new(token);
-    socket.send(&encode::hello(token, hello).context("join")?)?;
+    let (_, mut security, join) = init.accept(&data[..n], None)?;
+    socket.send(&security.seal(&join).context("protected join")?)?;
     server.poll()?;
-    let n = socket.recv(&mut data)?;
-    receiver
-        .accept(&arena.map, &decode(&data[..n]).context("packet")?)
-        .context("join")?;
+    let mut state = carve_net::reliable::Channel::default();
+    loop {
+        let n = socket.recv(&mut data)?;
+        let p = security.open(&data[..n]).context("unauthenticated")?;
+        if p.kind == carve_net::PacketKind::Reliable {
+            let reply = state.receive(&p, false)?;
+            socket.send(
+                &security
+                    .seal(&reply.ack.context("ack")?)
+                    .context("signed ack")?,
+            )?;
+        } else {
+            receiver.accept(&arena.map, &p).context("join")?;
+            break;
+        }
+    }
     let mut delivered = vec![];
     for t in 1..=142 {
         let mut input = Inputs {
@@ -285,7 +315,11 @@ fn same_tick_broadcasts_arrive_in_order_across_a_lost_snapshot_window() -> Resul
             ..Inputs::default()
         };
         input.commands.push(Default::default());
-        socket.send(&encode::inputs(token, &input).context("cmd")?)?;
+        socket.send(
+            &security
+                .seal(&encode::inputs(token, &input).context("cmd")?)
+                .context("seal")?,
+        )?;
         server.poll()?;
         if t == 5 {
             for n in 1..=10 {
@@ -302,7 +336,7 @@ fn same_tick_broadcasts_arrive_in_order_across_a_lost_snapshot_window() -> Resul
         if (8..=85).contains(&t) || t % 2 == 0 {
             continue;
         }
-        let packet = decode(&data[..n]).context("packet")?;
+        let packet = security.open(&data[..n]).context("packet")?;
         if let Some(state) = receiver.accept(&arena.map, &packet)
             && let Some(line) = state.view.notice
             && delivered.last() != Some(&line)
@@ -340,15 +374,15 @@ fn overlay_is_opt_in_cached_and_obeys_feature_selection() -> Result<()> {
         assert_eq!(a.info.zones, enabled);
         assert!(a.zones(0).is_empty());
         d.poll()?;
-        assert_eq!(d.traffic().zone_pages, 0);
+        assert_eq!(d.traffic().course_updates, 1);
         let before = d.traffic().received;
         for _ in 0..10 {
             a.request_zones(0)?;
         }
         d.poll()?;
         a.poll(&arena.map)?;
-        assert_eq!(d.traffic().zone_pages, u64::from(enabled));
-        assert_eq!(d.traffic().received, before + u64::from(enabled));
+        assert_eq!(d.traffic().course_updates, 1);
+        assert_eq!(d.traffic().received, before);
         if enabled {
             let course = d
                 .server
@@ -356,11 +390,8 @@ fn overlay_is_opt_in_cached_and_obeys_feature_selection() -> Result<()> {
                 .courses()
                 .track(0)
                 .context("missing main track")?;
-            let mut rows = course.zones.clone();
+            let rows = course.zones.clone();
             assert!(rows.iter().any(|z| z.spawn.is_some()));
-            for z in &mut rows {
-                z.spawn = None;
-            }
             assert_eq!(a.zones(0), rows);
         } else {
             assert!(a.zones(0).is_empty());
@@ -401,7 +432,21 @@ fn stored_local_and_lossy_udp_inputs_reproduce_subtick_finishes() -> Result<()> 
         let mut gaps = 0;
         if udp {
             let mut d = Dedicated::bind(server, "127.0.0.1:0".parse()?)?;
-            let mut a = connect(&mut d, "tester", false)?;
+            let issuer = carve_net::auth::Issuer::generate()?;
+            d.server.auth.issuer = issuer.public_key();
+            d.server.auth.allow_guest = false;
+            let cert = issuer.mint(
+                8001,
+                "issuer",
+                "tester",
+                "dev",
+                "carve",
+                carve_net::auth::now() + 60,
+            )?;
+            assert!(connect(&mut d, "tester", false).is_err());
+            let mut a = connect_as(&mut d, "tester", false, Some(&cert))?;
+            assert_eq!(d.server.session(0).context("slot")?.runner.id.0, 8001);
+
             for i in 1..=620 {
                 a.step(&arena.map, cmd(i), None)?;
                 // Delay and supersede more than the entire redundancy
@@ -450,5 +495,120 @@ fn stored_local_and_lossy_udp_inputs_reproduce_subtick_finishes() -> Result<()> 
         }
         assert_eq!(db.gc(false)?, (0, 0));
     }
+    Ok(())
+}
+
+#[test]
+fn no_pre_cookie_public_key_work_or_slot_reservations() -> Result<()> {
+    use carve_net::{Hello, encode};
+    let mut d = Dedicated::bind(common::server()?, "127.0.0.1:0".parse()?)?;
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    socket.connect(d.local_addr()?)?;
+    for n in 1..=512 {
+        let mut hello = encode::hello(
+            0,
+            Hello {
+                nonce: n,
+                identity: d.server.arena.identity,
+                name: "bad".try_into()?,
+            },
+        )
+        .unwrap();
+        if n % 2 == 0 {
+            hello[15] ^= 1;
+        }
+        socket.send(&hello)?;
+        d.poll()?;
+    }
+    assert_eq!(d.traffic().exchanges, 0);
+    assert_eq!(d.traffic().admissions, 0);
+    assert_eq!(d.traffic().received, 512);
+    assert_eq!(d.server.online(), 0);
+    let guest = connect(&mut d, "guest", false)?;
+    assert!(d.server.session(0).unwrap().runner.id.unranked());
+    drop(guest);
+    Ok(())
+}
+
+#[test]
+fn signed_menu_channel_pages_both_boards_and_rejects_stale_input() -> Result<()> {
+    use carve_net::menu::{Kind, Selection};
+    use carve_sim::{Style, TickRate};
+    let mut d = Dedicated::bind(common::server()?, "127.0.0.1:0".parse()?)?;
+    let mut r = connect(&mut d, "menu", false)?;
+    let arena = d.server.arena.clone();
+    let board = d.server.session(0).context("no slot")?.runner.board();
+    let db = d.server.host.storage();
+    for i in 0..7 {
+        let player = db.player(&format!("runner-{i}"))?;
+        let ticks = 1200 + i * 25;
+        db.submit(
+            carve_db::Run {
+                board,
+                player,
+                rate: TickRate::Hundred,
+                ticks,
+                elapsed_ns: u64::from(ticks) * 10_000_000,
+                jumps: 3,
+                strafes: 1,
+                sync: 0,
+                finish_speed: None,
+            },
+            &[],
+            None,
+        )?;
+    }
+    let pump = |r: &mut Remote, d: &mut Dedicated, line: Option<&str>| -> Result<()> {
+        for tick in 0..15 {
+            r.step(
+                &arena.map,
+                UserCmd::default(),
+                if tick == 0 {
+                    line.map(|s| Text::from(s).unwrap())
+                } else {
+                    None
+                },
+            )?;
+            d.poll()?;
+            d.tick(Instant::now());
+            r.poll(&arena.map)?;
+        }
+        Ok(())
+    };
+    for (command, kind) in [("!wr", Kind::Records), ("sm_style", Kind::Styles)] {
+        pump(&mut r, &mut d, Some(command))?;
+        let m = r.menu().context("missing menu")?;
+        assert_eq!((m.kind, m.page, m.pages, m.rows.len()), (kind, 1, 2, 5));
+        assert_eq!(d.server.session(0).and_then(|s| s.menu()), Some(m));
+        let next = Selection {
+            generation: m.generation,
+            digit: 8,
+        };
+        r.select(next)?;
+        pump(&mut r, &mut d, None)?;
+        let m = r.menu().cloned().context("missing page 2")?;
+        assert_eq!(m.page, 2);
+        let pick = Selection {
+            generation: m.generation,
+            digit: 1,
+        };
+        assert_ne!(pick.generation, next.generation);
+        assert!(d.server.select(0, next).is_err());
+        assert!(r.select(next).is_err());
+        if kind == Kind::Records {
+            assert_eq!(m.rows[0].label.as_str(), "runner-5");
+        }
+        r.select(pick)?;
+        pump(&mut r, &mut d, None)?;
+        assert!(r.menu().is_none());
+        assert!(d.server.select(0, pick).is_err());
+    }
+    assert_eq!(r.view().player.style, Style::ALL[5]);
+    assert!(r.widgets().0[0].is_some());
+    pump(&mut r, &mut d, Some("!strafetrainer on"))?;
+    assert!(r.widgets().0.iter().all(Option::is_some));
+    pump(&mut r, &mut d, Some("!ssj off"))?;
+    assert!(r.widgets().0[0].is_none());
+    assert_eq!(d.traffic().plugin_errors, 0);
     Ok(())
 }

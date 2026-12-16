@@ -146,13 +146,23 @@ impl Position {
             && snapshot::player(self.player) == snapshot::player(s.view.player)
             && self.io == s.io
     }
-    fn step(&mut self, map: &Map, cfg: &Physics, input: Input, watching: bool) -> Step {
+    fn step(
+        &mut self,
+        map: &Map,
+        cfg: &Physics,
+        course: Option<&ActiveCourse>,
+        input: Input,
+        watching: bool,
+    ) -> Step {
         self.tick = self.tick.wrapping_add(1);
         if watching {
             return Step::default();
         }
         let cmd = input.applied(self.view_epoch, &self.player);
-        let step = map.step(cfg, &mut self.player, &mut self.io, cmd);
+        let rules = course
+            .filter(|r| !after(r.tick, self.tick))
+            .map(|r| r.rules.as_ref());
+        let step = map.step_course(cfg, rules, &mut self.player, &mut self.io, cmd);
         if step.reset_view {
             self.view_epoch = self.view_epoch.wrapping_add(1);
         }
@@ -180,6 +190,8 @@ pub struct Client {
     pub authority: View,
     pub current: Position,
     pending: VecDeque<Pending>,
+    course: Option<ActiveCourse>,
+    anchor: Position,
     lines: VecDeque<Line>,
     pub last_step: Step,
 }
@@ -190,8 +202,33 @@ impl Client {
             authority: initial.view,
             current: Position::from_state(initial),
             pending: VecDeque::with_capacity(PREDICTIONS),
+            course: None,
+            anchor: Position::from_state(initial),
             lines: VecDeque::with_capacity(8),
             last_step: Step::default(),
+        }
+    }
+    /// Rebuild every still-speculative step under the newly activated rules.
+    /// The server's authoritative edit snapshot resets the timer and pose.
+    pub fn activate(&mut self, map: &Map, course: ActiveCourse) {
+        self.course = Some(course);
+        self.current.clone_from(&self.anchor);
+        self.replay_pending(map);
+    }
+    pub fn course(&self) -> Option<&ActiveCourse> {
+        self.course.as_ref()
+    }
+    fn replay_pending(&mut self, map: &Map) {
+        self.last_step = Step::default();
+        for p in &mut self.pending {
+            self.last_step = self.current.step(
+                map,
+                &self.physics,
+                self.course.as_ref(),
+                p.input,
+                self.authority.hud.watching.is_some(),
+            );
+            p.result.clone_from(&self.current);
         }
     }
     pub fn queue(&mut self, text: &str) -> bool {
@@ -240,6 +277,7 @@ impl Client {
         self.last_step = self.current.step(
             map,
             &self.physics,
+            self.course.as_ref(),
             input,
             self.authority.hud.watching.is_some(),
         );
@@ -268,6 +306,10 @@ impl Client {
             return None;
         }
         self.authority = s.view;
+        self.anchor.tick = tick;
+        self.anchor.player = s.view.player;
+        self.anchor.io.clone_from(&s.io);
+        self.anchor.view_epoch = s.view.view_epoch;
         if self.lines.front().is_some_and(|l| l.id == s.view.line_ack) {
             self.lines.pop_front();
         }
@@ -301,16 +343,7 @@ impl Client {
             // server state is a safe resync point.
             self.pending.clear();
         }
-        self.last_step = Step::default();
-        for p in &mut self.pending {
-            self.last_step = self.current.step(
-                map,
-                &self.physics,
-                p.input,
-                self.authority.hud.watching.is_some(),
-            );
-            p.result.clone_from(&self.current);
-        }
+        self.replay_pending(map);
         let offset = before - self.current.player.position;
         let cut = old_epoch != self.current.view_epoch || offset.length_squared() > 64. * 64.;
         Some(Adjust {

@@ -2,9 +2,11 @@
 //! All mutable runner state is slot-local, including map I/O and ghosts.
 pub mod cin;
 pub mod courses;
+mod extensions;
 pub mod ghost;
 mod mapvote;
 mod modes;
+pub use extensions::observe;
 mod practice;
 mod setup;
 pub use setup::{Announcement, Features, Setup};
@@ -124,6 +126,10 @@ pub fn runner_commands(mode: Option<Mode>, f: Features) -> impl Iterator<Item = 
     [
         (true, &["help", "commands"][..]),
         (true, modes::Navigation.commands()),
+        (
+            true,
+            extensions::Presentation(mode.unwrap_or(Mode::Bhop)).commands(),
+        ),
         (mode != Some(Mode::Bhop), modes::Surf.commands()),
         (mode != Some(Mode::Surf), modes::Bhop.commands()),
         (true, mapvote::Maps.commands()),
@@ -266,7 +272,7 @@ pub struct Runner {
     previous_notices: VecDeque<Notice>,
     pub editor: bool,
     pub hidden: bool,
-    jumps: modes::JumpStats,
+    ext: extensions::Runtime,
     lines: records::Lines,
     /// Changed by explicit view/position resets. Clients discard stale look deltas.
     pub view_epoch: u32,
@@ -459,7 +465,7 @@ impl Runner {
         self.board = board;
         self.track = track;
         self.branch = branch;
-        self.jumps.reset();
+        self.ext.reset();
         for bot in self.ghosts.iter_mut().flatten() {
             bot.started = self.clock;
         }
@@ -522,6 +528,7 @@ impl Host {
         };
         host.register(mapvote::Maps)?;
         host.register(modes::Navigation)?;
+        host.register(extensions::Presentation(mode))?;
         match mode {
             Mode::Bhop => host.register(modes::Bhop)?,
             Mode::Surf => host.register(modes::Surf)?,
@@ -613,13 +620,17 @@ impl Host {
             map,
             shared: &mut self.shared,
         };
-        services.db().account(id, provider, name)?;
+        if !id.unranked() {
+            services.db().account(id, provider, name)?;
+        } else {
+            ensure!(provider == "guest", "invalid guest namespace");
+        }
         let mut runner = Runner {
             id,
             name: name.into(),
             editor,
             hidden: false,
-            jumps: Default::default(),
+            ext: Default::default(),
             lines: Default::default(),
             player: Player::default(),
             io: MapState::default(),

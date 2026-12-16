@@ -126,7 +126,7 @@ impl Canvas<'_> {
             && let Some(c) = s.comparison
             && c.gate == Gate::Finish
         {
-            self.comparison(c, s.elapsed_ns);
+            self.comparison(c, s.elapsed_ns, ui.mode_hud.speed_delta_color);
             return;
         }
         let time = label!("{}", DurationText(s.elapsed_ns));
@@ -142,11 +142,11 @@ impl Canvas<'_> {
             && !ui.split_time.is_zero()
             && self.size[1] >= 425.
         {
-            self.comparison(c, s.split_ns);
+            self.comparison(c, s.split_ns, ui.mode_hud.speed_delta_color);
         }
     }
 
-    fn comparison(&mut self, c: Comparison, elapsed: u64) {
+    fn comparison(&mut self, c: Comparison, elapsed: u64, speed_colors: bool) {
         let title = match c.gate {
             Gate::Checkpoint(n) => label!("CP {n}"),
             Gate::Stage(n) => label!("S{n}"),
@@ -201,7 +201,13 @@ impl Canvas<'_> {
             self.right(Mono, &time, mid, baseline, color(d.millis, false));
             if let Some(v) = d.speed {
                 let speed = label!("{:+.1} u/s", f64::from(v) * 0.01);
-                self.right(Mono, &speed, right, baseline, color(v, true));
+                self.right(
+                    Mono,
+                    &speed,
+                    right,
+                    baseline,
+                    if speed_colors { color(v, true) } else { PAPER },
+                );
             } else {
                 self.right(Body, "—", right, baseline, SUB);
             }
@@ -209,60 +215,79 @@ impl Canvas<'_> {
         }
     }
 
-    fn movement(&mut self, g: &Game, keys: &[String; 6]) {
+    fn movement(&mut self, g: &Game, keys: &[String; 6], ui: &Interface) {
+        use carve_ext_abi::Widget;
         let s = g.view.hud;
-        let current = s.watching.map_or_else(
-            || g.controls.buttons() | g.last_input.buttons & (JUMP | USE),
-            |w| w.buttons,
-        );
-        let x = self.size[0] * 0.5;
+        let prefs = ui.mode_hud;
+        let mut widgets = g.widgets().0;
+        widgets.sort_unstable_by_key(|item| item.map(|d| d.order));
+        let active = widgets.into_iter().flatten().filter(|d| {
+            s.watching.is_none()
+                && match d.kind {
+                    Widget::Ssj => prefs.show_ssj,
+                    Widget::Trainer => prefs.show_strafetrainer,
+                }
+        });
+        let keys_width = if prefs.show_keypresses { 128. } else { 0. };
+        let stats = s.watching.is_some() || prefs.show_sync || prefs.show_jumps;
+        let cell = ((self.size[0] - 44. - keys_width)
+            / (1 + usize::from(stats) + active.clone().count()) as f32)
+            .min(146.);
+        let width = keys_width + cell * (1 + usize::from(stats) + active.clone().count()) as f32;
+        let x = (self.size[0] - width) * 0.5;
         let y = self.size[1] - 65.;
-        let panel = [x - 207., y - 38., 414., 76.];
-        self.plate(panel);
-        for (i, key) in [FORWARD, LEFT, BACK, RIGHT, JUMP, DUCK]
-            .into_iter()
-            .enumerate()
-        {
-            let (col, row) = match i {
-                0 => (1, 0),
-                4 => (2, 0),
-                5 => (0, 0),
-                n => (n - 1, 1),
-            };
-            let cx = x - 176. + 34. * col as f32;
-            let cy = y - 14. + 28. * row as f32;
-            let down = current & key != 0;
-            let bg = if down {
-                MINT
-            } else if i < 4 {
-                KEY
-            } else {
-                [31, 44, 58, 255]
-            };
-            self.rect([cx - 15., cy - 12., 30., 24.], 4., bg);
-            let name = match keys[i].as_str() {
-                "SPACE" => "SPC",
-                "CTRL" => "CTL",
-                "SHIFT" => "SHF",
-                s => s,
-            };
-            let f = if name.len() > 1 { Small } else { Body };
-            self.center(
-                f,
-                self.fit(f, name, 27.),
-                cx,
-                cy,
-                if down {
-                    DARK
-                } else if i < 4 {
-                    PAPER
-                } else {
-                    SUB
-                },
+        self.plate([x, y - 38., width, 76.]);
+        if prefs.show_keypresses {
+            let current = s.watching.map_or_else(
+                || g.controls.buttons() | g.last_input.buttons & (JUMP | USE),
+                |w| w.buttons,
             );
+            for (i, key) in [FORWARD, LEFT, BACK, RIGHT, JUMP, DUCK]
+                .into_iter()
+                .enumerate()
+            {
+                let (col, row) = match i {
+                    0 => (1, 0),
+                    4 => (2, 0),
+                    5 => (0, 0),
+                    n => (n - 1, 1),
+                };
+                let cx = x + 30. + 34. * col as f32;
+                let cy = y - 14. + 28. * row as f32;
+                let down = current & key != 0;
+                let bg = if down {
+                    MINT
+                } else if i < 4 {
+                    KEY
+                } else {
+                    [31, 44, 58, 255]
+                };
+                self.rect([cx - 15., cy - 12., 30., 24.], 4., bg);
+                let name = match keys[i].as_str() {
+                    "SPACE" => "SPC",
+                    "CTRL" => "CTL",
+                    "SHIFT" => "SHF",
+                    s => s,
+                };
+                let f = if name.len() > 1 { Small } else { Body };
+                self.center(
+                    f,
+                    self.fit(f, name, 27.),
+                    cx,
+                    cy,
+                    if down {
+                        DARK
+                    } else if i < 4 {
+                        PAPER
+                    } else {
+                        SUB
+                    },
+                );
+            }
+
+            self.rect([x + keys_width, y - 23., 1., 46.], 0., LINE);
         }
-        self.rect([x - 78., y - 23., 1., 46.], 0., LINE);
-        self.rect([x + 65., y - 23., 1., 46.], 0., LINE);
+        let mut cx = x + keys_width + cell * 0.5;
         let value = label!(
             "{:.0}",
             s.watching
@@ -277,36 +302,198 @@ impl Canvas<'_> {
                 Label
             },
             &value,
-            x - 6.,
+            cx,
             y - 8.,
             PAPER,
         );
-        self.center(Small, "UNITS / S", x - 6., y + 20., MINT);
-        if s.watching.is_some() {
-            self.text(Small, "REPLAY", x + 81., y - 13., SUB);
-            self.text(Body, "!spec to exit", x + 81., y + 13., PAPER);
-            return;
+        self.center(Small, "UNITS / S", cx, y + 20., MINT);
+
+        if stats {
+            cx += cell;
+            self.rect([cx - cell * 0.5, y - 23., 1., 46.], 0., LINE);
+            if s.watching.is_some() {
+                self.center(Small, "REPLAY", cx, y - 13., SUB);
+                self.center(Body, "!spec to exit", cx, y + 13., PAPER);
+                return;
+            }
+            let mut metric = |name: &str, text: &str, dy: f32| {
+                self.text(Small, name, cx - cell * 0.5 + 14., y + dy, SUB);
+                self.right(Body, text, cx + cell * 0.5 - 14., y + dy, PAPER);
+            };
+            if prefs.show_sync {
+                metric(
+                    "SYNC",
+                    &label!("{:.1}%", f32::from(s.sync) / 100.),
+                    if prefs.show_jumps { -13. } else { 0. },
+                );
+            }
+            if prefs.show_jumps {
+                metric(
+                    "JUMPS",
+                    &label!("{}", s.jumps),
+                    if prefs.show_sync { 13. } else { 0. },
+                );
+            }
         }
-        let sync = label!("{:.1}%", f32::from(s.sync) / 100.);
-        self.text(Small, "SYNC", x + 81., y - 13., SUB);
-        let (metric, count) = if g.mode() == carve_sim::Mode::Surf {
-            ("STRAFES", s.strafes)
-        } else {
-            ("JUMPS", s.jumps)
-        };
-        self.text(Small, metric, x + 81., y + 13., SUB);
-        self.right(Body, &sync, x + 191., y - 13., PAPER);
-        self.right(Body, &label!("{}", count), x + 191., y + 13., PAPER);
+        for d in active {
+            cx += cell;
+            self.rect([cx - cell * 0.5, y - 23., 1., 46.], 0., LINE);
+            let [n, b, c] = g.view.widgets.0[d.kind as usize];
+            let title = if d.kind == Widget::Ssj && n > 0 {
+                label!("{}   #{n}", d.caption)
+            } else {
+                label!("{}", d.caption)
+            };
+            let accent = match d.accent {
+                1 => MINT,
+                2 => SAND,
+                _ => SUB,
+            };
+            let (body, ink) = match d.kind {
+                Widget::Ssj if n > 1 => (
+                    label!("{:.0}  {:+.1}", f64::from(b) * 0.01, f64::from(c) * 0.01),
+                    if c < 0 { RED } else { PAPER },
+                ),
+                Widget::Ssj if n == 1 => (label!("{:.1} u/s", f64::from(b) * 0.01), PAPER),
+                Widget::Trainer if b > 0 => (
+                    label!("{n}%"),
+                    if (90..=110).contains(&n) {
+                        MINT
+                    } else if n < 0 {
+                        RED
+                    } else {
+                        PAPER
+                    },
+                ),
+                _ => (label!("—"), SUB),
+            };
+            self.center(
+                Small,
+                self.fit(Small, &title, cell - 16.),
+                cx,
+                y - 13.,
+                accent,
+            );
+            self.center(Label, self.fit(Label, &body, cell - 16.), cx, y + 12., ink);
+        }
         if s.saved > 0 {
             let info = label!("SAVE   {} / {}", s.selection, s.saved);
             let w = self.width(Small, &info) + 28.;
-            let top = if self.size[0] - w - 24. >= x + 219. {
+            let top = if self.size[0] - w - 24. >= x + width + 12. {
                 self.size[1] - 60.
             } else {
                 self.size[1] - 151.
             };
             self.plate([self.size[0] - w - 24., top, w, 34.]);
             self.center(Small, &info, self.size[0] - w * 0.5 - 24., top + 17., SAND);
+        }
+    }
+    fn rule_legend(&mut self, ui: &Interface) {
+        let x = self.size[0] - 200.;
+        let y = if ui.debug { 119. } else { 22. };
+        self.plate([x, y, 178., 108.]);
+        for (i, (name, color)) in [
+            ("AutoBhop", [59, 245, 255, 255]),
+            ("NoBhop", [255, 79, 107, 255]),
+            ("AntiPrespeed", [255, 155, 53, 255]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cy = y + 25. + 29. * i as f32;
+            self.rect([x + 18., cy - 5., 10., 10.], 3., color);
+            self.text(Body, name, x + 40., cy, PAPER);
+        }
+    }
+    fn plugin_menu(&mut self, m: &carve_net::menu::Menu, g: &Game) {
+        use carve_net::menu::Kind;
+        let (title, shortcut) = match m.kind {
+            Kind::Records => ("World records", "Your personal best"),
+            Kind::Styles => ("Movement style", "Reset to Normal"),
+        };
+        let width = 334.;
+        let h = (self.size[1] - 24.).min(355.);
+        let y = (self.size[1] - h) * 0.5;
+        let x = 22.;
+        self.plate([x, y, width, h]);
+        self.text(Label, title, x + 19., y + 26., PAPER);
+        self.right(
+            Small,
+            &label!("{} / {}", m.page, m.pages),
+            x + width - 19.,
+            y + 26.,
+            MINT,
+        );
+        let hud = g.view.hud;
+        let track = if hud.single_stage {
+            label!("STAGE {}", hud.stage)
+        } else if hud.track == 0 {
+            label!("MAIN")
+        } else {
+            label!("BONUS {}", hud.track)
+        };
+        self.text(
+            Small,
+            &label!("{track}    /    {}", style(g)),
+            x + 19.,
+            y + 53.,
+            SUB,
+        );
+        self.rect([x + 17., y + 73., width - 34., 1.], 0., LINE);
+        let row = (h - 122.) / 6.;
+        if m.rows.is_empty() {
+            self.center(
+                Body,
+                "No times yet",
+                x + width * 0.5,
+                y + 73. + 2.5 * row,
+                SUB,
+            );
+        }
+        for k in 1..=6 {
+            let (name, detail) = if k == 6 {
+                (shortcut, "")
+            } else if let Some(r) = m.rows.get(k - 1) {
+                (r.label.as_str(), r.detail.as_str())
+            } else {
+                continue;
+            };
+            let cy = y + 73. + (k as f32 - 0.5) * row;
+            self.rect([x + 17., cy - 11., 22., 22.], 5., KEY);
+            self.center(Small, &label!("{k}"), x + 28., cy, PAPER);
+            let detail = self.fit(Mono, detail, 119.);
+            self.text(
+                Body,
+                self.fit(Body, name, width - 83. - self.width(Mono, detail)),
+                x + 51.,
+                cy,
+                if k == 6 { SUB } else { PAPER },
+            );
+            self.right(
+                Mono,
+                detail,
+                x + width - 18.,
+                cy,
+                if k == 1 && m.page == 1 { MINT } else { SUB },
+            );
+        }
+        self.rect([x + 17., y + h - 49., width - 34., 1.], 0., LINE);
+        for (i, word) in ["Back", "Next", "Close"].into_iter().enumerate() {
+            let k = i as u8 + 7;
+            let tx = x + 18. + i as f32 * 104.;
+            let color = if m.allows(k) {
+                MINT
+            } else {
+                [120, 136, 157, 255]
+            };
+            self.text(Small, &label!("{k}"), tx, y + h - 25., color);
+            self.text(
+                Body,
+                word,
+                tx + 18.,
+                y + h - 25.,
+                if m.allows(k) { PAPER } else { color },
+            );
         }
     }
     fn crosshair(&mut self) {
@@ -464,12 +651,17 @@ impl Canvas<'_> {
                 self.heading(g);
             }
             self.clock(g, ui);
-            self.movement(g, keys);
+            self.movement(g, keys, ui);
             if ui.debug && w >= 940. {
                 self.performance(g, ui);
             }
             if ui.panel == Panel::Play {
-                self.message(ui);
+                if g.menu().is_none() {
+                    self.message(ui);
+                }
+                if ui.zones && w >= 890. {
+                    self.rule_legend(ui);
+                }
                 if ui.crosshair {
                     self.crosshair();
                 }
@@ -478,7 +670,11 @@ impl Canvas<'_> {
         match ui.panel {
             Panel::Menu => self.menu(ui, g),
             Panel::Console | Panel::Chat => self.console(ui),
-            Panel::Play => {}
+            Panel::Play => {
+                if let Some(menu) = g.menu() {
+                    self.plugin_menu(menu, g);
+                }
+            }
         }
     }
 }

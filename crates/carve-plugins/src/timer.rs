@@ -660,6 +660,9 @@ impl Attempt {
             return Ok(());
         }
         self.phase = Phase::Finished;
+        if run.player.unranked() {
+            return Ok(());
+        }
         let inputs = t
             .inputs
             .map(|stream| {

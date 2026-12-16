@@ -1,11 +1,13 @@
 use super::*;
 use arrayvec::ArrayVec;
 use carve_net::{
-    Hello, Inbox, MAX_PACKET, Offer, PacketKind, Sender, ServerInfo, ServerName, Text, decode,
-    encode,
+    ActiveCourse, Hello, Inbox, MAX_PACKET, Manifest, Packet, PacketKind, Sender, ServerInfo,
+    ServerName, Text,
+    auth::{self, Gate},
+    decode, encode,
+    reliable::{Channel, Key},
 };
 use std::{
-    hash::{BuildHasher, RandomState},
     io::{self, ErrorKind},
     net::{SocketAddr, UdpSocket},
     sync::mpsc::{Receiver, TryRecvError},
@@ -32,7 +34,9 @@ pub struct Traffic {
     pub joined: u64,
     pub queries: u64,
     pub scoreboards: u64,
-    pub zone_pages: u64,
+    pub course_updates: u64,
+    pub exchanges: u64,
+    pub admissions: u64,
     pub levels: u64,
 }
 
@@ -41,6 +45,10 @@ struct Invite {
     hello: Hello,
     token: u64,
     issued: Instant,
+    verified: auth::Verified,
+    catalog: Option<Box<Channel>>,
+    response: Packet,
+    security: auth::Session,
 }
 
 struct Peer {
@@ -50,7 +58,10 @@ struct Peer {
     snapshots: Sender,
     seen_notice: Option<u32>,
     last_board: Option<Instant>,
-    last_zones: Option<Instant>,
+    state: Channel,
+    active: Option<carve_sim::Hash>,
+    widgets: u32,
+    menu: u32,
     probe: Option<(u32, Instant)>,
     ping_ms: Option<u16>,
     // A small burst makes scroll binds responsive. Repeated lines can
@@ -62,6 +73,7 @@ struct Peer {
 struct Retired {
     addr: SocketAddr,
     token: u64,
+    security: auth::Session,
     until: Instant,
     retry: Instant,
 }
@@ -70,11 +82,10 @@ pub struct Dedicated {
     pub server: Server,
     socket: UdpSocket,
     peers: [Option<Box<Peer>>; PLAYERS],
-    pending: ArrayVec<Invite, 64>,
+    pending: Vec<Invite>,
     info: ServerInfo,
     retired: ArrayVec<Retired, { PLAYERS * 2 }>,
-    rng: RandomState,
-    serial: u64,
+    gate: Gate,
     traffic: Traffic,
     next_roster: u32,
 }
@@ -89,8 +100,22 @@ fn transmit(sock: &UdpSocket, stats: &mut Traffic, addr: SocketAddr, packet: &[u
     }
 }
 
+fn protected(
+    sock: &UdpSocket,
+    stats: &mut Traffic,
+    addr: SocketAddr,
+    channel: &mut auth::Session,
+    plain: &[u8],
+) {
+    if let Some(packet) = channel.seal(plain) {
+        transmit(sock, stats, addr, &packet);
+    } else {
+        stats.send_errors += 1;
+    }
+}
 impl Dedicated {
     fn describe(server: &Server, name: ServerName) -> Result<ServerInfo> {
+        server.auth.validate()?;
         ensure!(server.online() == 0, "server already has local sessions");
         let setup = server.host.setup();
         let info = ServerInfo {
@@ -107,6 +132,7 @@ impl Dedicated {
             zones: setup.features.zones,
             replays: setup.features.replays,
             mapvote: setup.features.mapvote,
+            fastdl: !server.downloads.is_empty(),
         };
         ensure!(info.valid(), "invalid server or map name");
         Ok(info)
@@ -127,11 +153,10 @@ impl Dedicated {
             server,
             socket,
             peers: Default::default(),
-            pending: ArrayVec::new(),
+            pending: vec![],
             retired: ArrayVec::new(),
             info,
-            rng: RandomState::new(),
-            serial: 0,
+            gate: Gate::new()?,
             traffic: Traffic::default(),
             next_roster: 0,
         })
@@ -161,9 +186,20 @@ impl Dedicated {
         self.retired.retain(|v| now < v.until);
         for slot in &mut self.peers {
             let Some(peer) = slot.take() else { continue };
-            let Invite { addr, token, .. } = peer.invite;
+            let Invite {
+                addr,
+                token,
+                mut security,
+                ..
+            } = peer.invite;
             if let Some(packet) = encode::level(token, info) {
-                transmit(&self.socket, &mut self.traffic, addr, &packet);
+                protected(
+                    &self.socket,
+                    &mut self.traffic,
+                    addr,
+                    &mut security,
+                    &packet,
+                );
             }
             if self.retired.is_full() {
                 self.retired.remove(0);
@@ -171,6 +207,7 @@ impl Dedicated {
             self.retired.push(Retired {
                 addr,
                 token,
+                security,
                 until: now + EXPIRY,
                 retry: now + Duration::from_millis(100),
             });
@@ -183,105 +220,156 @@ impl Dedicated {
         Ok(())
     }
 
-    fn redirect(&mut self, addr: SocketAddr, token: u64, now: Instant) -> Option<()> {
+    fn redirect(&mut self, addr: SocketAddr, token: u64, bytes: &[u8], now: Instant) -> Option<()> {
+        let info = self.info();
         let old = self
             .retired
             .iter_mut()
             .find(|r| r.addr == addr && r.token == token && now < r.until)?;
-        if now >= old.retry {
+        let p = old.security.open(bytes)?;
+        if p.kind == PacketKind::Bye {
+            old.until = now;
+        } else if now >= old.retry {
             old.retry = now + Duration::from_millis(100);
-            let packet = encode::level(token, self.info())?;
-            transmit(&self.socket, &mut self.traffic, addr, &packet);
+            let packet = encode::level(token, info)?;
+            protected(
+                &self.socket,
+                &mut self.traffic,
+                addr,
+                &mut old.security,
+                &packet,
+            );
         }
         Some(())
     }
-
     fn reject(&mut self, addr: SocketAddr, nonce: u64, reason: &str) {
         if let Some(packet) = encode::reject(nonce, reason) {
             transmit(&self.socket, &mut self.traffic, addr, &packet);
         }
     }
-
-    fn invite(&mut self, addr: SocketAddr, hello: Hello, now: Instant) {
-        let identity = self.server.arena.identity;
-        if hello.identity.directory != identity.directory
-            || hello.identity.gameplay != identity.gameplay
-        {
-            self.reject(addr, hello.nonce, "Map revision mismatch");
-            return;
-        }
-        if hello.identity.supplement != identity.supplement {
-            self.reject(
-                addr,
-                hello.nonce,
-                "Collision mismatch. Use matching --props on client and server.",
-            );
-            return;
+    fn invite(&mut self, addr: SocketAddr, verified: auth::Verified, now: Instant) -> Option<()> {
+        let hello = verified.hello;
+        if hello.identity != self.server.arena.identity {
+            self.reject(addr, hello.nonce, "Map revision or collision mismatch");
+            return Some(());
         }
         self.pending
             .retain(|p| now.saturating_duration_since(p.issued) < CHALLENGE);
-        let token = if let Some(active) = self
-            .peers
-            .iter()
-            .flatten()
-            .find(|p| p.invite.addr == addr && p.invite.hello == hello)
-        {
-            active.invite.token
-        } else if let Some(existing) = self
+        if let Some(v) = self
             .pending
             .iter()
-            .find(|p| p.addr == addr && p.hello == hello)
+            .find(|v| v.addr == addr && v.verified == verified)
         {
-            existing.token
-        } else {
-            self.pending.retain(|p| p.addr != addr);
-            if self.pending.is_full() || self.server.online() >= self.server.capacity() {
-                self.reject(addr, hello.nonce, "Server full");
-                return;
-            }
-            self.serial = self.serial.wrapping_add(1);
-            let token = self.rng.hash_one((self.serial, addr, hello.nonce)).max(1);
-            self.pending.push(Invite {
-                addr,
-                hello,
-                token,
-                issued: now,
-            });
-            token
-        };
-        let offer = Offer {
-            nonce: hello.nonce,
-            info: self.info(),
-        };
-        if let Some(packet) = encode::offer(token, offer) {
-            transmit(&self.socket, &mut self.traffic, addr, &packet);
+            transmit(&self.socket, &mut self.traffic, addr, &v.response);
+            return Some(());
         }
+        self.pending.retain(|p| p.addr != addr);
+        if self.pending.len() >= 64 || self.server.online() >= self.server.capacity() {
+            self.reject(addr, hello.nonce, "Server full");
+            return Some(());
+        }
+        let (security, response) = verified.offer(self.info()).ok()?;
+        self.traffic.exchanges += 1;
+        transmit(&self.socket, &mut self.traffic, addr, &response);
+        self.pending.push(Invite {
+            addr,
+            hello,
+            verified,
+            catalog: None,
+            token: security.token(),
+            response,
+            issued: now,
+            security,
+        });
+        Some(())
     }
-    fn join(&mut self, addr: SocketAddr, hello: Hello, token: u64, now: Instant) {
-        if let Some(id) = self.peer(addr, token) {
-            if self.peers[id]
-                .as_ref()
-                .is_some_and(|p| p.invite.hello == hello)
-            {
-                self.snapshot(id, true);
+    fn join(&mut self, i: usize, bytes: &[u8], now: Instant) -> Option<()> {
+        let pending = self.pending.get_mut(i)?;
+        let packet = pending.security.open(bytes)?;
+        let token = pending.token;
+        let addr = pending.addr;
+        if let Some(state) = pending.catalog.as_mut() {
+            match packet.kind {
+                PacketKind::Ack => {
+                    state.receive(&packet, true).ok()?;
+                }
+                PacketKind::Catalog => {
+                    state.emit(token, 0, true, |p| {
+                        protected(
+                            &self.socket,
+                            &mut self.traffic,
+                            addr,
+                            &mut pending.security,
+                            p,
+                        )
+                    })?;
+                }
+                PacketKind::Bye => {
+                    self.pending.swap_remove(i);
+                }
+                _ => return None,
             }
-            return;
+            return Some(());
         }
-        let Some(i) = self.pending.iter().position(|v| {
-            v.addr == addr
-                && v.hello == hello
-                && v.token == token
-                && now.saturating_duration_since(v.issued) < CHALLENGE
-        }) else {
-            return;
-        };
-        let invite = self.pending.swap_remove(i);
-        if self.peers.iter().flatten().any(|p| p.invite.addr == addr) {
-            self.reject(addr, hello.nonce, "Address already playing");
-            return;
+        if !matches!(packet.kind, PacketKind::Catalog | PacketKind::Join) {
+            return None;
         }
-        match self.server.join(&hello.name, false) {
-            Ok(id) => {
+        let mut invite = self.pending.swap_remove(i);
+        let addr = invite.addr;
+        let hello = invite.hello;
+        self.traffic.admissions += 1;
+        let result = (|| -> Result<Option<usize>> {
+            ensure!(
+                !self.peers.iter().flatten().any(|p| p.invite.addr == addr),
+                "address already playing"
+            );
+            let claim = self.server.auth.admit(
+                packet.payload,
+                &hello.name,
+                invite.security.challenge(),
+                auth::now(),
+            )?;
+            let (id, provider) = match &claim {
+                Some(c) => (carve_db::AccountId(c.account_id), c.provider.as_str()),
+                None => (carve_db::AccountId::guest(invite.token), "guest"),
+            };
+            if packet.kind == PacketKind::Catalog {
+                let course = self
+                    .server
+                    .host
+                    .courses()
+                    .track(0)
+                    .context("no main track")?;
+                let data = Manifest {
+                    content: self.server.arena.map.collision.content,
+                    course: course.digest(),
+                    rules: course.manifest.digest(),
+                    files: self.server.downloads.clone(),
+                }
+                .encode()?;
+                let mut state = Box::<Channel>::default();
+                state.publish(Key::Manifest, Some(data))?;
+                state
+                    .emit(token, 0, true, |p| {
+                        protected(
+                            &self.socket,
+                            &mut self.traffic,
+                            addr,
+                            &mut invite.security,
+                            p,
+                        )
+                    })
+                    .context("artifact manifest too large")?;
+                invite.catalog = Some(state);
+                return Ok(None);
+            }
+            self.server
+                .join_as(id, provider, &hello.name, false)
+                .map(Some)
+        })();
+        match result {
+            Ok(None) => self.pending.push(invite),
+            Ok(Some(id)) => {
                 self.peers[id] = Some(Box::new(Peer {
                     invite,
                     last: now,
@@ -289,7 +377,10 @@ impl Dedicated {
                     snapshots: Sender::default(),
                     seen_notice: None,
                     last_board: None,
-                    last_zones: None,
+                    state: Channel::default(),
+                    active: None,
+                    widgets: 0,
+                    menu: 0,
                     probe: None,
                     ping_ms: None,
                     refill: self.server.clock(),
@@ -298,15 +389,26 @@ impl Dedicated {
                 self.traffic.joined += 1;
                 self.snapshot(id, true);
             }
-            Err(e) => {
-                eprintln!("join declined for {addr}  {e:#}");
-                self.reject(
+            Err(err) => {
+                let reason = err.to_string();
+                let reject = encode::reject(
+                    invite.token,
+                    if reason.len() < 160 {
+                        &reason
+                    } else {
+                        "join declined"
+                    },
+                )?;
+                protected(
+                    &self.socket,
+                    &mut self.traffic,
                     addr,
-                    hello.nonce,
-                    "Join declined. Choose a unique name or check server log.",
+                    &mut invite.security,
+                    &reject,
                 );
             }
         }
+        Some(())
     }
     fn peer(&self, addr: SocketAddr, token: u64) -> Option<usize> {
         self.peers.iter().position(|p| {
@@ -345,56 +447,77 @@ impl Dedicated {
             }),
         };
         table.send(token, |packet| {
-            transmit(&self.socket, &mut self.traffic, addr, packet)
+            if let Some(p) = self.peers[id].as_mut() {
+                protected(
+                    &self.socket,
+                    &mut self.traffic,
+                    addr,
+                    &mut p.invite.security,
+                    packet,
+                );
+            }
         })?;
         self.traffic.scoreboards += 1;
         Some(())
     }
-    fn zones(&mut self, id: usize, request: carve_net::ZoneRequest, now: Instant) -> Option<()> {
-        let peer = self.peers[id].as_mut()?;
-        if !self.info.zones
-            || peer
-                .last_zones
-                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(150))
-            || self.server.session(id)?.runner.readout().track != request.track
-        {
-            return Some(());
-        }
-        peer.last_zones = Some(now);
-        let course = self.server.host.courses().track(request.track)?;
-        let sent = request.send(
-            peer.invite.token,
-            course.fingerprint,
-            &course.zones,
-            |packet| transmit(&self.socket, &mut self.traffic, peer.invite.addr, packet),
-        )?;
-        self.traffic.zone_pages += sent as u64;
-        Some(())
-    }
     fn handle(&mut self, addr: SocketAddr, bytes: &[u8], now: Instant) -> Option<()> {
-        let p = decode(bytes)?;
+        if let Some(p) = decode(bytes) {
+            match p.kind {
+                PacketKind::Query if p.is_query() => {
+                    let reply = encode::info(p.token, self.info())?;
+                    self.traffic.queries += 1;
+                    transmit(&self.socket, &mut self.traffic, addr, &reply);
+                    return Some(());
+                }
+                PacketKind::Hello if p.token == 0 => {
+                    let reply = self.gate.cookie(addr, p.hello()?, auth::now())?;
+                    transmit(&self.socket, &mut self.traffic, addr, &reply);
+                    return Some(());
+                }
+                PacketKind::Prove => {
+                    let verified = self.gate.validate(addr, &p, auth::now())?;
+                    return self.invite(addr, verified, now);
+                }
+                _ => {}
+            }
+        }
+        let token = auth::Session::routing(bytes)?;
+        let Some(id) = self.peer(addr, token) else {
+            if let Some(i) = self.pending.iter().position(|v| {
+                v.token == token
+                    && v.addr == addr
+                    && now.saturating_duration_since(v.issued) < CHALLENGE
+            }) {
+                return self.join(i, bytes, now);
+            }
+            return self.redirect(addr, token, bytes, now);
+        };
+        let peer = self.peers[id].as_mut()?;
+        let p = peer.invite.security.open(bytes)?;
         match p.kind {
-            PacketKind::Query if p.is_query() => {
-                let packet = encode::info(p.token, self.info())?;
-                self.traffic.queries += 1;
-                transmit(&self.socket, &mut self.traffic, addr, &packet);
-            }
-            PacketKind::Hello if p.token == 0 => self.invite(addr, p.hello()?, now),
-            PacketKind::Join if p.token != 0 => self.join(addr, p.hello()?, p.token, now),
-            PacketKind::ScoreRequest if p.payload.is_empty() => {
-                self.scores(self.peer(addr, p.token)?, now)?;
-            }
-            PacketKind::ZoneRequest => {
-                self.zones(
-                    self.peer(addr, p.token)?,
-                    carve_net::ZoneRequest::parse(&p)?,
-                    now,
-                )?;
+            PacketKind::Join => self.snapshot(id, true),
+            PacketKind::ScoreRequest if p.payload.is_empty() => self.scores(id, now)?,
+            PacketKind::Reliable | PacketKind::Ack | PacketKind::Recover => {
+                let reply = peer.state.receive(&p, true).ok()?;
+                if let Some(ack) = reply.ack {
+                    protected(
+                        &self.socket,
+                        &mut self.traffic,
+                        addr,
+                        &mut peer.invite.security,
+                        &ack,
+                    );
+                }
+                if let Some(update) = reply.update {
+                    let choice = carve_net::menu::Selection::decode(update.value.as_deref()?)?;
+                    if let Err(e) = self.server.select(id, choice)
+                        && let Some(s) = self.server.session_mut(id)
+                    {
+                        s.runner.notice(format_args!("{e}"));
+                    }
+                }
             }
             PacketKind::Input => {
-                let Some(id) = self.peer(addr, p.token) else {
-                    return self.redirect(addr, p.token, now);
-                };
                 let peer = self.peers[id].as_mut()?;
                 let mut packet = p.inputs()?;
                 peer.last = now;
@@ -425,14 +548,7 @@ impl Dedicated {
                     peer.probe = None;
                 }
             }
-            PacketKind::Bye if p.payload.is_empty() => {
-                if let Some(id) = self.peer(addr, p.token) {
-                    self.leave(id);
-                } else {
-                    self.retired
-                        .retain(|r| r.addr != addr || r.token != p.token);
-                }
-            }
+            PacketKind::Bye if p.payload.is_empty() => self.leave(id),
             _ => return None,
         }
         Some(())
@@ -494,6 +610,69 @@ impl Dedicated {
         let Some(s) = self.server.session(id) else {
             return;
         };
+        let Some(course) = self.server.host.courses().track(s.runner.track()) else {
+            return;
+        };
+        let digest = course.digest();
+        if peer.active != Some(digest) {
+            let next = ActiveCourse::new(v.tick, self.info.physics, course.rules.clone());
+            let manifest = Manifest {
+                content: self.server.arena.map.collision.content,
+                course: digest,
+                rules: next.manifest.digest(),
+                files: self.server.downloads.clone(),
+            };
+            if manifest
+                .encode()
+                .and_then(|v| peer.state.publish(Key::Manifest, Some(v)))
+                .is_err()
+                || peer
+                    .state
+                    .publish(Key::Course, Some(next.encode()))
+                    .is_err()
+            {
+                self.traffic.send_errors += 1;
+                return;
+            }
+            self.traffic.course_updates += 1;
+            peer.active = Some(digest);
+        }
+        if peer.menu != s.menu_epoch {
+            let data = s.menu().and_then(|m| m.encode());
+            if peer.state.publish(Key::Menu, data).is_err() {
+                self.traffic.send_errors += 1;
+                return;
+            }
+            peer.menu = s.menu_epoch;
+        }
+        let epoch = s.runner.widget_epoch();
+        if peer.widgets != epoch {
+            let defs = s.runner.widgets();
+            let data = defs
+                .0
+                .iter()
+                .any(Option::is_some)
+                .then(|| Arc::<[u8]>::from(defs.encode()));
+            if peer.state.publish(Key::Widgets, data).is_err() {
+                self.traffic.send_errors += 1;
+                return;
+            }
+            peer.widgets = epoch;
+        }
+        v.course_generation = peer.state.generation(Key::Course);
+        if !peer.state.settled() {
+            let invite = &mut peer.invite;
+            peer.state
+                .emit(invite.token, self.server.clock(), force, |p| {
+                    protected(
+                        &self.socket,
+                        &mut self.traffic,
+                        invite.addr,
+                        &mut invite.security,
+                        p,
+                    );
+                });
+        }
         let ack = if force {
             None
         } else {
@@ -511,7 +690,13 @@ impl Dedicated {
         let result = peer
             .snapshots
             .send(peer.invite.token, &v, s.runner.view_io(), ack, |p| {
-                transmit(&self.socket, &mut self.traffic, peer.invite.addr, p);
+                protected(
+                    &self.socket,
+                    &mut self.traffic,
+                    peer.invite.addr,
+                    &mut peer.invite.security,
+                    p,
+                );
             });
         if let Some(sent) = result {
             if !force && v.tick % 64 == 1 {
@@ -556,7 +741,7 @@ impl Dedicated {
                 self.traffic.send_errors += 1;
                 return stats;
             };
-            for (i, p) in self.peers.iter().enumerate() {
+            for (i, p) in self.peers.iter_mut().enumerate() {
                 let Some(p) = p else {
                     continue;
                 };
@@ -564,7 +749,13 @@ impl Dedicated {
                     continue;
                 }
                 if let Some(packet) = list.packet(p.invite.token, Some(i)) {
-                    transmit(&self.socket, &mut self.traffic, p.invite.addr, &packet);
+                    protected(
+                        &self.socket,
+                        &mut self.traffic,
+                        p.invite.addr,
+                        &mut p.invite.security,
+                        &packet,
+                    );
                 } else {
                     self.traffic.send_errors += 1;
                 }
@@ -712,8 +903,10 @@ impl Dedicated {
 
 impl Drop for Dedicated {
     fn drop(&mut self) {
-        for p in self.peers.iter().flatten() {
-            if let Some(packet) = encode::bye(p.invite.token) {
+        for p in self.peers.iter_mut().flatten() {
+            if let Some(packet) =
+                encode::bye(p.invite.token).and_then(|v| p.invite.security.seal(&v))
+            {
                 let _ = self.socket.send_to(&packet, p.invite.addr);
             }
         }

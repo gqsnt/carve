@@ -7,6 +7,13 @@ cache = "carve-cache"
 cache_enabled = true
 props_dir = "props"
 auto_props = true
+steam_autodiscovery = true
+# auth_ticket = "client.ticket"
+
+[fastdl]
+enabled = true
+allow_loopback = false
+quota_mib = 2048
 
 [video]
 width = 1600
@@ -24,6 +31,24 @@ enabled = true
 stats = false
 zones = false
 crosshair = true
+
+[hud.surf]
+show_sync = false
+show_jumps = false
+show_ssj = false
+show_strafetrainer = true
+show_keypresses = false
+speed_delta_color = true
+scale = 1.0
+
+[hud.bhop]
+show_sync = true
+show_jumps = true
+show_ssj = true
+show_strafetrainer = true
+show_keypresses = false
+speed_delta_color = true
+scale = 1.0
 
 [mouse]
 sensitivity = 1.25

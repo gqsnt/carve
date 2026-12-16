@@ -43,3 +43,5 @@ hmac = "0.12.1"
 ring = "0.17.14"
 ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+carve-ext-abi = {path="crates/carve-ext-abi"}
+carve-extensions = {path="crates/carve-extensions"}

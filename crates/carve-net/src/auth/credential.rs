@@ -1,0 +1,265 @@
+//! Small dev issuer format. The local ticket contains a secret seed.
+//! Only the signed certificate and a fresh possession proof cross the wire.
+use super::*;
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use std::{
+    io::{Read, Write},
+    path::Path,
+};
+
+const CERT: &[u8] = b"carve/issuer/v1\0";
+const PROOF: &[u8] = b"carve/proof/v1\0";
+const TICKET: &[u8] = b"CET1";
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Policy {
+    pub allow_guest: bool,
+    pub issuer: String,
+    pub kid: String,
+    pub audience: String,
+    pub revoked: Vec<i64>,
+    pub min_assurance: u8,
+}
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            allow_guest: true,
+            issuer: String::new(),
+            kid: "dev".into(),
+            audience: "carve".into(),
+            revoked: vec![],
+            min_assurance: 1,
+        }
+    }
+}
+impl Policy {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.allow_guest || !self.issuer.is_empty(),
+            "set an issuer or allow guests"
+        );
+        ensure!(
+            label(&self.kid, 32) && label(&self.audience, 80) && self.min_assurance > 0,
+            "invalid issuer policy"
+        );
+        if !self.issuer.is_empty() {
+            self.verifier()?;
+        }
+        Ok(())
+    }
+    fn verifier(&self) -> Result<VerifyingKey> {
+        ensure!(
+            self.issuer.len() == 64 && self.issuer.is_ascii(),
+            "expected issuer public key hex"
+        );
+        let mut bytes = [0; 32];
+        for (i, pair) in self.issuer.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+            bytes[i] = u8::from_str_radix(std::str::from_utf8(pair)?, 16)?;
+        }
+        let k = VerifyingKey::from_bytes(&bytes)?;
+        ensure!(!k.is_weak(), "invalid issuer key");
+        Ok(k)
+    }
+    pub fn admit(
+        &self,
+        bytes: &[u8],
+        name: &str,
+        challenge: Hash,
+        now: u64,
+    ) -> Result<Option<Claim>> {
+        if bytes.is_empty() {
+            ensure!(self.allow_guest, "certificate required");
+            return Ok(None);
+        }
+        let (certificate, proof) = bytes.split_last_chunk::<64>().context("missing proof")?;
+        let (payload, signature) = certificate
+            .split_last_chunk::<64>()
+            .context("missing issuer signature")?;
+        let claim = Claim::read(payload).context("invalid certificate")?;
+        ensure!(
+            claim.kid.as_str() == self.kid.as_str()
+                && claim.aud.as_str() == self.audience.as_str()
+                && claim.assurance >= self.min_assurance
+                && claim.display_name.as_str() == name,
+            "wrong issuer, name, audience or assurance"
+        );
+        ensure!(
+            now < claim.exp && !self.revoked.contains(&claim.account_id),
+            "expired or revoked certificate"
+        );
+        self.verifier()?
+            .verify_strict(payload, &Signature::from_bytes(signature))
+            .context("invalid issuer signature")?;
+        let client = VerifyingKey::from_bytes(&claim.client_pubkey)?;
+        client
+            .verify_strict(
+                &message(challenge, certificate),
+                &Signature::from_bytes(proof),
+            )
+            .context("invalid possession proof")?;
+        Ok(Some(claim))
+    }
+}
+fn label(s: &str, n: usize) -> bool {
+    !s.is_empty() && s.trim() == s && s.len() <= n && !s.chars().any(char::is_control)
+}
+fn message(challenge: Hash, certificate: &[u8]) -> Hash {
+    Sha256::new()
+        .chain_update(PROOF)
+        .chain_update(challenge)
+        .chain_update(certificate)
+        .finalize()
+        .into()
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Claim {
+    pub account_id: i64,
+    pub provider: ArrayString<32>,
+    pub display_name: Name,
+    pub kid: ArrayString<32>,
+    pub aud: ArrayString<80>,
+    pub assurance: u8,
+    pub exp: u64,
+    pub client_pubkey: Hash,
+}
+impl Claim {
+    fn read(b: &[u8]) -> Option<Self> {
+        let mut r = Reader(b);
+        (r.take(CERT.len())? == CERT).then_some(())?;
+        let account_id = i64::try_from(r.u64()?).ok()?;
+        let provider = r.string()?;
+        let display_name = r.string()?;
+        let kid = r.string()?;
+        let aud = r.string()?;
+        let assurance = r.u8()?;
+        let exp = r.u64()?;
+        let client_pubkey = r.take(32)?.try_into().ok()?;
+        (r.0.is_empty()
+            && account_id > 0
+            && assurance > 0
+            && label(&provider, 32)
+            && !matches!(provider.as_str(), "guest" | "legacy" | "local" | "fixture")
+            && label(&display_name, 48)
+            && label(&kid, 32)
+            && label(&aud, 80))
+        .then_some(Self {
+            account_id,
+            provider,
+            display_name,
+            kid,
+            aud,
+            assurance,
+            exp,
+            client_pubkey,
+        })
+    }
+}
+pub struct Issuer(SigningKey);
+impl Issuer {
+    pub fn generate() -> Result<Self> {
+        Ok(Self(SigningKey::from_bytes(&random()?)))
+    }
+    pub fn open_or_create(path: &Path) -> Result<Self> {
+        if path.try_exists()? {
+            let b = read(path)?;
+            return Ok(Self(SigningKey::from_bytes(
+                b.as_slice().try_into().context("invalid issuer seed")?,
+            )));
+        }
+        let issuer = Self::generate()?;
+        write(path, &issuer.0.to_bytes())?;
+        Ok(issuer)
+    }
+    pub fn public_key(&self) -> String {
+        self.0
+            .verifying_key()
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+    pub fn mint(
+        &self,
+        account: i64,
+        provider: &str,
+        name: &str,
+        kid: &str,
+        aud: &str,
+        expiry: u64,
+    ) -> Result<Ticket> {
+        let key = SigningKey::from_bytes(&random()?);
+        let mut out = Buffer::<512>::default();
+        (|| {
+            out.bytes(CERT)?;
+            out.u64(account.try_into().ok()?)?;
+            for v in [provider, name, kid, aud] {
+                out.string(v)?;
+            }
+            out.u8(1)?;
+            out.u64(expiry)?;
+            out.bytes(key.verifying_key().as_bytes())
+        })()
+        .context("certificate too long")?;
+        Claim::read(&out.0).context("invalid certificate fields")?;
+        let signature = self.0.sign(&out.0);
+        out.bytes(&signature.to_bytes())
+            .context("certificate too long")?;
+        Ok(Ticket { key, cert: out.0 })
+    }
+}
+fn read(path: &Path) -> Result<Vec<u8>> {
+    let mut b = Vec::new();
+    std::fs::File::open(path)?.take(1025).read_to_end(&mut b)?;
+    ensure!(b.len() <= 1024, "ticket exceeds size limit");
+    Ok(b)
+}
+fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = std::fs::OpenOptions::new();
+    file.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        file.mode(0o600);
+    }
+    let mut f = file.open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
+}
+pub struct Ticket {
+    key: SigningKey,
+    cert: ArrayVec<u8, 512>,
+}
+impl Ticket {
+    pub fn save(&self, path: &Path) -> Result<()> {
+        write(path, &[TICKET, &self.key.to_bytes(), &self.cert].concat())
+    }
+    pub fn load(path: &Path) -> Result<Self> {
+        let bytes = read(path)?;
+        let (seed, cert) = bytes
+            .strip_prefix(TICKET)
+            .and_then(|b| b.split_first_chunk::<32>())
+            .context("invalid ticket")?;
+        let key = SigningKey::from_bytes(seed);
+        let (body, _) = cert.split_last_chunk::<64>().context("missing signature")?;
+        let claim = Claim::read(body).context("invalid claims")?;
+        ensure!(
+            &claim.client_pubkey == key.verifying_key().as_bytes(),
+            "ticket key mismatch"
+        );
+        Ok(Self {
+            key,
+            cert: ArrayVec::try_from(cert).map_err(|_| anyhow::anyhow!("certificate too long"))?,
+        })
+    }
+    pub fn prove(&self, challenge: Hash) -> Result<Packet> {
+        let mut data = Packet::new();
+        data.try_extend_from_slice(&self.cert)
+            .map_err(|_| anyhow::anyhow!("certificate too long"))?;
+        let signature = self.key.sign(&message(challenge, &self.cert));
+        data.try_extend_from_slice(&signature.to_bytes())
+            .map_err(|_| anyhow::anyhow!("proof too long"))?;
+        Ok(data)
+    }
+}

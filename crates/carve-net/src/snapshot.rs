@@ -13,10 +13,12 @@ pub struct View {
     /// Last input consumed (or filled in by the server).
     pub tick: u32,
     pub view_epoch: u32,
+    pub course_generation: u32,
     pub line_ack: u32,
     pub queued: u8,
     pub player: Player,
     pub hud: Readout,
+    pub widgets: Values,
     pub ghosts: [Option<Avatar>; 2],
     pub notice: Option<Line>,
 }
@@ -155,6 +157,7 @@ struct Base {
     tick: u32,
     player: Player,
     hud: Readout,
+    widgets: Values,
     notice_id: Option<u32>,
 }
 struct History(Box<[Option<Base>]>);
@@ -172,6 +175,7 @@ impl History {
             tick: v.tick,
             player: v.player,
             hud: v.hud,
+            widgets: v.widgets,
             notice_id: v.notice.map(|n| n.id),
         });
     }
@@ -184,6 +188,7 @@ fn write_state(
     base: Option<Base>,
 ) -> Option<()> {
     b.u32(v.tick)?;
+    b.u32(v.course_generation)?;
     let delta = base.map_or(0, |p| v.tick.wrapping_sub(p.tick) as u8);
     b.u8(delta)?;
     let base = base.unwrap_or_default();
@@ -207,6 +212,8 @@ fn write_state(
     }
     b.lanes(player(v.player), player(base.player))?;
     b.lanes(hud(v.hud), hud(base.hud))?;
+    let fields = |v: Values| -> [u32; 6] { std::array::from_fn(|i| v.0[i / 3][i % 3] as u32) };
+    b.lanes(fields(v.widgets), fields(base.widgets))?;
     io.write_checkpoint(&mut b.0).ok()?;
     Some(())
 }
@@ -219,6 +226,7 @@ fn read_state(
 ) -> Option<Authoritative> {
     let mut r = Reader(bytes);
     let tick = r.u32()?;
+    let course_generation = r.u32()?;
     let delta = r.u8()? as u32;
     if delta >= HISTORY as u32 {
         return None;
@@ -250,6 +258,10 @@ fn read_state(
     }
     let player = unplayer(r.lanes(player(base.player))?)?;
     let hud = unhud(r.lanes(hud(base.hud))?)?;
+    let fields = r.lanes::<6>(std::array::from_fn(|i| base.widgets.0[i / 3][i % 3] as u32))?;
+    let widgets = Values(std::array::from_fn(|i| {
+        std::array::from_fn(|j| fields[i * 3 + j] as i32)
+    }));
     let io = map.read_checkpoint(&mut r.0)?;
     if !r.0.is_empty() {
         return None;
@@ -257,11 +269,13 @@ fn read_state(
     Some(Authoritative {
         view: View {
             tick,
+            course_generation,
             view_epoch,
             line_ack,
             queued,
             player,
             hud,
+            widgets,
             ghosts,
             notice,
         },

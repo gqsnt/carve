@@ -9,6 +9,7 @@ mode = "auto"
 plugins = ["practice", "zones", "replays", "mapvote"]
 database = "carve-server.sqlite"
 props_dir = "props"
+# cooked_dir = "cooked"  # Prefer same-named .cvmap-sim, fall back to BSP.
 cache = "carve-cache"
 cache_enabled = true
 
@@ -31,3 +32,21 @@ cache_enabled = true
 # step_size = 18
 # noclip_speed = 10
 # noclip_accel = 5
+# bunnyhop_cap = 1.2  # Set 0 to disable the Surf takeoff cap.
+
+[auth]
+allow_guest = true   # Guests are unranked.
+audience = "carve"
+kid = "dev"
+min_assurance = 1
+revoked = []
+# issuer = "32-byte public key in hex from carve-lab mint-token"
+
+# Provide a separate entry for each artifact you can redistribute.
+# [[fastdl]]
+# map = "surf_example"
+# format = "bsp"  # or "cvmap-sim" for a distributable simulation file
+# bytes = 12345
+# sha256 = "<SHA-256 of exactly the downloaded bytes>"
+# url = "https://your-host.example/surf_example.bsp"
+# rights = "<distribution grant>"

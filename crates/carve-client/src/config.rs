@@ -46,9 +46,68 @@ impl Default for Video {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModeHud {
+    pub show_sync: bool,
+    pub show_jumps: bool,
+    pub show_keypresses: bool,
+    pub show_ssj: bool,
+    pub show_strafetrainer: bool,
+    pub speed_delta_color: bool,
+    pub scale: f32,
+}
+impl Default for ModeHud {
+    fn default() -> Self {
+        Self {
+            show_sync: false,
+            show_jumps: false,
+            show_keypresses: false,
+            show_ssj: false,
+            show_strafetrainer: true,
+            speed_delta_color: true,
+            scale: 1.,
+        }
+    }
+}
+impl ModeHud {
+    fn bhop() -> Self {
+        Self {
+            show_sync: true,
+            show_jumps: true,
+            show_ssj: true,
+            ..Self::default()
+        }
+    }
+    // A partial bhop table inherits bhop defaults even when it only sets scale.
+    fn read_bhop<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut table = toml::Table::deserialize(d)?;
+        let defaults = Self::bhop();
+        for (k, v) in [
+            ("show_sync", defaults.show_sync),
+            ("show_jumps", defaults.show_jumps),
+            ("show_ssj", defaults.show_ssj),
+        ] {
+            table.entry(k).or_insert(v.into());
+        }
+        table.try_into().map_err(serde::de::Error::custom)
+    }
+}
+impl HudSettings {
+    pub fn mode(&self, mode: carve_sim::Mode) -> ModeHud {
+        if mode == carve_sim::Mode::Surf {
+            self.surf
+        } else {
+            self.bhop
+        }
+    }
+}
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct HudSettings {
+    pub surf: ModeHud,
+    #[serde(deserialize_with = "ModeHud::read_bhop")]
+    pub bhop: ModeHud,
     pub enabled: bool,
     pub stats: bool,
     pub zones: bool,
@@ -57,6 +116,8 @@ pub struct HudSettings {
 impl Default for HudSettings {
     fn default() -> Self {
         Self {
+            surf: Default::default(),
+            bhop: ModeHud::bhop(),
             enabled: true,
             stats: false,
             zones: false,
@@ -122,6 +183,9 @@ pub struct ClientConfig {
     pub cache_enabled: bool,
     pub props_dir: Option<PathBuf>,
     pub auto_props: bool,
+    pub steam_autodiscovery: bool,
+    pub auth_ticket: Option<PathBuf>,
+    pub fastdl: crate::fastdl::FastDl,
     pub video: Video,
     pub hud: HudSettings,
     pub mouse: Mouse,
@@ -144,6 +208,9 @@ impl Default for ClientConfig {
             cache_enabled: true,
             props_dir: None,
             auto_props: true,
+            steam_autodiscovery: true,
+            auth_ticket: None,
+            fastdl: Default::default(),
             video: Video::default(),
             hud: HudSettings::default(),
             mouse: Mouse::default(),
@@ -173,6 +240,12 @@ impl ClientConfig {
                 && self.name.len() <= 48
                 && !self.name.chars().any(char::is_control),
             "invalid player name"
+        );
+        ensure!(
+            [self.hud.surf.scale, self.hud.bhop.scale]
+                .into_iter()
+                .all(|n| (0.7..=1.5).contains(&n)),
+            "HUD scale must be 0.7 to 1.5"
         );
         let v = &self.video;
         ensure!(
@@ -264,6 +337,16 @@ fn read(path: &Path) -> Result<(ClientConfig, String)> {
 
 /// Only update changed preferences, retaining comments and the spelling of
 /// unmodified paths. An unrelated foreground CLI flag cannot leak into a save.
+// A table's Display only includes its direct values. Nested changes need a
+// recursive comparison or edits to e.g. [hud.bhop] disappear on the next save.
+fn same(a: &toml_edit::Item, b: &toml_edit::Item) -> bool {
+    match (a.as_table(), b.as_table()) {
+        (Some(t), Some(u)) => {
+            t.len() == u.len() && t.iter().all(|(k, v)| u.get(k).is_some_and(|w| same(v, w)))
+        }
+        _ => a.to_string() == b.to_string(),
+    }
+}
 fn patch(dst: &mut Table, old: &Table, new: &Table) {
     for (name, _) in old.iter() {
         if !new.contains_key(name) {
@@ -272,7 +355,7 @@ fn patch(dst: &mut Table, old: &Table, new: &Table) {
     }
     for (key, next) in new.iter() {
         let before = old.get(key);
-        if before.is_some_and(|v| v.to_string() == next.to_string()) {
+        if before.is_some_and(|v| same(v, next)) {
             continue;
         }
         if let Some(now) = dst.get_mut(key) {
@@ -423,6 +506,42 @@ mod tests {
         let text = encode(&ClientConfig::default(), "", &data)?;
         assert!(text.contains("[[favorites]]") && text.contains("[[recent]]"));
         assert_eq!(toml::from_str::<ClientConfig>(&text)?, data);
+        Ok(())
+    }
+    #[test]
+    fn independent_mode_defaults_and_file_round_trip() -> Result<()> {
+        use carve_sim::Mode;
+        let prefs: ClientConfig =
+            toml::from_str("[hud.bhop]\nshow_keypresses=true\n[hud.surf]\nscale=1.25\n")?;
+        let a = prefs.hud.mode(Mode::Surf);
+        let b = prefs.hud.mode(Mode::Bhop);
+        assert!(b.show_jumps && b.show_ssj && b.show_sync && b.show_keypresses);
+        assert!(!a.show_jumps && !a.show_sync && !a.show_ssj && !a.show_keypresses);
+        assert_eq!(a.scale, 1.25);
+        assert_eq!(b.scale, 1.);
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
+        std::fs::create_dir_all(&dir)?;
+        let file = dir.join(format!(
+            "mode-hud-{}-{}.toml",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let mut p = Profile::load(Some(file.clone()), false)?;
+        p.update(|d| {
+            *d = prefs;
+            Ok(())
+        })?;
+        let saved = std::fs::read_to_string(&file)?;
+        assert!(saved.contains("[hud.bhop]") && saved.contains("[hud.surf]"));
+        p.update(|d| {
+            d.hud.bhop.show_sync = false;
+            d.hud.surf.speed_delta_color = false;
+            Ok(())
+        })?;
+        let copy = Profile::load(Some(file), true)?;
+        assert_eq!(copy.data, p.data);
         Ok(())
     }
     #[test]

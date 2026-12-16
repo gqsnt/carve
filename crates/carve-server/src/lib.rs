@@ -5,6 +5,7 @@ mod config;
 pub use config::{Rotation, ServerConfig};
 mod dedicated;
 mod local;
+mod menus;
 pub use arena::{Arena, Rules, map_name};
 pub use catalog::{Catalog, MapFile, catalog};
 pub use dedicated::{Dedicated, Traffic};
@@ -31,6 +32,8 @@ pub type TickBatch = [Option<TickInput>; PLAYERS];
 pub struct Session {
     pub runner: Runner,
     pub last: Step,
+    open: Option<Box<menus::Open>>,
+    menu_epoch: u32,
     line_ack: u32,
     last_tick: u32,
     epoch: u8,
@@ -49,6 +52,8 @@ impl Session {
 pub struct Server {
     pub arena: Arc<Arena>,
     pub host: Host,
+    pub downloads: Vec<carve_net::Download>,
+    pub auth: carve_net::auth::Policy,
     slots: [Option<Box<Session>>; PLAYERS],
     generations: [u8; PLAYERS],
     clock: u32,
@@ -82,6 +87,8 @@ impl Server {
         Ok(Self {
             arena,
             host,
+            downloads: vec![],
+            auth: Default::default(),
             slots: Default::default(),
             generations: [0; PLAYERS],
             clock: 0,
@@ -200,6 +207,8 @@ impl Server {
             runner,
             epoch: self.generations[id],
             last: Step::default(),
+            open: None,
+            menu_epoch: 0,
             line_ack: 0,
             last_tick: 0,
         }));
@@ -232,13 +241,20 @@ impl Server {
                     .map_err(|_| anyhow::anyhow!("invalid player name"))?;
             self.broadcast(format_args!("{name}  ›  {words}"));
         } else {
+            if self.menu_command(id, line.unwrap_or(text))? {
+                return Ok(());
+            }
             let s = self
                 .slots
                 .get_mut(id)
                 .and_then(Option::as_mut)
                 .context("not connected")?;
+            let board = s.runner.board();
             self.host
                 .command(&self.arena.map, &mut s.runner, line.unwrap_or(text))?;
+            if s.runner.board() != board {
+                s.dismiss();
+            }
             self.announce();
         }
         Ok(())
@@ -375,11 +391,13 @@ impl Server {
         });
         Some(View {
             tick: s.last_tick,
+            course_generation: 0,
             view_epoch: r.view_epoch,
             line_ack: s.line_ack,
             queued,
             player: r.player,
             hud: r.readout(),
+            widgets: r.widget_values(),
             ghosts,
             notice,
         })

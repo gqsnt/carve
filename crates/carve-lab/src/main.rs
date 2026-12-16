@@ -5,6 +5,35 @@ use std::path::Path;
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let command = args.next().context("usage: carve-lab demo-info <path>")?;
+    if command == "mint-token" {
+        use carve_net::auth::{Issuer, now};
+        let key=args.next().context("mint-token <issuer.seed> <client.ticket> <id> <provider> <display_name> <audience> [lifetime_seconds] [kid]")?;
+        let output = args.next().context("missing output ticket")?;
+        let mut values = args.map(|v| {
+            v.into_string()
+                .map_err(|_| anyhow::anyhow!("expected UTF-8"))
+        });
+        let id = values
+            .next()
+            .context("missing positive account ID")??
+            .parse()?;
+        let provider = values.next().context("missing provider")??;
+        let name = values.next().context("missing display name")??;
+        let aud = values.next().context("missing audience")??;
+        let expiry = now()
+            .checked_add(values.next().transpose()?.map_or(Ok(3600), |s| s.parse())?)
+            .context("invalid lifetime")?;
+        let kid = values.next().transpose()?.unwrap_or_else(|| "dev".into());
+        ensure!(values.next().is_none(), "unexpected argument");
+        let issuer = Issuer::open_or_create(Path::new(&key))?;
+        let ticket = issuer.mint(id, &provider, &name, &kid, &aud, expiry)?;
+        ticket.save(Path::new(&output))?;
+        println!(
+            "issuer = {:?}\nkid = {kid:?}\naudience = {aud:?}\n# account {id} expires {expiry}",
+            issuer.public_key()
+        );
+        return Ok(());
+    }
     if command == "cook-sim" {
         return carve_lab::cook::cook(args);
     }

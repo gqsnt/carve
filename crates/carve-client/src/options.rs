@@ -76,6 +76,7 @@ pub enum Page {
 pub struct Level {
     pub path: PathBuf,
     pub info: Option<ServerInfo>,
+    pub cooked: Option<PathBuf>,
     pub props: Option<PathBuf>,
     pub auto_props: bool,
 }
@@ -203,7 +204,10 @@ impl Options {
             path: None,
             maps_dir: PathBuf::new(),
             props_dir: c.props_dir.as_deref().map(|d| profile.resolve(d)),
-            game: std::env::var_os("CARVE_GAME")
+            game: c
+                .steam_autodiscovery
+                .then(|| std::env::var_os("CARVE_GAME"))
+                .flatten()
                 .map(PathBuf::from)
                 .or_else(|| c.game.as_deref().map(|d| profile.resolve(d))),
             binds: c.bindings()?,
@@ -420,12 +424,16 @@ impl Options {
             }
             .validate()?;
         }
-        o.game = o
-            .game
-            .take()
-            .or_else(|| o.path.as_deref().and_then(install))
-            .or_else(|| maps_dir.as_deref().and_then(install))
-            .or_else(detect_install);
+        o.game = o.game.take().or_else(|| {
+            if !o.profile.data.steam_autodiscovery {
+                return None;
+            }
+            o.path
+                .as_deref()
+                .and_then(install)
+                .or_else(|| maps_dir.as_deref().and_then(install))
+                .or_else(detect_install)
+        });
         o.maps_dir = maps_dir
             .or_else(|| {
                 o.path
@@ -530,12 +538,20 @@ impl Options {
         Ok(())
     }
 
-    /// The preflight runs on the loading worker. A local file is mandatory.
+    pub fn ticket(&self) -> Result<Option<carve_net::auth::Ticket>> {
+        self.profile
+            .data
+            .auth_ticket
+            .as_ref()
+            .map(|p| carve_net::auth::Ticket::load(&self.profile.resolve(p)))
+            .transpose()
+    }
+    /// The preflight and optional verified transfer run on the loading worker.
     /// No name from a datagram is passed to the filesystem as a path.
     pub fn resolve_level(&self, running: impl Fn() -> bool) -> Result<Level> {
         let info = if let Some(address) = self.connect {
             let reply =
-                carve_net::query_while(address, std::time::Duration::from_secs(3), running)?;
+                carve_net::query_while(address, std::time::Duration::from_secs(3), &running)?;
             println!(
                 "server  {}  {}  {}  {} Hz  {}/{}  {:.2} ms",
                 reply.info.name,
@@ -550,6 +566,7 @@ impl Options {
         } else {
             None
         };
+        let mut cooked = None;
         let path = if let Some(path) = &self.path {
             if let Some(info) = &info {
                 ensure!(
@@ -560,11 +577,52 @@ impl Options {
             }
             path.clone()
         } else {
-            let key = &info.as_ref().context("no map selected")?.map;
-            Catalog::scan(&self.maps_dir)?.get(key)?.path.clone()
+            let info = info.context("no map selected")?;
+            let catalog = if self.maps_dir.try_exists()? {
+                Catalog::scan(&self.maps_dir)?
+            } else {
+                Catalog::default()
+            };
+            let local = catalog.get(&info.map).ok().map(|f| f.path.clone());
+            let prefs = &self.profile.data.fastdl;
+            if info.fastdl
+                && prefs.enabled
+                && let Some(cache) = &self.cache
+            {
+                let address = self.connect.context("missing address")?;
+                let (bound, manifest) = carve_net::Remote::manifest(
+                    address,
+                    &self.name,
+                    info.identity,
+                    self.ticket()?.as_ref(),
+                    &running,
+                )?;
+                ensure!(bound.map == info.map, "server rotated before download");
+                let ready = prefs.fetch(
+                    &cache.join("fastdl"),
+                    local,
+                    info,
+                    &manifest,
+                    &running,
+                    || {
+                        Ok(carve_net::query_while(
+                            address,
+                            std::time::Duration::from_secs(3),
+                            &running,
+                        )?
+                        .info)
+                    },
+                )?;
+                cooked = ready.cooked;
+                ready.path
+            } else {
+                local.with_context(|| {
+                    format!("Missing {}.bsp and no enabled FastDL source", info.map)
+                })?
+            }
         };
         let mut props = self.props.clone();
-        let wants_props = info.is_none_or(|i| i.identity.supplement != 0);
+        let wants_props = cooked.is_none() && info.is_none_or(|i| i.identity.supplement != 0);
         if wants_props
             && self.auto_props
             && props.is_none()
@@ -587,6 +645,7 @@ impl Options {
         }
         Ok(Level {
             path,
+            cooked,
             info,
             props,
             auto_props,
