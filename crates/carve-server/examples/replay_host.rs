@@ -98,6 +98,15 @@ fn main() -> Result<()> {
         ..Default::default()
     };
     let mut hub = Hub::bind(cfg.prepare(None, None)?)?;
+    let buf = hub.buffers();
+    println!(
+        "SOCKET requested={} rcvbuf={} sndbuf={} valid={}",
+        buf.requested,
+        buf.receive,
+        buf.send,
+        usize::from(buf.qualified())
+    );
+    anyhow::ensure!(buf.qualified(), "INVALID effective UDP queue");
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         for line in io::stdin().lock().lines().map_while(Result::ok) {
@@ -116,7 +125,7 @@ fn main() -> Result<()> {
         println!("HDR {generation} {:?}", h.occupied().collect::<Vec<_>>());
     }
     println!(
-        "END inputs={} eligible={} admissions={} ticks={} gaps={} invalid={} io={} errors={} send_errors={} bytes={} late_resets={}",
+        "END inputs={} eligible={} admissions={} ticks={} gaps={} invalid={} io={} errors={} send_errors={} bytes={} late_resets={} over_budget={} streak={} drain_yields={} deadline_yields={}",
         t.input_packets,
         t.eligible_finishes,
         t.admissions,
@@ -127,7 +136,11 @@ fn main() -> Result<()> {
         t.plugin_errors,
         t.send_errors,
         t.bytes_sent,
-        t.late_resets
+        t.late_resets,
+        t.over_budget,
+        t.max_streak,
+        t.drain_yields,
+        t.deadline_yields
     );
     Ok(())
 }

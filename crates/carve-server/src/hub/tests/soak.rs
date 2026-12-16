@@ -171,6 +171,7 @@ impl Soak {
     }
     fn check(&self) {
         let t = self.hub.traffic();
+        assert_eq!((t.late_resets, t.over_budget), (0, 0), "{t:?}");
         assert_eq!(
             (
                 t.io_overflows,
@@ -380,7 +381,7 @@ impl Soak {
         }
         let t = self.hub.traffic();
         println!(
-            "soak {n}p, {} frames, {turns} rotations, {overtime} Overtime ticks, {k}+{k} grid entries, {concurrent} concurrent race ticks, {} transfers, max preloaded reconnect {:.3} ms, {} resumes, {watched} cross-world viewing ticks, max {} probes, {t:?}",
+            "soak {n}p, {} frames, {turns} rotations, {overtime} Overtime ticks, {k}+{k} grid entries, {concurrent} concurrent race ticks, {} transfers, max preloaded in-place commit {:.3} ms, {} resumes, {watched} cross-world viewing ticks, max {} probes, {t:?}",
             self.frames,
             self.transfers,
             self.max_commit.as_secs_f64() * 1000.,

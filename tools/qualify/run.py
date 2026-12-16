@@ -8,6 +8,7 @@ sys.dont_write_bytecode = True
 import closures
 import exact
 import memory
+import loopback
 import probes
 from evidence import BASE, LEDGER, ROWS, Receipt, Invalid, clean, fetch, need, packed
 
@@ -15,6 +16,8 @@ RUNNERS = {
     "exact": (exact.exact, closures.PROFILES, "LOCAL"),
     "storage": (exact.storage, ["sqlite", "postgres", "postgres-lab"], "LOCAL"),
     "protocol": (exact.protocol, ["client", "sqlite"], "LOCAL"),
+    "wire": (exact.wire, ["sqlite"], "LOCAL"),
+    "load": (loopback.measure, ["lab", "postgres"], "LOCAL FUNCTIONAL"),
     "oracle": (exact.oracle, ["lab"], "LOCAL"),
     "controls": (exact.controls, ["client", "sqlite", "lab"], "LOCAL"),
     "floors": (probes.floors, ["client", "sqlite", "lab"], "DIAGNOSTIC"),

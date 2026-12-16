@@ -1,6 +1,23 @@
 use super::*;
 
 impl Hub {
+    fn retire(&mut self, work: impl FnOnce() + Send + 'static) -> Result<()> {
+        self.retiring.push(
+            thread::Builder::new()
+                .name("carve-retire".into())
+                .spawn(work)?,
+        );
+        Ok(())
+    }
+    pub(super) fn discard(&mut self, mut server: Server) -> Result<()> {
+        self.retire(move || {
+            if let Err(e) = server.flush_records() {
+                eprintln!("preload discard  {e:#}");
+            }
+            // Worker queues join when the server is dropped, also on failure.
+            drop(server);
+        })
+    }
     pub(super) fn enqueue(&mut self, caller: SessionId, map: &str, now: Instant) -> Result<()> {
         let name = self.rotation.resolve(map)?;
         ensure!(
@@ -77,18 +94,21 @@ impl Hub {
                 }
             }
             Purpose::Rally(id) => {
-                if self.locate(id).is_none() {
-                    return Ok(());
-                }
-                if self.rally_count() >= budget {
-                    self.rallies.defer(id, job.name);
+                let present = self.locate(id).is_some();
+                if !present || self.rally_count() >= budget {
+                    if let Ok(server) = result {
+                        self.discard(server)?;
+                    }
+                    if present {
+                        self.rallies.defer(id, job.name);
+                    }
                     return Ok(());
                 }
                 let ready = result.and_then(|s| {
-                    ensure!(
-                        self.config().permits(s.host.map_tier()),
-                        "map outside Rally tier range"
-                    );
+                    if !self.config().permits(s.host.map_tier()) {
+                        self.discard(s)?;
+                        anyhow::bail!("map outside Rally tier range");
+                    }
                     self.attach(
                         s,
                         Lifecycle::Rally {
@@ -226,7 +246,10 @@ impl Hub {
                 } else {
                     self.prewarm(self.worlds[i].epoch(), now)?;
                 }
-            } else if self.job.is_none() && self.worlds.len() < self.config().max_worlds {
+            } else if self.job.is_none()
+                && self.worlds.len() < self.config().max_worlds
+                && self.retiring.len() < self.config().max_worlds
+            {
                 let map = plan.map.clone();
                 let purpose = Purpose::Rotate {
                     ack: plan.ack,
@@ -278,18 +301,13 @@ impl Hub {
                 let mut dead = self.worlds.swap_remove(i);
                 self.traffic.include_world(dead.game.traffic);
                 println!("Despawned  {} generation {}", dead.name(), dead.epoch());
-                self.retiring
-                    .push(
-                        thread::Builder::new()
-                            .name("carve-retire".into())
-                            .spawn(move || {
-                                if !dead.quarantined
-                                    && let Err(e) = dead.game.server.flush_records()
-                                {
-                                    eprintln!("retirement  {e}")
-                                }
-                            })?,
-                    );
+                self.retire(move || {
+                    if !dead.quarantined
+                        && let Err(e) = dead.game.server.flush_records()
+                    {
+                        eprintln!("retirement  {e}")
+                    }
+                })?;
                 self.dirty = true;
                 continue;
             }
@@ -333,6 +351,7 @@ impl Hub {
             && self.planned.is_none()
             && self.rally_count() < budget
             && self.worlds.len() < self.config().max_worlds
+            && self.retiring.len() < self.config().max_worlds
             && let Some((id, map)) = self.rallies.next()
             && self.locate(id).is_some()
         {

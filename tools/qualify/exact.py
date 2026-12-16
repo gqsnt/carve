@@ -255,3 +255,22 @@ def protocol(r):
                      hidden_roster=500, rtv=300, commits_reconnected=0, audio_null_device_opens=1)
     r.measured("packets", "recovery", "device")
     r.witness.update(completeness=True, perturbation=True)
+
+
+def wire(r):
+    server = r.compile("server", "lib")
+    r.begin()
+    test(r, server, "count_all_expired_slots_once_even_during_catch_up")
+    test(r, server, "planted_delay_counts_from_release")
+    negative = test(r, server, "readback_rejects_small_kernel_buffer")
+    need("tiny socket" in negative and "INVALID" in negative, "missing clamp rejection")
+    report = test(r, server, "socket_limits_and_fair_scheduled_release", ignored=True)
+    queues = re.findall(r"endpoint=(\w+) requested=(\d+) rcvbuf=(\d+) sndbuf=(\d+) qualified=true", report)
+    need(len(queues) == 2 and "overrun=4 late_resets=4 over_budget=4 simulation_ticks=6" in report
+         and "packets=256/256" in report, "scheduling coverage")
+    delay = test(r, server, "delayed_preload_retirement_preserves_sibling_ticks", ignored=True)
+    need("retired=3 delayed_ms=120 siblings=5 late=0" in delay and "drained=3" in delay, "storage isolation")
+    r.metrics.update(queues=queues, expired_slots=4, steps=6, retirement_jobs=3, delayed_ms=120,
+                     drain_recovered=256)
+    r.measured("getsockopt", "scheduled", "packets", "recovery")
+    r.witness.update(completeness=True, perturbation=True)

@@ -23,6 +23,7 @@ carve-ext-abi.workspace = true
 carve-extensions.workspace = true
 crc32fast.workspace = true
 sha2.workspace = true
+socket2.workspace = true
 ureq = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }

@@ -32,8 +32,29 @@ struct Seat {
     client: Remote,
     offset: Duration,
     snapshot: Option<Instant>,
+    poll: Option<Instant>,
     finished: bool,
     resumed: bool,
+}
+
+impl Seat {
+    fn observe(&mut self, map: &Map, dt: Duration, stats: &mut Measures) -> Result<()> {
+        let began = Instant::now();
+        if let Some(last) = self.poll.replace(began) {
+            stats.observer.record(began.duration_since(last));
+        }
+        self.client.poll_observed(map, |now| {
+            if let Some(last) = self.snapshot.replace(now) {
+                let gap = now.duration_since(last);
+                stats.arrivals.record(gap);
+                stats.jitter.record(gap.abs_diff(dt));
+            }
+        })?;
+        let hud = self.client.client.authority.hud;
+        self.finished |= hud.phase == Phase::Finished && hud.elapsed_ns > 0;
+
+        Ok(())
+    }
 }
 
 impl Scenario {
@@ -123,6 +144,7 @@ impl Scenario {
             client,
             offset,
             snapshot: None,
+            poll: None,
             finished: false,
             resumed,
         })
@@ -154,25 +176,25 @@ impl Scenario {
         for seat in &mut seats {
             seat.client.poll(&self.map)?;
         }
+        // Observe arrivals independently of each runner's send cadence.
+        // Include poll spacing as the resolution of this userspace sensor.
+        wait_until(start - dt);
+        let mut next_rx = 0;
         for frame in 0..self.inputs.len() + TAIL {
             let cmd = self.inputs.get(frame).copied().unwrap_or_default();
             let tick = start + dt * frame as u32;
-            for seat in &mut seats {
-                let release = tick + seat.offset;
-                wait_until(release);
+            for i in 0..seats.len() {
+                let release = tick + seats[i].offset;
+                while Instant::now() < release {
+                    seats[next_rx].observe(&self.map, dt, &mut stats)?;
+                    next_rx = (next_rx + 1) % seats.len();
+                }
+                let seat = &mut seats[i];
                 seat.client.step(&self.map, cmd, None)?;
                 let late = release.elapsed();
                 stats.sends.record(late);
                 stats.late += u64::from(late > Duration::from_millis(1));
-                seat.client.poll_observed(&self.map, |now| {
-                    if let Some(last) = seat.snapshot.replace(now) {
-                        let gap = now.duration_since(last);
-                        stats.arrivals.record(gap);
-                        stats.jitter.record(gap.abs_diff(dt));
-                    }
-                })?;
-                let hud = seat.client.client.authority.hud;
-                seat.finished |= hud.phase == Phase::Finished && hud.elapsed_ns > 0;
+                seat.observe(&self.map, dt, &mut stats)?;
             }
         }
         for seat in &mut seats {
@@ -205,6 +227,7 @@ struct Measures {
     sends: Histogram,
     arrivals: Histogram,
     jitter: Histogram,
+    observer: Histogram,
     late: u64,
     sent: u64,
     received: u64,
@@ -219,6 +242,7 @@ impl Measures {
         self.sends.merge(&other.sends);
         self.arrivals.merge(&other.arrivals);
         self.jitter.merge(&other.jitter);
+        self.observer.merge(&other.observer);
         self.late += other.late;
         self.sent += other.sent;
         self.received += other.received;
@@ -258,7 +282,7 @@ pub fn replay(args: impl Iterator<Item = OsString>) -> Result<()> {
             "tick_ns":scenario.physics.rate.interval().as_nanos(),"applied":scenario.inputs.len(),
             "elapsed_ns":start.elapsed().as_nanos(),"scheduled":goal,"sent":m.sent,"received":m.received,
             "finished":m.finished,"snapshots":m.snapshots,"blocked":m.blocked,"invalid":m.invalid,"late":m.late,
-            "lag":dist(&m.sends),"interarrival":dist(&m.arrivals),"jitter":dist(&m.jitter)
+            "lag":dist(&m.sends),"poll_spacing":dist(&m.observer),"interarrival":dist(&m.arrivals),"jitter":dist(&m.jitter)
         })
     );
     ensure!(

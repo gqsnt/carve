@@ -102,7 +102,7 @@ struct Realm {
     tick_micros: u64,
     tick_peak: u64,
     timings: carve_net::latency::Histogram,
-    over_budget: u64,
+    idle: bool,
     quarantined: bool,
 }
 impl Realm {
@@ -128,22 +128,28 @@ impl Realm {
             );
         }
     }
-    fn advance(&mut self, now: Instant) {
+    fn advance(&mut self, now: Instant, started: Instant) {
         let dt = self.game.info.physics.rate.interval();
         if self.population() == 0 {
+            self.idle = true;
             self.next = now;
+            self.game.deadlines = Default::default();
             return;
+        }
+        if self.idle {
+            self.next = now;
+            self.idle = false;
         }
         // Never omit a simulation step. Yield to other worlds after a
         // bounded catch-up burst, retaining the original deadline.
         for _ in 0..4 {
+            let now = now + started.elapsed();
             if now < self.next {
                 break;
             }
             let behind = now.saturating_duration_since(self.next);
             if behind >= dt {
                 self.game.shed(2);
-                self.over_budget += 1
             }
             let duration = self.game.released_tick(now, self.next);
             self.timings.record(duration);
@@ -175,6 +181,8 @@ struct RotationPlan {
 pub struct Hub {
     rotation: Arc<Rotation>,
     socket: UdpSocket,
+    buffers: Buffers,
+    poll_start: usize,
     key: auth::ServerKey,
     control: Control,
     worlds: Vec<Realm>,
@@ -214,6 +222,10 @@ impl Traffic {
         self.gaps += world.gaps;
         self.ticks += world.ticks;
         self.late_resets += world.late_resets;
+        self.over_budget += world.over_budget;
+        self.max_streak = self.max_streak.max(world.max_streak);
+        self.drain_yields += world.drain_yields;
+        self.deadline_yields += world.deadline_yields;
         self.plugin_errors += world.plugin_errors;
         self.io_overflows += world.io_overflows;
         self.joined += world.joined;
@@ -235,6 +247,7 @@ impl Hub {
         // players returning with a lease from the previous process.
         watch::reserve(auth::session_base()?);
         let socket = UdpSocket::bind(c.bind)?;
+        let buffers = Buffers::configure(&socket, c.hub.capacity)?;
         socket.set_nonblocking(true)?;
         let first = rotation.load(&rotation.first)?;
         let source = match &c.postgres_env {
@@ -260,6 +273,8 @@ impl Hub {
         let mut h = Self {
             rotation: Arc::new(rotation),
             socket,
+            buffers,
+            poll_start: 0,
             key,
             control,
             worlds: vec![],
@@ -284,6 +299,9 @@ impl Hub {
         h.attach(first, state, now)?;
         Ok(h)
     }
+    pub fn buffers(&self) -> Buffers {
+        self.buffers
+    }
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
     }
@@ -294,29 +312,41 @@ impl Hub {
         &self.rotation.config.hub
     }
     fn attach(&mut self, mut server: MapWorld, state: Lifecycle, now: Instant) -> Result<u32> {
-        ensure!(self.worlds.len() < self.config().max_worlds, "world limit");
-        ensure!(
-            self.index(&server.arena.name).is_none(),
-            "map already loaded"
-        );
-        let epoch = self.next_generation;
-        self.next_generation = epoch.checked_add(1).context("out of generations")?;
-        server.world_epoch = epoch;
-        server.set_capacity(self.config().capacity)?;
-        server.hub_requests = Some(VecDeque::with_capacity(self.config().capacity * 2));
-        server.host.set_featured(state.featured());
-        let id = WorldId::of(&server, self.key.public())?;
-        ensure!(
-            !self
-                .worlds
-                .iter()
-                .any(|w| w.id.map == id.map || w.game.info.identity == server.arena.identity),
-            "map content already active"
-        );
-        let mut game =
-            Dedicated::on_socket(server, self.socket.try_clone()?, &self.rotation.config.name)?;
+        let setup = (|| {
+            ensure!(self.worlds.len() < self.config().max_worlds, "world limit");
+            ensure!(
+                self.index(&server.arena.name).is_none(),
+                "map already loaded"
+            );
+            let epoch = self.next_generation;
+            self.next_generation = epoch.checked_add(1).context("out of generations")?;
+            server.world_epoch = epoch;
+            server.set_capacity(self.config().capacity)?;
+            server.hub_requests = Some(VecDeque::with_capacity(self.config().capacity * 2));
+            server.host.set_featured(state.featured());
+            let id = WorldId::of(&server, self.key.public())?;
+            ensure!(
+                !self
+                    .worlds
+                    .iter()
+                    .any(|w| w.id.map == id.map || w.game.info.identity == server.arena.identity),
+                "map content already active"
+            );
+            let socket = self.socket.try_clone()?;
+            let parts = Dedicated::validate(&server, &socket, &self.rotation.config.name)?;
+            Ok((socket, parts, id, epoch))
+        })();
+        let (socket, parts, id, epoch) = match setup {
+            Ok(valid) => valid,
+            Err(e) => {
+                self.discard(server)?;
+                return Err(e);
+            }
+        };
+        let mut game = Dedicated::endpoint(server, socket, self.buffers, parts);
         game.identify(self.key.clone(), self.config().min_version);
-        game.bandwidth(self.config().bytes_per_second)?;
+        // Config::validate already bounds this value before the first load.
+        game.bps = self.config().bytes_per_second;
         println!(
             "Hub generation {epoch}  {}  {:?}",
             game.info.map,
@@ -330,7 +360,7 @@ impl Hub {
             tick_micros: 0,
             tick_peak: 0,
             timings: Default::default(),
-            over_budget: 0,
+            idle: true,
             quarantined: false,
         });
         self.dirty = true;
@@ -475,6 +505,20 @@ impl Hub {
     pub fn metrics(&self) -> String {
         use std::fmt::Write;
         let mut out = String::new();
+        let b = self.buffers;
+        for (sensor, value) in [
+            ("requested_bytes", b.requested),
+            ("rcvbuf_bytes", b.receive),
+            ("sndbuf_bytes", b.send),
+            ("qualified", usize::from(b.qualified())),
+        ] {
+            let _ = writeln!(out, "carve_udp_{sensor} {value}");
+        }
+        let _ = writeln!(
+            out,
+            "carve_udp_drain_yields {}\ncarve_udp_deadline_yields {}",
+            self.traffic.drain_yields, self.traffic.deadline_yields
+        );
         for w in &self.worlds {
             let t = w.game.traffic;
             let role = w.state.role().map_or("Preparing", Role::label);
@@ -489,7 +533,9 @@ impl Hub {
                 ("tick_nanoseconds_p999", w.timings.permille(999)),
                 ("eligible_finishes_total", t.eligible_finishes),
                 ("input_packets_total", t.input_packets),
-                ("late_ticks_total", w.over_budget),
+                ("late_ticks_total", t.over_budget),
+                ("late_resets_total", t.late_resets),
+                ("late_streak_max", t.max_streak),
                 ("egress_bytes_total", t.bytes_sent),
                 ("ingress_packets_total", t.received),
                 ("egress_packets_total", t.sent),
@@ -507,9 +553,20 @@ impl Hub {
         out
     }
     pub fn step(&mut self, now: Instant) -> Result<()> {
-        self.poll(now)?;
+        let started = Instant::now();
+        let slice = self
+            .worlds
+            .iter()
+            .filter(|w| !w.quarantined && w.population() > 0)
+            .map(|w| w.next.saturating_duration_since(now))
+            .min()
+            .unwrap_or(Duration::from_millis(2))
+            .clamp(Duration::from_micros(125), Duration::from_millis(2));
+        self.drain_until(now, started + slice)?;
+        // Include polling and all earlier siblings, even when the caller
+        // advances an explicit test clock.
         for w in &mut self.worlds {
-            w.guard(|world| world.advance(now));
+            w.guard(|world| world.advance(now, started));
         }
         self.drain_commands(now);
         self.schedule(now)?;
@@ -579,8 +636,11 @@ impl Hub {
 }
 impl Drop for Hub {
     fn drop(&mut self) {
-        if let Some(job) = self.job.take() {
-            let _ = job.worker.join();
+        if let Some(job) = self.job.take()
+            && let Ok(Ok(unused)) = job.worker.join()
+            && let Err(e) = self.discard(unused)
+        {
+            eprintln!("shutdown  {e:#}");
         }
         for task in self.retiring.drain(..) {
             let _ = task.join();

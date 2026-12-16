@@ -13,7 +13,7 @@ mod menus;
 mod watch;
 pub use arena::{Arena, Rules, map_name};
 pub use catalog::{Catalog, MapFile, catalog};
-pub use dedicated::{Dedicated, Traffic, hub};
+pub use dedicated::{Buffers, Dedicated, Traffic, hub};
 pub use local::{Local, LocalFrame};
 pub use watch::SpectateTarget;
 

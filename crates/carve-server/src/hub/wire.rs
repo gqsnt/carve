@@ -26,17 +26,9 @@ impl Hub {
             }
         }
         let token = auth::Session::routing(bytes)?;
-        self.worlds
-            .iter()
-            .position(|w| w.game.peer(addr, token).is_some())
-            .or_else(|| {
-                self.worlds.iter().position(|w| {
-                    w.game
-                        .pending
-                        .iter()
-                        .any(|p| p.token == token && p.addr == addr)
-                })
-            })
+        self.worlds.iter().position(|w| {
+            w.game.peer(addr, token).is_some() || w.game.pending.lookup(addr, token).is_some()
+        })
     }
     fn receive(&mut self, addr: SocketAddr, bytes: &[u8], now: Instant) -> Option<()> {
         if let Some(reply) = carve_net::upgrade_reply(bytes) {
@@ -124,19 +116,37 @@ impl Hub {
         }
         accepted.then_some(())
     }
+    #[cfg(test)]
     pub(super) fn poll(&mut self, now: Instant) -> io::Result<()> {
-        for i in 0..self.worlds.len() {
-            for j in (0..self.worlds[i].game.pending.len()).rev() {
-                let invite = &self.worlds[i].game.pending[j];
-                if invite.login.is_some() {
-                    self.dispatch(i, invite.addr, |game, check| {
-                        game.complete_login(j, now, check)
-                    });
+        self.drain_until(now, Instant::now() + Duration::from_millis(2))
+    }
+    pub(super) fn drain_until(&mut self, now: Instant, until: Instant) -> io::Result<()> {
+        let start = Instant::now();
+        let admissions = start + until.saturating_duration_since(start) / 2;
+        // Visit worlds round-robin. One world with slow sign-ins must not
+        // consume the entire receive window.
+        let worlds = self.worlds.len();
+        for _ in 0..worlds {
+            let i = self.poll_start % worlds;
+            self.poll_start = i + 1;
+            for _ in 0..self.worlds[i].game.pending.len() {
+                if Instant::now() >= admissions {
+                    break;
                 }
+                if let Some((j, addr)) = self.worlds[i].game.pending.next() {
+                    self.dispatch(i, addr, |game, check| game.complete_login(j, now, check));
+                }
+            }
+            if Instant::now() >= admissions {
+                break;
             }
         }
         let mut bytes = [0u8; MAX_PACKET + 1];
         for _ in 0..self.config().capacity.max(32) * 8 {
+            if Instant::now() >= until {
+                self.traffic.deadline_yields += 1;
+                return Ok(());
+            }
             match self.socket.recv_from(&mut bytes) {
                 Ok((n, addr)) => {
                     self.traffic.received += 1;
@@ -144,7 +154,9 @@ impl Hub {
                         self.traffic.invalid += 1;
                     }
                 }
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    return Ok(());
+                }
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -160,6 +172,7 @@ impl Hub {
                 Err(e) => return Err(e),
             }
         }
+        self.traffic.drain_yields += 1;
         Ok(())
     }
     pub(super) fn navigate(&mut self, id: SessionId, nav: Navigate, now: Instant) -> Result<()> {

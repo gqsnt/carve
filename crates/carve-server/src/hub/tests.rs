@@ -1006,3 +1006,139 @@ fn moderation_across_worlds_separates_session_and_account_numbers() -> Result<()
     assert!(hub.worlds[1].game.server.session(first).is_none());
     Ok(())
 }
+
+#[test]
+#[ignore = "qualification on a host with explicit UDP queue limits"]
+fn socket_limits_and_fair_scheduled_release() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut cfg = f.config();
+    cfg.hub.capacity = 500;
+    let mut h = Hub::bind(cfg.prepare(None, None)?)?;
+    let standalone = Dedicated::bind(h.rotation.load(MAPS[2])?, "127.0.0.1:0".parse()?)?;
+    for (name, b) in [("standalone", standalone.buffers()), ("hub", h.buffers())] {
+        println!(
+            "endpoint={name} requested={} rcvbuf={} sndbuf={} qualified={}",
+            b.requested,
+            b.receive,
+            b.send,
+            b.qualified()
+        );
+        ensure!(b.qualified(), "INVALID effective socket buffers");
+    }
+    let now = Instant::now();
+    add(
+        &mut h,
+        1,
+        Lifecycle::Rally {
+            until: now + seconds(60),
+        },
+    )?;
+    for (i, w) in h.worlds.iter_mut().enumerate() {
+        w.game.server.join(&format!("actor{i}"), false)?;
+        w.next = now;
+        w.idle = false;
+    }
+    h.worlds[0].game.planted_delay = Duration::from_millis(1);
+    let probe = UdpSocket::bind("127.0.0.1:0")?;
+    let addr = h.local_addr()?;
+    for _ in 0..256 {
+        probe.send_to(&[0], addr)?;
+    }
+    h.drain_until(now, Instant::now())?;
+    assert_eq!((h.traffic.received, h.traffic.deadline_yields), (0, 1));
+    h.step(now)?;
+    assert!(h.worlds[1].timings.max >= 1_000_000);
+    h.poll(now)?;
+    assert_eq!(h.traffic.received, 256);
+    let sibling = h.worlds[1].timings.max;
+    h.worlds[0].game.planted_delay = Duration::ZERO;
+    // Starting 42 ms late on a 10 ms world expires four wall-clock
+    // deadlines. Four catch-up steps followed by a fifth must preserve dt.
+    let release = h.worlds[0].next;
+    let later = release + Duration::from_millis(42);
+    h.step(later)?;
+    h.step(later)?;
+    for world in &h.worlds {
+        let t = world.game.traffic;
+        assert_eq!(
+            (t.late_resets, t.over_budget, t.max_streak, t.ticks),
+            (4, 4, 4, 6),
+            "{t:?}"
+        );
+        assert_eq!(world.game.server.clock(), 6);
+    }
+    println!(
+        "overrun=4 late_resets=4 over_budget=4 simulation_ticks=6 sibling_ns={sibling} packets=256/256"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "timed retirement witness, dedicated scheduler slice"]
+fn delayed_preload_retirement_preserves_sibling_ticks() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut h = f.hub()?;
+    let slow = |name: &str| -> Result<Server> {
+        let arena = Arena::open(&f.0.join(format!("{name}.cvmap-sim")), None)?;
+        let db = carve_db::delayed(
+            Box::new(Sqlite::memory()?),
+            name,
+            arena.identity.directory,
+            Duration::from_millis(120),
+        )?;
+        Server::new(arena, carve_sim::Physics::BHOP, db)
+    };
+    let mut abandoned = slow(MAPS[2])?;
+    let mut rejected = slow(MAPS[0])?;
+    let mut draining = slow(MAPS[1])?;
+    let mut lookups = vec![];
+    for s in [&mut abandoned, &mut rejected, &mut draining] {
+        lookups.push(
+            s.host
+                .storage()
+                .lookup(carve_db::Principal::new("loopback", "test", "retiring")?)?,
+        );
+    }
+    let now = Instant::now();
+    h.attach(draining, Lifecycle::Draining { since: now - GRACE }, now)?;
+    h.job = Some(Job {
+        name: MAPS[2].to_owned(),
+        purpose: Purpose::Rally(SessionId(554)),
+        worker: thread::spawn(move || Ok(abandoned)),
+    });
+    while h.job.as_ref().is_some_and(|j| !j.worker.is_finished()) {
+        thread::yield_now();
+    }
+    h.worlds[0].game.server.join("sibling", false)?;
+    let dt = h.worlds[0].game.info.physics.rate.interval();
+    let release = Instant::now();
+    let w = &mut h.worlds[0];
+    w.next = release;
+    w.idle = false;
+    assert!(h.attach(rejected, Lifecycle::Preparing, release).is_err());
+    h.schedule(release)?;
+    ensure!(
+        h.job.is_none() && h.worlds.len() == 1 && h.retiring.len() == 3,
+        "retirement count"
+    );
+    for i in 0..5 {
+        let due = release + i * dt;
+        thread::sleep(due.saturating_duration_since(Instant::now()));
+        h.step(Instant::now())?;
+    }
+    let t = h.traffic();
+    let pending = lookups
+        .iter()
+        .map(|l| l.poll())
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(pending.iter().all(Option::is_none), "missing storage delay");
+    assert_eq!((t.ticks, t.late_resets, t.over_budget), (5, 0, 0));
+    let max = h.worlds[0].timings.max;
+    assert!(u128::from(max) < dt.as_nanos());
+    drop(h);
+    for l in lookups {
+        ensure!(l.poll()?.is_some(), "lost lookup");
+    }
+    println!("retired=3 delayed_ms=120 siblings=5 late=0 peak_ns={max} drained=3");
+    Ok(())
+}

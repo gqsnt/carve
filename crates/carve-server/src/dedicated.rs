@@ -1,6 +1,7 @@
 use super::*;
 #[path = "hub/mod.rs"]
 pub mod hub;
+mod ingress;
 use arrayvec::ArrayVec;
 use carve_net::{
     ActiveCourse, Hello, Inbox, MAX_PACKET, Manifest, Packet, PacketKind, Sender, ServerInfo,
@@ -9,6 +10,8 @@ use carve_net::{
     decode, encode,
     reliable::{Channel, Key},
 };
+pub use ingress::Buffers;
+use ingress::{Deadlines, Pending};
 use std::{
     io::{self, ErrorKind},
     net::{SocketAddr, UdpSocket},
@@ -40,6 +43,10 @@ pub struct Traffic {
     pub gaps: u64,
     pub ticks: u64,
     pub late_resets: u64,
+    pub over_budget: u64,
+    pub max_streak: u64,
+    pub deadline_yields: u64,
+    pub drain_yields: u64,
     pub plugin_errors: u64,
     pub io_overflows: u64,
     pub joined: u64,
@@ -156,7 +163,9 @@ pub struct Dedicated {
     peers: Vec<Option<Box<Peer>>>,
     routes: std::collections::HashMap<(SocketAddr, u64), usize>,
     batch: Vec<Option<TickInput>>,
-    pending: Vec<Invite>,
+    pending: Pending,
+    buffers: Buffers,
+    deadlines: Deadlines,
     info: ServerInfo,
     retired: ArrayVec<Retired, { VISIBLE_PEERS * 2 }>,
     gate: Gate,
@@ -241,13 +250,26 @@ impl Dedicated {
         Self::on_socket(server, UdpSocket::bind(addr)?, name)
     }
     pub fn on_socket(server: Server, socket: UdpSocket, name: &str) -> Result<Self> {
+        let buffers = Buffers::configure(&socket, server.capacity())?;
+        let parts = Self::validate(&server, &socket, name)?;
+        Ok(Self::endpoint(server, socket, buffers, parts))
+    }
+    fn validate(server: &Server, socket: &UdpSocket, name: &str) -> Result<(ServerInfo, Gate)> {
         let name = ServerName::from(name)
             .ok()
             .context("server name exceeds 80 bytes")?;
-        let info = Self::describe(&server, name)?;
+        let info = Self::describe(server, name)?;
         socket.set_nonblocking(true)?;
+        Ok((info, Gate::new()?))
+    }
+    fn endpoint(
+        server: Server,
+        socket: UdpSocket,
+        buffers: Buffers,
+        (info, gate): (ServerInfo, Gate),
+    ) -> Self {
         let capacity = server.capacity();
-        Ok(Self {
+        Self {
             server,
             signer: None,
             min_version: carve_net::VERSION,
@@ -255,10 +277,12 @@ impl Dedicated {
             peers: (0..capacity).map(|_| None).collect(),
             routes: Default::default(),
             batch: vec![None; capacity],
-            pending: vec![],
+            pending: Pending::default(),
+            buffers,
+            deadlines: Default::default(),
             retired: ArrayVec::new(),
             info,
-            gate: Gate::new()?,
+            gate,
             traffic: Traffic::default(),
             #[cfg(test)]
             planted_delay: Duration::ZERO,
@@ -267,7 +291,10 @@ impl Dedicated {
             bps: 64 * 1024,
             frame: 0,
             load: 0,
-        })
+        }
+    }
+    pub fn buffers(&self) -> Buffers {
+        self.buffers
     }
     pub fn identify(&mut self, signer: auth::ServerKey, min_version: u8) {
         self.signer = Some(signer);
@@ -360,6 +387,8 @@ impl Dedicated {
             });
         }
         self.pending.clear();
+        self.buffers = Buffers::configure(&self.socket, next.capacity())?;
+        self.deadlines = Default::default();
         self.next_roster = 0;
         next.world_epoch = self.server.world_epoch.wrapping_add(1).max(1);
         self.routes.clear();
@@ -405,18 +434,17 @@ impl Dedicated {
             self.reject(addr, hello.nonce, "Map revision or collision mismatch");
             return Some(());
         }
-        self.pending
-            .retain(|p| now.saturating_duration_since(p.issued) < CHALLENGE);
+        self.pending.expire(now);
         if let Some(v) = self
             .pending
-            .iter()
-            .find(|v| v.addr == addr && v.verified == verified)
+            .offered(addr, now)
+            .filter(|v| v.verified == verified)
         {
             transmit(&self.socket, &mut self.traffic, addr, &v.response);
             return Some(());
         }
-        self.pending.retain(|p| p.addr != addr);
-        if self.pending.len() >= 64
+        self.pending.remove_address(addr);
+        if self.pending.len() >= self.server.capacity().max(64)
             || (self.signer.is_none() && self.server.online() >= self.server.capacity())
         {
             self.reject(addr, hello.nonce, "Server full");
@@ -816,11 +844,9 @@ impl Dedicated {
         }
         let token = auth::Session::routing(bytes)?;
         let Some(id) = self.peer(addr, token) else {
-            if let Some(i) = self.pending.iter().position(|v| {
-                v.token == token
-                    && v.addr == addr
-                    && now.saturating_duration_since(v.issued) < CHALLENGE
-            }) {
+            if let Some(i) = self.pending.lookup(addr, token)
+                && self.pending.offered(addr, now).is_some()
+            {
                 return self.join(i, bytes, now, check);
             }
             return self.redirect(addr, token, bytes, now);
@@ -1018,22 +1044,33 @@ impl Dedicated {
         }
     }
 
-    fn admissions(&mut self, now: Instant) {
-        for i in (0..self.pending.len()).rev() {
-            if self.pending[i].login.is_some() {
+    fn admissions(&mut self, now: Instant, until: Instant) {
+        for _ in 0..self.pending.len() {
+            if Instant::now() >= until {
+                break;
+            }
+            if let Some((i, _)) = self.pending.next() {
                 self.complete_login(i, now, &mut |_, _, _, _| Ok(()));
             }
         }
     }
 
-    /// Bound work per tick even if multiple connections are busy.
     pub fn poll(&mut self) -> io::Result<()> {
-        self.admissions(Instant::now());
-        for _ in 0..self.peers.len().max(VISIBLE_PEERS) * 8 {
+        self.drain_until(Instant::now() + Duration::from_millis(2))
+    }
+    fn drain_until(&mut self, until: Instant) -> io::Result<()> {
+        let now = Instant::now();
+        self.admissions(now, now + until.saturating_duration_since(now) / 2);
+        for _ in 0..self.peers.len().max(32) * 8 {
+            if Instant::now() >= until {
+                self.traffic.deadline_yields += 1;
+                return Ok(());
+            }
             if !self.receive()? {
-                break;
+                return Ok(());
             }
         }
+        self.traffic.drain_yields += 1;
         Ok(())
     }
 
@@ -1232,8 +1269,15 @@ impl Dedicated {
     fn released_tick(&mut self, now: Instant, release: Instant) -> Duration {
         let start = Instant::now();
         self.tick(now);
-        now.saturating_duration_since(release)
-            .saturating_add(start.elapsed())
+        let duration = now
+            .saturating_duration_since(release)
+            .saturating_add(start.elapsed());
+        self.deadlines.finish(
+            &mut self.traffic,
+            self.info.physics.rate.interval(),
+            duration,
+        );
+        duration
     }
 
     pub fn tick(&mut self, now: Instant) -> TickStats {
@@ -1452,7 +1496,7 @@ impl Dedicated {
             }
             let step = self.server.host.physics().rate.interval();
             if self.server.online() == 0 {
-                self.admissions(now);
+                self.admissions(now, Instant::now() + Duration::from_millis(1));
             }
             if self.server.online() == 0 {
                 // A disconnect can leave a final record in flight. Resolve
@@ -1466,8 +1510,7 @@ impl Dedicated {
                     .chain(console.as_ref().map(|_| now + Duration::from_millis(100)))
                     .chain(
                         self.pending
-                            .iter()
-                            .any(|v| v.login.is_some())
+                            .waiting()
                             .then_some(now + Duration::from_millis(2)),
                     )
                     .min();
@@ -1483,16 +1526,19 @@ impl Dedicated {
                 continue;
             }
             if now < next {
-                std::thread::sleep(end.map_or(next, |e| next.min(e)) - now);
+                let deadline = end.map_or(next, |e| next.min(e));
+                self.drain_until(deadline)?;
+                let rest = deadline.saturating_duration_since(Instant::now());
+                if !rest.is_zero() {
+                    std::thread::sleep(rest.min(Duration::from_millis(1)));
+                }
                 continue;
             }
-            self.poll()?;
-            self.tick(now);
+            // Even while behind, service a short ingress slice. Keep the
+            // original release so no simulation step or wall slot disappears.
+            self.drain_until(Instant::now() + step / 64)?;
+            self.released_tick(Instant::now(), next);
             next += step;
-            if now.saturating_duration_since(next) > step * 4 {
-                self.traffic.late_resets += 1;
-                next = now + step;
-            }
         }
     }
 }
