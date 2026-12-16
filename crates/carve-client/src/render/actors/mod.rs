@@ -69,6 +69,8 @@ pub struct Actors {
     translucent: RenderPipeline,
     solid_end: u32,
     pub ghost_count: usize,
+    #[cfg(all(test, feature = "audio"))]
+    pub(crate) ghost_calls: std::cell::Cell<usize>,
     mesh: Buffer,
     buffer: Buffer,
     parts: Vec<Part>,
@@ -153,6 +155,8 @@ impl Actors {
             translucent: pipeline(true),
             solid_end: 0,
             ghost_count: 0,
+            #[cfg(all(test, feature = "audio"))]
+            ghost_calls: Default::default(),
             mesh,
             buffer: stream(d, 128),
             parts: Vec::with_capacity(128),
@@ -264,7 +268,7 @@ impl Actors {
             if bytes.len() as u64 > self.buffer.size() {
                 self.buffer = stream(&gpu.device, self.parts.len().next_power_of_two());
             }
-            gpu.queue.write_buffer(&self.buffer, 0, bytes);
+            gpu.write_buffer(&self.buffer, 0, bytes);
         }
     }
     pub fn visible(&self) -> bool {
@@ -291,6 +295,8 @@ impl Actors {
         if self.ghost_draws() != 0 {
             pass.set_pipeline(&self.translucent);
             pass.draw_indexed(mesh, 0, self.solid_end..self.parts.len() as u32);
+            #[cfg(all(test, feature = "audio"))]
+            self.ghost_calls.set(self.ghost_calls.get() + 1);
         }
     }
 }

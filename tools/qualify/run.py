@@ -25,6 +25,8 @@ RUNNERS = {
     "wire": (exact.wire, ["sqlite"], "LOCAL"),
     "seek": (seek.measure, ["sqlite"], "LOCAL FUNCTIONAL"),
     "cold": (visual.cold, ["client"], "RTX 2060 SUPER"),
+    "visual": (visual.exact, ["client"], "RTX 2060 SUPER"),
+    "render": (visual.render, ["client"], "RTX 2060 SUPER"),
     "load": (loopback.measure, ["lab", "postgres"], "LOCAL FUNCTIONAL"),
     "oracle": (exact.oracle, ["lab"], "LOCAL"),
     "controls": (exact.controls, ["client", "sqlite", "lab"], "LOCAL"),

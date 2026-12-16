@@ -152,7 +152,14 @@ impl Audio {
     pub fn start(scene: Soundscape, rate: TickRate, levels: Volume) -> Option<Self> {
         Self::with_sink(scene, rate, levels, false)
     }
-    fn with_sink(
+    #[cfg(test)]
+    pub(crate) fn counters(&self) -> [u32; 2] {
+        [
+            self.control.samples.load(Ordering::Acquire),
+            self.control.sounding.load(Ordering::Acquire),
+        ]
+    }
+    pub(crate) fn with_sink(
         scene: Soundscape,
         rate: TickRate,
         levels: Volume,

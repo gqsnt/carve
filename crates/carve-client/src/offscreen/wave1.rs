@@ -40,15 +40,21 @@ fn stage(o: Options, gpu: &Gpu, target: &Target) -> Result<Play> {
     }
     Ok(play)
 }
+#[cfg(feature = "audio")]
+mod qualification;
+
 fn grid(play: &mut Play) -> Result<(f32, u32)> {
+    grid_size(play, 32)
+}
+fn grid_size(play: &mut Play, runners: usize) -> Result<(f32, u32)> {
     let l = play.game.fixture_local()?;
     l.server.enable_event("race")?;
     let me = l.id();
     assert_eq!(me, 0);
-    for i in 1..32 {
+    for i in 1..runners {
         l.server.join(&format!("Runner {i:02}"), false)?;
     }
-    for i in 0..32 {
+    for i in 0..runners {
         l.server.command(i, "!race")?;
     }
     l.server.command(me, "!race start")?;
@@ -64,7 +70,7 @@ fn grid(play: &mut Play) -> Result<(f32, u32)> {
     ensure!(
         l.server
             .standings(me)
-            .is_some_and(|g| g.rows.len() == 32 && g.phase == carve_net::group::Stage::Running),
+            .is_some_and(|g| g.rows.len() == runners && g.phase == carve_net::group::Stage::Running),
         "grid synchronization"
     );
     let yaw = l.view()?.player.yaw;
@@ -73,6 +79,7 @@ fn grid(play: &mut Play) -> Result<(f32, u32)> {
 }
 fn movement(play: &mut Play, yaw: f32, tick: u32) -> Result<()> {
     let l = play.game.fixture_local()?;
+    let runners = l.server.standings(l.id()).context("no grid")?.rows.len();
     let cmd: [_; 32] = std::array::from_fn(|i| {
         let p = l.server.session(i)?;
         let column = ((i * 13) % 31) as f32 - 15.;
@@ -101,8 +108,18 @@ fn movement(play: &mut Play, yaw: f32, tick: u32) -> Result<()> {
         })
     });
     let stats = l.server.tick(&cmd);
-    assert_eq!((stats.players, stats.errors, stats.overflows), (32, 0, 0));
+    assert_eq!(
+        (stats.players, stats.errors, stats.overflows),
+        (runners as u32, 0, 0)
+    );
     let view = l.view()?;
+    #[cfg(feature = "audio")]
+    {
+        let result = l.server.session(l.id()).context("lost local player")?.last;
+        if let Some(output) = &mut play.game.sound {
+            output.step(view.tick, play.game.view, view, result, None);
+        }
+    }
     let pos = view.player.eye();
     play.eye = Some([pos.x, pos.y, pos.z + 20., 15., yaw]);
     play.game.view = view;

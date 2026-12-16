@@ -61,6 +61,10 @@ pub(super) struct Control {
     pub reset: AtomicU32,
     pub scene: AtomicU32,
     pub opens: AtomicU32,
+    #[cfg(test)]
+    pub samples: AtomicU32,
+    #[cfg(test)]
+    pub sounding: AtomicU32,
     channels: [AtomicU32; 7],
 }
 impl Control {
@@ -72,6 +76,10 @@ impl Control {
             reset: AtomicU32::new(0),
             scene: AtomicU32::new(0),
             opens: AtomicU32::new(0),
+            #[cfg(test)]
+            samples: AtomicU32::new(0),
+            #[cfg(test)]
+            sounding: AtomicU32::new(0),
             channels: Channel::ALL.map(|c| AtomicU32::new(c.percent(levels).into())),
         }
     }
@@ -278,6 +286,15 @@ impl Mixer {
                 } else {
                     0.
                 };
+            }
+        }
+        #[cfg(test)]
+        {
+            self.control
+                .samples
+                .fetch_add(buffer.len() as u32, Ordering::Relaxed);
+            if buffer.iter().any(|v| v.abs() > 0.000001) {
+                self.control.sounding.fetch_add(1, Ordering::Relaxed);
             }
         }
     }

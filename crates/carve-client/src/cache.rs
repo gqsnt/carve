@@ -83,7 +83,10 @@ pub(crate) fn references(
         #[cfg(feature = "audio")]
         let music = crate::audio::music_paths(&arena.map);
         #[cfg(not(feature = "audio"))]
-        let music: Vec<String> = Vec::new();
+        let music: Vec<String> = {
+            let _ = arena;
+            Vec::new()
+        };
         assets.mount_references(
             game,
             scene

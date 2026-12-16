@@ -281,7 +281,7 @@ impl World {
                 m.previous = offset;
                 m.rotation = r;
                 let entry = Placement::transformed(m.base, r, offset);
-                gpu.queue.write_buffer(
+                gpu.write_buffer(
                     &self.transforms,
                     (i * size_of::<Placement>()) as u64,
                     bytes_of(&entry),
@@ -304,10 +304,9 @@ impl World {
                 });
                 self.geometry_bytes += self.indices.size() as usize;
             }
-            gpu.queue
-                .write_buffer(&self.indices, 0, cast_slice(&self.plan.indices));
+            gpu.write_buffer(&self.indices, 0, cast_slice(&self.plan.indices));
         }
-        gpu.queue.write_buffer(
+        gpu.write_buffer(
             &self.params,
             0,
             bytes_of(&Frame::new(camera, &self.sky, self.exposure)),

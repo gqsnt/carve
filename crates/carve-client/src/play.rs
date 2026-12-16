@@ -188,6 +188,12 @@ pub struct InitialScene {
     duration: Duration,
 }
 impl InitialScene {
+    #[cfg(all(test, feature = "audio"))]
+    pub(crate) fn with_soundscape(o: &Options) -> Result<(Self, crate::audio::Soundscape)> {
+        let scene = Self::decode(o, None, &|| true)?;
+        let sound = crate::audio::Soundscape::new(&scene.scene, &scene.arena.map, &scene.assets);
+        Ok((scene, sound))
+    }
     fn decode(
         o: &Options,
         destination: Option<carve_net::ServerInfo>,

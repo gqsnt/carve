@@ -212,8 +212,7 @@ impl Hud {
         }
         let (w, h) = (w.max(1) as f32, h.max(1) as f32);
         self.logical = [w / scale, h / scale];
-        gpu.queue
-            .write_buffer(&self.resolution, 0, cast_slice(&[2. / w, -2. / h, 0., 0.]));
+        gpu.write_buffer(&self.resolution, 0, cast_slice(&[2. / w, -2. / h, 0., 0.]));
         Ok(())
     }
 
@@ -227,8 +226,7 @@ impl Hud {
         self.boxes = Default::default();
         canvas.layout(game, ui, &self.labels, &mut self.boxes);
         if !self.data.is_empty() {
-            gpu.queue
-                .write_buffer(&self.buffer, 0, cast_slice(&self.data));
+            gpu.write_buffer(&self.buffer, 0, cast_slice(&self.data));
         }
     }
     pub fn visible(&self) -> bool {

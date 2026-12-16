@@ -12,7 +12,30 @@ pub struct Gpu {
     faults: Arc<AtomicU32>,
 }
 
+// The renderer owns the bytes and dispatch. wgpu owns allocation of
+// the staging region inside Queue::write_buffer. Measure that exact call
+// as a nested scope, keeping all allocations in the outer total too.
+#[cfg(all(test, feature = "audio"))]
+thread_local! {
+    static UPLOAD: std::cell::Cell<(u64,u64,u64)> = const { std::cell::Cell::new((0,0,0)) };
+}
 impl Gpu {
+    #[cfg(all(test, feature = "audio"))]
+    pub(crate) fn upload_counts(&self) -> (u64, u64, u64) {
+        UPLOAD.replace((0, 0, 0))
+    }
+    pub(super) fn write_buffer(&self, buffer: &Buffer, offset: u64, bytes: &[u8]) {
+        let write = || self.queue.write_buffer(buffer, offset, bytes);
+        #[cfg(all(test, feature = "audio"))]
+        {
+            let driver = allocation_counter::measure(write);
+            let (n, b, alloc) = UPLOAD.get();
+            UPLOAD.set((n + 1, b + bytes.len() as u64, alloc + driver.count_total));
+        }
+        #[cfg(not(all(test, feature = "audio")))]
+        write();
+    }
+
     pub fn new(
         instance: &Instance,
         surface: Option<&Surface<'_>>,
