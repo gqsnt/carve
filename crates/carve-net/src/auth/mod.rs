@@ -15,8 +15,10 @@ use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 
 mod credential;
+mod invite;
 mod resume;
 pub use credential::{Claim, Issuer, IssuerKey, Policy, Ticket};
+pub use invite::Invite;
 pub use resume::{Reentry, Resume, ServerKey, session_base};
 type Mac256 = Hmac<Sha256>;
 pub const OVERHEAD: usize = 24;

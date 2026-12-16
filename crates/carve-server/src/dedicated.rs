@@ -858,7 +858,37 @@ impl Dedicated {
                     if update.key == Key::Navigate {
                         use carve_net::world::Navigate;
                         let action = Navigate::decode(update.value.as_deref()?)?;
+                        let action = if let Navigate::Invite(token) = action {
+                            let verified = self
+                                .signer
+                                .as_ref()
+                                .and_then(|key| token.verify(key.public(), auth::now()).ok());
+                            let Some(target) = verified else {
+                                self.server
+                                    .session_mut(id)?
+                                    .runner
+                                    .notice(format_args!("Invalid or expired invitation"));
+                                return Some(());
+                            };
+                            target
+                        } else {
+                            action
+                        };
                         match action {
+                            Navigate::Record(n) | Navigate::Report(n) => {
+                                use carve_db::archive::MediaId;
+                                let media = if matches!(action, Navigate::Record(_)) {
+                                    MediaId::Record(carve_db::RecordId(n))
+                                } else {
+                                    MediaId::Report(n)
+                                };
+                                if let Err(e) = self.server.archive(id, media) {
+                                    self.server
+                                        .session_mut(id)?
+                                        .runner
+                                        .notice(format_args!("{e}"))
+                                }
+                            }
                             Navigate::Watch(target) if self.server.lookup(target).is_some() => {
                                 if let Err(e) = self.server.watch(id, target) {
                                     self.server

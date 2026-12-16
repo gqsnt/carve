@@ -382,6 +382,7 @@ pub fn verify_pair(map: &Map, cooked: &Map, bytes: &[u8]) -> Result<Verification
 mod portable;
 pub use portable::{Portable, export_proof, verify_proof};
 mod incident;
+pub(super) use incident::replay_incident;
 pub use incident::{Incident, inspect_incident};
 mod timeline;
 pub(super) use timeline::{Cursor, Table};

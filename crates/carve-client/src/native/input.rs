@@ -129,7 +129,8 @@ impl Session {
                 },
             },
             Intent::Link(link) => {
-                self.lobby.options.select_remote(link.address);
+                self.lobby.options.path = None;
+                self.lobby.options.connect = link.address.literal();
                 self.lobby.options.commands.clear();
                 self.lobby.options.link = Some(link);
                 self.load(link.address.to_string())?;

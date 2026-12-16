@@ -82,28 +82,56 @@ pub enum Navigate {
     Join(SessionId),
     Watch(SessionId),
     World(u32),
+    Record(i64),
+    Report(i64),
+    Invite(auth::Invite),
 }
 impl Navigate {
     pub fn encode(self) -> Arc<[u8]> {
+        let mut b = Vec::with_capacity(82);
         let (op, id) = match self {
             Self::Join(s) => (0, s.0),
             Self::Watch(s) => (1, s.0),
             Self::World(w) => (2, w),
+            Self::Record(n) | Self::Report(n) => {
+                b.push(if matches!(self, Self::Record(_)) {
+                    3
+                } else {
+                    4
+                });
+                b.extend_from_slice(&n.to_le_bytes());
+                return b.into();
+            }
+            Self::Invite(i) => {
+                b.push(5);
+                b.extend_from_slice(i.bytes());
+                return b.into();
+            }
         };
-        let mut b = [op; 5];
-        b[1..].copy_from_slice(&id.to_le_bytes());
+        b.push(op);
+        b.extend_from_slice(&id.to_le_bytes());
         b.into()
     }
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let (&op, raw) = bytes.split_first()?;
-        let id = u32::from_le_bytes(raw.try_into().ok()?);
-        if id == 0 {
-            return None;
-        }
         match op {
-            0 => Some(Self::Join(SessionId(id))),
-            1 => Some(Self::Watch(SessionId(id))),
-            2 => Some(Self::World(id)),
+            0..=2 => {
+                let id = u32::from_le_bytes(raw.try_into().ok()?);
+                (id != 0).then_some(match op {
+                    0 => Self::Join(SessionId(id)),
+                    1 => Self::Watch(SessionId(id)),
+                    _ => Self::World(id),
+                })
+            }
+            3 | 4 => {
+                let id = i64::from_le_bytes(raw.try_into().ok()?);
+                (id > 0).then_some(if op == 3 {
+                    Self::Record(id)
+                } else {
+                    Self::Report(id)
+                })
+            }
+            5 => Some(Self::Invite(auth::Invite::decode(raw)?)),
             _ => None,
         }
     }

@@ -105,6 +105,31 @@ fn replaced() -> Result<Arc<Arena>> {
         extra_hulls: 0,
     }))
 }
+fn playback(server: &mut Server, slot: usize, ticks: u32, cin: bool) -> Result<()> {
+    let empty = vec![None; server.capacity()];
+    for _ in 0..500 {
+        assert_eq!(server.tick(&empty).errors, 0);
+        if let Some(view) = server.session(slot).context("spectator")?.runner.playback() {
+            assert_eq!(view.last, ticks);
+            assert_eq!(view.cin, cin);
+            server.command(slot, "!seek pause")?;
+            server.command(slot, "!seek step")?;
+            assert_eq!(
+                server
+                    .session(slot)
+                    .context("spectator")?
+                    .runner
+                    .playback()
+                    .context("playback")?
+                    .tick,
+                1
+            );
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    anyhow::bail!("archive not delivered")
+}
 fn replay_incident(source: Fixture) -> Result<()> {
     {
         let mut course = source.store(42)?;
@@ -113,7 +138,13 @@ fn replay_incident(source: Fixture) -> Result<()> {
     let arena = common::arena()?;
     let mut server = Server::new(arena.clone(), Physics::BHOP, source.store(42)?)?;
     let runner = server.join_as(AccountId::guest(93), "guest", "subject", false)?;
-    let writer = server.join("reporter", false)?;
+    let principal = carve_db::Principal::new("root", "test", "55")?;
+    let owner = carve_db::authority::manage(
+        source.source(),
+        carve_db::authority::Operation::Account(principal, carve_db::authority::Provision::Reserve),
+    )?
+    .context("reporter")?;
+    let writer = server.join_as(owner, "test", "reporter", false)?;
     for tick in 1..=3333 {
         if tick == 644 {
             server.command(runner, "!r")?;
@@ -154,6 +185,33 @@ fn replay_incident(source: Fixture) -> Result<()> {
         },
     };
     server.host.storage().moderate(decision)?;
+    assert!(server.command(writer, "!spec report 1").is_err());
+    let owner = server.session(writer).context("reporter")?.runner.id.0;
+    server.set_owners(&[owner])?;
+    server.command(writer, "!spec report 1")?;
+    server.set_owners(&[])?;
+    let empty = vec![None; server.capacity()];
+    server.tick(&empty);
+    assert!(
+        !server
+            .session(writer)
+            .context("reporter")?
+            .runner
+            .watching()
+    );
+    server.set_owners(&[owner])?;
+    server.command(writer, "!spec report 1")?;
+    playback(&mut server, writer, 3000, false)?;
+    server.set_owners(&[])?;
+    server.tick(&empty);
+    assert!(
+        !server
+            .session(writer)
+            .context("reporter")?
+            .runner
+            .watching()
+    );
+    println!("report playback ready, permission checked at request, handoff and playback");
     assert_eq!(
         server
             .host
@@ -286,6 +344,8 @@ fn proof_from(
         .storage()
         .best(board, Some(player))?
         .context("ranked run")?;
+    server.command(slot, &format!("!spec record {}", result.id.0))?;
+    playback(&mut server, slot, result.run.ticks, true)?;
     drop(server);
     let mut archive = source.archive()?;
     let record = archive.ranked(result.id)?;

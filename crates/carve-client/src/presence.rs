@@ -46,18 +46,18 @@ fn invites(
     if let Some(id) = session.filter(|id| hub && id.0 != 0) {
         (
             Some(Link {
-                address,
+                address: crate::link::Endpoint::Ip(address),
                 route: Route::Join(id),
             }),
             Some(Link {
-                address,
+                address: crate::link::Endpoint::Ip(address),
                 route: Route::Watch(id),
             }),
         )
     } else {
         (
             Some(Link {
-                address,
+                address: crate::link::Endpoint::Ip(address),
                 route: Route::Connect,
             }),
             None,

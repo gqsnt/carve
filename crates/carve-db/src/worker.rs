@@ -17,6 +17,7 @@ const DEPTH: usize = 1024;
 pub type Reply = Result<Outcome, Arc<str>>;
 
 pub(super) enum Work {
+    Media(archive::Request),
     Resolve(Principal, SyncSender<Result<Admission>>),
     Mount(Revision),
     Account(AccountId, String, String),
@@ -258,6 +259,7 @@ pub fn serve(db: Box<dyn Storage>, name: &str, directory: u32) -> Result<Box<dyn
 // The backend owns the connection. Networked implementations are created
 // and dropped inside this thread, including all of their runtime resources.
 pub(crate) trait Backend: Send + 'static {
+    fn media(&mut self, id: archive::MediaId) -> Result<archive::Media>;
     fn mount(&mut self, revision: Revision) -> Result<()>;
     fn moderate(&mut self, d: Decision) -> Result<()>;
     fn project(&mut self, map: MapId) -> Result<Projection>;
@@ -277,6 +279,9 @@ pub(crate) trait Backend: Send + 'static {
     }
 }
 impl Backend for Box<dyn Storage> {
+    fn media(&mut self, id: archive::MediaId) -> Result<archive::Media> {
+        self.as_ref().read_media(id)
+    }
     fn interval(&self) -> Option<std::time::Duration> {
         self.shared_policy()
             .then_some(std::time::Duration::from_millis(100))
@@ -415,6 +420,10 @@ pub(crate) fn launch<D: Backend>(
                 }
                 let result = (|| -> Result<()> {
                     match job {
+                        Work::Media(r) => {
+                            (r.done)(db.media(r.id));
+                            return Ok(());
+                        }
                         Work::Resolve(p, reply) => {
                             let answer = db.resolve(&p).map(|(id, access)| {
                                 if view.access != access {

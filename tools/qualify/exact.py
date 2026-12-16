@@ -180,12 +180,17 @@ def storage(r):
     admission = r.compile("server", "test", "dedicated", "postgres")
     archive = r.compile("server", "test", "archive", "postgres")
     auth = r.compile("net", "lib")
+    client = r.compile("client", "lib")
     r.compile("lab", features="postgres")
     r.begin()
     version = r.execute(["psql", "-XAtc", "SHOW server_version_num"]).strip()
     need(180000 <= int(version) < 190000, "PostgreSQL 18 required")
     r.metrics["postgres_version"] = version
     test(r, auth, "exact_key_selection_rotation_and_issuer_scoped_revocation")
+    test(r, auth, "invite_scope_tamper_expiry_and_wire")
+    test(r, client, "link::tests", 2)
+    test(r, client, "only_a_known_favorite_can_skip_link_consent_in_lobby")
+    r.metrics.update(uri_fuzz=8192, token_mutations=324)
     migrations = []
     incidents = []
     proofs = []
@@ -199,6 +204,7 @@ def storage(r):
         report = test(r, admission, backend + "_first_connection", ignored=ignored)
         need("denied on connection #1" in report, "prejoin check")
         report = test(r, archive, backend + "_incident_retention", ignored=ignored)
+        need("report playback ready" in report, "report playback")
         incidents.extend(re.findall(r"EVD1 unranked after GC visible=3000 resets=3 checkpoints=14 state=(\w+)", report))
         report = test(r, archive, backend + "_portable", ignored=ignored)
         proofs.extend(re.findall(r"VFY3 byte-identical across databases local_ids=absent tampered=8/8 ns=(\d+)", report))

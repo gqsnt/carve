@@ -66,7 +66,7 @@ mod platform {
             }))
         }
         pub fn receive(&self) -> Option<Option<Link>> {
-            let mut bytes = [0; 161];
+            let mut bytes = [0; Link::MAX_LEN + 1];
             let n = self.socket.recv(&mut bytes).ok()?;
             let s = std::str::from_utf8(&bytes[..n]).ok()?;
             if s == "activate" {

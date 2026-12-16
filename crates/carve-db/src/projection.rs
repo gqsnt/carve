@@ -77,6 +77,12 @@ impl BatchWriter for Live {
     }
 }
 impl Storage for Live {
+    fn request_media(&self, job: archive::Request) -> Result<()> {
+        self.worker
+            .as_ref()
+            .context("no archive worker")?
+            .send(worker::Work::Media(job))
+    }
     fn mount(&mut self, revision: Revision) -> Result<()> {
         if let Some(w) = &self.worker {
             w.send(worker::Work::Mount(revision))?;

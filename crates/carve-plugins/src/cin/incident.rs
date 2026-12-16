@@ -13,6 +13,14 @@ pub struct Incident {
 /// discontinuity (restart, practice teleport etc.). Every other checkpoint
 /// must match the preceding simulation bit for bit. No ranking is inferred.
 pub fn inspect_incident(map: &Map, bytes: &[u8], expected: Pin) -> Result<Incident> {
+    replay_incident(map, bytes, expected, |_, _, _, _| Ok(()))
+}
+pub(crate) fn replay_incident(
+    map: &Map,
+    bytes: &[u8],
+    expected: Pin,
+    mut frame: impl FnMut(carve_sim::TickRate, &Player, &MapState, bool) -> Result<()>,
+) -> Result<Incident> {
     let raw = carve_db::blob::unpack_inputs(bytes)?;
     let mut r = Reader(&raw);
     ensure!(r.bytes(4)? == b"EVD1", "expected incident");
@@ -106,13 +114,24 @@ pub fn inspect_incident(map: &Map, bytes: &[u8], expected: Pin) -> Result<Incide
             since = 0;
         }
         let cmd = decode(&mut r, &mut last)?;
-        map.step_course(
+        if tick == prefix {
+            frame(physics.rate, &p, &io, false)?;
+        }
+        let outcome = map.step_course(
             &physics,
             Some(&layouts[changes[active].1]),
             &mut p,
             &mut io,
             cmd,
         );
+        if tick >= prefix {
+            frame(
+                physics.rate,
+                &p,
+                &io,
+                reset || outcome.teleported || outcome.reset_view || outcome.died,
+            )?;
+        }
         since += 1;
     }
     ensure!(r.0.is_empty(), "unexpected trailing incident data");

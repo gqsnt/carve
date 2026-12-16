@@ -298,7 +298,7 @@ impl Session {
         if self.lobby.in_game {
             self.lobby.open(Page::Home);
         }
-        let options = self.lobby.options.clone();
+        let mut options = self.lobby.options.clone();
         self.lobby.options.link = None;
         self.lobby.options.commands.clear();
         self.lobby.loading = Some(label.clone());
@@ -320,6 +320,12 @@ impl Session {
             .stack_size(4 * 1024 * 1024)
             .spawn(move || {
                 let running = || !aborted.load(Ordering::Relaxed);
+                if let Some(mut link) = options.link {
+                    let address = link.address.resolve()?;
+                    options.select_remote(address);
+                    link.address = carve_client::link::Endpoint::Ip(address);
+                    options.link = Some(link);
+                }
                 let mut play = if let Some(lease) = lease {
                     // A planned restart may leave the port unavailable briefly.
                     // Retry discovery only, and pin the original Hub on Join.
@@ -373,9 +379,10 @@ impl Session {
                 return self.display.gpu.check();
             }
         };
-        if let Some(addr) = self.lobby.options.connect
+        if let Some(addr) = play.address()
             && let Some(server) = play.game.server_info()
         {
+            self.lobby.options.select_remote(addr);
             self.lobby.joined(addr, &server.name);
         }
         let d = &self.display;

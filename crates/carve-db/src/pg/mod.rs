@@ -183,6 +183,9 @@ fn write_zones(tx: &mut Transaction<'_>, map: MapId, zones: &[Zone]) -> Result<(
 }
 mod admin_sql;
 impl Backend for Store {
+    fn media(&mut self, id: archive::MediaId) -> Result<archive::Media> {
+        archive::Reader::Postgres(&mut self.sql, &self.blobs).media(id)
+    }
     fn mount(&mut self, revision: Revision) -> Result<()> {
         let c = revision.content();
         self.blobs.revision = Some(revision);

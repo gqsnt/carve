@@ -9,6 +9,39 @@ fn main() -> Result<()> {
     if command == "replay-load" {
         return carve_lab::load::replay(args);
     }
+    if command == "invite" {
+        use carve_net::{
+            SessionId,
+            auth::{ServerKey, now},
+            world::Navigate,
+        };
+        let path = args
+            .next()
+            .context("invite <existing-hub.key> join|watch|record|report <id> <ttl-seconds>")?;
+        let mut arg = || {
+            args.next()
+                .and_then(|v| v.into_string().ok())
+                .context("missing invite argument")
+        };
+        let kind = arg()?;
+        let id = arg()?.parse::<i64>()?;
+        let ttl = arg()?.parse()?;
+        ensure!(args.next().is_none(), "unexpected argument");
+        let action = match kind.as_str() {
+            "join" => Navigate::Join(SessionId(id.try_into()?)),
+            "watch" => Navigate::Watch(SessionId(id.try_into()?)),
+            "record" => Navigate::Record(id),
+            "report" => Navigate::Report(id),
+            _ => bail!("invalid invite scope"),
+        };
+        println!(
+            "{}",
+            ServerKey::load(Path::new(&path))?
+                .invite(action, now(), ttl)?
+                .hex()
+        );
+        return Ok(());
+    }
     if command == "mint-token" {
         use carve_net::auth::{Issuer, now};
         let key=args.next().context("mint-token <issuer.seed> <client.ticket> <id> <provider> <display_name> <audience> [lifetime_seconds] [kid] [iss] [steam_id64]")?;

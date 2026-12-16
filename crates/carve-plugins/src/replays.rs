@@ -54,16 +54,45 @@ impl Replays {
         record: Record,
         world: bool,
     ) -> Result<GhostBot> {
-        let mut replay = self
+        let replay = self
             .0
             .acquire(record.id, s.map, || s.db().replay(record.id))?;
+        let started = if r.timer.main.phase == Phase::Running {
+            r.clock.saturating_sub(
+                r.timer.main.elapsed / (s.physics().rate.interval().as_nanos() as u64),
+            )
+        } else {
+            r.clock
+        };
+        let splits = s.db().splits(record.id)?;
+        GhostBot::prepare(
+            record,
+            replay,
+            splits,
+            world,
+            s.physics().rate,
+            r.timer.stages,
+            started,
+        )
+    }
+}
+
+impl GhostBot {
+    fn prepare(
+        record: Record,
+        mut replay: Ghost,
+        splits: Vec<Split>,
+        world: bool,
+        rate: carve_sim::TickRate,
+        stages: u16,
+        started: u64,
+    ) -> Result<Self> {
         ensure!(
             record.run.rate == replay.rate()
-                && replay.rate() == s.physics().rate
+                && replay.rate() == rate
                 && record.run.ticks.checked_add(1) == Some(replay.frames()),
             "ghost metadata mismatch"
         );
-        let splits = s.db().splits(record.id)?;
         let mut stage = record.run.board.stage.max(1);
         let mut timeline = Vec::with_capacity(splits.len());
         let mut last = (0, 0);
@@ -76,7 +105,7 @@ impl Replays {
             );
             if split.kind == ZoneKind::Stage {
                 ensure!(
-                    record.run.board.stage == 0 && stage < r.timer.stages,
+                    record.run.board.stage == 0 && stage < stages,
                     "invalid replay stage"
                 );
                 stage += 1;
@@ -85,13 +114,6 @@ impl Replays {
             timeline.push((stage, split));
         }
         let pose = replay.frame(0).context("empty ghost")?;
-        let started = if r.timer.main.phase == Phase::Running {
-            r.clock.saturating_sub(
-                r.timer.main.elapsed / (s.physics().rate.interval().as_nanos() as u64),
-            )
-        } else {
-            r.clock
-        };
         Ok(GhostBot {
             record,
             replay,
@@ -107,6 +129,100 @@ impl Replays {
             cut: 0,
             started,
         })
+    }
+
+    /// Called only on an archive worker. A review is an isolated spectator
+    /// timeline. It never creates a leaderboard entry or copies chat data.
+    pub fn from_archive(
+        map: &Map,
+        rate: carve_sim::TickRate,
+        board: Board,
+        media: carve_db::archive::Media,
+    ) -> Result<Self> {
+        use carve_db::archive::Media;
+        let (record, splits, data, inputs) = match media {
+            Media::Record {
+                record,
+                splits,
+                ghost,
+                inputs,
+            } => {
+                ensure!(
+                    record.run.board.content == map.collision.content,
+                    "mount the recorded map revision first"
+                );
+                (record, splits, ghost, inputs)
+            }
+            Media::Report(pin, data) => {
+                let mut tape = ghost::Recorder::with_budget(rate, 512 * 1024);
+                let result = cin::replay_incident(map, &data, pin, |saved, p, io, reset| {
+                    ensure!(saved == rate, "review needs original tick rate");
+                    ensure!(
+                        tape.capture(Frame::from_player(p, reset), p.eye_height, map, io),
+                        "review too large"
+                    );
+                    Ok(())
+                })?;
+                let ticks = result.visible;
+                let data = tape.seal().context("invalid review")?.to_vec();
+                let run = Run {
+                    board: Board {
+                        rules: pin.rules,
+                        sim_version: pin.version,
+                        stage: 0,
+                        ..board
+                    },
+                    player: PlayerId(0),
+                    rate,
+                    ticks,
+                    elapsed_ns: u64::from(ticks) * rate.interval().as_nanos() as u64,
+                    jumps: 0,
+                    strafes: 0,
+                    sync: 0,
+                    finish_speed: None,
+                };
+                (
+                    Record {
+                        id: carve_db::RecordId(0),
+                        name: "Incident review".into(),
+                        run,
+                    },
+                    vec![],
+                    data,
+                    None,
+                )
+            }
+        };
+        let replay = Ghost::validate(data, Some(map))?;
+        let inputs = inputs
+            .map(|v| cin::Table::build(map, v, record.run))
+            .transpose()?
+            .map(cin::Cursor::new);
+        let mut bot = Self::prepare(record, replay, splits, false, rate, u16::MAX, 0)?;
+        bot.preview = Some(Box::default());
+        bot.playback = Some(Box::new(Playback {
+            rate: 4,
+            paused: false,
+            trainer: 0,
+            inputs,
+            wait_until: 0,
+        }));
+        bot.sample(map, 0, false)?;
+        bot.sync_view(map)?;
+        Ok(bot)
+    }
+}
+
+impl Runner {
+    pub fn watch_archive(&mut self, bot: GhostBot) {
+        self.watch_live();
+        self.live = false;
+        self.watching = Some(1);
+        self.notice(format_args!(
+            "Watching {}  •  !spec to leave",
+            bot.record.name
+        ));
+        self.ghosts[1] = Some(bot);
     }
 }
 

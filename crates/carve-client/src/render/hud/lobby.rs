@@ -100,12 +100,24 @@ impl Canvas<'_> {
         self.rect([0., 0., w, h], 0., [4, 11, 21, 155]);
         let l = (w - 20.).min(506.);
         let x = (w - l) * 0.5;
-        let y = (h - 214.) * 0.5;
-        self.rect([x, y, l, 214.], 16., PAPER);
+        let addr = link.address.to_string();
+        let cols = ((l - 48.) / self.width(Mono, "W").max(1.)).max(1.) as usize;
+        let extra = addr.len().div_ceil(cols).saturating_sub(1) as f32 * 21.;
+        let y = (h - 214. - extra) * 0.5;
+        self.rect([x, y, l, 214. + extra], 16., PAPER);
         self.text(Small, "CARVE    /    INVITATION", x + 24., y + 26., MINT);
         self.text(Label, link.label(), x + 24., y + 58., WHITE);
-        let addr = link.address.to_string();
-        self.text(Mono, &addr, x + 24., y + 91., WHITE);
+        // Endpoints are ASCII. Never truncate the suffix in the trust prompt.
+        for (i, line) in addr.as_bytes().chunks(cols).enumerate() {
+            self.text(
+                Mono,
+                std::str::from_utf8(line).unwrap_or_default(),
+                x + 24.,
+                y + 91. + i as f32 * 21.,
+                WHITE,
+            );
+        }
+        let y = y + extra;
         let msg = if m.in_game {
             "Connecting will leave your current session."
         } else {

@@ -58,61 +58,11 @@ impl Archive {
         Ok(Self::Postgres(Box::new(sql), FileBlobStore::new(root)))
     }
     pub fn incident(&mut self, source: IncidentId) -> Result<Incident> {
-        let (table, key, id) = match source {
-            IncidentId::Report(n) => ("reports", "report", n),
-            IncidentId::Flag(n) => ("anticheat_flags", "flag", n),
-        };
-        let query=format!("SELECT i.map_sha256,i.supplement_sha256,i.rules_sha256,i.sim_version,s.revision_sha256,e.cin_sha256
-            FROM incident_pins i JOIN {table} e ON e.id=i.{key} JOIN sim_revisions s USING(map_sha256,supplement_sha256)
-            WHERE e.id=$1");
-        let (store, (map_sha256, supplement_sha256, rules, version, rev, cin)) = match self {
-            Self::Sqlite(db) => {
-                let row = db
-                    .db
-                    .query_row(&query, [id], |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get::<_, String>(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                        ))
-                    })
-                    .optional()?
-                    .context("missing incident or unpinned archival evidence")?;
-                (db.blobs()?, row)
-            }
+        match self {
+            Self::Sqlite(db) => Reader::Sqlite(db).incident(source, true),
             #[cfg(feature = "postgres")]
-            Self::Postgres(sql, store) => {
-                let r = sql
-                    .query_opt(&query, &[&id])?
-                    .context("missing incident or unpinned archival evidence")?;
-                (
-                    &*store,
-                    (
-                        pg::hash(r.try_get(0)?)?,
-                        pg::hash(r.try_get(1)?)?,
-                        pg::hash(r.try_get(2)?)?,
-                        r.try_get::<_, String>(3)?,
-                        pg::hash(r.try_get(4)?)?,
-                        pg::hash(r.try_get(5)?)?,
-                    ),
-                )
-            }
-        };
-        Ok(Incident {
-            pin: Pin {
-                content: ContentIdentity {
-                    map_sha256,
-                    supplement_sha256,
-                },
-                rules,
-                version: SimVersion::parse(&version).context("invalid simulation profile")?,
-            },
-            data: read(store, Kind::Inputs, cin)?,
-            revision: read(store, Kind::Simulation, rev)?,
-        })
+            Self::Postgres(sql, store) => Reader::Postgres(sql, store).incident(source, true),
+        }
     }
 
     /// The issuer tuple is resolved at export, so durable input blobs do
@@ -220,5 +170,148 @@ impl Archive {
                 Ok(counts)
             }
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MediaId {
+    Record(RecordId),
+    Report(i64),
+}
+
+pub enum Media {
+    Record {
+        record: Record,
+        splits: Vec<Split>,
+        ghost: Vec<u8>,
+        inputs: Option<std::sync::Arc<[u8]>>,
+    },
+    Report(Pin, Vec<u8>),
+}
+
+/// The callback runs on the storage worker. It may validate or index a
+/// bounded recording, but must never wait for the real-time consumer.
+pub struct Request {
+    pub id: MediaId,
+    pub done: Box<dyn FnOnce(Result<Media>) + Send>,
+}
+pub(super) enum Reader<'a> {
+    Sqlite(&'a Sqlite),
+    #[cfg(feature = "postgres")]
+    Postgres(&'a mut postgres::Client, &'a FileBlobStore),
+}
+impl Reader<'_> {
+    pub(super) fn media(&mut self, id: MediaId) -> Result<Media> {
+        let id = match id {
+            MediaId::Report(n) => {
+                let event = self.incident(IncidentId::Report(n), false)?;
+                return Ok(Media::Report(event.pin, event.data));
+            }
+            MediaId::Record(id) => id,
+        };
+        let (record, splits, ghost, inputs) = match self {
+            Self::Sqlite(db) => {
+                let (record, cin, cgh, status) = db.archived(id)?;
+                ensure!(
+                    matches!(status.as_str(), "active" | "restored"),
+                    "record unavailable"
+                );
+                let ghost = match cgh {
+                    Some(hash) => read(db.blobs()?, Kind::Ghost, hash)?,
+                    None => db.replay(id)?,
+                };
+                let bytes = cin.and_then(|hash| read(db.blobs().ok()?, Kind::Inputs, hash).ok());
+                (record, db.splits(id)?, ghost, bytes)
+            }
+            #[cfg(feature = "postgres")]
+            Self::Postgres(sql, store) => {
+                let row = sql.query_one(
+                    "SELECT r.*,p.display_name FROM runs r JOIN players p ON p.id=r.player
+                    WHERE r.id=$1 AND r.status IN ('active','restored')",
+                    &[&id.0],
+                )?;
+                let record = pg::records::read(&row)?;
+                let ghost = read(store, Kind::Ghost, pg::hash(row.try_get("cgh_sha256")?)?)?;
+                let bytes = row
+                    .try_get::<_, Option<&[u8]>>("cin_sha256")?
+                    .and_then(|b| read(store, Kind::Inputs, pg::hash(b).ok()?).ok());
+                let mut splits = vec![];
+                for row in sql.query(
+                    "SELECT * FROM splits WHERE record=$1 ORDER BY ordinal LIMIT $2",
+                    &[&id.0, &(MAX_ZONES as i64 + 1)],
+                )? {
+                    splits.push(pg::projection::split(&row)?);
+                }
+                (record, splits, ghost, bytes)
+            }
+        };
+        validate_attempt(record.run, &splits, None)?;
+        Ok(Media::Record {
+            record,
+            splits,
+            ghost,
+            inputs: inputs.and_then(|p| blob::unpack_inputs(&p).ok().map(Into::into)),
+        })
+    }
+    fn incident(&mut self, source: IncidentId, with_revision: bool) -> Result<Incident> {
+        let (table, key, id) = match source {
+            IncidentId::Report(n) => ("reports", "report", n),
+            IncidentId::Flag(n) => ("anticheat_flags", "flag", n),
+        };
+        let query=format!("SELECT i.map_sha256,i.supplement_sha256,i.rules_sha256,i.sim_version,s.revision_sha256,e.cin_sha256
+            FROM incident_pins i JOIN {table} e ON e.id=i.{key} JOIN sim_revisions s USING(map_sha256,supplement_sha256)
+            WHERE e.id=$1");
+        let (store, (map_sha256, supplement_sha256, rules, version, rev, cin)) = match self {
+            Self::Sqlite(db) => {
+                let row = db
+                    .db
+                    .query_row(&query, [id], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    })
+                    .optional()?
+                    .context("missing incident or unpinned archival evidence")?;
+                (db.blobs()?, row)
+            }
+            #[cfg(feature = "postgres")]
+            Self::Postgres(sql, store) => {
+                let r = sql
+                    .query_opt(&query, &[&id])?
+                    .context("missing incident or unpinned archival evidence")?;
+                (
+                    *store,
+                    (
+                        pg::hash(r.try_get(0)?)?,
+                        pg::hash(r.try_get(1)?)?,
+                        pg::hash(r.try_get(2)?)?,
+                        r.try_get::<_, String>(3)?,
+                        pg::hash(r.try_get(4)?)?,
+                        pg::hash(r.try_get(5)?)?,
+                    ),
+                )
+            }
+        };
+        Ok(Incident {
+            pin: Pin {
+                content: ContentIdentity {
+                    map_sha256,
+                    supplement_sha256,
+                },
+                rules,
+                version: SimVersion::parse(&version).context("invalid simulation profile")?,
+            },
+            data: read(store, Kind::Inputs, cin)?,
+            revision: if with_revision {
+                read(store, Kind::Simulation, rev)?
+            } else {
+                Vec::new()
+            },
+        })
     }
 }

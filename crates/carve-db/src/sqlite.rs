@@ -375,6 +375,9 @@ fn write_zones(tx: &Connection, map: MapId, zones: &[Zone]) -> Result<()> {
 mod admin_sql;
 
 impl Storage for Sqlite {
+    fn read_media(&self, id: archive::MediaId) -> Result<archive::Media> {
+        archive::Reader::Sqlite(self).media(id)
+    }
     fn mount(&mut self, revision: Revision) -> Result<()> {
         if let Some(store) = &mut self.blobs {
             let c = revision.content();
@@ -823,9 +826,12 @@ impl Sqlite {
             .as_ref()
             .context("volatile database has no blob directory")
     }
-    pub fn stored_inputs(&self, id: RecordId) -> Result<(Run, Vec<Split>, Vec<u8>)> {
+    pub(super) fn archived(
+        &self,
+        id: RecordId,
+    ) -> Result<(Record, Option<Hash>, Option<Hash>, String)> {
         let mut q=self.db.prepare("SELECT r.id,r.player,p.display_name,r.tick_ns,r.ticks,r.elapsed_ns,r.jumps,r.strafes,r.sync,r.finish_speed,
-            r.map,r.map_sha256,r.supplement_sha256,r.rules_sha256,r.track,r.stage,r.style,r.cin_sha256,r.sim_version
+            r.map,r.map_sha256,r.supplement_sha256,r.rules_sha256,r.track,r.stage,r.style,r.cin_sha256,r.sim_version,r.cgh_sha256,r.status
             FROM runs r JOIN players p ON p.id=r.player WHERE r.id=?")?;
         let mut rows = q.query([id.0])?;
         let row = rows.next()?.context("unknown run")?;
@@ -844,10 +850,17 @@ impl Sqlite {
                 .get(usize::from(row.get::<_, u8>(16)?))
                 .context("invalid style")?,
         };
-        let run = read_record(row, board)?.run;
-        let sha256 = row
-            .get::<_, Option<Hash>>(17)?
-            .context("no retained input stream for this run")?;
+        Ok((
+            read_record(row, board)?,
+            row.get(17)?,
+            row.get(19)?,
+            row.get(20)?,
+        ))
+    }
+    pub fn stored_inputs(&self, id: RecordId) -> Result<(Run, Vec<Split>, Vec<u8>)> {
+        let (record, cin, _, _) = self.archived(id)?;
+        let run = record.run;
+        let sha256 = cin.context("no retained input stream for this run")?;
         let bytes = self
             .blobs()?
             .get(Blob {

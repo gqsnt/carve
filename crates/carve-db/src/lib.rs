@@ -178,6 +178,12 @@ pub trait BatchWriter: Send {
 /// New records, their splits and optional ghost frames must commit atomically.
 /// In-memory implementations can use synchronous submissions exclusively.
 pub trait Storage: BatchWriter {
+    fn read_media(&self, _id: archive::MediaId) -> Result<archive::Media> {
+        anyhow::bail!("no archive")
+    }
+    fn request_media(&self, _job: archive::Request) -> Result<()> {
+        anyhow::bail!("no archive worker")
+    }
     fn shared_policy(&self) -> bool {
         false
     }

@@ -42,6 +42,8 @@ pub struct Session {
     pub session: carve_net::SessionId,
     pub party: [carve_net::SessionId; 4],
     focus: Option<SpectateTarget>,
+    reviewing: bool,
+    archive: Option<watch::Pending>,
     feed: std::cell::OnceCell<Option<carve_net::LiveFeed>>,
     pub runner: Runner,
     pub last: Step,
@@ -255,6 +257,8 @@ impl MapWorld {
         self.slots[id] = Some(Box::new(Session {
             runner,
             principal: None,
+            reviewing: false,
+            archive: None,
             event: Default::default(),
             chat: chat::Seat::new(key, u8::from(account.0 > 0), self.chat_policy),
             session,

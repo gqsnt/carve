@@ -453,7 +453,7 @@ impl Ghost {
         Self::validate(data, None)
     }
 
-    fn validate(data: Vec<u8>, map: Option<&Map>) -> Result<Self> {
+    pub(super) fn validate(data: Vec<u8>, map: Option<&Map>) -> Result<Self> {
         ensure!(
             (HEADER + 5..=MAX_REPLAY).contains(&data.len()),
             "invalid ghost length"

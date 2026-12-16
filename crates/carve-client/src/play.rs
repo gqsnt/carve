@@ -357,7 +357,7 @@ impl PreparedScene {
             if prior.is_none()
                 && let Some(action) = o
                     .link
-                    .filter(|l| l.address == address)
+                    .filter(|l| l.address.literal() == Some(address))
                     .and_then(|l| l.navigation())
             {
                 remote.navigate(action)?;
@@ -435,6 +435,9 @@ impl PreparedScene {
     }
 }
 impl Play {
+    pub fn address(&self) -> Option<std::net::SocketAddr> {
+        self.address
+    }
     /// Subscribe a local adapter. Closing this stream clears presence.
     pub fn rich_presence(&mut self) -> std::sync::mpsc::Receiver<crate::presence::RichPresence> {
         let rx = self.presence.subscribe();

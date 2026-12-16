@@ -356,7 +356,7 @@ impl Lobby {
     }
 
     pub fn invitation(&mut self, link: crate::link::Link, in_game: bool) -> Intent {
-        if !in_game && self.favorite(link.address) {
+        if !in_game && link.address.literal().is_some_and(|ip| self.favorite(ip)) {
             return Intent::Link(link);
         }
         self.open(Page::Home);
@@ -506,11 +506,15 @@ mod tests {
         assert_eq!(lobby.key(Enter, None, false), Intent::Link(link));
         lobby.options.profile.data.favorites.push(Endpoint {
             name: "Example".into(),
-            address: link.address,
+            address: link.address.literal().unwrap(),
         });
         assert_eq!(lobby.invitation(link, false), Intent::Link(link));
         assert_eq!(lobby.invitation(link, true), Intent::None);
         assert_eq!(lobby.key(Escape, None, false), Intent::Resume);
+        let remote = Link::parse("carve://v1/record/club.example:27025/900")?;
+        assert_eq!(lobby.invitation(remote, false), Intent::None);
+        assert_eq!(lobby.question, Some(remote));
+        assert_eq!(lobby.key(Escape, None, false), Intent::None);
         assert!(
             Options::parse(vec![
                 link.to_string().into(),

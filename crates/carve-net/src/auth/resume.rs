@@ -16,6 +16,9 @@ pub fn session_base() -> Result<SessionId> {
 #[derive(Clone)]
 pub struct ServerKey(Arc<SigningKey>);
 impl ServerKey {
+    pub(super) fn key(&self) -> &SigningKey {
+        &self.0
+    }
     pub fn generate() -> Result<Self> {
         Ok(Self(Arc::new(SigningKey::from_bytes(&random()?))))
     }

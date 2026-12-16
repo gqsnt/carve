@@ -207,6 +207,9 @@ impl Hub {
     pub(super) fn navigate(&mut self, id: SessionId, nav: Navigate, now: Instant) -> Result<()> {
         let (i, p) = self.locate(id).context("not connected")?;
         let (j, watch) = match nav {
+            Navigate::Invite(_) | Navigate::Report(_) | Navigate::Record(_) => {
+                anyhow::bail!("navigation must be resolved at origin")
+            }
             Navigate::World(g) => (self.find(g).context("world unavailable")?, None),
             Navigate::Watch(s) | Navigate::Join(s) => {
                 let (j, _) = self.locate(s).context("runner unavailable")?;
