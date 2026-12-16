@@ -28,6 +28,26 @@ impl StorageService {
             pg::Store::open(dsn, blobs, catalog)
         })
     }
+    /// Offline observation only. Record receipts can precede unrelated
+    /// flag and account writes. Observe after the entire FIFO, before any
+    /// periodic refresh. Dropping the release sender also covers errors.
+    #[cfg(feature = "test-support")]
+    pub fn observe_drained(&self, sample: impl FnOnce() -> Result<()>) -> Result<()> {
+        let (ready, wait) = mpsc::sync_channel(0);
+        let (resume, release) = mpsc::sync_channel(0);
+        self.queue
+            .tx
+            .as_ref()
+            .context("storage stopped")?
+            .send(Message::Drain { ready, release })
+            .map_err(|_| anyhow::anyhow!("storage worker stopped"))?;
+        wait.recv_timeout(Duration::from_secs(30))
+            .context("storage drain")?;
+        let result = sample();
+        drop(resume);
+        result
+    }
+
     #[cfg(feature = "test-support")]
     pub fn counters(&self) -> Arc<Counters> {
         self.queue.counters.clone()
@@ -376,6 +396,12 @@ impl<D: Backend> Worker<D> {
                 Ok(job) => job,
             };
             match job {
+                #[cfg(feature = "test-support")]
+                Message::Drain { ready, release } => {
+                    if ready.send(()).is_ok() {
+                        let _ = release.recv();
+                    }
+                }
                 Message::Open {
                     id,
                     name,

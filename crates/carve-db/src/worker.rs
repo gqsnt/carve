@@ -34,6 +34,11 @@ pub use service::StorageService;
 type Delivery = Arc<Mutex<Updates>>;
 type Boot = Result<(MapId, Arc<Projection>)>;
 enum Message {
+    #[cfg(feature = "test-support")]
+    Drain {
+        ready: SyncSender<()>,
+        release: Receiver<()>,
+    },
     Open {
         id: u64,
         name: String,

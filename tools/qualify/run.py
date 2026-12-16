@@ -88,7 +88,9 @@ def measurements(reports):
         if not row or row["absolute_verdict"] == "INVALID":
             continue
         v = row["metrics"]
-        for key in ("pss", "allocator", "vram"):
+        for key in ("pss", "before_drain", "allocator", "vram"):
+            if key not in v:  # Older receipts sampled only before draining.
+                continue
             s = v[key]
             out.append(f"| {name} | {v['hours']:.4f} | {key} | {s['low']:,} | {s['peak']:,} | "
                        f"{s['final']:,} | {s['bytes_per_hour']:+,.1f} | {2*s['noise']:,.1f} |")

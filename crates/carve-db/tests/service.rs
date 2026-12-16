@@ -18,6 +18,42 @@ fn sanctions(target: AccountId) -> Decision {
 }
 
 #[test]
+fn offline_drain_observes_prior_jobs_and_releases_worker_on_error() -> Result<()> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tests")
+        .join(format!(
+            "fence-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed()?.as_nanos()
+        ));
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("fence.db");
+    let service = StorageService::sqlite(&path, &[])?;
+    let mut world = service.world("sample", 1)?;
+    let reader = rusqlite::Connection::open(&path)?;
+    let name = || {
+        reader.query_row("SELECT display_name FROM players WHERE id=17", [], |row| {
+            row.get::<_, String>(0)
+        })
+    };
+    world.account(AccountId(17), "suite", "First")?;
+    let result = service.observe_drained(|| {
+        assert_eq!(name()?, "First");
+        world.account(AccountId(17), "suite", "Second")?;
+        assert_eq!(name()?, "First");
+        anyhow::bail!("observer left")
+    });
+    assert!(matches!(result, Err(e) if e.to_string() == "observer left"));
+    service.observe_drained(|| {
+        assert_eq!(name()?, "Second");
+        Ok(())
+    })?;
+    drop((world, service, reader));
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn sqlite_retry_after_failed_publication_without_another_write() -> Result<()> {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/tests")

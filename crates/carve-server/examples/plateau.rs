@@ -27,14 +27,30 @@ fn live() -> usize {
 const N: usize = 32;
 const HZ: u32 = 128;
 
-fn sample(s: &Server, cycle: u32, restarts: u64, churn: u64) -> Result<()> {
+#[cfg(feature = "postgres")]
+fn churn_service() -> Result<carve_db::StorageService> {
+    let dsn = std::env::var("CARVE_TEST_POSTGRES")?;
+    let root = std::env::var_os("PGHOST").context("private socket")?;
+    carve_db::StorageService::postgres(
+        &dsn,
+        carve_db::FileBlobStore::new(std::path::Path::new(&root).join("plateau-blobs")),
+        &[],
+    )
+}
+
+#[cfg(not(feature = "postgres"))]
+fn churn_service() -> Result<carve_db::StorageService> {
+    anyhow::bail!("enable carve-server/postgres for churn")
+}
+
+fn sample(s: &Server, cycle: u32, restarts: u64, churn: u64, active: usize) -> Result<()> {
     let owned = live();
     let mut capture = 0;
     for i in 0..N {
         capture += s.session(i).context("missing seat")?.runner.capture_bytes();
     }
     println!(
-        "sample {cycle} {} {restarts} {churn} {owned} {capture} {}",
+        "sample {cycle} {} {restarts} {churn} {owned} {capture} {} {active}",
         s.clock(),
         s.online()
     );
@@ -66,16 +82,9 @@ fn main() -> Result<()> {
         ..Physics::BHOP
     };
     let arena = common::arena()?;
-    let db: Box<dyn Storage> = if pace {
-        let dsn = std::env::var("CARVE_TEST_POSTGRES")?;
-        let root = std::env::var_os("PGHOST").context("private socket")?;
-        carve_db::serve_postgres(
-            &dsn,
-            carve_db::FileBlobStore::new(std::path::Path::new(&root).join("plateau-blobs")),
-            &arena.name,
-            arena.identity.directory,
-            &[],
-        )?
+    let service = pace.then(churn_service).transpose()?;
+    let db: Box<dyn Storage> = if let Some(service) = &service {
+        service.world(&arena.name, arena.identity.directory)?
     } else {
         let mut db = Sqlite::memory()?;
         common::add_course(&mut db)?;
@@ -139,7 +148,13 @@ fn main() -> Result<()> {
             );
         }
         s.flush_records()?;
-        sample(&s, cycle, restarts, churn)?;
+        let active = live();
+        let observe = || sample(&s, cycle, restarts, churn, active);
+        if let Some(service) = &service {
+            service.observe_drained(observe)?;
+        } else {
+            observe()?;
+        }
     }
     Ok(())
 }

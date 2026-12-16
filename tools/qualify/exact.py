@@ -285,6 +285,7 @@ def authority(r):
     r.begin()
     test(r, db, "newly_eligible_after_staging_retries_without_losing_media")
     test(r, db, "one_transaction_orders_a_tie_and_rolls_back_every_record_on_failure")
+    test(r, service, "offline_drain_observes_prior_jobs_and_releases_worker_on_error")
     need("transient failure=1 retries=1 subscriptions=10 no further commit" in
          test(r, service, "sqlite_retry_after_failed_publication_without_another_write"), "SQLite cursor")
     need("PG lost commit ACK recovered=1 rows=1 epoch_delta=1 NOTIFY=1" in
