@@ -161,13 +161,47 @@ impl Access {
     }
 }
 
+/// Borrow capture pages directly. Flatten only when creating a durable
+/// record or leasing an evidence buffer.
+#[derive(Clone, Copy)]
+pub struct Fragmented<'a> {
+    pub blocks: &'a std::collections::VecDeque<Vec<u8>>,
+    pub tail: &'a [u8],
+    pub skip: usize,
+}
+impl Fragmented<'_> {
+    pub fn len(self) -> usize {
+        (self.blocks.iter().map(Vec::len).sum::<usize>() + self.tail.len())
+            .saturating_sub(self.skip)
+    }
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+    pub fn append(self, dst: &mut Vec<u8>) {
+        let mut skip = self.skip;
+        for data in self
+            .blocks
+            .iter()
+            .map(Vec::as_slice)
+            .chain(std::iter::once(self.tail))
+        {
+            if skip >= data.len() {
+                skip -= data.len();
+                continue;
+            }
+            dst.extend_from_slice(&data[skip..]);
+            skip = 0;
+        }
+    }
+}
+
 /// A borrowed range of the one command stream. No storage or additional
 /// ring is maintained by a detector.
 #[derive(Clone, Copy)]
 pub struct EvidenceSlice<'a> {
     pub prefix: u32,
     pub visible: u32,
-    pub stream: &'a [u8],
+    pub stream: Fragmented<'a>,
 }
 impl EvidenceSlice<'_> {
     pub fn to_vec(self) -> Vec<u8> {
@@ -180,7 +214,7 @@ impl EvidenceSlice<'_> {
         dest.extend_from_slice(b"EVD1");
         dest.extend_from_slice(&self.prefix.to_le_bytes());
         dest.extend_from_slice(&self.visible.to_le_bytes());
-        dest.extend_from_slice(self.stream);
+        self.stream.append(dest);
     }
 }
 

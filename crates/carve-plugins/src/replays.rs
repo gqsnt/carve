@@ -556,6 +556,7 @@ impl Plugin for Replays {
             let index = usize::from(!world);
             r.ghosts = [None, None];
             r.ghosts[index] = Some(bot);
+            r.inputs.clear();
             r.watching = Some(index);
             r.timer.practice();
             r.view_epoch = r.view_epoch.wrapping_add(1);

@@ -39,6 +39,7 @@ CASES = {
     "controls": ("T0", [7, 8], ["negative_controls"]),
     "floors": ("T0", [9], ["smaps_rollup", "TIMESTAMP_QUERY", "getsockopt", "readback", "inflate"]),
     "storage": ("T0", [4], ["sqlite", "postgres", "reopen", "evidence"]),
+    "capture": ("T0", [3, 7, 8], ["windows", "allocations", "live", "proof"]),
     "authority": ("T0", [1, 4], ["retry", "ACK", "transitions", "publication", "zones", "pressure"]),
     "protocol": ("T0", [1, 2, 6], ["packets", "recovery", "device"]),
     "wire": ("T0", [1, 2, 8], ["getsockopt", "scheduled", "packets", "recovery"]),

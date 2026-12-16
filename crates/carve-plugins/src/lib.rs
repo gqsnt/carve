@@ -7,6 +7,7 @@ pub mod ghost;
 mod mapvote;
 mod modes;
 pub use extensions::{Monitor, SignalCounts, observe};
+mod pages;
 mod practice;
 mod setup;
 pub use setup::{Announcement, Features, Setup, Topic};
@@ -366,7 +367,7 @@ impl Runner {
         Ok(self.inputs.incident(self.board.content)?.capture())
     }
     pub fn capture_bytes(&self) -> usize {
-        self.inputs.len()
+        self.inputs.len() + self.timer.recording_bytes()
     }
 
     pub fn split_count(&self) -> u16 {
@@ -445,6 +446,7 @@ impl Runner {
     }
     pub fn watch_live(&mut self) {
         self.live = true;
+        self.inputs.clear();
         self.watching = None;
         self.ghosts = [None, None];
         self.pending_rival = None;
@@ -1071,10 +1073,15 @@ impl Host {
         self.events.clock = runner.clock;
         let before = runner.player;
         let input = if input.valid() { input } else { before.look() };
-        runner.inputs.push(&before, &runner.io, input)?;
         let result = if runner.watching() {
             Step::default()
         } else {
+            if runner.phase() != Phase::Running
+                && (runner.phase() != Phase::Ready || before.grounded())
+            {
+                runner.inputs.idle();
+            }
+            runner.inputs.push(&before, &runner.io, input)?;
             map.step_course(
                 &services.physics(),
                 Some(

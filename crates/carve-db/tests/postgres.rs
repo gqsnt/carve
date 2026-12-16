@@ -199,7 +199,11 @@ fn durable_ties_ghosts_zones_and_rollback() -> Result<()> {
                     admin::EvidenceSlice {
                         prefix: 0,
                         visible: 1,
-                        stream: &[0],
+                        stream: admin::Fragmented {
+                            blocks: &Default::default(),
+                            tail: &[0],
+                            skip: 0,
+                        },
                     },
                     1,
                     mock.collision.content,

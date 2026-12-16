@@ -319,3 +319,29 @@ def authority(r):
                      protected_ns=int(finish[1]), checkpoints=int(finish[2]))
     r.measured("retry", "ACK", "transitions", "publication", "zones", "pressure")
     r.witness.update(completeness=True, perturbation=True)
+
+
+def capture(r):
+    plugins = r.compile("plugins", "lib")
+    session = r.compile("plugins", "test", "session")
+    golden = r.compile("server", "test", "dedicated")
+    r.begin()
+    test(r, plugins, "rolling_window_spans_restarts_without_duplicate_inputs_or_tick_allocations")
+    test(r, plugins, "lossless_compared_with_legacy_on_wide_deltas_and_random_seeks")
+    report = test(r, plugins, "exact_evidence_after_every_tick_reset_and_proof_limit_eviction")
+    # Sealed after checking every decoded anchor and each applied command.
+    cases = {12000: (0, 635532, "f795bbb56a38abb62226455ef2e7b9c22814f577ceed89dacbc8aa92671d2398"),
+             500005: (37, 104977, "1ca4671df7133e45d3e4fff56329edefa35ebeb23b8c6a9d51af80cb6a847306")}
+    for ticks, (prefix, size, digest) in cases.items():
+        resets = "true" if ticks == 12000 else "false"
+        need(f"window ticks={ticks} resets={resets} prefix={prefix} visible=3840 alloc=0 bytes={size} sha={digest}"
+             in report, f"capture {ticks}")
+    observed = test(r, session, "live_and_ghost_spectators_hold_no_capture")
+    need("spectator ticks=24000 live_bytes=0 ghost_bytes=0 resumed=true" in observed, "spectators")
+    launch = test(r, session, "long_start_wait_keeps_a_verifiable_takeoff")
+    need("idle=12270 prelaunch=kept verified=3305 jumps=1 elapsed_ns=2121687949" in launch, "takeoff")
+    test(r, golden, "golden_cin_wr_regression")
+    r.metrics.update(rate=128, visible=3840, windows=cases, spectators=24000, captured_bytes=0,
+                     push_allocations=0, proof_ns=2121687949)
+    r.measured("windows", "allocations", "live", "proof")
+    r.witness.update(completeness=True, perturbation=True)

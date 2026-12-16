@@ -200,9 +200,11 @@ impl Predictor {
     }
 }
 
-/// Reserve the recording buffer once per active slot. Reuse it for retries.
-/// A full buffer invalidates the run instead of writing a partial ghost.
+/// Only the live attempt owns filled pages. Exhaustion invalidates
+/// the attempt so a partial recording cannot be published.
 pub struct Recorder {
+    pages: super::pages::Pages,
+    limit: usize,
     data: Vec<u8>,
     count: u32,
     state: Predictor,
@@ -219,8 +221,11 @@ impl Recorder {
     }
 
     pub fn with_budget(rate: TickRate, bytes: usize) -> Self {
+        let limit = bytes.clamp(HEADER + 4, MAX_REPLAY);
         let mut r = Self {
-            data: Vec::with_capacity(bytes.clamp(HEADER + 4, MAX_REPLAY)),
+            pages: super::pages::Pages::new(limit, 1024),
+            limit,
+            data: Vec::with_capacity(super::pages::PAGE),
             count: 0,
             state: Predictor::default(),
             pack: Pack::new(rate),
@@ -233,8 +238,23 @@ impl Recorder {
         r
     }
 
-    pub fn reset(&mut self, rate: TickRate) {
+    pub(super) fn len(&self) -> usize {
+        if self.count == 0 {
+            0
+        } else {
+            self.pages.used + self.data.len()
+        }
+    }
+    pub(super) fn discard(&mut self) {
+        self.pages.clear();
         self.data.clear();
+        self.count = 0;
+        if self.data.capacity() > super::pages::PAGE {
+            self.data = Vec::with_capacity(super::pages::PAGE);
+        }
+    }
+    pub fn reset(&mut self, rate: TickRate) {
+        self.discard();
         self.data.extend_from_slice(b"CGH1");
         self.data
             .extend_from_slice(&(rate.interval().as_nanos() as u32).to_le_bytes());
@@ -273,7 +293,7 @@ impl Recorder {
         changes: impl Iterator<Item = (u32, bool)> + Clone,
         positions: impl Iterator<Item = (u32, f32)> + Clone,
     ) -> bool {
-        if !(1.0..=128.).contains(&eye) {
+        if self.data.len() < HEADER || !(1.0..=128.).contains(&eye) {
             self.failed = true;
             return false;
         }
@@ -305,11 +325,15 @@ impl Recorder {
     }
 
     fn write(&mut self, mut frame: Frame, flags: u32, tail: &[u8]) -> bool {
-        if self.finished || self.failed || self.count == MAX_FRAMES {
+        if self.data.len() < HEADER || self.finished || self.failed || self.count == MAX_FRAMES {
             self.failed = true;
             return false;
         }
         frame.teleport |= self.count == 0;
+        if !self.pages.room(&mut self.data, 64 + tail.len() + 4, HEADER) {
+            self.failed = true;
+            return false;
+        }
         if self.data[3] >= b'3' {
             if self
                 .pack
@@ -324,13 +348,13 @@ impl Recorder {
                 self.failed = true;
                 return false;
             };
-            if self.data.len() + encoded.len() + 4 > self.data.capacity().min(MAX_REPLAY) {
+            if self.pages.used + self.data.len() + encoded.len() + 4 > self.limit {
                 self.failed = true;
                 return false;
             }
             self.data.extend_from_slice(&encoded);
         }
-        if self.data.len() + tail.len() + 4 > self.data.capacity().min(MAX_REPLAY) {
+        if self.pages.used + self.data.len() + tail.len() + 4 > self.limit {
             self.failed = true;
             return false;
         }
@@ -339,11 +363,10 @@ impl Recorder {
         true
     }
 
-    /// Move the sealed buffer into a database job. Only the next run
-    /// writes the replacement's pages. No replay-sized copy on a save.
+    /// Gather a multi-page recording once at the cold finish boundary.
     pub(super) fn take(&mut self) -> Option<Vec<u8>> {
         self.seal()?;
-        let next = Vec::with_capacity(self.data.capacity());
+        let next = Vec::with_capacity(super::pages::PAGE);
         Some(std::mem::replace(&mut self.data, next))
     }
 
@@ -352,6 +375,7 @@ impl Recorder {
             return None;
         }
         if !self.finished {
+            self.pages.flatten(&mut self.data, HEADER);
             self.data[8..12].copy_from_slice(&self.count.to_le_bytes());
             let crc = crc32fast::hash(&self.data);
             self.data.extend_from_slice(&crc.to_le_bytes());

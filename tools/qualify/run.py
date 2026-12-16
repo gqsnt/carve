@@ -16,6 +16,7 @@ from evidence import BASE, LEDGER, ROWS, Receipt, Invalid, clean, fetch, need, p
 RUNNERS = {
     "exact": (exact.exact, closures.PROFILES, "LOCAL"),
     "storage": (exact.storage, ["sqlite", "postgres", "postgres-lab"], "LOCAL"),
+    "capture": (exact.capture, ["sqlite"], "LOCAL"),
     "authority": (exact.authority, ["sqlite", "postgres"], "LOCAL"),
     "durability": (durability.measure, ["sqlite", "postgres"], "LOCAL"),
     "protocol": (exact.protocol, ["client", "sqlite"], "LOCAL"),

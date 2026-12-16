@@ -520,6 +520,9 @@ impl Attempt {
 
     fn set(&mut self, phase: Phase) {
         self.phase = phase;
+        if let Some(data) = &mut self.capture.data {
+            data.discard();
+        }
         self.launch = None;
         self.stats = Stats::default();
         self.elapsed = 0;
@@ -703,6 +706,10 @@ impl Attempt {
 }
 
 impl Timer {
+    pub fn recording_bytes(&self) -> usize {
+        let bytes = |a: &Attempt| a.capture.data.as_ref().map_or(0, Recorder::len);
+        bytes(&self.main) + self.section.as_deref().map_or(0, bytes)
+    }
     pub(super) fn just_finished(&self, id: u64) -> bool {
         self.main.phase == Phase::Finished && self.main.capture.pending == Some(id)
     }

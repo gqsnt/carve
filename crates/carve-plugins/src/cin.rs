@@ -90,24 +90,34 @@ fn digest(p: &Player, io: &MapState) -> Result<Hash> {
     Ok(Sha256::digest(&buffer).into())
 }
 
+const ANCHOR_SPACE: usize = MapState::MAX_CHECKPOINT + 1 + 25 * 4 + 32 + 31;
+// At most 3,840 reset anchors, plus an incomplete leading key interval.
+// The attempt and the evidence window overlap in one copy of the input.
+const RECENT_LIMIT: usize = MAX_RECENT * ANCHOR_SPACE + INTERVAL as usize * 31;
+const _: () = assert!(RECENT_LIMIT + 12 < carve_db::MAX_REPLAY);
 pub(crate) struct Stream {
+    pages: pages::Pages,
     history: carve_db::incident::History,
     cfg: Physics,
     bytes: Vec<u8>,
+    anchor: Vec<u8>,
     last: [u32; 6],
-    recent: VecDeque<(u64, usize)>,
+    recent: VecDeque<(u64, u64)>,
     window: u64,
     tick: u64,
-    segment: usize,
+    segment: u64,
     count: u32,
     truncated: bool,
+    continuation: bool,
 }
 impl Stream {
     pub fn new(cfg: Physics) -> Self {
         Self {
             history: Default::default(),
             cfg,
-            bytes: Vec::with_capacity(LIMIT),
+            pages: pages::Pages::new(LIMIT + RECENT_LIMIT, ANCHOR_SPACE),
+            bytes: Vec::with_capacity(pages::PAGE),
+            anchor: Vec::with_capacity(ANCHOR_SPACE),
             last: [0; 6],
             recent: VecDeque::with_capacity(MAX_RECENT),
             window: (30_000_000_000 / cfg.rate.interval().as_nanos()) as u64,
@@ -115,6 +125,7 @@ impl Stream {
             segment: 0,
             count: 0,
             truncated: false,
+            continuation: false,
         }
     }
     pub(super) fn select(&mut self, course: &Arc<CourseRules>) {
@@ -128,40 +139,69 @@ impl Stream {
         Ok(self.history.clip(self.slice()?, tick, content, self.cfg))
     }
     pub fn restart(&mut self) {
-        self.segment = self.bytes.len();
+        self.segment = self.pages.end(&self.bytes);
+        self.count = 0;
+        self.truncated = false;
+        self.continuation = false;
+        self.trim();
+    }
+    pub fn len(&self) -> usize {
+        self.pages.used + self.bytes.len()
+    }
+    fn trim(&mut self) {
+        let evidence = self
+            .recent
+            .front()
+            .map_or_else(|| self.pages.end(&self.bytes), |v| v.1);
+        let at = if self.truncated {
+            evidence
+        } else {
+            self.segment.min(evidence)
+        };
+        self.pages.discard_before(at);
+    }
+    pub(super) fn clear(&mut self) {
+        self.pages.clear();
+        self.bytes.clear();
+        self.recent.clear();
+        self.continuation = false;
+        self.anchor.clear();
+        self.segment = 0;
         self.count = 0;
         self.truncated = false;
     }
-    pub fn len(&self) -> usize {
-        self.bytes.len()
+    // Between attempts an ordinary checkpoint can become the next
+    // verification start. Retain the reset marker in incident evidence
+    // only on actual resets. Keep the whole live takeoff and run.
+    pub(super) fn idle(&mut self) {
+        if u64::from(self.count) >= self.window && self.count.is_multiple_of(INTERVAL) {
+            self.restart();
+            self.continuation = true;
+        }
+    }
+    fn range(&self, at: u64) -> carve_db::admin::Fragmented<'_> {
+        carve_db::admin::Fragmented {
+            blocks: &self.pages.blocks,
+            tail: &self.bytes,
+            skip: (at - self.pages.base) as usize,
+        }
     }
     pub fn push(&mut self, p: &Player, io: &MapState, cmd: UserCmd) -> Result<()> {
-        if self.bytes.len() + MapState::MAX_CHECKPOINT + 180 > LIMIT {
-            // Evict old segments, keeping the anchor immediately preceding
-            // the 30 second window. Never silently certify a truncated run.
-            let keep = self.recent.front().map_or(self.bytes.len(), |x| x.1);
-            let discard = if self.segment >= LIMIT / 2 {
-                self.segment.min(keep)
-            } else {
-                keep
-            };
-            if discard > self.segment {
-                self.truncated = true;
-            }
-            self.bytes.copy_within(discard.., 0);
-            self.bytes.truncate(self.bytes.len() - discard);
-            self.segment = self.segment.saturating_sub(discard);
-            for (_, n) in &mut self.recent {
-                *n -= discard;
-            }
-            if self.bytes.len() + MapState::MAX_CHECKPOINT + 180 > LIMIT {
-                self.bytes.clear();
-                self.recent.clear();
-                self.truncated = true;
-                self.segment = 0;
-                self.count = 0;
-            }
+        let anchor = self.count.is_multiple_of(INTERVAL);
+        // Only roll when the actual compact checkpoint does not fit.
+        // Empty map states are six bytes, the maximum is thousands.
+        let mut needed = 31;
+        if anchor {
+            self.anchor.clear();
+            state(&mut self.anchor, p, io)?;
+            let sum = Sha256::digest(&self.anchor);
+            self.anchor.extend_from_slice(&sum);
+            needed += 1 + self.anchor.len();
         }
+        ensure!(
+            self.pages.room(&mut self.bytes, needed, 0),
+            "input page supply exhausted"
+        );
         self.tick += 1;
         while self
             .recent
@@ -170,17 +210,20 @@ impl Stream {
         {
             self.recent.pop_front();
         }
-        if self.count.is_multiple_of(INTERVAL) {
-            self.recent.push_back((self.tick, self.bytes.len()));
-            self.bytes.push(ANCHOR | u8::from(self.count == 0));
-            let start = self.bytes.len();
-            state(&mut self.bytes, p, io)?;
-            let sum = Sha256::digest(&self.bytes[start..]);
-            self.bytes.extend_from_slice(&sum);
+        if anchor {
+            self.recent
+                .push_back((self.tick, self.pages.end(&self.bytes)));
+            self.bytes
+                .push(ANCHOR | u8::from(self.count == 0 && !self.continuation));
+            self.bytes.extend_from_slice(&self.anchor);
             self.last = [0; 6];
         }
         encode(&mut self.bytes, &mut self.last, cmd);
         self.count = self.count.saturating_add(1);
+        if self.pages.end(&self.bytes) - self.segment > LIMIT as u64 || self.count > MAX_TICKS {
+            self.truncated = true;
+        }
+        self.trim();
         Ok(())
     }
 
@@ -198,7 +241,7 @@ impl Stream {
         Ok(carve_db::admin::EvidenceSlice {
             prefix: prefix as u32,
             visible: visible as u32,
-            stream: &self.bytes[offset..],
+            stream: self.range(offset),
         })
     }
 
@@ -214,7 +257,7 @@ impl Stream {
             "recording capacity exceeded"
         );
         let course = course.encode();
-        let data = &self.bytes[self.segment..];
+        let data = self.range(self.segment);
         let mut out = Vec::with_capacity(course.len() + data.len() + 384 + splits.len() * 20);
         ensure!(
             m.sim_version == m.physics.sim_version() && run.board.sim_version == m.sim_version,
@@ -260,7 +303,15 @@ impl Stream {
         }
         out.extend_from_slice(&self.count.to_le_bytes());
         out.extend_from_slice(&m.finish_sha256);
-        out.extend_from_slice(data);
+        let first = out.len();
+        data.append(&mut out);
+        if self.continuation {
+            ensure!(
+                out.get(first) == Some(&ANCHOR),
+                "missing verification start"
+            );
+            out[first] = ANCHOR | 1;
+        }
         Ok(out)
     }
 }
@@ -700,6 +751,72 @@ mod tests {
                 30_000_000_000 / rate.interval().as_nanos()
             );
             assert!(data.len() < s.len() && s.len() < 9000 * 8);
+        }
+        Ok(())
+    }
+    #[test]
+    fn exact_evidence_after_every_tick_reset_and_proof_limit_eviction() -> Result<()> {
+        use carve_bsp::{
+            Entities,
+            collision::{CollisionBuilder, Level},
+        };
+        let map = Map::compile(Level {
+            collision: CollisionBuilder::default().finish(),
+            entities: Entities::parse(br#"{ "classname" "worldspawn" }"#.to_vec())?,
+            models: vec![],
+        })?;
+        let cfg = Physics {
+            rate: carve_sim::TickRate::OneTwentyEight,
+            ..Physics::BHOP
+        };
+        let player = Player::default();
+        let io = MapState::default();
+        let input = |tick: u32| {
+            let sign = if tick & 1 == 0 { 1. } else { -1. };
+            UserCmd {
+                pitch: sign * 33.,
+                yaw: sign * 159.,
+                forward: sign * 400.,
+                side: sign * 300.,
+                up: sign * 12.,
+                buttons: if tick & 2 == 0 { buttons::JUMP } else { 0 },
+            }
+        };
+        for (resets, n) in [(true, 12_000u32), (false, 500_005)] {
+            let mut s = Stream::new(cfg);
+            let coverage = allocation_counter::measure(|| {
+                for tick in 0..n {
+                    if resets {
+                        s.restart();
+                    }
+                    s.push(&player, &io, input(tick)).unwrap();
+                }
+            });
+            assert_eq!(coverage.count_total, 0);
+            assert_eq!(s.truncated, !resets);
+            assert!(s.pages.base > 0 && s.len() < 1024 * 1024);
+            let bytes = s.evidence()?;
+            let mut r = Reader(&bytes);
+            assert_eq!(r.bytes(4)?, b"EVD1");
+            let prefix = r.u32()?;
+            assert_eq!(prefix, if resets { 0 } else { (n - 3840) % INTERVAL });
+            assert_eq!(r.u32()?, 3840);
+            let mut last = [0; 6];
+            for tick in n - 3840 - prefix..n {
+                if resets || tick.is_multiple_of(INTERVAL) {
+                    let (p, state) = r.anchor(&map, resets)?;
+                    assert_eq!(p.words(), player.words());
+                    assert_eq!(state, io);
+                    last = [0; 6];
+                }
+                assert_eq!(words(decode(&mut r, &mut last)?), words(input(tick)));
+            }
+            assert!(r.0.is_empty());
+            println!(
+                "window ticks={n} resets={resets} prefix={prefix} visible=3840 alloc=0 bytes={} sha={}",
+                bytes.len(),
+                carve_db::blob::hex(Sha256::digest(&bytes).into())
+            );
         }
         Ok(())
     }

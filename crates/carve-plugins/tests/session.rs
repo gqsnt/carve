@@ -1708,3 +1708,96 @@ fn anchored_scrubber_holds_steps_and_jumps_across_stage_boundaries() -> Result<(
     std::fs::remove_dir_all(path)?;
     Ok(())
 }
+
+#[test]
+fn live_and_ghost_spectators_hold_no_capture() -> Result<()> {
+    let m = map()?;
+    let mut h = host(&m)?;
+    let mut r = h.join(&m, "Dawn", false)?;
+    step(&mut h, &m, &mut r, 250)?;
+    assert!(r.capture_bytes() > 0);
+    h.command(&m, &mut r, "!spec")?;
+    assert_eq!(r.capture_bytes(), 0);
+    step(&mut h, &m, &mut r, 12000)?;
+    assert!(r.watching());
+    assert_eq!(r.capture_bytes(), 0);
+    h.command(&m, &mut r, "!r")?;
+    step(&mut h, &m, &mut r, 65)?;
+    assert!(r.capture_bytes() > 0);
+    r.watch_live();
+    assert_eq!(r.capture_bytes(), 0);
+    step(&mut h, &m, &mut r, 12000)?;
+    assert!(r.live());
+    assert_eq!(r.capture_bytes(), 0);
+    h.command(&m, &mut r, "!r")?;
+    step(&mut h, &m, &mut r, 10)?;
+    assert!(r.capture_bytes() > 0);
+    println!("spectator ticks=24000 live_bytes=0 ghost_bytes=0 resumed=true");
+    Ok(())
+}
+
+#[test]
+fn long_start_wait_keeps_a_verifiable_takeoff() -> Result<()> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/test-data")
+        .join(format!(
+            "long-wait-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+    std::fs::create_dir_all(&path)?;
+    let file = path.join("trial.db");
+    let map = map()?;
+    let (id, elapsed) = {
+        let mut db = Sqlite::open(&file)?;
+        init(&mut db)?;
+        let mut h = Host::new(&map, Physics::BHOP, Box::new(db), "test", 42, 0)?;
+        let mut r = h.join(&map, "patient", false)?;
+        for tick in 0..12_270 {
+            h.step(
+                &map,
+                &mut r,
+                UserCmd {
+                    pitch: (tick % 45) as f32,
+                    ..Default::default()
+                },
+            )?;
+        }
+        step(&mut h, &map, &mut r, 16)?;
+        // Launch just before a periodic boundary. Do not lose the takeoff
+        // or reset the timer's jump counter in the middle of an air move.
+        h.step(
+            &map,
+            &mut r,
+            UserCmd {
+                buttons: buttons::FORWARD | buttons::JUMP,
+                forward: 400.,
+                ..Default::default()
+            },
+        )?;
+        assert!(!r.player.grounded() && r.readout().phase == Phase::Ready);
+        step(&mut h, &map, &mut r, 300)?;
+        let fin = r.readout();
+        assert_eq!(fin.phase, Phase::Finished);
+        let rec = h
+            .storage()
+            .best(r.board(), None)?
+            .context("missing finish")?;
+        (rec.id, fin.elapsed_ns)
+    };
+    {
+        let db = Sqlite::open(&file)?;
+        let (run, splits, data) = db.stored_inputs(id)?;
+        let proof = carve_plugins::cin::verify(&map, &data)?;
+        assert_eq!((proof.run, proof.splits), (run, splits));
+        assert_eq!(run.elapsed_ns, elapsed);
+        assert_eq!(run.jumps, 1);
+        assert!(proof.applied > run.ticks + 3000 && proof.applied < 3500);
+        println!(
+            "idle=12270 prelaunch=kept verified={} jumps={} elapsed_ns={elapsed}",
+            proof.applied, run.jumps
+        );
+    }
+    std::fs::remove_dir_all(&path)?;
+    Ok(())
+}
