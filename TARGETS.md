@@ -38,6 +38,16 @@ The following gates govern the release. Preserve the v0.1 thresholds below unles
 
 Measure before optimization. Allow at most two evidence-driven passes per stretch and a final measurement. Record any remaining stretch as `MEASURED_MISS` and move on. Keep the 60% audit and 90% closeout deadlines in the ignored state file.
 
+### Reading the release gates
+
+The commands, host, baseline and measurements are in [BENCHMARKS.md](BENCHMARKS.md). [STATUS.md](STATUS.md) maps every ID to its result. The v0.2 contract assigns active memory to B03 measurement. Keep the v0.1 15 MiB comparison visible, including any excursions. No new threshold applies to synchronized save latency, PostgreSQL daemon memory or anomaly signal frequency.
+
+- **M01, M11 and M21.** Both math contracts run the 90,000-case parameter across the original 204 cells, with no error allowance added. The portable profiles must match their committed golden digests. The five frozen v0.1 drives retain their own SDK arithmetic, original timings and ghost checks. Report portable pilot behavior separately. Require bit equality between raw and cooked for each of the five entire input streams in **both** arithmetic modes and for both bodies in the paired catalog pass. A raw/cooked match alone proves no course finish.
+- **M02–M04.** All seven pads need positive and negative controls. Check the two fallback maps and the authored control. Count imports by source and disposition, including unmatched maps and rejected tracks. Neither acceptance of every community row nor new hand-authored courses is a release criterion.
+- **M05–M09 and M18–M20.** An invalidated record must restore the prior legitimate PB and board order in one transaction. Delay storage 50 ms per operation. Require continued foreground progress, durable evidence on the alert fixtures and nanosecond equality on replay, including filled input gaps. Use separate live database and two-process tests for PostgreSQL.
+- **M10 and M12–M17.** Require repeated cook equality and bounded rejection, authenticated transport recovery at 15, 10 and 7.8125 ms, a genuine empty catalog test, no allocations in steady native or byte dispatch, and four inspected opaque GPU fixtures with one HUD draw and zero validation errors.
+- **M22.** B01 measures the cooked map interval in a fresh process, with complete ready time reported separately. Use the existing B02 statistic from `tools/bench/server.py`, the median of three nearest-rank p99s, and report the worst repetition as well. Use 1,000 warm-up ticks followed by 12,000 measured ticks per repetition. Keep the original pilots and codec path. Price authenticated command-heavy play separately. B03 includes 600 seconds of paced capture and a 32-way finish on each backend. B04 measures the signature separately and the two server polls together over 1,000 distinct certificates after 100 warm-ups.
+
 ## v0.1 baseline
 
 These are pre-implementation targets, not observed measurements. Record exact inputs, build, machine, tick interval, populations, failures and distribution summaries alongside results. Keep this baseline visible when a target is missed.
