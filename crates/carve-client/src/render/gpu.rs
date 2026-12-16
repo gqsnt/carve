@@ -32,6 +32,9 @@ impl Gpu {
         let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
             label: Some("Carve"),
             required_features: features,
+            // A small number of staging buffers should not reserve a
+            // performance-sized host-visible heap for the whole session.
+            memory_hints: MemoryHints::MemoryUsage,
             ..Default::default()
         }))
         .context("request device")?;

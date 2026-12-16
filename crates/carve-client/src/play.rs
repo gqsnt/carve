@@ -234,6 +234,7 @@ impl InitialScene {
 /// Commit. No second runner, audio device or DB is opened while warming.
 pub struct PreparedScene {
     level: Level,
+    practice: Option<Box<Server>>,
     arena: Arc<Arena>,
     world: World,
     hud: Hud,
@@ -304,14 +305,43 @@ impl PreparedScene {
         #[cfg(feature = "audio")]
         let soundscape =
             (!o.offscreen()).then(|| crate::audio::Soundscape::new(&scene, &arena.map, &assets));
+        // The BSP's first team spawn can be a distant lobby. Resolve the
+        // actual local course once, including any saved spawn overrides.
+        // Hub preloads never open a practice server.
+        let (practice, origin) = if o.connect.is_none() && level.info.is_none() {
+            let physics = o.rules.resolve(&arena.name)?;
+            let mode = o.rules.mode(&arena.name)?;
+            let dir = level
+                .path
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let db = o
+                .db
+                .clone()
+                .or_else(|| (!o.offscreen()).then(|| o.profile.resolve(&o.profile.data.database)));
+            let server = Server::practice(arena.clone(), physics, mode, db.as_deref(), Some(dir))?;
+            let courses = server.host.courses();
+            let main = courses.track(0).context("missing main course")?;
+            println!(
+                "local  {:?}  {} tracks  {} stages  timed {}  spawn {:?}",
+                courses.source,
+                courses.tracks.len(),
+                main.stages,
+                main.complete,
+                main.spawn
+            );
+            let origin = main.spawn.position;
+            (Some(Box::new(server)), origin)
+        } else {
+            (
+                None,
+                arena.map.spawns.first().map_or(Vec3::ZERO, |p| p.position),
+            )
+        };
+        let eye = o.camera.map_or(origin, |[x, y, z, ..]| Vec3::new(x, y, z));
         scene.plan.cull = o.cull;
-        let mut world = World::streaming(
-            gpu,
-            scene,
-            format,
-            assets,
-            arena.map.spawns.first().map_or(Vec3::ZERO, |p| p.position),
-        )?;
+        let mut world = World::streaming(gpu, scene, format, assets, eye)?;
         world.exposure = o.exposure;
         println!(
             "textures  {:?}  images {} B  geometry {} B",
@@ -341,6 +371,7 @@ impl PreparedScene {
         )?;
         Ok(Self {
             level,
+            practice,
             arena,
             world,
             hud,
@@ -391,6 +422,7 @@ impl PreparedScene {
     ) -> Result<Play> {
         let Self {
             level,
+            practice,
             arena,
             world,
             hud,
@@ -425,28 +457,7 @@ impl PreparedScene {
             }
             Game::remote(arena, remote, o.binds.clone())
         } else {
-            let physics = o.rules.resolve(&arena.name)?;
-            let mode = o.rules.mode(&arena.name)?;
-            let dir = level
-                .path
-                .parent()
-                .filter(|d| !d.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            let db = o
-                .db
-                .clone()
-                .or_else(|| (!o.offscreen()).then(|| o.profile.resolve(&o.profile.data.database)));
-            let server = Server::practice(arena, physics, mode, db.as_deref(), Some(dir))?;
-            let courses = server.host.courses();
-            let main = courses.track(0).context("missing main course")?;
-            println!(
-                "local  {:?}  {} tracks  {} stages  timed {}  spawn {:?}",
-                courses.source,
-                courses.tracks.len(),
-                main.stages,
-                main.complete,
-                main.spawn
-            );
+            let server = *practice.context("missing prepared practice server")?;
             Game::local(Local::new(server, &o.name)?, o.binds.clone())?
         };
         println!(
