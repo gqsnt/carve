@@ -1001,8 +1001,12 @@ impl Dedicated {
                         }
                         return Some(());
                     }
-                    if let Some(choice) = carve_net::menu::Selection::from_update(&update)
-                        && let Err(e) = self.server.select(id, choice)
+                    if update.key == Key::Ask
+                        && let Some(ask) = update
+                            .value
+                            .as_deref()
+                            .and_then(carve_net::menu::Ask::decode)
+                        && let Err(e) = self.server.ask(id, ask)
                         && let Some(s) = self.server.session_mut(id)
                     {
                         s.runner
@@ -1166,8 +1170,8 @@ impl Dedicated {
             peer.active = Some(digest);
         }
         if peer.menu != s.menu_epoch {
-            let data = s.menu().and_then(|m| m.encode());
-            if peer.state.publish(Key::Menu, data).is_err() {
+            let data = s.sheet().and_then(|m| m.encode());
+            if peer.state.publish(Key::Sheet, data).is_err() {
                 self.traffic.send_errors += 1;
                 return;
             }

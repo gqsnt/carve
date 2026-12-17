@@ -1571,3 +1571,57 @@ fn pg_private_wr_and_crash_with_two_activated_heads() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn overlay_certified_maps_and_narrower_private_room_scopes() -> Result<()> {
+    for scope in ["solo", "party", "invite"] {
+        let (f, mut c) = fleet()?;
+        let issuer = auth::Issuer::generate()?;
+        c.auth.issuer = issuer.public_key();
+        entitle(&f, 900)?;
+        let mut h = Hub::bind(c.prepare(None, None)?)?;
+        let mut host = connect_with(
+            &mut h,
+            0,
+            "host",
+            None,
+            Some(&ticket(&issuer, 900, "host")?),
+        )?;
+        let mut friend = connect_with(
+            &mut h,
+            0,
+            "guest",
+            None,
+            Some(&ticket(&issuer, 901, "guest")?),
+        )?;
+        pump(&mut h, &mut host, 12, Some("!roommaps lgo2"))?;
+        let sheet = host.sheet().context("missing certified map sheet")?;
+        assert_eq!(sheet.kind, carve_net::menu::Kind::RoomMaps);
+        assert!(sheet.maps.iter().any(|m| m.as_str() == "bhop_lego2"));
+        let x = sid(&host)?;
+        let y = sid(&friend)?;
+        let i = open_room(
+            &mut h,
+            &mut host,
+            &format!("!room bhop_lego2 private {scope}"),
+        )?;
+        let address = h.worlds[i].epoch();
+        let other = h.viewer(y)?;
+        assert!(!h.authorize(other, &h.worlds[i], Action::Play));
+        let invite = h.room(x, &format!("invite #{y}"), Instant::now());
+        assert_eq!(invite.is_ok(), scope != "solo");
+        if scope != "solo" {
+            pump(&mut h, &mut friend, 8, Some("!room accept"))?;
+            accept(&mut h, &mut friend)?;
+            assert_eq!(h.grants[&y].epoch, address);
+        }
+        let access = &h.worlds[i].target.access;
+        for gate in [&access.play, &access.watch] {
+            assert_eq!(
+                matches!(gate,Gate::Any(v) if v.contains(&Gate::Party)),
+                scope == "party"
+            );
+        }
+    }
+    Ok(())
+}

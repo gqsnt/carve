@@ -67,6 +67,7 @@ struct Sync {
     lane: Channel,
     widgets: Definitions,
     menu: Option<Box<menu::Menu>>,
+    sheet: Option<Box<menu::Sheet>>,
     manifest: Option<Manifest>,
     course: Option<ActiveCourse>,
     generation: u32,
@@ -145,6 +146,13 @@ impl Sync {
                         .value
                         .map(|b| CourseContext::decode(&b).context("invalid course context"))
                         .transpose()?;
+                }
+                Key::Sheet => {
+                    self.sheet = u
+                        .value
+                        .as_deref()
+                        .and_then(menu::Sheet::decode)
+                        .map(Box::new);
                 }
                 Key::Menu => {
                     self.menu = u
@@ -650,9 +658,25 @@ impl Remote {
         Ok(())
     }
     pub fn menu(&self) -> Option<&menu::Menu> {
-        self.sync.menu.as_deref()
+        self.sheet().map(|s| &s.table).or(self.sync.menu.as_deref())
+    }
+    pub fn sheet(&self) -> Option<&menu::Sheet> {
+        self.sync.sheet.as_deref()
+    }
+    pub fn ask(&mut self, ask: menu::Ask) -> Result<()> {
+        ensure!(
+            self.sheet().is_some_and(|s| s.accepts(ask)),
+            "stale or invalid request"
+        );
+        self.sync
+            .lane
+            .publish(Key::Ask, Some(ask.encode().context("invalid request")?))?;
+        Ok(())
     }
     pub fn select(&mut self, choice: menu::Selection) -> Result<()> {
+        if self.sheet().is_some() {
+            return self.ask(choice.try_into().map_err(anyhow::Error::msg)?);
+        }
         let m = self.menu().context("menu closed")?;
         ensure!(
             choice.generation == m.generation && m.allows(choice.digit),

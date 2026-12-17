@@ -1,45 +1,72 @@
+//! Action authority for structured CRV18 sheets. Only the server keeps
+//! record ids, extension handles and the authorizing attempt.
 use super::*;
+use carve_db::{Board, RecordId, archive::MediaId};
 use carve_net::{
-    Name,
-    menu::{Kind, Menu, ROWS, Row, Selection},
+    Name, Text,
+    menu::{Ask, Choice, Kind, Menu, ROWS, Row, Selection, Selector, Sheet, fuzzy},
 };
 use carve_sim::Style;
 use std::fmt::Write;
 
 pub(super) struct Open {
-    pub spec: Menu,
-    board: carve_db::Board,
+    sheet: Sheet,
+    origin: Board,
+    attempt: u64,
     extension: Option<usize>,
+    records: arrayvec::ArrayVec<RecordId, ROWS>,
+    query: Text,
+}
+fn selector(board: Board) -> Selector {
+    Selector {
+        track: board.track,
+        stage: board.stage,
+        style: board.style,
+    }
 }
 impl Session {
+    pub fn sheet(&self) -> Option<&Sheet> {
+        self.open.as_ref().map(|m| &m.sheet)
+    }
     pub fn menu(&self) -> Option<&Menu> {
-        self.open.as_ref().map(|m| &m.spec)
+        self.sheet().map(|s| &s.table)
+    }
+    fn table(&self, kind: Kind, page: u16, query: Text) -> Box<Open> {
+        let origin = self.runner.board();
+        let table = Menu {
+            generation: self.menu_epoch.wrapping_add(1).max(1),
+            kind,
+            page,
+            pages: 1,
+            rows: Default::default(),
+        };
+        Box::new(Open {
+            sheet: Sheet::new(table, selector(origin)),
+            origin,
+            attempt: self.runner.attempt(),
+            extension: None,
+            records: Default::default(),
+            query,
+        })
+    }
+    fn publish(&mut self, open: Box<Open>) {
+        self.menu_epoch = open.sheet.generation;
+        self.open = Some(open);
     }
     pub(super) fn extension_menu(
         &mut self,
         plugin: usize,
         labels: [carve_ext_abi::Caption; ROWS],
     ) -> Result<()> {
-        let mut rows = arrayvec::ArrayVec::new();
+        let mut open = self.table(Kind::Extension, 1, Text::new());
+        open.extension = Some(plugin);
         for label in labels.iter().filter(|l| !l.is_empty()) {
-            rows.push(Row {
+            open.sheet.table.rows.push(Row {
                 label: Name::from(label.as_str()).ok().context("extension label")?,
                 detail: Name::new(),
             });
         }
-        let generation = self.menu_epoch.wrapping_add(1).max(1);
-        self.menu_epoch = generation;
-        self.open = Some(Box::new(Open {
-            board: self.runner.board(),
-            extension: Some(plugin),
-            spec: Menu {
-                generation,
-                kind: Kind::Extension,
-                page: 1,
-                pages: 1,
-                rows,
-            },
-        }));
+        self.publish(open);
         Ok(())
     }
     pub(super) fn dismiss(&mut self) {
@@ -48,40 +75,87 @@ impl Session {
         }
     }
 }
+
 impl Server {
     pub(super) fn menu_command(&mut self, id: usize, cmd: &str) -> Result<bool> {
         let word = cmd.trim().trim_start_matches(['!', '/']);
         let word = word.strip_prefix("sm_").unwrap_or(word);
-        let kind = if ["style", "styles"]
-            .iter()
-            .any(|k| word.eq_ignore_ascii_case(k))
-        {
-            Kind::Styles
-        } else if self.host.setup().features.zones
-            && ["wr", "top", "maptop"]
-                .iter()
-                .any(|k| word.eq_ignore_ascii_case(k))
-        {
-            Kind::Records
-        } else if word.eq_ignore_ascii_case("maps") || word.eq_ignore_ascii_case("maplist") {
-            Kind::Maps
-        } else if self.host.setup().features.ssj && word.eq_ignore_ascii_case("ssj") {
-            Kind::Ssj
-        } else {
-            return Ok(false);
+        let (op, query) = word.split_once(' ').unwrap_or((word, ""));
+        let features = &self.host.setup().features;
+        let mut op = Text::from(op).ok().context("command too long")?;
+        op.make_ascii_lowercase();
+        let kind = match op.as_str() {
+            "style" | "styles" if query.is_empty() => Kind::Styles,
+            "wr" | "top" | "maptop" if features.zones && query.is_empty() => Kind::Records,
+            "maps" | "maplist" => Kind::Maps,
+            "roommaps" if self.room_maps.is_some() => Kind::RoomMaps,
+            "unfinished" => Kind::Unfinished,
+            "mapsleft" => {
+                // Preserve both the classic count and prefix command.
+                let s = self
+                    .slots
+                    .get_mut(id)
+                    .and_then(Option::as_mut)
+                    .context("not connected")?;
+                self.host.command(&self.arena.map, &mut s.runner, cmd)?;
+                Kind::Unfinished
+            }
+            "ssj" if features.ssj && query.is_empty() => Kind::Ssj,
+            "saves" if features.practice && query.is_empty() => Kind::Saves,
+            _ => return Ok(false),
         };
-        self.open_menu(id, kind, 1)?;
+        let query = Text::from(query.trim()).ok().context("search too long")?;
+        self.open_sheet(id, kind, 1, None, query)?;
         Ok(true)
     }
-    fn open_menu(&mut self, id: usize, kind: Kind, page: u16) -> Result<()> {
+
+    fn open_sheet(
+        &mut self,
+        id: usize,
+        kind: Kind,
+        page: u16,
+        display: Option<Selector>,
+        query: Text,
+    ) -> Result<()> {
         let session = self.session(id).context("not connected")?;
-        let board = session.runner.board();
+        let mut open = session.table(kind, page, query);
+        let board = open.origin;
         let viewer = session.runner.id;
-        let generation = session.menu_epoch.wrapping_add(1).max(1);
-        let mut rows = arrayvec::ArrayVec::new();
         let offset = usize::from(page.saturating_sub(1)) * ROWS;
+        let sheet = &mut open.sheet;
+        let rows = &mut sheet.table.rows;
         let total = match kind {
             Kind::Records => {
+                let selected = display.unwrap_or(sheet.board);
+                let courses = self.host.courses();
+                let course = courses.track(selected.track).context("unknown track")?;
+                course.stage_spawn(selected.stage, 0)?;
+                sheet.stages = if course.stages == 0 {
+                    0
+                } else {
+                    course.stages.saturating_add(1)
+                };
+                for t in courses
+                    .tracks
+                    .iter()
+                    .filter(|t| t.track != 0)
+                    .take(sheet.bonuses.capacity())
+                {
+                    sheet.bonuses.push(t.track);
+                }
+                sheet.board = selected;
+                let Selector {
+                    track,
+                    stage,
+                    style,
+                } = selected;
+                let board = Board {
+                    track,
+                    stage,
+                    style,
+                    rules: course.board_rules(self.host.setup().mode, stage, style),
+                    ..board
+                };
                 let db = self.host.storage();
                 let total = db.rank(board, viewer)?.total;
                 for record in db.top(board, offset, ROWS)? {
@@ -97,31 +171,85 @@ impl Server {
                             .context("invalid record label")?,
                         detail,
                     });
+                    open.records.push(record.id);
                 }
                 total
             }
-            Kind::Maps => {
-                let setup = self.host.setup();
-                for name in setup.rotation.iter().skip(offset).take(ROWS) {
-                    let detail = if name == &self.arena.name {
-                        "Current"
-                    } else if setup.features.mapvote {
-                        "Nominate"
-                    } else {
-                        ""
+            Kind::Maps | Kind::RoomMaps | Kind::Unfinished => {
+                let names = if kind == Kind::RoomMaps {
+                    self.room_maps.clone().context("no room catalog")?
+                } else {
+                    self.host.setup().rotation.clone()
+                };
+                let mut progress = std::collections::BTreeMap::new();
+                self.host.storage().map_progress(
+                    viewer,
+                    board.style,
+                    &mut |name, tier, done| {
+                        progress.insert(name.to_owned(), (tier, done));
+                    },
+                )?;
+                let mut matches = Vec::new();
+                for name in names.iter().filter(|s| carve_net::valid_stem(s)) {
+                    let Some(score) = fuzzy(&query, name) else {
+                        continue;
                     };
+                    let (tier, done) = progress.get(name).copied().unwrap_or_default();
+                    if kind == Kind::Unfinished && done {
+                        continue;
+                    }
+                    matches.push((score, name, tier, done));
+                }
+                if kind == Kind::Unfinished {
+                    matches.sort_unstable_by_key(|(score, name, tier, _)| {
+                        (tier.unwrap_or(9), *score, *name)
+                    });
+                } else if !query.is_empty() {
+                    matches.sort_unstable_by_key(|(score, name, _, _)| (*score, *name));
+                }
+                for &(_, name, tier, done) in matches.iter().skip(offset).take(ROWS) {
+                    let mut detail = Name::new();
+                    if let Some(t) = tier {
+                        write!(&mut detail, "T{t}  ")?;
+                    }
+                    detail.push_str(if name == &self.arena.name {
+                        "Current"
+                    } else if done {
+                        "Complete"
+                    } else if kind == Kind::RoomMaps {
+                        "Certified"
+                    } else {
+                        "Unfinished"
+                    });
                     let mut label = Name::new();
                     for c in name.chars() {
                         if label.try_push(c).is_err() {
                             break;
                         }
                     }
-                    rows.push(Row {
-                        label,
-                        detail: detail.try_into()?,
-                    });
+                    rows.push(Row { label, detail });
+                    sheet
+                        .maps
+                        .push(Text::from(name).ok().context("invalid map")?);
                 }
-                setup.rotation.len()
+                matches.len()
+            }
+            Kind::Saves => {
+                let saves = session.runner.saves();
+                let total = saves.len();
+                for (i, save) in saves.enumerate().skip(offset).take(ROWS) {
+                    let mut label = Name::new();
+                    let mut detail = Name::new();
+                    write!(&mut label, "{:02}     Stage {}", i + 1, save.stage)?;
+                    write!(
+                        &mut detail,
+                        "{} u/s     {}",
+                        save.speed,
+                        carve_plugins::Time(save.elapsed_ns)
+                    )?;
+                    rows.push(Row { label, detail });
+                }
+                total
             }
             Kind::Ssj => {
                 for (title, hint) in [
@@ -136,7 +264,6 @@ impl Server {
                 }
                 rows.len()
             }
-            Kind::Extension => anyhow::bail!("menu belongs to an extension"),
             Kind::Styles => {
                 for style in Style::ALL.into_iter().skip(offset).take(ROWS) {
                     let detail = if style == board.style { "Active" } else { "" };
@@ -147,100 +274,113 @@ impl Server {
                 }
                 Style::ALL.len()
             }
+            Kind::Extension => anyhow::bail!("extension opens its own sheet"),
         };
         let pages = u16::try_from(total.div_ceil(ROWS).max(1)).unwrap_or(u16::MAX);
         ensure!((1..=pages).contains(&page), "page unavailable");
-        let s = self.session_mut(id).context("not connected")?;
-        s.menu_epoch = generation;
-        s.open = Some(Box::new(Open {
-            spec: Menu {
-                generation,
-                kind,
-                page,
-                pages,
-                rows,
-            },
-            board,
-            extension: None,
-        }));
+        sheet.table.pages = pages;
+        self.session_mut(id).context("not connected")?.publish(open);
         Ok(())
     }
+
+    /// Earlier in-process extension hosts can still submit a selection.
     pub fn select(&mut self, id: usize, selection: Selection) -> Result<()> {
+        self.ask(id, selection.try_into().map_err(anyhow::Error::msg)?)
+    }
+    pub fn ask(&mut self, id: usize, ask: Ask) -> Result<()> {
         let s = self.session_mut(id).context("not connected")?;
-        let open = s.open.as_ref().context("menu closed")?;
-        let m = &open.spec;
-        let digit = selection.digit;
+        let open = s.open.as_ref().context("sheet closed")?;
+        let m = &open.sheet;
         ensure!(
-            m.generation == selection.generation
-                && open.board == s.runner.board()
-                && m.allows(digit),
-            "stale or invalid menu choice"
+            m.accepts(ask) && open.origin == s.runner.board(),
+            "stale or invalid sheet action"
         );
-        let extension = open.extension;
-        let (page, kind) = (m.page, m.kind);
-        if matches!(digit, 7 | 8) {
-            return self.open_menu(id, kind, if digit == 7 { page - 1 } else { page + 1 });
-        }
-        let row = m.rows.get(usize::from(digit - 1)).copied();
-        s.dismiss();
-        if digit == 9 {
-            return Ok(());
-        }
-        if let Some(plugin) = extension {
-            if digit == 6 {
-                return Ok(());
-            }
-            return self.event_choice(id, plugin, digit - 1);
-        }
-        if kind == Kind::Ssj {
-            self.command(
-                id,
-                match digit {
-                    1 => "!ssj all",
-                    3 => "!ssj off",
-                    _ => "!ssj 6",
-                },
-            )
-        } else if kind == Kind::Maps {
-            if digit == 6 {
-                return self.command(id, "!mapinfo");
-            }
-            let i = usize::from(page - 1) * ROWS + usize::from(digit - 1);
-            let name = self
-                .host
-                .setup()
-                .rotation
-                .get(i)
-                .context("map left rotation")?;
-            if *name == self.arena.name {
-                return self.command(id, "!mapinfo");
-            }
-            if self.host.setup().features.mapvote {
-                self.command(id, &format!("!nominate {name}"))
-            } else {
-                let text = format!("Map  •  {name}");
-                self.session_mut(id)
-                    .context("not connected")?
-                    .runner
-                    .notice(format_args!("{text}"));
+        let (page, kind, board, query) = (m.page, m.kind, m.board, open.query);
+        match ask.choice {
+            Choice::Close => {
+                s.dismiss();
                 Ok(())
             }
-        } else if kind == Kind::Styles {
-            let i = if digit == 6 {
-                0
-            } else {
-                usize::from(page - 1) * ROWS + usize::from(digit - 1)
-            };
-            let style = Style::ALL.get(i).context("missing style")?;
-            self.command(id, &format!("!style {}", style.label()))
-        } else if digit == 6 {
-            self.command(id, "!pr")
-        } else {
-            let row = row.context("missing result")?;
-            let rank = usize::from(page - 1) * ROWS + usize::from(digit);
-            s.runner
-                .notice(format_args!("#{rank}  •  {}  •  {}", row.label, row.detail));
-            Ok(())
+            Choice::Previous | Choice::Next => {
+                let next = if ask.choice == Choice::Next {
+                    page + 1
+                } else {
+                    page - 1
+                };
+                self.open_sheet(id, kind, next, Some(board), query)
+            }
+            Choice::Board(next) => self.open_sheet(id, kind, 1, Some(next), query),
+            Choice::Watch(i) | Choice::Race(i) => {
+                ensure!(open.attempt == s.runner.attempt(), "attempt changed");
+                let record = *open.records.get(usize::from(i)).context("missing record")?;
+                let race = matches!(ask.choice, Choice::Race(_));
+                ensure!(
+                    !race || board == selector(open.origin),
+                    "select this track and style before racing"
+                );
+                s.dismiss();
+                self.load_record(id, MediaId::Record(record), race)
+            }
+            Choice::Alternate => {
+                s.dismiss();
+                match kind {
+                    Kind::Records => self.command(id, "!pr"),
+                    Kind::Ssj => self.command(id, "!ssj 6"),
+                    Kind::Styles => self.command(id, "!style normal"),
+                    Kind::Maps | Kind::Unfinished => self.command(id, "!mapinfo"),
+                    _ => Ok(()),
+                }
+            }
+            Choice::Pick(i) => {
+                ensure!(open.attempt == s.runner.attempt(), "attempt changed");
+                let row = m.rows.get(usize::from(i)).copied().context("missing row")?;
+                let number = usize::from(page - 1) * ROWS + usize::from(i);
+                let extension = open.extension;
+                let map = m.maps.get(usize::from(i)).copied();
+                s.dismiss();
+                match kind {
+                    Kind::Extension => {
+                        self.event_choice(id, extension.context("missing extension")?, i)
+                    }
+                    Kind::Ssj => self.command(
+                        id,
+                        match i {
+                            0 => "!ssj all",
+                            2 => "!ssj off",
+                            _ => "!ssj 6",
+                        },
+                    ),
+                    Kind::Styles => {
+                        let style = Style::ALL.get(number).context("missing style")?;
+                        self.command(id, &format!("!style {}", style.label()))
+                    }
+                    Kind::Saves => self.command(id, &format!("!tele {}", number + 1)),
+                    Kind::Maps | Kind::Unfinished => {
+                        let name = map.context("missing map")?;
+                        if name.as_str() == self.arena.name {
+                            self.command(id, "!mapinfo")
+                        } else if self.host.setup().features.mapvote {
+                            self.command(id, &format!("!nominate {name}"))
+                        } else {
+                            self.session_mut(id)
+                                .context("not connected")?
+                                .runner
+                                .notice(format_args!("Map  •  {name}"));
+                            Ok(())
+                        }
+                    }
+                    Kind::RoomMaps => Ok(()),
+                    Kind::Records => {
+                        s.runner.notice(format_args!(
+                            "#{}  •  {}  •  {}",
+                            number + 1,
+                            row.label,
+                            row.detail
+                        ));
+                        Ok(())
+                    }
+                }
+            }
         }
     }
 }

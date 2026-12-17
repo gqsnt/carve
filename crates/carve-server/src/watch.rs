@@ -7,6 +7,7 @@ use carve_plugins::ReplayLoad;
 pub(super) struct Pending {
     attempt: u64,
     review: bool,
+    race: bool,
     reply: ReplayLoad,
 }
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -110,6 +111,9 @@ impl Server {
             .moderate
     }
     pub(super) fn archive(&mut self, id: usize, media: MediaId) -> Result<()> {
+        self.load_record(id, media, false)
+    }
+    pub(super) fn load_record(&mut self, id: usize, media: MediaId, race: bool) -> Result<()> {
         ensure!(self.host.setup().features.replays, "Spectating disabled");
         let review = matches!(media, MediaId::Report(_));
         ensure!(
@@ -125,6 +129,7 @@ impl Server {
         self.session_mut(id).context("not connected")?.archive = Some(Pending {
             attempt,
             review,
+            race,
             reply,
         });
         Ok(())
@@ -153,10 +158,16 @@ impl Server {
             return;
         }
         let result = job.reply.poll(&self.host);
+        let rate = self.host.physics().rate;
         let Some(s) = self.session_mut(id) else {
             return;
         };
         match result {
+            Ok(Some(bot)) if job.race => {
+                if let Err(e) = s.runner.race_archive(bot, rate) {
+                    s.runner.notice(format_args!("{e}"))
+                }
+            }
             Ok(Some(bot)) => {
                 s.focus = None;
                 s.reviewing = job.review;

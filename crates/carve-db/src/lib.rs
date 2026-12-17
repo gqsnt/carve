@@ -287,7 +287,40 @@ pub trait Storage: BatchWriter {
     fn invalidate(&mut self, id: RecordId, actor: AccountId, reason: &str) -> Result<()>;
     fn map(&mut self, name: &str, revision: u32) -> Result<MapId>;
     fn catalog(&mut self, names: &[String]) -> Result<()>;
-    fn maps_left(&self, player: PlayerId, style: Style, prefix: &str) -> Result<Remaining>;
+    /// Visit the same catalogue used for !mapsleft, including tier when published.
+    fn map_progress(
+        &self,
+        player: PlayerId,
+        style: Style,
+        visit: &mut dyn FnMut(&str, Option<u8>, bool),
+    ) -> Result<()>;
+    fn maps_left(&self, player: PlayerId, style: Style, prefix: &str) -> Result<Remaining> {
+        ensure!(
+            prefix.len() <= 128 && !prefix.chars().any(char::is_control),
+            "bad prefix"
+        );
+        let mut out = Remaining {
+            count: 0,
+            total: 0,
+            preview: vec![],
+        };
+        self.map_progress(player, style, &mut |name, _, finished| {
+            if !name
+                .get(..prefix.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+            {
+                return;
+            }
+            out.total += 1;
+            if !finished {
+                out.count += 1;
+                if out.preview.len() < 5 {
+                    out.preview.push(name.to_owned());
+                }
+            }
+        })?;
+        Ok(out)
+    }
     fn zones(&self, map: MapId) -> Result<Vec<Zone>>;
     fn replace_zones(&mut self, map: MapId, zones: &[Zone]) -> Result<()>;
     fn submit(&mut self, run: Run, splits: &[Split], replay: Option<&[u8]>) -> Result<Outcome>;

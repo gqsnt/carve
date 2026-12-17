@@ -1344,3 +1344,71 @@ fn ranked_bhop_prehops_clamp_in_prediction_and_on_the_server() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn structured_sheet_asks_roundtrip_and_reject_cross_attempt_actions() -> Result<()> {
+    use carve_net::menu::{Choice, Kind, Selector};
+    let mut d = Dedicated::bind(common::server()?, "127.0.0.1:0".parse()?)?;
+    let arena = d.server.arena.clone();
+    let mut r = connect(&mut d, "Client", false)?;
+    let mut pump = |r: &mut Remote, cmd: Option<&str>| -> Result<()> {
+        for tick in 0..18 {
+            r.step(
+                &arena.map,
+                UserCmd::default(),
+                if tick == 0 {
+                    cmd.and_then(|s| Text::from(s).ok())
+                } else {
+                    None
+                },
+            )?;
+            d.poll()?;
+            d.tick(Instant::now());
+            r.poll(&arena.map)?;
+        }
+        Ok(())
+    };
+    for (cmd, kind) in [
+        ("!wr", Kind::Records),
+        ("!top", Kind::Records),
+        ("!maptop", Kind::Records),
+        ("!style", Kind::Styles),
+        ("!styles", Kind::Styles),
+        ("!maps", Kind::Maps),
+        ("!maplist", Kind::Maps),
+        ("!ssj", Kind::Ssj),
+        ("!saves", Kind::Saves),
+        ("!mapsleft", Kind::Unfinished),
+    ] {
+        if kind == Kind::Saves {
+            pump(&mut r, Some("!save"))?;
+        }
+        pump(&mut r, Some(cmd))?;
+        let sheet = r.sheet().context("missing sheet")?;
+        assert_eq!(sheet.kind, kind);
+        if kind == Kind::Saves {
+            assert_eq!(sheet.rows.len(), 1);
+        }
+        let stale = sheet.ask(Choice::Close);
+        if kind == Kind::Records {
+            let other = Selector {
+                style: carve_sim::Style::Scroll,
+                ..sheet.board
+            };
+            r.ask(sheet.ask(Choice::Board(other)))?;
+            pump(&mut r, None)?;
+            assert_eq!(r.sheet().context("selector")?.board, other);
+            assert_ne!(r.view().player.style, other.style);
+            assert!(r.ask(stale).is_err());
+        }
+        r.ask(r.sheet().context("unexpected close")?.ask(Choice::Close))?;
+        pump(&mut r, None)?;
+        assert!(r.sheet().is_none());
+        assert!(r.ask(stale).is_err());
+    }
+    pump(&mut r, Some("!styles"))?;
+    let pick = r.sheet().context("styles")?.ask(Choice::Pick(1));
+    d.server.command(0, "!r")?;
+    assert!(d.server.ask(0, pick).is_err());
+    Ok(())
+}

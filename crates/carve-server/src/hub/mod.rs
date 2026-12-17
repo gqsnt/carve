@@ -512,6 +512,9 @@ impl Hub {
             let capacity = usize::from(load.target.capacity);
             ensure!(server.capacity() == capacity, "wrong capacity");
             server.hub_requests = Some(VecDeque::with_capacity(capacity * 2));
+            server.room_maps = self
+                .template(SpawnPolicy::Vip)
+                .map(|target| target.maps().clone());
             server.zone_locked =
                 load.target.presence.spawn().is_some() || self.config().ruleset.is_some();
             server.host.set_control(if state.active() {

@@ -12,6 +12,9 @@ pub enum Kind {
     Maps,
     Ssj,
     Extension,
+    Saves,
+    Unfinished,
+    RoomMaps,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Row {
@@ -58,6 +61,9 @@ impl Menu {
             Kind::Maps,
             Kind::Ssj,
             Kind::Extension,
+            Kind::Saves,
+            Kind::Unfinished,
+            Kind::RoomMaps,
         ]
         .get(r.u8()? as usize)?;
         let page = r.u16()?;
@@ -136,4 +142,23 @@ impl Column {
         .copied()
         .unwrap_or_default()
     }
+}
+
+mod sheet;
+pub use sheet::{Ask, Choice, Selector, Sheet};
+
+/// Rank exact and consecutive matches ahead of ordered subsequences.
+/// Search is case-insensitive on ASCII map stems and never allocates.
+pub fn fuzzy(needle: &str, value: &str) -> Option<usize> {
+    let mut next = 0;
+    let mut score = 0;
+    for c in needle.chars().filter(|c| !c.is_whitespace()) {
+        let start = next;
+        let offset = value
+            .get(next..)?
+            .find(|v: char| v.eq_ignore_ascii_case(&c))?;
+        next += offset + c.len_utf8();
+        score += offset * if start == 0 { 1 } else { 4 };
+    }
+    Some(score)
 }

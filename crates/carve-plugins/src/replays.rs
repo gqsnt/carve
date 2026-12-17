@@ -304,6 +304,28 @@ impl GhostBot {
 }
 
 impl Runner {
+    /// Race the selected record on the matching board. An archive
+    /// request cannot move the runner, change style or replace a new run.
+    pub fn race_archive(&mut self, mut bot: GhostBot, rate: carve_sim::TickRate) -> Result<()> {
+        ensure!(
+            bot.record.run.board == self.board && !self.watching(),
+            "select this track and style before racing"
+        );
+        bot.playback = None;
+        bot.preview = None;
+        bot.world = true;
+        bot.started = self
+            .clock
+            .saturating_sub(self.timer.main.elapsed / rate.interval().as_nanos() as u64);
+        self.notice(format_args!(
+            "Racing {}  •  {}",
+            bot.record.name,
+            Time(bot.record.run.elapsed_ns)
+        ));
+        self.ghosts[0] = Some(bot);
+        Ok(())
+    }
+
     pub fn watch_archive(&mut self, bot: GhostBot) {
         self.watch_live();
         self.watching = Some(1);

@@ -625,34 +625,27 @@ impl Storage for Sqlite {
         Ok(())
     }
 
-    fn maps_left(&self, player: PlayerId, style: Style, prefix: &str) -> Result<Remaining> {
-        ensure!(
-            prefix.len() <= 128 && !prefix.chars().any(char::is_control),
-            "bad prefix"
-        );
-        let mut query=self.db.prepare_cached("SELECT c.name, EXISTS (
+    fn map_progress(
+        &self,
+        player: AccountId,
+        style: Style,
+        visit: &mut dyn FnMut(&str, Option<u8>, bool),
+    ) -> Result<()> {
+        let mut query=self.db.prepare_cached("SELECT c.name, t.tier, EXISTS (
                 SELECT 1 FROM records r WHERE r.status<>'legacy' AND r.map=c.current_id AND r.player=? AND r.style=? AND r.track=0 AND r.stage=0
-            ) FROM catalog c WHERE instr(lower(c.name),lower(?))=1 ORDER BY c.name")?;
-        let mut rows = query.query(params![player.0, style as u8, prefix])?;
-        let mut remaining = Remaining {
-            count: 0,
-            total: 0,
-            preview: vec![],
-        };
+            ) FROM catalog c LEFT JOIN map_tiers t ON t.map=c.current_id ORDER BY c.name")?;
+        let mut rows = query.query(params![player.0, style as u8])?;
         while let Some(row) = rows.next()? {
-            remaining.total += 1;
-            if !row.get::<_, bool>(1)? {
-                remaining.count += 1;
-                if remaining.preview.len() < 5 {
-                    let name: String = row.get(0)?;
-                    ensure!(name_ok(&name, 256), "invalid map in catalog");
-                    remaining.preview.push(name);
-                }
-            }
+            let name: String = row.get(0)?;
+            ensure!(name_ok(&name, 256), "invalid map in catalog");
+            visit(
+                &name,
+                row.get::<_, Option<u8>>(1)?.filter(|t| (1..=8).contains(t)),
+                row.get(2)?,
+            );
         }
-        Ok(remaining)
+        Ok(())
     }
-
     fn zones(&self, map: MapId) -> Result<Vec<Zone>> {
         let mut query=self.db.prepare_cached("SELECT track,kind,number,x0,y0,z0,x1,y1,z1,
             spawn_x,spawn_y,spawn_z,pitch,yaw,speed_limit,branch,brush,COALESCE(source_id,0),COALESCE(target,''),COALESCE(phys_clamp,0)

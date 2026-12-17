@@ -9,7 +9,19 @@ const SAVE_LIMIT: usize = 64;
 
 /// A location is a complete movement and trigger state. Pending delays
 /// are relative to the copied map clock and do not age in storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SaveInfo {
+    pub stage: u16,
+    pub speed: u32,
+    pub elapsed_ns: u64,
+}
+impl Runner {
+    pub fn saves(&self) -> impl ExactSizeIterator<Item = SaveInfo> + '_ {
+        self.practice.stack.iter().map(|s| s.info)
+    }
+}
 struct Save {
+    info: SaveInfo,
     player: Player,
     io: MapState,
 }
@@ -33,11 +45,16 @@ impl Practice {
         self.selected = 0;
     }
 
-    fn push(&mut self, player: Player, io: &MapState) {
+    fn push(&mut self, player: Player, io: &MapState, hud: Readout) {
         if self.stack.len() == SAVE_LIMIT {
             self.stack.pop_front();
         }
         self.stack.push_back(Save {
+            info: SaveInfo {
+                stage: hud.stage,
+                speed: player.velocity.truncate().length().round() as u32,
+                elapsed_ns: hud.elapsed_ns,
+            },
             player,
             io: io.clone(),
         });
@@ -140,7 +157,7 @@ impl Plugin for PracticeCommands {
                     p.mode = MoveMode::Walk;
                     p.velocity = carve_sim::Vec3::ZERO;
                 }
-                r.practice.push(p, &r.io);
+                r.practice.push(p, &r.io, r.readout());
                 let n = r.practice.counts().1;
                 r.notice(format_args!("Saved location {n}"));
             }

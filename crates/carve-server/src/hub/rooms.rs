@@ -2,6 +2,29 @@
 //! channels. Spawn policies decide only who can request materialization.
 use super::*;
 
+/// A caller can narrow a configured gate, never grant new access.
+fn narrow(gate: &mut Gate, scope: &str) {
+    match gate {
+        Gate::Any(gates) => {
+            for g in gates.iter_mut() {
+                narrow(g, scope);
+            }
+            gates.retain(|g| !matches!(g,Gate::Any(v) if v.is_empty()));
+        }
+        Gate::Owner => (),
+        Gate::Invited if scope != "solo" => (),
+        Gate::Party if scope == "party" => (),
+        _ => *gate = Gate::Any(vec![]),
+    }
+}
+pub(super) fn permits_invite(gate: &Gate) -> bool {
+    match gate {
+        Gate::Invited => true,
+        Gate::Any(gates) => gates.iter().any(permits_invite),
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Rooms {
     next_spawn: HashMap<AccountId, Instant>,
@@ -86,6 +109,10 @@ impl Hub {
                     v.vip() && self.worlds[j].target.presence.spawn() == Some(SpawnPolicy::Vip),
                     "VIP room required"
                 );
+                ensure!(
+                    permits_invite(&self.worlds[j].target.access.play),
+                    "room is solo"
+                );
                 let recipient = SessionId(
                     rest.trim_start_matches('#')
                         .parse()
@@ -141,8 +168,15 @@ impl Hub {
             map => {
                 ensure!(v.vip(), "VIP account required");
                 ensure!(
-                    matches!(rest, "" | "private" | "--private"),
-                    "!room <map> [private]"
+                    matches!(
+                        rest,
+                        "" | "private"
+                            | "--private"
+                            | "private solo"
+                            | "private party"
+                            | "private invite"
+                    ),
+                    "!room <map> [private [solo|party|invite]]"
                 );
                 let t = self
                     .template(SpawnPolicy::Vip)
@@ -158,7 +192,13 @@ impl Hub {
                         w.population()
                     );
                 }
-                (t.clone(), map, None)
+                let mut target = t.clone();
+                if let Some(scope) = rest.strip_prefix("private ") {
+                    let spec = Arc::make_mut(&mut target.0);
+                    narrow(&mut spec.access.play, scope);
+                    narrow(&mut spec.access.watch, scope);
+                }
+                (target, map, None)
             }
         };
         ensure!(

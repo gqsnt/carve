@@ -358,37 +358,22 @@ impl Storage for Live {
     fn catalog(&mut self, _: &[String]) -> Result<()> {
         bail!("catalog is fixed for the active map")
     }
-    fn maps_left(&self, p: AccountId, style: Style, prefix: &str) -> Result<Remaining> {
-        ensure!(
-            prefix.len() <= 128 && !prefix.chars().any(char::is_control),
-            "bad prefix"
-        );
-        let mut out = Remaining {
-            count: 0,
-            total: 0,
-            preview: vec![],
-        };
+    fn map_progress(
+        &self,
+        player: AccountId,
+        style: Style,
+        visit: &mut dyn FnMut(&str, Option<u8>, bool),
+    ) -> Result<()> {
         for (name, id) in self.data.catalog.iter() {
-            if !name
-                .get(..prefix.len())
-                .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
-            {
-                continue;
-            }
-            out.total += 1;
-            if id.is_none_or(|m| {
+            let finished = id.is_some_and(|m| {
                 self.data
                     .completed
                     .get(&m)
-                    .is_none_or(|s| !s.contains(&(p, style as u8)))
-            }) {
-                out.count += 1;
-                if out.preview.len() < 5 {
-                    out.preview.push(name.clone())
-                }
-            }
+                    .is_some_and(|s| s.contains(&(player, style as u8)))
+            });
+            visit(name, self.data.catalog_tiers.get(name).copied(), finished);
         }
-        Ok(out)
+        Ok(())
     }
     fn zones(&self, map: MapId) -> Result<Vec<Zone>> {
         self.verify_map(map)?;

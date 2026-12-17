@@ -153,6 +153,15 @@ impl Hub {
                 let play = w.state.active() && self.authorize(v, w, Action::Play);
                 if play || self.authorize(v, w, Action::Spectate) {
                     let mut row = describe(&w.target, Some(w), false);
+                    if own && w.target.presence.spawn() == Some(SpawnPolicy::Vip) {
+                        row.label.clear();
+                        row.label
+                            .push_str(if rooms::permits_invite(&w.target.access.play) {
+                                "Your VIP room"
+                            } else {
+                                "Your solo room"
+                            });
+                    }
                     if !play {
                         row.flags |= flags::WATCH_ONLY;
                     }

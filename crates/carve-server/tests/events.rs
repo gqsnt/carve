@@ -62,12 +62,25 @@ fn shared_tick_boundary_and_freeze_across_rates_and_wrap() -> Result<()> {
     ] {
         let mut s = world(2, rate)?;
         s.command(0, "!race menu")?;
-        let menu = s.session(0).unwrap().menu().unwrap();
+        let sheet = s
+            .session(0)
+            .unwrap()
+            .sheet()
+            .context("missing extension sheet")?;
+        let bytes = sheet.encode().context("extension table")?;
+        let decoded = carve_net::menu::Sheet::decode(&bytes).context("extension roundtrip")?;
+        assert_eq!(decoded.kind, carve_net::menu::Kind::Extension);
+        let menu = &decoded.table;
         let join = Selection {
             generation: menu.generation,
             digit: 1,
         };
-        s.select(0, join)?;
+        let action = decoded.ask(carve_net::menu::Choice::Pick(0));
+        s.ask(
+            0,
+            carve_net::menu::Ask::decode(&action.encode().context("encode")?).context("decode")?,
+        )?;
+        assert!(s.ask(0, action).is_err());
         assert!(s.select(0, join).is_err());
         s.command(1, "say !race join")?;
         s.command(1, "!race start")?;

@@ -495,7 +495,7 @@ impl Course {
         }
     }
 
-    pub(super) fn board_rules(&self, mode: Mode, stage: u16, style: Style) -> carve_sim::Hash {
+    pub fn board_rules(&self, mode: Mode, stage: u16, style: Style) -> carve_sim::Hash {
         use sha2::{Digest, Sha256};
         let digest = carve_sim::RulesManifest {
             style,
