@@ -38,6 +38,7 @@ pub enum Action {
     ToggleFavorite,
     Setting(usize),
     Volume(crate::volume::Channel, u8),
+    Mute(crate::volume::Channel),
     Bind(usize),
     Defaults,
     Scroll(isize),
@@ -62,6 +63,10 @@ pub const HOME: [(Action, &str); 5] = [
 ];
 
 pub struct Lobby {
+    #[cfg(feature = "audio")]
+    preview: Option<Box<crate::audio::Audio>>,
+    #[cfg(feature = "audio")]
+    audio_edit: Option<(crate::volume::Channel, Instant)>,
     pub question: Option<crate::link::Link>,
     pub map_issue: Option<crate::options::MapIssue>,
     pub options: Options,
@@ -99,6 +104,10 @@ impl Lobby {
     pub fn new(options: Options) -> Self {
         let page = options.page;
         let mut menu = Self {
+            #[cfg(feature = "audio")]
+            preview: None,
+            #[cfg(feature = "audio")]
+            audio_edit: None,
             options,
             page: Page::Home,
             in_game: false,
@@ -114,7 +123,7 @@ impl Lobby {
             search: Text::new(),
             recent: false,
             direct: Text::new(),
-            hits: Vec::with_capacity(64),
+            hits: Vec::with_capacity(224),
             hover: None,
             rows: vec![],
             capture: None,
@@ -159,6 +168,11 @@ impl Lobby {
     }
     pub fn open(&mut self, page: Page) {
         if !matches!(page, Page::Settings | Page::Binds) {
+            #[cfg(feature = "audio")]
+            {
+                self.preview = None;
+                self.audio_edit = None;
+            }
             self.in_game = false;
         }
         if page != Page::Favorites {
@@ -379,6 +393,36 @@ impl Lobby {
         Intent::None
     }
 
+    fn changed_audio(&mut self, channel: crate::volume::Channel) {
+        #[cfg(not(feature = "audio"))]
+        let _ = channel;
+        #[cfg(feature = "audio")]
+        {
+            let at = Instant::now();
+            let v = self.options.profile.data.audio;
+            if self.in_game {
+                // Use the active device on the next settings frame.
+                self.audio_edit = Some((channel, at));
+            } else if !self.options.offscreen() {
+                if self.preview.is_none() {
+                    self.preview = crate::audio::Audio::for_settings(v).map(Box::new);
+                }
+                if let Some(output) = &mut self.preview {
+                    output.levels(v);
+                    output.preview(channel, at);
+                }
+            }
+        }
+    }
+    #[cfg(feature = "audio")]
+    pub(crate) fn apply_audio(&mut self, output: Option<&mut crate::audio::Audio>) {
+        if let Some((channel, at)) = self.audio_edit.take()
+            && let Some(output) = output
+        {
+            output.levels(self.options.profile.data.audio);
+            output.preview(channel, at);
+        }
+    }
     pub fn action(&mut self, action: Action) -> Intent {
         match self.act(action) {
             Ok(intent) => intent,
@@ -434,7 +478,15 @@ impl Lobby {
                     *channel.slider(&mut c.audio) = percent;
                     Ok(())
                 })?;
+                self.changed_audio(channel);
                 self.message(format!("{}  {}%", channel.label(), percent));
+            }
+            Action::Mute(channel) => {
+                self.options.profile.update(|c| {
+                    channel.toggle(&mut c.audio);
+                    Ok(())
+                })?;
+                self.changed_audio(channel);
             }
             Action::Refresh => self.refresh(),
             Action::Search => self.replace = true,

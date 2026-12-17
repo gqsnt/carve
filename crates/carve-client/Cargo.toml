@@ -13,7 +13,7 @@ workspace = true
 # Replay capture test only. The client exposes no fixture physics preset.
 sdk-fixtures = ["carve-sim/sdk-fixtures"]
 default = ["audio"]
-audio = ["dep:maudio", "dep:miniaudio", "dep:libm"]
+audio = ["dep:maudio", "dep:miniaudio", "dep:libm", "dep:rtrb"]
 
 [target.'cfg(not(all(windows,target_env="gnu")))'.dependencies]
 maudio = { version = "=0.1.16", optional = true }
@@ -23,6 +23,7 @@ maudio = { version = "=0.1.16", optional = true }
 miniaudio = { package = "om-fork-miniaudio", version = "=0.12.2", default-features = false, features = ["ma-log-level-error","ma-no-jack"], optional = true }
 
 [dependencies]
+rtrb = { version = "0.3", optional = true }
 libm = {workspace=true, optional=true}
 crc32fast.workspace = true
 carve-ext-abi.workspace = true

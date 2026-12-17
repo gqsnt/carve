@@ -9,11 +9,7 @@ use carve_sim::{
     game::{MapSound, SoundAction},
 };
 use std::{
-    sync::{
-        Arc,
-        atomic::Ordering,
-        mpsc::{Receiver, SyncSender, TrySendError},
-    },
+    sync::{Arc, atomic::Ordering, mpsc::Receiver},
     thread,
     time::{Duration, Instant},
 };
@@ -252,11 +248,14 @@ impl Room {
     }
 }
 
+// Only decoders share the producer. A replacement waits for the previous
+// scene to drop it. The device owns the independent, wait-free consumer.
+pub(super) type Feed = Arc<std::sync::Mutex<rtrb::Producer<Music>>>;
 pub(super) fn run(
     assets: Assets,
     tracks: Vec<Track>,
     listener: Receiver<Listener>,
-    output: SyncSender<Music>,
+    output: Feed,
     control: Arc<Control>,
     scene: u32,
 ) {
@@ -264,6 +263,9 @@ pub(super) fn run(
     if room.sources.is_empty() {
         return;
     }
+    let Ok(mut output) = output.lock() else {
+        return;
+    };
     let start = Instant::now();
     let playing =
         || !control.stop.load(Ordering::Acquire) && control.scene.load(Ordering::Acquire) == scene;
@@ -280,11 +282,13 @@ pub(super) fn run(
             continue;
         };
         while playing() && control.music_gain() > 0. {
-            match output.try_send((scene, chunk)) {
-                Ok(()) => break,
-                Err(TrySendError::Disconnected(_)) => return,
-                Err(TrySendError::Full(_)) => thread::park_timeout(Duration::from_millis(5)),
+            if output.is_abandoned() {
+                return;
             }
+            if output.push((scene, chunk)).is_ok() {
+                break;
+            }
+            thread::park_timeout(Duration::from_millis(5));
         }
     }
 }

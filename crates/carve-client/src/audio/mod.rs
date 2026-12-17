@@ -5,7 +5,10 @@ mod device;
 mod driver;
 mod effects;
 mod mixer;
+mod movement;
 mod music;
+#[cfg(test)]
+mod qualification;
 #[cfg(test)]
 mod tests;
 
@@ -113,15 +116,17 @@ pub(crate) struct Audio {
     history: History,
     contacts: Contacts,
     control: Arc<Control>,
-    output: SyncSender<Cue>,
-    music: SyncSender<mixer::Music>,
+    output: rtrb::Producer<mixer::Queued>,
+    music: music::Feed,
     listener: Option<SyncSender<music::Listener>>,
     worker: Option<thread::Thread>,
-    peers: [Option<Avatar>; VISIBLE_PEERS],
-    focus: Option<Avatar>,
-    rising: bool,
-    hear_peers: bool,
-    interval: u32,
+    peers: [movement::Footing; VISIBLE_PEERS],
+    focus: movement::Footing,
+    levels: Volume,
+    movement: movement::Movement,
+    last_motion: Option<u32>,
+    last_rewind: Option<u32>,
+    last_preview: Option<(Channel, std::time::Instant)>,
 }
 impl Drop for Audio {
     fn drop(&mut self) {
@@ -132,35 +137,52 @@ impl Drop for Audio {
     }
 }
 impl Audio {
-    fn channel(
+    fn routing(
         rate: TickRate,
         levels: Volume,
         contacts: Contacts,
-    ) -> (Self, Mixer, SyncSender<mixer::Music>) {
+    ) -> (
+        Self,
+        rtrb::Consumer<mixer::Queued>,
+        rtrb::Consumer<mixer::Music>,
+    ) {
         static SERIAL: AtomicU64 = AtomicU64::new(1);
         let history = History::new(SERIAL.fetch_add(1, Ordering::Relaxed), 1);
-        let (output, input) = mpsc::sync_channel(mixer::QUEUE);
-        let (sink, music) = mpsc::sync_channel(3);
+        let (output, input) = rtrb::RingBuffer::new(mixer::QUEUE);
+        let (tx, music) = rtrb::RingBuffer::new(3);
         let control = Arc::new(Control::new(levels));
-        let mixer = Mixer::new(input, music, control.clone());
         (
             Self {
                 history,
                 contacts,
                 control,
                 output,
-                music: sink.clone(),
+                levels,
+                music: Arc::new(std::sync::Mutex::new(tx)),
                 listener: None,
                 worker: None,
-                peers: [None; VISIBLE_PEERS],
-                focus: None,
-                rising: false,
-                hear_peers: levels.peers != 0,
-                interval: rate.ticks(0.31).max(1),
+                peers: [Default::default(); VISIBLE_PEERS],
+                focus: Default::default(),
+                movement: movement::Movement::new(rate),
+                last_motion: None,
+                last_rewind: None,
+                last_preview: None,
             },
-            mixer,
-            sink,
+            input,
+            music,
         )
+    }
+    #[cfg(test)]
+    fn channel(rate: TickRate, levels: Volume, contacts: Contacts) -> (Self, Mixer, music::Feed) {
+        let (a, input, music) = Self::routing(rate, levels, contacts);
+        let tx = a.music.clone();
+        let mixer = Mixer::new(
+            input,
+            music,
+            a.control.clone(),
+            effects::Bank::prepare(None),
+        );
+        (a, mixer, tx)
     }
     pub fn start(scene: Soundscape, rate: TickRate, levels: Volume) -> Option<Self> {
         Self::with_sink(scene, rate, levels, false)
@@ -178,7 +200,7 @@ impl Audio {
         levels: Volume,
         test_sink: bool,
     ) -> Option<Self> {
-        let (mut audio, mut mixer, _) = Self::channel(rate, levels, scene.contacts);
+        let (mut audio, input, music) = Self::routing(rate, levels, scene.contacts);
         // Installation assets are fixed for the device lifetime. Map switches
         // replace only the ambient soundscape. Never decode in the callback.
         let installed = scene
@@ -190,9 +212,8 @@ impl Audio {
         let worker = thread::Builder::new()
             .name("carve-audio".into())
             .spawn(move || {
-                if let Some(files) = installed {
-                    mixer.effects = effects::Bank::load(files);
-                }
+                let effects = effects::Bank::prepare(installed);
+                let mixer = Mixer::new(input, music, shared.clone(), effects);
                 device::run(mixer, shared, test_sink)
             })
             .map_err(|e| eprintln!("Audio disabled ({e})"))
@@ -233,19 +254,68 @@ impl Audio {
             .wrapping_add(1);
         self.control.speed.store(0, Ordering::Relaxed);
         self.control.reset.fetch_add(1, Ordering::Release);
-        self.rising = false;
-        self.focus = None;
-        self.peers.fill(None);
-        self.interval = rate.ticks(0.31).max(1);
+        self.movement = movement::Movement::new(rate);
+        self.focus = Default::default();
+        self.peers.fill(Default::default());
+        self.last_motion = None;
+        self.last_rewind = None;
         self.contacts = scene.contacts;
         self.play(scene.assets, scene.tracks, generation);
     }
     pub fn bind(&mut self, session: u64, epoch: u32) {
         self.history = History::new(session, epoch);
+        self.last_motion = None;
+        self.last_rewind = None;
+        self.cut();
+    }
+    fn cut(&mut self) {
+        self.movement = movement::Movement::new(self.movement.rate);
+        self.control.cut.fetch_add(1, Ordering::Release);
+        self.focus = Default::default();
+        self.peers.fill(Default::default());
     }
     pub fn levels(&mut self, v: Volume) {
-        self.hear_peers = v.peers != 0;
+        self.levels = v;
         self.control.levels(v);
+    }
+
+    pub fn preview(&mut self, channel: Channel, now: std::time::Instant) {
+        let sound = match channel {
+            Channel::Movement => Sound::Hop,
+            Channel::Timer => Sound::Timer(TimerTone::Split),
+            Channel::Weapons => Sound::Fire(Weapon::Usp),
+            Channel::Ui => Sound::Save,
+            _ => return,
+        };
+        if Channel::Master.muted(self.levels)
+            || self.levels.master == 0
+            || channel.muted(self.levels)
+            || channel.percent(self.levels) == 0
+            || self.last_preview.is_some_and(|(c, then)| {
+                c == channel
+                    && now.saturating_duration_since(then) < std::time::Duration::from_millis(180)
+            })
+        {
+            return;
+        }
+        self.last_preview = Some((channel, now));
+        let _ = self.output.push(self.control.stamp(Cue {
+            sound,
+            gain: 0.38,
+            pan: 0.,
+            peer: false,
+        }));
+    }
+    pub fn for_settings(levels: Volume) -> Option<Self> {
+        Self::start(
+            Soundscape {
+                contacts: Contacts::default(),
+                assets: None,
+                tracks: Vec::new(),
+            },
+            TickRate::Hundred,
+            levels,
+        )
     }
     pub fn command(&self, line: &str) -> bool {
         match line
@@ -274,7 +344,7 @@ impl Audio {
             event_seq: lane,
         };
         if self.history.claim(key) {
-            let _ = self.output.try_send(cue);
+            let _ = self.output.push(self.control.stamp(cue));
         }
     }
     fn local(&mut self, tick: u32, lane: u8, sound: Sound, gain: f32) {
@@ -300,7 +370,7 @@ impl Audio {
         }
     }
     pub fn peers(&self) -> bool {
-        self.hear_peers
+        self.levels.peers > 0 && !Channel::Peers.muted(self.levels)
     }
     fn speed(&self, speed: f32) {
         self.control
@@ -309,28 +379,61 @@ impl Audio {
     }
     pub fn focused(&mut self, tick: u32, avatar: Avatar, speed: f32) {
         self.speed(speed);
-        if let Some(old) = self.focus.replace(avatar)
-            && old.cut == avatar.cut
+        if let Some(impact) = self.focus.observe(
+            tick,
+            avatar,
+            self.movement.rate,
+            self.levels.movement_preset,
+        ) {
+            let (lane, sound, gain) =
+                impact.cue(|| self.contacts.at(avatar.position), self.step_gain(speed));
+            if sound != Sound::Step(Semantic::Ramp) {
+                self.local(tick, lane, sound, gain);
+            }
+        }
+    }
+    fn step_gain(&self, speed: f32) -> f32 {
+        let trim = self.levels.footsteps.map_or(1., |v| f32::from(v) / 46.);
+        trim * (speed / 260.).clamp(0.35, 1.)
+            * if self.levels.movement_preset == crate::volume::MovementPreset::Classic {
+                1.
+            } else {
+                0.78
+            }
+    }
+    /// Remote snapshots can deliver a timer event or camera cut between
+    /// predicted commands. Only an explicit practice cursor can tick rewind.
+    pub fn authority(&mut self, previous: &View, current: &View, cut: bool) {
+        use carve_sim::game::{Phase, Rewind};
+        self.timer(current.timer_tone);
+        if cut {
+            self.cut();
+        }
+        if current.hud.watching.is_some() {
+            return;
+        }
+        let tick = current.tick;
+        if current.hud.saved > previous.hud.saved {
+            self.local(tick, 11, Sound::Save, 1.);
+        } else if current.hud.saved != 0
+            && current.hud.phase == Phase::Practice
+            && previous.view_epoch != current.view_epoch
+            && current.player.mode == previous.player.mode
+            && current.hud.rewind.flags & Rewind::REWINDING == 0
         {
-            let delta = avatar.position - old.position;
-            if delta.z > 1.3 && delta.z < 8. && !self.rising {
-                self.local(tick, 0, Sound::Jump, 0.65);
-            } else if avatar.grounded
-                && old.grounded
-                && speed > 80.
-                && delta.z.abs() < 0.5
-                && tick.is_multiple_of(self.interval)
-            {
-                self.local(
-                    tick,
-                    2,
-                    Sound::Step(self.contacts.at(avatar.position)),
-                    0.85,
-                );
-            }
-            if delta.length_squared() > 0. {
-                self.rising = delta.z > 0.5;
-            }
+            self.local(tick, 12, Sound::Load, 1.);
+        }
+        let cursor = current.hud.rewind;
+        if !cut
+            && cursor.flags & Rewind::REWINDING != 0
+            && cursor.back_deci_s != previous.hud.rewind.back_deci_s
+            && self.last_rewind.is_none_or(|t| {
+                let elapsed = tick.wrapping_sub(t);
+                elapsed >= movement::ticks(self.movement.rate, 80) && elapsed <= i32::MAX as u32
+            })
+        {
+            self.last_rewind = Some(tick);
+            self.local(tick, 13, Sound::Rewind, 1.);
         }
     }
     fn listen(&mut self, tick: u32, at: Vec3, mut sounds: [Option<carve_sim::game::MapSound>; 8]) {
@@ -362,92 +465,96 @@ impl Audio {
         result: Step,
         peers: Option<[Option<Avatar>; VISIBLE_PEERS]>,
     ) {
-        self.timer(current.timer_tone);
-        if let Some(w) = current.hud.watching
-            && let Some(bot) = current.ghosts[usize::from(!w.world)]
+        // A replay can change the authoritative tone, but cannot advance
+        // physical contact timers a second time or retrigger a landing.
+        if self
+            .last_motion
+            .is_some_and(|old| tick.wrapping_sub(old) as i32 <= 0)
         {
-            if previous.focus != current.focus || previous.view_epoch != current.view_epoch {
-                self.focus = None;
-                self.rising = false;
-            }
-            self.listen(tick, bot.position, [None; 8]);
-            self.focused(current.tick, bot, w.speed as f32 / 100.);
+            self.timer(current.timer_tone);
             return;
         }
-        self.focus = None;
+        self.last_motion = Some(tick);
+        let cut = movement::discontinuity(&previous, &current, &result);
+        self.authority(&previous, &current, cut);
+        if let Some(w) = current.hud.watching {
+            if let Some(bot) = current.ghosts[usize::from(!w.world)] {
+                self.listen(tick, bot.position, [None; 8]);
+                self.focused(current.tick, bot, w.speed as f32 / 100.);
+            }
+            return;
+        }
         let p = current.player;
         self.listen(tick, p.position, result.sounds);
         self.speed(p.speed());
-        if result.teleported || result.block_reset {
-            self.local(tick, 3, Sound::Teleport, 1.);
+        if cut {
+            let split = current.timer_tone.is_some_and(|(at, tone)| {
+                (at == tick || at == current.tick)
+                    && matches!(
+                        tone,
+                        TimerTone::Split | TimerTone::SplitFaster | TimerTone::SplitSlower
+                    )
+            });
+            if result.teleported && self.levels.teleport_sound && !split {
+                self.local(tick, 3, Sound::Teleport, 1.);
+            }
+        } else {
+            if let Some(impact) = self
+                .movement
+                .advance(&previous, &current, &result, self.levels)
+            {
+                let (lane, sound, gain) = impact.cue(
+                    || {
+                        if p.water_level != 0 {
+                            Semantic::Water
+                        } else {
+                            self.contacts.at(p.position)
+                        }
+                    },
+                    self.step_gain(p.speed()),
+                );
+                if sound != Sound::Step(Semantic::Ramp) {
+                    self.local(tick, lane, sound, gain);
+                }
+            }
+            if (previous.player.water_level == 0) != (p.water_level == 0) {
+                self.local(tick, 4, Sound::Water, 0.85);
+            }
+            if result.impulse_gain > 16. {
+                self.local(tick, 5, Sound::Boost, 0.95);
+            }
         }
-        if (previous.player.water_level == 0) != (p.water_level == 0) {
-            self.local(tick, 4, Sound::Water, 0.85);
-        }
-        if result.impulse_gain > 16. {
-            self.local(tick, 5, Sound::Boost, 0.95);
-        }
-        let m = result.movement;
-        if m.jumped {
-            self.local(tick, 0, Sound::Jump, 0.9);
-        }
-        if m.landed && !m.ramp_touch {
-            self.local(
-                tick,
-                1,
-                Sound::Land,
-                (previous.player.velocity.z.abs() / 510.).clamp(0.35, 1.),
-            );
-        }
-        if p.grounded()
-            && !m.ramp_touch
-            && p.speed() > 70.
-            && !m.landed
-            && tick.is_multiple_of(self.interval)
-        {
-            let material = if p.water_level != 0 {
-                Semantic::Water
-            } else {
-                self.contacts.at(p.position)
-            };
-            self.local(
-                tick,
-                2,
-                Sound::Step(material),
-                (p.speed() / 260.).clamp(0.35, 1.),
-            );
-        }
-        if m.attack != Weapon::Empty {
-            self.local(tick, 9, Sound::Fire(m.attack), 0.72);
+        let attack = result.movement.attack;
+        if attack != Weapon::Empty {
+            self.local(tick, 9, Sound::Fire(attack), 0.72);
         }
         if result.glass_broken {
             self.local(tick, 10, Sound::Glass, 0.65);
         }
         if let Some(poses) = peers
-            && self.hear_peers
+            && self.peers()
         {
             let (s, c) = libm::sincosf(p.yaw.to_radians());
             let right = Vec3::new(s, -c, 0.);
-            for (i, avatar) in poses.iter().enumerate() {
-                if let (Some(a), Some(b)) = (*avatar, self.peers[i])
-                    && a.cut == b.cut
+            for (i, avatar) in poses.into_iter().enumerate() {
+                let Some(a) = avatar else {
+                    self.peers[i] = Default::default();
+                    continue;
+                };
+                if let Some(impact) =
+                    self.peers[i].observe(tick, a, self.movement.rate, self.levels.movement_preset)
                 {
-                    let delta = a.position - b.position;
                     let to = a.position - p.position;
-                    let gain = (1. - to.length() / 850.).clamp(0., 1.);
-                    if a.grounded
-                        && b.grounded
-                        && gain > 0.
-                        && delta.length_squared() > 0.05
-                        && delta.z.abs() < 0.45
-                        && tick.wrapping_add(i as u32).is_multiple_of(self.interval)
-                    {
+                    let level = (1. - to.length() / 850.).clamp(0., 1.);
+                    let (_, sound, gain) =
+                        impact.cue(|| self.contacts.at(a.position), self.step_gain(260.));
+                    if level > 0. && sound != Sound::Step(Semantic::Ramp) {
                         self.emit(
                             tick,
                             16 + i as u8,
                             Cue {
-                                sound: Sound::Step(self.contacts.at(a.position)),
-                                gain,
+                                sound,
+                                gain: level * gain,
                                 pan: to.normalize_or_zero().dot(right),
                                 peer: true,
                             },
@@ -455,7 +562,6 @@ impl Audio {
                     }
                 }
             }
-            self.peers = poses;
         }
     }
 }

@@ -609,6 +609,8 @@ impl Play {
             .prepare(gpu, &self.game, camera, self.size[1], self.ui.zones);
         self.ui.draws = self.world.plan.draws.len() + 1 + self.actors.draws();
         if let Some(menu) = settings {
+            #[cfg(feature = "audio")]
+            menu.apply_audio(self.game.sound.as_deref_mut());
             self.hud.prepare_settings(gpu, menu)?;
         } else {
             self.hud.prepare(gpu, &self.game, &self.ui);

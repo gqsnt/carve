@@ -351,6 +351,16 @@ fn encode(old: &ClientConfig, raw: &str, new: &ClientConfig) -> Result<String> {
         return Ok(text);
     }
     let mut doc = raw.parse::<DocumentMut>()?;
+    // Rename only when an explicit preference change already warrants a
+    // save. Keep both the preceding note and the value's inline comment.
+    if let Some(audio) = doc.get_mut("audio").and_then(|v| v.as_table_mut())
+        && let Some((old, value)) = audio.remove_entry("music")
+    {
+        let mut key = toml_edit::Key::new("ambient");
+        *key.leaf_decor_mut() = old.leaf_decor().clone();
+        *key.dotted_decor_mut() = old.dotted_decor().clone();
+        audio.insert_formatted(&key, value);
+    }
     let before = toml::to_string_pretty(old)?.parse::<DocumentMut>()?;
     let next = text.parse::<DocumentMut>()?;
     patch(doc.as_table_mut(), before.as_table(), next.as_table());
@@ -596,6 +606,59 @@ mod tests {
             assert!(saved.contains("layout.timer") && !saved.contains("layout.movement"));
             assert!(!saved.contains("show_weapon") && !saved.contains("ssj_rows"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_046_profile_round_trips_without_losing_binds_or_audio() -> Result<()> {
+        let raw = r#"# custom setup
+[mouse]
+sensitivity = 1.75 # low
+[binds]
+space = "+jump"
+mwheeldown = "+jump"
+1 = "slot1"
+[hud.bhop]
+show_keypresses = true # keys
+show_sync = false
+[hud.surf.layout.movement]
+x = 15
+percent = 115
+[audio]
+master = 80
+footsteps = 0
+movement = 42
+# local tracks
+music = 12 # ambience
+"#;
+        let old: ClientConfig = toml::from_str(raw)?;
+        old.validate()?;
+        assert_eq!(old.audio.ambient, 12);
+        assert!(old.hud.bhop.show_keypresses && !old.hud.bhop.show_sync);
+        assert_eq!(old.hud.surf.layout.movement.percent, 115);
+        assert_eq!(old.hud.options.preset, Preset::Flow);
+        let mut next = old.clone();
+        next.audio.ambient = 33;
+        next.hud.bhop.ssj_rows = 3;
+        let saved = encode(&old, raw, &next)?;
+        assert!(!saved.contains("music ="));
+        for text in [
+            "# custom setup",
+            "# low",
+            "# keys",
+            "# local tracks",
+            "ambient = 33 # ambience",
+        ] {
+            assert!(saved.contains(text), "{saved}");
+        }
+        let round: ClientConfig = toml::from_str(&saved)?;
+        assert_eq!(round, next);
+        assert_eq!(round.bindings()?.pairs(), old.bindings()?.pairs());
+        assert_eq!(round.mouse.sensitivity, 1.75);
+        assert_eq!(round.audio.footsteps, Some(0));
+        assert_eq!(round.audio.movement, 42);
+        assert_eq!(round.audio.weapons, 40);
+        assert_eq!(round.audio.ui, 35);
         Ok(())
     }
 

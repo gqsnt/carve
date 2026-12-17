@@ -814,10 +814,25 @@ impl Canvas<'_> {
                 if !active && let Setting::Volume(channel) = s {
                     let width = (a.w * 0.14).min(135.);
                     let x = right - width - 52.;
+                    let muted = channel.muted(m.options.profile.data.audio);
+                    let button = [x - 80., cy - 12., 68., 24.];
+                    let hot = self.hit(m, button, Action::Mute(channel));
+                    self.rect(button, 5., if hot { RAISED } else { UNDER });
+                    self.center(
+                        Small,
+                        if muted { "Unmute" } else { "Mute" },
+                        x - 46.,
+                        cy,
+                        if muted { MINT } else { WHITE },
+                    );
                     let fraction = f32::from(channel.percent(m.options.profile.data.audio)) / 100.;
                     self.rect([x, cy - 2., width, 4.], 2., SLATE);
                     if fraction > 0. {
-                        self.rect([x, cy - 2., width * fraction, 4.], 2., MINT);
+                        self.rect(
+                            [x, cy - 2., width * fraction, 4.],
+                            2.,
+                            if muted { DULL } else { MINT },
+                        );
                     }
                     self.rect([x + width * fraction - 4., cy - 7., 8., 14.], 4., WHITE);
                     for i in 0..=20u8 {

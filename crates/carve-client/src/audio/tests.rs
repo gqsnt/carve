@@ -36,7 +36,10 @@ fn render_wav(duplicates: bool) -> Vec<u8> {
         let tone = match tick {
             8 => Some(TimerTone::Start),
             100 => Some(TimerTone::Split),
+            132 => Some(TimerTone::SplitSlower),
             146 => Some(TimerTone::PersonalBest),
+            179 => Some(TimerTone::SplitFaster),
+            201 => Some(TimerTone::GroupUp),
             220 => Some(TimerTone::WorldRecord),
             _ => None,
         };
@@ -46,6 +49,9 @@ fn render_wav(duplicates: bool) -> Vec<u8> {
         let mut step = Step::default();
         step.movement.jumped = tick == 41;
         step.movement.landed = tick == 81;
+        if step.movement.landed {
+            step.movement.approach = Some(Vec3::NEG_Z * 480.);
+        }
         step.movement.ramp_touch = tick == 62;
         step.movement.attack = match tick {
             13 => Weapon::Knife,
@@ -60,15 +66,18 @@ fn render_wav(duplicates: bool) -> Vec<u8> {
             step.impulse_gain = 280.;
         }
         audio.step(tick, before, after, step, None);
+        if tick == 35 {
+            assert_ne!(audio.history.lanes[35].1 & (1 << 2), 0);
+        }
         if duplicates {
             for _ in 0..3 {
                 audio.step(tick, before, after, step, None);
                 audio.timer(before.timer_tone);
                 if tick >= 50 {
-                    audio.local(41, 0, Sound::Jump, 0.9);
+                    audio.local(41, 0, Sound::Hop, 0.9);
                 }
                 if tick >= 42 {
-                    audio.local(31, 2, Sound::Step(Semantic::Wood), 0.9);
+                    audio.local(35, 2, Sound::Step(Semantic::Wood), 0.9);
                 }
             }
         }
@@ -90,8 +99,11 @@ fn synthesized_wav_and_rollback_are_sample_exact() -> Result<()> {
     let digest = format!("{:x}", Sha256::digest(&bytes));
     assert_eq!(
         digest,
-        "ecbb25ea7ab4c927da529b9c5f62a3cf193ff948cd4ea2f4ca86c0aa776aaee3"
+        "4d2ef6e4c2592066402877acb935f242cacfffd291730f8213974534224c031c"
     );
+    if let Some(path) = std::env::var_os("CARVE_AUDIO_DIR") {
+        std::fs::write(std::path::Path::new(&path).join("synthetic.wav"), &bytes)?;
+    }
     println!("WAV SHA-256={digest} rollback=sample-exact");
     assert_eq!(bytes.len(), 44 + RATE as usize * 12);
     assert_eq!(&bytes[..4], b"RIFF");
@@ -163,7 +175,7 @@ fn surface_timbres_music_mute_and_spectator_focus() -> Result<()> {
         1,
         16,
         Cue {
-            sound: Sound::Jump,
+            sound: Sound::Hop,
             gain: 1.,
             pan: 0.,
             peer: true,
@@ -189,9 +201,27 @@ fn surface_timbres_music_mute_and_spectator_focus() -> Result<()> {
         150.,
     );
     mix.render(&mut frames);
+    assert_eq!(frames, [0.; BLOCK], "rising air is not a takeoff");
+    let floor = Avatar {
+        grounded: true,
+        ..pose
+    };
+    output.focused(4, floor, 150.);
+    output.focused(5, floor, 150.);
+    output.focused(
+        6,
+        Avatar {
+            position: Vec3::Z * 3.,
+            ..pose
+        },
+        150.,
+    );
+    mix.render(&mut frames);
     assert!(frames.iter().any(|&s| s != 0.));
     assert!(output.command("!stopsound"));
-    tx.try_send((0, [0.6; BLOCK]))
+    tx.lock()
+        .unwrap()
+        .push((0, [0.6; BLOCK]))
         .map_err(|_| anyhow::anyhow!("music input"))?;
     mix.render(&mut frames);
     assert_eq!(frames, [0.; BLOCK]);
@@ -291,14 +321,22 @@ fn ambient_from_virtual_archive_decodes_into_music_bus() -> Result<()> {
         br#"{"classname" "ambient_generic" "message" "example.wav" "spawnflags" "33"}"#.to_vec(),
     )?;
     let control = Arc::new(Control::new(Volume::default()));
-    let (tx, rx) = mpsc::sync_channel(2);
+    let (tx, mut rx) = rtrb::RingBuffer::new(2);
+    let tx = Arc::new(std::sync::Mutex::new(tx));
     let shared = control.clone();
     let (_sender, events) = mpsc::sync_channel(4);
     let worker =
         thread::spawn(move || music::run(assets, music::tracks(&entities), events, tx, shared, 0));
     let mut audible = 0;
     for _ in 0..110 {
-        let (scene, chunk) = rx.recv_timeout(std::time::Duration::from_secs(2))?;
+        let limit = Instant::now() + std::time::Duration::from_secs(2);
+        let (scene, chunk) = loop {
+            if let Ok(block) = rx.pop() {
+                break block;
+            }
+            anyhow::ensure!(Instant::now() < limit, "music decoder timed out");
+            thread::yield_now();
+        };
         assert_eq!(scene, 0);
         audible += chunk.iter().filter(|v| v.abs() > 0.001).count();
     }
@@ -330,6 +368,10 @@ fn movement_and_mix_no_steady_allocations() {
         }
     });
     assert_eq!(counts.count_total, 0);
+    println!(
+        "movement_and_mix ticks=128 replay_calls=128 allocations={}",
+        counts.count_total
+    );
 }
 
 #[test]
@@ -367,7 +409,9 @@ fn commit_retargets_soundscape_without_reopening_the_device() -> Result<()> {
 fn transfer_silences_queued_old_map_music() -> Result<()> {
     let (mut audio, mut mixer, tx) =
         Audio::channel(TickRate::Source, Volume::default(), Contacts::default());
-    tx.try_send((0, [0.7; BLOCK]))
+    tx.lock()
+        .unwrap()
+        .push((0, [0.7; BLOCK]))
         .map_err(|_| anyhow::anyhow!("old track"))?;
     let mut frames = [0.; 128];
     mixer.render(&mut frames);
@@ -380,11 +424,15 @@ fn transfer_silences_queued_old_map_music() -> Result<()> {
         },
         TickRate::Hundred,
     );
-    tx.try_send((0, [0.9; BLOCK]))
+    tx.lock()
+        .unwrap()
+        .push((0, [0.9; BLOCK]))
         .map_err(|_| anyhow::anyhow!("stale track"))?;
     mixer.render(&mut frames);
     assert_eq!(frames, [0.; 128]);
-    tx.try_send((1, [-0.7; BLOCK]))
+    tx.lock()
+        .unwrap()
+        .push((1, [-0.7; BLOCK]))
         .map_err(|_| anyhow::anyhow!("new track"))?;
     mixer.render(&mut frames);
     assert!(frames.iter().all(|&v| v < 0.));
@@ -411,9 +459,10 @@ fn silent_ramp_on_prediction_focus_and_peer_lanes() {
             v.player.position.x += 8.;
             // Even horizontal travel or a single support probe on a seam
             // must never turn a surf contact into a walking cadence.
-            v.player.ground = tick.is_multiple_of(output.interval).then_some(0);
+            v.player.ground = tick.is_multiple_of(rate.ticks(0.31)).then_some(0);
             let pose = Avatar {
                 position: v.player.position + Vec3::Y,
+                grounded: v.player.grounded(),
                 ..Default::default()
             };
             peers[0] = Some(pose);
@@ -431,9 +480,12 @@ fn silent_ramp_on_prediction_focus_and_peer_lanes() {
             assert_eq!(frames, [0.; BLOCK]);
         }
         v.player.ground = Some(0);
-        output.step(300 * output.interval, v, v, Step::default(), None);
-        mix.render(&mut frames);
-        assert!(frames.iter().any(|s| *s != 0.));
+        let start = movement::ticks(rate, 90);
+        for i in 1..=start {
+            output.step(240 + i, v, v, Step::default(), None);
+            mix.render(&mut frames);
+            assert_eq!(frames.iter().any(|s| *s != 0.), i == start);
+        }
     }
 }
 
@@ -446,11 +498,12 @@ fn installed_cues_and_fallback_per_slot() -> Result<()> {
     files.mount_vpk(&root.join("hl2/hl2_sound_misc_dir.vpk"))?;
     let (mut a, mut mix, _) =
         Audio::channel(TickRate::Hundred, Volume::default(), Contacts::default());
-    mix.effects = effects::Bank::load(files.installed());
+    mix.effects = effects::Bank::prepare(Some(files.installed()));
     let mut frames = [0.; BLOCK];
     let mut samples = 0;
     for (i, &(s, path)) in effects::FILES.iter().enumerate() {
-        let (_, n) = mix.effects.find(s).context(path)?;
+        let slot = mix.effects.installed(s).context(path)?;
+        let n = mix.effects.pcm(slot).len() as u32;
         assert!((1..=RATE * 42 / 100).contains(&n));
         samples += n;
         a.local(i as u32, 0, s, 1.);
@@ -464,12 +517,13 @@ fn installed_cues_and_fallback_per_slot() -> Result<()> {
         }
         assert!(peak > 0.0001, "{path}");
     }
-    assert!(mix.effects.find(Sound::Teleport).is_none());
-    assert!(
-        effects::Bank::load(Default::default())
-            .find(Sound::Jump)
-            .is_none()
-    );
+    assert!(mix.effects.installed(Sound::Teleport).is_none());
+    assert!(mix.effects.slot(Sound::Teleport, 0).is_some());
+    let fallback = effects::Bank::prepare(Some(Default::default()));
+    assert!(fallback.installed(Sound::Hop).is_none());
+    let hop = fallback.slot(Sound::Hop, 0).context("fallback")?;
+    assert!(fallback.pcm(hop).iter().any(|v| *v != 0));
+    super::qualification::movement_pcm(&mix.effects, true);
     println!(
         "installed effects={} mono_frames={samples}",
         effects::FILES.len()

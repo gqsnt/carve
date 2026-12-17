@@ -1,6 +1,6 @@
 use super::*;
 use crate::input::Bindings;
-use crate::volume::Channel;
+use crate::volume::{Channel, MovementPreset};
 use winit::keyboard::KeyCode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,10 +20,12 @@ pub enum Setting {
     Crosshair,
     Stats,
     Zones,
+    Preset,
+    Teleport,
     Volume(Channel),
 }
 impl Setting {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 25] = [
         Self::Name,
         Self::Sensitivity,
         Self::Yaw,
@@ -40,16 +42,21 @@ impl Setting {
         Self::Stats,
         Self::Zones,
         Self::Volume(Channel::Master),
-        Self::Volume(Channel::Footsteps),
         Self::Volume(Channel::Movement),
         Self::Volume(Channel::Timer),
-        Self::Volume(Channel::Music),
+        Self::Volume(Channel::Weapons),
+        Self::Volume(Channel::Ambient),
+        Self::Volume(Channel::Ui),
+        Self::Preset,
+        Self::Teleport,
         Self::Volume(Channel::Wind),
         Self::Volume(Channel::Peers),
     ];
     pub fn label(self) -> &'static str {
         match self {
             Self::Volume(c) => c.label(),
+            Self::Preset => "Movement sound",
+            Self::Teleport => "Teleport sound",
             Self::Name => "Player name",
             Self::Sensitivity => "Mouse sensitivity",
             Self::Yaw => "Yaw",
@@ -71,6 +78,8 @@ impl Setting {
         match self {
             Self::Volume(_) if !cfg!(feature = "audio") => "Audio disabled in this build",
             Self::Volume(_) => "0 to 100 percent",
+            Self::Preset => "Subtle, Classic or Minimal",
+            Self::Teleport => "Soft whoosh on map teleports",
             Self::Name => "Record and server name",
             Self::Sensitivity => "Multiplier for raw mouse input",
             Self::Yaw => "Degrees per horizontal count",
@@ -98,6 +107,8 @@ impl Setting {
         };
         match self {
             Self::Volume(c) => c.percent(o.profile.data.audio).to_string(),
+            Self::Preset => format!("{:?}", o.profile.data.audio.movement_preset),
+            Self::Teleport => on(o.profile.data.audio.teleport_sound),
             Self::Name => o.name.clone(),
             Self::Sensitivity => o.binds.sensitivity.to_string(),
             Self::Yaw => o.binds.yaw.to_string(),
@@ -125,6 +136,8 @@ impl Setting {
                 | Self::Crosshair
                 | Self::Stats
                 | Self::Zones
+                | Self::Preset
+                | Self::Teleport
         )
     }
 }
@@ -246,6 +259,14 @@ impl Lobby {
                 Stats => c.hud.options.stats = !o.stats,
                 Zones => c.hud.options.zones = !o.zones,
                 Volume(ch) => *ch.slider(&mut c.audio) = s.parse()?,
+                Teleport => c.audio.teleport_sound = !c.audio.teleport_sound,
+                Preset => {
+                    c.audio.movement_preset = match c.audio.movement_preset {
+                        MovementPreset::Subtle => MovementPreset::Classic,
+                        MovementPreset::Classic => MovementPreset::Minimal,
+                        MovementPreset::Minimal => MovementPreset::Subtle,
+                    }
+                }
             }
             Ok(())
         })?;
@@ -266,7 +287,9 @@ impl Lobby {
             Crosshair => o.crosshair = c.hud.options.crosshair,
             Stats => o.stats = c.hud.options.stats,
             Zones => o.zones = c.hud.options.zones,
-            Volume(_) => {}
+            Volume(channel) => self.changed_audio(channel),
+            Preset => self.changed_audio(Channel::Movement),
+            Teleport => {}
         }
         self.edit = None;
         self.replace = false;

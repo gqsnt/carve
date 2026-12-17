@@ -56,7 +56,7 @@ pub struct Game {
     remote_fraction: f32,
 }
 
-fn changed_camera(a: &View, b: &View) -> bool {
+pub(crate) fn changed_camera(a: &View, b: &View) -> bool {
     let source = |v: &View| {
         v.hud
             .watching
@@ -567,7 +567,11 @@ impl Game {
             self.view = r.view();
             #[cfg(feature = "audio")]
             if let Some(output) = &mut self.sound {
-                output.timer(self.view.timer_tone);
+                output.authority(
+                    &previous,
+                    &self.view,
+                    adjust.cut || changed_camera(&previous, &self.view),
+                );
             }
             self.interval = self.physics.rate.interval().mul_f64(r.client.pacing());
             if previous.tick != self.view.tick {
