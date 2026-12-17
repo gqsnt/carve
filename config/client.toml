@@ -21,17 +21,21 @@ enabled = true
 allow_loopback = false
 quota_mib = 2048
 
-# Per-channel gain in percent. Wind and nearby runners are opt-in.
+# Levels are percentages. Wind and nearby runners are opt-in.
 [audio]
-# Prefer short, installed VPK effects. Missing cues use the built-in synth.
-archive_cues = true
+movement_preset = "subtle" # subtle, classic or minimal
+teleport_sound = false
+archive_cues = true # Use installed effects where available.
 master = 65
-footsteps = 46
-movement = 54
-timer = 64
-music = 28
+movement = 48
+timer = 60
+weapons = 40
+ambient = 25
+ui = 35
 wind = 0
 peers = 0
+# Add the bits for muted channels in the order above (1, 2, 4, ... 128).
+mute_mask = 0
 
 [video]
 width = 1600
@@ -44,32 +48,38 @@ exposure = 2
 shaded = false
 texture_limit = 1024
 
-# Press Ctrl+F7 during play to edit the active mode. Enter saves the layout.
+# Ctrl+F7 edits the current mode. Enter saves and Esc discards.
 [hud]
+preset = "flow" # flow, standard or telemetry
 enabled = true
 stats = false
 zones = false
 crosshair = true
+palette = "default" # cvd for blue, orange, yellow and white
+safe_zone = "16:9" # full uses the whole display
+timer_step_ms = 50 # 10, 50 or 100
+accel = [8.0, 3.0, 30.0] # enter, exit and full tint in u/s over 50 ms
+vz_dir_color = false
 
-[hud.surf]
-show_sync = false
-show_jumps = false
-show_ssj = false
-show_strafetrainer = true
-show_keypresses = false
-speed_delta_color = true
-show_weapon = true
-scale = 1.0
+[hud.ssj]
+cadence = "every" # every, first6_every6 or off
+echo_chat = false
+gain = [55.0, 70.0, 82.0]
+sync = [70.0, 85.0, 94.0]
+efficiency = [55.0, 70.0, 83.0]
+delta_color = "gain" # fixed uses the u/s bands below
+delta = [10.0, 30.0, 60.0]
 
-[hud.bhop]
-show_sync = true
-show_jumps = true
-show_ssj = true
-show_strafetrainer = true
-show_keypresses = false
-speed_delta_color = true
-show_weapon = true
-scale = 1.0
+# Mode overrides are optional. Omit a key to inherit the current preset.
+# [hud.surf]
+# show_vz = true
+# speed_delta_color = true
+# scale = 1.0
+# [hud.bhop]
+# ssj_rows = 3 # 1 through 6
+# show_efficiency = true
+# show_keypresses = true
+# show_vz = false
 
 [mouse]
 sensitivity = 3.0

@@ -1,6 +1,25 @@
-# Carve v0.4.6 · Playtest and verification
+# Carve v0.4.7 · Playtest and verification
 
-Read [movement tools](README.md#movement-tools-in-v046) before reusing a profile. Client and server now use CRV16. Keep the original databases and blob trees together for replay.
+Wave 1.7.1 uses [CRV17](docs/UDP.md) and extension ABI v3. Upgrade both endpoints together. Simulation 2 and the legacy replay lane retain their previous identities. Keep the original databases and blob trees together for replay. The local qualification record is `artifacts/wave1_7_1/summary.md`.
+
+## Playtest Flow and sound
+
+Start from the [build instructions](README.md#build-and-play). Keep your existing `client.toml`. Explicit mode settings override `flow`, `standard` or `telemetry`. On the next settings save, `music` becomes `ambient` and an existing `footsteps` level remains a trim within Movement. The [example profile](config/client.toml) lists the mixer keys, mute bits and SSJ thresholds.
+
+```sh
+export CSS='/path/to/Counter-Strike Source'
+export MAPS="$CSS/cstrike/download/maps"
+target/release/carve-client --game "$CSS" --maps-dir "$MAPS" --map surf_4am
+target/release/carve-client --game "$CSS" --maps-dir "$MAPS" --map bhop_monster_jam
+```
+
+- On surf, leave the start and hold Tab while steering. Look for vertical speed next to horizontal speed. Listen for a single split through each portal and silence on the spawn drop after `!r`.
+- On bhop, check the clear centre, jump history and right rail. Try `!ssj` and `!ssj off`. Compare `subtle`, `classic` and `minimal` under Movement sound. Move or mute Movement, Timer and Weapons during play.
+- Use Ctrl+F7, move a region and press Enter. Reopen Studio and check that Esc restores the saved layout. See [movement tools](README.md#movement-tools-in-v047) for the controls.
+
+The offscreen timing test measures input through completion of the matching GPU submission. Its null device exercises the stereo callback. Record actual display feel, pointer capture and listening impressions separately.
+
+## v0.4.6 · Earlier proof and trajectory checks
 
 The machine-local Wave 1.6 record is `artifacts/wave1_6/summary.md`. It separates immutable H9 proof replays from experimental cross-version comparisons, unbroken H10 trajectories from timed comparisons, and diagnostic windows from full recordings. The private clips, database and captures stay outside version control.
 

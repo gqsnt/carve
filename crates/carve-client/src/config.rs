@@ -667,6 +667,11 @@ music = 12 # ambience
         for s in [
             "name=''",
             "[audio]\nmaster=101",
+            "[audio]\nweapons=101",
+            "[audio]\nmusic=101",
+            "[audio]\nfootsteps=101",
+            "[audio]\nmute_mask=256",
+            "[audio]\nmovement_preset='other'",
             "[hud]\ntimer_step_ms=15",
             "[hud]\naccel=[8.0,9.0,30.0]",
             "[hud]\naccel=[8.0,3.0,inf]",

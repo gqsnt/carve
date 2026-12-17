@@ -983,6 +983,8 @@ mod tests {
         assert_eq!(o.binds.labels(), ["W", "A", "S", "D", "SPACE", "CTRL"]);
         let defaults = options(&["--no-config", "--no-cfg"])?;
         assert_eq!(defaults.binds.labels(), o.binds.labels());
+        assert_eq!(defaults.profile.data.hud, o.profile.data.hud);
+        assert_eq!(defaults.profile.data.audio, o.profile.data.audio);
         assert_eq!(o.profile.data.mouse.sensitivity, 3.);
         assert_eq!(defaults.binds.sensitivity, o.profile.data.mouse.sensitivity);
         assert_eq!(o.name, "trial");

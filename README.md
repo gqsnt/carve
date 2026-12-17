@@ -26,22 +26,34 @@ target/release/carve-client --no-game "$MAPS/bhop_lego2.bsp"
 
 The first raw load builds a private simulation and visual cache. Keep that cache, your profile, any tickets and your database with its adjacent blob directory outside shared distributions. See [playtest and verification](STATUS.md) for bind import and recording.
 
-## Movement tools in v0.4.6
+## Movement tools in v0.4.7
+
+**Flow** starts with speed, vertical speed and a timer on surf. On bhop, look to the right for the timer and speed, and left for jumps. Leave the start to fade out the course card. Hold Tab to see the course and session standings while steering. On a Hub, press F2 while holding Tab to browse worlds. The finish shows milliseconds. Use `!r` to dismiss it and restart.
+
+Choose `preset` in `[hud]` in your [profile](config/client.toml). Ctrl+F7 opens HUD Studio for the current mode. Click named controls to toggle regions, drag to move and use a corner or the wheel to resize. Enter saves and Esc discards. Per-mode overrides take precedence over a new preset.
+
+| Preset | Bhop jump history | Other readouts |
+|---|---|---|
+| `flow` | Latest jump | Temporary splits, vertical speed on surf |
+| `standard` | Three jumps, including efficiency | Compact progress between splits |
+| `telemetry` | Six jumps, including efficiency | Vertical speed, keys and strafe trainer where available |
+
+**SSJ** shows takeoff speed, speed change and the previous flight's gain (`G`), sync (`Sy`), efficiency (`Eff`) and style-filtered strafe count (`Stf`). Gain compares actual with ideal speed gain. Sync measures air ticks gaining speed. Efficiency measures turning against the ideal turn. Set `ssj_rows = 1` through `6` under `[hud.bhop]`. In `[hud.ssj]`, set `cadence` to `"every"`, `"first6_every6"` or `"off"`, adjust metric bands or enable `echo_chat`. Chat is quiet by default. `!ssj` opens the menu. `!ssj all`, `!ssj 6` and `!ssj off` control server notices and the widget. Use `palette = "cvd"` under `[hud]` for an alternate palette with an elite marker.
+
+**Audio** defaults to `movement_preset = "subtle"` in `[audio]`. Try `"classic"` for stronger hops or `"minimal"` for silent hops and falls audible from 350 u/s. Settings previews movement, timer and weapon changes. Mute keeps slider positions. Use `master`, `movement`, `timer`, `weapons`, `ambient` and `ui` for levels, plus `wind` and `peers` for optional ambience. Set `teleport_sound = true` for a soft whoosh or `archive_cues = false` for built-in effects. `!stopsound` clears active sounds and pauses map audio. `!music on` resumes it.
 
 Start empty-handed at 260 u/s. Use `1` for Scout, `2` for your last pistol (initially Glock), `3` for knife, `Q` for previous and `G` to drop. The chat commands are `!scout`, `!glock`, `!usp`, `!knife` and `!drop`. Mouse 1 fires or slashes to activate map switches and break glass. Other players cannot take damage. E still works on nearby use buttons and ordinary breakable glass. Knife and pistols limit running to 250 u/s. On a server, set `equalize_weapon_speed = true` in `[physics]` to use full run speed with every weapon.
 
 An existing `[binds]` table replaces the built-ins. Compare it with the [sample profile](config/client.toml) to adopt any missing bindings without losing your own. The `+attack` action, `slot1`, `slot2`, `slot3`, `lastinv` and `drop` work in both TOML and imported configs.
 
-Use `!ssj` for the jump menu or `!ssj all` for a line on every jump. Gain compares speed gained during air movement with the ideal strafe gain. Sync counts the fraction of air ticks gaining speed. Efficiency compares the direction and size of each turn with the ideal turn. Press Ctrl+F7 to edit the active mode's HUD, including the weapon badge and speed tint. Enter saves and Escape discards. Disable installed sound effects with `archive_cues = false` in `[audio]`. Use `!stopsound` and `!music on` for map audio.
-
-Surf now caps each velocity component at 3,500 u/s. For maps designed for a different cap, add a table using the BSP stem in `client.toml` for local play or in the dedicated server profile. Replace `surf_fast` with the actual name.
+Surf caps each velocity component at 3,500 u/s. For maps designed for a different cap, add a table using the BSP stem in `client.toml` for local play or in the dedicated server profile. Replace `surf_fast` with the actual name.
 
 ```toml
 [maps."surf_fast"]
 max_velocity = 10000.0
 ```
 
-Map overrides take effect after the preset and global settings. In multiplayer, the server supplies the rules. Update clients and servers together for CRV16. Earlier recordings keep their original simulation and leaderboard identity.
+Map overrides take effect after the preset and global settings. In multiplayer, the server supplies the rules. Update clients and servers together for [CRV17](docs/UDP.md). Earlier recordings keep their original simulation and leaderboard identity.
 
 ## Host on loopback
 
@@ -60,8 +72,8 @@ For the optional PostgreSQL backend, build `cargo build --locked --release -p ca
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --release --workspace
 python3 tools/qualify/hygiene.py
 ```
 

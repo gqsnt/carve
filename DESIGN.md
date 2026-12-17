@@ -1,5 +1,19 @@
 # Carve design
 
+## v0.4.7 · Flow, timing and sound
+
+The [CRV17 envelope](docs/UDP.md) separates hot snapshot values from reliable board state and ordered notices. It leaves motion, collision, proof digests and recorded revisions untouched. Extension ABI v3 adds semantic widget placement, mode and threshold hints plus a flight word for strafes, air ticks and validity. The adapter classifies style-filtered direction changes with the same function as the timer. The client owns layout and color.
+
+The client samples speed at fixed tick intervals, interpolates the 50 ms velocity difference in an eight-point ring and advances opacity with frame deltas. A cut resets the ring. Fixed numeric fields use a shared tabular advance, including signs and arrows. Studio scales around the field before the final pixel snap. The overlay preallocates 8,192 instances of 52 bytes and draws once.
+
+The atlas is `Rg8Unorm`. R holds glyph coverage and G holds an exact Euclidean halo, with 0.94 rounded to 240/255 in its flat core. On a white background, linear blending at that opacity alone leaves coral below 4.5:1. The vertex shader computes the smallest increase toward 4.6:1 needed for a given foreground, leaving its RGB untouched. The fragment shader composites that halo under the glyph. The pixel test compares solid glyph pixels and adjacent flat halo pixels after sRGB readback. Translucent history and fading text intentionally have lower opacity.
+
+Intermediate sections may earn their own records. Only the active board can celebrate a finish. Classify each split against the previous personal line and retain its original tick. Select one celebration in descending order of WR, group promotion, PB and finish. A delayed section receipt cannot overwrite this decision.
+
+The client defers a flat landing through the next two commands so a takeoff always wins immediately. A discontinuity cancels pending contacts and arms both a 260 ms settling interval and an 850 ms first-contact guard. An intentional jump, ramp or water contact clears the latter. Timer cues have a separate lane. Only an explicit practice cursor can trigger a rewind click.
+
+The device worker prepares mono PCM once. Two bounded single-producer queues feed the callback with cue IDs and decoded stereo ambience. The callback owns its consumers, 20 voices and the immutable bank, applies 10 ms level changes and a 5 ms release for interrupted movement, then limits the stereo output. The decoder and its replacement serialize access to the producer on their own threads. Device teardown returns the mixer to the supervisor for reuse.
+
 ## v0.4.6 · Simulation and protocol changes
 
 These changes supersede the corresponding v0.4.5 behavior. Other boundaries stay in place.
@@ -119,11 +133,11 @@ The original procedural material designs, sky gradient, beveled collision proxie
 
 ### P3 · W1-M08 · Client sound
 
-The client enables `audio` by default. `cargo build --release -p carve-client --no-default-features` removes the output dependency. Both profiles accept the same seven percentage levels in `[audio]`. Other runners and wind start at zero. A spectated runner takes the foreground mix. `!stopsound` clears voices and silences map music locally. `!music on`, `!music off` and `!music` control ambient playback.
+The client enables `audio` by default. `cargo build --release -p carve-client --no-default-features` removes the output dependency. Both profiles accept the same [mixer settings](config/client.toml). Other runners and wind start at zero. A spectated runner takes the foreground mix. `!stopsound` clears voices and silences map music locally. `!music on`, `!music off` and `!music` control ambient playback.
 
 The simulation produces movement observations. A client uses the predicted command tick for jumps, contact, water and impulse edges. Only an authoritative timer event produces a chime. Two spare lanes in the snapshot change mask carry the latest event kind and original tick for up to 256 ticks. Asynchronous records keep the finish clock through durable confirmation. Client deduplication binds a session and world generation to a 512-tick window with one bit per deterministic event lane. Older events cannot evict current history. Reconciliation never drives the mixer directly.
 
-The original procedural cues are available under CC0 1.0. A bounded command queue feeds 20 stereo voices at 48 kHz. The renderer supplies a bounded ground triangle index for material response. Map audio is separate from movement. A worker decodes normalized, mounted, initially active `ambient_generic` WAV/MP3 references up to 16 MiB each, respecting initial volume and the one-shot flag. It advances through audible tracks, looping a repeat track. The mixer receives eight queued PCM blocks. This music channel does not emulate arbitrary Hammer sound scripts or dynamic entity sound I/O.
+The original procedural cues are available under CC0 1.0. A bounded command queue feeds 20 stereo voices at 48 kHz. The renderer supplies a bounded ground triangle index for material response. Map audio is separate from movement. A worker decodes mounted `ambient_generic` WAV/MP3 references, respecting volume, radius and playback controls. A three-block queue carries stereo PCM tagged with the scene generation. Unplayed blocks from an old scene are discarded on transfer.
 
 Use bundled miniaudio via `maudio` 0.1.16 with pregenerated bindings, including AArch64. GNU Windows uses `om-fork-miniaudio` 0.12.2 because `maudio` assumes signed MSVC sound flags for GNU's unsigned enum. One adapter compiles per target. The output supervisor retries a stopped device or lost heartbeat. Device tests exercise a real null-output callback twice. No hardware hot-swap is inferred.
 

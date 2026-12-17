@@ -1,5 +1,27 @@
 # UDP deployment and qualification
 
+## CRV17
+
+Discovery and negotiation retain the permanent version-zero header. Gameplay requires version 17 and capabilities `0x3ff`, including bit 9. CRV16 requests receive a readable upgrade rejection. Each datagram stays within 1,200 bytes. The [envelope fixtures](../crates/carve-net/tests/transport/crv17_envelope.rs) pin the byte layout and refusal.
+
+The HUD uses 28 little-endian words and a four-byte change mask. On an ordinary unchanged delta, bit 7 of the baseline distance omits the entire HUD mask. Words 23 and 24 carry signed target differences in ms and u/s. Word 25 packs back and available time in deciseconds, low half first. Word 26 packs the stage and flags. The flag bits in order are rewinding, frozen, exact, approximate, slot, crossed teleport, before restart, target present and target speed present. Word 27 is zero. Race and rewind controls will populate those slots in later releases.
+
+The extension values use 27 words. The new word packs an 8-bit strafe count, 16-bit air duration in ticks and 8 flag bits. Timer IDs 6, 7 and 8 mean faster split, slower split and group promotion. Unknown nonzero tones play a neutral split. Ordered notices carry a separate semantic byte. Unknown values become plain text.
+
+Reliable key numbers 0–12 stay fixed, including Menu (3) and Select (4). New keys have the following limits before fragmentation.
+
+| Key | Direction | Bytes | Use |
+|---|---|---:|---|
+| 13 Sheet | Server to client | 4,096 | Structured lists, unknown columns render as text |
+| 14 Ask | Client to server | 128 | Generation-bound actions |
+| 15 Context | Server to client | 1,024 | Complete replacement on join or change |
+| 16 Slots | Server to client | 2,048 | Saved location metadata |
+| 17 Ribbon | Server to client | 512 | Practice trajectory |
+
+Only Context carries live data in v0.4.7. Each field starts with a one-byte tag and a two-byte little-endian length. Required tags are map (1), track (3), style (4), tick interval in ns (5) and maximum velocity (6). Missing optional values clear previous fields. Unknown tags skip by length. Spectator changes coalesce at the source to one per second. Unknown reliable keys receive selective acknowledgements without retaining a payload.
+
+## Socket budgets
+
 Each standalone server or Hub requests `8192 × next_power_of_two(max(32, capacity))` bytes for each UDP buffer. At 500 players this requires Linux `net.core.rmem_max` and `net.core.wmem_max` of at least 4,194,304 bytes. Check the policy with `sysctl net.core.rmem_max net.core.wmem_max` before qualification. Linux normally reports twice the request through `getsockopt`, including kernel accounting. A lower effective queue can serve games but invalidates the load result. Carve never changes the host policy. The Hub exports requested, receive and send buffer sizes in bytes and a `carve_udp_qualified` flag.
 
 The endpoint yields at its receive deadline or packet budget. Queued datagrams remain on the socket. Inspect `carve_udp_deadline_yields` and `carve_udp_drain_yields` together with Linux `Udp:RcvbufErrors`, packet reconciliation and the per-world release-to-completion histograms. `late_resets_total` counts every expired wall-clock slot once. Catch-up steps keep the original simulation clock. `late_ticks_total` counts completions exceeding a full interval.
