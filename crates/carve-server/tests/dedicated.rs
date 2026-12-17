@@ -5,6 +5,29 @@ use carve_server::Dedicated;
 use carve_sim::{MoveMode, UserCmd, game::Phase};
 use std::time::{Duration, Instant};
 
+fn wait_until(label: &str, mut done: impl FnMut() -> Result<bool>) -> Result<()> {
+    let start = Instant::now();
+    while !done()? {
+        if start.elapsed() > Duration::from_secs(2) {
+            bail!("loopback {label} timed out");
+        }
+        std::thread::yield_now();
+    }
+    Ok(())
+}
+fn recv_server(service: &mut Dedicated, target: u64) -> Result<()> {
+    wait_until("server receive", || {
+        service.poll()?;
+        Ok(service.traffic().received >= target)
+    })
+}
+fn recv_snapshot(client: &mut Remote, map: &carve_sim::game::Map, target: u64) -> Result<()> {
+    wait_until("client snapshot", || {
+        client.poll(map)?;
+        Ok(client.stats().snapshots >= target)
+    })
+}
+
 fn connect(service: &mut Dedicated, name: &str, wrong: bool) -> Result<Remote> {
     connect_as(service, name, wrong, None)
 }
@@ -54,6 +77,7 @@ fn two_players_actual_dedicated_sockets_chat_authority_and_timeout() -> Result<(
             _ => None,
         }
         .map(|s| Text::from(s).unwrap());
+        let prev_srv = d.traffic().received;
         a.step(
             &arena.map,
             UserCmd {
@@ -72,11 +96,19 @@ fn two_players_actual_dedicated_sockets_chat_authority_and_timeout() -> Result<(
             },
             None,
         )?;
-        d.poll()?;
+        recv_server(&mut d, prev_srv + 2)?;
+        let prev_snaps = d.traffic().snapshots;
+        let prev_a = a.stats().snapshots;
+        let prev_b = b.stats().snapshots;
         let stats = d.tick(Instant::now());
         assert_eq!(stats.players, if i < 3 { 0 } else { 2 });
-        a.poll(&arena.map)?;
-        b.poll(&arena.map)?;
+        if d.traffic().snapshots >= prev_snaps + 2 {
+            recv_snapshot(&mut a, &arena.map, prev_a + 1)?;
+            recv_snapshot(&mut b, &arena.map, prev_b + 1)?;
+        } else {
+            a.poll(&arena.map)?;
+            b.poll(&arena.map)?;
+        }
         if i == 20 {
             assert!(b.view().notice.unwrap().text.contains("alpha"));
             assert_eq!(a.peers().iter().flatten().count(), 1);
@@ -109,8 +141,11 @@ fn two_players_actual_dedicated_sockets_chat_authority_and_timeout() -> Result<(
     for _ in 0..10 {
         a.request_scores()?;
     }
-    d.poll()?;
-    a.poll(&arena.map)?;
+    wait_until("scoreboard", || {
+        d.poll()?;
+        a.poll(&arena.map)?;
+        Ok(a.scores().is_some())
+    })?;
     let table = a.scores().context("missing scoreboard")?;
     assert_eq!(table.slots.iter().flatten().count(), 2);
     let own = table.slots[table.viewer as usize].context("missing self")?;
@@ -139,7 +174,7 @@ fn disconnect_releases_the_slot_once_and_keeps_the_last_frame() -> Result<()> {
     let before = d.traffic().received;
     let last = a.view();
     a.disconnect();
-    d.poll()?;
+    recv_server(&mut d, before + 1)?;
     assert_eq!(d.server.online(), 0);
     assert_eq!(a.view(), last);
     assert!(a.poll(&arena.map).is_err());
@@ -230,8 +265,11 @@ fn changelevel_validates_before_swap_and_recovers_a_lost_notice() -> Result<()> 
     d.changelevel(next)?;
     assert_eq!(d.traffic().levels, 1);
     assert_eq!(d.server.online(), 0);
-    a.poll(&original.map)?;
-    b.poll(&original.map)?;
+    wait_until("changelevel notice", || {
+        a.poll(&original.map)?;
+        b.poll(&original.map)?;
+        Ok(a.change.is_some() && b.change.is_some())
+    })?;
     assert_eq!(a.change, Some(d.info()));
     let lost = b.change.take().context("missing Level")?;
     assert_eq!(lost.mode, Mode::Surf);
@@ -243,8 +281,11 @@ fn changelevel_validates_before_swap_and_recovers_a_lost_notice() -> Result<()> 
         UserCmd::default(),
         Some(Text::from("!noclip").unwrap()),
     )?;
-    d.poll()?;
-    b.poll(&original.map)?;
+    wait_until("changelevel recovery", || {
+        d.poll()?;
+        b.poll(&original.map)?;
+        Ok(b.change.is_some())
+    })?;
     assert_eq!(b.change, Some(lost));
     assert_eq!(d.server.clock(), 0);
     assert_eq!(d.server.online(), 0);
@@ -272,25 +313,28 @@ fn same_tick_broadcasts_arrive_in_order_across_a_lost_snapshot_window() -> Resul
         identity: arena.identity,
     };
     let mut data = [0; MAX_PACKET];
+    let prev = server.traffic().received;
     socket.send(&encode::hello(0, hello).context("hello")?)?;
-    server.poll()?;
+    recv_server(&mut server, prev + 1)?;
     let n = socket.recv(&mut data)?;
     let init = carve_net::auth::Initiator::new(hello)?;
+    let prev = server.traffic().received;
     socket.send(
         &init
             .answer(&decode(&data[..n]).context("cookie")?)
             .context("answer")?,
     )?;
     assert_eq!(server.traffic().exchanges, 0);
-    server.poll()?;
+    recv_server(&mut server, prev + 1)?;
     let n = socket.recv(&mut data)?;
     let offer = decode(&data[..n]).context("bad packet")?;
     assert_eq!(offer.offer().context("missing offer")?.nonce, hello.nonce);
     let token = offer.token;
     let mut receiver = Receiver::new(token);
     let (_, mut security, join) = init.accept(&data[..n], None)?;
+    let prev = server.traffic().received;
     socket.send(&security.seal(&join).context("protected join")?)?;
-    server.poll()?;
+    recv_server(&mut server, prev + 1)?;
     let mut state = carve_net::reliable::Channel::default();
     loop {
         let n = socket.recv(&mut data)?;
@@ -317,12 +361,13 @@ fn same_tick_broadcasts_arrive_in_order_across_a_lost_snapshot_window() -> Resul
             ..Inputs::default()
         };
         input.commands.push(Default::default());
+        let prev = server.traffic().received;
         socket.send(
             &security
                 .seal(&encode::inputs(token, &input).context("cmd")?)
                 .context("seal")?,
         )?;
-        server.poll()?;
+        recv_server(&mut server, prev + 1)?;
         if t == 5 {
             for n in 1..=10 {
                 server.server.broadcast(format_args!("finish {n}"));
@@ -462,16 +507,23 @@ fn stored_local_and_lossy_udp_inputs_reproduce_subtick_finishes() -> Result<()> 
             );
 
             for i in 1..=620 {
+                let prev_srv = d.traffic().received;
                 a.step(&arena.map, cmd(i), None)?;
                 // Delay and supersede more than the entire redundancy
                 // window. The authoritative inbox must fill real gaps.
                 if !(326..=340).contains(&i) {
-                    d.poll()?;
+                    recv_server(&mut d, prev_srv + 1)?;
                 }
+                let prev_snaps = d.traffic().snapshots;
+                let prev_a = a.stats().snapshots;
                 let stats = d.tick(Instant::now());
                 assert_eq!(stats.errors, 0);
                 gaps += stats.gaps;
-                a.poll(&arena.map)?;
+                if d.traffic().snapshots > prev_snaps {
+                    recv_snapshot(&mut a, &arena.map, prev_a + 1)?;
+                } else {
+                    a.poll(&arena.map)?;
+                }
             }
             assert!(gaps > 0);
             board = d.server.session(0).context("UDP runner")?.runner.board();
@@ -539,6 +591,7 @@ fn no_pre_cookie_public_key_work_or_slot_reservations() -> Result<()> {
         socket.send(&hello)?;
         d.poll()?;
     }
+    recv_server(&mut d, 512)?;
     assert_eq!(d.traffic().exchanges, 0);
     assert_eq!(d.traffic().admissions, 0);
     assert_eq!(d.traffic().received, 512);
@@ -654,7 +707,9 @@ fn network_bans_cover_other_accounts_before_slot_reservation() -> Result<()> {
         d.server
             .command(owner, &format!("!ban visitor 1h {scope} conduct"))?;
         d.tick(Instant::now());
-        assert!(peer.poll(&d.server.arena.map).is_err());
+        wait_until("ban disconnect", || {
+            Ok(peer.poll(&d.server.arena.map).is_err())
+        })?;
         let before = d.traffic().joined;
         assert!(
             matches!(connect(&mut d,"another",false),Err(e) if e.to_string().contains("banned"))
@@ -797,6 +852,7 @@ fn two_spectators_one_target_packet_and_no_slot_alias() -> Result<()> {
     let watch = Text::from(&format!("!spec {id}")).unwrap();
     d.server.command(0, "!strafetrainer on")?;
     for i in 0..96 {
+        let prev_srv = d.traffic().received;
         target.step(
             &arena.map,
             UserCmd {
@@ -811,11 +867,22 @@ fn two_spectators_one_target_packet_and_no_slot_alias() -> Result<()> {
         for w in &mut watchers {
             w.step(&arena.map, UserCmd::default(), (i == 4).then_some(watch))?;
         }
-        d.poll()?;
+        recv_server(&mut d, prev_srv + 3)?;
+        let prev_snaps = d.traffic().snapshots;
+        let prev_t = target.stats().snapshots;
+        let prev_w = [watchers[0].stats().snapshots, watchers[1].stats().snapshots];
         assert_eq!(d.tick(Instant::now()).errors, 0);
-        target.poll(&arena.map)?;
-        for w in &mut watchers {
-            w.poll(&arena.map)?;
+        if d.traffic().snapshots >= prev_snaps + 3 {
+            recv_snapshot(&mut target, &arena.map, prev_t + 1)?;
+        } else {
+            target.poll(&arena.map)?;
+        }
+        for (w, prev) in watchers.iter_mut().zip(prev_w) {
+            if d.traffic().snapshots >= prev_snaps + 3 {
+                recv_snapshot(w, &arena.map, prev + 1)?;
+            } else {
+                w.poll(&arena.map)?;
+            }
             if i >= 10 {
                 let v = w.view();
                 assert_eq!(v.focus, Some(id));
@@ -844,8 +911,9 @@ fn two_spectators_one_target_packet_and_no_slot_alias() -> Result<()> {
             .watch(0, d.server.session(1).context("viewer")?.session)
             .is_err()
     );
+    let prev_srv = d.traffic().received;
     target.disconnect();
-    d.poll()?;
+    recv_server(&mut d, prev_srv + 1)?;
     let _next = connect(&mut d, "Other", false)?;
     assert_ne!(id, d.server.session(0).context("replacement")?.session);
     assert!(d.server.focus(1).is_none());
