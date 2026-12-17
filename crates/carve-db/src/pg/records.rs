@@ -71,8 +71,8 @@ impl Plan {
               FROM leaders l JOIN players p ON p.id=l.player")?,
             append: db.prepare("WITH attempt AS (
                   INSERT INTO runs(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player,tick_ns,
-                       ticks,elapsed_ns,jumps,strafes,sync,finish_speed,cgh_sha256,cin_sha256,sim_version,status)
-                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$21) RETURNING id),
+                       ticks,elapsed_ns,jumps,strafes,sync,finish_speed,cgh_sha256,cin_sha256,sim_version,status,cin_inline)
+                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$21,$22) RETURNING id),
                 retire AS (DELETE FROM personal_bests WHERE id=$19),
                 retain AS (INSERT INTO personal_bests SELECT id FROM attempt WHERE $20)
               SELECT id FROM attempt")?,
@@ -133,7 +133,7 @@ impl Plan {
         let improved = old
             .as_ref()
             .is_none_or(|r| run.elapsed_ns < r.run.elapsed_ns);
-        let media = media.select(improved, || Ok(gate.ranked() || top))?;
+        let media = media.select(improved, gate.ranked(), || Ok(top))?;
         let mut result = gate.result(
             index,
             outcome(run, RecordId(0), old.as_ref(), world.as_ref()),
@@ -141,7 +141,11 @@ impl Plan {
         )?;
         let improved = result.saved.is_some();
         let blob::Prepared {
-            cgh, cin, revision, ..
+            cgh,
+            cin,
+            cin_inline,
+            revision,
+            ..
         } = media;
         if let Some(hash) = revision {
             tx.execute(
@@ -183,6 +187,7 @@ impl Plan {
                     } else {
                         "active"
                     },
+                    &cin_inline,
                 ],
             )?
             .try_get(0)?,

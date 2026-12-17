@@ -38,7 +38,7 @@ pub struct Ranked {
     pub revision: Vec<u8>,
 }
 
-pub(super) const PAYLOADS:&str="SELECT cgh_sha256,cin_sha256 FROM runs WHERE cgh_sha256 IS NOT NULL OR cin_sha256 IS NOT NULL
+pub(super) const PAYLOADS:&str="SELECT cgh_sha256,CASE WHEN cin_inline IS NULL THEN cin_sha256 END FROM runs WHERE cgh_sha256 IS NOT NULL OR cin_sha256 IS NOT NULL
  UNION ALL SELECT NULL,cin_sha256 FROM reports UNION ALL SELECT NULL,cin_sha256 FROM anticheat_flags";
 pub(super) const REVISIONS:&str="SELECT revision_sha256 FROM sim_revisions JOIN runs USING(map_sha256,supplement_sha256)
  WHERE cin_sha256 IS NOT NULL UNION SELECT revision_sha256 FROM sim_revisions JOIN incident_pins USING(map_sha256,supplement_sha256)";
@@ -119,7 +119,11 @@ impl Archive {
                     JOIN players p ON p.id=r.player JOIN sim_revisions s USING(map_sha256,supplement_sha256)
                     WHERE r.id=$1",&[&id.0])?;
                 let run = pg::records::read(&row)?.run;
-                let data = read(store, Kind::Inputs, pg::hash(row.try_get("cin_sha256")?)?)?;
+                let data = blob::retained(
+                    store,
+                    pg::hash(row.try_get("cin_sha256")?)?,
+                    row.try_get("cin_inline")?,
+                )?;
                 let revision = read(
                     store,
                     Kind::Simulation,
@@ -228,7 +232,7 @@ impl Reader<'_> {
                     Some(hash) => read(db.blobs()?, Kind::Ghost, hash)?,
                     None => db.replay(id)?,
                 };
-                let bytes = cin.and_then(|hash| read(db.blobs().ok()?, Kind::Inputs, hash).ok());
+                let bytes = cin.and_then(|hash| db.input_bytes(id, hash).ok());
                 (record, db.splits(id)?, ghost, bytes)
             }
             #[cfg(feature = "postgres")]
@@ -242,7 +246,10 @@ impl Reader<'_> {
                 let ghost = read(store, Kind::Ghost, pg::hash(row.try_get("cgh_sha256")?)?)?;
                 let bytes = row
                     .try_get::<_, Option<&[u8]>>("cin_sha256")?
-                    .and_then(|b| read(store, Kind::Inputs, pg::hash(b).ok()?).ok());
+                    .and_then(|b| {
+                        blob::retained(store, pg::hash(b).ok()?, row.try_get("cin_inline").ok()?)
+                            .ok()
+                    });
                 let mut splits = vec![];
                 for row in sql.query(
                     "SELECT * FROM splits WHERE record=$1 ORDER BY ordinal LIMIT $2",

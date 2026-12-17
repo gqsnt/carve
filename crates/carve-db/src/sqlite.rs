@@ -194,6 +194,12 @@ impl Sqlite {
             publication::install(&tx)?;
             if version < 9 {
                 tx.execute_batch(include_str!("migrations/009.sql"))?;
+                tx.execute_batch(
+                    "ALTER TABLE runs ADD COLUMN cin_inline BLOB CHECK(cin_inline IS NULL
+                      OR (cin_sha256 IS NOT NULL AND length(cin_inline) BETWEEN 9 AND 4096));
+                     CREATE TRIGGER immutable_proof BEFORE UPDATE OF cin_inline ON runs
+                     BEGIN SELECT RAISE(ABORT,'immutable attempt'); END;",
+                )?;
                 publication::policy(&tx, "account_entitlements")?;
                 tx.execute_batch("PRAGMA user_version=9;")?;
             }
@@ -322,10 +328,8 @@ impl BatchWriter for Sqlite {
                         &v.splits,
                         v.replay.as_deref(),
                         v.inputs.as_deref(),
-                        || {
-                            preflight(&self.db, v.run, force)
-                                .map(|(pb, top)| (pb, top || gate.ranked()))
-                        },
+                        gate.ranked(),
+                        || preflight(&self.db, v.run, force),
                     )
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -361,23 +365,25 @@ fn insert(
     let improved = old
         .as_ref()
         .is_none_or(|r| run.elapsed_ns < r.run.elapsed_ns);
-    let media = media.select(improved, || {
-        Ok(gate.ranked() || preflight(tx, run, false)?.1)
-    })?;
+    let media = media.select(improved, gate.ranked(), || Ok(preflight(tx, run, false)?.1))?;
     let mut result = gate.result(
         index,
         outcome(run, RecordId(0), old.as_ref(), world.as_ref()),
         &media,
     )?;
     let blob::Prepared {
-        cgh, cin, revision, ..
+        cgh,
+        cin,
+        cin_inline,
+        revision,
+        ..
     } = media;
     if let Some(hash) = revision {
         authority::Tx::Sqlite(tx).revision(b.content, hash)?;
     }
-    tx.execute("INSERT INTO runs(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync,finish_speed,cgh_sha256,cin_sha256,sim_version,status)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![b.map.0,b.content.map_sha256,b.content.supplement_sha256,b.rules,b.track,b.stage,b.style as u8,
-            run.player.0,run.rate.interval().as_nanos() as i64, run.ticks, i64::try_from(run.elapsed_ns)?,run.jumps,run.strafes,run.sync,run.finish_speed,cgh,cin,b.sim_version.name(),if result.pending_review {"pending_review"} else {"active"}])?;
+    tx.execute("INSERT INTO runs(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync,finish_speed,cgh_sha256,cin_sha256,sim_version,status,cin_inline)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![b.map.0,b.content.map_sha256,b.content.supplement_sha256,b.rules,b.track,b.stage,b.style as u8,
+            run.player.0,run.rate.interval().as_nanos() as i64, run.ticks, i64::try_from(run.elapsed_ns)?,run.jumps,run.strafes,run.sync,run.finish_speed,cgh,cin,b.sim_version.name(),if result.pending_review {"pending_review"} else {"active"},cin_inline])?;
     let id = tx.last_insert_rowid();
     if let Some(frames) = inline {
         tx.execute(
@@ -841,10 +847,15 @@ impl Storage for Sqlite {
         inputs: Option<&[u8]>,
     ) -> Result<Outcome> {
         blob::staged(|force| {
-            let media =
-                blob::Prepared::stage(self.blobs.as_ref(), run, splits, replay, inputs, || {
-                    preflight(&self.db, run, force)
-                })?;
+            let media = blob::Prepared::stage(
+                self.blobs.as_ref(),
+                run,
+                splits,
+                replay,
+                inputs,
+                false,
+                || preflight(&self.db, run, force),
+            )?;
             let inline = if self.blobs.is_none() { replay } else { None };
             let tx = self
                 .db
@@ -995,17 +1006,26 @@ impl Sqlite {
             row.get(20)?,
         ))
     }
+    pub(super) fn input_bytes(&self, id: RecordId, sha256: Hash) -> Result<Vec<u8>> {
+        // Immutable v8 holdouts predate the optional column.
+        let inline = match self
+            .db
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?
+        {
+            8 => None,
+            _ => self
+                .db
+                .query_row("SELECT cin_inline FROM runs WHERE id=?", [id.0], |r| {
+                    r.get(0)
+                })?,
+        };
+        blob::retained(self.blobs()?, sha256, inline)
+    }
     pub fn stored_inputs(&self, id: RecordId) -> Result<(Run, Vec<Split>, Vec<u8>)> {
         let (record, cin, _, _) = self.archived(id)?;
         let run = record.run;
         let sha256 = cin.context("no retained input stream for this run")?;
-        let bytes = self
-            .blobs()?
-            .get(Blob {
-                kind: Kind::Inputs,
-                sha256,
-            })?
-            .context("missing input blob")?;
+        let bytes = self.input_bytes(id, sha256)?;
         Ok((run, self.splits(id)?, bytes))
     }
     pub fn stored_revision(&self, content: ContentIdentity) -> Result<Vec<u8>> {
@@ -1540,6 +1560,48 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn certified_top_ten_promotion_restages_and_large_proofs_stay_external() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tests")
+            .join(format!(
+                "promotion-{}-{}",
+                std::process::id(),
+                std::time::UNIX_EPOCH.elapsed()?.as_nanos()
+            ));
+        let store = FileBlobStore::new(&dir);
+        let run = test_run(board(MapId(2)), AccountId(17), 100);
+        let stage = |raw: &[u8], top| {
+            blob::Prepared::stage(Some(&store), run, &[], None, Some(raw), true, || {
+                Ok((true, top))
+            })
+        };
+        let mut passes = 0;
+        let promoted = blob::staged(|force| {
+            passes += 1;
+            let data = stage(b"new entry", force)?;
+            assert_eq!(data.cin_inline.is_some(), !force);
+            // A faster record was invalidated between preflight and the write.
+            data.select(true, true, || Ok(true))
+        })?;
+        assert_eq!(passes, 2);
+        let large: Vec<u8> = (0..256_u32)
+            .flat_map(|i| Sha256::digest(i.to_le_bytes()))
+            .collect();
+        let lower = stage(&large, false)?.select(true, true, || Ok(false))?;
+        for (proof, raw) in [
+            (promoted, b"new entry".as_slice()),
+            (lower, large.as_slice()),
+        ] {
+            assert!(proof.cin_inline.is_none());
+            let bytes = blob::retained(&store, proof.cin.context("missing proof")?, None)?;
+            assert_eq!(blob::unpack_inputs(&bytes)?, raw);
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn newly_eligible_after_staging_retries_without_losing_media() -> Result<()> {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/tests")
@@ -1568,6 +1630,7 @@ mod tests {
                 &[],
                 Some(b"ghost"),
                 Some(b"input"),
+                false,
                 || preflight(&db.db, run, force),
             )?;
             if !force {

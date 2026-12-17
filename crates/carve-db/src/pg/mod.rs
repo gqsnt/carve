@@ -95,7 +95,9 @@ pub(super) fn migrate(sql: &mut Client, blobs: Option<&FileBlobStore>) -> Result
         if version < 9 {
             tx.batch_execute(include_str!("../migrations/009.sql"))?;
             tx.batch_execute(
-                "CREATE TRIGGER entitlement_change AFTER INSERT OR UPDATE OR DELETE
+                "ALTER TABLE runs ADD COLUMN cin_inline BYTEA CHECK(cin_inline IS NULL
+                  OR (cin_sha256 IS NOT NULL AND octet_length(cin_inline) BETWEEN 9 AND 4096));
+                CREATE TRIGGER entitlement_change AFTER INSERT OR UPDATE OR DELETE
                 ON account_entitlements FOR EACH STATEMENT EXECUTE FUNCTION policy_changed();
                 UPDATE meta SET schema_version=9;",
             )?;

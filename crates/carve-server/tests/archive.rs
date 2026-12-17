@@ -289,6 +289,128 @@ impl Fixture {
     }
 }
 
+fn finish(
+    server: &mut Server,
+    slot: usize,
+    player: AccountId,
+    forward: f32,
+) -> Result<carve_db::Record> {
+    let mut batch = vec![None; server.capacity()];
+    for tick in 1..=620 {
+        let view_epoch = server.session(slot).context("runner")?.runner.view_epoch;
+        batch[slot] = Some(TickInput {
+            tick,
+            input: Input {
+                view_epoch,
+                cmd: UserCmd {
+                    forward: if tick < 270 { 0. } else { forward },
+                    buttons: if tick == 283 {
+                        carve_sim::buttons::JUMP
+                    } else {
+                        0
+                    },
+                    ..Default::default()
+                },
+            },
+            line: None,
+            missing: false,
+        });
+        assert_eq!(server.tick(&batch).errors, 0);
+    }
+    server.flush_records()?;
+    let board = server.session(slot).context("runner")?.runner.board();
+    let result = server
+        .host
+        .storage()
+        .best(board, Some(player))?
+        .context("ranked run")?;
+    Ok(result)
+}
+
+fn compact(source: Fixture) -> Result<()> {
+    use carve_db::{
+        Blob, Principal, StorageService, WorldRecords,
+        authority::{Operation, Provision, manage},
+    };
+    use sha2::{Digest, Sha256};
+    let mut course = source.store(42)?;
+    common::add_course(course.as_mut())?;
+    drop(course);
+    let mut players = Vec::new();
+    for i in 1..=11 {
+        let subject = Principal::new("root", "test", &i.to_string())?;
+        players.push(
+            manage(
+                source.source(),
+                Operation::Account(subject, Provision::Reserve),
+            )?
+            .context("player")?,
+        );
+    }
+    let service = match &source {
+        Fixture::Lite(path) => StorageService::sqlite(path, &[])?,
+        #[cfg(feature = "postgres")]
+        Fixture::Pg(dsn, _) => StorageService::postgres(dsn, source.blobs(), &[])?,
+    };
+    let arena = common::arena()?;
+    let store = service.world_ranked("test", 42, WorldRecords::Auto)?;
+    let mut server = Server::new(arena.clone(), Physics::BHOP, store)?;
+    let last = players.pop().context("last")?;
+    let mut top = Vec::new();
+    for player in players {
+        let slot = server.join_as(player, "test", "Aster", false)?;
+        top.push(finish(&mut server, slot, player, 400.)?);
+        server.leave(slot);
+    }
+    let slot = server.join_as(last, "test", "Aster", false)?;
+    let result = finish(&mut server, slot, last, 160.)?;
+    assert!(top.iter().all(|r| r.run.elapsed_ns < result.run.elapsed_ns));
+    server.command(slot, &format!("!spec record {}", result.id.0))?;
+    playback(&mut server, slot, result.run.ticks, true)?;
+    drop((server, service));
+    let mut archive = source.archive()?;
+    archive.gc(true)?;
+    let path = |proof: &[u8]| {
+        source.blobs().path(Blob {
+            kind: Kind::Inputs,
+            sha256: Sha256::digest(proof).into(),
+        })
+    };
+    for record in top {
+        assert!(path(&archive.ranked(record.id)?.data).is_file());
+    }
+    let proof = archive.ranked(result.id)?;
+    assert!(proof.data.len() <= 4096 && !path(&proof.data).exists());
+    assert_eq!(cin::verify(&arena.map, &proof.data)?.run, result.run);
+    let update = "UPDATE runs SET cin_inline=NULL WHERE id=$1";
+    match &source {
+        Fixture::Lite(path) => assert!(
+            rusqlite::Connection::open(path)?
+                .execute(update, [result.id.0])
+                .is_err()
+        ),
+        #[cfg(feature = "postgres")]
+        Fixture::Pg(..) => {
+            let Archive::Postgres(sql, _) = &mut archive else {
+                anyhow::bail!("wrong archive")
+            };
+            assert!(sql.execute(update, &[&result.id.0]).is_err());
+        }
+    }
+    assert_eq!(archive.ranked(result.id)?.data, proof.data);
+    Ok(())
+}
+#[test]
+fn sqlite_compact() -> Result<()> {
+    compact(Fixture::sqlite()?)
+}
+#[cfg(feature = "postgres")]
+#[test]
+#[ignore = "tools/bench/pg-cluster.sh"]
+fn postgres_compact() -> Result<()> {
+    compact(Fixture::pg()?)
+}
+
 fn proof_from(
     source: Fixture,
     key: &carve_net::auth::ServerKey,
@@ -317,35 +439,7 @@ fn proof_from(
     let arena = common::arena()?;
     let mut server = Server::new(arena.clone(), Physics::BHOP, source.store(42)?)?;
     let slot = server.join_as(player, "test", "Aster", false)?;
-    let mut batch = vec![None; server.capacity()];
-    for tick in 1..=620 {
-        let view_epoch = server.session(slot).context("runner")?.runner.view_epoch;
-        batch[slot] = Some(TickInput {
-            tick,
-            input: Input {
-                view_epoch,
-                cmd: UserCmd {
-                    forward: if tick < 270 { 0. } else { 400. },
-                    buttons: if tick == 283 {
-                        carve_sim::buttons::JUMP
-                    } else {
-                        0
-                    },
-                    ..Default::default()
-                },
-            },
-            line: None,
-            missing: false,
-        });
-        assert_eq!(server.tick(&batch).errors, 0);
-    }
-    server.flush_records()?;
-    let board = server.session(slot).context("runner")?.runner.board();
-    let result = server
-        .host
-        .storage()
-        .best(board, Some(player))?
-        .context("ranked run")?;
+    let result = finish(&mut server, slot, player, 400.)?;
     server.command(slot, &format!("!spec record {}", result.id.0))?;
     playback(&mut server, slot, result.run.ticks, true)?;
     drop(server);

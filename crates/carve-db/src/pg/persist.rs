@@ -90,11 +90,8 @@ impl Store {
                         &v.splits,
                         v.replay.as_deref(),
                         v.inputs.as_deref(),
-                        || {
-                            self.plan
-                                .preflight(&mut self.sql, v.run, force)
-                                .map(|(pb, top)| (pb, top || gate.ranked()))
-                        },
+                        gate.ranked(),
+                        || self.plan.preflight(&mut self.sql, v.run, force),
                     )
                 })
                 .collect::<Result<Vec<_>>>()?;

@@ -72,6 +72,7 @@ pub(super) const PREFLIGHT:&str="WITH board AS NOT MATERIALIZED (
 pub(super) struct Prepared {
     pub cgh: Option<Hash>,
     pub cin: Option<Hash>,
+    pub cin_inline: Option<Vec<u8>>,
     pub revision: Option<Hash>,
     omitted_ghost: bool,
     omitted_input: bool,
@@ -83,6 +84,7 @@ impl Prepared {
         splits: &[Split],
         frames: Option<&[u8]>,
         inputs: Option<&[u8]>,
+        certified: bool,
         hint: impl FnOnce() -> Result<(bool, bool)>,
     ) -> Result<Self> {
         validate_attempt(run, splits, frames)?;
@@ -100,8 +102,17 @@ impl Prepared {
             }
         }
         if let Some(raw) = inputs {
-            if pb && top {
-                data.cin = Some(store.put(Kind::Inputs, &pack_inputs(raw)?)?.sha256);
+            if pb && (top || certified) {
+                let proof = pack_inputs(raw)?;
+                // Short, lower-ranked PBs share the existing durable commit.
+                // Keep top-ten recordings and large objects in the blob store.
+                data.cin = Some(if !top && proof.len() <= INLINE_LIMIT {
+                    let digest = Sha256::digest(&proof).into();
+                    data.cin_inline = Some(proof);
+                    digest
+                } else {
+                    store.put(Kind::Inputs, &proof)?.sha256
+                });
                 data.revision = store.pin(run.board.content)?;
             } else {
                 data.omitted_input = true
@@ -109,14 +120,25 @@ impl Prepared {
         }
         Ok(data)
     }
-    pub fn select(mut self, pb: bool, top: impl FnOnce() -> Result<bool>) -> Result<Self> {
+    pub fn select(
+        mut self,
+        pb: bool,
+        certified: bool,
+        top: impl FnOnce() -> Result<bool>,
+    ) -> Result<Self> {
         if !pb {
             return Ok(Self::default());
         }
         if self.omitted_ghost {
             bail!(Restage)
         }
-        if self.cin.is_some() || self.omitted_input {
+        if certified {
+            // A concurrent invalidation may promote this run to the top
+            // ten. Retry outside the lock to install the individual file.
+            if self.omitted_input || self.cin_inline.is_some() && top()? {
+                bail!(Restage)
+            }
+        } else if self.cin.is_some() || self.omitted_input {
             if !top()? {
                 self.cin = None;
                 self.revision = None;
@@ -368,6 +390,30 @@ impl BlobStore for FileBlobStore {
     }
 }
 
+const INLINE_LIMIT: usize = 4096;
+
+/// The same compressed CIN1 object and digest cover both storage paths.
+pub(super) fn retained(
+    store: &FileBlobStore,
+    sha256: Hash,
+    inline: Option<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    if let Some(bytes) = inline {
+        ensure!(
+            (9..=INLINE_LIMIT).contains(&bytes.len())
+                && Hash::from(Sha256::digest(&bytes)) == sha256,
+            "input proof digest mismatch"
+        );
+        return Ok(bytes);
+    }
+    store
+        .get(Blob {
+            kind: Kind::Inputs,
+            sha256,
+        })?
+        .context("missing input blob")
+}
+
 pub fn pack_inputs(raw: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     encode_inputs(raw, &mut zstd::bulk::Compressor::new(3)?, &mut out)?;
@@ -457,6 +503,10 @@ mod tests {
             unpack_inputs(&store.get(id)?.context("missing")?)?,
             b"applied"
         );
+        assert_eq!(retained(&store, id.sha256, Some(data.clone()))?, data);
+        let mut tampered = data.clone();
+        tampered[8] ^= 1;
+        assert!(retained(&store, id.sha256, Some(tampered)).is_err());
         let other = store.put(Kind::Ghost, b"x")?;
         let keep = HashSet::from([id]);
         assert_eq!(store.gc(&keep, false)?, (1, 1));
