@@ -5,7 +5,7 @@ pub mod cooked;
 mod model;
 pub use model::{BrushModel, Intervals};
 mod rotor;
-pub use rotor::{Bevels, Rotor};
+pub use rotor::{BrushContacts, Rotor};
 mod props;
 pub use props::{Hull, read_hulls, write_hulls};
 mod sweep;
@@ -149,7 +149,7 @@ impl Collision {
     pub fn queries(&self) -> Queries<'_> {
         Queries {
             world: self,
-            bevels: None,
+            brush_contacts: None,
             region: Bounds::EMPTY,
             nearby: arrayvec::ArrayVec::new(),
         }
@@ -177,15 +177,15 @@ impl Collision {
 
 pub struct Queries<'a> {
     world: &'a Collision,
-    bevels: Option<&'a Bevels>,
+    brush_contacts: Option<&'a BrushContacts>,
     region: Bounds,
     nearby: arrayvec::ArrayVec<&'a Item, 32>,
 }
 
 impl<'a> Queries<'a> {
     #[inline]
-    pub fn with_bevels(mut self, bevels: &'a Bevels) -> Self {
-        self.bevels = Some(bevels);
+    pub fn with_brush_contacts(mut self, brush_contacts: &'a BrushContacts) -> Self {
+        self.brush_contacts = Some(brush_contacts);
         self
     }
 
@@ -224,15 +224,28 @@ impl<'a> Queries<'a> {
                 return;
             }
             let hit = if item.entity != 0
-                && let Some(sides) = self.bevels.and_then(|table| table.get(item.start))
+                && let Some(shape) = self.brush_contacts.and_then(|table| table.get(item.start))
             {
-                // A vertical support probe includes the 1/32 clearance
-                // at its far end. Lateral motion must actually cross the
-                // bevel, otherwise a glancing pass sticks to the wall.
-                if from.z > to.z && from.truncate() == to.truncate() {
-                    clip_brush::<false>(&ray, sides, EPSILON, ContactRule::Padded)
-                } else {
-                    clip_brush::<true>(&ray, sides, EPSILON, ContactRule::Crossing)
+                match shape {
+                    rotor::ContactShape::StaticWall => sweep::clip_planes::<false>(
+                        &ray,
+                        self.world.planes(item).iter().map(|p| Plane {
+                            distance: p.distance + 0.5,
+                            ..*p
+                        }),
+                        EPSILON,
+                        self.world.rule,
+                    ),
+                    rotor::ContactShape::Tilted(sides) => {
+                        // A vertical support probe includes the 1/32 clearance
+                        // at its far end. Lateral motion must actually cross the
+                        // bevel, otherwise a glancing pass sticks to the wall.
+                        if from.z > to.z && from.truncate() == to.truncate() {
+                            clip_brush::<false>(&ray, sides, EPSILON, ContactRule::Padded)
+                        } else {
+                            clip_brush::<true>(&ray, sides, EPSILON, ContactRule::Crossing)
+                        }
+                    }
                 }
             } else if item.start >= self.world.first_prop {
                 clip_brush::<true>(

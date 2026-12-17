@@ -415,7 +415,7 @@ fn live_exocube_difficulty_layers() -> Result<()> {
             ensure!(cmd.number == seed + count);
             let step = map.step(&cfg, &mut p, &mut io, cmd.input);
             ensure!(!step.overflow && !step.died);
-            if matches!(cmd.number, 40712 | 40713 | 40770) {
+            if matches!(cmd.number, 40712 | 40713 | 40755 | 40770) {
                 let b = obs(cmd.number)?;
                 let pe = p.position.distance(b.origin);
                 let ve = p.velocity.distance(b.velocity);
@@ -435,6 +435,11 @@ fn live_exocube_difficulty_layers() -> Result<()> {
                     } else {
                         ensure!(pe > 4. && ve > 290.);
                     }
+                } else if cmd.number == 40755 {
+                    if autobhop {
+                        ensure!(step.movement.impact.entity == 398);
+                        ensure!(p.position.y == 6360.0625 && pe < 0.003 && ve == 0.);
+                    }
                 } else {
                     ensure!(step.teleported == autobhop);
                     if autobhop {
@@ -446,6 +451,56 @@ fn live_exocube_difficulty_layers() -> Result<()> {
             }
         }
         ensure!(seed + count == 40770);
+    }
+    // A held jump on the later world ledge has the opposite result.
+    // These two contacts cannot both be explained by global autobhop.
+    let seed = 42536;
+    let s = obs(seed)?;
+    ensure!(s.ducked && !s.ducking && s.flags & 1 == 0 && s.velocity.z < -140.);
+    let command = |n| {
+        d.commands
+            .iter()
+            .find(|c| c.number == n)
+            .map(|c| c.input)
+            .context("missing input")
+    };
+    let end = obs(seed + 2)?;
+    for autobhop in [false, true] {
+        let mut io = easy.clone();
+        let cfg = Physics { autobhop, ..cfg };
+        let mut p = Player {
+            position: s.origin,
+            velocity: s.velocity,
+            eye_height: s.eye_height,
+            gravity: s.gravity,
+            ducked: s.ducked,
+            duck_ms: s.duck_ms,
+            old_buttons: command(seed)?.buttons,
+            ..Player::default()
+        };
+        for i in [1, 2] {
+            let cmd = command(seed + i)?;
+            ensure!(cmd.held(buttons::JUMP) && p.old_buttons & buttons::JUMP != 0);
+            let step = map.step(&cfg, &mut p, &mut io, cmd);
+            ensure!(!step.overflow && !step.died);
+            if i == 1 {
+                ensure!(p.ground == Some(0));
+            } else {
+                let pe = p.position.distance(end.origin);
+                let ve = p.velocity.distance(end.velocity);
+                println!(
+                    "world ledge+autobhop={autobhop} ack={} jump={} pos={pe} vel={ve}",
+                    seed + i,
+                    step.movement.jumped
+                );
+                ensure!(step.movement.jumped == autobhop);
+                if autobhop {
+                    ensure!(pe > 4. && ve > 290.);
+                } else {
+                    ensure!(pe < 0.001 && ve < 0.001);
+                }
+            }
+        }
     }
     Ok(())
 }

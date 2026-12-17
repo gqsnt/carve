@@ -367,7 +367,7 @@ pub struct Map {
     pub spawns: Vec<Pose>,
     pub markers: Vec<Marker>,
     pub stats: MapStats,
-    bevels: carve_bsp::collision::Bevels,
+    brush_contacts: carve_bsp::collision::BrushContacts,
     by_entity: Vec<Id>,
     nodes: Vec<Node>,
     portals: Vec<Portal>,
@@ -573,7 +573,10 @@ impl Map {
             map: self,
             switches: &state.switches,
             moving: &state.moving,
-            queries: self.collision.queries().with_bevels(&self.bevels),
+            queries: self
+                .collision
+                .queries()
+                .with_brush_contacts(&self.brush_contacts),
         }
     }
     /// Absolute exit hints for course inspection. A destination by itself

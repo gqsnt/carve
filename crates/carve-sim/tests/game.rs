@@ -1499,6 +1499,52 @@ const CRASH: &str = r#"
     {"classname" "info_teleport_destination" "targetname" "back" "origin" "400 0 16"}
 "#;
 
+#[test]
+fn static_wall_contact_preserves_the_archived_planes_and_moving_brush_inset() -> Result<()> {
+    use carve_bsp::collision::Plane;
+    for (class, inset) in [("func_wall", 0.5), ("func_wall", 0.), ("func_brush", 0.5)] {
+        let extent = Vec3::splat(32.);
+        let planes =
+            [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z].map(|normal| Plane {
+                normal,
+                distance: 32. - inset,
+            });
+        let mut b = CollisionBuilder::default();
+        b.convex(Bounds::new(-extent, extent), &planes, SOLID, 1)?;
+        let text = format!(r#"{{"classname" "worldspawn"}} {{"classname" "{class}"}}"#);
+        let current = Map::compile(Level {
+            collision: b.finish(),
+            entities: Entities::parse(text.into_bytes())?,
+            models: vec![],
+        })?;
+        let old = current.replay_program(SimRevision::V1)?.unwrap();
+        let state = MapState::default();
+        let near = |map: &Map| {
+            map.world(&state)
+                .trace(
+                    Vec3::Y * 80.,
+                    Vec3::ZERO,
+                    Body::Css.hull(false),
+                    PLAYER_SOLID,
+                )
+                .end
+                .y
+        };
+        let authored = 48. + EPSILON;
+        assert_eq!(near(&old), authored - inset);
+        assert_eq!(
+            near(&current),
+            if class == "func_wall" {
+                authored
+            } else {
+                authored - inset
+            }
+        );
+        assert_eq!(current.collision.content, old.collision.content);
+    }
+    Ok(())
+}
+
 fn tilted_block(normal: Vec3) -> Result<Map> {
     use carve_bsp::collision::Plane;
     let mut b = CollisionBuilder::default();

@@ -163,7 +163,7 @@ pub(super) fn compile(level: Arc<Level>, revision: crate::SimRevision) -> Result
         markers: vec![],
         level: level.clone(),
         gameplay: 0,
-        bevels: Default::default(),
+        brush_contacts: Default::default(),
         by_entity: vec![NONE; entities.len()],
         nodes: vec![],
         portals: vec![],
@@ -173,6 +173,7 @@ pub(super) fn compile(level: Arc<Level>, revision: crate::SimRevision) -> Result
         filters: vec![],
     };
     let mut filters = Vec::new();
+    let mut walls = Vec::new();
     for e in entities.iter() {
         let name = e.string("targetname");
         if !name.is_empty() {
@@ -189,6 +190,9 @@ pub(super) fn compile(level: Arc<Level>, revision: crate::SimRevision) -> Result
                     .or_insert(filters.len() as Id);
                 filters.push(e);
             }
+        }
+        if v2 && e.class() == "func_wall" {
+            walls.push(e.id);
         }
         if e.class().starts_with("trigger_")
             || matches!(
@@ -518,8 +522,10 @@ pub(super) fn compile(level: Arc<Level>, revision: crate::SimRevision) -> Result
             map.stats.unlinked_blocks += 1;
         }
     }
-    if revision == crate::SimRevision::V2 && map.stats.blocks > 0 {
-        map.bevels = map.collision.refit_blocks(|id| map.block(id))?;
+    if v2 && (map.stats.blocks > 0 || !walls.is_empty()) {
+        map.brush_contacts = map
+            .collision
+            .brush_contacts(|id| map.block(id), |id| walls.binary_search(&id).is_ok())?;
     }
     map.names = names.names;
     map.stats.actions = map.outputs.len();

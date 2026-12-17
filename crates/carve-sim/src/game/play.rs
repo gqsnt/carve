@@ -112,7 +112,10 @@ impl Map {
             .expand(Vec3::new(4., 4., cfg.step_size + 4.));
         let view = View {
             map: self,
-            queries: self.collision.nearby(region).with_bevels(&self.bevels),
+            queries: self
+                .collision
+                .nearby(region)
+                .with_brush_contacts(&self.brush_contacts),
             switches: &tick.io.switches,
             moving: &tick.io.moving,
         };

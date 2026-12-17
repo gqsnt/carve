@@ -7,14 +7,19 @@ use super::{
 use anyhow::{Result, ensure};
 use glam::{DVec3, Mat3};
 
-/// Immutable, revision-specific overrides for tilted VPhysics blocks.
-/// The raw map (including an archived cooked revision) remains shareable.
+/// Immutable contact rules for derived submodels. The BVH, stored
+/// planes and map identity remain shared with the archival simulation.
 #[derive(Default)]
-pub struct Bevels(Vec<(u32, Box<[Plane]>)>);
+pub struct BrushContacts(Vec<(u32, ContactShape)>);
 
-impl Bevels {
+pub(super) enum ContactShape {
+    Tilted(Box<[Plane]>),
+    StaticWall,
+}
+
+impl BrushContacts {
     #[inline]
-    pub(super) fn get(&self, first: u32) -> Option<&[Plane]> {
+    pub(super) fn get(&self, first: u32) -> Option<&ContactShape> {
         let i = self.0.binary_search_by_key(&first, |pair| pair.0).ok()?;
         Some(&self.0[i].1)
     }
@@ -24,19 +29,34 @@ impl super::Collision {
     /// A solid brush is inset by half a unit during BSP decoding. Shifting
     /// a bevel by the same amount as a face leaves a fictitious lip on a
     /// tilted edge. Reproject the support planes of the *inset* polytope.
-    pub fn refit_blocks(&self, is_block: impl Fn(u32) -> bool) -> Result<Bevels> {
-        let mut out = Bevels::default();
+    pub fn brush_contacts(
+        &self,
+        is_block: impl Fn(u32) -> bool,
+        is_wall: impl Fn(u32) -> bool,
+    ) -> Result<BrushContacts> {
+        let mut out = BrushContacts::default();
         let mut budget = 128_000_000usize;
         for item in &self.tree.items {
             if item.entity == 0
                 || item.contents & super::PLAYER_SOLID == 0
-                || item.sides <= 6
                 || item.start >= self.first_prop
-                || !is_block(item.entity)
             {
                 continue;
             }
             let sides = self.planes(item);
+            // A static func_wall uses BSP contact. Only undo the legacy
+            // submodel inset when all six raw bounds attest to it. Thin
+            // brushes, solidbsp and uninset synthetic solids pass through.
+            if is_wall(item.entity)
+                && let Some(bounds) = super::build::axial_bounds(sides)
+                && bounds.expand(Vec3::splat(0.5)) == item.bounds
+            {
+                out.0.push((item.start, ContactShape::StaticWall));
+                continue;
+            }
+            if item.sides <= 6 || !is_block(item.entity) {
+                continue;
+            }
             let work = sides
                 .len()
                 .checked_pow(3)
@@ -45,7 +65,7 @@ impl super::Collision {
             let piece = Piece::read(item.contents, sides, Vec3::ZERO)?;
             let mut planes = sides.to_vec();
             for plane in &mut planes {
-                // Bevels that no longer touch even one vertex must be moved
+                // BrushContacts that no longer touch even one vertex must be moved
                 // inwards. Don't perturb actual faces by a rounding error.
                 let d = piece
                     .vertices
@@ -57,7 +77,8 @@ impl super::Collision {
                 }
             }
             if planes != sides {
-                out.0.push((item.start, planes.into_boxed_slice()));
+                out.0
+                    .push((item.start, ContactShape::Tilted(planes.into_boxed_slice())));
             }
         }
         out.0.sort_unstable_by_key(|pair| pair.0);

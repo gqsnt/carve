@@ -291,7 +291,10 @@ impl Map {
         }
         let view = View {
             map: self,
-            queries: self.collision.queries().with_bevels(&self.bevels),
+            queries: self
+                .collision
+                .queries()
+                .with_brush_contacts(&self.brush_contacts),
             switches: &io.switches,
             moving: &io.moving,
         };
