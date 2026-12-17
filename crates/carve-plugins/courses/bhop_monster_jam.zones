@@ -1,4 +1,5 @@
-# From the Canadian flag at c1 after the street lobby to the last
-# arch, just before the return portal to the city.
+# From the Canadian flag at c1 to the lunar finish room. The
+# return arch is an exit. The timer stops during the descent at ff.
+# Room extents corroborated by the main track of zones-cstrike 8bb4dfc.
 0 start 0 384 -2720 3704 896 -2176 3904 350 640 -2432 3840 0 270
-0 end   0 224  152 4236 304 208 4352 0
+0 end   0 64 64 4254.44 1984 1984 4378.68 0

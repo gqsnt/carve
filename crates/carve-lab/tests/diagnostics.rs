@@ -7,7 +7,7 @@ use carve_sim::{
 };
 use std::path::PathBuf;
 
-fn load(stem: &str) -> Result<Map> {
+fn load(stem: &str) -> Result<(Map, u32)> {
     let dir = PathBuf::from(
         std::env::var_os("CARVE_DIAGNOSTIC_MAPS").context("set CARVE_DIAGNOSTIC_MAPS")?,
     );
@@ -15,7 +15,10 @@ fn load(stem: &str) -> Result<Map> {
     let game = std::env::var_os("CARVE_GAME").map(PathBuf::from);
     let mut bsp = Bsp::open(&path)?;
     let hulls = carve_lab::import::read(&mut bsp, &path, game.as_deref())?;
-    Map::compile(bsp.level_with_props(hulls)?)
+    Ok((
+        Map::compile(bsp.level_with_props(hulls)?)?,
+        bsp.header().directory_id(),
+    ))
 }
 
 fn press(map: &Map, e: Entity<'_>) -> Result<MapState> {
@@ -81,7 +84,7 @@ fn switched(map: &Map, io: &MapState, name: &str) -> bool {
 #[test]
 #[ignore = "local map supplied explicitly"]
 fn monster_buttons_and_delayed_progression() -> Result<()> {
-    let map = load("bhop_monster_jam")?;
+    let (map, _) = load("bhop_monster_jam")?;
     let mut n = 0;
     for e in map.entities.iter().filter(|e| e.class() == "func_button") {
         ensure!(!map.block(e.id), "progression switch became a block");
@@ -131,5 +134,65 @@ fn monster_buttons_and_delayed_progression() -> Result<()> {
         }
     }
     ensure!(n == 10);
+    Ok(())
+}
+
+#[test]
+#[ignore = "local map supplied explicitly"]
+fn monster_finish_room_has_a_clear_entry_and_supported_button_pad() -> Result<()> {
+    use carve_plugins::courses::Courses;
+    use carve_sim::game::ZoneKind;
+    let (map, crc) = load("bhop_monster_jam")?;
+    let courses = Courses::discover(&map, Physics::BHOP, "bhop_monster_jam", crc, 0, vec![])?;
+    let race = courses.track(0).context("no main track")?;
+    let end = race
+        .zones
+        .iter()
+        .position(|z| z.kind == ZoneKind::Finish)
+        .context("no finish")?;
+    let named = |name: &str| {
+        map.entities
+            .iter()
+            .find(|e| e.string("targetname") == name)
+            .map(|e| e.origin())
+            .context("missing target")
+    };
+    let from = named("ff")?;
+    let mut io = MapState::default();
+    let mut p = Player {
+        position: from,
+        ..Default::default()
+    };
+    let hull = Body::Css.hull(false);
+    ensure!(!map.world(&io).trace(from, from, hull, PLAYER_SOLID).hit());
+    ensure!(!race.contains(end, from, hull));
+    for n in 1..=80 {
+        let r = map.step(&Physics::BHOP, &mut p, &mut io, UserCmd::default());
+        ensure!(!r.teleported && !r.died);
+        if race.contains(end, p.position, hull) {
+            println!(
+                "room entry on tick {n} of a stationary drop from {from} at {}",
+                p.position
+            );
+            break;
+        }
+    }
+    ensure!(race.contains(end, p.position, hull));
+    let button = named("endbut")?;
+    for dir in [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y] {
+        let at = button + dir * 30. + Vec3::Z * 64.;
+        let hit = map
+            .world(&io)
+            .trace(at, at - Vec3::Z * 144., hull, PLAYER_SOLID);
+        ensure!(hit.hit() && !hit.start_solid && hit.normal.z >= 0.7);
+        ensure!(
+            race.contains(end, hit.end, hull)
+                && !map
+                    .world(&io)
+                    .trace(hit.end, hit.end, hull, PLAYER_SOLID)
+                    .hit()
+        );
+        println!("clear finish support {} n={}", hit.end, hit.normal);
+    }
     Ok(())
 }
