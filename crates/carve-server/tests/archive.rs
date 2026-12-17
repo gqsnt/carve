@@ -19,10 +19,12 @@ enum Fixture {
 }
 impl Fixture {
     fn sqlite() -> Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
         std::fs::create_dir_all(&dir)?;
         Ok(Self::Lite(dir.join(format!(
-            "incident-{}-{}.db",
+            "incident-{}-{seq}-{}.db",
             std::process::id(),
             std::time::UNIX_EPOCH.elapsed()?.as_nanos()
         ))))

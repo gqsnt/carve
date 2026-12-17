@@ -21,10 +21,12 @@ impl Fixture {
         Self::with_maps(&MAPS)
     }
     fn with_maps(maps: &[&str]) -> Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../scratch")
             .join(format!(
-                "hub-{}-{}",
+                "hub-{}-{seq}-{}",
                 std::process::id(),
                 std::time::UNIX_EPOCH.elapsed()?.as_nanos()
             ));
@@ -193,9 +195,14 @@ fn cancelled_enter_rolls_back_on_original_route() -> Result<()> {
     let arena = h.worlds[1].game.server.arena.clone();
     assert!(!r.poll_commit(&arena.map, offer)?);
     h.worlds[0].game.peers[0].as_mut().unwrap().travel = None;
-    h.poll(Instant::now())?;
-    h.transfers(Instant::now());
-    assert!(!r.poll_commit(&arena.map, offer)?);
+    let start = Instant::now();
+    while r.transition().is_some() {
+        h.poll(Instant::now())?;
+        h.transfers(Instant::now());
+        assert!(!r.poll_commit(&arena.map, offer)?);
+        ensure!(start.elapsed() < seconds(2), "cancel timed out");
+        thread::yield_now();
+    }
     assert!(r.transition().is_none());
     let before = r.stats().snapshots;
     pump(&mut h, &mut r, 6, None)?;
@@ -816,7 +823,17 @@ fn persisted_rotation_and_preload_commit_are_live() -> Result<()> {
     h.poll(Instant::now())?;
     assert!(!live.poll_commit(&map.map, live.transition().unwrap())?);
     let mut lost = [0; MAX_PACKET + 1];
-    let (n, _) = h.socket.recv_from(&mut lost)?;
+    let wait = Instant::now();
+    let n = loop {
+        match h.socket.recv_from(&mut lost) {
+            Ok((n, _)) => break n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                ensure!(wait.elapsed() < seconds(2), "missing initial commit packet");
+                thread::yield_now();
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
     assert_eq!(
         auth::Session::routing(&lost[..n]),
         Some(live.audio_session())
