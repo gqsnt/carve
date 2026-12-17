@@ -55,7 +55,12 @@ impl<W: TraceWorld> Movement<'_, W> {
                 PLAYER_SOLID,
             );
             if stand.start_solid || stand.fraction != 1. {
-                if self.p.duck_ms != 1000. {
+                // CS:S only rewinds the timer. A floor that still blocks
+                // the downward hull expansion after takeoff must preserve
+                // a partially raised view until the player clears it.
+                if css && self.cfg.revision == crate::SimRevision::V2 {
+                    self.p.duck_ms = 1000.;
+                } else if self.p.duck_ms != 1000. {
                     self.p.ducked = true;
                     self.p.ducking = false;
                     self.p.eye_height = self.cfg.body.duck_eye();

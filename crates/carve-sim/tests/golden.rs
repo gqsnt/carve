@@ -26,8 +26,8 @@ fn version_two_traces() -> Result<()> {
     assert_eq!(
         hashes,
         [
-            "css_surf_v2 82ceac3c4f3ccff59f93081aacba4ae875bc83fccff388813bca75dbfc4e08e2",
-            "css_bhop_v2 43ebab7044ed637f605eeae5fb8d8955af00a42d3459a6666e6c79ea9fd5d0b3",
+            "css_surf_v2 013e9c0d3db396393f91a13d5823af38f13cfa32beada4111ccf1730a99dfd3c",
+            "css_bhop_v2 8d0a71590f461c3ad7be50c9d2c9e6528f96684870beb0a4d23763cd14a60f13",
             "sdk_v2 95160506adb79fb0f16a8bcb2c5a0ec95d1cb0174a1fb9d34c611d14ad6c4349"
         ]
     );

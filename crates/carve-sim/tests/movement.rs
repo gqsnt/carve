@@ -198,6 +198,42 @@ fn identical_command_histories_without_allocations() -> Result<()> {
 }
 
 #[test]
+fn blocked_air_unduck_keeps_the_takeoff_eye_offset_until_clear() -> Result<()> {
+    let arena = floor()?;
+    for revision in [SimRevision::V1, SimRevision::V2] {
+        let cfg = Physics {
+            revision,
+            ..Physics::BHOP
+        };
+        let mut p = Player {
+            ducked: true,
+            eye_height: 47.,
+            old_buttons: DUCK,
+            ..grounded()
+        };
+        move_player(&arena, &cfg, &mut p, UserCmd::default());
+        let hop = UserCmd {
+            buttons: JUMP,
+            ..UserCmd::default()
+        };
+        assert!(move_player(&arena, &cfg, &mut p, hop).jumped);
+        let raised = p.eye_height;
+        assert!((raised - 47.12325).abs() < 0.00001);
+        for _ in 0..2 {
+            move_player(&arena, &cfg, &mut p, hop);
+            assert!(p.ducked);
+            assert_eq!(p.duck_ms, 1000.);
+            assert_eq!(p.ducking, revision == SimRevision::V2);
+            assert_eq!(p.eye_height, if p.ducking { raised } else { 47. });
+        }
+        move_player(&arena, &cfg, &mut p, hop);
+        assert!(!p.ducked && !p.ducking);
+        assert_eq!(p.eye_height, 64.);
+    }
+    Ok(())
+}
+
+#[test]
 fn css_hulls_crouch_and_takeoff_band() -> Result<()> {
     for (body, stand, duck, eye, offset) in [
         (Body::Standard, 72., 54., 46., 18.),
