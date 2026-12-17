@@ -12,9 +12,11 @@ use std::{
 struct Bridge {
     link: UdpSocket,
     client: Option<SocketAddr>,
-    drops: u32,
+    reliable_drops: u32,
+    state_drops: u32,
+    input_drops: u32,
     lose_state: bool,
-    lose_rules: bool,
+    lose_reliable: bool,
 }
 impl Bridge {
     fn new() -> Result<Self> {
@@ -23,9 +25,11 @@ impl Bridge {
         Ok(Self {
             link,
             client: None,
-            drops: 0,
+            reliable_drops: 0,
+            state_drops: 0,
+            input_drops: 0,
             lose_state: false,
-            lose_rules: false,
+            lose_reliable: false,
         })
     }
     fn forward(&mut self, service: &mut Dedicated, tick: u32) -> Result<()> {
@@ -37,23 +41,26 @@ impl Bridge {
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                     other => other?,
                 };
-                let kind = buf[4];
+                ensure!(n <= MAX_PACKET, "oversize datagram");
+                // Authenticated packets set the high bit of the kind byte.
+                // Inspect only the routing header, leaving the packet intact.
+                let kind = buf[..n].get(4).context("short datagram")? & 0x7f;
                 let to = if from == endpoint {
-                    if kind == PacketKind::Reliable as u8 && self.lose_rules {
-                        self.lose_rules = false;
-                        self.drops += 1;
+                    if kind == PacketKind::Reliable as u8 && self.lose_reliable {
+                        self.lose_reliable = false;
+                        self.reliable_drops += 1;
                         continue;
                     }
                     if kind == PacketKind::State as u8 && (self.lose_state || tick % 13 == 6) {
                         self.lose_state = false;
-                        self.drops += 1;
+                        self.state_drops += 1;
                         continue;
                     }
                     self.client.context("missing client")?
                 } else {
                     self.client = Some(from);
                     if kind == PacketKind::Input as u8 && tick % 9 == 4 {
-                        self.drops += 1;
+                        self.input_drops += 1;
                         continue;
                     }
                     endpoint
@@ -91,7 +98,7 @@ pub(super) fn exercise(path: &Path, db: Sqlite, poses: &[Player]) -> Result<()> 
     let service = Server::new(arena.clone(), Physics::SURF, Box::new(db))?;
     let mut d = Dedicated::bind(service, "127.0.0.1:0".parse()?)?;
     let mut bridge = Bridge::new()?;
-    bridge.lose_rules = true;
+    bridge.lose_reliable = true;
     bridge.lose_state = true;
     let mut mapper = None;
     let mut samples = 0;
@@ -159,7 +166,7 @@ pub(super) fn exercise(path: &Path, db: Sqlite, poses: &[Player]) -> Result<()> 
             d.server.command(id, edit)?;
             let next = d.server.host.courses().track(0).context("track")?.digest();
             assert_ne!(current, next);
-            bridge.lose_rules = true;
+            bridge.lose_reliable = true;
             for t in 65..=112 {
                 a.step(map, UserCmd::default(), None)?;
                 bridge.forward(&mut d, t)?;
@@ -184,10 +191,14 @@ pub(super) fn exercise(path: &Path, db: Sqlite, poses: &[Player]) -> Result<()> 
         bridge.forward(&mut d, 0)?;
         assert!(d.server.session(0).is_none());
     }
-    assert!(bridge.drops > 50);
+    let drops = bridge.reliable_drops + bridge.state_drops + bridge.input_drops;
+    assert!(drops > 50);
+    assert_eq!(bridge.reliable_drops, 3);
+    assert!(bridge.state_drops >= 4 * (poses.len() as u32 + 2));
+    assert!(bridge.input_drops >= 7 * (poses.len() as u32 + 2));
     println!(
-        "signed UDP, {} snapshots with no unplanned corrections, {} drops, 7 pads, NoBhop, AntiPrespeed, two live edits",
-        samples, bridge.drops
+        "signed UDP, {samples} snapshots with no unplanned corrections, {drops} drops (input={} state={} reliable={}), 7 pads, NoBhop, AntiPrespeed, two live edits",
+        bridge.input_drops, bridge.state_drops, bridge.reliable_drops
     );
     Ok(())
 }
