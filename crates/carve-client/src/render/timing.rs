@@ -19,15 +19,21 @@ impl PassTimer {
             count: 0,
         })
     }
-    pub fn stamp(&mut self, gpu: &Gpu) -> RenderPassTimestampWrites<'_> {
-        let i = self.count % QUERY_SET_MAX_QUERIES;
-        if i == 0 {
+    pub fn reserve(&mut self, gpu: &Gpu, frames: u32) {
+        let n = frames.saturating_mul(2).div_ceil(QUERY_SET_MAX_QUERIES);
+        while self.sets.len() < n as usize {
             self.sets
                 .push(gpu.device.create_query_set(&QuerySetDescriptor {
                     label: Some("Carve pass times"),
                     ty: QueryType::Timestamp,
                     count: QUERY_SET_MAX_QUERIES,
                 }));
+        }
+    }
+    pub fn stamp(&mut self, gpu: &Gpu) -> RenderPassTimestampWrites<'_> {
+        let i = self.count % QUERY_SET_MAX_QUERIES;
+        if i == 0 {
+            self.reserve(gpu, self.count / 2 + 1);
         }
         let query_set = &self.sets[(self.count / QUERY_SET_MAX_QUERIES) as usize];
         self.count += 2;

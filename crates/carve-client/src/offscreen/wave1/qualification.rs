@@ -7,6 +7,8 @@ struct Race {
     play: Play,
     ghosts: usize,
     base: u32,
+    shuttle: bool,
+    owned: u64,
 }
 impl Race {
     fn new(gpu: &Gpu, target: &Target, ghosts: usize) -> Result<Self> {
@@ -40,7 +42,13 @@ impl Race {
             play.actors.sample(&play.game);
         }
         play.game.controls.aim(15., yaw);
-        let mut race = Self { play, ghosts, base };
+        let mut race = Self {
+            play,
+            ghosts,
+            base,
+            shuttle: false,
+            owned: 0,
+        };
         for _ in 0..48 {
             race.draw(gpu, target, None)?;
         }
@@ -50,8 +58,22 @@ impl Race {
     fn draw(&mut self, gpu: &Gpu, target: &Target, timer: Option<&mut PassTimer>) -> Result<()> {
         let p = &mut self.play;
         let calls = p.actors.ghost_calls.get();
-        let id = p.draw_with_timer(gpu, &target.color, &target.depth, None, timer)?;
+        let hud = p.hud.calls.get();
+        gpu.upload_counts();
+        let mut prepared = Ok(());
+        let alloc = allocation_counter::measure(|| {
+            prepared = p.prepare_frame(gpu, None);
+        });
+        prepared?;
+        let (writes, bytes, driver) = gpu.upload_counts();
+        ensure!(
+            writes >= 3 && bytes > 0 && driver <= alloc.count_total,
+            "incomplete frame uploads"
+        );
+        self.owned += alloc.count_total - driver;
+        let id = p.submit_prepared(gpu, &target.color, &target.depth, timer)?;
         gpu.wait(id)?;
+        ensure!(p.hud.calls.get() == hud + 1, "expected one HUD draw");
         ensure!(
             p.actors.ghost_count == self.ghosts && p.actors.ghost_calls.get() == calls + 1,
             "tick {} expected {} ghosts got {} from {} draws",
@@ -80,7 +102,16 @@ impl Race {
         while u64::from(*ticks + 1) * (sim.interval().as_nanos() as u64) <= elapsed {
             *ticks += 1;
             let cmd = p.game.controls.sample(false, sim);
-            movement(p, cmd.yaw, self.base + *ticks)?;
+            // For a nine-second sample shuttle the entire grid along the
+            // platform. A straight run eventually leaves the camera frustum.
+            let half = sim.ticks(0.84);
+            let back = self.shuttle && !((*ticks + half / 2) / half).is_multiple_of(2);
+            travel(
+                p,
+                cmd.yaw,
+                self.base + *ticks,
+                if back { -400. } else { 400. },
+            )?;
         }
         let [pitch, yaw] = p.game.controls.look();
         let eye = p.eye.as_mut().context("lost race camera")?;
@@ -193,6 +224,88 @@ fn steady_render_exact() -> Result<()> {
         );
         race.control(&gpu, &target)?;
         assert_eq!(owned, 0);
+        assert_eq!(gpu.errors(), 0);
+    }
+    steady_flow_transitions(&gpu, &target)
+}
+
+// Exercise the first expansion of a real SSJ log and full score page,
+// not just a warm, already-open overlay. Count update and preparation.
+fn steady_flow_transitions(gpu: &Gpu, target: &Target) -> Result<()> {
+    for (name, tag) in [("surf_me", "flow"), ("bhop_lego2", "cvd")] {
+        let mut p = stage(outfit("unused", name, true)?, gpu, target)?;
+        feel::setup_card(&mut p)?;
+        feel::frame(&mut p, tag)?;
+        let bhop = p.game.mode() == carve_sim::Mode::Bhop;
+        if bhop {
+            assert!(p.ui.flow.ssj.jumps.iter().all(|j| j.n > 0));
+        }
+        let board = p.game.test_scores.as_mut().context("missing score page")?;
+        board.total = board.slots.len() as u16;
+        for (i, s) in board.slots.iter_mut().enumerate() {
+            *s = Some(carve_net::Standing::from_hud(
+                carve_net::SessionId(i as u32 + 1),
+                "Session runner".try_into()?,
+                Default::default(),
+                p.game.view.hud,
+                Some(12 + i as u16),
+            ));
+        }
+        let mut peak = 0;
+        let mut total = 0;
+        let mut staging = 0;
+        let mut transitions = 0;
+        let calls = p.hud.calls.get();
+        let mut timer = PassTimer::new(gpu)?;
+        const FRAMES: u32 = 360;
+        timer.reserve(gpu, FRAMES);
+        for i in 0..FRAMES {
+            p.game.controls.scores = (20..80).contains(&i);
+            p.game.view.hud.phase = if (160..230).contains(&i) {
+                Phase::Ready
+            } else {
+                Phase::Running
+            };
+            gpu.upload_counts();
+            let alloc = allocation_counter::measure(|| {
+                p.ui.update(&p.game, Duration::from_secs_f64(1. / 360.));
+                p.prepare_frame(gpu, None).unwrap();
+            });
+            let (n, bytes, driver) = gpu.upload_counts();
+            ensure!(
+                n >= 2 && bytes > 0 && driver <= alloc.count_total,
+                "incomplete upload accounting"
+            );
+            total += alloc.count_total;
+            staging += driver;
+            if i == 0 || i == FRAMES - 1 {
+                p.hud.check_flow(bhop)?;
+            }
+            if i == 70 {
+                assert_eq!(p.ui.flow.peek(), 1.);
+            }
+            if i == 220 {
+                assert_eq!(p.ui.flow.context(), 1.);
+            }
+            let opacity = p.ui.flow.context();
+            transitions += u32::from(opacity > 0. && opacity < 1.);
+            peak = peak.max(p.hud.quads());
+            gpu.wait(p.submit_prepared(gpu, &target.color, &target.depth, Some(&mut timer))?)?;
+        }
+        let passes = timer.nanoseconds(gpu)?;
+        let calls = p.hud.calls.get() - calls;
+        let owned = total - staging;
+        println!(
+            "steady_flow map={name} frames={FRAMES} ssj={} transitions={transitions} tab=1 peak_quads={peak} calls={calls} passes={} all={total} wgpu={staging} owned={owned} errors={}",
+            if bhop { 6 } else { 0 },
+            passes.len(),
+            gpu.errors()
+        );
+        assert_eq!(owned, 0);
+        assert!(transitions > 150 && peak > 512);
+        assert_eq!(calls, u64::from(FRAMES));
+        assert_eq!(passes.len(), FRAMES as usize);
+        assert_eq!(gpu.errors(), 0);
     }
     Ok(())
 }
@@ -200,19 +313,34 @@ fn steady_render_exact() -> Result<()> {
 #[test]
 #[ignore = "T1, requires a physical GPU"]
 fn same_frame_movement() -> Result<()> {
-    let (gpu, target) = setup()?;
     let rate = std::env::var("CARVE_PACING")?.parse::<u64>()?;
     ensure!(matches!(rate, 360 | 540), "unsupported rate");
+    paced(rate, 3)
+}
+
+#[test]
+#[ignore = "9 s at 360 Hz, requires local map and physical GPU"]
+fn feel_paced_360() -> Result<()> {
+    paced(360, 9)
+}
+
+fn paced(rate: u64, seconds: u64) -> Result<()> {
+    let (gpu, target) = setup()?;
     let mut race = Race::new(&gpu, &target, 31)?;
+    race.shuttle = seconds > 3;
     let start_position = race.play.game.view.player.position;
     let before = target.pixels(&gpu)?;
     opaque_scene(&before)?;
     let calls = race.play.actors.ghost_calls.get();
     let mut ticks = 0;
-    // Three seconds of continuous, fully populated race grid. Farther
-    // down the course a runner turns behind the camera and gets culled.
-    let count = 3 * rate;
+    let count = seconds * rate;
     let mut timer = PassTimer::new(&gpu)?;
+    timer.reserve(&gpu, count as u32);
+    let mut hud = Vec::with_capacity(count as usize);
+    let mut path = 0.;
+    let mut last_position = start_position;
+    let hud_calls = race.play.hud.calls.get();
+    race.owned = 0;
     let mut elapsed = Vec::with_capacity(count as usize);
     let mut wake = Vec::with_capacity(count as usize);
     let mix = race.counters()?;
@@ -227,6 +355,10 @@ fn same_frame_movement() -> Result<()> {
         race.input(frame, rate, &mut ticks)?;
         race.draw(&gpu, &target, Some(&mut timer))?;
         elapsed.push(t.elapsed().as_nanos());
+        hud.push(race.play.hud.prepare_ns);
+        let position = race.play.game.view.player.position;
+        path += last_position.distance(position);
+        last_position = position;
         wake.push(t.saturating_duration_since(due).as_nanos());
     }
     let stop = race.counters()?;
@@ -241,6 +373,15 @@ fn same_frame_movement() -> Result<()> {
         "stale frame or no movement"
     );
     let calls = race.play.actors.ghost_calls.get() - calls;
+    let owned = race.owned;
+    let hud_calls = race.play.hud.calls.get() - hud_calls;
+    ensure!(
+        calls == count as usize
+            && hud_calls == count
+            && samples > 2 * 48000 * (seconds as u32 - 1)
+            && sounding > 0,
+        "missing draws or audio"
+    );
     race.control(&gpu, &target)?;
     println!(
         "motion rate={rate} frames={count} steps={ticks} calls={calls} instances=31 world={} total={} samples={samples} sounding={sounding} opens={} moved={moved} validation={}",
@@ -249,8 +390,29 @@ fn same_frame_movement() -> Result<()> {
         race.play.game.device_opens(),
         gpu.errors()
     );
+    println!(
+        "work hud_draws={hud_calls} path={path} owned={owned} tickrate={} hz_audio=48000",
+        race.play.game.physics.rate.label()
+    );
+    println!("hud_ns={hud:?}");
     println!("fence_ns={elapsed:?}");
     println!("pass_ns={stamps:?}");
     println!("wake_ns={wake:?}");
+    ensure!(
+        owned == 0 && gpu.errors() == 0,
+        "steady frame allocation or validation failure"
+    );
+    if seconds == 9 {
+        let misses = elapsed.iter().filter(|&&n| n > 2_778_000).count();
+        hud.sort_unstable();
+        elapsed.sort_unstable();
+        let p99 = hud[(99 * hud.len()).div_ceil(100) - 1];
+        let p999 = elapsed[(999 * elapsed.len()).div_ceil(1000) - 1];
+        println!("budget hud_p99_ns={p99} fence_p999_ns={p999} misses={misses}/{count}");
+        ensure!(
+            p99 <= 150_000 && p999 <= 2_778_000 && misses as u64 * 1000 <= count,
+            "360 Hz deadline"
+        );
+    }
     Ok(())
 }

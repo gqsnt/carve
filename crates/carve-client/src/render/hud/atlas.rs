@@ -310,3 +310,18 @@ mod halo_tests {
         Ok(())
     }
 }
+
+#[test]
+fn state_markers_have_distinct_glyphs() -> Result<()> {
+    let a = Atlas::new(1., false)?;
+    for c in "◆◀◇↑↓−→·".chars() {
+        let g = a.glyph(Face::Small, c);
+        assert!(g.size[0] > 0.);
+        assert_ne!(
+            g.uv,
+            a.glyph(Face::Small, '?').uv,
+            "{c} fell back to a question mark"
+        );
+    }
+    Ok(())
+}

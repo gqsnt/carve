@@ -7,6 +7,11 @@ use anyhow::ensure;
 use std::path::PathBuf;
 
 impl Hud {
+    #[cfg(feature = "audio")]
+    pub(crate) fn quads(&self) -> usize {
+        self.data.len()
+    }
+
     pub(crate) fn check_flow(&self, bhop: bool) -> Result<()> {
         ensure!(
             self.data.capacity() == LIMIT && self.data.len() < LIMIT,

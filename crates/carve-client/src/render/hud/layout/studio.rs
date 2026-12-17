@@ -124,3 +124,85 @@ impl Canvas<'_> {
         );
     }
 }
+
+#[test]
+fn suffixes_do_not_jitter_across_digit_counts_and_studio_transforms() -> anyhow::Result<()> {
+    use super::super::atlas;
+    use crate::{config::SafeZone, interface::studio::Placement};
+    let mut quads = Vec::new();
+    let mut ui = Interface::default();
+    let mut comparisons = 0;
+    for [w, h] in [[1920, 1080], [2560, 1440], [3440, 1440]] {
+        let scale = atlas::scale(w, h);
+        let a = atlas::Atlas::new(scale, false)?;
+        for zone in [SafeZone::Wide, SafeZone::Full] {
+            ui.options.safe_zone = zone;
+            let mut canvas = Canvas {
+                halo: true,
+                field: None,
+                a: &a,
+                data: &mut quads,
+                size: [w as f32 / scale, h as f32 / scale],
+            };
+            let inset = canvas.anchor(&ui, 0.025) * scale;
+            let safe_w = if zone == SafeZone::Wide {
+                w.min(16 * h / 9)
+            } else {
+                w
+            };
+            let expected = (w - safe_w) as f32 / 2. + 0.025 * safe_w as f32;
+            assert!((inset - expected).abs() < 0.001);
+            for (face, digits) in [
+                (Speed, 4),
+                (Speed, 5),
+                (Label, 5),
+                (Time, 6),
+                (Body, 5),
+                (Small, 6),
+            ] {
+                let width = canvas.width(face, "0") * digits as f32;
+                let right = if face == Speed {
+                    canvas.size[0] * 0.5 + width * 0.5
+                } else {
+                    canvas.anchor(&ui, 0.975)
+                };
+                let y = canvas.size[1] * 0.61;
+                for percent in [60, 100, 115, 137, 200] {
+                    ui.mode_hud.layout.movement = Placement {
+                        x: if percent == 100 { 0 } else { -32 },
+                        y: 0,
+                        percent,
+                    };
+                    let mut bounds = Regions::default();
+                    for c in '0'..='9' {
+                        let mut reference = None;
+                        for prefix in ["", "1", "12", "999", "1234", "−10", "↑45", "↓0", "+5"]
+                        {
+                            let s = label!("{prefix}{c}");
+                            if s.chars().count() > digits {
+                                continue;
+                            }
+                            canvas.data.clear();
+                            canvas.group(&ui, &mut bounds, Region::Speed, |c| {
+                                c.field = Some([right - width, y - 20., width, 40.]);
+                                c.right(face, &s, right, y, PAPER);
+                            });
+                            let q = canvas.data.last().unwrap();
+                            assert_eq!(q.uv, a.glyph(face, c).uv);
+                            let origin = [q.rect[0] - 0.5 * q.rect[2], q.rect[1] - 0.5 * q.rect[3]];
+                            assert!(
+                                origin
+                                    .into_iter()
+                                    .all(|px| (px - px.round()).abs() < 0.00025)
+                            );
+                            assert_eq!(*reference.get_or_insert(origin), origin, "{s} {percent}%");
+                            comparisons += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("fixed numerical fields samples={comparisons} horizontal_jitter_px=0");
+    Ok(())
+}

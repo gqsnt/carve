@@ -30,6 +30,8 @@ const _: () = assert!(size_of::<Quad>() == 52);
 pub struct Hud {
     #[cfg(test)]
     pub(crate) calls: std::cell::Cell<u64>,
+    #[cfg(all(test, feature = "audio"))]
+    pub(crate) prepare_ns: u128,
     pipeline: RenderPipeline,
     layout: BindGroupLayout,
     group: BindGroup,
@@ -180,6 +182,8 @@ impl Hud {
         let mut hud = Self {
             #[cfg(test)]
             calls: Default::default(),
+            #[cfg(all(test, feature = "audio"))]
+            prepare_ns: 0,
             pipeline,
             layout,
             resolution,

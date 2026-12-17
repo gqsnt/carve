@@ -61,7 +61,7 @@ fn scores() -> Result<Scoreboard> {
     }
     Ok(board)
 }
-fn setup_card(p: &mut Play) -> Result<()> {
+pub(super) fn setup_card(p: &mut Play) -> Result<()> {
     let g = &mut p.game;
     let bhop = g.mode() == Mode::Bhop;
     g.test_card = Some(CourseContext {
@@ -86,7 +86,7 @@ fn setup_card(p: &mut Play) -> Result<()> {
     Ok(())
 }
 
-fn frame(p: &mut Play, tag: &str) -> Result<()> {
+pub(super) fn frame(p: &mut Play, tag: &str) -> Result<()> {
     use crate::interface::Interface;
     let preset = match tag {
         "three" => Preset::Standard,
@@ -152,6 +152,8 @@ fn frame(p: &mut Play, tag: &str) -> Result<()> {
     v.player.equipment.active = Weapon::Knife;
     let speed = if phase == Phase::Ready {
         if bhop { 285. } else { 0. }
+    } else if bhop && preset == Preset::Telemetry {
+        532.
     } else if bhop {
         474.
     } else {

@@ -79,6 +79,9 @@ fn grid_size(play: &mut Play, runners: usize) -> Result<(f32, u32)> {
     Ok((yaw, rate.ticks(1.95)))
 }
 fn movement(play: &mut Play, yaw: f32, tick: u32) -> Result<()> {
+    travel(play, yaw, tick, 400.)
+}
+fn travel(play: &mut Play, yaw: f32, tick: u32, forward: f32) -> Result<()> {
     let l = play.game.fixture_local()?;
     let runners = l.server.standings(l.id()).context("no grid")?.rows.len();
     let cmd: [_; 32] = std::array::from_fn(|i| {
@@ -102,7 +105,7 @@ fn movement(play: &mut Play, yaw: f32, tick: u32) -> Result<()> {
                     } else {
                         0
                     },
-                    forward: if tick > wait as u32 { 400. } else { 0. },
+                    forward: if tick > wait as u32 { forward } else { 0. },
                     ..Default::default()
                 },
             },
@@ -114,12 +117,18 @@ fn movement(play: &mut Play, yaw: f32, tick: u32) -> Result<()> {
         (runners as u32, 0, 0)
     );
     let view = l.view()?;
+    let result = l.server.session(l.id()).context("lost local player")?.last;
     #[cfg(feature = "audio")]
-    {
-        let result = l.server.session(l.id()).context("lost local player")?.last;
-        if let Some(output) = &mut play.game.sound {
-            output.step(view.tick, play.game.view, view, result, None);
-        }
+    if let Some(output) = &mut play.game.sound {
+        output.step(view.tick, play.game.view, view, result, None);
+    }
+    play.game.last_step = result;
+    if result.teleported || result.died || result.block_reset || result.reset_view {
+        play.game.motion.cut(&view);
+    } else {
+        play.game
+            .motion
+            .tick(&view, &result, &play.game.physics, None);
     }
     let pos = view.player.eye();
     play.eye = Some([pos.x, pos.y, pos.z + 20., 15., yaw]);

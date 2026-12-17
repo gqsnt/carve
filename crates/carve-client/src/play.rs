@@ -613,7 +613,13 @@ impl Play {
             menu.apply_audio(self.game.sound.as_deref_mut());
             self.hud.prepare_settings(gpu, menu)?;
         } else {
+            #[cfg(all(test, feature = "audio"))]
+            let start = Instant::now();
             self.hud.prepare(gpu, &self.game, &self.ui);
+            #[cfg(all(test, feature = "audio"))]
+            {
+                self.hud.prepare_ns = start.elapsed().as_nanos();
+            }
         }
         self.ui.draws -= usize::from(!self.hud.visible());
         Ok(())
@@ -627,6 +633,16 @@ impl Play {
         timer: Option<&mut PassTimer>,
     ) -> Result<SubmissionIndex> {
         self.prepare_frame(gpu, settings)?;
+        self.submit_prepared(gpu, color, depth, timer)
+    }
+
+    pub(crate) fn submit_prepared(
+        &self,
+        gpu: &Gpu,
+        color: &TextureView,
+        depth: &TextureView,
+        timer: Option<&mut PassTimer>,
+    ) -> Result<SubmissionIndex> {
         let writes = timer.map(|t| t.stamp(gpu));
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
