@@ -257,6 +257,45 @@ fn scoped_catalog_can_prepare_before_promotion_and_bad_summary_recovers() -> Res
     Ok(())
 }
 
+fn discovery(h: &mut Hub) -> Result<carve_net::ServerInfo> {
+    let addr = h.local_addr()?;
+    thread::scope(|s| {
+        let reply = s.spawn(move || carve_net::query(addr, seconds(2)));
+        while !reply.is_finished() {
+            h.poll(Instant::now())?;
+            thread::yield_now();
+        }
+        Ok(reply.join().unwrap()?.info)
+    })
+}
+
+#[test]
+fn discovery_uses_hub_capacity_even_when_public_population_exceeds_one_head() -> Result<()> {
+    for gravity in [Gravity::Landing, Gravity::MostPopulated] {
+        let (_f, mut c) = fleet()?;
+        c.hub.gravity = gravity;
+        c.hub.channels[0].capacity = 1;
+        c.hub.channels[2].presence = Presence::AlwaysHot;
+        c.hub.channels[2].capacity = 3;
+        let mut h = Hub::bind(c.prepare(None, None)?)?;
+        let landing = h.head(0).context("no landing")?;
+        let expert = h.head(2).context("no expert")?;
+        h.worlds[landing].game.server.join("first", false)?;
+        h.worlds[expert].game.server.join("second", false)?;
+        h.worlds[expert].game.server.join("third", false)?;
+        let info = discovery(&mut h)?;
+        assert_eq!((info.players, info.capacity), (3, 500));
+        let target = match gravity {
+            Gravity::Landing => landing,
+            Gravity::MostPopulated => expert,
+        };
+        assert_eq!(info.map.as_str(), h.worlds[target].name());
+        assert_eq!(h.worlds[landing].game.info().capacity, 1);
+        assert_eq!(h.worlds[expert].game.info().capacity, 3);
+    }
+    Ok(())
+}
+
 #[test]
 fn independent_heads_coalesce_sleep_and_recover() -> Result<()> {
     let (f, c) = fleet()?;
@@ -563,6 +602,9 @@ fn duplicate_map_signed_routing_scoped_invitations_and_audience_isolation() -> R
     assert_eq!(hub.directory.public_encodes, before);
     assert!(!hub.metrics().contains(&format!("generation=\"{review}\"")));
     assert_eq!(hub.public_population(), 2);
+    let response = discovery(&mut hub)?;
+    assert_eq!((response.players, response.capacity), (2, 500));
+    assert_eq!(response.map, hub.worlds[public].game.info.map);
     hub.room(x, &format!("invite #{z}"), Instant::now())?;
     let invitation = hub.rooms.invitations[&z].0;
     assert_eq!(

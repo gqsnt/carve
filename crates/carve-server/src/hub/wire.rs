@@ -52,6 +52,9 @@ impl Hub {
                 PacketKind::Query if p.is_query() => {
                     let i = self.gravity()?;
                     let mut info = self.worlds[i].game.info();
+                    // Discovery reports the whole Hub. Keep the per-world
+                    // capacity in signed offers and destination rows.
+                    info.capacity = self.config().capacity as u16;
                     info.players = self.public_population().min(self.config().capacity) as u16;
                     let response = encode::info(p.token, info)?;
                     transmit(&self.socket, &mut self.traffic, addr, &response);
