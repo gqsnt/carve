@@ -5,7 +5,7 @@ use carve_bsp::collision::{BrushModel, TRIGGER};
 use carve_db::{MAX_ZONES, Zone, ZoneKind};
 pub use carve_sim::game::CourseRules;
 use carve_sim::{
-    Bounds, Physics, TraceWorld, Vec3,
+    Bounds, Mode, Physics, SimRevision, TraceWorld, Vec3,
     game::{Map, MapState, Marker, MarkerKind, Pose},
 };
 use std::{collections::BTreeMap, sync::Arc};
@@ -22,6 +22,7 @@ pub enum Source {
     Local,
     Map,
     Practice,
+    Recovered,
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +61,33 @@ pub(crate) fn timing_gates(zones: &[Zone]) -> (Vec<usize>, u16) {
     (gates, stages)
 }
 
+/// New v2 starts carry the actual ceiling in the immutable course bytes.
+/// Never infer it while decoding a stored or networked course.
+pub(super) fn start_cap(cfg: Physics, mode: Mode, limit: f32) -> f32 {
+    match (cfg.revision, mode) {
+        (SimRevision::V1, _) => 0.,
+        (_, Mode::Surf) => limit,
+        (_, Mode::Bhop) if limit > 0. => cfg.run_speed.min(limit),
+        (_, Mode::Bhop) => cfg.run_speed,
+    }
+}
+
+/// A checkpoint and the following stage cannot share the same swept
+/// volume. Sorting the edges in the opposite order would grant a stage
+/// without reaching its real entry, and miss it on the alternate path.
+fn coincident_gate(zones: &[Zone]) -> Option<&Zone> {
+    zones.iter().find(|z| {
+        z.kind == ZoneKind::Stage
+            && z.brush == 0
+            && zones.iter().any(|cp| {
+                cp.kind == ZoneKind::Checkpoint
+                    && cp.brush == 0
+                    && cp.track == z.track
+                    && cp.bounds == z.bounds
+            })
+    })
+}
+
 pub struct Courses {
     pub source: Source,
     pub tracks: Vec<Course>,
@@ -94,8 +122,91 @@ impl Courses {
         supplement: u32,
         saved: Vec<Zone>,
     ) -> Result<Self> {
+        Self::for_mode(
+            map,
+            cfg,
+            Mode::for_map(name),
+            name,
+            directory,
+            supplement,
+            saved,
+        )
+    }
+
+    pub(super) fn for_mode(
+        map: &Map,
+        cfg: Physics,
+        mode: Mode,
+        name: &str,
+        directory: u32,
+        supplement: u32,
+        mut saved: Vec<Zone>,
+    ) -> Result<Self> {
+        ensure!(saved.len() <= MAX_ZONES, "too many zones");
+        // Old in-game edits could replace an authored stage with the
+        // checkpoint at the preceding launch. Isolate that track, never
+        // splice or waive a gate in a running attempt. Require a complete
+        // native route with the same stages and preserve movement policy.
+        if cfg.revision == SimRevision::V2
+            && let Some(stage) = coincident_gate(&saved).copied()
+        {
+            let track = stage.track;
+            let movement = saved
+                .iter()
+                .filter(|z| z.track == track && z.kind.movement())
+                .copied()
+                .collect();
+            let native = Self::for_mode(map, cfg, mode, name, directory, supplement, movement)?;
+            let original = native
+                .track(track)
+                .filter(|c| c.complete)
+                .context("checkpoint coincides with stage; repair saved zones")?;
+            let old = saved
+                .iter()
+                .filter(|z| z.track == track && z.kind == ZoneKind::Stage);
+            ensure!(
+                stage.spawn.is_some()
+                    && saved.iter().any(|z| z.track == track
+                        && z.kind == ZoneKind::Stage
+                        && z.number.checked_add(1) == Some(stage.number)
+                        && z.bounds.overlaps(stage.bounds))
+                    && saved
+                        .iter()
+                        .filter(|z| z.track == track && z.kind == ZoneKind::Checkpoint)
+                        .count()
+                        == 1
+                    && saved
+                        .iter()
+                        .filter(|z| z.track == track && z.kind == ZoneKind::Finish)
+                        .all(|z| original
+                            .zones
+                            .iter()
+                            .any(|n| n.volume() == z.volume() && n.bounds == z.bounds))
+                    && old.clone().count()
+                        == original
+                            .zones
+                            .iter()
+                            .filter(|z| z.kind == ZoneKind::Stage)
+                            .count()
+                    && old.into_iter().all(|z| original
+                        .zones
+                        .iter()
+                        .any(|n| n.volume() == z.volume()
+                            && (n.bounds != z.bounds) == (z.volume() == stage.volume()))),
+                "ambiguous saved checkpoint and stage; repair saved zones"
+            );
+            saved.retain(|z| z.track != track);
+            let mut other = Self::compile(map, cfg, supplement, Source::Saved, saved)?.tracks;
+            other.retain(|c| c.track != track);
+            other.push(original.clone());
+            other.sort_unstable_by_key(|c| c.track);
+            eprintln!(
+                "{name} track {track}: conflicting checkpoint and stage {}, using the complete authored route in memory",
+                stage.number
+            );
+            return Ok(Self::assemble(Source::Recovered, other));
+        }
         let mut names = BTreeMap::new();
-        let mut saved = saved;
         let editing = saved.iter().any(|z| !z.kind.movement());
         let (source, mut zones) = if editing {
             (Source::Saved, std::mem::take(&mut saved))
@@ -108,6 +219,19 @@ impl Courses {
             let timer = zones.iter().any(|z| z.kind == ZoneKind::Finish);
             (if timer { Source::Map } else { Source::Practice }, zones)
         };
+        if source != Source::Saved && cfg.revision == SimRevision::V2 {
+            for z in &mut zones {
+                if z.kind != ZoneKind::Start || z.meta.phys_clamp > 0. {
+                    continue;
+                }
+                let launch = mode == Mode::Surf
+                    && source == Source::Map
+                    && map.launch_at(z.bounds, cfg.body.hull(false));
+                if !launch {
+                    z.meta.phys_clamp = start_cap(cfg, mode, z.speed_limit);
+                }
+            }
+        }
         zones.extend(saved);
         let mut courses = Self::compile(map, cfg, supplement, source, zones)?;
         for (name, id) in names {
@@ -145,6 +269,12 @@ impl Courses {
         mut zones: Vec<Zone>,
     ) -> Result<Self> {
         ensure!(zones.len() <= MAX_ZONES, "too many zones");
+        if source == Source::Saved && cfg.revision == SimRevision::V2 {
+            ensure!(
+                coincident_gate(&zones).is_none(),
+                "place checkpoint and stage gates in separate volumes"
+            );
+        }
         zones.sort_unstable_by_key(|z| z.volume());
         ensure!(
             zones
@@ -247,6 +377,10 @@ impl Courses {
                 fingerprint,
             });
         }
+        Ok(Self::assemble(source, tracks))
+    }
+
+    fn assemble(source: Source, tracks: Vec<Course>) -> Self {
         // The BTreeMap above supplies canonical ascending track order.
         use sha2::{Digest, Sha256};
         let mut layout = Sha256::new();
@@ -255,11 +389,11 @@ impl Courses {
             layout.update(course.track.to_le_bytes());
             layout.update(course.digest());
         }
-        Ok(Self {
+        Self {
             source,
             tracks,
             layout_digest: layout.finalize().into(),
-        })
+        }
     }
 }
 

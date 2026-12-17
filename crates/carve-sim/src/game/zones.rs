@@ -1,5 +1,5 @@
 //! Timing volumes shared by persistence, timer plugins and network display.
-use super::{Map, Pose};
+use super::{Kind, Map, Op, Pose};
 use crate::Bounds;
 use crate::{Hash, Vec3};
 use anyhow::{Result, ensure};
@@ -46,7 +46,7 @@ impl ZoneKind {
 pub struct ZoneMeta {
     pub source_id: u32,
     pub target: ArrayString<64>,
-    /// Horizontal velocity ceiling inside an AntiPrespeed volume.
+    /// Horizontal velocity ceiling for AntiPrespeed or a v2 start. Zero is timer-only.
     pub phys_clamp: f32,
 }
 
@@ -89,8 +89,9 @@ impl Zone {
             "bad prespeed clamp"
         );
         ensure!(
-            self.kind == ZoneKind::AntiPrespeed || self.meta.phys_clamp == 0.,
-            "clamp requires AntiPrespeed"
+            matches!(self.kind, ZoneKind::AntiPrespeed | ZoneKind::Start)
+                || self.meta.phys_clamp == 0.,
+            "clamp requires a start or AntiPrespeed"
         );
         ensure!(
             !self.kind.movement() || (self.spawn.is_none() && self.number > 0),
@@ -143,6 +144,7 @@ pub struct CourseRules {
     pub zones: Vec<Zone>,
     models: Vec<Option<BrushModel>>,
     motion: Box<[u16]>,
+    capped_starts: Box<[u16]>,
     digest: Hash,
 }
 
@@ -151,6 +153,22 @@ pub(super) struct ContactRules {
     pub auto: bool,
     pub denied: bool,
     pub clamp: Option<f32>,
+}
+
+impl Map {
+    /// An inferred timer can straddle a mapper's launch impulse. Keep the
+    /// existing approach/residual timer test on just those starts. A full
+    /// hull width separates two triggers which can touch the same player.
+    pub fn launch_at(&self, zone: Bounds, hull: Bounds) -> bool {
+        let region = zone.expand(hull.max - hull.min);
+        self.by_entity.iter().enumerate().any(|(entity, &id)| {
+            let Some(n) = self.nodes.get(usize::from(id)) else { return false };
+            let boost = matches!(n.kind, Kind::Push { velocity, .. } if velocity.truncate().length_squared() > 0.)
+                || self.outputs[n.first as usize..n.end as usize].iter()
+                    .any(|o| matches!(o.op, Op::Impulse(v) if v.truncate().length_squared() > 0.));
+            boost && self.collision.brush_model(region, TRIGGER, entity as u32).is_some()
+        })
+    }
 }
 
 impl CourseRules {
@@ -172,6 +190,7 @@ impl CourseRules {
         zones.sort_unstable_by_key(|z| z.volume());
         let mut models = vec![];
         let mut motion = vec![];
+        let mut capped_starts = vec![];
         let mut brushes = std::collections::BTreeSet::new();
         for (i, z) in zones.iter().enumerate() {
             z.validate()?;
@@ -187,6 +206,8 @@ impl CourseRules {
             }
             if z.kind.movement() {
                 motion.push(i as u16);
+            } else if z.kind == ZoneKind::Start && z.meta.phys_clamp > 0. {
+                capped_starts.push(i as u16);
             }
             if z.brush != 0 {
                 let entity = u32::from(z.brush);
@@ -213,6 +234,7 @@ impl CourseRules {
             zones,
             models,
             motion: motion.into(),
+            capped_starts: capped_starts.into(),
             digest: [0; 32],
         };
         let mut h = Sha256::new();
@@ -252,6 +274,16 @@ impl CourseRules {
             .iter()
             .enumerate()
             .any(|(i, z)| z.kind == ZoneKind::Start && self.contains(i, position, hull))
+    }
+
+    pub(super) fn start_cap(&self, p: Vec3, hull: Bounds) -> Option<f32> {
+        self.capped_starts
+            .iter()
+            .copied()
+            .map(usize::from)
+            .filter(|&i| self.contains(i, p, hull))
+            .map(|i| self.zones[i].meta.phys_clamp)
+            .reduce(f32::min)
     }
 
     pub(super) fn contacts(&self, p: Vec3, hull: Bounds) -> ContactRules {

@@ -188,8 +188,12 @@ pub(crate) struct History {
     pub jumps: [Jump; 6],
     last: i32,
     linger: Duration,
+    age: Duration,
 }
 impl History {
+    pub fn row_blend(&self) -> f32 {
+        smooth(self.age.as_secs_f32() / 0.18)
+    }
     pub fn opacity(&self) -> f32 {
         if self.last > 0 {
             1.
@@ -198,6 +202,7 @@ impl History {
         }
     }
     fn update(&mut self, v: &View, cadence: Cadence, dt: Duration) {
+        self.age = self.age.saturating_add(dt);
         let [n, speed, delta] = v.widgets.get(HudSlot::SSJ);
         if n == 0 && self.last > 0 {
             self.linger = Duration::from_millis(6500);
@@ -208,6 +213,7 @@ impl History {
                 self.jumps.fill(Jump::default());
             }
             if cadence.accepts(n) {
+                self.age = Duration::ZERO;
                 self.jumps.rotate_right(1);
                 self.jumps[0] = Jump {
                     n,

@@ -50,6 +50,8 @@ pub fn plugin_item([w, h]: [f32; 2], [x, y]: [f32; 2]) -> Option<u8> {
 
 impl Canvas<'_> {
     fn modal(&mut self, rect: [f32; 4]) {
+        // Modal chrome owns its contrast, including dark ink on mint.
+        self.halo = false;
         let [x, y, w, h] = rect;
         self.rect([x, y + 2., w, h], 10., [0, 0, 0, 42]);
         self.rect(rect, 10., INK);
@@ -282,6 +284,10 @@ impl Canvas<'_> {
             }
             return;
         }
+        if ui.panel == Panel::Menu {
+            self.menu(ui, g);
+            return;
+        }
         if g.controls.scores
             && ui.worlds_open
             && ui.panel == Panel::Play
@@ -361,12 +367,13 @@ impl Canvas<'_> {
                 }
             }
         }
+        self.halo = false;
         if preview {
             self.studio(ui, boxes);
             return;
         }
         match ui.panel {
-            Panel::Menu => self.menu(ui, g),
+            Panel::Menu => {}
             Panel::Console => self.console(ui),
             Panel::Chat => self.chat_panel(ui),
             Panel::Play => {

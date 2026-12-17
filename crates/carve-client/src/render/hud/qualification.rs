@@ -3,13 +3,151 @@
 //! flat halo texels. Luminances come exclusively from the GPU readback.
 use super::*;
 use crate::render::{Target, view_pass};
-use anyhow::ensure;
+use anyhow::{Context, ensure};
 use std::path::PathBuf;
 
 impl Hud {
     #[cfg(feature = "audio")]
     pub(crate) fn quads(&self) -> usize {
         self.data.len()
+    }
+
+    pub(crate) fn check_pause(&self, frame: &[u8]) -> Result<()> {
+        let w = (self.logical[0] * self.atlas.scale).round() as usize;
+        let source = Atlas::new(self.atlas.scale, false)?;
+        let mut glyphs = 0;
+        let mut ink = 0;
+        let mut mint = 0;
+        assert!(self.data.iter().all(|q| q.style[0] != -3.));
+        let button = self
+            .data
+            .iter()
+            .find(|q| q.color == theme::MINT && q.rect[2] > 250. * self.atlas.scale)
+            .context("selected button")?;
+        for q in self.data.iter().filter(|q| q.color == theme::BADGE_INK) {
+            assert_eq!(q.style[0], -1.);
+            assert!((q.rect[1] - button.rect[1]).abs() < button.rect[3] * 0.5);
+            glyphs += 1;
+            let [x, y, a, b] = q.rect;
+            let u = (q.uv[0] * source.width as f32).round() as usize;
+            let v = (q.uv[1] * source.height as f32).round() as usize;
+            for dy in 0..b as usize {
+                for dx in 0..a as usize {
+                    let j = 2 * ((v + dy) * source.width + u + dx);
+                    let px = (x - a * 0.5) as usize + dx;
+                    let py = (y - b * 0.5) as usize + dy;
+                    let off = 4 * (py * w + px);
+                    let matches = |c: Color| {
+                        frame[off..off + 4]
+                            .iter()
+                            .zip(c)
+                            .all(|(&x, y)| x.abs_diff(y) <= 1)
+                    };
+                    match source.pixels[j..j + 2] {
+                        [255, _] => {
+                            assert!(matches(theme::BADGE_INK));
+                            ink += 1;
+                        }
+                        // Probe just above/below each glyph, away from the adjacent letter.
+                        [0, 240] if dx >= 5 && dx + 5 < a as usize => {
+                            assert!(matches(theme::MINT), "dark halo at {px},{py}");
+                            mint += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert_eq!(glyphs, "ResumeESC".len());
+        assert!(ink > 30 && mint > 20);
+        println!(
+            "paused glyphs={glyphs} dark_ink_pixels={ink} pristine_mint_halo_samples={mint} halo_quads=0"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn check_speed(&self, frame: &[u8], speed: i32, bhop: bool) -> Result<()> {
+        let [w, h] = self
+            .logical
+            .map(|v| (v * self.atlas.scale).round() as usize);
+        let face = if bhop { Face::Label } else { Face::Speed };
+        let glyph = |q: &Quad| ('0'..='9').any(|d| q.uv == self.atlas.glyph(face, d).uv);
+        let y = if bhop { 0.914 } else { 0.61 };
+        let speed_quads = self
+            .data
+            .iter()
+            .filter(|q| {
+                glyph(q)
+                    && (q.rect[1] / h as f32 - y).abs() < 0.015
+                    && (q.rect[0] / w as f32 - 0.5).abs() < 0.1
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(speed_quads.len(), speed.to_string().len());
+        let mut left = w;
+        let mut right = 0;
+        for (q, c) in speed_quads.iter().zip(speed.to_string().chars()) {
+            assert_eq!(q.uv, self.atlas.glyph(face, c).uv);
+            assert_eq!(q.style[0], -3.);
+            let [x, y, a, b] = q.rect;
+            for py in (y - b * 0.5) as usize..(y + b * 0.5) as usize {
+                for px in (x - a * 0.5) as usize..(x + a * 0.5) as usize {
+                    let off = 4 * (py * w + px);
+                    if frame[off..off + 3]
+                        .iter()
+                        .zip(q.color)
+                        .all(|(&x, y)| x.abs_diff(y) <= 2)
+                    {
+                        left = left.min(px);
+                        right = right.max(px + 1);
+                    }
+                }
+            }
+        }
+        let offset = (left as f32 + right as f32 - w as f32) * 0.5;
+        println!("speed={speed} {w}x{h} ink=[{left},{right}) offset_px={offset} bhop={bhop}");
+        assert!(left < right && offset.abs() <= 1.);
+        if bhop {
+            for y in [0.88, 0.944] {
+                assert!(
+                    self.data
+                        .iter()
+                        .any(|q| (q.rect[1] / h as f32 - y).abs() < 0.012
+                            && (q.rect[0] / w as f32 - 0.5).abs() < 0.03)
+                );
+            }
+        } else {
+            let arrow = self.atlas.glyph(Face::Label, '↓');
+            let vz = self
+                .data
+                .iter()
+                .find(|q| q.uv == arrow.uv)
+                .context("vertical readout")?;
+            assert!(vz.rect[0] - vz.rect[2] * 0.5 > right as f32);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_history(&self) -> Result<()> {
+        let [w, h] = self.logical.map(|v| v * self.atlas.scale);
+        let row = self
+            .data
+            .iter()
+            .filter(|q| q.rect[0] < w * 0.35 && (q.rect[1] / h - 0.66).abs() < 0.02);
+        let mut accents = 0;
+        let mut neutral = 0;
+        for q in row {
+            let mut ink = q.color;
+            ink[3] = 255;
+            if theme::BANDS.contains(&ink) {
+                accents += 1
+            } else {
+                assert!([theme::INK, theme::INK_2].contains(&ink));
+                neutral += 1;
+            }
+        }
+        println!("ssj neutral={neutral} gain_sync_accent={accents}");
+        ensure!(accents == 6 && neutral > accents, "unexpected SSJ accents");
+        Ok(())
     }
 
     pub(crate) fn check_flow(&self, bhop: bool) -> Result<()> {

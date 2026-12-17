@@ -441,7 +441,12 @@ impl Course {
                 .find(|z| z.kind == ZoneKind::Start && z.number == branch)
                 .or_else(|| self.zones.iter().find(|z| z.kind == ZoneKind::Start))?,
         };
-        (start.speed_limit > 0.).then_some(start.speed_limit)
+        let limit = if start.meta.phys_clamp > 0. {
+            start.meta.phys_clamp
+        } else {
+            start.speed_limit
+        };
+        (limit > 0.).then_some(limit)
     }
 
     /// The start point for a ranked stage, including alternate routes.
@@ -950,7 +955,11 @@ impl Plugin for Timing {
             let (timer, clamp) = limits.split_once('/').unwrap_or((limits, "0"));
             (timer.parse()?, clamp.parse()?)
         } else {
-            (if kind == ZoneKind::Start { 350. } else { 0. }, 0.)
+            if kind == ZoneKind::Start {
+                (350., courses::start_cap(s.physics(), s.setup().mode, 350.))
+            } else {
+                (0., 0.)
+            }
         };
         let track = words
             .next()

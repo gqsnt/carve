@@ -1324,6 +1324,38 @@ fn movement_rule_priority_takeoff_cap_and_overlap() -> Result<()> {
         speed_limit: 0.,
     };
     let compile = |zones| CourseRules::compile(&map, 0, Pose::default(), false, zones);
+    let mut start = zone(Start, 0);
+    start.speed_limit = 350.;
+    let timer_start = compile(vec![start])?;
+    start.meta.phys_clamp = 350.;
+    let launch = compile(vec![start])?;
+    assert_ne!(timer_start.digest(), launch.digest());
+    for (revision, rules, expected) in [
+        (SimRevision::V1, &launch, 800.),
+        (SimRevision::V2, &timer_start, 800.),
+        (SimRevision::V2, &launch, 350.),
+    ] {
+        let cfg = Physics {
+            revision,
+            ..Physics::SURF
+        };
+        let mut p = Player {
+            position: Vec3::Z * 32.,
+            velocity: Vec3::X * 800.,
+            ..Default::default()
+        };
+        let counts = allocation_counter::measure(|| {
+            map.step_course(
+                &cfg,
+                Some(rules),
+                &mut p,
+                &mut MapState::default(),
+                UserCmd::default(),
+            );
+        });
+        assert_eq!(counts.count_total, 0);
+        assert_eq!(p.speed(), expected);
+    }
     let auto = compile(vec![
         zone(AutoBhop, 1),
         zone(AutoBhop, 2),

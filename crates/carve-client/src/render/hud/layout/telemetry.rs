@@ -51,27 +51,19 @@ pub(super) fn delta_color(ms: i32, world: bool) -> Color {
 }
 
 impl Canvas<'_> {
-    // All suffixes share the same right edge across digit changes. Studio
-    // uses this logical field for scaling, independent of glyph ink bounds.
-    fn speed_field(&self, g: &Game, ui: &Interface) -> (Face, f32, f32, f32) {
+    // Tabular advances centre the live digit count without moving the
+    // pivot when a value changes within a column count.
+    fn speed_field(&self, g: &Game) -> (Face, f32, f32, f32) {
         let bhop = g.mode() == Mode::Bhop;
-        let f = if bhop { Label } else { Speed };
-        let digits = if g.physics.max_velocity >= 10000. {
-            5.
-        } else {
-            4.
-        };
-        let width = self.width(f, "0") * digits;
-        let h = self.size[1];
-        if bhop {
-            (f, self.anchor(ui, 0.975), h * 0.905, width)
-        } else {
-            (f, self.size[0] * 0.5 + width * 0.5, h * 0.61, width)
-        }
+        let face = if bhop { Label } else { Speed };
+        let digits = g.motion.vh.unsigned_abs().checked_ilog10().unwrap_or(0) + 1;
+        let width = self.width(face, "0") * digits as f32;
+        let y = self.size[1] * if bhop { 0.914 } else { 0.61 };
+        (face, self.size[0] * 0.5 + width * 0.5, y, width)
     }
 
     pub(super) fn speed(&mut self, g: &Game, ui: &Interface) {
-        let (face, right, y, w) = self.speed_field(g, ui);
+        let (face, right, y, w) = self.speed_field(g);
         let ink = if g.mode() == Mode::Bhop && g.view.hud.phase == Phase::Ready {
             match g.motion.prespeed {
                 Prespeed::Warning => theme::AMBER,
@@ -83,7 +75,22 @@ impl Canvas<'_> {
         };
         let height = if face == Speed { 42. } else { 24. };
         self.field = Some([right - w, y - height / 2., w, height]);
-        self.right(face, &label!("{}", g.motion.vh), right, y, ink);
+        let digits = label!("{}", g.motion.vh);
+        let start = self.data.len();
+        self.right(face, &digits, right, y, ink);
+        let quads = &mut self.data[start..];
+        // The narrow “1” has more side bearing than “0”. Align just the
+        // two outer ink edges to the zero cell. An unchanged digit never
+        // shifts as its neighbours change. Atlas padding is symmetric.
+        let zero = self.a.glyph(face, '0');
+        let center = self.size[0] * self.a.scale * 0.5;
+        let half = ((quads.len() as f32 - 1.) * zero.advance + zero.size[0]) * 0.5;
+        if let [only] = quads {
+            only.rect[0] = (center - only.rect[2] * 0.5).round() + only.rect[2] * 0.5;
+        } else if let [first, .., last] = quads {
+            first.rect[0] = (center - half).round() + first.rect[2] * 0.5;
+            last.rect[0] = (center + half).round() - last.rect[2] * 0.5;
+        }
     }
 
     pub(super) fn vertical(&mut self, g: &Game, ui: &Interface) {
@@ -95,7 +102,7 @@ impl Canvas<'_> {
         if opacity <= 0. || g.view.hud.watching.is_some() {
             return;
         }
-        let (face, edge, y, w) = self.speed_field(g, ui);
+        let (face, edge, y, w) = self.speed_field(g);
         let surf = face == Speed;
         let field = self.width(
             Label,
@@ -105,10 +112,10 @@ impl Canvas<'_> {
                 "↑0000"
             },
         );
-        let right = if surf {
-            edge + 0.35 * 38. + field
+        let left = if surf {
+            edge + 0.35 * 38.
         } else {
-            edge - w - 0.35 * 18.
+            edge - w - 0.35 * 18. - field
         };
         let y = if surf { y + 8. } else { y };
         let z = g.motion.vz;
@@ -128,14 +135,14 @@ impl Canvas<'_> {
         } else {
             ""
         };
-        self.field = Some([right - field, y - 12., field, 24.]);
-        self.right(
-            Label,
-            &label!("{sign}{}", z.unsigned_abs()),
-            right,
-            y,
-            theme::fade(color, opacity),
-        );
+        self.field = Some([left, y - 12., field, 24.]);
+        let text = label!("{sign}{}", z.unsigned_abs());
+        let x = if surf {
+            left
+        } else {
+            left + field - self.width(Label, &text)
+        };
+        self.text(Label, &text, x, y, theme::fade(color, opacity));
     }
 
     pub(super) fn timer(&mut self, g: &Game, ui: &Interface) {
@@ -153,15 +160,11 @@ impl Canvas<'_> {
             (!paused).then_some(ui.options.timer_step_ms),
         );
         let bhop = g.mode() == Mode::Bhop;
-        let right = if bhop {
-            self.anchor(ui, 0.975)
-        } else {
-            self.size[0] * 0.5 + self.width(Time, "0:00.00") * 0.5
-        };
-        let y = self.size[1] * if bhop { 0.865 } else { 0.665 };
+        let field = self.width(Time, &value);
+        let right = (self.size[0] + field) * 0.5;
+        let y = self.size[1] * if bhop { 0.88 } else { 0.665 };
         let split = value.find('.').unwrap_or(value.len());
         let (whole, tail) = value.split_at(split);
-        let field = self.width(Time, "0:00.00");
         self.field = Some([right - field, y - 15., field, 30.]);
         self.right(Time, whole, right - self.width(Time, tail), y, PAPER);
         self.right(Time, tail, right, y, if paused { PAPER } else { SUB });
@@ -175,11 +178,13 @@ impl Canvas<'_> {
         }
         let opacity = (ui.split_time.as_secs_f32() / 0.3).min(1.);
         let pop = opacity > 0.;
-        let compact = ui.mode_hud.compact_progress;
+        let bhop = g.mode() == Mode::Bhop;
+        let jumps = bhop && ui.mode_hud.show_jumps;
+        let compact = ui.mode_hud.compact_progress || jumps;
         if !pop && !preview && !compact {
             return;
         }
-        let progress = if s.stages > 1 {
+        let mut progress = if s.stages > 1 {
             label!("S{}/{}", s.stage, s.stages)
         } else if s.checkpoints > 0 {
             label!("CP{}/{}", s.checkpoint, s.checkpoints)
@@ -188,6 +193,12 @@ impl Canvas<'_> {
         } else {
             label!("")
         };
+        if jumps {
+            if !progress.is_empty() {
+                progress.push_str("   ·   ");
+            }
+            let _ = write!(progress, "J{}", s.jumps);
+        }
         let mut targets = [None; 2];
         if pop
             && let Some(c) = s.comparison
@@ -211,7 +222,6 @@ impl Canvas<'_> {
             }
         }
         let count = targets.iter().flatten().count();
-        let bhop = g.mode() == Mode::Bhop;
         let gap = if count == 0 { 0. } else { 18. };
         let prefix = self.width(Small, &progress);
         // Keep tag and value together. Each complete cell has a fixed
@@ -228,12 +238,8 @@ impl Canvas<'_> {
             + gap
             + 7.;
         let width = prefix + count as f32 * cell;
-        let right = if bhop {
-            self.anchor(ui, 0.975)
-        } else {
-            self.size[0] * 0.5 + width * 0.5
-        };
-        let y = self.size[1] * if bhop { 0.825 } else { 0.71 };
+        let right = (self.size[0] + width) * 0.5;
+        let y = self.size[1] * if bhop { 0.944 } else { 0.71 };
         let mut x = right - width + prefix;
         self.field = Some([right - width, y - 10., width, 20.]);
         let start = self.data.len();

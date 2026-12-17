@@ -3,6 +3,20 @@ use super::*;
 use crate::{MoveMode, Physics, SimRevision, UserCmd, buttons, movement::move_in_zone};
 use carve_bsp::collision::{Contact, PLAYER_SOLID};
 
+// Scaling by cap/speed can leave a diagonal one ULP over the
+// authoritative exit threshold. Keep the vertical component bit-exact.
+fn cap_launch(p: &mut Player, limit: f32) {
+    let speed = p.speed();
+    if speed > limit {
+        let unit = p.velocity.truncate() / speed;
+        let mut xy = unit * limit;
+        if xy.length() > limit {
+            xy = unit * (limit * (1. - 2. * f32::EPSILON));
+        }
+        p.velocity = xy.extend(p.velocity.z);
+    }
+}
+
 fn due(now: u32, when: u32) -> bool {
     now.wrapping_sub(when) as i32 >= 0
 }
@@ -152,6 +166,12 @@ impl Map {
                 }
             }
         };
+        let current =
+            rules.filter(|_| cfg.revision == SimRevision::V2 && tick.p.mode != MoveMode::Noclip);
+        let start_limit = current.and_then(|r| r.start_cap(start, cfg.body.hull(tick.p.ducked)));
+        if let Some(limit) = start_limit {
+            cap_launch(tick.p, limit);
+        }
         clamp(tick.p);
         tick.out.movement =
             move_in_zone(&view, &local, tick.p, cmd, tick.io.speed_scale, allow_auto);
@@ -173,7 +193,14 @@ impl Map {
             };
         }
         let queries = view.queries;
-        tick.finish(before_push, use_pressed, &queries)
+        let result = tick.finish(before_push, use_pressed, &queries);
+        // Include both endpoints. An exit jump, an arrival by teleport,
+        // and a crouch transition must agree in prediction and verification.
+        let arrival = current.and_then(|r| r.start_cap(p.position, cfg.body.hull(p.ducked)));
+        if let Some(limit) = start_limit.into_iter().chain(arrival).reduce(f32::min) {
+            cap_launch(p, limit);
+        }
+        result
     }
 
     /// Reconstruct an unobserved exit after an external discontinuity.
@@ -385,21 +412,11 @@ impl<'a> Tick<'a> {
             return;
         };
         // CMomentumPlayer::OnZoneExit / LimitSpeed saves the vertical
-        // component. Normal server zones still reject excess pre-speed.
+        // component. Keep the same rounding rule for course starts.
         if event == Event::End
             && let Kind::StartLimit { limit, .. } = node.kind
         {
-            let speed = self.p.speed();
-            if speed > limit {
-                let v = self.p.velocity.truncate() / speed;
-                let mut xy = v * limit;
-                if xy.length() > limit {
-                    // Rounding a unit vector can put the result one ULP
-                    // above the limit used for run eligibility.
-                    xy = v * (limit * (1. - 2. * f32::EPSILON));
-                }
-                self.p.velocity = xy.extend(self.p.velocity.z);
-            }
+            cap_launch(self.p, limit);
         }
         let now = self.io.clock;
         for action in node.first..node.end {

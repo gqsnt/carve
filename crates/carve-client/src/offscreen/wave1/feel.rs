@@ -198,6 +198,12 @@ pub(super) fn frame(p: &mut Play, tag: &str) -> Result<()> {
         ui.edit_hud();
         ui.message("Ready for the next run");
     }
+    if tag == "paused" {
+        ui.open(g, crate::interface::Panel::Menu);
+    }
+    if let Some(speed) = tag.strip_prefix("speed-") {
+        g.motion.vh = speed.parse()?;
+    }
     g.controls.scores = tag == "peek";
     ui.update(g, Duration::from_millis(120));
     Ok(())
@@ -216,7 +222,20 @@ fn feel_frames() -> Result<()> {
     );
     let initial = Target::new(&gpu, 1920, 1080)?;
     for (map, tags) in [
-        ("surf_me", &["flow", "start", "peek", "finish"][..]),
+        (
+            "surf_me",
+            &[
+                "flow",
+                "start",
+                "peek",
+                "finish",
+                "paused",
+                "speed-0",
+                "speed-250",
+                "speed-1842",
+                "speed-10240",
+            ][..],
+        ),
         ("surf_4am", &["flow"][..]),
         (
             "bhop_lego2",
@@ -245,6 +264,17 @@ fn feel_frames() -> Result<()> {
                 assert_eq!(p.hud.calls.get() - calls, 1);
                 if matches!(*tag, "flow" | "three" | "cvd") {
                     p.hud.check_flow(p.game.mode() == Mode::Bhop)?;
+                }
+                if tag.starts_with("speed-") {
+                    p.hud.check_flow(false)?;
+                    p.hud
+                        .check_speed(&target.pixels(&gpu)?, p.game.motion.vh, false)?;
+                } else if *tag == "paused" {
+                    p.hud.check_pause(&target.pixels(&gpu)?)?;
+                } else if *tag == "flow" && p.game.mode() == Mode::Bhop {
+                    p.hud
+                        .check_speed(&target.pixels(&gpu)?, p.game.motion.vh, true)?;
+                    p.hud.check_history()?;
                 }
                 ensure!(
                     p.world.assets.errors == 0 && !p.world.plan.draws.is_empty(),

@@ -743,7 +743,7 @@ impl Host {
         };
         let saved_digest = courses::CourseRules::saved_digest(&mut saved);
         let courses = if features.zones {
-            Courses::discover(map, cfg, name, directory, supplement, saved)?
+            Courses::for_mode(map, cfg, setup.mode, name, directory, supplement, saved)?
         } else {
             Courses::compile(map, cfg, supplement, courses::Source::Practice, vec![])?
         };
@@ -1005,7 +1005,15 @@ impl Host {
         if digest == s.saved_digest {
             return Ok(());
         }
-        let next = Courses::discover(map, s.cfg, &s.name, directory, s.supplement, zones)?;
+        let next = Courses::for_mode(
+            map,
+            s.cfg,
+            s.setup.mode,
+            &s.name,
+            directory,
+            s.supplement,
+            zones,
+        )?;
         s.courses_compiled += 1;
         s.saved_digest = digest;
         if s.courses.layout_digest() != next.layout_digest() {

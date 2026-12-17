@@ -13,6 +13,7 @@ pub const MINT: Color = rgb(0x58efc9);
 pub const CORAL: Color = rgb(0xff8f85);
 pub const AMBER: Color = rgb(0xf8ca76);
 pub const GOLD: Color = rgb(0xffd166);
+#[cfg(test)]
 pub const VIOLET: Color = rgb(0xc9a2ff);
 pub const SKY: Color = rgb(0x8cc8ff);
 pub const SAND: Color = rgb(0xffb27a);
@@ -34,7 +35,7 @@ pub const BADGES: [Color; 8] = [
 ];
 pub const UP: Color = rgb(0x7ed8ff);
 pub const DOWN: Color = rgb(0xffb486);
-pub const BANDS: [Color; 4] = [CORAL, AMBER, MINT, VIOLET];
+pub const BANDS: [Color; 4] = [rgb(0xd9b7ac), rgb(0xd4d0b9), rgb(0xa6d7cd), rgb(0x9ec8ea)];
 pub const CVD: [Color; 4] = [rgb(0xe69f00), rgb(0xf0e442), rgb(0x6cc3f0), rgb(0xffffff)];
 
 pub const fn alpha(mut color: Color, opacity: u8) -> Color {

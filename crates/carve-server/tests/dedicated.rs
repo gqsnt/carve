@@ -1179,3 +1179,118 @@ fn postgres_first_connection() -> Result<()> {
     );
     external_identities(carve_db::hub::Source::Postgres(dsn))
 }
+
+#[test]
+fn ranked_bhop_prehops_clamp_in_prediction_and_on_the_server() -> Result<()> {
+    use carve_db::Sqlite;
+    use carve_net::auth::{Issuer, now};
+    use carve_server::Server;
+    use carve_sim::{
+        Bounds, Physics, Vec3, buttons,
+        game::{Marker, MarkerKind, Pose},
+    };
+    for run_speed in [250., 260.] {
+        let physics = Physics {
+            run_speed,
+            ..Physics::BHOP
+        };
+        let mut arena = common::arena()?;
+        let map = &mut std::sync::Arc::get_mut(&mut arena)
+            .context("unique arena")?
+            .map;
+        for (entity, name, x, w) in [(2, "startzone", 0., 640.), (3, "endzone", 1600., 16.)] {
+            map.markers.push(Marker {
+                entity,
+                name: name.into(),
+                kind: MarkerKind::Trigger,
+                pose: Pose::default(),
+                bounds: Bounds::point(Vec3::new(x, 0., 64.)).expand(Vec3::new(w, 1000., 80.)),
+                speed_limit: 0.,
+                track: 0,
+                number: 0,
+            });
+        }
+        let mut server = Server::new(arena.clone(), physics, Box::new(Sqlite::memory()?))?;
+        let issuer = Issuer::generate()?;
+        server.auth.issuer = issuer.public_key();
+        server.auth.allow_guest = false;
+        let ticket = issuer.mint(13, "issuer", "Hopper", "dev", "carve", now() + 60)?;
+        let mut d = Dedicated::bind(server, "127.0.0.1:0".parse()?)?;
+        let mut client = connect_as(&mut d, "Hopper", false, Some(&ticket))?;
+        let mut jumps = 0;
+        let mut capped = 0;
+        let mut exited = false;
+        for i in 0..520 {
+            let v = client.view().player.velocity;
+            let turn = i > 35;
+            let cmd = UserCmd {
+                yaw: if turn {
+                    v.y.atan2(v.x).to_degrees()
+                } else {
+                    0.
+                },
+                buttons: if turn {
+                    buttons::JUMP
+                } else {
+                    buttons::FORWARD
+                },
+                forward: if turn { 0. } else { 400. },
+                side: if !turn {
+                    0.
+                } else if i % 2 == 0 {
+                    400.
+                } else {
+                    -400.
+                },
+                ..Default::default()
+            };
+            let prev = d.traffic().received;
+            client.step(&arena.map, cmd, None)?;
+            let predicted = client.view().player;
+            if predicted.position.x <= 656. {
+                assert!(
+                    predicted.speed() <= run_speed,
+                    "prediction t{i} {}",
+                    predicted.speed()
+                );
+            }
+            recv_server(&mut d, prev + 1)?;
+            let sent = d.traffic().snapshots;
+            let received = client.stats().snapshots;
+            let stats = d.tick(Instant::now());
+            assert_eq!((stats.errors, stats.gaps), (0, 0));
+            if d.traffic().snapshots > sent {
+                recv_snapshot(&mut client, &arena.map, received + 1)?;
+            } else {
+                client.poll(&arena.map)?;
+            }
+            let slot = d.server.session(0).context("ranked runner")?;
+            let runner = &slot.runner;
+            assert!(!runner.id.unranked() && !runner.context().invalid_prespeed);
+            if !exited {
+                assert!(runner.player.speed() <= run_speed);
+                jumps += u32::from(slot.last.movement.jumped);
+                capped += u32::from(turn && runner.player.speed() > run_speed - 0.01);
+                exited = runner.phase() == Phase::Running;
+            } else if runner.player.speed() > run_speed + 10.
+                && client.view().hud.phase == Phase::Running
+            {
+                break;
+            }
+        }
+        let runner = &d.server.session(0).context("runner")?.runner;
+        println!(
+            "bhop 100 Hz cap={run_speed} jumps={jumps} capped_ticks={capped} phase={:?} speed_after={} corrections={} snapshots={}",
+            runner.phase(),
+            runner.player.speed(),
+            client.stats().corrections,
+            client.stats().snapshots
+        );
+        assert!(exited && jumps >= 2 && capped > 100);
+        assert!(runner.player.speed() > run_speed + 10.);
+        assert_eq!(runner.phase(), Phase::Running);
+        assert_eq!(client.view().hud.phase, Phase::Running);
+        assert_eq!(client.stats().corrections, 0);
+    }
+    Ok(())
+}

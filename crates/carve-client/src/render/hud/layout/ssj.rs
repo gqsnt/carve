@@ -5,7 +5,12 @@ use crate::{
 };
 use carve_ext_abi::JumpStats;
 
-const DECAY: [f32; 6] = [1., 0.72, 0.52, 0.37, 0.26, 0.20];
+const DECAY: [f32; 6] = [1., 0.76, 0.57, 0.42, 0.31, 0.23];
+
+fn row_opacity(row: usize, blend: f32) -> f32 {
+    let from = if row == 0 { 0.82 } else { DECAY[row - 1] };
+    from + (DECAY[row] - from) * blend
+}
 
 fn band(hundredths: i32, thresholds: [f32; 3], rounded_up: bool) -> usize {
     let value = hundredths as f32 / 100.;
@@ -113,7 +118,12 @@ impl Canvas<'_> {
                     ""
                 };
                 let d = label!("{sign}{:.0}", f64::from(j.delta.unsigned_abs()) / 100.);
-                self.right(Body, &d, u + 48., y, palette[delta_band(j, cfg)]);
+                let tone = if cvd || cfg.delta_color == DeltaColor::Fixed {
+                    palette[delta_band(j, cfg)]
+                } else {
+                    SUB
+                };
+                self.right(Body, &d, u + 48., y, tone);
                 u += 67.;
                 if j.stats.flags & JumpStats::FLIGHT != 0 {
                     let values = [
@@ -126,7 +136,11 @@ impl Canvas<'_> {
                             continue;
                         }
                         let tier = band(raw, bands, j.stats.flags & flag != 0);
-                        let ink = palette[tier];
+                        let ink = if !cvd && flag == JumpStats::EFF_ROUNDED_UP {
+                            SUB
+                        } else {
+                            palette[tier]
+                        };
                         let value = label!("{:.0}%", f64::from(raw) / 100.);
                         let end = u + w;
                         self.text(Small, label, u, y, SUB);
@@ -143,12 +157,12 @@ impl Canvas<'_> {
                         &label!("{count}"),
                         u + 49.,
                         y,
-                        if count > 0 { PAPER } else { palette[0] },
+                        if count > 0 { PAPER } else { SUB },
                     );
                     debug_assert!((u + 49. - x - width).abs() < 0.01);
                 }
             }
-            self.opacity(row, opacity * DECAY[i]);
+            self.opacity(row, opacity * row_opacity(i, history.row_blend()));
         }
         // Keep the entire log (including padded glyphs) out of the landing
         // area even on a narrow display with all optional columns selected.
@@ -173,6 +187,24 @@ impl Canvas<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn history_moves_to_each_lower_opacity_without_an_overshoot() {
+        for row in 0..DECAY.len() {
+            let from = row_opacity(row, 0.);
+            let to = row_opacity(row, 1.);
+            assert_eq!(to, DECAY[row]);
+            if row > 0 {
+                assert_eq!(from, DECAY[row - 1]);
+            }
+            let mut last = from;
+            for step in 1..=64 {
+                let v = row_opacity(row, step as f32 / 64.);
+                assert!((v - last) * (to - from) >= 0. && v <= 1.);
+                last = v;
+            }
+        }
+    }
+
     #[test]
     fn four_bands_use_unrounded_measurements_and_coupled_high_speed_delta() {
         let mut cfg = Ssj::default();
