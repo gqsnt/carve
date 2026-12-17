@@ -41,7 +41,7 @@ cache_enabled = true
 
 # Optional individual map settings, after global defaults. Use a map stem.
 # [maps."surf_fast"]
-# max_velocity = 3500.0
+# max_velocity = 10000.0
 
 [auth]
 allow_guest = true   # Guests are unranked.

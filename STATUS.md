@@ -1,4 +1,14 @@
-# Carve v0.4.5 · Local verification
+# Carve v0.4.6 · Playtest and verification
+
+Read [movement tools](README.md#movement-tools-in-v046) before reusing a profile. Client and server now use CRV16. Keep the original databases and blob trees together for replay.
+
+The machine-local Wave 1.6 record is `artifacts/wave1_6/summary.md`. It separates immutable H9 proof replays from experimental cross-version comparisons, unbroken H10 trajectories from timed comparisons, and diagnostic windows from full recordings. The private clips, database and captures stay outside version control.
+
+For a stopped, checkpointed database, use `target/release/carve-lab verify-run --immutable /path/to/recordings.sqlite 1`. Change the final argument to the retained run ID. The command refuses pending journals and uses the pinned revision in the adjacent blob tree.
+
+Both POV tools accept `--jump-align auto|on|off` and `--contact-offset auto|on|off`. Use `--jump-align off` when the server does no takeoff alignment. Enable `--contact-offset on` for CS:S airborne brush separation when required by the recorded server. Choose the policy before verifying. The verifier prints both comparisons described in [design](DESIGN.md). `wr-verify --strict` makes the wire comparison binding. `--diagnose` checks trajectory without a timer claim. An official comparison needs the server's own zones, rules and exact time. A rounded display time is insufficient for a nanosecond match.
+
+## v0.4.5 · Historical local verification
 
 **CHECKPOINT_EXTERNAL** · Ready for the external playtest. [Measurements](BENCHMARKS.md) explain the hardware, workload and [nine acceptance rows](TARGETS.md). Run `python3 tools/qualify/run.py summary` on the measured checkout to verify its local ledger and regenerate `artifacts/wave1_5/summary.md`. A Git checkout alone has no receipts. The release gate requires 19 passing cases on the same clean revision.
 
@@ -21,7 +31,7 @@ The 360 Hz result ends at the GPU fence. The 540 Hz and 200 MiB goals are stretc
 
 Three existing POV calibration clips pass the ten continuous checks. All three fail the strict unbroken trajectory diagnostic and none establishes a timed official finish. The synthetic time and corrupt-trajectory controls exercise independent gates. A passing Carve proof says nothing about an unseen CS:S run.
 
-## Wave 1.6 playtest
+## Recording a fresh playtest
 
 ### H9 · Record at least five new human full-course runs
 
@@ -116,8 +126,8 @@ target/release/carve-client --no-config --no-game --no-props --maps-dir "$MAPS" 
 
 Join with `!race` on both clients and enter `!race start` on the first. Repeat with `!knockout` after finishing. Outside a group, keep one runner timed and leave the other at spawn. Enter `changelevel bhop_lego2` on the server. Check that the active attempt stays in Overtime and that the other client changes worlds.
 
-## External evidence
+## External evidence for a new build
 
-- H9 and H10 need new human recordings. Physical 360 Hz feel, mouse lock on a live display and photon latency remain `UNTESTABLE_IN_LAB`.
+- Keep any future holdout recordings independent of the current H9 and H10 set. Physical 360 Hz feel, mouse lock on a live display and photon latency remain `UNTESTABLE_IN_LAB`.
 - H6 needs an independent generator and target VPS. All loopback results are local functional evidence only.
-- Four native CI jobs need an external run of [the proposed workflow](docs/CI_PROPOSAL_VERIFY.yml). Cross-compilation alone cannot establish runtime determinism.
+- Re-run the four native CI jobs and the extension target for each candidate. Cross-compilation alone cannot establish runtime determinism.

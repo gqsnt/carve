@@ -1,6 +1,16 @@
 # Carve design
 
-## v0.4.5 · Current contracts
+## v0.4.6 · Simulation and protocol changes
+
+These changes supersede the corresponding v0.4.5 behavior. Other boundaries stay in place.
+
+- **Simulation 2** binds `css_surf_v2`, `css_bhop_v2` or `sdk_v2` to each new run. The rules digest covers the resolved map settings, including the velocity cap, equipment speed policy and optional airborne contact offset. CRV16 advertises those three values and exchanges the complete rules on admission. The server owns the multiplayer profile.
+- **Legacy replay** selects the recorded revision before interpreting any entity index, checkpoint or command. Revision 1 keeps its original entity program and geometry, base-velocity ordering and movement. A v1 proof cannot contain a v2 loadout. Three new synthetic recordings accompany the three frozen originals. Use `verify-run --immutable` only for a closed, checkpointed SQLite archive with retained blobs.
+- **Contact** keeps an unrefreshed trigger vector through the exit command and applies it before the next clamped movement. Airborne block impacts can arm the shared reset pit. Ordinary supported hops keep their per-block grace. Authored selector triggers, buttons and breaks change only the runner's map state. Collision input bytes stay immutable.
+- **Equipment** selection is a command impulse. Gap filling preserves held attack and clears selection. The player snapshot includes active and previous weapon, pistol preference, cooldown and base-velocity state. Only map geometry participates in the attack trace. The simulator queues typed sound events and never opens an audio device.
+- **POV verification** scores every observed component on one uninterrupted trajectory. The strict result compares each field to its wire resolution plus a decoding ULP. A second result integrates up to two binary32 rounding steps per command at the velocity scale and two at the coordinate scale. Extra drift is capped per component at 1/32 unit for positions and 1/256 u/s for velocities. Eye height keeps its original tolerance. Neither gate refits the state. Finish time is checked independently to the nanosecond.
+
+## v0.4.5 · Earlier contracts
 
 This section supersedes earlier release notes. The workspace still has twelve crates. The public boundaries are the recording formats, simulation format, protocol, schema and versioned links. The extension ABI remains internal and unstable. The visual cache can be rebuilt. [Targets](TARGETS.md) define acceptance at observable boundaries.
 

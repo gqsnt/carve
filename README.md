@@ -26,6 +26,23 @@ target/release/carve-client --no-game "$MAPS/bhop_lego2.bsp"
 
 The first raw load builds a private simulation and visual cache. Keep that cache, your profile, any tickets and your database with its adjacent blob directory outside shared distributions. See [playtest and verification](STATUS.md) for bind import and recording.
 
+## Movement tools in v0.4.6
+
+Start empty-handed at 260 u/s. Use `1` for Scout, `2` for your last pistol (initially Glock), `3` for knife, `Q` for previous and `G` to drop. The chat commands are `!scout`, `!glock`, `!usp`, `!knife` and `!drop`. Mouse 1 fires or slashes to activate map switches and break glass. Other players cannot take damage. E still works on nearby use buttons and ordinary breakable glass. Knife and pistols limit running to 250 u/s. On a server, set `equalize_weapon_speed = true` in `[physics]` to use full run speed with every weapon.
+
+An existing `[binds]` table replaces the built-ins. Compare it with the [sample profile](config/client.toml) to adopt any missing bindings without losing your own. The `+attack` action, `slot1`, `slot2`, `slot3`, `lastinv` and `drop` work in both TOML and imported configs.
+
+Use `!ssj` for the jump menu or `!ssj all` for a line on every jump. Gain compares speed gained during air movement with the ideal strafe gain. Sync counts the fraction of air ticks gaining speed. Efficiency compares the direction and size of each turn with the ideal turn. Press Ctrl+F7 to edit the active mode's HUD, including the weapon badge and speed tint. Enter saves and Escape discards. Disable installed sound effects with `archive_cues = false` in `[audio]`. Use `!stopsound` and `!music on` for map audio.
+
+Surf now caps each velocity component at 3,500 u/s. For maps designed for a different cap, add a table using the BSP stem in `client.toml` for local play or in the dedicated server profile. Replace `surf_fast` with the actual name.
+
+```toml
+[maps."surf_fast"]
+max_velocity = 10000.0
+```
+
+Map overrides take effect after the preset and global settings. In multiplayer, the server supplies the rules. Update clients and servers together for CRV16. Earlier recordings keep their original simulation and leaderboard identity.
+
 ## Host on loopback
 
 Use a separate terminal for the client. The sample servers bind to localhost. Supply a directory containing the maps listed in the chosen [configuration](config). Select one command per instance.
