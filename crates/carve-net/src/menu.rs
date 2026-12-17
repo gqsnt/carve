@@ -86,6 +86,13 @@ pub struct Selection {
     pub digit: u8,
 }
 impl Selection {
+    /// An Ask may happen to be five bytes long, too. Only Select owns
+    /// the legacy digit grammar.
+    pub fn from_update(update: &reliable::Update) -> Option<Self> {
+        (update.key == reliable::Key::Select).then_some(())?;
+        Self::decode(update.value.as_deref()?)
+    }
+
     pub fn encode(self) -> Arc<[u8]> {
         let mut b = [0; 5];
         b[..4].copy_from_slice(&self.generation.to_le_bytes());

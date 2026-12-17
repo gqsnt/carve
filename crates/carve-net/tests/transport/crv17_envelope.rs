@@ -55,6 +55,18 @@ fn snapshot_lanes_idle_delta_and_unknown_timer() -> Result<()> {
         .map(|v| v as u8),
         [1, 2, 3, 4, 5, 6, 7, 8]
     );
+    assert_eq!(
+        [
+            Rewind::REWINDING,
+            Rewind::FROZEN,
+            Rewind::EXACT,
+            Rewind::APPROX,
+            Rewind::SLOT,
+            Rewind::CROSSED_TP,
+            Rewind::BEFORE_RESTART
+        ],
+        [1, 2, 4, 8, 16, 32, 64]
+    );
     let map = world(0)?;
     let mut rx = Receiver::new(TOKEN);
     let mut tx = Sender::default();
@@ -127,6 +139,16 @@ fn reliable_limits_and_unknown_ack() -> Result<()> {
         ChatMap, Subscribe, Group, Sheet, Ask, Context, Slots, Ribbon,
     ];
     assert_eq!(Key::ALL, keys);
+    // Future Ask lanes cannot accidentally trigger a legacy menu action.
+    let mut update = reliable::Update {
+        key: Ask,
+        generation: 1,
+        value: Some(vec![9, 0, 0, 0, 3]),
+    };
+    assert!(menu::Selection::from_update(&update).is_none());
+    update.key = Select;
+    let legacy = menu::Selection::from_update(&update).context("legacy select")?;
+    assert_eq!((legacy.generation, legacy.digit), (9, 3));
     assert_eq!(
         keys.map(Key::cap),
         [
@@ -206,6 +228,21 @@ fn tlv_skip_column_fallback_and_notice_bytes() -> Result<()> {
     };
     let raw = c.encode().context("card")?;
     assert_eq!(&raw[..9], b"\x01\x06\0bright");
+    let mut cursor = 0;
+    for (i, n) in [6, 1, 2, 1, 4, 4, 8, 4, 8, 8, 2, 8, 8, 2, 4, 1, 4]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(raw[cursor..cursor + 3], [i as u8 + 1, n, 0]);
+        cursor += 3 + usize::from(n);
+    }
+    assert_eq!((cursor, raw.len()), (126, 126));
+    assert_eq!(CourseContext::decode(&raw), Some(c));
+    for n in 0..raw.len() {
+        if let Some(short) = CourseContext::decode(&raw[..n]) {
+            assert_eq!(short.encode().as_deref(), Some(&raw[..n]));
+        }
+    }
     let invalid = CourseContext {
         finish: None,
         rank_gain: None,
@@ -227,7 +264,23 @@ fn tlv_skip_column_fallback_and_notice_bytes() -> Result<()> {
     newer.extend([254, 5, 0, 1]);
     assert!(CourseContext::decode(&newer).is_none());
     assert!(CourseContext::decode(&[&raw[..], &raw[..]].concat()).is_none());
-    assert_eq!(menu::Column::decode(222), menu::Column::Text);
+    use menu::Column;
+    for (tag, col) in [
+        Column::Text,
+        Column::Number,
+        Column::Time,
+        Column::Delta,
+        Column::Badge,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(Column::decode(tag as u8), col);
+        assert_eq!(col as usize, tag);
+    }
+    for tag in 5..=255 {
+        assert_eq!(Column::decode(tag), Column::Text);
+    }
     use NoticeTone::*;
     let tones = [
         Plain, Reply, Error, Split, Finish, PB, WR, GroupUp, Vote, MapChange, Critical,

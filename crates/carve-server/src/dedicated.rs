@@ -975,11 +975,12 @@ impl Dedicated {
                         }
                         return Some(());
                     }
-                    let choice = carve_net::menu::Selection::decode(update.value.as_deref()?)?;
-                    if let Err(e) = self.server.select(id, choice)
+                    if let Some(choice) = carve_net::menu::Selection::from_update(&update)
+                        && let Err(e) = self.server.select(id, choice)
                         && let Some(s) = self.server.session_mut(id)
                     {
-                        s.runner.notice(format_args!("{e}"));
+                        s.runner
+                            .notify(carve_net::NoticeTone::Error, format_args!("{e}"));
                     }
                 }
             }
