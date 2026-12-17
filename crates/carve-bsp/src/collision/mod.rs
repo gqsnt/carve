@@ -226,7 +226,14 @@ impl<'a> Queries<'a> {
             let hit = if item.entity != 0
                 && let Some(sides) = self.bevels.and_then(|table| table.get(item.start))
             {
-                clip_brush::<true>(&ray, sides, EPSILON, ContactRule::Crossing)
+                // A vertical support probe includes the 1/32 clearance
+                // at its far end. Lateral motion must actually cross the
+                // bevel, otherwise a glancing pass sticks to the wall.
+                if from.z > to.z && from.truncate() == to.truncate() {
+                    clip_brush::<false>(&ray, sides, EPSILON, ContactRule::Padded)
+                } else {
+                    clip_brush::<true>(&ray, sides, EPSILON, ContactRule::Crossing)
+                }
             } else if item.start >= self.world.first_prop {
                 clip_brush::<true>(
                     &ray,

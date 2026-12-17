@@ -177,13 +177,35 @@ impl<W: TraceWorld> Movement<'_, W> {
             planes[count] = hit.normal;
             count += 1;
             if count == 1 && !self.p.grounded() && self.p.mode == MoveMode::Walk {
-                // A VPhysics block contact clips the inward speed to
-                // zero. The CS:S BSP ramp separation bias would push the
-                // runner away even on a continuous, glancing side contact.
-                self.p.velocity = if hit.entity != 0
-                    && self.cfg.revision == crate::SimRevision::V2
-                    && self.world.block(hit.entity)
+                let v2 = self.cfg.revision == crate::SimRevision::V2;
+                let block = v2 && hit.entity != 0 && self.world.block(hit.entity);
+                // RNGFix stops an uphill landing at contact before clipping
+                // would convert horizontal speed into an unintended launch.
+                // The recorded gap above the contact is 0.1 vertical units
+                // on both world inclines and standable slanted doors.
+                if v2
+                    && self.cfg.jump_align
+                    && self.cfg.ramp_fix
+                    && hit.normal.z < 1.
+                    && hit.normal.z > std::f32::consts::FRAC_1_SQRT_2
+                    && original.z <= 140.
+                    && self.p.water_level < 2
+                    && bump == 0
+                    && hit.normal.truncate().dot(original.truncate()) < 0.
+                    && clip_velocity(original, hit.normal, 1.)
+                        .truncate()
+                        .length_squared()
+                        <= original.truncate().length_squared()
                 {
+                    let raised = hit.end + Vec3::Z * 0.1;
+                    if !self.trace(hit.end, raised).hit() {
+                        self.p.position = raised;
+                    }
+                    return;
+                }
+                // VPhysics clips inward velocity without the BSP ramp
+                // separation bias on angled and glancing side impacts.
+                self.p.velocity = if block && hit.normal.z < 1. {
                     clip_velocity(original, hit.normal, 1.)
                 } else {
                     self.clip(original, hit.normal)

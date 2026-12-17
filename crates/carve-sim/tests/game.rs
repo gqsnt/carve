@@ -1499,28 +1499,80 @@ const CRASH: &str = r#"
     {"classname" "info_teleport_destination" "targetname" "back" "origin" "400 0 16"}
 "#;
 
+fn tilted_block(normal: Vec3) -> Result<Map> {
+    use carve_bsp::collision::Plane;
+    let mut b = CollisionBuilder::default();
+    let mut planes = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z]
+        .map(|normal| Plane {
+            normal,
+            distance: 48.,
+        })
+        .to_vec();
+    planes.push(Plane {
+        normal,
+        distance: 0.,
+    });
+    b.convex(slab(-48., 48.), &planes, SOLID, 1)?;
+    b.cuboid(slab(-80., -55.), TRIGGER, 2)?;
+    Map::compile(Level {
+        collision: b.finish(),
+        entities: Entities::parse(CRASH.as_bytes().to_vec())?,
+        models: vec![],
+    })
+}
+
+#[test]
+fn uphill_block_retains_lateral_speed_and_grants_one_clean_takeoff() -> Result<()> {
+    let n = Vec3::new(-0.28, 0., 0.96);
+    let map = tilted_block(n)?;
+    let start = Player {
+        position: Vec3::new(-18., 0., 0.),
+        velocity: Vec3::new(600., 0., -140.),
+        ..Default::default()
+    };
+    let mut p = start;
+    let mut io = MapState::default();
+    let cmd = UserCmd {
+        buttons: buttons::JUMP,
+        ..Default::default()
+    };
+    let land = map.step(&Physics::BHOP, &mut p, &mut io, cmd);
+    assert_eq!(land.movement.impact.normal, n);
+    assert!(p.grounded() && land.movement.landed && !land.teleported);
+    assert_eq!(p.velocity, Vec3::X * 600.);
+    let at_contact = p.position - Vec3::Z * 0.1 + Vec3::X * 16.;
+    assert!((n.dot(at_contact) - EPSILON).abs() < 0.00001);
+    let leave = map.step(&Physics::BHOP, &mut p, &mut io, cmd);
+    assert!(leave.movement.jumped && !p.grounded() && !leave.teleported);
+    assert_eq!(p.velocity.x, 600.);
+
+    // Non-aligned profiles keep ordinary slide projection.
+    let mut unaligned = start;
+    let physics = Physics {
+        jump_align: false,
+        ..Physics::BHOP
+    };
+    map.step(&physics, &mut unaligned, &mut MapState::default(), cmd);
+    assert!(unaligned.velocity.x < 600.);
+
+    // A downward support probe ends just inside the clearance band,
+    // a glancing lateral sweep stopping there never crosses the plane.
+    let io = MapState::default();
+    let view = map.world(&io);
+    let hull = physics.body.hull(false);
+    let end = Vec3::new(-16., 0., EPSILON * 0.5 / n.z);
+    assert!(
+        view.trace(end + Vec3::Z * 2., end, hull, PLAYER_SOLID)
+            .hit()
+    );
+    assert!(!view.trace(end - Vec3::X, end, hull, PLAYER_SOLID).hit());
+    Ok(())
+}
+
 #[test]
 fn crashing_into_a_tilted_door_without_ground_resets_the_runner() -> Result<()> {
-    use carve_bsp::collision::Plane;
     for normal in [Vec3::new(-1., 0., 1.).normalize(), Vec3::new(-0.8, 0., 0.6)] {
-        let mut b = CollisionBuilder::default();
-        let mut planes = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z]
-            .map(|normal| Plane {
-                normal,
-                distance: 48.,
-            })
-            .to_vec();
-        planes.push(Plane {
-            normal,
-            distance: 0.,
-        });
-        b.convex(slab(-48., 48.), &planes, SOLID, 1)?;
-        b.cuboid(slab(-80., -55.), TRIGGER, 2)?;
-        let map = Map::compile(Level {
-            collision: b.finish(),
-            entities: Entities::parse(CRASH.as_bytes().to_vec())?,
-            models: vec![],
-        })?;
+        let map = tilted_block(normal)?;
         let mut p = Player {
             position: Vec3::new(-18., 0., 0.),
             velocity: Vec3::new(600., 0., -140.),
