@@ -2,7 +2,7 @@
 
 ## CRV18
 
-Discovery and negotiation retain the permanent version-zero header. Gameplay requires version 18 and capabilities `0x7ff`, including bit 10. CRV16 and CRV17 requests receive a readable upgrade rejection. Each datagram stays within 1,200 bytes. The [envelope fixtures](../crates/carve-net/tests/transport/crv18_envelope.rs) pin the byte layout and refusal.
+Discovery and negotiation retain the permanent version-zero header. Gameplay requires version 18 and capabilities `0xfff`. Bit 10 identifies the directory envelope. Bit 11 requires CRS2 program decoding and checkpoint flag 12 for the Start landing lock. CRV16, CRV17 and pre-CRS2 CRV18 Hello requests receive a readable upgrade rejection before any baseline. Discovery queries retain the version-only envelope. Each datagram stays within 1,200 bytes. The [envelope fixtures](../crates/carve-net/tests/transport/crv18_envelope.rs) pin the byte layout and refusal.
 
 The HUD uses 28 little-endian words and a four-byte change mask. On an ordinary unchanged delta, bit 7 of the baseline distance omits the entire HUD mask. Words 23 and 24 carry signed target differences in ms and u/s. Word 25 packs back and available time in deciseconds, low half first. Word 26 packs the stage and flags. The flag bits in order are rewinding, frozen, exact, approximate, slot, crossed teleport, before restart, target present and target speed present. Word 27 is zero. Race and rewind controls will populate those slots in later releases.
 

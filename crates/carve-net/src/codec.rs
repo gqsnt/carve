@@ -12,7 +12,10 @@ const HELLO: usize = 432;
 pub const VERSION: u8 = 18;
 pub const CRV17: u32 = 1 << 9;
 pub const CRV18: u32 = 1 << 10;
-pub const CAPS: u32 = 0x1ff | CRV17 | CRV18;
+/// CRS2 course programs and the checkpoint landing-lock bit must be
+/// understood before prediction can safely consume a Bhop baseline.
+pub const CRS2: u32 = 1 << 11;
+pub const CAPS: u32 = 0x1ff | CRV17 | CRV18 | CRS2;
 
 pub type Packet = ArrayVec<u8, MAX_PACKET>;
 pub(super) const PAYLOAD: usize = MAX_PACKET - 13 - auth::OVERHEAD;
@@ -704,7 +707,7 @@ pub fn upgrade_reply(bytes: &[u8]) -> Option<Packet> {
     if bytes.starts_with(&CONTROL) {
         let request = decode(bytes)?;
         let nonce = request.upgrade_nonce(VERSION)?;
-        return encode::reject(nonce, "Upgrade Carve • this Hub requires CRV18");
+        return encode::reject(nonce, "Upgrade Carve • this Hub requires CRV18 + CRS2");
     }
     if !bytes.starts_with(b"CRV") || !matches!(bytes.get(3), Some(13 | 14)) {
         return None;
@@ -721,7 +724,7 @@ pub fn upgrade_reply(bytes: &[u8]) -> Option<Packet> {
         _ => return None,
     };
     (nonce != 0 && u32::from_le_bytes(*crc) == crc32fast::hash(data)).then_some(())?;
-    let mut reply = encode::reject(nonce, "Upgrade Carve • this Hub requires CRV18")?;
+    let mut reply = encode::reject(nonce, "Upgrade Carve • this Hub requires CRV18 + CRS2")?;
     reply[3] = bytes[3];
     let n = reply.len() - 4;
     let crc = crc32fast::hash(&reply[..n]);

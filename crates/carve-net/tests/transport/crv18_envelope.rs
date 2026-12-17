@@ -6,10 +6,29 @@ use reliable::{Channel, Key};
 #[test]
 fn discovery_and_frozen_crv16_crv17_refusal() -> Result<()> {
     assert_eq!(
-        (VERSION, CRV17, CRV18, CAPS, MAX_PACKET),
-        (18, 512, 1024, 2047, 1200)
+        (VERSION, CRV17, CRV18, CRS2, CAPS, MAX_PACKET),
+        (18, 512, 1024, 2048, 4095, 1200)
     );
     assert_eq!(encode::query(4).unwrap().len(), 352);
+    // A pre-CRS2 CRV18 peer must fail negotiation before any snapshot.
+    let mut legacy = vec![0; 449];
+    legacy[..4].copy_from_slice(b"CRV\0");
+    legacy[4] = 1;
+    legacy[13..15].copy_from_slice(&[18, 18]);
+    legacy[15..19].copy_from_slice(&2047u32.to_le_bytes());
+    legacy[19..27].copy_from_slice(&987u64.to_le_bytes());
+    legacy[39..44].copy_from_slice(b"\x04Kite");
+    let crc = crc32fast::hash(&legacy[..445]);
+    legacy[445..].copy_from_slice(&crc.to_le_bytes());
+    assert!(decode(&legacy).unwrap().hello().is_none());
+    let reply = upgrade_reply(&legacy).context("CRS2 upgrade")?;
+    assert!(
+        decode(&reply)
+            .unwrap()
+            .rejection()
+            .unwrap()
+            .contains("CRS2")
+    );
     for (v, caps) in [(16, 511u32), (17, 1023)] {
         for (kind, len) in [(1, 449usize), (10, 352)] {
             let mut bytes = vec![0; len];

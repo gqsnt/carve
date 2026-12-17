@@ -401,7 +401,7 @@ fn committed_world_records_survive_restart_disconnect_and_shutdown() -> Result<(
                 if mode == "restart" {
                     assert_eq!(
                         (after.phase, after.elapsed_ns, after.comparison),
-                        (Phase::Ready, 0, None)
+                        (Phase::Idle, 0, None)
                     );
                 } else {
                     assert_eq!(after.phase, Phase::Finished);

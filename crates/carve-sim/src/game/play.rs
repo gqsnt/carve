@@ -168,8 +168,32 @@ impl Map {
         };
         let current =
             rules.filter(|_| cfg.revision == SimRevision::V2 && tick.p.mode != MoveMode::Noclip);
-        let start_limit = current.and_then(|r| r.start_cap(start, cfg.body.hull(tick.p.ducked)));
-        if let Some(limit) = start_limit {
+        let origin = current
+            .map(|r| r.start_contact(start, cfg.body.hull(tick.p.ducked)))
+            .unwrap_or_default();
+        let ground_cap = |style: crate::Style, weapon: crate::Weapon| {
+            let speed = if style == crate::Style::Scroll {
+                250.
+            } else {
+                cfg.run_speed
+            };
+            style.ground_start_cap(weapon.speed(speed, cfg.equalize_weapon_speed))
+        };
+        let grounded = tick.p.grounded();
+        if origin.single {
+            local.autobhop = false;
+            if grounded {
+                // A wheel pulse on the first grounded command cannot
+                // bypass friction. Preserve the raw held edge on release.
+                if tick.io.start_land_lock {
+                    tick.p.old_buttons |= buttons::JUMP;
+                }
+                let mut selected = tick.p.equipment;
+                selected.update(cmd, cfg.rate);
+                cap_launch(tick.p, ground_cap(tick.p.style, selected.active));
+            }
+        }
+        if let Some(limit) = origin.ceiling {
             cap_launch(tick.p, limit);
         }
         clamp(tick.p);
@@ -196,8 +220,21 @@ impl Map {
         let result = tick.finish(before_push, use_pressed, &queries);
         // Include both endpoints. An exit jump, an arrival by teleport,
         // and a crouch transition must agree in prediction and verification.
-        let arrival = current.and_then(|r| r.start_cap(p.position, cfg.body.hull(p.ducked)));
-        if let Some(limit) = start_limit.into_iter().chain(arrival).reduce(f32::min) {
+        let arrival = current
+            .map(|r| r.start_contact(p.position, cfg.body.hull(p.ducked)))
+            .unwrap_or_default();
+        io.start_land_lock = arrival.single
+            && p.grounded()
+            && (!grounded || (io.start_land_lock && cmd.held(buttons::JUMP)));
+        if arrival.single && p.grounded() {
+            cap_launch(p, ground_cap(p.style, p.equipment.active));
+        }
+        if let Some(limit) = origin
+            .ceiling
+            .into_iter()
+            .chain(arrival.ceiling)
+            .reduce(f32::min)
+        {
             cap_launch(p, limit);
         }
         result

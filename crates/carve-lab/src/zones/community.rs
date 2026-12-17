@@ -199,7 +199,14 @@ impl World {
                 );
             }
         }
-        let courses = Courses::compile(&self.map, cfg, 0, Source::Saved, zones)?;
+        let courses = Courses::compile(
+            &self.map,
+            cfg,
+            carve_sim::Mode::for_map(name),
+            0,
+            Source::Saved,
+            zones,
+        )?;
         for c in &courses.tracks {
             if c.zones.iter().any(|z| z.kind == ZoneKind::Start) {
                 ensure!(
@@ -413,6 +420,83 @@ mod tests {
         PLAYER_SOLID, Player, Style, TraceWorld, UserCmd, buttons,
         game::{CourseRules, MapState},
     };
+
+    /// Read-only pool audit. Distinguish the volume height from headroom
+    /// above the floor, especially for boxes extending below the map.
+    #[test]
+    #[ignore = "set MAPS and STAGED_BHOP to the read-only BSP and JSON directories"]
+    fn start_headroom() -> Result<()> {
+        let maps = std::path::PathBuf::from(std::env::var_os("MAPS").context("MAPS")?);
+        let staged =
+            std::path::PathBuf::from(std::env::var_os("STAGED_BHOP").context("STAGED_BHOP")?);
+        let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("../carve-plugins/courses");
+        let hull = Physics::BHOP.body.hull(false);
+        for (pool, dir, ext) in [("bundled", bundled, "zones"), ("staged", staged, "json")] {
+            let mut rows = 0;
+            let mut paths = std::fs::read_dir(dir)?
+                .map(|e| e.map(|e| e.path()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            paths.sort();
+            for path in paths {
+                let name = path.file_stem().and_then(|v| v.to_str()).context("name")?;
+                if !name.starts_with("bhop_") || !path.extension().is_some_and(|s| s == ext) {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path)?;
+                let zones = if ext == "json" {
+                    boxes_json(&text)?.0
+                } else {
+                    courses::parse(&text)?
+                };
+                let world = World::read(&maps.join(format!("{name}.bsp")), name)?;
+                let io = MapState::default();
+                let solid = world.map.world(&io);
+                for z in zones.iter().filter(|z| z.kind == ZoneKind::Start) {
+                    let b = z.bounds;
+                    let origin = z.spawn.map_or(b.center(), |p| p.position);
+                    let probe = |start: Vec3| {
+                        let ground = solid.trace(
+                            start,
+                            start.with_z(b.min.z - hull.max.z - 2.),
+                            hull,
+                            PLAYER_SOLID,
+                        );
+                        (ground.hit()
+                            && !ground.start_solid
+                            && ground.normal.z >= 0.7
+                            && b.overlaps(hull.translated(ground.end)))
+                        .then_some(ground.end.z)
+                    };
+                    let at = probe(origin);
+                    let mut floor = at;
+                    for x in 1..=5 {
+                        for y in 1..=5 {
+                            for n in 1..=3 {
+                                let p = b.min
+                                    + (b.max - b.min)
+                                        * Vec3::new(x as f32 / 6., y as f32 / 6., n as f32 / 4.);
+                                floor = floor.or_else(|| probe(p));
+                            }
+                        }
+                    }
+                    rows += 1;
+                    println!(
+                        "start {pool} {name} {} {} height={:.3} headroom={:.3} floorless={} origin_floor={} booster={}",
+                        z.track,
+                        z.number,
+                        b.max.z - b.min.z,
+                        floor.map_or(-1., |v| b.max.z - v),
+                        floor.is_none(),
+                        at.is_some(),
+                        world.map.launch_at(b, hull)
+                    );
+                }
+            }
+            ensure!(rows > 0, "empty audit");
+            println!("{pool} starts={rows}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn source_identity_is_not_the_volume_key() -> Result<()> {

@@ -101,7 +101,7 @@ impl Race {
         let elapsed = frame * 1_000_000_000 / rate;
         while u64::from(*ticks + 1) * (sim.interval().as_nanos() as u64) <= elapsed {
             *ticks += 1;
-            let cmd = p.game.controls.sample(false, sim);
+            let cmd = p.game.controls.sample_mode(p.game.mode(), false, sim);
             // For a nine-second sample shuttle the entire grid along the
             // platform. A straight run eventually leaves the camera frustum.
             let half = sim.ticks(0.84);

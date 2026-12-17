@@ -325,7 +325,9 @@ fn fixture(middle: f32) -> Result<Report> {
         models: vec![],
     })?;
     let zones = carve_plugins::courses::parse(
-        "0 start 0 -1 -48 0 1 48 500 350 0 0 1 0 0\n0 finish 1 73.5 -48 0 80 48 500 0",
+        // This ballistic timing fixture is seeded in midair. Give it
+        // the authored ceiling policy, independent of ground contact.
+        "0 start 0 -1 -48 0 1 48 500 350/350 0 0 1 0 0\n0 finish 1 73.5 -48 0 80 48 500 0",
     )?;
     let courses = Courses::discover(&level, cfg, &d.map, 0, 0, zones)?;
     let game = Playback {

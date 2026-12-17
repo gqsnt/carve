@@ -67,8 +67,7 @@ pub(super) fn start_cap(cfg: Physics, mode: Mode, limit: f32) -> f32 {
     match (cfg.revision, mode) {
         (SimRevision::V1, _) => 0.,
         (_, Mode::Surf) => limit,
-        (_, Mode::Bhop) if limit > 0. => cfg.run_speed.min(limit),
-        (_, Mode::Bhop) => cfg.run_speed,
+        (_, Mode::Bhop) => 0.,
     }
 }
 
@@ -196,7 +195,7 @@ impl Courses {
                 "ambiguous saved checkpoint and stage; repair saved zones"
             );
             saved.retain(|z| z.track != track);
-            let mut other = Self::compile(map, cfg, supplement, Source::Saved, saved)?.tracks;
+            let mut other = Self::compile(map, cfg, mode, supplement, Source::Saved, saved)?.tracks;
             other.retain(|c| c.track != track);
             other.push(original.clone());
             other.sort_unstable_by_key(|c| c.track);
@@ -233,7 +232,7 @@ impl Courses {
             }
         }
         zones.extend(saved);
-        let mut courses = Self::compile(map, cfg, supplement, source, zones)?;
+        let mut courses = Self::compile(map, cfg, mode, supplement, source, zones)?;
         for (name, id) in names {
             if name.len() <= 32
                 && name
@@ -264,6 +263,7 @@ impl Courses {
     pub fn compile(
         map: &Map,
         cfg: Physics,
+        mode: Mode,
         supplement: u32,
         source: Source,
         mut zones: Vec<Zone>,
@@ -353,13 +353,11 @@ impl Courses {
             let (gates, stages) = timing_gates(&zones);
             let complete = zones.iter().any(|z| z.kind == ZoneKind::Start)
                 && zones.iter().any(|z| z.kind == ZoneKind::Finish);
-            let rules = Arc::new(CourseRules::compile(
-                map,
-                track,
-                spawn,
-                inferred_limit,
-                zones,
-            )?);
+            let rules = Arc::new(if mode == Mode::Bhop && cfg.revision == SimRevision::V2 {
+                CourseRules::compile_bhop(map, cfg, track, spawn, inferred_limit, zones)?
+            } else {
+                CourseRules::compile(map, track, spawn, inferred_limit, zones)?
+            });
             let manifest = carve_sim::RulesManifest {
                 physics: cfg,
                 style: carve_sim::Style::Normal,

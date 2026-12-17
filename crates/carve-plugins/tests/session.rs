@@ -117,8 +117,10 @@ fn ranked_main_stage_bonus_styles_and_bots_across_wal_reopen() -> Result<()> {
         init(&mut db)?;
         let mut h = Host::new(&map, Physics::BHOP, Box::new(db), "test", 42, 0)?;
         let mut r = h.join(&map, "sam", false)?;
+        assert_eq!(r.phase(), Phase::Idle);
+        step(&mut h, &map, &mut r, 1)?;
         assert_eq!(r.readout().phase, Phase::Ready);
-        step(&mut h, &map, &mut r, 75)?;
+        step(&mut h, &map, &mut r, 74)?;
         let split = r.readout();
         assert_eq!(split.phase, Phase::Running);
         assert!(split.split_ns > 0 && split.split_ns < split.elapsed_ns);
@@ -278,6 +280,8 @@ fn practice_restores_player_and_delayed_contacts_and_never_awards_records() -> R
     h.command(&map, &mut r, "!stage 2")?;
     assert_eq!(r.player.position.x, 300.);
     h.command(&map, &mut r, "!p")?;
+    assert_eq!(r.phase(), Phase::Idle);
+    h.step(&map, &mut r, UserCmd::default())?;
     assert_eq!(r.readout().phase, Phase::Ready);
     h.command(&map, &mut r, "!r")?;
     assert_eq!(r.readout().saved, 2);
@@ -289,8 +293,21 @@ fn practice_restores_player_and_delayed_contacts_and_never_awards_records() -> R
 #[test]
 fn reject_prespeed_skipped_checkpoints_and_unauthorized_edits() -> Result<()> {
     let map = map()?;
-    let mut h = host(&map)?;
+    // Explicit timer-only punishment still rejects a fast exit even on
+    // courses whose ordinary Start no longer rejects air acceleration.
+    let mut db = Sqlite::memory()?;
+    init(&mut db)?;
+    let id = db.map("test", 42)?;
+    let mut zones = db.zones(id)?;
+    let mut punish = zone(0, ZoneKind::AntiPrespeed, 1, 0.);
+    punish.speed_limit = 350.;
+    zones.push(punish);
+    db.replace_zones(id, &zones)?;
+    let mut h = Host::new(&map, Physics::BHOP, Box::new(db), "test", 42, 0)?;
     let mut guest = h.join(&map, "guest", false)?;
+    h.step(&map, &mut guest, UserCmd::default())?;
+    guest.player.position.z = 30.;
+    guest.player.ground = None;
     guest.player.velocity = Vec3::X * 2000.;
     step(&mut h, &map, &mut guest, 6)?;
     assert_eq!(guest.readout().phase, Phase::Invalid);
@@ -379,6 +396,9 @@ fn thin_gate_is_seen_between_endpoints_but_teleport_does_not_skip_it() -> Result
     let m = map()?;
     let mut h = Host::new(&m, Physics::BHOP, Box::new(db), "test", 42, 0)?;
     let mut r = h.join(&m, "fast", false)?;
+    h.step(&m, &mut r, UserCmd::default())?;
+    assert_eq!(r.phase(), Phase::Ready);
+    r.player.ground = None;
     r.player.velocity = Vec3::X * 10_000.;
     r.player.position.z = 30.;
     step(&mut h, &m, &mut r, 1)?;
@@ -682,6 +702,7 @@ fn spectating_a_bot_holds_player_io_and_restarts_safely() -> Result<()> {
         );
         h.command(&m, &mut r, "!spec")?;
         assert_ne!(r.view_epoch, epoch);
+        h.step(&m, &mut r, UserCmd::default())?;
         assert_eq!(r.phase(), Phase::Ready);
         assert!(!r.watching());
         assert_eq!(r.pr_ns, Some(old));
@@ -828,6 +849,8 @@ fn style_shortcuts_strafe_edges_and_previous_tick_sync() -> Result<()> {
         h.command(&m, &mut a, alias)?;
         assert_eq!(a.player.style, style);
         assert_eq!(a.board().style, style);
+        assert_eq!(a.phase(), Phase::Idle);
+        h.step(&m, &mut a, UserCmd::default())?;
         assert_eq!(a.phase(), Phase::Ready);
     }
     assert_eq!(a.board(), normal);
@@ -965,7 +988,14 @@ fn discovery_uses_a_stable_launch_without_editing_saved_or_airborne_starts() -> 
         ..Pose::default()
     });
     let launch = |source, zone| -> Result<_> {
-        let c = Courses::compile(&map, Physics::SURF, 0, source, vec![zone])?;
+        let c = Courses::compile(
+            &map,
+            Physics::SURF,
+            carve_sim::Mode::Surf,
+            0,
+            source,
+            vec![zone],
+        )?;
         Ok(c.track(0).context("track")?.spawn)
     };
     assert_eq!(Some(launch(Source::Saved, z)?), z.spawn);
@@ -1203,6 +1233,8 @@ fn keep_the_launch_jump_without_counting_unused_hops_or_changing_the_clock() -> 
         buttons: buttons::JUMP,
         ..Default::default()
     };
+    assert!(r.io.start_land_lock);
+    h.step(&m, &mut r, UserCmd::default())?;
     let unused = h.step(&m, &mut r, jump)?;
     assert!(unused.movement.jumped);
     assert_eq!(r.readout().jumps, 1);

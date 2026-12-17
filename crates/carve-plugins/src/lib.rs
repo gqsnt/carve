@@ -312,6 +312,7 @@ impl Services<'_> {
         let courses = Courses::compile(
             self.map,
             self.shared.cfg,
+            self.setup().mode,
             self.shared.supplement,
             courses::Source::Saved,
             zones.clone(),
@@ -757,7 +758,14 @@ impl Host {
         let courses = if features.zones {
             Courses::for_mode(map, cfg, setup.mode, name, directory, supplement, saved)?
         } else {
-            Courses::compile(map, cfg, supplement, courses::Source::Practice, vec![])?
+            Courses::compile(
+                map,
+                cfg,
+                setup.mode,
+                supplement,
+                courses::Source::Practice,
+                vec![],
+            )?
         };
         let mode = setup.mode;
         let mut host = Self {

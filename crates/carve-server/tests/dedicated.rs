@@ -847,9 +847,10 @@ fn golden_cin_wr_regression() -> Result<()> {
             run.elapsed_ns,
             data.len()
         );
-        assert_eq!(verified.run, run);
-        // Every lossless byte is frozen. Only the mandatory magic change
-        // distinguishes new database-local captures from archival VFY2.
+        // This fixture uses Bhop mode even with a Surf/SDK physics
+        // override. Rebuild only the versioned program and its hashes.
+        // Every anchor, applied command, split and finish stays frozen.
+        let mut expected_run = verified.run;
         let mut expected = carve_db::blob::unpack_inputs(&frozen)?;
         assert_eq!(verified.manifest.sim_version, version);
         if cfg.revision == carve_sim::SimRevision::V1 {
@@ -857,7 +858,30 @@ fn golden_cin_wr_regression() -> Result<()> {
             expected[..4].copy_from_slice(b"LCL1");
         } else {
             assert_eq!(&expected[..4], b"LCL1");
+            let pos = expected
+                .windows(4)
+                .position(|b| b == b"CRS1")
+                .context("CRS1")?;
+            let len = u32::from_le_bytes(expected[pos - 4..pos].try_into()?) as usize;
+            expected[pos - 4..pos].copy_from_slice(&((len + 1) as u32).to_le_bytes());
+            expected[pos..pos + 4].copy_from_slice(b"CRS2");
+            expected.insert(pos + len, 1);
+            let rules =
+                carve_sim::game::CourseRules::decode(&arena.map, &expected[pos..=pos + len])
+                    .context("CRS2")?;
+            let digest = rules.digest();
+            let board = carve_sim::RulesManifest {
+                physics: cfg,
+                style: run.board.style,
+                course: digest,
+            }
+            .digest();
+            assert_ne!(expected_run.board.rules, board);
+            expected_run.board.rules = board;
+            expected[pos - 68..pos - 36].copy_from_slice(&digest);
+            expected[pos - 36..pos - 4].copy_from_slice(&board);
         }
+        assert_eq!(expected_run, run);
         let mut wrong = expected.clone();
         wrong[4] = 3 - wrong[4];
         assert!(
@@ -1189,7 +1213,7 @@ fn ranked_bhop_prehops_clamp_in_prediction_and_on_the_server() -> Result<()> {
         Bounds, Physics, Vec3, buttons,
         game::{Marker, MarkerKind, Pose},
     };
-    for run_speed in [250., 260.] {
+    for (run_speed, single) in [(250., false), (260., false), (250., true), (260., true)] {
         let physics = Physics {
             run_speed,
             ..Physics::BHOP
@@ -1210,7 +1234,19 @@ fn ranked_bhop_prehops_clamp_in_prediction_and_on_the_server() -> Result<()> {
                 number: 0,
             });
         }
-        let mut server = Server::new(arena.clone(), physics, Box::new(Sqlite::memory()?))?;
+        let mut db = Sqlite::memory()?;
+        if !single {
+            // The authored Ceiling opt-in retains the original pre/post
+            // cap across multiple hops, including the exit tick.
+            use carve_db::Storage;
+            let id = db.map("test", 42)?;
+            let mut zones =
+                carve_plugins::courses::Courses::discover(map, physics, "test", 42, 0, vec![])?
+                    .zones();
+            zones[0].meta.phys_clamp = run_speed;
+            db.replace_zones(id, &zones)?;
+        }
+        let mut server = Server::new(arena.clone(), physics, Box::new(db))?;
         let issuer = Issuer::generate()?;
         server.auth.issuer = issuer.public_key();
         server.auth.allow_guest = false;
@@ -1220,9 +1256,11 @@ fn ranked_bhop_prehops_clamp_in_prediction_and_on_the_server() -> Result<()> {
         let mut jumps = 0;
         let mut capped = 0;
         let mut exited = false;
+        let mut peak = 0_f32;
+        let mut landed = false;
         for i in 0..520 {
             let v = client.view().player.velocity;
-            let turn = i > 35;
+            let turn = i > 35 && (!single || !landed || exited);
             let cmd = UserCmd {
                 yaw: if turn {
                     v.y.atan2(v.x).to_degrees()
@@ -1232,7 +1270,7 @@ fn ranked_bhop_prehops_clamp_in_prediction_and_on_the_server() -> Result<()> {
                 buttons: if turn {
                     buttons::JUMP
                 } else {
-                    buttons::FORWARD
+                    buttons::FORWARD | if single && landed { buttons::JUMP } else { 0 }
                 },
                 forward: if turn { 0. } else { 400. },
                 side: if !turn {
@@ -1247,7 +1285,7 @@ fn ranked_bhop_prehops_clamp_in_prediction_and_on_the_server() -> Result<()> {
             let prev = d.traffic().received;
             client.step(&arena.map, cmd, None)?;
             let predicted = client.view().player;
-            if predicted.position.x <= 656. {
+            if predicted.position.x <= 656. && (!single || predicted.grounded()) {
                 assert!(
                     predicted.speed() <= run_speed,
                     "prediction t{i} {}",
@@ -1268,7 +1306,15 @@ fn ranked_bhop_prehops_clamp_in_prediction_and_on_the_server() -> Result<()> {
             let runner = &slot.runner;
             assert!(!runner.id.unranked() && !runner.context().invalid_prespeed);
             if !exited {
-                assert!(runner.player.speed() <= run_speed);
+                if single && !runner.player.grounded() {
+                    peak = peak.max(runner.player.speed());
+                } else {
+                    assert!(runner.player.speed() <= run_speed);
+                    if single && jumps == 1 {
+                        landed = true;
+                        assert_eq!(runner.readout().jumps, 0);
+                    }
+                }
                 jumps += u32::from(slot.last.movement.jumped);
                 capped += u32::from(turn && runner.player.speed() > run_speed - 0.01);
                 exited = runner.phase() == Phase::Running;
@@ -1280,13 +1326,17 @@ fn ranked_bhop_prehops_clamp_in_prediction_and_on_the_server() -> Result<()> {
         }
         let runner = &d.server.session(0).context("runner")?.runner;
         println!(
-            "bhop 100 Hz cap={run_speed} jumps={jumps} capped_ticks={capped} phase={:?} speed_after={} corrections={} snapshots={}",
+            "bhop 100 Hz single={single} peak={peak} cap={run_speed} jumps={jumps} capped_ticks={capped} phase={:?} speed_after={} corrections={} snapshots={}",
             runner.phase(),
             runner.player.speed(),
             client.stats().corrections,
             client.stats().snapshots
         );
-        assert!(exited && jumps >= 2 && capped > 100);
+        if single {
+            assert!(exited && landed && jumps == 1 && peak > 350.);
+        } else {
+            assert!(exited && jumps >= 2 && capped > 100);
+        }
         assert!(runner.player.speed() > run_speed + 10.);
         assert_eq!(runner.phase(), Phase::Running);
         assert_eq!(client.view().hud.phase, Phase::Running);

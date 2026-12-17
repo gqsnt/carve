@@ -1,6 +1,6 @@
 //! Timing volumes shared by persistence, timer plugins and network display.
 use super::{Kind, Map, Op, Pose};
-use crate::Bounds;
+use crate::{Bounds, PLAYER_SOLID, Physics, TraceWorld};
 use crate::{Hash, Vec3};
 use anyhow::{Result, ensure};
 use arrayvec::ArrayString;
@@ -134,6 +134,29 @@ impl Zone {
     }
 }
 
+/// CRS1 has only Ceiling. CRS2 binds launch eligibility to each Start,
+/// including alternate starts within a single track.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[repr(u8)]
+pub enum StartPolicy {
+    #[default]
+    Ceiling,
+    SingleLaunchNoBhop,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Start {
+    index: u16,
+    policy: StartPolicy,
+    floorless: bool,
+}
+
+#[derive(Default)]
+pub(super) struct StartContact {
+    pub ceiling: Option<f32>,
+    pub single: bool,
+}
+
 /// Geometry stays in Map. A new snapshot is compiled for each track edit.
 /// All brushes and movement indices are resolved before the first tick.
 #[derive(Clone, Debug)]
@@ -144,7 +167,8 @@ pub struct CourseRules {
     pub zones: Vec<Zone>,
     models: Vec<Option<BrushModel>>,
     motion: Box<[u16]>,
-    capped_starts: Box<[u16]>,
+    starts: Box<[Start]>,
+    crs2: bool,
     digest: Hash,
 }
 
@@ -177,7 +201,32 @@ impl CourseRules {
         track: u16,
         spawn: Pose,
         inferred_limit: bool,
+        zones: Vec<Zone>,
+    ) -> Result<Self> {
+        Self::build(map, track, spawn, inferred_limit, zones, None, None)
+    }
+
+    /// Only the authority chooses a policy. Prediction and verification
+    /// consume the exact encoded choice without probing the map again.
+    pub fn compile_bhop(
+        map: &Map,
+        cfg: Physics,
+        track: u16,
+        spawn: Pose,
+        inferred_limit: bool,
+        zones: Vec<Zone>,
+    ) -> Result<Self> {
+        Self::build(map, track, spawn, inferred_limit, zones, Some(cfg), None)
+    }
+
+    fn build(
+        map: &Map,
+        track: u16,
+        spawn: Pose,
+        inferred_limit: bool,
         mut zones: Vec<Zone>,
+        bhop: Option<Physics>,
+        encoded: Option<&[u8]>,
     ) -> Result<Self> {
         ensure!(zones.len() <= MAX_ZONES, "too many zones");
         ensure!(
@@ -190,7 +239,7 @@ impl CourseRules {
         zones.sort_unstable_by_key(|z| z.volume());
         let mut models = vec![];
         let mut motion = vec![];
-        let mut capped_starts = vec![];
+        let mut starts = vec![];
         let mut brushes = std::collections::BTreeSet::new();
         for (i, z) in zones.iter().enumerate() {
             z.validate()?;
@@ -206,8 +255,6 @@ impl CourseRules {
             }
             if z.kind.movement() {
                 motion.push(i as u16);
-            } else if z.kind == ZoneKind::Start && z.meta.phys_clamp > 0. {
-                capped_starts.push(i as u16);
             }
             if z.brush != 0 {
                 let entity = u32::from(z.brush);
@@ -226,7 +273,53 @@ impl CourseRules {
                 models.resize_with(i, || None);
                 models.push(Some(model));
             }
+            if z.kind == ZoneKind::Start {
+                let (policy, floorless) = if let Some(bytes) = encoded {
+                    match bytes.get(starts.len()) {
+                        Some(0) => (StartPolicy::Ceiling, false),
+                        Some(1) => (StartPolicy::SingleLaunchNoBhop, false),
+                        Some(3) => (StartPolicy::SingleLaunchNoBhop, true),
+                        _ => anyhow::bail!("invalid start policy"),
+                    }
+                } else if let Some(cfg) = bhop
+                    && z.meta.phys_clamp == 0.
+                {
+                    let hull = cfg.body.hull(false);
+                    let at = z.spawn.unwrap_or(spawn).position;
+                    let down = map.world(&super::MapState::default()).trace(
+                        at,
+                        at - Vec3::Z * (at.z - z.bounds.min.z + hull.max.z + 2.).max(2.),
+                        hull,
+                        PLAYER_SOLID,
+                    );
+                    let inside = |p| {
+                        z.bounds.overlaps(hull.translated(p))
+                            && models
+                                .get(i)
+                                .and_then(Option::as_ref)
+                                .is_none_or(|m| m.overlaps(p, hull))
+                    };
+                    let floor =
+                        down.hit() && !down.start_solid && down.normal.z >= 0.7 && inside(down.end);
+                    (StartPolicy::SingleLaunchNoBhop, inside(at) && !floor)
+                } else {
+                    (StartPolicy::Ceiling, false)
+                };
+                ensure!(
+                    policy == StartPolicy::Ceiling || z.meta.phys_clamp == 0.,
+                    "ambiguous start policy"
+                );
+                starts.push(Start {
+                    index: i as u16,
+                    policy,
+                    floorless,
+                });
+            }
         }
+        ensure!(
+            encoded.is_none_or(|data| data.len() == starts.len()),
+            "invalid start count"
+        );
         let mut rules = Self {
             track,
             spawn,
@@ -234,7 +327,8 @@ impl CourseRules {
             zones,
             models,
             motion: motion.into(),
-            capped_starts: capped_starts.into(),
+            starts: starts.into(),
+            crs2: bhop.is_some() || encoded.is_some(),
             digest: [0; 32],
         };
         let mut h = Sha256::new();
@@ -270,20 +364,47 @@ impl CourseRules {
             && self.model(index).is_none_or(|m| m.overlaps(p, hull))
     }
     pub fn starting(&self, position: Vec3, hull: Bounds) -> bool {
-        self.zones
+        self.starts
             .iter()
-            .enumerate()
-            .any(|(i, z)| z.kind == ZoneKind::Start && self.contains(i, position, hull))
+            .any(|s| self.contains(s.index as usize, position, hull))
     }
 
-    pub(super) fn start_cap(&self, p: Vec3, hull: Bounds) -> Option<f32> {
-        self.capped_starts
+    pub fn start_policy(&self, index: usize) -> StartPolicy {
+        self.starts
             .iter()
-            .copied()
-            .map(usize::from)
-            .filter(|&i| self.contains(i, p, hull))
-            .map(|i| self.zones[i].meta.phys_clamp)
-            .reduce(f32::min)
+            .find(|s| s.index as usize == index)
+            .map_or(StartPolicy::Ceiling, |s| s.policy)
+    }
+
+    pub fn single_start(&self, position: Vec3, hull: Bounds) -> bool {
+        self.starts.iter().any(|s| {
+            s.policy == StartPolicy::SingleLaunchNoBhop
+                && self.contains(s.index as usize, position, hull)
+        })
+    }
+
+    pub fn floorless(&self, index: usize) -> bool {
+        self.starts
+            .iter()
+            .any(|s| s.index as usize == index && s.floorless)
+    }
+
+    pub(super) fn start_contact(&self, p: Vec3, hull: Bounds) -> StartContact {
+        let mut c = StartContact::default();
+        for start in &self.starts {
+            let i = start.index as usize;
+            if self.contains(i, p, hull) {
+                if start.policy == StartPolicy::SingleLaunchNoBhop {
+                    c.single = true;
+                } else {
+                    let cap = self.zones[i].meta.phys_clamp;
+                    if cap > 0. {
+                        c.ceiling = Some(c.ceiling.map_or(cap, |v| v.min(cap)));
+                    }
+                }
+            }
+        }
+        c
     }
 
     pub(super) fn contacts(&self, p: Vec3, hull: Bounds) -> ContactRules {
@@ -348,13 +469,20 @@ impl CourseRules {
         h.finalize().into()
     }
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = b"CRS1".to_vec();
+        let mut out = if self.crs2 { b"CRS2" } else { b"CRS1" }.to_vec();
         out.extend(self.track.to_le_bytes());
         Self::put_pose(&mut out, self.spawn);
         out.push(self.inferred_limit as u8);
         out.extend((self.zones.len() as u16).to_le_bytes());
         for z in &self.zones {
             Self::put_zone(&mut out, z);
+        }
+        if self.crs2 {
+            out.extend(
+                self.starts
+                    .iter()
+                    .map(|s| s.policy as u8 | ((s.floorless as u8) << 1)),
+            );
         }
         out
     }
@@ -388,9 +516,11 @@ impl CourseRules {
         fn word(r: &mut &[u8]) -> Option<u16> {
             Some(u16::from_le_bytes(take(r)?))
         }
-        if take::<4>(&mut data)? != *b"CRS1" {
-            return None;
-        }
+        let crs2 = match &take::<4>(&mut data)? {
+            b"CRS1" => false,
+            b"CRS2" => true,
+            _ => return None,
+        };
         let track = word(&mut data)?;
         let spawn = pose(&mut data)?;
         let inferred = flag(&mut data)?;
@@ -433,9 +563,18 @@ impl CourseRules {
                 },
             });
         }
-        if !data.is_empty() {
+        if (!crs2 && !data.is_empty()) || (crs2 && !zones.is_sorted_by_key(|z| z.volume())) {
             return None;
         }
-        Self::compile(map, track, spawn, inferred, zones).ok()
+        Self::build(
+            map,
+            track,
+            spawn,
+            inferred,
+            zones,
+            None,
+            crs2.then_some(data),
+        )
+        .ok()
     }
 }

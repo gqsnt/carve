@@ -350,6 +350,10 @@ pub enum Style {
 }
 
 impl Style {
+    pub const fn ground_start_cap(self, effective_run_speed: f32) -> f32 {
+        effective_run_speed
+    }
+
     pub const ALL: [Self; 6] = [
         Self::Normal,
         Self::Scroll,

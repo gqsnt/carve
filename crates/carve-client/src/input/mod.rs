@@ -231,7 +231,12 @@ impl Controls {
     }
     /// The SDK distinguishes a partial press, a quick tap, and a release
     /// followed by a re-press before the next sampled movement command.
-    pub fn sample(&mut self, noclip: bool, rate: carve_sim::TickRate) -> UserCmd {
+    pub fn sample_mode(
+        &mut self,
+        mode: carve_sim::Mode,
+        noclip: bool,
+        rate: carve_sim::TickRate,
+    ) -> UserCmd {
         let [pitch, mut yaw] = self.look();
         let held = |bit| self.held & bit != 0;
         let movement = |bit| match (self.pressed & bit != 0, self.released & bit != 0, held(bit)) {
@@ -244,12 +249,17 @@ impl Controls {
         // Source AdjustYaw samples the two turn keys independently. Mouse
         // motion remains a raw displacement, never multiplied by tick time.
         let step = rate.dt() * if held(SPEED) { 0.67 } else { 1. } * self.bindings.cl_yawspeed;
-        yaw -= step * (movement(TURN_RIGHT) / 400.);
-        yaw += step * (movement(TURN_LEFT) / 400.);
+        if mode == carve_sim::Mode::Surf {
+            yaw -= step * (movement(TURN_RIGHT) / 400.);
+            yaw += step * (movement(TURN_LEFT) / 400.);
+        }
         if yaw.abs() > 180. {
             yaw = (yaw + 180.).rem_euclid(360.) - 180.;
         }
-        let buttons = self.held | (self.pressed & !(FORWARD | LEFT | BACK | RIGHT));
+        let mut buttons = self.held | (self.pressed & !(FORWARD | LEFT | BACK | RIGHT));
+        if mode == carve_sim::Mode::Bhop {
+            buttons &= !(TURN_LEFT | TURN_RIGHT);
+        }
         let cmd = UserCmd {
             pitch,
             yaw,
@@ -327,14 +337,23 @@ exec config
             (KeyQ, Equip::Last),
         ] {
             c.key(Key::Code(key), true);
-            assert_eq!(c.sample(false, Hundred).buttons, ATTACK | selection.bits());
-            assert_eq!(c.sample(false, Hundred).buttons, ATTACK);
+            assert_eq!(
+                c.sample_mode(carve_sim::Mode::Surf, false, Hundred).buttons,
+                ATTACK | selection.bits()
+            );
+            assert_eq!(
+                c.sample_mode(carve_sim::Mode::Surf, false, Hundred).buttons,
+                ATTACK
+            );
             c.key(Key::Code(key), false);
         }
         c.key(trigger, false);
         c.key(Key::Code(Digit1), true);
         c.key(Key::Code(Digit2), true);
-        assert_eq!(c.sample(false, Hundred).buttons, Equip::Secondary.bits());
+        assert_eq!(
+            c.sample_mode(carve_sim::Mode::Surf, false, Hundred).buttons,
+            Equip::Secondary.bits()
+        );
         c.clear();
         let n = c
             .bindings
@@ -346,11 +365,14 @@ exec config
         c.key(Key::Code(Digit4), true);
         c.key(Key::Code(KeyG), true);
         assert_eq!(
-            c.sample(false, Hundred).buttons,
+            c.sample_mode(carve_sim::Mode::Surf, false, Hundred).buttons,
             ATTACK | USE | Equip::Last.bits()
         );
         c.clear();
-        assert_eq!(c.sample(false, Hundred).buttons, 0);
+        assert_eq!(
+            c.sample_mode(carve_sim::Mode::Surf, false, Hundred).buttons,
+            0
+        );
         Ok(())
     }
     #[test]
@@ -360,29 +382,54 @@ exec config
         let mut c = Controls::new(binds, 0., 0.);
         c.key(Key::Code(KeyE), true);
         c.key(Key::Code(KeyS), true);
-        let first = c.sample(false, carve_sim::TickRate::Hundred);
+        let first = c.sample_mode(carve_sim::Mode::Surf, false, carve_sim::TickRate::Hundred);
         assert_eq!(
             (first.forward, first.side, first.buttons),
             (200., -200., FORWARD | LEFT)
         );
-        assert_eq!(c.sample(false, carve_sim::TickRate::Hundred).forward, 400.);
+        assert_eq!(
+            c.sample_mode(carve_sim::Mode::Surf, false, carve_sim::TickRate::Hundred)
+                .forward,
+            400.
+        );
         c.key(Key::Code(KeyE), false);
         c.key(Key::Code(KeyE), true);
-        assert_eq!(c.sample(false, carve_sim::TickRate::Hundred).forward, 300.);
+        assert_eq!(
+            c.sample_mode(carve_sim::Mode::Surf, false, carve_sim::TickRate::Hundred)
+                .forward,
+            300.
+        );
         c.key(Key::Code(KeyF), true);
         c.key(Key::Code(KeyF), false);
-        assert_eq!(c.sample(false, carve_sim::TickRate::Hundred).side, -300.);
+        assert_eq!(
+            c.sample_mode(carve_sim::Mode::Surf, false, carve_sim::TickRate::Hundred)
+                .side,
+            -300.
+        );
         c.wheel(1.);
-        assert!(c.sample(false, carve_sim::TickRate::Hundred).held(JUMP));
-        assert!(!c.sample(false, carve_sim::TickRate::Hundred).held(JUMP));
+        assert!(
+            c.sample_mode(carve_sim::Mode::Surf, false, carve_sim::TickRate::Hundred)
+                .held(JUMP)
+        );
+        assert!(
+            !c.sample_mode(carve_sim::Mode::Surf, false, carve_sim::TickRate::Hundred)
+                .held(JUMP)
+        );
         c.key(Key::Code(Space), true);
         c.wheel(1.);
-        assert_eq!(c.sample(true, carve_sim::TickRate::Hundred).up, 320.);
+        assert_eq!(
+            c.sample_mode(carve_sim::Mode::Surf, true, carve_sim::TickRate::Hundred)
+                .up,
+            320.
+        );
         c.wheel(-1.);
-        assert!(c.sample(false, carve_sim::TickRate::Hundred).held(USE));
+        assert!(
+            c.sample_mode(carve_sim::Mode::Surf, false, carve_sim::TickRate::Hundred)
+                .held(USE)
+        );
         c.clear();
         assert_eq!(
-            c.sample(false, carve_sim::TickRate::Hundred),
+            c.sample_mode(carve_sim::Mode::Surf, false, carve_sim::TickRate::Hundred),
             UserCmd::default()
         );
     }
@@ -394,22 +441,44 @@ exec config
             let mut c = Controls::new(bindings, 0., 0.);
             let left = Key::Code(KeyJ);
             c.key(left, true);
-            let first = c.sample(false, rate);
+            let first = c.sample_mode(carve_sim::Mode::Surf, false, rate);
             assert!(first.held(TURN_LEFT));
             assert_eq!(first.side, 0.);
             let step = 300. * rate.dt();
             assert_eq!(first.yaw, step * 0.5);
-            assert_eq!(c.sample(false, rate).yaw, step * 1.5);
+            assert_eq!(
+                c.sample_mode(carve_sim::Mode::Surf, false, rate).yaw,
+                step * 1.5
+            );
             c.key(left, false);
             c.key(Key::Code(KeyK), true);
             c.key(Key::Code(ShiftLeft), true);
-            let r = c.sample(false, rate);
+            let r = c.sample_mode(carve_sim::Mode::Surf, false, rate);
             assert!(r.held(TURN_RIGHT));
             assert!((r.yaw - step * (1.5 - 0.335)).abs() < 1e-5);
             c.clear();
-            assert_eq!(c.sample(false, rate).yaw, r.yaw);
+            assert_eq!(c.sample_mode(carve_sim::Mode::Surf, false, rate).yaw, r.yaw);
         }
         Ok(())
+    }
+
+    #[test]
+    fn bhop_ignores_turn_keys_without_swallowing_mouse_or_strafe() {
+        for rate in carve_sim::TickRate::ALL {
+            for turn in [ArrowLeft, ArrowRight] {
+                let mut c = Controls::new(Bindings::default(), 0., 10.);
+                c.key(Key::Code(turn), true);
+                c.key(Key::Code(KeyD), true);
+                c.motion((31., 0.));
+                let yaw = c.look()[1];
+                for _ in 0..2 {
+                    let cmd = c.sample_mode(carve_sim::Mode::Bhop, false, rate);
+                    assert_eq!(cmd.yaw, yaw);
+                    assert!(!cmd.held(TURN_LEFT | TURN_RIGHT));
+                    assert!(cmd.side > 0.);
+                }
+            }
+        }
     }
 
     #[test]
@@ -428,7 +497,7 @@ exec config
         assert!((pitch + 1.1).abs() < 0.00001);
         assert_eq!(c.look(), [pitch, yaw]);
         assert_eq!(
-            c.sample(false, carve_sim::TickRate::Hundred),
+            c.sample_mode(carve_sim::Mode::Surf, false, carve_sim::TickRate::Hundred),
             UserCmd::look(pitch, yaw)
         );
         c.motion((f64::NAN, -1e10));

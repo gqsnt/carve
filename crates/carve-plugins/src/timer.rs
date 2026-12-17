@@ -2,6 +2,7 @@ use super::*;
 use arrayvec::ArrayVec;
 use carve_db::{MAX_ZONES, Zone};
 use carve_sim::{Bounds, MoveMode, Style, Vec3, game::Pose};
+use carve_sim::{SimRevision, buttons, game::StartPolicy};
 use ghost::Recorder;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -273,6 +274,15 @@ fn interval(from: Vec3, to: Vec3, hull: Bounds, b: Bounds) -> Option<(f32, f32)>
 }
 
 impl Trial<'_> {
+    fn illegal_turn(&self) -> bool {
+        self.mode == Mode::Bhop
+            && self.cfg.revision == SimRevision::V2
+            && self
+                .movement
+                .input
+                .held(buttons::TURN_LEFT | buttons::TURN_RIGHT)
+    }
+
     fn dt(&self) -> u64 {
         self.cfg.rate.interval().as_nanos() as u64
     }
@@ -442,6 +452,15 @@ impl Course {
                 .find(|z| z.kind == ZoneKind::Start && z.number == branch)
                 .or_else(|| self.zones.iter().find(|z| z.kind == ZoneKind::Start))?,
         };
+        if start.kind == ZoneKind::Start
+            && self
+                .zones
+                .iter()
+                .position(|z| z.volume() == start.volume())
+                .is_some_and(|i| self.start_policy(i) == StartPolicy::SingleLaunchNoBhop)
+        {
+            return None;
+        }
         let limit = if start.meta.phys_clamp > 0. {
             start.meta.phys_clamp
         } else {
@@ -630,10 +649,22 @@ impl Attempt {
         // and any speed limit on the particular exit taken.
         let gate = edge.index - usize::from(z.branch);
         if route.start.map_or(z.kind == ZoneKind::Start, |i| i == gate) {
+            let single = t.course.start_policy(edge.index) == StartPolicy::SingleLaunchNoBhop;
             if edge.entering {
-                self.set(Phase::Ready);
+                if !single {
+                    self.set(Phase::Ready);
+                } else if self.phase == Phase::Running || edge.arrival {
+                    // A swept crossing can have both edges in this command.
+                    // Ground contact is sampled only at real hull positions.
+                    self.set(Phase::Invalid);
+                }
             } else if self.phase == Phase::Ready && !route.starting(t.course, t.player, t.cfg) {
-                if z.speed_limit > 0. && self.launch_speed(t, z.kind) > z.speed_limit {
+                if t.illegal_turn() {
+                    self.set(Phase::Invalid);
+                } else if !single
+                    && z.speed_limit > 0.
+                    && self.launch_speed(t, z.kind) > z.speed_limit
+                {
                     self.set(Phase::Invalid);
                     self.invalid_prespeed = true;
                 } else {
@@ -783,8 +814,25 @@ impl Timer {
     }
 
     pub fn reset(&mut self, course: &Course, cfg: Physics, p: &Player, stage: u16) -> Result<()> {
-        let ready = course.route(stage)?.starting(course, p, cfg);
-        ensure!(ready || stage == 0, "Stage spawn is outside the start zone");
+        let route = course.route(stage)?;
+        let inside = route.starting(course, p, cfg);
+        ensure!(
+            inside || stage == 0,
+            "Stage spawn is outside the start zone"
+        );
+        // The only airborne exception is a stationary reset at the
+        // certified spawn of a floating Start. Never grant it on entry.
+        let ready = inside
+            && (route.start.is_some()
+                || p.grounded()
+                || course.zones.iter().enumerate().any(|(i, z)| {
+                    z.kind == ZoneKind::Start
+                        && course.contains(i, p.position, cfg.body.hull(p.ducked))
+                        && (course.start_policy(i) == StartPolicy::Ceiling
+                            || (course.floorless(i)
+                                && p.position == z.spawn.unwrap_or(course.spawn).position
+                                && p.velocity == Vec3::ZERO))
+                }));
         self.set(if ready { Phase::Ready } else { Phase::Idle });
         self.stage = stage.max(1);
         self.stages = course.stages + 1;
@@ -810,14 +858,25 @@ impl Timer {
         if self.main.phase == Phase::Practice || t.player.mode == MoveMode::Noclip {
             return Ok(());
         }
-        if t.movement.result.overflow {
+        if t.movement.result.overflow || (self.main.phase == Phase::Running && t.illegal_turn()) {
             self.set(Phase::Invalid);
             return Ok(());
         }
         if t.course.zones.is_empty() {
             return Ok(());
         }
+        let route = t.course.route(t.board.stage)?;
         let full_staged = t.board.stage == 0 && self.stages > 1;
+        let inside_single = |p: &Player| {
+            route.start.is_none() && t.course.single_start(p.position, t.cfg.body.hull(p.ducked))
+        };
+        if self.main.phase == Phase::Ready
+            && ((t.player.mode == MoveMode::Ladder || t.movement.result.teleported)
+                && inside_single(t.player)
+                || (t.movement.before.mode != MoveMode::Walk && inside_single(&t.movement.before)))
+        {
+            self.set(Phase::Invalid);
+        }
         self.main.count(&t);
         if full_staged && let Some(section) = self.section.as_mut() {
             section.count(&t);
@@ -841,9 +900,7 @@ impl Timer {
                 }
                 continue;
             }
-            let change = self
-                .main
-                .crossing(&t, t.course.route(t.board.stage)?, edge)?;
+            let change = self.main.crossing(&t, route, edge)?;
             if self.main.phase != Phase::Running {
                 if matches!(self.main.phase, Phase::Ready | Phase::Invalid) {
                     self.set(self.main.phase);
@@ -893,6 +950,14 @@ impl Timer {
             if matches!(change, Change::Finish) {
                 self.main.finish(&t, t.board.stage, edge, db, events)?;
             }
+        }
+        if t.player.mode == MoveMode::Walk
+            && t.player.grounded()
+            && inside_single(t.player)
+            && (self.main.phase != Phase::Ready || !t.movement.before.grounded())
+        {
+            self.set(Phase::Ready);
+            self.stage = t.board.stage.max(1);
         }
         self.main.append(&t)?;
         if full_staged && let Some(section) = self.section.as_mut() {

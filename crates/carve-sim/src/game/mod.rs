@@ -9,7 +9,7 @@ mod play;
 pub use platforms::{MAX_MOVING, brush_travel, linear_travel};
 use platforms::{Motion, Platform};
 mod zones;
-pub use zones::{CourseRules, MAX_ZONES, Zone, ZoneKind, ZoneMeta};
+pub use zones::{CourseRules, MAX_ZONES, StartPolicy, Zone, ZoneKind, ZoneMeta};
 
 use crate::{Bounds, MoveResult, Player, TraceWorld, Vec3};
 use anyhow::Result;
@@ -467,6 +467,7 @@ pub struct MapState {
     block: Option<Block>,
     pub health: f32,
     pub overflows: u32,
+    pub start_land_lock: bool,
 }
 
 impl MapState {
@@ -531,6 +532,7 @@ impl Default for MapState {
             block: None,
             health: 100.,
             overflows: 0,
+            start_land_lock: false,
         }
     }
 }

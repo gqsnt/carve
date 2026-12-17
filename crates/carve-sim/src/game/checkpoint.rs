@@ -16,6 +16,7 @@ const HEALTH: u16 = 256;
 const OVERFLOWS: u16 = 512;
 const SPEED: u16 = 1024;
 const MOVING: u16 = 2048;
+const START_LAND_LOCK: u16 = 4096;
 
 impl MapState {
     /// Empty states cost six bytes. The maximum includes all active slots
@@ -39,6 +40,7 @@ impl MapState {
             (self.block.is_some(), BLOCK),
             (self.health != 100., HEALTH),
             (self.overflows != 0, OVERFLOWS),
+            (self.start_land_lock, START_LAND_LOCK),
             (self.speed_scale != 1. || self.suppressed != 0, SPEED),
         ] {
             if used {
@@ -144,7 +146,10 @@ impl Map {
             ..MapState::default()
         };
         let flags = u16::from_le_bytes(take(r)?);
-        if flags >= 2 * MOVING {
+        state.start_land_lock = flags & START_LAND_LOCK != 0;
+        if flags >= 2 * START_LAND_LOCK
+            || (state.start_land_lock && self.revision == crate::SimRevision::V1)
+        {
             return None;
         }
         if flags == 0 {
@@ -312,6 +317,7 @@ mod tests {
             speed_scale: 0.999999,
             suppressed: crate::buttons::JUMP,
             overflows: 4,
+            start_land_lock: true,
             block: Some(Block {
                 id: 0,
                 since: u32::MAX - 10,
