@@ -62,11 +62,9 @@ impl Canvas<'_> {
             self.shape([x - 4., y - 4., w + 8., h + 8.], 10., 1.5, 0., color);
             self.rect([x + w - 7., y + h - 7., 12., 12.], 3., color);
         }
-        let [w, h] = self.size;
-        let width = (w - 32.).min(506.);
-        let y = (h * 0.46 - 48.).max(96.);
-        let x = (w - width) * 0.5;
-        self.plate([x, y, width, 96.]);
+        let panel = crate::interface::studio::Studio::panel(self.size);
+        let [x, y, width, _] = panel;
+        self.plate(panel);
         self.text(Label, "HUD Studio", x + 19., y + 24., PAPER);
         let placement = ui.mode_hud.layout.all()[s.selected];
         self.right(
@@ -83,11 +81,42 @@ impl Canvas<'_> {
             y + 50.,
             SUB,
         );
+        let m = &ui.mode_hud;
+        for (i, (caption, on)) in [
+            ("1  Sync", m.show_sync),
+            ("2  Jumps", m.show_jumps),
+            ("3  SSJ", m.show_ssj),
+            ("4  Keys", m.show_keypresses),
+            ("5  Weapon", m.show_weapon),
+            ("6  Tint", m.speed_delta_color),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let item = (width - 32.) / 6.;
+            let u = x + 16. + item * i as f32;
+            self.rect(
+                [u, y + 66., item - 5., 25.],
+                5.,
+                if on {
+                    [23, 65, 68, 255]
+                } else {
+                    [30, 39, 52, 255]
+                },
+            );
+            self.center(
+                Small,
+                caption,
+                u + item * 0.5 - 2.5,
+                y + 78.5,
+                if on { MINT } else { SUB },
+            );
+        }
         self.text(
             Small,
-            "Enter   Save          Esc   Cancel          Home   Reset",
+            "Enter   Save          Esc   Cancel          Home   Reset positions",
             x + 19.,
-            y + 75.,
+            y + 110.,
             PAPER,
         );
     }

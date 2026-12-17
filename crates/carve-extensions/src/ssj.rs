@@ -99,9 +99,11 @@ impl Extension for Ssj {
     fn dispatch(&mut self, event: ExtEvent, emit: &mut dyn FnMut(ExtEffect)) {
         use Widget::Ssj;
         match event {
-            ExtEvent::Init { bhop } => {
-                self.enabled = bhop;
-                def(Ssj, bhop, emit);
+            ExtEvent::Init { .. } => {
+                // A server chooses the module. Visibility is a per-mode
+                // client preference. Notices require an explicit command.
+                self.enabled = true;
+                def(Ssj, true, emit);
             }
             ExtEvent::Command(Ssj, arg) => {
                 let n = match arg {

@@ -178,12 +178,12 @@ impl Session {
             if down && self.focused && !e.repeat {
                 match k {
                     F7 | Enter | NumpadEnter => {
-                        let layout = ui.mode_hud.layout;
+                        let prefs = ui.mode_hud;
                         match self.lobby.options.profile.update(|c| {
                             if game.mode() == carve_sim::Mode::Bhop {
-                                c.hud.bhop.layout = layout
+                                c.hud.bhop = prefs
                             } else {
-                                c.hud.surf.layout = layout
+                                c.hud.surf = prefs
                             }
                             Ok(())
                         }) {
@@ -196,7 +196,7 @@ impl Session {
                     }
                     Home => ui.mode_hud.layout = Default::default(),
                     Escape => ui.close_studio(false),
-                    _ => {}
+                    _ => ui.studio_toggle(k),
                 }
             }
             return Intent::None;
@@ -395,14 +395,15 @@ impl Session {
                 {
                     let [w, h] = play.hud.logical;
                     let s = self.display.window.inner_size();
-                    ui.studio.press(
-                        &play.hud.boxes,
-                        ui.mode_hud.layout,
-                        [
-                            p.x as f32 * w / s.width.max(1) as f32,
-                            p.y as f32 * h / s.height.max(1) as f32,
-                        ],
-                    );
+                    let at = [
+                        p.x as f32 * w / s.width.max(1) as f32,
+                        p.y as f32 * h / s.height.max(1) as f32,
+                    ];
+                    if let Some(key) = carve_client::interface::studio::Studio::switch([w, h], at) {
+                        ui.studio_toggle(key);
+                    } else {
+                        ui.studio.press(&play.hud.boxes, ui.mode_hud.layout, at);
+                    }
                 } else {
                     ui.studio.release();
                 }

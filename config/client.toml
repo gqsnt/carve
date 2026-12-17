@@ -58,6 +58,7 @@ show_ssj = false
 show_strafetrainer = true
 show_keypresses = false
 speed_delta_color = true
+show_weapon = true
 scale = 1.0
 
 [hud.bhop]
@@ -67,6 +68,7 @@ show_ssj = true
 show_strafetrainer = true
 show_keypresses = false
 speed_delta_color = true
+show_weapon = true
 scale = 1.0
 
 [mouse]

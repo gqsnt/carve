@@ -229,6 +229,7 @@ impl Server {
         let mut hud = r.readout();
         hud.watching = Some(carve_sim::game::Watching {
             world: true,
+            weapon: r.player.equipment.active,
             eye: (r.player.eye_height * 64.).round().clamp(64., 8192.) as u16,
             speed: (r.player.speed() * 100.).round() as u32,
             buttons: r.player.old_buttons & carve_sim::buttons::ALL,

@@ -211,6 +211,7 @@ pub(super) struct Timer {
     pub main: Attempt,
     pub stage: u16,
     pub stages: u16,
+    pub checkpoints: u16,
     pub comparison: Option<carve_sim::game::Comparison>,
     section: Option<Box<Attempt>>,
 }
@@ -720,6 +721,7 @@ impl Timer {
             section: None,
             stage: 1,
             stages: 1,
+            checkpoints: 0,
             comparison: None,
         }
     }
@@ -745,6 +747,11 @@ impl Timer {
         // Bound each buffer by the course, not 512 entries per runner on a
         // linear map with no checkpoints. Reset clears without shrinking.
         ensure!(course.gates.len() <= MAX_ZONES, "too many gates");
+        self.checkpoints = if course.stages == 0 {
+            course.gates.len() as u16
+        } else {
+            0
+        };
         self.main.splits.reserve_exact(course.gates.len());
         if course.stages > 0 && stage == 0 {
             let section = self.section.get_or_insert_with(|| {

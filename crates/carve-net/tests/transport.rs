@@ -1125,6 +1125,7 @@ fn third_widget_is_independent_of_audio_for_spectator_and_runner() -> Result<()>
             v.focus = Some(SessionId(123));
             v.hud.watching = Some(Watching {
                 world: true,
+                weapon: carve_sim::Weapon::Glock,
                 eye: 4096,
                 speed: 6688,
                 buttons: buttons::JUMP,

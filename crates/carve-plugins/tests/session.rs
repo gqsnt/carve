@@ -1910,3 +1910,39 @@ fn command_equipped_shot_breaks_glass_and_replays_the_applied_run() -> Result<()
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+fn linear_progress_counts_alternate_volumes_once_and_compares_previous_splits() -> Result<()> {
+    use ZoneKind::*;
+    let m = map()?;
+    let mut db = Sqlite::memory()?;
+    let id = db.map("surf_test", 42)?;
+    db.replace_zones(
+        id,
+        &[
+            zone(0, Start, 0, 0.),
+            zone(0, Checkpoint, 1, 140.),
+            Zone {
+                branch: 1,
+                ..zone(0, Checkpoint, 1, 140.)
+            },
+            zone(0, Checkpoint, 2, 300.),
+            zone(0, Finish, 0, 550.),
+        ],
+    )?;
+    let mut h = Host::new(&m, Physics::SURF, Box::new(db), "surf_test", 42, 0)?;
+    let mut r = h.join(&m, "Nova", false)?;
+    assert_eq!((r.readout().checkpoint, r.readout().checkpoints), (0, 2));
+    step(&mut h, &m, &mut r, 175)?;
+    assert_eq!(r.phase(), Phase::Finished);
+    assert_eq!(r.readout().checkpoint, 2);
+    h.command(&m, &mut r, "!r")?;
+    assert_eq!(r.readout().checkpoint, 0);
+    step(&mut h, &m, &mut r, 75)?;
+    let row = r.readout();
+    assert_eq!((row.checkpoint, row.checkpoints), (1, 2));
+    let split = row.comparison.context("no split")?;
+    assert_eq!(split.personal.context("PB")?.millis, 0);
+    assert_eq!(split.world.context("WR")?.millis, 0);
+    Ok(())
+}

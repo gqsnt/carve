@@ -209,7 +209,9 @@ mod tests {
             (Panel::Chat, Mode::Surf, Features::ALL, "!wrs", "!wrs"),
             (Panel::Chat, Mode::Surf, Features::ALL, "/wrb", "/wrb"),
             (Panel::Chat, Mode::Bhop, Features::ALL, "!wrs", "!wrs"),
-            (Panel::Chat, Mode::Surf, Features::ALL, "!ss", "!ss"),
+            (Panel::Chat, Mode::Surf, Features::NONE, "!ss", "!ss"),
+            (Panel::Chat, Mode::Surf, Features::ALL, "!ss", "!ssj"),
+            (Panel::Chat, Mode::Bhop, Features::NONE, "!ss", "!ss"),
             (Panel::Chat, Mode::Bhop, Features::ALL, "!ss", "!ssj"),
             (
                 Panel::Console,

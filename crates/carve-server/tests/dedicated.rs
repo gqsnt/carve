@@ -886,6 +886,7 @@ fn two_spectators_one_target_packet_and_no_slot_alias() -> Result<()> {
     assert!(d.server.command(1, "!spec 0").is_err());
     let watch = Text::from(&format!("!spec {id}")).unwrap();
     d.server.command(0, "!strafetrainer on")?;
+    d.server.command(0, "!scout")?;
     for i in 0..96 {
         let prev_srv = d.traffic().received;
         target.step(
@@ -922,6 +923,7 @@ fn two_spectators_one_target_packet_and_no_slot_alias() -> Result<()> {
                 let v = w.view();
                 assert_eq!(v.focus, Some(id));
                 let info = v.hud.watching.context("lost focus")?;
+                assert_eq!(info.weapon, carve_sim::Weapon::Scout);
                 assert_eq!(info.buttons, buttons::JUMP | buttons::RIGHT);
                 assert_eq!(v.widgets, target.view().widgets);
                 assert_eq!(v.hud.split_ns, target.view().hud.split_ns);

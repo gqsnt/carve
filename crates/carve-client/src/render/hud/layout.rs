@@ -37,6 +37,7 @@ mod chat;
 mod group;
 mod scrub;
 mod studio;
+mod telemetry;
 pub use scrub::Scrub;
 
 pub fn plugin_item([w, h]: [f32; 2], [x, y]: [f32; 2]) -> Option<u8> {
@@ -85,9 +86,7 @@ impl Canvas<'_> {
             g.physics.rate.label()
         };
         let descriptor = if s.single_stage {
-            label!("STAGE {} OF {}   /   {}", s.stage, s.stages, style(g))
-        } else if s.stages > 1 {
-            label!("{}   /   S{} OF {}", course, s.stage.max(1), s.stages)
+            label!("REPEAT   /   {}", style(g))
         } else {
             label!("{}   /   {}", course, style(g))
         };
@@ -153,18 +152,40 @@ impl Canvas<'_> {
         }
         let time = label!("{}", DurationText(s.elapsed_ns));
         let mid = self.size[0] * 0.5;
-        let w = (self.width(Time, &time) + self.width(Small, phase) + 72.).round();
+        let progress = if s.stages > 1 {
+            label!("STAGE  {}/{}", s.stage.max(1), s.stages)
+        } else if s.checkpoints != 0 {
+            label!("CP  {}/{}", s.checkpoint, s.checkpoints)
+        } else {
+            label!("")
+        };
+        let badge = if progress.is_empty() {
+            0.
+        } else {
+            self.width(Small, &progress) + 36.
+        };
+        let w = (self.width(Time, &time) + self.width(Small, phase) + 72. + badge).round();
         let x = mid - w * 0.5;
         self.plate([x, 22., w, 50.]);
         self.rect([x + 17., 43.5, 7., 7.], 4., color);
         self.text(Small, phase, x + 31., 47., color);
         self.rect([x + self.width(Small, phase) + 44., 36., 1., 22.], 0., LINE);
-        self.right(Time, &time, x + w - 16., 47., PAPER);
+        self.right(Time, &time, x + w - 16. - badge, 47., PAPER);
+        if badge > 0. {
+            let at = x + w - badge - 4.;
+            self.rect([at, 34., badge - 8., 26.], 6., [24, 65, 68, 255]);
+            self.center(Small, &progress, at + (badge - 8.) * 0.5, 47., MINT);
+        }
         if let Some(c) = s.comparison
-            && !ui.split_time.is_zero()
             && self.size[1] >= 425.
         {
-            self.comparison(c, s.split_ns, ui.mode_hud.speed_delta_color);
+            if !ui.split_time.is_zero() {
+                self.comparison(c, s.split_ns, ui.mode_hud.speed_delta_color);
+            } else if g.mode() == carve_sim::Mode::Surf
+                && (s.phase == Phase::Running || s.watching.is_some())
+            {
+                self.split_strip(c);
+            }
         }
     }
 
@@ -178,7 +199,7 @@ impl Canvas<'_> {
         let x = self.size[0] * 0.5;
         let y = if finish { 22. } else { 81. };
         let header = if finish { 50. } else { 39. };
-        let rows = [("PR", c.personal), ("WR", c.world)];
+        let rows = [("WR", c.world), ("PB", c.personal)];
         let n = rows.iter().filter(|(_, r)| r.is_some()).count();
         let h = if n == 0 {
             header
@@ -254,12 +275,18 @@ impl Canvas<'_> {
         });
         let keys_width = if prefs.show_keypresses { 128. } else { 0. };
         let stats = g.view.playback.is_some() || prefs.show_sync || prefs.show_jumps;
-        let cell = ((self.size[0] - 44. - keys_width)
-            / (1 + usize::from(stats) + active.clone().count()) as f32)
-            .min(146.);
-        let width = keys_width + cell * (1 + usize::from(stats) + active.clone().count()) as f32;
+        let cells = (1 + usize::from(stats) + active.clone().count()) as f32;
+        let space = self.size[0] - 44. - keys_width;
+        let extra =
+            if active.clone().any(|d| d.slot == HudSlot::SSJ) && space >= cells * 128. + 152. {
+                152.
+            } else {
+                0.
+            };
+        let cell = ((space - extra) / cells).min(146.);
+        let width = keys_width + cell * cells + extra;
         let x = (self.size[0] - width) * 0.5;
-        let y = self.size[1] - 65.;
+        let y = self.movement_y(g);
         self.plate([x, y - 38., width, 76.]);
         if prefs.show_keypresses {
             let current = s.watching.map_or_else(
@@ -328,7 +355,7 @@ impl Canvas<'_> {
             &value,
             cx,
             y - 8.,
-            PAPER,
+            telemetry::speed_color(ui.speed_tint()),
         );
         self.center(Small, "UNITS / S", cx, y + 20., MINT);
 
@@ -359,9 +386,16 @@ impl Canvas<'_> {
                 );
             }
             if prefs.show_jumps {
+                // The timer counts only the last takeoff before an attempt.
+                // During warmup show the active chain, keeping timed run
+                // statistics untouched once the player leaves the start.
+                let chain = g.view.widgets.get(HudSlot::SSJ)[0];
+                let warmup =
+                    matches!(s.phase, Phase::Ready | Phase::Idle | Phase::Practice) && chain > 0;
+                let jumps = if warmup { chain as u32 } else { s.jumps };
                 metric(
-                    "JUMPS",
-                    &label!("{}", s.jumps),
+                    if warmup { "CHAIN" } else { "JUMPS" },
+                    &label!("{jumps}"),
                     if prefs.show_sync { 13. } else { 0. },
                 );
             }
@@ -370,6 +404,11 @@ impl Canvas<'_> {
             cx += cell;
             self.rect([cx - cell * 0.5, y - 23., 1., 46.], 0., LINE);
             let [n, b, c] = g.view.widgets.get(d.slot);
+            if d.slot == HudSlot::SSJ && extra > 0. {
+                self.jump_row(g, cx - cell * 0.5, y, cell + extra);
+                cx += extra;
+                continue;
+            }
             let title = if d.slot == HudSlot::SSJ && n > 0 {
                 label!("{}   #{n}", d.caption)
             } else {
@@ -546,9 +585,14 @@ impl Canvas<'_> {
             [126, 255, 190, 255],
         );
     }
-    fn message(&mut self, ui: &Interface) {
+    fn message(&mut self, ui: &Interface, game: &Game) {
         let [w, h] = self.size;
-        let limit = (w * 0.5 - 72.).min(624.);
+        let margin = if game.mode() == carve_sim::Mode::Surf {
+            165.
+        } else {
+            124.
+        };
+        let limit = (w * 0.5 - margin).clamp(124., 624.);
         let mut bottom = h - 122.;
         let top = if !ui.split_time.is_zero() && h >= 425. {
             191.
@@ -711,6 +755,7 @@ impl Canvas<'_> {
             }
             self.group(ui, boxes, 1, |c| c.clock(g, ui));
             self.group(ui, boxes, 2, |c| c.movement(g, keys, ui));
+            self.group(ui, boxes, 4, |c| c.weapon(g, ui));
             if ui.debug && w >= 940. {
                 self.performance(g, ui);
             }
@@ -724,7 +769,7 @@ impl Canvas<'_> {
                             if ui.studio.active {
                                 c.chat_panel(ui);
                             } else {
-                                c.message(ui)
+                                c.message(ui, g)
                             }
                         });
                     }

@@ -56,6 +56,7 @@ pub struct ModeHud {
     pub show_ssj: bool,
     pub show_strafetrainer: bool,
     pub speed_delta_color: bool,
+    pub show_weapon: bool,
     pub scale: f32,
 }
 impl Default for ModeHud {
@@ -68,6 +69,7 @@ impl Default for ModeHud {
             show_ssj: false,
             show_strafetrainer: true,
             speed_delta_color: true,
+            show_weapon: true,
             scale: 1.,
         }
     }
@@ -588,6 +590,7 @@ mod tests {
         let a = prefs.hud.mode(Mode::Surf);
         let b = prefs.hud.mode(Mode::Bhop);
         assert!(b.show_jumps && b.show_ssj && b.show_sync && b.show_keypresses);
+        assert!(a.show_weapon && b.show_weapon);
         assert!(!a.show_jumps && !a.show_sync && !a.show_ssj && !a.show_keypresses);
         assert_eq!(a.scale, 1.25);
         assert_eq!(b.scale, 1.);
@@ -613,6 +616,7 @@ mod tests {
             d.audio.wind = 21;
             d.audio.peers = 22;
             d.hud.surf.speed_delta_color = false;
+            d.hud.bhop.show_weapon = false;
             Ok(())
         })?;
         let copy = Profile::load(Some(file), true)?;

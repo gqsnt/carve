@@ -102,6 +102,7 @@ pub struct ReplayTimeline {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Watching {
     pub world: bool,
+    pub weapon: crate::Weapon,
     pub speed: u32,
     pub buttons: u32,
     /// Recorded first-person eye offset, in 64ths of a unit. Legacy
@@ -115,6 +116,10 @@ pub struct Readout {
     pub track: u16,
     pub stage: u16,
     pub stages: u16,
+    /// Number of completed intermediate gates on a linear course, independent
+    /// of the mapper's IDs, branch count and remote overlay subscription.
+    pub checkpoint: u16,
+    pub checkpoints: u16,
     pub single_stage: bool,
     pub elapsed_ns: u64,
     pub split_ns: u64,

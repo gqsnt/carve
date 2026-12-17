@@ -54,7 +54,7 @@ impl Runtime {
         // An off widget has no resident extension. A later command
         // instantiates just its handler, without waking any other widget.
         match event {
-            ExtEvent::Init { bhop: true } | ExtEvent::Command(Widget::Ssj, _) => {
+            ExtEvent::Init { .. } | ExtEvent::Command(Widget::Ssj, _) => {
                 dispatch(self.ssj.get_or_insert_default());
                 if self.defs.0[Widget::Ssj as usize].is_none() {
                     self.ssj = None;
@@ -74,7 +74,6 @@ impl Runtime {
                     dispatch(ext);
                 }
             }
-            _ => {}
         }
         note
     }
@@ -100,13 +99,15 @@ impl Runner {
 }
 
 pub(super) struct Presentation {
+    mode: Mode,
     ssj: bool,
     trainer: bool,
 }
 impl Presentation {
     pub fn new(mode: Mode, f: Features) -> Self {
         Self {
-            ssj: mode == Mode::Bhop && f.ssj,
+            mode,
+            ssj: f.ssj,
             trainer: f.strafetrainer,
         }
     }
@@ -122,7 +123,9 @@ impl Plugin for Presentation {
     }
     fn on_join(&mut self, _: &mut Services<'_>, r: &mut Runner) {
         if self.ssj {
-            r.present(ExtEvent::Init { bhop: true });
+            r.present(ExtEvent::Init {
+                bhop: self.mode == Mode::Bhop,
+            });
         }
     }
     fn on_command(&mut self, _: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {

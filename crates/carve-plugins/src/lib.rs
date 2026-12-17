@@ -475,7 +475,8 @@ impl Runner {
             .watching
             .and_then(|slot| self.ghosts.get(slot)?.as_ref());
         let t = &self.timer;
-        let progress = bot.and_then(GhostBot::progress);
+        let completed = bot.map(GhostBot::progress);
+        let progress = completed.and_then(|rows| rows.last());
         let (selection, saved) = self.practice.counts();
         Readout {
             phase: t.main.phase,
@@ -485,6 +486,10 @@ impl Runner {
             }),
             single_stage: self.board.stage > 0,
             stages: t.stages,
+            checkpoints: t.checkpoints,
+            checkpoint: completed
+                .map_or(t.main.splits.len(), |rows| rows.len())
+                .min(usize::from(t.checkpoints)) as u16,
             elapsed_ns: bot.map_or(t.main.elapsed, GhostBot::elapsed),
             split_ns: progress
                 .map(|p| &p.1)
@@ -503,6 +508,7 @@ impl Runner {
                 .or(t.comparison),
             watching: bot.map(|b| carve_sim::game::Watching {
                 world: b.world,
+                weapon: carve_sim::Weapon::Empty,
                 eye: b.replay.eye(),
                 speed: b.speed,
                 buttons: b.pose.buttons,
@@ -1003,12 +1009,11 @@ impl Host {
             let mode = match services.setup().mode {
                 Mode::Surf if f.zones => "!s !wrs !wrb",
                 Mode::Surf if f.practice => "!s",
-                Mode::Surf => "",
-                Mode::Bhop if f.ssj => "!ssj",
-                Mode::Bhop => "",
+                Mode::Surf | Mode::Bhop => "",
             };
             runner.notice(format_args!(
-                "!r !m !b !bonuses !style {mode} !maps !mapinfo !hide{}{}{}{}",
+                "!r !m !b !bonuses !style {mode}{} !maps !mapinfo !hide{}{}{}{}",
+                if f.ssj { " !ssj" } else { "" },
                 if f.zones {
                     " !wr !pr !top !rank !mapsleft !zone"
                 } else {

@@ -3,6 +3,7 @@ use crate::codec::{self, Buffer, Reader};
 use carve_sim::game::{Comparison, Delta, Gate, Map, MapState, Phase, Readout, Watching};
 
 const HISTORY: usize = 64;
+const HUD_WORDS: usize = 23;
 const KEY_INTERVAL: u32 = 32;
 const MAX_STATE: usize = 4096;
 const PART: usize = codec::PAYLOAD - 11;
@@ -42,7 +43,7 @@ fn unplayer(s: [u32; 25]) -> Option<Player> {
     Player::from_words(s)
 }
 
-fn hud(r: Readout) -> [u32; 22] {
+fn hud(r: Readout) -> [u32; HUD_WORDS] {
     let pair = |a: u16, b: u16| u32::from(a) | (u32::from(b) << 16);
     let pr = r.pr_ns.unwrap_or(0);
     let wr = r.wr_ns.unwrap_or(0);
@@ -62,7 +63,8 @@ fn hud(r: Readout) -> [u32; 22] {
         | u16::from(r.single_stage) << 9
         | u16::from(r.hidden) << 6
         | u16::from(r.watching.is_some()) << 7
-        | u16::from(r.watching.is_some_and(|v| v.world)) << 8;
+        | u16::from(r.watching.is_some_and(|v| v.world)) << 8
+        | r.watching.map_or(0, |w| w.weapon as u16) << 10;
     [
         pair(r.phase as u16, r.track),
         pair(r.stage, r.stages),
@@ -86,10 +88,11 @@ fn hud(r: Readout) -> [u32; 22] {
         w.and_then(|d| d.speed).unwrap_or(0) as u32,
         r.watching.map_or(0, |v| v.speed),
         r.watching.map_or(0, |v| v.buttons),
+        pair(r.checkpoint, r.checkpoints),
     ]
 }
 
-fn unhud(s: [u32; 22]) -> Option<Readout> {
+fn unhud(s: [u32; HUD_WORDS]) -> Option<Readout> {
     let low = |i: usize| s[i] as u16;
     let high = |i: usize| (s[i] >> 16) as u16;
     let long = |i: usize| u64::from(s[i]) | (u64::from(s[i + 1]) << 32);
@@ -103,7 +106,8 @@ fn unhud(s: [u32; 22]) -> Option<Readout> {
     }
     let flags = low(14);
     let number = high(14);
-    if flags & !0x3ff != 0
+    if low(22) > high(22)
+        || (flags & 128 == 0 && flags >> 10 != 0)
         || (high(9) != 0 && (flags & 128 == 0 || !(64..=8192).contains(&high(9))))
         || flags & 12 == 8
         || flags & 48 == 32
@@ -133,6 +137,7 @@ fn unhud(s: [u32; 22]) -> Option<Readout> {
     });
     let watching = (flags & 128 != 0).then_some(Watching {
         world: flags & 256 != 0,
+        weapon: *carve_sim::Weapon::ALL.get(usize::from(flags >> 10))?,
         eye: high(9),
         speed: s[20],
         buttons: s[21],
@@ -142,6 +147,8 @@ fn unhud(s: [u32; 22]) -> Option<Readout> {
         track: high(0),
         stage: low(1),
         stages: high(1),
+        checkpoint: low(22),
+        checkpoints: high(22),
         elapsed_ns: long(2),
         split_ns: long(4),
         jumps: s[6],
@@ -164,7 +171,7 @@ fn unhud(s: [u32; 22]) -> Option<Readout> {
 struct Base {
     tick: u32,
     player: [u32; 25],
-    hud: [u32; 22],
+    hud: [u32; HUD_WORDS],
     widgets: [u32; hud::WORDS],
     timer: [u32; 2],
     notice_id: Option<u32>,
@@ -217,7 +224,7 @@ impl LiveFeed {
         let mut b = Buffer::default();
         b.u32(session.0)?;
         b.avatar(v.ghosts[0]?)?;
-        b.lanes(hud(v.hud), [0; 22])?;
+        b.lanes(hud(v.hud), [0; HUD_WORDS])?;
         b.lanes(v.widgets.lanes(), [0; hud::WORDS])?;
         Some(Self {
             session,
@@ -351,7 +358,7 @@ fn read_state(
         }
         focus = Some(SessionId(id));
         ghosts[0] = Some(r.avatar()?);
-        let hud = unhud(r.lanes([0; 22])?)?;
+        let hud = unhud(r.lanes([0; HUD_WORDS])?)?;
         if !hud.watching?.world {
             return None;
         }
@@ -625,6 +632,8 @@ mod tests {
                 let readout = Readout {
                     hidden: true,
                     single_stage: true,
+                    checkpoint: 2,
+                    checkpoints: 5,
                     comparison: Some(Comparison {
                         gate,
                         speed: 32500,
@@ -636,6 +645,7 @@ mod tests {
                     }),
                     watching: Some(Watching {
                         world: false,
+                        weapon: carve_sim::Weapon::Scout,
                         eye: 3031,
                         speed: 124812,
                         buttons: 2,
@@ -644,6 +654,9 @@ mod tests {
                 };
                 assert_eq!(unhud(hud(readout)), Some(readout));
                 let mut malformed = hud(readout);
+                malformed[22] = 3 | (2 << 16);
+                assert_eq!(unhud(malformed), None);
+                malformed = hud(readout);
                 malformed[14] |= 0x8000;
                 assert_eq!(unhud(malformed), None);
             }

@@ -172,3 +172,133 @@ fn four_hud_frames() -> Result<()> {
     }
     Ok(())
 }
+
+/// Real view, controls and shader. Split references and stage progress are
+/// fixed display inputs, never measured times or leaderboard submissions.
+#[test]
+#[ignore = "read-only maps and headless GPU"]
+fn movement_hud_views() -> Result<()> {
+    use carve_sim::{
+        Equip, Weapon,
+        game::{Comparison, Delta, Gate, Phase},
+    };
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/wave1_6/hud");
+    let gpu = Gpu::new(&Instance::default(), None, true)?;
+    let adapter = gpu.adapter.get_info();
+    println!(
+        "{} {:?} {}",
+        adapter.name, adapter.backend, adapter.driver_info
+    );
+    for (name, stem) in [("surf", "surf_me"), ("ssj", "bhop_lego2")] {
+        let map = PathBuf::from(
+            std::env::var_os("CARVE_DIAGNOSTIC_MAPS").context("CARVE_DIAGNOSTIC_MAPS")?,
+        )
+        .join(format!("{stem}.bsp"));
+        let mut o = Options::parse(vec![
+            "--no-config".into(),
+            "--no-cfg".into(),
+            "--game".into(),
+            std::env::var_os("CARVE_GAME").context("CARVE_GAME")?,
+            map.into(),
+            "--no-cache".into(),
+            "--size".into(),
+            "1920x1080".into(),
+            "--render".into(),
+            dir.join("preview.png").into(),
+        ])?
+        .context("no options")?;
+        assert!(o.offscreen() && o.db.is_none());
+        let mut play = settle(o.clone(), &gpu, &mut None, Instant::now(), None)?;
+        let game = &mut play.game;
+        if name == "ssj" {
+            let local = game.fixture_local()?;
+            local.server.command(local.id(), "!ssj all")?;
+            let mut cmd = game.view.player.look();
+            cmd.buttons = Equip::Glock.bits() | FORWARD;
+            cmd.forward = 400.;
+            for _ in 0..18 {
+                game.step(cmd)?;
+                cmd.buttons = FORWARD;
+            }
+            cmd.buttons = JUMP | RIGHT;
+            cmd.forward = 0.;
+            cmd.side = 400.;
+            for _ in 0..94 {
+                cmd.yaw -= 4.5;
+                game.step(cmd)?;
+                play.ui.update(game, Duration::from_millis(10));
+            }
+            let ssj = game.view.widgets.get(carve_net::HudSlot::SSJ);
+            println!("live SSJ values {ssj:?} {:?}", game.view.widgets.1);
+            assert!(ssj[0] >= 2 && game.view.widgets.1.sync > 0);
+            assert_eq!(game.view.player.equipment.active, Weapon::Glock);
+        } else {
+            let mut cmd = game.view.player.look();
+            cmd.buttons = Equip::Scout.bits();
+            game.step(cmd)?;
+            assert_eq!(game.view.player.equipment.active, Weapon::Scout);
+            let h = &mut game.view.hud;
+            h.phase = Phase::Running;
+            h.elapsed_ns = 52_712_330_000;
+            h.stage = 3;
+            h.stages = 8;
+            h.split_ns = 44_619_012_000;
+            h.comparison = Some(Comparison {
+                gate: Gate::Stage(3),
+                speed: 174529,
+                world: Some(Delta {
+                    millis: 146,
+                    speed: Some(-1063),
+                }),
+                personal: Some(Delta {
+                    millis: -374,
+                    speed: Some(1784),
+                }),
+            });
+            for i in 0..90 {
+                game.view.player.velocity.x = 1437. + 2. * i as f32;
+                play.ui.update(game, Duration::from_millis(10));
+            }
+        }
+        for height in [1080, 1440] {
+            let width = height * 16 / 9;
+            play.resize(&gpu, [width, height])?;
+            let target = Target::new(&gpu, width, height)?;
+            if name == "surf" && height == 1440 {
+                let h = &mut play.game.view.hud;
+                h.stage = 1;
+                h.stages = 1;
+                h.checkpoints = 5;
+                h.checkpoint = 2;
+                h.comparison.as_mut().unwrap().gate = Gate::Checkpoint(2);
+                play.ui.split_time = Duration::from_secs(2);
+            }
+            for studio in [false, true] {
+                if studio && (name != "surf" || height != 1080) {
+                    continue;
+                }
+                let tag = if studio { "studio" } else { name };
+                if studio {
+                    play.ui.edit_hud();
+                }
+                o.render = Some(dir.join(format!("{tag}-{height}.png")));
+                play.draw(&gpu, &target.color, &target.depth, None)?;
+                gpu.drain()?;
+                gpu.check()?;
+                assert!(play.hud.visible());
+                if studio {
+                    assert!(play.hud.boxes[4][2] > 0.);
+                    play.ui.close_studio(false);
+                }
+                save(&o, &target, &gpu)?;
+                println!(
+                    "{tag} {width}x{height} {stem} {}t {} draws including one HUD, all opaque, {} validation errors",
+                    play.game.physics.rate.label(),
+                    play.ui.draws,
+                    gpu.errors()
+                );
+            }
+        }
+    }
+    Ok(())
+}

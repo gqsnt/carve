@@ -327,11 +327,11 @@ impl GhostBot {
         Ok(())
     }
 
-    pub(super) fn progress(&self) -> Option<&(u16, Split)> {
+    pub(super) fn progress(&self) -> &[(u16, Split)] {
         let n = self
             .timeline
             .partition_point(|(_, s)| s.tick <= self.cursor);
-        self.timeline[..n].last()
+        &self.timeline[..n]
     }
 
     pub(super) fn elapsed(&self) -> u64 {

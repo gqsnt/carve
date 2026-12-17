@@ -41,6 +41,7 @@ fn index(c: char) -> usize {
         '↓' => 5,
         '→' => 6,
         '←' => 7,
+        'Δ' => 8,
         ' '..='~' | '\u{a0}'..='\u{17f}' => c as usize,
         '\u{400}'..='\u{4ff}' => 384 + c as usize - 0x400,
         _ => b'?' as usize,
@@ -92,7 +93,7 @@ impl Atlas {
             for c in (' '..='~')
                 .chain('\u{a0}'..='\u{17f}')
                 .chain('\u{400}'..='\u{4ff}')
-                .chain("…›•—↑↓→←".chars())
+                .chain("…›•—↑↓→←Δ".chars())
             {
                 if matches!(f, Face::Time | Face::Speed) && !"0123456789:.+-".contains(c) {
                     continue;
