@@ -5,7 +5,9 @@ use carve_sim::Mode;
 
 pub(crate) fn verify(source: &Path, opt: &Options) -> Result<()> {
     let d = Demo::open(source)?;
-    let cfg = settings(&d)?;
+    let jumps = opt.jumps.unwrap_or_default();
+    let cfg = settings(&d, jumps)?;
+    println!("movement {cfg:?} jump_policy={jumps:?}");
     let mode = Mode::for_map(&d.map);
     let path = opt
         .maps
@@ -347,7 +349,7 @@ fn fixture(middle: f32) -> Result<Report> {
     };
     d.packets = vec![packet(1, 0.), packet(20, middle), packet(40, 78.)];
     d.interval = 0.01;
-    let cfg = settings(&d)?;
+    let cfg = settings(&d, JumpAlign::Auto)?;
     let mut b = CollisionBuilder::default();
     b.cuboid(
         Bounds::new(Vec3::splat(-1000.), Vec3::new(1000., 1000., 0.)),

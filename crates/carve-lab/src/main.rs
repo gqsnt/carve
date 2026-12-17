@@ -235,11 +235,24 @@ fn main() -> Result<()> {
         return csv(Path::new(&args.next().context("missing path")?));
     }
     if command == "demo-verify" {
-        let dir = args.next().context("demo-verify <maps> <demo>...")?;
+        let usage = "demo-verify [--jump-align auto|on|off] <maps> <demo>...";
+        let mut inputs = Vec::new();
+        let mut jumps = None;
+        while let Some(arg) = args.next() {
+            if arg == "--jump-align" {
+                ensure!(jumps.is_none(), usage);
+                jumps = Some(carve_lab::verify::JumpAlign::parse(
+                    &args.next().context(usage)?,
+                )?);
+            } else {
+                inputs.push(arg);
+            }
+        }
+        let (dir, paths) = inputs.split_first().context(usage)?;
         let mut failures = 0;
         let mut seen = 0;
-        for path in args {
-            let d = Demo::open(&path)?;
+        for path in paths {
+            let d = Demo::open(path)?;
             let mut file = if std::env::var_os("CARVE_TRACE_DEMO").is_some() {
                 let out = Path::new("artifacts/bench");
                 std::fs::create_dir_all(out)?;
@@ -250,7 +263,12 @@ fn main() -> Result<()> {
                 None
             };
             let csv = file.as_mut().map(|w| w as &mut dyn std::io::Write);
-            failures += usize::from(!carve_lab::verify::verify(&d, Path::new(&dir), csv)?);
+            failures += usize::from(!carve_lab::verify::verify(
+                &d,
+                Path::new(dir),
+                jumps.unwrap_or_default(),
+                csv,
+            )?);
             seen += 1;
         }
         ensure!(

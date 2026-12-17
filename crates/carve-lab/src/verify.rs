@@ -279,7 +279,28 @@ impl Playback<'_> {
     }
 }
 
-fn settings(demo: &Demo) -> Result<Physics> {
+/// Takeoff alignment is a server plugin policy independent of autobhop.
+/// Auto uses the selected preset. Do not fit a policy to later observations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JumpAlign {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl JumpAlign {
+    pub fn parse(arg: &std::ffi::OsStr) -> Result<Self> {
+        match arg.to_str() {
+            Some("auto") => Ok(Self::Auto),
+            Some("on") => Ok(Self::On),
+            Some("off") => Ok(Self::Off),
+            _ => anyhow::bail!("--jump-align requires auto, on or off"),
+        }
+    }
+}
+
+fn settings(demo: &Demo, jumps: JumpAlign) -> Result<Physics> {
     let mut cfg = Physics::for_map(&demo.map);
     let local = demo
         .packets
@@ -292,8 +313,11 @@ fn settings(demo: &Demo) -> Result<Physics> {
     {
         cfg.body = carve_sim::Body::Standard;
     }
-    cfg.jump_align = demo.map.starts_with("bhop_");
-    cfg.autobhop = cfg.jump_align;
+    cfg.jump_align = match jumps {
+        JumpAlign::Auto => cfg.jump_align,
+        JumpAlign::On => true,
+        JumpAlign::Off => false,
+    };
     cfg.rate = TickRate::ALL
         .into_iter()
         .find(|r| r.dt() == demo.interval)
@@ -335,8 +359,13 @@ struct Counts {
     no_endpoint: usize,
 }
 
-pub fn verify(d: &Demo, maps: &Path, mut details: Option<&mut dyn Write>) -> Result<bool> {
-    let cfg = settings(d)?;
+pub fn verify(
+    d: &Demo,
+    maps: &Path,
+    jumps: JumpAlign,
+    mut details: Option<&mut dyn Write>,
+) -> Result<bool> {
+    let cfg = settings(d, jumps)?;
     println!("movement {cfg:?}");
     let path = maps.join(format!("{}.bsp", d.map));
     let mut bsp = Bsp::open(&path)?;
@@ -614,6 +643,24 @@ pub fn verify(d: &Demo, maps: &Path, mut details: Option<&mut dyn Write>) -> Res
 mod tests {
     use super::*;
     use carve_sim::UserCmd;
+
+    #[test]
+    fn alignment_is_an_explicit_policy_independent_of_autobhop() -> Result<()> {
+        for (map, bhop) in [("bhop_example", true), ("surf_example", false)] {
+            let d = Demo {
+                map: map.into(),
+                interval: 0.01,
+                ..Demo::default()
+            };
+            for (arg, want) in [("auto", bhop), ("on", true), ("off", false)] {
+                let cfg = settings(&d, JumpAlign::parse(arg.as_ref())?)?;
+                assert_eq!(cfg.jump_align, want);
+                assert_eq!(cfg.autobhop, bhop);
+            }
+        }
+        assert!(JumpAlign::parse("yes".as_ref()).is_err());
+        Ok(())
+    }
 
     #[test]
     fn in_flight_angles_expire_at_the_last_pre_packet_command() {
