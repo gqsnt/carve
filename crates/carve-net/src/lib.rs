@@ -169,6 +169,8 @@ pub struct Avatar {
     pub pitch: f32,
     pub yaw: f32,
     pub ducked: bool,
+    /// Footsteps require support. A horizontal slide alone is insufficient.
+    pub grounded: bool,
     /// Incremented on discontinuities, including slot reuse.
     pub cut: u8,
 }
@@ -180,6 +182,7 @@ impl Avatar {
             pitch: p.pitch,
             yaw: p.yaw,
             ducked: p.ducked,
+            grounded: p.grounded(),
             cut,
         }
     }

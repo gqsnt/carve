@@ -47,6 +47,14 @@ fn render_wav(duplicates: bool) -> Vec<u8> {
         step.movement.jumped = tick == 41;
         step.movement.landed = tick == 81;
         step.movement.ramp_touch = tick == 62;
+        step.movement.attack = match tick {
+            13 => Weapon::Knife,
+            68 => Weapon::Glock,
+            110 => Weapon::Usp,
+            197 => Weapon::Scout,
+            _ => Weapon::Empty,
+        };
+        step.glass_broken = tick == 68;
         step.teleported = tick == 122;
         if tick == 140 {
             step.impulse_gain = 280.;
@@ -82,7 +90,7 @@ fn synthesized_wav_and_rollback_are_sample_exact() -> Result<()> {
     let digest = format!("{:x}", Sha256::digest(&bytes));
     assert_eq!(
         digest,
-        "dbf53cfa68545805f82e7abb231dca4269337a5bb5e925dbd23b392f7658bbf7"
+        "ecbb25ea7ab4c927da529b9c5f62a3cf193ff948cd4ea2f4ca86c0aa776aaee3"
     );
     println!("WAV SHA-256={digest} rollback=sample-exact");
     assert_eq!(bytes.len(), 44 + RATE as usize * 12);
@@ -168,6 +176,7 @@ fn surface_timbres_music_mute_and_spectator_focus() -> Result<()> {
         pitch: 0.,
         yaw: 0.,
         ducked: false,
+        grounded: false,
         cut: 1,
     };
     output.focused(2, pose, 0.);
@@ -366,4 +375,50 @@ fn transfer_silences_queued_old_map_music() -> Result<()> {
     mixer.render(&mut frames);
     assert!(frames.iter().all(|&v| v < 0.));
     Ok(())
+}
+
+#[test]
+fn silent_ramp_on_prediction_focus_and_peer_lanes() {
+    for rate in TickRate::ALL {
+        let levels = Volume {
+            peers: 80,
+            ..Default::default()
+        };
+        assert_eq!(levels.wind, 0);
+        let (mut output, mut mix, _) = Audio::channel(rate, levels, Contacts::default());
+        let mut v = View::default();
+        v.player.velocity.x = 920.;
+        let mut step = Step::default();
+        step.movement.ramp_touch = true;
+        let mut peers = [None; VISIBLE_PEERS];
+        let mut frames = [0.; BLOCK];
+        for tick in 1u32..=240 {
+            let old = v;
+            v.player.position.x += 8.;
+            // Even horizontal travel or a single support probe on a seam
+            // must never turn a surf contact into a walking cadence.
+            v.player.ground = tick.is_multiple_of(output.interval).then_some(0);
+            let pose = Avatar {
+                position: v.player.position + Vec3::Y,
+                ..Default::default()
+            };
+            peers[0] = Some(pose);
+            output.step(tick, old, v, step, Some(peers));
+            output.focused(
+                tick,
+                Avatar {
+                    position: pose.position - Vec3::X,
+                    ..pose
+                },
+                920.,
+            );
+            output.focused(tick, pose, 920.);
+            mix.render(&mut frames);
+            assert_eq!(frames, [0.; BLOCK]);
+        }
+        v.player.ground = Some(0);
+        output.step(300 * output.interval, v, v, Step::default(), None);
+        mix.render(&mut frames);
+        assert!(frames.iter().any(|s| *s != 0.));
+    }
 }

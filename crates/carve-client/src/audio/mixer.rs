@@ -1,5 +1,5 @@
 //! Original CC0 cues. No file I/O, heap traffic or waiting in the mixer.
-use super::{Channel, Semantic, TimerTone, Volume};
+use super::{Channel, Semantic, TimerTone, Volume, Weapon};
 use std::f32::consts::TAU;
 use std::sync::{
     Arc,
@@ -17,7 +17,8 @@ pub(super) enum Sound {
     Step(Semantic),
     Jump,
     Land,
-    Ramp,
+    Fire(Weapon),
+    Glass,
     Teleport,
     Water,
     Boost,
@@ -33,10 +34,13 @@ impl Sound {
     }
     fn length(self) -> u32 {
         let ms = match self {
-            Self::Step(_) => 130,
-            Self::Land => 185,
-            Self::Jump => 135,
-            Self::Ramp => 200,
+            Self::Step(_) => 108,
+            Self::Land => 145,
+            Self::Jump => 93,
+            Self::Fire(Weapon::Knife) => 135,
+            Self::Fire(Weapon::Scout) => 220,
+            Self::Fire(_) => 128,
+            Self::Glass => 335,
             Self::Water => 305,
             Self::Boost => 360,
             Self::Teleport => 320,
@@ -100,6 +104,8 @@ struct Voice {
     gain: [f32; 2],
     noise: u32,
     lp: f32,
+    heel: f32,
+    cloth: f32,
 }
 fn noise(r: &mut u32) -> f32 {
     *r = r.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -122,25 +128,44 @@ impl Voice {
         self.age += 1;
         let n = noise(&mut self.noise);
         self.lp += 0.12 * (n - self.lp);
+        // A soft low band for the sole, a second band for fabric and grit.
+        // No pitched oscillator at takeoff, even on repeated scroll jumps.
+        self.heel += 0.019 * (self.lp - self.heel);
+        self.cloth += 0.32 * (n - self.cloth);
+        let sole = self.heel * 3.2;
+        let scuff = self.cloth - self.lp;
         let y = match self.kind {
             Sound::Step(k) => {
-                let (freq, rasp, ring) = match k {
-                    Semantic::Wood => (173., 0.16, 0.12),
-                    Semantic::Metal => (305., 0.29, 0.39),
-                    Semantic::Glass => (530., 0.2, 0.32),
-                    Semantic::Water => (103., 0.83, 0.03),
-                    _ => (104., 0.36, 0.025),
+                let (weight, grit, ring) = match k {
+                    Semantic::Wood => (1., 0.26, 0.057 * libm::sinf(phase * 182.)),
+                    Semantic::Metal => (0.72, 0.42, 0.065 * libm::sinf(phase * 705.)),
+                    Semantic::Glass => (0.66, 0.29, 0.051 * libm::sinf(phase * 1340.)),
+                    Semantic::Water => (0.48, 0.76, 0.12 * n),
+                    _ => (0.84, 0.36, 0.),
                 };
-                let thud = libm::sinf(phase * freq * (1. - 0.32 * x));
-                (0.32 * thud + rasp * (0.39 * n + 1.62 * self.lp)) * (1. - x)
-                    + ring * libm::sinf(phase * freq * 3.37)
+                weight * sole + (grit * scuff + ring) * (1. - x)
             }
-            Sound::Jump => 0.32 * libm::sinf(phase * (206. + 126. * x)) + 0.38 * self.lp,
-            Sound::Land => 0.57 * libm::sinf(phase * (115. - 38. * x)) + 0.55 * self.lp + 0.12 * n,
+            Sound::Jump => {
+                let lift = (t * 58.).min(1.);
+                0.48 * sole + 0.2 * self.lp + lift * (0.32 * scuff + 0.04 * n)
+            }
+            Sound::Land => 1.15 * sole + (0.28 * self.lp + 0.37 * scuff) * (1. - x),
+            Sound::Fire(Weapon::Knife) => (0.86 * self.lp + 0.31 * scuff) * (t * 38.).min(1.),
+            Sound::Fire(tool) => {
+                let (body, crack) = match tool {
+                    Weapon::Scout => (1.5, 0.88),
+                    Weapon::Usp => (1.16, 0.39),
+                    _ => (1., 0.65),
+                };
+                body * sole + 0.45 * self.lp + crack * n * (1. - t * 38.).max(0.)
+            }
+            Sound::Glass => {
+                let shard = (t * 59.).fract();
+                (0.56 * (n - self.cloth) + 0.11 * libm::sinf(phase * 2992.)) * (1. - shard)
+            }
             Sound::Water => {
                 0.34 * n + 0.78 * self.lp + 0.11 * libm::sinf(phase * (610. + 1800. * x))
             }
-            Sound::Ramp => 0.20 * self.lp + 0.08 * n,
             Sound::Boost => {
                 x.sqrt() * (0.47 * libm::sinf(phase * (168. + 292. * x)) + 0.24 * self.lp)
             }
@@ -210,6 +235,8 @@ impl Mixer {
                 gain: [gain * (1. - c.pan.max(0.)), gain * (1. + c.pan.min(0.))],
                 noise: self.seed,
                 lp: 0.,
+                heel: 0.,
+                cloth: 0.,
             });
         }
     }

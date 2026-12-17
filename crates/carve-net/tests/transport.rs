@@ -205,6 +205,7 @@ fn round_trip_control_inputs_and_peers() -> Result<()> {
             pitch: -10.,
             position: Vec3::splat(i as f32 * 32.),
             ducked: i % 2 == 0,
+            grounded: i % 3 == 0,
         });
     }
     let mut poses = PeerView::default();
@@ -632,6 +633,7 @@ fn roster_packets_match_individual_encoding_for_every_receiver() {
                     pitch: i as f32 - 24.,
                     yaw: i as f32 * 2.8125,
                     ducked: i & 1 == 0,
+                    grounded: i & 2 == 0,
                     cut: i as u8,
                 })
             }),

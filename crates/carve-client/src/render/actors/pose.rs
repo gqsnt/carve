@@ -169,6 +169,7 @@ mod tests {
                 for step in 0..96 {
                     let p = Avatar {
                         ducked,
+                        grounded: false,
                         yaw: step as f32 * 15.,
                         pitch: if step % 2 == 0 { 89. } else { -89. },
                         position: Vec3::new(16000., -15500., 5600.),

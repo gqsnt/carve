@@ -15,7 +15,7 @@ use crate::{
 use carve_assets::Assets;
 use carve_net::{Avatar, VISIBLE_PEERS, View};
 use carve_sim::{
-    TickRate, Vec3,
+    TickRate, Vec3, Weapon,
     game::{Map, Step, TimerTone},
 };
 use mixer::{Control, Cue, Mixer, Sound};
@@ -285,7 +285,12 @@ impl Audio {
             let delta = avatar.position - old.position;
             if delta.z > 1.3 && delta.z < 8. && !self.rising {
                 self.local(tick, 0, Sound::Jump, 0.65);
-            } else if speed > 80. && delta.z.abs() < 0.5 && tick.is_multiple_of(self.interval) {
+            } else if avatar.grounded
+                && old.grounded
+                && speed > 80.
+                && delta.z.abs() < 0.5
+                && tick.is_multiple_of(self.interval)
+            {
                 self.local(
                     tick,
                     2,
@@ -333,7 +338,7 @@ impl Audio {
         if m.jumped {
             self.local(tick, 0, Sound::Jump, 0.9);
         }
-        if m.landed {
+        if m.landed && !m.ramp_touch {
             self.local(
                 tick,
                 1,
@@ -341,7 +346,12 @@ impl Audio {
                 (previous.player.velocity.z.abs() / 510.).clamp(0.35, 1.),
             );
         }
-        if p.grounded() && p.speed() > 70. && !m.landed && tick.is_multiple_of(self.interval) {
+        if p.grounded()
+            && !m.ramp_touch
+            && p.speed() > 70.
+            && !m.landed
+            && tick.is_multiple_of(self.interval)
+        {
             let material = if p.water_level != 0 {
                 Semantic::Water
             } else {
@@ -354,8 +364,11 @@ impl Audio {
                 (p.speed() / 260.).clamp(0.35, 1.),
             );
         }
-        if m.ramp_touch && tick.is_multiple_of(self.interval) {
-            self.local(tick, 9, Sound::Ramp, 0.7);
+        if m.attack != Weapon::Empty {
+            self.local(tick, 9, Sound::Fire(m.attack), 0.72);
+        }
+        if result.glass_broken {
+            self.local(tick, 10, Sound::Glass, 0.65);
         }
         if let Some(poses) = peers
             && self.hear_peers
@@ -369,7 +382,9 @@ impl Audio {
                     let delta = a.position - b.position;
                     let to = a.position - p.position;
                     let gain = (1. - to.length() / 850.).clamp(0., 1.);
-                    if gain > 0.
+                    if a.grounded
+                        && b.grounded
+                        && gain > 0.
                         && delta.length_squared() > 0.05
                         && delta.z.abs() < 0.45
                         && tick.wrapping_add(i as u32).is_multiple_of(self.interval)

@@ -535,6 +535,8 @@ impl MapWorld {
                 pitch: f.pitch,
                 yaw: f.yaw,
                 ducked: f.ducked,
+                // Archived ghosts lack support flags. Never infer steps from z alone.
+                grounded: false,
                 cut: bot.cut,
             })
         });

@@ -158,7 +158,7 @@ impl<const N: usize> Buffer<N> {
         }
         self.u16((p.pitch.clamp(-90., 90.) * 256.).round() as i16 as u16)?;
         self.u16((p.yaw.rem_euclid(360.) * (65536. / 360.)).round() as u32 as u16)?;
-        self.u8(u8::from(p.ducked))?;
+        self.u8(u8::from(p.ducked) | (u8::from(p.grounded) << 1))?;
         self.u8(p.cut)
     }
     pub fn lanes<const K: usize>(&mut self, values: [u32; K], base: [u32; K]) -> Option<()> {
@@ -277,11 +277,16 @@ impl<'a> Reader<'a> {
         if !position.is_finite() || position.abs().max_element() > 1e8 || pitch.abs() > 90. {
             return None;
         }
+        let flags = self.u8()?;
+        if flags > 3 {
+            return None;
+        }
         Some(Avatar {
             position,
             pitch,
             yaw,
-            ducked: self.flag()?,
+            ducked: flags & 1 != 0,
+            grounded: flags & 2 != 0,
             cut: self.u8()?,
         })
     }
