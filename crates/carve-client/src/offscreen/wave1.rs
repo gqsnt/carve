@@ -40,6 +40,7 @@ fn stage(o: Options, gpu: &Gpu, target: &Target) -> Result<Play> {
     }
     Ok(play)
 }
+mod feel;
 #[cfg(feature = "audio")]
 mod qualification;
 
@@ -360,5 +361,6 @@ fn wave1_studio_and_worlds() -> Result<()> {
         HubSummary::decode(&raw).context("summary round trip")?,
     ));
     play.game.controls.scores = true;
+    play.ui.worlds_open = true;
     capture(&o, &mut play, &gpu, &target)
 }

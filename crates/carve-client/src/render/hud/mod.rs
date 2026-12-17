@@ -3,6 +3,9 @@
 mod atlas;
 mod layout;
 mod lobby;
+#[cfg(test)]
+mod qualification;
+mod theme;
 use super::{DEPTH, gpu::*, upload::upload};
 use crate::{game::Game, interface::Interface};
 use anyhow::Result;
@@ -22,8 +25,11 @@ struct Quad {
 }
 
 const LIMIT: usize = 8192;
+const _: () = assert!(size_of::<Quad>() == 52);
 
 pub struct Hud {
+    #[cfg(test)]
+    pub(crate) calls: std::cell::Cell<u64>,
     pipeline: RenderPipeline,
     layout: BindGroupLayout,
     group: BindGroup,
@@ -50,10 +56,10 @@ fn group(
         "Glyphs",
         size,
         1,
-        TextureFormat::R8Unorm,
+        TextureFormat::Rg8Unorm,
         TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
     );
-    upload(gpu, &tex, &a.pixels, size.width, size, 0, 0);
+    upload(gpu, &tex, &a.pixels, size.width * 2, size, 0, 0);
     a.pixels = Vec::new();
     let view = tex.create_view(&Default::default());
     let edge = sampler(&gpu.device, AddressMode::ClampToEdge, 1);
@@ -172,6 +178,8 @@ impl Hud {
         let mut atlas = Atlas::new(scale, menu)?;
         let group = group(gpu, &layout, &resolution, &mut atlas, art.as_ref());
         let mut hud = Self {
+            #[cfg(test)]
+            calls: Default::default(),
             pipeline,
             layout,
             resolution,
@@ -179,7 +187,7 @@ impl Hud {
             atlas,
             group,
             labels,
-            data: Vec::with_capacity(512),
+            data: Vec::with_capacity(LIMIT),
             logical: [0.; 2],
             boxes: Default::default(),
             aspect,
@@ -222,6 +230,8 @@ impl Hud {
             data: &mut self.data,
             a: &self.atlas,
             size: self.logical,
+            halo: true,
+            field: None,
         };
         self.boxes = Default::default();
         canvas.layout(game, ui, &self.labels, &mut self.boxes);
@@ -240,10 +250,15 @@ impl Hud {
         pass.set_bind_group(0, &self.group, &[]);
         pass.set_vertex_buffer(0, self.buffer.slice(..));
         pass.draw(0..6, 0..self.data.len() as u32);
+        #[cfg(test)]
+        self.calls.set(self.calls.get() + 1);
     }
 }
 
 struct Canvas<'a> {
+    halo: bool,
+    /// Optional fixed layout bounds for dynamic numeric content.
+    field: Option<[f32; 4]>,
     a: &'a Atlas,
     data: &'a mut Vec<Quad>,
     size: [f32; 2],
@@ -254,6 +269,24 @@ impl Canvas<'_> {
         if self.data.len() < LIMIT {
             self.data.push(q);
         }
+    }
+    fn opacity(&mut self, start: usize, opacity: f32) {
+        if opacity <= 0. {
+            self.data.truncate(start);
+        } else if opacity < 1. {
+            for q in &mut self.data[start..] {
+                q.color = theme::fade(q.color, opacity);
+            }
+        }
+    }
+    fn scrim(&mut self, [x, y, w, h]: [f32; 4]) {
+        let s = self.a.scale;
+        self.add(Quad {
+            rect: [(x + w * 0.5) * s, (y + h * 0.5) * s, w * s, h * s],
+            uv: [0.; 4],
+            style: [-4., 0., 1., 0.],
+            color: theme::alpha(theme::BACKDROP, 77),
+        });
     }
     fn shape(
         &mut self,
@@ -290,7 +323,7 @@ impl Canvas<'_> {
                 self.add(Quad {
                     rect: [px + w * 0.5, py + h * 0.5, w, h],
                     uv: g.uv,
-                    style: [-1., 0., 1., 0.],
+                    style: [if self.halo { -3. } else { -1. }, 0., 1., 0.],
                     color,
                 });
             }

@@ -27,12 +27,17 @@ pub enum CameraFeed {
 }
 pub struct Game {
     #[cfg(test)]
+    pub(crate) test_card: Option<carve_net::CourseContext>,
+    #[cfg(test)]
+    pub(crate) test_scores: Option<Box<carve_net::Scoreboard>>,
+    #[cfg(test)]
     pub(crate) test_hub: Option<Box<carve_net::world::HubSummary>>,
     link: Link,
     pub arena: Arc<Arena>,
     pub physics: Physics,
     pub controls: Controls,
     pub view: View,
+    pub(crate) motion: crate::interface::telemetry::Motion,
     #[cfg(feature = "audio")]
     pub(crate) sound: Option<Box<crate::audio::Audio>>,
     pub last_input: UserCmd,
@@ -51,6 +56,18 @@ pub struct Game {
     remote_fraction: f32,
 }
 
+fn changed_camera(a: &View, b: &View) -> bool {
+    let source = |v: &View| {
+        v.hud
+            .watching
+            .map(|w| (w.world, v.ghosts[usize::from(!w.world)].map(|g| g.cut)))
+    };
+    a.view_epoch != b.view_epoch
+        || a.world_epoch != b.world_epoch
+        || a.focus != b.focus
+        || source(a) != source(b)
+        || (a.player.mode == MoveMode::Noclip) != (b.player.mode == MoveMode::Noclip)
+}
 impl Game {
     pub fn local(link: Local, binds: Bindings) -> Result<Self> {
         let view = link.view()?;
@@ -72,12 +89,17 @@ impl Game {
     fn new(arena: Arc<Arena>, link: Link, physics: Physics, view: View, binds: Bindings) -> Self {
         Self {
             #[cfg(test)]
+            test_card: None,
+            #[cfg(test)]
+            test_scores: None,
+            #[cfg(test)]
             test_hub: None,
             arena,
             link,
             physics,
             controls: Controls::new(binds, view.player.pitch, view.player.yaw),
             view,
+            motion: crate::interface::telemetry::Motion::new(&view),
             #[cfg(feature = "audio")]
             sound: None,
             last_input: view.player.look(),
@@ -168,23 +190,20 @@ impl Game {
             Link::Remote(r) => r.subscribe(mask),
         }
     }
-    pub fn span(&self, id: u32) -> carve_net::chat::Span {
+    pub fn notice_after(&self, seen: Option<u32>) -> Option<carve_net::ordered::Event> {
         match &self.link {
-            Link::Local(l) => l
-                .server
-                .session(l.id())
-                .map(|s| s.span(id))
-                .unwrap_or_default(),
-            Link::Remote(r) => r
-                .events()
-                .event(id)
-                .map_or_else(Default::default, |e| e.span),
-        }
-    }
-    pub fn notice_after(&self, seen: Option<u32>) -> Option<carve_net::Line> {
-        match &self.link {
-            Link::Local(l) => l.server.session(l.id())?.notice_after(seen),
-            Link::Remote(r) => r.events().after(seen).map(|e| e.line),
+            Link::Local(l) => {
+                let n = l.server.session(l.id())?.runner.notice_after(seen)?;
+                Some(carve_net::ordered::Event {
+                    tone: n.tone,
+                    span: n.span,
+                    line: carve_net::Line {
+                        id: n.serial,
+                        text: n.text,
+                    },
+                })
+            }
+            Link::Remote(r) => r.events().after(seen).copied(),
         }
     }
 
@@ -209,6 +228,10 @@ impl Game {
         }
     }
     pub fn context(&self) -> Option<carve_net::CourseContext> {
+        #[cfg(test)]
+        if let Some(c) = self.test_card {
+            return Some(c);
+        }
         match &self.link {
             Link::Local(l) => Some(
                 l.server
@@ -405,6 +428,10 @@ impl Game {
         }
     }
     pub fn scores(&self) -> Option<&carve_net::Scoreboard> {
+        #[cfg(test)]
+        if let Some(s) = self.test_scores.as_deref() {
+            return Some(s);
+        }
         match &self.link {
             Link::Local(_) => None,
             Link::Remote(r) => r.scores(),
@@ -514,6 +541,7 @@ impl Game {
     }
 
     fn cut(&mut self, aim: bool) {
+        self.motion.cut(&self.view);
         let player = self.view.player;
         self.from_eye = player.eye();
         self.correction = Vec3::ZERO;
@@ -549,7 +577,10 @@ impl Game {
                 self.ghosts = previous.ghosts;
                 self.from_height = previous.hud.watching.map_or(0, |w| w.eye);
             }
-            if adjust.cut || previous.view_epoch != self.view.view_epoch {
+            if previous.hud.phase != self.view.hud.phase {
+                self.motion.snap(&self.view);
+            }
+            if adjust.cut || changed_camera(&previous, &self.view) {
                 self.cut(true);
             } else if !adjust.matched {
                 // Smooth a small rewind only on screen. Both endpoints
@@ -609,13 +640,22 @@ impl Game {
                 output.step(tick, previous, self.view, self.last_step, peers);
             }
         }
-        let reset = previous.view_epoch != self.view.view_epoch || self.last_step.reset_view;
+        let reset = changed_camera(&previous, &self.view) || self.last_step.reset_view;
         if reset
             || self.last_step.teleported
             || self.last_step.died
+            || self.last_step.block_reset
             || self.from_eye.distance_squared(self.view.player.eye()) > 512. * 512.
         {
             self.cut(reset);
+        } else {
+            let limit = if self.view.hud.phase == carve_sim::game::Phase::Ready {
+                self.context().and_then(|c| c.prespeed_limit)
+            } else {
+                None
+            };
+            self.motion
+                .tick(&self.view, &self.last_step, &self.physics, limit);
         }
         self.ticks += 1;
         self.overflows += u64::from(self.last_step.overflow);

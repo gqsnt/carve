@@ -2,8 +2,69 @@
 //! One transform per HUD group keeps lettering proportional when resized.
 use serde::{Deserialize, Serialize};
 
-pub const NAMES: [&str; 5] = ["Map", "Timer", "Movement", "Chat", "Weapon"];
-pub type Regions = [[f32; 4]; NAMES.len()];
+use crate::config::ModeHud;
+
+// One source for stored placement keys, drag order, labels and switches.
+// Keep the original five placement keys readable by existing profiles.
+macro_rules! regions {
+    ($( $name:ident, $caption:literal, $key:ident, $switch:ident; )+) => {
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub(crate) enum Region { $($name,)+ }
+        pub const NAMES: &[&str] = &[$($caption,)+];
+        pub type Regions = [[f32; 4]; NAMES.len()];
+        #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+        #[serde(default, deny_unknown_fields)]
+        pub struct Layout { $(pub $key: Placement,)+ }
+        impl Layout {
+            pub fn all(&self) -> [Placement; NAMES.len()] { [$(self.$key,)+] }
+            fn edit(&mut self, group: usize) -> &mut Placement {
+                [$(&mut self.$key,)+][group]
+            }
+        }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Toggle { $($name,)+ Sync, Efficiency, Tint, Progress }
+        impl Toggle {
+            pub const ALL: &[Self] = &[$(Self::$name,)+ Self::Sync, Self::Efficiency, Self::Tint, Self::Progress];
+            pub(crate) fn label(self) -> &'static str {
+                match self {
+                    $(Self::$name => $caption,)+
+                    Self::Sync => "Sync",
+                    Self::Efficiency => "Efficiency",
+                    Self::Tint => "Speed tint",
+                    Self::Progress => "Progress",
+                }
+            }
+            pub(crate) fn setting(self, m:&mut ModeHud) -> &mut bool {
+                match self {
+                    $(Self::$name => &mut m.$switch,)+
+                    Self::Sync => &mut m.show_sync,
+                    Self::Efficiency => &mut m.show_efficiency,
+                    Self::Tint => &mut m.speed_delta_color,
+                    Self::Progress => &mut m.compact_progress,
+                }
+            }
+        }
+    };
+}
+regions! {
+    Card, "Context", map, show_context;
+    Timer, "Timer", timer, show_timer;
+    Speed, "Speed", movement, show_speed;
+    Chat, "Chat", chat, show_chat;
+    Weapon, "Weapon", weapon, show_weapon;
+    Vertical, "Vertical", vertical, show_vz;
+    Split, "Splits", split, show_split;
+    State, "State", state, show_state;
+    Finish, "Finish", finish, show_finish;
+    Ssj, "SSJ", ssj, show_ssj;
+    Keys, "Keys", keys, show_keypresses;
+    Trainer, "Trainer", trainer, show_strafetrainer;
+    Stats, "Jumps", stats, show_jumps;
+    Standings, "Standings", standings, show_standings;
+    Group, "Group", group, show_group;
+    Saves, "Saves", saves, show_saves;
+    Crosshair, "Crosshair", crosshair, show_crosshair;
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -22,34 +83,13 @@ impl Default for Placement {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
-pub struct Layout {
-    pub map: Placement,
-    pub timer: Placement,
-    pub movement: Placement,
-    pub chat: Placement,
-    pub weapon: Placement,
-}
 impl Layout {
-    pub fn all(&self) -> [Placement; NAMES.len()] {
-        [self.map, self.timer, self.movement, self.chat, self.weapon]
-    }
     pub fn valid(&self) -> bool {
         self.all().iter().all(|p| {
             (-1000..=1000).contains(&p.x)
                 && (-1000..=1000).contains(&p.y)
                 && (60..=200).contains(&p.percent)
         })
-    }
-    fn edit(&mut self, group: usize) -> &mut Placement {
-        match group {
-            0 => &mut self.map,
-            1 => &mut self.timer,
-            2 => &mut self.movement,
-            3 => &mut self.chat,
-            _ => &mut self.weapon,
-        }
     }
 }
 #[derive(Clone, Copy, Debug)]
@@ -69,20 +109,24 @@ pub struct Studio {
 }
 impl Studio {
     pub fn panel([w, h]: [f32; 2]) -> [f32; 4] {
-        let width = (w - 32.).min(568.);
-        [(w - width) * 0.5, (h * 0.46 - 64.).max(94.), width, 130.]
+        let width = (w - 32.).min(488.);
+        [w - width - (w * 0.025).min(55.), h * 0.05, width, 278.]
     }
-    pub fn switch(size: [f32; 2], [x, y]: [f32; 2]) -> Option<winit::keyboard::KeyCode> {
-        use winit::keyboard::KeyCode::*;
-        let [left, top, width, _] = Self::panel(size);
-        let x = x - left - 16.;
-        let item = (width - 32.) / 6.;
-        if x < 0. || x % item >= item - 5. || !(66. ..91.).contains(&(y - top)) {
-            return None;
-        }
-        [Digit1, Digit2, Digit3, Digit4, Digit5, Digit6]
-            .get((x / item) as usize)
-            .copied()
+    pub fn cell(size: [f32; 2], index: usize) -> [f32; 4] {
+        let [x, y, w, _] = Self::panel(size);
+        let width = (w - 32.) / 4.;
+        [
+            x + 18. + width * (index % 4) as f32,
+            y + 64. + 30. * (index / 4) as f32,
+            width - 5.,
+            25.,
+        ]
+    }
+    pub fn switch(size: [f32; 2], [x, y]: [f32; 2]) -> Option<Toggle> {
+        Toggle::ALL.iter().enumerate().find_map(|(i, &t)| {
+            let [u, v, w, h] = Self::cell(size, i);
+            ((u..u + w).contains(&x) && (v..v + h).contains(&y)).then_some(t)
+        })
     }
     pub fn hit(boxes: &Regions, [x, y]: [f32; 2]) -> Option<usize> {
         boxes.iter().rposition(|&[u, v, w, h]| {
@@ -148,22 +192,11 @@ impl super::Interface {
         };
         self.hud = true;
     }
-    pub fn studio_toggle(&mut self, key: winit::keyboard::KeyCode) {
-        use winit::keyboard::KeyCode::*;
-        if !self.studio.active {
-            return;
+    pub fn studio_toggle(&mut self, toggle: Toggle) {
+        if self.studio.active {
+            let option = toggle.setting(&mut self.mode_hud);
+            *option = !*option;
         }
-        let m = &mut self.mode_hud;
-        let option = match key {
-            Digit1 => &mut m.show_sync,
-            Digit2 => &mut m.show_jumps,
-            Digit3 => &mut m.show_ssj,
-            Digit4 => &mut m.show_keypresses,
-            Digit5 => &mut m.show_weapon,
-            Digit6 => &mut m.speed_delta_color,
-            _ => return,
-        };
-        *option = !*option;
     }
     pub fn close_studio(&mut self, save: bool) {
         if self.studio.active {
@@ -213,18 +246,18 @@ mod tests {
         let initial = ui.mode_hud;
         ui.edit_hud();
         let size = [1600., 900.];
-        let [x, y, w, _] = Studio::panel(size);
-        assert_eq!(
-            Studio::switch(size, [x + 16. + (w - 32.) * 0.75, y + 78.]),
-            Some(winit::keyboard::KeyCode::Digit5)
-        );
-        assert_eq!(Studio::switch(size, [x - 3., y + 78.]), None);
+        for (i, &item) in Toggle::ALL.iter().enumerate() {
+            let [x, y, w, h] = Studio::cell(size, i);
+            assert_eq!(Studio::switch(size, [x + w / 2., y + h / 2.]), Some(item));
+            assert_eq!(Studio::switch(size, [x - 3., y + h / 2.]), None);
+            ui.studio_toggle(item);
+            assert_ne!(ui.mode_hud, initial);
+            ui.studio_toggle(item);
+            assert_eq!(ui.mode_hud, initial);
+        }
         ui.mode_hud.layout = layout;
-        for key in [
-            winit::keyboard::KeyCode::Digit3,
-            winit::keyboard::KeyCode::Digit5,
-        ] {
-            ui.studio_toggle(key);
+        for toggle in [Toggle::Ssj, Toggle::Weapon] {
+            ui.studio_toggle(toggle);
         }
         assert!(ui.mode_hud.show_ssj && !ui.mode_hud.show_weapon);
         ui.close_studio(false);

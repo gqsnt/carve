@@ -409,9 +409,7 @@ impl PreparedScene {
         play.hud = self.hud;
         play.actors = self.actors;
         play.size = self.size;
-        play.ui.mode_hud = o.profile.data.hud.mode(play.game.mode());
-        play.ui.show_scores = false;
-        play.ui.split_time = Duration::ZERO;
+        play.ui.configure_hud(&mut play.game, o.profile.data.hud)?;
         play.ui.chat.sync(&mut play.game)?;
         play.presence.update(&play.game, play.address);
         #[cfg(feature = "audio")]
@@ -495,7 +493,7 @@ impl PreparedScene {
         let mut ui = Interface::default();
         ui.chat.cfg = o.profile.data.chat.clone();
         ui.chat.sync(&mut game)?;
-        ui.mode_hud = o.profile.data.hud.mode(game.mode());
+        ui.configure_hud(&mut game, o.profile.data.hud)?;
         ui.hud = o.hud;
         ui.crosshair = o.crosshair;
         ui.debug = o.stats;

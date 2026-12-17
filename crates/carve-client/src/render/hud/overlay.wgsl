@@ -11,6 +11,10 @@ struct Varying {
     @location(3) @interpolate(flat) color:vec4f,
 }
 
+fn linear(c:vec3f)->vec3f {
+    return select(c/12.92,pow((c+0.055)/1.055,vec3f(2.4)),c>vec3f(0.04045));
+}
+
 @vertex
 fn vs(@builtin(vertex_index) vertex:u32,@location(0) rect:vec4f,@location(1) uv:vec4f,
     @location(2) style:vec4f,@location(3) rgba:vec4f)->Varying{
@@ -25,13 +29,34 @@ fn vs(@builtin(vertex_index) vertex:u32,@location(0) rect:vec4f,@location(1) uv:
     o.uv=uv.xy+uv.zw*corner;
     o.local=local;
     o.shape=vec4f(0.5*rect.zw,style.xy);
-    o.color=vec4f(select(rgba.rgb/12.92,pow((rgba.rgb+0.055)/1.055,vec3f(2.4)),rgba.rgb>vec3f(0.04045)),rgba.a);
+    o.color=vec4f(linear(rgba.rgb),rgba.a);
+    // Mode -3 uses the spare slant lane for a small contrast correction.
+    // The 0.94 baked core alone gives coral only 4.28:1 on white.
+    if style.x == -3. {
+        let y=dot(o.color.rgb,vec3f(0.2126,0.7152,0.0722));
+        let y_bg=dot(linear(vec3f(5.,8.,13.)/255.),vec3f(0.2126,0.7152,0.0722));
+        let required=(1.05-(y+0.05)/4.6)/(1.-y_bg);
+        o.shape.w=max(1.,required*(255./240.));
+    }
     return o;
 }
 
 @fragment
 fn fs(i:Varying)->@location(0) vec4f{
-    if i.shape.z< -1.5 {
+    if i.shape.z == -4. {
+        let edge_distance=i.shape.xy-abs(i.local);
+        let fade=smoothstep(0.,min(i.shape.xy.y,32.),min(edge_distance.x,edge_distance.y));
+        return vec4f(i.color.rgb,i.color.a*fade);
+    }
+    if i.shape.z == -3. {
+        let rg=textureSampleLevel(glyphs,edge,i.uv,0.).rg;
+        let under=(1.-rg.r)*min(1.,rg.g*i.shape.w);
+        let alpha=rg.r+under;
+        let rgb=i.color.rgb*rg.r+linear(vec3f(5.,8.,13.)/255.)*under;
+        // Straight-alpha output. Fading the composite once preserves the edge.
+        return vec4f(rgb/max(alpha,0.00001),alpha*i.color.a);
+    }
+    if i.shape.z == -2. {
         let sky=textureSampleLevel(coast,edge,i.uv,0.).rgb;
         return vec4f(mix(sky,i.color.rgb,i.color.a),1.);
     }

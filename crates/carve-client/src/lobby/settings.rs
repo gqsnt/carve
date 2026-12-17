@@ -241,10 +241,10 @@ impl Lobby {
                 Textures => c.video.shaded = !o.shaded,
                 Exposure => c.video.exposure = s.parse()?,
                 Limit => c.video.texture_limit = s.parse()?,
-                Hud => c.hud.enabled = !o.hud,
-                Crosshair => c.hud.crosshair = !o.crosshair,
-                Stats => c.hud.stats = !o.stats,
-                Zones => c.hud.zones = !o.zones,
+                Hud => c.hud.options.enabled = !o.hud,
+                Crosshair => c.hud.options.crosshair = !o.crosshair,
+                Stats => c.hud.options.stats = !o.stats,
+                Zones => c.hud.options.zones = !o.zones,
                 Volume(ch) => *ch.slider(&mut c.audio) = s.parse()?,
             }
             Ok(())
@@ -262,10 +262,10 @@ impl Lobby {
             Textures => o.shaded = c.video.shaded,
             Exposure => o.exposure = c.video.exposure,
             Limit => o.texture_limit = c.video.texture_limit,
-            Hud => o.hud = c.hud.enabled,
-            Crosshair => o.crosshair = c.hud.crosshair,
-            Stats => o.stats = c.hud.stats,
-            Zones => o.zones = c.hud.zones,
+            Hud => o.hud = c.hud.options.enabled,
+            Crosshair => o.crosshair = c.hud.options.crosshair,
+            Stats => o.stats = c.hud.options.stats,
+            Zones => o.zones = c.hud.options.zones,
             Volume(_) => {}
         }
         self.edit = None;

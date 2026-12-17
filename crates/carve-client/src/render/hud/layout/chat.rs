@@ -10,7 +10,6 @@ impl Canvas<'_> {
         ui: &Interface,
         line: &Line,
         [x, bottom, w, top]: [f32; 4],
-        plate: bool,
     ) -> f32 {
         let tag = line.span;
         let color = match tag.channel {
@@ -30,7 +29,7 @@ impl Canvas<'_> {
         } else {
             self.width(Body, sender) + 11.
         };
-        let pad = if plate { 12. } else { 2. };
+        let pad = 2.;
         let left = x + 92.;
         let mut pieces = [""; 8];
         let mut count = 0;
@@ -56,9 +55,6 @@ impl Canvas<'_> {
         }
         let height = pad + count as f32 * 21.;
         let y = bottom - height;
-        if plate {
-            self.plate([x, y, w, height]);
-        }
         let cy = y + pad * 0.5 + 10.;
         self.text(Small, self.fit(Small, label, 67.), x + 15., cy, color);
         self.rect([left - 9., cy - 7., 1.5, 14.], 0., LINE);
@@ -78,7 +74,7 @@ impl Canvas<'_> {
         let g = Geometry::new(self.size);
         let [x, y, w, h] = g.rect;
         let chat = &ui.chat;
-        self.plate(g.rect);
+        self.modal(g.rect);
         for (i, tab) in chat.cfg.tabs.iter().enumerate() {
             let rect = g.tab(i, chat.cfg.tabs.len());
             let [tx, ty, tw, th] = rect;
@@ -141,7 +137,7 @@ impl Canvas<'_> {
             if bottom - top < 23. {
                 break;
             }
-            bottom -= self.chat_line(ui, line, [x, bottom, w, top], false);
+            bottom -= self.chat_line(ui, line, [x, bottom, w, top]);
         }
         if ui.visible_lines().next().is_none() {
             self.text(

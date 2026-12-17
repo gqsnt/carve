@@ -11,7 +11,6 @@ impl Canvas<'_> {
             let number = label!("{}", time.div_ceil(1_000_000_000));
             let x = w * 0.5;
             let y = h * 0.38;
-            self.plate([x - 70., y - 46., 140., 92.]);
             self.center(Small, "START IN", x, y - 24., SUB);
             self.center(Speed, &number, x, y + 8., MINT);
             self.rect(
@@ -44,9 +43,9 @@ impl Canvas<'_> {
         };
         let row_time = |ticks| DurationText(u64::from(ticks) * ns);
         let color = |index| match index {
-            0 => SAND,
-            1 => [199, 220, 255, 255],
-            2 => [255, 151, 108, 255],
+            0 => theme::GOLD,
+            1 => theme::SKY,
+            2 => SUB,
             _ => SUB,
         };
         let mut y: f32 = if debug { 122. } else { 22. };
@@ -57,7 +56,6 @@ impl Canvas<'_> {
         let x = w - width - 22.;
         let full = w >= 900. && h >= y + 350.;
         let num = if full { count.min(4) } else { 0 };
-        self.plate([x, y, width, 106. + num as f32 * 27.]);
         self.text(
             Label,
             self.fit(Label, &group.title, width - 135.),
@@ -125,7 +123,7 @@ impl Canvas<'_> {
                 self.rect(
                     [x + 9., line - 12., width - 18., 24.],
                     4.,
-                    [37, 85, 87, 190],
+                    theme::alpha(MINT, 28),
                 );
             }
             self.text(Body, &label!("{:02}", i + 1), x + 16., line, color(i));

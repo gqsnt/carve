@@ -28,7 +28,7 @@ impl Session {
     pub fn grab(&mut self) {
         let w = &self.display.window;
         let capture = self.focused
-            && matches!(&self.screen,Screen::Game(p) if p.ui.panel==Panel::Play && !p.ui.studio.active && !(p.game.controls.scores&&p.game.hub().is_some()) && p.game.menu().is_none() && p.game.view.playback.is_none());
+            && matches!(&self.screen,Screen::Game(p) if p.ui.panel==Panel::Play && !p.ui.studio.active && !(p.game.controls.scores && p.ui.worlds_open && p.game.hub().is_some()) && p.game.menu().is_none() && p.game.view.playback.is_none());
         if self.captured != capture {
             if capture {
                 // Locked gives unbounded device deltas. X11 only supports
@@ -196,7 +196,7 @@ impl Session {
                     }
                     Home => ui.mode_hud.layout = Default::default(),
                     Escape => ui.close_studio(false),
-                    _ => ui.studio_toggle(k),
+                    _ => {}
                 }
             }
             return Intent::None;
@@ -220,7 +220,7 @@ impl Session {
             && !e.repeat
             && game.controls.scores
             && ui.panel == Panel::Play
-            && (game.hub().is_none() || ui.show_scores)
+            && !ui.worlds_open
             && matches!(k, PageUp | PageDown)
         {
             game.turn_scores(k == PageDown);
@@ -234,10 +234,10 @@ impl Session {
             && ui.panel == Panel::Play
         {
             if k == F2 {
-                ui.show_scores = !ui.show_scores;
+                ui.worlds_open = !ui.worlds_open;
                 return Intent::None;
             }
-            if !ui.show_scores
+            if ui.worlds_open
                 && k != Escape
                 && let Some(n) = ui.menu_keypress(k, true, false, false)
                 && let Some(row) = game.hub().and_then(|h| h.worlds.get(n as usize - 1))
@@ -344,9 +344,10 @@ impl Session {
         let y = p.y as f32 * h / s.height.max(1) as f32;
         match &mut self.screen {
             Screen::Game(play) if play.ui.studio.active => {
+                let width = play.ui.options.safe_zone.width([w, h]);
                 play.ui
                     .studio
-                    .drag(&mut play.ui.mode_hud.layout, [w, h], [x, y]);
+                    .drag(&mut play.ui.mode_hud.layout, [width, h], [x, y]);
             }
             Screen::Game(play) if !self.lobby.in_game => {
                 self.pointed = menu_item([w, h], x, y);
@@ -442,7 +443,7 @@ impl Session {
                 return Intent::None;
             }
             if game.controls.scores {
-                if !ui.show_scores
+                if ui.worlds_open
                     && let Some(nav) = game
                         .hub()
                         .and_then(|h| world_item(size, point, h, game.view.world_epoch))

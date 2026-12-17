@@ -7,10 +7,9 @@ use crate::{
 use Face::*;
 use anyhow::ensure;
 
-const WHITE: Color = [246, 250, 255, 255];
-const MINT: Color = [99, 245, 206, 255];
+use theme::{GOLD, INK as WHITE, INK_2 as DULL, MINT};
 const INK: Color = [7, 28, 40, 255];
-const DULL: Color = [173, 195, 211, 255];
+
 const LINE: Color = [159, 195, 217, 52];
 
 impl Hud {
@@ -31,6 +30,8 @@ impl Hud {
             data: &mut self.data,
             a: &self.atlas,
             size: self.logical,
+            halo: false,
+            field: None,
         };
         let [w, h] = self.logical;
         c.rect([0., 0., w, h], 0., [4, 13, 24, 246]);
@@ -57,6 +58,8 @@ impl Hud {
             data: &mut self.data,
             a: &self.atlas,
             size: self.logical,
+            halo: false,
+            field: None,
         };
         let [w, h] = self.logical;
         let [x, y] = [w * self.atlas.scale, h * self.atlas.scale];
@@ -89,7 +92,6 @@ impl Hud {
     }
 }
 
-const GOLD: Color = [255, 196, 115, 255];
 const ALERT: Color = [255, 151, 131, 255];
 const PAPER: Color = [11, 24, 39, 243];
 

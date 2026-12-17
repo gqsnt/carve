@@ -42,6 +42,10 @@ fn index(c: char) -> usize {
         '→' => 6,
         '←' => 7,
         'Δ' => 8,
+        '−' => 9,
+        '◆' => 10,
+        '◀' => 11,
+        '◇' => 12,
         ' '..='~' | '\u{a0}'..='\u{17f}' => c as usize,
         '\u{400}'..='\u{4ff}' => 384 + c as usize - 0x400,
         _ => b'?' as usize,
@@ -60,6 +64,58 @@ pub fn menu_scale(width: u32, height: u32) -> f32 {
     ((s * 16.).floor() / 16.).max(0.25)
 }
 
+impl Face {
+    fn halo(self) -> (f32, f32) {
+        match self {
+            Self::Speed | Self::Brand | Self::Title => (1.5, 4.5),
+            Self::Time | Self::Link => (1.2, 3.5),
+            _ => (1., 3.),
+        }
+    }
+}
+
+/// Exact squared Euclidean distance to the nearest covered texel, truncated
+/// only outside the visible halo. Two sweeps give the nearest horizontal
+/// seed. The vertical minimum of dx² + dy² needs at most 11 rows here.
+fn bake(coverage: &[u8], width: usize, face: Face) -> (Vec<[u8; 2]>, usize) {
+    let (inner, outer) = face.halo();
+    let radius = outer.ceil() as usize;
+    let pad = radius + 1;
+    let w = width + 2 * pad;
+    let h = coverage.len() / width + 2 * pad;
+    let mut pixels = vec![[0u8; 2]; w * h];
+    let mut dx = vec![pad as u8; w * h];
+    for (row, src) in coverage.chunks_exact(width).enumerate() {
+        let start = (row + pad) * w;
+        let line = &mut dx[start..start + w];
+        for (i, &v) in src.iter().enumerate() {
+            pixels[start + pad + i][0] = v;
+            if v > 0 {
+                line[pad + i] = 0;
+            }
+        }
+        for i in 1..w {
+            line[i] = line[i].min(line[i - 1] + 1);
+        }
+        for i in (0..w - 1).rev() {
+            line[i] = line[i].min(line[i + 1] + 1);
+        }
+    }
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let mut sq = pad * pad;
+            for j in y.saturating_sub(radius).max(pad)..=(y + radius).min(h - pad - 1) {
+                let d = usize::from(dx[j * w + x]);
+                let v = y.abs_diff(j);
+                sq = sq.min(d * d + v * v);
+            }
+            let t = (((sq as f32).sqrt() - inner) / (outer - inner)).clamp(0., 1.);
+            pixels[y * w + x][1] = (255. * 0.94 * (1. - t * t * (3. - 2. * t))).round() as u8;
+        }
+    }
+    (pixels, pad)
+}
+
 impl Atlas {
     pub fn new(scale: f32, menu: bool) -> Result<Self> {
         let face = |bytes: &'static [u8]| {
@@ -67,8 +123,8 @@ impl Atlas {
         };
         let sans = face(uzor_fonts::INTER_700)?;
         let mono = face(uzor_fonts::JETBRAINS_MONO_REGULAR)?;
-        let width = if scale <= 1.5 { 1024 } else { 2048 };
-        let mut data = vec![0; 2 * width];
+        let width = if scale > 1.5 && menu { 4096 } else { 2048 };
+        let mut data = vec![0; 4 * width];
         let mut glyphs = vec![[Glyph::default(); GLYPHS]; if menu { 9 } else { 6 }];
         let (mut x, mut y, mut h) = (1usize, 1usize, 0usize);
         for (f, px, font) in [
@@ -89,16 +145,17 @@ impl Atlas {
             let center = font.metrics('H', size).height as f32 * 0.5;
             let number = ('0'..='9')
                 .map(|c| font.metrics(c, size).advance_width)
-                .fold(0., f32::max);
+                .fold(0., f32::max)
+                .round();
             for c in (' '..='~')
                 .chain('\u{a0}'..='\u{17f}')
                 .chain('\u{400}'..='\u{4ff}')
-                .chain("…›•—↑↓→←Δ".chars())
+                .chain("…›•—↑↓→←Δ−◆◀◇".chars())
             {
-                if matches!(f, Face::Time | Face::Speed) && !"0123456789:.+-".contains(c) {
+                if matches!(f, Face::Time | Face::Speed) && !"0123456789:.+-−↑↓".contains(c) {
                     continue;
                 }
-                if f == Face::Brand && !"carve".contains(c) {
+                if f == Face::Brand && !"carve0123456789+−↑↓".contains(c) {
                     continue;
                 }
                 let selected = if font.lookup_glyph_index(c) == 0 {
@@ -111,38 +168,42 @@ impl Atlas {
                     continue;
                 }
                 let (m, p) = selected.rasterize(c, size);
-                let advance = if c.is_ascii_digit() {
+                let advance = if c.is_ascii_digit() || "+−↑↓".contains(c) {
                     number
                 } else {
                     m.advance_width
                 };
-                if x + m.width + 2 > width {
+                if m.width == 0 || m.height == 0 {
+                    glyphs[f as usize][index(c)].advance = advance;
+                    continue;
+                }
+                let (cell, pad) = bake(&p, m.width, f);
+                let (cw, ch) = (m.width + 2 * pad, m.height + 2 * pad);
+                if x + cw >= width {
                     x = 1;
-                    y += h + 2;
+                    y += h;
                     h = 0;
                 }
-                ensure!(y + m.height < 4096, "HUD atlas size");
-                data.resize(data.len().max((y + m.height + 1) * width), 0);
-                if m.width != 0 {
-                    for (dy, r) in p.chunks_exact(m.width).enumerate() {
-                        let start = (y + dy) * width + x;
-                        data[start..start + m.width].copy_from_slice(r);
-                    }
+                ensure!(y + ch < 4096 && x + cw < width, "HUD atlas size");
+                data.resize(data.len().max((y + ch + 1) * width * 2), 0);
+                for (dy, r) in cell.chunks_exact(cw).enumerate() {
+                    let start = ((y + dy) * width + x) * 2;
+                    data[start..start + cw * 2].copy_from_slice(r.as_flattened());
                 }
                 glyphs[f as usize][index(c)] = Glyph {
-                    uv: [x as f32, y as f32, m.width as f32, m.height as f32],
+                    uv: [x as f32, y as f32, cw as f32, ch as f32],
                     offset: [
-                        m.xmin as f32 + (advance - m.advance_width) * 0.5,
-                        center - (m.ymin as f32 + m.height as f32),
+                        m.xmin as f32 + (advance - m.advance_width) * 0.5 - pad as f32,
+                        center - (m.ymin as f32 + m.height as f32) - pad as f32,
                     ],
-                    size: [m.width as f32, m.height as f32],
+                    size: [cw as f32, ch as f32],
                     advance,
                 };
-                x += m.width + 2;
-                h = h.max(m.height);
+                x += cw;
+                h = h.max(ch);
             }
         }
-        let height = data.len() / width;
+        let height = data.len() / (2 * width);
         for table in &mut glyphs {
             for g in table {
                 g.uv[0] /= width as f32;
@@ -176,6 +237,73 @@ mod tests {
                     let g = atlas.glyph(face, c);
                     assert!(g.advance > 0. && g.size[0] > 0.);
                     assert_ne!(g.uv, atlas.glyph(face, '?').uv, "{c}");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod halo_tests {
+    use super::*;
+    #[test]
+    fn exact_euclidean_halo_extents() {
+        let mask = [0, 0, 254, 0, 0, 0, 0, 0, 0, 0, 0, 17];
+        for f in [
+            Face::Small,
+            Face::Body,
+            Face::Mono,
+            Face::Label,
+            Face::Time,
+            Face::Speed,
+        ] {
+            let (inner, outer) = f.halo();
+            let (pixels, pad) = bake(&mask, 4, f);
+            assert_eq!(pad, outer.ceil() as usize + 1);
+            let w = 4 + 2 * pad;
+            for (i, &[r, g]) in pixels.iter().enumerate() {
+                let x = (i % w) as f32 - pad as f32;
+                let y = (i / w) as f32 - pad as f32;
+                let dist = (x - 2.).hypot(y).min((x - 3.).hypot(y - 2.));
+                let t = ((dist - inner) / (outer - inner)).clamp(0., 1.);
+                let sr = if (x, y) == (2., 0.) {
+                    254
+                } else if (x, y) == (3., 2.) {
+                    17
+                } else {
+                    0
+                };
+                assert_eq!(r, sr);
+                assert_eq!(
+                    g,
+                    (0.94 * 255. * (1. - t * t * (3. - 2. * t))).round() as u8
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tabular_advances_include_signed_arrows_in_every_face() -> Result<()> {
+        for scale in [0.5, 1., 1.1875, 1.5625, 2.25] {
+            let a = Atlas::new(scale, true)?;
+            assert_eq!(a.pixels.len(), a.width * a.height * 2);
+            for f in [
+                Face::Small,
+                Face::Body,
+                Face::Mono,
+                Face::Label,
+                Face::Time,
+                Face::Speed,
+                Face::Link,
+                Face::Title,
+                Face::Brand,
+            ] {
+                let advance = a.glyph(f, '0').advance;
+                for c in "0123456789+−↑↓".chars() {
+                    let g = a.glyph(f, c);
+                    assert!(g.size[0] > 0.);
+                    assert_eq!(g.advance, advance);
                 }
             }
         }

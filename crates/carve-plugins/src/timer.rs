@@ -517,6 +517,7 @@ struct Launch {
 }
 
 pub(super) struct Attempt {
+    pub invalid_prespeed: bool,
     pub phase: Phase,
     pub stats: Stats,
     pub elapsed: u64,
@@ -528,6 +529,7 @@ pub(super) struct Attempt {
 impl Attempt {
     fn new(cfg: Physics, record: bool) -> Self {
         Self {
+            invalid_prespeed: false,
             phase: Phase::Idle,
             stats: Stats::default(),
             elapsed: 0,
@@ -538,6 +540,7 @@ impl Attempt {
     }
 
     fn set(&mut self, phase: Phase) {
+        self.invalid_prespeed &= phase == Phase::Invalid;
         self.phase = phase;
         if let Some(data) = &mut self.capture.data {
             data.discard();
@@ -626,6 +629,7 @@ impl Attempt {
             } else if self.phase == Phase::Ready && !route.starting(t.course, t.player, t.cfg) {
                 if z.speed_limit > 0. && self.launch_speed(t, z.kind) > z.speed_limit {
                     self.set(Phase::Invalid);
+                    self.invalid_prespeed = true;
                 } else {
                     self.begin(t, edge)?;
                     return Ok(Change::Start);

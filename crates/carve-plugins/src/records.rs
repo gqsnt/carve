@@ -22,6 +22,7 @@ impl Runner {
         card.style = self.board.style;
         card.wr_ns = self.wr_ns;
         card.pb_ns = self.pr_ns;
+        card.invalid_prespeed = self.timer.main.invalid_prespeed;
         if self.phase() != Phase::Finished {
             card.finish = None;
             card.rank_gain = None;

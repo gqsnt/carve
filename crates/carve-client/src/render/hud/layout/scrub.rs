@@ -91,7 +91,7 @@ impl Canvas<'_> {
         let Some([x, y, w]) = bar(self.size) else {
             return;
         };
-        self.plate([x, y, w, 68.]);
+        self.modal([x, y, w, 68.]);
         let length = w - 32.;
         let end = length * t.tick as f32 / t.last.max(1) as f32;
         self.rect([x + 16., y + 14., length, 4.], 2., KEY);

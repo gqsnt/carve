@@ -294,11 +294,13 @@ fn reject_prespeed_skipped_checkpoints_and_unauthorized_edits() -> Result<()> {
     guest.player.velocity = Vec3::X * 2000.;
     step(&mut h, &map, &mut guest, 6)?;
     assert_eq!(guest.readout().phase, Phase::Invalid);
+    assert!(guest.context().invalid_prespeed);
     h.command(&map, &mut guest, "!r")?;
     step(&mut h, &map, &mut guest, 50)?;
     guest.player.position.x = 250.;
     step(&mut h, &map, &mut guest, 30)?;
     assert_eq!(guest.readout().phase, Phase::Invalid);
+    assert!(!guest.context().invalid_prespeed);
     for cmd in [
         "!zone start",
         "!style unknown",

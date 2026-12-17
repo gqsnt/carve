@@ -113,6 +113,7 @@ impl Settings {
 }
 #[derive(Debug, Clone)]
 pub struct Line {
+    pub tone: carve_net::NoticeTone,
     pub span: Span,
     pub text: Text,
     pub life: Duration,

@@ -46,89 +46,9 @@ impl Default for Video {
         }
     }
 }
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(default, deny_unknown_fields)]
-pub struct ModeHud {
-    pub layout: crate::interface::studio::Layout,
-    pub show_sync: bool,
-    pub show_jumps: bool,
-    pub show_keypresses: bool,
-    pub show_ssj: bool,
-    pub show_strafetrainer: bool,
-    pub speed_delta_color: bool,
-    pub show_weapon: bool,
-    pub scale: f32,
-}
-impl Default for ModeHud {
-    fn default() -> Self {
-        Self {
-            layout: Default::default(),
-            show_sync: false,
-            show_jumps: false,
-            show_keypresses: false,
-            show_ssj: false,
-            show_strafetrainer: true,
-            speed_delta_color: true,
-            show_weapon: true,
-            scale: 1.,
-        }
-    }
-}
-impl ModeHud {
-    fn bhop() -> Self {
-        Self {
-            show_sync: true,
-            show_jumps: true,
-            show_ssj: true,
-            ..Self::default()
-        }
-    }
-    // A partial bhop table inherits bhop defaults even when it only sets scale.
-    fn read_bhop<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let mut table = toml::Table::deserialize(d)?;
-        let defaults = Self::bhop();
-        for (k, v) in [
-            ("show_sync", defaults.show_sync),
-            ("show_jumps", defaults.show_jumps),
-            ("show_ssj", defaults.show_ssj),
-        ] {
-            table.entry(k).or_insert(v.into());
-        }
-        table.try_into().map_err(serde::de::Error::custom)
-    }
-}
-impl HudSettings {
-    pub fn mode(&self, mode: carve_sim::Mode) -> ModeHud {
-        if mode == carve_sim::Mode::Surf {
-            self.surf
-        } else {
-            self.bhop
-        }
-    }
-}
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(default, deny_unknown_fields)]
-pub struct HudSettings {
-    pub surf: ModeHud,
-    #[serde(deserialize_with = "ModeHud::read_bhop")]
-    pub bhop: ModeHud,
-    pub enabled: bool,
-    pub stats: bool,
-    pub zones: bool,
-    pub crosshair: bool,
-}
-impl Default for HudSettings {
-    fn default() -> Self {
-        Self {
-            surf: Default::default(),
-            bhop: ModeHud::bhop(),
-            enabled: true,
-            stats: false,
-            zones: false,
-            crosshair: true,
-        }
-    }
-}
+mod hud;
+pub use hud::*;
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Mouse {
@@ -253,16 +173,7 @@ impl ClientConfig {
         carve_net::chat::name_key(&self.name)?;
         self.chat.validate()?;
         self.maps.validate()?;
-        ensure!(
-            [self.hud.surf.scale, self.hud.bhop.scale]
-                .into_iter()
-                .all(|n| (0.7..=1.5).contains(&n)),
-            "HUD scale must be 0.7 to 1.5"
-        );
-        ensure!(
-            self.hud.surf.layout.valid() && self.hud.bhop.layout.valid(),
-            "invalid HUD placement"
-        );
+        self.hud.validate()?;
         ensure!(self.audio.valid(), "audio levels must be between 0 and 100");
         let v = &self.video;
         ensure!(
@@ -365,11 +276,49 @@ fn same(a: &toml_edit::Item, b: &toml_edit::Item) -> bool {
         _ => a.to_string() == b.to_string(),
     }
 }
-fn patch(dst: &mut Table, old: &Table, new: &Table) {
-    for (name, _) in old.iter() {
-        if !new.contains_key(name) {
-            dst.remove(name);
+// Keep annotations when a sparse Studio override returns to the preset.
+// Read only TOML decoration, never parse a '#' out of a string value.
+fn notes(key: &toml_edit::Key, item: &toml_edit::Item, out: &mut String) {
+    let mut add = |decor: &toml_edit::Decor| {
+        for s in [decor.prefix(), decor.suffix()]
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str())
+        {
+            if s.contains('#') {
+                out.push_str(s.trim_start());
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
         }
+    };
+    add(key.leaf_decor());
+    if let Some(v) = item.as_value() {
+        add(v.decor());
+    }
+    if let Some(t) = item.as_table() {
+        add(t.decor());
+        for (k, v) in t.iter() {
+            if let Some(k) = t.key(k) {
+                notes(k, v, out);
+            }
+        }
+    }
+}
+fn patch(dst: &mut Table, old: &Table, new: &Table) {
+    let mut comments = String::new();
+    for (name, _) in old.iter() {
+        if !new.contains_key(name)
+            && let Some((key, value)) = dst.remove_entry(name)
+        {
+            notes(&key, &value, &mut comments);
+        }
+    }
+    if !comments.is_empty() {
+        let decor = dst.decor_mut();
+        let existing = decor.prefix().and_then(|s| s.as_str()).unwrap_or_default();
+        decor.set_prefix(format!("{existing}{comments}"));
     }
     for (key, next) in new.iter() {
         let before = old.get(key);
@@ -624,10 +573,43 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn presets_keep_sparse_overrides_and_studio_annotations() -> Result<()> {
+        for (preset, rows) in [("flow", 1), ("standard", 3), ("telemetry", 6)] {
+            let raw = format!(
+                "[hud]\npreset='{preset}'\n[hud.bhop]\n# camera\nshow_weapon=false # prefer quiet\n[hud.surf]\nscale=1.05\n"
+            );
+            let old: ClientConfig = toml::from_str(&raw)?;
+            let settings = old.hud;
+            assert_eq!(settings.bhop.ssj_rows, rows);
+            assert_eq!(settings.bhop.show_efficiency, rows > 1);
+            assert_eq!(settings.bhop.show_keypresses, rows == 6);
+            assert_eq!(settings.bhop.show_vz, rows == 6);
+            assert!(settings.surf.show_vz && !settings.surf.show_ssj);
+            let mut next = old.clone();
+            next.hud.bhop.show_weapon = true;
+            next.hud.surf.layout.timer.percent = 130;
+            let saved = encode(&old, &raw, &next)?;
+            assert_eq!(toml::from_str::<ClientConfig>(&saved)?, next);
+            for comment in ["# camera", "# prefer quiet"] {
+                assert!(saved.contains(comment), "{saved}");
+            }
+            assert!(saved.contains("layout.timer") && !saved.contains("layout.movement"));
+            assert!(!saved.contains("show_weapon") && !saved.contains("ssj_rows"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn bad_preferences_are_rejected() {
         for s in [
             "name=''",
             "[audio]\nmaster=101",
+            "[hud]\ntimer_step_ms=15",
+            "[hud]\naccel=[8.0,9.0,30.0]",
+            "[hud]\naccel=[8.0,3.0,inf]",
+            "[hud.bhop]\nssj_rows=7",
+            "[hud.ssj]\ngain=[55.0,55.0,70.0]",
+            "[hud.ssj]\ngain=[nan,55.0,70.0]",
             "[mouse]\npitch=0",
             "[mouse]\nsensitivity=nan",
             "[binds]\ne='+forward; exec'",

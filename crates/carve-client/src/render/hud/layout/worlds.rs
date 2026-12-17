@@ -80,7 +80,7 @@ impl Canvas<'_> {
         let head = y + if short { 28. } else { 40. };
         let end = x + width;
         self.rect([0., 0., w, h], 0., [2, 7, 15, 126]);
-        self.plate([x, y, width, height]);
+        self.modal([x, y, width, height]);
         self.mark(x + 37., head);
         self.text(
             Label,
