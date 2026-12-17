@@ -59,6 +59,11 @@ impl<'a> Output<'a> {
 }
 
 impl Entities {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.text.capacity()
+            + self.objects.capacity() * size_of::<Range<u32>>()
+            + self.fields.capacity() * size_of::<(Span, Span)>()
+    }
     pub(crate) fn bytes(&self) -> &[u8] {
         self.text.as_bytes()
     }

@@ -161,13 +161,25 @@ struct Retired {
     retry: Instant,
 }
 
-type AdmissionFilter<'a> =
-    dyn FnMut(carve_db::AccountId, Option<carve_net::SessionId>, bool, &str) -> Result<()> + 'a;
+#[derive(Clone, Copy)]
+enum Admission {
+    Catalog(u32),
+    Join { existing: bool },
+}
+
+type AdmissionFilter<'a> = dyn FnMut(
+        &MapWorld,
+        carve_db::AccountId,
+        Option<carve_net::SessionId>,
+        Admission,
+        &str,
+    ) -> Result<()>
+    + 'a;
 pub struct Dedicated {
     pub server: Server,
     signer: Option<auth::ServerKey>,
     min_version: u8,
-    socket: UdpSocket,
+    socket: Arc<UdpSocket>,
     peers: Vec<Option<Box<Peer>>>,
     routes: std::collections::HashMap<(SocketAddr, u64), usize>,
     batch: Vec<Option<TickInput>>,
@@ -262,7 +274,7 @@ impl Dedicated {
     pub fn on_socket(server: Server, socket: UdpSocket, name: &str) -> Result<Self> {
         let buffers = Buffers::configure(&socket, server.capacity())?;
         let parts = Self::validate(&server, &socket, name)?;
-        Ok(Self::endpoint(server, socket, buffers, parts))
+        Ok(Self::endpoint(server, Arc::new(socket), buffers, parts))
     }
     fn validate(server: &Server, socket: &UdpSocket, name: &str) -> Result<(ServerInfo, Gate)> {
         let name = ServerName::from(name)
@@ -274,7 +286,7 @@ impl Dedicated {
     }
     fn endpoint(
         server: Server,
-        socket: UdpSocket,
+        socket: Arc<UdpSocket>,
         buffers: Buffers,
         (info, gate): (ServerInfo, Gate),
     ) -> Self {
@@ -485,6 +497,7 @@ impl Dedicated {
         bytes: &[u8],
         now: Instant,
         check: &mut AdmissionFilter,
+        fleet: Option<&carve_db::StorageService>,
     ) -> Option<()> {
         let pending = self.pending.get_mut(i)?;
         let mut plain = Packet::new();
@@ -548,7 +561,10 @@ impl Dedicated {
                 .transpose()?;
             let lookup = principal
                 .clone()
-                .map(|p| self.server.host.storage().lookup(p))
+                .map(|p| match fleet {
+                    Some(service) => service.lookup(p),
+                    None => self.server.host.storage().lookup(p),
+                })
                 .transpose()?;
             Ok(Login {
                 kind: packet.kind,
@@ -664,6 +680,21 @@ impl Dedicated {
                 anyhow::bail!("storage update failed, retry");
             }
             self.server.check_admission(id, Some(addr.ip()))?;
+            ensure!(
+                restored.is_none_or(|(_, account)| account == id.0),
+                "session account mismatch"
+            );
+            let prior = restored.map(|(session, _)| session);
+            let preview = invite.verified.route.map_or(0, |r| r.preview);
+            let action = if kind == PacketKind::Catalog {
+                Admission::Catalog(preview)
+            } else {
+                ensure!(preview == 0, "manifest only");
+                Admission::Join {
+                    existing: prior.is_some_and(|s| self.server.lookup(s).is_some()),
+                }
+            };
+            check(&self.server, id, prior, action, &hello.name)?;
             if kind == PacketKind::Catalog {
                 let course = self
                     .server
@@ -694,17 +725,6 @@ impl Dedicated {
                 invite.catalog = Some(state);
                 return Ok(None);
             }
-            ensure!(
-                restored.is_none_or(|(_, account)| account == id.0),
-                "session account mismatch"
-            );
-            let prior = restored.map(|(session, _)| session);
-            check(
-                id,
-                prior,
-                prior.is_some_and(|s| self.server.lookup(s).is_some()),
-                &hello.name,
-            )?;
             if let Some(session) = prior {
                 watch::reserve(session);
                 if let Some(slot) = self.server.lookup(session) {
@@ -811,7 +831,7 @@ impl Dedicated {
         Some(())
     }
     fn handle(&mut self, addr: SocketAddr, bytes: &[u8], now: Instant) -> Option<()> {
-        self.handle_check(addr, bytes, now, &mut |_, _, _, _| Ok(()))
+        self.handle_check(addr, bytes, now, &mut |_, _, _, _, _| Ok(()))
     }
     fn handle_check(
         &mut self,
@@ -863,7 +883,7 @@ impl Dedicated {
             if let Some(i) = self.pending.lookup(addr, token)
                 && self.pending.offered(addr, now).is_some()
             {
-                return self.join(i, bytes, now, check);
+                return self.join(i, bytes, now, check, None);
             }
             return self.redirect(addr, token, bytes, now);
         };
@@ -927,6 +947,12 @@ impl Dedicated {
                     if update.key == Key::Navigate {
                         use carve_net::world::Navigate;
                         let action = Navigate::decode(update.value.as_deref()?)?;
+                        if self.server.hub_requests.is_some()
+                            && !matches!(action, Navigate::Report(_) | Navigate::Record(_))
+                        {
+                            peer.navigation = Some(action);
+                            return Some(());
+                        }
                         let action = if let Navigate::Invite(token) = action {
                             let verified = self
                                 .signer
@@ -1067,7 +1093,7 @@ impl Dedicated {
                 break;
             }
             if let Some((i, _)) = self.pending.next() {
-                self.complete_login(i, now, &mut |_, _, _, _| Ok(()));
+                self.complete_login(i, now, &mut |_, _, _, _, _| Ok(()));
             }
         }
     }
@@ -1325,7 +1351,7 @@ impl Dedicated {
             };
             if now.saturating_duration_since(p.last)
                 >= if p.holder.is_some() {
-                    Duration::from_secs(125)
+                    hub::GRACE
                 } else {
                     EXPIRY
                 }

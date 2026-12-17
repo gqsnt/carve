@@ -43,7 +43,11 @@ impl Invite {
     }
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         let grant = Self(bytes.try_into().ok()?);
-        grant.target()?;
+        if grant.0[0] == 4 {
+            grant.room()?;
+        } else {
+            grant.target()?;
+        }
         (grant.expiry()? > 0).then_some(grant)
     }
     pub(crate) fn bytes(&self) -> &[u8] {
@@ -65,7 +69,22 @@ impl Invite {
             _ => return None,
         })
     }
+    fn room(&self) -> Option<(u32, SessionId)> {
+        let epoch = u32::from_le_bytes(self.0[1..5].try_into().ok()?);
+        let id = u32::from_le_bytes(self.0[5..9].try_into().ok()?);
+        (self.0[0] == 4 && epoch != 0 && id != 0).then_some((epoch, SessionId(id)))
+    }
+    pub fn verify_room(&self, key: Hash, now: u64, viewer: SessionId) -> Result<u32> {
+        self.check(key, now)?;
+        let (epoch, recipient) = self.room().context("invalid room invite")?;
+        ensure!(viewer == recipient, "invalid room invite");
+        Ok(epoch)
+    }
     pub fn verify(&self, key: Hash, now: u64) -> Result<Navigate> {
+        self.check(key, now)?;
+        self.target().context("invalid invite scope")
+    }
+    fn check(&self, key: Hash, now: u64) -> Result<()> {
         let exp = self.expiry().context("missing expiry")?;
         ensure!(now < exp && exp - now <= 86400, "invalid or expired invite");
         VerifyingKey::from_bytes(&key)?
@@ -73,8 +92,7 @@ impl Invite {
                 &message(&self.0[..17]),
                 &Signature::from_slice(&self.0[17..])?,
             )
-            .context("wrong Hub or invalid invite")?;
-        self.target().context("invalid invite scope")
+            .context("wrong Hub or invalid invite")
     }
 }
 impl ServerKey {
@@ -86,14 +104,28 @@ impl ServerKey {
             Navigate::Report(n) => (3, n),
             _ => anyhow::bail!("unsupported invite scope"),
         };
-        ensure!(
-            id > 0 && (1..=86400).contains(&ttl),
-            "invalid target or lifetime"
-        );
+        ensure!(id > 0, "invalid invite target");
+        self.sign_invite(op, id.to_le_bytes(), now, ttl)
+    }
+    pub fn room_invite(
+        &self,
+        epoch: u32,
+        recipient: SessionId,
+        now: u64,
+        ttl: u32,
+    ) -> Result<Invite> {
+        ensure!(epoch != 0 && recipient.0 != 0, "invalid room target");
+        let mut id = [0; 8];
+        id[..4].copy_from_slice(&epoch.to_le_bytes());
+        id[4..].copy_from_slice(&recipient.0.to_le_bytes());
+        self.sign_invite(4, id, now, ttl)
+    }
+    fn sign_invite(&self, op: u8, id: [u8; 8], now: u64, ttl: u32) -> Result<Invite> {
+        ensure!((1..=86400).contains(&ttl), "invalid invite lifetime");
         let expires = now.checked_add(u64::from(ttl)).context("expiry overflow")?;
         let mut bytes = [0; SIZE];
         bytes[0] = op;
-        bytes[1..9].copy_from_slice(&id.to_le_bytes());
+        bytes[1..9].copy_from_slice(&id);
         bytes[9..17].copy_from_slice(&expires.to_le_bytes());
         let sig = self.key().sign(&message(&bytes[..17]));
         bytes[17..].copy_from_slice(&sig.to_bytes());

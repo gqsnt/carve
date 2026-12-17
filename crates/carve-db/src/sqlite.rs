@@ -64,7 +64,10 @@ impl Sqlite {
         )?;
         ensure!(
             db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? == 0x43525645
-                && db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 8,
+                && matches!(
+                    db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+                    8 | 9
+                ),
             "unsupported recording archive"
         );
         Ok(Self {
@@ -124,7 +127,7 @@ impl Sqlite {
                 tx.execute_batch(include_str!("migrations/001.sql"))?;
             } else {
                 ensure!(
-                    id == 0x43525645 && (1..=8).contains(&version),
+                    id == 0x43525645 && (1..=9).contains(&version),
                     "unsupported database identity or version"
                 );
             }
@@ -187,8 +190,13 @@ impl Sqlite {
                     "foreign key mismatch during migration"
                 );
             }
-            hub::check_sqlite(&tx)?;
+            hub::check_sqlite(&tx, version < 9)?;
             publication::install(&tx)?;
+            if version < 9 {
+                tx.execute_batch(include_str!("migrations/009.sql"))?;
+                publication::policy(&tx, "account_entitlements")?;
+                tx.execute_batch("PRAGMA user_version=9;")?;
+            }
             tx.commit()?;
         }
         db.execute_batch("PRAGMA foreign_keys=ON")?;
@@ -296,6 +304,13 @@ fn preflight(db: &Connection, run: Run, force: bool) -> Result<(bool, bool)> {
 }
 impl BatchWriter for Sqlite {
     fn commit(&mut self, batch: &[Submission]) -> Result<Vec<Outcome>> {
+        self.commit_checked(batch, RecordGate::default())
+    }
+    fn commit_checked(
+        &mut self,
+        batch: &[Submission],
+        gate: RecordGate<'_>,
+    ) -> Result<Vec<Outcome>> {
         ensure!(!batch.is_empty(), "empty record batch");
         blob::staged(|force| {
             let staged = batch
@@ -307,7 +322,10 @@ impl BatchWriter for Sqlite {
                         &v.splits,
                         v.replay.as_deref(),
                         v.inputs.as_deref(),
-                        || preflight(&self.db, v.run, force),
+                        || {
+                            preflight(&self.db, v.run, force)
+                                .map(|(pb, top)| (pb, top || gate.ranked()))
+                        },
                     )
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -315,13 +333,13 @@ impl BatchWriter for Sqlite {
                 .db
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut results = Vec::with_capacity(batch.len());
-            for (v, media) in batch.iter().zip(staged) {
+            for (index, (v, media)) in batch.iter().zip(staged).enumerate() {
                 let inline = if self.blobs.is_none() {
                     v.replay.as_deref()
                 } else {
                     None
                 };
-                results.push(insert(&tx, media, v.run, &v.splits, inline)?);
+                results.push(insert(&tx, media, v.run, &v.splits, inline, gate, index)?);
             }
             tx.commit()?;
             Ok(results)
@@ -334,6 +352,8 @@ fn insert(
     run: Run,
     splits: &[Split],
     inline: Option<&[u8]>,
+    gate: RecordGate<'_>,
+    index: usize,
 ) -> Result<Outcome> {
     let b = run.board;
     let old = best(tx, b, Some(run.player))?;
@@ -341,15 +361,23 @@ fn insert(
     let improved = old
         .as_ref()
         .is_none_or(|r| run.elapsed_ns < r.run.elapsed_ns);
+    let media = media.select(improved, || {
+        Ok(gate.ranked() || preflight(tx, run, false)?.1)
+    })?;
+    let mut result = gate.result(
+        index,
+        outcome(run, RecordId(0), old.as_ref(), world.as_ref()),
+        &media,
+    )?;
     let blob::Prepared {
         cgh, cin, revision, ..
-    } = media.select(improved, || Ok(preflight(tx, run, false)?.1))?;
+    } = media;
     if let Some(hash) = revision {
         authority::Tx::Sqlite(tx).revision(b.content, hash)?;
     }
-    tx.execute("INSERT INTO runs(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync,finish_speed,cgh_sha256,cin_sha256,sim_version)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![b.map.0,b.content.map_sha256,b.content.supplement_sha256,b.rules,b.track,b.stage,b.style as u8,
-            run.player.0,run.rate.interval().as_nanos() as i64, run.ticks, i64::try_from(run.elapsed_ns)?,run.jumps,run.strafes,run.sync,run.finish_speed,cgh,cin,b.sim_version.name()])?;
+    tx.execute("INSERT INTO runs(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync,finish_speed,cgh_sha256,cin_sha256,sim_version,status)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![b.map.0,b.content.map_sha256,b.content.supplement_sha256,b.rules,b.track,b.stage,b.style as u8,
+            run.player.0,run.rate.interval().as_nanos() as i64, run.ticks, i64::try_from(run.elapsed_ns)?,run.jumps,run.strafes,run.sync,run.finish_speed,cgh,cin,b.sim_version.name(),if result.pending_review {"pending_review"} else {"active"}])?;
     let id = tx.last_insert_rowid();
     if let Some(frames) = inline {
         tx.execute(
@@ -371,16 +399,16 @@ fn insert(
             ])?;
         }
     }
-    let outcome = outcome(run, RecordId(id), old.as_ref(), world.as_ref());
-    if !improved {
-        return Ok(outcome);
+    if result.saved.is_none() {
+        return Ok(result);
     }
+    result.saved = Some(RecordId(id));
     if let Some(record) = old {
         tx.execute("DELETE FROM personal_bests WHERE id=?", [record.id.0])?;
     }
     tx.execute("INSERT INTO personal_bests VALUES(?)", [id])?;
     authority::Tx::Sqlite(tx).publish(publication::SCORES, b.map.0)?;
-    Ok(outcome)
+    Ok(result)
 }
 
 fn write_zones(tx: &Connection, map: MapId, zones: &[Zone]) -> Result<()> {
@@ -542,6 +570,16 @@ impl Storage for Sqlite {
         Ok(())
     }
 
+    fn existing_map(&mut self, name: &str, directory: u32) -> Result<Option<MapId>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT id FROM maps WHERE name=?1 AND revision=?2",
+                params![name, directory],
+                |r| Ok(MapId(r.get(0)?)),
+            )
+            .optional()?)
+    }
     fn map(&mut self, name: &str, revision: u32) -> Result<MapId> {
         ensure!(name_ok(name, 256), "invalid map name");
         let tx = self
@@ -724,7 +762,8 @@ impl Storage for Sqlite {
             }
             Refresh::Catalog => {
                 p.catalog = Arc::default();
-                let mut query = tx.prepare("SELECT name,current_id FROM catalog ORDER BY name")?;
+                p.catalog_tiers = Arc::default();
+                let mut query = tx.prepare("SELECT name,current_id,tier FROM catalog LEFT JOIN map_tiers ON map=current_id ORDER BY name")?;
                 let mut rows = query.query([])?;
                 while let Some(r) = rows.next()? {
                     let name: String = r.get(0)?;
@@ -732,16 +771,16 @@ impl Storage for Sqlite {
                         valid_text(&name, 256) && p.catalog.len() < 65536,
                         "invalid catalog"
                     );
+                    if let Some(tier) = r.get::<_, Option<u8>>(2)? {
+                        ensure!((1..=8).contains(&tier), "invalid catalog tier");
+                        Arc::make_mut(&mut p.catalog_tiers).insert(name.clone(), tier);
+                    }
                     Arc::make_mut(&mut p.catalog)
                         .push((name, r.get::<_, Option<i64>>(1)?.map(MapId)));
                 }
             }
             Refresh::Completed(filter) => {
-                if let Some(m) = filter {
-                    p.completed.remove(&m);
-                } else {
-                    p.completed.clear();
-                }
+                p.clear_completed(filter);
                 let mut query=tx.prepare("SELECT DISTINCT player,style,map FROM records WHERE status<>'legacy' AND track=0 AND stage=0 AND (?1 IS NULL OR map=?1)")?;
                 let mut rows = query.query([filter.map(|m| m.0)])?;
                 while let Some(r) = rows.next()? {
@@ -810,7 +849,7 @@ impl Storage for Sqlite {
             let tx = self
                 .db
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let result = insert(&tx, media, run, splits, inline)?;
+            let result = insert(&tx, media, run, splits, inline, RecordGate::default(), 0)?;
             tx.commit()?;
             Ok(result)
         })
@@ -1380,7 +1419,7 @@ mod tests {
             .is_err()
         );
         assert_eq!(db.zones(m)?, [z, end]);
-        db.db.execute_batch("PRAGMA user_version=9;")?;
+        db.db.execute_batch("PRAGMA user_version=10;")?;
         assert!(Sqlite::init(db.db, None).is_err());
         Ok(())
     }
@@ -1403,7 +1442,7 @@ mod tests {
         assert_eq!(
             db.db
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, u8>(0))?,
-            8
+            9
         );
         let b = board(MapId(1));
         assert_eq!(
@@ -1538,7 +1577,7 @@ mod tests {
             let tx = db
                 .db
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let result = insert(&tx, media, run, &[], None)?;
+            let result = insert(&tx, media, run, &[], None, RecordGate::default(), 0)?;
             tx.commit()?;
             Ok(result)
         })?;

@@ -53,6 +53,7 @@ pub struct Session {
     pub runner: Runner,
     pub last: Step,
     local_editor: bool,
+    watch_only: bool,
     address: Option<std::net::IpAddr>,
     open: Option<Box<menus::Open>>,
     menu_epoch: u32,
@@ -85,6 +86,7 @@ pub struct MapWorld {
     pub auth: carve_net::auth::Policy,
     admin: admin::Admin,
     anticheat: bool,
+    zone_locked: bool,
     slots: Vec<Option<Box<Session>>>,
     generations: Vec<u8>,
     by_session: std::collections::HashMap<carve_net::SessionId, usize>,
@@ -107,6 +109,20 @@ impl MapWorld {
         db: Box<dyn Storage>,
         setup: Setup,
     ) -> Result<Self> {
+        Self::configured_capacity(arena, physics, db, setup, DEFAULT_CAPACITY)
+    }
+
+    fn configured_capacity(
+        arena: Arc<Arena>,
+        physics: Physics,
+        db: Box<dyn Storage>,
+        setup: Setup,
+        capacity: usize,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=carve_net::MAX_RUNNERS).contains(&capacity),
+            "invalid player limit"
+        );
         let id = arena.identity;
         let db = carve_db::serve(db, &arena.name, id.directory)?;
         let anticheat = setup.features.anticheat;
@@ -133,13 +149,14 @@ impl MapWorld {
             auth: Default::default(),
             admin: Default::default(),
             anticheat,
-            slots: (0..DEFAULT_CAPACITY).map(|_| None).collect(),
-            generations: vec![0; DEFAULT_CAPACITY],
+            zone_locked: false,
+            slots: (0..capacity).map(|_| None).collect(),
+            generations: vec![0; capacity],
             by_session: Default::default(),
             by_account: Default::default(),
             deferred_errors: 0,
             clock: 0,
-            capacity: DEFAULT_CAPACITY,
+            capacity,
         })
     }
 
@@ -283,6 +300,7 @@ impl MapWorld {
             epoch: self.generations[id],
             last: Step::default(),
             local_editor: editor,
+            watch_only: false,
             address: None,
             open: None,
             menu_epoch: 0,
@@ -478,7 +496,7 @@ impl MapWorld {
             s.last_tick = input.tick;
             stats.players += 1;
             stats.gaps += u32::from(input.missing);
-            if s.event.frozen(self.clock) {
+            if s.event.frozen(self.clock) || s.watch_only && !r.watching() {
                 s.last = Step::default();
                 continue;
             }

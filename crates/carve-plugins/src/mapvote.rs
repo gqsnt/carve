@@ -163,7 +163,10 @@ impl Plugin for Vote {
     }
 
     fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
-        ensure!(s.shared.featured, "Voting is limited to Featured");
+        ensure!(
+            s.shared.control == Control::Vote,
+            "Voting is closed in this world"
+        );
         if self.generation != s.shared.ballot_generation {
             self.generation = s.shared.ballot_generation;
             for v in &mut self.voters {
@@ -176,7 +179,7 @@ impl Plugin for Vote {
         if matches!(cmd.name, "extend" | "rtv" | "rockthevote") {
             ensure!(
                 s.shared.extension_ticks == 0,
-                "Featured extended, voting reopens in {}s",
+                "Channel extended, voting reopens in {}s",
                 (s.shared.extension_ticks as f32 * s.physics().rate.dt()).ceil()
             );
         }
@@ -215,7 +218,7 @@ impl Plugin for Vote {
                         v.extend = false;
                         v.ready = false;
                     }
-                    write!(note, "Featured extended by 5 min  •  {votes}/{needed}")?;
+                    write!(note, "Channel extended by 5 min  •  {votes}/{needed}")?;
                 } else {
                     write!(note, "{} voted to extend  •  {votes}/{needed}", r.name)?;
                 }

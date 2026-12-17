@@ -11,6 +11,15 @@ pub(super) fn read(tx: &Connection) -> Result<Access> {
             .or_default()
             .push((r.get::<_, String>(1)?.parse()?, r.get(2)?));
     }
+    let mut claims = tx.prepare("SELECT account_id,tag,expires_at FROM account_entitlements")?;
+    let mut rows = claims.query([])?;
+    while let Some(r) = rows.next()? {
+        access
+            .claims
+            .entry(AccountId(r.get(0)?))
+            .or_default()
+            .insert(r.get(1)?, r.get(2)?);
+    }
     let mut mutes = tx.prepare(
         "SELECT account_id,expires FROM mutes WHERE expires IS NULL OR expires>unixepoch()",
     )?;

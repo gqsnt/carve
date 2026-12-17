@@ -15,7 +15,7 @@ pub use publication::Refresh;
 mod sqlite;
 mod worker;
 pub use projection::Projection;
-pub use worker::{BatchPort, Reply, Staged, StorageService, serve};
+pub use worker::{BatchPort, RecordGate, Reply, Staged, StorageService, WorldRecords, serve};
 #[cfg(feature = "test-support")]
 pub use worker::{Counters, delayed};
 
@@ -147,6 +147,7 @@ pub struct Outcome {
     pub previous_personal_speed: Option<u32>,
     pub previous_world_speed: Option<u32>,
     pub world_record: bool,
+    pub pending_review: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -175,11 +176,27 @@ pub struct Submission {
 /// after commit. This interface is also used to test slow and failed stores.
 pub trait BatchWriter: Send {
     fn commit(&mut self, batch: &[Submission]) -> Result<Vec<Outcome>>;
+    #[doc(hidden)]
+    fn commit_checked(
+        &mut self,
+        batch: &[Submission],
+        gate: RecordGate<'_>,
+    ) -> Result<Vec<Outcome>> {
+        ensure!(!gate.ranked(), "certified uploads unavailable");
+        self.commit(batch)
+    }
 }
 
 /// New records, their splits and optional ghost frames must commit atomically.
 /// In-memory implementations can use synchronous submissions exclusively.
 pub trait Storage: BatchWriter {
+    fn scratch(&self) -> bool {
+        false
+    }
+    #[doc(hidden)]
+    fn existing_map(&mut self, _name: &str, _directory: u32) -> Result<Option<MapId>> {
+        anyhow::bail!("read-only map lookup unavailable")
+    }
     fn read_media(&self, _id: archive::MediaId) -> Result<archive::Media> {
         anyhow::bail!("no archive")
     }
@@ -218,6 +235,11 @@ pub trait Storage: BatchWriter {
     }
     fn provisioned(&self, _id: AccountId) -> bool {
         false
+    }
+    /// Fleet main-course completions in normal style, descending. Ties
+    /// are ordered by stable account ID. Zero completions have no rank.
+    fn standing(&self, _player: AccountId) -> Option<u32> {
+        None
     }
     fn access(&self) -> Option<&Access> {
         None
@@ -346,6 +368,7 @@ fn outcome(run: Run, id: RecordId, old: Option<&Record>, wr: Option<&Record>) ->
         previous_world_ns: wr.map(|r| r.run.elapsed_ns),
         previous_personal_speed: old.and_then(|r| r.run.finish_speed),
         previous_world_speed: wr.and_then(|r| r.run.finish_speed),
+        pending_review: false,
         world_record: wr.is_none_or(|r| run.elapsed_ns < r.run.elapsed_ns),
     }
 }

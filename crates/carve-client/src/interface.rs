@@ -210,6 +210,7 @@ impl TextPane {
 }
 pub struct Interface {
     pub worlds_open: bool,
+    pub world_page: usize,
     pub studio: studio::Studio,
     pub panel: Panel,
     pub hud: bool,
@@ -234,6 +235,7 @@ impl Default for Interface {
     fn default() -> Self {
         Self {
             worlds_open: false,
+            world_page: 0,
             studio: Default::default(),
             panel: Panel::Play,
             hud: true,

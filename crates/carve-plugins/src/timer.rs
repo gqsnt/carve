@@ -235,6 +235,7 @@ struct Trial<'a> {
     movement: &'a Movement,
     inputs: Option<&'a cin::Stream>,
     eligible: bool,
+    starts_closed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -736,6 +737,19 @@ impl Attempt {
     }
 }
 
+impl Runner {
+    /// Called only at the detached world's configured hard ceiling.
+    /// No partial attempt is submitted as a finish.
+    pub fn retire_attempt(&mut self) {
+        if self.phase() == Phase::Running {
+            self.timer.set(Phase::Invalid);
+            self.notice(format_args!(
+                "Overtime limit reached • returning to a live channel"
+            ));
+        }
+    }
+}
+
 impl Timer {
     pub fn recording_bytes(&self) -> usize {
         let bytes = |a: &Attempt| a.capture.data.as_ref().map_or(0, Recorder::len);
@@ -838,6 +852,10 @@ impl Timer {
                 continue;
             }
             if matches!(change, Change::Start) {
+                if t.starts_closed {
+                    self.set(Phase::Practice);
+                    return Ok(());
+                }
                 self.stage = t.board.stage.max(1);
                 self.comparison = None;
                 events.emit(Event::Start)?;
@@ -908,7 +926,8 @@ impl Plugin for Timing {
             io: &r.io,
             movement: m,
             inputs: Some(&r.inputs),
-            eligible: !r.event_unranked && r.repeat.is_none_or(|v| !v.drill),
+            starts_closed: s.shared.starts_closed,
+            eligible: !s.shared.scratch && !r.event_unranked && r.repeat.is_none_or(|v| !v.drill),
         };
         if let Err(e) = r.timer.advance(trial, s.shared.db.as_mut(), events) {
             r.timer.set(Phase::Invalid);
@@ -941,6 +960,7 @@ impl Plugin for Timing {
             return Ok(());
         }
         ensure!(!r.watching(), "Leave replay with !spec or !r");
+        ensure!(!s.shared.scratch, "Scratch storage is read-only");
         ensure!(r.editor, "only authorized course editors can place zones");
         let mut words = cmd.args.split_ascii_whitespace();
         let kind = courses::zone_kind(words.next().context("missing zone kind")?)?;
@@ -1097,6 +1117,7 @@ impl<'a> Observation<'a> {
             movement,
             inputs: None,
             eligible: true,
+            starts_closed: false,
         };
         self.timer
             .advance(trial, &mut self.database, &mut self.events)?;

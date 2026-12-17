@@ -19,7 +19,6 @@ pub type Reply = Result<Outcome, Arc<str>>;
 
 pub(super) enum Work {
     Media(archive::Request),
-    Resolve(Principal, SyncSender<Result<Admission>>),
     Mount(Revision),
     Account(AccountId, String, String),
     Tier(MapTier),
@@ -29,11 +28,15 @@ pub(super) enum Work {
     Invalidate(RecordId, AccountId, String),
     Ghost(RecordId),
 }
+mod ledger;
 mod service;
+use ledger::Ledger;
+pub use ledger::{RecordGate, WorldRecords};
 pub use service::StorageService;
 type Delivery = Arc<Mutex<Updates>>;
 type Boot = Result<(MapId, Arc<Projection>)>;
 enum Message {
+    Resolve(Principal, SyncSender<Result<Admission>>),
     #[cfg(feature = "test-support")]
     Drain {
         ready: SyncSender<()>,
@@ -41,6 +44,7 @@ enum Message {
     },
     Open {
         id: u64,
+        ledger: Ledger,
         name: String,
         directory: u32,
         results: Replies,
@@ -60,15 +64,21 @@ struct Queue {
 }
 struct Endpoint {
     id: u64,
+    ledger: Ledger,
     queue: Arc<Queue>,
 }
 impl Endpoint {
     fn send(&self, job: Work) -> Result<()> {
-        self.queue
-            .tx
+        self.ledger.allow(&job)?;
+        self.queue.send(Message::Job(self.id, job))
+    }
+}
+impl Queue {
+    fn send(&self, msg: Message) -> Result<()> {
+        self.tx
             .as_ref()
             .context("storage stopped")?
-            .try_send(Message::Job(self.id, job))
+            .try_send(msg)
             .map_err(|e| match e {
                 mpsc::TrySendError::Full(_) => anyhow::anyhow!("storage queue full"),
                 mpsc::TrySendError::Disconnected(_) => anyhow::anyhow!("storage worker stopped"),
@@ -139,6 +149,13 @@ pub(super) struct Client {
 }
 
 impl Client {
+    pub fn resolve(&self, p: Principal, tx: SyncSender<Result<Admission>>) -> Result<()> {
+        ensure!(!self.scratch(), "Scratch storage is read-only");
+        self.endpoint.queue.send(Message::Resolve(p, tx))
+    }
+    pub fn scratch(&self) -> bool {
+        self.endpoint.ledger.scratch()
+    }
     pub fn flag(
         &self,
         actor: AccountId,
@@ -146,6 +163,9 @@ impl Client {
         tick: u32,
         data: incident::Clip<'_>,
     ) -> bool {
+        if self.scratch() {
+            return false;
+        }
         let Some(mut evidence) = self
             .endpoint
             .queue
@@ -346,6 +366,7 @@ impl BatchPort {
         Ok(Self {
             endpoint: Arc::new(Endpoint {
                 id: 0,
+                ledger: Ledger::Standard,
                 queue: Arc::new(Queue {
                     tx: Some(tx),
                     thread: Some(thread),
@@ -411,6 +432,7 @@ pub(crate) trait Backend: Send + 'static {
     fn moderate(&mut self, d: Decision) -> Result<()>;
     fn unmount(&mut self, content: ContentIdentity);
     fn map(&mut self, name: &str, directory: u32) -> Result<MapId>;
+    fn existing_map(&mut self, name: &str, directory: u32) -> Result<Option<MapId>>;
     fn cursor(&mut self) -> Result<i64>;
     fn changes(&mut self, cursor: i64, force: bool) -> Result<Vec<(i32, i64, i64)>>;
     fn refresh(&mut self, p: &mut Projection, scope: Refresh) -> Result<()>;
@@ -420,7 +442,7 @@ pub(crate) trait Backend: Send + 'static {
     fn replace_zones(&mut self, map: MapId, zones: &[Zone]) -> Result<()>;
     fn invalidate(&mut self, id: RecordId, actor: AccountId, reason: &str) -> Result<()>;
     fn replay(&mut self, id: RecordId) -> Result<Vec<u8>>;
-    fn commit(&mut self, batch: &[Submission]) -> Result<Vec<Outcome>>;
+    fn commit(&mut self, batch: &[Submission], gate: RecordGate<'_>) -> Result<Vec<Outcome>>;
     fn interval(&self) -> std::time::Duration {
         std::time::Duration::from_millis(100)
     }
@@ -431,6 +453,9 @@ impl Backend for Box<dyn Storage> {
     }
     fn unmount(&mut self, content: ContentIdentity) {
         self.as_mut().unmount(content)
+    }
+    fn existing_map(&mut self, name: &str, directory: u32) -> Result<Option<MapId>> {
+        self.as_mut().existing_map(name, directory)
     }
     fn map(&mut self, name: &str, directory: u32) -> Result<MapId> {
         self.as_mut().map(name, directory)
@@ -468,8 +493,8 @@ impl Backend for Box<dyn Storage> {
     fn replay(&mut self, id: RecordId) -> Result<Vec<u8>> {
         self.as_ref().replay(id)
     }
-    fn commit(&mut self, batch: &[Submission]) -> Result<Vec<Outcome>> {
-        self.as_mut().commit(batch)
+    fn commit(&mut self, batch: &[Submission], gate: RecordGate<'_>) -> Result<Vec<Outcome>> {
+        self.as_mut().commit_checked(batch, gate)
     }
 }
 fn live(map: MapId, data: Arc<Projection>) -> Live {

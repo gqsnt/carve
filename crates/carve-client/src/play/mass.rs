@@ -330,9 +330,12 @@ fn rotate(
         ensure!(start.elapsed() < TIMEOUT, "missing Prepare");
         thread::sleep(Duration::from_millis(1));
     }
-    let infos: Vec<_> = runners
+    let routes: Vec<_> = runners
         .iter()
-        .map(|r| r.play.game.transition().map(|o| o.info))
+        .map(|r| {
+            let g = &r.play.game;
+            Some(g.resume()?.preflight(g.transition()?))
+        })
         .collect();
     let dest = options(root, hub, DST)?;
     let scenes = load(
@@ -345,7 +348,7 @@ fn rotate(
                 gpu,
                 format,
                 SIZE,
-                infos[i],
+                routes[i].as_ref(),
                 || true,
             )?))
         },

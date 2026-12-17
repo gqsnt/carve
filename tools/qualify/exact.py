@@ -199,8 +199,8 @@ def storage(r):
     for backend in ("sqlite", "postgres"):
         ignored = backend == "postgres"
         report = test(r, schema, backend + "_conformance", ignored=ignored)
-        for v in (6, 7):
-            found = re.search(rf"schema {v}->8 rows and SHA-256 preserved \[(.*?)\]", report)
+        for v in (6, 7, 8):
+            found = re.search(rf"schema {v}->9 rows and SHA-256 preserved \[(.*?)\]", report)
             need(found and "incompatible Hub rejected" in report, "migration evidence")
             migrations.append(bytes(int(x, 16) for x in found[1].split(", ")).hex())
         report = test(r, admission, backend + "_first_connection", ignored=ignored)
@@ -215,7 +215,7 @@ def storage(r):
     need("sealed CGH1 CGH2 CGH3 CGH4" in test(r, archive, "frozen_render_tapes"), "ghost compatibility")
     test(r, admission, "stored_local_and_lossy_udp_inputs_reproduce_subtick_finishes")
     need(len(incidents) == 4 and len(set(incidents)) == 1, "incident state mismatch")
-    need(len(migrations) == 4 and len(set(migrations)) == 1, "migration content mismatch")
+    need(len(migrations) == 6 and len(set(migrations)) == 1, "migration content mismatch")
     need(proofs == ["1731091123"] * 2, "wrong proof time")
     r.metrics.update(incidents=incidents, migrations=migrations, portable_ns=proofs, first_join_denied=2,
                      rejected_portable_tampers=16, legacy=["VFY1", "VFY2", "CGH1", "CGH2", "CGH3", "CGH4"])
@@ -234,26 +234,30 @@ def protocol(r):
     match = re.search(r"wire capture packets=(\d+) clear_private_fields=0", capture)
     need(match and int(match[1]) >= 6, "missing private datagram capture")
     report = test(r, transport, "", 16)
-    for check in ("frozen_crv14_query", "third_widget_is_independent", "spaced_samples_survive",
+    for check in ("discovery_and_frozen_crv16_crv17_refusal", "channel_navigation_and_signed_room_scope",
+                  "all_32_channels_and_full_personal_fit_without_dropping_destinations",
+                  "frozen_crv14_query", "third_widget_is_independent", "spaced_samples_survive",
                   "selective_retries_follow", "actual_udp_loss_jitter_bursts"):
         need(check in report, "missing protocol test " + check)
     complete = re.findall(r"ordered (\S+) delivered=1000 lost=(\d+)/(\d+) resent=(\d+) overflow=19/19", report)
     need(len(complete) == 3 and all(int(row[-1]) > 0 and int(row[1]) > 0 for row in complete),
          "incomplete event delivery or perturbation")
     test(r, dedicated, "same_tick_broadcasts_arrive_in_order_across_a_lost_snapshot_window")
-    for case in ("moderation_across_worlds_separates_session_and_account_numbers",
+    for case in ("preflight_uses_live_serial_and_resume_uses_only_previous_grant",
+                 "scoped_catalog_can_prepare_before_promotion_and_bad_summary_recovers",
+                 "moderation_across_worlds_separates_session_and_account_numbers",
                  "persisted_rotation_and_preload_commit_are_live", "cancelled_enter_rolls_back",
                  "committed_ban_mid_transfer_refuses_target_before_slot",
                  "crash_rebind_and_persisted_key_rolling_restart"):
         test(r, server, case)
     need("route_unchanged=true" in test(r, server, "signed_transfer_cross_world_spectate_and_party_follow"),
          "transfer opened new route")
-    roster = test(r, server, "featured_500_hidden_last_page_and_300_votes")
+    roster = test(r, server, "landing_500_hidden_last_page_and_300_votes")
     need("500/500 hidden=true page=16/16 RTV 299=false 300=true" in roster, "incomplete roster")
     sound = test(r, client, "commit_retargets_soundscape_without_reopening_the_device")
     need("soundscape_switches=150 device_opens=1" in sound, "audio handle lost")
     test(r, client, "transfer_silences_queued_old_map_music")
-    r.metrics.update(version=15, encrypted_capture=int(match[1]), plaintext_private=0, ordered=complete,
+    r.metrics.update(version=18, encrypted_capture=int(match[1]), plaintext_private=0, ordered=complete,
                      hidden_roster=500, rtv=300, commits_reconnected=0, audio_null_device_opens=1)
     r.measured("packets", "recovery", "device")
     r.witness.update(completeness=True, perturbation=True)

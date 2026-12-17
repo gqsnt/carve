@@ -201,7 +201,7 @@ impl InitialScene {
     }
     fn decode(
         o: &Options,
-        destination: Option<carve_net::ServerInfo>,
+        destination: Option<&carve_net::auth::Resume>,
         running: &impl Fn() -> bool,
     ) -> Result<Self> {
         let start = Instant::now();
@@ -260,7 +260,7 @@ impl PreparedScene {
         gpu: &Gpu,
         format: TextureFormat,
         size: [u32; 2],
-        destination: Option<carve_net::ServerInfo>,
+        destination: Option<&carve_net::auth::Resume>,
         running: impl Fn() -> bool,
     ) -> Result<Self> {
         let data = InitialScene::decode(o, destination, &running)?;

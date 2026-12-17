@@ -10,6 +10,16 @@ pub(super) fn read(tx: &mut Transaction<'_>) -> Result<Access> {
             .or_default()
             .push((r.try_get::<_, &str>(1)?.parse()?, r.try_get(2)?));
     }
+    for r in tx.query(
+        "SELECT account_id,tag,expires_at FROM account_entitlements",
+        &[],
+    )? {
+        access
+            .claims
+            .entry(AccountId(r.try_get(0)?))
+            .or_default()
+            .insert(r.try_get(1)?, r.try_get(2)?);
+    }
     for r in tx.query("SELECT account_id,expires FROM mutes WHERE expires IS NULL OR expires>extract(epoch FROM now())",&[])?{
         access.mutes.insert(AccountId(r.try_get(0)?),r.try_get(1)?);
     }

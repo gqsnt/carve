@@ -31,6 +31,7 @@ fn attach(
     i: usize,
     target: usize,
     prior: Option<&auth::Resume>,
+    ticket: Option<&auth::Ticket>,
 ) -> Result<Rider> {
     let addr = h.local_addr()?;
     let arena = h.worlds[target].game.server.arena.clone();
@@ -41,7 +42,7 @@ fn attach(
                 &name(i),
                 arena.identity,
                 &arena.map,
-                None,
+                ticket,
                 prior,
                 || true,
             )
@@ -78,7 +79,8 @@ impl Soak {
         let mut riders = Vec::with_capacity(n);
         for i in 0..n {
             riders.push(
-                attach(&mut hub, now, i, 0, None).with_context(|| format!("join {}", i + 1))?,
+                attach(&mut hub, now, i, 0, None, None)
+                    .with_context(|| format!("join {}", i + 1))?,
             );
         }
         assert_eq!(hub.population(), n);
@@ -102,7 +104,7 @@ impl Soak {
             assert_eq!(self.hub.population(), self.riders.len() - 1);
         }
         let target = self.riders[i].world;
-        let next = attach(&mut self.hub, self.now, i, target, Some(&prior))?;
+        let next = attach(&mut self.hub, self.now, i, target, Some(&prior), None)?;
         assert!(self.riders[i].client.superseded_by(&next.client));
         self.riders[i] = next;
         self.reconnects += 1;
@@ -324,8 +326,8 @@ impl Soak {
                 (cmd, command)
             })
             .with_context(|| format!("{n} players tick {t}"))?;
-            let featured = self.hub.featured().context("missing Featured")?;
-            if request == Some(self.hub.worlds[featured].name()) {
+            let landing = self.hub.head(0).context("missing landing")?;
+            if request == Some(self.hub.worlds[landing].name()) {
                 turns += 1;
                 next = t + 125;
                 request = None;
@@ -361,7 +363,7 @@ impl Soak {
                 assert_eq!(hud.phase, RunPhase::Running);
                 assert!(hud.elapsed_ns > elapsed, "run reset on {t}");
                 elapsed = hud.elapsed_ns;
-                if w.state == Lifecycle::Overtime {
+                if matches!(w.state, Lifecycle::Overtime { .. }) {
                     overtime += 1;
                 }
                 let a = self.riders[0]
@@ -406,12 +408,140 @@ impl Soak {
         assert!(self.max_commit < Duration::from_millis(200));
         assert_eq!(self.hub.worlds.len(), 3);
         assert_eq!(self.hub.rally_count(), 1);
-        assert_eq!(self.hub.worlds[0].state, Lifecycle::Overtime);
-        assert_eq!(
-            self.hub.worlds[self.hub.featured().unwrap()].name(),
-            MAPS[1]
-        );
+        assert!(matches!(
+            self.hub.worlds[0].state,
+            Lifecycle::Overtime { .. }
+        ));
+        assert_eq!(self.hub.worlds[self.hub.head(0).unwrap()].name(), MAPS[1]);
         self.check();
         Ok(())
     }
+}
+
+#[test]
+#[ignore = "Release synthetic clock, 500 real UDP clients and authenticated room owners"]
+fn multichannel_500() -> Result<()> {
+    let (f, mut cfg) = channels::fleet()?;
+    let issuer = auth::Issuer::generate()?;
+    cfg.auth.issuer = issuer.public_key();
+    for n in 1..=3 {
+        channels::entitle(&f, n)?;
+    }
+    channels::staff(&f, 4)?;
+    let mut hub = Hub::bind(cfg.prepare(None, None)?)?;
+    let now = Instant::now();
+    let mut riders = Vec::with_capacity(500);
+    for i in 0..500 {
+        let cert = (i < 4)
+            .then(|| channels::ticket(&issuer, i as i64 + 1, &name(i)))
+            .transpose()?;
+        riders.push(attach(&mut hub, now, i, 0, None, cert.as_ref())?);
+    }
+    let mut s = Soak {
+        hub,
+        riders,
+        now,
+        frames: 0,
+        reconnects: 0,
+        transfers: 0,
+        max_commit: Duration::ZERO,
+        max_probes: 0,
+    };
+    for frame in 0..500 {
+        if (110..338).contains(&frame) {
+            let client = &mut s.riders[frame - 110 + 4].client;
+            client.navigate(Navigate::Channel(if frame < 238 { 2 } else { 3 }))?;
+        }
+        s.tick(|i| {
+            let command = match (i, frame) {
+                (0, 100) | (1, 102) => line("!room bhop_2easy private"),
+                (2, 104) => line("!room bhop_octagon"),
+                (3, 106) => line("!room staff bhop_2easy"),
+                _ => None,
+            };
+            (UserCmd::default(), command)
+        })?;
+    }
+    assert_eq!(s.transfers, 232);
+    assert_eq!(s.hub.worlds.len(), 7);
+    for (i, pop) in [268, 128, 100].into_iter().enumerate() {
+        let w = &s.hub.worlds[s.hub.head(i).context("missing head")?];
+        assert_eq!(w.population(), pop);
+    }
+    let places = s.riders[..4]
+        .iter()
+        .map(|r| r.world)
+        .collect::<HashSet<_>>();
+    assert_eq!(places.len(), 4);
+    let public = s.riders[499]
+        .client
+        .hub()
+        .context("no public view")?
+        .clone();
+    assert_eq!(public.hidden_rooms, 3);
+    assert_eq!(public.worlds.len(), 4);
+    for (n, r) in s.riders.iter().enumerate() {
+        assert_eq!(
+            r.client.hub(),
+            Some(&public),
+            "shared directory mismatch on client {n}"
+        );
+        let panel = r.client.personal().context("no personal publication")?;
+        assert_eq!(
+            panel.private_worlds.len(),
+            match n {
+                0..=2 => 1,
+                3 => 4,
+                _ => 0,
+            }
+        );
+        assert_eq!(r.client.summary_errors(), 0);
+    }
+    let encodes = s.hub.directory.public_encodes;
+    let personal = s.hub.directory.personal_encodes;
+    for _ in 0..8 {
+        s.hub.publish(s.now);
+    }
+    assert_eq!(s.hub.directory.public_encodes, encodes);
+    assert_eq!(s.hub.directory.personal_encodes, personal);
+    let expert = s.hub.channels[2].head;
+    s.hub.changelevel("beginner", "bhop_eazy_v2")?;
+    for _ in 0..380 {
+        s.tick(|_| (UserCmd::default(), None))?;
+    }
+    assert_eq!(s.transfers, 500);
+    assert_eq!(s.hub.worlds[s.hub.head(0).unwrap()].name(), "bhop_eazy_v2");
+    assert_eq!(s.hub.worlds[s.hub.head(1).unwrap()].name(), "bhop_lego2");
+    s.hub.changelevel("intermediate", "bhop_octagon")?;
+    for _ in 0..420 {
+        s.tick(|_| (UserCmd::default(), None))?;
+    }
+    assert_eq!(s.transfers, 628);
+    assert_eq!(s.hub.worlds[s.hub.head(1).unwrap()].name(), "bhop_octagon");
+    assert_eq!(s.hub.channels[2].head, expert);
+    for (i, r) in s.riders.iter().enumerate() {
+        assert_eq!(s.hub.locate(r.id).unwrap().0, r.world);
+        if i < 4 {
+            assert!(places.contains(&r.world));
+        }
+        let w = &s.hub.worlds[r.world];
+        assert_eq!(s.hub.grants[&r.id].epoch, w.epoch());
+        assert_eq!(r.client.hub(), s.riders[499].client.hub());
+        assert_eq!(r.client.summary_errors(), 0);
+    }
+    assert_eq!(s.hub.rotation.arena_loads(), 5);
+    assert_eq!(s.hub.traffic().joined, 500);
+    assert_eq!(s.hub.traffic().transfers, 628);
+    assert!(s.max_commit < Duration::from_millis(200));
+    println!(
+        "synthetic 100 Hz • 6 synthetic catalog maps • {} frames • 500 clients • 3 channels, 3 VIP rooms, 1 staff • 2 promotions • {} transfers • max preloaded Commit→Enter {:.3} ms • {} shared encodes, {} personal encodes • {:?}",
+        s.frames,
+        s.transfers,
+        s.max_commit.as_secs_f64() * 1000.,
+        s.hub.directory.public_encodes,
+        s.hub.directory.personal_encodes,
+        s.hub.traffic()
+    );
+    s.check();
+    Ok(())
 }

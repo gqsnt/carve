@@ -3,7 +3,8 @@
 //! One worker owns all database connections, including LISTEN.
 use super::{Decision, authority::Tx};
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
+use std::collections::BTreeSet;
 use std::{
     path::PathBuf,
     sync::{
@@ -25,20 +26,23 @@ ALTER TABLE hub_commands ADD COLUMN request_key TEXT;
 ALTER TABLE hub_commands ADD COLUMN activated BIGINT;
 ALTER TABLE hub_commands ADD COLUMN verb TEXT NOT NULL DEFAULT 'rotate';
 CREATE UNIQUE INDEX hub_request ON hub_commands(hub,request_key);";
-pub(super) fn check_sqlite(c: &Connection) -> Result<()> {
+pub(super) fn check_sqlite(c: &Connection, upgrade: bool) -> Result<()> {
     for (table, shape, pk) in [
         ("hub_presence", PRESENCE.to_string(), "hub"),
         ("hub_commands", format!("seq:integer,{COMMANDS}"), "seq"),
     ] {
         let (actual,key):(String,String)=c.query_row("SELECT group_concat(name||':'||lower(type),',' ORDER BY cid),max(CASE WHEN pk=1 THEN name END) FROM pragma_table_info(?)",[table],|r|Ok((r.get(0)?,r.get(1)?)))?;
         ensure!(key == pk, "incompatible {table} primary key");
-        if table == "hub_commands" && actual == shape {
+        if upgrade && table == "hub_commands" && actual == shape {
             c.execute_batch(UPGRADE)?;
         } else {
             ensure!(
                 actual
                     == if table == "hub_commands" {
-                        format!("{shape}{CONTROL}")
+                        format!(
+                            "{shape}{CONTROL}{}",
+                            if upgrade { "" } else { ",channel:text" }
+                        )
                     } else {
                         shape
                     },
@@ -49,7 +53,7 @@ pub(super) fn check_sqlite(c: &Connection) -> Result<()> {
     Ok(())
 }
 #[cfg(feature = "postgres")]
-pub(super) fn check_pg(tx: &mut postgres::Transaction<'_>) -> Result<()> {
+pub(super) fn check_pg(tx: &mut postgres::Transaction<'_>, upgrade: bool) -> Result<()> {
     for (table, shape, pk) in [
         ("hub_presence", PRESENCE.to_string(), "hub"),
         ("hub_commands", format!("seq:bigint,{COMMANDS}"), "seq"),
@@ -62,13 +66,16 @@ pub(super) fn check_pg(tx: &mut postgres::Transaction<'_>) -> Result<()> {
             row.try_get::<_, &str>(1)? == pk,
             "incompatible {table} primary key"
         );
-        if table == "hub_commands" && actual == shape {
+        if upgrade && table == "hub_commands" && actual == shape {
             tx.batch_execute(UPGRADE)?;
         } else {
             ensure!(
                 actual
                     == if table == "hub_commands" {
-                        format!("{shape}{CONTROL}")
+                        format!(
+                            "{shape}{CONTROL}{}",
+                            if upgrade { "" } else { ",channel:text" }
+                        )
                     } else {
                         shape
                     },
@@ -84,7 +91,15 @@ const ONLINE: &str = "SELECT label,endpoint,players,capacity FROM hub_presence W
 ORDER BY players DESC,hub LIMIT 4096";
 const ACTIVATE: &str = "UPDATE hub_commands SET activated=COALESCE(activated,$1)
 WHERE hub=$2 AND seq=$3 AND verb='rotate' AND completed IS NULL";
-const PENDING: &str = "SELECT seq,map,activated IS NOT NULL FROM hub_commands WHERE hub=$1 AND verb='rotate' AND completed IS NULL ORDER BY seq LIMIT 1";
+// One FIFO per channel. A tail waiting for a protected attempt on one
+// channel must not hold up an operator command for another.
+const PENDING: &str = "SELECT seq,map,activated IS NOT NULL,channel FROM hub_commands
+ WHERE seq IN (SELECT min(seq) FROM hub_commands WHERE hub=$1 AND verb='rotate'
+ AND completed IS NULL GROUP BY channel) ORDER BY seq LIMIT 64";
+const RECOVERY: &str = "SELECT seq,map,activated IS NOT NULL,channel FROM hub_commands
+ WHERE seq IN (SELECT max(seq) FROM hub_commands WHERE hub=$1 AND verb='rotate'
+ AND (outcome='applied' OR (activated IS NOT NULL AND completed IS NULL))
+ GROUP BY channel) ORDER BY seq DESC LIMIT 64";
 const ACK: &str =
     "UPDATE hub_commands SET completed=$3,outcome=$4 WHERE hub=$1 AND seq=$2 AND completed IS NULL";
 
@@ -115,6 +130,7 @@ pub struct Population {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Command {
     pub seq: i64,
+    pub channel: String,
     pub map: String,
     pub activated: bool,
 }
@@ -184,6 +200,7 @@ impl Ledger {
         &mut self,
         hub: &str,
         key: &str,
+        channel: &str,
         map: &str,
         policy: Option<&Decision>,
         now: i64,
@@ -191,7 +208,7 @@ impl Ledger {
         match self {
             Self::Sqlite(c) => {
                 let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                let ack = Tx::Sqlite(&tx).enqueue(hub, key, map, now, policy)?;
+                let ack = Tx::Sqlite(&tx).enqueue(hub, key, channel, map, now, policy)?;
                 tx.commit()?;
                 Ok(ack)
             }
@@ -202,7 +219,7 @@ impl Ledger {
                 if policy.is_some() {
                     tx.execute("SELECT epoch FROM meta FOR UPDATE", &[])?;
                 }
-                let ack = Tx::Pg(&mut tx).enqueue(hub, key, map, now, policy)?;
+                let ack = Tx::Pg(&mut tx).enqueue(hub, key, channel, map, now, policy)?;
                 if ack.1 && policy.is_none() {
                     tx.batch_execute("NOTIFY carve_hub_command")?;
                 }
@@ -218,31 +235,38 @@ impl Ledger {
             Self::Postgres(c) => c.execute(ACTIVATE, &[&now, &hub, &seq])? == 1,
         })
     }
-    fn next(&mut self, hub: &str) -> Result<Option<Command>> {
-        let cmd = match self {
-            Self::Sqlite(c) => c
-                .query_row(PENDING, [hub], |r| {
+    fn commands(&mut self, hub: &str, query: &str) -> Result<Vec<Command>> {
+        match self {
+            Self::Sqlite(c) => {
+                let mut q = c.prepare(query)?;
+                Ok(q.query_map([hub], |r| {
                     Ok(Command {
                         seq: r.get(0)?,
                         map: r.get(1)?,
                         activated: r.get(2)?,
+                        channel: r.get(3)?,
                     })
-                })
-                .optional()?,
+                })?
+                .collect::<rusqlite::Result<_>>()?)
+            }
             #[cfg(feature = "postgres")]
-            Self::Postgres(c) => {
-                if let Some(r) = c.query_opt(PENDING, &[&hub])? {
-                    Some(Command {
+            Self::Postgres(c) => c
+                .query(query, &[&hub])?
+                .into_iter()
+                .map(|r| {
+                    Ok(Command {
                         seq: r.try_get(0)?,
                         map: r.try_get(1)?,
                         activated: r.try_get(2)?,
+                        channel: r.try_get(3)?,
                     })
-                } else {
-                    None
-                }
-            }
-        };
-        Ok(cmd)
+                })
+                .collect(),
+        }
+    }
+    #[cfg(test)]
+    fn next(&mut self, hub: &str) -> Result<Option<Command>> {
+        Ok(self.commands(hub, PENDING)?.into_iter().next())
     }
     fn complete(&mut self, hub: &str, seq: i64, outcome: &str, now: i64) -> Result<bool> {
         Ok(match self {
@@ -287,6 +311,7 @@ enum Work {
     Count(u16),
     Submit {
         key: String,
+        channel: String,
         map: String,
         policy: Option<Box<Decision>>,
     },
@@ -308,7 +333,7 @@ pub struct Control {
     rx: Receiver<Update>,
     handle: Option<JoinHandle<()>>,
     stopping: Arc<AtomicBool>,
-    recovery: Option<Command>,
+    recovery: Vec<Command>,
 }
 impl Control {
     pub fn spawn(source: Source, id: Identity) -> Result<Self> {
@@ -327,7 +352,7 @@ impl Control {
                         return;
                     }
                 };
-                if ready.send(sql.next(&id.hub)).is_err() {
+                if ready.send(sql.commands(&id.hub, RECOVERY)).is_err() {
                     return;
                 }
                 let emit = |mut event| {
@@ -346,7 +371,7 @@ impl Control {
                 let mut count = 0;
                 let mut heartbeat = Instant::now();
                 let mut scan = heartbeat;
-                let mut current = None;
+                let mut current = BTreeSet::new();
                 let mut retry = false;
                 let mut work = None;
                 loop {
@@ -375,9 +400,14 @@ impl Control {
                         // the connection vanishes during COMMIT.
                         match work.as_ref() {
                             Some(Work::Count(n)) => count = *n,
-                            Some(Work::Submit { key, map, policy }) => {
+                            Some(Work::Submit {
+                                key,
+                                channel,
+                                map,
+                                policy,
+                            }) => {
                                 let (seq, inserted) =
-                                    sql.submit(&id.hub, key, map, policy.as_deref(), now)?;
+                                    sql.submit(&id.hub, key, channel, map, policy.as_deref(), now)?;
                                 emit(Update::Persisted(seq));
                                 if policy.is_some() && inserted {
                                     emit(Update::Applied(seq));
@@ -405,7 +435,6 @@ impl Control {
                                 } else {
                                     emit(Update::Stale(*seq));
                                 }
-                                current = None;
                                 scan = Instant::now();
                             }
                             None => {}
@@ -417,12 +446,15 @@ impl Control {
                             heartbeat = Instant::now() + Duration::from_secs(2);
                         }
                         if sql.notified()? || Instant::now() >= scan {
-                            if let Some(cmd) = sql.next(&id.hub)?
-                                && Some((cmd.seq, cmd.activated)) != current
-                            {
-                                current = Some((cmd.seq, cmd.activated));
-                                emit(Update::Pending(cmd));
+                            let mut next = BTreeSet::new();
+                            for cmd in sql.commands(&id.hub, PENDING)? {
+                                let key = (cmd.seq, cmd.activated);
+                                next.insert(key);
+                                if !current.contains(&key) {
+                                    emit(Update::Pending(cmd));
+                                }
                             }
+                            current = next;
                             scan = Instant::now() + Duration::from_millis(500);
                         }
                         Ok(())
@@ -435,7 +467,7 @@ impl Control {
                             let _ = events.try_send(Update::Error(e.to_string()));
                         }
                         retry = true;
-                        current = None;
+                        current.clear();
                         std::thread::park_timeout(Duration::from_millis(200));
                     }
                 }
@@ -465,11 +497,18 @@ impl Control {
         self.queue(Work::Count(n))
     }
     pub fn request(&self, map: String) -> Result<()> {
+        self.changelevel("", map)
+    }
+    pub fn changelevel(&self, channel: &str, map: String) -> Result<()> {
+        ensure!(
+            channel.is_empty() || super::admin::valid_tag(channel),
+            "invalid channel"
+        );
         ensure!(
             !map.is_empty() && map.len() <= 192 && !map.chars().any(char::is_control),
             "invalid map"
         );
-        self.submit(map, None)
+        self.submit(channel.into(), map, None)
     }
     pub fn moderate(&self, d: Decision) -> Result<()> {
         d.validate()?;
@@ -480,9 +519,9 @@ impl Control {
             ),
             "unsupported policy"
         );
-        self.submit(String::new(), Some(Box::new(d)))
+        self.submit(String::new(), String::new(), Some(Box::new(d)))
     }
-    fn submit(&self, map: String, policy: Option<Box<Decision>>) -> Result<()> {
+    fn submit(&self, channel: String, map: String, policy: Option<Box<Decision>>) -> Result<()> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let key = format!(
             "{}-{}-{}",
@@ -490,13 +529,16 @@ impl Control {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
-        self.queue(Work::Submit { key, map, policy })
+        self.queue(Work::Submit {
+            key,
+            channel,
+            map,
+            policy,
+        })
     }
-    pub fn recovering(&self) -> Option<&str> {
-        self.recovery
-            .as_ref()
-            .filter(|cmd| cmd.activated)
-            .map(|cmd| cmd.map.as_str())
+    /// Newest applied or activated head first, at most one per slug.
+    pub fn recovering(&self) -> &[Command] {
+        &self.recovery
     }
     pub fn activate(&self, seq: i64) -> Result<()> {
         self.queue(Work::Activate(seq))
@@ -547,13 +589,26 @@ mod tests {
             }
         );
         assert_eq!(b.presence(&beta, 12, 14)?.total, 12);
-        let (x, new) = b.submit(&alpha.hub, "key-a", "surf_one", None, 30)?;
+        let (x, new) = b.submit(&alpha.hub, "key-a", "beginner", "surf_one", None, 30)?;
         assert!(new);
         assert_eq!(
-            a.submit(&alpha.hub, "key-a", "surf_one", None, 31)?,
+            a.submit(&alpha.hub, "key-a", "beginner", "surf_one", None, 31)?,
             (x, false)
         );
-        let (y, _) = b.submit(&alpha.hub, "key-b", "surf_two", None, 30)?;
+        let (y, _) = b.submit(&alpha.hub, "key-b", "beginner", "surf_two", None, 30)?;
+        assert!(
+            b.submit(&alpha.hub, "key-a", "expert", "surf_one", None, 31)
+                .is_err()
+        );
+        let (z, _) = b.submit(&alpha.hub, "key-expert", "expert", "surf_three", None, 30)?;
+        assert_eq!(
+            b.commands(&alpha.hub, PENDING)?
+                .iter()
+                .map(|c| c.seq)
+                .collect::<Vec<_>>(),
+            [x, z]
+        );
+        assert!(b.activate(&alpha.hub, z, 31)?);
         assert!(!b.next(&alpha.hub)?.unwrap().activated);
         assert!(b.activate(&alpha.hub, x, 30)?);
         assert!(b.activate(&alpha.hub, x, 31)?);
@@ -563,11 +618,31 @@ mod tests {
         let mut a = Ledger::connect(&src)?;
         assert_eq!(a.next(&alpha.hub)?.unwrap().seq, x);
         assert!(a.next(&alpha.hub)?.unwrap().activated);
+        let control = Control::spawn(src.clone(), alpha.clone())?;
+        let heads = control.recovering();
+        assert_eq!(heads.len(), 2);
+        assert_eq!(
+            (heads[0].channel.as_str(), heads[0].map.as_str()),
+            ("expert", "surf_three")
+        );
+        assert_eq!(
+            (heads[1].channel.as_str(), heads[1].map.as_str()),
+            ("beginner", "surf_one")
+        );
+        drop(control);
+        assert!(a.complete(&alpha.hub, z, "applied", 31)?);
         assert!(a.complete(&alpha.hub, x, "applied", 31)?);
         assert!(!b.activate(&alpha.hub, x, 32)?);
         assert!(!b.complete(&alpha.hub, x, "applied", 32)?);
         assert_eq!(a.next(&alpha.hub)?.unwrap().seq, y);
         a.complete(&alpha.hub, y, "failed", 33)?;
+        assert_eq!(
+            a.commands(&alpha.hub, RECOVERY)?
+                .iter()
+                .map(|c| c.seq)
+                .collect::<Vec<_>>(),
+            [z, x]
+        );
         assert!(a.next(&alpha.hub)?.is_none());
         let d = Decision {
             actor: crate::AccountId(52),
@@ -578,12 +653,12 @@ mod tests {
                 until: Some(3600),
             },
         };
-        let (seq, first) = b.submit(&alpha.hub, "key-c", "", Some(&d), 34)?;
+        let (seq, first) = b.submit(&alpha.hub, "key-c", "", "", Some(&d), 34)?;
         assert!(first);
         drop(b);
         let mut b = Ledger::connect(&src)?;
         assert_eq!(
-            b.submit(&alpha.hub, "key-c", "", Some(&d), 34)?,
+            b.submit(&alpha.hub, "key-c", "", "", Some(&d), 34)?,
             (seq, false)
         );
         assert!(a.next(&alpha.hub)?.is_none());

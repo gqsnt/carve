@@ -2,21 +2,39 @@
 //! administration run on workers. A world always advances all its runners
 //! on one thread with an independent fixed deadline.
 use super::*;
-use carve_db::hub::{self as ledger, Control, Update};
+use access::{Action, Grant, Viewer};
+use carve_db::{
+    AccountId,
+    hub::{self as ledger, Control as HubControl, Update},
+};
 use carve_net::{
     SessionId,
-    world::{self, Destination, HubSummary, Navigate, Phase, Role, WorldRow, WorldTransition},
+    world::{
+        self, Destination, DirectoryRow, DirectoryState, HubSummary, Navigate, Personal, Phase,
+        WorldTransition, flags,
+    },
+};
+pub use carve_plugins::Control;
+pub(crate) use spec::Target;
+pub use spec::{
+    Access, Gate, Gravity, Ledger, Listing, Pool, Presence, PrivateWr, Ruleset, SpawnPolicy, Spec,
 };
 pub(super) use state::Travel;
 pub use state::{Config, GRACE, Lifecycle, WorldId};
-use state::{RallyQueue, seconds};
+use state::{RallyQueue, Slot, WorldReservation, seconds};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     panic::{AssertUnwindSafe, catch_unwind},
     thread::{self, JoinHandle},
 };
+mod access;
+mod directory;
+mod lifetime;
+mod loader;
 mod party;
+mod rooms;
 mod schedule;
+mod spec;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -25,9 +43,11 @@ mod wire;
 
 pub(crate) struct Request {
     from: SessionId,
-    action: Action,
+    action: RequestAction,
 }
-enum Action {
+enum RequestAction {
+    Room(Text),
+    Runner(Text, Action),
     Chat(chat::Intent),
     Moderate(Text),
     Travel(Navigate),
@@ -41,7 +61,7 @@ impl MapWorld {
         ensure!(requests.len() < self.capacity * 2, "Hub queue busy");
         requests.push_back(Request {
             from,
-            action: Action::Chat(intent),
+            action: RequestAction::Chat(intent),
         });
         Ok(())
     }
@@ -50,9 +70,8 @@ impl MapWorld {
             return Ok(false);
         }
         let raw = text.trim_start_matches(['!', '/']);
+        let raw = raw.strip_prefix("sm_").unwrap_or(raw);
         let (op, arg) = raw
-            .strip_prefix("sm_")
-            .unwrap_or(raw)
             .split_once(char::is_whitespace)
             .map_or((raw, ""), |(op, a)| (op, a.trim()));
         let target = || {
@@ -68,21 +87,48 @@ impl MapWorld {
                     || arg.starts_with("session:")
                     || arg.starts_with("account:") =>
             {
-                Action::Moderate(
+                RequestAction::Moderate(
                     Text::from(raw.strip_prefix("sm_").unwrap_or(raw))
                         .map_err(|_| anyhow::anyhow!("action too long"))?,
                 )
             }
-            "spec" | "spectate" if target().is_some_and(|id| self.lookup(id).is_none()) => {
-                Action::Travel(Navigate::Watch(target().context("session")?))
+            "room" => RequestAction::Room(Text::from(arg).ok().context("room command too long")?),
+            "channel" => {
+                RequestAction::Travel(Navigate::Channel(arg.parse().context("!channel <id>")?))
             }
-            "follow" => Action::Travel(Navigate::Join(target().context("!follow #session")?)),
-            "world" => Action::Travel(Navigate::World(arg.parse().context("!world <generation>")?)),
+            op if (op.eq_ignore_ascii_case("spec") || op.eq_ignore_ascii_case("spectate"))
+                && !matches!(arg, "" | "stop" | "none" | "off" | "wr" | "pr")
+                && !arg.starts_with("record ")
+                && !arg.starts_with("report ") =>
+            {
+                if let Some(id) = target() {
+                    RequestAction::Travel(Navigate::Watch(id))
+                } else {
+                    RequestAction::Runner(
+                        Text::from(arg).ok().context("runner unavailable")?,
+                        Action::Spectate,
+                    )
+                }
+            }
+            "follow" => {
+                if let Some(id) = target() {
+                    RequestAction::Travel(Navigate::Join(id))
+                } else {
+                    ensure!(!arg.is_empty(), "!follow #session");
+                    RequestAction::Runner(
+                        Text::from(arg).ok().context("runner unavailable")?,
+                        Action::Play,
+                    )
+                }
+            }
+            "world" => {
+                RequestAction::Travel(Navigate::World(arg.parse().context("!world <generation>")?))
+            }
             "rally" => {
                 ensure!(carve_net::valid_stem(arg), "!rally <map>");
-                Action::Rally(Text::from(arg).ok().context("invalid map")?)
+                RequestAction::Rally(Text::from(arg).ok().context("invalid map")?)
             }
-            "party" => Action::Party(party::Action::read(arg)?),
+            "party" => RequestAction::Party(party::Action::read(arg)?),
             _ => return Ok(false),
         };
         let from = self.session(slot).context("not connected")?.session;
@@ -96,6 +142,14 @@ impl MapWorld {
 
 struct Realm {
     id: WorldId,
+    target: Target,
+    reservation: WorldReservation,
+    invited: HashSet<SessionId>,
+    successor: Option<u32>,
+    streak: u32,
+    evacuating: bool,
+    detached_at: Option<Instant>,
+    rotation_at: Instant,
     state: Lifecycle,
     game: Dedicated,
     next: Instant,
@@ -132,7 +186,7 @@ impl Realm {
         self.game
             .server
             .host
-            .set_overtime(matches!(self.state, Lifecycle::Overtime));
+            .set_overtime(matches!(self.state, Lifecycle::Overtime { .. }));
         let dt = self.game.info.physics.rate.interval();
         if self.population() == 0 {
             self.idle = true;
@@ -152,25 +206,65 @@ impl Realm {
             if behind >= dt {
                 self.game.shed(2);
             }
+            let start = Instant::now();
             let duration = self.game.released_tick(now, self.next);
+            // Do not quarantine a cheap sibling for another world's lateness.
+            let own = start.elapsed();
             self.timings.record(duration);
+            self.streak = if own > dt {
+                self.streak.saturating_add(1)
+            } else {
+                0
+            };
             let elapsed = duration.as_micros() as u64;
             self.next += dt;
+            if self.evacuating && self.next < now {
+                self.next = now + dt;
+            }
             self.tick_micros = self.tick_micros.saturating_add(elapsed);
             self.tick_peak = self.tick_peak.max(elapsed);
         }
         self.id.course = self.game.server.host.courses().layout_digest();
     }
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Purpose {
-    Rotate { ack: Option<i64>, due: Instant },
-    Rally(SessionId),
+    Rotate(usize),
+    Wake(usize),
+    Room {
+        caller: SessionId,
+        previous: Option<u32>,
+    },
 }
-struct Job {
+struct Load {
+    target: Target,
     purpose: Purpose,
     name: String,
+    reservation: WorldReservation,
+    warm: Option<Arc<Arena>>,
+    pledges: Vec<SessionId>,
+}
+impl Load {
+    fn priority(&self) -> u8 {
+        match self.purpose {
+            Purpose::Rotate(_) => 0,
+            Purpose::Wake(_) => 1,
+            Purpose::Room { .. } => match self.target.presence.spawn() {
+                Some(SpawnPolicy::Event) => 2,
+                Some(SpawnPolicy::Rally | SpawnPolicy::Quorum(_)) => 3,
+                Some(SpawnPolicy::Vip) => 4,
+                _ => 5,
+            },
+        }
+    }
+}
+struct Job {
+    load: Load,
     worker: JoinHandle<Result<Server>>,
+}
+struct Retiring {
+    reservation: WorldReservation,
+    task: JoinHandle<()>,
 }
 struct RotationPlan {
     map: String,
@@ -178,34 +272,48 @@ struct RotationPlan {
     ack: Option<i64>,
     ready: Option<u32>,
 }
-
-pub struct Hub {
-    rotation: Arc<Rotation>,
-    socket: UdpSocket,
-    buffers: Buffers,
-    poll_start: usize,
-    key: auth::ServerKey,
-    control: Control,
-    worlds: Vec<Realm>,
-    next_generation: u32,
-    serial: u32,
-    job: Option<Job>,
+struct Channel {
+    target: Target,
+    head: Option<u32>,
+    cursor: usize,
+    waiters: Option<Vec<SessionId>>,
+    retry: Instant,
     planned: Option<RotationPlan>,
-    pending: Option<ledger::Command>,
-    // At most one durable rotation is in flight. These are transient
-    // transitions of that command, never an independent durable queue.
-    blocked_request: Option<String>,
+    pending: VecDeque<ledger::Command>,
     activation: Option<(i64, bool)>,
     acknowledge: Option<(i64, bool)>,
     finished_seq: i64,
+}
+
+pub struct Hub {
+    rotation: Arc<Rotation>,
+    socket: Arc<UdpSocket>,
+    gate: auth::Gate,
+    buffers: Buffers,
+    poll_start: usize,
+    key: auth::ServerKey,
+    control: HubControl,
+    channels: Vec<Channel>,
+    templates: Vec<Target>,
+    landing: usize,
+    worlds: Vec<Realm>,
+    next_generation: u32,
+    serial: u32,
+    queue: VecDeque<Load>,
+    job: Option<Job>,
+    blocked_request: Option<(usize, String)>,
+    routes: HashMap<(SocketAddr, u64), usize>,
+    grants: HashMap<SessionId, Grant>,
+    rooms: rooms::Rooms,
     rallies: RallyQueue,
     parties: party::Parties,
     global: ledger::Population,
     housekeeping: Instant,
     summary_at: Instant,
     last_summary: Option<Box<HubSummary>>,
+    directory: directory::Cache,
     dirty: bool,
-    retiring: Vec<JoinHandle<()>>,
+    retiring: Vec<Retiring>,
     commands: VecDeque<Request>,
     traffic: Traffic,
 }
@@ -256,7 +364,7 @@ impl Hub {
         // A fresh process must not systematically reuse the IDs held by
         // players returning with a lease from the previous process.
         watch::reserve(auth::session_base()?);
-        let socket = UdpSocket::bind(c.bind)?;
+        let socket = Arc::new(UdpSocket::bind(c.bind)?);
         let buffers = Buffers::configure(&socket, c.hub.capacity)?;
         socket.set_nonblocking(true)?;
         let source = match &c.postgres_env {
@@ -276,53 +384,103 @@ impl Hub {
                 .to_string(),
             capacity: c.hub.capacity as u16,
         };
-        let control = Control::spawn(source, identity)?;
-        // Recover the durable desired state before accepting slots. A crash
-        // after activation (including after in-memory promotion) requires
-        // just one initial world and no second promotion.
-        let first = match control.recovering() {
-            Some(map) => rotation
-                .resolve(map)
-                .and_then(|name| rotation.load(name))
-                .or_else(|e| {
-                    eprintln!("Hub recovery for {map} failed  {e:#}");
-                    rotation.load(&rotation.first)
-                })?,
-            None => rotation.load(&rotation.first)?,
-        };
+        let control = HubControl::spawn(source, identity)?;
         let now = Instant::now();
         let capacity = c.hub.capacity;
+        let mut channels = Vec::new();
+        let mut templates = Vec::new();
+        let mut landing = 0;
+        for spec in c.hub.specs()? {
+            let target = Target::resolve(spec, &rotation)?;
+            if target.presence.spawn().is_some() {
+                templates.push(target);
+                continue;
+            }
+            if c.hub.landing.as_ref() == Some(&target.slug) {
+                landing = channels.len();
+            }
+            let cursor = target.index(&rotation.first).unwrap_or_default();
+            channels.push(Channel {
+                target,
+                head: None,
+                cursor,
+                waiters: None,
+                retry: now,
+                planned: None,
+                pending: VecDeque::new(),
+                activation: None,
+                acknowledge: None,
+                finished_seq: 0,
+            });
+        }
+        // The newest durable command wins for each channel, including
+        // legacy commands addressed to the unnamed landing channel.
+        let mut recovered = HashSet::new();
+        for cmd in control.recovering() {
+            if let Some((i, ch)) = channels.iter_mut().enumerate().find(|(i, ch)| {
+                if cmd.channel.is_empty() {
+                    *i == landing
+                } else {
+                    cmd.channel == ch.target.slug
+                }
+            }) && recovered.insert(i)
+                && let Some(n) = ch.target.index(&cmd.map)
+            {
+                ch.cursor = n;
+            }
+        }
         let mut h = Self {
             rotation: Arc::new(rotation),
             socket,
+            gate: auth::Gate::new()?,
             buffers,
             poll_start: 0,
             key,
             control,
-            worlds: vec![],
-            next_generation: 1,
+            channels,
+            templates,
+            landing,
+            worlds: Vec::new(),
+            next_generation: auth::session_base()?.0.max(1),
             serial: 0,
             job: None,
-            planned: None,
-            pending: None,
+            queue: VecDeque::new(),
             blocked_request: None,
-            activation: None,
-            acknowledge: None,
-            finished_seq: 0,
+            routes: HashMap::with_capacity(capacity * 2),
+            grants: HashMap::with_capacity(capacity),
+            rooms: Default::default(),
             rallies: Default::default(),
             parties: Default::default(),
             global: Default::default(),
             housekeeping: now,
             summary_at: now,
             last_summary: None,
+            directory: Default::default(),
             dirty: true,
             retiring: vec![],
             commands: VecDeque::with_capacity(capacity * 2),
             traffic: Default::default(),
         };
-        let mut state = Lifecycle::Preparing;
-        state.promote(now, h.config())?;
-        h.attach(first, state, now)?;
+        for i in 0..h.channels.len() {
+            if h.channels[i].target.presence == Presence::AlwaysHot {
+                let (name, cursor) = h
+                    .next_map(i, false)
+                    .context("no free public map for hot channel")?;
+                let target = h.channels[i].target.clone();
+                let load = h.reserve(target, name, Purpose::Wake(i), None)?;
+                let server = h.rotation.load_world(&load.name, &load.target, None)?;
+                let epoch = h.attach(
+                    server,
+                    load,
+                    Lifecycle::Active {
+                        lease: now + seconds(h.config().rotation_seconds),
+                    },
+                    now,
+                )?;
+                h.channels[i].cursor = cursor;
+                h.channels[i].head = Some(epoch);
+            }
+        }
         Ok(h)
     }
     pub fn buffers(&self) -> Buffers {
@@ -337,49 +495,79 @@ impl Hub {
     fn config(&self) -> &Config {
         &self.rotation.config.hub
     }
-    fn attach(&mut self, mut server: MapWorld, state: Lifecycle, now: Instant) -> Result<u32> {
+    fn attach(
+        &mut self,
+        mut server: MapWorld,
+        mut load: Load,
+        state: Lifecycle,
+        now: Instant,
+    ) -> Result<u32> {
         let setup = (|| {
             ensure!(self.worlds.len() < self.config().max_worlds, "world limit");
-            ensure!(
-                self.index(&server.arena.name).is_none(),
-                "map already loaded"
-            );
+            ensure!(server.arena.name == load.name, "wrong map");
             let epoch = self.next_generation;
             self.next_generation = epoch.checked_add(1).context("out of generations")?;
             server.world_epoch = epoch;
-            server.set_capacity(self.config().capacity)?;
-            server.hub_requests = Some(VecDeque::with_capacity(self.config().capacity * 2));
-            server.host.set_featured(state.featured());
+            let capacity = usize::from(load.target.capacity);
+            ensure!(server.capacity() == capacity, "wrong capacity");
+            server.hub_requests = Some(VecDeque::with_capacity(capacity * 2));
+            server.zone_locked =
+                load.target.presence.spawn().is_some() || self.config().ruleset.is_some();
+            server.host.set_control(if state.active() {
+                load.target.control
+            } else {
+                Control::Locked
+            });
             let id = WorldId::of(&server, self.key.public())?;
-            ensure!(
-                !self
-                    .worlds
-                    .iter()
-                    .any(|w| w.id.map == id.map || w.game.info.identity == server.arena.identity),
-                "map content already active"
-            );
-            let socket = self.socket.try_clone()?;
-            let parts = Dedicated::validate(&server, &socket, &self.rotation.config.name)?;
-            Ok((socket, parts, id, epoch))
+            if load.target.public() {
+                ensure!(
+                    !self.worlds.iter().any(|w| w.target.public()
+                        && (w.id.map == id.map
+                            || w.name() == load.name
+                            || w.game.info.identity == server.arena.identity)),
+                    "public map already active"
+                );
+            }
+            load.reservation.estimated_bytes = Self::charge(&load.target, server.arena.bytes());
+            if load.reservation.slot == Slot::Dynamic {
+                ensure!(
+                    self.fits(&load.reservation),
+                    "dynamic memory budget reached"
+                );
+            }
+            let (info, _) = Dedicated::validate(&server, &self.socket, &self.rotation.config.name)?;
+            Ok((info, id, epoch))
         })();
-        let (socket, parts, id, epoch) = match setup {
+        let (info, id, epoch) = match setup {
             Ok(valid) => valid,
             Err(e) => {
-                self.discard(server)?;
+                self.discard(server, load.reservation)?;
                 return Err(e);
             }
         };
-        let mut game = Dedicated::endpoint(server, socket, self.buffers, parts);
+        let mut game = Dedicated::endpoint(
+            server,
+            self.socket.clone(),
+            self.buffers,
+            (info, self.gate.clone()),
+        );
         game.identify(self.key.clone(), self.config().min_version);
-        // Config::validate already bounds this value before the first load.
         game.bps = self.config().bytes_per_second;
         println!(
             "Hub generation {epoch}  {}  {:?}",
             game.info.map,
-            state.role()
+            state.directory()
         );
         self.worlds.push(Realm {
             id,
+            target: load.target,
+            reservation: load.reservation,
+            successor: None,
+            invited: HashSet::new(),
+            streak: 0,
+            evacuating: false,
+            detached_at: None,
+            rotation_at: now + seconds(self.config().rotation_seconds),
             state,
             game,
             next: now,
@@ -397,6 +585,7 @@ impl Hub {
             .iter()
             .map(|w| (w.id, w.state, w.name(), w.population()))
     }
+    #[cfg(test)]
     fn index(&self, map: &str) -> Option<usize> {
         self.worlds
             .iter()
@@ -407,10 +596,38 @@ impl Hub {
             .iter()
             .position(|w| w.epoch() == generation && !w.quarantined)
     }
-    fn featured(&self) -> Option<usize> {
+    fn head(&self, ch: usize) -> Option<usize> {
+        self.find(self.channels.get(ch)?.head?)
+    }
+    fn public_population(&self) -> usize {
         self.worlds
             .iter()
-            .position(|w| w.state.featured() && !w.quarantined)
+            .filter(|w| w.target.listing == Listing::Listed && !w.quarantined)
+            .map(Realm::population)
+            .sum()
+    }
+    fn gravity(&self) -> Option<usize> {
+        let landing = self.head(self.landing);
+        if self.config().gravity == Gravity::Landing {
+            return landing;
+        }
+        self.channels
+            .iter()
+            .filter_map(|ch| self.find(ch.head?))
+            .filter(|&i| {
+                let w = &self.worlds[i];
+                w.state.active()
+                    && w.target.public()
+                    && w.target.ledger.ranked()
+                    && w.population() < usize::from(w.target.capacity)
+                    && landing.is_none_or(|j| {
+                        self.worlds[j].game.info.physics.rate == w.game.info.physics.rate
+                            && self.worlds[j].game.server.host.setup().mode
+                                == w.game.server.host.setup().mode
+                    })
+            })
+            .max_by_key(|&i| (self.worlds[i].population(), Some(i) == landing))
+            .or(landing)
     }
     fn locate(&self, id: SessionId) -> Option<(usize, usize)> {
         self.worlds
@@ -436,24 +653,38 @@ impl Hub {
         totals
     }
     pub fn request(&mut self, map: &str) -> Result<()> {
-        let name = self.rotation.resolve(map)?;
+        self.changelevel("", map)
+    }
+    pub fn changelevel(&mut self, channel: &str, map: &str) -> Result<()> {
+        let ch = self.channel(channel).context("unknown channel")?;
+        let t = &self.channels[ch].target;
+        let name = &t.maps()[t.index(map).context("map outside channel pool")?];
         ensure!(
             self.blocked_request.is_none(),
             "control backlog full, try again"
         );
-        if self.control.request(name.into()).is_err() {
-            self.blocked_request = Some(name.into());
+        if self.control.changelevel(&t.slug, name.to_owned()).is_err() {
+            self.blocked_request = Some((ch, name.to_owned()));
         }
-        println!("Requested  changelevel {name}");
+        println!("Requested  changelevel {} {name}", t.slug);
         Ok(())
+    }
+    fn channel(&self, slug: &str) -> Option<usize> {
+        if slug.is_empty() {
+            Some(self.landing)
+        } else {
+            self.channels.iter().position(|ch| ch.target.slug == slug)
+        }
     }
     fn send_chat(&mut self, from: SessionId, intent: chat::Intent, now: Instant) -> Result<()> {
         let (i, p) = self.locate(from).context("sender left")?;
+        let viewer = self.viewer(from)?;
         let target = intent
             .target()
             .map(|name| {
                 self.worlds
                     .iter()
+                    .filter(|w| self.visible(viewer, w))
                     .find_map(|w| w.game.server.find_chat(name))
                     .context("player unavailable")
             })
@@ -482,9 +713,12 @@ impl Hub {
         let (cmd, args) = crate::admin::split(text);
         let (who, args) = crate::admin::split(args);
         let actor = self.worlds[origin].game.server.moderator(slot)?;
+        let viewer = self.viewer(from)?;
         let mut found = None;
         for (i, w) in self.worlds.iter().enumerate() {
-            if let Some((id, account)) = w.game.server.target(who)? {
+            if self.visible(viewer, w)
+                && let Some((id, account)) = w.game.server.target(who)?
+            {
                 ensure!(found.is_none(), "ambiguous target, specify #session");
                 found = Some((i, id, account));
             }
@@ -523,11 +757,13 @@ impl Hub {
                 continue;
             }
             let result = match action {
-                Action::Travel(nav) => self.navigate(from, nav, now),
-                Action::Moderate(text) => self.moderate(from, &text),
-                Action::Chat(intent) => self.send_chat(from, intent, now),
-                Action::Rally(map) => self.enqueue(from, &map, now),
-                Action::Party(command) => self.party(from, command, now),
+                RequestAction::Travel(nav) => self.navigate(from, nav, now),
+                RequestAction::Room(arg) => self.room(from, &arg, now),
+                RequestAction::Runner(name, action) => self.by_name(from, &name, action, now),
+                RequestAction::Moderate(text) => self.moderate(from, &text),
+                RequestAction::Chat(intent) => self.send_chat(from, intent, now),
+                RequestAction::Rally(map) => self.enqueue(from, &map, now),
+                RequestAction::Party(command) => self.party(from, command, now),
             };
             if let Err(e) = result {
                 self.note(from, format_args!("{e}"))
@@ -535,7 +771,10 @@ impl Hub {
         }
     }
     pub fn timings(&self) -> impl Iterator<Item = (u32, &carve_net::latency::Histogram)> {
-        self.worlds.iter().map(|w| (w.epoch(), &w.timings))
+        self.worlds
+            .iter()
+            .filter(|w| w.target.listing == Listing::Listed)
+            .map(|w| (w.epoch(), &w.timings))
     }
 
     pub fn metrics(&self) -> String {
@@ -557,7 +796,10 @@ impl Hub {
         );
         for w in &self.worlds {
             let t = w.game.traffic;
-            let role = w.state.role().map_or("Preparing", Role::label);
+            if w.target.listing != Listing::Listed {
+                continue;
+            }
+            let role = w.state.directory();
             for (field, v) in [
                 ("runners", w.population() as u64),
                 ("event_drops", t.event_drops),
@@ -580,7 +822,7 @@ impl Hub {
             ] {
                 let _ = writeln!(
                     out,
-                    "carve_world_{field}{{generation=\"{}\",role=\"{role}\",map=\"{}\"}} {v}",
+                    "carve_world_{field}{{generation=\"{}\",role=\"{role:?}\",map=\"{}\"}} {v}",
                     w.epoch(),
                     w.name().replace('\\', "\\\\").replace('"', "\\\"")
                 );
@@ -642,7 +884,11 @@ impl Hub {
                     "quit" | "exit" => break,
                     "metrics" | "status" => print!("{}", self.metrics()),
                     "changelevel" | "map" => {
-                        if let Err(e) = self.request(args.trim()) {
+                        let (channel, map) = args
+                            .trim()
+                            .split_once(char::is_whitespace)
+                            .unwrap_or(("", args.trim()));
+                        if let Err(e) = self.changelevel(channel, map.trim()) {
                             eprintln!("{e}")
                         }
                     }
@@ -655,7 +901,7 @@ impl Hub {
                     }
                     "" => {}
                     _ => println!(
-                        "Hub console  status  metrics  changelevel <map>  say <message>  quit"
+                        "Hub console  status  metrics  changelevel [channel] <map>  say <message>  quit"
                     ),
                 }
             }
@@ -688,12 +934,12 @@ impl Drop for Hub {
     fn drop(&mut self) {
         if let Some(job) = self.job.take()
             && let Ok(Ok(unused)) = job.worker.join()
-            && let Err(e) = self.discard(unused)
+            && let Err(e) = self.discard(unused, job.load.reservation)
         {
             eprintln!("shutdown  {e:#}");
         }
         for task in self.retiring.drain(..) {
-            let _ = task.join();
+            let _ = task.task.join();
         }
     }
 }

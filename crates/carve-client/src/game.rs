@@ -31,6 +31,8 @@ pub struct Game {
     #[cfg(test)]
     pub(crate) test_scores: Option<Box<carve_net::Scoreboard>>,
     #[cfg(test)]
+    pub(crate) test_personal: Option<Box<carve_net::world::Personal>>,
+    #[cfg(test)]
     pub(crate) test_hub: Option<Box<carve_net::world::HubSummary>>,
     link: Link,
     pub arena: Arc<Arena>,
@@ -93,6 +95,8 @@ impl Game {
             #[cfg(test)]
             test_scores: None,
             #[cfg(test)]
+            test_personal: None,
+            #[cfg(test)]
             test_hub: None,
             arena,
             link,
@@ -126,6 +130,16 @@ impl Game {
         }
         match &self.link {
             Link::Remote(r) => r.hub(),
+            _ => None,
+        }
+    }
+    pub fn personal(&self) -> Option<&carve_net::world::Personal> {
+        #[cfg(test)]
+        if let Some(p) = self.test_personal.as_deref() {
+            return Some(p);
+        }
+        match &self.link {
+            Link::Remote(r) => r.personal(),
             _ => None,
         }
     }

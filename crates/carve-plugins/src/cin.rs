@@ -656,6 +656,33 @@ fn body<'a>(map: &Map, r: &mut Reader<'a>, versioned: bool, portable: bool) -> R
     })
 }
 
+/// Run the archival verifier directly on the uncompressed local proof
+/// submitted by the timer. The frame tape cannot authorize a record.
+pub fn verify_submission(
+    map: &Map,
+    physics: Physics,
+    mode: Mode,
+    attempt: &carve_db::Submission,
+) -> Result<()> {
+    let raw = attempt.inputs.as_deref().context("missing input proof")?;
+    let mut r = Reader(raw);
+    let fields = header(map, &mut r)?;
+    ensure!(
+        attempt.run.player.0 > 0
+            && fields.run == attempt.run
+            && fields.splits == attempt.splits.as_ref()
+            && fields.manifest.physics == physics
+            && fields.manifest.mode == mode,
+        "attempt and proof disagree"
+    );
+    let proof = replay_stream(map, None, &mut r, fields)?;
+    ensure!(
+        proof.signals.samples == u64::from(proof.applied) && proof.signals.dropped == 0,
+        "incomplete telemetry"
+    );
+    Ok(())
+}
+
 fn replay(map: &Map, paired: Option<&Map>, bytes: &[u8]) -> Result<Verification> {
     let raw = carve_db::blob::unpack_inputs(bytes)?;
     let mut r = Reader(&raw);

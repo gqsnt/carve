@@ -1,7 +1,12 @@
 //! Configuration is resolved before binding the socket. Only the server core
 //! handles paths and creates arenas, database connections and plugin instances.
-use super::{Arena, Catalog, Rules, Server, events};
+use super::{
+    Arena, Catalog, Rules, Server, events,
+    hub::{Ledger, Listing, PrivateWr, Target},
+};
+mod arenas;
 use anyhow::{Context, Result, ensure};
+use arenas::ArenaCache;
 use carve_db::{Sqlite, Storage};
 use carve_net::MAX_RUNNERS;
 use carve_plugins::{Features, Setup};
@@ -208,6 +213,10 @@ impl ServerConfig {
         let library = Catalog::scan_server(&self.maps_dir)?;
         let mut cycle = vec![];
         if self.mapcycle.is_empty() {
+            ensure!(
+                self.hub.channels.is_empty() && self.hub.templates.is_empty(),
+                "explicit Hub destinations require a certified mapcycle"
+            );
             let automatic = matches!(self.mode.as_str(), "auto" | "sdk");
             for file in library.files() {
                 if automatic || Mode::for_map(&file.name) == self.physics.mode(&file.name)? {
@@ -237,6 +246,7 @@ impl ServerConfig {
         Ok(Rotation {
             config: self,
             storage: None,
+            arenas: ArenaCache::default(),
             #[cfg(all(feature = "postgres", test))]
             probe: None,
             library,
@@ -255,6 +265,7 @@ pub struct Rotation {
     #[cfg(all(feature = "postgres", test))]
     pub(crate) probe: Option<Arc<carve_db::blob::Probe>>,
     library: Catalog,
+    arenas: ArenaCache,
     features: Features,
     props: Option<PathBuf>,
     pub(crate) cycle: Arc<[String]>,
@@ -289,6 +300,24 @@ impl Rotation {
     }
 
     pub fn load(&self, name: &str) -> Result<Server> {
+        let start = Instant::now();
+        let arena = self.read_arena(name)?;
+        self.instantiate_world(arena, None, start.elapsed())
+    }
+
+    pub(crate) fn load_world(
+        &self,
+        name: &str,
+        target: &Target,
+        warm: Option<Arc<Arena>>,
+    ) -> Result<Server> {
+        ensure!(target.index(name).is_some(), "uncertified map");
+        let start = Instant::now();
+        let arena = self.acquire_arena(name, warm)?;
+        self.instantiate_world(arena, Some(target), start.elapsed())
+    }
+
+    fn read_arena(&self, name: &str) -> Result<Arc<Arena>> {
         let file = self.library.get(name)?;
         let name = &file.name;
         let c = &self.config;
@@ -301,31 +330,84 @@ impl Rotation {
                 props = Some(path);
             }
         }
-        let start = Instant::now();
         let cache = c.cache_enabled.then_some(c.cache.as_path());
         let cooked = c
             .cooked_dir
             .as_ref()
             .map(|dir| dir.join(format!("{name}.cvmap-sim")));
-        let arena = if let Some(source) = cooked.filter(|p| p.is_file())
+        if let Some(source) = cooked.filter(|p| p.is_file())
             && file
                 .path
                 .extension()
                 .is_some_and(|s| s.eq_ignore_ascii_case("bsp"))
         {
-            Arena::load_cooked(&source, Some(&file.path), props.as_deref(), cache)?
+            Arena::load_cooked(&source, Some(&file.path), props.as_deref(), cache)
         } else {
-            Arena::load(&file.path, props.as_deref(), cache)?
-        };
-        let elapsed = start.elapsed();
+            Arena::load(&file.path, props.as_deref(), cache)
+        }
+    }
+
+    pub(crate) fn require_ranked_features(&self) -> Result<()> {
+        ensure!(
+            self.features.anticheat && self.features.zones && self.features.replays,
+            "ranked worlds require anticheat, zones and replays"
+        );
+        Ok(())
+    }
+
+    fn instantiate_world(
+        &self,
+        arena: Arc<Arena>,
+        target: Option<&Target>,
+        elapsed: std::time::Duration,
+    ) -> Result<Server> {
+        let name = &arena.name;
+        let c = &self.config;
+        let capacity = target.map_or(c.max_players, |t| usize::from(t.capacity));
         let physics = c.maps.resolve(name, &c.physics)?;
         let setup = Setup {
             mode: c.physics.mode(name)?,
             features: self.features,
-            rotation: self.cycle.clone(),
+            rotation: target.map_or(&self.cycle, |t| t.maps()).clone(),
         };
         let db: Box<dyn Storage> = if let Some(service) = &self.storage {
-            service.world(name, arena.identity.directory)?
+            use carve_db::WorldRecords;
+            let dir = arena.identity.directory;
+            match target {
+                None => service.world(name, dir)?,
+                Some(t) if t.ledger == Ledger::Scratch => service.world_scratch(name, dir)?,
+                Some(t) => {
+                    let mode = setup.mode;
+                    self.require_ranked_features()?;
+                    ensure!(
+                        c.hub
+                            .ruleset
+                            .is_none_or(|r| r.mode == mode && r.tickrate == physics.rate),
+                        "ranked Hub ruleset mismatch"
+                    );
+                    let wr = match t.ledger {
+                        _ if t.listing == Listing::Listed => WorldRecords::Auto,
+                        Ledger::Ranked {
+                            private_wr: PrivateWr::Verify,
+                        } => {
+                            let shared = arena.clone();
+                            WorldRecords::Verify(Arc::new(move |attempt| {
+                                carve_plugins::cin::verify_submission(
+                                    &shared.map,
+                                    physics,
+                                    mode,
+                                    attempt,
+                                )
+                            }))
+                        }
+                        Ledger::Ranked {
+                            private_wr: PrivateWr::Review,
+                        } => WorldRecords::Review,
+                        _ => WorldRecords::Auto,
+                    };
+                    service.world_ranked(name, dir, wr)?
+                }
+            }
         } else if let (Some(key), Some(dir)) = (&c.postgres_env, &c.blob_dir) {
             let dsn = std::env::var(key)
                 .with_context(|| format!("missing PostgreSQL environment variable {key}"))?;
@@ -342,12 +424,19 @@ impl Rotation {
             Box::new(db)
         };
         println!("storage {}", db.backend());
-        let mut server = Server::configured(arena, physics, db, setup)?;
+        let mut server = Server::configured_capacity(arena.clone(), physics, db, setup, capacity)?;
+        if let Some(target) = target {
+            ensure!(
+                target.pool.permits(server.host.map_tier()),
+                "map outside configured tiers"
+            );
+            server.host.set_control(target.control);
+        }
         server.auth = c.auth.clone();
         for name in c.plugins.iter().filter(|p| events::known(p)) {
             server.enable_event(name)?;
         }
-        if c.discord_wr {
+        if c.discord_wr && !server.host.scratch() {
             server.start_wr_webhook()?;
         }
         server.set_chat_policy(c.chat)?;
@@ -365,7 +454,6 @@ impl Rotation {
             .filter(|f| f.map == *name)
             .map(Asset::download)
             .collect::<Result<_>>()?;
-        server.set_capacity(c.max_players)?;
         let arena = &server.arena;
         let courses = server.host.courses();
         let main = courses.track(0).context("missing main track")?;
@@ -398,8 +486,8 @@ impl Rotation {
         println!(
             "{}  {} slots  {} maps in rotation  plugins {:?}",
             c.name,
-            c.max_players,
-            self.cycle.len(),
+            capacity,
+            server.host.setup().rotation.len(),
             c.plugins
         );
         Ok(server)

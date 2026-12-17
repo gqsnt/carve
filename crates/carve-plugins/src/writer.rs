@@ -199,6 +199,10 @@ impl Host {
                 bail!("record save failed: {e}");
             }
         };
+        if outcome.pending_review {
+            r.notice(format_args!("Pending review  •  {}", Time(run.elapsed_ns)));
+            return Ok(());
+        }
         // A restart, board change or reconnect must never restore the old
         // finish panel, overwrite an active split, or invalidate live play.
         if pending.main {
@@ -259,6 +263,7 @@ mod tests {
                     previous_world_ns: None,
                     previous_personal_speed: None,
                     previous_world_speed: None,
+                    pending_review: false,
                     world_record: true,
                 })
                 .collect())
@@ -334,6 +339,7 @@ mod tests {
                     .iter()
                     .map(|r| Outcome {
                         saved: Some(RecordId(r.run.player.0)),
+                        pending_review: false,
                         world_record: false,
                         previous_personal_ns: None,
                         previous_world_ns: None,

@@ -136,13 +136,78 @@ fn validate(server: &Hash, bytes: &[u8], client: &Hash, now: u64) -> Result<(Ses
     Ok((id, i64::from_le_bytes(bytes[12..20].try_into()?)))
 }
 
+/// Only a session, transfer serial and cookie-bound possession proof travel
+/// before AEAD. The account, server ticket and desired epoch stay private.
+/// This chooses an offer, never a slot. Join still checks the full ticket.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ResumeRoute {
+    pub session: SessionId,
+    /// A nonzero value is a request for the offered manifest only.
+    pub preview: u32,
+    digest: Hash,
+    signature: [u8; 64],
+}
+fn route_digest(session: SessionId, preview: u32, cookie: &[u8], key: Hash) -> Hash {
+    Sha256::new()
+        .chain_update(b"carve/route/v1\0")
+        .chain_update(session.0.to_le_bytes())
+        .chain_update(preview.to_le_bytes())
+        .chain_update(cookie)
+        .chain_update(key)
+        .finalize()
+        .into()
+}
+impl ResumeRoute {
+    pub(super) fn read(r: &mut Reader<'_>, cookie: &[u8], key: Hash) -> Option<Self> {
+        let session = SessionId(r.u32()?);
+        let preview = r.u32()?;
+        Some(Self {
+            session,
+            preview,
+            digest: route_digest(session, preview, cookie, key),
+            signature: r.take(64)?.try_into().ok()?,
+        })
+    }
+    pub fn valid(&self, holder: Hash) -> bool {
+        VerifyingKey::from_bytes(&holder).is_ok_and(|key| {
+            key.verify_strict(&self.digest, &Signature::from_bytes(&self.signature))
+                .is_ok()
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct Resume {
     server: Hash,
     key: Arc<SigningKey>,
     grant: Option<Grant>,
+    pub(crate) scene: Option<ServerInfo>,
+    preview: u32,
 }
 impl Resume {
+    /// Bind an auxiliary catalog handshake to the live Prepare. Never
+    /// replace the live connection's resume lease with this scoped copy.
+    pub fn preflight(&self, offer: crate::WorldTransition) -> Self {
+        Self {
+            scene: Some(offer.info),
+            preview: offer.destination.serial,
+            ..self.clone()
+        }
+    }
+    pub fn scene(&self) -> Option<ServerInfo> {
+        self.scene
+    }
+    pub(super) fn route(&self, b: &mut Buffer<MAX_PACKET>, cookie: &[u8], key: Hash) -> Option<()> {
+        let id = self.session_id()?;
+        b.u32(id.0)?;
+        b.u32(self.preview)?;
+        b.bytes(
+            &self
+                .key
+                .sign(&route_digest(id, self.preview, cookie, key))
+                .to_bytes(),
+        )
+    }
     pub fn server(&self) -> Hash {
         self.server
     }
@@ -199,6 +264,8 @@ impl Initiator {
                     server,
                     key: Arc::new(SigningKey::from_bytes(&random()?)),
                     grant: None,
+                    scene: None,
+                    preview: 0,
                 })
             }
         } else {
@@ -238,8 +305,29 @@ mod tests {
             server: k.public(),
             key,
             grant: None,
+            scene: None,
+            preview: 0,
         };
         resume.update(&data)?;
+        let mut route = Buffer::<MAX_PACKET>::default();
+        resume
+            .route(&mut route, b"cookie", [3; 32])
+            .context("route")?;
+        assert_eq!(route.0.len(), 4 + 4 + 64);
+        let read =
+            |bytes: &[u8], cookie: &[u8], key| ResumeRoute::read(&mut Reader(bytes), cookie, key);
+        let valid = read(&route.0, b"cookie", [3; 32]).context("proof")?;
+        assert_eq!(valid.session, SessionId(33));
+        assert!(valid.valid(client));
+        assert!(!valid.valid(k.public()));
+        assert!(!read(&route.0, b"other", [3; 32]).unwrap().valid(client));
+        assert!(!read(&route.0, b"cookie", [4; 32]).unwrap().valid(client));
+        for n in 0..route.0.len() {
+            assert!(read(&route.0[..n], b"cookie", [3; 32]).is_none());
+            route.0[n] ^= 1;
+            assert!(!read(&route.0, b"cookie", [3; 32]).unwrap().valid(client));
+            route.0[n] ^= 1;
+        }
         let mut b = Buffer::<MAX_PACKET>::default();
         resume.encode(&mut b, [1; 32], b"cert").context("encode")?;
         let lease = k.unpack(&b.0, [1; 32], now() + 120)?;

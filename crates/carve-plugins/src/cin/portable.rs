@@ -18,7 +18,7 @@ pub fn export_proof(record: &Ranked, server: &ServerKey) -> Result<Vec<u8>> {
     let raw = blob::unpack_inputs(&record.data)?;
     ensure!(
         raw.starts_with(b"LCL1"),
-        "only schema 8 captures have an issuer binding"
+        "captures before schema 8 lack an issuer binding"
     );
     let mut r = Reader(&raw);
     let parsed = header(&map, &mut r)?;

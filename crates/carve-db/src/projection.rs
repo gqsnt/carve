@@ -31,7 +31,12 @@ pub struct Projection {
     pub(crate) identities: Arc<Users>,
     pub(crate) renamed: Arc<HashMap<AccountId, String>>,
     pub(crate) catalog: Arc<Vec<(String, Option<MapId>)>>,
-    pub(crate) completed: Completed,
+    pub(crate) catalog_tiers: Arc<BTreeMap<String, u8>>,
+    completed: Completed,
+    // (distinct map completions, rank). Reindex only when the set
+    // changes, never during admission or a policy-only refresh.
+    standings: Arc<HashMap<AccountId, (u32, u32)>>,
+    standings_dirty: bool,
     pub(crate) boards: HashMap<Board, Arc<Scores>>,
     pub(crate) splits: Arc<BTreeMap<RecordId, Arc<[Split]>>>,
 
@@ -58,6 +63,18 @@ impl Projection {
         self.through.remove(&map);
     }
     pub(crate) fn indexed(&mut self) {
+        if self.standings_dirty {
+            let table = Arc::make_mut(&mut self.standings);
+            let mut rows: Vec<_> = table
+                .iter_mut()
+                .map(|(&id, (count, rank))| (std::cmp::Reverse(*count), id, rank))
+                .collect();
+            rows.sort_unstable_by_key(|r| (r.0, r.1));
+            for (i, (_, _, rank)) in rows.into_iter().enumerate() {
+                *rank = (i + 1) as u32;
+            }
+            self.standings_dirty = false;
+        }
         for rows in self.boards.values_mut() {
             if rows.dirty {
                 Arc::make_mut(rows).index()
@@ -68,6 +85,34 @@ impl Projection {
         let set = self.completed.entry(map).or_default();
         if !set.contains(&(id, style)) {
             Arc::make_mut(set).insert((id, style));
+            if id.0 > 0 && style == Style::Normal as u8 {
+                Arc::make_mut(&mut self.standings).entry(id).or_default().0 += 1;
+                self.standings_dirty = true;
+            }
+        }
+    }
+    fn forget(&mut self, id: AccountId, style: u8) {
+        if id.0 > 0 && style == Style::Normal as u8 {
+            let table = Arc::make_mut(&mut self.standings);
+            if let Some((count, _)) = table.get_mut(&id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    table.remove(&id);
+                }
+                self.standings_dirty = true;
+            }
+        }
+    }
+    pub(crate) fn clear_completed(&mut self, filter: Option<MapId>) {
+        if let Some(m) = filter {
+            if let Some(rows) = self.completed.remove(&m) {
+                for &(id, style) in rows.iter() {
+                    self.forget(id, style);
+                }
+            }
+        } else {
+            self.completed.clear();
+            self.standings = Arc::default();
         }
     }
     pub(crate) fn add(&mut self, record: Record, splits: Vec<Split>) {
@@ -148,6 +193,9 @@ impl BatchWriter for Live {
     }
 }
 impl Storage for Live {
+    fn scratch(&self) -> bool {
+        self.worker.as_ref().is_some_and(worker::Client::scratch)
+    }
     fn request_media(&self, job: archive::Request) -> Result<()> {
         if let Some(worker) = &self.worker {
             return worker.send(worker::Work::Media(job));
@@ -176,7 +224,9 @@ impl Storage for Live {
         Ok(())
     }
     fn mount(&mut self, revision: Revision) -> Result<()> {
-        if let Some(w) = &self.worker {
+        if let Some(w) = &self.worker
+            && !w.scratch()
+        {
             w.send(worker::Work::Mount(revision))?;
         }
         Ok(())
@@ -197,6 +247,9 @@ impl Storage for Live {
             .identities
             .get(&id)
             .is_some_and(|(provider, _)| provider != "legacy")
+    }
+    fn standing(&self, id: AccountId) -> Option<u32> {
+        self.data.standings.get(&id).map(|(_, rank)| *rank)
     }
     fn access(&self) -> Option<&Access> {
         Some(&self.data.access)
@@ -257,7 +310,7 @@ impl Storage for Live {
         p.validate()?;
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         if let Some(w) = &self.worker {
-            w.send(worker::Work::Resolve(p, tx))?;
+            w.resolve(p, tx)?;
         } else {
             // Volatile test and practice worlds do not have a SQL worker.
             let next = self
@@ -294,7 +347,9 @@ impl Storage for Live {
                 return Ok(());
             }
         }
-        if let Some(w) = &self.worker {
+        if let Some(w) = &self.worker
+            && !w.scratch()
+        {
             w.send(worker::Work::Account(id, provider.into(), name.into()))?;
         }
         self.names.insert(id, (provider.into(), name.into()));
@@ -402,8 +457,9 @@ impl Storage for Live {
         } else if b.stage == 0
             && b.track == 0
             && let Some(done) = data.completed.get_mut(&b.map)
+            && Arc::make_mut(done).remove(&(p, b.style as u8))
         {
-            Arc::make_mut(done).remove(&(p, b.style as u8));
+            data.forget(p, b.style as u8);
         }
         data.indexed();
         Ok(())

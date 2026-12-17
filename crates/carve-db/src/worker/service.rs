@@ -7,11 +7,26 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub struct StorageService {
+    tiers: Arc<BTreeMap<String, u8>>,
     queue: Arc<Queue>,
     backend: &'static str,
 }
 
 impl StorageService {
+    /// Immutable startup snapshot for building channel map pools. The
+    /// loader checks the currently mounted revision again at admission.
+    pub fn catalog_tier(&self, name: &str) -> Option<u8> {
+        self.tiers.get(name).copied()
+    }
+
+    /// Identity belongs to the Fleet. In particular a Staff reconnect
+    /// does not grant its Scratch world a database writer.
+    pub fn lookup(&self, principal: Principal) -> Result<Lookup> {
+        principal.validate()?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.queue.send(Message::Resolve(principal, tx))?;
+        Ok(Lookup(rx))
+    }
     pub fn sqlite(path: &std::path::Path, catalog: &[String]) -> Result<Self> {
         let path = path.to_owned();
         let names = catalog.to_vec();
@@ -91,13 +106,13 @@ impl StorageService {
                         let _ = ready.send(Err(e));
                     }
                     Ok(mut w) => {
-                        if ready.send(Ok(())).is_ok() {
+                        if ready.send(Ok(w.view.catalog_tiers.clone())).is_ok() {
                             w.run(tasks, lag)
                         }
                     }
                 }
             })?;
-        boot.recv().context("storage failed to initialize")??;
+        let tiers = boot.recv().context("storage failed to initialize")??;
         let buffers = Mutex::new([
             // The 500-player rotation can flag 97 short histories on
             // the same tick. Keep those bursts off the larger leases.
@@ -107,6 +122,7 @@ impl StorageService {
         ]);
         drop(buffers.try_lock());
         Ok(Self {
+            tiers,
             backend,
             queue: Arc::new(Queue {
                 tx: Some(tx),
@@ -122,6 +138,20 @@ impl StorageService {
     /// Synchronous loader boundary. A fresh token separates simultaneous
     /// active and retiring instances of the same map.
     pub fn world(&self, name: &str, directory: u32) -> Result<Box<dyn Storage>> {
+        self.subscribe(name, directory, Ledger::Standard)
+    }
+    pub fn world_scratch(&self, name: &str, directory: u32) -> Result<Box<dyn Storage>> {
+        self.subscribe(name, directory, Ledger::Scratch)
+    }
+    pub fn world_ranked(
+        &self,
+        name: &str,
+        directory: u32,
+        wr: WorldRecords,
+    ) -> Result<Box<dyn Storage>> {
+        self.subscribe(name, directory, Ledger::Ranked(wr))
+    }
+    fn subscribe(&self, name: &str, directory: u32, ledger: Ledger) -> Result<Box<dyn Storage>> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let (results, rx) = mpsc::channel();
@@ -134,6 +164,7 @@ impl StorageService {
             .context("storage closed")?
             .send(Message::Open {
                 id,
+                ledger: ledger.clone(),
                 name: name.into(),
                 directory,
                 results,
@@ -142,8 +173,10 @@ impl StorageService {
             })
             .map_err(|_| anyhow::anyhow!("storage closed"))?;
         let (map, view) = boot.recv().context("storage worker stopped")??;
+        let scratch = ledger.scratch();
         let endpoint = Arc::new(Endpoint {
             id,
+            ledger,
             queue: self.queue.clone(),
         });
         let mut world = live(map, view);
@@ -153,13 +186,16 @@ impl StorageService {
             updates: output,
             endpoint: endpoint.clone(),
         });
-        world.port = Some(BatchPort { endpoint, rx });
+        if !scratch {
+            world.port = Some(BatchPort { endpoint, rx });
+        }
         Ok(Box::new(world))
     }
 }
 
 struct World {
     map: MapId,
+    ledger: Ledger,
     output: Delivery,
     results: Replies,
     mounted: Option<ContentIdentity>,
@@ -202,8 +238,12 @@ impl<D: Backend> Worker<D> {
     fn active(&self, map: MapId) -> bool {
         self.worlds.values().any(|w| w.map == map)
     }
-    fn open(&mut self, name: &str, directory: u32) -> Result<BootView> {
-        let map = self.db.map(name, directory)?;
+    fn open(&mut self, name: &str, directory: u32, scratch: bool) -> Result<BootView> {
+        let map = if scratch {
+            self.db.existing_map(name, directory)?.unwrap_or(MapId(0))
+        } else {
+            self.db.map(name, directory)?
+        };
         self.reconcile(true)?;
         if !self.active(map) {
             let mut next = (*self.view).clone();
@@ -273,7 +313,7 @@ impl<D: Backend> Worker<D> {
             }
             if reset {
                 next.clear_scores(map);
-                next.completed.remove(&map);
+                next.clear_completed(Some(map));
             }
             let after = next.through.get(&map).copied().unwrap_or_default();
             self.load(&mut next, Refresh::Scores(map, after))?;
@@ -293,25 +333,8 @@ impl<D: Backend> Worker<D> {
     fn handle(&mut self, id: u64, job: Work) -> Result<()> {
         let world = self.worlds.get_mut(&id).context("inactive map instance")?;
         let map = world.map;
+        world.ledger.allow(&job)?;
         match job {
-            Work::Resolve(p, tx) => {
-                let answer = self.db.resolve(&p).map(|(id, access)| {
-                    // Admission checks the freshly resolved access snapshot
-                    // and the live view. Publish both before signaling readiness.
-                    if *self.view.access != access {
-                        Arc::make_mut(&mut self.view).access = Arc::new(access);
-                        for w in self.worlds.values() {
-                            publish(&w.output, &self.view, true);
-                        }
-                    }
-                    Admission {
-                        id,
-                        access: self.view.access.clone(),
-                    }
-                });
-                let _ = tx.try_send(answer);
-                return Ok(());
-            }
             Work::Media(r) => {
                 (r.done)(self.db.media(r.id));
                 return Ok(());
@@ -338,6 +361,7 @@ impl<D: Backend> Worker<D> {
             }
             Work::Batch(batch) => {
                 let results = world.results.clone();
+                let ledger = world.ledger.clone();
                 let quantum = if batch.atomic {
                     batch.rows.len()
                 } else {
@@ -348,7 +372,7 @@ impl<D: Backend> Worker<D> {
                 let mut publication = Ok(());
                 let mut answers = Vec::new();
                 for chunk in batch.rows.chunks(quantum) {
-                    let answer = self.db.commit(chunk);
+                    let answer = ledger.commit(&mut self.db, map, chunk);
                     update |= answer
                         .as_ref()
                         .is_ok_and(|v| v.iter().any(|r| r.saved.is_some()));
@@ -374,7 +398,12 @@ impl<D: Backend> Worker<D> {
                 return publication;
             }
             Work::Ghost(id) => {
-                Arc::make_mut(&mut self.view).remember(id, self.db.replay(id).unwrap_or_default());
+                // Multiple worlds can request the same replay before any
+                // of them observes the first response. Reuse its shared Arc.
+                if !self.view.ghosts.iter().any(|(record, _)| *record == id) {
+                    Arc::make_mut(&mut self.view)
+                        .remember(id, self.db.replay(id).unwrap_or_default());
+                }
                 publish(&world.output, &self.view, false);
                 return Ok(());
             }
@@ -410,18 +439,20 @@ impl<D: Backend> Worker<D> {
                 }
                 Message::Open {
                     id,
+                    ledger,
                     name,
                     directory,
                     results,
                     ready,
                     output,
                 } => {
-                    let answer = self.open(&name, directory);
+                    let answer = self.open(&name, directory, ledger.scratch());
                     if let Ok((map, _)) = &answer {
                         self.worlds.insert(
                             id,
                             World {
                                 map: *map,
+                                ledger,
                                 results,
                                 output,
                                 mounted: None,
@@ -431,6 +462,26 @@ impl<D: Backend> Worker<D> {
                     if ready.send(answer).is_err() {
                         self.close(id)
                     }
+                }
+                Message::Resolve(p, tx) => {
+                    if !lag.is_zero() {
+                        thread::sleep(lag)
+                    }
+                    let answer = self.db.resolve(&p).map(|(id, access)| {
+                        // Admission checks the freshly resolved access snapshot
+                        // and the live view. Publish both before signaling readiness.
+                        if *self.view.access != access {
+                            Arc::make_mut(&mut self.view).access = Arc::new(access);
+                            for w in self.worlds.values() {
+                                publish(&w.output, &self.view, true);
+                            }
+                        }
+                        Admission {
+                            id,
+                            access: self.view.access.clone(),
+                        }
+                    });
+                    let _ = tx.try_send(answer);
                 }
                 Message::Close(id) => self.close(id),
                 Message::Job(id, job) => {

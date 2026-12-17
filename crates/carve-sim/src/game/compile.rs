@@ -154,6 +154,7 @@ pub(super) fn compile(level: Arc<Level>, revision: crate::SimRevision) -> Result
     names.intern("")?;
     names.intern("player")?;
     let mut map = Map {
+        compiled_bytes: Default::default(),
         revision,
         stats: MapStats {
             entities: entities.len(),

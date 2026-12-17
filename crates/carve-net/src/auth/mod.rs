@@ -1,4 +1,4 @@
-//! CRV17 first verifies return reachability without allocating a slot or
+//! CRV18 first verifies return reachability without allocating a slot or
 //! performing any public-key operation. An ephemeral X25519 exchange binds
 //! the possession proof to this transcript. It authenticates client identity
 //! to the server. Hubs sign the transcript. The first Join and all session traffic use directional AEAD.
@@ -20,7 +20,7 @@ mod invite;
 mod resume;
 pub use credential::{Claim, Issuer, IssuerKey, Policy, Ticket};
 pub use invite::Invite;
-pub use resume::{Reentry, Resume, ServerKey, session_base};
+pub use resume::{Reentry, Resume, ResumeRoute, ServerKey, session_base};
 type Mac256 = Hmac<Sha256>;
 pub const OVERHEAD: usize = 24;
 
@@ -52,6 +52,7 @@ fn mac(key: &[u8]) -> Result<Mac256> {
     Mac256::new_from_slice(key).map_err(|_| anyhow::anyhow!("invalid MAC key"))
 }
 
+#[derive(Clone)]
 pub struct Gate {
     secret: Mac256,
 }
@@ -96,13 +97,19 @@ impl Gate {
             (packet.kind == PacketKind::Hello && packet.token == 0 && p.token == hello.nonce)
                 .then_some(())?;
             self.tag(addr, hello, bucket)?.verify_slice(tag).ok()?;
-            Some(Verified { hello, key })
+            let route = if r.0.is_empty() {
+                None
+            } else {
+                Some(ResumeRoute::read(r, p.payload.get(..40)?, key)?)
+            };
+            Some(Verified { hello, key, route })
         })
     }
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Verified {
     pub hello: Hello,
+    pub route: Option<ResumeRoute>,
     key: Hash,
 }
 impl Verified {
@@ -149,6 +156,13 @@ impl Initiator {
         })
     }
     pub fn answer(&self, cookie: &PacketRef<'_>) -> Option<Packet> {
+        self.answer_with_resume(cookie, None)
+    }
+    pub fn answer_with_resume(
+        &self,
+        cookie: &PacketRef<'_>,
+        resume: Option<&Resume>,
+    ) -> Option<Packet> {
         (cookie.kind == PacketKind::Cookie
             && cookie.token == self.hello.nonce
             && cookie.payload.len() == 40)
@@ -158,7 +172,11 @@ impl Initiator {
             b.bytes(cookie.payload)?;
             b.bytes(&self.key)?;
             b.u16(hello.len() as u16)?;
-            b.bytes(&hello)
+            b.bytes(&hello)?;
+            if let Some(prior) = resume {
+                prior.route(b, cookie.payload, self.key)?;
+            }
+            Some(())
         })
     }
     pub fn accept(

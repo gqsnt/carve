@@ -69,7 +69,7 @@ impl Server {
         self.admin.owners = owners.to_vec();
         Ok(())
     }
-    pub(super) fn grants(&mut self, actor: AccountId, local: bool, t: i64) -> Grants {
+    pub(super) fn grants(&self, actor: AccountId, local: bool, t: i64) -> Grants {
         if local {
             return Grants::OWNER;
         }
@@ -80,16 +80,14 @@ impl Server {
             return Grants::OWNER;
         }
         self.host
-            .storage()
             .access()
             .map_or_else(Grants::default, |a| a.grants(actor, t))
     }
 
-    pub(super) fn check_admission(&mut self, id: AccountId, addr: Option<IpAddr>) -> Result<()> {
+    pub(super) fn check_admission(&self, id: AccountId, addr: Option<IpAddr>) -> Result<()> {
         ensure!(
             !self
                 .host
-                .storage()
                 .access()
                 .is_some_and(|a| a.banned(id, addr, now())),
             "account or network banned"
@@ -102,7 +100,6 @@ impl Server {
             if let Some(s) = &self.slots[i]
                 && self
                     .host
-                    .storage()
                     .access()
                     .is_some_and(|a| a.banned(s.runner.id, s.address, t))
             {
@@ -113,11 +110,7 @@ impl Server {
     pub(super) fn can_chat(&mut self, id: usize) -> Result<()> {
         let actor = self.session(id).context("not connected")?.runner.id;
         ensure!(
-            !self
-                .host
-                .storage()
-                .access()
-                .is_some_and(|a| a.muted(actor, now())),
+            !self.host.access().is_some_and(|a| a.muted(actor, now())),
             "chat muted"
         );
         Ok(())
@@ -159,7 +152,10 @@ impl Server {
         let t = now();
         let s = self.session(id).context("not connected")?;
         let (actor, local, map) = (s.runner.id, s.local_editor, s.runner.board().map);
-        let grants = self.grants(actor, local, t);
+        let mut grants = self.grants(actor, local, t);
+        if self.zone_locked {
+            grants.edit = false;
+        }
         self.session_mut(id)
             .context("not connected")?
             .runner

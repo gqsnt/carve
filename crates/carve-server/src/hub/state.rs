@@ -9,7 +9,23 @@ pub struct Config {
     pub enabled: bool,
     pub capacity: usize,
     pub max_worlds: usize,
-    pub featured_seconds: u32,
+    #[serde(alias = "featured_seconds")]
+    pub rotation_seconds: u32,
+    pub ruleset: Option<Ruleset>,
+    pub landing: Option<String>,
+    pub gravity: Gravity,
+    pub channels: Vec<Spec>,
+    pub templates: std::collections::BTreeMap<String, Spec>,
+    pub tail_reserve: usize,
+    pub arena_cache_mb: usize,
+    pub dynamic_budget_mb: usize,
+    pub spawn_cooldown: u32,
+    pub map_cooldown: u32,
+    pub max_per_owner: usize,
+    pub cold_loads_per_min: usize,
+    pub overtime_seconds: u32,
+    pub overrun_limit: u32,
+    pub rally_enabled: bool,
     pub countdown_seconds: u32,
     pub rally_seconds: u32,
     pub rally_cooldown: u32,
@@ -28,7 +44,22 @@ impl Default for Config {
             enabled: false,
             capacity: 500,
             max_worlds: 6,
-            featured_seconds: 1800,
+            rotation_seconds: 1800,
+            ruleset: None,
+            landing: None,
+            gravity: Gravity::Landing,
+            channels: vec![],
+            templates: Default::default(),
+            tail_reserve: 1,
+            arena_cache_mb: 256,
+            dynamic_budget_mb: 1024,
+            spawn_cooldown: 90,
+            map_cooldown: 60,
+            max_per_owner: 1,
+            cold_loads_per_min: 6,
+            overtime_seconds: 3600,
+            overrun_limit: 30,
+            rally_enabled: false,
             countdown_seconds: 15,
             rally_seconds: 1200,
             rally_cooldown: 300,
@@ -51,11 +82,11 @@ impl Config {
         );
         ensure!(
             (2..=world::WORLDS).contains(&self.max_worlds),
-            "max_worlds must be 2..12"
+            "max_worlds must be 2..32"
         );
         ensure!(
-            (2..=86400).contains(&self.featured_seconds)
-                && self.countdown_seconds < self.featured_seconds
+            (2..=86400).contains(&self.rotation_seconds)
+                && self.countdown_seconds < self.rotation_seconds
                 && self.countdown_seconds > 0
                 && self.rally_seconds > 0
                 && self.rally_cooldown > 0
@@ -71,6 +102,18 @@ impl Config {
             "invalid bandwidth"
         );
         ensure!(self.min_version != 0, "invalid min_version");
+        ensure!(
+            (60..=3600).contains(&self.spawn_cooldown)
+                && (60..=3600).contains(&self.map_cooldown)
+                && self.max_per_owner == 1
+                && (1..=120).contains(&self.cold_loads_per_min)
+                && (120..=86400).contains(&self.overtime_seconds)
+                && (1..=3600).contains(&self.overrun_limit)
+                && self.arena_cache_mb <= 16384
+                && (1..=65536).contains(&self.dynamic_budget_mb),
+            "invalid Hub resource limits"
+        );
+        self.specs()?;
         Ok(())
     }
     pub fn permits(&self, tier: Option<u8>) -> bool {
@@ -118,23 +161,22 @@ impl WorldId {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Lifecycle {
     Preparing,
-    Featured { until: Instant },
-    Rally { until: Instant },
-    Overtime,
+    Active { lease: Instant },
+    Overtime { since: Instant },
     Draining { since: Instant },
     Despawned,
 }
 impl Lifecycle {
-    pub fn featured(self) -> bool {
-        matches!(self, Self::Featured { .. })
+    pub fn active(self) -> bool {
+        matches!(self, Self::Active { .. })
     }
-    pub fn role(self) -> Option<Role> {
+    pub fn directory(self) -> DirectoryState {
         match self {
-            Self::Featured { .. } => Some(Role::Featured),
-            Self::Rally { .. } => Some(Role::Rally),
-            Self::Overtime => Some(Role::Overtime),
-            Self::Draining { .. } => Some(Role::Draining),
-            _ => None,
+            Self::Active { .. } => DirectoryState::Active,
+            Self::Overtime { .. } => DirectoryState::Overtime,
+            Self::Draining { .. } => DirectoryState::Draining,
+            Self::Preparing => DirectoryState::Preparing,
+            Self::Despawned => DirectoryState::Dormant,
         }
     }
     pub fn promote(&mut self, now: Instant, config: &Config) -> Result<()> {
@@ -142,18 +184,20 @@ impl Lifecycle {
             !matches!(self, Self::Despawned),
             "cannot promote expired world"
         );
-        *self = Self::Featured {
-            until: now + seconds(config.featured_seconds),
+        *self = Self::Active {
+            lease: now + seconds(config.rotation_seconds),
         };
         Ok(())
     }
-    pub fn advance(&mut self, now: Instant, occupied: bool, protected: bool) {
-        if matches!(*self,Self::Rally{until} if now>=until) {
-            *self = Self::Overtime
+    // Only detached worlds age here. A lazy head can reactivate during
+    // drain without a promotion or a second checkout of its reserved slot.
+    pub(super) fn advance(&mut self, now: Instant, occupied: bool, protected: bool) {
+        if matches!(*self,Self::Active{lease} if now>=lease) {
+            *self = Self::Overtime { since: now };
         }
         *self = match *self {
-            Self::Overtime if !occupied => Self::Draining { since: now },
-            Self::Draining { .. } if occupied => Self::Overtime,
+            Self::Overtime { .. } if !occupied => Self::Draining { since: now },
+            Self::Draining { since } if occupied => Self::Overtime { since },
             Self::Draining { since }
                 if !protected && now.saturating_duration_since(since) >= GRACE =>
             {
@@ -162,6 +206,21 @@ impl Lifecycle {
             v => v,
         };
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Slot {
+    Head(u16),
+    Tail,
+    Dynamic,
+}
+
+/// Deliberately non-cloneable. Moves from queue to loader to live realm
+/// to the retiring task. Ownership is released only after the join.
+pub(super) struct WorldReservation {
+    pub slot: Slot,
+    pub estimated_bytes: u64,
+    pub owner: Option<carve_db::AccountId>,
 }
 
 #[derive(Default)]
@@ -243,18 +302,18 @@ mod tests {
     #[test]
     fn promotion_preserves_grinders_and_resume_grace() {
         let t = Instant::now();
-        let mut phase = Lifecycle::Rally { until: t };
+        let mut phase = Lifecycle::Active { lease: t };
         phase.advance(t, true, false);
-        assert_eq!(phase, Lifecycle::Overtime);
+        assert!(matches!(phase, Lifecycle::Overtime { .. }));
         phase.advance(t + seconds(9000), true, false);
-        assert_eq!(phase, Lifecycle::Overtime);
+        assert!(matches!(phase, Lifecycle::Overtime { .. }));
         phase.advance(t, false, false);
         phase.advance(t + seconds(119), false, false);
         assert!(matches!(phase, Lifecycle::Draining { .. }));
         phase.advance(t + seconds(119), true, false);
-        assert_eq!(phase, Lifecycle::Overtime);
+        assert!(matches!(phase, Lifecycle::Overtime { .. }));
         phase.promote(t, &Config::default()).unwrap();
-        assert!(phase.featured());
+        assert!(phase.active());
         let mut empty = Lifecycle::Draining { since: t };
         empty.advance(t + GRACE, false, true);
         assert_ne!(empty, Lifecycle::Despawned);

@@ -60,6 +60,8 @@ struct Sync {
     channels: chat::Channels,
     group: Option<Box<group::Table>>,
     hub: Option<Box<world::HubSummary>>,
+    personal: Option<Box<world::Personal>>,
+    summary_errors: u64,
     resume: Option<auth::Resume>,
     transition: Option<WorldTransition>,
     lane: Channel,
@@ -71,6 +73,24 @@ struct Sync {
     installed: u32,
 }
 impl Sync {
+    fn directory(&mut self, key: Key, value: Option<&[u8]>) {
+        // These are independently replaceable hints. A tombstone or a
+        // malformed value must never strand a live player in a transfer.
+        let empty = match key {
+            Key::Hub => {
+                self.hub = value.and_then(world::HubSummary::decode).map(Box::new);
+                self.hub.is_none()
+            }
+            Key::Personal => {
+                self.personal = value.and_then(world::Personal::decode).map(Box::new);
+                self.personal.is_none()
+            }
+            _ => return,
+        };
+        if empty && value.is_some() {
+            self.summary_errors = self.summary_errors.saturating_add(1);
+        }
+    }
     fn receive(
         &mut self,
         socket: &UdpSocket,
@@ -91,16 +111,7 @@ impl Sync {
                     .as_mut()
                     .context("unsigned Hub")?
                     .update(u.value.as_deref().context("missing resume grant")?)?,
-                Key::Hub => {
-                    self.hub = u
-                        .value
-                        .map(|b| {
-                            world::HubSummary::decode(&b)
-                                .map(Box::new)
-                                .context("invalid Hub summary")
-                        })
-                        .transpose()?;
-                }
+                Key::Hub | Key::Personal => self.directory(u.key, u.value.as_deref()),
                 Key::Group => {
                     self.group = u
                         .value
@@ -269,7 +280,18 @@ impl Remote {
         ticket: Option<&Ticket>,
         running: impl Fn() -> bool,
     ) -> Result<(ServerInfo, Manifest)> {
-        let mut w = Self::handshake(address, name, identity, None, ticket, None, running)?;
+        Self::manifest_for(address, name, identity, ticket, None, running)
+    }
+    /// Use the same signed route as a reconnect or an outstanding Prepare.
+    pub fn manifest_for(
+        address: SocketAddr,
+        name: &str,
+        identity: Identity,
+        ticket: Option<&Ticket>,
+        route: Option<&auth::Resume>,
+        running: impl Fn() -> bool,
+    ) -> Result<(ServerInfo, Manifest)> {
+        let mut w = Self::handshake(address, name, identity, None, ticket, route, running)?;
         if let Some(p) = encode::bye(w.security.token()) {
             let _ = send(&w.socket, &mut w.security, &p);
         }
@@ -398,7 +420,9 @@ impl Remote {
                     }
                 }
                 PacketKind::Cookie => {
-                    if let Some(answer) = init.as_ref().and_then(|c| c.answer(&p)) {
+                    if let Some(answer) =
+                        init.as_ref().and_then(|c| c.answer_with_resume(&p, resume))
+                    {
                         request = answer;
                         retry = now;
                     }
@@ -412,6 +436,9 @@ impl Remote {
                         .context("unexpected offer")?
                         .accept_hub(bytes, ticket, resume)?;
                     sync.resume = next;
+                    if let Some(r) = &mut sync.resume {
+                        r.scene = Some(info);
+                    }
                     auth = Some((info, session, Receiver::new(p.token)));
                     request = if map.is_none() {
                         let proof = decode(&join).context("proof size")?;
@@ -449,6 +476,12 @@ impl Remote {
     }
     pub fn hub(&self) -> Option<&world::HubSummary> {
         self.sync.hub.as_deref()
+    }
+    pub fn personal(&self) -> Option<&world::Personal> {
+        self.sync.personal.as_deref()
+    }
+    pub fn summary_errors(&self) -> u64 {
+        self.sync.summary_errors
     }
     pub fn resume(&self) -> Option<&auth::Resume> {
         self.sync.resume.as_ref()
@@ -578,7 +611,14 @@ impl Remote {
                 .context("missing destination rules")?,
         );
         done.sync.installed = done.sync.generation;
+        done.sync.summary_errors = done
+            .sync
+            .summary_errors
+            .saturating_add(self.sync.summary_errors);
         self.sync = done.sync;
+        if let Some(r) = &mut self.sync.resume {
+            r.scene = Some(self.info);
+        }
         self.receiver = done.receiver;
         self.peers = Default::default();
         self.scores = Default::default();
@@ -911,4 +951,25 @@ impl Drop for Remote {
     fn drop(&mut self) {
         self.disconnect();
     }
+}
+
+#[test]
+fn crv18_envelope_malformed_summaries_clear_and_recover_independently() -> Result<()> {
+    let mut s = Sync::default();
+    let hub = world::HubSummary::default().encode().context("shared")?;
+    let personal = world::Personal::default().encode().context("personal")?;
+    s.directory(Key::Personal, Some(&personal));
+    s.directory(Key::Hub, Some(&hub));
+    assert!(s.hub.is_some() && s.personal.is_some());
+    s.directory(Key::Hub, Some(&hub[..4]));
+    assert!(s.hub.is_none() && s.personal.is_some());
+    s.directory(Key::Hub, Some(&hub));
+    s.directory(Key::Personal, Some(&[255]));
+    assert!(s.personal.is_none() && s.hub.is_some());
+    s.directory(Key::Personal, Some(&personal));
+    assert!(s.personal.is_some());
+    s.directory(Key::Personal, None);
+    assert!(s.personal.is_none());
+    assert_eq!(s.summary_errors, 2);
+    Ok(())
 }

@@ -3,6 +3,244 @@
 use super::*;
 
 impl Hub {
+    pub(super) fn navigate(&mut self, id: SessionId, nav: Navigate, now: Instant) -> Result<()> {
+        let (i, p) = self.locate(id).context("not connected")?;
+        let nav = if let Navigate::Invite(token) = nav {
+            if let Ok(epoch) = token.verify_room(self.key.public(), auth::now(), id) {
+                let j = self.find(epoch).context("runner unavailable")?;
+                let w = &mut self.worlds[j];
+                ensure!(
+                    w.state.active()
+                        && w.target.presence.spawn() == Some(SpawnPolicy::Vip)
+                        && w.invited.len() < self.rotation.config.hub.capacity,
+                    "runner unavailable"
+                );
+                w.invited.insert(id);
+                self.dirty = true;
+                Navigate::World(epoch)
+            } else {
+                token
+                    .verify(self.key.public(), auth::now())
+                    .map_err(|_| anyhow::anyhow!("runner unavailable"))?
+            }
+        } else {
+            nav
+        };
+        let (j, watch) = match nav {
+            Navigate::Invite(_) => anyhow::bail!("runner unavailable"),
+            Navigate::Report(n) | Navigate::Record(n) => {
+                use carve_db::archive::MediaId;
+                let media = if matches!(nav, Navigate::Record(_)) {
+                    MediaId::Record(carve_db::RecordId(n))
+                } else {
+                    MediaId::Report(n)
+                };
+                return self.worlds[i].game.server.archive(p, media);
+            }
+            Navigate::Channel(key) => return self.request_channel(id, key, now),
+            Navigate::World(g) => (self.find(g).context("runner unavailable")?, None),
+            Navigate::Watch(s) | Navigate::Join(s) => {
+                let (j, _) = self.locate(s).context("runner unavailable")?;
+                (j, matches!(nav, Navigate::Watch(_)).then_some(s))
+            }
+        };
+        let v = self.viewer(id)?;
+        ensure!(
+            self.authorize(v, &self.worlds[j], Action::for_target(watch)),
+            "runner unavailable"
+        );
+        if i == j {
+            if let Some(target) = watch {
+                self.worlds[i].game.server.watch(p, target)?;
+                self.remember(i, p);
+            } else {
+                self.note(id, format_args!("Already in this world"));
+            }
+            return Ok(());
+        }
+        self.prepare(i, p, j, false, watch, now)
+    }
+    fn can_enter(&self, v: Viewer<'_>, j: usize, watch: Option<SessionId>) -> bool {
+        let w = &self.worlds[j];
+        self.authorize(v, w, Action::for_target(watch))
+            && !w.evacuating
+            && (w.state.active()
+                || watch.is_some() && matches!(w.state, Lifecycle::Overtime { .. }))
+            && watch.is_none_or(|id| {
+                w.game
+                    .server
+                    .lookup(id)
+                    .and_then(|p| w.game.server.session(p))
+                    .is_some_and(|s| !s.runner.watching())
+            })
+    }
+    pub(super) fn prepare(
+        &mut self,
+        i: usize,
+        p: usize,
+        j: usize,
+        auto: bool,
+        watch: Option<SessionId>,
+        now: Instant,
+    ) -> Result<()> {
+        let v = self.viewer_at(i, p).context("runner unavailable")?;
+        let w = &self.worlds[j];
+        let prewarm = auto
+            && self
+                .channels
+                .iter()
+                .any(|ch| ch.planned.as_ref().and_then(|p| p.ready) == Some(w.epoch()));
+        ensure!(
+            i != j
+                && (self.can_enter(v, j, watch) || prewarm && self.authorize(v, w, Action::Play)),
+            "runner unavailable"
+        );
+        ensure!(
+            w.population() < usize::from(w.target.capacity),
+            "destination full"
+        );
+        w.game.server.check_admission(
+            v.account,
+            self.worlds[i]
+                .game
+                .server
+                .session(p)
+                .and_then(|s| s.address),
+        )?;
+        let target = w.epoch();
+        let info = w.game.info();
+        let src = &mut self.worlds[i].game;
+        let peer = src
+            .peers
+            .get(p)
+            .and_then(Option::as_ref)
+            .context("runner disconnected")?;
+        if auto {
+            let s = src.server.session(p).context("runner missing")?;
+            // An explicit camera on an overtime attempt may follow that
+            // attempt through a re-promotion. It cannot outlive the runner.
+            if s.protected_run() && !s.runner.watching()
+                || peer.travel.is_some()
+                || s.watch_only && src.server.focus(p).is_some_and(Session::protected_run)
+            {
+                return Ok(());
+            }
+        }
+        ensure!(
+            peer.travel.is_none_or(|t| t.commit.is_none()),
+            "transfer in progress"
+        );
+        self.serial = self.serial.wrapping_add(1).max(1);
+        let destination = Destination {
+            serial: self.serial,
+            world_epoch: target,
+        };
+        src.transition(
+            p,
+            Some(WorldTransition {
+                destination,
+                phase: Phase::Prepare,
+                info,
+            }),
+        )?;
+        let peer = src.peers[p].as_mut().context("runner missing")?;
+        peer.travel = Some(Travel {
+            target,
+            automatic: auto,
+            watch,
+            started: now,
+            commit: None,
+        });
+        Ok(())
+    }
+    fn commit(&mut self, i: usize, p: usize, now: Instant) {
+        let game = &self.worlds[i].game;
+        let Some(peer) = game.peers[p].as_ref() else {
+            return;
+        };
+        let (Some(mut offer), Some(travel)) = (peer.offer, peer.travel) else {
+            return;
+        };
+        let Some(s) = game.server.session(p) else {
+            return;
+        };
+        let running = s.protected_run() && !s.runner.watching();
+        let ready = peer.ready.map(|v| v.ready);
+        let target = self.find(travel.target);
+        let cancel = target.is_none() || travel.abort(now, running, ready);
+        if !cancel {
+            if travel.commit.is_some() || ready != Some(true) {
+                return;
+            }
+            if travel.automatic
+                && self
+                    .channels
+                    .iter()
+                    .any(|ch| ch.planned.as_ref().and_then(|p| p.ready) == Some(travel.target))
+            {
+                return;
+            }
+            if let Some(j) = target
+                && let Some(v) = self.viewer_at(i, p)
+                && self.can_enter(v, j, travel.watch)
+                && self.worlds[j].population() < usize::from(self.worlds[j].target.capacity)
+                && self.worlds[j]
+                    .game
+                    .server
+                    .check_admission(v.account, s.address)
+                    .is_ok()
+            {
+                let game = &mut self.worlds[i].game;
+                offer.phase = Phase::Commit;
+                if game.transition(p, Some(offer)).is_ok()
+                    && let Some(t) = game.peers[p].as_mut().and_then(|peer| peer.travel.as_mut())
+                {
+                    t.commit = Some(now);
+                }
+                return;
+            }
+        }
+        let game = &mut self.worlds[i].game;
+        if let Some(peer) = &mut game.peers[p] {
+            peer.travel = None;
+        }
+        let _ = game.transition(p, None);
+        if !cancel && let Some(s) = game.server.session_mut(p) {
+            s.runner.notice(format_args!("runner unavailable"))
+        }
+    }
+    pub(super) fn transfers(&mut self, now: Instant) {
+        let mut pending = ArrayVec::<_, { carve_net::MAX_RUNNERS }>::new();
+        for (i, w) in self.worlds.iter_mut().enumerate() {
+            if w.population() == 0 || w.quarantined {
+                continue;
+            }
+            for (p, peer) in w.game.peers.iter_mut().enumerate() {
+                let Some(peer) = peer else {
+                    continue;
+                };
+                if let Some(nav) = peer.navigation.take()
+                    && let Some(s) = w.game.server.session(p)
+                {
+                    self.commands.push_back(Request {
+                        from: s.session,
+                        action: RequestAction::Travel(nav),
+                    });
+                }
+                if peer.enter.is_some() || peer.travel.is_some() {
+                    let _ = pending.try_push((i, p, peer.enter.take()));
+                }
+            }
+        }
+        for (i, p, enter) in pending {
+            self.commit(i, p, now);
+            if let Some(dest) = enter
+                && let Err(e) = self.enter(i, p, dest, now)
+            {
+                self.worlds[i].game.stay(p, dest, e);
+            }
+        }
+    }
     pub(super) fn enter(
         &mut self,
         i: usize,
@@ -10,15 +248,8 @@ impl Hub {
         dest: Destination,
         now: Instant,
     ) -> Result<()> {
-        let j = self.find(dest.world_epoch).context("destination retired")?;
-        ensure!(
-            i != j
-                && matches!(
-                    self.worlds[j].state,
-                    Lifecycle::Overtime | Lifecycle::Featured { .. } | Lifecycle::Rally { .. }
-                ),
-            "destination closed"
-        );
+        let j = self.find(dest.world_epoch).context("runner unavailable")?;
+        ensure!(i != j, "runner unavailable");
         let game = &self.worlds[i].game;
         let peer = game.peers[p].as_ref().context("disconnected")?;
         let travel = peer.travel.context("transfer cancelled")?;
@@ -30,8 +261,16 @@ impl Hub {
             "stale transfer"
         );
         let old = game.server.session(p).context("runner disconnected")?;
+        let viewer = self.viewer_at(i, p).context("runner unavailable")?;
         ensure!(
-            !travel.automatic || self.worlds[j].state.featured() && !old.protected_run(),
+            self.can_enter(viewer, j, travel.watch),
+            "runner unavailable"
+        );
+        let watch_only = !self.worlds[j].state.active()
+            || !self.authorize(viewer, &self.worlds[j], Action::Play);
+        ensure!(
+            !travel.automatic
+                || self.worlds[j].state.active() && (!old.protected_run() || old.runner.watching()),
             "active run protected"
         );
         let account = old.runner.id;
@@ -66,6 +305,7 @@ impl Hub {
         let temp = std::mem::replace(&mut next.session, session);
         next.principal = prev.principal.take();
         next.party = prev.party;
+        next.watch_only = watch_only;
         next.address = prev.address;
         next.chat.level = prev.chat.level;
         next.chat.follow(&mut prev.chat);
@@ -84,6 +324,7 @@ impl Hub {
         moved.credits = peer.credits;
         dst.peers[slot] = Some(Box::new(moved));
         dst.routes.insert(route, slot);
+        self.routes.insert(route, j);
         src.server.leave(p);
         if let Some(watch) = travel.watch
             && let Err(e) = dst.server.watch(slot, watch)
@@ -93,6 +334,7 @@ impl Hub {
         }
         dst.traffic.transfers += 1;
         dst.snapshot(slot, true);
+        self.remember(j, slot);
         self.dirty = true;
         Ok(())
     }

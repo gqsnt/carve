@@ -1,0 +1,87 @@
+# Copy beside your local maps directory. The mapcycle is the certified
+# allowlist. Replace the sample pools with maps installed on this Hub.
+name = "Carve Bhop"
+bind = "127.0.0.1:27026"
+maps_dir = "maps"
+mapcycle = ["bhop_2easy", "bhop_eazy_v2", "bhop_lego2", "bhop_octagon", "bhop_strvfe02", "bhop_aztec"]
+database = "carve-bhop.sqlite"
+mode = "bhop"
+tickrate = 100
+
+[hub]
+enabled = true
+key_file = "carve-hub.seed"
+capacity = 500
+max_worlds = 12
+tail_reserve = 3
+arena_cache_mb = 256
+dynamic_budget_mb = 1024
+cold_loads_per_min = 6
+spawn_cooldown = 90
+map_cooldown = 60
+landing = "beginner"
+rotation_seconds = 1800
+countdown_seconds = 15
+
+[hub.ruleset]
+mode = "bhop"
+tickrate = 100
+
+[[hub.channels]]
+id = 1
+slug = "beginner"
+label = "Beginner"
+presence = "always_hot"
+pool = { named_cycle = ["bhop_2easy", "bhop_eazy_v2"] }
+control = "vote"
+capacity = 500
+
+[[hub.channels]]
+id = 2
+slug = "intermediate"
+label = "Intermediate"
+presence = { above = 12 }
+pool = { named_cycle = ["bhop_lego2", "bhop_octagon"] }
+control = "vote"
+capacity = 160
+
+[[hub.channels]]
+id = 3
+slug = "expert"
+label = "Expert"
+presence = "lazy"
+pool = { named_cycle = ["bhop_strvfe02", "bhop_aztec"] }
+control = "vote"
+capacity = 128
+
+[[hub.channels]]
+id = 4
+slug = "top"
+label = "Top 500"
+presence = "lazy"
+access = { play = { rank_at_most = 500 }, watch = { rank_at_most = 500 } }
+pool = "certified_catalog"
+control = "vote"
+capacity = 64
+
+[hub.templates.vip]
+id = 10
+label = "Friends"
+presence = { ephemeral = { lease = 3600, spawn = "vip" } }
+listing = "unlisted"
+control = "owner"
+capacity = 8
+access.play = { any = ["owner", "invited", "party"] }
+access.watch = { any = ["owner", "invited", "party"] }
+ledger = { ranked = { private_wr = "verify" } }
+
+[hub.templates.staff]
+id = 11
+label = "Review"
+presence = { ephemeral = { lease = 1800, spawn = "staff" } }
+listing = "hidden"
+control = "staff"
+capacity = 4
+access.play = { staff = "moderator" }
+access.watch = { staff = "moderator" }
+ledger = "scratch"

@@ -25,7 +25,7 @@ mod context;
 mod scoreboard;
 mod ssj;
 mod worlds;
-pub use worlds::world_item;
+pub use worlds::{WorldPage, world_item};
 mod chat;
 mod group;
 mod scrub;
@@ -291,11 +291,10 @@ impl Canvas<'_> {
         if g.controls.scores
             && ui.worlds_open
             && ui.panel == Panel::Play
-            && let Some(hub) = g.hub()
+            && let Some(page) = WorldPage::new(g, ui.world_page)
         {
             self.worlds(
-                hub,
-                g.view.world_epoch,
+                page,
                 g.server_info().map_or("Carve Hub", |s| s.name.as_str()),
             );
             return;

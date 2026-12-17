@@ -373,6 +373,34 @@ impl std::ops::Deref for Map {
     }
 }
 impl Map {
+    /// Charge the complete shared level once, irrespective of how many
+    /// worlds, playback maps and verifier tasks reference it.
+    pub fn heap_bytes(&self) -> usize {
+        *self.compiled_bytes.get_or_init(|| self.measure_heap())
+    }
+    fn measure_heap(&self) -> usize {
+        size_of::<Level>()
+            + self.level.heap_bytes()
+            + self.brush_contacts.heap_bytes()
+            + self.spawns.capacity() * size_of::<Pose>()
+            + self.markers.capacity() * size_of::<Marker>()
+            + self.markers.iter().map(|m| m.name.len()).sum::<usize>()
+            + self.by_entity.capacity() * size_of::<Id>()
+            + self.nodes.capacity() * size_of::<Node>()
+            + self.portals.capacity() * size_of::<Portal>()
+            + self.platforms.capacity() * size_of::<Platform>()
+            + self
+                .platforms
+                .iter()
+                .filter_map(|p| p.hinge.as_deref())
+                .map(std::mem::size_of_val)
+                .sum::<usize>()
+            + self.filters.capacity() * size_of::<Filter>()
+            + self.names.capacity() * size_of::<Box<str>>()
+            + self.names.iter().map(|s| s.len()).sum::<usize>()
+            + self.outputs.capacity() * size_of::<Output>()
+    }
+
     pub fn with_gameplay_crc(mut self, gameplay: u32) -> Self {
         self.gameplay = gameplay;
         self
@@ -389,6 +417,8 @@ impl Map {
     }
 }
 pub struct Map {
+    // Measured once by the loader before sharing a compiled arena.
+    compiled_bytes: std::sync::OnceLock<usize>,
     revision: crate::SimRevision,
     level: Arc<Level>,
     gameplay: u32,

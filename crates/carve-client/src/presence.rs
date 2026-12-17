@@ -79,13 +79,22 @@ impl RichPresence {
             },
         };
         let session = game.resume().and_then(|r| r.session_id());
-        let (join, watch) = invites(address, session, hub.is_some());
+        // Never publish the location of a non-listed runner to integrations.
+        let public = hub.map_or_else(
+            || game.resume().is_none(),
+            |h| h.worlds.iter().any(|w| w.epoch == game.view.world_epoch),
+        );
+        let (join, watch) = invites(address.filter(|_| public), session, hub.is_some());
         Self {
             mode: game.mode(),
-            map: Text::from(&game.arena.name).unwrap_or_default(),
+            map: if public {
+                Text::from(&game.arena.name).unwrap_or_default()
+            } else {
+                Text::new()
+            },
             activity,
             hub: hub.is_some(),
-            party_size: hub.map_or(1, |h| h.party.len().max(1) as u8),
+            party_size: game.personal().map_or(1, |h| h.party.len().max(1) as u8),
             party_capacity: if hub.is_some() { 5 } else { 1 },
             join,
             watch,

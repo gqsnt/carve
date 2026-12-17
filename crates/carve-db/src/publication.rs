@@ -24,13 +24,17 @@ pub(super) fn install(tx: &rusqlite::Connection) -> Result<()> {
     CREATE INDEX publication_cursor ON publication(epoch);
     CREATE INDEX personal_times ON runs(player,map,track,stage,style,elapsed_ns,id) WHERE status IN ('active','restored','legacy');
     CREATE INDEX map_delta ON runs(map,id);")?;
-    let mark = MARK.replace("$1", "0").replace("$2", "0");
     for table in ["roles", "bans", "mutes"] {
-        for event in ["INSERT", "UPDATE", "DELETE"] {
-            tx.execute_batch(&format!(
-                "CREATE TRIGGER policy_{table}_{event} AFTER {event} ON {table} BEGIN {mark}; END;"
-            ))?;
-        }
+        policy(tx, table)?;
+    }
+    Ok(())
+}
+pub(super) fn policy(tx: &rusqlite::Connection, table: &str) -> Result<()> {
+    let mark = MARK.replace("$1", "0").replace("$2", "0");
+    for event in ["INSERT", "UPDATE", "DELETE"] {
+        tx.execute_batch(&format!(
+            "CREATE TRIGGER policy_{table}_{event} AFTER {event} ON {table} BEGIN {mark}; END;"
+        ))?;
     }
     Ok(())
 }

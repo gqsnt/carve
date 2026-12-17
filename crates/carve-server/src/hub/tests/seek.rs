@@ -75,9 +75,15 @@ fn mount(n: usize, hz: f64) -> Result<(Fixture, Hub)> {
     c.tickrate = Some(hz);
     c.hub.capacity = 500;
     let mut h = Hub::bind(c.prepare(None, None)?)?;
-    add(&mut h, 1, Lifecycle::Overtime)?;
+    add(
+        &mut h,
+        1,
+        Lifecycle::Overtime {
+            since: Instant::now(),
+        },
+    )?;
     let w = &mut h.worlds[0].game.server;
-    w.join("Runner", false)?;
+    w.join_as(AccountId(1), "issuer", "Runner", false)?;
     for _ in 0..1100 {
         drive(w, 1, 400.);
     }
@@ -106,7 +112,12 @@ fn mount(n: usize, hz: f64) -> Result<(Fixture, Hub)> {
     }
     let other = &mut h.worlds[1].game.server;
     for i in 0..32 {
-        other.join(&format!("Play{i}"), false)?;
+        other.join_as(
+            AccountId(i as i64 + 2),
+            "issuer",
+            &format!("Play{i}"),
+            false,
+        )?;
     }
     h.worlds[0].game.accepted = Some(seeks);
     h.worlds[1].game.accepted = Some(sibling);

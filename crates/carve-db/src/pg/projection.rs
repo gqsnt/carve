@@ -98,19 +98,25 @@ pub(super) fn load(
         }
         Refresh::Catalog=>{
         p.catalog=Arc::default();
+        p.catalog_tiers=Arc::default();
     let mut known = BTreeMap::new();
     for row in tx.query(
-        "SELECT name,current_id FROM catalog WHERE name=ANY($1)",
+        "SELECT name,current_id,tier FROM catalog LEFT JOIN map_tiers ON map=current_id WHERE name=ANY($1)",
         &[&catalog],
     )? {
-        known.insert(row.try_get::<_, String>(0)?, MapId(row.try_get(1)?));
+        let name: String = row.try_get(0)?;
+        if let Some(tier) = row.try_get::<_,Option<i32>>(2)? {
+            ensure!((1..=8).contains(&tier), "invalid catalog tier");
+            Arc::make_mut(&mut p.catalog_tiers).insert(name.clone(), tier as u8);
+        }
+        known.insert(name, MapId(row.try_get(1)?));
     }
     for name in catalog {
         Arc::make_mut(&mut p.catalog).push((name.clone(), known.get(name).copied()));
     }
         }
         Refresh::Completed(filter)=>{
-            if let Some(m)=filter{p.completed.remove(&m);}else{p.completed.clear();}
+            p.clear_completed(filter);
             for r in tx.query("SELECT DISTINCT player,style,map FROM records WHERE status<>'legacy' AND stage=0 AND track=0 AND ($1::bigint IS NULL OR map=$1)",&[&filter.map(|m|m.0)])? {
                 p.complete(MapId(r.try_get(2)?),AccountId(r.try_get(0)?),r.try_get::<_,i32>(1)?.try_into()?);
             }

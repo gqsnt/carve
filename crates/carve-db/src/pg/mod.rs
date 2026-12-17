@@ -60,7 +60,7 @@ pub(super) fn migrate(sql: &mut Client, blobs: Option<&FileBlobStore>) -> Result
         let version = tx
             .query_one("SELECT schema_version FROM meta", &[])?
             .try_get::<_, i32>(0)?;
-        ensure!(matches!(version, 5..=8), "unsupported PostgreSQL schema");
+        ensure!(matches!(version, 5..=9), "unsupported PostgreSQL schema");
         if version == 5 {
             tx.batch_execute(include_str!("v6.sql"))?;
             // Exclusive DDL lock and transactional trigger restoration.
@@ -91,7 +91,15 @@ pub(super) fn migrate(sql: &mut Client, blobs: Option<&FileBlobStore>) -> Result
         if version < 8 {
             tx.batch_execute(include_str!("v8.sql"))?;
         }
-        hub::check_pg(&mut tx)?;
+        hub::check_pg(&mut tx, version < 9)?;
+        if version < 9 {
+            tx.batch_execute(include_str!("../migrations/009.sql"))?;
+            tx.batch_execute(
+                "CREATE TRIGGER entitlement_change AFTER INSERT OR UPDATE OR DELETE
+                ON account_entitlements FOR EACH STATEMENT EXECUTE FUNCTION policy_changed();
+                UPDATE meta SET schema_version=9;",
+            )?;
+        }
         if !tx
             .query_one("SELECT to_regclass('carve.publication') IS NOT NULL", &[])?
             .try_get::<_, bool>(0)?
@@ -217,6 +225,15 @@ impl Backend for Store {
     fn unmount(&mut self, c: ContentIdentity) {
         self.blobs.unmount(c);
     }
+    fn existing_map(&mut self, name: &str, directory: u32) -> Result<Option<MapId>> {
+        self.sql
+            .query_opt(
+                "SELECT id FROM maps WHERE name=$1 AND revision=$2",
+                &[&name, &i64::from(directory)],
+            )?
+            .map(|r| Ok(MapId(r.try_get(0)?)))
+            .transpose()
+    }
     fn map(&mut self, name: &str, revision: u32) -> Result<MapId> {
         ensure!(valid_text(name, 256), "invalid map");
         let mut tx = transaction(&mut self.sql)?;
@@ -341,9 +358,9 @@ impl Backend for Store {
         tx.commit()?;
         Ok(())
     }
-    fn commit(&mut self, batch: &[Submission]) -> Result<Vec<Outcome>> {
+    fn commit(&mut self, batch: &[Submission], gate: RecordGate<'_>) -> Result<Vec<Outcome>> {
         ensure!(!batch.is_empty(), "empty record batch");
-        self.persist(batch)
+        self.persist(batch, gate)
     }
     fn invalidate(&mut self, id: RecordId, actor: AccountId, reason: &str) -> Result<()> {
         let mut tx = transaction(&mut self.sql)?;

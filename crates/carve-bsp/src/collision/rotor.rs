@@ -18,6 +18,18 @@ pub(super) enum ContactShape {
 }
 
 impl BrushContacts {
+    pub fn heap_bytes(&self) -> usize {
+        self.0.capacity() * size_of::<(u32, ContactShape)>()
+            + self
+                .0
+                .iter()
+                .map(|(_, shape)| match shape {
+                    ContactShape::Tilted(planes) => std::mem::size_of_val(planes.as_ref()),
+                    ContactShape::StaticWall => 0,
+                })
+                .sum::<usize>()
+    }
+
     #[inline]
     pub(super) fn get(&self, first: u32) -> Option<&ContactShape> {
         let i = self.0.binary_search_by_key(&first, |pair| pair.0).ok()?;

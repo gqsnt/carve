@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 const PART: usize = 1024;
 const BURST: usize = 6;
-pub const KEYS: usize = 18;
+pub const KEYS: usize = 19;
 const _: () = assert!(KEYS <= u32::BITS as usize);
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,6 +30,7 @@ pub enum Key {
     Context,
     Slots,
     Ribbon,
+    Personal = 19,
 }
 impl Key {
     pub const ALL: [Self; KEYS] = [
@@ -51,9 +52,21 @@ impl Key {
         Self::Context,
         Self::Slots,
         Self::Ribbon,
+        Self::Personal,
     ];
+    // The permanent wire tag 18 stays unassigned. Keep storage dense.
+    const fn index(self) -> usize {
+        match self {
+            Self::Personal => 18,
+            _ => self as usize,
+        }
+    }
     fn read(b: u8) -> Option<Self> {
-        Self::ALL.get(b as usize).copied()
+        match b {
+            19 => Some(Self::Personal),
+            18 => None,
+            _ => Self::ALL.get(b as usize).copied(),
+        }
     }
     pub const fn cap(self) -> usize {
         match self {
@@ -68,7 +81,7 @@ impl Key {
             Self::Group => group::MAX_BYTES,
             Self::Sheet => 4096,
             Self::Ask => 128,
-            Self::Context => 1024,
+            Self::Context | Self::Personal => 1024,
             Self::Slots => 2048,
             Self::Ribbon => 512,
         }
@@ -152,6 +165,15 @@ pub struct Response {
     pub update: Option<Update>,
 }
 impl Channel {
+    /// Publishing an unchanged shared value must not rewind its fragments
+    /// or discard outstanding selective acknowledgements.
+    pub fn share(&mut self, key: Key, value: &Arc<[u8]>) -> Result<u32> {
+        let s = &self.out[key.index()];
+        if s.data.as_ref().is_some_and(|old| Arc::ptr_eq(old, value)) {
+            return Ok(s.generation);
+        }
+        self.publish(key, Some(value.clone()))
+    }
     pub fn publish(&mut self, key: Key, value: Option<Arc<[u8]>>) -> Result<u32> {
         ensure!(
             value
@@ -159,14 +181,14 @@ impl Channel {
                 .is_none_or(|v| (1..=key.cap()).contains(&v.len())),
             "reliable state size"
         );
-        let s = &mut self.out[key as usize];
+        let s = &mut self.out[key.index()];
         s.data = value;
         s.reset();
-        self.pending |= 1 << (key as u8);
+        self.pending |= 1 << key.index();
         Ok(s.generation)
     }
     pub fn generation(&self, key: Key) -> u32 {
-        self.out[key as usize].generation
+        self.out[key.index()].generation
     }
     pub fn settled(&self) -> bool {
         self.pending == 0
@@ -220,7 +242,7 @@ impl Channel {
             let start = part * PART;
             let end = data.len().min(start + PART);
             let p = codec::packet(PacketKind::Reliable, token, |b| {
-                b.u8(i as u8)?;
+                b.u8(Key::ALL[i] as u8)?;
                 b.u32(s.generation)?;
                 b.u32(data.len() as u32)?;
                 b.u8(part as u8)?;
@@ -264,12 +286,12 @@ impl Channel {
                 let Some(key) = Key::read(key) else {
                     return Ok(response);
                 };
-                let s = &mut self.out[key as usize];
+                let s = &mut self.out[key.index()];
                 if s.generation == generation && s.missing & got != 0 {
                     self.rto.sample(tick.wrapping_sub(sent));
                     s.missing &= !got;
                     if s.missing == 0 {
-                        self.pending &= !(1 << key as u8);
+                        self.pending &= !(1 << key.index());
                     }
                 }
             }
@@ -311,7 +333,7 @@ impl Channel {
                         ),
                     "wrong channel direction"
                 );
-                let s = &mut self.incoming[key as usize];
+                let s = &mut self.incoming[key.index()];
                 if generation != s.generation {
                     if s.generation != 0 && !after(generation, s.generation) {
                         return Ok(response);

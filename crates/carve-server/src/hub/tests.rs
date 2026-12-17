@@ -1,3 +1,4 @@
+mod channels;
 #[cfg(feature = "postgres")]
 mod durability;
 mod floor_hub;
@@ -105,7 +106,8 @@ impl Fixture {
                 enabled: true,
                 capacity: 128,
                 key_file: self.0.join("id.seed"),
-                featured_seconds: 3600,
+                rotation_seconds: 3600,
+                rally_enabled: true,
                 countdown_seconds: 1,
                 ..Default::default()
             },
@@ -122,8 +124,14 @@ impl Drop for Fixture {
     }
 }
 fn add(h: &mut Hub, index: usize, state: Lifecycle) -> Result<u32> {
-    let s = h.rotation.load(MAPS[index])?;
-    h.attach(s, state, Instant::now())
+    let load = h.reserve(
+        h.channels[0].target.clone(),
+        MAPS[index].into(),
+        Purpose::Rotate(0),
+        None,
+    )?;
+    let server = h.rotation.load_world(&load.name, &load.target, None)?;
+    h.attach(server, load, state, Instant::now())
 }
 fn connect(h: &mut Hub, i: usize, name: &str, prior: Option<&auth::Resume>) -> Result<Remote> {
     connect_with(h, i, name, prior, None)
@@ -136,8 +144,14 @@ fn connect_with(
     ticket: Option<&auth::Ticket>,
 ) -> Result<Remote> {
     let addr = h.local_addr()?;
-    let arena = h.worlds[i].game.server.arena.clone();
-    thread::scope(|s| {
+    let source = prior
+        .and_then(|r| r.session_id())
+        .and_then(|id| h.grants.get(&id))
+        .and_then(|g| h.find(g.epoch))
+        .or_else(|| h.gravity())
+        .context("no public landing")?;
+    let arena = h.worlds[source].game.server.arena.clone();
+    let mut client = thread::scope(|s| {
         let worker = s.spawn(move || {
             Remote::connect_resume(
                 addr,
@@ -156,7 +170,27 @@ fn connect_with(
             thread::yield_now()
         }
         worker.join().ok().context("client panicked")?
-    })
+    })?;
+    if prior.is_none() && source != i {
+        travel(h, &mut client, Navigate::World(h.worlds[i].epoch()))?;
+    }
+    Ok(client)
+}
+fn travel(h: &mut Hub, r: &mut Remote, nav: Navigate) -> Result<()> {
+    r.navigate(nav)?;
+    pump(h, r, 12, None)?;
+    let offer = r.transition().context("missing travel prepare")?;
+    ensure!(offer.phase == Phase::Prepare, "expected prepare");
+    r.prepared(world::Prepared {
+        destination: offer.destination,
+        ready: true,
+    })?;
+    pump(h, r, 8, None)?;
+    ensure!(
+        r.transition().is_some_and(|p| p.phase == Phase::Commit),
+        "expected commit"
+    );
+    complete(h, r, Instant::now)
 }
 fn complete(h: &mut Hub, r: &mut Remote, now: impl Fn() -> Instant) -> Result<()> {
     let offer = r.transition().context("missing commit")?;
@@ -180,7 +214,13 @@ fn complete(h: &mut Hub, r: &mut Remote, now: impl Fn() -> Instant) -> Result<()
 fn cancelled_enter_rolls_back_on_original_route() -> Result<()> {
     let f = Fixture::new()?;
     let mut h = f.hub()?;
-    add(&mut h, 1, Lifecycle::Overtime)?;
+    add(
+        &mut h,
+        1,
+        Lifecycle::Active {
+            lease: Instant::now() + seconds(60),
+        },
+    )?;
     let mut r = connect(&mut h, 0, "guest", None)?;
     let token = r.audio_session();
     h.prepare(0, 0, 1, false, None, Instant::now())?;
@@ -212,7 +252,13 @@ fn cancelled_enter_rolls_back_on_original_route() -> Result<()> {
     Ok(())
 }
 fn pump(h: &mut Hub, r: &mut Remote, ticks: u32, command: Option<&str>) -> Result<()> {
-    let i = h.index(&r.info.map).context("map")?;
+    let i = r
+        .resume()
+        .and_then(|p| p.session_id())
+        .and_then(|id| h.locate(id))
+        .map(|(i, _)| i)
+        .or_else(|| h.index(&r.info.map))
+        .context("map")?;
     let arena = h.worlds[i].game.server.arena.clone();
     for n in 0..ticks {
         let prev = h.traffic().received;
@@ -260,12 +306,14 @@ fn signed_transfer_cross_world_spectate_and_party_follow() -> Result<()> {
     add(
         &mut hub,
         1,
-        Lifecycle::Rally {
-            until: Instant::now() + seconds(60),
+        Lifecycle::Active {
+            lease: Instant::now() + seconds(60),
         },
     )?;
     let mut runner = connect(&mut hub, 1, "athlete", None)?;
-    hub.worlds[1].state = Lifecycle::Overtime;
+    hub.worlds[1].state = Lifecycle::Overtime {
+        since: Instant::now(),
+    };
     let target = runner.resume().unwrap().session_id().unwrap();
     let mut watcher = connect(&mut hub, 0, "camera", None)?;
     let session = watcher.resume().unwrap().session_id().unwrap();
@@ -277,7 +325,7 @@ fn signed_transfer_cross_world_spectate_and_party_follow() -> Result<()> {
         Some(&format!("!party invite #{session}")),
     )?;
     pump(&mut hub, &mut watcher, 15, Some("!party accept"))?;
-    assert_eq!(watcher.hub().unwrap().party[0].session, target);
+    assert_eq!(watcher.personal().unwrap().party[0].session, target);
     pump(
         &mut hub,
         &mut watcher,
@@ -306,10 +354,10 @@ fn signed_transfer_cross_world_spectate_and_party_follow() -> Result<()> {
         hub.worlds[1].game.server.session(1).unwrap().runner.id,
         account
     );
-    assert_eq!(joined.hub().unwrap().party.len(), 2);
+    assert_eq!(joined.personal().unwrap().party.len(), 2);
     assert!(hub.metrics().contains("carve_world_egress_bytes_total"));
     let stats = hub.traffic();
-    assert_eq!((stats.joined, stats.transfers, stats.exchanges), (2, 1, 2));
+    assert_eq!((stats.joined, stats.transfers, stats.exchanges), (2, 2, 2));
     assert!(stats.context_updates >= stats.joined + stats.transfers);
     assert!(
         stats.snapshots > 20
@@ -389,30 +437,39 @@ fn rotate_back_to_occupied_overtime_promotes_existing_world_and_only_one_elector
     let second = add(
         &mut h,
         1,
-        Lifecycle::Rally {
-            until: now + seconds(10),
+        Lifecycle::Active {
+            lease: now + seconds(10),
         },
     )?;
     let _a = connect(&mut h, 0, "grinder", None)?;
     let _b = connect(&mut h, 1, "rally", None)?;
-    h.promote(1, now)?;
-    assert_eq!(h.worlds[0].state, Lifecycle::Overtime);
+    h.promote(0, 1, now)?;
+    assert!(matches!(h.worlds[0].state, Lifecycle::Overtime { .. }));
     assert_eq!(h.worlds[1].id.generation, second);
     let _ = h.worlds[0].game.server.command(0, "!rtv");
     assert!(h.worlds[0].game.server.host.requested_change().is_none());
-    h.planned = Some(RotationPlan {
+    h.channels[0].planned = Some(RotationPlan {
         map: MAPS[0].into(),
         due: now,
         ack: None,
         ready: None,
     });
-    h.rotate(now)?;
-    h.rotate(now)?;
-    assert!(h.worlds[0].state.featured());
+    h.rotate(0, now)?;
+    h.rotate(0, now)?;
+    assert!(h.worlds[0].state.active());
     assert_eq!(h.worlds[0].id, first);
     assert_eq!(h.worlds.len(), 2);
-    assert!(add(&mut h, 0, Lifecycle::Overtime).is_err());
-    assert_eq!(h.worlds.iter().filter(|w| w.state.featured()).count(), 1);
+    assert!(
+        add(
+            &mut h,
+            0,
+            Lifecycle::Overtime {
+                since: Instant::now()
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(h.worlds.iter().filter(|w| w.state.active()).count(), 1);
     Ok(())
 }
 
@@ -421,24 +478,34 @@ fn resource_ceiling_defers_load_and_invalid_map_rolls_back() -> Result<()> {
     let dir = Fixture::new()?;
     let mut c = dir.config();
     c.hub.max_worlds = 2;
+    c.hub.rally_enabled = false;
     let mut h = Hub::bind(c.prepare(None, None)?)?;
     let now = Instant::now();
     add(&mut h, 1, Lifecycle::Draining { since: now })?;
-    h.planned = Some(RotationPlan {
+    h.channels[0].planned = Some(RotationPlan {
         map: MAPS[2].into(),
         due: now,
         ack: None,
         ready: None,
     });
     h.schedule(now)?;
-    assert!(h.job.is_none() && h.planned.is_some());
+    assert!(h.job.is_none() && h.channels[0].planned.is_some());
     fs::write(dir.0.join(format!("{}.cvmap-sim", MAPS[2])), b"corrupt")?;
-    h.schedule(now + GRACE)?;
-    assert!(h.job.is_some());
-    await_ready(&mut h, 3, false)?;
-    assert_eq!(h.featured(), Some(0));
+    let start = Instant::now();
+    while h.job.is_none() {
+        h.schedule(now + GRACE)?;
+        ensure!(
+            start.elapsed() < seconds(2),
+            "retirement never released the slot"
+        );
+        thread::yield_now();
+    }
+    assert!(h.retiring.is_empty());
+    let generation = h.next_generation;
+    await_ready(&mut h, generation, false)?;
+    assert_eq!(h.head(0), Some(0));
     assert_eq!(h.worlds.len(), 1);
-    assert!(h.planned.is_none());
+    assert!(h.channels[0].planned.is_none());
     Ok(())
 }
 
@@ -456,8 +523,9 @@ fn two_rallies_drop_to_fourteen_finish_without_eviction() -> Result<()> {
     }
     h.rallies.budget(now - seconds(3), 61);
     h.schedule(now)?;
-    await_ready(&mut h, 2, true)?;
-    await_ready(&mut h, 3, true)?;
+    let generation = h.next_generation;
+    await_ready(&mut h, generation, true)?;
+    await_ready(&mut h, generation + 1, true)?;
     assert_eq!(h.rally_count(), 2);
     for n in 14..61 {
         h.worlds[0].game.server.leave(n)
@@ -469,7 +537,7 @@ fn two_rallies_drop_to_fourteen_finish_without_eviction() -> Result<()> {
         .worlds
         .iter()
         .filter_map(|w| match w.state {
-            Lifecycle::Rally { until } => Some(until),
+            Lifecycle::Active { lease } if w.reservation.slot == Slot::Dynamic => Some(lease),
             _ => None,
         })
         .max()
@@ -489,8 +557,8 @@ fn disconnect_mid_transfer_and_failed_prepare_leave_source_intact() -> Result<()
     add(
         &mut h,
         1,
-        Lifecycle::Rally {
-            until: Instant::now() + seconds(60),
+        Lifecycle::Active {
+            lease: Instant::now() + seconds(60),
         },
     )?;
     let epoch = h.worlds[1].epoch();
@@ -527,8 +595,8 @@ fn afk_eviction_and_panic_quarantine_do_not_stop_another_world() -> Result<()> {
     add(
         &mut h,
         1,
-        Lifecycle::Rally {
-            until: now + seconds(500),
+        Lifecycle::Active {
+            lease: now + seconds(500),
         },
     )?;
     let mut active = connect(&mut h, 1, "active", None)?;
@@ -540,7 +608,7 @@ fn afk_eviction_and_panic_quarantine_do_not_stop_another_world() -> Result<()> {
     h.worlds[0].guard(|_| panic!("intentional per-world panic fixture"));
     pump(&mut h, &mut active, 10, None)?;
     assert_eq!(h.worlds.len(), 1);
-    assert_eq!(h.featured(), Some(0));
+    assert_eq!(h.head(0), Some(0));
     assert_eq!(h.worlds[0].name(), MAPS[1]);
     assert!(h.worlds[0].game.traffic.ticks >= 10);
     Ok(())
@@ -561,7 +629,13 @@ fn overtime_survives_zone_edit_afk_and_auto_transfer_and_verifies_original_proof
     let other = hub.worlds[1].id;
     let original = hub.worlds[0].id;
     let now = Instant::now();
-    hub.prepare(0, 0, 1, true, None, now)?;
+    hub.channels[0].planned = Some(RotationPlan {
+        map: MAPS[1].into(),
+        due: now + seconds(30),
+        ack: None,
+        ready: None,
+    });
+    hub.prewarm(0, other.generation, now)?;
     assert!(
         hub.worlds[0].game.peers[0]
             .as_ref()
@@ -594,8 +668,14 @@ fn overtime_survives_zone_edit_afk_and_auto_transfer_and_verifies_original_proof
     hub.housekeeping = now;
     hub.schedule(Instant::now())?;
     assert_eq!(hub.population(), 1);
-    hub.promote(1, Instant::now())?;
-    assert_eq!(hub.worlds[0].state, Lifecycle::Overtime);
+    let ready = hub.channels[0]
+        .planned
+        .take()
+        .and_then(|p| p.ready)
+        .context("missing preload")?;
+    assert_eq!(ready, other.generation);
+    hub.promote(0, 1, Instant::now())?;
+    assert!(matches!(hub.worlds[0].state, Lifecycle::Overtime { .. }));
     assert_eq!(
         hub.worlds[0].game.server.session(0).unwrap().runner.phase(),
         running
@@ -705,8 +785,8 @@ fn committed_ban_mid_transfer_refuses_target_before_slot() -> Result<()> {
     let g = add(
         &mut h,
         1,
-        Lifecycle::Rally {
-            until: Instant::now() + seconds(60),
+        Lifecycle::Active {
+            lease: Instant::now() + seconds(60),
         },
     )?;
     r.navigate(Navigate::World(g))?;
@@ -744,19 +824,19 @@ fn blocked_outbox_retries_ack_and_recovers_crash_after_promotion() -> Result<()>
         let _r = connect(&mut h, 0, "witness", None)?;
         h.request(MAPS[1])?;
         let start = Instant::now();
-        while !matches!(h.activation, Some((_, true))) {
+        while !matches!(h.channels[0].activation, Some((_, true))) {
             h.schedule(start)?;
             ensure!(start.elapsed() < seconds(4), "no activation");
             thread::yield_now()
         }
-        let (seq, _) = h.activation.unwrap();
+        let (seq, _) = h.channels[0].activation.unwrap();
         let db = rusqlite::Connection::open(f.0.join("hub.sqlite"))?;
         let marker: i64 = db.query_row(
             "SELECT activated FROM hub_commands WHERE seq=?",
             [seq],
             |r| r.get(0),
         )?;
-        let due = h.planned.as_ref().unwrap().due;
+        let due = h.channels[0].planned.as_ref().unwrap().due;
         db.execute_batch("BEGIN IMMEDIATE")?;
         h.control.activate(seq)?;
         // The worker is blocked in SQL, followed by a full queue.
@@ -778,8 +858,8 @@ fn blocked_outbox_retries_ack_and_recovers_crash_after_promotion() -> Result<()>
             h.step(due + Duration::from_millis(i * 10))?;
         }
         assert!(h.worlds[0].game.traffic.ticks >= ticks + 20);
-        assert_eq!(h.acknowledge, Some((seq, true)));
-        assert_eq!(h.featured(), Some(1));
+        assert_eq!(h.channels[0].acknowledge, Some((seq, true)));
+        assert_eq!(h.head(0), Some(1));
         db.execute_batch("COMMIT")?;
         if crash {
             // No ACK has reached the worker. Lose all volatile state.
@@ -787,7 +867,7 @@ fn blocked_outbox_retries_ack_and_recovers_crash_after_promotion() -> Result<()>
             h = f.hub()?;
             assert_eq!(h.worlds.len(), 1);
             assert_eq!(h.worlds[0].name(), MAPS[1]);
-            assert_eq!(h.next_generation, 2);
+            assert_eq!(h.next_generation, h.worlds[0].epoch() + 1);
         }
         loop {
             h.schedule(Instant::now())?;
@@ -798,8 +878,8 @@ fn blocked_outbox_retries_ack_and_recovers_crash_after_promotion() -> Result<()>
             ensure!(start.elapsed() < seconds(6), "applied ACK did not recover");
             thread::yield_now()
         }
-        assert_eq!(h.worlds[h.featured().unwrap()].name(), MAPS[1]);
-        assert!(h.planned.is_none() && h.pending.is_none());
+        assert_eq!(h.worlds[h.head(0).unwrap()].name(), MAPS[1]);
+        assert!(h.channels[0].planned.is_none() && h.channels[0].pending.is_empty());
         println!("outbox crash={crash} sibling_ticks>=20 activation=1 ack=1");
     }
     Ok(())
@@ -819,14 +899,14 @@ fn persisted_rotation_and_preload_commit_are_live() -> Result<()> {
     }
     let prepare = r.transition().unwrap();
     assert_eq!(prepare.phase, Phase::Prepare);
-    let due = h.planned.as_ref().unwrap().due;
+    let due = h.channels[0].planned.as_ref().unwrap().due;
     r.prepared(world::Prepared {
         destination: prepare.destination,
         ready: true,
     })?;
     pump(&mut h, &mut r, 6, None)?;
     assert_eq!(r.transition().unwrap().phase, Phase::Prepare);
-    while h.featured() != Some(1) {
+    while h.head(0) != Some(1) {
         h.schedule(due)?;
         ensure!(
             start.elapsed() < seconds(4),
@@ -837,7 +917,7 @@ fn persisted_rotation_and_preload_commit_are_live() -> Result<()> {
     h.transfers(due);
     pump(&mut h, &mut r, 6, None)?;
     assert_eq!(r.transition().unwrap().phase, Phase::Commit);
-    assert_eq!(h.featured(), Some(1));
+    assert_eq!(h.head(0), Some(1));
     let mut live = r;
     let map = h.worlds[1].game.server.arena.clone();
     h.poll(Instant::now())?;
@@ -881,8 +961,8 @@ fn signed_chat_across_worlds_with_untrusted_subscriptions() -> Result<()> {
     add(
         &mut h,
         1,
-        Lifecycle::Rally {
-            until: Instant::now() + seconds(60),
+        Lifecycle::Active {
+            lease: Instant::now() + seconds(60),
         },
     )?;
     h.worlds[1].game.server.lease_channel("training")?;
@@ -901,7 +981,7 @@ fn signed_chat_across_worlds_with_untrusted_subscriptions() -> Result<()> {
     )?;
     assert_eq!(sender.channels().resolve("training"), Some(16));
     pump(&mut h, &mut mate, 12, Some("say !party accept"))?;
-    assert_eq!(mate.hub().unwrap().party.len(), 2);
+    assert_eq!(mate.personal().unwrap().party.len(), 2);
     let saw = |h: &Hub, slot: usize, text: &str| {
         h.worlds[0]
             .game
@@ -1119,7 +1199,7 @@ fn planted_delay_counts_from_release() -> Result<()> {
 }
 
 #[test]
-fn featured_500_hidden_last_page_and_300_votes() -> Result<()> {
+fn landing_500_hidden_last_page_and_300_votes() -> Result<()> {
     let f = Fixture::new()?;
     let mut cfg = f.config();
     cfg.hub.capacity = 500;
@@ -1162,7 +1242,7 @@ fn featured_500_hidden_last_page_and_300_votes() -> Result<()> {
     assert!(server.host.requested_change().is_none());
     server.command(299, "!rtv")?;
     assert!(server.host.requested_change().is_some());
-    println!("Featured roster 500/500 hidden=true page=16/16 RTV 299=false 300=true");
+    println!("Landing roster 500/500 hidden=true page=16/16 RTV 299=false 300=true");
     Ok(())
 }
 
@@ -1171,7 +1251,13 @@ fn moderation_across_worlds_separates_session_and_account_numbers() -> Result<()
     use carve_db::AccountId;
     let f = Fixture::new()?;
     let mut hub = f.hub()?;
-    add(&mut hub, 1, Lifecycle::Overtime)?;
+    add(
+        &mut hub,
+        1,
+        Lifecycle::Overtime {
+            since: Instant::now(),
+        },
+    )?;
     let owner = hub.worlds[0]
         .game
         .server
@@ -1230,8 +1316,8 @@ fn socket_limits_and_fair_scheduled_release() -> Result<()> {
     add(
         &mut h,
         1,
-        Lifecycle::Rally {
-            until: now + seconds(60),
+        Lifecycle::Active {
+            lease: now + seconds(60),
         },
     )?;
     for (i, w) in h.worlds.iter_mut().enumerate() {
@@ -1301,10 +1387,34 @@ fn delayed_preload_retirement_preserves_sibling_ticks() -> Result<()> {
         );
     }
     let now = Instant::now();
-    h.attach(draining, Lifecycle::Draining { since: now - GRACE }, now)?;
+    let reservation = h.reserve(
+        h.channels[0].target.clone(),
+        MAPS[1].into(),
+        Purpose::Rotate(0),
+        None,
+    )?;
+    draining.set_capacity(h.config().capacity)?;
+    h.attach(
+        draining,
+        reservation,
+        Lifecycle::Draining { since: now - GRACE },
+        now,
+    )?;
+    let pending = |h: &Hub, n: usize| {
+        h.reserve(
+            h.template(SpawnPolicy::Rally)
+                .context("missing template")?
+                .clone(),
+            MAPS[n].into(),
+            Purpose::Room {
+                caller: SessionId(554),
+                previous: None,
+            },
+            None,
+        )
+    };
     h.job = Some(Job {
-        name: MAPS[2].to_owned(),
-        purpose: Purpose::Rally(SessionId(554)),
+        load: pending(&h, 2)?,
         worker: thread::spawn(move || Ok(abandoned)),
     });
     while h.job.as_ref().is_some_and(|j| !j.worker.is_finished()) {
@@ -1316,7 +1426,11 @@ fn delayed_preload_retirement_preserves_sibling_ticks() -> Result<()> {
     let w = &mut h.worlds[0];
     w.next = release;
     w.idle = false;
-    assert!(h.attach(rejected, Lifecycle::Preparing, release).is_err());
+    rejected.set_capacity(h.config().capacity)?;
+    assert!(
+        h.attach(rejected, pending(&h, 0)?, Lifecycle::Preparing, release)
+            .is_err()
+    );
     h.schedule(release)?;
     ensure!(
         h.job.is_none() && h.worlds.len() == 1 && h.retiring.len() == 3,
@@ -1350,7 +1464,15 @@ fn unchanged_saved_zones_skip_compile_and_deletion_compiles_once() -> Result<()>
     let mut hub = dir.hub()?;
     let server = &mut hub.worlds[0].game.server;
     for i in 0..5 {
-        assert_eq!(server.join(&format!("runner{i}"), false)?, i);
+        assert_eq!(
+            server.join_as(
+                AccountId(i as i64 + 1),
+                "issuer",
+                &format!("runner{i}"),
+                false
+            )?,
+            i
+        );
     }
     let board = server.session(0).unwrap().runner.board();
     let mut batch = [None; 5];

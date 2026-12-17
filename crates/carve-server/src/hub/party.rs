@@ -1,5 +1,4 @@
 use super::*;
-use world::Member;
 
 pub(super) enum Action {
     Invite(SessionId),
@@ -111,7 +110,12 @@ impl Hub {
     pub(super) fn party(&mut self, caller: SessionId, op: Action, now: Instant) -> Result<()> {
         match op {
             Action::Invite(target) => {
-                ensure!(self.locate(target).is_some(), "session unavailable");
+                let v = self.viewer(caller)?;
+                ensure!(
+                    self.locate(target)
+                        .is_some_and(|(i, _)| self.visible(v, &self.worlds[i])),
+                    "runner unavailable"
+                );
                 self.parties.invite(caller, target, now)?;
                 self.note(
                     target,
@@ -143,77 +147,6 @@ impl Hub {
         }
         self.dirty = true;
         Ok(())
-    }
-    pub(super) fn publish(&mut self, now: Instant) {
-        self.parties.clean(now, &self.worlds);
-        let mut shared = HubSummary {
-            total: self.global.total.max(self.population() as u32),
-            recommended: ServerName::from(&self.global.recommended).unwrap_or_default(),
-            address: ServerName::from(&self.global.endpoint).unwrap_or_default(),
-            ..Default::default()
-        };
-        for w in &self.worlds {
-            if let Some(role) = w.state.role() {
-                shared.worlds.push(WorldRow {
-                    epoch: w.epoch(),
-                    role,
-                    map: w.game.info.map,
-                    players: w.population() as u16,
-                    tier: w.game.server.host.map_tier(),
-                })
-            }
-        }
-        shared
-            .worlds
-            .sort_unstable_by_key(|r| (r.role as u8, r.epoch));
-        if !self.dirty && self.last_summary.as_deref() == Some(&shared) {
-            return;
-        }
-        let Some(bytes) = shared.encode() else { return };
-        for w in &mut self.worlds {
-            for (s, p) in w.game.server.slots.iter_mut().zip(w.game.peers.iter_mut()) {
-                let (Some(s), Some(p)) = (s, p) else { continue };
-                s.party = Default::default();
-                if self.parties.members(s.session).is_empty() {
-                    let _ = p.state.publish(Key::Hub, Some(bytes.clone()));
-                }
-            }
-        }
-        for group in self.parties.groups.values() {
-            shared.party.clear();
-            for &id in group {
-                if let Some((i, p)) = self.locate(id)
-                    && let Some(s) = self.worlds[i].game.server.session(p)
-                    && let Ok(name) = carve_net::Name::from(&s.runner.name)
-                {
-                    shared.party.push(Member {
-                        session: id,
-                        name,
-                        epoch: self.worlds[i].epoch(),
-                    });
-                }
-            }
-            let Some(data) = shared.encode() else {
-                continue;
-            };
-            for &id in group {
-                if let Some((i, p)) = self.locate(id) {
-                    let g = &mut self.worlds[i].game;
-                    if let Some(s) = g.server.session_mut(p) {
-                        for (dst, other) in
-                            s.party.iter_mut().zip(group.iter().filter(|v| **v != id))
-                        {
-                            *dst = *other
-                        }
-                    }
-                    if let Some(peer) = &mut g.peers[p] {
-                        let _ = peer.state.publish(Key::Hub, Some(data.clone()));
-                    }
-                }
-            }
-        }
-        shared.party.clear();
-        self.last_summary = Some(Box::new(shared));
     }
 }
 

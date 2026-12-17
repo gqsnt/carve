@@ -1551,7 +1551,7 @@ fn admin_invalidation_commands_recover_old_times_and_recompute_ranks() -> Result
 }
 
 #[test]
-fn featured_electorate_resets_and_extends_once() -> Result<()> {
+fn channel_electorate_resets_and_extends_once() -> Result<()> {
     let m = map()?;
     let mut h = with_features(&m, carve_sim::Mode::Surf, carve_plugins::Features::ALL)?;
     let mut a = h.join(&m, "Alex", false)?;
@@ -1559,11 +1559,11 @@ fn featured_electorate_resets_and_extends_once() -> Result<()> {
     h.command(&m, &mut a, "!extend")?;
     h.command(&m, &mut a, "sm_extend")?;
     assert!(h.take_extension().is_none());
-    h.set_featured(false);
+    h.set_control(carve_plugins::Control::Locked);
     for cmd in ["!extend", "!rtv", "!nominate blue"] {
         assert!(h.command(&m, &mut b, cmd).is_err());
     }
-    h.set_featured(true);
+    h.set_control(carve_plugins::Control::Vote);
     h.command(&m, &mut b, "!extend")?;
     assert!(h.take_extension().is_none());
     h.command(&m, &mut a, "!extend")?;
@@ -2060,5 +2060,162 @@ fn late_section_receipts_cannot_overwrite_the_split_or_the_finish() -> Result<()
         assert!(host.next_receipt(false).is_none());
     }
     std::fs::remove_dir_all(path)?;
+    Ok(())
+}
+
+#[test]
+fn private_wr_replays_before_receipt_scratch_survives_restarts() -> Result<()> {
+    use carve_db::{AccountId, StorageService, Submission, WorldRecords};
+    use carve_plugins::{Setup, cin};
+    use carve_sim::Mode;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/test-data")
+        .join(format!(
+            "ledger-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed()?.as_nanos()
+        ));
+    std::fs::create_dir_all(&root)?;
+    let path = root.join("play.db");
+    let name = "bhop_path";
+    let mut db = Sqlite::open(&path)?;
+    let id = db.map(name, 42)?;
+    let zones = [
+        zone(0, ZoneKind::Start, 0, 0.),
+        zone(0, ZoneKind::Finish, 0, 550.),
+    ];
+    db.replace_zones(id, &zones)?;
+    let map = Arc::new(map()?);
+    let service = StorageService::sqlite(&path, &[name.into()])?;
+    let make = |store| {
+        Host::configured(
+            &map,
+            Physics::BHOP,
+            store,
+            name,
+            42,
+            0,
+            Setup::for_map(name),
+        )
+    };
+    let mut scratch = make(service.world_scratch(name, 42)?)?;
+    assert!(scratch.scratch() && scratch.storage().writer().is_none());
+    assert!(scratch.storage().replace_zones(id, &[]).is_err());
+    let mut staff = scratch.join_as(&map, AccountId(101), "suite", "Staff", true)?;
+    for _ in 0..3 {
+        scratch.command(&map, &mut staff, "!r")?;
+        assert!(scratch.command(&map, &mut staff, "!zone cp 1").is_err());
+        step(&mut scratch, &map, &mut staff, 265)?;
+        assert_eq!(staff.phase(), Phase::Finished);
+        assert_eq!(scratch.eligible_finishes(), 0);
+    }
+    assert!(db.best(staff.board(), None)?.is_none());
+    assert_eq!(db.zones(id)?, zones);
+
+    let checked = Arc::<AtomicUsize>::default();
+    let rules = {
+        let map = map.clone();
+        let checked = checked.clone();
+        WorldRecords::Verify(Arc::new(move |submission| {
+            assert_eq!(std::thread::current().name(), Some("carve-storage"));
+            checked.fetch_add(1, Ordering::Relaxed);
+            cin::verify_submission(&map, Physics::BHOP, Mode::Bhop, submission)
+        }))
+    };
+    let mut vip = make(service.world_ranked(name, 42, rules.clone())?)?;
+    vip.start_writer()?;
+    let mut runner = vip.join_as(&map, AccountId(102), "suite", "Pilot", false)?;
+    step(&mut vip, &map, &mut runner, 265)?;
+    assert_eq!(runner.phase(), Phase::Finished);
+    assert!(runner.wr_ns.is_none());
+    vip.dispatch_records()?;
+    let receipt = vip.next_receipt(true).context("missing receipt")?;
+    assert!(receipt.failure().is_none(), "{:?}", receipt.failure());
+    let (record, run) = receipt.durable_wr().context("missing official WR")?;
+    assert_eq!(checked.load(Ordering::Relaxed), 1);
+    vip.confirm(&map, &mut runner, &receipt)?;
+    assert_eq!(runner.wr_ns, Some(run.elapsed_ns));
+    let (_, splits, bytes) = db.stored_inputs(record)?;
+    let tape = db.replay(record)?;
+    assert!(!tape.is_empty());
+    assert_eq!(cin::verify(&map, &bytes)?.run, run);
+    assert_eq!(db.best(run.board, None)?.context("WR")?.id, record);
+    let mut other = vip.join_as(&map, AccountId(103), "suite", "Friend", false)?;
+    for _ in 0..460 {
+        vip.step(
+            &map,
+            &mut other,
+            UserCmd {
+                forward: 160.,
+                buttons: buttons::FORWARD,
+                ..Default::default()
+            },
+        )?;
+        if other.phase() == Phase::Finished {
+            break;
+        }
+    }
+    assert_eq!(other.phase(), Phase::Finished);
+    vip.dispatch_records()?;
+    let second = vip.next_receipt(true).context("second")?;
+    vip.confirm(&map, &mut other, &second)?;
+    assert!(second.durable_wr().is_none() && other.pr_ns.is_some());
+    assert_eq!(db.rank(run.board, other.id)?.personal.context("PB")?.0, 2);
+    assert_eq!(checked.load(Ordering::Relaxed), 1);
+    vip.storage().poll()?;
+    assert_eq!(vip.standing(runner.id), Some(1));
+    assert_eq!(vip.standing(other.id), Some(2));
+
+    let mut store = service.world_ranked(name, 42, rules)?;
+    let writer = store.writer().context("writer")?;
+    let row = |run| -> Result<_> {
+        Ok(Submission {
+            run,
+            splits: splits.clone().into(),
+            inputs: Some(carve_db::blob::unpack_inputs(&bytes)?),
+            replay: Some(tape.clone()),
+        })
+    };
+    let mut forged = run;
+    forged.elapsed_ns -= 1;
+    writer.dispatch(vec![row(forged)?])?;
+    assert!(writer.next(true).context("tampered time")?.is_err());
+    assert_eq!(checked.load(Ordering::Relaxed), 2);
+    forged.player = AccountId::guest(7);
+    writer.dispatch(vec![row(forged)?])?;
+    assert!(writer.next(true).context("unranked")?.is_err());
+    assert_eq!(checked.load(Ordering::Relaxed), 2);
+    assert_eq!(db.best(run.board, None)?.context("still WR")?.id, record);
+    assert!(scratch.storage().submit(run, &splits, Some(&tape)).is_err());
+
+    db.invalidate(record, AccountId(101), "test review")?;
+    let mut corrupt = row(run)?;
+    let raw = corrupt.inputs.as_mut().context("input")?;
+    *raw.last_mut().context("empty")? ^= 8;
+    writer.dispatch(vec![corrupt])?;
+    assert!(writer.next(true).context("tampered input")?.is_err());
+    assert_eq!(checked.load(Ordering::Relaxed), 3);
+    let review = service
+        .world_ranked(name, 42, WorldRecords::Review)?
+        .writer()
+        .context("review")?;
+    review.dispatch(vec![row(run)?])?;
+    let pending = review
+        .next(true)
+        .context("review reply")?
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    assert!(pending.pending_review && pending.saved.is_none() && !pending.world_record);
+    assert_eq!(
+        db.best(run.board, None)?
+            .context("no publication")?
+            .run
+            .player,
+        other.id
+    );
+    println!(
+        "certified rank 1 verified off-tick, rank 2 skipped replay, modified time and input rejected, review held, Scratch writes blocked"
+    );
+    drop((review, writer, store, vip, scratch, db, service));
+    std::fs::remove_dir_all(root)?;
     Ok(())
 }

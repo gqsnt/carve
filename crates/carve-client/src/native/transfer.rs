@@ -28,6 +28,14 @@ impl Session {
         self.tried = None;
     }
     fn prewarm(&mut self, offer: WorldTransition) -> Result<()> {
+        let Screen::Game(play) = &self.screen else {
+            return Ok(());
+        };
+        let route = play
+            .game
+            .resume()
+            .context("missing Hub grant")?
+            .preflight(offer);
         let mut options = self.lobby.options.clone();
         // An explicit CLI BSP or cache pins the initial join only.
         // Retain the endpoint and map library across a world change.
@@ -45,7 +53,7 @@ impl Session {
             .spawn(move || {
                 let running = || !aborted.load(Ordering::Acquire);
                 let scene =
-                    PreparedScene::load(&options, &gpu, format, size, Some(offer.info), running)?;
+                    PreparedScene::load(&options, &gpu, format, size, Some(&route), running)?;
                 Ok(Box::new(scene))
             })?;
         self.warm = Some(Warm {

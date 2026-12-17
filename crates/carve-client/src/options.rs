@@ -717,11 +717,12 @@ impl Options {
 
     pub(crate) fn resolve_world(
         &self,
-        destination: Option<ServerInfo>,
+        route: Option<&carve_net::auth::Resume>,
         running: impl Fn() -> bool,
     ) -> Result<Level> {
-        let info = if destination.is_some() {
-            destination
+        let destination = route.and_then(|r| r.scene());
+        let info = if let Some(scene) = destination {
+            Some(scene)
         } else if let Some(address) = self.connect {
             let reply =
                 carve_net::query_while(address, std::time::Duration::from_secs(3), &running)?;
@@ -744,11 +745,12 @@ impl Options {
         let manifest = info
             .map(|i| -> Result<_> {
                 let addr = self.connect.context("missing server address")?;
-                let (bound, manifest) = carve_net::Remote::manifest(
+                let (bound, manifest) = carve_net::Remote::manifest_for(
                     addr,
                     &self.name,
                     i.identity,
                     self.ticket()?.as_ref(),
+                    route,
                     &running,
                 )?;
                 ensure!(

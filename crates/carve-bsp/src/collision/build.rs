@@ -9,6 +9,20 @@ pub struct Level {
     pub models: Vec<Model>,
     pub collision: Collision,
 }
+impl Level {
+    /// Allocated vector payload, including spare capacity. Excludes the
+    /// allocator's headers and rounding. Used only to charge the arena LRU.
+    pub fn heap_bytes(&self) -> usize {
+        let c = &self.collision;
+        self.entities.heap_bytes()
+            + self.models.capacity() * size_of::<Model>()
+            + c.tree.nodes.capacity() * size_of::<super::tree::Node>()
+            + c.tree.items.capacity() * size_of::<Item>()
+            + c.initially_off.capacity() * size_of::<u32>()
+            + c.planes.capacity() * size_of::<Plane>()
+            + c.grid.capacity() * size_of::<Vec3>()
+    }
+}
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct CollisionStats {

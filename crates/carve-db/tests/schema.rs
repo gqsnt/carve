@@ -72,7 +72,7 @@ impl Inspect {
                     include_str!("../src/migrations/004.sql"),
                     "CREATE TEMP TABLE legacy_rules(rules INTEGER PRIMARY KEY,digest BLOB NOT NULL) STRICT;",
                     include_str!("../src/migrations/005.sql"),include_str!("../src/migrations/006.sql")))?;
-                if version == 7 {
+                if version >= 7 {
                     self.exec(include_str!("../src/migrations/007.sql"))?;
                 }
                 self.exec("INSERT INTO maps(id,name,revision) VALUES(1,'course',9)")?;
@@ -82,7 +82,7 @@ impl Inspect {
                 self.exec("CREATE SCHEMA carve;SET search_path=carve,pg_catalog")?;
                 self.exec(include_str!("../src/pg/schema.sql"))?;
                 self.exec(include_str!("../src/pg/v6.sql"))?;
-                if version == 7 {
+                if version >= 7 {
                     self.exec(include_str!("../src/pg/v7.sql"))?;
                 }
                 self.exec("INSERT INTO maps(name,revision) VALUES('course',9)")?;
@@ -100,8 +100,29 @@ impl Inspect {
         self.exec("INSERT INTO splits(record,ordinal,kind,number,tick,elapsed_ns,speed) VALUES(1,0,1,1,20,200000000,1000);")?;
         let sha = self.sha_literal("a5");
         self.exec(&format!("INSERT INTO reports(reporter,account_id,reason,cin_sha256) VALUES(43,42,'report',{sha})"))?;
-        if version == 7 {
+        if version >= 7 {
             self.exec("UPDATE reports SET chat_context='keep original'")?
+        }
+        if version == 8 {
+            match self {
+                Self::Lite(_) => {
+                    self.exec("PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE;")?;
+                    self.exec(include_str!("../src/migrations/008.sql"))?;
+                    self.exec("COMMIT; PRAGMA foreign_keys=ON;")?;
+                    assert_eq!(
+                        self.scalar("SELECT count(*) FROM pragma_foreign_key_check")?,
+                        0
+                    );
+                }
+                #[cfg(feature = "postgres")]
+                Self::Pg(_) => self.exec(include_str!("../src/pg/v8.sql"))?,
+            }
+            self.exec(
+                "ALTER TABLE hub_commands ADD COLUMN request_key TEXT;
+                ALTER TABLE hub_commands ADD COLUMN activated BIGINT;
+                ALTER TABLE hub_commands ADD COLUMN verb TEXT NOT NULL DEFAULT 'rotate';
+                CREATE UNIQUE INDEX hub_request ON hub_commands(hub,request_key);",
+            )?;
         }
         Ok(())
     }
@@ -142,6 +163,28 @@ fn exercise(mut db: Inspect, source: Source, version: u8) -> Result<()> {
     let b = operate(&pb, Provision::Reserve)?;
     assert!(a > 0 && b > 0 && a != b && a != 42 && b != 42);
     assert_eq!(operate(&pa, Provision::Role(Role::Moderator))?, a);
+    assert_eq!(
+        db.scalar("SELECT count(*) FROM hub_commands WHERE channel='' AND map='course'")?,
+        1
+    );
+    let account = carve_db::AccountId(a);
+    let claim = |tag: &str, expires| {
+        manage(
+            source.clone(),
+            Operation::Entitle(account, tag.into(), expires),
+        )
+    };
+    assert!(claim("Bad tag", None).is_err());
+    assert_eq!(claim("vip", Some(500))?, Some(account));
+    assert_eq!(
+        db.scalar("SELECT expires_at FROM account_entitlements WHERE tag='vip'")?,
+        500
+    );
+    assert_eq!(claim("vip", None)?, Some(account));
+    assert_eq!(db.scalar("SELECT count(*) FROM account_entitlements WHERE expires_at IS NULL AND source='operator'")?,1);
+    manage(source.clone(), Operation::Revoke(account, "vip".into()))?;
+    assert_eq!(db.scalar("SELECT count(*) FROM account_entitlements")?, 0);
+    claim("vip", None)?;
     assert_eq!(operate(&pa, Provision::Mute)?, a);
     assert_eq!(operate(&pa, Provision::Ban)?, a);
     assert_eq!(digest, db.run_digest()?);
@@ -157,7 +200,7 @@ fn exercise(mut db: Inspect, source: Source, version: u8) -> Result<()> {
     ] {
         assert_eq!(db.scalar(&format!("SELECT count(*) FROM {table}"))?, count);
     }
-    if version == 7 {
+    if version >= 7 {
         assert_eq!(
             db.scalar("SELECT count(*) FROM reports WHERE chat_context='keep original'")?,
             1
@@ -220,6 +263,8 @@ fn exercise(mut db: Inspect, source: Source, version: u8) -> Result<()> {
     let events = db.scalar("SELECT count(*) FROM audit_log")?;
     operate(&pa, Provision::Erase)?;
     assert_eq!(db.scalar("SELECT count(*) FROM audit_log")?, events + 1);
+    assert_eq!(db.scalar("SELECT count(*) FROM account_entitlements")?, 0);
+    assert!(claim("vip", None).is_err());
     assert!(db.exec("DELETE FROM audit_log").is_err());
     assert!(db.exec("UPDATE runs SET player=42").is_err());
     assert_eq!(digest, db.run_digest()?);
@@ -247,7 +292,7 @@ fn exercise(mut db: Inspect, source: Source, version: u8) -> Result<()> {
     db.exec("ALTER TABLE hub_commands RENAME COLUMN outcome TO unsupported")?;
     assert!(operate(&pb, Provision::Reserve).is_err());
     println!(
-        "schema {version}->8 rows and SHA-256 preserved {digest:x?}, two issuers, prior PB, review, erasure, incompatible Hub rejected"
+        "schema {version}->9 rows and SHA-256 preserved {digest:x?}, two issuers, prior PB, review, erasure, incompatible Hub rejected"
     );
     Ok(())
 }
@@ -255,7 +300,7 @@ fn exercise(mut db: Inspect, source: Source, version: u8) -> Result<()> {
 fn sqlite_conformance() -> Result<()> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
     std::fs::create_dir_all(&dir)?;
-    for v in [6, 7] {
+    for v in [6, 7, 8] {
         let path = dir.join(format!(
             "schema-{}-{}-{v}.sqlite",
             std::process::id(),
@@ -290,7 +335,7 @@ fn postgres_conformance() -> Result<()> {
         "private test cluster required"
     );
     let mut admin = postgres::Client::connect(&dsn, postgres::NoTls)?;
-    for version in [6, 7] {
+    for version in [6, 7, 8] {
         let name = format!("conformance_{version}_{}", std::process::id());
         admin.batch_execute(&format!("CREATE DATABASE {name}"))?;
         let uri = dsn.replace("dbname=postgres", &format!("dbname={name}"));

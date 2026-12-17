@@ -37,6 +37,8 @@ const USAGE: &str = "carve-server [map.bsp|map.cvmap-sim] [options]
   --manage ACTION ISSUER PROVIDER SUBJECT [ROLE]
                        offline reserve, ban, unban, mute, role, erase
   --manage erase-local ID     erase an archived or local profile by database ID
+  --manage entitle ID TAG [UNIX_EXPIRY]   grant or renew an account claim
+  --manage revoke ID TAG                  revoke a claim
   --manage review RUN STATUS
                        pending_review, active, invalidated, restored
   --console            read admin commands from stdin (automatic on a terminal)
@@ -81,6 +83,12 @@ fn manage(config: &ServerConfig, args: impl Iterator<Item = std::ffi::OsString>)
         .collect::<Result<Vec<_>>>()?;
     let fields: Vec<_> = fields.iter().map(String::as_str).collect();
     let op = match fields.as_slice() {
+        ["entitle", id, tag, extra @ ..] if extra.len() <= 1 => Operation::Entitle(
+            carve_db::AccountId(id.parse()?),
+            (*tag).into(),
+            extra.first().map(|t| t.parse()).transpose()?,
+        ),
+        ["revoke", id, tag] => Operation::Revoke(carve_db::AccountId(id.parse()?), (*tag).into()),
         ["erase-local", id] => Operation::EraseLocal(carve_db::AccountId(id.parse()?)),
         ["review", id, state] => Operation::Review(
             RecordId(id.parse()?),

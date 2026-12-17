@@ -340,10 +340,25 @@ impl Session {
                         attempts += 1;
                         std::thread::sleep(Duration::from_millis(250));
                     }
-                    carve_client::play::PreparedScene::load(
-                        &options, &gpu, format, size, None, running,
-                    )?
-                    .resume(&options, Some(&lease), running)?
+                    // Discovery always names a public channel. Try the
+                    // authenticated previous scene first. If it retired,
+                    // resolve landing again with the same pinned Hub key.
+                    let join = |scene| {
+                        carve_client::play::PreparedScene::load(
+                            &options, &gpu, format, size, scene, running,
+                        )?
+                        .resume(&options, Some(&lease), running)
+                    };
+                    match join(Some(&lease)) {
+                        Err(e)
+                            if lease.scene().is_some()
+                                && running()
+                                && e.to_string().contains("Map revision or collision mismatch") =>
+                        {
+                            join(None)?
+                        }
+                        result => result?,
+                    }
                 } else {
                     Play::load_while(&options, &gpu, format, size, running)?
                 };

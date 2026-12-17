@@ -282,7 +282,7 @@ fn wave1_scrubber() -> Result<()> {
 fn wave1_studio_and_worlds() -> Result<()> {
     use carve_net::{
         SessionId, chat,
-        world::{HubSummary, Member, Role, WorldRow},
+        world::{DirectoryRow, DirectoryState as State, HubSummary, Member, Personal, flags},
     };
     let gpu = Gpu::new(&Instance::default(), None, true)?;
     let target = Target::new(&gpu, 1920, 1080)?;
@@ -339,35 +339,99 @@ fn wave1_studio_and_worlds() -> Result<()> {
     let o = outfit("05-hub", "surf_me", true)?;
     let mut play = stage(o.clone(), &gpu, &target)?;
     let mut listing = HubSummary {
+        landing: 1,
+        hidden_rooms: 2,
         total: 183,
         recommended: "Coast".try_into()?,
         ..Default::default()
     };
     let here = play.game.view.world_epoch;
-    for (role, map, epoch, players, tier) in [
-        (Role::Featured, "surf_me", here, 62, 1),
-        (Role::Overtime, "bhop_lego2", here + 1, 8, 2),
-        (Role::Rally, "surf_ace", here + 2, 24, 3),
+    for (channel_id, label, state, map, epoch, players, tier, bits) in [
+        (
+            1,
+            "Beginner",
+            State::Active,
+            "surf_me",
+            here,
+            62,
+            1,
+            flags::CHANNEL,
+        ),
+        (
+            2,
+            "Intermediate",
+            State::Active,
+            "surf_ace",
+            here + 2,
+            24,
+            3,
+            flags::CHANNEL,
+        ),
+        (3, "Expert", State::Dormant, "", 0, 0, 5, flags::CHANNEL),
+        (
+            4,
+            "Top 500",
+            State::Dormant,
+            "",
+            0,
+            0,
+            6,
+            flags::CHANNEL | flags::LOCKED,
+        ),
+        (
+            1,
+            "Beginner",
+            State::Overtime,
+            "surf_night",
+            here + 1,
+            8,
+            2,
+            flags::WATCH_ONLY,
+        ),
     ] {
-        listing.worlds.push(WorldRow {
+        listing.worlds.push(DirectoryRow {
+            channel_id,
+            label: label.try_into()?,
+            state,
+            flags: bits,
             epoch,
-            role,
             players,
-            map: map.try_into()?,
+            capacity: 128,
+            map: if map.is_empty() {
+                None
+            } else {
+                Some(map.try_into()?)
+            },
             tier: Some(tier),
         });
     }
+    let mut personal = Personal::default();
+    personal.private_worlds.push(DirectoryRow {
+        channel_id: 10,
+        label: "Friends".try_into()?,
+        state: State::Active,
+        flags: flags::PRIVATE | flags::UNLISTED,
+        epoch: here + 3,
+        players: 2,
+        capacity: 8,
+        map: Some("surf_me".try_into()?),
+        tier: Some(1),
+    });
     for (id, name, epoch) in [
         (2107, "Nova", here + 2),
         (1105, "Саша", here + 1),
         (2189, "André", here),
     ] {
-        listing.party.push(Member {
+        personal.party.push(Member {
             session: SessionId(id),
             name: name.try_into()?,
             epoch,
         });
     }
+    let raw = personal.encode().context("audience")?;
+    play.game.test_personal = Some(Box::new(
+        Personal::decode(&raw).context("personal round trip")?,
+    ));
     let raw = listing.encode().context("world summary")?;
     play.game.test_hub = Some(Box::new(
         HubSummary::decode(&raw).context("summary round trip")?,

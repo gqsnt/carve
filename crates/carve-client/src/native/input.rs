@@ -3,7 +3,7 @@ use anyhow::Result;
 use carve_client::{
     input::{Event, Key},
     interface::{Intent, Panel},
-    render::hud::{Scrub, menu_item, plugin_item, world_item},
+    render::hud::{Scrub, WorldPage, menu_item, plugin_item, world_item},
 };
 use winit::{
     dpi::PhysicalPosition,
@@ -230,20 +230,25 @@ impl Session {
             && down
             && !e.repeat
             && game.controls.scores
-            && game.hub().is_some()
+            && let Some(page) = WorldPage::new(game, ui.world_page)
             && ui.panel == Panel::Play
         {
             if k == F2 {
                 ui.worlds_open = !ui.worlds_open;
+                ui.world_page = 0;
+                return Intent::None;
+            }
+            if ui.worlds_open && matches!(k, PageDown | PageUp) {
+                ui.world_page = page.turn(k == PageDown);
                 return Intent::None;
             }
             if ui.worlds_open
                 && k != Escape
                 && let Some(n) = ui.menu_keypress(k, true, false, false)
-                && let Some(row) = game.hub().and_then(|h| h.worlds.get(n as usize - 1))
             {
-                let to = carve_net::world::Navigate::World(row.epoch);
-                if let Err(e) = game.navigate(to) {
+                if let Some(to) = page.select(usize::from(n) - 1)
+                    && let Err(e) = game.navigate(to)
+                {
                     ui.message(&e.to_string())
                 }
                 return Intent::None;
@@ -444,9 +449,8 @@ impl Session {
             }
             if game.controls.scores {
                 if ui.worlds_open
-                    && let Some(nav) = game
-                        .hub()
-                        .and_then(|h| world_item(size, point, h, game.view.world_epoch))
+                    && let Some(page) = WorldPage::new(game, ui.world_page)
+                    && let Some(nav) = world_item(size, point, page)
                     && let Err(e) = game.navigate(nav)
                 {
                     ui.message(&e.to_string())
@@ -490,6 +494,16 @@ impl Session {
             Screen::Menu(_) => self.lobby.scroll(y),
             Screen::Game(p) if p.ui.studio.active => {
                 p.ui.studio.scale(&mut p.ui.mode_hud.layout, y)
+            }
+            Screen::Game(p)
+                if p.ui.panel == Panel::Play
+                    && p.game.controls.scores
+                    && p.ui.worlds_open
+                    && y != 0. =>
+            {
+                if let Some(page) = WorldPage::new(&p.game, p.ui.world_page) {
+                    p.ui.world_page = page.turn(y < 0.);
+                }
             }
             Screen::Game(p) if self.captured => {
                 if let Some(e) = p.game.controls.wheel(y) {

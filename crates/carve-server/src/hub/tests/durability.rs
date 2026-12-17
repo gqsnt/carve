@@ -244,6 +244,8 @@ impl Site {
         cfg.mapcycle = NAMES.map(str::to_owned).into();
         cfg.hub.capacity = 512;
         cfg.hub.max_worlds = 10;
+        cfg.hub.rally_enabled = false;
+        cfg.hub.tail_reserve = 9;
         cfg.hub.key_file = db.dir.0.join(format!("site{index}.seed"));
         if db.pg.is_some() {
             cfg.postgres_env = Some(PG.into());
@@ -254,9 +256,18 @@ impl Site {
         rotation.probe = Some(probe.clone());
         let mut hub = Hub::bind(rotation)?;
         for name in &NAMES[1..] {
+            let load = hub.reserve(
+                hub.channels[0].target.clone(),
+                (*name).into(),
+                Purpose::Rotate(0),
+                None,
+            )?;
             hub.attach(
-                hub.rotation.load(name)?,
-                Lifecycle::Overtime,
+                hub.rotation.load_world(name, &load.target, None)?,
+                load,
+                Lifecycle::Overtime {
+                    since: Instant::now(),
+                },
                 Instant::now(),
             )?;
         }

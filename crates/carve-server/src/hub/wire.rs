@@ -1,54 +1,115 @@
 use super::*;
+use access::Policy;
+
+impl Realm {
+    /// Resolve a manifest request only through this session's own pending
+    /// transfer. A map name, CRC or guessed epoch confers no authority.
+    fn preview(&self, session: SessionId, serial: u32) -> Option<Travel> {
+        let p = self.game.server.lookup(session)?;
+        let peer = self.game.peers.get(p)?.as_ref()?;
+        let offer = peer.offer?;
+        let travel = peer.travel?;
+        (!self.quarantined
+            && offer.phase == Phase::Prepare
+            && offer.destination.serial == serial
+            && offer.destination.world_epoch == travel.target)
+            .then_some(travel)
+    }
+}
 
 impl Hub {
-    fn route(&self, addr: SocketAddr, bytes: &[u8]) -> Option<usize> {
-        if let Some(p) = decode(bytes) {
-            match p.kind {
-                PacketKind::Query => return self.featured(),
-                PacketKind::Hello => {
-                    return p
-                        .hello()
-                        .and_then(|h| {
-                            self.worlds
-                                .iter()
-                                .position(|w| w.game.info.identity == h.identity)
-                        })
-                        .or_else(|| self.featured());
-                }
-                PacketKind::Prove => {
-                    let time = auth::now();
-                    return self
-                        .worlds
-                        .iter()
-                        .position(|w| w.game.gate.validate(addr, &p, time).is_some());
-                }
-                _ => {}
-            }
+    fn reentry(&self, route: auth::ResumeRoute, now: Instant) -> Option<usize> {
+        let grant = self.grants.get(&route.session)?;
+        if now >= grant.expires || !route.valid(grant.holder) {
+            return None;
         }
-        let token = auth::Session::routing(bytes)?;
-        self.worlds.iter().position(|w| {
-            w.game.peer(addr, token).is_some() || w.game.pending.lookup(addr, token).is_some()
-        })
+        let i = self.find(grant.epoch)?;
+        let w = &self.worlds[i];
+        if route.preview != 0 {
+            let travel = w.preview(route.session, route.preview)?;
+            let j = self.find(travel.target)?;
+            let target = &self.worlds[j];
+            let v = Viewer::new(route.session, grant.account, &w.game.server);
+            return (!target.evacuating
+                && self.authorize(v, target, Action::for_target(travel.watch)))
+            .then_some(j);
+        }
+        if matches!(w.state, Lifecycle::Preparing | Lifecycle::Despawned) || w.evacuating {
+            return None;
+        }
+        let server = &self.worlds[self.head(self.landing)?].game.server;
+        let v = Viewer::new(route.session, grant.account, server);
+        let watch = grant.watch.filter(|id| w.game.server.lookup(*id).is_some());
+        self.authorize(v, w, Action::for_target(watch)).then_some(i)
     }
     fn receive(&mut self, addr: SocketAddr, bytes: &[u8], now: Instant) -> Option<()> {
         if let Some(reply) = carve_net::upgrade_reply(bytes) {
             transmit(&self.socket, &mut self.traffic, addr, &reply);
             return Some(());
         }
-        let i = self.route(addr, bytes)?;
-        if let Some(p) = decode(bytes)
-            && p.is_query()
-        {
-            let mut info = self.worlds[i].game.info();
-            info.players = self.population().min(self.config().capacity) as u16;
-            let response = encode::info(p.token, info)?;
-            transmit(&self.socket, &mut self.traffic, addr, &response);
-            self.traffic.queries += 1;
-            return Some(());
+        if let Some(p) = decode(bytes) {
+            match p.kind {
+                PacketKind::Query if p.is_query() => {
+                    let i = self.gravity()?;
+                    let mut info = self.worlds[i].game.info();
+                    info.players = self.public_population().min(self.config().capacity) as u16;
+                    let response = encode::info(p.token, info)?;
+                    transmit(&self.socket, &mut self.traffic, addr, &response);
+                    self.traffic.queries += 1;
+                    return Some(());
+                }
+                PacketKind::Query | PacketKind::Hello => {
+                    // Ignore client-declared map identity. Hello gets a
+                    // stateless cookie at a public destination only.
+                    let i = self.gravity()?;
+                    return self.worlds[i].game.handle(addr, bytes, now);
+                }
+                PacketKind::Prove => {
+                    let verified = self.gate.validate(addr, &p, auth::now())?;
+                    let route = verified.route.and_then(|r| self.reentry(r, now));
+                    if route.is_none() && verified.route.is_some_and(|r| r.preview != 0) {
+                        let j = self.gravity()?;
+                        self.worlds[j].game.reject(
+                            addr,
+                            verified.hello.nonce,
+                            "runner unavailable",
+                        );
+                        return Some(());
+                    }
+                    let i = route.or_else(|| self.gravity())?;
+                    let w = &mut self.worlds[i];
+                    let old = w.game.pending.offered(addr, now).map(|p| p.token);
+                    let mut accepted = None;
+                    w.guard(|w| accepted = w.game.invite(addr, verified, now));
+                    if let Some(token) = old {
+                        self.routes.remove(&(addr, token));
+                    }
+                    if let Some(p) = w.game.pending.offered(addr, now) {
+                        self.routes.insert((addr, p.token), i);
+                    }
+                    return accepted;
+                }
+                _ => return None,
+            }
         }
-        self.dispatch(i, addr, |game, check| {
+        // The steady path uses two hash lookups, independent of world count.
+        let token = auth::Session::routing(bytes)?;
+        let &i = self.routes.get(&(addr, token))?;
+        let w = self.worlds.get_mut(i)?;
+        if w.game.peer(addr, token).is_some() {
+            let mut accepted = None;
+            w.guard(|w| {
+                w.game.traffic.received += 1;
+                accepted = w.game.handle(addr, bytes, now);
+            });
+            return accepted;
+        }
+        let pending = w.game.pending.lookup(addr, token)?;
+        w.game.pending.offered(addr, now)?;
+        let fleet = self.rotation.storage.clone();
+        self.dispatch(i, addr, token, now, |game, check| {
             game.traffic.received += 1;
-            game.handle_check(addr, bytes, now, check)
+            game.join(pending, bytes, now, check, fleet.as_ref())
         })
     }
 
@@ -56,65 +117,135 @@ impl Hub {
         &mut self,
         i: usize,
         addr: SocketAddr,
+        token: u64,
+        now: Instant,
         action: impl FnOnce(&mut Dedicated, &mut AdmissionFilter) -> Option<()>,
     ) -> Option<()> {
         let max = self.config().capacity;
+        let public = self.worlds[i].target.public()
+            && self.worlds[i].state.active()
+            && matches!(self.worlds[i].reservation.slot, Slot::Head(_))
+            && (self.head(self.landing) == Some(i)
+                || self.config().gravity == Gravity::MostPopulated);
         let (left, rest) = self.worlds.split_at_mut(i);
         let (target, right) = rest.split_first_mut()?;
-        let kind = target.state;
-        let info = target.game.info();
-        let old = target.game.traffic;
-        let mut check = |account: carve_db::AccountId,
-                         prior: Option<SessionId>,
-                         existing: bool,
-                         name: &str|
-         -> Result<()> {
-            let key = carve_net::chat::name_key(name)?;
-            let mut total = usize::from(info.players);
-            ensure!(kind.role().is_some(), "world is still preparing");
-            for w in left.iter_mut().chain(right.iter_mut()) {
-                total += w.population();
-                w.game.server.check_admission(account, Some(addr.ip()))?;
-                ensure!(
-                    !w.game
-                        .server
-                        .slots
-                        .iter()
-                        .flatten()
-                        .any(|s| Some(s.session) != prior && s.chat.key == key),
-                    "name in use in another world"
-                );
-                ensure!(
-                    prior.is_none_or(|s| w.game.server.lookup(s).is_none()),
-                    "session already active in another world"
-                );
-                if !account.unranked() {
+        let old = target.game.traffic.joined;
+        let mut accepted = None;
+        let mut watch = None;
+        target.guard(|w| {
+            let policy = Policy {
+                spec: &w.target,
+                owner: w.reservation.owner,
+                invited: Some(&w.invited),
+                parties: &self.parties,
+                grants: &self.grants,
+            };
+            let mut check = |server: &MapWorld,
+                             account: AccountId,
+                             prior: Option<SessionId>,
+                             action: Admission,
+                             name: &str|
+             -> Result<()> {
+                let v = Viewer::new(prior.unwrap_or_default(), account, server);
+                let grant = prior
+                    .and_then(|id| self.grants.get(&id))
+                    .filter(|g| g.account == account && now < g.expires);
+                if let Admission::Catalog(serial) = action
+                    && serial != 0
+                {
+                    let source = grant.and_then(|g| {
+                        left.iter()
+                            .chain(right.iter())
+                            .find(|s| s.epoch() == g.epoch)
+                    });
+                    let travel = source
+                        .and_then(|s| s.preview(v.id, serial))
+                        .context("runner unavailable")?;
                     ensure!(
-                        !w.game
-                            .server
-                            .slots
+                        travel.target == server.world_epoch
+                            && !w.evacuating
+                            && policy.authorize(v, Action::for_target(travel.watch)),
+                        "runner unavailable"
+                    );
+                    return Ok(());
+                }
+                let grant = grant.filter(|g| g.epoch == server.world_epoch);
+                // Admission can finish well after Prove. Require the exact
+                // restored session for *every* non-public offer.
+                ensure!(
+                    (public || grant.is_some())
+                        && !w.evacuating
+                        && !matches!(w.state, Lifecycle::Preparing | Lifecycle::Despawned),
+                    "runner unavailable"
+                );
+                watch = grant
+                    .and_then(|g| g.watch)
+                    .filter(|id| server.lookup(*id).is_some());
+                ensure!(
+                    policy.authorize(v, Action::for_target(watch)),
+                    "runner unavailable"
+                );
+                let Admission::Join { existing } = action else {
+                    return Ok(());
+                };
+                let key = carve_net::chat::name_key(name)?;
+                let mut total = server.online();
+                let mut replacing = existing;
+                for other in left.iter().chain(right.iter()) {
+                    let s = &other.game.server;
+                    total += other.population();
+                    s.check_admission(account, Some(addr.ip()))?;
+                    if let Some(slot) = prior.and_then(|id| s.lookup(id)) {
+                        // Fallback after revocation is a signed reconnection.
+                        // Leave the prior slot intact until the new join works.
+                        ensure!(
+                            public
+                                && s.session(slot).is_some_and(
+                                    |p| p.runner.id == account && p.runner.name == name
+                                ),
+                            "session already active in another world"
+                        );
+                        replacing = true;
+                    }
+                    ensure!(
+                        !s.slots
                             .iter()
                             .flatten()
-                            .any(|s| s.runner.id == account),
+                            .any(|p| Some(p.session) != prior && p.chat.key == key),
+                        "name in use in another world"
+                    );
+                    ensure!(
+                        account.unranked()
+                            || !s
+                                .slots
+                                .iter()
+                                .flatten()
+                                .any(|p| Some(p.session) != prior && p.runner.id == account),
                         "account already connected to Hub"
-                    )
+                    );
+                }
+                ensure!(total < max || replacing, "Hub full");
+                Ok(())
+            };
+            accepted = action(&mut w.game, &mut check);
+        });
+        if target.game.traffic.joined != old {
+            let p = target.game.peer(addr, token)?;
+            let id = target.game.server.session(p)?.session;
+            for other in left.iter_mut().chain(right.iter_mut()) {
+                if let Some(slot) = other.game.server.lookup(id) {
+                    other.game.leave(slot);
                 }
             }
-            ensure!(total < max || existing, "Hub full");
-            ensure!(
-                !matches!(kind, Lifecycle::Draining { .. }) || prior.is_some(),
-                "world is draining"
-            );
-            Ok(())
-        };
-        let mut accepted = false;
-        target.guard(|w| {
-            accepted = action(&mut w.game, &mut check).is_some();
-        });
-        if target.game.traffic.joined != old.joined {
+            if let Some(session) = watch {
+                let _ = target.game.server.watch(p, session);
+            }
+            let can_play = self.authorize(self.viewer_at(i, p)?, &self.worlds[i], Action::Play);
+            self.worlds[i].game.server.session_mut(p)?.watch_only = !can_play;
+            self.remember(i, p);
             self.dirty = true;
         }
-        accepted.then_some(())
+        accepted
     }
     #[cfg(test)]
     pub(super) fn poll(&mut self, now: Instant) -> io::Result<()> {
@@ -133,8 +264,12 @@ impl Hub {
                 if Instant::now() >= admissions {
                     break;
                 }
-                if let Some((j, addr)) = self.worlds[i].game.pending.next() {
-                    self.dispatch(i, addr, |game, check| game.complete_login(j, now, check));
+                if let Some((j, addr)) = self.worlds[i].game.pending.next()
+                    && let Some(token) = self.worlds[i].game.pending.get(j).map(|p| p.token)
+                {
+                    self.dispatch(i, addr, token, now, |game, check| {
+                        game.complete_login(j, now, check)
+                    });
                 }
             }
             if Instant::now() >= admissions {
@@ -174,147 +309,5 @@ impl Hub {
         }
         self.traffic.drain_yields += 1;
         Ok(())
-    }
-    pub(super) fn navigate(&mut self, id: SessionId, nav: Navigate, now: Instant) -> Result<()> {
-        let (i, p) = self.locate(id).context("not connected")?;
-        let (j, watch) = match nav {
-            Navigate::Invite(_) | Navigate::Report(_) | Navigate::Record(_) => {
-                anyhow::bail!("navigation must be resolved at origin")
-            }
-            Navigate::World(g) => (self.find(g).context("world unavailable")?, None),
-            Navigate::Watch(s) | Navigate::Join(s) => {
-                let (j, _) = self.locate(s).context("runner unavailable")?;
-                (j, matches!(nav, Navigate::Watch(_)).then_some(s))
-            }
-        };
-        if j == i {
-            if let Some(s) = watch {
-                self.worlds[i].game.server.watch(p, s)?
-            } else {
-                self.note(id, format_args!("Already in this world"))
-            }
-            return Ok(());
-        }
-        ensure!(
-            matches!(
-                self.worlds[j].state,
-                Lifecycle::Overtime | Lifecycle::Featured { .. } | Lifecycle::Rally { .. }
-            ),
-            "world closed"
-        );
-        self.prepare(i, p, j, false, watch, now)
-    }
-    pub(super) fn prepare(
-        &mut self,
-        i: usize,
-        p: usize,
-        j: usize,
-        auto: bool,
-        watch: Option<SessionId>,
-        now: Instant,
-    ) -> Result<()> {
-        let target = self.worlds[j].epoch();
-        let info = self.worlds[j].game.info();
-        let src = &mut self.worlds[i].game;
-        let peer = src
-            .peers
-            .get(p)
-            .and_then(Option::as_ref)
-            .context("runner disconnected")?;
-        if auto {
-            let s = src.server.session(p).context("runner missing")?;
-            if s.protected_run() || s.runner.watching() || peer.travel.is_some() {
-                return Ok(());
-            }
-        }
-        ensure!(
-            peer.travel.is_none_or(|t| t.commit.is_none()),
-            "transfer in progress"
-        );
-        self.serial = self.serial.wrapping_add(1).max(1);
-        let destination = Destination {
-            serial: self.serial,
-            world_epoch: target,
-        };
-        src.transition(
-            p,
-            Some(WorldTransition {
-                destination,
-                phase: Phase::Prepare,
-                info,
-            }),
-        )?;
-        let peer = src.peers[p].as_mut().context("runner missing")?;
-        peer.travel = Some(Travel {
-            target,
-            automatic: auto,
-            watch,
-            started: now,
-            commit: None,
-        });
-        Ok(())
-    }
-    pub(super) fn transfers(&mut self, now: Instant) {
-        let mut destinations = ArrayVec::<_, { world::WORLDS }>::new();
-        for w in &self.worlds {
-            if !w.quarantined {
-                destinations.push((w.epoch(), w.state))
-            }
-        }
-        let mut enters = Vec::new();
-        for (i, w) in self.worlds.iter_mut().enumerate() {
-            let g = &mut w.game;
-            if g.server.online() == 0 {
-                continue;
-            }
-            for p in 0..g.peers.len() {
-                let Some(peer) = g.peers[p].as_mut() else {
-                    continue;
-                };
-                let Some(s) = g.server.session(p) else {
-                    continue;
-                };
-                if let Some(d) = peer.enter.take() {
-                    enters.push((i, p, d));
-                }
-                if let Some(nav) = peer.navigation.take() {
-                    self.commands.push_back(Request {
-                        from: s.session,
-                        action: Action::Travel(nav),
-                    })
-                }
-                let (Some(mut offer), Some(travel)) = (peer.offer, peer.travel) else {
-                    continue;
-                };
-                let to = destinations
-                    .iter()
-                    .find(|(id, _)| *id == travel.target)
-                    .map(|p| p.1);
-                let running = s.protected_run();
-                let ready = peer.ready.map(|v| v.ready);
-                if to.is_none() || travel.abort(now, running, ready) {
-                    peer.travel = None;
-                    let _ = g.transition(p, None);
-                    continue;
-                }
-                if travel.commit.is_some()
-                    || ready != Some(true)
-                    || travel.automatic && !to.is_some_and(Lifecycle::featured)
-                {
-                    continue;
-                }
-                offer.phase = Phase::Commit;
-                if g.transition(p, Some(offer)).is_ok()
-                    && let Some(t) = g.peers[p].as_mut().and_then(|p| p.travel.as_mut())
-                {
-                    t.commit = Some(now)
-                }
-            }
-        }
-        for (i, p, dest) in enters {
-            if let Err(e) = self.enter(i, p, dest, now) {
-                self.worlds[i].game.stay(p, dest, e);
-            }
-        }
     }
 }

@@ -92,7 +92,8 @@ fn main() -> Result<()> {
             enabled: true,
             capacity: players.max(32),
             key_file: dir.join("test.seed"),
-            featured_seconds: 3600,
+            rotation_seconds: 3600,
+            rally_enabled: true,
             ..Default::default()
         },
         ..Default::default()

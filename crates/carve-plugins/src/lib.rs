@@ -245,6 +245,15 @@ pub trait Plugin: Send {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Control {
+    Vote,
+    Owner,
+    Staff,
+    Locked,
+}
+
 struct Shared {
     prepared: Arc<std::sync::atomic::AtomicU64>,
     seeks: u64,
@@ -253,7 +262,10 @@ struct Shared {
     setup: Setup,
     announcement: Option<Announcement>,
     change: Option<usize>,
-    featured: bool,
+    control: Control,
+    // These are world properties, independent of restartable runner state.
+    scratch: bool,
+    starts_closed: bool,
     ballot_generation: u32,
     extension_ticks: u32,
     extension_pending: bool,
@@ -753,6 +765,8 @@ impl Host {
                 prepared: Default::default(),
                 seeks: 0,
                 playback_map: None,
+                scratch: db.scratch(),
+                starts_closed: false,
                 db,
                 courses: Arc::new(courses),
                 saved_digest,
@@ -766,7 +780,7 @@ impl Host {
                 setup,
                 announcement: None,
                 change: None,
-                featured: true,
+                control: Control::Vote,
                 ballot_generation: 0,
                 extension_ticks: 0,
                 extension_pending: false,
@@ -814,16 +828,33 @@ impl Host {
     pub fn take_announcement(&mut self) -> Option<Announcement> {
         self.shared.announcement.take()
     }
-    /// Hand off the electorate atomically with the Featured role.
-    pub fn set_featured(&mut self, active: bool) {
+    pub fn scratch(&self) -> bool {
+        self.shared.scratch
+    }
+    pub fn access(&self) -> Option<&carve_db::Access> {
+        self.shared.db.access()
+    }
+    pub fn standing(&self, id: PlayerId) -> Option<u32> {
+        self.shared.db.standing(id)
+    }
+    pub fn close_starts(&mut self, closed: bool) {
+        self.shared.starts_closed = closed;
+    }
+    /// Changing channel control also retires any partially filled ballot.
+    pub fn set_control(&mut self, control: Control) {
         let s = &mut self.shared;
-        if s.featured != active {
-            s.featured = active;
+        if s.control != control {
+            s.control = control;
             s.ballot_generation = s.ballot_generation.wrapping_add(1);
             s.change = None;
             s.extension_ticks = 0;
             s.extension_pending = false;
         }
+    }
+    pub fn delay_rotation(&mut self) {
+        self.shared.extension_pending = true;
+        self.shared.extension_ticks = self.shared.cfg.rate.ticks(mapvote::EXTENSION.as_secs_f32());
+        self.shared.change = None;
     }
     pub fn take_extension(&mut self) -> Option<std::time::Duration> {
         std::mem::take(&mut self.shared.extension_pending).then_some(mapvote::EXTENSION)

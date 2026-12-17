@@ -91,6 +91,8 @@ pub enum Provision {
 pub enum Operation {
     Account(Principal, Provision),
     EraseLocal(AccountId),
+    Entitle(AccountId, String, Option<i64>),
+    Revoke(AccountId, String),
     Review(RecordId, Eligibility),
 }
 
@@ -284,6 +286,7 @@ impl Tx<'_, '_> {
         &mut self,
         hub: &str,
         key: &str,
+        channel: &str,
         map: &str,
         now: i64,
         policy: Option<&Decision>,
@@ -296,16 +299,17 @@ impl Tx<'_, '_> {
         };
         let seq = id!(
             self,
-            "INSERT INTO hub_commands(hub,request_key,map,submitted,verb)
-            VALUES($1,$2,$3,$4,$5) ON CONFLICT(hub,request_key) DO NOTHING RETURNING seq",
+            "INSERT INTO hub_commands(hub,request_key,map,submitted,verb,channel)
+            VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(hub,request_key) DO NOTHING RETURNING seq",
             hub,
             key,
             map,
             now,
-            verb
+            verb,
+            channel
         );
         let Some(seq) = seq else {
-            let existing=id!(self,"SELECT seq FROM hub_commands WHERE hub=$1 AND request_key=$2 AND map=$3 AND verb=$4",hub,key,map,verb)
+            let existing=id!(self,"SELECT seq FROM hub_commands WHERE hub=$1 AND request_key=$2 AND map=$3 AND verb=$4 AND channel=$5",hub,key,map,verb,channel)
                 .context("conflicting control request")?;
             return Ok((existing, false));
         };
@@ -406,6 +410,11 @@ impl Tx<'_, '_> {
             "UPDATE bans SET network=NULL,reason='[erased]',revoked=coalesce(revoked,0) WHERE account_id=$1",
             id
         );
+        exec!(
+            self,
+            "DELETE FROM account_entitlements WHERE account_id=$1",
+            id
+        );
         exec!(self, "DELETE FROM roles WHERE account_id=$1", id);
         exec!(self, "DELETE FROM mutes WHERE account_id=$1", id);
         exec!(self, "DELETE FROM identities WHERE account_id=$1", id);
@@ -419,6 +428,45 @@ impl Tx<'_, '_> {
     fn apply(&mut self, op: Operation) -> Result<Option<AccountId>> {
         let console = AccountId(0);
         let (p, action) = match op {
+            Operation::Entitle(id, tag, expires) => {
+                ensure!(
+                    id.0 > 0 && admin::valid_tag(&tag) && expires.is_none_or(|t| t > 0),
+                    "invalid account, tag or Unix expiry"
+                );
+                ensure!(exec!(self, "INSERT INTO account_entitlements(account_id,tag,expires_at,source)
+                    SELECT id,$1,$2,'operator' FROM players WHERE id=$3 AND NOT EXISTS
+                    (SELECT 1 FROM erased_accounts WHERE account_id=$3)
+                    ON CONFLICT(account_id,tag) DO UPDATE SET expires_at=excluded.expires_at,source=excluded.source",
+                    tag,expires,id.0) == 1, "unknown account");
+                self.audit(
+                    console,
+                    "entitle",
+                    &format!("account {}", id.0),
+                    Some(id),
+                    &tag,
+                )?;
+                return Ok(Some(id));
+            }
+            Operation::Revoke(id, tag) => {
+                ensure!(id.0 > 0 && admin::valid_tag(&tag), "invalid account or tag");
+                ensure!(
+                    exec!(
+                        self,
+                        "DELETE FROM account_entitlements WHERE account_id=$1 AND tag=$2",
+                        id.0,
+                        tag
+                    ) == 1,
+                    "unknown entitlement"
+                );
+                self.audit(
+                    console,
+                    "revoke",
+                    &format!("account {}", id.0),
+                    Some(id),
+                    &tag,
+                )?;
+                return Ok(Some(id));
+            }
             Operation::EraseLocal(id) => {
                 self.erase(id.0)?;
                 self.audit(console, "erase", &format!("account {}", id.0), Some(id), "")?;

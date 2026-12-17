@@ -983,7 +983,7 @@ fn frozen_crv14_query_and_hello_both_get_readable_rejection() -> Result<()> {
         assert_eq!(&header[..5], b"CRV\x0e\x04");
         assert_eq!(&header[5..13], &987u64.to_le_bytes());
         assert_eq!(usize::from(header[13]), header.len() - 14);
-        assert!(std::str::from_utf8(&header[14..])?.contains("requires CRV17"));
+        assert!(std::str::from_utf8(&header[14..])?.contains("requires CRV18"));
         raw[11] ^= 1;
         assert!(upgrade_reply(&raw).is_none());
     }
@@ -1259,5 +1259,5 @@ fn thousand_ordered_events_with_loss_reorder_and_explicit_overflow() -> Result<(
     Ok(())
 }
 
-#[path = "transport/crv17_envelope.rs"]
-mod crv17_envelope;
+#[path = "transport/crv18_envelope.rs"]
+mod crv18_envelope;

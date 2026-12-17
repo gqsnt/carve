@@ -24,12 +24,16 @@ fn transient(e: &anyhow::Error) -> bool {
         })
 }
 impl Store {
-    pub(super) fn persist(&mut self, rows: &[Submission]) -> Result<Vec<Outcome>> {
+    pub(super) fn persist(
+        &mut self,
+        rows: &[Submission],
+        gate: RecordGate<'_>,
+    ) -> Result<Vec<Outcome>> {
         let deadline = Instant::now() + Duration::from_secs(90);
         let mut uncertain = None;
         let mut delay = Duration::from_millis(25);
         loop {
-            let result = self.attempt(rows, &mut uncertain);
+            let result = self.attempt(rows, &mut uncertain, gate);
             match result {
                 Ok(v) => return Ok(v),
                 Err(e)
@@ -56,6 +60,7 @@ impl Store {
         &mut self,
         batch: &[Submission],
         uncertain: &mut Option<Attempt>,
+        gate: RecordGate<'_>,
     ) -> Result<Vec<Outcome>> {
         if let Some(previous) = uncertain {
             let status: Option<String> = self
@@ -85,7 +90,11 @@ impl Store {
                         &v.splits,
                         v.replay.as_deref(),
                         v.inputs.as_deref(),
-                        || self.plan.preflight(&mut self.sql, v.run, force),
+                        || {
+                            self.plan
+                                .preflight(&mut self.sql, v.run, force)
+                                .map(|(pb, top)| (pb, top || gate.ranked()))
+                        },
                     )
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -101,8 +110,8 @@ impl Store {
             let wait = start.elapsed().as_nanos() as u64;
             let mut outcomes = Vec::with_capacity(batch.len());
             let mut changed = std::collections::BTreeSet::new();
-            for (attempt, media) in batch.iter().zip(staged) {
-                let result = self.plan.insert(&mut tx, media, attempt)?;
+            for (i, (attempt, media)) in batch.iter().zip(staged).enumerate() {
+                let result = self.plan.insert(&mut tx, media, attempt, gate, i)?;
                 if result.saved.is_some() {
                     changed.insert(attempt.run.board.map);
                 }
