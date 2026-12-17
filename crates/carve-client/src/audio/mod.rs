@@ -125,6 +125,7 @@ pub(crate) struct Audio {
     levels: Volume,
     movement: movement::Movement,
     last_motion: Option<u32>,
+    pending_portal: Option<u32>,
     last_rewind: Option<u32>,
     last_preview: Option<(Channel, std::time::Instant)>,
 }
@@ -165,6 +166,7 @@ impl Audio {
                 focus: Default::default(),
                 movement: movement::Movement::new(rate),
                 last_motion: None,
+                pending_portal: None,
                 last_rewind: None,
                 last_preview: None,
             },
@@ -258,6 +260,7 @@ impl Audio {
         self.focus = Default::default();
         self.peers.fill(Default::default());
         self.last_motion = None;
+        self.pending_portal = None;
         self.last_rewind = None;
         self.contacts = scene.contacts;
         self.play(scene.assets, scene.tracks, generation);
@@ -269,6 +272,7 @@ impl Audio {
         self.cut();
     }
     fn cut(&mut self) {
+        self.pending_portal = None;
         self.movement = movement::Movement::new(self.movement.rate);
         self.control.cut.fetch_add(1, Ordering::Release);
         self.focus = Default::default();
@@ -401,6 +405,31 @@ impl Audio {
                 0.78
             }
     }
+    /// Predicted movement can lead the server's timer. A local tick has
+    /// already settled the split, but a remote whoosh waits for its stamp.
+    fn portal(&mut self, current: &View) {
+        let Some(tick) = self.pending_portal else {
+            return;
+        };
+        if carve_net::after(tick, current.tick) {
+            return;
+        }
+        self.pending_portal = None;
+        let split = current.timer_tone.is_some_and(|(at, tone)| {
+            at == tick
+                && matches!(
+                    tone,
+                    TimerTone::Split | TimerTone::SplitFaster | TimerTone::SplitSlower
+                )
+        });
+        if self.levels.teleport_sound
+            && !split
+            && current.tick.wrapping_sub(tick) < movement::ticks(self.movement.rate, 260)
+        {
+            self.local(tick, 3, Sound::Teleport, 1.);
+        }
+    }
+
     /// Remote snapshots can deliver a timer event or camera cut between
     /// predicted commands. Only an explicit practice cursor can tick rewind.
     pub fn authority(&mut self, previous: &View, current: &View, cut: bool) {
@@ -408,6 +437,8 @@ impl Audio {
         self.timer(current.timer_tone);
         if cut {
             self.cut();
+        } else {
+            self.portal(current);
         }
         if current.hud.watching.is_some() {
             return;
@@ -488,15 +519,9 @@ impl Audio {
         self.listen(tick, p.position, result.sounds);
         self.speed(p.speed());
         if cut {
-            let split = current.timer_tone.is_some_and(|(at, tone)| {
-                (at == tick || at == current.tick)
-                    && matches!(
-                        tone,
-                        TimerTone::Split | TimerTone::SplitFaster | TimerTone::SplitSlower
-                    )
-            });
-            if result.teleported && self.levels.teleport_sound && !split {
-                self.local(tick, 3, Sound::Teleport, 1.);
+            if result.teleported && self.levels.teleport_sound {
+                self.pending_portal = Some(tick);
+                self.portal(&current);
             }
         } else {
             if let Some(impact) = self

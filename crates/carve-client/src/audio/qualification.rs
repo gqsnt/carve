@@ -170,7 +170,8 @@ fn hundred_consecutive_hops_at_each_rate_and_preset() -> Result<()> {
 fn surf_4am_relative_stages() -> Result<()> {
     let path =
         std::path::PathBuf::from(std::env::var_os("MAPS").context("MAPS")?).join("surf_4am.bsp");
-    let map = Map::compile(carve_bsp::Bsp::open(path)?.level()?)?;
+    let arena = carve_server::Arena::open(&path, None)?;
+    let map = &arena.map;
     // The six stage brushes translate by +4 on z. The remaining relative
     // teleport has a large negative offset and is not one of these drops.
     let stages = map
@@ -186,12 +187,58 @@ fn surf_4am_relative_stages() -> Result<()> {
         })
         .collect::<Vec<_>>();
     assert_eq!(stages.len(), 6);
+    // Install temporary gates in memory only. A thin gate just below
+    // head height registers arrival at the authored destination, then
+    // arms the next section as the hull drops out of it.
+    use carve_db::{Sqlite, Storage, Zone, ZoneKind};
+    use carve_server::{Local, Server};
+    use carve_sim::game::{Gate, Phase, Pose};
+    let zone = |kind, number, position| Zone {
+        kind,
+        number,
+        track: 0,
+        branch: 0,
+        brush: 0,
+        meta: Default::default(),
+        spawn: (kind != ZoneKind::Finish).then_some(Pose {
+            position,
+            ..Default::default()
+        }),
+        speed_limit: 0.,
+        bounds: Bounds::point(position + Vec3::Z * 56.).expand(Vec3::new(32., 32., 2.)),
+    };
+    use carve_sim::TraceWorld;
+    let courses = carve_plugins::courses::Courses::discover(
+        map,
+        Physics::SURF,
+        &arena.name,
+        arena.identity.directory,
+        arena.identity.supplement,
+        vec![],
+    )?;
+    let spawn = courses.track(0).context("missing main")?.spawn.position;
+    let floor = map.world(&MapState::default()).trace(
+        spawn,
+        spawn - Vec3::Z * 1024.,
+        Physics::SURF.body.hull(false),
+        carve_sim::PLAYER_SOLID,
+    );
+    assert!(floor.hit() && !floor.start_solid && floor.normal.z >= 0.7);
+    assert!((spawn.z - floor.end.z - 128.).abs() < 0.125);
+    let mut gates = vec![zone(ZoneKind::Start, 0, spawn)];
+    for (i, &(_, _, exit)) in stages.iter().enumerate() {
+        gates.push(zone(ZoneKind::Stage, i as u16 + 2, exit));
+    }
+    gates.push(zone(ZoneKind::Finish, 0, spawn + Vec3::X * 512.));
     for rate in TickRate::ALL {
         let physics = Physics {
             rate,
             ..Physics::SURF
         };
-        let mut io = MapState::default();
+        let mut db = Sqlite::memory()?;
+        let key = db.map(&arena.name, arena.identity.directory)?;
+        db.replace_zones(key, &gates)?;
+        let mut link = Local::new(Server::new(arena.clone(), physics, Box::new(db))?, "Runner")?;
         let (mut audio, mut mixer, _) = Audio::channel(
             rate,
             Volume {
@@ -200,26 +247,63 @@ fn surf_4am_relative_stages() -> Result<()> {
             },
             Contacts::default(),
         );
-        let mut view = View::default();
+        let mut view = link.view()?;
         let mut splits = 0;
-        for &(id, entry, exit) in &stages {
-            // Put a standing hull through each trigger's world-space centre.
-            // From contact on, use unmodified map, collision and movement.
-            view.player = Player {
+        for command in [None, Some("!r")] {
+            let mut starts = 0;
+            let mut hit = None;
+            let mut line = command.map(carve_net::Text::try_from).transpose()?;
+            for tick in 1..=rate.ticks(1.) {
+                let frame = link.step(UserCmd::default(), line.take())?;
+                audio.step(frame.view.tick, view, frame.view, frame.result, None);
+                view = frame.view;
+                if frame.result.movement.landed {
+                    assert!(hit.replace(tick).is_none());
+                }
+                while let Some(c) = mixer.take_cue() {
+                    assert_eq!(c.sound, Sound::Timer(TimerTone::Start));
+                    starts += 1;
+                }
+            }
+            let hit = hit.context("missing spawn landing")?;
+            assert!(hit > movement::ticks(rate, 260) && hit < movement::ticks(rate, 850));
+            assert!(view.player.grounded() && view.hud.phase == Phase::Running);
+            assert_eq!(starts, 1);
+            println!(
+                "surf_4am rate={} case={} spawn_z={} ground_z={} contact_tick={hit} starts={starts} land=0",
+                rate.label(),
+                command.unwrap_or("spawn"),
+                spawn.z,
+                view.player.position.z
+            );
+        }
+        for (i, &(id, entry, exit)) in stages.iter().enumerate() {
+            // Stage only the approach to each brush. The server owns the
+            // teleport, subsequent floor contact, crossings and timer tones.
+            link.server
+                .session_mut(link.id())
+                .context("runner")?
+                .runner
+                .player = Player {
                 position: entry - Vec3::Z * 16.,
                 ..Default::default()
             };
+            view = link.view()?;
             let mut landed = false;
             for t in 0..=movement::ticks(rate, 900) {
                 let prev = view;
-                view.tick += 1;
-                let step = map.step(&physics, &mut view.player, &mut io, UserCmd::default());
+                let frame = link.step(UserCmd::default(), None)?;
+                let step = frame.result;
+                view = frame.view;
                 if t == 0 {
                     assert!(step.teleported, "stage {id}");
                     assert_eq!(view.player.position, exit);
                     assert_eq!(view.player.velocity, Vec3::ZERO);
-                    // Inject the independent server split on the portal tick.
-                    view.timer_tone = Some((view.tick, TimerTone::SplitFaster));
+                    assert_eq!(
+                        view.hud.comparison.context("split")?.gate,
+                        Gate::Stage(i as u16 + 2)
+                    );
+                    assert_eq!(view.timer_tone, Some((view.tick, TimerTone::Split)));
                 } else {
                     assert!(!step.teleported);
                 }
@@ -228,7 +312,7 @@ fn surf_4am_relative_stages() -> Result<()> {
                 if t == 0 {
                     assert_eq!(
                         mixer.take_cue().context("split")?.sound,
-                        Sound::Timer(TimerTone::SplitFaster)
+                        Sound::Timer(TimerTone::Split)
                     );
                     splits += 1;
                 }
@@ -254,6 +338,129 @@ fn surf_4am_relative_stages() -> Result<()> {
             "surf_4am rate={} relative_portals=6 split_cues={splits} land=0 whoosh=0",
             rate.label()
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn predicted_portal_waits_for_its_authoritative_split_even_across_wrap() {
+    let edge = Step {
+        teleported: true,
+        ..Default::default()
+    };
+    let view = View {
+        tick: u32::MAX - 2,
+        ..Default::default()
+    };
+    for (tone, age, cut, expected) in [
+        (
+            Some(TimerTone::SplitSlower),
+            2,
+            false,
+            Some(Sound::Timer(TimerTone::SplitSlower)),
+        ),
+        (None, 0, false, Some(Sound::Teleport)),
+        (None, 1, true, None),
+        (None, 26, false, None),
+    ] {
+        let (mut output, mut mixer, _) = Audio::channel(
+            TickRate::Hundred,
+            Volume {
+                teleport_sound: true,
+                ..Default::default()
+            },
+            Contacts::default(),
+        );
+        output.step(0, view, view, edge, None);
+        output.authority(&view, &view, false);
+        assert!(mixer.take_cue().is_none());
+        let reply = View {
+            tick: age,
+            timer_tone: tone.map(|t| (0, t)),
+            ..view
+        };
+        output.authority(&view, &reply, cut);
+        output.authority(&reply, &reply, false);
+        assert_eq!(mixer.take_cue().map(|c| c.sound), expected);
+        assert!(mixer.take_cue().is_none());
+    }
+}
+
+#[test]
+fn portal_chain_rearms_both_guards_and_never_masks_a_split() -> Result<()> {
+    for rate in TickRate::ALL {
+        let hard = movement::ticks(rate, 260);
+        let first = movement::ticks(rate, 850);
+        for teleport_sound in [false, true] {
+            let (mut output, mut mixer, _) = Audio::channel(
+                rate,
+                Volume {
+                    teleport_sound,
+                    ..Default::default()
+                },
+                Contacts::default(),
+            );
+            let mut view = View::default();
+            let step = Step {
+                teleported: true,
+                ..Default::default()
+            };
+            for i in 0..6 {
+                // All six portals arrive inside the preceding settling window.
+                for _ in 1..hard {
+                    view.tick += 1;
+                    output.step(view.tick, view, view, Step::default(), None);
+                }
+                let previous = view;
+                view.tick += 1;
+                let tone = [
+                    TimerTone::SplitFaster,
+                    TimerTone::SplitSlower,
+                    TimerTone::Split,
+                ][i % 3];
+                view.timer_tone = Some((view.tick, tone));
+                output.step(view.tick, previous, view, step, None);
+                output.timer(view.timer_tone);
+                assert_eq!(
+                    mixer.take_cue().context("missing split")?.sound,
+                    Sound::Timer(tone)
+                );
+                assert!(mixer.take_cue().is_none());
+            }
+            // Consume the one-shot on a late, otherwise audible, floor drop.
+            for t in 1..=first + 2 {
+                view.tick += 1;
+                let drop = if t == first {
+                    landed(600.)
+                } else {
+                    Step::default()
+                };
+                output.step(view.tick, view, view, drop, None);
+                assert!(mixer.take_cue().is_none());
+            }
+            view.tick += 1;
+            output.step(view.tick, view, view, step, None);
+            assert_eq!(
+                mixer.take_cue().map(|c| c.sound),
+                teleport_sound.then_some(Sound::Teleport)
+            );
+            // Water cancels the one-shot. The hard window still applies.
+            for t in 1..=hard + 2 {
+                view.tick += 1;
+                view.player.water_level = u8::from(t == 1);
+                let drop = if t == hard {
+                    landed(600.)
+                } else {
+                    Step::default()
+                };
+                output.step(view.tick, view, view, drop, None);
+                assert!(mixer.take_cue().is_none());
+            }
+            println!(
+                "chain rate={} teleport_sound={teleport_sound} portals=6 splits=6 hard={hard} first={first} false_lands=0",
+                rate.label()
+            );
+        }
     }
     Ok(())
 }
