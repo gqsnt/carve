@@ -26,9 +26,11 @@ target/release/carve-client --no-game "$MAPS/bhop_lego2.bsp"
 
 The first raw load builds a private simulation and visual cache. Keep that cache, your profile, any tickets and your database with its adjacent blob directory outside shared distributions. See [playtest and verification](STATUS.md) for bind import and recording.
 
-## Movement tools in v0.4.7
+## Movement tools in v0.4.8
 
-**Flow** starts with speed, vertical speed and a timer on surf. On bhop, look to the right for the timer and speed, and left for jumps. Leave the start to fade out the course card. Hold Tab to see the course and session standings while steering. On a Hub, press F2 while holding Tab to browse worlds. The finish shows milliseconds. Use `!r` to dismiss it and restart.
+**Flow** centres horizontal speed under the crosshair on surf, with vertical speed alongside. On bhop the timer, speed and jump or stage count sit at the bottom centre, below the landing sightline. Leave the start to fade out the course card. Hold Tab to see the course and session standings while steering. On a Hub, press F2 while holding Tab to browse worlds. The finish shows milliseconds. Use `!r` to dismiss it and restart.
+
+A capped v2 start trims horizontal speed while you prehop and on the way out. Bhop uses the configured straight run speed. Surf uses the zone limit, often 350 u/s. A launch pad can grant extra speed. Explicit anti-prespeed gates still apply.
 
 Choose `preset` in `[hud]` in your [profile](config/client.toml). Ctrl+F7 opens HUD Studio for the current mode. Click named controls to toggle regions, drag to move and use a corner or the wheel to resize. Enter saves and Esc discards. Per-mode overrides take precedence over a new preset.
 
@@ -53,7 +55,7 @@ Surf caps each velocity component at 3,500 u/s. For maps designed for a differen
 max_velocity = 10000.0
 ```
 
-Map overrides take effect after the preset and global settings. In multiplayer, the server supplies the rules. Update clients and servers together for [CRV17](docs/UDP.md). Earlier recordings keep their original simulation and leaderboard identity.
+Map overrides take effect after the preset and global settings. In multiplayer, the server supplies the rules. Update clients and servers together for [CRV18](docs/UDP.md). Earlier recordings keep their original simulation and leaderboard identity.
 
 ## Host on loopback
 
@@ -64,6 +66,23 @@ MAPS='/path/to/Counter-Strike Source/cstrike/download/maps'
 target/release/carve-server --config config/surf.toml --maps-dir "$MAPS"
 target/release/carve-server --config config/bhop.toml --maps-dir "$MAPS"
 target/release/carve-server --config config/hub.toml --maps-dir "$MAPS" --hub
+target/release/carve-server --config config/channels.toml --maps-dir "$MAPS" --console
+```
+
+### Regional Hub
+
+The [single-channel profile](config/hub.toml) supports mixed-rate development. The [channel profile](config/channels.toml) binds loopback port 27026 and runs ranked bhop at 100 Hz. Keep a private copy with a unique Hub key. Set the top-level `mapcycle` to the certified maps you installed and keep every named pool within that list. See [Hub policies and limits](DESIGN.md#regional-hub) for scheduling and privacy.
+
+- Hold Tab and press F2. Click a row or press its digit. Use Page Up, Page Down or the wheel for more rows. `!channel 3` wakes Expert in the example. You can play on the current map while the next one loads.
+- `!room bhop_aztec` opens a certified friends room for a VIP or staff account. Add `private` to confirm when the same map is live publicly. Use `!room invite #123` for a signed-in friend, who can type `!room accept`. The owner can use `!room map bhop_lego2` or `!room close`.
+- `!party invite #123`, `!party accept`, `!party follow` and `!party leave` manage a group of up to five. `!spec #123` watches a runner. `!follow #123` requests play access to their world.
+- From the server console use `changelevel expert bhop_aztec` to rotate Expert, or `changelevel bhop_eazy_v2` for the landing channel. `metrics` reports listed worlds.
+
+Use a ticket issuer for account-backed access. Supply the numeric local ID returned by `--manage reserve`. An optional expiry is a UTC Unix timestamp in seconds. A change affects future admissions, including reconnects.
+
+```sh
+target/release/carve-server --config config/channels.toml --manage entitle 42 vip
+target/release/carve-server --config config/channels.toml --manage revoke 42 vip
 ```
 
 For the optional PostgreSQL backend, build `cargo build --locked --release -p carve-server --features postgres` and configure the connection environment variable and shared blob directory. See [UDP budgets](docs/UDP.md) and [design](DESIGN.md) for limits.

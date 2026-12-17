@@ -1,6 +1,17 @@
-# Carve v0.4.7 · Playtest and verification
+# Carve v0.4.8 · Playtest and verification
 
-Wave 1.7.1 uses [CRV17](docs/UDP.md) and extension ABI v3. Upgrade both endpoints together. Simulation 2 and the legacy replay lane retain their previous identities. Keep the original databases and blob trees together for replay. The local qualification record is `artifacts/wave1_7_1/summary.md`.
+Wave 1.7.2a uses [CRV18](docs/UDP.md) and extension ABI v3. Upgrade both endpoints together. Simulation 2 and the legacy replay lane retain their previous identities. Keep the original databases and blob trees together for replay. The local qualification record is `artifacts/wave1_7_2a/summary.md`.
+
+## Replay the Wave 1.7.1 findings
+
+- Press Esc with Resume selected. Check the dark text and Esc hint on mint. Repeat on the connected menu and in the Hub switcher. Opaque controls should have crisp glyphs.
+- On surf, compare 0, 250 and four-digit speeds beneath the crosshair. The digits stay centred as the field grows. Vertical speed stays to the right.
+- On bhop, prehop diagonally in Start. The horizontal cap should match the straight run speed. Check that the timer starts on exit and the bottom-centre readouts leave the landing clear. Gain and sync have subtle accents in SSJ. The other values stay neutral.
+- On `surf_4am`, leave the 350 u/s start, take the Stage 1 exit standing and ducked on separate attempts, fall on Stage 2, retry and reach Stage 3. Check that the full timer keeps running and the stages remain ordered.
+
+The Stage 2 invalidation reproduced with a saved checkpoint and Stage 3 occupying the same box at the Stage 2 launch. The stage gate had replaced the real Stage 3. A matching complete authored route now takes over in memory for that track. The original saved rows stay intact. The game reports recovery in the log and rejects new coincident checkpoint and stage edits. An ambiguous conflict still requires an editor to repair the course.
+
+For multiplayer, use the [channel profile and commands](README.md#regional-hub). Start two clients, open Expert from both, then rotate Beginner at the console. Both Expert sessions should remain on their map. Check that Top 500 is locked for guests. With a verified VIP and a friend, open the same map privately, invite the friend, and reconnect. A third, unrelated client should see only the private room count. Staff can watch a ranked attempt. Use `!room staff <map>` to check that the hidden review room stays unranked after `!r`.
 
 ## Playtest Flow and sound
 
@@ -14,8 +25,8 @@ target/release/carve-client --game "$CSS" --maps-dir "$MAPS" --map bhop_monster_
 ```
 
 - On surf, leave the start and hold Tab while steering. Look for vertical speed next to horizontal speed. Listen for a single split through each portal and silence on the spawn drop after `!r`.
-- On bhop, check the clear centre, jump history and right rail. Try `!ssj` and `!ssj off`. Compare `subtle`, `classic` and `minimal` under Movement sound. Move or mute Movement, Timer and Weapons during play.
-- Use Ctrl+F7, move a region and press Enter. Reopen Studio and check that Esc restores the saved layout. See [movement tools](README.md#movement-tools-in-v047) for the controls.
+- On bhop, check the clear centre, jump history and bottom-centre timer. Try `!ssj` and `!ssj off`. Compare `subtle`, `classic` and `minimal` under Movement sound. Move or mute Movement, Timer and Weapons during play.
+- Use Ctrl+F7, move a region and press Enter. Reopen Studio and check that Esc restores the saved layout. See [movement tools](README.md#movement-tools-in-v048) for the controls.
 
 The offscreen timing test measures input through completion of the matching GPU submission. Its null device exercises the stereo callback. Record actual display feel, pointer capture and listening impressions separately.
 
