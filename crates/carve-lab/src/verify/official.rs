@@ -1,7 +1,9 @@
+mod gate;
 use super::*;
 use crate::wr::Options;
 use carve_plugins::{Movement, Observation, courses::Courses};
 use carve_sim::Mode;
+use gate::PathGate;
 
 pub(crate) fn verify(source: &Path, opt: &Options) -> Result<()> {
     let d = Demo::open(source)?;
@@ -53,59 +55,10 @@ pub(crate) fn verify(source: &Path, opt: &Options) -> Result<()> {
         report.samples,
         report.finishes
     );
+    if opt.strict {
+        report.trajectory.check(true)?;
+    }
     report.check(opt.expected)
-}
-
-#[derive(Default)]
-struct PathGate {
-    checked: usize,
-    failed: usize,
-    first: Option<(u32, &'static str, f32, f32)>,
-}
-impl PathGate {
-    fn observe(&mut self, n: u32, p: &Player, s: NetworkPlayer) -> Result<()> {
-        // Allow one wire bin (some encoders truncate rather than round) plus
-        // one ULP for converting the decoded value to f32. No accumulated
-        // trajectory-error allowance and no exclusion of discontinuities.
-        let fields = ["x", "y", "z", "vx", "vy", "vz", "eye"];
-        let a = p
-            .position
-            .to_array()
-            .into_iter()
-            .chain(p.velocity.to_array())
-            .chain([p.eye_height]);
-        let b = s
-            .origin
-            .to_array()
-            .into_iter()
-            .chain(s.velocity.to_array())
-            .chain([s.eye_height]);
-        for ((field, q), (actual, want)) in fields.into_iter().zip(s.precision).zip(a.zip(b)) {
-            let tol = q + (want.abs().next_up() - want.abs());
-            ensure!(
-                tol.is_finite() && (0.0..=1.0).contains(&q) && actual.is_finite(),
-                "invalid {field} precision at {n}"
-            );
-            let error = (actual - want).abs();
-            self.checked += 1;
-            if error > tol {
-                self.failed += 1;
-                self.first.get_or_insert((n, field, error, tol));
-            }
-        }
-        Ok(())
-    }
-    fn check(&self) -> Result<()> {
-        ensure!(self.checked > 0, "missing trajectory observations");
-        if let Some((n, field, error, tol)) = self.first {
-            anyhow::bail!(
-                "trajectory mismatch at command {n} field {field}, error {error} > {tol} ({} of {} fields)",
-                self.failed,
-                self.checked
-            );
-        }
-        Ok(())
-    }
 }
 
 struct Report {
@@ -117,7 +70,7 @@ struct Report {
 }
 impl Report {
     fn check(&self, expected: Option<u64>) -> Result<()> {
-        self.trajectory.check()?;
+        self.trajectory.check(false)?;
         self.check_finish(expected)
     }
     fn check_finish(&self, expected: Option<u64>) -> Result<()> {
@@ -187,7 +140,7 @@ fn roll(
     let mut timer = Observation::new(course, mode, game.cfg, &player)?;
     let mut stats = Errors::default();
     let mut report = Report {
-        trajectory: PathGate::default(),
+        trajectory: PathGate::new(seed.state)?,
         seed: seed.ack,
         end,
         samples: 0,
@@ -203,6 +156,7 @@ fn roll(
         .split(',')
         .filter_map(|s| s.parse::<u32>().ok())
         .collect::<Vec<_>>();
+    let errors = std::env::var_os("CARVE_TRACE_PATH").is_some();
     let mut through = 0;
     for n in seed.ack + 1..=end {
         let mut input = seed.apply_view(game.command(n).context("missing command")?);
@@ -221,6 +175,9 @@ fn roll(
                 && player.velocity.is_finite(),
             "invalid closed loop at {n}"
         );
+        report
+            .trajectory
+            .advance(&before, &player, game.cfg.rate.dt());
         if trace.contains(&n) {
             eprintln!(
                 "CLOSED {n} pos={} vel={} ground={:?} eye={} bv={} active={} {result:?} {input:?}",
@@ -251,22 +208,24 @@ fn roll(
             ensure!(p.outgoing == n, "reordered acknowledgements");
             if let Some(target) = p.player {
                 report.trajectory.observe(n, &player, target)?;
-                stats.record(&player, target)?;
+                let (pe, ve) = stats.record(&player, target)?;
+                if errors {
+                    eprintln!(
+                        "PATH {n} {pe} {ve} dp={} dv={} de={} ground={:?} hit={} tp={}",
+                        player.position - target.origin,
+                        player.velocity - target.velocity,
+                        player.eye_height - target.eye_height,
+                        player.ground,
+                        result.movement.impact.entity,
+                        result.teleported
+                    );
+                }
                 report.samples += 1;
             }
         }
     }
     stats.distribution("unbroken closed-loop incl. all cuts");
-    println!(
-        "trajectory fields={} failed={} gate={}",
-        report.trajectory.checked,
-        report.trajectory.failed,
-        if report.trajectory.check().is_ok() {
-            "PASS"
-        } else {
-            "FAIL"
-        }
-    );
+    report.trajectory.print();
     Ok(report)
 }
 
@@ -282,7 +241,7 @@ fn command_stream_runs_without_reseeding_to_analytic_subtick_finish() -> Result<
 #[test]
 fn planted_999_rejected_despite_exact_time() -> Result<()> {
     let r = fixture(999.)?;
-    assert_eq!(r.trajectory.failed, 1);
+    assert_eq!(r.trajectory.failures(), (1, 1));
     let error = r.check(Some(202_500_000)).unwrap_err();
     assert!(error.to_string().contains("command 20 field x"), "{error}");
     println!("NEGATIVE trajectory INVALID {error}");

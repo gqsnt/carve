@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "wr-verify <run.dem> (--expected [H:][M:]S.nnnnnnnnn | --diagnose) --maps dir [--seed first_ack --end last_ack --zones course.zones --props file.cvp] [--jump-align auto|on|off]";
+const USAGE: &str = "wr-verify <run.dem> (--expected [H:][M:]S.nnnnnnnnn | --diagnose) --maps dir [--seed first_ack --end last_ack --zones course.zones --props file.cvp] [--jump-align auto|on|off] [--strict]";
 const REC: &str =
     "rec-inspect <run.rec> [--expected time] [--against other.rec --tickrate Hz --sha256 digest]";
 
@@ -15,6 +15,7 @@ const REC: &str =
 pub(crate) struct Options {
     pub maps: Option<PathBuf>,
     pub jumps: Option<crate::verify::JumpAlign>,
+    pub strict: bool,
     pub seed: Option<u32>,
     pub end: Option<u32>,
     pub zones: Option<PathBuf>,
@@ -31,6 +32,10 @@ pub fn run(mut args: impl Iterator<Item = OsString>, inspection: bool) -> Result
     let mut opt = Options::default();
     let mut diagnose = false;
     while let Some(flag) = args.next() {
+        if flag == "--strict" && !inspection {
+            opt.strict = true;
+            continue;
+        }
         if flag == "--diagnose" {
             diagnose = true;
             continue;
