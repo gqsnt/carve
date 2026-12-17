@@ -7,17 +7,28 @@ use carve_ext_abi::JumpStats;
 
 const DECAY: [f32; 6] = [1., 0.72, 0.52, 0.37, 0.26, 0.20];
 
-fn band(hundredths: i32, thresholds: [f32; 3]) -> usize {
+fn band(hundredths: i32, thresholds: [f32; 3], rounded_up: bool) -> usize {
     let value = hundredths as f32 / 100.;
-    thresholds.partition_point(|&edge| value >= edge)
+    thresholds.partition_point(|&edge| value > edge || (value == edge && !rounded_up))
+}
+fn positive(j: Jump) -> bool {
+    j.delta > 0 || (j.delta == 0 && j.stats.flags & JumpStats::TINY_POSITIVE_DELTA != 0)
 }
 fn delta_band(j: Jump, cfg: Ssj) -> usize {
-    if j.delta <= 0 {
+    if !positive(j) {
         0
     } else if cfg.delta_color == DeltaColor::Fixed {
-        band(j.delta, cfg.delta)
+        band(
+            j.delta,
+            cfg.delta,
+            j.stats.flags & JumpStats::DELTA_ROUNDED_UP != 0,
+        )
     } else {
-        band(j.stats.gain, cfg.gain)
+        band(
+            j.stats.gain,
+            cfg.gain,
+            j.stats.flags & JumpStats::GAIN_ROUNDED_UP != 0,
+        )
     }
 }
 
@@ -43,7 +54,37 @@ impl Canvas<'_> {
         let palette = if cvd { theme::CVD } else { theme::BANDS };
         let shown = usize::from(m.ssj_rows).min(6);
         let start = self.data.len();
-        let mut width = 0_f32;
+        let gap = if cvd { 21. } else { 14. };
+        // Reserve the entire row even on J1. The pivot for scaling in
+        // Studio must not move when the previous-flight columns appear.
+        let columns = [
+            ("G", cfg.gain, true, JumpStats::GAIN_ROUNDED_UP),
+            ("Sy", cfg.sync, m.show_sync, JumpStats::SYNC_ROUNDED_UP),
+            (
+                "Eff",
+                cfg.efficiency,
+                m.show_efficiency,
+                JumpStats::EFF_ROUNDED_UP,
+            ),
+        ]
+        .map(|(label, bands, show, flag)| {
+            (
+                label,
+                bands,
+                flag,
+                if show {
+                    self.width(Small, label) + 52.
+                } else {
+                    0.
+                },
+            )
+        });
+        let mut width = if m.show_jumps { 50. } else { 0. } + 61. + 67. + 49.;
+        for (_, _, _, w) in columns {
+            if w > 0. {
+                width += w + gap;
+            }
+        }
         for (i, &j) in history.jumps[..shown].iter().enumerate() {
             if j.n == 0 {
                 break;
@@ -64,9 +105,9 @@ impl Canvas<'_> {
             );
             u += 61.;
             if j.n > 1 {
-                let sign = if j.delta > 0 {
+                let sign = if positive(j) {
                     "+"
-                } else if j.delta < 0 {
+                } else if j.delta < 0 || j.stats.flags & JumpStats::DELTA_ROUNDED_UP != 0 {
                     "−"
                 } else {
                     ""
@@ -75,29 +116,25 @@ impl Canvas<'_> {
                 self.right(Body, &d, u + 48., y, palette[delta_band(j, cfg)]);
                 u += 67.;
                 if j.stats.flags & JumpStats::FLIGHT != 0 {
-                    for (label, raw, bands, show) in [
-                        ("G", j.stats.gain, cfg.gain, true),
-                        ("Sy", i32::from(j.stats.sync), cfg.sync, m.show_sync),
-                        (
-                            "Eff",
-                            i32::from(j.stats.efficiency),
-                            cfg.efficiency,
-                            m.show_efficiency,
-                        ),
-                    ] {
-                        if !show {
+                    let values = [
+                        j.stats.gain,
+                        i32::from(j.stats.sync),
+                        i32::from(j.stats.efficiency),
+                    ];
+                    for ((label, bands, flag, w), raw) in columns.into_iter().zip(values) {
+                        if w == 0. {
                             continue;
                         }
-                        let tier = band(raw, bands);
+                        let tier = band(raw, bands, j.stats.flags & flag != 0);
                         let ink = palette[tier];
                         let value = label!("{:.0}%", f64::from(raw) / 100.);
-                        let end = u + self.width(Small, label) + 52.;
+                        let end = u + w;
                         self.text(Small, label, u, y, SUB);
                         self.right(Body, &value, end, y, ink);
                         if cvd && tier == 3 {
                             self.text(Small, "◇", end + 2., y - 2., ink);
                         }
-                        u = end + if cvd { 21. } else { 14. };
+                        u = end + gap;
                     }
                     self.text(Small, "Stf", u, y, SUB);
                     let count = j.stats.strafes;
@@ -108,11 +145,10 @@ impl Canvas<'_> {
                         y,
                         if count > 0 { PAPER } else { palette[0] },
                     );
-                    u += 49.;
+                    debug_assert!((u + 49. - x - width).abs() < 0.01);
                 }
             }
             self.opacity(row, opacity * DECAY[i]);
-            width = width.max(u - x);
         }
         // Keep the entire log (including padded glyphs) out of the landing
         // area even on a narrow display with all optional columns selected.
@@ -147,8 +183,9 @@ mod tests {
             (cfg.delta, [1000, 3000, 6000]),
         ] {
             for (i, boundary) in edges.into_iter().enumerate() {
-                assert_eq!(band(boundary - 1, thresholds), i);
-                assert_eq!(band(boundary, thresholds), i + 1);
+                assert_eq!(band(boundary - 1, thresholds, false), i);
+                assert_eq!(band(boundary, thresholds, true), i);
+                assert_eq!(band(boundary, thresholds, false), i + 1);
             }
         }
         let mut j = Jump {
@@ -161,6 +198,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(delta_band(j, cfg), 3);
+        j.stats.flags = JumpStats::GAIN_ROUNDED_UP;
+        assert_eq!(delta_band(j, cfg), 2);
+        j.delta = 0;
+        j.stats.flags = JumpStats::TINY_POSITIVE_DELTA;
+        assert_eq!(delta_band(j, cfg), 3);
+        j.stats.flags = 0;
+        j.delta = 1;
         cfg.delta_color = DeltaColor::Fixed;
         assert_eq!(delta_band(j, cfg), 0);
         cfg.delta_color = DeltaColor::Gain;
@@ -168,7 +212,8 @@ mod tests {
             j.delta = n;
             assert_eq!(delta_band(j, cfg), 0);
         }
-        assert_eq!(band(7999, [79.99, 80., 80.01]), 1);
+        assert_eq!(band(7999, [79.99, 80., 80.01], false), 1);
+        assert_eq!(band(7999, [79.99, 80., 80.01], true), 0);
         assert_eq!(
             theme::CVD,
             [

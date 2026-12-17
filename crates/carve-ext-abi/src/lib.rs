@@ -124,6 +124,14 @@ pub struct JumpStats {
 
 impl JumpStats {
     pub const FLIGHT: u8 = 1;
+    // Keep nearest-hundredth readouts, but preserve strict comparisons
+    // against a boundary when a measurement rounded up to that boundary.
+    pub const GAIN_ROUNDED_UP: u8 = 1 << 1;
+    pub const SYNC_ROUNDED_UP: u8 = 1 << 2;
+    pub const EFF_ROUNDED_UP: u8 = 1 << 3;
+    pub const DELTA_ROUNDED_UP: u8 = 1 << 4;
+    pub const TINY_POSITIVE_DELTA: u8 = 1 << 5;
+
     pub fn words(self) -> [u32; 3] {
         [
             self.gain as u32,
@@ -393,6 +401,17 @@ mod tests {
     #[test]
     fn v3_jump_word_and_semantic_hints() {
         assert_eq!((VERSION, EVENT_BYTES, EFFECT_BYTES), (3, 40, 112));
+        assert_eq!(
+            [
+                JumpStats::FLIGHT,
+                JumpStats::GAIN_ROUNDED_UP,
+                JumpStats::SYNC_ROUNDED_UP,
+                JumpStats::EFF_ROUNDED_UP,
+                JumpStats::DELTA_ROUNDED_UP,
+                JumpStats::TINY_POSITIVE_DELTA
+            ],
+            [1, 2, 4, 8, 16, 32]
+        );
         let s = JumpStats {
             gain: -505,
             sync: 9499,

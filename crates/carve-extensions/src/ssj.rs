@@ -62,17 +62,31 @@ impl Flight {
 
     fn stats(&self) -> JumpStats {
         let n = f64::from(self.ticks.max(1));
+        let mut flags = u8::from(self.ticks != 0) * JumpStats::FLIGHT;
+        let mut pack = |v: f64, bit| {
+            let nearest = libm::round(v);
+            if nearest > v {
+                flags |= bit;
+            }
+            nearest
+        };
         JumpStats {
             strafes: self.strafes,
             air_ticks: self.ticks.min(u32::from(u16::MAX)) as u16,
-            flags: u8::from(self.ticks != 0) * JumpStats::FLIGHT,
             gain: if self.possible > 0. {
-                libm::round(self.actual * 10_000. / self.possible) as i32
+                pack(
+                    self.actual * 10_000. / self.possible,
+                    JumpStats::GAIN_ROUNDED_UP,
+                ) as i32
             } else {
                 0
             },
-            sync: libm::round(f64::from(self.gaining) * 10_000. / n) as u16,
-            efficiency: libm::round(self.turns * 10_000. / n) as u16,
+            sync: pack(
+                f64::from(self.gaining) * 10_000. / n,
+                JumpStats::SYNC_ROUNDED_UP,
+            ) as u16,
+            efficiency: pack(self.turns * 10_000. / n, JumpStats::EFF_ROUNDED_UP) as u16,
+            flags,
         }
     }
 }
@@ -147,7 +161,13 @@ impl Extension for Ssj {
                     } else {
                         speed - self.previous
                     };
-                    let stats = core::mem::take(&mut self.flight).stats();
+                    let mut stats = core::mem::take(&mut self.flight).stats();
+                    let centi = libm::roundf(delta * 100.) as i32;
+                    if f64::from(centi) > f64::from(delta) * 100. {
+                        stats.flags |= JumpStats::DELTA_ROUNDED_UP;
+                    } else if centi == 0 && delta > 0. {
+                        stats.flags |= JumpStats::TINY_POSITIVE_DELTA;
+                    }
                     self.previous = speed;
                     self.ground = 0;
                     self.count = self.count.saturating_add(1);
@@ -157,7 +177,7 @@ impl Extension for Ssj {
                         [
                             count.min(i32::MAX as u32) as i32,
                             libm::roundf(speed * 100.) as i32,
-                            libm::roundf(delta * 100.) as i32,
+                            centi,
                         ],
                     ));
                     emit(UpdateJumpStats(stats));
@@ -210,6 +230,39 @@ mod tests {
     }
 
     #[test]
+    fn below_threshold_survives_rounding_and_the_wire() {
+        let flight = Flight {
+            ticks: 50_000,
+            gaining: 42_499,
+            actual: 69.998,
+            possible: 100.,
+            turns: 41_499.,
+            ..Default::default()
+        };
+        let got = JumpStats::from_words(flight.stats().words()).unwrap();
+        assert_eq!((got.gain, got.sync, got.efficiency), (7000, 8500, 8300));
+        assert_eq!(
+            got.flags,
+            JumpStats::FLIGHT
+                | JumpStats::GAIN_ROUNDED_UP
+                | JumpStats::SYNC_ROUNDED_UP
+                | JumpStats::EFF_ROUNDED_UP
+        );
+        let exact = Flight {
+            gaining: 42_500,
+            actual: 70.,
+            turns: 41_500.,
+            ..flight
+        }
+        .stats();
+        assert_eq!(
+            (exact.gain, exact.sync, exact.efficiency),
+            (7000, 8500, 8300)
+        );
+        assert_eq!(exact.flags, JumpStats::FLIGHT);
+    }
+
+    #[test]
     fn perfect_off_timing_idle_reverse_and_low_acceleration() {
         let mut f = Flight::default();
         let mut t = air(400.);
@@ -221,7 +274,7 @@ mod tests {
                 sync: 10000,
                 efficiency: 10000,
                 air_ticks: 1,
-                flags: JumpStats::FLIGHT,
+                flags: JumpStats::FLIGHT | JumpStats::GAIN_ROUNDED_UP,
                 strafes: 0,
             }
         );
@@ -236,7 +289,7 @@ mod tests {
                 sync: 5000,
                 efficiency: 7500,
                 air_ticks: 2,
-                flags: JumpStats::FLIGHT,
+                flags: JumpStats::FLIGHT | JumpStats::GAIN_ROUNDED_UP,
                 strafes: 0,
             }
         );

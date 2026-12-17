@@ -6,7 +6,7 @@ Discovery and negotiation retain the permanent version-zero header. Gameplay req
 
 The HUD uses 28 little-endian words and a four-byte change mask. On an ordinary unchanged delta, bit 7 of the baseline distance omits the entire HUD mask. Words 23 and 24 carry signed target differences in ms and u/s. Word 25 packs back and available time in deciseconds, low half first. Word 26 packs the stage and flags. The flag bits in order are rewinding, frozen, exact, approximate, slot, crossed teleport, before restart, target present and target speed present. Word 27 is zero. Race and rewind controls will populate those slots in later releases.
 
-The extension values use 27 words. The new word packs an 8-bit strafe count, 16-bit air duration in ticks and 8 flag bits. Timer IDs 6, 7 and 8 mean faster split, slower split and group promotion. Unknown nonzero tones play a neutral split. Ordered notices carry a separate semantic byte. Unknown values become plain text.
+The extension values use 27 words. The new word packs an 8-bit strafe count, 16-bit air duration in ticks and 8 flag bits. Bit 0 marks a measured flight. Bits 1–4 mark values rounded up to the next hundredth for gain, sync, efficiency and speed change respectively. These preserve comparisons at a hundredth boundary. Bit 5 marks positive speed changes rounded to zero. Timer IDs 6, 7 and 8 mean faster split, slower split and group promotion. Unknown nonzero tones play a neutral split. Ordered notices carry a separate semantic byte. Unknown values become plain text.
 
 Reliable key numbers 0–12 stay fixed, including Menu (3) and Select (4). New keys have the following limits before fragmentation.
 
