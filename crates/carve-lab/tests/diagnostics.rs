@@ -504,3 +504,64 @@ fn live_exocube_difficulty_layers() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "read-only test of installed glass panels"]
+fn glass_panels_respond_to_use_melee_and_ranged_fire() -> Result<()> {
+    let (map, _) = load("bhop_eazy_v2")?;
+    let untouched = MapState::default();
+    let mut panes = 0;
+    for e in map.entities.iter().filter(|e| {
+        e.class() == "func_breakable"
+            && e.int("material", 0) == 0
+            && e.int("health", 0) == 1
+            && e.flags() & 1 == 0
+    }) {
+        panes += 1;
+        let center = map.models[e.model().context("missing model")?]
+            .bounds
+            .center();
+        // Search a ring of unobstructed, standing-hull poses on both
+        // sides of each pane. A far shot needs a full line of sight.
+        for (range, buttons) in [
+            (48, buttons::USE),
+            (48, buttons::ATTACK | Equip::Knife.bits()),
+            (160, buttons::ATTACK | Equip::Usp.bits()),
+            (160, buttons::ATTACK | Equip::Scout.bits()),
+            (500, buttons::ATTACK | Equip::Glock.bits()),
+        ] {
+            let mut fired = false;
+            for yaw in (0..360).step_by(5) {
+                let mut cmd = UserCmd::look(0., yaw as f32);
+                cmd.buttons = buttons;
+                let origin = center - cmd.axes().0 * (range as f32) - Vec3::Z * 64.;
+                if map
+                    .world(&untouched)
+                    .trace(origin, origin, Body::Css.hull(false), PLAYER_SOLID)
+                    .hit()
+                {
+                    continue;
+                }
+                let mut p = Player {
+                    position: origin,
+                    velocity: Vec3::Z * 4.,
+                    ..Player::default()
+                };
+                let mut io = untouched.clone();
+                let step = map.step(&Physics::BHOP, &mut p, &mut io, cmd);
+                ensure!(!step.overflow);
+                if step.glass_broken && map.brush_changes(&io).any(|(id, on)| id == e.id && !on) {
+                    fired = true;
+                    break;
+                }
+            }
+            ensure!(fired, "{} missed at {range}", e.string("model"));
+        }
+        println!(
+            "pane {} use + melee + USP/Scout + Glock at 500",
+            e.string("model")
+        );
+    }
+    ensure!(panes == 4 && map.brush_changes(&untouched).next().is_none());
+    Ok(())
+}
