@@ -1,4 +1,4 @@
-//! CRV15 first verifies return reachability without allocating a slot or
+//! CRV16 first verifies return reachability without allocating a slot or
 //! performing any public-key operation. An ephemeral X25519 exchange binds
 //! the possession proof to this transcript. It authenticates client identity
 //! to the server. Hubs sign the transcript. The first Join and all session traffic use directional AEAD.

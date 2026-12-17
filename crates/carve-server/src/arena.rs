@@ -152,13 +152,50 @@ pub fn map_name(path: &Path) -> Result<String> {
     Ok(s.to_owned())
 }
 
-#[derive(Default, Debug, Clone, serde::Deserialize)]
+/// Map stems only. The same overlay is used in the lobby, local practice
+/// and every dedicated world load. Remote play always uses the signed offer.
+#[derive(Default, Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct MapRules(std::collections::BTreeMap<String, Rules>);
+
+impl MapRules {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.0.len() <= 4096, "too many map overrides");
+        let mut unique = std::collections::HashSet::new();
+        for (name, rules) in &self.0 {
+            ensure!(
+                carve_net::valid_stem(name) && unique.insert(name.to_ascii_lowercase()),
+                "invalid or duplicate map override {name}"
+            );
+            rules.resolve(name)?;
+        }
+        Ok(())
+    }
+
+    pub fn resolve(&self, name: &str, base: &Rules) -> Result<Physics> {
+        let physics = base.resolve(name)?;
+        let map = self.0.get(name).or_else(|| {
+            self.0
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v)
+        });
+        map.map_or(Ok(physics), |rules| rules.apply(physics))
+    }
+}
+
+#[derive(Default, Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Rules {
     #[serde(skip)]
     pub preset: Option<String>,
     #[serde(skip)]
     pub rate: Option<TickRate>,
+    pub equalize_weapon_speed: Option<bool>,
     pub autobhop: Option<bool>,
     pub bunnyhop_cap: Option<f32>,
     pub jump_align: Option<bool>,
@@ -187,6 +224,7 @@ impl Rules {
             "--tick" => {
                 self.rate = Some(TickRate::parse(value).context("expected 66.666, 100 or 128")?)
             }
+            "--equalize-weapon-speed" => self.equalize_weapon_speed = Some(switch()?),
             "--auto" => self.autobhop = Some(switch()?),
             "--ramp-fix" => self.ramp_fix = Some(switch()?),
             "--speed" => self.run_speed = Some(value.parse()?),
@@ -215,12 +253,19 @@ impl Rules {
     }
 
     pub fn resolve(&self, name: &str) -> Result<Physics> {
-        let mut p = if self.preset.as_deref() == Some("sdk") {
+        let p = if self.preset.as_deref() == Some("sdk") {
             Physics::SDK
         } else {
             self.mode(name)?.physics()
         };
+        self.apply(p)
+    }
+
+    fn apply(&self, mut p: Physics) -> Result<Physics> {
         p.rate = self.rate.unwrap_or(p.rate);
+        p.equalize_weapon_speed = self
+            .equalize_weapon_speed
+            .unwrap_or(p.equalize_weapon_speed);
         p.autobhop = self.autobhop.unwrap_or(p.autobhop);
         if let Some(cap) = self.bunnyhop_cap {
             ensure!((0.0..=100.0).contains(&cap), "invalid bunnyhop cap");

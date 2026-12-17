@@ -39,6 +39,7 @@ pub struct ServerConfig {
     pub cache: PathBuf,
     pub cache_enabled: bool,
     pub physics: Rules,
+    pub maps: super::MapRules,
     pub auth: carve_net::auth::Policy,
     pub owners: Vec<i64>,
     pub fastdl: Vec<Asset>,
@@ -80,6 +81,7 @@ impl Default for ServerConfig {
             cache: "carve-cache".into(),
             cache_enabled: true,
             physics: Rules::default(),
+            maps: Default::default(),
             auth: Default::default(),
             owners: vec![],
             fastdl: vec![],
@@ -180,6 +182,7 @@ impl ServerConfig {
             );
         }
         self.physics.resolve("test")?;
+        self.maps.validate()?;
         ensure!(
             self.owners.len() <= 256 && self.owners.iter().all(|i| *i > 0),
             "invalid owner accounts"
@@ -315,7 +318,7 @@ impl Rotation {
             Arena::load(&file.path, props.as_deref(), cache)?
         };
         let elapsed = start.elapsed();
-        let physics = c.physics.resolve(name)?;
+        let physics = c.maps.resolve(name, &c.physics)?;
         let setup = Setup {
             mode: c.physics.mode(name)?,
             features: self.features,
@@ -453,6 +456,38 @@ run_speed = 260.0
         }
         Ok(())
     }
+    #[test]
+    fn named_overrides_are_bounded_and_do_not_leak_on_rotation() -> Result<()> {
+        let mut c: ServerConfig = toml::from_str(
+            r#"
+            [physics]
+            equalize_weapon_speed = true
+            [maps."surf_fast"]
+            max_velocity = 10000
+            equalize_weapon_speed = false
+        "#,
+        )?;
+        c.validate()?;
+        let fast = c.maps.resolve("Surf_FAST", &c.physics)?;
+        assert_eq!(fast.max_velocity, 10000.);
+        assert!(!fast.equalize_weapon_speed);
+        let plain = c.maps.resolve("surf_other", &c.physics)?;
+        assert_eq!(plain.max_velocity, 3500.);
+        assert!(plain.equalize_weapon_speed);
+        assert_eq!(c.maps.resolve("bhop_x", &c.physics)?.max_velocity, 999999.);
+        assert_eq!(c.maps.resolve("surf_fast", &c.physics)?, fast);
+        for bad in [
+            "[maps.a]\nmax_velocity=inf",
+            "[maps.a]\nmax_velocity=0",
+            "[maps.a]\n[maps.A]",
+            "[maps.'../file']",
+        ] {
+            let mut cfg: ServerConfig = toml::from_str(bad)?;
+            assert!(cfg.validate().is_err(), "{bad}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn bad_settings_fail_before_opening_a_map() {
         for text in [

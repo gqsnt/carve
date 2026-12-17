@@ -183,6 +183,8 @@ pub struct ClientConfig {
     pub name: String,
     pub game: Option<PathBuf>,
     pub maps_dir: Option<PathBuf>,
+    #[serde(skip_serializing_if = "carve_server::MapRules::is_empty")]
+    pub maps: carve_server::MapRules,
     pub database: PathBuf,
     pub cache: PathBuf,
     pub cache_enabled: bool,
@@ -211,6 +213,7 @@ impl Default for ClientConfig {
             diagnostics: false,
             game: None,
             maps_dir: None,
+            maps: Default::default(),
             database: "carve.sqlite".into(),
             cache: "carve-cache".into(),
             cache_enabled: true,
@@ -247,6 +250,7 @@ impl ClientConfig {
     pub fn validate(&self) -> Result<()> {
         carve_net::chat::name_key(&self.name)?;
         self.chat.validate()?;
+        self.maps.validate()?;
         ensure!(
             [self.hud.surf.scale, self.hud.bhop.scale]
                 .into_iter()
@@ -557,6 +561,25 @@ mod tests {
         assert_eq!(toml::from_str::<ClientConfig>(&text)?, data);
         Ok(())
     }
+    #[test]
+    fn named_caps_round_trip_and_leave_default_maps_alone() -> Result<()> {
+        let prefs: ClientConfig = toml::from_str("[maps.surf_fast]\nmax_velocity=10000")?;
+        prefs.validate()?;
+        let raw = encode(&ClientConfig::default(), "", &prefs)?;
+        let reload = toml::from_str::<ClientConfig>(&raw)?;
+        assert_eq!(reload, prefs);
+        let defaults = carve_server::Rules::default();
+        assert_eq!(
+            reload.maps.resolve("surf_fast", &defaults)?.max_velocity,
+            10000.
+        );
+        assert_eq!(
+            reload.maps.resolve("surf_other", &defaults)?.max_velocity,
+            3500.
+        );
+        Ok(())
+    }
+
     #[test]
     fn independent_mode_defaults_and_file_round_trip() -> Result<()> {
         use carve_sim::Mode;

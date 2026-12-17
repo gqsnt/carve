@@ -12,6 +12,10 @@ auto_props = true
 steam_autodiscovery = true
 # auth_ticket = "client.ticket"
 
+# Optional individual map settings, after global defaults. Use a map stem.
+# [maps."surf_fast"]
+# max_velocity = 10000.0
+
 [fastdl]
 enabled = true
 allow_loopback = false

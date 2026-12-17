@@ -11,7 +11,7 @@ pub mod interest;
 mod local;
 mod menus;
 mod watch;
-pub use arena::{Arena, Rules, map_name};
+pub use arena::{Arena, MapRules, Rules, map_name};
 pub use catalog::{Catalog, MapFile, catalog};
 pub use dedicated::{Buffers, Dedicated, Traffic, hub};
 pub use local::{Local, LocalFrame};

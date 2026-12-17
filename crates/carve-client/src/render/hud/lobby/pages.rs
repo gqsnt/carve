@@ -368,8 +368,7 @@ impl Canvas<'_> {
                 .unwrap_or_else(|_| Mode::for_map(name));
             let rules = m
                 .options
-                .rules
-                .resolve(name)
+                .local_physics(name)
                 .unwrap_or_else(|_| mode.physics());
             let left = left + pad;
             let end = a.end() - pad;

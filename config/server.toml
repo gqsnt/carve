@@ -30,13 +30,18 @@ cache_enabled = true
 # air_accel = 150
 # stop_speed = 75
 # run_speed = 260
+# equalize_weapon_speed = false
 # jump_impulse = 301.99338
-# max_velocity = 10000
+# max_velocity = 3500
 # friction = 4
 # step_size = 18
 # noclip_speed = 10
 # noclip_accel = 5
 # bunnyhop_cap = 1.2  # Set 0 to disable the Surf takeoff cap.
+
+# Optional individual map settings, after global defaults. Use a map stem.
+# [maps."surf_fast"]
+# max_velocity = 3500.0
 
 [auth]
 allow_guest = true   # Guests are unranked.

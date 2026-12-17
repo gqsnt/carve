@@ -1,4 +1,4 @@
-//! CRV15 presentation slots. The two built-in displays are adapters. A
+//! CRV16 presentation slots. The two built-in displays are adapters. A
 //! third extension needs a definition and three values, not a wire change.
 use super::{ArrayString, ArrayVec, codec};
 use std::sync::Arc;

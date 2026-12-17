@@ -9,8 +9,8 @@ pub(super) const MAGIC: [u8; 4] = [b'C', b'R', b'V', VERSION];
 // A response to an unconnected endpoint never exceeds the request.
 const REQUEST: usize = 352 - 17;
 const HELLO: usize = 432;
-pub const VERSION: u8 = 15;
-pub const CAPS: u32 = 0xff; // CRV15 includes authenticated encryption, ordered events and page cursors
+pub const VERSION: u8 = 16;
+pub const CAPS: u32 = 0x1ff; // CRV16 adds simulation v2, equipment and jump telemetry.
 
 pub type Packet = ArrayVec<u8, MAX_PACKET>;
 pub(super) const PAYLOAD: usize = MAX_PACKET - 13 - auth::OVERHEAD;
@@ -143,7 +143,9 @@ impl<const N: usize> Buffer<N> {
         if full {
             physics(self, info.physics)
         } else {
-            self.u8(info.physics.rate as u8)
+            self.u8(info.physics.rate as u8)?;
+            self.u32(info.physics.max_velocity.to_bits())?;
+            self.u8(u8::from(info.physics.equalize_weapon_speed))
         }
     }
     pub fn line(&mut self, v: Line) -> Option<()> {
@@ -245,8 +247,13 @@ impl<'a> Reader<'a> {
             physics: if full {
                 read_physics(self)?
             } else {
+                let rate = *carve_sim::TickRate::ALL.get(self.u8()? as usize)?;
+                let max_velocity = f32::from_bits(self.u32()?);
+                (1.0..=1e7).contains(&max_velocity).then_some(())?;
                 Physics {
-                    rate: *carve_sim::TickRate::ALL.get(self.u8()? as usize)?,
+                    rate,
+                    max_velocity,
+                    equalize_weapon_speed: self.flag()?,
                     ..mode.physics()
                 }
             },
@@ -334,14 +341,15 @@ pub fn decode(bytes: &[u8]) -> Option<PacketRef<'_>> {
 }
 
 fn physics<const N: usize>(b: &mut Buffer<N>, p: Physics) -> Option<()> {
-    if p.arithmetic != carve_sim::Arithmetic::Portable {
+    if p.arithmetic != carve_sim::Arithmetic::Portable || p.revision != carve_sim::SimRevision::V2 {
         return None;
     }
     b.bytes(&p.bytes())
 }
 fn read_physics(r: &mut Reader<'_>) -> Option<Physics> {
     let p = Physics::from_bytes(r.take(Physics::WIDTH)?)?;
-    (p.arithmetic == carve_sim::Arithmetic::Portable).then_some(p)
+    (p.arithmetic == carve_sim::Arithmetic::Portable && p.revision == carve_sim::SimRevision::V2)
+        .then_some(p)
 }
 
 fn command(input: Input) -> [u32; 7] {
@@ -696,7 +704,7 @@ pub fn upgrade_reply(bytes: &[u8]) -> Option<Packet> {
         _ => return None,
     };
     (nonce != 0 && u32::from_le_bytes(*crc) == crc32fast::hash(data)).then_some(())?;
-    let mut reply = encode::reject(nonce, "Upgrade Carve • this Hub requires CRV15")?;
+    let mut reply = encode::reject(nonce, "Upgrade Carve • this Hub requires CRV16")?;
     reply[3] = bytes[3];
     let n = reply.len() - 4;
     let crc = crc32fast::hash(&reply[..n]);

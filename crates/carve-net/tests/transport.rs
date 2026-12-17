@@ -109,10 +109,14 @@ fn round_trip_control_inputs_and_peers() -> Result<()> {
                 physics: Physics {
                     rate,
                     jump_align: true,
+                    max_velocity: 10000.,
+                    equalize_weapon_speed: true,
                     ..Physics::SURF
                 },
             },
         };
+        assert_eq!(o.info.advertised().physics.max_velocity, 10000.);
+        assert!(o.info.advertised().physics.equalize_weapon_speed);
         let p = encode::offer(TOKEN, o).unwrap();
         assert_eq!(decode(&p).and_then(|v| v.offer()), Some(o));
         assert!(p.len() <= encode::hello(0, h).unwrap().len());
@@ -939,7 +943,7 @@ fn frozen_crv14_query_and_hello_both_get_readable_rejection() -> Result<()> {
         assert_eq!(&header[..5], b"CRV\x0e\x04");
         assert_eq!(&header[5..13], &987u64.to_le_bytes());
         assert_eq!(usize::from(header[13]), header.len() - 14);
-        assert!(std::str::from_utf8(&header[14..])?.contains("requires CRV15"));
+        assert!(std::str::from_utf8(&header[14..])?.contains("requires CRV16"));
         raw[11] ^= 1;
         assert!(upgrade_reply(&raw).is_none());
     }
@@ -956,7 +960,7 @@ fn frozen_crv14_query_and_hello_both_get_readable_rejection() -> Result<()> {
         .unwrap(),
     ] {
         assert_eq!(&raw[..4], b"CRV\0");
-        raw[13..15].copy_from_slice(&[16, 17]);
+        raw[13..15].copy_from_slice(&[VERSION + 1, VERSION + 2]);
         let len = raw.len() - 4;
         let sum = crc32fast::hash(&raw[..len]);
         raw[len..].copy_from_slice(&sum.to_le_bytes());
@@ -978,6 +982,8 @@ fn frozen_crv14_query_and_hello_both_get_readable_rejection() -> Result<()> {
 fn spaced_samples_survive_shedding_loss_and_wrap() {
     for rate in TickRate::ALL {
         let physics = Physics {
+            // This wire fixture moves 9100 units per second between samples.
+            max_velocity: 10000.,
             rate,
             ..Physics::SURF
         };

@@ -227,6 +227,9 @@ fn detect_install() -> Option<PathBuf> {
 }
 
 impl Options {
+    pub fn local_physics(&self, name: &str) -> Result<carve_sim::Physics> {
+        self.profile.data.maps.resolve(name, &self.rules)
+    }
     pub fn from_env() -> Result<Option<Self>> {
         Self::parse(std::env::args_os().skip(1).collect())
     }

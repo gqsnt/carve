@@ -102,12 +102,14 @@ pub fn valid_stem(s: &str) -> bool {
         && !s.chars().any(char::is_control)
 }
 impl ServerInfo {
-    /// Unconnected browser replies only carry mode and tick interval.
-    /// Full custom physics are negotiated as part of the bound offer.
+    /// Stateless browser replies carry the mode, tick interval, axis cap
+    /// and equipment policy. The bound offer carries all movement rules.
     pub fn advertised(self) -> Self {
         Self {
             physics: Physics {
                 rate: self.physics.rate,
+                max_velocity: self.physics.max_velocity,
+                equalize_weapon_speed: self.physics.equalize_weapon_speed,
                 ..self.mode.physics()
             },
             ..self

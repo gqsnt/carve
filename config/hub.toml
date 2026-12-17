@@ -27,6 +27,6 @@ afk_seconds = 300
 min_tier = 1
 max_tier = 8
 allow_unrated = true
-min_version = 15
+min_version = 16
 bytes_per_second = 65536
 # public_addr = "127.0.0.1:27025"
