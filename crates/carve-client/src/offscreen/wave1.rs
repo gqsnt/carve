@@ -124,7 +124,7 @@ fn travel(play: &mut Play, yaw: f32, tick: u32, forward: f32) -> Result<()> {
     }
     play.game.last_step = result;
     if result.teleported || result.died || result.block_reset || result.reset_view {
-        play.game.motion.cut(&view);
+        play.game.motion.cut(&view, &play.game.physics);
     } else {
         play.game
             .motion

@@ -169,7 +169,7 @@ pub(super) fn frame(p: &mut Play, tag: &str) -> Result<()> {
         },
     );
     v.player.ground = None;
-    g.motion.cut(v);
+    g.motion.cut(v, &g.physics);
     g.motion.tick(
         v,
         &Step::default(),

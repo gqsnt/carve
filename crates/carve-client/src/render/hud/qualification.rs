@@ -22,7 +22,7 @@ impl Hud {
         let mut plates = 0;
         for q in &self.data {
             let [x, y, a, b] = q.rect;
-            if q.style[0] >= 0. && a > 8. && b > 8. {
+            if q.style[0] == -4. || (q.style[0] >= 0. && a > 8. && b > 8.) {
                 plates += 1;
             }
             if x + 0.5 * a > 0.35 * w

@@ -99,7 +99,7 @@ impl Game {
             physics,
             controls: Controls::new(binds, view.player.pitch, view.player.yaw),
             view,
-            motion: crate::interface::telemetry::Motion::new(&view),
+            motion: crate::interface::telemetry::Motion::new(&view, &physics),
             #[cfg(feature = "audio")]
             sound: None,
             last_input: view.player.look(),
@@ -541,7 +541,7 @@ impl Game {
     }
 
     fn cut(&mut self, aim: bool) {
-        self.motion.cut(&self.view);
+        self.motion.cut(&self.view, &self.physics);
         let player = self.view.player;
         self.from_eye = player.eye();
         self.correction = Vec3::ZERO;

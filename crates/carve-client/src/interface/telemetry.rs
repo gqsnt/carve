@@ -94,21 +94,22 @@ pub(crate) struct Motion {
     ground: u64,
 }
 impl Motion {
-    pub fn new(v: &View) -> Self {
+    pub fn new(v: &View, cfg: &Physics) -> Self {
         let mut motion = Self {
             accel: crate::config::HudOptions::default().accel,
             ..Default::default()
         };
-        motion.cut(v);
+        motion.cut(v, cfg);
         motion
     }
-    pub fn cut(&mut self, v: &View) {
+    pub fn cut(&mut self, v: &View, cfg: &Physics) {
         *self = Self {
             serial: self.serial.wrapping_add(1),
             accel: self.accel,
             ..Default::default()
         };
         self.snap(v);
+        self.capped = v.player.velocity.z.abs() >= cfg.max_velocity * 0.95;
         self.show_vz =
             !v.player.grounded() && v.hud.watching.is_none() && v.player.velocity.z.abs() >= 120.;
         self.acceleration.append(
@@ -323,7 +324,7 @@ mod tests {
             let mut v = View::default();
             v.player.velocity.x = 1599.6;
             v.player.velocity.z = -420.;
-            let mut m = Motion::new(&v);
+            let mut m = Motion::new(&v, &cfg);
             let mut step = Step::default();
             for i in 0..(60 * k) {
                 v.player.velocity.x = if i % 2 == 0 { 1600.4 } else { 1599.6 };
@@ -349,7 +350,7 @@ mod tests {
             m.tick(&v, &step, &cfg, None);
             assert_eq!(m.vh, 1316);
             v.player.velocity.x = 30.;
-            m.cut(&v);
+            m.cut(&v, &cfg);
             assert_eq!((m.vh, m.acceleration.target), (30, 0.));
         }
     }
@@ -362,7 +363,7 @@ mod tests {
                 ..Physics::SURF
             };
             let mut v = View::default();
-            let mut m = Motion::new(&v);
+            let mut m = Motion::new(&v, &cfg);
             for i in 1..=200 {
                 v.player.velocity.x = i as f32 * cfg.rate.dt() * 380.;
                 m.tick(&v, &Step::default(), &cfg, None);
@@ -393,7 +394,7 @@ mod tests {
         for hz in [60., 144., 360., 540.] {
             let mut ui = Interface::default();
             let v = View::default();
-            let mut m = Motion::new(&v);
+            let mut m = Motion::new(&v, &Physics::SURF);
             let dt = Duration::from_secs_f32(1. / hz);
             let frame =
                 |ui: &mut Interface, m: &Motion| ui.flow.update(m, &v, false, Cadence::Every, dt);
@@ -418,7 +419,7 @@ mod tests {
             ui.mode_hud.speed_delta_color = false;
             assert_eq!(ui.speed_tint(), 0.);
             ui.mode_hud.speed_delta_color = true;
-            m.cut(&v);
+            m.cut(&v, &Physics::SURF);
             frame(&mut ui, &m);
             assert_eq!(ui.speed_tint(), 0.);
         }
@@ -433,7 +434,7 @@ mod tests {
         };
         let mut v = View::default();
         v.player.ground = Some(0);
-        let mut m = Motion::new(&v);
+        let mut m = Motion::new(&v, &cfg);
         let mut run = |m: &mut Motion, n, z, ramp| {
             v.player.velocity.z = z;
             let mut step = Step::default();
@@ -465,6 +466,14 @@ mod tests {
         assert!(m.show_vz);
         run(&mut m, 1, 0., false);
         assert!(!m.show_vz);
+        // A cut starts a new hysteresis interval at the map's own cap.
+        v.player.ground = None;
+        v.player.velocity.z = -950.;
+        m.cut(&v, &cfg);
+        assert!(m.capped && m.show_vz && m.vz == -950);
+        v.player.velocity.z = 949.;
+        m.cut(&v, &cfg);
+        assert!(!m.capped && m.show_vz);
         let mut p = Prespeed::Normal;
         use Prespeed::*;
         for (speed, expected) in [
@@ -485,7 +494,7 @@ mod tests {
     #[test]
     fn context_peek_weapon_and_history_are_frame_timed() {
         let mut v = View::default();
-        let m = Motion::new(&v);
+        let m = Motion::new(&v, &Physics::SURF);
         let mut f = Flow::default();
         let tick = |f: &mut Flow, v: &View, peek, ms| {
             f.update(&m, v, peek, Cadence::Sixth, Duration::from_millis(ms))
