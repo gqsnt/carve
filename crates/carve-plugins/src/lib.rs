@@ -319,6 +319,7 @@ pub struct Runner {
     pub id: PlayerId,
     pub name: String,
     pub player: Player,
+    selection: Option<carve_sim::Equip>,
     pub io: MapState,
     pub notice: Notice,
     previous_notices: VecDeque<Notice>,
@@ -561,6 +562,7 @@ impl Runner {
         self.pending_replay = None;
         self.timer
             .reset(course, services.physics(), &player, stage)?;
+        self.selection = None;
         self.inputs.select(&course.rules);
         self.inputs.restart();
         self.event_unranked = false;
@@ -805,6 +807,7 @@ impl Host {
             ext: Default::default(),
             lines: Default::default(),
             player: Player::default(),
+            selection: None,
             io: MapState::default(),
             notice: Notice::default(),
             previous_notices: VecDeque::with_capacity(NOTICE_HISTORY - 1),
@@ -1083,7 +1086,14 @@ impl Host {
         runner.clock = runner.clock.wrapping_add(1);
         self.events.clock = runner.clock;
         let before = runner.player;
-        let input = if input.valid() { input } else { before.look() };
+        let mut input = if input.valid() { input } else { before.look() };
+        // Apply chat/console changes at the same boundary as slot keys,
+        // before capture. An explicit key in this command takes precedence.
+        if let Some(tool) = runner.selection.take()
+            && input.buttons & carve_sim::buttons::EQUIP == 0
+        {
+            input.buttons |= tool.bits();
+        }
         let result = if runner.watching() {
             Step::default()
         } else {

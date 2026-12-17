@@ -21,6 +21,7 @@ impl Plugin for Navigation {
     fn commands(&self) -> &'static [&'static str] {
         &[
             "r", "restart", "m", "main", "b", "bonus", "bonuses", "style", "styles", "s", "stage",
+            "knife", "glock", "usp", "scout", "drop", "slot1", "slot2", "slot3", "lastinv",
         ]
     }
     fn on_move(
@@ -36,6 +37,12 @@ impl Plugin for Navigation {
         Ok(())
     }
     fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
+        if let Some(tool) = carve_sim::Equip::parse(cmd.name) {
+            ensure!(cmd.args.is_empty(), "Unexpected weapon arguments");
+            ensure!(!r.watching(), "Leave spectate to equip a weapon");
+            r.selection = Some(tool);
+            return Ok(());
+        }
         match cmd.name {
             "bonuses" => {
                 let courses = &s.courses().tracks;

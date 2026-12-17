@@ -29,7 +29,11 @@ fn action(value: &str) -> Option<Action> {
         return None;
     }
     let s = value.trim().to_ascii_lowercase();
+    if let Some(tool) = carve_sim::Equip::parse(&s) {
+        return Some(Action::Select(tool));
+    }
     let flag = match s.as_str() {
+        "+attack" => ATTACK,
         "+left" => TURN_LEFT,
         "+right" => TURN_RIGHT,
         "+forward" => FORWARD,
@@ -71,6 +75,8 @@ impl Action {
             Self::Hold(RIGHT) => "+moveright",
             Self::Hold(JUMP) => "+jump",
             Self::Hold(DUCK) => "+duck",
+            Self::Select(tool) => tool.bind(),
+            Self::Hold(ATTACK) => "+attack",
             Self::Hold(USE) => "+use",
             Self::Hold(SPEED) => "+speed",
             Self::Hold(_) => "",

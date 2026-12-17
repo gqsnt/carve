@@ -1801,3 +1801,108 @@ fn long_start_wait_keeps_a_verifiable_takeoff() -> Result<()> {
     std::fs::remove_dir_all(&path)?;
     Ok(())
 }
+
+#[test]
+fn command_equipped_shot_breaks_glass_and_replays_the_applied_run() -> Result<()> {
+    use carve_sim::{Equip, Weapon};
+    let mut b = CollisionBuilder::default();
+    b.cuboid(
+        Bounds::new(Vec3::splat(-2000.), Vec3::new(2000., 2000., 0.)),
+        SOLID,
+        0,
+    )?;
+    b.cuboid(
+        Bounds::new(Vec3::new(500., -72., 0.), Vec3::new(504., 72., 128.)),
+        SOLID,
+        1,
+    )?;
+    let map = Map::compile(Level {
+        collision: b.finish(),
+        models: vec![],
+        entities: Entities::parse(
+            br#"
+        {"classname" "worldspawn"}
+        {"classname" "func_breakable" "material" "0" "health" "1"}
+        {"classname" "info_player_terrorist" "origin" "0 0 1"}
+    "#
+            .to_vec(),
+        )?,
+    })?;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-data");
+    std::fs::create_dir_all(&root)?;
+    let dir = (0..100)
+        .map(|i| root.join(format!("equipment-{}-{i}", std::process::id())))
+        .find(|p| std::fs::create_dir(p).is_ok())
+        .context("cannot reserve test directory")?;
+    let file = dir.join("trial.db");
+    let (id, ns) = {
+        let mut db = Sqlite::open(&file)?;
+        init(&mut db)?;
+        let mut host = Host::new(&map, Physics::BHOP, Box::new(db), "test", 42, 0)?;
+        let mut r = host.join(&map, "runner", false)?;
+        assert_eq!(r.player.equipment.active, Weapon::Empty);
+        step(&mut host, &map, &mut r, 45)?;
+        assert_eq!(r.readout().phase, Phase::Running);
+        host.command(&map, &mut r, "!glock")?;
+        let fire = UserCmd {
+            forward: 400.,
+            buttons: buttons::FORWARD | buttons::ATTACK,
+            ..r.player.look()
+        };
+        let result = host.step(&map, &mut r, fire)?;
+        assert_eq!(result.movement.attack, Weapon::Glock);
+        assert!(result.glass_broken);
+        for (command, expected) in [
+            ("!drop", Weapon::Empty),
+            ("!scout", Weapon::Scout),
+            ("!knife", Weapon::Knife),
+            ("sm_usp", Weapon::Usp),
+            ("lastinv", Weapon::Knife),
+            ("slot2", Weapon::Usp),
+            ("slot1", Weapon::Scout),
+        ] {
+            host.command(&map, &mut r, command)?;
+            step(&mut host, &map, &mut r, 5)?;
+            assert_eq!(r.player.equipment.active, expected);
+        }
+        step(&mut host, &map, &mut r, 220)?;
+        assert_eq!(r.readout().phase, Phase::Finished);
+        let rec = host
+            .storage()
+            .best(r.board(), None)?
+            .context("missing record")?;
+        let ns = r.readout().elapsed_ns;
+        host.command(&map, &mut r, "!r")?;
+        assert_eq!(r.player.equipment.active, Weapon::Empty);
+        (rec.id, ns)
+    };
+    let (run, splits, data) = Sqlite::open(&file)?.stored_inputs(id)?;
+    let (proof, inputs) = carve_plugins::cin::applied_commands(&map, &data)?;
+    assert_eq!((proof.run, proof.splits), (run, splits));
+    assert_eq!(run.elapsed_ns, ns);
+    let impulses: Vec<_> = inputs
+        .iter()
+        .map(|c| c.buttons & (buttons::ATTACK | buttons::EQUIP))
+        .filter(|&v| v != 0)
+        .collect();
+    assert_eq!(
+        impulses,
+        [
+            Equip::Glock.bits() | buttons::ATTACK,
+            Equip::Drop.bits(),
+            Equip::Scout.bits(),
+            Equip::Knife.bits(),
+            Equip::Usp.bits(),
+            Equip::Last.bits(),
+            Equip::Secondary.bits(),
+            Equip::Scout.bits()
+        ]
+    );
+    println!(
+        "weapon proof commands={} ns={ns} impulses={}",
+        proof.applied,
+        impulses.len()
+    );
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}

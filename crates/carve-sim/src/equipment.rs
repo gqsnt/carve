@@ -75,6 +75,18 @@ impl Equip {
         })
     }
 
+    pub const fn bind(self) -> &'static str {
+        match self {
+            Self::Drop => "drop",
+            Self::Knife => "slot3",
+            Self::Glock => "glock",
+            Self::Usp => "usp",
+            Self::Scout => "slot1",
+            Self::Secondary => "slot2",
+            Self::Last => "lastinv",
+        }
+    }
+
     pub const fn bits(self) -> u32 {
         (self as u32) << buttons::EQUIP_SHIFT
     }

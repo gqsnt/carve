@@ -3,7 +3,7 @@
 mod config;
 mod keys;
 use carve_net::Text;
-use carve_sim::{UserCmd, buttons::*};
+use carve_sim::{Equip, UserCmd, buttons::*};
 pub use config::Imported;
 pub use keys::Key;
 use winit::{event::MouseButton, keyboard::KeyCode};
@@ -11,6 +11,7 @@ use winit::{event::MouseButton, keyboard::KeyCode};
 #[derive(Debug, Clone)]
 enum Action {
     Hold(u32),
+    Select(Equip),
     Scores,
     Console,
     Chat,
@@ -83,10 +84,16 @@ impl Default for Bindings {
         ] {
             b.set(Key::Code(key), Action::Command(cmd.into()));
         }
-        b.set(
-            Key::Mouse(MouseButton::Left),
-            Action::Command("!saveloc".into()),
-        );
+        b.set(Key::Mouse(MouseButton::Left), Action::Hold(ATTACK));
+        for (code, selection) in [
+            (Digit1, Equip::Scout),
+            (Digit2, Equip::Secondary),
+            (Digit3, Equip::Knife),
+            (KeyG, Equip::Drop),
+            (KeyQ, Equip::Last),
+        ] {
+            b.set(Key::Code(code), Action::Select(selection));
+        }
         b.set(
             Key::Mouse(MouseButton::Right),
             Action::Command("!tele".into()),
@@ -177,6 +184,7 @@ impl Controls {
                     .any(|e| e.down && matches!(e.action, Action::Scores))
             }
             _ if !down => return None,
+            Action::Select(tool) => self.pressed = (self.pressed & !EQUIP) | tool.bits(),
             Action::Command(cmd) => return Text::from(cmd).ok().map(Event::Command),
             Action::Console => return Some(Event::Console),
             Action::Chat => return Some(Event::Chat),
@@ -303,6 +311,46 @@ exec config
             assert_eq!(c.key(key, true), None);
             c.key(key, false);
         }
+        Ok(())
+    }
+    #[test]
+    fn tools_are_one_shot_attack_is_held_and_custom_import_wins() -> Result<()> {
+        use carve_sim::TickRate::Hundred;
+        let mut c = Controls::default();
+        let trigger = Key::Mouse(MouseButton::Left);
+        c.key(trigger, true);
+        for (key, selection) in [
+            (Digit1, Equip::Scout),
+            (Digit2, Equip::Secondary),
+            (Digit3, Equip::Knife),
+            (KeyG, Equip::Drop),
+            (KeyQ, Equip::Last),
+        ] {
+            c.key(Key::Code(key), true);
+            assert_eq!(c.sample(false, Hundred).buttons, ATTACK | selection.bits());
+            assert_eq!(c.sample(false, Hundred).buttons, ATTACK);
+            c.key(Key::Code(key), false);
+        }
+        c.key(trigger, false);
+        c.key(Key::Code(Digit1), true);
+        c.key(Key::Code(Digit2), true);
+        assert_eq!(c.sample(false, Hundred).buttons, Equip::Secondary.bits());
+        c.clear();
+        let n = c
+            .bindings
+            .import("bind mouse1 sm_saveloc\nbind mouse4 +attack\nbind 4 lastinv\nbind g +use")?;
+        assert_eq!(n.binds, 4);
+        assert!(matches!(c.key(trigger,true),Some(Event::Command(s)) if s.as_str()=="!saveloc"));
+        c.key(Key::Mouse(MouseButton::Back), true);
+        c.key(Key::Mouse(MouseButton::Back), false);
+        c.key(Key::Code(Digit4), true);
+        c.key(Key::Code(KeyG), true);
+        assert_eq!(
+            c.sample(false, Hundred).buttons,
+            ATTACK | USE | Equip::Last.bits()
+        );
+        c.clear();
+        assert_eq!(c.sample(false, Hundred).buttons, 0);
         Ok(())
     }
     #[test]
