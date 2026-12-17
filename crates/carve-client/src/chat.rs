@@ -273,8 +273,7 @@ mod tests {
             c.active().mask(&map),
             1 | bit(1) | bit(3) | bit(7) | bit(16)
         );
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("../../scratch/chat-{}.toml", std::process::id()));
+        let path = std::env::temp_dir().join(format!("carve-chat-{}.toml", std::process::id()));
         std::fs::write(&path, "# preferences\nname='Ben'\n")?;
         let mut profile = Profile::load(Some(path.clone()), true)?;
         profile.update(|cfg| {

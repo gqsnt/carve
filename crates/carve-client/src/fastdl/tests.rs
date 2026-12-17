@@ -148,6 +148,7 @@ quota_mib=1
             while !done.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(12) {
                 d.poll()?;
                 if let Ok((mut stream, _)) = web.accept() {
+                    stream.set_nonblocking(false)?;
                     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
                     let mut buf = [0; 2048];
                     let n = stream.read(&mut buf)?;
