@@ -817,6 +817,7 @@ impl Timer {
                     && t.player.speed() > z.speed_limit
                     && matches!(self.main.phase, Phase::Running | Phase::Ready)
                 {
+                    self.main.invalid_prespeed = true;
                     self.set(Phase::Invalid);
                 }
                 continue;

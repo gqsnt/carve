@@ -215,6 +215,12 @@ fn tlv_skip_column_fallback_and_notice_bytes() -> Result<()> {
     let msg = invalid.encode().context("invalid")?;
     assert_eq!(&msg[msg.len() - 3..], &[18, 0, 0]);
     assert_eq!(CourseContext::decode(&msg), Some(invalid));
+    // Omitting board identity must not fabricate a default track/style.
+    for range in [0..9, 13..18, 18..22, 22..29, 29..36] {
+        let mut missing = raw.to_vec();
+        missing.drain(range);
+        assert!(CourseContext::decode(&missing).is_none());
+    }
     let mut newer = raw.to_vec();
     newer.splice(9..9, [252, 4, 0, 1, 2, 3, 4]);
     assert_eq!(CourseContext::decode(&newer), Some(c));

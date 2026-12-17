@@ -155,6 +155,9 @@ impl CourseContext {
             }
             field.0.is_empty().then_some(())?;
         }
-        x.valid().then_some(x)
+        // The sender always supplies the board identity and rules. Reject
+        // a truncated lane rather than silently inventing Main or Normal.
+        const REQUIRED: u32 = (1 << 1) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6);
+        (seen & REQUIRED == REQUIRED && x.valid()).then_some(x)
     }
 }

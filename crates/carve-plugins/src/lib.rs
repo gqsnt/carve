@@ -106,6 +106,27 @@ impl AudioCue {
         })
     }
 }
+#[test]
+fn single_timer_celebration_is_independent_of_event_order() {
+    use AudioCue::*;
+    let cues = [
+        Start,
+        SplitFaster,
+        Finish,
+        PersonalBest,
+        GroupUp,
+        WorldRecord,
+    ];
+    for (i, &a) in cues.iter().enumerate() {
+        for (j, &b) in cues.iter().enumerate() {
+            let mut selected = None;
+            a.prefer(&mut selected);
+            b.prefer(&mut selected);
+            assert_eq!(selected, Some(cues[i.max(j)]));
+        }
+    }
+}
+
 impl Event {
     fn cue(self, runner: &Runner) -> Option<AudioCue> {
         Some(match self {

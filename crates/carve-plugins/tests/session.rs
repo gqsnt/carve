@@ -1509,6 +1509,7 @@ fn movement_timer_exit_is_distinct_from_speed_clamp_and_emits_hooks() -> Result<
     step(&mut h, &map, &mut r, 95)?;
     assert_eq!(r.phase(), Phase::Invalid);
     assert!(r.player.speed() > 100.);
+    assert!(r.context().invalid_prespeed);
     assert_eq!(observed.load(Ordering::Relaxed), 15);
     Ok(())
 }
@@ -2004,5 +2005,60 @@ fn authoritative_stage_splits_ranked_and_guest_finishes() -> Result<()> {
     assert_eq!(guest.context().finish, Some(Finish));
     assert!(guest.pr_ns.is_none());
     assert_eq!(guest.notice.tone, carve_net::NoticeTone::Finish);
+    Ok(())
+}
+
+#[test]
+fn late_section_receipts_cannot_overwrite_the_split_or_the_finish() -> Result<()> {
+    use carve_sim::game::{Gate, TimerTone};
+    let world = map()?;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/test-data")
+        .join(format!(
+            "stage-receipt-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+    std::fs::create_dir_all(&path)?;
+    {
+        let mut db = Sqlite::open(path.join("trial.db"))?;
+        init(&mut db)?;
+        let projection = carve_db::serve(Box::new(db), "test", 42)?;
+        let mut host = Host::new(&world, Physics::BHOP, projection, "test", 42, 0)?;
+        host.start_writer()?;
+        let mut runner = host.join(&world, "Lake", false)?;
+        step(&mut host, &world, &mut runner, 155)?;
+        let split = runner.timer_tone.context("stage split")?;
+        assert_eq!(split.1, TimerTone::Split);
+        assert_eq!(
+            runner.readout().comparison.context("stage")?.gate,
+            Gate::Stage(2)
+        );
+        // Deliver all three durable receipts after the full finish. Neither
+        // section may reach the timer lane, even when it earned a WR.
+        step(&mut host, &world, &mut runner, 120)?;
+        assert_eq!(runner.phase(), Phase::Finished);
+        host.dispatch_records()?;
+        for stage in [1, 2, 0] {
+            let item = host.next_receipt(true).context("missing receipt")?;
+            let (_, run) = item.durable_wr().context("durable WR")?;
+            assert_eq!(run.board.stage, stage);
+            host.confirm(&world, &mut runner, &item)?;
+            item.publish(&mut runner);
+            if stage != 0 {
+                assert_eq!(runner.timer_tone, Some(split));
+                assert_eq!(runner.context().finish, None);
+            } else {
+                assert_eq!(runner.timer_tone.map(|v| v.1), Some(TimerTone::WorldRecord));
+                assert_eq!(runner.context().finish, Some(TimerTone::WorldRecord));
+                assert_eq!(
+                    runner.readout().comparison.context("finish")?.gate,
+                    Gate::Finish
+                );
+            }
+        }
+        assert!(host.next_receipt(false).is_none());
+    }
+    std::fs::remove_dir_all(path)?;
     Ok(())
 }
