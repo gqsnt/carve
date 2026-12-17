@@ -735,19 +735,44 @@ fn golden_cin_wr_regression() -> Result<()> {
     let arena = common::arena()?;
     for (cfg, expected_ns, fixture) in [
         (
-            Physics::BHOP,
+            Physics {
+                revision: carve_sim::SimRevision::V1,
+                ..Physics::BHOP
+            },
             1_731_471_996,
             include_str!("golden/css_bhop_v1.cin.hex"),
         ),
         (
-            Physics::SURF,
+            Physics {
+                revision: carve_sim::SimRevision::V1,
+                max_velocity: 10000.,
+                ..Physics::SURF
+            },
             1_602_785_997,
             include_str!("golden/css_surf_v1.cin.hex"),
         ),
         (
-            Physics::SDK,
+            Physics {
+                revision: carve_sim::SimRevision::V1,
+                ..Physics::SDK
+            },
             1_578_313_560,
             include_str!("golden/sdk_v1.cin.hex"),
+        ),
+        (
+            Physics::BHOP,
+            1_731_471_996,
+            include_str!("golden/css_bhop_v2.cin.hex"),
+        ),
+        (
+            Physics::SURF,
+            1_602_785_997,
+            include_str!("golden/css_surf_v2.cin.hex"),
+        ),
+        (
+            Physics::SDK,
+            1_578_313_560,
+            include_str!("golden/sdk_v2.cin.hex"),
         ),
     ] {
         let hex = fixture.trim();
@@ -817,8 +842,18 @@ fn golden_cin_wr_regression() -> Result<()> {
         // Every lossless byte is frozen. Only the mandatory magic change
         // distinguishes new database-local captures from archival VFY2.
         let mut expected = carve_db::blob::unpack_inputs(&frozen)?;
-        assert_eq!(&expected[..4], b"VFY2");
-        expected[..4].copy_from_slice(b"LCL1");
+        assert_eq!(verified.manifest.sim_version, version);
+        if cfg.revision == carve_sim::SimRevision::V1 {
+            assert_eq!(&expected[..4], b"VFY2");
+            expected[..4].copy_from_slice(b"LCL1");
+        } else {
+            assert_eq!(&expected[..4], b"LCL1");
+        }
+        let mut wrong = expected.clone();
+        wrong[4] = 3 - wrong[4];
+        assert!(
+            carve_plugins::cin::verify(&arena.map, &carve_db::blob::pack_inputs(&wrong)?).is_err()
+        );
         assert_eq!(carve_db::blob::unpack_inputs(&data)?, expected);
         db.invalidate(best.id, run.player, "golden retention test")?;
         assert_eq!(db.gc(true)?, (0, 0));

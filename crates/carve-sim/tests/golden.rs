@@ -7,6 +7,34 @@ use sha2::{Digest, Sha256};
 
 #[test]
 fn version_one_traces() -> Result<()> {
+    let hashes = traces(carve_sim::SimRevision::V1)?;
+    assert_eq!(
+        hashes,
+        [
+            "css_surf_v1 0d1c67ce88936b7c243bba5ae13506c5cde2987b68c184b83a8f0ec8af9e4ea0",
+            "css_bhop_v1 17c0df3a62e65a3a1ec50c722775b57be8b80ac865419e9c09c8b49381a85860",
+            "sdk_v1 47bf491dd9b8b69a8d9aa3e9ce06ff553de6a4b85f96daa80ee684732462c43a"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn version_two_traces() -> Result<()> {
+    let hashes = traces(carve_sim::SimRevision::V2)?;
+    println!("{hashes:?}");
+    assert_eq!(
+        hashes,
+        [
+            "css_surf_v2 82ceac3c4f3ccff59f93081aacba4ae875bc83fccff388813bca75dbfc4e08e2",
+            "css_bhop_v2 43ebab7044ed637f605eeae5fb8d8955af00a42d3459a6666e6c79ea9fd5d0b3",
+            "sdk_v2 95160506adb79fb0f16a8bcb2c5a0ec95d1cb0174a1fb9d34c611d14ad6c4349"
+        ]
+    );
+    Ok(())
+}
+
+fn traces(revision: carve_sim::SimRevision) -> Result<Vec<String>> {
     let mut builder = CollisionBuilder::default();
     builder.cuboid(
         Bounds::new(Vec3::splat(-32000.), Vec3::new(32000., 32000., 0.)),
@@ -15,7 +43,13 @@ fn version_one_traces() -> Result<()> {
     )?;
     let world = builder.finish();
     let mut hashes = Vec::new();
-    for cfg in [Physics::SURF, Physics::BHOP, Physics::SDK] {
+    for mut cfg in [Physics::SURF, Physics::BHOP, Physics::SDK] {
+        if revision == carve_sim::SimRevision::V1 {
+            if cfg == Physics::SURF {
+                cfg.max_velocity = 10000.;
+            }
+            cfg.revision = revision;
+        }
         assert_eq!(Physics::from_bytes(&cfg.bytes()), Some(cfg));
         let manifest = RulesManifest {
             physics: cfg,
@@ -52,15 +86,7 @@ fn version_one_traces() -> Result<()> {
         }
         hashes.push(format!("{} {:x}", manifest.profile(), h.finalize()));
     }
-    assert_eq!(
-        hashes,
-        [
-            "css_surf_v1 0d1c67ce88936b7c243bba5ae13506c5cde2987b68c184b83a8f0ec8af9e4ea0",
-            "css_bhop_v1 17c0df3a62e65a3a1ec50c722775b57be8b80ac865419e9c09c8b49381a85860",
-            "sdk_v1 47bf491dd9b8b69a8d9aa3e9ce06ff553de6a4b85f96daa80ee684732462c43a"
-        ]
-    );
-    Ok(())
+    Ok(hashes)
 }
 
 #[test]
@@ -71,6 +97,13 @@ fn rules_identity_covers_course_style_and_takeoff_cap() {
         course: [0; 32],
     };
     let mut other = m;
+    other.physics.equalize_weapon_speed = true;
+    assert_ne!(other.digest(), m.digest());
+    assert_eq!(
+        Physics::from_bytes(&other.physics.bytes()),
+        Some(other.physics)
+    );
+    other = m;
     other.physics.bunnyhop_cap = None;
     assert_ne!(other.digest(), m.digest());
     assert_ne!(

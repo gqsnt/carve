@@ -15,6 +15,7 @@ impl Table {
     pub fn build(map: &Map, raw: &[u8], expected: Run) -> Result<Arc<Self>> {
         let mut r = Reader(raw);
         let Header {
+            program,
             manifest,
             course,
             run,
@@ -22,6 +23,7 @@ impl Table {
             ..
         } = header(map, &mut r)?;
         ensure!(run == expected, "input stream belongs to a different run");
+        let map = program.as_ref().unwrap_or(map);
         let skip = applied - run.ticks;
         let mut last = [0; 6];
         let (mut player, mut io) = r.anchor(map, true)?;

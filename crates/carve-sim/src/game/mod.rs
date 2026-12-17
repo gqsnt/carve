@@ -350,6 +350,7 @@ impl Map {
     }
 }
 pub struct Map {
+    revision: crate::SimRevision,
     level: Arc<Level>,
     gameplay: u32,
     pub spawns: Vec<Pose>,
@@ -504,7 +505,19 @@ pub struct Step {
 
 impl Map {
     pub fn compile(level: Level) -> Result<Self> {
-        compile::compile(level)
+        compile::compile(Arc::new(level), crate::SimRevision::V2)
+    }
+
+    /// Checkpoint indices are scoped to a compiled entity program. When
+    /// replaying an older revision rebuild only those tables, sharing the
+    /// original immutable collision, entity text and model bounds.
+    pub fn replay_program(&self, revision: crate::SimRevision) -> Result<Option<Self>> {
+        if self.revision == revision {
+            return Ok(None);
+        }
+        Ok(Some(
+            compile::compile(self.level.clone(), revision)?.with_gameplay_crc(self.gameplay),
+        ))
     }
     pub fn world<'a>(&'a self, state: &'a MapState) -> impl TraceWorld + 'a {
         View {

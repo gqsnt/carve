@@ -48,6 +48,8 @@ pub(crate) fn replay_incident(
         version == physics.sim_version() && expected.version == version,
         "incident profile mismatch"
     );
+    let program = map.replay_program(physics.revision)?;
+    let map = program.as_ref().unwrap_or(map);
     let window = (30_000_000_000 / physics.rate.interval().as_nanos()) as u32;
     ensure!(
         prefix < INTERVAL && (1..=window).contains(&visible),

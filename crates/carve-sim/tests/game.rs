@@ -80,6 +80,11 @@ fn filter_window_only_resets_a_lingering_runner_and_allocates_nothing() -> Resul
 
 #[test]
 fn boost_gravity_transient_crossing_and_activator_switches() -> Result<()> {
+    // The thin trigger must be completely traversed in one command at 4000 u/s.
+    let fast = Physics {
+        max_velocity: 10000.,
+        ..Physics::SURF
+    };
     let map = test_map(
         r#"
         { "classname" "worldspawn" }
@@ -109,7 +114,7 @@ fn boost_gravity_transient_crossing_and_activator_switches() -> Result<()> {
     };
     let mut a = MapState::default();
     let b = MapState::default();
-    map.step(&Physics::SURF, &mut p, &mut a, UserCmd::default());
+    map.step(&fast, &mut p, &mut a, UserCmd::default());
     assert_eq!(p.gravity, 0.25);
     assert_eq!(p.velocity.x, 4000.);
     let wall = |s: &MapState| {
@@ -123,7 +128,7 @@ fn boost_gravity_transient_crossing_and_activator_switches() -> Result<()> {
             .hit()
     };
     assert!(wall(&a) && !wall(&b));
-    map.step(&Physics::SURF, &mut p, &mut a, UserCmd::default());
+    map.step(&fast, &mut p, &mut a, UserCmd::default());
     assert_eq!(p.velocity.x, 4201.5);
     assert_eq!(p.velocity.z, -15.);
     Ok(())

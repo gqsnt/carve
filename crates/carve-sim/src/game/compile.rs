@@ -141,8 +141,7 @@ fn marker(e: Entity<'_>, models: &[Model], index: &Index<'_>) -> Option<Marker> 
     })
 }
 
-pub(super) fn compile(level: Level) -> Result<Map> {
-    let level = Arc::new(level);
+pub(super) fn compile(level: Arc<Level>, revision: crate::SimRevision) -> Result<Map> {
     let entities = &level.entities;
     let models = &level.models;
     let mut index = Index {
@@ -154,6 +153,7 @@ pub(super) fn compile(level: Level) -> Result<Map> {
     names.intern("")?;
     names.intern("player")?;
     let mut map = Map {
+        revision,
         stats: MapStats {
             entities: entities.len(),
             ..MapStats::default()

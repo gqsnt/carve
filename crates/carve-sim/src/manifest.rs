@@ -4,7 +4,15 @@ use crate::{Arithmetic, Body, MoveMode, Physics, Player, Style, TickRate, Vec3, 
 use sha2::{Digest, Sha256};
 
 pub type Hash = [u8; 32];
-pub const SIM_VERSION: u16 = 1;
+/// Revision one is the frozen, pre-equipment ruleset. An unset
+/// revision bit in a serialized physics block always means revision one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u16)]
+pub enum SimRevision {
+    V1 = 1,
+    V2 = 2,
+}
+pub const SIM_VERSION: u16 = SimRevision::V2 as u16;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct RulesManifest {
@@ -22,6 +30,10 @@ pub enum SimVersion {
     BhopV1,
     SdkV1,
     IntelFixture,
+    SurfV2,
+    BhopV2,
+    SdkV2,
+    IntelFixtureV2,
 }
 impl SimVersion {
     pub const fn name(self) -> &'static str {
@@ -31,6 +43,10 @@ impl SimVersion {
             Self::BhopV1 => "css_bhop_v1",
             Self::SdkV1 => "sdk_v1",
             Self::IntelFixture => "intel_fixture_v01",
+            Self::SurfV2 => "css_surf_v2",
+            Self::BhopV2 => "css_bhop_v2",
+            Self::SdkV2 => "sdk_v2",
+            Self::IntelFixtureV2 => "intel_fixture_v02",
         }
     }
     pub fn parse(name: &str) -> Option<Self> {
@@ -40,6 +56,10 @@ impl SimVersion {
             Self::BhopV1,
             Self::SdkV1,
             Self::IntelFixture,
+            Self::SurfV2,
+            Self::BhopV2,
+            Self::SdkV2,
+            Self::IntelFixtureV2,
         ]
         .into_iter()
         .find(|v| v.name() == name)
@@ -47,12 +67,18 @@ impl SimVersion {
 }
 impl Physics {
     pub const fn sim_version(self) -> SimVersion {
-        match (self.arithmetic, self.body, self.autobhop) {
-            (Arithmetic::Portable, Body::Standard, _) => SimVersion::SdkV1,
-            (Arithmetic::Portable, Body::Css, false) => SimVersion::SurfV1,
-            (Arithmetic::Portable, Body::Css, true) => SimVersion::BhopV1,
+        use SimRevision::{V1, V2};
+        match (self.revision, self.arithmetic, self.body, self.autobhop) {
+            (V1, Arithmetic::Portable, Body::Standard, _) => SimVersion::SdkV1,
+            (V1, Arithmetic::Portable, Body::Css, false) => SimVersion::SurfV1,
+            (V1, Arithmetic::Portable, Body::Css, true) => SimVersion::BhopV1,
+            (V2, Arithmetic::Portable, Body::Standard, _) => SimVersion::SdkV2,
+            (V2, Arithmetic::Portable, Body::Css, false) => SimVersion::SurfV2,
+            (V2, Arithmetic::Portable, Body::Css, true) => SimVersion::BhopV2,
             #[cfg(all(feature = "sdk-fixtures", target_arch = "x86_64"))]
-            (Arithmetic::IntelFixture, _, _) => SimVersion::IntelFixture,
+            (V1, Arithmetic::IntelFixture, _, _) => SimVersion::IntelFixture,
+            #[cfg(all(feature = "sdk-fixtures", target_arch = "x86_64"))]
+            (V2, Arithmetic::IntelFixture, _, _) => SimVersion::IntelFixtureV2,
         }
     }
 }
@@ -64,7 +90,7 @@ impl RulesManifest {
     pub fn digest(&self) -> Hash {
         let mut h = Sha256::new();
         h.update(b"carve/rules\0");
-        h.update(SIM_VERSION.to_le_bytes());
+        h.update((self.physics.revision as u16).to_le_bytes());
         h.update([self.profile().len() as u8]);
         h.update(self.profile());
         h.update(self.physics.bytes());
@@ -83,7 +109,9 @@ impl Physics {
         b[2] = u8::from(self.body == Body::Css)
             | u8::from(self.autobhop) << 1
             | u8::from(self.jump_align) << 2
-            | u8::from(self.ramp_fix) << 3;
+            | u8::from(self.ramp_fix) << 3
+            | u8::from(self.revision == SimRevision::V2) << 4
+            | u8::from(self.equalize_weapon_speed) << 5;
         let values = [
             self.gravity,
             self.air_accel,
@@ -105,7 +133,7 @@ impl Physics {
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
-        if b.len() != Self::WIDTH || b[2] > 15 {
+        if b.len() != Self::WIDTH || b[2] >= 64 || b[2] & 48 == 32 {
             return None;
         }
         let arithmetic = match b[0] {
@@ -122,6 +150,12 @@ impl Physics {
             (min..=max).contains(&v).then_some(v)
         };
         Some(Self {
+            revision: if flags & 16 != 0 {
+                SimRevision::V2
+            } else {
+                SimRevision::V1
+            },
+            equalize_weapon_speed: flags & 32 != 0,
             arithmetic,
             rate,
             body: if flags & 1 != 0 {

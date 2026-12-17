@@ -93,12 +93,42 @@ fn planted_step_allocation_invalidates_gate() -> Result<()> {
 
 #[test]
 fn torture_three_rates() -> Result<()> {
+    let hashes = run_lanes(SimRevision::V2)?;
+    assert_eq!(
+        hashes,
+        [
+            "fe1ae96a466b1a538e4380cabe5753681ac80792e57cd58463843229a5515349",
+            "e4b7673586fffecf19a9b4ac85953e8c8c0b1b1aaf739aceaf69411867728baf",
+            "25d401c0cb98ebb192eb38d251449c53abfc84c7bb935175a501ee5d2810acd6"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn archived_lanes() -> Result<()> {
+    let actual = run_lanes(SimRevision::V1)?;
+    assert_eq!(
+        actual,
+        [
+            "1b8db2229ea0613033f824dcb5947f64ce609c5052882a937d8295cb20cc8927",
+            "f078ee6d0206d92372793df27d2c33dfa683f5e2f4e07767c86e0cede5b3083f",
+            "7ea489d5ffacf65bcb5414015dc8f0bf99b7ed4891cd36802861a01f981a1db3"
+        ]
+    );
+    Ok(())
+}
+
+fn run_lanes(revision: SimRevision) -> Result<Vec<String>> {
     check_environment()?;
     let map = arena()?;
+    let program = map.replay_program(revision)?;
+    let map = program.as_ref().unwrap_or(&map);
     assert!(map.block(7));
     let mut actual = vec![];
     for rate in TickRate::ALL {
         let cfg = Physics {
+            revision,
             rate,
             ramp_fix: false,
             ..Physics::BHOP
@@ -168,13 +198,5 @@ fn torture_three_rates() -> Result<()> {
         assert_eq!(hit, [true; 10], "{rate:?}");
         actual.push(digest);
     }
-    assert_eq!(
-        actual,
-        [
-            "1b8db2229ea0613033f824dcb5947f64ce609c5052882a937d8295cb20cc8927",
-            "f078ee6d0206d92372793df27d2c33dfa683f5e2f4e07767c86e0cede5b3083f",
-            "7ea489d5ffacf65bcb5414015dc8f0bf99b7ed4891cd36802861a01f981a1db3"
-        ]
-    );
-    Ok(())
+    Ok(actual)
 }

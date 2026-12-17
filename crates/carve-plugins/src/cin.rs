@@ -325,7 +325,7 @@ impl Stream {
         // Private local capture. Public proofs are issued separately after
         // replaying this body and checking the durable eligibility state.
         out.extend_from_slice(b"LCL1");
-        out.extend_from_slice(&SIM_VERSION.to_le_bytes());
+        out.extend_from_slice(&(m.physics.revision as u16).to_le_bytes());
         let tag = m.sim_version.name().as_bytes();
         out.push(tag.len() as u8);
         out.extend_from_slice(tag);
@@ -464,6 +464,7 @@ pub fn applied_commands(map: &Map, bytes: &[u8]) -> Result<(Verification, Vec<Us
     let raw = carve_db::blob::unpack_inputs(bytes)?;
     let mut r = Reader(&raw);
     let parsed = header(map, &mut r)?;
+    let map = parsed.program.as_ref().unwrap_or(map);
     let mut commands = Vec::with_capacity(parsed.applied as usize);
     let mut last = [0; 6];
     for i in 0..parsed.applied {
@@ -498,6 +499,7 @@ mod timeline;
 pub(super) use timeline::Table;
 
 struct Header<'a> {
+    program: Option<Map>,
     local_ids: usize,
     encoded: &'a [u8],
     manifest: VerificationManifest,
@@ -518,7 +520,11 @@ fn header<'a>(map: &Map, r: &mut Reader<'a>) -> Result<Header<'a>> {
 
 fn body<'a>(map: &Map, r: &mut Reader<'a>, versioned: bool, portable: bool) -> Result<Header<'a>> {
     let start = r.0.len();
-    ensure!(r.u16()? == SIM_VERSION, "unsupported verifier version");
+    let revision = r.u16()?;
+    ensure!(
+        (1..=SIM_VERSION).contains(&revision) && (revision == 1 || versioned),
+        "unsupported verifier version"
+    );
     let version = if versioned {
         let n = usize::from(r.u8()?);
         Some(
@@ -536,7 +542,7 @@ fn body<'a>(map: &Map, r: &mut Reader<'a>, versioned: bool, portable: bool) -> R
     let physics = Physics::from_bytes(r.bytes(Physics::WIDTH)?).context("bad physics")?;
     let sim_version = physics.sim_version();
     ensure!(
-        version.is_none_or(|v| v == sim_version),
+        revision == physics.revision as u16 && version.is_none_or(|v| v == sim_version),
         "simulation version mismatch"
     );
     let content = ContentIdentity {
@@ -551,6 +557,8 @@ fn body<'a>(map: &Map, r: &mut Reader<'a>, versioned: bool, portable: bool) -> R
     let rules = r.array()?;
     let len = r.u32()? as usize;
     let encoded = r.bytes(len)?;
+    let program = map.replay_program(physics.revision)?;
+    let map = program.as_ref().unwrap_or(map);
     let course_rules = CourseRules::decode(map, encoded).context("invalid course")?;
     ensure!(
         course_rules.digest() == course_sha256,
@@ -627,6 +635,7 @@ fn body<'a>(map: &Map, r: &mut Reader<'a>, versioned: bool, portable: bool) -> R
         "rules fingerprint mismatch"
     );
     Ok(Header {
+        program,
         local_ids,
         encoded,
         manifest,
@@ -650,6 +659,7 @@ fn replay_stream(
     fields: Header<'_>,
 ) -> Result<Verification> {
     let Header {
+        program,
         encoded,
         manifest,
         course,
@@ -665,6 +675,12 @@ fn replay_stream(
         finish_sha256,
         ..
     } = manifest;
+    let map = program.as_ref().unwrap_or(map);
+    let other_program = paired
+        .map(|other| other.replay_program(physics.revision))
+        .transpose()?
+        .flatten();
+    let paired = other_program.as_ref().or(paired);
     let style = run.board.style;
     let (mut p, mut io) = r.anchor(map, true)?;
     ensure!(p.style == style, "style mismatch");
@@ -707,7 +723,10 @@ fn replay_stream(
             );
             // Frozen pilots can depend on SDK arithmetic. Exercise the same
             // complete command stream independently with the shipping preset.
-            let preset = mode.physics();
+            let preset = Physics {
+                revision: physics.revision,
+                ..mode.physics()
+            };
             let raw = map.step_course(&preset, Some(&course), a, ax, input);
             let cooked = other.step_course(&preset, Some(rules), b, bx, input);
             ensure!(

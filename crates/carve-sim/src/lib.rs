@@ -1,7 +1,7 @@
 //! Shared, fixed-step movement and map gameplay in Source coordinates.
 pub mod game;
 pub mod manifest;
-pub use manifest::{Hash, RulesManifest, SIM_VERSION, SimVersion};
+pub use manifest::{Hash, RulesManifest, SIM_VERSION, SimRevision, SimVersion};
 mod movement;
 #[cfg(test)]
 mod torture;
@@ -179,6 +179,9 @@ pub enum Arithmetic {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Physics {
+    /// The movement and entity program bound to the replay and the board.
+    pub revision: SimRevision,
+    pub equalize_weapon_speed: bool,
     pub arithmetic: Arithmetic,
     /// Optional maximum velocity multiple at takeoff. None permits bhopping.
     pub bunnyhop_cap: Option<f32>,
@@ -208,6 +211,8 @@ impl Physics {
     pub const CSS_JUMP: f32 = 301.993_38;
 
     pub const SURF: Self = Self {
+        revision: SimRevision::V2,
+        equalize_weapon_speed: false,
         arithmetic: Arithmetic::Portable,
         bunnyhop_cap: Some(1.2),
         body: Body::Css,
@@ -218,7 +223,7 @@ impl Physics {
         accel: 5.,
         friction: 4.,
         stop_speed: 75.,
-        max_velocity: 10000.,
+        max_velocity: 3500.,
         run_speed: 260.,
         jump_impulse: Self::CSS_JUMP,
         step_size: 18.,
@@ -240,6 +245,7 @@ impl Physics {
 
     /// Opt in to the branch-neutral SDK hulls and movement paths.
     pub const SDK: Self = Self {
+        max_velocity: 10000.,
         bunnyhop_cap: None,
         body: Body::Standard,
         jump_impulse: Self::SHARED_JUMP,

@@ -48,7 +48,7 @@ fn main() -> Result<()> {
     let blob_dir = cluster.join("replay-blobs");
     let source = arena.map.revision(42, 0).encode()?;
     fs::write(dir.join("test.cvmap-sim"), source)?;
-    let raw = include_str!("../tests/golden/css_bhop_v1.cin.hex").trim();
+    let raw = include_str!("../tests/golden/css_bhop_v2.cin.hex").trim();
     let cin = (0..raw.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&raw[i..i + 2], 16))
