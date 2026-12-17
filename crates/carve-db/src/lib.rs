@@ -279,6 +279,13 @@ pub trait Storage: BatchWriter {
         self.submit(run, splits, replay)
     }
     fn best(&self, board: Board, player: Option<PlayerId>) -> Result<Option<Record>>;
+    /// Stage transitions need just the clocks, without cloning holder names.
+    fn stage_times(&self, board: Board, player: PlayerId) -> Result<(Option<u64>, Option<u64>)> {
+        Ok((
+            self.best(board, None)?.map(|r| r.run.elapsed_ns),
+            self.best(board, Some(player))?.map(|r| r.run.elapsed_ns),
+        ))
+    }
     fn top(&self, board: Board, offset: usize, count: usize) -> Result<Vec<Record>>;
     fn rank(&self, board: Board, player: PlayerId) -> Result<Ranking>;
     fn splits(&self, record: RecordId) -> Result<Vec<Split>>;

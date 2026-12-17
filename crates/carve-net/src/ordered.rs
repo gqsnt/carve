@@ -8,10 +8,49 @@ pub const LIMIT: usize = 1024;
 const WINDOW: usize = 64;
 const BATCH: usize = 5;
 const BURST: usize = 2;
-const _: () = assert!(5 + BATCH * (1 + TEXT + 6) <= codec::PAYLOAD);
+const _: () = assert!(5 + BATCH * (2 + TEXT + 6) <= codec::PAYLOAD);
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NoticeTone {
+    #[default]
+    Plain,
+    Reply,
+    Error,
+    Split,
+    Finish,
+    PB,
+    WR,
+    GroupUp,
+    Vote,
+    MapChange,
+    Critical,
+}
+impl NoticeTone {
+    pub const ALL: [Self; 11] = [
+        Self::Plain,
+        Self::Reply,
+        Self::Error,
+        Self::Split,
+        Self::Finish,
+        Self::PB,
+        Self::WR,
+        Self::GroupUp,
+        Self::Vote,
+        Self::MapChange,
+        Self::Critical,
+    ];
+    pub fn decode(index: u8) -> Self {
+        Self::ALL
+            .get(usize::from(index))
+            .copied()
+            .unwrap_or_default()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Event {
+    pub tone: NoticeTone,
     pub line: Line,
     pub span: chat::Span,
 }
@@ -49,6 +88,9 @@ impl Outbox {
         self.queue.len()
     }
     pub fn push(&mut self, text: Text, span: chat::Span) -> bool {
+        self.push_tone(text, span, NoticeTone::Plain)
+    }
+    pub fn push_tone(&mut self, text: Text, span: chat::Span, tone: NoticeTone) -> bool {
         if self.queue.len() == LIMIT {
             self.counters.overflow += 1;
             self.counters.dropped += 1;
@@ -61,6 +103,7 @@ impl Outbox {
         let id = self.base.wrapping_add(self.queue.len() as u32);
         self.queue.push_back(Pending {
             event: Event {
+                tone,
                 line: Line { id, text },
                 span,
             },
@@ -96,6 +139,7 @@ impl Outbox {
                 b.u8((i - start) as u8)?;
                 for pending in self.queue.range(start..i) {
                     let e = &pending.event;
+                    b.u8(e.tone as u8)?;
                     b.string(&e.line.text)?;
                     e.span.write(b, &e.line.text)?;
                 }
@@ -175,12 +219,14 @@ impl Inbox {
             let mut set = ArrayVec::<Event, BATCH>::new();
             for offset in 0..n {
                 let id = first.wrapping_add(offset as u32);
+                let tone = NoticeTone::decode(r.u8()?);
                 let text: Text = r.string()?;
                 if text.is_empty() {
                     return None;
                 }
                 let span = chat::Span::read(r, &text)?;
                 set.push(Event {
+                    tone,
                     line: Line { id, text },
                     span,
                 });

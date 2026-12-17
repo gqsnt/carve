@@ -79,6 +79,7 @@ pub enum Topic {
 }
 
 pub struct Announcement {
+    pub tone: NoticeTone,
     pub topic: Topic,
     pub except: Option<PlayerId>,
     pub text: ArrayString<NOTICE_BYTES>,
@@ -96,6 +97,7 @@ impl Services<'_> {
     pub fn announce(
         &mut self,
         topic: Topic,
+        tone: NoticeTone,
         except: Option<PlayerId>,
         message: fmt::Arguments<'_>,
     ) {
@@ -103,6 +105,7 @@ impl Services<'_> {
         let _ = note.write_fmt(message);
         self.shared.announcement = Some(Announcement {
             topic,
+            tone,
             except,
             text: note.text,
         });

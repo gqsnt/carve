@@ -189,7 +189,10 @@ impl Plugin for Vote {
         let mut note = Notice::default();
         match cmd.name {
             "nextmap" => {
-                r.notice(format_args!("Next map  •  {}", s.setup().rotation[winner]));
+                r.notify(
+                    NoticeTone::MapChange,
+                    format_args!("Next map  •  {}", s.setup().rotation[winner]),
+                );
                 return Ok(());
             }
             "nominate" | "nom" => {
@@ -239,9 +242,15 @@ impl Plugin for Vote {
             }
             _ => bail!("unknown vote command"),
         }
-        r.notice(format_args!("{}", note.text));
+        let tone = if s.shared.change.is_some() {
+            NoticeTone::MapChange
+        } else {
+            NoticeTone::Vote
+        };
+        r.notify(tone, format_args!("{}", note.text));
         s.announce(
             crate::Topic::Events,
+            tone,
             Some(r.id),
             format_args!("{}", note.text),
         );

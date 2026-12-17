@@ -31,14 +31,20 @@ pub enum TimerTone {
     Finish,
     PersonalBest,
     WorldRecord,
+    SplitFaster,
+    SplitSlower,
+    GroupUp,
 }
 impl TimerTone {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 8] = [
         Self::Start,
         Self::Split,
         Self::Finish,
         Self::PersonalBest,
         Self::WorldRecord,
+        Self::SplitFaster,
+        Self::SplitSlower,
+        Self::GroupUp,
     ];
 }
 
@@ -110,6 +116,24 @@ pub struct Watching {
     pub eye: u16,
 }
 
+/// Display-only practice cursor. No fields participate in simulation or proofs.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Rewind {
+    pub back_deci_s: u16,
+    pub available_deci_s: u16,
+    pub stage: u16,
+    pub flags: u16,
+}
+impl Rewind {
+    pub const REWINDING: u16 = 1;
+    pub const FROZEN: u16 = 2;
+    pub const EXACT: u16 = 4;
+    pub const APPROX: u16 = 8;
+    pub const SLOT: u16 = 16;
+    pub const CROSSED_TP: u16 = 32;
+    pub const BEFORE_RESTART: u16 = 64;
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Readout {
     pub phase: Phase,
@@ -133,6 +157,10 @@ pub struct Readout {
     pub comparison: Option<Comparison>,
     pub watching: Option<Watching>,
     pub hidden: bool,
+    pub target_delta_ms: Option<i32>,
+    /// Signed whole units per second, independent of the legacy split scale.
+    pub target_speed_delta: Option<i32>,
+    pub rewind: Rewind,
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq)]

@@ -3,8 +3,11 @@
 pub mod auth;
 mod browser;
 pub mod chat;
+mod context;
+pub use context::CourseContext;
 pub mod group;
 pub mod ordered;
+pub use ordered::NoticeTone;
 pub mod reliable;
 pub use browser::{Browser, Reply, query, query_while};
 pub mod hud;
@@ -26,7 +29,7 @@ pub use scores::{SCORE_PAGE, SCORE_PAGES, Scoreboard, Standing};
 use arrayvec::{ArrayString, ArrayVec};
 use carve_sim::{Mode, Physics, Player, UserCmd, Vec3};
 pub use codec::{
-    MAX_PACKET, Packet, PacketKind, PacketRef, VERSION, decode, encode, upgrade_reply,
+    CAPS, CRV17, MAX_PACKET, Packet, PacketKind, PacketRef, VERSION, decode, encode, upgrade_reply,
 };
 pub use prediction::{Adjust, Client, Inbox, PeerView, Position, TickInput};
 pub use snapshot::{Authoritative, Receiver, Sender, Transmission, View};

@@ -1946,3 +1946,61 @@ fn linear_progress_counts_alternate_volumes_once_and_compares_previous_splits() 
     assert_eq!(split.world.context("WR")?.millis, 0);
     Ok(())
 }
+
+#[test]
+fn authoritative_stage_splits_ranked_and_guest_finishes() -> Result<()> {
+    use carve_sim::game::{Gate, TimerTone::*};
+    let m = map()?;
+    let mut h = with_features(&m, carve_sim::Mode::Surf, carve_plugins::Features::ALL)?;
+    let mut r = h.join(&m, "Mira", false)?;
+    for (forward, expected_split, expected_finish) in [
+        (180., Split, WorldRecord),
+        (400., SplitFaster, WorldRecord),
+        (180., SplitSlower, Finish),
+        (400., Split, Finish),
+    ] {
+        h.command(&m, &mut r, "!r")?;
+        assert!(r.context().finish.is_none());
+        let mut tones = Vec::new();
+        for _ in 0..250 {
+            h.step(
+                &m,
+                &mut r,
+                UserCmd {
+                    forward,
+                    ..Default::default()
+                },
+            )?;
+            if let Some((tick, tone)) = r.timer_tone
+                && tick == r.clock()
+            {
+                tones.push(tone);
+                if matches!(r.readout().comparison.map(|c| c.gate), Some(Gate::Stage(2))) {
+                    assert_eq!(tone, expected_split);
+                    assert_eq!(r.context().stage, 2);
+                }
+            }
+        }
+        assert_eq!(
+            tones,
+            [Start, expected_split, expected_split, expected_finish]
+        );
+        assert_eq!(r.context().finish, Some(expected_finish));
+        assert_eq!(r.context().rank, Some((1, 1)));
+        assert_eq!(r.context().holder.as_deref(), Some("Mira"));
+        assert_eq!(r.context().stage_pb_ns, r.context().stage_wr_ns);
+        assert!(r.context().stage_pb_ns.is_some());
+    }
+    let mut b = h.join(&m, "Brook", false)?;
+    h.command(&m, &mut b, "!s2")?;
+    step(&mut h, &m, &mut b, 110)?;
+    assert_eq!(b.timer_tone.map(|e| e.1), Some(PersonalBest));
+    let mut guest = h.join_as(&m, carve_db::AccountId::guest(42), "guest", "Drift", false)?;
+    step(&mut h, &m, &mut guest, 175)?;
+    assert_eq!(guest.phase(), Phase::Finished);
+    assert_eq!(guest.timer_tone.map(|e| e.1), Some(Finish));
+    assert_eq!(guest.context().finish, Some(Finish));
+    assert!(guest.pr_ns.is_none());
+    assert_eq!(guest.notice.tone, carve_net::NoticeTone::Finish);
+    Ok(())
+}

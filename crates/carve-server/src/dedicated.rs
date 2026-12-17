@@ -57,6 +57,7 @@ pub struct Traffic {
     pub queries: u64,
     pub scoreboards: u64,
     pub course_updates: u64,
+    pub context_updates: u64,
     pub exchanges: u64,
     pub admissions: u64,
     /// Rejected offers and logins, including unsuccessful world entries.
@@ -107,6 +108,7 @@ struct Peer {
     state: Channel,
     active: Option<carve_sim::Hash>,
     widgets: (carve_net::SessionId, u32),
+    context: Option<carve_net::CourseContext>,
     menu: u32,
     probe: Option<(u32, Instant)>,
     ping_ms: Option<u16>,
@@ -141,6 +143,7 @@ impl Peer {
             state: Channel::default(),
             active: None,
             widgets: Default::default(),
+            context: None,
             menu: 0,
             probe: None,
             ping_ms: None,
@@ -1145,6 +1148,19 @@ impl Dedicated {
         }
         let target = self.server.focus(id);
         let source = target.unwrap_or(s);
+        let context = source.context();
+        if peer.context.as_ref() != Some(&context) {
+            if context
+                .encode()
+                .and_then(|bytes| peer.state.publish(Key::Context, Some(bytes)).ok())
+                .is_none()
+            {
+                self.traffic.send_errors += 1;
+                return;
+            }
+            self.traffic.context_updates += 1;
+            peer.context = Some(context);
+        }
         let epoch = (source.session, source.runner.widget_epoch());
         if peer.widgets != epoch {
             let defs = source.runner.widgets();

@@ -145,9 +145,10 @@ impl Session {
             .context
             .push_back((self.runner.notice.serial, *msg));
     }
-    pub(crate) fn channel_notice(&mut self, channel: u8, text: &str) {
+    pub(crate) fn channel_notice(&mut self, channel: u8, tone: carve_net::NoticeTone, text: &str) {
         if self.chat.sub_mask & bit(channel) != 0 {
-            self.runner.tagged(
+            self.runner.post(
+                tone,
                 Span {
                     channel,
                     ..Default::default()

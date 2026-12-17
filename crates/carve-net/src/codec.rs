@@ -9,8 +9,9 @@ pub(super) const MAGIC: [u8; 4] = [b'C', b'R', b'V', VERSION];
 // A response to an unconnected endpoint never exceeds the request.
 const REQUEST: usize = 352 - 17;
 const HELLO: usize = 432;
-pub const VERSION: u8 = 16;
-pub const CAPS: u32 = 0x1ff; // CRV16 adds simulation v2, equipment and jump telemetry.
+pub const VERSION: u8 = 17;
+pub const CRV17: u32 = 1 << 9;
+pub const CAPS: u32 = 0x1ff | CRV17;
 
 pub type Packet = ArrayVec<u8, MAX_PACKET>;
 pub(super) const PAYLOAD: usize = MAX_PACKET - 13 - auth::OVERHEAD;
@@ -698,6 +699,12 @@ pub mod encode {
 /// Frozen, checksummed v13/v14 outer headers. Never interpret old claims
 /// or snapshots. A rejection stays smaller than the original padded request.
 pub fn upgrade_reply(bytes: &[u8]) -> Option<Packet> {
+    // v15 and v16 use the permanent (version zero) negotiation header.
+    if bytes.starts_with(&CONTROL) {
+        let request = decode(bytes)?;
+        let nonce = request.upgrade_nonce(VERSION)?;
+        return encode::reject(nonce, "Upgrade Carve • this Hub requires CRV17");
+    }
     if !bytes.starts_with(b"CRV") || !matches!(bytes.get(3), Some(13 | 14)) {
         return None;
     }
@@ -713,7 +720,7 @@ pub fn upgrade_reply(bytes: &[u8]) -> Option<Packet> {
         _ => return None,
     };
     (nonce != 0 && u32::from_le_bytes(*crc) == crc32fast::hash(data)).then_some(())?;
-    let mut reply = encode::reject(nonce, "Upgrade Carve • this Hub requires CRV16")?;
+    let mut reply = encode::reject(nonce, "Upgrade Carve • this Hub requires CRV17")?;
     reply[3] = bytes[3];
     let n = reply.len() - 4;
     let crc = crc32fast::hash(&reply[..n]);

@@ -3,7 +3,9 @@ use crate::codec::{self, Buffer, Reader};
 use carve_sim::game::{Comparison, Delta, Gate, Map, MapState, Phase, Readout, Watching};
 
 const HISTORY: usize = 64;
-const HUD_WORDS: usize = 23;
+const HUD_WORDS: usize = 28;
+const TARGET_PRESENT: u16 = 1 << 7;
+const TARGET_SPEED_PRESENT: u16 = 1 << 8;
 const KEY_INTERVAL: u32 = 32;
 const MAX_STATE: usize = 4096;
 const PART: usize = codec::PAYLOAD - 11;
@@ -89,6 +91,16 @@ fn hud(r: Readout) -> [u32; HUD_WORDS] {
         r.watching.map_or(0, |v| v.speed),
         r.watching.map_or(0, |v| v.buttons),
         pair(r.checkpoint, r.checkpoints),
+        r.target_delta_ms.unwrap_or_default() as u32,
+        r.target_speed_delta.unwrap_or_default() as u32,
+        pair(r.rewind.back_deci_s, r.rewind.available_deci_s),
+        pair(
+            r.rewind.stage,
+            (r.rewind.flags & !(TARGET_PRESENT | TARGET_SPEED_PRESENT))
+                | (u16::from(r.target_delta_ms.is_some()) * TARGET_PRESENT)
+                | (u16::from(r.target_speed_delta.is_some()) * TARGET_SPEED_PRESENT),
+        ),
+        0, // reserved
     ]
 }
 
@@ -162,6 +174,14 @@ fn unhud(s: [u32; HUD_WORDS]) -> Option<Readout> {
         watching,
         single_stage: flags & 512 != 0,
         hidden: flags & 64 != 0,
+        target_delta_ms: (high(26) & TARGET_PRESENT != 0).then_some(s[23] as i32),
+        target_speed_delta: (high(26) & TARGET_SPEED_PRESENT != 0).then_some(s[24] as i32),
+        rewind: carve_sim::game::Rewind {
+            back_deci_s: low(25),
+            available_deci_s: high(25),
+            stage: low(26),
+            flags: high(26) & !(TARGET_PRESENT | TARGET_SPEED_PRESENT),
+        },
     })
 }
 
@@ -243,7 +263,10 @@ fn write_state(
 ) -> Option<()> {
     b.u32(v.tick)?;
     b.u32(v.course_generation)?;
-    b.u8(delta)?;
+    // A six-bit baseline distance leaves a bit for eliding the whole
+    // HUD mask on an unchanged, non-spectator delta.
+    let same_hud = delta != 0 && v.focus.is_none() && base.hud == next.hud;
+    b.u8(delta | (u8::from(same_hud) << 7))?;
     let mut flags = u8::from(v.view_epoch != 0) | u8::from(v.line_ack != 0) << 1;
     let notice = v.notice.filter(|n| Some(n.id) != base.notice_id);
     flags |= u8::from(notice.is_some()) << 2;
@@ -295,7 +318,9 @@ fn write_state(
         for &pose in v.ghosts.iter().flatten() {
             b.avatar(pose)?;
         }
-        b.lanes(next.hud, base.hud)?;
+        if !same_hud {
+            b.lanes(next.hud, base.hud)?;
+        }
         b.lanes(next.widgets, base.widgets)?;
     }
     b.lanes(next.timer, base.timer)?;
@@ -312,7 +337,9 @@ fn read_state(
     let mut r = Reader(bytes);
     let tick = r.u32()?;
     let course_generation = r.u32()?;
-    let delta = r.u8()? as u32;
+    let distance = r.u8()?;
+    let same_hud = distance & 128 != 0;
+    let delta = u32::from(distance & 127);
     if delta >= HISTORY as u32 {
         return None;
     }
@@ -322,7 +349,7 @@ fn read_state(
         history.get(tick.wrapping_sub(delta))?
     };
     let flags = r.u8()?;
-    if flags & 64 != 0 && flags & 56 != 0 {
+    if (same_hud && (delta == 0 || flags & 64 != 0)) || flags & 64 != 0 && flags & 56 != 0 {
         return None;
     }
     let word = r.u8()?;
@@ -391,7 +418,11 @@ fn read_state(
                 *p = Some(r.avatar()?);
             }
         }
-        let hud = unhud(r.lanes(base.hud)?)?;
+        let hud = unhud(if same_hud {
+            base.hud
+        } else {
+            r.lanes(base.hud)?
+        })?;
         if playback.is_some() {
             ghosts[usize::from(!hud.watching?.world)]?;
         }
@@ -400,8 +431,15 @@ fn read_state(
     let [when, kind] = r.lanes(base.timer)?;
     let timer_tone = match kind {
         0 if when == 0 => None,
-        1..=5 if tick.wrapping_sub(when) < 256 => {
-            Some((when, carve_sim::game::TimerTone::ALL[kind as usize - 1]))
+        1.. if tick.wrapping_sub(when) < 256 => {
+            use carve_sim::game::TimerTone;
+            Some((
+                when,
+                TimerTone::ALL
+                    .get(kind as usize - 1)
+                    .copied()
+                    .unwrap_or(TimerTone::Split),
+            ))
         }
         _ => return None,
     };

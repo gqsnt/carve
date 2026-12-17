@@ -6,6 +6,7 @@ use carve_ext_abi::{ExtEffect::*, *};
 #[derive(Default)]
 struct Flight {
     ticks: u32,
+    strafes: u8,
     gaining: u32,
     actual: f64,
     possible: f64,
@@ -14,6 +15,9 @@ struct Flight {
 
 impl Flight {
     fn observe(&mut self, t: ExtTelemetry) {
+        if t.has(STRAFE) {
+            self.strafes = self.strafes.saturating_add(1);
+        }
         if t.air_cap <= 0. {
             return;
         }
@@ -59,6 +63,9 @@ impl Flight {
     fn stats(&self) -> JumpStats {
         let n = f64::from(self.ticks.max(1));
         JumpStats {
+            strafes: self.strafes,
+            air_ticks: self.ticks.min(u32::from(u16::MAX)) as u16,
+            flags: u8::from(self.ticks != 0) * JumpStats::FLIGHT,
             gain: if self.possible > 0. {
                 libm::round(self.actual * 10_000. / self.possible) as i32
             } else {
@@ -212,7 +219,10 @@ mod tests {
             JumpStats {
                 gain: 10000,
                 sync: 10000,
-                efficiency: 10000
+                efficiency: 10000,
+                air_ticks: 1,
+                flags: JumpStats::FLIGHT,
+                strafes: 0,
             }
         );
         t.yaw_delta *= 0.5;
@@ -224,7 +234,10 @@ mod tests {
             JumpStats {
                 gain: 5000,
                 sync: 5000,
-                efficiency: 7500
+                efficiency: 7500,
+                air_ticks: 2,
+                flags: JumpStats::FLIGHT,
+                strafes: 0,
             }
         );
         t.yaw_delta *= -2.;

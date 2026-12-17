@@ -56,6 +56,7 @@ struct Handoff {
 
 #[derive(Default)]
 struct Sync {
+    context: Option<CourseContext>,
     channels: chat::Channels,
     group: Option<Box<group::Table>>,
     hub: Option<Box<world::HubSummary>>,
@@ -127,6 +128,12 @@ impl Sync {
                         "map or supplement SHA-256 mismatch"
                     );
                     self.manifest = Some(m);
+                }
+                Key::Context => {
+                    self.context = u
+                        .value
+                        .map(|b| CourseContext::decode(&b).context("invalid course context"))
+                        .transpose()?;
                 }
                 Key::Menu => {
                     self.menu = u
@@ -613,6 +620,9 @@ impl Remote {
         );
         self.sync.lane.publish(Key::Select, Some(choice.encode()))?;
         Ok(())
+    }
+    pub fn context(&self) -> Option<&CourseContext> {
+        self.sync.context.as_ref()
     }
     pub fn widgets(&self) -> &Definitions {
         &self.sync.widgets

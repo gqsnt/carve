@@ -268,7 +268,7 @@ pub(super) fn repeat(s: &mut Services<'_>, r: &mut Runner, args: &str, drill: bo
     r.start(s, r.track, stage, branch)?;
     r.repeat = Some(Repeat::fresh(drill));
     if previous != r.board {
-        r.ranks(s.db())?;
+        r.ranks(s)?;
     }
     r.notice(format_args!(
         "Stage {stage}  •  {}  •  !m to exit",

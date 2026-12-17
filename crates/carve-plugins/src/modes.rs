@@ -11,7 +11,7 @@ fn change_style(s: &mut Services<'_>, r: &mut Runner, name: &str) -> Result<()> 
         r.player.style = previous;
         return Err(e);
     }
-    r.ranks(s.db())?;
+    r.ranks(s)?;
     r.notice(format_args!("Style {} • run reset", style.label()));
     Ok(())
 }
@@ -93,7 +93,7 @@ impl Plugin for Navigation {
                 // Results update the active board. Re-query only when
                 // changing boards, or on an explicit record lookup.
                 if previous != r.board {
-                    r.ranks(s.db())?;
+                    r.ranks(s)?;
                 }
                 let style = r.player.style.label();
                 if r.board.stage != 0 {
@@ -132,7 +132,7 @@ impl Plugin for Navigation {
                 let previous = r.board;
                 r.start(s, r.track, n, branch)?;
                 if previous != r.board {
-                    r.ranks(s.db())?;
+                    r.ranks(s)?;
                 }
                 r.notice(format_args!("Stage {n}  •  !r to retry  •  !m for main"));
             }

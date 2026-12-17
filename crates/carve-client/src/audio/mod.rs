@@ -293,7 +293,7 @@ impl Audio {
         if let Some((tick, tone)) = event {
             let lane = match tone {
                 TimerTone::Start => 6,
-                TimerTone::Split => 7,
+                TimerTone::Split | TimerTone::SplitFaster | TimerTone::SplitSlower => 7,
                 _ => 8,
             };
             self.local(tick, lane, Sound::Timer(tone), 1.);

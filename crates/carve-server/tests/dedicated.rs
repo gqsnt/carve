@@ -121,6 +121,15 @@ fn two_players_actual_dedicated_sockets_chat_authority_and_timeout() -> Result<(
         }
     }
     assert!(a.stats().corrections > 0 && b.stats().snapshots > 100);
+    assert_eq!(
+        a.context().copied(),
+        Some(d.server.session(0).context("runner")?.context())
+    );
+    assert_eq!(
+        d.traffic().context_updates,
+        2,
+        "one card per join, no 1 Hz poll"
+    );
     assert_eq!(a.view().hud.phase, Phase::Practice);
     assert_eq!(b.view().hud.phase, Phase::Idle);
     assert_eq!(a.view().hud.saved, 1);

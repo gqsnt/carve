@@ -187,6 +187,9 @@ impl Voice {
                 let (a, b, c) = match k {
                     TimerTone::Start => (523.25, 659.26, 0.),
                     TimerTone::Split => (783.99, 1046.5, 0.),
+                    TimerTone::SplitFaster => (587.33, 659.26, 0.),
+                    TimerTone::SplitSlower => (587.33, 493.88, 0.),
+                    TimerTone::GroupUp => (369.99, 440., 587.33),
                     TimerTone::Finish => (440., 523.25, 659.26),
                     TimerTone::PersonalBest => (659.26, 783.99, 987.77),
                     TimerTone::WorldRecord => (783.99, 987.77, 1174.66),

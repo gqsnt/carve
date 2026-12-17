@@ -22,6 +22,7 @@ pub use writer::Receipt;
 use anyhow::{Context, Result, bail, ensure};
 use arrayvec::{ArrayString, ArrayVec};
 use carve_db::{Board, MapId, Outcome, PlayerId, Record, Run, Split, Storage, ZoneKind};
+use carve_net::NoticeTone;
 pub use carve_sim::game::{Phase, Readout};
 use carve_sim::{
     Mode, Physics, Player, UserCmd,
@@ -53,6 +54,7 @@ pub enum Event {
     Start,
     Split(Split),
     Complete(Run, Outcome),
+    Unranked(Run),
 }
 
 /// Optional consumers can map these edges to sounds. No resources are
@@ -65,16 +67,38 @@ pub enum AudioCue {
     Zone(ZoneKind, u16, bool),
     Start,
     Split,
+    SplitFaster,
+    SplitSlower,
+    GroupUp,
     Finish,
     PersonalBest,
     WorldRecord,
 }
 impl AudioCue {
+    fn priority(self) -> u8 {
+        match self {
+            Self::WorldRecord => 6,
+            Self::GroupUp => 5,
+            Self::PersonalBest => 4,
+            Self::Finish => 3,
+            Self::Split | Self::SplitFaster | Self::SplitSlower => 2,
+            Self::Start => 1,
+            _ => 0,
+        }
+    }
+    fn prefer(self, selected: &mut Option<Self>) {
+        if selected.is_none_or(|old| old.priority() <= self.priority()) {
+            *selected = Some(self);
+        }
+    }
     fn timer(self) -> Option<carve_sim::game::TimerTone> {
         use carve_sim::game::TimerTone;
         Some(match self {
             Self::Start => TimerTone::Start,
             Self::Split => TimerTone::Split,
+            Self::SplitFaster => TimerTone::SplitFaster,
+            Self::SplitSlower => TimerTone::SplitSlower,
+            Self::GroupUp => TimerTone::GroupUp,
             Self::Finish => TimerTone::Finish,
             Self::PersonalBest => TimerTone::PersonalBest,
             Self::WorldRecord => TimerTone::WorldRecord,
@@ -83,7 +107,7 @@ impl AudioCue {
     }
 }
 impl Event {
-    fn cue(self) -> Option<AudioCue> {
+    fn cue(self, runner: &Runner) -> Option<AudioCue> {
         Some(match self {
             Event::Teleport => return None,
             Event::Zone {
@@ -92,7 +116,20 @@ impl Event {
                 entered,
             } => AudioCue::Zone(kind, number, entered),
             Event::Start => AudioCue::Start,
-            Event::Split(_) => AudioCue::Split,
+            Event::Split(_) => match runner
+                .timer
+                .comparison
+                .and_then(|c| c.personal)
+                .map(|d| d.millis)
+            {
+                Some(v) if v < 0 => AudioCue::SplitFaster,
+                Some(v) if v > 0 => AudioCue::SplitSlower,
+                _ => AudioCue::Split,
+            },
+            Event::Complete(run, _) | Event::Unranked(run) if run.board != runner.board => {
+                return None;
+            }
+            Event::Unranked(_) => AudioCue::Finish,
             Event::Complete(_, outcome) if outcome.world_record => AudioCue::WorldRecord,
             Event::Complete(_, outcome) if outcome.saved.is_some() => AudioCue::PersonalBest,
             Event::Complete(..) => AudioCue::Finish,
@@ -300,6 +337,7 @@ pub const NOTICE_HISTORY: usize = 32;
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Notice {
+    pub tone: NoticeTone,
     pub span: carve_net::chat::Span,
     pub serial: u32,
     pub text: ArrayString<NOTICE_BYTES>,
@@ -331,6 +369,8 @@ pub struct Runner {
     pub timer_tone: Option<(u64, carve_sim::game::TimerTone)>,
     ext: extensions::Runtime,
     lines: records::Lines,
+    card: carve_net::CourseContext,
+    launch_rank: Option<u32>,
     /// Changed by explicit view/position resets. Clients discard stale look deltas.
     pub view_epoch: u32,
     pub ghosts: [Option<GhostBot>; 2],
@@ -354,6 +394,17 @@ pub struct Runner {
 }
 
 impl Runner {
+    fn emit_tone(&mut self, clock: u64, cue: AudioCue, plugins: &mut [Box<dyn Plugin>]) {
+        if let Some(tone) = cue.timer() {
+            self.timer_tone = Some((clock, tone));
+            if self.phase() == Phase::Finished {
+                self.card.finish = Some(tone);
+            }
+            for plugin in plugins {
+                plugin.on_audio(self, cue);
+            }
+        }
+    }
     pub fn set_authority(&mut self, grants: carve_db::admin::Grants) {
         self.editor = grants.edit;
         self.administrator = grants.admin;
@@ -392,15 +443,27 @@ impl Runner {
     pub fn begin_delivery(&mut self) {
         let mut lane = Box::<carve_net::ordered::Outbox>::default();
         for n in self.notices() {
-            lane.push(n.text, n.span);
+            lane.push_tone(n.text, n.span, n.tone);
         }
         self.ordered = Some(lane);
     }
     pub fn notice(&mut self, message: fmt::Arguments<'_>) {
-        self.tagged(Default::default(), message)
+        self.notify(NoticeTone::Reply, message)
+    }
+    pub fn notify(&mut self, tone: NoticeTone, message: fmt::Arguments<'_>) {
+        self.post(tone, Default::default(), message)
     }
     pub fn tagged(&mut self, span: carve_net::chat::Span, message: fmt::Arguments<'_>) {
+        self.post(NoticeTone::Plain, span, message)
+    }
+    pub fn post(
+        &mut self,
+        tone: NoticeTone,
+        span: carve_net::chat::Span,
+        message: fmt::Arguments<'_>,
+    ) {
         let mut next = Notice {
+            tone,
             span,
             serial: self.notice.serial.wrapping_add(1),
             ..Notice::default()
@@ -417,7 +480,7 @@ impl Runner {
             self.previous_notices.push_back(self.notice);
         }
         if let Some(lane) = &mut self.ordered {
-            lane.push(next.text, span);
+            lane.push_tone(next.text, span, tone);
         }
         self.notice = next;
     }
@@ -513,6 +576,7 @@ impl Runner {
                 speed: b.speed,
                 buttons: b.pose.buttons,
             }),
+            ..Readout::default()
         }
     }
 
@@ -602,6 +666,14 @@ impl Runner {
         self.board = board;
         self.track = track;
         self.branch = branch;
+        self.timer_tone = None;
+        self.launch_rank = None;
+        self.card.finish = None;
+        self.card.rank_gain = None;
+        self.card.prespeed_limit = course.start_limit(stage, branch);
+        if self.card.stage != self.card_stage() {
+            self.stage_ranks(services)?;
+        }
         self.ext.reset();
         for bot in self.ghosts.iter_mut().flatten() {
             bot.started = self.clock;
@@ -812,6 +884,13 @@ impl Host {
             hidden: false,
             ext: Default::default(),
             lines: Default::default(),
+            card: carve_net::CourseContext {
+                map: carve_net::Text::from(services.name()).unwrap_or_default(),
+                interval_ns: services.physics().rate.interval().as_nanos() as u32,
+                max_velocity: services.physics().max_velocity,
+                ..Default::default()
+            },
+            launch_rank: None,
             player: Player::default(),
             selection: None,
             io: MapState::default(),
@@ -852,7 +931,7 @@ impl Host {
             pr_ns: None,
         };
         runner.restart(&services, 0)?;
-        runner.ranks(services.db())?;
+        runner.ranks(&services)?;
         for plugin in &mut self.plugins {
             plugin.on_join(&mut services, &mut runner);
         }
@@ -870,7 +949,7 @@ impl Host {
     /// One authoritative start for an entire group, independent of every
     /// participant's previous track, saved position, style or replay state.
     pub fn sync_spawn(&mut self, map: &Map, r: &mut Runner, eligible: bool) -> Result<()> {
-        let mut services = Services {
+        let services = Services {
             map,
             shared: &mut self.shared,
         };
@@ -882,7 +961,7 @@ impl Host {
         r.practice.clear();
         r.event_ranking(eligible);
         if r.board != old {
-            r.ranks(services.db())?;
+            r.ranks(&services)?;
         }
         Ok(())
     }
@@ -932,7 +1011,7 @@ impl Host {
                 }
             }
         }
-        r.ranks(services.db())
+        r.ranks(&services)
     }
     pub fn tick(&mut self, map: &Map, clock: u32) {
         self.shared.extension_ticks = self.shared.extension_ticks.saturating_sub(1);
@@ -1000,7 +1079,7 @@ impl Host {
                 runner.id,
                 if reason.is_empty() { name } else { reason },
             )?;
-            runner.ranks(services.db())?;
+            runner.ranks(&services)?;
             runner.notice(format_args!("Invalidation requested for run {}", id.0));
             return Ok(());
         }
@@ -1080,7 +1159,7 @@ impl Host {
                 0
             };
             runner.restart(&services, track)?;
-            runner.ranks(services.db())?;
+            runner.ranks(&services)?;
             runner.notice(format_args!("Course updated. Run reset."));
         }
         let input = if practice::retry(&services, runner)? {
@@ -1154,20 +1233,34 @@ impl Host {
             }
             plugin.on_move(&mut services, runner, &movement, events)?;
         }
+        let mut selected = None;
         for event in events.pending.drain(..) {
-            let cue = event.cue();
-            if let Some(tone) = cue.and_then(AudioCue::timer) {
-                runner.timer_tone = Some((runner.clock, tone));
-            }
             for plugin in &mut self.plugins {
-                if let Some(cue) = cue {
-                    plugin.on_audio(runner, cue);
-                }
                 plugin.on_event(&mut services, runner, event)?;
             }
+            // The comparison has now been computed against the old PB.
+            if let Some(cue) = event.cue(runner) {
+                if cue.timer().is_some() {
+                    cue.prefer(&mut selected);
+                } else {
+                    for plugin in &mut self.plugins {
+                        plugin.on_audio(runner, cue);
+                    }
+                }
+            }
+        }
+        // A durable main finish owns this edge, even if a split and the
+        // finish plane were both crossed during one simulation command.
+        if let Some(cue) = selected
+            && (runner.phase() != Phase::Finished || cue.priority() >= AudioCue::Finish.priority())
+        {
+            runner.emit_tone(runner.clock, cue, &mut self.plugins);
         }
         for record in &events.worlds {
             record.apply(runner);
+        }
+        if runner.card.stage != runner.card_stage() {
+            runner.stage_ranks(&services)?;
         }
         Ok(result)
     }

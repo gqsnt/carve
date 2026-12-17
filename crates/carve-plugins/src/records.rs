@@ -14,9 +14,64 @@ impl Runner {
         Ok((!splits.is_empty()).then(|| Arc::from(splits)))
     }
 
-    pub(super) fn ranks(&mut self, db: &dyn Storage) -> Result<()> {
+    /// Read by both the local HUD and the change-only reliable publisher.
+    /// No board queries are made by either presentation path.
+    pub fn context(&self) -> carve_net::CourseContext {
+        let mut card = self.card;
+        card.track = self.board.track;
+        card.style = self.board.style;
+        card.wr_ns = self.wr_ns;
+        card.pb_ns = self.pr_ns;
+        if self.phase() != Phase::Finished {
+            card.finish = None;
+            card.rank_gain = None;
+        }
+        card
+    }
+    pub(super) fn card_stage(&self) -> u16 {
+        if self.timer.stages > 1 {
+            self.timer.stage
+        } else {
+            0
+        }
+    }
+    pub(super) fn stage_ranks(&mut self, s: &Services<'_>) -> Result<()> {
+        let stage = self.card_stage();
+        self.card.stage = stage;
+        self.card.stage_wr_ns = None;
+        self.card.stage_pb_ns = None;
+        if stage != 0 {
+            let Some(course) = self.active_course() else {
+                return Ok(());
+            };
+            let board = Board {
+                stage,
+                rules: course.board_rules(s.setup().mode, stage, self.board.style),
+                ..self.board
+            };
+            (self.card.stage_wr_ns, self.card.stage_pb_ns) =
+                s.shared.db.stage_times(board, self.id)?;
+        }
+        Ok(())
+    }
+    pub(super) fn ranks(&mut self, s: &Services<'_>) -> Result<()> {
+        let db = s.shared.db.as_ref();
         let wr = db.best(self.board, None)?;
-        let pr = db.best(self.board, Some(self.id))?;
+        let ranking = db.rank(self.board, self.id)?;
+        self.card.tier = db.tier(self.board.map)?.and_then(|t| t.tier);
+        self.card.holder = wr
+            .as_ref()
+            .and_then(|r| carve_net::Name::from(&r.name).ok());
+        self.card.rank = ranking.personal.as_ref().and_then(|(place, _)| {
+            Some(((*place).try_into().ok()?, ranking.total.try_into().ok()?))
+        });
+        if self.phase() == Phase::Finished {
+            self.card.rank_gain = self
+                .launch_rank
+                .zip(self.card.rank)
+                .and_then(|(old, (new, _))| (i64::from(old) - i64::from(new)).try_into().ok());
+        }
+        let pr = ranking.personal.map(|(_, r)| r);
         let world = if let Some(record) = &wr {
             Self::line(db, record.id)?
         } else {
@@ -32,7 +87,7 @@ impl Runner {
         self.wr_ns = wr.map(|r| r.run.elapsed_ns);
         self.pr_ns = pr.map(|r| r.run.elapsed_ns);
         self.lines = Lines { world, personal };
-        Ok(())
+        self.stage_ranks(s)
     }
 }
 
@@ -297,19 +352,42 @@ impl Plugin for PersonalBests {
 
     fn on_event(&mut self, s: &mut Services<'_>, r: &mut Runner, event: Event) -> Result<()> {
         match event {
+            Event::Start => {
+                r.launch_rank = r.card.rank.map(|(place, _)| place);
+                r.card.finish = None;
+                r.card.rank_gain = None;
+            }
             Event::Split(split) => {
                 r.timer.comparison = Some(compare(split, &r.lines));
-                r.notice(format_args!(
-                    "{:?} {}  •  {}",
-                    split.kind,
-                    split.number,
-                    Time(split.elapsed_ns)
-                ));
+                r.notify(
+                    NoticeTone::Split,
+                    format_args!(
+                        "{:?} {}  •  {}",
+                        split.kind,
+                        split.number,
+                        Time(split.elapsed_ns)
+                    ),
+                );
+            }
+            Event::Unranked(run) => {
+                r.timer.comparison = Some(Comparison {
+                    gate: Gate::Finish,
+                    speed: run.finish_speed.unwrap_or_default(),
+                    personal: None,
+                    world: None,
+                });
+                r.notify(
+                    NoticeTone::Finish,
+                    format_args!("Finish  •  {}  •  unranked", Time(run.elapsed_ns)),
+                );
             }
             Event::Complete(run, result) => {
                 let status = status(result);
                 if run.board == r.board {
                     finish(r, run, result);
+                    if !s.shared.db.live() || s.shared.db.backend() == "volatile" {
+                        r.ranks(s)?;
+                    }
                     let mut course = ArrayString::<24>::new();
                     if run.board.stage > 0 {
                         write!(course, "Stage {}", run.board.stage)?;
@@ -318,8 +396,16 @@ impl Plugin for PersonalBests {
                     } else {
                         write!(course, "Bonus {}", run.board.track)?;
                     }
+                    let tone = if result.world_record {
+                        NoticeTone::WR
+                    } else if result.saved.is_some() {
+                        NoticeTone::PB
+                    } else {
+                        NoticeTone::Finish
+                    };
                     s.announce(
                         crate::Topic::Records,
+                        tone,
                         Some(r.id),
                         format_args!(
                             "{status}  •  {}  {}  •  {course} / {}  •  {} jump{}",
@@ -330,22 +416,28 @@ impl Plugin for PersonalBests {
                             plural(run.jumps)
                         ),
                     );
-                    r.notice(format_args!(
-                        "{status}  •  {}  •  {} jump{}  {} strafe{}  {}.{:02}% sync",
-                        Time(run.elapsed_ns),
-                        run.jumps,
-                        plural(run.jumps),
-                        run.strafes,
-                        plural(run.strafes),
-                        run.sync / 100,
-                        run.sync % 100
-                    ));
+                    r.notify(
+                        tone,
+                        format_args!(
+                            "{status}  •  {}  •  {} jump{}  {} strafe{}  {}.{:02}% sync",
+                            Time(run.elapsed_ns),
+                            run.jumps,
+                            plural(run.jumps),
+                            run.strafes,
+                            plural(run.strafes),
+                            run.sync / 100,
+                            run.sync % 100
+                        ),
+                    );
                 } else {
-                    r.notice(format_args!(
-                        "Stage {}  •  {status}  {}",
-                        run.board.stage,
-                        Time(run.elapsed_ns)
-                    ));
+                    r.notify(
+                        NoticeTone::Split,
+                        format_args!(
+                            "Stage {}  •  {status}  {}",
+                            run.board.stage,
+                            Time(run.elapsed_ns)
+                        ),
+                    );
                 }
             }
             _ => {}

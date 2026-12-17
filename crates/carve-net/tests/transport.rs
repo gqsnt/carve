@@ -983,7 +983,7 @@ fn frozen_crv14_query_and_hello_both_get_readable_rejection() -> Result<()> {
         assert_eq!(&header[..5], b"CRV\x0e\x04");
         assert_eq!(&header[5..13], &987u64.to_le_bytes());
         assert_eq!(usize::from(header[13]), header.len() - 14);
-        assert!(std::str::from_utf8(&header[14..])?.contains("requires CRV16"));
+        assert!(std::str::from_utf8(&header[14..])?.contains("requires CRV17"));
         raw[11] ^= 1;
         assert!(upgrade_reply(&raw).is_none());
     }
@@ -1108,6 +1108,7 @@ fn third_widget_is_independent_of_audio_for_spectator_and_runner() -> Result<()>
         slot,
         order: 7,
         caption: "TELEMETRY".try_into()?,
+        hints: carve_ext_abi::Hints::SSJ,
         accent: 2,
     });
     let raw = defs.encode().context("encode")?;
@@ -1139,6 +1140,9 @@ fn third_widget_is_independent_of_audio_for_spectator_and_runner() -> Result<()>
             gain: -380 + tick as i32,
             sync: 8400,
             efficiency: 9910,
+            strafes: 3,
+            air_ticks: 78,
+            flags: 1,
         };
         v.timer_tone = (tick % 3 != 0).then_some((tick, TimerTone::WorldRecord));
         let mut got = None;
@@ -1254,3 +1258,6 @@ fn thousand_ordered_events_with_loss_reorder_and_explicit_overflow() -> Result<(
     }
     Ok(())
 }
+
+#[path = "transport/crv17_envelope.rs"]
+mod crv17_envelope;

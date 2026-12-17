@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 const PART: usize = 1024;
 const BURST: usize = 6;
-const KEYS: usize = 13;
+pub const KEYS: usize = 18;
 const _: () = assert!(KEYS <= u32::BITS as usize);
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,9 +25,14 @@ pub enum Key {
     ChatMap,
     Subscribe,
     Group,
+    Sheet,
+    Ask,
+    Context,
+    Slots,
+    Ribbon,
 }
 impl Key {
-    const ALL: [Self; KEYS] = [
+    pub const ALL: [Self; KEYS] = [
         Self::Manifest,
         Self::Course,
         Self::Widgets,
@@ -41,11 +46,16 @@ impl Key {
         Self::ChatMap,
         Self::Subscribe,
         Self::Group,
+        Self::Sheet,
+        Self::Ask,
+        Self::Context,
+        Self::Slots,
+        Self::Ribbon,
     ];
     fn read(b: u8) -> Option<Self> {
         Self::ALL.get(b as usize).copied()
     }
-    fn cap(self) -> usize {
+    pub const fn cap(self) -> usize {
         match self {
             Self::Manifest => 4096,
             Self::Course => 72 * 1024,
@@ -56,6 +66,11 @@ impl Key {
             Self::Hub | Self::ChatMap => 4096,
             Self::Subscribe => 8,
             Self::Group => group::MAX_BYTES,
+            Self::Sheet => 4096,
+            Self::Ask => 128,
+            Self::Context => 1024,
+            Self::Slots => 2048,
+            Self::Ribbon => 512,
         }
     }
 }
@@ -239,13 +254,16 @@ impl Channel {
                 let (key, generation, got, sent) = p
                     .parse(p.kind, |r| {
                         Some((
-                            Key::read(r.u8()?)?,
+                            r.u8()?,
                             r.u32()?,
                             u128::from_le_bytes(r.take(16)?.try_into().ok()?),
                             r.u32()?,
                         ))
                     })
                     .context("invalid ack")?;
+                let Some(key) = Key::read(key) else {
+                    return Ok(response);
+                };
                 let s = &mut self.out[key as usize];
                 if s.generation == generation && s.missing & got != 0 {
                     self.rto.sample(tick.wrapping_sub(sent));
@@ -257,25 +275,41 @@ impl Channel {
             }
             PacketKind::Reliable => {
                 let mut r = codec::Reader(p.payload);
-                let key = r.u8().and_then(Key::read).context("invalid key")?;
-                ensure!(
-                    server
-                        == matches!(
-                            key,
-                            Key::Select | Key::Prepared | Key::Navigate | Key::Subscribe
-                        ),
-                    "wrong channel direction"
-                );
+                let tag = r.u8().context("missing key")?;
+                let key = Key::read(tag);
                 let generation = r.u32().context("missing generation")?;
                 let len = r.u32().context("missing size")? as usize;
                 let start = usize::from(r.u8().context("missing fragment")?) * PART;
                 let sent = r.u32().context("missing sent clock")?;
                 ensure!(
                     generation != 0
-                        && len <= key.cap()
+                        && len <= key.map_or(128 * PART, Key::cap)
                         && start < len.max(1)
                         && r.0.len() == PART.min(len - start),
                     "fragment bounds"
+                );
+                let ack = |got: u128| {
+                    codec::packet(PacketKind::Ack, p.token, |b| {
+                        b.u8(tag)?;
+                        b.u32(generation)?;
+                        b.bytes(&got.to_le_bytes())?;
+                        b.u32(sent)
+                    })
+                };
+                let bit = 1u128 << (start / PART);
+                let Some(key) = key else {
+                    // Unknown lanes require neither assembly nor retained state.
+                    // Selectively ACK only the fragment actually received.
+                    response.ack = ack(bit);
+                    return Ok(response);
+                };
+                ensure!(
+                    server
+                        == matches!(
+                            key,
+                            Key::Select | Key::Prepared | Key::Navigate | Key::Subscribe | Key::Ask
+                        ),
+                    "wrong channel direction"
                 );
                 let s = &mut self.incoming[key as usize];
                 if generation != s.generation {
@@ -288,7 +322,6 @@ impl Channel {
                     s.len = len;
                 }
                 ensure!(s.len == len, "generation resized");
-                let bit = 1u128 << (start / PART);
                 if s.got & bit == 0 {
                     s.data[start..start + r.0.len()].copy_from_slice(r.0);
                     s.got |= bit;
@@ -300,12 +333,7 @@ impl Channel {
                         });
                     }
                 }
-                response.ack = codec::packet(PacketKind::Ack, p.token, |b| {
-                    b.u8(key as u8)?;
-                    b.u32(generation)?;
-                    b.bytes(&s.got.to_le_bytes())?;
-                    b.u32(sent)
-                });
+                response.ack = ack(s.got);
             }
             _ => anyhow::bail!("unexpected packet"),
         }

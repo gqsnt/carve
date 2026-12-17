@@ -13,6 +13,18 @@ pub struct Stats {
     previous: Option<[f32; 2]>,
 }
 
+/// Shared by the per-run counters and per-flight presentation adapter.
+/// Keep the last filtered input across takeoff and ground contact.
+pub(super) fn strafe_edge(style: Style, [forward, side]: [f32; 2], cmd: UserCmd) -> bool {
+    let pressed = |v: f32, old: f32| v > 0. && old <= 0. || v < 0. && old >= 0.;
+    match style {
+        Style::Sideways => pressed(cmd.forward, forward),
+        Style::WOnly => cmd.forward > 0. && forward <= 0.,
+        Style::HalfSideways => pressed(cmd.side, side),
+        _ => cmd.forward == 0. && pressed(cmd.side, side),
+    }
+}
+
 impl Stats {
     pub fn sync(self) -> u16 {
         if self.turns == 0 {
@@ -35,13 +47,7 @@ impl Stats {
             return;
         }
         let [forward, side] = last.unwrap_or_default();
-        let pressed = |v: f32, old: f32| v > 0. && old <= 0. || v < 0. && old >= 0.;
-        let strafe = match p.style {
-            Style::Sideways => pressed(cmd.forward, forward),
-            Style::WOnly => cmd.forward > 0. && forward <= 0.,
-            Style::HalfSideways => pressed(cmd.side, side),
-            _ => cmd.forward == 0. && pressed(cmd.side, side),
-        };
+        let strafe = strafe_edge(p.style, [forward, side], cmd);
         self.strafes = self.strafes.saturating_add(u32::from(strafe));
 
         let turn = (cmd.yaw - m.before.yaw + 180.).rem_euclid(360.) - 180.;
@@ -426,6 +432,18 @@ impl Course {
         })
     }
 
+    pub(super) fn start_limit(&self, stage: u16, branch: u16) -> Option<f32> {
+        let start = match self.route(stage).ok()?.start {
+            Some(i) => self.zones.get(i + usize::from(branch))?,
+            None => self
+                .zones
+                .iter()
+                .find(|z| z.kind == ZoneKind::Start && z.number == branch)
+                .or_else(|| self.zones.iter().find(|z| z.kind == ZoneKind::Start))?,
+        };
+        (start.speed_limit > 0.).then_some(start.speed_limit)
+    }
+
     /// The start point for a ranked stage, including alternate routes.
     /// Stage zero is the whole course.
     pub fn stage_spawn(&self, stage: u16, branch: u16) -> Result<Pose> {
@@ -668,6 +686,9 @@ impl Attempt {
         }
         self.phase = Phase::Finished;
         if !t.eligible || run.player.unranked() {
+            if run.board == t.board {
+                events.emit(Event::Unranked(run))?;
+            }
             return Ok(());
         }
         events.eligible += 1;

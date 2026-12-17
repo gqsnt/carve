@@ -25,7 +25,34 @@ pub struct SpectateTarget {
     index: usize,
 }
 
+/// Count validated spectators during the existing watch pass. Coalesce
+/// changes at the source, without polling or walking the room per viewer.
+#[derive(Default)]
+pub(super) struct Count {
+    pending: u16,
+    published: u16,
+    last_change: Option<u32>,
+}
+impl Count {
+    fn commit(&mut self, now: u32, interval: u32) {
+        let n = std::mem::take(&mut self.pending);
+        if n != self.published
+            && self
+                .last_change
+                .is_none_or(|t| now.wrapping_sub(t) >= interval)
+        {
+            self.last_change = Some(now);
+            self.published = n;
+        }
+    }
+}
+
 impl Session {
+    pub fn context(&self) -> carve_net::CourseContext {
+        let mut card = self.runner.context();
+        card.spectators = self.watching.published;
+        card
+    }
     pub fn target(&self) -> Option<SpectateTarget> {
         self.focus.filter(|_| self.runner.live())
     }
@@ -211,12 +238,22 @@ impl Server {
                 continue;
             };
             s.feed.take();
-            if s.target().is_some() && self.focus(i).is_none() {
+            let Some(target) = s.target() else { continue };
+            if self.focus(i).is_some() {
+                if let Some(subject) = self.session_mut(target.index) {
+                    subject.watching.pending += 1;
+                }
+            } else {
                 let _ = self.command(i, "!r");
                 if let Some(s) = self.session_mut(i) {
                     s.runner.notice(format_args!("Runner left the feed"));
                 }
             }
+        }
+        let interval =
+            1_000_000_000u32.div_ceil(self.host.physics().rate.interval().as_nanos() as u32);
+        for s in self.slots.iter_mut().flatten() {
+            s.watching.commit(self.clock, interval);
         }
     }
 

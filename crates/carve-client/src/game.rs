@@ -208,6 +208,17 @@ impl Game {
             Link::Remote(r) => r.select(choice),
         }
     }
+    pub fn context(&self) -> Option<carve_net::CourseContext> {
+        match &self.link {
+            Link::Local(l) => Some(
+                l.server
+                    .focus(l.id())
+                    .or_else(|| l.server.session(l.id()))?
+                    .context(),
+            ),
+            Link::Remote(r) => r.context().copied(),
+        }
+    }
     pub fn widgets(&self) -> carve_net::Definitions {
         match &self.link {
             Link::Local(l) => l

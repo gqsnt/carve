@@ -435,10 +435,26 @@ impl Storage for Live {
             data.remember(id, bytes.to_vec())
         }
         if v.saved.is_some() {
+            // Publish volatile board updates through the same change signal
+            // as durable writes, including PB rank changes for other runners.
+            self.dirty = true;
             data.add(record, splits.to_vec());
             data.indexed();
         }
         Ok(v)
+    }
+    fn stage_times(&self, board: Board, player: PlayerId) -> Result<(Option<u64>, Option<u64>)> {
+        let Some(t) = self.data.boards.get(&board) else {
+            return Ok((None, None));
+        };
+        let time = |r: &Record| r.run.elapsed_ns;
+        Ok((
+            t.rows.first().map(time),
+            t.by_player
+                .get(&player)
+                .and_then(|&i| t.rows.get(i))
+                .map(time),
+        ))
     }
     fn best(&self, b: Board, p: Option<AccountId>) -> Result<Option<Record>> {
         Ok(match p {

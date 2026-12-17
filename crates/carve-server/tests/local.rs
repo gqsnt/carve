@@ -832,3 +832,31 @@ fn log_only_flags_persist_one_bounded_slice_without_foreground_allocations() -> 
     }
     Ok(())
 }
+
+#[test]
+fn context_tracks_live_watchers_without_polling() -> Result<()> {
+    let mut server = server()?;
+    let target = server.join("Ace", false)?;
+    let a = server.join("Bee", false)?;
+    let b = server.join("Cee", false)?;
+    let session = server.session(target).context("runner")?.session;
+    let count = |s: &carve_server::Server| s.session(target).unwrap().context().spectators;
+    assert_eq!(count(&server), 0);
+    server.watch(a, session)?;
+    server.tick(&[]);
+    assert_eq!(count(&server), 1);
+    server.watch(b, session)?;
+    for _ in 0..99 {
+        server.tick(&[]);
+        assert_eq!(count(&server), 1);
+    }
+    server.tick(&[]);
+    assert_eq!(count(&server), 2);
+    server.leave(a);
+    server.command(b, "!r")?;
+    for _ in 0..100 {
+        server.tick(&[]);
+    }
+    assert_eq!(count(&server), 0);
+    Ok(())
+}

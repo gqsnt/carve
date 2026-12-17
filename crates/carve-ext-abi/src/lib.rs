@@ -1,12 +1,12 @@
 #![no_std]
 //! Internal-unstable until the public WASM boundary.
-//! Version 2 of the extension boundary. No engine handles, borrowed strings,
+//! Version 3 of the extension boundary. No engine handles, borrowed strings,
 //! platform-dependent layout, or authority to mutate simulation or storage.
 //! All integers and IEEE-754 fields use little-endian lanes. Reserved bytes
 //! must be zero, so a value has just one valid wire representation.
 use arrayvec::ArrayString;
 
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 pub mod world;
 pub use world::{AvatarStyle, SessionId};
 pub const EVENT_BYTES: usize = 40;
@@ -21,6 +21,8 @@ pub const WALK: u16 = 8;
 pub const PRESSED: u16 = 16;
 pub const AIR: u16 = 32;
 pub const TURN_KEY: u16 = 64;
+/// A direction change accepted by the host's style-specific run statistics.
+pub const STRAFE: u16 = 128;
 pub const MAX_WIDGETS: usize = 2;
 pub type Caption = ArrayString<20>;
 pub type Message = ArrayString<96>;
@@ -38,7 +40,67 @@ impl Widget {
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Slot {
+    Centre = 1,
+    Rail,
+    Log,
+    Card,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ModeHint {
+    #[default]
+    Any,
+    Surf,
+    Bhop,
+}
+
+/// Three ascending percentage thresholds, in gain, sync and efficiency
+/// order. A zero triple leaves that metric to the client.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Hints {
+    pub slot: Option<Slot>,
+    pub mode: ModeHint,
+    pub bands: [[u8; 3]; 3],
+}
+impl Hints {
+    pub const WIDTH: usize = 11;
+    pub const SSJ: Self = Self {
+        slot: Some(Slot::Log),
+        mode: ModeHint::Bhop,
+        bands: [[55, 70, 82], [70, 85, 94], [55, 70, 83]],
+    };
+    pub fn encode(self) -> [u8; Self::WIDTH] {
+        let mut b = [0; Self::WIDTH];
+        b[0] = self.slot.map_or(0, |s| s as u8);
+        b[1] = self.mode as u8;
+        b[2..].copy_from_slice(self.bands.as_flattened());
+        b
+    }
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let b: &[u8; Self::WIDTH] = bytes.try_into().ok()?;
+        let slot = *[
+            None,
+            Some(Slot::Centre),
+            Some(Slot::Rail),
+            Some(Slot::Log),
+            Some(Slot::Card),
+        ]
+        .get(b[0] as usize)?;
+        let mode = *[ModeHint::Any, ModeHint::Surf, ModeHint::Bhop].get(b[1] as usize)?;
+        let mut bands = [[0; 3]; 3];
+        bands.as_flattened_mut().copy_from_slice(&b[2..]);
+        bands
+            .iter()
+            .all(|&[a, b, c]| c == 0 && b == 0 && a == 0 || a < b && b < c && c <= 100)
+            .then_some(Self { slot, mode, bands })
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WidgetDef {
+    pub hints: Hints,
     pub kind: Widget,
     pub order: u8,
     pub caption: Caption,
@@ -55,20 +117,28 @@ pub struct JumpStats {
     pub gain: i32,
     pub sync: u16,
     pub efficiency: u16,
+    pub strafes: u8,
+    pub air_ticks: u16,
+    pub flags: u8,
 }
 
 impl JumpStats {
-    pub fn words(self) -> [u32; 2] {
+    pub const FLIGHT: u8 = 1;
+    pub fn words(self) -> [u32; 3] {
         [
             self.gain as u32,
             u32::from(self.sync) | u32::from(self.efficiency) << 16,
+            u32::from(self.strafes) | u32::from(self.air_ticks) << 8 | u32::from(self.flags) << 24,
         ]
     }
-    pub fn from_words([gain, rates]: [u32; 2]) -> Option<Self> {
+    pub fn from_words([gain, rates, flight]: [u32; 3]) -> Option<Self> {
         let v = Self {
             gain: gain as i32,
             sync: rates as u16,
             efficiency: (rates >> 16) as u16,
+            strafes: flight as u8,
+            air_ticks: (flight >> 8) as u16,
+            flags: (flight >> 24) as u8,
         };
         (v.sync <= 10000 && v.efficiency <= 10000).then_some(v)
     }
@@ -178,7 +248,7 @@ impl ExtEvent {
                     air_cap: scalar(32)?,
                     air_step: scalar(36)?,
                 };
-                (t.flags < 128
+                (t.flags < 256
                     && t.speed >= 0.
                     && t.after >= 0.
                     && (0.0..=30.).contains(&t.air_cap)
@@ -216,6 +286,7 @@ impl ExtEffect {
                 b[2] = d.kind as u8;
                 b[3] = d.order;
                 b[4] = d.accent;
+                b[26..26 + Hints::WIDTH].copy_from_slice(&d.hints.encode());
                 label = Message::from(d.caption.as_str()).ok();
             }
             Self::RemoveWidget(w) => {
@@ -231,9 +302,10 @@ impl ExtEffect {
             }
             Self::UpdateJumpStats(stats) => {
                 b[1] = 6;
-                let [gain, rates] = stats.words();
+                let [gain, rates, flight] = stats.words();
                 b[4..8].copy_from_slice(&gain.to_le_bytes());
                 b[8..12].copy_from_slice(&rates.to_le_bytes());
+                b[12..16].copy_from_slice(&flight.to_le_bytes());
             }
             Self::FlagTelemetry { code, tick, value } => {
                 b[1] = 5;
@@ -262,13 +334,18 @@ impl ExtEffect {
                 order: b[3],
                 accent: b[4],
                 caption: Caption::from(label()?).ok()?,
+                hints: Hints::decode(&b[26..26 + Hints::WIDTH])?,
             }),
             3 => Self::RemoveWidget(Widget::get(b[2])?),
             4 => Self::UpdateWidgetVal(
                 Widget::get(b[2])?,
                 [word(b, 4)? as i32, word(b, 8)? as i32, word(b, 12)? as i32],
             ),
-            6 => Self::UpdateJumpStats(JumpStats::from_words([word(b, 4)?, word(b, 8)?])?),
+            6 => Self::UpdateJumpStats(JumpStats::from_words([
+                word(b, 4)?,
+                word(b, 8)?,
+                word(b, 12)?,
+            ])?),
             5 => Self::FlagTelemetry {
                 code: b[2],
                 tick: word(b, 4)?,
@@ -307,5 +384,39 @@ impl Definitions {
             result.0[i] = Some(d);
         }
         Some(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn v3_jump_word_and_semantic_hints() {
+        assert_eq!((VERSION, EVENT_BYTES, EFFECT_BYTES), (3, 40, 112));
+        let s = JumpStats {
+            gain: -505,
+            sync: 9499,
+            efficiency: 8021,
+            strafes: 5,
+            air_ticks: 513,
+            flags: 1,
+        };
+        assert_eq!(s.words()[2], 0x0102_0105);
+        let fx = ExtEffect::UpdateJumpStats(s);
+        assert_eq!(ExtEffect::decode(&fx.encode()), Some(fx));
+        let mut old = fx.encode();
+        old[0] = 2;
+        assert!(ExtEffect::decode(&old).is_none());
+        let d = ExtEffect::UpsertWidgetDef(WidgetDef {
+            kind: Widget::Ssj,
+            order: 1,
+            accent: 0,
+            hints: Hints::SSJ,
+            caption: Caption::from("jump").unwrap(),
+        });
+        let mut b = d.encode();
+        assert_eq!(ExtEffect::decode(&b), Some(d));
+        b[29] = 0;
+        assert!(ExtEffect::decode(&b).is_none());
     }
 }

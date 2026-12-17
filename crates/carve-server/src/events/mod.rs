@@ -235,7 +235,11 @@ impl MapWorld {
                                 .flatten()
                                 .filter(|s| s.event.belongs(n))
                             {
-                                s.channel_notice(carve_net::chat::EVENTS, &text);
+                                s.channel_notice(
+                                    carve_net::chat::EVENTS,
+                                    carve_net::NoticeTone::Plain,
+                                    &text,
+                                );
                             }
                         }
                     }

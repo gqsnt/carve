@@ -46,6 +46,7 @@ pub struct Session {
     pub session: carve_net::SessionId,
     pub party: [carve_net::SessionId; 4],
     focus: Option<SpectateTarget>,
+    watching: watch::Count,
     reviewing: bool,
     archive: Option<watch::Pending>,
     feed: std::cell::OnceCell<Option<carve_net::LiveFeed>>,
@@ -215,7 +216,7 @@ impl MapWorld {
                     carve_plugins::Topic::Records => carve_net::chat::RECORDS,
                     carve_plugins::Topic::Events => carve_net::chat::EVENTS,
                 };
-                s.channel_notice(channel, &note.text);
+                s.channel_notice(channel, note.tone, &note.text);
             }
         }
     }
@@ -277,6 +278,7 @@ impl MapWorld {
             session,
             party: Default::default(),
             focus: None,
+            watching: Default::default(),
             feed: Default::default(),
             epoch: self.generations[id],
             last: Step::default(),
@@ -408,6 +410,7 @@ impl MapWorld {
             if count > 1 {
                 use std::fmt::Write;
                 message.except = None;
+                message.tone = carve_net::NoticeTone::Finish;
                 message.text.clear();
                 let _ = write!(message.text, "{count} finishes  •  !top for standings");
             }
@@ -462,7 +465,8 @@ impl MapWorld {
                 if let Some(s) = self.session_mut(i) {
                     s.line_ack = line.id;
                     if let Err(e) = result {
-                        s.runner.notice(format_args!("{e}"));
+                        s.runner
+                            .notify(carve_net::NoticeTone::Error, format_args!("{e}"));
                     }
                 }
             }
@@ -485,7 +489,10 @@ impl MapWorld {
             s.last = match self.host.step(&self.arena.map, r, cmd) {
                 Ok(result) => result,
                 Err(e) => {
-                    r.notice(format_args!("Game service error • {e}"));
+                    r.notify(
+                        carve_net::NoticeTone::Critical,
+                        format_args!("Game service error • {e}"),
+                    );
                     stats.errors += 1;
                     Step::default()
                 }

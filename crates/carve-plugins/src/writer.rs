@@ -195,7 +195,7 @@ impl Host {
                     r.timer.main.phase = Phase::Invalid;
                     r.timer.comparison = None;
                 }
-                r.notice(format_args!("Time not saved  •  {e}"));
+                r.notify(NoticeTone::Error, format_args!("Time not saved  •  {e}"));
                 bail!("record save failed: {e}");
             }
         };
@@ -221,14 +221,13 @@ impl Host {
             shared: &mut self.shared,
         };
         let event = Event::Complete(run, outcome);
-        if let Some(tone) = event.cue().and_then(AudioCue::timer) {
-            r.timer_tone = Some((pending.clock, tone));
-        }
         for plugin in &mut self.plugins {
-            if let Some(cue) = event.cue() {
-                plugin.on_audio(r, cue);
-            }
             plugin.on_event(&mut services, r, event)?;
+        }
+        if pending.main
+            && let Some(cue) = event.cue(r)
+        {
+            r.emit_tone(pending.clock, cue, &mut self.plugins);
         }
         Ok(())
     }

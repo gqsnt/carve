@@ -26,6 +26,13 @@ fn def(kind: Widget, enabled: bool, emit: &mut dyn FnMut(ExtEffect)) {
     if let Ok(caption) = Caption::from(label) {
         emit(UpsertWidgetDef(WidgetDef {
             kind,
+            hints: match kind {
+                Ssj => Hints::SSJ,
+                Trainer => Hints {
+                    slot: Some(Slot::Rail),
+                    ..Hints::default()
+                },
+            },
             order,
             accent,
             caption,

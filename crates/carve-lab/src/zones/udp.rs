@@ -1,4 +1,4 @@
-//! Test-only pose injection over the real CRV16 client and dedicated server.
+//! Test-only pose injection over the real CRV17 client and dedicated server.
 use super::*;
 use carve_net::{MAX_PACKET, PacketKind, Remote};
 use carve_server::{Arena, Dedicated, Server};

@@ -103,3 +103,30 @@ impl Selection {
         })
     }
 }
+
+/// CRV17 sheet cells always carry a bounded text representation. A client
+/// unfamiliar with a column's formatting hint still shows its contents.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Column {
+    #[default]
+    Text,
+    Number,
+    Time,
+    Delta,
+    Badge,
+}
+impl Column {
+    pub fn decode(tag: u8) -> Self {
+        [
+            Self::Text,
+            Self::Number,
+            Self::Time,
+            Self::Delta,
+            Self::Badge,
+        ]
+        .get(usize::from(tag))
+        .copied()
+        .unwrap_or_default()
+    }
+}

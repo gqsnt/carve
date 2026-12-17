@@ -7,6 +7,7 @@ use carve_extensions::{Ssj, StrafeTrainer};
 #[derive(Default)]
 pub(super) struct Runtime {
     dispatches: u64,
+    previous: [f32; 2],
     ssj: Option<Ssj>,
     monitor: Option<Monitor>,
     trainer: Option<StrafeTrainer>,
@@ -16,6 +17,7 @@ pub(super) struct Runtime {
 }
 impl Runtime {
     pub fn reset(&mut self) {
+        self.previous = [0.; 2];
         self.handle(ExtEvent::Reset);
         if let Some(m) = &mut self.monitor {
             self.dispatches += 1;
@@ -153,7 +155,13 @@ impl Runner {
         if !r.watching()
             && (r.ext.ssj.is_some() || r.ext.trainer.is_some() || r.ext.monitor.is_some())
         {
-            let sample = observe(r.clock as u32, s.physics(), &r.player, m);
+            let sample = sample(
+                r.clock as u32,
+                s.physics(),
+                &r.player,
+                m,
+                &mut r.ext.previous,
+            );
             r.present(ExtEvent::Telemetry(sample));
             if let Some(m) = &mut r.ext.monitor {
                 r.ext.dispatches += 1;
@@ -172,22 +180,39 @@ impl Runner {
     }
 }
 pub fn observe(tick: u32, cfg: Physics, player: &Player, m: &Movement) -> ExtTelemetry {
+    sample(tick, cfg, player, m, &mut [0.; 2])
+}
+
+fn sample(
+    tick: u32,
+    cfg: Physics,
+    player: &Player,
+    m: &Movement,
+    previous: &mut [f32; 2],
+) -> ExtTelemetry {
+    let cmd = m.before.style_input(m.input);
+    let air = !player.grounded() && player.water_level == 0;
+    let walk = player.mode == carve_sim::MoveMode::Walk;
+    let cut = m.result.teleported || m.result.reset_view || m.result.block_reset;
+    let strafe = !cut && air && walk && timer::strafe_edge(player.style, *previous, cmd);
+    *previous = if cut {
+        [0.; 2]
+    } else {
+        [cmd.forward, cmd.side]
+    };
     let mut flags = 0;
     for (test, flag) in [
         (player.grounded(), GROUND),
         (m.result.movement.jumped, JUMP),
+        (cut, TELEPORT),
+        (walk, WALK),
+        (strafe, STRAFE),
+        (cmd.held(carve_sim::buttons::JUMP), PRESSED),
         (
-            m.result.teleported || m.result.reset_view || m.result.block_reset,
-            TELEPORT,
-        ),
-        (player.mode == carve_sim::MoveMode::Walk, WALK),
-        (m.input.held(carve_sim::buttons::JUMP), PRESSED),
-        (
-            m.input.held(carve_sim::buttons::TURN_LEFT)
-                ^ m.input.held(carve_sim::buttons::TURN_RIGHT),
+            cmd.held(carve_sim::buttons::TURN_LEFT) ^ cmd.held(carve_sim::buttons::TURN_RIGHT),
             TURN_KEY,
         ),
-        (!player.grounded() && player.water_level == 0, AIR),
+        (air, AIR),
     ] {
         if test {
             flags |= flag;
@@ -197,9 +222,9 @@ pub fn observe(tick: u32, cfg: Physics, player: &Player, m: &Movement) -> ExtTel
         tick,
         dt_ns: cfg.rate.interval().as_nanos() as u32,
         flags,
-        yaw_delta: (m.input.yaw - m.before.yaw + 180.).rem_euclid(360.) - 180.,
-        side: m.input.side,
-        forward: m.input.forward,
+        yaw_delta: (cmd.yaw - m.before.yaw + 180.).rem_euclid(360.) - 180.,
+        side: cmd.side,
+        forward: cmd.forward,
         speed: m.before.speed(),
         after: player.speed(),
         air_cap: m.result.movement.air_cap,
@@ -272,5 +297,64 @@ impl Runner {
     }
     pub fn signals(&self) -> Option<SignalCounts> {
         self.ext.monitor.as_ref().map(|m| m.counts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use carve_sim::Style;
+
+    #[test]
+    fn style_filtered_stf_tracks_true_per_flight_edges() {
+        for (style, expected) in [
+            (Style::Normal, 2),
+            (Style::Sideways, 2),
+            (Style::HalfSideways, 2),
+            (Style::WOnly, 1),
+        ] {
+            let p = Player {
+                style,
+                ground: None,
+                ..Player::default()
+            };
+            let mut last = [0.; 2];
+            let mut ext = Runtime::default();
+            ext.handle(ExtEvent::Init { bhop: true });
+            for (i, (forward, side)) in [
+                (0., 0.),
+                (0., 300.),
+                (0., 300.),
+                (0., -300.),
+                (300., 300.),
+                (300., -300.),
+                (-300., 300.),
+                (0., 0.),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut m = Movement {
+                    before: p,
+                    input: UserCmd {
+                        forward,
+                        side,
+                        ..Default::default()
+                    },
+                    result: Step::default(),
+                };
+                m.result.movement.jumped = i == 0 || i == 7;
+                m.result.movement.air_cap = 30.;
+                m.result.movement.air_step = 30.;
+                let t = sample(i as u32, Physics::BHOP, &p, &m, &mut last);
+                let applied = p.style_input(m.input);
+                assert_eq!((t.forward, t.side), (applied.forward, applied.side));
+                ext.handle(ExtEvent::Telemetry(t));
+            }
+            assert_eq!(ext.values.0[0][0], 2);
+            assert_eq!(ext.values.1.strafes, expected, "{style:?}");
+            assert_eq!(ext.values.1.air_ticks, 7);
+            assert_eq!(ext.values.1.flags, JumpStats::FLIGHT);
+        }
     }
 }

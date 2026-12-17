@@ -1,10 +1,10 @@
-//! CRV16 presentation slots. The two built-in displays are adapters. A
+//! CRV17 presentation slots. The two built-in displays are adapters. A
 //! third extension needs a definition and three values, not a wire change.
 use super::{ArrayString, ArrayVec, codec};
 use std::sync::Arc;
 pub const SLOTS: usize = 8;
 const PRIMARY: usize = SLOTS * 3;
-pub(super) const WORDS: usize = PRIMARY + 2;
+pub(super) const WORDS: usize = PRIMARY + 3;
 const _: () = assert!(carve_ext_abi::MAX_WIDGETS <= SLOTS && WORDS <= 32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HudSlot(u8);
@@ -38,7 +38,11 @@ impl Values {
         })
     }
     pub(super) fn from_lanes(fields: [u32; WORDS]) -> Option<Self> {
-        let stats = carve_ext_abi::JumpStats::from_words([fields[PRIMARY], fields[PRIMARY + 1]])?;
+        let stats = carve_ext_abi::JumpStats::from_words([
+            fields[PRIMARY],
+            fields[PRIMARY + 1],
+            fields[PRIMARY + 2],
+        ])?;
         Some(Self(
             std::array::from_fn(|i| std::array::from_fn(|j| fields[i * 3 + j] as i32)),
             stats,
@@ -55,6 +59,7 @@ impl From<carve_ext_abi::Values> for Values {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Definition {
+    pub hints: carve_ext_abi::Hints,
     pub slot: HudSlot,
     pub order: u8,
     pub accent: u8,
@@ -68,6 +73,7 @@ impl From<&carve_ext_abi::Definitions> for Definitions {
             d.0.iter()
                 .map(|def| {
                     def.map(|v| Definition {
+                        hints: v.hints,
                         slot: HudSlot(v.kind as u8),
                         order: v.order,
                         accent: v.accent,
@@ -86,7 +92,7 @@ impl Definitions {
         self.0[v.slot.index()] = Some(v)
     }
     pub fn encode(&self) -> Option<Arc<[u8]>> {
-        let mut b = codec::Buffer::<{ 1 + SLOTS * 24 }>::default();
+        let mut b = codec::Buffer::<{ 1 + SLOTS * (24 + carve_ext_abi::Hints::WIDTH) }>::default();
         b.u8(self.0.len() as u8)?;
         for (i, d) in self.0.iter().enumerate() {
             if let Some(v) = d {
@@ -97,6 +103,7 @@ impl Definitions {
                 b.u8(v.order)?;
                 b.u8(v.accent)?;
                 b.string(&v.caption)?;
+                b.bytes(&v.hints.encode())?;
             } else {
                 b.u8(255)?;
             }
@@ -125,6 +132,7 @@ impl Definitions {
                 order: r.u8()?,
                 accent: r.u8()?,
                 caption: r.string()?,
+                hints: carve_ext_abi::Hints::decode(r.take(carve_ext_abi::Hints::WIDTH)?)?,
             };
             if v.caption.trim().is_empty() {
                 return None;
