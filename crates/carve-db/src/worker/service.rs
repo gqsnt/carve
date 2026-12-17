@@ -98,16 +98,18 @@ impl StorageService {
                 }
             })?;
         boot.recv().context("storage failed to initialize")??;
+        let buffers = Mutex::new([
+            Pool::new(32, 256 * 1024),
+            Pool::new(2, 8 * 1024 * 1024 + 12),
+        ]);
+        drop(buffers.try_lock());
         Ok(Self {
             backend,
             queue: Arc::new(Queue {
                 tx: Some(tx),
                 thread: Some(thread),
                 charged: Arc::default(),
-                buffers: Mutex::new([
-                    Pool::new(32, 256 * 1024),
-                    Pool::new(2, 8 * 1024 * 1024 + 12),
-                ]),
+                buffers,
                 #[cfg(feature = "test-support")]
                 counters,
             }),
@@ -122,6 +124,7 @@ impl StorageService {
         let (results, rx) = mpsc::channel();
         let (ready, boot) = mpsc::sync_channel(1);
         let output = Arc::new(Mutex::new(Updates::default()));
+        drop(output.try_lock());
         self.queue
             .tx
             .as_ref()
