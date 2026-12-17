@@ -3,6 +3,7 @@
 mod device;
 #[cfg_attr(all(windows, target_env = "gnu"), path = "windows_gnu.rs")]
 mod driver;
+mod effects;
 mod mixer;
 mod music;
 #[cfg(test)]
@@ -82,11 +83,20 @@ pub(crate) struct Soundscape {
     tracks: Vec<music::Track>,
 }
 impl Soundscape {
-    pub fn new(scene: &Scene, map: &Map, assets: &Assets) -> Self {
+    pub fn new(scene: &Scene, map: &Map, assets: &Assets, game: Option<&std::path::Path>) -> Self {
         let tracks = music::tracks(&map.entities);
+        let mut assets = assets.fork();
+        if let Some(game) = game {
+            let sound = game.join("hl2/hl2_sound_misc_dir.vpk");
+            if sound.is_file()
+                && let Err(e) = assets.mount_vpk(&sound)
+            {
+                eprintln!("Base audio archive unavailable ({e})");
+            }
+        }
         Self {
             contacts: Contacts::new(scene),
-            assets: (!tracks.is_empty()).then(|| assets.fork()),
+            assets: (game.is_some() || !tracks.is_empty()).then_some(assets),
             tracks,
         }
     }
@@ -95,6 +105,7 @@ pub(crate) fn music_paths(map: &Map) -> Vec<String> {
     music::tracks(&map.entities)
         .into_iter()
         .map(|t| t.path)
+        .chain(effects::FILES.iter().map(|(_, path)| String::from(*path)))
         .collect()
 }
 
@@ -165,11 +176,23 @@ impl Audio {
         levels: Volume,
         test_sink: bool,
     ) -> Option<Self> {
-        let (mut audio, mixer, _) = Self::channel(rate, levels, scene.contacts);
+        let (mut audio, mut mixer, _) = Self::channel(rate, levels, scene.contacts);
+        // Installation assets are fixed for the device lifetime. Map switches
+        // replace only the ambient soundscape. Never decode in the callback.
+        let installed = scene
+            .assets
+            .as_ref()
+            .filter(|_| levels.archive_cues)
+            .map(Assets::installed);
         let shared = audio.control.clone();
         let worker = thread::Builder::new()
             .name("carve-audio".into())
-            .spawn(move || device::run(mixer, shared, test_sink))
+            .spawn(move || {
+                if let Some(files) = installed {
+                    mixer.effects = effects::Bank::load(files);
+                }
+                device::run(mixer, shared, test_sink)
+            })
             .map_err(|e| eprintln!("Audio disabled ({e})"))
             .ok()?;
         audio.worker = Some(worker.thread().clone());
@@ -177,7 +200,9 @@ impl Audio {
         Some(audio)
     }
     fn play(&self, assets: Option<Assets>, tracks: Vec<music::Track>, generation: u32) {
-        if let Some(assets) = assets {
+        if !tracks.is_empty()
+            && let Some(assets) = assets
+        {
             let shared = self.control.clone();
             let tx = self.music.clone();
             if let Err(e) = thread::Builder::new()

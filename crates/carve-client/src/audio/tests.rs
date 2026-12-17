@@ -422,3 +422,43 @@ fn silent_ramp_on_prediction_focus_and_peer_lanes() {
         assert!(frames.iter().any(|s| *s != 0.));
     }
 }
+
+#[test]
+#[ignore = "read-only installed sound packs"]
+fn installed_cues_and_fallback_per_slot() -> Result<()> {
+    let root = std::path::PathBuf::from(std::env::var_os("CARVE_GAME").context("CARVE_GAME")?);
+    let mut files = Assets::default();
+    files.mount_references(&root, effects::FILES.iter().map(|v| v.1))?;
+    files.mount_vpk(&root.join("hl2/hl2_sound_misc_dir.vpk"))?;
+    let (mut a, mut mix, _) =
+        Audio::channel(TickRate::Hundred, Volume::default(), Contacts::default());
+    mix.effects = effects::Bank::load(files.installed());
+    let mut frames = [0.; BLOCK];
+    let mut samples = 0;
+    for (i, &(s, path)) in effects::FILES.iter().enumerate() {
+        let (_, n) = mix.effects.find(s).context(path)?;
+        assert!((1..=RATE * 42 / 100).contains(&n));
+        samples += n;
+        a.local(i as u32, 0, s, 1.);
+        let mut peak = 0.0_f32;
+        for _ in 0..(n as usize).div_ceil(BLOCK / 2) {
+            mix.render(&mut frames);
+            for &v in &frames {
+                assert!(v.is_finite());
+                peak = peak.max(v.abs());
+            }
+        }
+        assert!(peak > 0.0001, "{path}");
+    }
+    assert!(mix.effects.find(Sound::Teleport).is_none());
+    assert!(
+        effects::Bank::load(Default::default())
+            .find(Sound::Jump)
+            .is_none()
+    );
+    println!(
+        "installed effects={} mono_frames={samples}",
+        effects::FILES.len()
+    );
+    Ok(())
+}

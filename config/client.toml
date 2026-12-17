@@ -23,6 +23,8 @@ quota_mib = 2048
 
 # Per-channel gain in percent. Wind and nearby runners are opt-in.
 [audio]
+# Prefer short, installed VPK effects. Missing cues use the built-in synth.
+archive_cues = true
 master = 65
 footsteps = 46
 movement = 54

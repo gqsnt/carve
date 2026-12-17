@@ -98,6 +98,7 @@ impl Control {
 }
 #[derive(Clone, Copy)]
 struct Voice {
+    sample: Option<u8>,
     kind: Sound,
     age: u32,
     len: u32,
@@ -121,7 +122,12 @@ fn bell(t: f32, f: f32) -> f32 {
         * libm::expf(-8.4 * t)
 }
 impl Voice {
-    fn sample(&mut self) -> [f32; 2] {
+    fn sample(&mut self, bank: &super::effects::Bank) -> [f32; 2] {
+        if let Some(index) = self.sample {
+            let value = bank.at(index, self.age);
+            self.age += 1;
+            return self.gain.map(|g| g * value);
+        }
         let t = self.age as f32 / RATE as f32;
         let x = self.age as f32 / self.len as f32;
         let phase = TAU * t;
@@ -186,6 +192,7 @@ impl Voice {
     }
 }
 pub(super) struct Mixer {
+    pub effects: super::effects::Bank,
     input: Receiver<Cue>,
     music: Receiver<Music>,
     block: [f32; BLOCK],
@@ -200,6 +207,7 @@ pub(super) struct Mixer {
 impl Mixer {
     pub fn new(input: Receiver<Cue>, music: Receiver<Music>, control: Arc<Control>) -> Self {
         Self {
+            effects: Default::default(),
             input,
             music,
             block: [0.; BLOCK],
@@ -228,10 +236,12 @@ impl Mixer {
                 .position(|v| v.is_some_and(|x| !matches!(x.kind, Sound::Timer(_))))
         });
         if let Some(i) = idx {
+            let loaded = self.effects.find(c.sound);
             self.voices[i] = Some(Voice {
+                sample: loaded.map(|x| x.0),
                 kind: c.sound,
                 age: 0,
-                len: c.sound.length(),
+                len: loaded.map_or_else(|| c.sound.length(), |x| x.1),
                 gain: [gain * (1. - c.pan.max(0.)), gain * (1. + c.pan.min(0.))],
                 noise: self.seed,
                 lp: 0.,
@@ -298,7 +308,7 @@ impl Mixer {
             }
             for slot in &mut self.voices {
                 if let Some(v) = slot {
-                    let [l, r] = v.sample();
+                    let [l, r] = v.sample(&self.effects);
                     frame[0] += l;
                     frame[1] += r;
                     if v.age >= v.len {

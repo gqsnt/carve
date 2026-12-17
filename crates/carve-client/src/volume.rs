@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Volume {
+    pub archive_cues: bool,
     pub master: u8,
     pub footsteps: u8,
     pub movement: u8,
@@ -15,6 +16,7 @@ pub struct Volume {
 impl Default for Volume {
     fn default() -> Self {
         Self {
+            archive_cues: true,
             master: 65,
             footsteps: 46,
             movement: 54,

@@ -118,6 +118,7 @@ impl Index {
 }
 
 struct Mount {
+    installed: bool,
     index: Index,
     media: Mutex<Media>,
 }
@@ -376,6 +377,7 @@ impl Assets {
         self.stats.invalid_paths += index.invalid;
         self.stats.indexed += index.entries.len();
         self.mounts.push(Arc::new(Mount {
+            installed: matches!(media, Media::Vpk { .. }),
             media: Mutex::new(media),
             index,
         }));
@@ -501,6 +503,12 @@ impl Assets {
 
     pub(crate) fn compressed_models(&self) -> bool {
         self.mounts.iter().any(|m| m.index.has_packed_models)
+    }
+    /// Drop map-local overrides for effects that belong to the installation.
+    pub fn installed(&self) -> Self {
+        let mut files = self.fork();
+        files.mounts.retain(|m| m.installed);
+        files
     }
     pub fn fork(&self) -> Self {
         Self {

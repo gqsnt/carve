@@ -191,7 +191,12 @@ impl InitialScene {
     #[cfg(all(test, feature = "audio"))]
     pub(crate) fn with_soundscape(o: &Options) -> Result<(Self, crate::audio::Soundscape)> {
         let scene = Self::decode(o, None, &|| true)?;
-        let sound = crate::audio::Soundscape::new(&scene.scene, &scene.arena.map, &scene.assets);
+        let sound = crate::audio::Soundscape::new(
+            &scene.scene,
+            &scene.arena.map,
+            &scene.assets,
+            o.game.as_deref(),
+        );
         Ok((scene, sound))
     }
     fn decode(
@@ -309,8 +314,8 @@ impl PreparedScene {
             duration.as_secs_f64() * 1000.
         );
         #[cfg(feature = "audio")]
-        let soundscape =
-            (!o.offscreen()).then(|| crate::audio::Soundscape::new(&scene, &arena.map, &assets));
+        let soundscape = (!o.offscreen())
+            .then(|| crate::audio::Soundscape::new(&scene, &arena.map, &assets, o.game.as_deref()));
         // The BSP's first team spawn can be a distant lobby. Resolve the
         // actual local course once, including any saved spawn overrides.
         // Hub preloads never open a practice server.
