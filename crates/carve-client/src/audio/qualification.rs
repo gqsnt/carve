@@ -712,3 +712,146 @@ fn settings_apply_preview_to_the_live_device_before_leaving_menu() -> Result<()>
     }
     Ok(())
 }
+
+/// Exercise the real prediction correction path through Game::advance.
+/// A 128 u position change with no epoch change can only arm the guards
+/// via Adjust::cut. Let the old guards expire before each correction.
+#[test]
+fn loopback_restart_and_position_only_cut_silence_a_real_floor_drop() -> Result<()> {
+    use crate::game::Game;
+    use carve_server::{Arena, Dedicated, Server};
+    use carve_sim::game::Pose;
+    let mut map = floor()?;
+    map.spawns.push(Pose {
+        position: Vec3::Z * 128.,
+        ..Default::default()
+    });
+    let arena = Arc::new(Arena {
+        name: "surf_drop".into(),
+        identity: carve_net::Identity {
+            directory: 42,
+            gameplay: 99,
+            supplement: 0,
+        },
+        map,
+        reads: Default::default(),
+        extra_hulls: 0,
+    });
+    for rate in TickRate::ALL {
+        let physics = Physics {
+            rate,
+            ..Physics::SURF
+        };
+        let server = Server::new(
+            arena.clone(),
+            physics,
+            Box::new(carve_db::Sqlite::memory()?),
+        )?;
+        let mut service = Dedicated::bind(server, "127.0.0.1:0".parse()?)?;
+        let addr = service.local_addr()?;
+        let remote = thread::scope(|scope| -> Result<_> {
+            let client = scope.spawn(|| {
+                carve_net::Remote::connect_as(
+                    addr,
+                    "Runner",
+                    arena.identity,
+                    &arena.map,
+                    None,
+                    || true,
+                )
+            });
+            let start = Instant::now();
+            while !client.is_finished() {
+                service.poll()?;
+                anyhow::ensure!(
+                    start.elapsed() < Duration::from_secs(6),
+                    "loopback join timeout"
+                );
+                thread::yield_now();
+            }
+            client.join().ok().context("join thread")?
+        })?;
+        let mut game = Game::remote(arena.clone(), remote, Default::default());
+        let (output, mut mix, _) = Audio::channel(rate, Volume::default(), Contacts::default());
+        let control = output.control.clone();
+        game.sound = Some(Box::new(output));
+        game.bind_audio();
+        // An ordinary correction below 64 u must still yield one Land at N+2.
+        for case in ["spawn", "!r", "adjust.cut", "ordinary"] {
+            let ordinary = case == "ordinary";
+            let epoch = game.view.view_epoch;
+            let cuts = control.cut.load(Ordering::Acquire);
+            if case == "!r" {
+                assert!(game.enqueue("!r"));
+            } else if case == "adjust.cut" || ordinary {
+                let p = &mut service
+                    .server
+                    .session_mut(0)
+                    .context("runner")?
+                    .runner
+                    .player;
+                p.position.z = if ordinary { 48. } else { 128. };
+                p.velocity = Vec3::ZERO;
+                p.ground = None;
+            }
+            let mut contact = None;
+            let mut sound = None;
+            let mut highest = 0_f32;
+            let mut approach = 0_f32;
+            for tick in 0..rate.ticks(1.25) {
+                let before = service.traffic().received;
+                game.tick()?;
+                if game.last_step.movement.landed {
+                    assert!(contact.replace(tick).is_none());
+                }
+                let start = Instant::now();
+                while service.traffic().received == before {
+                    service.poll()?;
+                    anyhow::ensure!(start.elapsed() < Duration::from_secs(2), "loopback input");
+                }
+                let sent = service.traffic().snapshots;
+                let seen = game.network().context("remote")?.0.snapshots;
+                assert_eq!(service.tick(Instant::now()).errors, 0);
+                loop {
+                    assert_eq!(game.advance(Duration::ZERO, false)?, 0);
+                    if service.traffic().snapshots == sent
+                        || game.network().context("remote")?.0.snapshots > seen
+                    {
+                        break;
+                    }
+                    anyhow::ensure!(start.elapsed() < Duration::from_secs(2), "loopback state");
+                    thread::yield_now();
+                }
+                highest = highest.max(game.view.player.position.z);
+                approach = approach.max(-game.view.player.velocity.z);
+                while let Some(cue) = mix.take_cue() {
+                    assert_ne!(cue.sound, Sound::Hop);
+                    if cue.sound == Sound::Land {
+                        assert!(sound.replace(tick).is_none());
+                    }
+                }
+            }
+            assert!(game.view.player.grounded());
+            let hit = contact.context("did not land")?;
+            if ordinary {
+                assert!(highest > 40. && approach > 230.);
+                assert_eq!(sound, Some(hit + 2));
+            } else {
+                assert!(highest > 120. && approach > 350.);
+                assert_eq!(sound, None, "{case}");
+            }
+            let changes = control.cut.load(Ordering::Acquire) - cuts;
+            assert_eq!(changes, u32::from(matches!(case, "!r" | "adjust.cut")));
+            assert_eq!(epoch != game.view.view_epoch, case == "!r");
+            assert_eq!(
+                game.context().context("missing card")?.map.as_str(),
+                "surf_drop"
+            );
+            println!(
+                "udp rate={} case={case} cuts={changes} peak_z={highest} v_down={approach} contact={hit} sound={sound:?} false_lands=0",
+                rate.label()
+            );
+        }
+    }
+    Ok(())
+}

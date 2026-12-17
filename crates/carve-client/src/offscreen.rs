@@ -262,6 +262,18 @@ fn save(o: &Options, target: &Target, gpu: &Gpu) -> Result<()> {
 }
 
 #[cfg(test)]
+fn capture_dir(fallback: &str) -> std::path::PathBuf {
+    std::env::var_os("CARVE_CAPTURE_DIR").map_or_else(
+        || {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../artifacts")
+                .join(fallback)
+        },
+        Into::into,
+    )
+}
+
+#[cfg(test)]
 mod fixtures;
 #[cfg(test)]
 mod wave1;

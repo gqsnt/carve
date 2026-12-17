@@ -8,7 +8,7 @@ use carve_sim::{UserCmd, game::Phase};
 use std::path::PathBuf;
 
 fn outfit(tag: &str, map: &str, game: bool) -> Result<Options> {
-    let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/wave1/renders");
+    let out = capture_dir("wave1/renders");
     let path = PathBuf::from(std::env::var("MAPS")?).join(format!("{map}.bsp"));
     let mut args = vec![
         "--no-config".into(),
@@ -309,10 +309,13 @@ fn wave1_studio_and_worlds() -> Result<()> {
         }
         ui.edit_hud();
         play.draw(&gpu, &target.color, &target.depth, None)?;
-        let [x, y, w, h] = play.hud.boxes[2];
-        let [chat_x, chat_y, chat_w, chat_h] = play.hud.boxes[3];
+        use crate::interface::studio::Region;
+        let keys = Region::Keys as usize;
+        let [x, y, w, h] = play.hud.boxes[keys];
+        let [chat_x, chat_y, chat_w, chat_h] = play.hud.boxes[Region::Chat as usize];
         assert!(w > 0. && h > 0. && chat_w > 0. && chat_h > 0.);
-        assert!(chat_y + chat_h + 10. <= y, "stock HUD covers chat");
+        assert!(chat_x + chat_w + 10. <= x, "stock HUD covers chat");
+        assert!(y + h + 10. <= chat_y, "keys overlap the chat rows");
         let at = [x + w * 0.5, y + h * 0.5];
         let ui = &mut play.ui;
         ui.studio.press(&play.hud.boxes, ui.mode_hud.layout, at);
@@ -324,12 +327,12 @@ fn wave1_studio_and_worlds() -> Result<()> {
         ui.studio.release();
         ui.studio.scale(&mut ui.mode_hud.layout, 1.);
         assert_eq!(
-            (ui.studio.selected, ui.mode_hud.layout.movement.percent),
-            (2, 105)
+            (ui.studio.selected, ui.mode_hud.layout.keys.percent),
+            (keys, 105)
         );
         capture(&o, &mut play, &gpu, &target)?;
         assert!(
-            play.hud.boxes[2][0] >= chat_x + chat_w + 10.,
+            play.hud.boxes[keys][0] >= chat_x + chat_w + 10.,
             "resized key overlay covers chat"
         );
     }

@@ -121,7 +121,7 @@ pub(super) fn trainer(play: &mut Play) -> Result<()> {
 #[test]
 #[ignore = "requires local Steam maps and a headless GPU"]
 fn four_hud_frames() -> Result<()> {
-    let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/v02/p5/renders");
+    let out = capture_dir("v02/p5/renders");
     let gpu = Gpu::new(&Instance::default(), None, true)?;
     let adapter = gpu.adapter.get_info();
     println!(
@@ -182,7 +182,7 @@ fn movement_hud_views() -> Result<()> {
         Equip, Weapon,
         game::{Comparison, Delta, Gate, Phase},
     };
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/wave1_6/hud");
+    let dir = capture_dir("wave1_6/hud");
     let gpu = Gpu::new(&Instance::default(), None, true)?;
     let adapter = gpu.adapter.get_info();
     println!(
@@ -257,7 +257,9 @@ fn movement_hud_views() -> Result<()> {
             });
             for i in 0..90 {
                 game.view.player.velocity.x = 1437. + 2. * i as f32;
-                play.ui.update(game, Duration::from_millis(10));
+                game.motion
+                    .tick(&game.view, &game.last_step, &game.physics, None);
+                play.ui.update(game, game.physics.rate.interval());
             }
         }
         for height in [1080, 1440] {
