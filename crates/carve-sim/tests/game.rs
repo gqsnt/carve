@@ -1491,3 +1491,90 @@ fn switching_tools_changes_ground_speed_and_preserves_cooldown() -> Result<()> {
     }
     Ok(())
 }
+
+const CRASH: &str = r#"
+    {"classname" "worldspawn"}
+    {"classname" "func_door" "origin" "0 0 -4" "spawnflags" "1024" "movedir" "90 0 0"}
+    {"classname" "trigger_teleport" "spawnflags" "1" "target" "back"}
+    {"classname" "info_teleport_destination" "targetname" "back" "origin" "400 0 16"}
+"#;
+
+#[test]
+fn crashing_into_a_tilted_door_without_ground_resets_the_runner() -> Result<()> {
+    use carve_bsp::collision::Plane;
+    for normal in [Vec3::new(-1., 0., 1.).normalize(), Vec3::new(-0.8, 0., 0.6)] {
+        let mut b = CollisionBuilder::default();
+        let mut planes = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z]
+            .map(|normal| Plane {
+                normal,
+                distance: 48.,
+            })
+            .to_vec();
+        planes.push(Plane {
+            normal,
+            distance: 0.,
+        });
+        b.convex(slab(-48., 48.), &planes, SOLID, 1)?;
+        b.cuboid(slab(-80., -55.), TRIGGER, 2)?;
+        let map = Map::compile(Level {
+            collision: b.finish(),
+            entities: Entities::parse(CRASH.as_bytes().to_vec())?,
+            models: vec![],
+        })?;
+        let mut p = Player {
+            position: Vec3::new(-18., 0., 0.),
+            velocity: Vec3::new(600., 0., -140.),
+            ..Default::default()
+        };
+        let result = map.step(
+            &Physics::BHOP,
+            &mut p,
+            &mut MapState::default(),
+            UserCmd::default(),
+        );
+        assert_eq!(result.movement.impact.entity, 1);
+        assert_eq!(result.movement.impact.normal, normal);
+        assert!(!result.movement.landed);
+        assert!(result.block_reset && result.teleported, "{result:?}");
+        assert_eq!(p.position, Vec3::new(400., 0., 16.));
+        assert_eq!(p.velocity, Vec3::new(600., 0., -148.));
+    }
+    Ok(())
+}
+
+#[test]
+fn rising_wall_arms_the_pit_for_a_later_support_probe_only_for_that_runner() -> Result<()> {
+    let wall = Bounds::new(Vec3::new(0., -48., -48.), Vec3::new(48., 48., 10.));
+    let map = test_map(CRASH, &[(1, SOLID, wall), (2, TRIGGER, slab(-80., -55.))])?;
+    let mut p = Player {
+        position: Vec3::new(-18., 0., 0.),
+        velocity: Vec3::new(500., 0., 280.),
+        ..Default::default()
+    };
+    let mut io = MapState::default();
+    for i in 0..15 {
+        let r = map.step(&Physics::BHOP, &mut p, &mut io, UserCmd::default());
+        assert!(!r.teleported && !p.grounded());
+        if i == 0 {
+            assert_eq!(r.movement.impact.entity, 1);
+            assert_eq!(p.velocity.x, 0.);
+        }
+    }
+    let mut falling = Player {
+        position: Vec3::new(2., 0., 14.),
+        velocity: Vec3::new(23., 0., -286.),
+        ..p
+    };
+    let mut clean = falling;
+    let r = map.step(&Physics::BHOP, &mut falling, &mut io, UserCmd::default());
+    assert!(r.block_reset);
+    assert_eq!(falling.velocity, Vec3::new(23., 0., -294.));
+    let r = map.step(
+        &Physics::BHOP,
+        &mut clean,
+        &mut MapState::default(),
+        UserCmd::default(),
+    );
+    assert!(!r.teleported && clean.grounded());
+    Ok(())
+}

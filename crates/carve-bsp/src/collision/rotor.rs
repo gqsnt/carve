@@ -7,6 +7,64 @@ use super::{
 use anyhow::{Result, ensure};
 use glam::{DVec3, Mat3};
 
+/// Immutable, revision-specific overrides for tilted VPhysics blocks.
+/// The raw map (including an archived cooked revision) remains shareable.
+#[derive(Default)]
+pub struct Bevels(Vec<(u32, Box<[Plane]>)>);
+
+impl Bevels {
+    #[inline]
+    pub(super) fn get(&self, first: u32) -> Option<&[Plane]> {
+        let i = self.0.binary_search_by_key(&first, |pair| pair.0).ok()?;
+        Some(&self.0[i].1)
+    }
+}
+
+impl super::Collision {
+    /// A solid brush is inset by half a unit during BSP decoding. Shifting
+    /// a bevel by the same amount as a face leaves a fictitious lip on a
+    /// tilted edge. Reproject the support planes of the *inset* polytope.
+    pub fn refit_blocks(&self, is_block: impl Fn(u32) -> bool) -> Result<Bevels> {
+        let mut out = Bevels::default();
+        let mut budget = 128_000_000usize;
+        for item in &self.tree.items {
+            if item.entity == 0
+                || item.contents & super::PLAYER_SOLID == 0
+                || item.sides <= 6
+                || item.start >= self.first_prop
+                || !is_block(item.entity)
+            {
+                continue;
+            }
+            let sides = self.planes(item);
+            let work = sides
+                .len()
+                .checked_pow(3)
+                .and_then(|n| budget.checked_sub(n));
+            budget = work.ok_or_else(|| anyhow::anyhow!("excessive block bevel work"))?;
+            let piece = Piece::read(item.contents, sides, Vec3::ZERO)?;
+            let mut planes = sides.to_vec();
+            for plane in &mut planes {
+                // Bevels that no longer touch even one vertex must be moved
+                // inwards. Don't perturb actual faces by a rounding error.
+                let d = piece
+                    .vertices
+                    .iter()
+                    .map(|v| plane.normal.dot(*v))
+                    .fold(f32::NEG_INFINITY, f32::max);
+                if plane.distance - d > EPSILON / 8. {
+                    plane.distance = d;
+                }
+            }
+            if planes != sides {
+                out.0.push((item.start, planes.into_boxed_slice()));
+            }
+        }
+        out.0.sort_unstable_by_key(|pair| pair.0);
+        Ok(out)
+    }
+}
+
 /// Offsets are relative to the hinge to keep the arithmetic local.
 pub struct Rotor {
     entity: u32,

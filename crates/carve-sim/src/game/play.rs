@@ -111,7 +111,7 @@ impl Map {
             .expand(Vec3::new(4., 4., cfg.step_size + 4.));
         let view = View {
             map: self,
-            queries: self.collision.nearby(region),
+            queries: self.collision.nearby(region).with_bevels(&self.bevels),
             switches: &tick.io.switches,
             moving: &tick.io.moving,
         };
@@ -205,10 +205,25 @@ impl Map {
 
     /// Rebuild non-replicated contact history for an observed path. This is
     /// separate from stepping and never consulted during a closed rollout.
-    pub fn observe(&self, cfg: &Physics, io: &mut MapState, from: Vec3, mut observed: Player) {
+    pub fn observe(&self, cfg: &Physics, io: &mut MapState, from: Vec3, observed: Player) {
+        self.observe_contact(cfg, io, from, observed, MoveResult::default(), false);
+    }
+
+    /// Movement contacts (including glancing wall touches) are not
+    /// represented in networked ground handles. Keep the simulated ones.
+    pub fn observe_contact(
+        &self,
+        cfg: &Physics,
+        io: &mut MapState,
+        from: Vec3,
+        mut observed: Player,
+        movement: MoveResult,
+        use_pressed: bool,
+    ) {
         let mut tick = Tick::new(self, cfg, &mut observed, io);
         tick.prepare();
-        tick.finish(from, false, &self.collision.queries());
+        tick.out.movement = movement;
+        tick.finish(from, use_pressed, &self.collision.queries());
     }
 }
 
@@ -522,6 +537,12 @@ impl<'a> Tick<'a> {
         let relative = portal
             .landmark
             .map_or(Vec3::ZERO, |origin| self.p.position - origin);
+        if let Some(v)=self.out.movement.approach
+            && (self.out.block_reset || self.io.block.is_some_and(|b|
+                b.side && self.block_pit(b.id).is_some_and(|pit|
+                    matches!(self.map.nodes[pit as usize].kind,Kind::Teleport(portal) if portal==id)))) {
+            self.p.velocity=v;
+        }
         self.p.ground = None;
         self.out.before_teleport.get_or_insert(self.p.position);
         self.p.position = t.position + relative;
@@ -611,47 +632,98 @@ impl<'a> Tick<'a> {
         }
     }
 
+    fn block_pit(&self, id: Id) -> Option<Id> {
+        if let Kind::Block(pit) = self.map.nodes.get(id as usize)?.kind {
+            Some(pit)
+        } else {
+            None
+        }
+    }
+
+    fn touch_blocks(&mut self, support: Id, now: u32) {
+        let mv = self.out.movement;
+        let v2 = self.cfg.revision == SimRevision::V2;
+        let impact = self.map.node_id(mv.impact.entity);
+        let side = if v2 {
+            [impact, self.map.node_id(mv.step_contact)]
+                .into_iter()
+                .find(|&id| self.block_pit(id).is_some())
+        } else {
+            None
+        };
+        let grounded = self.block_pit(support).is_some();
+        let id = if grounded {
+            support
+        } else {
+            side.unwrap_or(NONE)
+        };
+        let Some(pit) = self.block_pit(id) else {
+            if let Some(b) = &mut self.io.block {
+                b.touching = false;
+                if self.p.grounded() {
+                    self.io.block = None;
+                }
+            }
+            return;
+        };
+        // A wall crash arms the shared pit for that flight. Its next
+        // contact can be the support probe of an adjacent tilted leaf.
+        // Grounded hops still track the specific block, never its siblings.
+        let previous = self
+            .io
+            .block
+            .filter(|b| b.id == id || (grounded && b.side && self.block_pit(b.id) == Some(pit)));
+        let expired = previous.is_some_and(|b| {
+            let elapsed = now.wrapping_sub(b.since);
+            elapsed.saturating_add(u32::from(b.side)) >= self.cfg.rate.ticks(0.13)
+                && (b.touching || elapsed <= self.cfg.rate.ticks(1.1))
+        });
+        let side_hit = !grounded
+            && !self.p.grounded()
+            && (impact != id || mv.impact.normal.z <= std::f32::consts::FRAC_1_SQRT_2);
+        let steep_crash = side_hit
+            && impact == id
+            && mv.impact.normal.z > 0.
+            && mv.impact.normal.z <= std::f32::consts::FRAC_1_SQRT_2
+            && mv.approach.is_some_and(|v| v.z <= 0.);
+        if expired || steep_crash {
+            if let Some(Node {
+                kind: Kind::Teleport(index),
+                ..
+            }) = self.map.nodes.get(pit as usize)
+                && (!v2
+                    || (self.map.enabled(pit, &self.io.switches)
+                        && self
+                            .map
+                            .passes(self.map.nodes[pit as usize].filter, self.io)))
+            {
+                self.out.block_reset = true;
+                // The ground probe has already discarded the descent.
+                // A standing timeout, in contrast, starts at rest.
+                self.p.velocity.z = mv.probe_velocity_z;
+                self.teleport(*index);
+            }
+        } else {
+            let carry = previous.filter(|b| {
+                b.touching || b.side && now.wrapping_sub(b.since) <= self.cfg.rate.ticks(1.1)
+            });
+            self.io.block = Some(Block {
+                id,
+                since: carry.map_or(now, |b| b.since),
+                touching: true,
+                side: side_hit,
+            });
+        }
+    }
+
     fn solid_contact(&mut self, use_pressed: bool) {
         let now = self.io.clock;
         let support = self.p.ground.map(|e| self.map.node_id(e)).unwrap_or(NONE);
         if self.map.stats.contact_panels != 0 {
             self.panels(support);
         }
-        let kind = self.map.nodes.get(support as usize).map(|node| node.kind);
-        if let Some(Kind::Block(pit)) = kind {
-            // Classic multi-player blocks stay still. The last contacted
-            // block and grace period are private to each runner.
-            let previous = self.io.block.filter(|b| b.id == support);
-            let expired = previous.is_some_and(|b| {
-                let elapsed = now.wrapping_sub(b.since);
-                elapsed >= self.cfg.rate.ticks(0.13)
-                    && (b.touching || elapsed <= self.cfg.rate.ticks(1.1))
-            });
-            if expired {
-                if let Some(Node {
-                    kind: Kind::Teleport(index),
-                    ..
-                }) = self.map.nodes.get(pit as usize)
-                {
-                    self.out.block_reset = true;
-                    // Re-touching the same block can trip mpbhop during
-                    // the ground probe, before the runner actually stops.
-                    // A standing timeout still has no vertical velocity.
-                    self.p.velocity.z = self.out.movement.probe_velocity_z;
-                    self.teleport(*index);
-                }
-            } else {
-                self.io.block = Some(Block {
-                    id: support,
-                    since: previous.filter(|b| b.touching).map_or(now, |b| b.since),
-                    touching: true,
-                });
-            }
-        } else if let Some(b) = &mut self.io.block {
-            b.touching = false;
-            if self.p.grounded() {
-                self.io.block = None;
-            }
+        if self.map.stats.blocks != 0 {
+            self.touch_blocks(support, now);
         }
         let pressed = if use_pressed {
             let from = self.p.eye();

@@ -96,7 +96,7 @@ impl MapState {
         if let Some(b) = self.block {
             w.write_all(&b.id.to_le_bytes())?;
             w.write_all(&b.since.to_le_bytes())?;
-            w.write_all(&[u8::from(b.touching)])?;
+            w.write_all(&[u8::from(b.touching) | (u8::from(b.side) << 1)])?;
         }
         if flags & HEALTH != 0 {
             w.write_all(&self.health.to_le_bytes())?;
@@ -215,10 +215,16 @@ impl Map {
             if !matches!(self.nodes.get(id as usize)?.kind, Kind::Block(_)) {
                 return None;
             }
+            let since = u32::from_le_bytes(take(r)?);
+            let flags = byte(r)?;
+            if flags > 3 || (self.revision == crate::SimRevision::V1 && flags > 1) {
+                return None;
+            }
             state.block = Some(Block {
                 id,
-                since: u32::from_le_bytes(take(r)?),
-                touching: boolean(r)?,
+                since,
+                touching: flags & 1 != 0,
+                side: flags & 2 != 0,
             });
         }
         if flags & HEALTH != 0 {
@@ -310,6 +316,7 @@ mod tests {
                 id: 0,
                 since: u32::MAX - 10,
                 touching: true,
+                side: true,
             }),
             ..MapState::default()
         };

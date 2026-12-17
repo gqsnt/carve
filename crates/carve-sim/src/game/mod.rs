@@ -356,6 +356,7 @@ pub struct Map {
     pub spawns: Vec<Pose>,
     pub markers: Vec<Marker>,
     pub stats: MapStats,
+    bevels: carve_bsp::collision::Bevels,
     by_entity: Vec<Id>,
     nodes: Vec<Node>,
     portals: Vec<Portal>,
@@ -376,6 +377,7 @@ struct Block {
     id: Id,
     since: u32,
     touching: bool,
+    side: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -527,7 +529,7 @@ impl Map {
             map: self,
             switches: &state.switches,
             moving: &state.moving,
-            queries: self.collision.queries(),
+            queries: self.collision.queries().with_bevels(&self.bevels),
         }
     }
     /// Absolute exit hints for course inspection. A destination by itself
@@ -621,6 +623,9 @@ struct View<'a, 's> {
 }
 
 impl TraceWorld for View<'_, '_> {
+    fn block(&self, entity: u32) -> bool {
+        self.map.block(entity)
+    }
     #[inline]
     fn trace(&self, from: Vec3, to: Vec3, hull: Bounds, mask: u32) -> Trace {
         if !self.moving.is_empty() {

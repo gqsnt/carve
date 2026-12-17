@@ -9,6 +9,9 @@ use carve_bsp::collision::{Collision, EPSILON, PLAYER_SOLID, Trace};
 pub trait TraceWorld {
     fn trace(&self, from: Vec3, to: Vec3, hull: Bounds, mask: u32) -> Trace;
     fn contents(&self, point: Vec3, mask: u32) -> u32;
+    fn block(&self, _entity: u32) -> bool {
+        false
+    }
 }
 
 impl TraceWorld for Collision {
@@ -28,6 +31,7 @@ pub struct Impact {
     /// Zero if no submodel was hit.
     pub entity: u32,
     pub speed_sq: f32,
+    pub normal: Vec3,
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq)]
@@ -46,6 +50,9 @@ pub struct MoveResult {
     /// Descent on an airborne approach that reached the two-unit ground
     /// probe without a slide impact. Includes the second gravity half.
     pub probe_velocity_z: f32,
+    /// Air movement before contact response, with both gravity halves.
+    /// A preserving teleport on a block can precede its wall/ground clip.
+    pub approach: Option<Vec3>,
     pub ramp_retries: u8,
     pub step_height: f32,
     pub blocked: bool,
@@ -384,6 +391,14 @@ impl<W: TraceWorld> Movement<'_, W> {
         } else {
             let (direction, speed) = self.wish(true);
             self.accelerate(direction, speed, self.cfg.air_accel, true);
+            if self.cfg.revision == crate::SimRevision::V2 {
+                let mut v = self.p.velocity;
+                if self.p.water_level < 2 && self.p.water_jump_ms == 0. {
+                    v.z -= self.gravity() * self.dt * 0.5;
+                }
+                let cap = Vec3::splat(self.cfg.max_velocity);
+                self.out.approach = Some(v.clamp(-cap, cap));
+            }
             self.slide_with_base();
         }
         let incoming = self.p.velocity.z;

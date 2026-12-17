@@ -162,6 +162,7 @@ pub(super) fn compile(level: Arc<Level>, revision: crate::SimRevision) -> Result
         markers: vec![],
         level: level.clone(),
         gameplay: 0,
+        bevels: Default::default(),
         by_entity: vec![NONE; entities.len()],
         nodes: vec![],
         portals: vec![],
@@ -500,6 +501,9 @@ pub(super) fn compile(level: Arc<Level>, revision: crate::SimRevision) -> Result
         } else {
             map.stats.unlinked_blocks += 1;
         }
+    }
+    if revision == crate::SimRevision::V2 && map.stats.blocks > 0 {
+        map.bevels = map.collision.refit_blocks(|id| map.block(id))?;
     }
     map.names = names.names;
     map.stats.actions = map.outputs.len();

@@ -232,6 +232,7 @@ impl Playback<'_> {
         hold: u32,
     ) -> Option<(Player, MapState)> {
         self.observe_inputs(start, end, initial, hold, None)
+            .map(|(p, io, _)| (p, io))
     }
     fn observe_inputs(
         &self,
@@ -240,7 +241,8 @@ impl Playback<'_> {
         initial: &MapState,
         hold: u32,
         mut monitor: Option<(&mut carve_plugins::Monitor, bool)>,
-    ) -> Option<(Player, MapState)> {
+    ) -> Option<(Player, MapState, carve_sim::MoveResult)> {
+        let mut movement = carve_sim::MoveResult::default();
         if end > start.ack {
             self.command(end)?;
         }
@@ -255,6 +257,7 @@ impl Playback<'_> {
             }
             let before = p;
             let step = self.level.step(&self.cfg, &mut p, &mut io, cmd);
+            movement = step.movement;
             if let Some((m, cut)) = &mut monitor {
                 m.record(
                     n,
@@ -272,7 +275,7 @@ impl Playback<'_> {
                 through = n.saturating_add(hold);
             }
         }
-        Some((p, io))
+        Some((p, io, movement))
     }
 }
 
@@ -452,7 +455,8 @@ pub fn verify(d: &Demo, maps: &Path, mut details: Option<&mut dyn Write>) -> Res
         }
         let io = &seeds.back().context("missing hidden state")?.io;
         let reset = b.discontinuity(a, cfg.rate.dt() * n as f32);
-        let Some((p, mut next)) = game.observe_inputs(a, b.ack, io, 0, Some((&mut monitor, reset)))
+        let Some((p, mut next, movement)) =
+            game.observe_inputs(a, b.ack, io, 0, Some((&mut monitor, reset)))
         else {
             counts.missing_command += 1;
             seeds.clear();
@@ -470,7 +474,17 @@ pub fn verify(d: &Demo, maps: &Path, mut details: Option<&mut dyn Write>) -> Res
         } else if !reset && n == 1 {
             next = io.clone();
             let player = game.observed(b, &next);
-            game.level.observe(&cfg, &mut next, a.state.origin, player);
+            let use_pressed =
+                player.old_buttons & !game.observed(a, io).old_buttons & carve_sim::buttons::USE
+                    != 0;
+            game.level.observe_contact(
+                &cfg,
+                &mut next,
+                a.state.origin,
+                player,
+                movement,
+                use_pressed,
+            );
         }
         ensure!(next.overflows == 0, "map I/O overflow at {}", b.ack);
         seeds.push_back(Seed {

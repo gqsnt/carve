@@ -148,6 +148,7 @@ impl<W: TraceWorld> Movement<'_, W> {
                 self.out.impact = Impact {
                     entity: hit.entity,
                     speed_sq: self.p.velocity.length_squared(),
+                    normal: hit.normal,
                 };
             }
             self.out.blocked = true;
@@ -159,7 +160,17 @@ impl<W: TraceWorld> Movement<'_, W> {
             planes[count] = hit.normal;
             count += 1;
             if count == 1 && !self.p.grounded() && self.p.mode == MoveMode::Walk {
-                self.p.velocity = self.clip(original, hit.normal);
+                // A VPhysics block contact clips the inward speed to
+                // zero. The CS:S BSP ramp separation bias would push the
+                // runner away even on a continuous, glancing side contact.
+                self.p.velocity = if hit.entity != 0
+                    && self.cfg.revision == crate::SimRevision::V2
+                    && self.world.block(hit.entity)
+                {
+                    clip_velocity(original, hit.normal, 1.)
+                } else {
+                    self.clip(original, hit.normal)
+                };
                 original = self.p.velocity;
                 continue;
             }

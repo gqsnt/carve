@@ -196,6 +196,11 @@ fn roll(
         .iter()
         .filter(|p| p.outgoing > seed.ack && p.outgoing <= end)
         .peekable();
+    let trace = std::env::var("CARVE_TRACE_ACK")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|s| s.parse::<u32>().ok())
+        .collect::<Vec<_>>();
     let mut through = 0;
     for n in seed.ack + 1..=end {
         let mut input = seed.apply_view(game.command(n).context("missing command")?);
@@ -214,6 +219,17 @@ fn roll(
                 && player.velocity.is_finite(),
             "invalid closed loop at {n}"
         );
+        if trace.contains(&n) {
+            eprintln!(
+                "CLOSED {n} pos={} vel={} ground={:?} eye={} bv={} active={} {result:?} {input:?}",
+                player.position,
+                player.velocity,
+                player.ground,
+                player.eye_height,
+                player.base_velocity,
+                player.base_active
+            );
+        }
         if result.reset_view && hold_angles {
             through = n.saturating_add(seed.lead)
         }

@@ -5,7 +5,7 @@ pub mod cooked;
 mod model;
 pub use model::{BrushModel, Intervals};
 mod rotor;
-pub use rotor::Rotor;
+pub use rotor::{Bevels, Rotor};
 mod props;
 pub use props::{Hull, read_hulls, write_hulls};
 mod sweep;
@@ -149,6 +149,7 @@ impl Collision {
     pub fn queries(&self) -> Queries<'_> {
         Queries {
             world: self,
+            bevels: None,
             region: Bounds::EMPTY,
             nearby: arrayvec::ArrayVec::new(),
         }
@@ -176,11 +177,18 @@ impl Collision {
 
 pub struct Queries<'a> {
     world: &'a Collision,
+    bevels: Option<&'a Bevels>,
     region: Bounds,
     nearby: arrayvec::ArrayVec<&'a Item, 32>,
 }
 
-impl Queries<'_> {
+impl<'a> Queries<'a> {
+    #[inline]
+    pub fn with_bevels(mut self, bevels: &'a Bevels) -> Self {
+        self.bevels = Some(bevels);
+        self
+    }
+
     #[inline]
     fn visit(&self, bounds: Bounds, mask: u32, mut visit: impl FnMut(&Item)) {
         // A dense cluster, a deflection, a long water or ladder probe, or
@@ -215,7 +223,11 @@ impl Queries<'_> {
                 clip_tile(&ray, item, &self.world.grid, &mut best);
                 return;
             }
-            let hit = if item.start >= self.world.first_prop {
+            let hit = if item.entity != 0
+                && let Some(sides) = self.bevels.and_then(|table| table.get(item.start))
+            {
+                clip_brush::<true>(&ray, sides, EPSILON, ContactRule::Crossing)
+            } else if item.start >= self.world.first_prop {
                 clip_brush::<true>(
                     &ray,
                     self.world.planes(item),
