@@ -172,6 +172,7 @@ impl Soak {
     fn check(&self) {
         let t = self.hub.traffic();
         assert_eq!((t.late_resets, t.over_budget), (0, 0), "{t:?}");
+        assert!(t.context_updates >= t.joined && t.joined > 0, "{t:?}");
         assert_eq!(
             (
                 t.io_overflows,
@@ -328,6 +329,17 @@ impl Soak {
                 turns += 1;
                 next = t + 125;
                 request = None;
+            }
+            if t == 12 {
+                // All ungrouped drivers above turned 135° together. Check
+                // the burst was observed as well as the absence of drops.
+                let world = &self.hub.worlds[0].game.server;
+                for r in &self.riders[grinder..stay] {
+                    let runner = &world.session(world.lookup(r.id).unwrap()).unwrap().runner;
+                    let signals = runner.signals().context("missing signals")?;
+                    assert_eq!((signals.flags[2], signals.dropped), (1, 0));
+                }
+                println!("simultaneous review signals={} dropped=0", stay - grinder);
             }
             if t == 80 {
                 for r in &self.riders[..grinder] {

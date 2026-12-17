@@ -53,7 +53,7 @@ enum Message {
 struct Queue {
     tx: Option<SyncSender<Message>>,
     thread: Option<JoinHandle<()>>,
-    buffers: Mutex<[Pool; 2]>,
+    buffers: Mutex<[Pool; 3]>,
     charged: Arc<AtomicUsize>,
     #[cfg(feature = "test-support")]
     counters: Arc<Counters>,
@@ -349,7 +349,7 @@ impl BatchPort {
                 queue: Arc::new(Queue {
                     tx: Some(tx),
                     thread: Some(thread),
-                    buffers: Mutex::new([Pool::new(0, 0), Pool::new(0, 0)]),
+                    buffers: Mutex::new(std::array::from_fn(|_| Pool::new(0, 0))),
                     charged: Arc::default(),
                     #[cfg(feature = "test-support")]
                     counters: Arc::default(),

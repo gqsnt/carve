@@ -99,6 +99,9 @@ impl StorageService {
             })?;
         boot.recv().context("storage failed to initialize")??;
         let buffers = Mutex::new([
+            // The 500-player rotation can flag 97 short histories on
+            // the same tick. Keep those bursts off the larger leases.
+            Pool::new(128, 4096),
             Pool::new(32, 256 * 1024),
             Pool::new(2, 8 * 1024 * 1024 + 12),
         ]);

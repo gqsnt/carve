@@ -310,6 +310,7 @@ fn signed_transfer_cross_world_spectate_and_party_follow() -> Result<()> {
     assert!(hub.metrics().contains("carve_world_egress_bytes_total"));
     let stats = hub.traffic();
     assert_eq!((stats.joined, stats.transfers, stats.exchanges), (2, 1, 2));
+    assert!(stats.context_updates >= stats.joined + stats.transfers);
     assert!(
         stats.snapshots > 20
             && stats.sent > stats.snapshots

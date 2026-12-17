@@ -240,6 +240,7 @@ impl Traffic {
         self.queries += world.queries;
         self.scoreboards += world.scoreboards;
         self.course_updates += world.course_updates;
+        self.context_updates += world.context_updates;
         self.exchanges += world.exchanges;
         self.admissions += world.admissions;
         self.declined += world.declined;
