@@ -1,5 +1,5 @@
 use super::*;
-use crate::{MoveMode, Physics, UserCmd, buttons, movement::move_in_zone};
+use crate::{MoveMode, Physics, SimRevision, UserCmd, buttons, movement::move_in_zone};
 use carve_bsp::collision::{Contact, PLAYER_SOLID};
 
 fn due(now: u32, when: u32) -> bool {
@@ -256,10 +256,27 @@ impl<'a> Tick<'a> {
             && let Some(node) = self.map.nodes.get(usize::from(self.map.node_id(support)))
             && let Kind::Conveyor(belt) = node.kind
         {
-            self.p.base_velocity += belt;
-        } else if self.io.impulse != Vec3::ZERO {
-            self.apply_impulse(self.io.impulse * (1. + 0.5 * self.cfg.rate.dt()));
+            if self.cfg.revision == SimRevision::V2 && !self.p.base_active {
+                self.p.base_velocity = belt;
+            } else {
+                self.p.base_velocity += belt;
+            }
+        } else {
+            // An unrefreshed vector remains visible for the exit tick. It
+            // becomes momentum *before* StartGravity clamps the next move.
+            let mut impulse = self.io.impulse;
+            if self.cfg.revision == SimRevision::V2
+                && !self.p.base_active
+                && self.p.base_velocity != Vec3::ZERO
+            {
+                impulse += self.p.base_velocity;
+                self.p.base_velocity = Vec3::ZERO;
+            }
+            if impulse != Vec3::ZERO {
+                self.apply_impulse(impulse * (1. + 0.5 * self.cfg.rate.dt()));
+            }
         }
+        self.p.base_active = false;
         self.io.impulse = Vec3::ZERO;
     }
 
@@ -734,7 +751,15 @@ impl<'a> Tick<'a> {
             if !old.contains(&id) {
                 self.fire(id, Event::Start);
             }
-            self.activate(id, node.kind, &mut push);
+            // An exit sweep still crosses the brush. It ends the old
+            // contact without renewing a continuous CTriggerPush touch.
+            if hit.inside
+                || !old.contains(&id)
+                || self.cfg.revision == SimRevision::V1
+                || !matches!(node.kind, Kind::Push { once: false, .. })
+            {
+                self.activate(id, node.kind, &mut push);
+            }
             if hit.inside && !self.out.teleported {
                 if self.io.contacts.try_push(id).is_err() {
                     self.io.overflow();
@@ -756,10 +781,15 @@ impl<'a> Tick<'a> {
             self.p.ground = None;
             self.p.position.z += 1.;
         }
-        if push == Vec3::ZERO && self.p.base_velocity != Vec3::ZERO {
-            self.io.impulse += self.p.base_velocity;
+        if self.cfg.revision == SimRevision::V1 {
+            if push == Vec3::ZERO && self.p.base_velocity != Vec3::ZERO {
+                self.io.impulse += self.p.base_velocity;
+            }
+            self.p.base_velocity = push;
+        } else if push != Vec3::ZERO {
+            self.p.base_velocity = push;
+            self.p.base_active = true;
         }
-        self.p.base_velocity = push;
         self.out.overflow = self.io.overflows != self.overflows;
         self.out
     }

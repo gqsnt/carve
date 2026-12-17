@@ -115,7 +115,7 @@ pub(crate) fn replay_incident(
             last = [0; 6];
             since = 0;
         }
-        let cmd = decode(&mut r, &mut last)?;
+        let cmd = decode(&mut r, &mut last, map.sim_revision())?;
         if tick == prefix {
             frame(physics.rate, &p, &io, false)?;
         }

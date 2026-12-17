@@ -43,6 +43,8 @@ pub struct NetworkPlayer {
     pub eye_height: f32,
     pub gravity: f32,
     pub max_speed: f32,
+    pub active_weapon: u32,
+    pub weapon: carve_sim::Weapon,
     pub stamina: f32,
     pub move_type: u32,
     pub water_level: u8,
@@ -261,7 +263,7 @@ fn decode_command(tick: i32, sequence: u32, raw: &[u8]) -> Result<Command> {
         forward,
         side,
         up,
-        buttons,
+        buttons: buttons & !carve_sim::buttons::EQUIP,
     };
     ensure!(input.valid(), "invalid movement command {input:?}");
     ensure!(b.left() < 8, "{} unparsed command bits", b.left());

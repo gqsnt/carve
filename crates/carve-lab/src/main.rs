@@ -306,7 +306,7 @@ fn csv(path: &Path) -> Result<()> {
     let mut out = BufWriter::new(std::io::stdout().lock());
     writeln!(
         out,
-        "tick,incoming,outgoing,server,parent,base,x,y,z,vx,vy,vz,bx,by,bz,flags,ground,mode,life,ducked,ducking,duck_ms,eye,gravity,maxspeed,stamina,water,modifier,viewx,viewy,viewz,pitch,yaw"
+        "tick,incoming,outgoing,server,parent,base,x,y,z,vx,vy,vz,bx,by,bz,flags,ground,mode,life,ducked,ducking,duck_ms,eye,gravity,maxspeed,stamina,water,modifier,viewx,viewy,viewz,pitch,yaw,weapon"
     )?;
     for p in d.packets {
         let Some(s) = p.player else {
@@ -344,8 +344,13 @@ fn csv(path: &Path) -> Result<()> {
         )?;
         writeln!(
             out,
-            ",{},{},{},{},{}",
-            p.view.x, p.view.y, p.view.z, p.angles.x, p.angles.y
+            ",{},{},{},{},{},{}",
+            p.view.x,
+            p.view.y,
+            p.view.z,
+            p.angles.x,
+            p.angles.y,
+            s.weapon.label()
         )?;
     }
     out.flush()?;

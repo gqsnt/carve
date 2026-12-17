@@ -180,6 +180,7 @@ impl Plugin for PracticeCommands {
                 };
                 r.player.velocity = carve_sim::Vec3::ZERO;
                 r.player.base_velocity = carve_sim::Vec3::ZERO;
+                r.player.base_active = false;
                 r.player.ground = None;
                 r.io = MapState::default();
                 r.inputs.restart();

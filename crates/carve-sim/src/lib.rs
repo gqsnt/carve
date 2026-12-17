@@ -1,4 +1,6 @@
 //! Shared, fixed-step movement and map gameplay in Source coordinates.
+mod equipment;
+pub use equipment::{Equip, Equipment, Weapon};
 pub mod game;
 pub mod manifest;
 pub use manifest::{Hash, RulesManifest, SIM_VERSION, SimRevision, SimVersion};
@@ -268,6 +270,10 @@ impl Physics {
 }
 
 pub mod buttons {
+    pub const ATTACK: u32 = 1;
+    // Three bits following SPEED hold a one-command equipment impulse.
+    pub(crate) const EQUIP_SHIFT: u32 = 18;
+    pub const EQUIP: u32 = 7 << EQUIP_SHIFT;
     pub const JUMP: u32 = 1 << 1;
     pub const DUCK: u32 = 1 << 2;
     pub const FORWARD: u32 = 1 << 3;
@@ -278,8 +284,18 @@ pub mod buttons {
     pub const LEFT: u32 = 1 << 9;
     pub const RIGHT: u32 = 1 << 10;
     pub const SPEED: u32 = 1 << 17;
-    pub const ALL: u32 =
-        JUMP | DUCK | FORWARD | BACK | USE | TURN_LEFT | TURN_RIGHT | LEFT | RIGHT | SPEED;
+    pub const ALL: u32 = ATTACK
+        | EQUIP
+        | JUMP
+        | DUCK
+        | FORWARD
+        | BACK
+        | USE
+        | TURN_LEFT
+        | TURN_RIGHT
+        | LEFT
+        | RIGHT
+        | SPEED;
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -379,6 +395,9 @@ pub struct Player {
     pub position: Vec3,
     pub velocity: Vec3,
     pub base_velocity: Vec3,
+    /// FL_BASEVELOCITY. A source refreshed this vector at the last touch.
+    pub base_active: bool,
+    pub equipment: Equipment,
     pub ground: Option<u32>,
     pub pitch: f32,
     pub yaw: f32,
@@ -403,6 +422,8 @@ impl Default for Player {
             position: Vec3::ZERO,
             velocity: Vec3::ZERO,
             base_velocity: Vec3::ZERO,
+            base_active: false,
+            equipment: Equipment::default(),
             ground: None,
             pitch: 0.,
             yaw: 0.,

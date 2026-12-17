@@ -519,6 +519,9 @@ impl Map {
             compile::compile(self.level.clone(), revision)?.with_gameplay_crc(self.gameplay),
         ))
     }
+    pub fn sim_revision(&self) -> crate::SimRevision {
+        self.revision
+    }
     pub fn world<'a>(&'a self, state: &'a MapState) -> impl TraceWorld + 'a {
         View {
             map: self,

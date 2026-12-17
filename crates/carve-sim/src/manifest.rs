@@ -200,7 +200,9 @@ impl Player {
             | ((p.style as u32) << 2)
             | (u32::from(p.ducked) << 5)
             | (u32::from(p.ducking) << 6)
-            | (u32::from(p.water_level) << 7);
+            | (u32::from(p.water_level) << 7)
+            | (u32::from(p.base_active) << 9)
+            | (p.equipment.bits() << 10);
         [
             x,
             y,
@@ -247,7 +249,9 @@ impl Player {
             style: *Style::ALL.get(((flags >> 2) & 7) as usize)?,
             ducked: flags & 32 != 0,
             ducking: flags & 64 != 0,
-            water_level: (flags >> 7) as u8,
+            water_level: ((flags >> 7) & 3) as u8,
+            base_active: flags & (1 << 9) != 0,
+            equipment: crate::Equipment::from_bits(flags >> 10)?,
             gravity: f(14),
             surface_friction: f(15),
             duck_ms: f(16),
@@ -256,7 +260,7 @@ impl Player {
             water_jump_velocity: v(19),
             ladder_normal: v(22),
         };
-        if flags >> 9 != 0 || !p.look().valid() || p.old_buttons & !buttons::ALL != 0 {
+        if !p.look().valid() || p.old_buttons & !buttons::ALL != 0 {
             return None;
         }
         for a in [

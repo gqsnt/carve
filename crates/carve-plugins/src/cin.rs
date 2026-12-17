@@ -2,7 +2,9 @@
 //! also provide evidence cut points. No raw second copy of recent commands.
 use super::*;
 use carve_db::{AccountId, ContentIdentity, Split};
-use carve_sim::{Hash, RulesManifest, SIM_VERSION, SimVersion, Style, buttons, game::CourseRules};
+use carve_sim::{
+    Hash, RulesManifest, SIM_VERSION, SimRevision, SimVersion, Style, buttons, game::CourseRules,
+};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
@@ -41,7 +43,7 @@ fn encode(v: &mut Vec<u8>, last: &mut [u32; 6], cmd: UserCmd) {
     }
     *last = next;
 }
-fn decode(r: &mut Reader<'_>, last: &mut [u32; 6]) -> Result<UserCmd> {
+fn decode(r: &mut Reader<'_>, last: &mut [u32; 6], revision: SimRevision) -> Result<UserCmd> {
     let mask = r.u8()?;
     ensure!(mask < 64, "unexpected command tag");
     for (i, v) in last.iter_mut().enumerate() {
@@ -71,7 +73,9 @@ fn decode(r: &mut Reader<'_>, last: &mut [u32; 6]) -> Result<UserCmd> {
         buttons,
     };
     ensure!(
-        cmd.valid() && buttons & !buttons::ALL == 0,
+        cmd.valid()
+            && buttons & !buttons::ALL == 0
+            && (revision == SimRevision::V2 || buttons & (buttons::ATTACK | buttons::EQUIP) == 0),
         "invalid applied command"
     );
     Ok(cmd)
@@ -444,6 +448,12 @@ impl<'a> Reader<'a> {
         for w in &mut lanes {
             *w = self.u32()?;
         }
+        if map.sim_revision() == SimRevision::V1 {
+            ensure!(
+                lanes[13] < 512 && lanes[11] & (buttons::ATTACK | buttons::EQUIP) == 0,
+                "v2 player state in legacy proof"
+            );
+        }
         let p = Player::from_words(lanes).context("bad initial player")?;
         let io = map
             .read_checkpoint(&mut self.0)
@@ -472,7 +482,7 @@ pub fn applied_commands(map: &Map, bytes: &[u8]) -> Result<(Verification, Vec<Us
             last = [0; 6];
             r.anchor(map, i == 0)?;
         }
-        commands.push(decode(&mut r, &mut last)?);
+        commands.push(decode(&mut r, &mut last, map.sim_revision())?);
     }
     ensure!(r.0.is_empty(), "trailing commands");
     Ok((verified, commands))
@@ -705,7 +715,7 @@ fn replay_stream(
             last = [0; 6];
             checkpoints += 1;
         }
-        let input = decode(r, &mut last)?;
+        let input = decode(r, &mut last, physics.revision)?;
         let before = p;
         let result = map.step_course(&physics, Some(&course), &mut p, &mut io, input);
         ensure!(
@@ -785,10 +795,31 @@ mod tests {
         let mut r = Reader(&data);
         last = [0; 6];
         for cmd in commands {
-            assert_eq!(words(decode(&mut r, &mut last)?), words(cmd));
+            assert_eq!(
+                words(decode(&mut r, &mut last, SimRevision::V2)?),
+                words(cmd)
+            );
         }
         assert!(r.0.is_empty());
-        assert!(decode(&mut Reader(&[1, 255, 255, 255, 255, 255, 255]), &mut last).is_err());
+        assert!(
+            decode(
+                &mut Reader(&[1, 255, 255, 255, 255, 255, 255]),
+                &mut last,
+                SimRevision::V2
+            )
+            .is_err()
+        );
+        let mut bytes = vec![];
+        encode(
+            &mut bytes,
+            &mut [0; 6],
+            UserCmd {
+                buttons: carve_sim::Equip::Glock.bits() | buttons::ATTACK,
+                ..Default::default()
+            },
+        );
+        assert!(decode(&mut Reader(&bytes), &mut [0; 6], SimRevision::V1).is_err());
+        assert!(decode(&mut Reader(&bytes), &mut [0; 6], SimRevision::V2).is_ok());
         Ok(())
     }
     #[test]
@@ -887,7 +918,10 @@ mod tests {
                     assert_eq!(state, io);
                     last = [0; 6];
                 }
-                assert_eq!(words(decode(&mut r, &mut last)?), words(input(tick)));
+                assert_eq!(
+                    words(decode(&mut r, &mut last, SimRevision::V2)?),
+                    words(input(tick))
+                );
             }
             assert!(r.0.is_empty());
             println!(

@@ -320,6 +320,31 @@ fn one_step_per_tick_across_wrap_despite_duplicates_and_future_data() {
     }
 }
 
+#[test]
+fn gap_fill_holds_attack_but_never_repeats_lastinv() {
+    let mut inbox = Inbox::default();
+    let mut batch = Inputs {
+        first: 1,
+        ..Default::default()
+    };
+    for _ in 0..4 {
+        batch.commands.push(Input {
+            view_epoch: 0,
+            cmd: UserCmd {
+                buttons: buttons::ATTACK | carve_sim::Equip::Last.bits(),
+                ..Default::default()
+            },
+        });
+    }
+    inbox.push(&batch);
+    for _ in 0..4 {
+        assert!(!inbox.advance().unwrap().missing);
+    }
+    let missing = inbox.advance().unwrap();
+    assert!(missing.missing);
+    assert_eq!(missing.input.cmd.buttons, buttons::ATTACK);
+}
+
 /// Transfer each packet through real loopback sockets. The simulated part
 /// is the receive queue and its delivery clock, so the case is repeatable.
 struct Link {
@@ -422,7 +447,17 @@ fn actual_udp_loss_jitter_bursts_prediction_and_exact_recovery() -> Result<()> {
                 assert!(client.queue("!r"));
             }
             if t < N {
-                let packet = encode::inputs(TOKEN, &client.predict(&m, cmd(t))).unwrap();
+                let mut input = cmd(t);
+                input.buttons |= match t {
+                    64 | 723 => carve_sim::Equip::Glock.bits(),
+                    115 | 221 => carve_sim::Equip::Last.bits(),
+                    1267 => carve_sim::Equip::Scout.bits(),
+                    _ => 0,
+                };
+                if t.is_multiple_of(3) {
+                    input.buttons |= buttons::ATTACK;
+                }
+                let packet = encode::inputs(TOKEN, &client.predict(&m, input)).unwrap();
                 up.send(t, &packet, (219..233).contains(&t));
             }
             up.deliver(t, |p| server.push(&p.inputs().unwrap()));
@@ -476,6 +511,7 @@ fn actual_udp_loss_jitter_bursts_prediction_and_exact_recovery() -> Result<()> {
         assert_eq!(actions, 2);
         assert_eq!(client.unacknowledged() + client.waiting_lines(), 0);
         assert_eq!(client.current.tick, N);
+        assert_eq!(auth.view.player.equipment.active, carve_sim::Weapon::Scout);
         assert_eq!(client.current.player, auth.view.player);
         assert_eq!(client.current.io, auth.io);
         assert_eq!(client.authority, auth.view);

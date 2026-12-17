@@ -97,9 +97,9 @@ fn torture_three_rates() -> Result<()> {
     assert_eq!(
         hashes,
         [
-            "fe1ae96a466b1a538e4380cabe5753681ac80792e57cd58463843229a5515349",
-            "e4b7673586fffecf19a9b4ac85953e8c8c0b1b1aaf739aceaf69411867728baf",
-            "25d401c0cb98ebb192eb38d251449c53abfc84c7bb935175a501ee5d2810acd6"
+            "2c5e36ce3016f92afc149fb25f6eb6c071c1c2cc698bd45e5d43aaaecd336f17",
+            "478f7c26996eefedb9e4f27252d826a1c706d0f7084fa58142440defb6f2b2c8",
+            "d533fa9d8e3ff1a05d7c2228a877bbc85a14f8378049e02d7b8c624b700fd263"
         ]
     );
     Ok(())

@@ -32,6 +32,8 @@ pub struct Impact {
 
 #[derive(Default, Debug, Clone, Copy, PartialEq)]
 pub struct MoveResult {
+    /// One actual attack after cooldown, independent of whether it hit.
+    pub attack: crate::Weapon,
     pub impact: Impact,
     /// TryPlayerMove registers a touch on both StepMove attempts, even
     /// if the alternate path is later discarded. Used by touch doors.
@@ -205,10 +207,20 @@ fn integrate<W: TraceWorld>(
     };
     p.pitch = cmd.pitch;
     p.yaw = cmd.yaw;
-    let speed = if cmd.held(SPEED) {
-        cfg.run_speed * 0.52
+    let (run_speed, attack) = if cfg.revision == crate::SimRevision::V2 {
+        let attack = p.equipment.update(cmd, cfg.rate);
+        let speed = p
+            .equipment
+            .active
+            .speed(cfg.run_speed, cfg.equalize_weapon_speed);
+        (speed, attack)
     } else {
-        cfg.run_speed
+        (cfg.run_speed, crate::Weapon::Empty)
+    };
+    let speed = if cmd.held(SPEED) {
+        run_speed * 0.52
+    } else {
+        run_speed
     };
     if p.mode != MoveMode::Noclip {
         let n = cmd.forward * cmd.forward + cmd.side * cmd.side + cmd.up * cmd.up;
@@ -237,7 +249,10 @@ fn integrate<W: TraceWorld>(
         dt: cfg.rate.dt() * scale,
         forward,
         right,
-        out: MoveResult::default(),
+        out: MoveResult {
+            attack,
+            ..MoveResult::default()
+        },
         response,
         allow_auto,
     };
@@ -255,7 +270,7 @@ fn integrate<W: TraceWorld>(
     } else {
         m.walk();
     }
-    m.p.old_buttons = m.cmd.buttons;
+    m.p.old_buttons = m.cmd.buttons & !crate::buttons::EQUIP;
     m.out.landed = !grounded && m.p.grounded();
     m.out
 }

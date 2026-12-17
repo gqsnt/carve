@@ -326,6 +326,19 @@ impl Decoder {
         if save {
             self.baselines[1 - baseline] = frame.local;
         }
+        if let Some(p) = &mut frame.local {
+            // Resolve the handle only against this packet's entity frame.
+            // A closed rollout reads this once, at its seed.
+            use carve_sim::Weapon;
+            let index = p.active_weapon as usize & (MAX_EDICTS - 1);
+            p.weapon = match self.tables.class_name(frame.classes[index]) {
+                Some("CKnife") => Weapon::Knife,
+                Some("CWeaponUSP") => Weapon::Usp,
+                Some("CWeaponGlock") => Weapon::Glock,
+                Some("CWeaponScout") => Weapon::Scout,
+                _ => Weapon::Empty,
+            };
+        }
         packet.player = frame.local;
         self.history[tick as usize % WINDOW] = Some(frame);
         Ok(())

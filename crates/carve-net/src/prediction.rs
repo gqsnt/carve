@@ -105,6 +105,9 @@ impl Inbox {
             self.missing = 0;
             false
         } else {
+            // Slot changes (especially lastinv) are impulses. Never
+            // duplicate them while filling a gap with held movement.
+            self.last.cmd.buttons &= !carve_sim::buttons::EQUIP;
             self.missing = self.missing.saturating_add(1);
             if self.missing > HOLD {
                 self.last.cmd = UserCmd::look(self.last.cmd.pitch, self.last.cmd.yaw);

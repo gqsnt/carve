@@ -40,7 +40,7 @@ impl Table {
                     "replay anchor divergence"
                 );
             }
-            let input = decode(&mut r, &mut last)?;
+            let input = decode(&mut r, &mut last, map.sim_revision())?;
             let before = player;
             let result = map.step_course(
                 &manifest.physics,

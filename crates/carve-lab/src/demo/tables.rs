@@ -186,6 +186,12 @@ impl Tables {
         Ok(out)
     }
 
+    pub fn class_name(&self, class: u16) -> Option<&str> {
+        self.classes
+            .get(usize::from(class))
+            .map(|c| c.name.as_str())
+    }
+
     pub fn baseline(&self, class: usize) -> Result<NetworkPlayer> {
         Ok(self
             .classes
@@ -426,6 +432,7 @@ impl NetworkPlayer {
             "m_flDucktime" => self.duck_ms = x,
             "m_flGravity" => self.gravity = x,
             "m_flMaxspeed" => self.max_speed = x,
+            "m_hActiveWeapon" => self.active_weapon = i,
             "m_flStamina" => self.stamina = x,
             "movetype" => self.move_type = i,
             "m_nWaterLevel" => self.water_level = i as u8,

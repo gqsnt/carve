@@ -18,7 +18,10 @@ use std::sync::{Arc, Weak};
 // The view state persists over portals. No extra bytes on unchanged frames.
 const EYE: u32 = 1;
 const BRUSHES: u32 = 1 << 6;
-const _: () = assert!(buttons::ALL & (EYE | BRUSHES) == 0);
+// Attack occupies bit 0 in a command. Keep the old CGH eye sentinel by
+// mapping only its button delta to the unused bit 11 on disk.
+const SHOT: u32 = 1 << 11;
+const _: () = assert!(buttons::ATTACK == EYE && buttons::ALL & (SHOT | BRUSHES) == 0);
 const STANDING: u16 = 64 * 64;
 use brushes::{Brushes, Tail};
 
@@ -127,7 +130,8 @@ impl Predictor {
         let yaw = ((f.yaw * ANGLE).round() as i32).rem_euclid(TURN);
         changes[3] = signed(pitch - self.pitch);
         changes[4] = signed((yaw - self.yaw + TURN / 2).rem_euclid(TURN) - TURN / 2);
-        changes[5] = (f.buttons ^ self.buttons) | flags;
+        let delta = f.buttons ^ self.buttons;
+        changes[5] = (delta & !buttons::ATTACK) | ((delta & buttons::ATTACK) << 11) | flags;
         self.buttons = f.buttons;
         self.pitch = pitch;
         self.yaw = yaw;
@@ -182,7 +186,8 @@ impl Predictor {
         self.pitch = self.pitch.checked_add(unsign(bits[3]))?;
         self.yaw = self.yaw.checked_add(unsign(bits[4]))?.rem_euclid(TURN);
         let flags = bits[5] & (EYE | BRUSHES);
-        self.buttons ^= bits[5] ^ flags;
+        let delta = bits[5] ^ flags;
+        self.buttons ^= (delta & !SHOT) | ((delta & SHOT) >> 11);
         if !(-11520..=11520).contains(&self.pitch) || self.buttons & !buttons::ALL != 0 {
             return None;
         }

@@ -252,6 +252,66 @@ fn recursive_relays_are_bounded_and_reported() -> Result<()> {
 }
 
 #[test]
+fn push_ledge_retains_the_vector_then_folds_before_clamp() -> Result<()> {
+    let map = test_map(
+        r#"{ "classname" "worldspawn" }
+        { "classname" "trigger_push" "speed" "5000" "pushdir" "0 0 0" "spawnflags" "1" }"#,
+        &[
+            (0, SOLID, slab(-32., 0.)),
+            (
+                1,
+                TRIGGER,
+                Bounds::new(Vec3::new(16., -64., 0.), Vec3::new(92., 64., 96.)),
+            ),
+        ],
+    )?;
+    let cfg = Physics {
+        run_speed: 250.,
+        ..Physics::SURF
+    };
+    let mut p = Player {
+        velocity: Vec3::X * 250.,
+        position: Vec3::new(-2., 0., EPSILON),
+        ..runner()
+    };
+    let cmd = UserCmd {
+        forward: 400.,
+        ..UserCmd::default()
+    };
+    let mut io = MapState::default();
+    for _ in 0..2 {
+        map.step(&cfg, &mut p, &mut io, cmd);
+        assert!(p.grounded() && p.base_active);
+        assert_eq!(p.base_velocity.x, 5000.);
+        assert_eq!(p.velocity.x, 250.);
+    }
+    map.step(&cfg, &mut p, &mut io, cmd);
+    assert!(!p.grounded() && !p.base_active);
+    assert_eq!(p.base_velocity.x, 5000.);
+    assert_eq!(p.velocity, Vec3::new(250., 0., -6.));
+    let exit = p;
+    let mut fast = Player::from_words(p.words()).unwrap();
+    let mut fast_io = io.clone();
+    map.step(&cfg, &mut p, &mut io, cmd);
+    assert_eq!(p.base_velocity, Vec3::ZERO);
+    assert_eq!(p.velocity, Vec3::new(3500., 0., -18.));
+    assert_eq!(p.position.x - exit.position.x, 52.5);
+    map.step(
+        &Physics {
+            max_velocity: 10000.,
+            ..cfg
+        },
+        &mut fast,
+        &mut fast_io,
+        cmd,
+    );
+    assert_eq!(fast.velocity.x, 250. + 5000. * (1. + 0.5 * cfg.rate.dt()));
+    map.step(&cfg, &mut p, &mut io, cmd);
+    assert_eq!(p.velocity, Vec3::new(3500., 0., -30.));
+    Ok(())
+}
+
+#[test]
 fn push_lifts_off_ground_and_hurt_respects_cooldown() -> Result<()> {
     let map = test_map(
         r#"
@@ -1356,6 +1416,78 @@ fn movement_rule_priority_takeoff_cap_and_overlap() -> Result<()> {
         );
         assert!(!r.movement.jumped);
         assert_eq!(p.speed(), 800.);
+    }
+    Ok(())
+}
+
+#[test]
+fn switching_tools_changes_ground_speed_and_preserves_cooldown() -> Result<()> {
+    let floor = Bounds::new(Vec3::splat(-8000.), Vec3::new(8000., 8000., 0.));
+    let map = test_map(r#"{ "classname" "worldspawn" }"#, &[(0, SOLID, floor)])?;
+    for rate in TickRate::ALL {
+        for equalize_weapon_speed in [false, true] {
+            let physics = Physics {
+                rate,
+                equalize_weapon_speed,
+                ..Physics::BHOP
+            };
+            let mut p = runner();
+            let mut io = MapState::default();
+            for (selection, active, expected) in [
+                (0, Weapon::Empty, 260.),
+                (Equip::Knife.bits(), Weapon::Knife, 250.),
+                (Equip::Scout.bits(), Weapon::Scout, 260.),
+                (Equip::Glock.bits(), Weapon::Glock, 250.),
+                (Equip::Usp.bits(), Weapon::Usp, 250.),
+                (Equip::Drop.bits(), Weapon::Empty, 260.),
+                (Equip::Secondary.bits(), Weapon::Usp, 250.),
+                (Equip::Last.bits(), Weapon::Empty, 260.),
+            ] {
+                for tick in 0..rate.ticks(0.5) {
+                    let cmd = UserCmd {
+                        forward: 400.,
+                        buttons: if tick == 0 { selection } else { 0 },
+                        ..Default::default()
+                    };
+                    map.step(&physics, &mut p, &mut io, cmd);
+                    assert_eq!(p.equipment.active, active);
+                    assert_eq!(Player::from_words(p.words()), Some(p));
+                }
+                let target = if equalize_weapon_speed {
+                    260.
+                } else {
+                    expected
+                };
+                assert!(
+                    (p.velocity.x - target).abs() < 0.001,
+                    "{rate:?} {active:?} {:?}",
+                    p.velocity
+                );
+            }
+            for i in 0..=rate.ticks(1.25) {
+                let cmd = UserCmd {
+                    buttons: buttons::ATTACK
+                        | match i {
+                            0 => Equip::Scout.bits(),
+                            1 => Equip::Knife.bits(),
+                            _ => 0,
+                        },
+                    ..Default::default()
+                };
+                let attack = map.step(&physics, &mut p, &mut io, cmd).movement.attack;
+                assert_eq!(
+                    attack,
+                    if i == 0 {
+                        Weapon::Scout
+                    } else if i == rate.ticks(1.25) {
+                        Weapon::Knife
+                    } else {
+                        Weapon::Empty
+                    }
+                );
+                assert_eq!(Player::from_words(p.words()), Some(p));
+            }
+        }
     }
     Ok(())
 }

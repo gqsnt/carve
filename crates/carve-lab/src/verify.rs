@@ -120,6 +120,8 @@ impl Sample {
             position: s.origin,
             velocity: s.velocity,
             base_velocity: s.base_velocity,
+            base_active: s.flags & (1 << 24) != 0,
+            equipment: carve_sim::Equipment::holding(s.weapon),
             ground,
             pitch: look.pitch,
             yaw: look.yaw,
@@ -152,6 +154,7 @@ impl Sample {
             .velocity
             .length()
             .max(prev.state.velocity.length())
+            .max((prev.state.velocity + prev.state.base_velocity).length())
             * dt
             + 64.;
         self.state.origin.distance(prev.state.origin) > limit
