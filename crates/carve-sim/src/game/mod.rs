@@ -233,6 +233,7 @@ enum Op {
     Return(Id),
     Break(Id),
     Relay(Id),
+    Ambient(MapSound),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -495,6 +496,34 @@ impl MapState {
     }
 }
 
+/// Only typed entity references leave the simulation. Paths, decoding and
+/// audibility are local presentation decisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoundAction {
+    Play,
+    Toggle,
+    Stop,
+}
+impl SoundAction {
+    pub fn parse(input: &str) -> Option<Self> {
+        if input.eq_ignore_ascii_case("PlaySound") {
+            Some(Self::Play)
+        } else if input.eq_ignore_ascii_case("ToggleSound") {
+            Some(Self::Toggle)
+        } else if input.eq_ignore_ascii_case("StopSound") {
+            Some(Self::Stop)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MapSound {
+    pub entity: u16,
+    pub action: SoundAction,
+}
+
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 pub struct Step {
     pub movement: MoveResult,
@@ -509,6 +538,8 @@ pub struct Step {
     /// BSP entity of the first accepted physical press. World (0) means none.
     pub button_pressed: u32,
     pub glass_broken: bool,
+    /// Hammer order, after delay, filter and fire-count checks.
+    pub sounds: [Option<MapSound>; 8],
     pub fired: u16,
     pub overflow: bool,
 }

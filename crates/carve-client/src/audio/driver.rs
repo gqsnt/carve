@@ -4,7 +4,7 @@ use maudio::{
     audio::sample_rate::SampleRate,
     backend::Backend,
     context::ContextBuilder,
-    data_source::sources::decoder::{Borrowed, Decoder, DecoderBuilder, DecoderOps},
+    data_source::sources::decoder::{Decoder, DecoderBuilder, DecoderOps, Owned},
     device::{
         Device, DeviceOps,
         device_builder::{DeviceBuilder, DeviceBuilderOps},
@@ -50,13 +50,13 @@ impl Output {
         Ok(self.0.device_stop()?)
     }
 }
-pub(super) struct Song<'a>(Decoder<f32, Borrowed<'a>>);
-impl<'a> Song<'a> {
-    pub fn new(bytes: &'a [u8]) -> Option<Self> {
+pub(super) struct Song(Decoder<f32, Owned>);
+impl Song {
+    pub fn new(bytes: Vec<u8>) -> Option<Self> {
         DecoderBuilder::new_f32()
             .channels(2)
             .sample_rate(SampleRate::Sr48000)
-            .from_memory(bytes)
+            .copy_memory(bytes)
             .ok()
             .map(Self)
     }

@@ -205,18 +205,21 @@ fn surface_timbres_music_mute_and_spectator_focus() -> Result<()> {
 fn map_music_uses_only_valid_ambient_references() -> Result<()> {
     let entities = carve_bsp::Entities::parse(
         br##"
-        {"classname" "ambient_generic" "message" "#Music/Run.MP3"}
-        {"classname" "ambient_generic" "message" "../other.wav"}
-        {"classname" "ambient_generic" "message" "Sound/Sleep.wav" "spawnflags" "16"}
+        {"classname" "ambient_generic" "message" "#Music/Run.MP3" "spawnflags" "1"}
+        {"classname" "ambient_generic" "message" "../other.wav" "spawnflags" "1"}
+        {"classname" "ambient_generic" "message" "Sound/Sleep.wav" "spawnflags" "17"}
         {"classname" "ambient_generic" "message" "sound/local.wav" "spawnflags" "32"}
-        {"classname" "ambient_generic" "message" "file.bin"}
+        {"classname" "ambient_generic" "message" "reporters_2.wav"}
+        {"classname" "ambient_generic" "message" "file.bin" "spawnflags" "1"}
     "##
         .to_vec(),
     )?;
     let tracks = music::tracks(&entities);
-    assert_eq!(tracks.len(), 2);
+    assert_eq!(tracks.len(), 1);
     assert_eq!(tracks[0].path, "sound/music/run.mp3");
-    assert_eq!(tracks[1].path, "sound/local.wav");
+    let all = music::sources(&entities);
+    assert_eq!(all.len(), 4);
+    assert_eq!(all[2].path, "sound/local.wav");
     Ok(())
 }
 
@@ -246,18 +249,19 @@ fn measure_wave_file() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn ambient_from_virtual_archive_decodes_into_music_bus() -> Result<()> {
+pub(super) fn virtual_archive() -> Result<(Assets, std::path::PathBuf)> {
     use std::{fs, path::Path};
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
     fs::create_dir_all(&root)?;
-    let path = root.join(format!(
-        "music-{}-{}_dir.vpk",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos()
-    ));
+    let mut tag = 0u32;
+    let (path, mut file) = loop {
+        let path = root.join(format!("music-{}-{tag}_dir.vpk", std::process::id()));
+        match fs::File::create_new(&path) {
+            Ok(f) => break (path, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => tag += 1,
+            Err(e) => return Err(e.into()),
+        }
+    };
     let wave = render_wav(false);
     let mut index = b"wav\0sound\0example\0".to_vec();
     index.extend(crc32fast::hash(&wave).to_le_bytes());
@@ -272,16 +276,26 @@ fn ambient_from_virtual_archive_decodes_into_music_bus() -> Result<()> {
     }
     vpk.extend(index);
     vpk.extend(wave);
-    fs::write(&path, vpk)?;
+    std::io::Write::write_all(&mut file, &vpk)?;
+    drop(file);
     let mut assets = Assets::default();
     assets.mount_vpk(&path)?;
+    Ok((assets, path))
+}
+
+#[test]
+fn ambient_from_virtual_archive_decodes_into_music_bus() -> Result<()> {
+    use std::fs;
+    let (assets, path) = virtual_archive()?;
     let entities = carve_bsp::Entities::parse(
-        br#"{"classname" "ambient_generic" "message" "example.wav" "spawnflags" "32"}"#.to_vec(),
+        br#"{"classname" "ambient_generic" "message" "example.wav" "spawnflags" "33"}"#.to_vec(),
     )?;
     let control = Arc::new(Control::new(Volume::default()));
     let (tx, rx) = mpsc::sync_channel(2);
     let shared = control.clone();
-    let worker = thread::spawn(move || music::run(assets, music::tracks(&entities), tx, shared, 0));
+    let (_sender, events) = mpsc::sync_channel(4);
+    let worker =
+        thread::spawn(move || music::run(assets, music::tracks(&entities), events, tx, shared, 0));
     let mut audible = 0;
     for _ in 0..110 {
         let (scene, chunk) = rx.recv_timeout(std::time::Duration::from_secs(2))?;

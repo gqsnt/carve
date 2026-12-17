@@ -53,7 +53,7 @@ impl Bank {
         for &(kind, path) in FILES {
             if matches!(files.byte_len(path), Some(1..=1_048_576))
                 && let Ok(Some(bytes)) = files.get(path)
-                && let Some(pcm) = decode(kind, &bytes)
+                && let Some(pcm) = decode(kind, bytes)
             {
                 samples.push((kind, pcm));
             }
@@ -73,7 +73,7 @@ impl Bank {
     }
 }
 
-fn decode(kind: Sound, bytes: &[u8]) -> Option<Box<[f32]>> {
+fn decode(kind: Sound, bytes: Vec<u8>) -> Option<Box<[f32]>> {
     let mut decoder = Song::new(bytes)?;
     let (ms, peak) = match kind {
         Sound::Jump => (115, 0.31),

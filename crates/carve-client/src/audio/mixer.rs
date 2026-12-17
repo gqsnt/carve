@@ -92,6 +92,13 @@ impl Control {
             self.channels[c as usize].store(c.percent(v).into(), Ordering::Relaxed);
         }
     }
+    pub(super) fn music_gain(&self) -> f32 {
+        if self.muted.load(Ordering::Relaxed) {
+            0.
+        } else {
+            self.gain(Channel::Music)
+        }
+    }
     fn gain(&self, c: Channel) -> f32 {
         self.channels[c as usize].load(Ordering::Relaxed) as f32 * 0.01
     }
@@ -269,11 +276,7 @@ impl Mixer {
         let target =
             ((speed - 400.) / 1500.).clamp(0., 1.) * self.control.gain(Channel::Wind) * 0.45;
         let master = self.control.gain(Channel::Master);
-        let music = if self.control.muted.load(Ordering::Relaxed) {
-            0.
-        } else {
-            self.control.gain(Channel::Music)
-        };
+        let music = self.control.music_gain();
         let mut available = music > 0.;
         let scene = self.control.scene.load(Ordering::Acquire);
         let (stereo, tail) = buffer.as_chunks_mut::<2>();

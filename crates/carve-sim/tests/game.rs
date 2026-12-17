@@ -1721,3 +1721,40 @@ fn invisible_player_clip_guards_a_recessed_switch_but_does_not_absorb_use_or_sho
     }
     Ok(())
 }
+
+#[test]
+fn ambient_outputs_follow_regular_delay_and_fire_limits() -> Result<()> {
+    let map = test_map(
+        r#"
+          {"classname" "worldspawn"}
+          {"classname" "trigger_multiple" "spawnflags" "1" "wait" "0.01"
+           "OnStartTouch" "hall,PlaySound,,0,-1"
+           "OnTrigger" "hall,ToggleSound,,0.03,1"
+           "OnStartTouch" "hall,StopSound,,0.03,-1"}
+          {"classname" "ambient_generic" "targetname" "hall" "spawnflags" "16" "message" "local.wav"}
+          {"classname" "func_brush" "targetname" "hall"}
+        "#,
+        &[(0, SOLID, slab(-64., 0.)), (1, TRIGGER, slab(2., 6.))],
+    )?;
+    let mut p = runner();
+    let mut io = MapState::default();
+    let cue = |action| Some(MapSound { entity: 2, action });
+    let count = allocation_counter::measure(|| {
+        for tick in 0..10 {
+            let step = map.step(&Physics::BHOP, &mut p, &mut io, UserCmd::default());
+            assert!(!step.overflow);
+            let mut expected = [None; 8];
+            match tick {
+                0 => expected[0] = cue(SoundAction::Play),
+                3 => {
+                    expected[0] = cue(SoundAction::Stop);
+                    expected[1] = cue(SoundAction::Toggle);
+                }
+                _ => {}
+            }
+            assert_eq!(step.sounds, expected, "tick {tick}");
+        }
+    });
+    assert_eq!(count.count_total, 0);
+    Ok(())
+}

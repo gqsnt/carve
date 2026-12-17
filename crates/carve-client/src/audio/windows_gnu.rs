@@ -37,7 +37,7 @@ impl Output {
 }
 pub(super) struct Song(Decoder);
 impl Song {
-    pub fn new(bytes: &[u8]) -> Option<Self> {
+    pub fn new(bytes: Vec<u8>) -> Option<Self> {
         let config = DecoderConfig::new(Format::F32, 2, RATE);
         Decoder::from_memory(bytes, Some(&config))
             .ok()

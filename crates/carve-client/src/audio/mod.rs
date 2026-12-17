@@ -84,7 +84,7 @@ pub(crate) struct Soundscape {
 }
 impl Soundscape {
     pub fn new(scene: &Scene, map: &Map, assets: &Assets, game: Option<&std::path::Path>) -> Self {
-        let tracks = music::tracks(&map.entities);
+        let tracks = music::sources(&map.entities);
         let mut assets = assets.fork();
         if let Some(game) = game {
             let sound = game.join("hl2/hl2_sound_misc_dir.vpk");
@@ -102,7 +102,7 @@ impl Soundscape {
     }
 }
 pub(crate) fn music_paths(map: &Map) -> Vec<String> {
-    music::tracks(&map.entities)
+    music::sources(&map.entities)
         .into_iter()
         .map(|t| t.path)
         .chain(effects::FILES.iter().map(|(_, path)| String::from(*path)))
@@ -115,6 +115,7 @@ pub(crate) struct Audio {
     control: Arc<Control>,
     output: SyncSender<Cue>,
     music: SyncSender<mixer::Music>,
+    listener: Option<SyncSender<music::Listener>>,
     worker: Option<thread::Thread>,
     peers: [Option<Avatar>; VISIBLE_PEERS],
     focus: Option<Avatar>,
@@ -139,7 +140,7 @@ impl Audio {
         static SERIAL: AtomicU64 = AtomicU64::new(1);
         let history = History::new(SERIAL.fetch_add(1, Ordering::Relaxed), 1);
         let (output, input) = mpsc::sync_channel(mixer::QUEUE);
-        let (sink, music) = mpsc::sync_channel(8);
+        let (sink, music) = mpsc::sync_channel(3);
         let control = Arc::new(Control::new(levels));
         let mixer = Mixer::new(input, music, control.clone());
         (
@@ -149,6 +150,7 @@ impl Audio {
                 control,
                 output,
                 music: sink.clone(),
+                listener: None,
                 worker: None,
                 peers: [None; VISIBLE_PEERS],
                 focus: None,
@@ -199,15 +201,18 @@ impl Audio {
         audio.play(scene.assets, scene.tracks, 0);
         Some(audio)
     }
-    fn play(&self, assets: Option<Assets>, tracks: Vec<music::Track>, generation: u32) {
+    fn play(&mut self, assets: Option<Assets>, tracks: Vec<music::Track>, generation: u32) {
+        self.listener = None;
         if !tracks.is_empty()
             && let Some(assets) = assets
         {
             let shared = self.control.clone();
             let tx = self.music.clone();
+            let (sender, rx) = mpsc::sync_channel(64);
+            self.listener = Some(sender);
             if let Err(e) = thread::Builder::new()
                 .name("carve-music".into())
-                .spawn(move || music::run(assets, tracks, tx, shared, generation))
+                .spawn(move || music::run(assets, tracks, rx, tx, shared, generation))
             {
                 eprintln!("Map music unavailable ({e})");
             }
@@ -328,6 +333,27 @@ impl Audio {
             }
         }
     }
+    fn listen(&mut self, tick: u32, at: Vec3, mut sounds: [Option<carve_sim::game::MapSound>; 8]) {
+        let Some(tx) = &self.listener else {
+            return;
+        };
+        // Event lanes 16..47 belong to peers. Reserve 48..55 for outputs
+        // in stable Hammer order, including repeated rollback calls.
+
+        for (i, s) in sounds.iter_mut().enumerate() {
+            if s.is_some()
+                && !self.history.claim(Key {
+                    session: self.history.session,
+                    world_gen: self.history.world_gen,
+                    tick,
+                    event_seq: 48 + i as u8,
+                })
+            {
+                *s = None;
+            }
+        }
+        let _ = tx.try_send(music::Listener { at, sounds });
+    }
     pub fn step(
         &mut self,
         tick: u32,
@@ -344,11 +370,13 @@ impl Audio {
                 self.focus = None;
                 self.rising = false;
             }
+            self.listen(tick, bot.position, [None; 8]);
             self.focused(current.tick, bot, w.speed as f32 / 100.);
             return;
         }
         self.focus = None;
         let p = current.player;
+        self.listen(tick, p.position, result.sounds);
         self.speed(p.speed());
         if result.teleported || result.block_reset {
             self.local(tick, 3, Sound::Teleport, 1.);

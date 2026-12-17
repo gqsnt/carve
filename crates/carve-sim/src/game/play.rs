@@ -478,6 +478,12 @@ impl<'a> Tick<'a> {
                     self.p.ground = None;
                     self.out.teleported = true;
                 }
+                Op::Ambient(sound) => {
+                    // Drop excess presentation cues, never movement events.
+                    if let Some(slot) = self.out.sounds.iter_mut().find(|s| s.is_none()) {
+                        *slot = Some(sound);
+                    }
+                }
                 Op::Break(id) => self.break_panel(id),
                 Op::Return(index) => self.motion(index, false, None),
                 Op::Door(id, open) => {

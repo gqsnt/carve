@@ -618,6 +618,23 @@ fn compile_outputs(
                 }
                 continue;
             }
+        } else if map.revision == crate::SimRevision::V2
+            && let Some(action) = SoundAction::parse(raw.input)
+        {
+            let targets = index.lookup(raw.target);
+            ensure!(targets.len() <= 4096, "excessive I/O fan-out");
+            for &entity in targets {
+                if index
+                    .entities
+                    .get(entity)
+                    .is_some_and(|e| e.class() == "ambient_generic")
+                {
+                    map.outputs.push(output(Op::Ambient(MapSound {
+                        entity: u16::try_from(entity).context("sound entity out of range")?,
+                        action,
+                    })));
+                }
+            }
         } else if raw.input.eq_ignore_ascii_case("ModifySpeed") {
             use crate::buttons;
             let Ok(scale) = raw.parameter.trim().parse::<f32>() else {

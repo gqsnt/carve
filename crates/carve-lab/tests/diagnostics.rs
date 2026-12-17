@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use carve_bsp::{Bsp, Entity};
 use carve_sim::{
     Body, Equip, MoveMode, PLAYER_SOLID, Physics, Player, TraceWorld, UserCmd, Vec3, buttons,
-    game::{Map, MapState},
+    game::{Map, MapState, SoundAction},
 };
 use std::path::PathBuf;
 
@@ -129,6 +129,27 @@ fn monster_buttons_and_delayed_progression() -> Result<()> {
                 let s = map.step(&Physics::BHOP, &mut observer, &mut io, UserCmd::default());
                 ensure!(!s.overflow);
                 now += 1;
+                if e.string("model") == "*51" && matches!(now, 500 | 800 | 4500) {
+                    let expected = match now {
+                        500 => ("jot", SoundAction::Play),
+                        800 => ("ds", SoundAction::Stop),
+                        _ => ("ds", SoundAction::Play),
+                    };
+                    let count = s
+                        .sounds
+                        .into_iter()
+                        .flatten()
+                        .filter(|sound| {
+                            map.entities
+                                .get(u32::from(sound.entity))
+                                .is_some_and(|target| {
+                                    (target.string("targetname"), sound.action) == expected
+                                })
+                        })
+                        .count();
+                    ensure!(count == 2, "sound {expected:?} tick {now}, got {count}");
+                    println!("*51 +{now}t {expected:?} emitters={count}");
+                }
             }
             ensure!(switched(&map, &io, name) == off, "{name} off={off} at {at}");
         }
