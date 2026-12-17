@@ -202,6 +202,9 @@ pub struct Physics {
     pub step_size: f32,
     pub autobhop: bool,
     pub ramp_fix: bool,
+    /// Separate an airborne CS:S world impact by another 1/32 unit.
+    /// Independent of bevel recovery. Some servers replace TryPlayerMove.
+    pub contact_offset: bool,
     pub noclip_speed: f32,
     pub noclip_accel: f32,
 }
@@ -231,6 +234,7 @@ impl Physics {
         step_size: 18.,
         autobhop: false,
         ramp_fix: true,
+        contact_offset: false,
         noclip_speed: 10.,
         noclip_accel: 5.,
     };

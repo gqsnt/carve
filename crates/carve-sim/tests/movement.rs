@@ -284,6 +284,41 @@ fn css_hulls_crouch_and_takeoff_band() -> Result<()> {
 }
 
 #[test]
+fn contact_offset_changes_separation_without_changing_airtime_or_clip() -> Result<()> {
+    use carve_bsp::collision::Plane;
+    let mut b = CollisionBuilder::default();
+    let normal = Vec3::new(0., 0.8, 0.6);
+    let bounds = Bounds::point(Vec3::ZERO).expand(Vec3::splat(500.));
+    let sides = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, -Vec3::Z, normal].map(|n| Plane {
+        normal: n,
+        distance: if n == normal { 0. } else { 500. },
+    });
+    b.convex(bounds, &sides, SOLID, 0)?;
+    let c = b.finish();
+    for ramp_fix in [false, true] {
+        let run = |contact_offset| {
+            let cfg = Physics {
+                contact_offset,
+                ramp_fix,
+                ..Physics::SURF
+            };
+            let mut p = Player {
+                position: Vec3::Z * 22.,
+                velocity: Vec3::new(600., 0., -400.),
+                ..Player::default()
+            };
+            let m = move_player(&c, &cfg, &mut p, UserCmd::default());
+            assert!(m.ramp_touch && p.ground.is_none());
+            p
+        };
+        let (old, new) = (run(false), run(true));
+        assert_eq!(old.velocity, new.velocity);
+        assert!(new.position.distance(old.position + EPSILON * normal) < 0.000002);
+    }
+    Ok(())
+}
+
+#[test]
 fn downhill_probe_retains_lateral_impulse_only_with_ramp_fix() -> Result<()> {
     use carve_bsp::collision::Plane;
     let mut b = CollisionBuilder::default();

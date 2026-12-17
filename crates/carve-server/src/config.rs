@@ -465,15 +465,16 @@ run_speed = 260.0
             [maps."surf_fast"]
             max_velocity = 10000
             equalize_weapon_speed = false
+            contact_offset = true
         "#,
         )?;
         c.validate()?;
         let fast = c.maps.resolve("Surf_FAST", &c.physics)?;
         assert_eq!(fast.max_velocity, 10000.);
-        assert!(!fast.equalize_weapon_speed);
+        assert!(!fast.equalize_weapon_speed && fast.contact_offset);
         let plain = c.maps.resolve("surf_other", &c.physics)?;
         assert_eq!(plain.max_velocity, 3500.);
-        assert!(plain.equalize_weapon_speed);
+        assert!(plain.equalize_weapon_speed && !plain.contact_offset);
         assert_eq!(c.maps.resolve("bhop_x", &c.physics)?.max_velocity, 999999.);
         assert_eq!(c.maps.resolve("surf_fast", &c.physics)?, fast);
         for bad in [

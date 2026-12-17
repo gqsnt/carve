@@ -97,6 +97,13 @@ fn rules_identity_covers_course_style_and_takeoff_cap() {
         course: [0; 32],
     };
     let mut other = m;
+    other.physics.contact_offset = true;
+    assert_ne!(other.digest(), m.digest());
+    let mut encoded = other.physics.bytes();
+    assert_eq!(Physics::from_bytes(&encoded), Some(other.physics));
+    encoded[2] &= !16; // v1 cannot opt into a v2-only offset
+    assert!(Physics::from_bytes(&encoded).is_none());
+    other = m;
     other.physics.equalize_weapon_speed = true;
     assert_ne!(other.digest(), m.digest());
     assert_eq!(

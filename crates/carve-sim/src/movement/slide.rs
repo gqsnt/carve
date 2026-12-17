@@ -135,6 +135,23 @@ impl<W: TraceWorld> Movement<'_, W> {
             }
             if hit.fraction > 0. {
                 moved = true;
+                // Some CS:S builds leave two contact margins on airborne
+                // world impacts. Apply the extra one *after* the trace,
+                // preserving time left and velocity at a grazing contact.
+                if self.cfg.contact_offset
+                    && self.cfg.revision == crate::SimRevision::V2
+                    && self.response == SlideRule::Css
+                    && self.p.mode == MoveMode::Walk
+                    && !self.p.grounded()
+                    && hit.fraction < 1.
+                    && hit.entity == 0
+                    && !hit.displacement
+                {
+                    let lifted = hit.end + hit.normal * EPSILON;
+                    if !self.trace(hit.end, lifted).hit() {
+                        hit.end = lifted;
+                    }
+                }
                 fixed = hit.end;
                 self.p.position = hit.end;
                 original = self.p.velocity;

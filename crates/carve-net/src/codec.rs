@@ -145,7 +145,8 @@ impl<const N: usize> Buffer<N> {
         } else {
             self.u8(info.physics.rate as u8)?;
             self.u32(info.physics.max_velocity.to_bits())?;
-            self.u8(u8::from(info.physics.equalize_weapon_speed))
+            self.u8(u8::from(info.physics.equalize_weapon_speed)
+                | u8::from(info.physics.contact_offset) << 1)
         }
     }
     pub fn line(&mut self, v: Line) -> Option<()> {
@@ -250,10 +251,13 @@ impl<'a> Reader<'a> {
                 let rate = *carve_sim::TickRate::ALL.get(self.u8()? as usize)?;
                 let max_velocity = f32::from_bits(self.u32()?);
                 (1.0..=1e7).contains(&max_velocity).then_some(())?;
+                let rules = self.u8()?;
+                (rules < 4).then_some(())?;
                 Physics {
                     rate,
                     max_velocity,
-                    equalize_weapon_speed: self.flag()?,
+                    equalize_weapon_speed: rules & 1 != 0,
+                    contact_offset: rules & 2 != 0,
                     ..mode.physics()
                 }
             },

@@ -200,6 +200,7 @@ pub struct Rules {
     pub bunnyhop_cap: Option<f32>,
     pub jump_align: Option<bool>,
     pub ramp_fix: Option<bool>,
+    pub contact_offset: Option<bool>,
     pub run_speed: Option<f32>,
     pub max_velocity: Option<f32>,
     pub air_accel: Option<f32>,
@@ -227,6 +228,7 @@ impl Rules {
             "--equalize-weapon-speed" => self.equalize_weapon_speed = Some(switch()?),
             "--auto" => self.autobhop = Some(switch()?),
             "--ramp-fix" => self.ramp_fix = Some(switch()?),
+            "--contact-offset" => self.contact_offset = Some(switch()?),
             "--speed" => self.run_speed = Some(value.parse()?),
             "--max-velocity" => self.max_velocity = Some(value.parse()?),
             "--air-accel" => self.air_accel = Some(value.parse()?),
@@ -272,6 +274,7 @@ impl Rules {
             p.bunnyhop_cap = (cap > 0.).then_some(cap);
         }
         p.ramp_fix = self.ramp_fix.unwrap_or(p.ramp_fix);
+        p.contact_offset = self.contact_offset.unwrap_or(p.contact_offset);
         p.jump_align = self.jump_align.unwrap_or(p.jump_align);
         macro_rules! apply {
             ($($field:ident: $min:literal..=$max:literal),+ $(,)?) => {

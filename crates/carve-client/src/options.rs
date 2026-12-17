@@ -37,6 +37,7 @@ pub const USAGE: &str = "carve-client [map.bsp] [options]   (no map opens the ma
   --tick RATE        66.666, 100 or 128 Hz
   --auto on|off      automatic jump on landing
   --ramp-fix on|off  surf contact recovery
+  --contact-offset on|off  extra CS:S airborne world clearance
   --speed NUMBER     ground run speed
   --air-accel NUM    air acceleration
   --max-velocity NUM per-axis velocity cap

@@ -235,15 +235,12 @@ fn main() -> Result<()> {
         return csv(Path::new(&args.next().context("missing path")?));
     }
     if command == "demo-verify" {
-        let usage = "demo-verify [--jump-align auto|on|off] <maps> <demo>...";
+        let usage = "demo-verify [--jump-align auto|on|off] [--contact-offset auto|on|off] <maps> <demo>...";
         let mut inputs = Vec::new();
-        let mut jumps = None;
+        let mut rules = carve_lab::verify::DemoRules::default();
         while let Some(arg) = args.next() {
-            if arg == "--jump-align" {
-                ensure!(jumps.is_none(), usage);
-                jumps = Some(carve_lab::verify::JumpAlign::parse(
-                    &args.next().context(usage)?,
-                )?);
+            if let Some(flag @ ("--jump-align" | "--contact-offset")) = arg.to_str() {
+                rules.set(flag, &args.next().context(usage)?)?;
             } else {
                 inputs.push(arg);
             }
@@ -263,12 +260,7 @@ fn main() -> Result<()> {
                 None
             };
             let csv = file.as_mut().map(|w| w as &mut dyn std::io::Write);
-            failures += usize::from(!carve_lab::verify::verify(
-                &d,
-                Path::new(dir),
-                jumps.unwrap_or_default(),
-                csv,
-            )?);
+            failures += usize::from(!carve_lab::verify::verify(&d, Path::new(dir), rules, csv)?);
             seen += 1;
         }
         ensure!(
@@ -310,6 +302,7 @@ fn info(path: &Path) -> Result<()> {
         d.packets.iter().filter(|p| p.player.is_some()).count(),
         d.signons
     );
+    println!("server dedicated {:?}", d.dedicated);
     println!("signon sv_enablebunnyhopping {:?}", d.signon_bunnyhopping);
     println!("presets {:?}\nmessages {:?}", d.cvars, d.message_counts);
     if let Some(packet) = d.packets.iter().find(|p| p.player.is_some()) {

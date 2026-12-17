@@ -7,14 +7,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "wr-verify <run.dem> (--expected [H:][M:]S.nnnnnnnnn | --diagnose) --maps dir [--seed first_ack --end last_ack --zones course.zones --props file.cvp] [--jump-align auto|on|off] [--strict]";
+const USAGE: &str = "wr-verify <run.dem> (--expected [H:][M:]S.nnnnnnnnn | --diagnose) --maps dir [--seed first_ack --end last_ack --zones course.zones --props file.cvp] [--jump-align auto|on|off] [--contact-offset auto|on|off] [--strict]";
 const REC: &str =
     "rec-inspect <run.rec> [--expected time] [--against other.rec --tickrate Hz --sha256 digest]";
 
 #[derive(Default)]
 pub(crate) struct Options {
     pub maps: Option<PathBuf>,
-    pub jumps: Option<crate::verify::JumpAlign>,
+    pub rules: crate::verify::DemoRules,
     pub strict: bool,
     pub seed: Option<u32>,
     pub end: Option<u32>,
@@ -44,8 +44,8 @@ pub fn run(mut args: impl Iterator<Item = OsString>, inspection: bool) -> Result
         let text = || value.to_str().context("non-UTF8 option value");
         match flag.to_str() {
             Some("--maps") => opt.maps = Some(value.into()),
-            Some("--jump-align") if opt.jumps.is_none() => {
-                opt.jumps = Some(crate::verify::JumpAlign::parse(&value)?);
+            Some(flag @ ("--jump-align" | "--contact-offset")) if !inspection => {
+                opt.rules.set(flag, &value)?;
             }
             Some("--props") => opt.props = Some(value.into()),
             Some("--zones") => opt.zones = Some(value.into()),
@@ -90,7 +90,6 @@ pub fn run(mut args: impl Iterator<Item = OsString>, inspection: bool) -> Result
         );
         ensure!(
             opt.maps.is_none()
-                && opt.jumps.is_none()
                 && opt.seed.is_none()
                 && opt.end.is_none()
                 && opt.zones.is_none()

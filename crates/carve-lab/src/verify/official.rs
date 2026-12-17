@@ -7,9 +7,8 @@ use gate::PathGate;
 
 pub(crate) fn verify(source: &Path, opt: &Options) -> Result<()> {
     let d = Demo::open(source)?;
-    let jumps = opt.jumps.unwrap_or_default();
-    let cfg = settings(&d, jumps)?;
-    println!("movement {cfg:?} jump_policy={jumps:?}");
+    let cfg = settings(&d, opt.rules)?;
+    println!("movement {cfg:?} policy={:?}", opt.rules);
     let mode = Mode::for_map(&d.map);
     let path = opt
         .maps
@@ -308,7 +307,7 @@ fn fixture(middle: f32) -> Result<Report> {
     };
     d.packets = vec![packet(1, 0.), packet(20, middle), packet(40, 78.)];
     d.interval = 0.01;
-    let cfg = settings(&d, JumpAlign::Auto)?;
+    let cfg = settings(&d, DemoRules::default())?;
     let mut b = CollisionBuilder::default();
     b.cuboid(
         Bounds::new(Vec3::splat(-1000.), Vec3::new(1000., 1000., 0.)),

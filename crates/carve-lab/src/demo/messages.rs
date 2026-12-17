@@ -117,7 +117,9 @@ impl Decoder {
             6 => b.skip(40)?,
             8 => {
                 ensure!(b.read(16)? == 24, "server protocol mismatch");
-                b.skip(32 + 2 + 32 + 16 + 128)?;
+                b.skip(32 + 1)?; // server count, relay
+                demo.dedicated = Some(b.flag()?);
+                b.skip(32 + 16 + 128)?;
                 demo.entity = (b.read(8)? + 1) as u16;
                 b.skip(8)?;
                 demo.interval = b.f32()?;

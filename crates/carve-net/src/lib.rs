@@ -103,13 +103,14 @@ pub fn valid_stem(s: &str) -> bool {
 }
 impl ServerInfo {
     /// Stateless browser replies carry the mode, tick interval, axis cap
-    /// and equipment policy. The bound offer carries all movement rules.
+    /// and contact/equipment policies. The bound offer carries all movement rules.
     pub fn advertised(self) -> Self {
         Self {
             physics: Physics {
                 rate: self.physics.rate,
                 max_velocity: self.physics.max_velocity,
                 equalize_weapon_speed: self.physics.equalize_weapon_speed,
+                contact_offset: self.physics.contact_offset,
                 ..self.mode.physics()
             },
             ..self

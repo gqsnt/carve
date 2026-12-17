@@ -279,28 +279,41 @@ impl Playback<'_> {
     }
 }
 
-/// Takeoff alignment is a server plugin policy independent of autobhop.
-/// Auto uses the selected preset. Do not fit a policy to later observations.
+/// Dedicated server plugins can override takeoff alignment and world
+/// separation independently of autobhop. These are explicit inputs to a
+/// replay, never fitted by selecting the closest path after simulation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum JumpAlign {
-    #[default]
+pub struct DemoRules {
+    jump: Option<Switch>,
+    offset: Option<Switch>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Switch {
     Auto,
     On,
     Off,
 }
 
-impl JumpAlign {
-    pub fn parse(arg: &std::ffi::OsStr) -> Result<Self> {
-        match arg.to_str() {
-            Some("auto") => Ok(Self::Auto),
-            Some("on") => Ok(Self::On),
-            Some("off") => Ok(Self::Off),
-            _ => anyhow::bail!("--jump-align requires auto, on or off"),
-        }
+impl DemoRules {
+    pub fn set(&mut self, flag: &str, value: &std::ffi::OsStr) -> Result<()> {
+        let slot = match flag {
+            "--jump-align" => &mut self.jump,
+            "--contact-offset" => &mut self.offset,
+            _ => anyhow::bail!("unknown replay option {flag}"),
+        };
+        ensure!(slot.is_none(), "duplicate {flag}");
+        *slot = Some(match value.to_str() {
+            Some("auto") => Switch::Auto,
+            Some("on") => Switch::On,
+            Some("off") => Switch::Off,
+            _ => anyhow::bail!("{flag} requires auto, on or off"),
+        });
+        Ok(())
     }
 }
 
-fn settings(demo: &Demo, jumps: JumpAlign) -> Result<Physics> {
+fn settings(demo: &Demo, rules: DemoRules) -> Result<Physics> {
     let mut cfg = Physics::for_map(&demo.map);
     let local = demo
         .packets
@@ -313,11 +326,19 @@ fn settings(demo: &Demo, jumps: JumpAlign) -> Result<Physics> {
     {
         cfg.body = carve_sim::Body::Standard;
     }
-    cfg.jump_align = match jumps {
-        JumpAlign::Auto => cfg.jump_align,
-        JumpAlign::On => true,
-        JumpAlign::Off => false,
+    let listen = demo.dedicated == Some(false);
+    if listen {
+        // Source listen servers omit unchanged cvars. Use the SDK default
+        // for sv_airaccelerate before applying the recorded net_SetConVar.
+        cfg.air_accel = 10.;
+    }
+    let resolve = |choice, default| match choice {
+        Some(Switch::On) => true,
+        Some(Switch::Off) => false,
+        Some(Switch::Auto) | None => default,
     };
+    cfg.jump_align = resolve(rules.jump, cfg.jump_align);
+    cfg.contact_offset = resolve(rules.offset, listen && cfg.body == carve_sim::Body::Css);
     cfg.rate = TickRate::ALL
         .into_iter()
         .find(|r| r.dt() == demo.interval)
@@ -362,10 +383,10 @@ struct Counts {
 pub fn verify(
     d: &Demo,
     maps: &Path,
-    jumps: JumpAlign,
+    rules: DemoRules,
     mut details: Option<&mut dyn Write>,
 ) -> Result<bool> {
-    let cfg = settings(d, jumps)?;
+    let cfg = settings(d, rules)?;
     println!("movement {cfg:?}");
     let path = maps.join(format!("{}.bsp", d.map));
     let mut bsp = Bsp::open(&path)?;
@@ -653,12 +674,51 @@ mod tests {
                 ..Demo::default()
             };
             for (arg, want) in [("auto", bhop), ("on", true), ("off", false)] {
-                let cfg = settings(&d, JumpAlign::parse(arg.as_ref())?)?;
+                let mut rules = DemoRules::default();
+                rules.set("--jump-align", arg.as_ref())?;
+                assert!(rules.set("--jump-align", "auto".as_ref()).is_err());
+                let cfg = settings(&d, rules)?;
                 assert_eq!(cfg.jump_align, want);
                 assert_eq!(cfg.autobhop, bhop);
             }
         }
-        assert!(JumpAlign::parse("yes".as_ref()).is_err());
+        assert!(
+            DemoRules::default()
+                .set("--jump-align", "yes".as_ref())
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn listening_server_inherits_stock_air_speed_unless_replicated() -> Result<()> {
+        let mut d = Demo {
+            map: "surf_example".into(),
+            interval: 0.015,
+            dedicated: Some(false),
+            ..Demo::default()
+        };
+        d.packets.push(crate::demo::Packet {
+            player: Some(NetworkPlayer {
+                hull_max: Vec3::Z * 62.,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let mut rules = DemoRules::default();
+        let cfg = settings(&d, rules)?;
+        assert_eq!(cfg.air_accel, 10.);
+        assert!(cfg.contact_offset);
+        d.cvars.insert("sv_airaccelerate".into(), "90".into());
+        rules.set("--contact-offset", "off".as_ref())?;
+        let cfg = settings(&d, rules)?;
+        assert_eq!(cfg.air_accel, 90.);
+        assert!(!cfg.contact_offset);
+        d.dedicated = Some(true);
+        assert!(!settings(&d, DemoRules::default())?.contact_offset);
+        let mut rules = DemoRules::default();
+        rules.set("--contact-offset", "on".as_ref())?;
+        assert!(settings(&d, rules)?.contact_offset);
         Ok(())
     }
 

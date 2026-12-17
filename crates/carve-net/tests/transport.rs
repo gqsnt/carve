@@ -111,12 +111,14 @@ fn round_trip_control_inputs_and_peers() -> Result<()> {
                     jump_align: true,
                     max_velocity: 10000.,
                     equalize_weapon_speed: true,
+                    contact_offset: true,
                     ..Physics::SURF
                 },
             },
         };
         assert_eq!(o.info.advertised().physics.max_velocity, 10000.);
         assert!(o.info.advertised().physics.equalize_weapon_speed);
+        assert!(o.info.advertised().physics.contact_offset);
         let p = encode::offer(TOKEN, o).unwrap();
         assert_eq!(decode(&p).and_then(|v| v.offer()), Some(o));
         assert!(p.len() <= encode::hello(0, h).unwrap().len());

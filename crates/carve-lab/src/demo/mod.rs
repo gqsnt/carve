@@ -62,6 +62,7 @@ pub struct FixedView {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(Default))]
 pub struct Packet {
     pub tick: i32,
     pub incoming: u32,
@@ -83,6 +84,7 @@ pub struct Demo {
     pub ticks: i32,
     pub frames: i32,
     pub interval: f32,
+    pub dedicated: Option<bool>,
     pub entity: u16,
     pub view_entity: u16,
     pub signon_bunnyhopping: Option<String>,

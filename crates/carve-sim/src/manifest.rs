@@ -111,7 +111,8 @@ impl Physics {
             | u8::from(self.jump_align) << 2
             | u8::from(self.ramp_fix) << 3
             | u8::from(self.revision == SimRevision::V2) << 4
-            | u8::from(self.equalize_weapon_speed) << 5;
+            | u8::from(self.equalize_weapon_speed) << 5
+            | u8::from(self.contact_offset) << 6;
         let values = [
             self.gravity,
             self.air_accel,
@@ -133,7 +134,7 @@ impl Physics {
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
-        if b.len() != Self::WIDTH || b[2] >= 64 || b[2] & 48 == 32 {
+        if b.len() != Self::WIDTH || b[2] >= 128 || (b[2] & 16 == 0 && b[2] & 96 != 0) {
             return None;
         }
         let arithmetic = match b[0] {
@@ -166,6 +167,7 @@ impl Physics {
             autobhop: flags & 2 != 0,
             jump_align: flags & 4 != 0,
             ramp_fix: flags & 8 != 0,
+            contact_offset: flags & 64 != 0,
             gravity: next(0., 100000.)?,
             air_accel: next(0., 100000.)?,
             accel: next(0., 100000.)?,

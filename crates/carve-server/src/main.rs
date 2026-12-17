@@ -28,6 +28,7 @@ const USAGE: &str = "carve-server [map.bsp|map.cvmap-sim] [options]
   --tick RATE          66.666, 100 or 128
   --auto on|off        automatic jump on landing
   --ramp-fix on|off    surface recovery
+  --contact-offset on|off  extra CS:S airborne world clearance
   --speed NUMBER       ground run speed
   --air-accel NUMBER   air acceleration
   --max-velocity NUM   per-axis velocity cap
