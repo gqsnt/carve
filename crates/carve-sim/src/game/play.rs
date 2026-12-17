@@ -1,3 +1,4 @@
+mod interaction;
 use super::*;
 use crate::{MoveMode, Physics, SimRevision, UserCmd, buttons, movement::move_in_zone};
 use carve_bsp::collision::{Contact, PLAYER_SOLID};
@@ -498,11 +499,12 @@ impl<'a> Tick<'a> {
                 }
                 Op::Relay(id) => {
                     if self.map.enabled(id, &self.io.switches) {
-                        let event = if matches!(self.map.nodes[id as usize].kind, Kind::Button(_)) {
-                            Event::Press
-                        } else {
-                            Event::Trigger
-                        };
+                        let event =
+                            if matches!(self.map.nodes[id as usize].kind, Kind::Button { .. }) {
+                                Event::Press
+                            } else {
+                                Event::Trigger
+                            };
                         self.fire(id, event);
                     }
                 }
@@ -590,9 +592,10 @@ impl<'a> Tick<'a> {
     }
 
     fn break_panel(&mut self, id: Id) {
-        if matches!(self.map.nodes[id as usize].kind, Kind::Breakable { .. })
+        if let Kind::Breakable { glass, .. } = self.map.nodes[id as usize].kind
             && self.map.enabled(id, &self.io.switches)
         {
+            self.out.glass_broken |= glass;
             self.switch(id, false);
             if self.p.ground.is_some_and(|e| self.map.node_id(e) == id) {
                 self.p.ground = None;
@@ -725,17 +728,8 @@ impl<'a> Tick<'a> {
         if self.map.stats.blocks != 0 {
             self.touch_blocks(support, now);
         }
-        let pressed = if use_pressed {
-            let from = self.p.eye();
-            let end = from + self.p.look().axes().0 * 80.;
-            let hit =
-                self.map
-                    .world(self.io)
-                    .trace(from, end, Bounds::point(Vec3::ZERO), PLAYER_SOLID);
-            self.map.node_id(hit.entity)
-        } else {
-            NONE
-        };
+        let pressed = if use_pressed { self.use_target() } else { NONE };
+        self.attack();
         if let Some(Node {
             kind: Kind::Breakable { manual: true, .. },
             ..
@@ -764,17 +758,18 @@ impl<'a> Tick<'a> {
                 }
             }
         }
-        for id in [support, pressed] {
-            if let Some(Node {
-                kind: Kind::Button(wait),
-                ..
-            }) = self.map.nodes.get(id as usize)
-                && self.map.enabled(id, &self.io.switches)
-                && self.cooldown(id, *wait)
-            {
-                self.fire(id, Event::Press);
-            }
+        self.press(support, interaction::TOUCH);
+        if self.cfg.revision == SimRevision::V2 {
+            self.press(
+                self.map.node_id(self.out.movement.impact.entity),
+                interaction::TOUCH,
+            );
+            self.press(
+                self.map.node_id(self.out.movement.step_contact),
+                interaction::TOUCH,
+            );
         }
+        self.press(pressed, interaction::USE);
     }
 
     fn finish(mut self, from: Vec3, use_pressed: bool, queries: &Queries<'_>) -> Step {

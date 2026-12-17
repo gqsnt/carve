@@ -1578,3 +1578,108 @@ fn rising_wall_arms_the_pit_for_a_later_support_probe_only_for_that_runner() -> 
     assert!(!r.teleported && clean.grounded());
     Ok(())
 }
+
+fn panel(x: f32, y: f32) -> Bounds {
+    Bounds::new(Vec3::new(x, y - 3., 32.), Vec3::new(x + 2., y + 3., 96.))
+}
+
+#[test]
+fn utility_hitscan_obeys_reach_occlusion_flags_and_per_runner_state() -> Result<()> {
+    for (select, x, blocked, breaks) in [
+        (Equip::Glock, 500., false, true),
+        (Equip::Usp, 4095., false, true),
+        (Equip::Scout, 4097., false, false),
+        (Equip::Glock, 500., true, false),
+        (Equip::Knife, 63., false, true),
+        (Equip::Knife, 65., false, false),
+        (Equip::Drop, 38., false, false),
+    ] {
+        let map = test_map(
+            r#"
+            {"classname" "worldspawn"}
+            {"classname" "func_breakable" "material" "0" "health" "1"
+             "OnBreak" "!activator,AddOutput,targetname clear,0,-1"}
+        "#,
+            &[
+                (0, SOLID, slab(-60., 0.)),
+                (1, SOLID, panel(x, 0.)),
+                (0, SOLID, panel(32., if blocked { 0. } else { 60. })),
+            ],
+        )?;
+        let mut io = MapState::default();
+        let mut p = runner();
+        let cmd = UserCmd {
+            buttons: buttons::ATTACK | select.bits(),
+            ..Default::default()
+        };
+        let alloc = allocation_counter::measure(|| {
+            let r = map.step(&Physics::BHOP, &mut p, &mut io, cmd);
+            assert_eq!(r.glass_broken, breaks);
+            assert!(!r.overflow);
+        });
+        assert_eq!(alloc.count_total, 0);
+        assert_eq!(io.targetname(&map) == "clear", breaks);
+        assert_eq!(map.brush_changes(&io).next() == Some((1, false)), breaks);
+        assert_eq!(map.brush_changes(&MapState::default()).count(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn button_use_sweep_damage_touch_and_cooldown_are_distinct() -> Result<()> {
+    for (flags, x, y, action, cover, press, damaged) in [
+        (1024, 92., 0., buttons::USE, false, true, false),
+        (1025, 84., 11., buttons::USE, false, true, false),
+        (1024, 84., 11., buttons::USE, true, false, false),
+        (1024, 108., 0., buttons::USE, false, false, false),
+        (512, 60., 0., buttons::USE, false, false, false),
+        (512, 500., 0., buttons::ATTACK, false, true, true),
+        (1024, 60., 0., buttons::ATTACK, false, false, true),
+        (256, 60., 0., buttons::USE, false, false, false),
+        (256, 18., 0., 0, false, true, false),
+        (1024, 18., 0., 0, false, false, false),
+    ] {
+        let map = test_map(
+            &format!(
+                r#"
+            {{"classname" "worldspawn"}}
+            {{"classname" "func_button" "spawnflags" "{flags}" "wait" "1"
+            "OnDamaged" "!activator,AddOutput,gravity 0.5,0,-1"
+            "OnPressed" "!activator,AddOutput,targetname pressed,0,-1"}}
+        "#
+            ),
+            &[
+                (0, SOLID, slab(-60., 0.)),
+                (1, SOLID, panel(x, y)),
+                (0, SOLID, panel(44., if cover { 0. } else { 64. })),
+            ],
+        )?;
+        let mut p = runner();
+        if action == 0 {
+            p.velocity.x = 500.;
+        }
+        let mut io = MapState::default();
+        let cmd = UserCmd {
+            buttons: action | Equip::Glock.bits(),
+            ..Default::default()
+        };
+        let r = map.step(&Physics::BHOP, &mut p, &mut io, cmd);
+        assert_eq!(
+            r.button_pressed == 1,
+            press,
+            "flags={flags} x={x} y={y} action={action} cover={cover}"
+        );
+        assert_eq!(io.targetname(&map) == "pressed", press);
+        assert_eq!(p.gravity == 0.5, damaged);
+        for i in 0..20 {
+            let s = map.step(
+                &Physics::BHOP,
+                &mut p,
+                &mut io,
+                if i == 0 { UserCmd::default() } else { cmd },
+            );
+            assert_eq!(s.button_pressed, 0);
+        }
+    }
+    Ok(())
+}

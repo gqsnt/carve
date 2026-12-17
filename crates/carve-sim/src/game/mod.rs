@@ -214,6 +214,7 @@ enum Event {
     End,
     Trigger,
     Press,
+    Damaged,
     Pressure,
     Closing,
     Opened,
@@ -280,6 +281,7 @@ enum Kind {
         touch: f32,
         pressure: bool,
         manual: bool,
+        glass: bool,
     },
     Movement {
         duck: bool,
@@ -292,7 +294,10 @@ enum Kind {
     },
     Gravity(f32),
     Hurt(f32),
-    Button(f32),
+    Button {
+        wait: f32,
+        activation: u16,
+    },
     Block(Id),
     Mover(Id),
     Conveyor(Vec3),
@@ -501,6 +506,9 @@ pub struct Step {
     pub reset_view: bool,
     pub died: bool,
     pub block_reset: bool,
+    /// BSP entity of the first accepted physical press. World (0) means none.
+    pub button_pressed: u32,
+    pub glass_broken: bool,
     pub fired: u16,
     pub overflow: bool,
 }

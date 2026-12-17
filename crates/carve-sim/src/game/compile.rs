@@ -1,5 +1,5 @@
 use super::*;
-use anyhow::ensure;
+use anyhow::{Context, ensure};
 use carve_bsp::{Entities, Entity, Model, Output as RawOutput, parse_vector, rotation};
 use std::collections::HashMap;
 
@@ -142,6 +142,7 @@ fn marker(e: Entity<'_>, models: &[Model], index: &Index<'_>) -> Option<Marker> 
 }
 
 pub(super) fn compile(level: Arc<Level>, revision: crate::SimRevision) -> Result<Map> {
+    let v2 = revision == crate::SimRevision::V2;
     let entities = &level.entities;
     let models = &level.models;
     let mut index = Index {
@@ -406,20 +407,34 @@ pub(super) fn compile(level: Arc<Level>, revision: crate::SimRevision) -> Result
                 let down = e
                     .vector("movedir")
                     .is_some_and(|angle| rotation(angle).x_axis.z < -0.99);
+                // A down-facing switch with an explicit use/damage
+                // sequence can also have a pit underneath. Keep its I/O.
+                let switch = v2
+                    && e.class() == "func_button"
+                    && e.flags() & (512 | 1024) != 0
+                    && e.pairs().any(|(key, _)| {
+                        key.eq_ignore_ascii_case("OnPressed")
+                            || key.eq_ignore_ascii_case("OnDamaged")
+                    });
                 if down
+                    && !switch
                     && (e.flags() & 1024 != 0
                         || (e.class() == "func_button" && e.flags() & 256 != 0))
                 {
                     blocks.push((id, bounds(e, models)));
                 }
                 if e.class() == "func_button" {
-                    Kind::Button(repeat)
+                    Kind::Button {
+                        wait: repeat,
+                        activation: (e.flags() as u16 & (256 | 512 | 1024))
+                            | if e.int("health", 0) > 0 { 512 } else { 0 },
+                    }
                 } else {
                     Kind::Solid
                 }
             }
-            // Time trials have no combat actions. Make one-health,
-            // non-trigger-only glass directly openable with +use.
+            // Trigger-only panes remain part of the Hammer sequence.
+            // One-health glass retains the empty-handed +use shortcut.
             "func_breakable" if e.int("material", 0) != 7 => {
                 let health = e.int("health", 0);
                 let manual = e.flags() & 1 == 0 && health == 1 && e.int("material", 0) == 0;
@@ -435,6 +450,7 @@ pub(super) fn compile(level: Arc<Level>, revision: crate::SimRevision) -> Result
                     touch,
                     pressure,
                     manual,
+                    glass: e.flags() & 1 == 0 && health > 0 && e.int("material", 0) == 0,
                 }
             }
             "logic_relay" => Kind::Relay,
@@ -565,6 +581,7 @@ fn compile_outputs(
             }
             "onclose" if entity.class() == "func_door_rotating" => Event::Closing,
             "onpressed" | "onopen" | "onbreak" => Event::Press,
+            "ondamaged" if map.revision == crate::SimRevision::V2 => Event::Damaged,
             _ => {
                 map.stats.unsupported_outputs += 1;
                 continue;
@@ -634,6 +651,43 @@ fn compile_outputs(
                 }
                 map.outputs.push(output(Op::Speed { scale, mask }));
                 map.stats.speed_modifiers += 1;
+            }
+        } else if map.revision == crate::SimRevision::V2
+            && raw.input.eq_ignore_ascii_case("ForceSpawn")
+        {
+            // Re-arm the same runner's removed buttons and panels. No new
+            // entity IDs or script/console execution, even for nested templates.
+            let mut work = 4096usize;
+            for &target in index.lookup(raw.target) {
+                work = work.checked_sub(1).context("excessive template fan-out")?;
+                let Some(e) = index
+                    .entities
+                    .get(target)
+                    .filter(|e| e.class() == "point_template")
+                else {
+                    continue;
+                };
+                for (key, value) in e.pairs() {
+                    work = work.checked_sub(1).context("excessive template fields")?;
+                    if !key
+                        .get(..8)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("Template"))
+                        || value.is_empty()
+                    {
+                        continue;
+                    }
+                    for &item in index.lookup(value) {
+                        work = work.checked_sub(1).context("excessive template targets")?;
+                        let other = map.node_id(item);
+                        if other != NONE
+                            && index.entities.get(item).is_some_and(|e| {
+                                matches!(e.class(), "func_button" | "func_breakable")
+                            })
+                        {
+                            map.outputs.push(output(Op::Switch(other, Some(true))));
+                        }
+                    }
+                }
             }
         } else {
             let input = raw.input.to_ascii_lowercase();
