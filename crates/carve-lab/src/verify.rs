@@ -174,6 +174,27 @@ struct Seed {
 }
 
 impl Playback<'_> {
+    fn record(
+        &self,
+        monitor: &mut carve_plugins::Monitor,
+        n: u32,
+        p: &Player,
+        movement: &carve_plugins::Movement,
+        cut: bool,
+    ) {
+        let before = monitor.counts.flags;
+        monitor.record(n, self.cfg, p, movement, cut);
+        if before != monitor.counts.flags
+            && (std::env::var_os("CARVE_TRACE_DEMO").is_some()
+                || std::env::var_os("CARVE_TRACE_PATH").is_some())
+        {
+            eprintln!(
+                "SIGNAL {n} totals={:?} yaw={} to={} cut={cut}",
+                monitor.counts.flags, movement.before.yaw, movement.input.yaw
+            );
+        }
+    }
+
     /// Second pass for an explicitly selected rollout. Has no effect on scoring.
     fn diagnose(&self, seed: Seed, observations: &VecDeque<Seed>) -> Result<()> {
         let start = seed.sample;
@@ -259,9 +280,9 @@ impl Playback<'_> {
             let step = self.level.step(&self.cfg, &mut p, &mut io, cmd);
             movement = step.movement;
             if let Some((m, cut)) = &mut monitor {
-                m.record(
+                self.record(
+                    m,
                     n,
-                    self.cfg,
                     &p,
                     &carve_plugins::Movement {
                         before,

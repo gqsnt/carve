@@ -138,6 +138,7 @@ fn roll(
     game.level.observe_arrival(&game.cfg, &mut io, player);
     let mut timer = Observation::new(course, mode, game.cfg, &player)?;
     let mut stats = Errors::default();
+    let mut monitor = carve_plugins::Monitor::default();
     let mut report = Report {
         trajectory: PathGate::new(seed.state)?,
         seed: seed.ack,
@@ -191,16 +192,15 @@ fn roll(
         if result.reset_view && hold_angles {
             through = n.saturating_add(seed.lead)
         }
-        if let Some(ns) = timer.advance(
-            &game.level,
-            &player,
-            &io,
-            &Movement {
-                before,
-                input,
-                result,
-            },
-        )? {
+        let movement = Movement {
+            before,
+            input,
+            result,
+        };
+        // Closed telemetry receives simulated teleports only. In particular
+        // a future packet cannot suppress a signal on a divergent path.
+        game.record(&mut monitor, n, &player, &movement, false);
+        if let Some(ns) = timer.advance(&game.level, &player, &io, &movement)? {
             report.finishes.push((n, ns));
         }
         while let Some(p) = measured.next_if(|p| p.outgoing <= n) {
@@ -223,6 +223,11 @@ fn roll(
             }
         }
     }
+    ensure!(
+        monitor.counts.samples == u64::from(end - seed.ack),
+        "incomplete command telemetry"
+    );
+    println!("unbroken telemetry {} {}", d.map, monitor.counts);
     stats.distribution("unbroken closed-loop incl. all cuts");
     report.trajectory.print();
     Ok(report)
