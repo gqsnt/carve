@@ -13,13 +13,11 @@ impl Canvas<'_> {
     ) -> f32 {
         let tag = line.span;
         let color = match tag.channel {
-            chat::SYSTEM => SAND,
-            chat::PARTY => [185, 164, 255, 255],
-            chat::DIRECT => [255, 157, 200, 255],
-            chat::STAFF => RED,
+            chat::SYSTEM => SUB,
+            chat::STAFF => theme::AMBER,
             chat::RECORDS => MINT,
-            chat::HUB => [122, 212, 255, 255],
-            _ => [148, 190, 242, 255],
+            chat::PARTY | chat::DIRECT => theme::SKY,
+            _ => SUB,
         };
         let label = ui.chat.channels.name(tag.channel).unwrap_or("channel");
         let (sender, mut body) = tag.parts(&line.text).unwrap_or(("", line.as_str()));
@@ -58,7 +56,7 @@ impl Canvas<'_> {
         let cy = y + pad * 0.5 + 10.;
         self.text(Small, self.fit(Small, label, 67.), x + 15., cy, color);
         self.rect([left - 9., cy - 7., 1.5, 14.], 0., LINE);
-        self.text(Body, sender, left, cy, color);
+        self.text(Body, sender, left, cy, theme::SKY);
         for (i, s) in pieces[..count].iter().enumerate() {
             self.text(
                 Body,

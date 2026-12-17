@@ -345,7 +345,7 @@ impl Canvas<'_> {
             if ui.panel == Panel::Play {
                 if g.menu().is_none() {
                     if m.show_group && peek == 0. {
-                        self.group(ui, boxes, R::Group, |c| c.group_bar(g, ui.debug));
+                        self.group(ui, boxes, R::Group, |c| c.group_bar(g, ui));
                     }
                     if let Some(t) = g.view.playback {
                         self.scrub(t);

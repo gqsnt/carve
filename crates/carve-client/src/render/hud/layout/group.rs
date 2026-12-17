@@ -2,7 +2,7 @@ use super::*;
 use carve_net::group::{Stage, Status};
 
 impl Canvas<'_> {
-    pub(super) fn group_bar(&mut self, game: &Game, debug: bool) {
+    pub(super) fn group_bar(&mut self, game: &Game, ui: &Interface) {
         let Some(me) = game.view.group else { return };
         let [w, h] = self.size;
         let ns = game.physics.rate.interval().as_nanos() as u64;
@@ -42,19 +42,14 @@ impl Canvas<'_> {
             Stage::Running => label!("ROUND {}", group.round),
         };
         let row_time = |ticks| DurationText(u64::from(ticks) * ns);
-        let color = |index| match index {
-            0 => theme::GOLD,
-            1 => theme::SKY,
-            2 => SUB,
-            _ => SUB,
-        };
-        let mut y: f32 = if debug { 122. } else { 22. };
-        if w < 1000. {
+        let safe = ui.options.safe_zone.width(self.size);
+        let mut y: f32 = if ui.debug { 122. } else { 22. };
+        if safe < 1000. {
             y = y.max(116.);
         }
-        let width = (w * 0.27).clamp(210., 298.);
-        let x = w - width - 22.;
-        let full = w >= 900. && h >= y + 350.;
+        let width = (safe * 0.27).clamp(210., 298.);
+        let x = self.anchor(ui, 0.975) + 16. - width;
+        let full = safe >= 900. && h >= y + 350.;
         let num = if full { count.min(4) } else { 0 };
         self.text(
             Label,
@@ -86,21 +81,16 @@ impl Canvas<'_> {
             }
         };
         let place = label!("{rank}");
-        self.text(Time, &place, x + 16., y + 64., PAPER);
-        self.text(
-            Body,
-            &label!("/ {count}"),
-            x + 22. + self.width(Time, &place),
-            y + 66.,
-            SUB,
-        );
+        let place_end = x + 16. + self.width(Time, &label!("{count}"));
+        self.right(Time, &place, place_end, y + 64., PAPER);
+        self.text(Body, &label!("/ {count}"), place_end + 6., y + 66., SUB);
         self.right(
             Body,
             &stamp,
             x + width - 16.,
             y + 64.,
             if stamp.contains('+') && !stamp.ends_with("+0.000") {
-                SAND
+                RED
             } else {
                 MINT
             },
@@ -119,20 +109,19 @@ impl Canvas<'_> {
             let p = &group.rows[i];
             let line = y + 117. + at as f32 * 27.;
             let mine = target == p.user;
-            if mine {
-                self.rect(
-                    [x + 9., line - 12., width - 18., 24.],
-                    4.,
-                    theme::alpha(MINT, 28),
-                );
-            }
-            self.text(Body, &label!("{:02}", i + 1), x + 16., line, color(i));
+            self.right(
+                Body,
+                &label!("{:02}", i + 1),
+                x + 40.,
+                line,
+                if mine { MINT } else { SUB },
+            );
             self.text(
                 Body,
                 self.fit(Body, &p.name, width - 154.),
                 x + 50.,
                 line,
-                if mine { MINT } else { PAPER },
+                if mine { MINT } else { theme::SKY },
             );
             let t = match p.status {
                 Status::Out => label!("OUT"),
