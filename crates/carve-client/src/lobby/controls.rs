@@ -22,12 +22,45 @@ impl Lobby {
         Intent::None
     }
     fn capture_key(&mut self, key: Option<Key>) -> Intent {
-        let out = self.bind_key(key);
+        self.held_modifier = None;
+        let out = self.bind_key(key.map(|key| key.chord(self.modifiers & !key.modifier())));
         self.result(out)
     }
+    pub fn release_modifier(&mut self, key: Key) {
+        if self.held_modifier == Some(key) && self.capture.is_some() {
+            self.capture_key(Some(key));
+        }
+    }
+    pub fn release(&mut self) {
+        self.drag = None;
+    }
+
+    pub(super) fn slide(&mut self) -> Result<()> {
+        use std::fmt::Write;
+        if let Some((field, x, w)) = self.drag
+            && let Some((low, high, scale)) = field.range()
+        {
+            let raw = low + ((self.pointer_x - x) / w).clamp(0., 1.) * (high - low);
+            let value = (raw * scale).round() / scale;
+            if field.value(&self.options).parse::<f32>().ok() != Some(value) {
+                self.value.clear();
+                write!(self.value, "{value}")?;
+                self.apply_setting(field)?;
+            }
+        }
+        Ok(())
+    }
     pub fn pointer(&mut self, x: f32, y: f32) -> bool {
+        self.pointer_x = x;
+        if self.drag.is_some() {
+            if let Err(e) = self.slide() {
+                self.error(e);
+                self.drag = None;
+            }
+            return true;
+        }
         let next = if self.console.panel == Panel::Console
-            || self.capture.is_some()
+            || self.capture.is_some() && self.conflict.is_none()
             || self.loading.is_some()
         {
             None
@@ -35,7 +68,11 @@ impl Lobby {
             self.hits
                 .iter()
                 .rev()
-                .find(|h| h.contains(x, y))
+                .find(|h| {
+                    h.contains(x, y)
+                        && (self.conflict.is_none()
+                            || matches!(h.action, Action::Conflict(_) | Action::Back))
+                })
                 .map(|h| h.action)
         };
         let changed = next != self.hover;
@@ -62,8 +99,19 @@ impl Lobby {
         if self.question.is_some() && button != MouseButton::Left {
             return Intent::None;
         }
+        if self.conflict.is_some() {
+            return if let (MouseButton::Left, Some(action)) = (button, self.hover) {
+                if action == Action::Back {
+                    self.back()
+                } else {
+                    self.action(action)
+                }
+            } else {
+                Intent::None
+            };
+        }
         if self.capture.is_some() {
-            return self.capture_key(Some(Key::Mouse(button)));
+            return self.capture_key(Some(Key::mouse(button)));
         }
         if self.console.panel == Panel::Console {
             if button == MouseButton::Left {
@@ -95,11 +143,11 @@ impl Lobby {
             self.console
                 .text
                 .scroll_lines(if delta > 0. { 1 } else { -1 });
-        } else if self.capture.is_some() {
+        } else if self.capture.is_some() && self.conflict.is_none() {
             self.capture_key(Some(if delta > 0. {
-                Key::WheelUp
+                Key::WHEEL_UP
             } else {
-                Key::WheelDown
+                Key::WHEEL_DOWN
             }));
         } else if self.edit.is_none() {
             let n = if delta > 0. { -1 } else { 1 };
@@ -121,6 +169,8 @@ impl Lobby {
 
     fn back(&mut self) -> Intent {
         self.note = None;
+        self.conflict = None;
+        self.held_modifier = None;
         if self.edit.take().is_some() || self.capture.take().is_some() {
             self.replace = false;
             return Intent::None;
@@ -235,11 +285,24 @@ impl Lobby {
         if self.console.panel == Panel::Console {
             return self.console_key(k, text, ctrl);
         }
-        if self.capture.is_some() {
+        if self.conflict.is_some() {
             return match k {
                 Escape => self.back(),
-                Backspace | Delete => self.capture_key(None),
-                _ => self.capture_key(Some(Key::Code(k))),
+                KeyS => self.action(Action::Conflict(true)),
+                KeyR => self.action(Action::Conflict(false)),
+                _ => Intent::None,
+            };
+        }
+        if self.capture.is_some() {
+            let key = Key::code(k);
+            if key.modifier() != 0 {
+                self.held_modifier = Some(key);
+                return Intent::None;
+            }
+            return match k {
+                Escape => self.back(),
+                Delete if self.modifiers == 0 => self.capture_key(None),
+                _ => self.capture_key(Some(Key::code(k))),
             };
         }
         if k == Escape {
@@ -251,7 +314,7 @@ impl Lobby {
             }
             return self.action(Action::Console);
         }
-        if k == F11 {
+        if k == F11 && !self.editing() {
             return Intent::Fullscreen;
         }
         if self.editing() {

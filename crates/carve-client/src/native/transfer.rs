@@ -10,6 +10,7 @@ use carve_net::{
 /// connection continues to predict, present, send commands and receive chat.
 pub(super) struct Warm {
     offer: WorldTransition,
+    attempt: u64,
     worker: Option<JoinHandle<Result<Box<PreparedScene>>>>,
     scene: Option<Box<PreparedScene>>,
     started: Instant,
@@ -58,6 +59,7 @@ impl Session {
             })?;
         self.warm = Some(Warm {
             offer,
+            attempt: play.game.attempt(),
             worker: Some(thread),
             scene: None,
             committing: None,
@@ -104,6 +106,14 @@ impl Session {
             }
             return Ok(());
         }
+        if w.attempt != old.game.attempt() && w.scene.is_none() {
+            w.cancel.store(true, Ordering::Release);
+            if w.worker.as_ref().is_none_or(|t| t.is_finished()) {
+                self.cancel_transfer();
+                self.fail_transfer(destination, anyhow::anyhow!("attempt changed"));
+            }
+            return Ok(());
+        }
         if let Some(t) = w.worker.take_if(|t| t.is_finished()) {
             match t
                 .join()
@@ -140,9 +150,6 @@ impl Session {
         if old.size != self.display.size() {
             old.resize(&self.display.gpu, self.display.size())?;
         }
-        if !self.focused {
-            old.ui.open(&mut old.game, Panel::Menu);
-        }
         self.display
             .window
             .set_title(&format!("Carve  ·  {}", old.game.arena.name));
@@ -150,7 +157,7 @@ impl Session {
             self.lobby.options.select_remote(address);
         }
         self.tried = None;
-        self.lobby.open(Page::Home);
+
         self.last_tick = Instant::now();
         self.last_frame = self.last_tick;
         self.next_frame = self.last_tick;

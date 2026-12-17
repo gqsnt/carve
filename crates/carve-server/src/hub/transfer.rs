@@ -3,6 +3,12 @@
 use super::*;
 
 impl Hub {
+    pub(super) fn attempt(&self, id: SessionId) -> Option<(u32, u64)> {
+        let (i, p) = self.locate(id)?;
+        let w = &self.worlds[i];
+        Some((w.epoch(), w.game.server.session(p)?.runner.attempt()))
+    }
+
     pub(super) fn navigate(&mut self, id: SessionId, nav: Navigate, now: Instant) -> Result<()> {
         let (i, p) = self.locate(id).context("not connected")?;
         let nav = if let Navigate::Invite(token) = nav {
@@ -145,6 +151,12 @@ impl Hub {
         )?;
         let peer = src.peers[p].as_mut().context("runner missing")?;
         peer.travel = Some(Travel {
+            attempt: src
+                .server
+                .session(p)
+                .context("runner missing")?
+                .runner
+                .attempt(),
             target,
             automatic: auto,
             watch,
@@ -167,7 +179,9 @@ impl Hub {
         let running = s.protected_run() && !s.runner.watching();
         let ready = peer.ready.map(|v| v.ready);
         let target = self.find(travel.target);
-        let cancel = target.is_none() || travel.abort(now, running, ready);
+        let cancel = target.is_none()
+            || travel.attempt != s.runner.attempt()
+            || travel.abort(now, running, ready);
         if !cancel {
             if travel.commit.is_some() || ready != Some(true) {
                 return;
@@ -261,6 +275,7 @@ impl Hub {
             "stale transfer"
         );
         let old = game.server.session(p).context("runner disconnected")?;
+        ensure!(old.runner.attempt() == travel.attempt, "new attempt");
         let viewer = self.viewer_at(i, p).context("runner unavailable")?;
         ensure!(
             self.can_enter(viewer, j, travel.watch),

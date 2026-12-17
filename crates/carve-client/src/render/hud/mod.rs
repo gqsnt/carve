@@ -5,6 +5,7 @@ mod layout;
 mod lobby;
 #[cfg(test)]
 mod qualification;
+mod reticle;
 mod theme;
 use super::{DEPTH, gpu::*, upload::upload};
 use crate::{game::Game, interface::Interface};

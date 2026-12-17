@@ -277,6 +277,7 @@ impl RallyQueue {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Travel {
+    pub attempt: u64,
     pub target: u32,
     pub automatic: bool,
     pub watch: Option<SessionId>,

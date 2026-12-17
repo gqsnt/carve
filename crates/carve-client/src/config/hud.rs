@@ -96,6 +96,11 @@ pub struct HudOptions {
     pub stats: bool,
     pub zones: bool,
     pub crosshair: bool,
+    pub reticle: Reticle,
+    pub chat_height: Height,
+    pub console_height: Height,
+    pub calm_chat: bool,
+    pub calm_commands: bool,
     pub preset: Preset,
     pub palette: Palette,
     pub safe_zone: SafeZone,
@@ -111,6 +116,11 @@ impl Default for HudOptions {
             stats: false,
             zones: false,
             crosshair: true,
+            reticle: Reticle::default(),
+            chat_height: Height::Normal,
+            console_height: Height::Normal,
+            calm_chat: true,
+            calm_commands: true,
             preset: Preset::Flow,
             palette: Palette::Default,
             safe_zone: SafeZone::Wide,
@@ -230,6 +240,10 @@ impl HudSettings {
             ensure!((1..=6).contains(&m.ssj_rows), "SSJ rows must be 1 to 6");
         }
         let options = self.options;
+        ensure!(
+            options.reticle.valid(),
+            "crosshair dimensions outside range"
+        );
         let [enter, exit, full] = options.accel;
         ensure!(
             exit >= 0. && enter > exit && full > enter && full.is_finite(),

@@ -2251,3 +2251,42 @@ fn private_wr_replays_before_receipt_scratch_survives_restarts() -> Result<()> {
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn spectate_parks_one_body_and_cannot_recover_a_competitive_clock() -> Result<()> {
+    use carve_sim::game::Stance;
+    let map = map()?;
+    let mut h = host(&map)?;
+    let mut r = h.join(&map, "runner", false)?;
+    step(&mut h, &map, &mut r, 45)?;
+    assert_eq!(r.phase(), Phase::Running);
+    for returning in [Stance::Run, Stance::Practice] {
+        if returning == Stance::Practice {
+            h.command(&map, &mut r, "!p")?;
+        }
+        let parked = r.player;
+        let prior = r.attempt();
+        r.watch_live();
+        assert_ne!(prior, r.attempt());
+        assert_eq!(r.stance(), Stance::Spectate);
+        let focus = r.attempt();
+        r.watch_live();
+        assert_ne!(focus, r.attempt());
+        step(&mut h, &map, &mut r, 10)?;
+        r.back();
+        assert_eq!(r.stance(), returning);
+        assert_eq!(r.player, parked);
+        assert_eq!(
+            r.phase(),
+            if returning == Stance::Run {
+                Phase::Invalid
+            } else {
+                Phase::Practice
+            }
+        );
+        let generation = r.attempt();
+        r.back();
+        assert_eq!(r.attempt(), generation);
+    }
+    Ok(())
+}

@@ -164,7 +164,7 @@ impl Plugin for PracticeCommands {
                 r.io = io;
                 r.inputs.restart();
                 r.view_epoch = r.view_epoch.wrapping_add(1);
-                r.timer.practice();
+                r.practice();
                 let (i, len) = r.practice.counts();
                 r.notice(format_args!("Practice • location {i}/{len}"));
             }
@@ -184,18 +184,18 @@ impl Plugin for PracticeCommands {
                 r.player.ground = None;
                 r.io = MapState::default();
                 r.inputs.restart();
-                r.timer.practice();
+                r.practice();
                 r.notice(format_args!(
                     "Noclip {} • practice",
                     if active { "on" } else { "off" }
                 ));
             }
             "practice" | "p" => {
-                if r.timer.main.phase == Phase::Practice {
+                if r.stance() == Stance::Practice {
                     r.restart(s, r.track)?;
                     r.notice(format_args!("Practice off • run reset"));
                 } else {
-                    r.timer.practice();
+                    r.practice();
                     r.notice(format_args!("Practice on"));
                 }
             }
@@ -244,7 +244,7 @@ fn transfer(s: &Services<'_>, r: &mut Runner, pose: Pose, label: &str) -> Result
     r.io = io;
     r.inputs.restart();
     r.view_epoch = r.view_epoch.wrapping_add(1);
-    r.timer.practice();
+    r.practice();
     r.notice(format_args!("Practice • {label} teleport"));
     Ok(())
 }

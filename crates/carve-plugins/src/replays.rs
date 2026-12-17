@@ -132,12 +132,9 @@ impl Replays {
                         Time(bot.record.run.elapsed_ns)
                     ));
                     let index = usize::from(!*world);
-                    r.ghosts = [None, None];
+                    r.watch_live();
                     r.ghosts[index] = Some(bot);
-                    r.inputs.clear();
                     r.watching = Some(index);
-                    r.timer.practice();
-                    r.view_epoch = r.view_epoch.wrapping_add(1);
                     return Ok(());
                 }
             }
@@ -154,7 +151,7 @@ impl Replays {
                         }
                     }
                     if r.watching() {
-                        r.restart(s, r.track)?
+                        r.back()
                     }
                     let message = match jobs {
                         [Some(_), Some(_)] => "WR and PR ghosts",
@@ -309,7 +306,6 @@ impl GhostBot {
 impl Runner {
     pub fn watch_archive(&mut self, bot: GhostBot) {
         self.watch_live();
-        self.live = false;
         self.watching = Some(1);
         self.notice(format_args!(
             "Watching {}  •  !spec to leave",
@@ -522,7 +518,7 @@ impl Plugin for Replays {
             rows.retain(|v| v.run.elapsed_ns < pb.run.elapsed_ns);
             ensure!(!rows.is_empty(), "No faster PB within three ranks");
             if r.watching() {
-                r.restart(s, r.track)?
+                r.back()
             }
             let load = self.request(rows.last().context("missing rival")?)?;
             r.pending_replay = Some(Box::new(Pending::Rival { rows, load }));
@@ -551,7 +547,7 @@ impl Plugin for Replays {
             && (r.watching() || pending);
         if toggle || matches!(cmd.args, "off" | "none" | "stop") {
             if r.watching() {
-                r.restart(s, r.track)?;
+                r.back();
             }
             r.ghosts = [None, None];
             r.notice(format_args!("Ghosts off"));

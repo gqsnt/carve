@@ -134,6 +134,16 @@ impl Rewind {
     pub const BEFORE_RESTART: u16 = 64;
 }
 
+/// What this participant is doing, independent of the displayed timer
+/// and camera. Spectators can be looking at a ranked runner.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Stance {
+    #[default]
+    Run,
+    Practice,
+    Spectate,
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Readout {
     pub phase: Phase,

@@ -172,17 +172,6 @@ impl Canvas<'_> {
             );
         }
     }
-    fn crosshair(&mut self) {
-        let [w, h] = self.size;
-        let (x, y) = (w * 0.5, h * 0.5);
-        let s = self.a.scale.max(0.75);
-        self.rect(
-            [x - 3.25 / s, y - 3.25 / s, 6.5 / s, 6.5 / s],
-            4.,
-            [0, 0, 0, 210],
-        );
-        self.rect([x - 1.95 / s, y - 1.95 / s, 3.9 / s, 3.9 / s], 2.5, MINT);
-    }
     fn message(&mut self, ui: &Interface) {
         use carve_net::NoticeTone;
         let h = self.size[1];
@@ -280,7 +269,7 @@ impl Canvas<'_> {
         let m = &ui.mode_hud;
         if w < 630. || h < 315. {
             if ui.hud && ui.crosshair && m.show_crosshair {
-                self.crosshair();
+                self.reticle(ui.options.reticle, [w * 0.5, h * 0.5], 1.);
             }
             return;
         }
@@ -362,7 +351,9 @@ impl Canvas<'_> {
                     self.rule_legend(ui);
                 }
                 if ui.crosshair && m.show_crosshair {
-                    self.group(ui, boxes, R::Crosshair, |c| c.crosshair());
+                    self.group(ui, boxes, R::Crosshair, |c| {
+                        c.reticle(ui.options.reticle, [w * 0.5, h * 0.5], 1.)
+                    });
                 }
             }
         }
@@ -381,6 +372,18 @@ impl Canvas<'_> {
                 }
             }
         }
+        if let Some(progress) = ui.protection.progress(std::time::Instant::now()) {
+            self.hold(progress);
+        }
+    }
+    pub(super) fn hold(&mut self, progress: f32) {
+        let [w, h] = self.size;
+        let x = w * 0.5;
+        let y = h * 0.20;
+        self.rect([x - 99., y - 17., 198., 36.], 8., INK);
+        self.center(Small, "Hold to leave this run", x, y - 2., PAPER);
+        self.rect([x - 85., y + 11., 170., 2.], 1., LINE);
+        self.rect([x - 85., y + 11., 170. * progress, 2.], 1., theme::AMBER);
     }
 }
 fn style(g: &Game) -> &'static str {

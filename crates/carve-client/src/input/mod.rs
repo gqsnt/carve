@@ -5,7 +5,9 @@ mod keys;
 use carve_net::Text;
 use carve_sim::{Equip, UserCmd, buttons::*};
 pub use config::Imported;
-pub use keys::Key;
+pub use keys::{Button, Key};
+mod physical;
+pub use physical::{InputOwner, PhysicalInput};
 use winit::{event::MouseButton, keyboard::KeyCode};
 
 #[derive(Debug, Clone)]
@@ -63,14 +65,14 @@ impl Default for Bindings {
             (ArrowLeft, TURN_LEFT),
             (ArrowRight, TURN_RIGHT),
         ] {
-            b.set(Key::Code(code), Action::Hold(flag));
+            b.set(Key::code(code), Action::Hold(flag));
         }
-        b.set(Key::WheelUp, Action::Hold(JUMP));
-        b.set(Key::WheelDown, Action::Hold(USE));
-        b.set(Key::Code(Backquote), Action::Console);
-        b.set(Key::Code(KeyY), Action::Chat);
-        b.set(Key::Code(Tab), Action::Scores);
-        b.set(Key::Code(Pause), Action::Pause);
+        b.set(Key::WHEEL_UP, Action::Hold(JUMP));
+        b.set(Key::WHEEL_DOWN, Action::Hold(USE));
+        b.set(Key::code(Backquote), Action::Console);
+        b.set(Key::code(KeyY), Action::Chat);
+        b.set(Key::code(Tab), Action::Scores);
+        b.set(Key::code(Pause), Action::Pause);
         for (key, cmd) in [
             (F1, "!r"),
             (F2, "!m"),
@@ -82,9 +84,9 @@ impl Default for Bindings {
             (F9, "!prev"),
             (F10, "!next"),
         ] {
-            b.set(Key::Code(key), Action::Command(cmd.into()));
+            b.set(Key::code(key), Action::Command(cmd.into()));
         }
-        b.set(Key::Mouse(MouseButton::Left), Action::Hold(ATTACK));
+        b.set(Key::mouse(MouseButton::Left), Action::Hold(ATTACK));
         for (code, selection) in [
             (Digit1, Equip::Scout),
             (Digit2, Equip::Secondary),
@@ -92,10 +94,10 @@ impl Default for Bindings {
             (KeyG, Equip::Drop),
             (KeyQ, Equip::Last),
         ] {
-            b.set(Key::Code(code), Action::Select(selection));
+            b.set(Key::code(code), Action::Select(selection));
         }
         b.set(
-            Key::Mouse(MouseButton::Right),
+            Key::mouse(MouseButton::Right),
             Action::Command("!tele".into()),
         );
         b
@@ -114,9 +116,9 @@ impl Bindings {
         self.entries
             .iter()
             .filter(|e| matches!(e.action,Action::Hold(k) if k==button))
-            .min_by_key(|e| match e.key {
-                Key::Code(_) => 0,
-                Key::Mouse(_) => 1,
+            .min_by_key(|e| match e.key.button {
+                Button::Code(_) => 0,
+                Button::Mouse(_) => 1,
                 _ => 2,
             })
             .map(|e| e.key)
@@ -132,6 +134,8 @@ impl Bindings {
 pub struct Controls {
     pub bindings: Bindings,
     pub scores: bool,
+    pub owner: InputOwner,
+    physical: PhysicalInput,
     held: u32,
     pressed: u32,
     released: u32,
@@ -152,12 +156,27 @@ impl Controls {
             e.down = false;
         }
         self.scores = false;
+        self.physical = PhysicalInput::default();
         self.held = 0;
         self.pressed = 0;
         self.released = 0;
         self.pending = [0.; 2];
     }
     pub fn key(&mut self, key: Key, down: bool) -> Option<Event> {
+        let key = if down {
+            if self.bindings.action(key).is_none() {
+                key.chord(0)
+            } else {
+                key
+            }
+        } else {
+            self.physical.release(key);
+            self.bindings
+                .entries
+                .iter()
+                .find(|e| e.down && e.key.button == key.button)?
+                .key
+        };
         let entries = &mut self.bindings.entries;
         let e = entries.iter_mut().find(|e| e.key == key)?;
         if e.down == down {
@@ -168,6 +187,9 @@ impl Controls {
             Action::Hold(flag) => {
                 let flag = *flag;
                 if down {
+                    if flag & (FORWARD | LEFT | BACK | RIGHT) != 0 {
+                        self.physical.admit(key);
+                    }
                     self.pressed |= flag & !self.held;
                     self.held |= flag;
                 } else if !entries
@@ -181,7 +203,12 @@ impl Controls {
             Action::Scores => {
                 self.scores = entries
                     .iter()
-                    .any(|e| e.down && matches!(e.action, Action::Scores))
+                    .any(|e| e.down && matches!(e.action, Action::Scores));
+                self.owner = if self.scores {
+                    InputOwner::Peek
+                } else {
+                    InputOwner::Play
+                };
             }
             _ if !down => return None,
             Action::Select(tool) => self.pressed = (self.pressed & !EQUIP) | tool.bits(),
@@ -193,15 +220,18 @@ impl Controls {
         None
     }
     pub fn wheel(&mut self, delta: f64) -> Option<Event> {
+        self.wheel_chord(delta, 0)
+    }
+    pub fn wheel_chord(&mut self, delta: f64, mods: u8) -> Option<Event> {
         if !delta.is_finite() || delta == 0. {
             return None;
         }
         let key = if delta > 0. {
-            Key::WheelUp
+            Key::WHEEL_UP
         } else {
-            Key::WheelDown
+            Key::WHEEL_DOWN
         };
-        let event = self.key(key, true);
+        let event = self.key(key.chord(mods), true);
         self.key(key, false);
         event
     }
@@ -310,12 +340,12 @@ exec config
         let mut c = Controls::new(b, 0., 0.);
         c.motion((400., 80.));
         assert_eq!(c.look(), [-2.2, -11.]);
-        assert_eq!(c.key(Key::Code(KeyA), true), None);
+        assert_eq!(c.key(Key::code(KeyA), true), None);
         for (key, cmd) in [
-            (Key::Code(F10), "!telenext"),
-            (Key::Code(F2), "!m"),
-            (Key::Mouse(MouseButton::Left), "!saveloc"),
-            (Key::Mouse(MouseButton::Right), "!tele"),
+            (Key::code(F10), "!telenext"),
+            (Key::code(F2), "!m"),
+            (Key::mouse(MouseButton::Left), "!saveloc"),
+            (Key::mouse(MouseButton::Right), "!tele"),
         ] {
             assert!(matches!(c.key(key,true),Some(Event::Command(s)) if s.as_str()==cmd));
             assert_eq!(c.key(key, true), None);
@@ -327,7 +357,7 @@ exec config
     fn tools_are_one_shot_attack_is_held_and_custom_import_wins() -> Result<()> {
         use carve_sim::TickRate::Hundred;
         let mut c = Controls::default();
-        let trigger = Key::Mouse(MouseButton::Left);
+        let trigger = Key::mouse(MouseButton::Left);
         c.key(trigger, true);
         for (key, selection) in [
             (Digit1, Equip::Scout),
@@ -336,7 +366,7 @@ exec config
             (KeyG, Equip::Drop),
             (KeyQ, Equip::Last),
         ] {
-            c.key(Key::Code(key), true);
+            c.key(Key::code(key), true);
             assert_eq!(
                 c.sample_mode(carve_sim::Mode::Surf, false, Hundred).buttons,
                 ATTACK | selection.bits()
@@ -345,11 +375,11 @@ exec config
                 c.sample_mode(carve_sim::Mode::Surf, false, Hundred).buttons,
                 ATTACK
             );
-            c.key(Key::Code(key), false);
+            c.key(Key::code(key), false);
         }
         c.key(trigger, false);
-        c.key(Key::Code(Digit1), true);
-        c.key(Key::Code(Digit2), true);
+        c.key(Key::code(Digit1), true);
+        c.key(Key::code(Digit2), true);
         assert_eq!(
             c.sample_mode(carve_sim::Mode::Surf, false, Hundred).buttons,
             Equip::Secondary.bits()
@@ -360,10 +390,10 @@ exec config
             .import("bind mouse1 sm_saveloc\nbind mouse4 +attack\nbind 4 lastinv\nbind g +use")?;
         assert_eq!(n.binds, 4);
         assert!(matches!(c.key(trigger,true),Some(Event::Command(s)) if s.as_str()=="!saveloc"));
-        c.key(Key::Mouse(MouseButton::Back), true);
-        c.key(Key::Mouse(MouseButton::Back), false);
-        c.key(Key::Code(Digit4), true);
-        c.key(Key::Code(KeyG), true);
+        c.key(Key::mouse(MouseButton::Back), true);
+        c.key(Key::mouse(MouseButton::Back), false);
+        c.key(Key::code(Digit4), true);
+        c.key(Key::code(KeyG), true);
         assert_eq!(
             c.sample_mode(carve_sim::Mode::Surf, false, Hundred).buttons,
             ATTACK | USE | Equip::Last.bits()
@@ -380,8 +410,8 @@ exec config
         let mut binds = Bindings::default();
         binds.import("unbindall\nbind e +forward\nbind s +moveleft\nbind d +back\nbind f +moveright\nbind space +jump\nbind mwheelup +jump\nbind mwheeldown +use").unwrap();
         let mut c = Controls::new(binds, 0., 0.);
-        c.key(Key::Code(KeyE), true);
-        c.key(Key::Code(KeyS), true);
+        c.key(Key::code(KeyE), true);
+        c.key(Key::code(KeyS), true);
         let first = c.sample_mode(carve_sim::Mode::Surf, false, carve_sim::TickRate::Hundred);
         assert_eq!(
             (first.forward, first.side, first.buttons),
@@ -392,15 +422,15 @@ exec config
                 .forward,
             400.
         );
-        c.key(Key::Code(KeyE), false);
-        c.key(Key::Code(KeyE), true);
+        c.key(Key::code(KeyE), false);
+        c.key(Key::code(KeyE), true);
         assert_eq!(
             c.sample_mode(carve_sim::Mode::Surf, false, carve_sim::TickRate::Hundred)
                 .forward,
             300.
         );
-        c.key(Key::Code(KeyF), true);
-        c.key(Key::Code(KeyF), false);
+        c.key(Key::code(KeyF), true);
+        c.key(Key::code(KeyF), false);
         assert_eq!(
             c.sample_mode(carve_sim::Mode::Surf, false, carve_sim::TickRate::Hundred)
                 .side,
@@ -415,7 +445,7 @@ exec config
             !c.sample_mode(carve_sim::Mode::Surf, false, carve_sim::TickRate::Hundred)
                 .held(JUMP)
         );
-        c.key(Key::Code(Space), true);
+        c.key(Key::code(Space), true);
         c.wheel(1.);
         assert_eq!(
             c.sample_mode(carve_sim::Mode::Surf, true, carve_sim::TickRate::Hundred)
@@ -439,7 +469,7 @@ exec config
             let mut bindings = Bindings::default();
             bindings.import("bind j +left\nbind k +right\ncl_yawspeed 300")?;
             let mut c = Controls::new(bindings, 0., 0.);
-            let left = Key::Code(KeyJ);
+            let left = Key::code(KeyJ);
             c.key(left, true);
             let first = c.sample_mode(carve_sim::Mode::Surf, false, rate);
             assert!(first.held(TURN_LEFT));
@@ -451,8 +481,8 @@ exec config
                 step * 1.5
             );
             c.key(left, false);
-            c.key(Key::Code(KeyK), true);
-            c.key(Key::Code(ShiftLeft), true);
+            c.key(Key::code(KeyK), true);
+            c.key(Key::code(ShiftLeft), true);
             let r = c.sample_mode(carve_sim::Mode::Surf, false, rate);
             assert!(r.held(TURN_RIGHT));
             assert!((r.yaw - step * (1.5 - 0.335)).abs() < 1e-5);
@@ -467,8 +497,8 @@ exec config
         for rate in carve_sim::TickRate::ALL {
             for turn in [ArrowLeft, ArrowRight] {
                 let mut c = Controls::new(Bindings::default(), 0., 10.);
-                c.key(Key::Code(turn), true);
-                c.key(Key::Code(KeyD), true);
+                c.key(Key::code(turn), true);
+                c.key(Key::code(KeyD), true);
                 c.motion((31., 0.));
                 let yaw = c.look()[1];
                 for _ in 0..2 {

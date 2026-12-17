@@ -111,7 +111,7 @@ struct Session {
     editing: bool,
     captured: bool,
     pointer: Pointer,
-    pointed: Option<usize>,
+    link_attempt: Option<u64>,
     occluded: bool,
     last_tick: Instant,
     last_frame: Instant,
@@ -182,6 +182,7 @@ impl Session {
         let (display, initial) = InitialScene::alongside(o, || Display::new(el, o))?;
         el.listen_device_events(DeviceEvents::WhenFocused);
         let mut lobby = Lobby::new(o.clone());
+        lobby.options.profile.background()?;
         let screen = if o.path.is_some() && o.connect.is_none() {
             let mut play = Box::new(Play::initial(
                 o,
@@ -224,7 +225,7 @@ impl Session {
             focused: false,
             editing: false,
             captured: false,
-            pointed: None,
+            link_attempt: None,
             occluded: false,
             last_tick: now,
             last_frame: now,
@@ -247,7 +248,10 @@ impl Session {
 
     fn invitation(&mut self, link: carve_client::link::Link) -> Result<()> {
         let playing = if let Screen::Game(p) = &mut self.screen {
-            p.ui.open(&mut p.game, Panel::Menu);
+            self.link_attempt = Some(p.game.attempt());
+            if !self.lobby.in_game {
+                self.lobby.overlay(p, Page::Home);
+            }
             true
         } else {
             false
@@ -276,7 +280,8 @@ impl Session {
         self.lobby.options.path = None;
         self.lobby.options.props = None;
         self.lobby.options.commands.clear();
-        self.pointed = None;
+        self.link_attempt = None;
+        self.lobby.in_game = false;
         self.dirty = true;
         self.grab();
         println!("Menu  {} local maps", self.lobby.maps.files().len());
@@ -296,6 +301,7 @@ impl Session {
             self.screen = Screen::menu(&self.display)?;
         }
         if self.lobby.in_game {
+            self.lobby.in_game = false;
             self.lobby.open(Page::Home);
         }
         let mut options = self.lobby.options.clone();
@@ -305,7 +311,8 @@ impl Session {
         self.lobby.console.panel = Panel::Play;
         self.lobby.hover = None;
         self.lobby.note = None;
-        self.pointed = None;
+        self.link_attempt = None;
+        self.lobby.in_game = false;
         self.dirty = true;
         self.grab();
         println!("Loading  {label}");
@@ -413,7 +420,7 @@ impl Session {
             play.game.physics.rate.label()
         );
         if !self.focused {
-            play.ui.open(&mut play.game, Panel::Menu);
+            self.lobby.overlay(&mut play, Page::Home);
         }
         self.screen = Screen::Game(play);
         self.frame_period = frame_period(self.lobby.options.fps);
@@ -454,6 +461,12 @@ impl Session {
                 self.load(name)?;
             }
         }
+        if let Screen::Game(play) = &mut self.screen {
+            let action = play.ui.protection.poll(play.game.attempt(), now);
+            if action != Intent::None {
+                self.intent(action)?;
+            }
+        }
         self.grab();
         Ok(())
     }
@@ -462,10 +475,7 @@ impl Session {
         let start = Instant::now();
         self.advance(start)?;
         let period = match &self.screen {
-            Screen::Menu(_) => Duration::from_millis(16),
-            Screen::Game(p) if !self.focused || p.paused() => {
-                self.frame_period.max(Duration::from_millis(33))
-            }
+            _ if !self.focused => self.frame_period.max(Duration::from_millis(100)),
             _ => self.frame_period,
         };
         self.next_frame = next_frame(self.next_frame, start, period);
@@ -531,8 +541,14 @@ impl Session {
                 self.lobby.wake_after().map(|delay| now + delay)
             }
         };
-        let animate = (matches!(self.screen, Screen::Game(_)) && !self.lobby.in_game)
-            || self.lobby.options.frames != 0;
+        let animate = matches!(self.screen, Screen::Game(_)) || self.lobby.options.frames != 0;
+        if let Some(error) = self.lobby.options.profile.save_error() {
+            if let Screen::Game(p) = &mut self.screen {
+                p.ui.message(&error);
+            }
+            self.lobby.error(error);
+            self.dirty = true;
+        }
         if !self.occluded && self.display.visible() && !self.requested && (animate || self.dirty) {
             if now >= self.next_frame {
                 self.requested = true;
@@ -550,6 +566,7 @@ impl Session {
 
     fn event(&mut self, event: WindowEvent, limit: usize) -> Result<bool> {
         use WindowEvent::*;
+        let mut button_source = None;
         let mut intent = Intent::None;
         let previous_fullscreen = self.lobby.options.fullscreen;
         match event {
@@ -573,18 +590,29 @@ impl Session {
                 return Ok(limit != 0 && self.rendered >= limit);
             }
             ModifiersChanged(keys) => {
-                self.ctrl = keys.state().control_key() || keys.state().super_key();
+                let m = keys.state();
+                self.ctrl = m.control_key() || m.super_key();
+                self.lobby.modifiers = u8::from(m.control_key())
+                    | u8::from(m.shift_key()) << 1
+                    | u8::from(m.alt_key()) << 2
+                    | u8::from(m.super_key()) << 3;
                 return Ok(false);
             }
             KeyboardInput {
                 event,
                 is_synthetic,
                 ..
-            } if self.focused && !is_synthetic => intent = self.key(event),
+            } if self.focused && !is_synthetic => {
+                if let winit::keyboard::PhysicalKey::Code(k) = event.physical_key {
+                    button_source = Some(carve_client::input::Button::Code(k));
+                }
+                intent = self.key(event);
+            }
             MouseInput { state, button, .. } if self.focused => {
+                button_source = Some(carve_client::input::Button::Mouse(button));
                 intent = self.button(button, state.is_pressed())
             }
-            MouseWheel { delta, .. } if self.focused => self.scroll(delta),
+            MouseWheel { delta, .. } if self.focused => intent = self.scroll(delta),
             CursorEntered { .. } if self.pointer != Pointer::Native => {
                 self.pointer = Pointer::Entering
             }
@@ -606,9 +634,15 @@ impl Session {
         if self.lobby.options.fullscreen != previous_fullscreen {
             self.fullscreen();
         }
+        if let Screen::Game(p) = &mut self.screen {
+            intent =
+                p.ui.protection
+                    .request(&p.game, intent, button_source, Instant::now());
+        }
         self.intent(intent)
     }
     fn finish(&mut self) -> Result<()> {
+        self.lobby.options.profile.flush();
         self.cancel_transfer();
         self.focus(false);
         if let Some(w) = self.worker.take() {

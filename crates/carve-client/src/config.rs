@@ -12,6 +12,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use toml_edit::{DocumentMut, Table};
+mod writer;
 
 pub const FAVORITES: usize = 128;
 pub const RECENT: usize = 16;
@@ -47,7 +48,9 @@ impl Default for Video {
     }
 }
 mod hud;
+mod reticle;
 pub use hud::*;
+pub use reticle::*;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -251,6 +254,7 @@ pub struct Profile {
     pub path: Option<PathBuf>,
     pub data: ClientConfig,
     pub loaded: bool,
+    writer: Option<std::sync::Arc<writer::Writer>>,
 }
 
 fn read(path: &Path) -> Result<(ClientConfig, String)> {
@@ -428,7 +432,34 @@ impl Profile {
             (data, _) = read(file).with_context(|| file.display().to_string())?;
             loaded = true;
         }
-        Ok(Self { path, data, loaded })
+        Ok(Self {
+            path,
+            data,
+            loaded,
+            writer: None,
+        })
+    }
+    /// Native settings use the coalescing writer. Explicit CLI imports
+    /// retain synchronous validation and backup before the loop starts.
+    pub fn background(&mut self) -> Result<()> {
+        if let Some(path) = &self.path
+            && self.writer.is_none()
+        {
+            self.writer = Some(std::sync::Arc::new(writer::Writer::spawn(
+                path.clone(),
+                self.data.clone(),
+                self.loaded,
+            )?));
+        }
+        Ok(())
+    }
+    pub fn flush(&self) {
+        if let Some(w) = &self.writer {
+            w.flush();
+        }
+    }
+    pub fn save_error(&self) -> Option<String> {
+        self.writer.as_ref().and_then(|w| w.error())
     }
     pub fn resolve(&self, path: &Path) -> PathBuf {
         self.path
@@ -437,6 +468,17 @@ impl Profile {
             .map_or_else(|| path.to_owned(), |p| p.join(path))
     }
     pub fn update<T>(&mut self, f: impl FnOnce(&mut ClientConfig) -> Result<T>) -> Result<T> {
+        if let Some(writer) = &self.writer {
+            let mut next = self.data.clone();
+            let value = f(&mut next)?;
+            next.validate()?;
+            if self.data != next || !self.loaded {
+                writer.submit(next.clone());
+                self.data = next;
+                self.loaded = true;
+            }
+            return Ok(value);
+        }
         self.apply(false, f)
     }
     pub fn migrate<T>(&mut self, f: impl FnOnce(&mut ClientConfig) -> Result<T>) -> Result<T> {

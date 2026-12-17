@@ -23,7 +23,7 @@ use anyhow::{Context, Result, bail, ensure};
 use arrayvec::{ArrayString, ArrayVec};
 use carve_db::{Board, MapId, Outcome, PlayerId, Record, Run, Split, Storage, ZoneKind};
 use carve_net::NoticeTone;
-pub use carve_sim::game::{Phase, Readout};
+pub use carve_sim::game::{Phase, Readout, Stance};
 use carve_sim::{
     Mode, Physics, Player, UserCmd,
     game::{Map, MapState, Step},
@@ -409,7 +409,8 @@ pub struct Runner {
     pub view_epoch: u32,
     pub ghosts: [Option<GhostBot>; 2],
     watching: Option<usize>,
-    live: bool,
+    stance: Stance,
+    attempt: u64,
     pending_replay: Option<Box<replays::Pending>>,
     event_unranked: bool,
     timer: timer::Timer,
@@ -542,20 +543,63 @@ impl Runner {
     pub fn phase(&self) -> Phase {
         self.timer.main.phase
     }
+    pub fn stance(&self) -> Stance {
+        self.stance
+    }
+    pub fn attempt(&self) -> u64 {
+        self.attempt
+    }
+
+    fn change_attempt(&mut self) {
+        self.attempt = self.attempt.wrapping_add(1);
+        // Follow/rival jobs only add a ghost. A pending view change
+        // belongs to the attempt that requested it.
+        if matches!(
+            self.pending_replay.as_deref(),
+            Some(replays::Pending::Spectate { .. })
+        ) {
+            self.pending_replay = None;
+        }
+    }
+
+    fn practice(&mut self) {
+        self.change_attempt();
+        self.stance = Stance::Practice;
+        self.timer.practice();
+    }
     pub fn watching(&self) -> bool {
-        self.watching.is_some() || self.live
+        self.stance == Stance::Spectate
     }
     pub fn live(&self) -> bool {
-        self.live
+        self.watching() && self.watching.is_none()
     }
     pub fn watch_live(&mut self) {
-        self.live = true;
+        self.change_attempt();
+        self.stance = Stance::Spectate;
         self.inputs.clear();
         self.watching = None;
         self.ghosts = [None, None];
         self.pending_replay = None;
         self.repeat = None;
-        self.timer.practice();
+        self.timer.park(&self.player);
+        self.view_epoch = self.view_epoch.wrapping_add(1);
+    }
+
+    /// One parking slot, even when changing focus. Do not recover elapsed
+    /// competitive time or teleport the body back to spawn on return.
+    pub fn back(&mut self) {
+        if !self.watching() {
+            return;
+        }
+        self.change_attempt();
+        self.watching = None;
+        self.ghosts = [None, None];
+        self.stance = if self.phase() == Phase::Practice {
+            Stance::Practice
+        } else {
+            Stance::Run
+        };
+        self.inputs.restart();
         self.view_epoch = self.view_epoch.wrapping_add(1);
     }
 
@@ -662,7 +706,8 @@ impl Runner {
                 "Stage spawn obstructed"
             );
         }
-        self.live = false;
+        self.stance = Stance::Run;
+        self.change_attempt();
         self.pending_replay = None;
         self.timer
             .reset(course, services.physics(), &player, stage)?;
@@ -984,7 +1029,8 @@ impl Host {
             ),
             ghosts: [None, None],
             watching: None,
-            live: false,
+            stance: Stance::Run,
+            attempt: 0,
             pending_replay: None,
             repeat: None,
             wr_ns: None,
@@ -1073,7 +1119,7 @@ impl Host {
                     .best(r.board, (!bot.world).then_some(bot.record.run.player))?;
                 if record.as_ref().map(|v| v.id) != Some(bot.record.id) {
                     if r.watching == Some(i) {
-                        r.restart(&services, r.track)?;
+                        r.back();
                     }
                     r.ghosts[i] = None;
                 }

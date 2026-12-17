@@ -78,6 +78,11 @@ impl Hub {
             reservation,
             warm,
             pledges: Vec::new(),
+            requested: if let Purpose::Room { caller, .. } = purpose {
+                self.attempt(caller)
+            } else {
+                None
+            },
         })
     }
     pub(super) fn queue_load(&mut self, load: Load) {
@@ -146,7 +151,10 @@ impl Hub {
                         let j = self.find(epoch).context("new head missing")?;
                         self.promote(i, j, now)?;
                         let waiters = self.channels[i].waiters.take().unwrap_or_default();
-                        for id in waiters {
+                        for (id, attempt) in waiters {
+                            if self.attempt(id) != Some(attempt) {
+                                continue;
+                            }
                             if let Err(e) = self.navigate(id, Navigate::World(epoch), now) {
                                 self.note(id, format_args!("{e}"));
                             }

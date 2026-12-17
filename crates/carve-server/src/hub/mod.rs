@@ -243,6 +243,7 @@ struct Load {
     reservation: WorldReservation,
     warm: Option<Arc<Arena>>,
     pledges: Vec<SessionId>,
+    requested: Option<(u32, u64)>,
 }
 impl Load {
     fn priority(&self) -> u8 {
@@ -276,7 +277,7 @@ struct Channel {
     target: Target,
     head: Option<u32>,
     cursor: usize,
-    waiters: Option<Vec<SessionId>>,
+    waiters: Option<Vec<(SessionId, (u32, u64))>>,
     retry: Instant,
     planned: Option<RotationPlan>,
     pending: VecDeque<ledger::Command>,

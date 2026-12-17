@@ -47,6 +47,7 @@ pub struct Game {
     pub ticks: u64,
     pub overflows: u64,
     pub stalls: u64,
+    generation: u64,
     commands: VecDeque<Text>,
     elapsed: Duration,
     interval: Duration,
@@ -111,6 +112,7 @@ impl Game {
             ticks: 0,
             stalls: 0,
             overflows: 0,
+            generation: 1,
             commands: VecDeque::with_capacity(16),
             elapsed: Duration::ZERO,
             interval: physics.rate.interval(),
@@ -326,7 +328,8 @@ impl Game {
         self.remote_fraction = 1.;
         self.last_input = self.view.player.look();
         self.last_step = Step::default();
-        self.controls.clear();
+        self.generation = self.generation.wrapping_add(1);
+        self.controls.route(self.controls.owner);
         self.cut(true);
         Ok(true)
     }
@@ -430,6 +433,23 @@ impl Game {
             Link::Local(_) => Default::default(),
         }
     }
+    pub fn focus_target(&self, index: usize) -> Option<carve_net::SessionId> {
+        if let Some(scores) = self.scores() {
+            return scores
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != usize::from(scores.viewer))
+                .filter_map(|(_, row)| row.as_ref().filter(|r| !r.spectating).map(|r| r.session))
+                .nth(index);
+        }
+        let peers = self.peers();
+        self.peer_ids()
+            .into_iter()
+            .zip(peers)
+            .filter_map(|(id, pose)| pose.map(|_| id))
+            .nth(index)
+    }
     pub fn standings(&self) -> Option<&carve_net::group::Table> {
         match &self.link {
             Link::Remote(r) => r.standings(),
@@ -480,6 +500,38 @@ impl Game {
     pub fn fraction(&self) -> f32 {
         (self.elapsed.as_secs_f32() / self.interval.as_secs_f32()).clamp(0., 1.)
     }
+    pub fn stance(&self) -> carve_sim::game::Stance {
+        use carve_sim::game::{Phase, Stance};
+        let hud = self.view.hud;
+        if hud.watching.is_some() {
+            Stance::Spectate
+        } else if hud.phase == Phase::Practice {
+            Stance::Practice
+        } else {
+            Stance::Run
+        }
+    }
+
+    /// The server guards its own deferred work. This local serial also
+    /// invalidates UI work that hasn't reached the ordered channel yet.
+    pub fn attempt(&self) -> u64 {
+        self.generation
+    }
+
+    fn observe_attempt(&mut self, previous: &View) {
+        use carve_sim::game::Phase::*;
+        let (a, b) = (previous.hud, self.view.hud);
+        if previous.view_epoch != self.view.view_epoch
+            || previous.world_epoch != self.view.world_epoch
+            || previous.focus != self.view.focus
+            || a.watching.is_some() != b.watching.is_some()
+            || a.phase != b.phase && matches!(b.phase, Running | Practice | Ready | Invalid)
+            || b.phase == Running && b.elapsed_ns < a.elapsed_ns
+        {
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
     pub fn camera_feed(&self) -> CameraFeed {
         if let Some(id) = self.view.focus {
             CameraFeed::LiveSpectate(id)
@@ -574,7 +626,7 @@ impl Game {
             // Use one sample for the bot camera, head clearance, platforms,
             // runner poses and report. GPU submission can span several ticks.
             self.remote_fraction = (r.age().as_secs_f32() / self.physics.rate.dt()).min(1.);
-            if self.controls.scores && r.change.is_none() {
+            if (self.controls.scores || self.view.hud.watching.is_some()) && r.change.is_none() {
                 r.request_scores()?;
             }
             let previous = self.view;
@@ -595,6 +647,7 @@ impl Game {
                 self.ghosts = previous.ghosts;
                 self.from_height = previous.hud.watching.map_or(0, |w| w.eye);
             }
+            self.observe_attempt(&previous);
             if previous.hud.phase != self.view.hud.phase {
                 self.motion.snap(&self.view);
             }
@@ -660,6 +713,7 @@ impl Game {
                 output.step(tick, previous, self.view, self.last_step, peers);
             }
         }
+        self.observe_attempt(&previous);
         let reset = changed_camera(&previous, &self.view) || self.last_step.reset_view;
         if reset
             || self.last_step.teleported

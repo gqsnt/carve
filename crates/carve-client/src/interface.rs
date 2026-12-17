@@ -1,6 +1,8 @@
 //! Text entry never interprets map data or loads scripts. Server commands
 //! are forwarded over exactly the same ordered channel as bound actions.
 mod completion;
+mod protect;
+pub use protect::Protection;
 pub mod studio;
 pub(crate) mod telemetry;
 use crate::{game::Game, input::Event};
@@ -23,6 +25,11 @@ pub enum Intent {
     #[default]
     None,
     Resume,
+    Overlay,
+    Palette,
+    Studio,
+    Command(Text),
+    Navigate(carve_net::world::Navigate),
     Settings,
     Pause,
     Quit,
@@ -209,6 +216,7 @@ impl TextPane {
     }
 }
 pub struct Interface {
+    pub protection: Protection,
     pub worlds_open: bool,
     pub world_page: usize,
     pub studio: studio::Studio,
@@ -234,6 +242,7 @@ pub struct Interface {
 impl Default for Interface {
     fn default() -> Self {
         Self {
+            protection: Default::default(),
             worlds_open: false,
             world_page: 0,
             studio: Default::default(),
@@ -266,31 +275,6 @@ fn push<T>(queue: &mut VecDeque<T>, line: T, limit: usize) {
     queue.push_back(line);
 }
 impl Interface {
-    /// Never route a digit typed in chat, the console or the pause menu.
-    pub fn menu_keypress(
-        &self,
-        key: KeyCode,
-        focus: bool,
-        repeated: bool,
-        scores: bool,
-    ) -> Option<u8> {
-        use KeyCode::*;
-        if !focus || repeated || scores || self.panel != Panel::Play {
-            return None;
-        }
-        match key {
-            Digit1 | Numpad1 => Some(1),
-            Digit2 | Numpad2 => Some(2),
-            Digit3 | Numpad3 => Some(3),
-            Digit4 | Numpad4 => Some(4),
-            Digit5 | Numpad5 => Some(5),
-            Digit6 | Numpad6 => Some(6),
-            Digit7 | Numpad7 => Some(7),
-            Digit8 | Numpad8 => Some(8),
-            Digit9 | Numpad9 | Escape => Some(9),
-            _ => None,
-        }
-    }
     pub fn message(&mut self, line: &str) {
         self.tagged(line, Default::default())
     }
@@ -416,60 +400,23 @@ impl Interface {
     }
     pub fn open(&mut self, game: &mut Game, panel: Panel) {
         self.close_studio(false);
-        game.controls.clear();
+        use crate::input::InputOwner;
+        self.protection.cancel();
+        game.controls.route(match panel {
+            Panel::Play => InputOwner::Play,
+            Panel::Menu => InputOwner::Overlay,
+            Panel::Console | Panel::Chat => InputOwner::Typing,
+        });
         self.panel = panel;
         self.text.clear_input();
         self.menu = 0;
     }
-    pub fn event(&mut self, game: &mut Game, event: Event) {
+    pub fn event(&mut self, game: &mut Game, event: Event) -> Intent {
         match event {
-            Event::Command(text) => {
-                if !game.enqueue(&text) {
-                    self.message("Command queue is full");
-                }
-            }
+            Event::Command(text) => return Intent::Command(text),
             Event::Console => self.open(game, Panel::Console),
             Event::Chat => self.open(game, Panel::Chat),
-            Event::Pause => self.open(game, Panel::Menu),
-        }
-    }
-    pub fn select(&mut self, game: &mut Game) -> Intent {
-        match self.menu {
-            0 => Intent::Resume,
-            1 => {
-                game.enqueue("!r");
-                Intent::Resume
-            }
-            2 => {
-                self.zones = !self.zones;
-                Intent::None
-            }
-            3 => {
-                self.open(game, Panel::Console);
-                Intent::None
-            }
-            4 => Intent::Settings,
-            5 => Intent::Disconnect,
-            6 => Intent::Quit,
-            _ => Intent::None,
-        }
-    }
-    pub fn menu_key(&mut self, game: &mut Game, key: KeyCode) -> Intent {
-        use KeyCode::*;
-        match key {
-            ArrowUp => self.menu = (self.menu + 6) % 7,
-            ArrowDown => self.menu = (self.menu + 1) % 7,
-            Enter | NumpadEnter => return self.select(game),
-            F1 => {
-                game.enqueue("!r");
-                return Intent::Resume;
-            }
-            KeyQ => return Intent::Quit,
-            KeyD => return Intent::Disconnect,
-            KeyS => return Intent::Settings,
-            Backquote => self.open(game, Panel::Console),
-            Escape | Pause => return Intent::Resume,
-            _ => {}
+            Event::Pause => return Intent::Overlay,
         }
         Intent::None
     }
@@ -549,13 +496,7 @@ impl Interface {
                     }
                     self.message(command);
                 }
-                if !game.enqueue(&line) {
-                    self.message("Command queue is full");
-                    return Intent::None;
-                }
-                if chat {
-                    return Intent::Resume;
-                }
+                return Intent::Command(line);
             }
             _ => self.text.text_key(key, text, ctrl),
         }
@@ -566,31 +507,6 @@ impl Interface {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn gameplay_menu_focus_and_repeat_guard() {
-        let mut ui = Interface::default();
-        for panel in [Panel::Chat, Panel::Console, Panel::Menu, Panel::Play] {
-            ui.panel = panel;
-            assert_eq!(
-                ui.menu_keypress(KeyCode::Digit4, true, false, false),
-                (panel == Panel::Play).then_some(4)
-            );
-            for (focus, repeat, scores) in [
-                (false, false, false),
-                (true, true, false),
-                (true, false, true),
-            ] {
-                assert!(
-                    ui.menu_keypress(KeyCode::Digit1, focus, repeat, scores)
-                        .is_none()
-                );
-            }
-        }
-        assert_eq!(
-            ui.menu_keypress(KeyCode::Escape, true, false, false),
-            Some(9)
-        );
-    }
     #[test]
     fn lifecycle_commands_are_not_forwarded_as_chat() -> Result<()> {
         assert_eq!(client_command("quit")?, Some(Intent::Quit));

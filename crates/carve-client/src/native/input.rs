@@ -1,9 +1,10 @@
 use super::{Screen, Session};
 use anyhow::Result;
 use carve_client::{
-    input::{Event, Key},
+    input::{Event, InputOwner, Key},
     interface::{Intent, Panel},
-    render::hud::{Scrub, WorldPage, menu_item, plugin_item, world_item},
+    options::Page,
+    render::hud::Scrub,
 };
 use winit::{
     dpi::PhysicalPosition,
@@ -18,9 +19,11 @@ impl Session {
             // Held keys cannot survive an app switch. Local practice pauses,
             // remote play keeps sending neutral input.
             if let Screen::Game(p) = &mut self.screen {
-                p.ui.open(&mut p.game, Panel::Menu);
+                p.game.controls.clear();
+                self.lobby.overlay(p, Page::Home);
             }
             self.ctrl = false;
+            self.lobby.modifiers = 0;
         }
         self.focused = focused;
         self.grab();
@@ -28,7 +31,7 @@ impl Session {
     pub fn grab(&mut self) {
         let w = &self.display.window;
         let capture = self.focused
-            && matches!(&self.screen,Screen::Game(p) if p.ui.panel==Panel::Play && !p.ui.studio.active && !(p.game.controls.scores && p.ui.worlds_open && p.game.hub().is_some()) && p.game.menu().is_none() && p.game.view.playback.is_none());
+            && matches!(&self.screen,Screen::Game(p) if p.game.controls.owner.captures());
         if self.captured != capture {
             if capture {
                 // Locked gives unbounded device deltas. X11 only supports
@@ -45,7 +48,8 @@ impl Session {
                         Err(e) => {
                             eprintln!("mouse capture unavailable  {e}");
                             p.ui.pointer_error = true;
-                            p.ui.open(&mut p.game, Panel::Menu);
+                            p.game.controls.clear();
+                            self.lobby.overlay(p, Page::Home);
                         }
                     }
                 }
@@ -57,7 +61,6 @@ impl Session {
                 w.set_cursor(CursorIcon::Default);
             }
             w.set_cursor_visible(!self.captured);
-            self.pointed = None;
             self.cursor_pos = None;
         }
         let editing = self.focused
@@ -85,36 +88,75 @@ impl Session {
         match intent {
             Intent::Quit => return Ok(true),
             Intent::Disconnect => self.home()?,
-            Intent::Settings => {
+            Intent::Settings | Intent::Overlay | Intent::Palette => {
+                let page = if intent == Intent::Settings {
+                    Page::Settings
+                } else {
+                    Page::Home
+                };
                 if let Screen::Game(p) = &mut self.screen {
-                    self.lobby.overlay(p, carve_client::options::Page::Settings);
-                    println!("Settings opened  tick {}", p.game.ticks);
-                    self.pointed = None;
+                    if self.lobby.in_game {
+                        self.lobby.open(page);
+                    } else {
+                        self.lobby.overlay(p, page);
+                    }
+                } else {
+                    self.lobby.open(page);
                 }
             }
-            Intent::Pause => {
-                if let Screen::Game(p) = &mut self.screen {
-                    self.lobby.back_to_game(p);
-                    self.frame_period = super::frame_period(self.lobby.options.fps);
-                    self.display.window.set_cursor(CursorIcon::Default);
-                    self.pointed = None;
-                    println!(
-                        "Applied settings  tick {}  {:?}  sensitivity {}  {} fps",
-                        p.game.ticks,
-                        p.game.controls.bindings.labels(),
-                        p.game.controls.bindings.sensitivity,
-                        self.lobby.options.fps
-                    );
-                }
-            }
-            Intent::Resume => {
+            Intent::Pause | Intent::Resume | Intent::Studio => {
                 if let Screen::Game(p) = &mut self.screen {
                     if p.paused() && p.game.network().is_none() {
-                        // The last idle wait belongs to the pause, even if a
-                        // key woke the loop between simulation deadlines.
                         self.last_tick = std::time::Instant::now();
                     }
+                    if self.lobby.in_game {
+                        self.lobby.back_to_game(p);
+                        self.frame_period = super::frame_period(self.lobby.options.fps);
+                        self.display.window.set_cursor(CursorIcon::Default);
+                    }
                     p.ui.open(&mut p.game, Panel::Play);
+                    if intent == Intent::Studio {
+                        p.game.controls.route(InputOwner::Overlay);
+                        p.ui.edit_hud();
+                    } else if p.game.stance() == carve_sim::game::Stance::Spectate {
+                        p.game.controls.route(InputOwner::Watch);
+                    }
+                }
+            }
+            Intent::Command(_) | Intent::Navigate(_) => {
+                if let Screen::Game(p) = &mut self.screen {
+                    let watching = intent.watch();
+                    let back = matches!(intent, Intent::Command(s) if matches!(s.as_str(), "!spec off" | "!r" | "!restart" | "!m" | "!b") || s.as_str() == "!spec" && p.game.stance() == carve_sim::game::Stance::Spectate);
+                    match intent {
+                        Intent::Command(line) => {
+                            if !p.game.enqueue(&line) {
+                                p.ui.message("Command queue is full");
+                                return Ok(false);
+                            }
+                        }
+                        Intent::Navigate(to) => {
+                            if let Err(e) = p.game.navigate(to) {
+                                p.ui.message(&e.to_string());
+                                return Ok(false);
+                            }
+                        }
+                        _ => {}
+                    }
+                    if self.lobby.in_game {
+                        self.lobby.back_to_game(p);
+                        self.frame_period = super::frame_period(self.lobby.options.fps);
+                    }
+                    if p.ui.panel != Panel::Console || watching || back {
+                        if p.ui.panel != Panel::Play {
+                            self.last_tick = std::time::Instant::now();
+                            p.ui.open(&mut p.game, Panel::Play);
+                        }
+                        if back {
+                            p.game.controls.route(InputOwner::Play);
+                        } else if watching || p.game.stance() == carve_sim::game::Stance::Spectate {
+                            p.game.controls.route(InputOwner::Watch);
+                        }
+                    }
                 }
             }
             Intent::Fullscreen => {
@@ -129,6 +171,16 @@ impl Session {
                 },
             },
             Intent::Link(link) => {
+                if let Screen::Game(p) = &self.screen
+                    && self
+                        .link_attempt
+                        .take()
+                        .is_some_and(|g| g != p.game.attempt())
+                {
+                    self.lobby
+                        .error("Invitation expired when the attempt changed");
+                    return Ok(false);
+                }
                 self.lobby.options.path = None;
                 self.lobby.options.connect = link.address.literal();
                 self.lobby.options.commands.clear();
@@ -158,7 +210,17 @@ impl Session {
             }
             return Intent::None;
         };
+        let key = Key::code(k);
+        let chord = key.chord(self.lobby.modifiers & !key.modifier());
+        if !down && let Screen::Game(p) = &mut self.screen {
+            p.ui.protection.release(key.button);
+            p.game.controls.key(key, false);
+        }
         if self.lobby.in_game || matches!(self.screen, Screen::Menu(_)) {
+            if !down {
+                self.lobby.release_modifier(key);
+                return Intent::None;
+            }
             if down
                 && (!e.repeat
                     || matches!(k, ArrowUp | ArrowDown | PageUp | PageDown | Backspace)
@@ -172,6 +234,9 @@ impl Session {
         let Screen::Game(p) = &mut self.screen else {
             return Intent::None;
         };
+        if !down {
+            return Intent::None;
+        }
         let game = &mut p.game;
         let ui = &mut p.ui;
         if ui.studio.active {
@@ -199,84 +264,55 @@ impl Session {
                     _ => {}
                 }
             }
-            return Intent::None;
-        }
-        if down
-            && self.focused
-            && !e.repeat
-            // F7 alone belongs to the runner's bindings (usually !mapsleft).
-            && k == F7
-            && self.ctrl
-            && ui.panel == Panel::Play
-            && game.menu().is_none()
-            && game.view.playback.is_none()
-        {
-            game.controls.clear();
-            ui.edit_hud();
-            return Intent::None;
-        }
-        if self.focused
-            && down
-            && !e.repeat
-            && game.controls.scores
-            && ui.panel == Panel::Play
-            && !ui.worlds_open
-            && matches!(k, PageUp | PageDown)
-        {
-            game.turn_scores(k == PageDown);
-            return Intent::None;
-        }
-        if self.focused
-            && down
-            && !e.repeat
-            && game.controls.scores
-            && let Some(page) = WorldPage::new(game, ui.world_page)
-            && ui.panel == Panel::Play
-        {
-            if k == F2 {
-                ui.worlds_open = !ui.worlds_open;
-                ui.world_page = 0;
-                return Intent::None;
+            if !ui.studio.active {
+                self.lobby.options.profile.flush();
+                return Intent::Resume;
             }
-            if ui.worlds_open && matches!(k, PageDown | PageUp) {
-                ui.world_page = page.turn(k == PageDown);
-                return Intent::None;
-            }
-            if ui.worlds_open
-                && k != Escape
-                && let Some(n) = ui.menu_keypress(k, true, false, false)
-            {
-                if let Some(to) = page.select(usize::from(n) - 1)
-                    && let Err(e) = game.navigate(to)
-                {
-                    ui.message(&e.to_string())
+            return Intent::None;
+        }
+        if ui.panel == Panel::Play {
+            if self.ctrl && !e.repeat {
+                match k {
+                    F7 => return Intent::Studio,
+                    KeyK => return Intent::Palette,
+                    _ => {}
                 }
+            }
+            if game.controls.scores && !e.repeat && matches!(k, PageUp | PageDown) {
+                game.turn_scores(k == PageDown);
                 return Intent::None;
             }
-        }
-        if down
-            && game.menu().is_some()
-            && let Some(n) = ui.menu_keypress(k, self.focused, e.repeat, game.controls.scores)
-        {
-            if let Err(e) = game.select(n) {
-                ui.message(&e.to_string());
+            if game.controls.owner == InputOwner::Watch && matches!(k, Escape | Backspace) {
+                return command("!spec off");
             }
-            return Intent::None;
-        }
-        if down
-            && self.focused
-            && ui.panel == Panel::Play
-            && !game.controls.scores
-            && game.menu().is_none()
-            && game.view.playback.is_some()
-            && let Some(action) = Scrub::key(k)
-        {
-            if !e.repeat || matches!(action, Scrub::Step | Scrub::Back) {
-                action.apply(game)
+            if game.stance() == carve_sim::game::Stance::Spectate {
+                if let Some(slot) = [Digit1, Digit2, Digit3, Digit4]
+                    .iter()
+                    .position(|key| *key == k)
+                {
+                    if !e.repeat
+                        && let Some(id) = game.focus_target(slot)
+                    {
+                        return Intent::Navigate(carve_net::world::Navigate::Watch(id));
+                    }
+                    return Intent::None;
+                }
+                if game.view.playback.is_some()
+                    && let Some(action) = Scrub::key(k)
+                {
+                    if !e.repeat || matches!(action, Scrub::Step | Scrub::Back) {
+                        if action == Scrub::Exit {
+                            return command("!spec off");
+                        }
+                        action.apply(game)
+                    }
+                    return Intent::None;
+                }
             }
-            return Intent::None;
         }
-        if down && !e.repeat {
+        let unbound = game.controls.bindings.action(chord).is_none()
+            && game.controls.bindings.action(key).is_none();
+        if ui.panel == Panel::Play && !e.repeat && unbound {
             match k {
                 F8 => {
                     ui.zones = !ui.zones;
@@ -294,17 +330,15 @@ impl Session {
             Panel::Play if !e.repeat => {
                 let event = match k {
                     Escape if down => Some(Event::Pause),
-                    Enter | NumpadEnter if down => Some(Event::Chat),
-                    Backquote if down && game.controls.bindings.action(Key::Code(k)).is_none() => {
-                        Some(Event::Console)
-                    }
-                    _ => game.controls.key(Key::Code(k), down),
+                    Enter | NumpadEnter if unbound => Some(Event::Chat),
+                    Backquote if unbound => Some(Event::Console),
+                    _ => game.controls.key(chord, true),
                 };
                 if let Some(event) = event {
-                    ui.event(game, event);
+                    return ui.event(game, event);
                 }
             }
-            Panel::Menu if down && !e.repeat => return ui.menu_key(game, k),
+            Panel::Menu if k == Escape => return Intent::Resume,
             Panel::Chat | Panel::Console if down && k == Tab => {
                 if !e.repeat {
                     ui.complete(
@@ -354,12 +388,7 @@ impl Session {
                     .studio
                     .drag(&mut play.ui.mode_hud.layout, [width, h], [x, y]);
             }
-            Screen::Game(play) if !self.lobby.in_game => {
-                self.pointed = menu_item([w, h], x, y);
-                if let Some(i) = self.pointed {
-                    play.ui.menu = i;
-                }
-            }
+            Screen::Game(_) if !self.lobby.in_game => {}
             _ => {
                 if self.lobby.pointer(x, y) {
                     self.dirty = true;
@@ -375,6 +404,14 @@ impl Session {
         }
     }
     pub fn button(&mut self, button: MouseButton, down: bool) -> Intent {
+        if !down {
+            self.lobby.release();
+        }
+        if !down && let Screen::Game(p) = &mut self.screen {
+            let key = Key::mouse(button);
+            p.ui.protection.release(key.button);
+            p.game.controls.key(key, false);
+        }
         if !self.captured
             && down
             && let Some(p) = self.cursor_pos
@@ -447,44 +484,29 @@ impl Session {
                 }
                 return Intent::None;
             }
-            if game.controls.scores {
-                if ui.worlds_open
-                    && let Some(page) = WorldPage::new(game, ui.world_page)
-                    && let Some(nav) = world_item(size, point, page)
-                    && let Err(e) = game.navigate(nav)
-                {
-                    ui.message(&e.to_string())
-                }
-                return Intent::None;
-            }
-            if let Some(menu) = game.menu() {
-                if let Some(digit) = plugin_item(size, point)
-                    && menu.allows(digit)
-                    && let Err(e) = game.select(digit)
-                {
-                    ui.message(&e.to_string());
-                }
-            } else if let Some(t) = game.view.playback
+            if game.controls.owner == InputOwner::Watch
+                && let Some(t) = game.view.playback
                 && let Some(action) = Scrub::hit(size, point, t)
             {
+                if action == Scrub::Exit {
+                    return command("!spec off");
+                }
                 action.apply(game);
             }
-        } else if self.captured {
-            if let Some(event) = game.controls.key(Key::Mouse(button), down) {
-                ui.event(game, event);
-            }
-        } else if down
-            && button == MouseButton::Left
-            && ui.panel == Panel::Menu
-            && let Some(i) = self.pointed
+        } else if self.captured
+            && down
+            && let Some(event) = game
+                .controls
+                .key(Key::mouse(button).chord(self.lobby.modifiers), true)
         {
-            ui.menu = i;
-            return ui.select(game);
+            return ui.event(game, event);
+        } else if down && button == MouseButton::Back && game.controls.owner == InputOwner::Watch {
+            return command("!spec off");
         }
         Intent::None
     }
 
-    pub fn scroll(&mut self, delta: MouseScrollDelta) {
+    pub fn scroll(&mut self, delta: MouseScrollDelta) -> Intent {
         let y = match delta {
             MouseScrollDelta::LineDelta(_, y) => y as f64,
             MouseScrollDelta::PixelDelta(p) => p.y,
@@ -495,19 +517,9 @@ impl Session {
             Screen::Game(p) if p.ui.studio.active => {
                 p.ui.studio.scale(&mut p.ui.mode_hud.layout, y)
             }
-            Screen::Game(p)
-                if p.ui.panel == Panel::Play
-                    && p.game.controls.scores
-                    && p.ui.worlds_open
-                    && y != 0. =>
-            {
-                if let Some(page) = WorldPage::new(&p.game, p.ui.world_page) {
-                    p.ui.world_page = page.turn(y < 0.);
-                }
-            }
             Screen::Game(p) if self.captured => {
-                if let Some(e) = p.game.controls.wheel(y) {
-                    p.ui.event(&mut p.game, e);
+                if let Some(e) = p.game.controls.wheel_chord(y, self.lobby.modifiers) {
+                    return p.ui.event(&mut p.game, e);
                 }
             }
             Screen::Game(p) if matches!(p.ui.panel, Panel::Console | Panel::Chat) && y != 0. => {
@@ -515,5 +527,10 @@ impl Session {
             }
             _ => (),
         }
+        Intent::None
     }
+}
+
+fn command(line: &str) -> Intent {
+    carve_net::Text::from(line).map_or(Intent::None, Intent::Command)
 }

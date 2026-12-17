@@ -20,11 +20,7 @@ impl Hud {
     /// Blend settings over the current level with the play atlas. No second
     /// scene, render target, font upload or GPU pipeline is needed.
     pub fn prepare_settings(&mut self, gpu: &Gpu, menu: &mut Lobby) -> Result<()> {
-        ensure!(
-            menu.in_game
-                && (menu.question.is_some() || matches!(menu.page, Page::Settings | Page::Binds)),
-            "expected in-game settings"
-        );
+        ensure!(menu.in_game, "expected in-game settings");
         self.data.clear();
         let mut c = Canvas {
             data: &mut self.data,

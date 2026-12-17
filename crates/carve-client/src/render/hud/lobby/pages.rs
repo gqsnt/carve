@@ -704,35 +704,79 @@ impl Canvas<'_> {
     fn settings(&mut self, m: &mut Lobby, a: Area) {
         let binds = m.page == Page::Binds;
         let y = 137.;
-        self.text(
-            if m.in_game { Label } else { Title },
-            if binds { "Key bindings" } else { "Settings" },
-            a.x,
-            y,
-            WHITE,
-        );
+        use crate::lobby::Section;
+        let outer = a;
+        let mut a = a;
         if binds {
+            self.text(Label, "Key bindings", a.x, y, WHITE);
             self.button(
                 m,
-                [a.end() - 163., y - 22., 163., 44.],
+                [a.end() - 170., y - 20., 170., 40.],
                 Action::Defaults,
                 "Reset WASD",
                 false,
             );
         } else {
-            self.button(
-                m,
-                [a.end() - 193., y - 22., 193., 44.],
-                Action::Open(Page::Binds),
-                "Key bindings",
-                true,
-            );
+            let mut l = a.x;
+            for section in Section::ALL {
+                let text = section.label();
+                let width = self.width(Body, text) + 32.;
+                let rect = [l, y - 18., width, 36.];
+                let hot = self.hit(m, rect, Action::Section(section));
+                if m.section == section || hot {
+                    self.rect(rect, 8., if hot { RAISED } else { ACTIVE });
+                }
+                self.center(
+                    Body,
+                    text,
+                    l + width / 2.,
+                    y,
+                    if m.section == section { MINT } else { DULL },
+                );
+                l += width + 6.;
+            }
+            if m.section == Section::Controls {
+                self.button(
+                    m,
+                    [a.end() - 180., y - 20., 180., 40.],
+                    Action::Open(Page::Binds),
+                    "Key bindings",
+                    true,
+                );
+            }
+            if m.section == Section::Hud {
+                a.w -= 256.;
+                let left = a.end() + 16.;
+                let x = left + 120.;
+                let cy = a.top + 128.;
+                self.panel([left, a.top, 240., 244.], PAPER);
+                self.center(Small, "CROSSHAIR", x, a.top + 26., DULL);
+                self.rect([left + 12., a.top + 51., 216., 154.], 8., theme::SURFACE_HI);
+                let r = m.options.profile.data.hud.options.reticle;
+                if m.options.crosshair && r.style != crate::config::Sight::Off {
+                    self.reticle(r, [x, cy], 2.);
+                } else {
+                    self.center(Body, "Off", x, cy, SLATE);
+                }
+                self.center(Small, "2× preview", x, a.top + 224., DULL);
+                if m.in_game {
+                    self.button(
+                        m,
+                        [left, a.top + 258., 240., 42.],
+                        Action::Studio,
+                        "HUD Studio",
+                        true,
+                    );
+                } else {
+                    self.center(Small, "HUD Studio opens in play", x, a.top + 279., DULL);
+                }
+            }
         }
         let rh = a.rows(m, 44., 48.);
         self.panel([a.x, a.top, a.w, a.bottom - a.top], PAPER);
         let tx = a.x + 32.;
         let right = a.end() - 36.;
-        let mid = a.x + a.w * 0.29;
+        let mid = a.x + a.w * 0.31;
         self.text(
             Small,
             if binds { "ACTION" } else { "SETTING" },
@@ -766,14 +810,18 @@ impl Canvas<'_> {
             if binds {
                 let row = &m.rows[i];
                 self.text(Body, &row.label, tx, cy, col);
-                self.text(Mono, self.fit(Mono, &row.cmd, 0.40 * a.w), mid, cy, DULL);
+                if matches!(row.cmd.as_str(), "+left" | "+right") {
+                    self.text(Body, "Surf only · disabled in Bhop", mid, cy, GOLD);
+                } else {
+                    self.text(Mono, self.fit(Mono, &row.cmd, 0.40 * a.w), mid, cy, DULL);
+                }
                 let active = m.capture == Some(i);
                 let label = if active {
-                    "Press a key…".into()
+                    "Press a key…"
                 } else {
-                    row.key.map_or_else(|| "Unbound".into(), |k| k.label())
+                    row.key_name.as_str()
                 };
-                let len = (self.width(Body, &label) + 27.).max(48.);
+                let len = (self.width(Body, label) + 27.).max(48.);
                 self.rect(
                     [right - len, cy - 14., len, 28.],
                     5.,
@@ -781,13 +829,13 @@ impl Canvas<'_> {
                 );
                 self.center(
                     Body,
-                    &label,
+                    label,
                     right - len * 0.5,
                     cy,
                     if active { INK } else { WHITE },
                 );
             } else {
-                let s = Setting::ALL[i];
+                let s = m.section.fields()[i];
                 self.text(Body, s.label(), tx, cy, col);
                 let hint = match s {
                     Setting::Name if m.in_game => "Takes effect on the next join",
@@ -796,13 +844,23 @@ impl Canvas<'_> {
                     }
                     _ => s.hint(),
                 };
-                self.text(Body, self.fit(Body, hint, 0.385 * a.w), mid, cy, DULL);
+                self.text(
+                    Body,
+                    self.fit(
+                        Body,
+                        hint,
+                        if s.range().is_some() {
+                            0.33 * a.w
+                        } else {
+                            0.43 * a.w
+                        },
+                    ),
+                    mid,
+                    cy,
+                    DULL,
+                );
                 let active = m.edit == Some(s);
-                let val = if active {
-                    m.value.to_string()
-                } else {
-                    s.value(&m.options)
-                };
+                let val = if active { m.value } else { s.value(&m.options) };
                 let len = self.width(Mono, &val).min(a.w * 0.24);
                 if active {
                     self.rect([right - len - 10., cy - 16., len + 20., 32.], 6., UNDER);
@@ -811,21 +869,26 @@ impl Canvas<'_> {
                     }
                     self.rect([right + 3., cy - 10., 2., 20.], 0., MINT);
                 }
-                if !active && let Setting::Volume(channel) = s {
-                    let width = (a.w * 0.14).min(135.);
-                    let x = right - width - 52.;
-                    let muted = channel.muted(m.options.profile.data.audio);
-                    let button = [x - 80., cy - 12., 68., 24.];
-                    let hot = self.hit(m, button, Action::Mute(channel));
-                    self.rect(button, 5., if hot { RAISED } else { UNDER });
-                    self.center(
-                        Small,
-                        if muted { "Unmute" } else { "Mute" },
-                        x - 46.,
-                        cy,
-                        if muted { MINT } else { WHITE },
-                    );
-                    let fraction = f32::from(channel.percent(m.options.profile.data.audio)) / 100.;
+                if !active && let Some((lo, hi, _)) = s.range() {
+                    let width = (a.w * 0.16).min(170.);
+                    let x = right - width - 95.;
+                    let mut muted = false;
+                    if let Setting::Volume(channel) = s {
+                        muted = channel.muted(m.options.profile.data.audio);
+                        let button = [x - 80., cy - 13., 68., 26.];
+                        let hot = self.hit(m, button, Action::Mute(channel));
+                        self.rect(button, 5., if hot { RAISED } else { UNDER });
+                        self.center(
+                            Small,
+                            if muted { "Unmute" } else { "Mute" },
+                            x - 46.,
+                            cy,
+                            if muted { MINT } else { WHITE },
+                        );
+                    }
+                    let fraction =
+                        ((val.parse::<f32>().unwrap_or(lo) - lo) / (hi - lo)).clamp(0., 1.);
+                    let hot = self.hit(m, [x, cy - 15., width, 30.], Action::Slider(s));
                     self.rect([x, cy - 2., width, 4.], 2., SLATE);
                     if fraction > 0. {
                         self.rect(
@@ -834,19 +897,11 @@ impl Canvas<'_> {
                             if muted { DULL } else { MINT },
                         );
                     }
-                    self.rect([x + width * fraction - 4., cy - 7., 8., 14.], 4., WHITE);
-                    for i in 0..=20u8 {
-                        self.hit(
-                            m,
-                            [
-                                x + (f32::from(i) - 0.5) * width / 20.,
-                                cy - 12.,
-                                width / 20.,
-                                24.,
-                            ],
-                            Action::Volume(channel, i * 5),
-                        );
-                    }
+                    self.rect(
+                        [x + width * fraction - 5., cy - 7., 10., 14.],
+                        5.,
+                        if hot { MINT } else { WHITE },
+                    );
                 }
                 let font = if s.toggle() { Body } else { Mono };
                 self.right(
@@ -854,7 +909,7 @@ impl Canvas<'_> {
                     self.fit(font, &val, a.w * 0.24),
                     right,
                     cy,
-                    if s.toggle() && val != "Off" {
+                    if s.toggle() && val.as_str() != "Off" {
                         MINT
                     } else {
                         WHITE
@@ -863,15 +918,46 @@ impl Canvas<'_> {
             }
         }
         self.scrollbar(m, a, a.top + 50.);
+        if let Some(i) = m.capture
+            && m.conflict.is_some()
+        {
+            if m.rows.get(i).is_some_and(|r| r.key.is_some()) {
+                self.button(
+                    m,
+                    [a.end() - 396., a.footer - 19., 122., 38.],
+                    Action::Conflict(true),
+                    "S   Swap",
+                    false,
+                );
+            }
+            self.button(
+                m,
+                [a.end() - 264., a.footer - 19., 130., 38.],
+                Action::Conflict(false),
+                "R   Replace",
+                false,
+            );
+            self.button(
+                m,
+                [a.end() - 124., a.footer - 19., 124., 38.],
+                Action::Back,
+                "Esc   Cancel",
+                false,
+            );
+            if let Some((msg, _)) = &m.note {
+                self.text(Body, self.fit(Body, msg, a.w - 430.), a.x, a.footer, GOLD);
+            }
+            return;
+        }
         let help = if m.capture.is_some() {
-            "Press a key, mouse button or wheel     Backspace  Clear     Esc  Cancel"
+            "Press a key, chord, mouse button or wheel     Delete  Clear     Esc  Cancel"
         } else if m.edit.is_some() {
             "Enter  Save     Esc  Cancel"
         } else if binds {
-            "Enter  Rebind     Occupied keys swap places"
+            "Enter  Rebind     Choose Swap or Replace on conflicts"
         } else {
             "Enter  Edit or toggle     B  Key bindings"
         };
-        self.footer(m, a, help);
+        self.footer(m, outer, help);
     }
 }

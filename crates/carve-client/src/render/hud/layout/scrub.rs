@@ -31,10 +31,6 @@ impl Scrub {
             ArrowLeft | Comma => Self::Back,
             ArrowRight | Period => Self::Step,
             Space => Self::Pause,
-            Digit1 => Self::Speed(1),
-            Digit2 => Self::Speed(2),
-            Digit3 => Self::Speed(4),
-            Digit4 => Self::Speed(8),
             PageUp => Self::Stage(-1),
             PageDown => Self::Stage(1),
             Home => Self::Tick(0),
@@ -144,10 +140,15 @@ mod tests {
             Scrub::hit(size, [374., 581.], t),
             Scrub::key(KeyCode::Space)
         );
-        assert_eq!(
-            Scrub::hit(size, [589., 581.], t),
-            Scrub::key(KeyCode::Digit2)
-        );
+        assert_eq!(Scrub::hit(size, [589., 581.], t), Some(Scrub::Speed(2)));
+        for key in [
+            KeyCode::Digit1,
+            KeyCode::Digit2,
+            KeyCode::Digit3,
+            KeyCode::Digit4,
+        ] {
+            assert_eq!(Scrub::key(key), None);
+        }
         assert_eq!(Scrub::hit(size, [374., 671.], t), None);
     }
 }

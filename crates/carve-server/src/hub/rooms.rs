@@ -270,7 +270,8 @@ impl Hub {
             })
         };
         load.pledges.retain(|&id| authorized(self, id));
-        let present = authorized(self, caller);
+        let present =
+            authorized(self, caller) && (ballot || self.attempt(caller) == load.requested);
         let rally = spawn == SpawnPolicy::Rally;
         if !present
             || previous.is_none() && rally && self.rally_count() >= budget

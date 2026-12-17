@@ -1,0 +1,149 @@
+use super::*;
+
+/// Input ownership changes only at a local input boundary. A received
+/// camera, sheet or scoreboard can never decide pointer capture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InputOwner {
+    #[default]
+    Play,
+    Peek,
+    Typing,
+    Overlay,
+    Watch,
+}
+
+impl InputOwner {
+    pub fn captures(self) -> bool {
+        matches!(self, Self::Play | Self::Peek)
+    }
+}
+
+/// Only movement presses admitted during play are eligible to survive an
+/// editor. Keys first pressed in a text field never join this set.
+#[derive(Default)]
+pub struct PhysicalInput {
+    directions: arrayvec::ArrayVec<Key, 32>,
+}
+impl PhysicalInput {
+    pub(super) fn admit(&mut self, key: Key) {
+        if !self.directions.contains(&key) {
+            let _ = self.directions.try_push(key);
+        }
+    }
+    pub(super) fn release(&mut self, key: Key) {
+        self.directions.retain(|v| v.button != key.button);
+    }
+}
+
+impl Controls {
+    pub fn route(&mut self, owner: InputOwner) {
+        let [pitch, yaw] = self.look();
+        self.aim(pitch, yaw);
+        self.owner = owner;
+        self.scores = owner == InputOwner::Peek;
+        self.held = 0;
+        self.pressed = 0;
+        self.released = 0;
+        for e in &mut self.bindings.entries {
+            e.down = false;
+            if matches!(
+                owner,
+                InputOwner::Play | InputOwner::Typing | InputOwner::Peek
+            ) && let Action::Hold(flag) = e.action
+                && flag & (FORWARD | LEFT | BACK | RIGHT) != 0
+                && self.physical.directions.contains(&e.key)
+            {
+                self.held |= flag;
+                e.down = true;
+            }
+        }
+        if owner == InputOwner::Watch {
+            self.physical.directions.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use KeyCode::*;
+    use std::time::Instant;
+    #[test]
+    fn ten_thousand_input_transitions() {
+        let mut c = Controls::new(Bindings::default(), 0., 0.);
+        let w = Key::code(KeyW);
+        let mut samples = Vec::with_capacity(10_000);
+        for i in 0..10_000 {
+            c.key(w, true);
+            c.motion((0.7, -0.125));
+            let look = c.look();
+            let start = Instant::now();
+            c.route(InputOwner::Typing);
+            assert_eq!(c.buttons(), FORWARD);
+            c.route(InputOwner::Overlay);
+            assert_eq!(c.buttons(), 0);
+            if i % 2 == 0 {
+                c.key(w, false);
+            }
+            c.route(InputOwner::Play);
+            samples.push(start.elapsed());
+            assert_eq!(look, c.look());
+            assert_eq!(c.buttons(), if i % 2 == 0 { 0 } else { FORWARD });
+            c.key(w, false);
+            c.route(InputOwner::Typing);
+            c.key(w, false);
+            c.route(InputOwner::Play);
+            assert_eq!(c.buttons(), 0);
+        }
+        samples.sort_unstable();
+        println!(
+            "input open + close n=10000 p99={:?} snap=0 stuck=0",
+            samples[9899]
+        );
+        assert!(samples[9899] < std::time::Duration::from_millis(1));
+    }
+
+    #[test]
+    fn digits_belong_to_bindings_in_play_and_peek() -> anyhow::Result<()> {
+        let mut b = Bindings::default();
+        for digit in 1..=9 {
+            b.rebind(None, Key::parse(&digit.to_string()), "slot3")?;
+        }
+        let mut c = Controls::new(b, 0., 0.);
+        for peek in [false, true] {
+            c.key(Key::code(Tab), peek);
+            for digit in 1..=9 {
+                let key = Key::parse(&digit.to_string()).unwrap();
+                c.key(key, true);
+                c.key(key, false);
+                assert_eq!(
+                    c.sample_mode(carve_sim::Mode::Bhop, false, carve_sim::TickRate::Hundred)
+                        .buttons,
+                    Equip::Knife.bits()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn chords_release_in_any_order() -> anyhow::Result<()> {
+        for s in [
+            "ctrl+shift+f2",
+            "alt+mouse5",
+            "ctrl+mwheeldown",
+            "intlbackslash",
+        ] {
+            let k = Key::parse(s).unwrap();
+            assert_eq!(k.token().as_deref(), Some(s));
+            let mut c = Controls::default();
+            c.bindings.rebind(None, Some(k), "+forward")?;
+            c.key(k, true);
+            assert!(c.buttons() & FORWARD != 0);
+            c.key(k.chord(0), false);
+            c.route(InputOwner::Play);
+            assert_eq!(c.buttons(), 0);
+        }
+        Ok(())
+    }
+}

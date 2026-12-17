@@ -809,6 +809,15 @@ impl Timer {
         self.comparison = None;
     }
 
+    pub(super) fn park(&mut self, player: &Player) {
+        let phase = match self.main.phase {
+            Phase::Running | Phase::Finished => Phase::Invalid,
+            Phase::Ready if !player.grounded() => Phase::Invalid,
+            phase => phase,
+        };
+        self.set(phase);
+    }
+
     pub fn practice(&mut self) {
         self.set(Phase::Practice);
     }
@@ -979,6 +988,10 @@ impl Plugin for Timing {
         m: &Movement,
         events: &mut Events,
     ) -> Result<()> {
+        if r.watching() {
+            return Ok(());
+        }
+        let prior = r.phase();
         let trial = Trial {
             mode: s.setup().mode,
             cfg: s.physics(),
@@ -997,6 +1010,15 @@ impl Plugin for Timing {
         if let Err(e) = r.timer.advance(trial, s.shared.db.as_mut(), events) {
             r.timer.set(Phase::Invalid);
             return Err(e);
+        }
+        if events.pending.iter().any(|e| matches!(e, Event::Start))
+            || (r.phase() == Phase::Ready
+                && matches!(prior, Phase::Running | Phase::Finished | Phase::Invalid))
+        {
+            r.change_attempt();
+        }
+        if r.phase() == Phase::Practice {
+            r.stance = Stance::Practice;
         }
         Ok(())
     }
@@ -1096,7 +1118,7 @@ impl Plugin for Timing {
         r.layout = s.shared.epoch;
         r.inputs.select(&s.course(r.track)?.rules);
         r.inputs.restart();
-        r.timer.practice();
+        r.practice();
         r.practice.clear();
         r.ghosts = [None, None];
         r.board.rules = s

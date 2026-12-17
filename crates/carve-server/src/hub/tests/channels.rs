@@ -319,7 +319,10 @@ fn independent_heads_coalesce_sleep_and_recover() -> Result<()> {
         h.navigate(id, Navigate::Channel(3), now)?;
     }
     assert_eq!(h.queue.len(), 1);
-    assert_eq!(h.channels[2].waiters.as_deref(), Some([x, y].as_slice()));
+    assert_eq!(
+        h.channels[2].waiters.as_deref(),
+        Some([(x, h.attempt(x).unwrap()), (y, h.attempt(y).unwrap())].as_slice())
+    );
     h.publish(now);
     assert_eq!(
         h.last_summary.as_ref().unwrap().worlds[2].state,

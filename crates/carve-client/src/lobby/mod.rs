@@ -13,7 +13,7 @@ use anyhow::{Context, Result, ensure};
 use carve_net::{Browser, Reply, Text};
 use carve_server::{Catalog, MapFile};
 use carve_sim::Mode;
-pub use settings::{BindRow, Setting};
+pub use settings::{BindRow, Section, Setting};
 use std::{
     net::SocketAddr,
     time::{Duration, Instant},
@@ -37,9 +37,13 @@ pub enum Action {
     Add,
     ToggleFavorite,
     Setting(usize),
+    Section(Section),
+    Slider(Setting),
+    Conflict(bool),
     Volume(crate::volume::Channel, u8),
     Mute(crate::volume::Channel),
     Bind(usize),
+    Studio,
     Defaults,
     Scroll(isize),
 }
@@ -72,6 +76,8 @@ pub struct Lobby {
     pub options: Options,
     pub page: Page,
     pub in_game: bool,
+    pub modifiers: u8,
+    held_modifier: Option<Key>,
     pub home: usize,
     pub selected: usize,
     pub offset: usize,
@@ -85,7 +91,11 @@ pub struct Lobby {
     pub hits: Vec<Hit>,
     pub hover: Option<Action>,
     pub rows: Vec<BindRow>,
+    pub section: Section,
+    pub conflict: Option<Key>,
     pub capture: Option<usize>,
+    pointer_x: f32,
+    drag: Option<(Setting, f32, f32)>,
     pub edit: Option<Setting>,
     pub value: Text,
     pub console: Interface,
@@ -111,6 +121,8 @@ impl Lobby {
             options,
             page: Page::Home,
             in_game: false,
+            modifiers: 0,
+            held_modifier: None,
             question: None,
             map_issue: None,
             home: 0,
@@ -126,7 +138,11 @@ impl Lobby {
             hits: Vec::with_capacity(224),
             hover: None,
             rows: vec![],
+            section: Section::Controls,
+            conflict: None,
             capture: None,
+            pointer_x: 0.,
+            drag: None,
             edit: None,
             value: Text::new(),
             console: Interface::default(),
@@ -173,7 +189,7 @@ impl Lobby {
                 self.preview = None;
                 self.audio_edit = None;
             }
-            self.in_game = false;
+            self.options.profile.flush();
         }
         if page != Page::Favorites {
             self.browser = Browser::default();
@@ -185,6 +201,9 @@ impl Lobby {
         self.hover = None;
         self.hits.clear();
         self.edit = None;
+        self.drag = None;
+        self.conflict = None;
+        self.held_modifier = None;
         self.capture = None;
         self.last_click = None;
         self.note = None;
@@ -338,7 +357,7 @@ impl Lobby {
         match self.page {
             Page::Maps => self.filtered.len(),
             Page::Favorites => self.endpoints().len(),
-            Page::Settings => Setting::ALL.len(),
+            Page::Settings => self.section.fields().len(),
             Page::Binds => self.rows.len(),
             _ => 0,
         }
@@ -458,7 +477,7 @@ impl Lobby {
                     Intent::None
                 });
             }
-            Action::Back if self.in_game && self.page == Page::Settings => {
+            Action::Back if self.in_game && self.page != Page::Binds => {
                 return Ok(Intent::Pause);
             }
             Action::Open(page) => self.open(page),
@@ -538,8 +557,26 @@ impl Lobby {
             Action::Scroll(n) => self.shift(n * self.visible as isize),
             Action::Setting(i) => {
                 self.selected = i;
-                let setting = *Setting::ALL.get(i).context("Unknown setting")?;
+                let setting = *self.section.fields().get(i).context("Unknown setting")?;
                 return self.setting(setting);
+            }
+            Action::Section(section) => {
+                self.open(Page::Settings);
+                self.section = section;
+            }
+            Action::Slider(field) => {
+                let [x, _, w, _] = self
+                    .hits
+                    .iter()
+                    .find(|h| h.action == a)
+                    .context("Unknown slider")?
+                    .bounds;
+                self.drag = Some((field, x, w));
+                self.slide()?;
+            }
+            Action::Conflict(swap) => {
+                let key = self.conflict.context("No binding conflict")?;
+                self.commit_bind(Some(key), swap)?;
             }
             Action::Bind(i) => {
                 ensure!(i < self.rows.len(), "Unknown bind");
@@ -547,6 +584,7 @@ impl Lobby {
                 self.capture = Some(i);
                 self.note = None;
             }
+            Action::Studio => return Ok(Intent::Studio),
             Action::Defaults => self.reset_keys()?,
         }
         Ok(Intent::None)
@@ -670,6 +708,9 @@ mod tests {
         assert_eq!(l.page, Page::Binds);
         l.key(Enter, None, false);
         l.key(KeyD, None, false);
+        assert_eq!(l.conflict, Some(Key::code(KeyD)));
+        assert_eq!(l.options.binds.labels()[0], "W");
+        l.key(KeyS, None, false);
         assert_eq!(
             l.options.binds.labels(),
             ["D", "A", "S", "W", "SPACE", "CTRL"]

@@ -46,13 +46,16 @@ impl Hub {
         }
         self.wake(i, now)?;
         let cap = usize::from(self.channels[i].target.capacity);
+        let attempt = self.attempt(id).context("runner unavailable")?;
         let waiters = self.channels[i]
             .waiters
             .as_mut()
             .context("missing waiter list")?;
-        if !waiters.contains(&id) {
+        if let Some((_, a)) = waiters.iter_mut().find(|(v, _)| *v == id) {
+            *a = attempt;
+        } else {
             ensure!(waiters.len() < cap, "channel full");
-            waiters.push(id);
+            waiters.push((id, attempt));
         }
         self.note(
             id,
@@ -102,7 +105,7 @@ impl Hub {
                 w.state = Lifecycle::Despawned;
             }
             if let Some(ids) = ch.waiters.take() {
-                for id in ids {
+                for (id, _) in ids {
                     self.note(id, format_args!("Channel request cancelled"));
                 }
             }
@@ -165,7 +168,7 @@ impl Hub {
             };
         }
         if let Some(waiters) = self.channels[i].waiters.take() {
-            for id in waiters {
+            for (id, _) in waiters {
                 self.note(id, format_args!("Channel temporarily unavailable"));
             }
         }
@@ -328,7 +331,10 @@ impl Hub {
                 if let Some(to) = self.find(epoch) {
                     self.promote(i, to, now)?;
                     self.outcome(i, plan.ack, true);
-                    for id in self.channels[i].waiters.take().unwrap_or_default() {
+                    for (id, attempt) in self.channels[i].waiters.take().unwrap_or_default() {
+                        if self.attempt(id) != Some(attempt) {
+                            continue;
+                        }
                         let _ = self.navigate(id, Navigate::World(epoch), now);
                     }
                 } else {

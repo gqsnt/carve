@@ -5,6 +5,7 @@ use carve_db::archive::MediaId;
 use carve_net::{LiveFeed, SessionId};
 use carve_plugins::ReplayLoad;
 pub(super) struct Pending {
+    attempt: u64,
     review: bool,
     reply: ReplayLoad,
 }
@@ -118,9 +119,14 @@ impl Server {
         let s = self.session(id).context("not connected")?;
         ensure!(!s.in_event(), "Leave the event before watching");
         ensure!(s.archive.is_none(), "Playback already loading");
+        let attempt = s.runner.attempt();
         let board = s.runner.board();
         let reply = self.host.archive(board, media)?;
-        self.session_mut(id).context("not connected")?.archive = Some(Pending { review, reply });
+        self.session_mut(id).context("not connected")?.archive = Some(Pending {
+            attempt,
+            review,
+            reply,
+        });
         Ok(())
     }
     fn finish_archive(&mut self, id: usize) {
@@ -143,7 +149,7 @@ impl Server {
             return;
         };
         let Some(job) = s.archive.take() else { return };
-        if s.in_event() {
+        if s.in_event() || job.attempt != s.runner.attempt() {
             return;
         }
         let result = job.reply.poll(&self.host);
@@ -215,7 +221,9 @@ impl Server {
                     .iter()
                     .any(|k| op.eq_ignore_ascii_case(k)))
         {
-            self.command(id, "!r")?;
+            let s = self.session_mut(id).context("Not connected")?;
+            s.runner.back();
+            s.focus = None;
             if spec && matches!(args.trim(), "" | "off" | "none" | "stop") {
                 return Ok(true);
             }
@@ -244,8 +252,9 @@ impl Server {
                     subject.watching.pending += 1;
                 }
             } else {
-                let _ = self.command(i, "!r");
                 if let Some(s) = self.session_mut(i) {
+                    s.runner.back();
+                    s.focus = None;
                     s.runner.notice(format_args!("Runner left the feed"));
                 }
             }
