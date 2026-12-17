@@ -30,6 +30,62 @@ impl Sqlite {
         )
     }
 
+    /// Only for a stopped, checkpointed database. The URI prevents SQLite
+    /// from creating shared memory, opening journals or taking write locks.
+    fn immutable(path: &Path) -> Result<Self> {
+        use rusqlite::OpenFlags;
+        let path = std::path::absolute(path)?;
+        ensure!(path.is_file(), "missing recording database");
+        for suffix in ["-wal", "-journal"] {
+            let mut sidecar = path.as_os_str().to_owned();
+            sidecar.push(suffix);
+            let sidecar = Path::new(&sidecar);
+            ensure!(
+                !sidecar.try_exists()? || sidecar.metadata()?.len() == 0,
+                "checkpoint and close the database before immutable verification"
+            );
+        }
+        let name = path.to_str().context("expected UTF-8 archive path")?;
+        #[cfg(windows)]
+        let name = name.trim_start_matches(r"\\?\").replace('\\', "/");
+        ensure!(!name.starts_with("//"), "local archives only");
+        let escaped = name
+            .replace('%', "%25")
+            .replace('?', "%3F")
+            .replace('#', "%23");
+        let db = Connection::open_with_flags(
+            format!("file:{escaped}?mode=ro&immutable=1"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        db.set_limit(Limit::SQLITE_LIMIT_LENGTH, (MAX_REPLAY + 65536) as i32)?;
+        db.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
+        db.execute_batch(
+            "PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA query_only=ON;",
+        )?;
+        ensure!(
+            db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? == 0x43525645
+                && db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 8,
+            "unsupported recording archive"
+        );
+        Ok(Self {
+            db,
+            blobs: Some(FileBlobStore::for_db(&path)),
+            evidence: incident::Scratch::default(),
+        })
+    }
+
+    pub fn immutable_recording(path: &Path, id: RecordId) -> Result<archive::Recording> {
+        let db = Self::immutable(path)?;
+        let (run, splits, data) = db.stored_inputs(id)?;
+        let revision = db.stored_revision(run.board.content)?;
+        Ok(archive::Recording {
+            run,
+            splits,
+            data,
+            revision,
+        })
+    }
+
     pub fn memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?, None)
     }
@@ -1030,6 +1086,40 @@ mod tests {
             db.best(another, None)?.context("versioned WR")?.run.player,
             z
         );
+        Ok(())
+    }
+
+    #[test]
+    fn immutable_archive_leaves_no_sidecars_and_rejects_pending_wal() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
+        fs::create_dir_all(&root)?;
+        let dir = root.join(format!(
+            "snapshot-{}-{}",
+            std::process::id(),
+            SystemTime::UNIX_EPOCH.elapsed()?.as_nanos()
+        ));
+        fs::create_dir(&dir)?;
+        let path = dir.join("frozen %23 #.sqlite");
+        let mut writer = Sqlite::open(&path)?;
+        let id = writer.player("stored")?;
+        assert!(Sqlite::immutable(&path).is_err());
+        drop(writer);
+        let before = fs::read(&path)?;
+        let db = Sqlite::immutable(&path)?;
+        assert_eq!(
+            db.db.query_row(
+                "SELECT id FROM players WHERE display_name='stored'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            id.0
+        );
+        assert!(db.db.execute("DELETE FROM players", []).is_err());
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        drop(db);
+        assert_eq!(fs::read(&path)?, before);
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 

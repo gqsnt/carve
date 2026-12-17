@@ -22,6 +22,14 @@ pub struct Incident {
     pub data: Vec<u8>,
     pub revision: Vec<u8>,
 }
+/// Complete offline verifier input. No mutable database or blob handles escape.
+pub struct Recording {
+    pub run: Run,
+    pub splits: Vec<Split>,
+    pub data: Vec<u8>,
+    pub revision: Vec<u8>,
+}
+
 pub struct Ranked {
     pub subject: Principal,
     pub run: Run,

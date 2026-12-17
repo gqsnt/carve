@@ -98,10 +98,12 @@ fn main() -> Result<()> {
             } else {
                 None
             };
-        let path=args.next().context("verify-run <map.bsp|map.cvmap-sim|--retained> <db.sqlite> <run-id> [props.cvp] or <map.bsp> <file.cin> [props.cvp]")?;
+        let path=args.next().context("verify-run <map.bsp|map.cvmap-sim|--retained|--immutable> <db.sqlite> <run-id> [props.cvp] or <map.bsp> <file.cin> [props.cvp]")?;
         let source = args.next().context("missing payload source")?;
         let source = Path::new(&source);
         ensure!(source.is_file(), "missing input source");
+        let path = Path::new(&path);
+        let mut revision = None;
         let (bytes, expected) = if source.extension().is_some_and(|s| s == "cin") {
             use std::io::Read;
             let mut bytes = Vec::new();
@@ -112,17 +114,21 @@ fn main() -> Result<()> {
         } else {
             let key = args.next().context("missing record ID")?;
             let id = carve_db::RecordId(key.to_str().context("bad ID")?.parse()?);
-            let db = carve_db::Sqlite::open(source)?;
-            let (run, splits, bytes) = db.stored_inputs(id)?;
-            (bytes, Some((run, splits)))
+            if path == Path::new("--immutable") {
+                let r = carve_db::Sqlite::immutable_recording(source, id)?;
+                revision = Some(r.revision);
+                (r.data, Some((r.run, r.splits)))
+            } else {
+                let db = carve_db::Sqlite::open(source)?;
+                let (run, splits, bytes) = db.stored_inputs(id)?;
+                if path == Path::new("--retained") {
+                    revision = Some(db.stored_revision(run.board.content)?);
+                }
+                (bytes, Some((run, splits)))
+            }
         };
-        let path = Path::new(&path);
-        let level = if path == Path::new("--retained") {
-            let (run, _) = expected
-                .as_ref()
-                .context("--retained requires a database and run ID")?;
-            let db = carve_db::Sqlite::open(source)?;
-            carve_bsp::collision::cooked::decode(&db.stored_revision(run.board.content)?)?.0
+        let level = if let Some(data) = revision {
+            carve_bsp::collision::cooked::decode(&data)?.0
         } else if path.extension().is_some_and(|s| s == "cvmap-sim") {
             carve_bsp::collision::cooked::open(path)?.0
         } else {
@@ -155,7 +161,11 @@ fn main() -> Result<()> {
                 "capture differs from database record"
             );
         }
-        println!("input telemetry {}", v.signals);
+        println!(
+            "profile={} input telemetry {}",
+            v.manifest.sim_version.name(),
+            v.signals
+        );
         println!(
             "verified {:?} {} {:?} commands={} ticks={} ns={} finish_speed_centi={:?} splits={} checkpoints={} bytes={}",
             v.manifest.physics.arithmetic,
