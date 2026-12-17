@@ -21,7 +21,7 @@ fn load(stem: &str) -> Result<(Map, u32)> {
     ))
 }
 
-fn press(map: &Map, e: Entity<'_>, initial: &MapState) -> Result<MapState> {
+fn press(map: &Map, e: Entity<'_>, initial: &MapState, cfg: &Physics) -> Result<MapState> {
     let center = map.models[e.model().context("missing model")?]
         .bounds
         .center();
@@ -53,7 +53,7 @@ fn press(map: &Map, e: Entity<'_>, initial: &MapState) -> Result<MapState> {
                     velocity: Vec3::Z * 4.,
                     ..Default::default()
                 };
-                let r = map.step(&Physics::BHOP, &mut p, &mut io, cmd);
+                let r = map.step(cfg, &mut p, &mut io, cmd);
                 if r.button_pressed == e.id {
                     ensure!(!r.overflow);
                     count += 1;
@@ -88,7 +88,7 @@ fn monster_buttons_and_delayed_progression() -> Result<()> {
     let mut n = 0;
     for e in map.entities.iter().filter(|e| e.class() == "func_button") {
         ensure!(!map.block(e.id), "progression switch became a block");
-        let mut io = press(&map, e, &MapState::default())?;
+        let mut io = press(&map, e, &MapState::default(), &Physics::BHOP)?;
         n += 1;
         let sequence: &[(u32, &str, bool)] = match e.string("model") {
             "*1" => &[(400, "mh", true), (4500, "mh", false)],
@@ -222,6 +222,11 @@ fn monster_finish_room_has_a_clear_entry_and_supported_button_pad() -> Result<()
 #[ignore = "local map supplied explicitly"]
 fn exocube_selector_uses_the_authored_brush_and_break_sequence() -> Result<()> {
     let (map, _) = load("surf_exocube")?;
+    choices(&map)?;
+    Ok(())
+}
+
+fn choices(map: &Map) -> Result<(MapState, MapState)> {
     let content = map.collision.content;
     let mut io = MapState::default();
     let selector = map
@@ -273,8 +278,8 @@ fn exocube_selector_uses_the_authored_brush_and_break_sequence() -> Result<()> {
     ensure!(
         !step.overflow
             && step.fired > 0
-            && io.targetname(&map) == "reset"
-            && switched(&map, &io, "lvl1_ha_me_e")
+            && io.targetname(map) == "reset"
+            && switched(map, &io, "lvl1_ha_me_e")
     );
     ensure!(
         glass_hit(&io),
@@ -282,8 +287,8 @@ fn exocube_selector_uses_the_authored_brush_and_break_sequence() -> Result<()> {
     );
     let repeat = map.step(&Physics::SURF, &mut p, &mut io, UserCmd::default());
     ensure!(repeat.fired == 0);
-    let easy_io = press(&map, easy, &io)?;
-    ensure!(switched(&map, &easy_io, "break_1lvl_ha_me") && !glass_hit(&easy_io));
+    let easy_io = press(map, easy, &io, &Physics::SURF)?;
+    ensure!(switched(map, &easy_io, "break_1lvl_ha_me") && !glass_hit(&easy_io));
     ensure!(glass_hit(&MapState::default()) && content == map.collision.content);
     println!(
         "selector trigger fired={} then {}, easy removes *{} for activating runner",
@@ -291,5 +296,156 @@ fn exocube_selector_uses_the_authored_brush_and_break_sequence() -> Result<()> {
         repeat.fired,
         glass.model().unwrap_or_default()
     );
+    Ok((io, easy_io))
+}
+
+/// Controlled A/B replay of two airborne passages. The same commands and
+/// initial player go through three legal per-runner states of the same BSP.
+/// No direct switch edits and no resynchronization between the endpoints.
+#[test]
+#[ignore = "requires CARVE_EXOCUBE_DEMO and a local BSP"]
+fn live_exocube_difficulty_layers() -> Result<()> {
+    let d = carve_lab::demo::Demo::open(
+        std::env::var_os("CARVE_EXOCUBE_DEMO").context("supply a local POV")?,
+    )?;
+    ensure!(d.map == "surf_exocube" && d.interval == 0.015);
+    let (map, _) = load(&d.map)?;
+    let (spawn, easy) = choices(&map)?;
+    let obs = |n| {
+        d.packets
+            .iter()
+            .find(|p| p.outgoing == n)
+            .and_then(|p| p.player)
+            .context("missing endpoint")
+    };
+    let cfg = Physics {
+        contact_offset: true,
+        bunnyhop_cap: None,
+        ..Physics::SURF
+    };
+    for (from, to) in [
+        (40544, 40546),
+        (40544, 40577),
+        (43878, 43882),
+        (43979, 43980),
+    ] {
+        let start = obs(from)?;
+        let end = obs(to)?;
+        // Each seed is clear of the upward 0..140 surface-friction band.
+        ensure!(
+            start.flags & 1 == 0
+                && !start.ducked
+                && !start.ducking
+                && start.velocity.z.abs() > 140.
+                && start.water_level == 0
+                && start.weapon == carve_sim::Weapon::Empty
+                && start.base_velocity == Vec3::ZERO
+        );
+        for (layer, state) in [
+            ("raw", &MapState::default()),
+            ("spawn", &spawn),
+            ("easy", &easy),
+        ] {
+            let mut p = Player {
+                position: start.origin,
+                velocity: start.velocity,
+                eye_height: start.eye_height,
+                gravity: start.gravity,
+                ..Player::default()
+            };
+            let mut io = state.clone();
+            let mut impact = None;
+            let mut portal = false;
+            let mut count = 0;
+            for cmd in d
+                .commands
+                .iter()
+                .filter(|c| c.number > from && c.number <= to)
+            {
+                count += 1;
+                ensure!(cmd.number == from + count);
+                let r = map.step(&cfg, &mut p, &mut io, cmd.input);
+                ensure!(!r.overflow && !r.died);
+                portal |= r.teleported;
+                if r.movement.impact.entity != 0 && impact.is_none() {
+                    impact = Some((cmd.number, r.movement.impact.entity));
+                }
+            }
+            ensure!(from + count == to);
+            let pe = p.position.distance(end.origin);
+            let ve = p.velocity.distance(end.velocity);
+            println!(
+                "{from}..{to} state={layer} impact={impact:?} portal={portal} pos={pe} vel={ve}"
+            );
+            match (from, layer) {
+                (40544, "raw" | "spawn") => {
+                    ensure!(impact == Some((40545, 523)) && pe > 2. && ve > 40.);
+                }
+                (43878, "raw") => {
+                    ensure!(impact == Some((43880, 168)) && pe > 30. && ve > 700.);
+                }
+                (43979, "raw") => {
+                    ensure!(impact == Some((43980, 141)) && portal && pe > 4000.);
+                }
+                _ => ensure!(impact.is_none() && !portal && pe < 0.001 && ve == 0.),
+            }
+        }
+    }
+    // After clearing the glass the player lands on an enabled platform.
+    // Test the two held-jump policies independently, with identical inputs.
+    let seed = 40544;
+    let s = obs(seed)?;
+    for autobhop in [false, true] {
+        let cfg = Physics { autobhop, ..cfg };
+        let mut io = easy.clone();
+        let mut p = Player {
+            position: s.origin,
+            velocity: s.velocity,
+            eye_height: s.eye_height,
+            gravity: s.gravity,
+            ..Player::default()
+        };
+        let mut count = 0;
+        for cmd in d
+            .commands
+            .iter()
+            .filter(|cmd| cmd.number > seed && cmd.number <= 40770)
+        {
+            count += 1;
+            ensure!(cmd.number == seed + count);
+            let step = map.step(&cfg, &mut p, &mut io, cmd.input);
+            ensure!(!step.overflow && !step.died);
+            if matches!(cmd.number, 40712 | 40713 | 40770) {
+                let b = obs(cmd.number)?;
+                let pe = p.position.distance(b.origin);
+                let ve = p.velocity.distance(b.velocity);
+                println!(
+                    "easy+autobhop={autobhop} ack={} ground={:?} jump={} pos={pe} vel={ve} tp={}",
+                    cmd.number, p.ground, step.movement.jumped, step.teleported
+                );
+                if cmd.number <= 40713 {
+                    ensure!(cmd.input.held(buttons::JUMP));
+                }
+                if cmd.number == 40712 {
+                    ensure!(p.ground == Some(392) && pe < 0.002 && ve == 0.);
+                } else if cmd.number == 40713 {
+                    ensure!(step.movement.jumped == autobhop);
+                    if autobhop {
+                        ensure!(pe < 0.002 && ve < 0.00001);
+                    } else {
+                        ensure!(pe > 4. && ve > 290.);
+                    }
+                } else {
+                    ensure!(step.teleported == autobhop);
+                    if autobhop {
+                        ensure!(pe == 0. && ve < 0.00002);
+                    } else {
+                        ensure!(pe > 1000.);
+                    }
+                }
+            }
+        }
+        ensure!(seed + count == 40770);
+    }
     Ok(())
 }
