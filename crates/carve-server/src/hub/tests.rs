@@ -215,6 +215,7 @@ fn pump(h: &mut Hub, r: &mut Remote, ticks: u32, command: Option<&str>) -> Resul
     let i = h.index(&r.info.map).context("map")?;
     let arena = h.worlds[i].game.server.arena.clone();
     for n in 0..ticks {
+        let prev = h.traffic().received;
         r.step(
             &arena.map,
             UserCmd::default(),
@@ -224,6 +225,12 @@ fn pump(h: &mut Hub, r: &mut Remote, ticks: u32, command: Option<&str>) -> Resul
                 None
             },
         )?;
+        let wait = Instant::now();
+        while h.traffic().received == prev {
+            h.poll(Instant::now())?;
+            ensure!(wait.elapsed() < seconds(2), "pump server receive timed out");
+            thread::yield_now();
+        }
         let now = Instant::now();
         for w in &mut h.worlds {
             w.next = now
@@ -336,8 +343,14 @@ fn crash_rebind_and_persisted_key_rolling_restart() -> Result<()> {
     let again = connect(&mut h, 0, "traveller", Some(&grant))?;
     assert_eq!(again.resume().unwrap().session_id().unwrap(), session);
     assert_eq!(again.view().player.position.x, 456.);
+    let prev = h.traffic().received;
     r.disconnect();
-    h.step(Instant::now())?;
+    let wait = Instant::now();
+    while h.traffic().received == prev {
+        h.step(Instant::now())?;
+        ensure!(wait.elapsed() < seconds(2), "stale disconnect timed out");
+        thread::yield_now();
+    }
     assert_eq!(h.population(), 1);
     drop(h);
     let mut backup = f.hub()?;
@@ -493,8 +506,14 @@ fn disconnect_mid_transfer_and_failed_prepare_leave_source_intact() -> Result<()
     r.navigate(Navigate::World(epoch))?;
     pump(&mut h, &mut r, 12, None)?;
     assert!(r.transition().is_some());
+    let prev = h.traffic().received;
     r.disconnect();
-    h.step(Instant::now())?;
+    let wait = Instant::now();
+    while h.traffic().received == prev {
+        h.step(Instant::now())?;
+        ensure!(wait.elapsed() < seconds(2), "disconnect timed out");
+        thread::yield_now();
+    }
     assert_eq!(h.population(), 0);
     Ok(())
 }
@@ -1125,7 +1144,11 @@ fn featured_500_hidden_last_page_and_300_votes() -> Result<()> {
     assert_eq!(ids.len(), 500);
     let last = server.session(499).context("last runner")?.session;
     remote.score_page(15)?;
-    pump(&mut hub, &mut remote, 3, None)?;
+    let wait = Instant::now();
+    while remote.scores().is_none() {
+        pump(&mut hub, &mut remote, 1, None)?;
+        ensure!(wait.elapsed() < seconds(2), "lost last page");
+    }
     let board = remote.scores().context("lost last page")?;
     assert_eq!((board.page(), board.pages(), board.total), (15, 16, 500));
     assert_eq!(board.viewer, u8::MAX);
