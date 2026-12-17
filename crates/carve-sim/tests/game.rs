@@ -1683,3 +1683,41 @@ fn button_use_sweep_damage_touch_and_cooldown_are_distinct() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn invisible_player_clip_guards_a_recessed_switch_but_does_not_absorb_use_or_shots() -> Result<()> {
+    let map = test_map(
+        r#"
+        {"classname" "worldspawn"}
+        {"classname" "func_button" "spawnflags" "1536"}
+    "#,
+        &[
+            (0, carve_bsp::collision::PLAYERCLIP, panel(40., 0.)),
+            (1, SOLID, panel(68., 0.)),
+        ],
+    )?;
+    assert_eq!(
+        map.world(&MapState::default())
+            .trace(
+                runner().eye(),
+                runner().eye() + Vec3::X * 90.,
+                Bounds::point(Vec3::ZERO),
+                PLAYER_SOLID
+            )
+            .entity,
+        0
+    );
+    for buttons in [buttons::USE, buttons::ATTACK | Equip::Usp.bits()] {
+        let r = map.step(
+            &Physics::BHOP,
+            &mut runner(),
+            &mut MapState::default(),
+            UserCmd {
+                buttons,
+                ..Default::default()
+            },
+        );
+        assert_eq!(r.button_pressed, 1);
+    }
+    Ok(())
+}

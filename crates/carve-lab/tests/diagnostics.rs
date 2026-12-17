@@ -21,7 +21,7 @@ fn load(stem: &str) -> Result<(Map, u32)> {
     ))
 }
 
-fn press(map: &Map, e: Entity<'_>) -> Result<MapState> {
+fn press(map: &Map, e: Entity<'_>, initial: &MapState) -> Result<MapState> {
     let center = map.models[e.model().context("missing model")?]
         .bounds
         .center();
@@ -39,7 +39,7 @@ fn press(map: &Map, e: Entity<'_>) -> Result<MapState> {
                 } else {
                     buttons::USE
                 };
-                let mut io = MapState::default();
+                let mut io = initial.clone();
                 let feet = center - cmd.axes().0 * range - Vec3::Z * 64.;
                 if map
                     .world(&io)
@@ -88,7 +88,7 @@ fn monster_buttons_and_delayed_progression() -> Result<()> {
     let mut n = 0;
     for e in map.entities.iter().filter(|e| e.class() == "func_button") {
         ensure!(!map.block(e.id), "progression switch became a block");
-        let mut io = press(&map, e)?;
+        let mut io = press(&map, e, &MapState::default())?;
         n += 1;
         let sequence: &[(u32, &str, bool)] = match e.string("model") {
             "*1" => &[(400, "mh", true), (4500, "mh", false)],
@@ -194,5 +194,81 @@ fn monster_finish_room_has_a_clear_entry_and_supported_button_pad() -> Result<()
         );
         println!("clear finish support {} n={}", hit.end, hit.normal);
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "local map supplied explicitly"]
+fn exocube_selector_uses_the_authored_brush_and_break_sequence() -> Result<()> {
+    let (map, _) = load("surf_exocube")?;
+    let content = map.collision.content;
+    let mut io = MapState::default();
+    let selector = map
+        .entities
+        .iter()
+        .find(|e| e.model() == Some(180))
+        .context("missing trigger")?;
+    ensure!(selector.class() == "trigger_once");
+    let glass = map
+        .entities
+        .iter()
+        .find(|e| e.string("targetname") == "break_1lvl_ha_me")
+        .context("missing glass")?;
+    let easy = map
+        .entities
+        .iter()
+        .find(|e| e.string("targetname") == "but_e")
+        .context("missing button")?;
+    let from = map.models[glass.model().context("missing glass model")?]
+        .bounds
+        .center()
+        .with_z(-3700.);
+    let glass_hit = |state: &MapState| {
+        map.world(state)
+            .trace(
+                from,
+                from - Vec3::Z * 660.,
+                Body::Css.hull(false),
+                PLAYER_SOLID,
+            )
+            .entity
+            == glass.id
+    };
+    ensure!(glass_hit(&io), "no initial glass on main line");
+    let mut p = Player {
+        // The spawn walkway crosses the upper part of the trigger.
+        position: map.models[180]
+            .bounds
+            .center()
+            .with_z(map.spawns.first().context("missing spawn")?.position.z),
+        ..Default::default()
+    };
+    ensure!(
+        !map.world(&io)
+            .trace(p.position, p.position, Body::Css.hull(false), PLAYER_SOLID)
+            .hit()
+    );
+    let step = map.step(&Physics::SURF, &mut p, &mut io, UserCmd::default());
+    ensure!(
+        !step.overflow
+            && step.fired > 0
+            && io.targetname(&map) == "reset"
+            && switched(&map, &io, "lvl1_ha_me_e")
+    );
+    ensure!(
+        glass_hit(&io),
+        "trigger alone must not break the second layer"
+    );
+    let repeat = map.step(&Physics::SURF, &mut p, &mut io, UserCmd::default());
+    ensure!(repeat.fired == 0);
+    let easy_io = press(&map, easy, &io)?;
+    ensure!(switched(&map, &easy_io, "break_1lvl_ha_me") && !glass_hit(&easy_io));
+    ensure!(glass_hit(&MapState::default()) && content == map.collision.content);
+    println!(
+        "selector trigger fired={} then {}, easy removes *{} for activating runner",
+        step.fired,
+        repeat.fired,
+        glass.model().unwrap_or_default()
+    );
     Ok(())
 }

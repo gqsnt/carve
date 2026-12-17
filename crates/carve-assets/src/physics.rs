@@ -269,12 +269,16 @@ pub fn import_props(assets: &mut Assets, props: &StaticProps) -> Result<(Vec<Hul
             .context("unknown prop")?;
         let model = models.entry((prop.model, prop.solid)).or_insert_with(|| {
             let base = name.strip_suffix(".mdl").unwrap_or(name);
+            let physics_path;
+            let source = if prop.solid == 6 {
+                physics_path = format!("{base}.phy");
+                physics_path.as_str()
+            } else {
+                name.as_ref()
+            };
             let mut load = || -> Result<Option<Vec<Convex>>> {
                 match prop.solid {
-                    6 => assets
-                        .get(&format!("{base}.phy"))?
-                        .map(|d| physics(&d))
-                        .transpose(),
+                    6 => assets.get(source)?.map(|d| physics(&d)).transpose(),
                     2 => assets.get(name)?.map(|d| box_model(&d)).transpose(),
                     _ => anyhow::bail!("unsupported solidity {}", prop.solid),
                 }
@@ -282,8 +286,11 @@ pub fn import_props(assets: &mut Assets, props: &StaticProps) -> Result<(Vec<Hul
             let result = load();
             if stats.diagnostics.len() < 32 {
                 match &result {
-                    Ok(None) => stats.diagnostics.push(format!("missing {name}")),
-                    Err(e) => stats.diagnostics.push(format!("{name} {e:#}")),
+                    Ok(None) if prop.solid == 6 && assets.contains(name) => stats.diagnostics.push(
+                        format!("missing {source} (render model present, no physics hull)"),
+                    ),
+                    Ok(None) => stats.diagnostics.push(format!("missing {source}")),
+                    Err(e) => stats.diagnostics.push(format!("{source} {e:#}")),
                     _ => {}
                 }
             }
