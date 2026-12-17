@@ -129,7 +129,7 @@ impl Server {
             Kind::Ssj => {
                 for (title, hint) in [
                     ("Every jump", "All"),
-                    ("Every sixth jump", "Default"),
+                    ("First six, then every sixth", "Default"),
                     ("Hide SSJ", "Off"),
                 ] {
                     rows.push(Row {

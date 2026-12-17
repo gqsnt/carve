@@ -3,7 +3,8 @@
 use super::{ArrayString, ArrayVec, codec};
 use std::sync::Arc;
 pub const SLOTS: usize = 8;
-pub(super) const WORDS: usize = SLOTS * 3;
+const PRIMARY: usize = SLOTS * 3;
+pub(super) const WORDS: usize = PRIMARY + 2;
 const _: () = assert!(carve_ext_abi::MAX_WIDGETS <= SLOTS && WORDS <= 32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HudSlot(u8);
@@ -18,7 +19,7 @@ impl HudSlot {
     }
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Values(pub [[i32; 3]; SLOTS]);
+pub struct Values(pub [[i32; 3]; SLOTS], pub carve_ext_abi::JumpStats);
 impl Values {
     pub fn set(&mut self, slot: HudSlot, values: [i32; 3]) {
         self.0[slot.index()] = values
@@ -27,18 +28,28 @@ impl Values {
         self.0[slot.index()]
     }
     pub(super) fn lanes(&self) -> [u32; WORDS] {
-        std::array::from_fn(|i| self.0[i / 3][i % 3] as u32)
+        let quality = self.1.words();
+        std::array::from_fn(|i| {
+            if i < PRIMARY {
+                self.0[i / 3][i % 3] as u32
+            } else {
+                quality[i - PRIMARY]
+            }
+        })
     }
-    pub(super) fn from_lanes(fields: [u32; WORDS]) -> Self {
-        Self(std::array::from_fn(|i| {
-            std::array::from_fn(|j| fields[i * 3 + j] as i32)
-        }))
+    pub(super) fn from_lanes(fields: [u32; WORDS]) -> Option<Self> {
+        let stats = carve_ext_abi::JumpStats::from_words([fields[PRIMARY], fields[PRIMARY + 1]])?;
+        Some(Self(
+            std::array::from_fn(|i| std::array::from_fn(|j| fields[i * 3 + j] as i32)),
+            stats,
+        ))
     }
 }
 impl From<carve_ext_abi::Values> for Values {
     fn from(v: carve_ext_abi::Values) -> Self {
         let mut out = Self::default();
         out.0[..v.0.len()].copy_from_slice(&v.0);
+        out.1 = v.1;
         out
     }
 }

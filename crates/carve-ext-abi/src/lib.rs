@@ -46,7 +46,33 @@ pub struct WidgetDef {
 }
 /// These scalar lanes are the only routinely replicated extension data.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Values(pub [[i32; 3]; MAX_WIDGETS]);
+pub struct Values(pub [[i32; 3]; MAX_WIDGETS], pub JumpStats);
+
+/// Completed flight, in hundredths of one percent. Speed may decrease
+/// or exceed ideal air acceleration on contact with a moving surface.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JumpStats {
+    pub gain: i32,
+    pub sync: u16,
+    pub efficiency: u16,
+}
+
+impl JumpStats {
+    pub fn words(self) -> [u32; 2] {
+        [
+            self.gain as u32,
+            u32::from(self.sync) | u32::from(self.efficiency) << 16,
+        ]
+    }
+    pub fn from_words([gain, rates]: [u32; 2]) -> Option<Self> {
+        let v = Self {
+            gain: gain as i32,
+            sync: rates as u16,
+            efficiency: (rates >> 16) as u16,
+        };
+        (v.sync <= 10000 && v.efficiency <= 10000).then_some(v)
+    }
+}
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Definitions(pub [Option<WidgetDef>; MAX_WIDGETS]);
 
@@ -60,6 +86,10 @@ pub struct ExtTelemetry {
     pub forward: f32,
     pub speed: f32,
     pub after: f32,
+    /// Full-input projection limit and available change in u/s on this
+    /// movement tick. Zero cap means no dry air movement was performed.
+    pub air_cap: f32,
+    pub air_step: f32,
 }
 impl ExtTelemetry {
     pub fn has(self, flag: u16) -> bool {
@@ -79,6 +109,7 @@ pub enum ExtEffect {
     UpsertWidgetDef(WidgetDef),
     RemoveWidget(Widget),
     UpdateWidgetVal(Widget, [i32; 3]),
+    UpdateJumpStats(JumpStats),
     FlagTelemetry { code: u8, tick: u32, value: i32 },
 }
 pub trait Extension {
@@ -114,6 +145,8 @@ impl ExtEvent {
                     t.forward.to_bits(),
                     t.speed.to_bits(),
                     t.after.to_bits(),
+                    t.air_cap.to_bits(),
+                    t.air_step.to_bits(),
                 ];
                 for (out, v) in b[4..].as_chunks_mut::<4>().0.iter_mut().zip(lanes) {
                     *out = v.to_le_bytes();
@@ -142,10 +175,14 @@ impl ExtEvent {
                     forward: scalar(20)?,
                     speed: scalar(24)?,
                     after: scalar(28)?,
+                    air_cap: scalar(32)?,
+                    air_step: scalar(36)?,
                 };
                 (t.flags < 128
                     && t.speed >= 0.
                     && t.after >= 0.
+                    && (0.0..=30.).contains(&t.air_cap)
+                    && (0.0..=t.air_cap).contains(&t.air_step)
                     && t.yaw_delta.abs() <= 180.
                     && (1..=1_000_000_000).contains(&t.dt_ns))
                 .then_some(())?;
@@ -192,6 +229,12 @@ impl ExtEffect {
                     *out = v.to_le_bytes();
                 }
             }
+            Self::UpdateJumpStats(stats) => {
+                b[1] = 6;
+                let [gain, rates] = stats.words();
+                b[4..8].copy_from_slice(&gain.to_le_bytes());
+                b[8..12].copy_from_slice(&rates.to_le_bytes());
+            }
             Self::FlagTelemetry { code, tick, value } => {
                 b[1] = 5;
                 b[2] = code;
@@ -225,6 +268,7 @@ impl ExtEffect {
                 Widget::get(b[2])?,
                 [word(b, 4)? as i32, word(b, 8)? as i32, word(b, 12)? as i32],
             ),
+            6 => Self::UpdateJumpStats(JumpStats::from_words([word(b, 4)?, word(b, 8)?])?),
             5 => Self::FlagTelemetry {
                 code: b[2],
                 tick: word(b, 4)?,

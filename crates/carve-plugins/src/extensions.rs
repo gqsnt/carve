@@ -40,9 +40,13 @@ impl Runtime {
                     ExtEffect::RemoveWidget(w) => {
                         self.defs.0[w as usize] = None;
                         self.values.0[w as usize] = [0; 3];
+                        if w == Widget::Ssj {
+                            self.values.1 = JumpStats::default();
+                        }
                         self.generation = self.generation.wrapping_add(1).max(1);
                     }
                     ExtEffect::UpdateWidgetVal(w, v) => self.values.0[w as usize] = v,
+                    ExtEffect::UpdateJumpStats(v) => self.values.1 = v,
                     ExtEffect::FlagTelemetry { .. } => {}
                 }
             });
@@ -195,6 +199,8 @@ pub fn observe(tick: u32, cfg: Physics, player: &Player, m: &Movement) -> ExtTel
         forward: m.input.forward,
         speed: m.before.speed(),
         after: player.speed(),
+        air_cap: m.result.movement.air_cap,
+        air_step: m.result.movement.air_step,
     }
 }
 

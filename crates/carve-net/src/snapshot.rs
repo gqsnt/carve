@@ -398,7 +398,7 @@ fn read_state(
         }
         _ => return None,
     };
-    let widgets = Values::from_lanes(fields);
+    let widgets = Values::from_lanes(fields)?;
     let io = map.read_checkpoint(&mut r.0)?;
     if !r.0.is_empty() {
         return None;

@@ -1132,6 +1132,11 @@ fn third_widget_is_independent_of_audio_for_spectator_and_runner() -> Result<()>
             v.ghosts[0] = Some(Avatar::default());
         }
         v.widgets.set(slot, [-23, tick as i32, i32::MAX]);
+        v.widgets.1 = carve_ext_abi::JumpStats {
+            gain: -380 + tick as i32,
+            sync: 8400,
+            efficiency: 9910,
+        };
         v.timer_tone = (tick % 3 != 0).then_some((tick, TimerTone::WorldRecord));
         let mut got = None;
         writer

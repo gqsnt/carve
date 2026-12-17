@@ -525,6 +525,10 @@ fn modules_control_commands_capture_and_mode_hooks() -> Result<()> {
         h.step(&m, &mut a, cmd)?;
     }
     assert!(a.notice.text.contains("SSJ  2"), "{}", a.notice.text);
+    for key in ["u/s", "Δ", "Gain", "Sync", "Eff"] {
+        assert!(a.notice.text.contains(key), "{}", a.notice.text);
+    }
+    assert_eq!(a.widget_values().0[0][0], 2);
     assert!(a.extension_dispatch_count() >= 122);
     h.command(&m, &mut a, "!ssj off")?;
     let dispatches = a.extension_dispatch_count();

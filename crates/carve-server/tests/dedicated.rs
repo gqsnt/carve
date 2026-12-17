@@ -937,6 +937,17 @@ fn two_spectators_one_target_packet_and_no_slot_alias() -> Result<()> {
             }
         }
     }
+    let live_ssj = target.view().widgets;
+    let [jump, speed, delta] = live_ssj.get(carve_net::HudSlot::SSJ);
+    assert!(jump >= 2 && speed > 0 && delta != 0, "{live_ssj:?}");
+    assert!(live_ssj.1.sync > 0 && live_ssj.1.gain != 0);
+    for peer in &watchers {
+        assert_eq!(peer.view().widgets, live_ssj);
+    }
+    println!(
+        "two viewers {jump} jumps {speed} speed {delta} delta {:?}",
+        live_ssj.1
+    );
     let traffic = d.traffic();
     assert!(traffic.feed_encodes > 80);
     assert_eq!(traffic.feed_recipients, traffic.feed_encodes * 2);

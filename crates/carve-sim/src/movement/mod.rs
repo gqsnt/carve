@@ -38,6 +38,10 @@ pub struct Impact {
 pub struct MoveResult {
     /// One actual attack after cooldown, independent of whether it hit.
     pub attack: crate::Weapon,
+    /// Full-input air acceleration limits before collision. Read-only
+    /// telemetry, independent of how much input was actually supplied.
+    pub air_cap: f32,
+    pub air_step: f32,
     pub impact: Impact,
     /// TryPlayerMove registers a touch on both StepMove attempts, even
     /// if the alternate path is later discarded. Used by touch doors.
@@ -389,6 +393,12 @@ impl<W: TraceWorld> Movement<'_, W> {
         if self.p.grounded() {
             self.ground_move();
         } else {
+            if self.p.water_level == 0 {
+                self.out.air_cap = self.speed.min(30.);
+                self.out.air_step =
+                    (self.cfg.air_accel * self.speed * self.dt * self.p.surface_friction)
+                        .clamp(0., self.out.air_cap);
+            }
             let (direction, speed) = self.wish(true);
             self.accelerate(direction, speed, self.cfg.air_accel, true);
             if self.cfg.revision == crate::SimRevision::V2 {

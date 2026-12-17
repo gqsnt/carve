@@ -32,108 +32,8 @@ fn def(kind: Widget, enabled: bool, emit: &mut dyn FnMut(ExtEffect)) {
         }));
     }
 }
-#[derive(Default)]
-pub struct Ssj {
-    enabled: bool,
-    interval: u32,
-    count: u32,
-    ground: u32,
-    previous: f32,
-}
-impl Ssj {
-    fn reset(&mut self, emit: &mut dyn FnMut(ExtEffect)) {
-        let changed = self.count != 0;
-        self.count = 0;
-        self.ground = 0;
-        self.previous = 0.;
-        if changed {
-            emit(UpdateWidgetVal(Widget::Ssj, [0; 3]));
-        }
-    }
-}
-impl Extension for Ssj {
-    fn capabilities(&self) -> u8 {
-        NOTICE | WIDGET
-    }
-    fn dispatch(&mut self, event: ExtEvent, emit: &mut dyn FnMut(ExtEffect)) {
-        use Widget::Ssj;
-        match event {
-            ExtEvent::Init { bhop } => {
-                self.enabled = bhop;
-                def(Ssj, bhop, emit);
-            }
-            ExtEvent::Command(Ssj, arg) => {
-                let n = match arg {
-                    0 | 1 | 6 => arg,
-                    255 if self.enabled => 0,
-                    255 => 6,
-                    _ => return,
-                };
-                self.interval = u32::from(n);
-                self.enabled = n != 0;
-                self.reset(emit);
-                def(Ssj, self.enabled, emit);
-                notice(
-                    emit,
-                    Ssj,
-                    format_args!(
-                        "SSJ  •  {}",
-                        match n {
-                            0 => "off",
-                            1 => "every jump",
-                            _ => "first and every sixth jump",
-                        }
-                    ),
-                );
-            }
-            ExtEvent::Reset => self.reset(emit),
-            ExtEvent::Telemetry(t) if self.enabled => {
-                if t.has(TELEPORT) || !t.has(WALK) {
-                    self.reset(emit);
-                } else if t.has(JUMP) {
-                    let speed = t.speed;
-                    let gain = speed - self.previous;
-                    self.previous = speed;
-                    self.ground = 0;
-                    self.count = self.count.saturating_add(1);
-                    let count = self.count;
-                    emit(UpdateWidgetVal(
-                        Ssj,
-                        [
-                            count as i32,
-                            libm::roundf(speed * 100.) as i32,
-                            if count == 1 {
-                                0
-                            } else {
-                                libm::roundf(gain * 100.) as i32
-                            },
-                        ],
-                    ));
-                    if self.interval == 0 {
-                        return;
-                    }
-                    if count == 1 {
-                        notice(emit, Ssj, format_args!("SSJ  1  •  {speed:.2} u/s"));
-                    } else if count.is_multiple_of(self.interval) {
-                        notice(
-                            emit,
-                            Ssj,
-                            format_args!("SSJ  {count}  •  {speed:.2} u/s  •  {gain:+.2} gain"),
-                        );
-                    }
-                } else if t.has(GROUND) && self.count != 0 {
-                    self.ground = self.ground.saturating_add(1);
-                    if u64::from(self.ground) * u64::from(t.dt_ns) + u64::from(t.dt_ns) / 2
-                        >= 100_000_000
-                    {
-                        self.reset(emit);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
+mod ssj;
+pub use ssj::Ssj;
 
 #[derive(Default)]
 pub struct StrafeTrainer {
@@ -222,6 +122,8 @@ mod tests {
                         forward: 0.,
                         speed: i as f32 + 220.,
                         after: 221. + i as f32,
+                        air_cap: 30.,
+                        air_step: 30.,
                     }),
                 };
                 let bytes = event.encode();
