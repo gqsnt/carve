@@ -181,7 +181,14 @@ fn color(i:Varying, texel:vec4f,dx:vec4f,dy:vec4f,grad:vec3f)->vec4f {
     var ambient=vec3f(hemi);
     if i.light.x>=0.{
         let light=textureSampleLevel(charts,edge,i.light,0.).rgb;
-        ambient=vec3f(0.075)+light*light*(4.*view.eye.w);
+        // The UNORM atlas holds sqrt(linear)/2. Four undoes that
+        // packing. Exposure is applied once, in linear light. Roll off
+        // strong baked illumination before it flattens albedo contrast.
+        let irradiance=light*light*(4.*view.eye.w);
+        let y=dot(irradiance,vec3f(0.2126,0.7152,0.0722));
+        let high=max(y-0.45,0.);
+        let scale=(0.45+high/(1.+high*0.82))/max(y,0.45);
+        ambient=vec3f(0.075)+irradiance*scale;
     }
     if (flags&32u)!=0u{ambient=vec3f(1.);}
     if (flags&128u)!=0u{ambient=mix(ambient,vec3f(1.),image.a);}
