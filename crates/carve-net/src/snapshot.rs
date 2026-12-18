@@ -39,7 +39,7 @@ pub(super) fn player(p: Player) -> [u32; 25] {
     p.words()
 }
 fn unplayer(s: [u32; 25]) -> Option<Player> {
-    Player::from_words(s)
+    Player::from_words_for(carve_sim::SimRevision::V2, s)
 }
 
 fn hud(r: Readout) -> [u32; HUD_WORDS] {

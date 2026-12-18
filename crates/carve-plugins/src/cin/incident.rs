@@ -42,8 +42,8 @@ pub(crate) fn replay_incident(
     let n = usize::from(r.u8()?);
     let version =
         SimVersion::parse(std::str::from_utf8(r.bytes(n)?)?).context("unknown incident profile")?;
-    let physics =
-        Physics::from_bytes(r.bytes(Physics::WIDTH)?).context("invalid incident physics")?;
+    let physics = Physics::from_v1_v2_bytes(r.bytes(Physics::V1_V2_WIDTH)?)
+        .context("invalid incident physics")?;
     ensure!(
         version == physics.sim_version() && expected.version == version,
         "incident profile mismatch"

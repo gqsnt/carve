@@ -11,6 +11,9 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+/// VFY1 has no length prefix. Its positional hash offsets are permanent.
+pub const VFY1_PHYSICS_WIDTH: usize = 51;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Ghost,
@@ -227,7 +230,7 @@ impl FileBlobStore {
             })
             .ok()??;
         let raw = unpack_inputs(&data).ok()?;
-        let end = 7 + carve_sim::Physics::WIDTH;
+        let end = 7 + VFY1_PHYSICS_WIDTH;
         if !raw.starts_with(b"VFY1\x01\0") || raw.get(end + 96..end + 128)? != rules {
             return None;
         }
@@ -235,7 +238,7 @@ impl FileBlobStore {
         if p[0] == 1 {
             return Some(SimVersion::IntelFixture);
         }
-        Some(carve_sim::Physics::from_bytes(p)?.sim_version())
+        Some(carve_sim::Physics::from_v1_v2_bytes(p)?.sim_version())
     }
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
@@ -463,6 +466,67 @@ pub fn unpack_inputs(bytes: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn vfy1_physics_width_is_frozen() {
+        use carve_sim::{Physics, SimRevision};
+        assert_eq!(VFY1_PHYSICS_WIDTH, 51);
+        assert_eq!(VFY1_PHYSICS_WIDTH, Physics::V1_V2_WIDTH);
+        assert_eq!(VFY1_PHYSICS_WIDTH, Physics::WIDTH);
+        for revision in [SimRevision::V1, SimRevision::V2] {
+            let cfg = Physics {
+                revision,
+                ..Physics::BHOP
+            };
+            let bytes = cfg.bytes();
+            assert_eq!(bytes.len(), VFY1_PHYSICS_WIDTH);
+            assert_eq!(Physics::from_v1_v2_bytes(&bytes), Some(cfg));
+            assert!(Physics::from_v1_v2_bytes(&bytes[..50]).is_none());
+            let mut extended = bytes.to_vec();
+            extended.push(0);
+            assert!(Physics::from_v1_v2_bytes(&extended).is_none());
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn vfy1_promotion_reads_only_the_original_rules_offset() -> Result<()> {
+        use carve_sim::{Physics, SimRevision};
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tests")
+            .join(format!(
+                "vfy1-{}-{}",
+                std::process::id(),
+                std::time::UNIX_EPOCH.elapsed()?.as_nanos()
+            ));
+        let store = FileBlobStore::new(&path);
+        let mut raw = b"VFY1\x01\0\x01".to_vec();
+        raw.extend(
+            Physics {
+                revision: SimRevision::V1,
+                ..Physics::BHOP
+            }
+            .bytes(),
+        );
+        raw.extend([0x55; 96]); // map, supplement and course
+        let rules = [0x33; 32];
+        assert_eq!(raw.len(), 154);
+        raw.extend(rules);
+        let install = |data: &[u8]| -> Result<Hash> {
+            Ok(store.put(Kind::Inputs, &pack_inputs(data)?)?.sha256)
+        };
+        let digest = install(&raw)?;
+        assert_eq!(
+            store.legacy_version(digest, rules),
+            Some(SimVersion::BhopV1)
+        );
+        assert_eq!(store.legacy_version(digest, [0x55; 32]), None);
+        assert_eq!(store.legacy_version(install(&raw[..185])?, rules), None);
+        raw.insert(154, 0);
+        assert_eq!(store.legacy_version(install(&raw)?, rules), None);
+        fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
     #[test]
     fn recycled_encoder_matches_fresh_cin1_frames() -> Result<()> {
         let mut codec = zstd::bulk::Compressor::new(3)?;

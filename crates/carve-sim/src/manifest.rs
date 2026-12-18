@@ -131,7 +131,9 @@ impl Arithmetic {
 }
 
 impl Physics {
-    pub const WIDTH: usize = 51;
+    /// Fixed payload shared by V1 and V2. A framed successor needs its own reader.
+    pub const V1_V2_WIDTH: usize = 51;
+    pub const WIDTH: usize = Self::V1_V2_WIDTH;
     pub fn bytes(self) -> [u8; Self::WIDTH] {
         let mut b = [0u8; Self::WIDTH];
         b[0] = self.arithmetic.wire_id();
@@ -164,7 +166,12 @@ impl Physics {
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
-        if b.len() != Self::WIDTH || b[2] >= 128 || (b[2] & 16 == 0 && b[2] & 96 != 0) {
+        Self::from_v1_v2_bytes(b)
+    }
+
+    /// The revision lives in bit 4 of byte 2 in archived proofs and CRV19.
+    pub fn from_v1_v2_bytes(b: &[u8]) -> Option<Self> {
+        if b.len() != Self::V1_V2_WIDTH || b[2] >= 128 || (b[2] & 16 == 0 && b[2] & 96 != 0) {
             return None;
         }
         let arithmetic = Arithmetic::from_wire_id(b[0])?;
@@ -259,7 +266,27 @@ impl Player {
         ]
     }
 
-    pub fn from_words(s: [u32; 25]) -> Option<Player> {
+    /// Unversioned callers use the CRV19 (V2) layout.
+    pub fn from_words(words: [u32; 25]) -> Option<Self> {
+        Self::from_words_for(SimRevision::V2, words)
+    }
+
+    /// Dispatch on the recorded revision before interpreting any player lane.
+    pub fn from_words_for(revision: SimRevision, words: impl AsRef<[u32]>) -> Option<Self> {
+        match revision {
+            SimRevision::V1 | SimRevision::V2 => {
+                Self::from_v1_v2_words(revision, words.as_ref().try_into().ok()?)
+            }
+        }
+    }
+
+    fn from_v1_v2_words(revision: SimRevision, s: &[u32; 25]) -> Option<Self> {
+        // V1 reserves everything above the water level and predates equipment.
+        if revision == SimRevision::V1
+            && (s[13] >> 9 != 0 || s[11] & (buttons::ATTACK | buttons::EQUIP) != 0)
+        {
+            return None;
+        }
         let f = |i: usize| f32::from_bits(s[i]);
         let v = |i: usize| Vec3::new(f(i), f(i + 1), f(i + 2));
         let flags = s[13];

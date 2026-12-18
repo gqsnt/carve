@@ -306,13 +306,7 @@ impl<'a> Reader<'a> {
         for w in &mut lanes {
             *w = self.u32()?;
         }
-        if map.sim_revision() == SimRevision::V1 {
-            ensure!(
-                lanes[13] < 512 && lanes[11] & (buttons::ATTACK | buttons::EQUIP) == 0,
-                "v2 player state in legacy proof"
-            );
-        }
-        let p = Player::from_words(lanes).context("bad initial player")?;
+        let p = Player::from_words_for(map.sim_revision(), lanes).context("bad initial player")?;
         let io = map
             .read_checkpoint(&mut self.0)
             .context("bad initial map state")?;
@@ -396,7 +390,8 @@ fn header<'a>(map: &Map, r: &mut Reader<'a>) -> Result<Header<'a>> {
         None
     };
     let mode = Mode::from_wire_id(r.u8()?).context("bad mode")?;
-    let physics = Physics::from_bytes(r.bytes(Physics::WIDTH)?).context("bad physics")?;
+    let physics =
+        Physics::from_v1_v2_bytes(r.bytes(Physics::V1_V2_WIDTH)?).context("bad physics")?;
     let sim_version = physics.sim_version();
     ensure!(
         revision == physics.revision && version.is_none_or(|v| v == sim_version),

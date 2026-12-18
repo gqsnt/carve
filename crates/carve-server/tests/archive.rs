@@ -655,7 +655,15 @@ fn legacy_versions_remain_readable() -> Result<()> {
     let v1 = cin::verify(map, &pack_inputs(&raw)?)?;
     assert_eq!(v1.run, v2.run);
     assert_eq!(v1.splits, v2.splits);
+    assert_eq!(v1.manifest.physics.revision, carve_sim::SimRevision::V1);
+    assert_eq!(v1.manifest.finish_sha256, v2.manifest.finish_sha256);
+    assert_eq!(v1.signals, v2.signals);
+    assert_eq!((v1.applied, v1.checkpoints), (v2.applied, v2.checkpoints));
     assert_eq!(v1.run.elapsed_ns, 1_731_471_996);
+    for invalid in [0u16, 2, 3, 0x101, u16::MAX] {
+        raw[4..6].copy_from_slice(&invalid.to_le_bytes());
+        assert!(cin::verify(map, &pack_inputs(&raw)?).is_err());
+    }
     Ok(())
 }
 

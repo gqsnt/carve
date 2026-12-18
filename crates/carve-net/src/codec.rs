@@ -372,7 +372,7 @@ fn physics<const N: usize>(b: &mut Buffer<N>, p: Physics) -> Option<()> {
     b.bytes(&p.bytes())
 }
 fn read_physics(r: &mut Reader<'_>) -> Option<Physics> {
-    let p = Physics::from_bytes(r.take(Physics::WIDTH)?)?;
+    let p = Physics::from_v1_v2_bytes(r.take(Physics::V1_V2_WIDTH)?)?;
     (p.arithmetic == carve_sim::Arithmetic::Portable && p.revision == carve_sim::SimRevision::V2)
         .then_some(p)
 }

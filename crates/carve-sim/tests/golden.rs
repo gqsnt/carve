@@ -79,6 +79,10 @@ fn traces(revision: carve_sim::SimRevision) -> Result<Vec<String>> {
             let r = move_player(&world, &cfg, &mut p, cmd);
             let words = p.words();
             assert_eq!(Player::from_words(words), Some(p));
+            assert_eq!(
+                Player::from_words_for(revision, words).map(Player::words),
+                Some(words)
+            );
             for lane in words {
                 h.update(lane.to_le_bytes());
             }
@@ -132,4 +136,84 @@ fn rules_identity_covers_course_style_and_takeoff_cap() {
     let mut invalid = m.physics.bytes();
     invalid[3..7].copy_from_slice(&f32::NAN.to_le_bytes());
     assert!(Physics::from_bytes(&invalid).is_none());
+}
+
+#[test]
+fn player_from_words_for_freezes_both_25_word_layouts() -> Result<()> {
+    use anyhow::Context;
+    use carve_sim::{
+        MoveMode,
+        SimRevision::{V1, V2},
+        Weapon,
+    };
+
+    // Independent V1 checkpoint with negative zero, a one-ULP velocity,
+    // a ladder normal, crouch, water and a non-default style.
+    let words: [u32; 25] = [
+        0x8000_0000,
+        0,
+        0,
+        0x3f80_0001,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        4,
+        u32::MAX,
+        1 | (3 << 2) | (1 << 5) | (2 << 7),
+        0x3f80_0000,
+        0x3f80_0000,
+        0,
+        0x423c_0000,
+        0,
+        0,
+        0,
+        0,
+        0xbf80_0000,
+        0,
+        0,
+    ];
+    for revision in [V1, V2] {
+        let p = Player::from_words_for(revision, words).context("legacy checkpoint")?;
+        assert_eq!(p.words(), words);
+        assert_eq!(p.mode, MoveMode::Ladder);
+        assert_eq!(p.style, Style::HalfSideways);
+        assert_eq!(p.ladder_normal, -Vec3::X);
+        assert!(p.ducked && p.water_level == 2);
+        assert!(Player::from_words_for(revision, &words[..24]).is_none());
+        let mut extended = words.to_vec();
+        extended.push(0);
+        assert!(Player::from_words_for(revision, extended).is_none());
+        for (index, bad) in [
+            (0, f32::NAN.to_bits()),
+            (11, 1 << 31),
+            (13, 3),
+            (13, 6 << 2),
+            (13, 5 << 10),
+            (13, 5 << 13),
+            (13, 1 << 31),
+        ] {
+            let mut invalid = words;
+            invalid[index] = bad;
+            assert!(Player::from_words_for(revision, invalid).is_none());
+        }
+    }
+    for (index, bit) in [
+        (11, buttons::ATTACK),
+        (11, buttons::EQUIP),
+        (13, 1 << 9),
+        (13, 4 << 10),
+    ] {
+        let mut updated = words;
+        updated[index] |= bit;
+        assert!(Player::from_words_for(V1, updated).is_none());
+        let p = Player::from_words_for(V2, updated).context("V2 checkpoint")?;
+        assert_eq!(p.words(), updated);
+        assert_eq!(p.base_active, bit == 1 << 9);
+        assert_eq!(p.equipment.active == Weapon::Scout, bit == 4 << 10);
+    }
+    Ok(())
 }

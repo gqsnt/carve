@@ -790,7 +790,7 @@ fn golden_cin_wr_regression() -> Result<()> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
     std::fs::create_dir_all(&root)?;
     let arena = common::arena()?;
-    for (cfg, expected_ns, fixture) in [
+    for (cfg, expected_ns, fixture, packed_sha256) in [
         (
             Physics {
                 revision: carve_sim::SimRevision::V1,
@@ -798,6 +798,7 @@ fn golden_cin_wr_regression() -> Result<()> {
             },
             1_731_471_996,
             include_str!("golden/css_bhop_v1.cin.hex"),
+            "1a8547da71049009010afa451fe255c1000af24b20c756216ac4519ce4698e35",
         ),
         (
             Physics {
@@ -807,6 +808,7 @@ fn golden_cin_wr_regression() -> Result<()> {
             },
             1_602_785_997,
             include_str!("golden/css_surf_v1.cin.hex"),
+            "78780f1d86a28bb48f78df3a3a21095bf63e58a67800faa75e71c8fd971ed99e",
         ),
         (
             Physics {
@@ -815,21 +817,25 @@ fn golden_cin_wr_regression() -> Result<()> {
             },
             1_578_313_560,
             include_str!("golden/sdk_v1.cin.hex"),
+            "6c23a31b6d0682e3d27486f482a8d76960105dbdee8e9c0f7d696f5834e44b17",
         ),
         (
             Physics::BHOP,
             1_731_471_996,
             include_str!("golden/css_bhop_v2.cin.hex"),
+            "e11897b19d923adc00b3ff8ba0719f5b773f65d69c00e5206f6675782f29a004",
         ),
         (
             Physics::SURF,
             1_602_785_997,
             include_str!("golden/css_surf_v2.cin.hex"),
+            "6399fc940512e737ec4c9c3878749aaa93cc097a0b65331e5afde5783fad0b3e",
         ),
         (
             Physics::SDK,
             1_578_313_560,
             include_str!("golden/sdk_v2.cin.hex"),
+            "8c9344b6f4e4edd9cdc86c6986eb5ecc5f00f8e3435a20b5e1438979376de2d6",
         ),
     ] {
         let hex = fixture.trim();
@@ -838,7 +844,13 @@ fn golden_cin_wr_regression() -> Result<()> {
             .step_by(2)
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
             .collect::<Result<Vec<_>, _>>()?;
+        // The archived CIN1 file itself is sealed. A fresh encoder is still
+        // compared below on its uncompressed payload across zstd releases.
+        use sha2::{Digest, Sha256};
+        assert_eq!(format!("{:x}", Sha256::digest(&frozen)), packed_sha256);
         let verified = carve_plugins::cin::verify(&arena.map, &frozen)?;
+        assert_eq!(verified.manifest.physics.bytes(), cfg.bytes());
+        assert_eq!(verified.signals.samples, u64::from(verified.applied));
         assert_eq!(verified.run.elapsed_ns, expected_ns);
         assert!(verified.checkpoints >= 2);
         let version = cfg.sim_version();
