@@ -1,5 +1,16 @@
 # Carve design
 
+## v0.5.0-alpha.1 · From input to record
+
+1. A single `ServerRuntime` owns the UDP socket, cookie gate and scheduled worlds. Each `Endpoint` selects commands and emits snapshots for one `World`. Local play steps the same world directly. The world receives an immutable policy and sends typed requests back to the runtime. A channel owns its map pool and ballot. A prepared successor can take traffic while an existing attempt finishes on its pinned course.
+2. The host steps the player's own map state, samples the kernel [detector](crates/carve-plugins/src/detect.rs) for ranked runs and feeds post-step data to [TrialState](crates/carve-plugins/src/trial.rs). The timer adapter handles side effects. One reusable events buffer per executor captures splits and ghost frames at the finish edge, before another crossing can reuse the section. The same trial logic runs in offline observation without a database.
+3. [Competition](crates/carve-plugins/src/competition.rs) binds identity, styles, course, simulation and media requirements. The local account is offline only. A network guest gets a timer and no publication. Trusted signed PBs retain LCL1 and their revision, plus ghost data when replay recording is enabled. The writer attaches an independent course and rules digest and pairs each reply by ticket.
+4. The [storage worker](crates/carve-db/src/worker/service.rs) rolls back a chunk that discovers a candidate network WR. It removes the candidate, commits remaining rows and sends the proof to one bounded verifier. This costs a speculative transaction but frees the writer for PBs and logins. A failed or overloaded replay publishes nothing. A successful replay gets a fresh transaction that checks current policy and standings. A faster intervening WR can leave the verified run as a PB. Completions have priority, hold their byte credit and drain at shutdown.
+5. The tick reads projections through [storage ports](crates/carve-db/src/ports.rs). Sorted map names and tiers are shared by catalog generation. SQLite installs a [v9 baseline](crates/carve-db/src/baseline.sql) on an empty database. PostgreSQL owns its independent migration. Historical incident rows continue to pin blobs and revisions. New moderation notes go to the audit log.
+6. The [view mapper](crates/carve-server/src/view.rs) translates domain facts into [CRV19](docs/UDP.md). Session outboxes preserve chat and notice order. The v4 extension ABI supplies eight optional slots and three integers per slot. Both registries start empty. The proof detector runs independently of them.
+
+The following versioned sections retain the rationale and measurements for earlier releases. Where contracts differ, the current section and [wire reference](docs/UDP.md) supersede them.
+
 ## v0.4.11 · Water and translucent brushes
 
 Water uses the authored sRGB colour override, refraction tint and fog distance. A single-pass approximation uses a representative path length and the refracted view angle. The authored side of a paired water plane selects the visible sheet. Surface slopes vary in world space, independently of texture seams. No extra scene copy or depth pass is required.

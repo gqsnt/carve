@@ -26,11 +26,11 @@ target/release/carve-client --no-game "$MAPS/bhop_lego2.bsp"
 
 The first raw load builds a private simulation and visual cache. Keep that cache, your profile, any tickets and your database with its adjacent blob directory outside shared distributions. See [playtest and verification](STATUS.md) for bind import and recording.
 
-## Movement tools in v0.4.11
+## Movement tools
 
 Esc opens Play, Ranks, Practice and Settings. Ctrl+K searches maps, channels, styles, actions and settings. Select with the mouse or arrows and Enter. Esc backs out. In Settings → Controls, open Key bindings and choose an action, press a physical key, mouse button, wheel direction or chord, then resolve any conflict with Swap or Replace. F2 still works with a non-US keyboard. Settings → HUD previews your crosshair. Advanced sets the quiet chat options and panel heights. Ctrl+H cycles the open chat or console through three heights.
 
-Open Ranks or use `!wr` for boards by track, stage and style. Watch a replay or race a ghost directly from a record. In Spectate, 1–4 select a focus target. Esc or Backspace returns to your parked body. After five seconds or Stage 1 of a run, hold the key or mouse button for 350 ms to enter practice or watch. Release early to cancel.
+Open Ranks or use `!wr` for boards by track, stage and style. Watch a replay from a record or use `!ghost wr` to show the world ghost. In Spectate, 1–4 select a focus target. Esc or Backspace returns to your parked body. After five seconds or Stage 1 of a run, hold the key or mouse button for 350 ms to enter practice or watch. Release early to cancel.
 
 **Spectate** opens in Normal with a clock and a floating shelf. Live views show the runner’s name. The shelf shows stage or checkpoint progress when available. Ctrl+F7 → Sync opts into live SYNC or recorded RUN SYNC in Normal. Press **V** for Full with live standings and chat or a replay seek bar, then V for Clean footage. **Shift+V** cycles backwards. Rebind Cycle spectator HUD in Settings → Controls. Space pauses or resumes a replay, arrows step, Page Up/Down change stage and Home/End seek even when the bar is hidden.
 
@@ -42,13 +42,7 @@ Choose `preset` in `[hud]` in your [profile](config/client.toml). Ctrl+F7 opens 
 
 While watching, Studio always edits Normal. Use Reset Broadcast, Copy Full or Clear All, then turn on just the regions you want. Save to `[hud.watch.surf]` or `[hud.watch.bhop]` with Enter or F7. Esc restores the previous view. Play keeps its own `[hud.surf]` and `[hud.bhop]` layouts.
 
-| Preset | Bhop jump history | Other readouts |
-|---|---|---|
-| `flow` | Latest jump | Temporary splits |
-| `standard` | Three jumps, including efficiency | Compact progress between splits |
-| `telemetry` | Six jumps, including efficiency | Keys and strafe trainer where available |
-
-**SSJ** shows takeoff speed, speed change and the previous flight's gain (`G`), sync (`Sy`), efficiency (`Eff`) and style-filtered strafe count (`Stf`). Gain compares actual with ideal speed gain. Sync measures air ticks gaining speed. Efficiency measures turning against the ideal turn. Set `ssj_rows = 1` through `6` under `[hud.bhop]`. In `[hud.ssj]`, set `cadence` to `"every"`, `"first6_every6"` or `"off"`, adjust metric bands or enable `echo_chat`. Chat is quiet by default. `!ssj` opens the menu. `!ssj all`, `!ssj 6` and `!ssj off` control server notices and the widget. Use `palette = "cvd"` under `[hud]` for an alternate palette with an elite marker.
+The `flow`, `standard` and `telemetry` presets also accept `show_widgets` per mode. It displays the server's optional widgets when present. The standard build registers none. Older profiles can retain jump-history, trainer and group preferences. Carve ignores those fields.
 
 **Audio** defaults to `movement_preset = "subtle"` in `[audio]`. Try `"classic"` for stronger hops or `"minimal"` for silent hops and falls audible from 350 u/s. Settings previews movement, timer and weapon changes. Mute keeps slider positions. Use `master`, `movement`, `timer`, `weapons`, `ambient` and `ui` for levels, plus `wind` and `peers` for optional ambience. Set `teleport_sound = true` for a soft whoosh or `archive_cues = false` for built-in effects. `!stopsound` clears active sounds and pauses map audio. `!music on` resumes it.
 
@@ -63,35 +57,34 @@ Surf caps each velocity component at 3,500 u/s. For maps designed for a differen
 max_velocity = 10000.0
 ```
 
-Map overrides take effect after the preset and global settings. In multiplayer, the server supplies the rules. Update clients and servers together for [CRV18](docs/UDP.md). Earlier recordings keep their original simulation and leaderboard identity.
+Map overrides take effect after the preset and global settings. In multiplayer, the server supplies the rules. Update clients and servers together for [CRV19](docs/UDP.md). Earlier recordings keep their original simulation and leaderboard identity.
 
 ## Host on loopback
 
-Use a separate terminal for the client. The sample servers bind to localhost. Supply a directory containing the maps listed in the chosen [configuration](config). Select one command per instance.
+Start one instance per terminal. The [Surf](config/surf.toml), [Bhop](config/bhop.toml) and [mixed](config/server.toml) profiles each run a single channel. The regional demos bind all interfaces by default, so these examples override their addresses for local testing. Use a private, writable copy of each configuration and keep its signing seed private. Paths in server TOML resolve beside that file.
 
 ```sh
 MAPS='/path/to/Counter-Strike Source/cstrike/download/maps'
-target/release/carve-server --config config/surf.toml --maps-dir "$MAPS"
-target/release/carve-server --config config/bhop.toml --maps-dir "$MAPS"
-target/release/carve-server --config config/hub.toml --maps-dir "$MAPS" --hub
-target/release/carve-server --config config/channels.toml --maps-dir "$MAPS" --console
+target/release/carve-server --config config/server.toml --maps-dir "$MAPS" --console
+# Alternatively, start both regions on their own ports
+target/release/carve-server --config config/surf-eu.toml --maps-dir "$MAPS" --bind 127.0.0.1:27025 --console
+target/release/carve-server --config config/bhop-eu.toml --maps-dir "$MAPS" --bind 127.0.0.1:27026 --console
 ```
 
 ### Regional Hub
 
-The [single-channel profile](config/hub.toml) supports mixed-rate development. The [channel profile](config/channels.toml) binds loopback port 27026 and runs ranked bhop at 100 Hz. Keep a private copy with a unique Hub key. Set the top-level `mapcycle` to the certified maps you installed and keep every named pool within that list. See [Hub policies and limits](DESIGN.md#regional-hub) for scheduling and privacy.
+Install every map in the selected cycle, or edit the list and the channel pools together. [Surf EU](config/surf-eu.toml) runs Beginner, Intermediate and Expert at 66⅔ Hz. [Bhop EU](config/bhop-eu.toml) runs Beginner and Intermediate at 100 Hz. The first leases are staggered by ten minutes on Surf and fifteen on Bhop.
 
-- Open Play → Channels and select a row. Tab keeps steering live and leaves number keys available for bindings. `!channel 3` wakes Expert in the example. You can play on the current map while the next one loads.
-- Choose Play → Rooms → Create Room with a VIP or staff account. Choose a certified map and Solo, Friends & Party or Invite Only. Server policy limits access. The command form is `!room bhop_aztec private party` (or `solo` or `invite`). For a signed-in friend use `!room invite #123` and Copy Invite, or have them type `!room accept`. Invitations expire in two minutes and work only for their recipient. The owner can use `!room map bhop_lego2` or `!room close`.
-- `!party invite #123`, `!party accept`, `!party follow` and `!party leave` manage a group of up to five. `!spec #123` watches a runner. `!follow #123` requests play access to their world.
-- From the server console use `changelevel expert bhop_aztec` to rotate Expert, or `changelevel bhop_eazy_v2` for the landing channel. `metrics` reports listed worlds.
+- Select **Play → Channels** or use `!channel 2`. Use `!spec #123` to watch a runner by session ID.
+- Use `!nominate surf_me` on Surf Beginner and `!rtv` to vote. Each channel accepts nominations from its own pool. From the Surf console, use `changelevel expert surf_4am` or `changelevel surf_me` for the landing channel.
+- Continue playing during preload. Overtime protects a timed attempt in the departing world while new players enter the successor. Standalone servers use the same handoff.
+- When upgrading, start from a current [template](config/server.toml). Remove retired module names, webhook settings and Rally options. Both optional extension lists default to empty.
 
-Use a ticket issuer for account-backed access. Supply the numeric local ID returned by `--manage reserve`. An optional expiry is a UTC Unix timestamp in seconds. A change affects future admissions, including reconnects.
+### Records and upgrades
 
-```sh
-target/release/carve-server --config config/channels.toml --manage entitle 42 vip
-target/release/carve-server --config config/channels.toml --manage revoke 42 vip
-```
+A network server without a trusted issuer runs in **Practice**. To rank signed accounts, set the top-level `competition = "ranked"` and configure a trusted Ed25519 public key in `auth.issuer` or `auth.keys`. Explicit ranked mode refuses to start without trust. With a trusted issuer, ranked play is the default unless you set `competition = "practice"`. Guests can time runs but never publish records. Signed competition accepts Normal and Scroll. Every saved ranked PB retains an input proof. A network world record must also pass independent replay before publication.
+
+Local play saves personal and world records under the offline account. Back up the database together with its adjacent blob tree. New SQLite files start at schema v9. Open an older writable database once with Carve 0.4.11 to upgrade it before using this build. Sealed v8 and v9 recordings remain readable with `carve-lab verify-run --immutable`.
 
 For the optional PostgreSQL backend, build `cargo build --locked --release -p carve-server --features postgres` and configure the connection environment variable and shared blob directory. See [UDP budgets](docs/UDP.md) and [design](DESIGN.md) for limits.
 
@@ -101,6 +94,8 @@ For the optional PostgreSQL backend, build `cargo build --locked --release -p ca
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --release --workspace
+cargo test --locked --release -p carve-server --features test-support --test runtime
+cargo check --locked -p carve-ext-abi -p carve-extensions --target wasm32-unknown-unknown
 python3 tools/qualify/hygiene.py
 ```
 

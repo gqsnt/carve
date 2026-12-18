@@ -1,4 +1,4 @@
-//! Test-only pose injection over the real CRV18 client and dedicated server.
+//! Test-only pose injection over the real CRV19 client and server runtime.
 use super::*;
 use carve_net::{MAX_PACKET, PacketKind, Remote};
 use carve_server::{Arena, Server, ServerRuntime};
