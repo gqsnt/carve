@@ -164,7 +164,7 @@ fn durable_ties_ghosts_zones_and_rollback() -> Result<()> {
             .is_err()
     );
     assert!(sql.execute("DELETE FROM carve.runs", &[]).is_err());
-    use carve_sim::game::{CourseRules, Map, Pose};
+    use carve_sim::game::Map;
     let mut hull = carve_bsp::collision::CollisionBuilder::default();
     let bounds = Bounds::new(Vec3::splat(-200.), Vec3::new(200., 200., 0.));
     hull.cuboid(bounds, carve_bsp::collision::SOLID, 0)?;
@@ -181,17 +181,6 @@ fn durable_ties_ghosts_zones_and_rollback() -> Result<()> {
         }],
     })?;
     a.mount(mock.revision(123, 0))?;
-    let mut history = incident::History::default();
-    history.select(
-        1,
-        &std::sync::Arc::new(CourseRules::compile(
-            &mock,
-            0,
-            Pose::default(),
-            false,
-            vec![],
-        )?),
-    );
     let chat = "1\t1\t12\tAnna\tGood run!\n";
     a.moderate(Decision {
         actor: bob,
@@ -199,31 +188,15 @@ fn durable_ties_ghosts_zones_and_rollback() -> Result<()> {
         action: Action::Report {
             target: anna,
             chat_context: chat.into(),
-            evidence: history
-                .clip(
-                    admin::EvidenceSlice {
-                        prefix: 0,
-                        visible: 1,
-                        stream: admin::Fragmented {
-                            blocks: &[],
-                            tail: &[0],
-                            skip: 0,
-                        },
-                    },
-                    1,
-                    mock.collision.content,
-                    carve_sim::Physics::BHOP,
-                )
-                .capture(),
         },
     })?;
     wait(&mut *a, |_| {
         Ok(sql
             .query_opt(
-                "SELECT chat_context FROM carve.reports WHERE reporter=$1 AND account_id=$2",
+                "SELECT body FROM carve.audit_detail d JOIN carve.audit_log l ON d.event=l.id WHERE l.action='report' AND l.actor=$1 AND d.target=$2",
                 &[&bob.0, &anna.0],
             )?
-            .is_some_and(|r| r.try_get::<_, &str>(0).ok() == Some(chat)))
+            .is_some_and(|r| r.try_get::<_, &str>(0).is_ok_and(|s| s.ends_with(chat))))
     })?;
     let row=sql.query_one("SELECT count(*),count(cin_sha256),count(*) FILTER(WHERE status='invalidated') FROM carve.runs WHERE map=$1",&[&map.0])?;
     assert_eq!(

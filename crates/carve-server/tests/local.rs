@@ -531,7 +531,7 @@ fn standalone_and_fallback_cooked_arena() -> Result<()> {
 
 #[test]
 fn signed_roles_invalidation_zone_and_thirty_second_report() -> Result<()> {
-    use carve_db::{AccountId, Blob, BlobStore, Kind, Run, Sqlite, Storage};
+    use carve_db::{AccountId, Run, Sqlite, Storage};
     use carve_server::Server;
     use carve_sim::Physics;
     use std::{
@@ -687,7 +687,7 @@ fn signed_roles_invalidation_zone_and_thirty_second_report() -> Result<()> {
     }
     s.command(runner, "!pr")?;
     let context: String = sql.query_row(
-        "SELECT chat_context FROM reports WHERE reporter=7 AND account_id=5",
+        "SELECT body FROM audit_detail JOIN audit_log ON id=event WHERE action='report' AND actor=7 AND target=5",
         [],
         |row| row.get(0),
     )?;
@@ -696,24 +696,16 @@ fn signed_roles_invalidation_zone_and_thirty_second_report() -> Result<()> {
         "{context:?}"
     );
     assert!(!context.contains("private"));
-    let digest = sql.query_row(
-        "SELECT cin_sha256 FROM reports WHERE reporter=7 AND account_id=5",
-        [],
-        |row| row.get(0),
-    )?;
-    let store = carve_db::FileBlobStore::for_db(&path);
-    let packed = store
-        .get(Blob {
-            kind: Kind::Inputs,
-            sha256: digest,
-        })?
-        .context("missing evidence")?;
-    let raw = carve_db::blob::unpack_inputs(&packed)?;
-    assert_eq!(&raw[..4], b"EVD1");
-    assert_eq!(u32::from_le_bytes(raw[8..12].try_into()?), 3000);
-    println!(
-        "100 Hz, 3000 visible applied commands, {} bytes stored",
-        packed.len()
+    assert!(context.contains("inspect movement"));
+    assert_eq!(
+        sql.query_row("SELECT count(*) FROM reports", [], |row| row
+            .get::<_, i64>(0))?,
+        0
+    );
+    assert_eq!(
+        sql.query_row("SELECT count(*) FROM incident_pins", [], |row| row
+            .get::<_, i64>(0))?,
+        0
     );
     s.command(mapper, "!zone autobhop 1")?;
     s.command(moderator, "!kick expired testing")?;
@@ -745,8 +737,8 @@ fn signed_roles_invalidation_zone_and_thirty_second_report() -> Result<()> {
 }
 
 #[test]
-fn log_only_flags_persist_one_bounded_slice_without_foreground_allocations() -> Result<()> {
-    use carve_db::{AccountId, Blob, BlobStore, Kind, Sqlite, Storage};
+fn kernel_signals_are_allocation_free_and_never_write_incident_rows() -> Result<()> {
+    use carve_db::{AccountId, Sqlite, Storage};
     use carve_server::Server;
     use carve_sim::Physics;
     use std::{path::Path, time::SystemTime};
@@ -826,27 +818,18 @@ fn log_only_flags_persist_one_bounded_slice_without_foreground_allocations() -> 
             sql.query_row("SELECT count(*) FROM bans", [], |row| row.get::<_, i64>(0))?,
             0
         );
-        let mut query = sql.prepare(
-            "SELECT kind,cin_sha256 FROM anticheat_flags WHERE account_id=101 ORDER BY tick",
-        )?;
-        let mut rows = query.query([])?;
-        let store = carve_db::FileBlobStore::for_db(&path);
-        for kind in ["zero_tick_reversal", "jump_cadence", "yaw_snap"] {
-            let row = rows.next()?.context("missing flag")?;
-            assert_eq!(row.get::<_, String>(0)?, kind);
-            let blob = Blob {
-                kind: Kind::Inputs,
-                sha256: row.get(1)?,
-            };
-            let bytes = store.get(blob)?.context("missing signal evidence")?;
-            let slice = carve_db::blob::unpack_inputs(&bytes)?;
-            assert_eq!(&slice[..4], b"EVD1");
+        for table in [
+            "reports",
+            "anticheat_flags",
+            "incident_pins",
+            "sim_revisions",
+        ] {
             assert_eq!(
-                u128::from(u32::from_le_bytes(slice[8..12].try_into()?)),
-                30_000_000_000 / rate.interval().as_nanos()
+                sql.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row
+                    .get::<_, i64>(0))?,
+                0
             );
         }
-        assert!(rows.next()?.is_none());
     }
     Ok(())
 }

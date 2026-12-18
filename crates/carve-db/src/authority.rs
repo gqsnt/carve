@@ -220,26 +220,6 @@ impl Tx<'_, '_> {
         );
         Ok(())
     }
-    pub(crate) fn pin(
-        &mut self,
-        data: &incident::Prepared,
-        report: Option<i64>,
-        flag: Option<i64>,
-    ) -> Result<()> {
-        let c = data.pin.content;
-        self.revision(c, data.revision)?;
-        exec!(
-            self,
-            "INSERT INTO incident_pins(report,flag,map_sha256,supplement_sha256,rules_sha256,sim_version) VALUES($1,$2,$3,$4,$5,$6)",
-            report,
-            flag,
-            c.map_sha256.as_slice(),
-            c.supplement_sha256.as_slice(),
-            data.pin.rules.as_slice(),
-            data.pin.version.name()
-        );
-        Ok(())
-    }
     /// One policy implementation for standalone worlds, operator requests
     /// and durable Hub commands. Callers authorize before entering SQL.
     pub(crate) fn sanction(&mut self, d: &Decision) -> Result<()> {
@@ -340,7 +320,6 @@ impl Tx<'_, '_> {
         };
         let reference = match &d.action {
             Action::Tier { map, .. } | Action::Edit { map, .. } => format!("map {}", map.0),
-            Action::Flag { tick, .. } => format!("tick {tick}"),
             _ => target
                 .map(|p| format!("account {}", p.0))
                 .unwrap_or_default(),

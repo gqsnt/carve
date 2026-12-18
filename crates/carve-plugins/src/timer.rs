@@ -244,7 +244,6 @@ impl Plugin for Timing {
         r.competition = s.shared.competition.clone();
         r.pinned = false;
         r.layout = s.shared.epoch;
-        r.inputs.select(&s.course(r.track)?.rules);
         r.inputs.restart();
         r.practice();
         r.practice.clear();

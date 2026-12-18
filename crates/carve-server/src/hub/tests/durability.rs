@@ -374,8 +374,6 @@ fn quiet(db: &Database, a: &mut Site, b: &mut Site) -> Result<()> {
     let target = AccountId(50002);
     for i in 0..1000 {
         let w = a.map(3);
-        let report = w.session(1).unwrap().runner.evidence()?;
-        let flag = w.session(0).unwrap().runner.evidence()?;
         let revision = w.arena.map.revision(45, 0);
         let store = w.host.storage();
         store.account(actor, "suite", "Pilot50001")?;
@@ -384,12 +382,10 @@ fn quiet(db: &Database, a: &mut Site, b: &mut Site) -> Result<()> {
             Action::Report {
                 target,
                 chat_context: "visible context".into(),
-                evidence: report,
             },
-            Action::Flag {
-                kind: "control",
-                tick: i,
-                evidence: flag,
+            Action::Report {
+                target,
+                chat_context: String::new(),
             },
             Action::Kick { target },
         ] {
@@ -406,15 +402,15 @@ fn quiet(db: &Database, a: &mut Site, b: &mut Site) -> Result<()> {
     }
     b.barrier()?;
     assert_eq!(db.epoch()?, epoch);
-    assert_eq!(db.count("SELECT count(*) FROM reports")?, 1000);
-    assert_eq!(db.count("SELECT count(*) FROM anticheat_flags")?, 1000);
+    assert_eq!(db.count("SELECT count(*) FROM reports")?, 0);
+    assert_eq!(db.count("SELECT count(*) FROM anticheat_flags")?, 0);
     assert_eq!(db.count("SELECT count(*) FROM audit_log")?, 3000);
     for site in [a, b] {
         assert_eq!(site.service().counters().score_queries.load(Acquire), 10);
         assert_eq!(site.service().counters().full_loads.load(Acquire), 10);
     }
     println!(
-        "silent backend={} epoch_delta=0 reloads=0 flags=1000 reports=1000 kicks=1000 unchanged_accounts=1000 remounts=1000",
+        "silent backend={} epoch_delta=0 reloads=0 metadata_notes=2000 kicks=1000 unchanged_accounts=1000 remounts=1000",
         db.name()
     );
     Ok(())

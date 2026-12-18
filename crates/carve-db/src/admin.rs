@@ -1,7 +1,7 @@
 //! Typed policy data shared by both stores. Command authorization belongs to
 //! the trusted game server. Extensions never receive handles to these types.
 use super::*;
-use anyhow::{Context, bail};
+use anyhow::bail;
 use std::{collections::BTreeMap, net::IpAddr, str::FromStr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,79 +177,6 @@ impl Access {
     }
 }
 
-/// Borrow capture pages directly. Flatten only when creating a durable
-/// record or leasing an evidence buffer.
-#[derive(Clone, Copy)]
-pub struct Fragmented<'a> {
-    pub blocks: &'a [Vec<u8>],
-    pub tail: &'a [u8],
-    pub skip: usize,
-}
-impl Fragmented<'_> {
-    pub fn len(self) -> usize {
-        (self.blocks.iter().map(Vec::len).sum::<usize>() + self.tail.len())
-            .saturating_sub(self.skip)
-    }
-    pub fn is_empty(self) -> bool {
-        self.len() == 0
-    }
-    pub fn append(self, dst: &mut Vec<u8>) {
-        let mut skip = self.skip;
-        for data in self
-            .blocks
-            .iter()
-            .map(Vec::as_slice)
-            .chain(std::iter::once(self.tail))
-        {
-            if skip >= data.len() {
-                skip -= data.len();
-                continue;
-            }
-            dst.extend_from_slice(&data[skip..]);
-            skip = 0;
-        }
-    }
-}
-
-/// A borrowed range of the one command stream. No storage or additional
-/// ring is maintained by a detector.
-#[derive(Clone, Copy)]
-pub struct EvidenceSlice<'a> {
-    pub prefix: u32,
-    pub visible: u32,
-    pub stream: Fragmented<'a>,
-}
-impl EvidenceSlice<'_> {
-    pub fn to_vec(self) -> Vec<u8> {
-        let mut dest = Vec::with_capacity(self.stream.len() + 12);
-        self.write(&mut dest);
-        dest
-    }
-    pub(crate) fn write(self, dest: &mut Vec<u8>) {
-        dest.clear();
-        dest.extend_from_slice(b"EVD1");
-        dest.extend_from_slice(&self.prefix.to_le_bytes());
-        dest.extend_from_slice(&self.visible.to_le_bytes());
-        self.stream.append(dest);
-    }
-}
-
-/// A flag uses a leased buffer returned even when publication fails.
-/// Ordinary explicit reports may instead own their own bytes.
-pub struct Evidence {
-    pub(crate) context: incident::ContextData,
-    pub(crate) bytes: Vec<u8>,
-    pub(crate) recycle: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
-}
-impl Drop for Evidence {
-    fn drop(&mut self) {
-        if let Some(tx) = &self.recycle {
-            self.bytes.clear();
-            let _ = tx.try_send(std::mem::take(&mut self.bytes));
-        }
-    }
-}
-
 pub struct Decision {
     pub actor: AccountId,
     pub reason: String,
@@ -274,12 +201,6 @@ pub enum Action {
     Report {
         target: AccountId,
         chat_context: String,
-        evidence: Evidence,
-    },
-    Flag {
-        kind: &'static str,
-        tick: u32,
-        evidence: Evidence,
     },
     Tier {
         map: MapId,
@@ -292,10 +213,7 @@ pub enum Action {
 }
 impl Decision {
     pub(crate) fn validate(&self) -> Result<()> {
-        ensure!(
-            matches!(self.action, Action::Flag { .. }) || valid_text(&self.reason, 512),
-            "provide a valid reason"
-        );
+        ensure!(valid_text(&self.reason, 512), "provide a valid reason");
         if let Action::Report { chat_context, .. } = &self.action {
             ensure!(
                 chat_context.len() <= 8192 && !chat_context.contains('\0'),
@@ -305,28 +223,9 @@ impl Decision {
         match &self.action {
             Action::Tier { tier, .. } => tier.validate()?,
             Action::Edit { zones, .. } => validate_zones(zones)?,
-            Action::Report { evidence, .. } | Action::Flag { evidence, .. } => {
-                ensure!(
-                    evidence.bytes.starts_with(b"EVD1")
-                        && (13..=MAX_REPLAY).contains(&evidence.bytes.len()),
-                    "invalid evidence"
-                );
-            }
             _ => {}
         }
         Ok(())
-    }
-    pub(crate) fn evidence(
-        &self,
-        blobs: Option<&FileBlobStore>,
-        scratch: &mut incident::Scratch,
-    ) -> Result<Option<incident::Prepared>> {
-        let evidence = match &self.action {
-            Action::Report { evidence, .. } | Action::Flag { evidence, .. } => evidence,
-            _ => return Ok(None),
-        };
-        let store = blobs.context("evidence requires a persistent store")?;
-        Ok(Some(scratch.prepare(evidence, store)?))
     }
     pub(crate) fn audit(&self) -> (&'static str, String) {
         let reason = &self.reason;
@@ -342,8 +241,10 @@ impl Decision {
             ),
             Action::Unban { target } => ("unban", format!("{} {reason}", target.0)),
             Action::Mute { target, until } => ("mute", format!("{} {until:?} {reason}", target.0)),
-            Action::Report { target, .. } => ("report", format!("{} {reason}", target.0)),
-            Action::Flag { kind, tick, .. } => ("flag", format!("{kind} {tick}")),
+            Action::Report {
+                target,
+                chat_context,
+            } => ("report", format!("{} {reason}\n{chat_context}", target.0)),
             Action::Tier { map, tier } => {
                 ("settier", format!("{} {:?} {reason}", map.0, tier.tier))
             }

@@ -82,25 +82,18 @@ pub(super) fn release(bytes: &mut Vec<u8>) {
 }
 
 /// A tail stays writable by the existing byte/bit packers. Completed
-/// pages are immutable. CIN offsets are absolute even after rolling.
+/// pages are immutable until the next reset.
 pub(super) struct Pages {
     pub blocks: Vec<Vec<u8>>,
-    pub base: u64,
     pub used: usize,
-    spare: Option<Vec<u8>>,
 }
 impl Pages {
     pub fn new(max: usize, margin: usize) -> Self {
         warmup();
         Self {
             blocks: Vec::with_capacity(max / (PAGE - margin) + 2),
-            base: 0,
             used: 0,
-            spare: None,
         }
-    }
-    pub fn end(&self, tail: &[u8]) -> u64 {
-        self.base + (self.used + tail.len()) as u64
     }
     // A CGH page repeats its small header and keeps the last byte
     // writable, since a bit-packed frame may end in the middle of a byte.
@@ -111,7 +104,7 @@ impl Pages {
         if self.blocks.len() == self.blocks.capacity() {
             return false;
         }
-        let Some(mut page) = self.spare.take().or_else(|| BANK.take()) else {
+        let Some(mut page) = BANK.take() else {
             return false;
         };
         if header > 0 {
@@ -125,32 +118,7 @@ impl Pages {
         self.blocks.push(block);
         true
     }
-    pub fn discard_before(&mut self, at: u64) {
-        let mut n = 0;
-        for page in &self.blocks {
-            let end = self.base + page.len() as u64;
-            if end > at {
-                break;
-            }
-            self.base = end;
-            self.used -= page.len();
-            n += 1;
-        }
-        // Move at most the descriptor list of the retained evidence
-        // window once per page rotation. Never copy command bytes.
-        if n > 0 {
-            for mut page in self.blocks.drain(..n) {
-                if self.spare.is_none() {
-                    page.clear();
-                    self.spare = Some(page)
-                } else {
-                    BANK.put(page);
-                }
-            }
-        }
-    }
     pub fn clear(&mut self) {
-        self.base = 0;
         self.used = 0;
         while let Some(page) = self.blocks.pop() {
             BANK.put(page)
@@ -175,8 +143,5 @@ impl Pages {
 impl Drop for Pages {
     fn drop(&mut self) {
         self.clear();
-        if let Some(page) = self.spare.take() {
-            BANK.put(page)
-        }
     }
 }

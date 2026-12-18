@@ -347,7 +347,7 @@ issuer="{}"
         "tie winner {winner}, {elapsed} ns, both .cin and .cgh stored, cross-peer ghost travel {distance:.3}"
     );
     play(&arena, &mut [loser], 15, 0., Some("!spec off"))?;
-    // The operator of the other server can review a log-only signal.
+    // The detector never grants a ban or creates a new archival clip.
     play(&arena, &mut [&mut x, &mut y], 12, 0., None)?;
     y.step(
         &arena.map,
@@ -358,12 +358,7 @@ issuer="{}"
         None,
     )?;
     play(&arena, &mut [&mut x, &mut y], 15, 0., None)?;
-    assert_eq!(
-        query(
-            "SELECT count(*) FROM carve.anticheat_flags WHERE account_id=(SELECT account_id FROM carve.identities WHERE issuer='carve-dev' AND provider='test' AND subject='72') AND kind='yaw_snap' AND octet_length(cin_sha256)=32"
-        )?,
-        "1"
-    );
+    assert_eq!(query("SELECT count(*) FROM carve.anticheat_flags")?, "0");
     assert_eq!(
         query(
             "SELECT count(*) FROM carve.bans WHERE account_id=(SELECT account_id FROM carve.identities WHERE issuer='carve-dev' AND provider='test' AND subject='72')"
@@ -382,7 +377,7 @@ issuer="{}"
     )?;
     assert_eq!(
         query(
-            "SELECT count(*) FROM carve.reports WHERE reporter=(SELECT account_id FROM carve.identities WHERE issuer='carve-dev' AND provider='test' AND subject='71') AND account_id=(SELECT account_id FROM carve.identities WHERE issuer='carve-dev' AND provider='test' AND subject='72')"
+            "SELECT count(*) FROM carve.audit_detail d JOIN carve.audit_log l ON d.event=l.id WHERE l.action='report' AND l.actor=(SELECT account_id FROM carve.identities WHERE issuer='carve-dev' AND provider='test' AND subject='71') AND d.target=(SELECT account_id FROM carve.identities WHERE issuer='carve-dev' AND provider='test' AND subject='72')"
         )?,
         "1"
     );

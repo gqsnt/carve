@@ -66,7 +66,6 @@ enum Message {
 struct Queue {
     mail: Mailbox,
     thread: Option<JoinHandle<()>>,
-    buffers: Mutex<[Pool; 3]>,
     charged: Arc<AtomicUsize>,
     #[cfg(feature = "test-support")]
     counters: Arc<Counters>,
@@ -121,36 +120,6 @@ struct Updates {
     next: Option<Arc<Projection>>,
     errors: VecDeque<String>,
 }
-// Reserve scratch capacity for concurrent flags once per worker. Sparse
-// anchors normally fit in a small lease. Bursty restarts may need more.
-struct Pool {
-    recycle: SyncSender<Vec<u8>>,
-    available: Receiver<Vec<u8>>,
-    capacity: usize,
-}
-impl Pool {
-    fn new(n: usize, capacity: usize) -> Self {
-        let (recycle, available) = mpsc::sync_channel(n);
-        for _ in 0..n {
-            let _ = recycle.try_send(Vec::with_capacity(capacity));
-        }
-        Self {
-            recycle,
-            available,
-            capacity,
-        }
-    }
-    fn lease(&self, len: usize, ctx: &incident::ContextData) -> Option<admin::Evidence> {
-        if len > self.capacity {
-            return None;
-        }
-        Some(admin::Evidence {
-            context: ctx.clone(),
-            bytes: self.available.try_recv().ok()?,
-            recycle: Some(self.recycle.clone()),
-        })
-    }
-}
 pub(super) struct Client {
     endpoint: Arc<Endpoint>,
     map: MapId,
@@ -166,43 +135,6 @@ impl Client {
     pub fn scratch(&self) -> bool {
         self.endpoint.scratch
     }
-    pub fn flag(
-        &self,
-        actor: AccountId,
-        kind: &'static str,
-        tick: u32,
-        data: incident::Clip<'_>,
-    ) -> bool {
-        if self.scratch() {
-            return false;
-        }
-        let Some(mut evidence) = self
-            .endpoint
-            .queue
-            .buffers
-            .try_lock()
-            .ok()
-            .and_then(|pools| {
-                pools
-                    .iter()
-                    .find_map(|pool| pool.lease(data.data.stream.len() + 12, &data.context))
-            })
-        else {
-            return false;
-        };
-        data.data.write(&mut evidence.bytes);
-        let work = Work::Moderate(Decision {
-            actor,
-            reason: String::new(),
-            action: Action::Flag {
-                tick,
-                kind,
-                evidence,
-            },
-        });
-        self.endpoint.send(work).is_ok()
-    }
-
     pub fn send(&self, job: Work) -> Result<()> {
         self.endpoint.send(job)
     }
@@ -395,7 +327,6 @@ impl BatchPort {
                 queue: Arc::new(Queue {
                     mail,
                     thread: Some(thread),
-                    buffers: Mutex::new(std::array::from_fn(|_| Pool::new(0, 0))),
                     charged: Arc::default(),
                     #[cfg(feature = "test-support")]
                     counters: Arc::default(),

@@ -460,9 +460,6 @@ impl Runner {
     pub fn track(&self) -> u16 {
         self.track
     }
-    pub fn evidence(&self) -> Result<carve_db::admin::Evidence> {
-        Ok(self.inputs.incident(self.board.content)?.capture())
-    }
     pub fn capture_bytes(&self) -> usize {
         self.inputs.len() + self.timer.recording_bytes()
     }
@@ -721,7 +718,6 @@ impl Runner {
         self.timer
             .reset(course, services.physics(), &player, stage)?;
         self.selection = None;
-        self.inputs.select(&course.rules);
         self.inputs.restart();
         self.event_unranked = false;
         self.repeat = None;

@@ -339,10 +339,7 @@ impl MapWorld {
             if let Some(signals) = s.runner.signals()
                 && signals.dropped > 0
             {
-                eprintln!(
-                    "Telemetry evidence unavailable for {} events",
-                    signals.dropped
-                );
+                eprintln!("Dropped {} telemetry samples", signals.dropped);
             }
             self.by_session.remove(&s.session);
             self.by_account.remove(&s.runner.id);

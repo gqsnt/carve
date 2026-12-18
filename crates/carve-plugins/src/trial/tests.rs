@@ -75,7 +75,6 @@ fn same_tick_sections_keep_their_own_splits_ghosts_and_terminal_proofs() -> Resu
     let mut player = course.spawn.spawn();
     let mut io = MapState::default();
     let mut stream = cin::Stream::new(cfg);
-    stream.select(&course.rules);
     let mut trial = TrialState::new(cfg, true);
     trial.reset(course, cfg, &player, 0)?;
     let mut events = TrialEvents::default();

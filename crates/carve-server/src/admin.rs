@@ -234,7 +234,7 @@ impl Server {
         Ok(true)
     }
     /// The Hub resolves a live session, then calls the same service as a
-    /// standalone world. Evidence and target permissions come from its world.
+    /// standalone world. Context and target permissions come from its world.
     pub(crate) fn apply_online(
         &mut self,
         who: Actor,
@@ -258,13 +258,10 @@ impl Server {
                     target != actor && !args.is_empty(),
                     "!report <player> <reason>"
                 );
-                let subject = self.session(slot).context("missing target")?;
-                let evidence = subject.runner.evidence()?;
                 (
                     Action::Report {
                         target,
                         chat_context: context,
-                        evidence,
                     },
                     args,
                 )

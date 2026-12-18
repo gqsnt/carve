@@ -240,15 +240,6 @@ pub trait Storage: BatchWriter {
         None
     }
     fn backend(&self) -> &'static str;
-    fn flag(
-        &mut self,
-        _actor: AccountId,
-        _kind: &'static str,
-        _tick: u32,
-        _data: incident::Clip<'_>,
-    ) -> bool {
-        false
-    }
     fn provisioned(&self, _id: AccountId) -> bool {
         false
     }

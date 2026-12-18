@@ -44,7 +44,7 @@ impl StorageService {
         })
     }
     /// Offline observation only. Record receipts can precede unrelated
-    /// flag and account writes. Observe after the entire FIFO, before any
+    /// moderation and account writes. Observe after the entire FIFO, before any
     /// periodic refresh. Dropping the release sender also covers errors.
     #[cfg(feature = "test-support")]
     pub fn observe_drained(&self, sample: impl FnOnce() -> Result<()>) -> Result<()> {
@@ -110,14 +110,6 @@ impl StorageService {
                 }
             })?;
         let tiers = boot.recv().context("storage failed to initialize")??;
-        let buffers = Mutex::new([
-            // The 500-player rotation can flag 97 short histories on
-            // the same tick. Keep those bursts off the larger leases.
-            Pool::new(128, 4096),
-            Pool::new(32, 256 * 1024),
-            Pool::new(2, 8 * 1024 * 1024 + 12),
-        ]);
-        drop(buffers.try_lock());
         Ok(Self {
             tiers,
             backend,
@@ -125,7 +117,6 @@ impl StorageService {
                 mail,
                 thread: Some(thread),
                 charged: Arc::default(),
-                buffers,
                 #[cfg(feature = "test-support")]
                 counters,
             }),
@@ -341,10 +332,7 @@ impl<D: Engine> Worker<D> {
             Work::Tier(tier) => self.db.set_tier(map, tier)?,
             Work::Invalidate(id, actor, reason) => self.db.invalidate(id, actor, &reason)?,
             Work::Moderate(d) => {
-                let affects = !matches!(
-                    d.action,
-                    Action::Flag { .. } | Action::Kick { .. } | Action::Report { .. }
-                );
+                let affects = !matches!(d.action, Action::Kick { .. } | Action::Report { .. });
                 self.db.moderate(d)?;
                 if !affects {
                     return Ok(());

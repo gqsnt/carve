@@ -231,17 +231,6 @@ impl Storage for Live {
         }
         Ok(())
     }
-    fn flag(
-        &mut self,
-        actor: AccountId,
-        kind: &'static str,
-        tick: u32,
-        data: incident::Clip<'_>,
-    ) -> bool {
-        self.worker
-            .as_ref()
-            .is_some_and(|w| w.flag(actor, kind, tick, data))
-    }
     fn provisioned(&self, id: AccountId) -> bool {
         self.data
             .identities
@@ -279,8 +268,8 @@ impl Storage for Live {
                 Action::Edit { zones, map } => {
                     view.zones.insert(map, Arc::new(zones));
                 }
-                Action::Report { .. } | Action::Flag { .. } => {
-                    bail!("evidence requires persistent storage")
+                Action::Report { .. } => {
+                    bail!("moderation notes require persistent storage")
                 }
                 _ => {}
             }

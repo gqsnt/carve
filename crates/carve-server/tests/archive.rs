@@ -132,6 +132,56 @@ fn playback(server: &mut Server, slot: usize, ticks: u32, cin: bool) -> Result<(
     }
     anyhow::bail!("archive not delivered")
 }
+// The retired 1f1f8bf producer recorded this synthetic common::arena()
+// session with three resets. Only this fixture writes historical rows.
+fn historical_incident(source: &Fixture, arena: &Arena) -> Result<()> {
+    let store = source.blobs();
+    let raw = include_str!("fixtures/legacy-incident.hex").trim();
+    let data = raw
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
+        .collect::<Result<Vec<_>>>()?;
+    let cin = store.put(Kind::Inputs, &data)?;
+    let revision = store.put(Kind::Simulation, &arena.map.revision(42, 0).encode()?)?;
+    assert_eq!(
+        carve_db::blob::hex(cin.sha256),
+        "0379607f73400d4d3c4eb8ad40a38a4e7f64c7a740d06e0316b3fdc75512dc05"
+    );
+    let literal = |hex: &str| match source {
+        Fixture::Lite(_) => format!("x'{hex}'"),
+        #[cfg(feature = "postgres")]
+        Fixture::Pg(..) => format!("decode('{hex}','hex')"),
+    };
+    let c = arena.map.collision.content;
+    let map = literal(&carve_db::blob::hex(c.map_sha256));
+    let supplement = literal(&carve_db::blob::hex(c.supplement_sha256));
+    let rules = literal("7a7edbf4332b7d76466e7e2687faf90dbf28914fd1b78a2d8248cf90d67dc0f2");
+    let revision = literal(&carve_db::blob::hex(revision.sha256));
+    let cin = literal(&carve_db::blob::hex(cin.sha256));
+    let guest = AccountId::guest(93).0;
+    let sql = format!("BEGIN;
+        INSERT INTO sim_revisions VALUES({map},{supplement},{revision});
+        INSERT INTO reports(reporter,account_id,reason,cin_sha256,chat_context)
+          VALUES(1,{guest},'check run',{cin},'CTX1 source=authorized scope=recipient window=32 evicted=0 lane_dropped=0 byte_omitted=0 included=1
+1\t1\t1000\tsubject\tonly the reporter should see this\n');
+        INSERT INTO anticheat_flags(account_id,kind,tick,cin_sha256) VALUES({guest},'example',3333,{cin});
+        INSERT INTO incident_pins VALUES(1,NULL,{map},{supplement},{rules},'css_bhop_v2'),
+            (NULL,1,{map},{supplement},{rules},'css_bhop_v2');
+        COMMIT;");
+    match source {
+        Fixture::Lite(p) => rusqlite::Connection::open(p)?.execute_batch(&sql)?,
+        #[cfg(feature = "postgres")]
+        Fixture::Pg(..) => {
+            let Archive::Postgres(mut db, _) = source.archive()? else {
+                anyhow::bail!("wrong archive")
+            };
+            db.batch_execute(&sql)?;
+        }
+    }
+    Ok(())
+}
+
 fn replay_incident(source: Fixture) -> Result<()> {
     {
         let mut course = source.store(42)?;
@@ -177,16 +227,7 @@ fn replay_incident(source: Fixture) -> Result<()> {
     server.command(writer, "!report subject check run")?;
     let r = &server.session(runner).context("runner")?.runner;
     let board = r.board();
-    let decision = carve_db::Decision {
-        actor: r.id,
-        reason: String::new(),
-        action: carve_db::Action::Flag {
-            kind: "example",
-            tick: 3333,
-            evidence: r.evidence()?,
-        },
-    };
-    server.host.storage().moderate(decision)?;
+    historical_incident(&source, &arena)?;
     assert!(server.command(writer, "!spec report 1").is_err());
     let owner = server.session(writer).context("reporter")?.runner.id.0;
     server.set_owners(&[owner])?;
@@ -230,6 +271,9 @@ fn replay_incident(source: Fixture) -> Result<()> {
     let extra = store.put(Kind::Inputs, b"garbage")?;
     let mut archive = source.archive()?;
     assert_eq!(archive.gc(true)?, (1, 7));
+    assert_eq!(archive.gc(true)?, (0, 0));
+    // No ranked proof references this revision. Both historical pins
+    // must keep it independently playable through consecutive sweeps.
     assert!(store.get(extra)?.is_none());
     drop(archive);
     for id in [IncidentId::Report(1), IncidentId::Flag(1)] {
@@ -258,7 +302,25 @@ fn replay_incident(source: Fixture) -> Result<()> {
         Fixture::Pg(..) => None,
     } {
         let db = rusqlite::Connection::open(path)?;
-        let context: String = db.query_row("SELECT chat_context FROM reports", [], |r| r.get(0))?;
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM reports", [], |r| r.get::<_, i64>(0))?,
+            1
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM anticheat_flags", [], |r| r
+                .get::<_, i64>(0))?,
+            1
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM runs", [], |r| r.get::<_, i64>(0))?,
+            0
+        );
+        let context: String = db.query_row(
+            "SELECT body FROM audit_detail JOIN audit_log ON event=id WHERE action='report'",
+            [],
+            |r| r.get(0),
+        )?;
+        let context = context.split_once('\n').context("report context")?.1;
         assert!(
             context.starts_with("CTX1 ")
                 && context.contains("only the reporter")
