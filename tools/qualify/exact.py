@@ -32,6 +32,7 @@ def floors_loc():
 def exact(r):
     sim = r.compile("sim", "lib")
     golden = r.compile("sim", "test", "golden")
+    shipped = r.compile("sim", "test", "shipped")
     inputs = r.compile("server", "test", "dedicated")
     session = r.compile("plugins", "test", "session")
     events = r.compile("server", "test", "events")
@@ -68,6 +69,11 @@ def exact(r):
     test(r, sim, "archived_lanes")
     test(r, golden, "version_one_traces")
     test(r, golden, "version_two_traces")
+    production = test(r, shipped, "shipped_", 2)
+    hashes_by_profile = dict(re.findall(
+        r"(css_\w+_v2) shipped SHA-256=([a-f0-9]{64}) allocations=0", production))
+    need(hashes_by_profile.keys() == {"css_surf_v2", "css_bhop_v2"}, "shipped movement fixtures")
+    r.metrics["shipped"] = hashes_by_profile
     test(r, inputs, "golden_cin_wr_regression")
     report = test(r, session, "modules_control_commands_capture_and_mode_hooks")
     need("extension_dispatch_count=0" in report, "dispatch")
@@ -83,17 +89,31 @@ def exact(r):
 
 
 def oracle(r):
+    """Source SDK / shared-clip, options off. CssAxial adds the axial rebound adapter."""
     lab = r.compile("lab")
     unit = r.compile("lab", "lib")
     examples = [r.compile("sim", "example", "oracle", f) for f in [None, "sdk-fixtures"]]
     r.execute([sys.executable, "tools/oracle/build.py"])
     r.trace["sdk_adapter"] = {p.name: sha(p) for p in (SCRATCH / "oracle").glob("reference*") if p.is_file()}
     r.begin()
+    scope = "Source SDK / shared-clip (SlideRule::Shared, options off)"
+    r.metrics.update(cpp_scope=scope, cpp=[], perturbations=[])
     for i, path in enumerate(examples):
         out = r.execute([path, "90000"])
-        need("compared 1080000 shared and 960000 CS:S body cases, 0 failures" in out, "oracle count")
+        need(scope in out and "jump_align=false bunnyhop_cap=None autobhop=false ramp_fix=false" in out,
+             "wrong SDK scope")
+        need(out.endswith("compared 1080000 shared and 960000 CS:S body cases, "
+                          "2040000 exact, 0 exact mismatches, 0 failures\n"), "SDK bitwise parity")
         need(f"Intel SDK arithmetic: {str(bool(i)).lower()}" in out, "wrong fixture")
-    r.metrics["cpp"] = [2040000, 2040000]
+        r.metrics["cpp"].append(2040000)
+        # A single changed position inside the old epsilon must fail the same comparator.
+        bad = r.execute([path, "9", "--inject-perturbation"], ok=(1,))
+        need("negative control: injected 1e-6 into position.z" in bad and
+             bad.endswith("compared 108 shared and 96 CS:S body cases, "
+                          "203 exact, 1 exact mismatches, 0 failures\n") and
+             "C++ differential failed" in r.trace["commands"][-1]["stderr"],
+             "SDK perturbation did not fail solely on exactness")
+        r.metrics["perturbations"].append(bad.splitlines()[-1])
     r.measured("cpp")
     demos = sorted((SCRATCH / "ref_demos").glob("*.dem"))
     maps = os.environ["MAPS"]
@@ -114,7 +134,8 @@ def oracle(r):
                                finishes=re.search(r"finishes=(\[.*?\]) ns", out)[1]))
     r.metrics.update(unbroken_diagnostic=diagnostic, human_official="OWNER_DEFERRED")
     r.measured("trajectory")
-    r.witness.update(completeness=True, perturbation=examples[0] != examples[1])
+    r.witness.update(completeness=True, perturbation=examples[0] != examples[1] and
+                     len(r.metrics["perturbations"]) == 2)
 
 
 def controls(r):

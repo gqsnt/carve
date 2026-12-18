@@ -318,13 +318,28 @@ struct Stats {
     eye: f32,
 }
 
+#[derive(Default)]
+struct Totals {
+    count: usize,
+    exact: usize,
+    failures: usize,
+    inject_perturbation: bool,
+}
+
+// The SDK emits max_digits10 decimals. Compare the round-tripped f32 bits,
+// including signed zero. Subtracting first would lose that distinction.
+fn same_bits(a: Vec3, b: Vec3) -> bool {
+    a.to_array().map(f32::to_bits) == b.to_array().map(f32::to_bits)
+}
+
 fn run(
+    totals: &mut Totals,
     n: usize,
     rate: TickRate,
     suite: Fixture,
     rule: ContactRule,
     worlds: &[Collision],
-) -> Result<usize> {
+) -> Result<()> {
     let program = if suite.body() {
         "scratch/oracle/reference-css"
     } else {
@@ -357,6 +372,15 @@ fn run(
     let mut results = BufReader::new(stdout).lines();
     let mut stats = std::array::from_fn::<_, 9, _>(|_| Stats::default());
     for (i, c) in cases(n, rate, suite).enumerate() {
+        if i == 0 {
+            ensure!(
+                !c.cfg.jump_align
+                    && c.cfg.bunnyhop_cap.is_none()
+                    && !c.cfg.autobhop
+                    && !c.cfg.ramp_fix,
+                "unexpected production option in SDK fixture"
+            );
+        }
         let line = results.next().context("early EOF")??;
         let f = line
             .split_whitespace()
@@ -377,21 +401,29 @@ fn run(
         } else {
             move_player(world, &c.cfg, &mut p, c.cmd)
         };
-        let pos = (p.position - Vec3::from_slice(&f[1..4]))
-            .abs()
-            .max_element();
-        let vel = (p.velocity - Vec3::from_slice(&f[4..7]))
-            .abs()
-            .max_element();
+        if totals.inject_perturbation && totals.count == 0 && i == 0 {
+            // First flat case. Keep the driver, input and simulation untouched.
+            p.position.z += 1e-6;
+            println!("negative control: injected 1e-6 into position.z");
+        }
+        let position = Vec3::from_slice(&f[1..4]);
+        let velocity = Vec3::from_slice(&f[4..7]);
+        let pos = (p.position - position).abs().max_element();
+        let vel = (p.velocity - velocity).abs().max_element();
         let eye = (p.eye_height - f[11]).abs();
-        let discrete = p.grounded() == (f[7] != 0.)
-            && p.ducked == (f[8] != 0.)
-            && p.ducking == (f[9] != 0.)
-            && p.duck_ms == f[10]
-            && p.surface_friction == f[12]
-            && result.jumped == (f[13] != 0.)
-            && p.water_level as f32 == f[14]
-            && (p.mode == MoveMode::Ladder) == (f[15] != 0.);
+        let flag = |value: bool| f32::from(u8::from(value)).to_bits();
+        let discrete = flag(p.grounded()) == f[7].to_bits()
+            && flag(p.ducked) == f[8].to_bits()
+            && flag(p.ducking) == f[9].to_bits()
+            && p.duck_ms.to_bits() == f[10].to_bits()
+            && p.surface_friction.to_bits() == f[12].to_bits()
+            && flag(result.jumped) == f[13].to_bits()
+            && f32::from(p.water_level).to_bits() == f[14].to_bits()
+            && flag(p.mode == MoveMode::Ladder) == f[15].to_bits();
+        let exact = discrete
+            && same_bits(p.position, position)
+            && same_bits(p.velocity, velocity)
+            && p.eye_height.to_bits() == f[11].to_bits();
         let s = &mut stats[c.scenario];
         s.pos = s.pos.max(pos);
         s.vel = s.vel.max(vel);
@@ -400,11 +432,11 @@ fn run(
         s.ground += usize::from(p.grounded());
         s.jumps += usize::from(result.jumped);
         s.steps += usize::from(result.step_height > 1.);
-        s.exact += usize::from(pos == 0. && vel == 0. && eye == 0. && discrete);
+        if !exact && s.count - s.exact <= 2 {
+            eprintln!("case {i} {c:?}\nSDK {line}\nRust {p:?} {result:?}");
+        }
+        s.exact += usize::from(exact);
         if !discrete || !(pos <= 0.0001 && vel <= 0.001 && eye <= 0.0001) {
-            if s.failed < 2 {
-                eprintln!("case {i} {c:?}\nSDK {line}\nRust {p:?} {result:?}");
-            }
             s.failed += 1;
         }
     }
@@ -413,38 +445,42 @@ fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("driver input thread failed"))??;
     ensure!(cmd.wait()?.success(), "reference driver failed");
-    if suite.body() {
-        println!("dt={} fixture={suite:?} seed={SEED:#x}", rate.dt());
-        if suite.shared_clip() {
-            println!("different final state if using live plane response: {differences}/{n}");
-        }
-    } else {
-        println!(
-            "dt={} shared_jump={} seed={SEED:#x}",
-            rate.dt(),
-            suite == Fixture::Shared
-        );
+    println!("dt={} fixture={suite:?} seed={SEED:#x}", rate.dt());
+    if suite.shared_clip() {
+        println!("different final state if using live plane response: {differences}/{n}");
     }
     for (s, name) in stats.iter().zip(SCENARIOS) {
         if s.count > 0 {
             println!("{name:>8} {s:?}");
+            totals.count += s.count;
+            totals.exact += s.exact;
+            totals.failures += s.failed;
         }
     }
-    Ok(stats.iter().map(|s| s.failed).sum())
+    Ok(())
 }
 
 fn main() -> Result<()> {
-    let n = std::env::args()
-        .nth(1)
-        .map(|s| s.parse::<usize>())
-        .transpose()?
-        .unwrap_or(27_000);
+    let mut totals = Totals::default();
+    let mut size = None;
+    for arg in std::env::args().skip(1) {
+        if arg == "--inject-perturbation" {
+            totals.inject_perturbation = true;
+        } else {
+            ensure!(size.is_none(), "expected one case count");
+            size = Some(arg.parse::<usize>()?);
+        }
+    }
+    let n = size.unwrap_or(27_000);
     ensure!((9..=1_000_000).contains(&n));
+    println!(
+        "Source SDK / shared-clip (SlideRule::Shared, options off). CssAxial tests the axial rebound adapter."
+    );
+    println!("jump_align=false bunnyhop_cap=None autobhop=false ramp_fix=false");
     println!(
         "Intel SDK arithmetic: {}",
         cfg!(all(feature = "sdk-fixtures", target_arch = "x86_64"))
     );
-    let mut failures = 0;
     for rule in [ContactRule::Padded, ContactRule::Crossing] {
         let worlds = (0..SCENARIOS.len())
             .map(|i| fixture(i, rule))
@@ -452,33 +488,43 @@ fn main() -> Result<()> {
         println!("analytic hull rule {rule:?}");
         for rate in TickRate::ALL {
             for suite in [Fixture::Shared, Fixture::SurfaceJump] {
-                failures += run(n, rate, suite, rule, &worlds)?;
+                run(&mut totals, n, rate, suite, rule, &worlds)?;
             }
         }
     }
-    println!("compared {} cases, {failures} failures", n * 12);
+    let shared = totals.count;
     let per_scene = n.div_ceil(SCENARIOS.len());
     let body_n = per_scene * BODY_SCENES.len();
     let planes_n = per_scene * PLANES.len();
-    let mut body_failures = 0;
     for rule in [ContactRule::Padded, ContactRule::Crossing] {
         let worlds = (0..SCENARIOS.len())
             .map(|i| fixture(i, rule))
             .collect::<Result<Vec<_>>>()?;
         println!("CS:S body hull rule {rule:?}");
         for rate in TickRate::ALL {
-            body_failures += run(planes_n, rate, Fixture::CssPlanes, rule, &worlds)?;
+            run(
+                &mut totals,
+                planes_n,
+                rate,
+                Fixture::CssPlanes,
+                rule,
+                &worlds,
+            )?;
             for suite in [Fixture::CssBody, Fixture::CssAxial] {
-                body_failures += run(body_n, rate, suite, rule, &worlds)?;
+                run(&mut totals, body_n, rate, suite, rule, &worlds)?;
             }
         }
     }
+    let body = totals.count - shared;
+    let exact = totals.exact;
+    let exact_mismatches = totals.count - exact;
+    let failures = totals.failures;
     println!(
-        "compared {} shared and {} CS:S body cases, {} failures",
-        n * 12,
-        body_n * 12 + planes_n * 6,
-        failures + body_failures
+        "compared {shared} shared and {body} CS:S body cases, {exact} exact, {exact_mismatches} exact mismatches, {failures} failures"
     );
-    ensure!(failures + body_failures == 0, "C++ differential failed");
+    ensure!(
+        exact_mismatches == 0 && failures == 0,
+        "C++ differential failed"
+    );
     Ok(())
 }
