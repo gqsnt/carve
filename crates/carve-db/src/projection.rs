@@ -23,7 +23,7 @@ impl Scores {
         self.dirty = false;
     }
 }
-type Completed = HashMap<MapId, Arc<BTreeSet<(AccountId, u8)>>>;
+type Completed = HashMap<MapId, Arc<BTreeSet<(AccountId, Style)>>>;
 type Users = BTreeMap<AccountId, (String, String)>;
 #[derive(Default, Clone)]
 pub struct Projection {
@@ -59,7 +59,7 @@ impl Projection {
     fn completed(&self, map: MapId, player: PlayerId, style: Style) -> bool {
         self.completed
             .get(&map)
-            .is_some_and(|s| s.contains(&(player, style as u8)))
+            .is_some_and(|s| s.contains(&(player, style)))
     }
 
     pub(crate) fn clear_scores(&mut self, map: MapId) {
@@ -96,18 +96,18 @@ impl Projection {
             }
         }
     }
-    pub(crate) fn complete(&mut self, map: MapId, id: AccountId, style: u8) {
+    pub(crate) fn complete(&mut self, map: MapId, id: AccountId, style: Style) {
         let set = self.completed.entry(map).or_default();
         if !set.contains(&(id, style)) {
             Arc::make_mut(set).insert((id, style));
-            if id.0 > 0 && style == Style::Normal as u8 {
+            if id.0 > 0 && style == Style::Normal {
                 Arc::make_mut(&mut self.standings).entry(id).or_default().0 += 1;
                 self.standings_dirty = true;
             }
         }
     }
-    fn forget(&mut self, id: AccountId, style: u8) {
-        if id.0 > 0 && style == Style::Normal as u8 {
+    fn forget(&mut self, id: AccountId, style: Style) {
+        if id.0 > 0 && style == Style::Normal {
             let table = Arc::make_mut(&mut self.standings);
             if let Some((count, _)) = table.get_mut(&id) {
                 *count = count.saturating_sub(1);
@@ -138,7 +138,7 @@ impl Projection {
         *through = (*through).max(id.0);
         let player = record.run.player;
         if b.stage == 0 && b.track == 0 {
-            self.complete(b.map, player, b.style as u8)
+            self.complete(b.map, player, b.style)
         }
         let table = Arc::make_mut(self.boards.entry(b).or_default());
         if let Some(&i) = table.by_player.get(&player) {
@@ -560,9 +560,9 @@ impl AdminPort for Live {
         } else if b.stage == 0
             && b.track == 0
             && let Some(done) = data.completed.get_mut(&b.map)
-            && Arc::make_mut(done).remove(&(p, b.style as u8))
+            && Arc::make_mut(done).remove(&(p, b.style))
         {
-            data.forget(p, b.style as u8);
+            data.forget(p, b.style);
         }
         data.indexed();
         Ok(())

@@ -1,9 +1,7 @@
 //! One bounded LCL1 input stream per attempt, keyed every 256 commands.
 use super::*;
 use carve_db::{AccountId, ContentIdentity, Split};
-use carve_sim::{
-    Hash, RulesManifest, SIM_VERSION, SimRevision, SimVersion, Style, buttons, game::CourseRules,
-};
+use carve_sim::{Hash, RulesManifest, SimRevision, SimVersion, Style, buttons, game::CourseRules};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
@@ -194,11 +192,11 @@ impl Stream {
         );
         // Local capture includes both durable identifiers.
         out.extend_from_slice(b"LCL1");
-        out.extend_from_slice(&(m.physics.revision as u16).to_le_bytes());
+        out.extend_from_slice(&m.physics.revision.wire_id().to_le_bytes());
         let tag = m.sim_version.name().as_bytes();
         out.push(tag.len() as u8);
         out.extend_from_slice(tag);
-        out.push(m.mode as u8);
+        out.push(m.mode.wire_id());
         out.extend_from_slice(&m.physics.bytes());
         out.extend_from_slice(&run.board.content.map_sha256);
         out.extend_from_slice(&run.board.content.supplement_sha256);
@@ -208,7 +206,7 @@ impl Stream {
         out.extend_from_slice(&course);
         out.extend_from_slice(&m.entry_stage.to_le_bytes());
         out.extend_from_slice(&run.board.stage.to_le_bytes());
-        out.push(run.board.style as u8);
+        out.push(run.board.style.wire_id());
         out.extend_from_slice(&run.board.map.0.to_le_bytes());
         out.extend_from_slice(&run.player.0.to_le_bytes());
         out.extend_from_slice(&run.ticks.to_le_bytes());
@@ -223,7 +221,7 @@ impl Stream {
         );
         out.extend_from_slice(&(splits.len() as u16).to_le_bytes());
         for s in splits {
-            out.push(s.kind as u8);
+            out.push(s.kind.wire_id());
             out.extend_from_slice(&s.number.to_le_bytes());
             out.extend_from_slice(&s.tick.to_le_bytes());
             out.extend_from_slice(&s.elapsed_ns.to_le_bytes());
@@ -383,9 +381,9 @@ fn header<'a>(map: &Map, r: &mut Reader<'a>) -> Result<Header<'a>> {
         "expected a local or archival capture"
     );
     let versioned = format != b"VFY1";
-    let revision = r.u16()?;
+    let revision = SimRevision::from_wire_id(r.u16()?).context("unsupported verifier version")?;
     ensure!(
-        (1..=SIM_VERSION).contains(&revision) && (revision == 1 || versioned),
+        revision == SimRevision::V1 || versioned,
         "unsupported verifier version"
     );
     let version = if versioned {
@@ -397,15 +395,11 @@ fn header<'a>(map: &Map, r: &mut Reader<'a>) -> Result<Header<'a>> {
     } else {
         None
     };
-    let mode = match r.u8()? {
-        0 => Mode::Surf,
-        1 => Mode::Bhop,
-        _ => bail!("bad mode"),
-    };
+    let mode = Mode::from_wire_id(r.u8()?).context("bad mode")?;
     let physics = Physics::from_bytes(r.bytes(Physics::WIDTH)?).context("bad physics")?;
     let sim_version = physics.sim_version();
     ensure!(
-        revision == physics.revision as u16 && version.is_none_or(|v| v == sim_version),
+        revision == physics.revision && version.is_none_or(|v| v == sim_version),
         "simulation version mismatch"
     );
     let content = ContentIdentity {
@@ -429,7 +423,7 @@ fn header<'a>(map: &Map, r: &mut Reader<'a>) -> Result<Header<'a>> {
     );
     let entry_stage = r.u16()?;
     let stage = r.u16()?;
-    let style = *Style::ALL.get(r.u8()? as usize).context("bad style")?;
+    let style = Style::from_wire_id(r.u8()?).context("bad style")?;
     let board = Board {
         sim_version,
         map: MapId(r.u64()? as i64),
@@ -456,7 +450,7 @@ fn header<'a>(map: &Map, r: &mut Reader<'a>) -> Result<Header<'a>> {
     let mut splits = Vec::with_capacity(count);
     for _ in 0..count {
         splits.push(Split {
-            kind: ZoneKind::from_code(r.u8()?).context("invalid split")?,
+            kind: ZoneKind::from_wire_id(r.u8()?).context("invalid split")?,
             number: r.u16()?,
             tick: r.u32()?,
             elapsed_ns: r.u64()?,

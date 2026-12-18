@@ -48,6 +48,22 @@ pub enum Phase {
     Commit = 1,
     Abort = 2,
 }
+
+impl Phase {
+    pub const fn wire_id(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_wire_id(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Prepare),
+            1 => Some(Self::Commit),
+            2 => Some(Self::Abort),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WorldTransition {
     pub destination: Destination,
@@ -59,19 +75,14 @@ impl WorldTransition {
         let mut b = Buffer::<512>::default();
         b.u32(self.destination.serial)?;
         b.u32(self.destination.world_epoch)?;
-        b.u8(self.phase as u8)?;
+        b.u8(self.phase.wire_id())?;
         b.info(self.info, true)?;
         Some(b.0.as_slice().into())
     }
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader(bytes);
         let destination = Destination::read(&mut r)?;
-        let phase = match r.u8()? {
-            0 => Phase::Prepare,
-            1 => Phase::Commit,
-            2 => Phase::Abort,
-            _ => return None,
-        };
+        let phase = Phase::from_wire_id(r.u8()?)?;
         let info = r.info(true)?;
         r.0.is_empty().then_some(Self {
             destination,

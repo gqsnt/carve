@@ -63,9 +63,9 @@ fn hud(r: Readout) -> [u32; HUD_WORDS] {
         | u16::from(r.hidden) << 6
         | u16::from(r.watching.is_some()) << 7
         | u16::from(r.watching.is_some_and(|v| v.world)) << 8
-        | r.watching.map_or(0, |w| w.weapon as u16) << 10;
+        | r.watching.map_or(0, |w| u16::from(w.weapon.wire_id())) << 10;
     [
-        pair(r.phase as u16, r.track),
+        pair(u16::from(r.phase.wire_id()), r.track),
         pair(r.stage, r.stages),
         r.elapsed_ns as u32,
         (r.elapsed_ns >> 32) as u32,
@@ -109,7 +109,7 @@ fn unhud(s: [u32; HUD_WORDS]) -> Option<Readout> {
         let v = long(i);
         (v > 0).then_some(v)
     };
-    let phase = codec::phase(low(0))?;
+    let phase = carve_sim::game::Phase::from_wire_id(low(0).try_into().ok()?)?;
     if low(8) > 10000 || low(9) > high(8) {
         return None;
     }
@@ -146,7 +146,7 @@ fn unhud(s: [u32; HUD_WORDS]) -> Option<Readout> {
     });
     let watching = (flags & 128 != 0).then_some(Watching {
         world: flags & 256 != 0,
-        weapon: codec::weapon(flags >> 10)?,
+        weapon: carve_sim::Weapon::from_wire_id((flags >> 10) as u8)?,
         eye: high(9),
         speed: s[20],
         buttons: s[21],
@@ -643,6 +643,9 @@ mod tests {
                 };
                 assert_eq!(unhud(hud(readout)), Some(readout));
                 let mut malformed = hud(readout);
+                malformed[0] |= 1 << 8; // A wide phase tag must never truncate to Idle.
+                assert_eq!(unhud(malformed), None);
+                malformed = hud(readout);
                 malformed[22] = 3 | (2 << 16);
                 assert_eq!(unhud(malformed), None);
                 malformed = hud(readout);

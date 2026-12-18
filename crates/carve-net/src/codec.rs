@@ -158,14 +158,14 @@ impl<const N: usize> Buffer<N> {
         self.string(&info.name)?;
         self.string(&info.map)?;
         self.identity(info.identity)?;
-        self.u8(u8::from(info.mode == Mode::Bhop))?;
+        self.u8(info.mode.wire_id())?;
         self.u16(info.players)?;
         self.u16(info.capacity)?;
         self.u16(info.features)?;
         if full {
             physics(self, info.physics)
         } else {
-            self.u8(info.physics.rate as u8)?;
+            self.u8(info.physics.rate.wire_id())?;
             self.u32(info.physics.max_velocity.to_bits())?;
             self.u8(u8::from(info.physics.equalize_weapon_speed)
                 | u8::from(info.physics.contact_offset) << 1)
@@ -248,7 +248,7 @@ impl<'a> Reader<'a> {
         let name = self.string()?;
         let map = self.string()?;
         let identity = self.identity()?;
-        let mode = if self.flag()? { Mode::Bhop } else { Mode::Surf };
+        let mode = Mode::from_wire_id(self.u8()?)?;
         let players = self.u16()?;
         let capacity = self.u16()?;
         let features = self.u16()?;
@@ -264,12 +264,7 @@ impl<'a> Reader<'a> {
                 read_physics(self)?
             } else {
                 use carve_sim::TickRate;
-                let rate = match self.u8()? {
-                    0 => TickRate::Source,
-                    1 => TickRate::Hundred,
-                    2 => TickRate::OneTwentyEight,
-                    _ => return None,
-                };
+                let rate = TickRate::from_wire_id(self.u8()?)?;
                 let max_velocity = f32::from_bits(self.u32()?);
                 (1.0..=1e7).contains(&max_velocity).then_some(())?;
                 let rules = self.u8()?;
@@ -382,43 +377,6 @@ fn read_physics(r: &mut Reader<'_>) -> Option<Physics> {
         .then_some(p)
 }
 
-// Simulation enums are shared with archives. Decoding the network format
-// must remain independent of their presentation order.
-pub(super) fn style(tag: u8) -> Option<carve_sim::Style> {
-    use carve_sim::Style::*;
-    Some(match tag {
-        0 => Normal,
-        1 => Scroll,
-        2 => Sideways,
-        3 => HalfSideways,
-        4 => WOnly,
-        5 => LowGravity,
-        _ => return None,
-    })
-}
-pub(super) fn phase(tag: u16) -> Option<carve_sim::game::Phase> {
-    use carve_sim::game::Phase::*;
-    Some(match tag {
-        0 => Idle,
-        1 => Ready,
-        2 => Running,
-        3 => Finished,
-        4 => Practice,
-        5 => Invalid,
-        _ => return None,
-    })
-}
-pub(super) fn weapon(tag: u16) -> Option<carve_sim::Weapon> {
-    use carve_sim::Weapon::*;
-    Some(match tag {
-        0 => Empty,
-        1 => Knife,
-        2 => Glock,
-        3 => Usp,
-        4 => Scout,
-        _ => return None,
-    })
-}
 fn command(input: Input) -> [u32; 7] {
     let c = input.cmd;
     [

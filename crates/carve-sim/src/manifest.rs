@@ -12,7 +12,22 @@ pub enum SimRevision {
     V1 = 1,
     V2 = 2,
 }
-pub const SIM_VERSION: u16 = SimRevision::V2 as u16;
+
+impl SimRevision {
+    pub const fn wire_id(self) -> u16 {
+        self as u16
+    }
+
+    pub const fn from_wire_id(raw: u16) -> Option<Self> {
+        match raw {
+            1 => Some(Self::V1),
+            2 => Some(Self::V2),
+            _ => None,
+        }
+    }
+}
+
+pub const SIM_VERSION: u16 = SimRevision::V2.wire_id();
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct RulesManifest {
@@ -90,13 +105,28 @@ impl RulesManifest {
     pub fn digest(&self) -> Hash {
         let mut h = Sha256::new();
         h.update(b"carve/rules\0");
-        h.update((self.physics.revision as u16).to_le_bytes());
+        h.update(self.physics.revision.wire_id().to_le_bytes());
         h.update([self.profile().len() as u8]);
         h.update(self.profile());
         h.update(self.physics.bytes());
-        h.update([self.style as u8]);
+        h.update([self.style.wire_id()]);
         h.update(self.course);
         h.finalize().into()
+    }
+}
+
+impl Arithmetic {
+    const fn wire_id(self) -> u8 {
+        self as u8
+    }
+
+    const fn from_wire_id(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Portable),
+            #[cfg(all(feature = "sdk-fixtures", target_arch = "x86_64"))]
+            1 => Some(Self::IntelFixture),
+            _ => None,
+        }
     }
 }
 
@@ -104,8 +134,8 @@ impl Physics {
     pub const WIDTH: usize = 51;
     pub fn bytes(self) -> [u8; Self::WIDTH] {
         let mut b = [0u8; Self::WIDTH];
-        b[0] = self.arithmetic as u8;
-        b[1] = self.rate as u8;
+        b[0] = self.arithmetic.wire_id();
+        b[1] = self.rate.wire_id();
         b[2] = u8::from(self.body == Body::Css)
             | u8::from(self.autobhop) << 1
             | u8::from(self.jump_align) << 2
@@ -137,13 +167,8 @@ impl Physics {
         if b.len() != Self::WIDTH || b[2] >= 128 || (b[2] & 16 == 0 && b[2] & 96 != 0) {
             return None;
         }
-        let arithmetic = match b[0] {
-            0 => Arithmetic::Portable,
-            #[cfg(all(feature = "sdk-fixtures", target_arch = "x86_64"))]
-            1 => Arithmetic::IntelFixture,
-            _ => return None,
-        };
-        let rate = *TickRate::ALL.get(b[1] as usize)?;
+        let arithmetic = Arithmetic::from_wire_id(b[0])?;
+        let rate = TickRate::from_wire_id(b[1])?;
         let flags = b[2];
         let mut values = b[3..].as_chunks::<4>().0.iter();
         let mut next = |min: f32, max: f32| {
@@ -198,8 +223,8 @@ impl Player {
         let [bx, by, bz] = p.base_velocity.to_array().map(f32::to_bits);
         let [wx, wy, wz] = p.water_jump_velocity.to_array().map(f32::to_bits);
         let [lx, ly, lz] = p.ladder_normal.to_array().map(f32::to_bits);
-        let flags = (p.mode as u32)
-            | ((p.style as u32) << 2)
+        let flags = u32::from(p.mode.wire_id())
+            | (u32::from(p.style.wire_id()) << 2)
             | (u32::from(p.ducked) << 5)
             | (u32::from(p.ducking) << 6)
             | (u32::from(p.water_level) << 7)
@@ -246,9 +271,8 @@ impl Player {
             yaw: f(10),
             old_buttons: s[11],
             ground: (s[12] != u32::MAX).then_some(s[12]),
-            mode: *[MoveMode::Walk, MoveMode::Ladder, MoveMode::Noclip]
-                .get((flags & 3) as usize)?,
-            style: *Style::ALL.get(((flags >> 2) & 7) as usize)?,
+            mode: MoveMode::from_wire_id((flags & 3) as u8)?,
+            style: Style::from_wire_id(((flags >> 2) & 7) as u8)?,
             ducked: flags & 32 != 0,
             ducking: flags & 64 != 0,
             water_level: ((flags >> 7) & 3) as u8,

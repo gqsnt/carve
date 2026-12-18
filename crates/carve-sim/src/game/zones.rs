@@ -2,7 +2,7 @@
 use super::{Kind, Map, Op, Pose};
 use crate::{Bounds, PLAYER_SOLID, Physics, TraceWorld};
 use crate::{Hash, Vec3};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use arrayvec::ArrayString;
 use carve_bsp::collision::{BrushModel, TRIGGER};
 use sha2::{Digest, Sha256};
@@ -12,29 +12,37 @@ pub const MAX_ZONES: usize = 512;
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum ZoneKind {
-    Start,
-    Finish,
-    Stage,
-    Checkpoint,
-    AutoBhop,
-    NoBhop,
-    AntiPrespeed,
+    Start = 0,
+    Finish = 1,
+    Stage = 2,
+    Checkpoint = 3,
+    AutoBhop = 4,
+    NoBhop = 5,
+    AntiPrespeed = 6,
 }
 
 impl ZoneKind {
-    pub fn from_code(code: u8) -> Option<Self> {
-        [
-            Self::Start,
-            Self::Finish,
-            Self::Stage,
-            Self::Checkpoint,
-            Self::AutoBhop,
-            Self::NoBhop,
-            Self::AntiPrespeed,
-        ]
-        .get(code as usize)
-        .copied()
+    pub const fn wire_id(self) -> u8 {
+        self as u8
     }
+
+    pub const fn from_wire_id(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Start),
+            1 => Some(Self::Finish),
+            2 => Some(Self::Stage),
+            3 => Some(Self::Checkpoint),
+            4 => Some(Self::AutoBhop),
+            5 => Some(Self::NoBhop),
+            6 => Some(Self::AntiPrespeed),
+            _ => None,
+        }
+    }
+
+    pub const fn from_code(code: u8) -> Option<Self> {
+        Self::from_wire_id(code)
+    }
+
     pub const fn movement(self) -> bool {
         matches!(self, Self::AutoBhop | Self::NoBhop | Self::AntiPrespeed)
     }
@@ -140,8 +148,22 @@ impl Zone {
 #[repr(u8)]
 pub enum StartPolicy {
     #[default]
-    Ceiling,
-    SingleLaunchNoBhop,
+    Ceiling = 0,
+    SingleLaunchNoBhop = 1,
+}
+
+impl StartPolicy {
+    pub const fn wire_id(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_wire_id(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Ceiling),
+            1 => Some(Self::SingleLaunchNoBhop),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -275,12 +297,17 @@ impl CourseRules {
             }
             if z.kind == ZoneKind::Start {
                 let (policy, floorless) = if let Some(bytes) = encoded {
-                    match bytes.get(starts.len()) {
-                        Some(0) => (StartPolicy::Ceiling, false),
-                        Some(1) => (StartPolicy::SingleLaunchNoBhop, false),
-                        Some(3) => (StartPolicy::SingleLaunchNoBhop, true),
-                        _ => anyhow::bail!("invalid start policy"),
-                    }
+                    let &raw = bytes.get(starts.len()).context("missing start policy")?;
+                    // CRS2 reserves bit 1 for a floorless single launch. Bits 2..7 are invalid.
+                    ensure!(raw < 4, "invalid start policy");
+                    let policy =
+                        StartPolicy::from_wire_id(raw & 1).context("invalid start policy")?;
+                    let floorless = raw & 2 != 0;
+                    ensure!(
+                        !floorless || policy == StartPolicy::SingleLaunchNoBhop,
+                        "invalid start policy"
+                    );
+                    (policy, floorless)
                 } else if let Some(cfg) = bhop
                     && z.meta.phys_clamp == 0.
                 {
@@ -434,7 +461,7 @@ impl CourseRules {
         }
     }
     fn put_zone(out: &mut Vec<u8>, z: &Zone) {
-        out.push(z.kind as u8);
+        out.push(z.kind.wire_id());
         for v in [z.number, z.branch, z.brush] {
             out.extend(v.to_le_bytes());
         }
@@ -481,7 +508,7 @@ impl CourseRules {
             out.extend(
                 self.starts
                     .iter()
-                    .map(|s| s.policy as u8 | ((s.floorless as u8) << 1)),
+                    .map(|s| s.policy.wire_id() | (u8::from(s.floorless) << 1)),
             );
         }
         out
@@ -530,7 +557,7 @@ impl CourseRules {
         }
         let mut zones = Vec::with_capacity(count);
         for _ in 0..count {
-            let kind = ZoneKind::from_code(take::<1>(&mut data)?[0])?;
+            let kind = ZoneKind::from_wire_id(take::<1>(&mut data)?[0])?;
             let number = word(&mut data)?;
             let branch = word(&mut data)?;
             let brush = word(&mut data)?;

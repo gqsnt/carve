@@ -16,7 +16,7 @@ fn name_ok(s: &str, max: usize) -> bool {
 }
 
 fn kind(raw: u8) -> Result<ZoneKind> {
-    ZoneKind::from_code(raw).context("invalid zone kind")
+    ZoneKind::from_wire_id(raw).context("invalid zone kind")
 }
 
 fn point(r: &Row, i: usize) -> Result<Vec3> {
@@ -213,7 +213,7 @@ fn best(db: &Connection, b: Board, player: Option<PlayerId>) -> Result<Option<Re
         b.rules,
         b.track,
         b.stage,
-        b.style as u8,
+        b.style.wire_id(),
         player.map(|p| p.0),
         1,
         0,
@@ -264,7 +264,7 @@ fn preflight(db: &Connection, run: Run, force: bool) -> Result<(bool, bool)> {
             b.rules,
             b.track,
             b.stage,
-            b.style as u8,
+            b.style.wire_id(),
             i64::try_from(run.elapsed_ns)?,
             b.sim_version.name(),
             run.player.0
@@ -316,7 +316,7 @@ fn insert(
         authority::Tx::Sqlite(tx).revision(b.content, hash)?;
     }
     tx.execute("INSERT INTO runs(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync,finish_speed,cgh_sha256,cin_sha256,sim_version,status,cin_inline)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![b.map.0,b.content.map_sha256,b.content.supplement_sha256,b.rules,b.track,b.stage,b.style as u8,
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![b.map.0,b.content.map_sha256,b.content.supplement_sha256,b.rules,b.track,b.stage,b.style.wire_id(),
             run.player.0,run.rate.interval().as_nanos() as i64, run.ticks, i64::try_from(run.elapsed_ns)?,run.jumps,run.strafes,run.sync,run.finish_speed,cgh,cin,b.sim_version.name(),if result.pending_review {"pending_review"} else {"active"},cin_inline])?;
     let id = tx.last_insert_rowid();
     if let Some(frames) = inline {
@@ -331,7 +331,7 @@ fn insert(
             add.execute(params![
                 id,
                 i as u32,
-                s.kind as u8,
+                s.kind.wire_id(),
                 s.number,
                 s.tick,
                 i64::try_from(s.elapsed_ns)?,
@@ -364,7 +364,7 @@ fn write_zones(tx: &Connection, map: MapId, zones: &[Zone]) -> Result<()> {
             add.execute(params![
                 map.0,
                 z.track,
-                z.kind as u8,
+                z.kind.wire_id(),
                 z.number,
                 a.x,
                 a.y,
@@ -385,7 +385,7 @@ fn write_zones(tx: &Connection, map: MapId, zones: &[Zone]) -> Result<()> {
                 metadata.execute(params![
                     map.0,
                     z.track,
-                    z.kind as u8,
+                    z.kind.wire_id(),
                     z.number,
                     z.branch,
                     z.meta.source_id,
@@ -411,7 +411,7 @@ impl BoardReader for Sqlite {
             b.rules,
             b.track,
             b.stage,
-            b.style as u8,
+            b.style.wire_id(),
             Option::<i64>::None,
             count as i64,
             i64::try_from(offset)?,
@@ -437,7 +437,7 @@ impl BoardReader for Sqlite {
                 b.rules,
                 b.track,
                 b.stage,
-                b.style as u8,
+                b.style.wire_id(),
                 own.as_ref().map(|r| r.run.elapsed_ns as i64),
                 own.as_ref().map(|r| r.id.0),
                 b.content.map_sha256,
@@ -498,7 +498,7 @@ impl BoardReader for Sqlite {
         let mut query=self.db.prepare_cached("SELECT c.name, t.tier, EXISTS (
                 SELECT 1 FROM records r WHERE r.status<>'legacy' AND r.map=c.current_id AND r.player=? AND r.style=? AND r.track=0 AND r.stage=0
             ) FROM catalog c LEFT JOIN map_tiers t ON t.map=c.current_id ORDER BY c.name")?;
-        let mut rows = query.query(params![player.0, style as u8])?;
+        let mut rows = query.query(params![player.0, style.wire_id()])?;
         while let Some(row) = rows.next()? {
             let name: String = row.get(0)?;
             ensure!(name_ok(&name, 256), "invalid map in catalog");
@@ -586,11 +586,11 @@ impl BoardReader for Sqlite {
         self.db.query_row("SELECT rank FROM (
             SELECT player, row_number() OVER (ORDER BY COUNT(DISTINCT map) DESC,player) AS rank
             FROM records WHERE player>0 AND style=? AND track=0 AND stage=0 AND status<>'legacy' GROUP BY player
-        ) WHERE player=?",params![Style::Normal as u8,id.0],|r|r.get(0)).ok()
+        ) WHERE player=?",params![Style::Normal.wire_id(),id.0],|r|r.get(0)).ok()
     }
     fn completed(&self, map: MapId, player: PlayerId, style: Style) -> Result<bool> {
         Ok(self.db.prepare_cached("SELECT 1 FROM records WHERE status<>'legacy' AND map=? AND player=? AND style=? AND track=0 AND stage=0 LIMIT 1")?
-            .exists(params![map.0,player.0,style as u8])?)
+            .exists(params![map.0,player.0,style.wire_id()])?)
     }
     fn catalog_index(&self) -> Result<std::sync::Arc<[MapRow]>> {
         let mut query = self.db.prepare(
@@ -925,7 +925,8 @@ impl Backend for Sqlite {
                 let mut query=tx.prepare("SELECT DISTINCT player,style,map FROM records WHERE status<>'legacy' AND track=0 AND stage=0 AND (?1 IS NULL OR map=?1)")?;
                 let mut rows = query.query([filter.map(|m| m.0)])?;
                 while let Some(r) = rows.next()? {
-                    p.complete(MapId(r.get(2)?), AccountId(r.get(0)?), r.get(1)?);
+                    let style = Style::from_wire_id(r.get(1)?).context("invalid style")?;
+                    p.complete(MapId(r.get(2)?), AccountId(r.get(0)?), style);
                 }
             }
             Refresh::Scores(map, after) => {
@@ -946,9 +947,7 @@ impl Backend for Sqlite {
                         rules: r.get(12)?,
                         track: r.get(13)?,
                         stage: r.get(14)?,
-                        style: *Style::ALL
-                            .get(usize::from(r.get::<_, u8>(15)?))
-                            .context("invalid style")?,
+                        style: Style::from_wire_id(r.get(15)?).context("invalid style")?,
                     };
                     let rec = read_record(r, b)?;
                     if bytes < 4 * 1024 * 1024
@@ -1014,9 +1013,7 @@ impl Sqlite {
             rules: row.get(13)?,
             track: row.get(14)?,
             stage: row.get(15)?,
-            style: *Style::ALL
-                .get(usize::from(row.get::<_, u8>(16)?))
-                .context("invalid style")?,
+            style: Style::from_wire_id(row.get(16)?).context("invalid style")?,
         };
         Ok((
             read_record(row, board)?,

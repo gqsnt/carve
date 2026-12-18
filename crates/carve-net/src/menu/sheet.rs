@@ -14,13 +14,13 @@ impl Selector {
     fn write<const N: usize>(self, b: &mut Buffer<N>) -> Option<()> {
         b.u16(self.track)?;
         b.u16(self.stage)?;
-        b.u8(self.style as u8)
+        b.u8(self.style.wire_id())
     }
     fn read(r: &mut Reader<'_>) -> Option<Self> {
         Some(Self {
             track: r.u16()?,
             stage: r.u16()?,
-            style: crate::codec::style(r.u8()?)?,
+            style: Style::from_wire_id(r.u8()?)?,
         })
     }
 }

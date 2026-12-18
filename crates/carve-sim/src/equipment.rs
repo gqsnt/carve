@@ -6,14 +6,29 @@ use crate::{TickRate, UserCmd, buttons};
 #[repr(u8)]
 pub enum Weapon {
     #[default]
-    Empty,
-    Knife,
-    Glock,
-    Usp,
-    Scout,
+    Empty = 0,
+    Knife = 1,
+    Glock = 2,
+    Usp = 3,
+    Scout = 4,
 }
 
 impl Weapon {
+    pub const fn wire_id(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_wire_id(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Empty),
+            1 => Some(Self::Knife),
+            2 => Some(Self::Glock),
+            3 => Some(Self::Usp),
+            4 => Some(Self::Scout),
+            _ => None,
+        }
+    }
+
     pub const ALL: [Self; 5] = [
         Self::Empty,
         Self::Knife,
@@ -53,15 +68,33 @@ impl Weapon {
 #[repr(u8)]
 pub enum Equip {
     Drop = 1,
-    Knife,
-    Glock,
-    Usp,
-    Scout,
-    Secondary,
-    Last,
+    Knife = 2,
+    Glock = 3,
+    Usp = 4,
+    Scout = 5,
+    Secondary = 6,
+    Last = 7,
 }
 
 impl Equip {
+    // These are command impulses (zero means no change), distinct from Weapon IDs.
+    const fn wire_id(self) -> u8 {
+        self as u8
+    }
+
+    const fn from_wire_id(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Drop),
+            2 => Some(Self::Knife),
+            3 => Some(Self::Glock),
+            4 => Some(Self::Usp),
+            5 => Some(Self::Scout),
+            6 => Some(Self::Secondary),
+            7 => Some(Self::Last),
+            _ => None,
+        }
+    }
+
     pub fn parse(command: &str) -> Option<Self> {
         Some(match command {
             "drop" => Self::Drop,
@@ -88,7 +121,7 @@ impl Equip {
     }
 
     pub const fn bits(self) -> u32 {
-        (self as u32) << buttons::EQUIP_SHIFT
+        (self.wire_id() as u32) << buttons::EQUIP_SHIFT
     }
 }
 
@@ -111,17 +144,21 @@ impl Equipment {
 
     pub(crate) fn update(&mut self, cmd: UserCmd, rate: TickRate) -> Weapon {
         let selection = (cmd.buttons & buttons::EQUIP) >> buttons::EQUIP_SHIFT;
-        let next = match selection {
-            0 => self.active,
-            1..=5 => Weapon::ALL[selection as usize - 1],
-            6 => {
+        let next = match Equip::from_wire_id(selection as u8) {
+            None => self.active,
+            Some(Equip::Drop) => Weapon::Empty,
+            Some(Equip::Knife) => Weapon::Knife,
+            Some(Equip::Glock) => Weapon::Glock,
+            Some(Equip::Usp) => Weapon::Usp,
+            Some(Equip::Scout) => Weapon::Scout,
+            Some(Equip::Secondary) => {
                 if self.usp {
                     Weapon::Usp
                 } else {
                     Weapon::Glock
                 }
             }
-            _ => self.previous,
+            Some(Equip::Last) => self.previous,
         };
         if next != self.active {
             self.previous = self.active;
@@ -148,8 +185,8 @@ impl Equipment {
     }
 
     pub(crate) fn bits(self) -> u32 {
-        self.active as u32
-            | ((self.previous as u32) << 3)
+        u32::from(self.active.wire_id())
+            | (u32::from(self.previous.wire_id()) << 3)
             | (u32::from(self.usp) << 6)
             | (u32::from(self.remaining) << 7)
     }
@@ -159,8 +196,8 @@ impl Equipment {
             return None;
         }
         Some(Self {
-            active: *Weapon::ALL.get((bits & 7) as usize)?,
-            previous: *Weapon::ALL.get(((bits >> 3) & 7) as usize)?,
+            active: Weapon::from_wire_id((bits & 7) as u8)?,
+            previous: Weapon::from_wire_id(((bits >> 3) & 7) as u8)?,
             usp: bits & 64 != 0,
             remaining: (bits >> 7) as u8,
         })

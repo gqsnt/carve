@@ -102,8 +102,8 @@ impl Scoreboard {
                     b.string(&row.name)?;
                     b.u16(row.track)?;
                     b.u16(row.stage)?;
-                    b.u8(row.style as u8
-                        | (row.phase as u8) << 3
+                    b.u8(row.style.wire_id()
+                        | row.phase.wire_id() << 3
                         | u8::from(row.spectating) << 6
                         | u8::from(row.single_stage) << 7)?;
                     b.u32(row.elapsed_ms)?;
@@ -169,8 +169,8 @@ impl Page {
                     track,
                     stage,
                     elapsed_ms,
-                    style: codec::style(flags & 7)?,
-                    phase: codec::phase(u16::from((flags >> 3) & 7))?,
+                    style: Style::from_wire_id(flags & 7)?,
+                    phase: Phase::from_wire_id((flags >> 3) & 7)?,
                     spectating: flags & 64 != 0,
                     single_stage: flags & 128 != 0,
                     ping_ms: (ping != u16::MAX).then_some(ping),

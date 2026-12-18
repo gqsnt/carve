@@ -7,7 +7,7 @@ use postgres::Row;
 use std::collections::BTreeMap;
 
 fn kind(r: &Row) -> Result<ZoneKind> {
-    ZoneKind::from_code(r.try_get::<_, i32>("kind")?.try_into()?).context("invalid zone kind")
+    ZoneKind::from_wire_id(r.try_get::<_, i32>("kind")?.try_into()?).context("invalid zone kind")
 }
 fn zone(r: &Row) -> Result<Zone> {
     let points: Vec<f32> = r.try_get("coords")?;
@@ -100,7 +100,8 @@ pub(super) fn load(
         Refresh::Completed(filter)=>{
             p.clear_completed(filter);
             for r in tx.query("SELECT DISTINCT player,style,map FROM records WHERE status<>'legacy' AND stage=0 AND track=0 AND ($1::bigint IS NULL OR map=$1)",&[&filter.map(|m|m.0)])? {
-                p.complete(MapId(r.try_get(2)?),AccountId(r.try_get(0)?),r.try_get::<_,i32>(1)?.try_into()?);
+                let style = Style::from_wire_id(r.try_get::<_, i32>(1)?.try_into()?).context("invalid style")?;
+                p.complete(MapId(r.try_get(2)?), AccountId(r.try_get(0)?), style);
             }
         }
         Refresh::Scores(map,after)=>{

@@ -26,15 +26,31 @@ const PLAYER: Id = 1;
 #[repr(u8)]
 pub enum Phase {
     #[default]
-    Idle,
-    Ready,
-    Running,
-    Finished,
-    Practice,
-    Invalid,
+    Idle = 0,
+    Ready = 1,
+    Running = 2,
+    Finished = 3,
+    Practice = 4,
+    Invalid = 5,
 }
 
 impl Phase {
+    pub const fn wire_id(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_wire_id(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Idle),
+            1 => Some(Self::Ready),
+            2 => Some(Self::Running),
+            3 => Some(Self::Finished),
+            4 => Some(Self::Practice),
+            5 => Some(Self::Invalid),
+            _ => None,
+        }
+    }
+
     pub const ALL: [Self; 6] = [
         Self::Idle,
         Self::Ready,

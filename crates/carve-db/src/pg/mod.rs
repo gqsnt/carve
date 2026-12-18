@@ -177,7 +177,7 @@ fn write_zones(tx: &mut Transaction<'_>, map: MapId, zones: &[Zone]) -> Result<(
             &[
                 &map.0,
                 &i32::from(z.track),
-                &(z.kind as i32),
+                &i32::from(z.kind.wire_id()),
                 &i32::from(z.number),
                 &i32::from(z.branch),
                 &i32::from(z.brush),

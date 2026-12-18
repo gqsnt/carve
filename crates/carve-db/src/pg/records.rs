@@ -14,8 +14,7 @@ pub(crate) fn read(row: &Row) -> Result<Record> {
         rules: hash(row.try_get("rules_sha256")?)?,
         track: row.try_get::<_, i32>("track")?.try_into()?,
         stage: row.try_get::<_, i32>("stage")?.try_into()?,
-        style: *Style::ALL
-            .get(usize::try_from(row.try_get::<_, i32>("style")?)?)
+        style: Style::from_wire_id(row.try_get::<_, i32>("style")?.try_into()?)
             .context("unknown style")?,
     };
     let tick = row.try_get::<_, i64>("tick_ns")?;
@@ -99,7 +98,7 @@ impl Plan {
                 &b.rules.as_slice(),
                 &i32::from(b.track),
                 &i32::from(b.stage),
-                &(b.style as i32),
+                &i32::from(b.style.wire_id()),
                 &i64::try_from(run.elapsed_ns)?,
                 &b.sim_version.name(),
                 &run.player.0,
@@ -176,7 +175,7 @@ impl Plan {
                     &b.rules.as_slice(),
                     &i32::from(b.track),
                     &i32::from(b.stage),
-                    &(b.style as i32),
+                    &i32::from(b.style.wire_id()),
                     &run.player.0,
                     &(run.rate.interval().as_nanos() as i64),
                     &i64::from(run.ticks),
@@ -206,7 +205,7 @@ impl Plan {
                 &[
                     &id.0,
                     &i32::try_from(i)?,
-                    &(s.kind as i32),
+                    &i32::from(s.kind.wire_id()),
                     &i32::from(s.number),
                     &i64::from(s.tick),
                     &i64::try_from(s.elapsed_ns)?,

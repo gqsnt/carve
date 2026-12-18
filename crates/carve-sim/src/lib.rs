@@ -19,13 +19,27 @@ pub use movement::{
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum TickRate {
-    Source,
-    Hundred,
-    OneTwentyEight,
+    Source = 0,
+    Hundred = 1,
+    OneTwentyEight = 2,
 }
 
 impl TickRate {
+    pub const fn wire_id(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_wire_id(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Source),
+            1 => Some(Self::Hundred),
+            2 => Some(Self::OneTwentyEight),
+            _ => None,
+        }
+    }
+
     pub const ALL: [Self; 3] = [Self::Source, Self::Hundred, Self::OneTwentyEight];
 
     pub const fn label(self) -> &'static str {
@@ -136,12 +150,25 @@ impl Body {
 
 /// The selected course mode is independent of tickrate and physics overrides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Mode {
-    Surf,
-    Bhop,
+    Surf = 0,
+    Bhop = 1,
 }
 
 impl Mode {
+    pub const fn wire_id(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_wire_id(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Surf),
+            1 => Some(Self::Bhop),
+            _ => None,
+        }
+    }
+
     pub fn for_map(name: &str) -> Self {
         if name
             .get(..5)
@@ -174,9 +201,9 @@ impl Mode {
 #[repr(u8)]
 pub enum Arithmetic {
     #[default]
-    Portable,
+    Portable = 0,
     #[cfg(all(feature = "sdk-fixtures", target_arch = "x86_64"))]
-    IntelFixture,
+    IntelFixture = 1,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -337,19 +364,35 @@ impl UserCmd {
     }
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Eq, Debug, Hash)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 #[repr(u8)]
 pub enum Style {
     #[default]
-    Normal,
-    Scroll,
-    Sideways,
-    HalfSideways,
-    WOnly,
-    LowGravity,
+    Normal = 0,
+    Scroll = 1,
+    Sideways = 2,
+    HalfSideways = 3,
+    WOnly = 4,
+    LowGravity = 5,
 }
 
 impl Style {
+    pub const fn wire_id(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_wire_id(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Normal),
+            1 => Some(Self::Scroll),
+            2 => Some(Self::Sideways),
+            3 => Some(Self::HalfSideways),
+            4 => Some(Self::WOnly),
+            5 => Some(Self::LowGravity),
+            _ => None,
+        }
+    }
+
     pub const fn ground_start_cap(self, effective_run_speed: f32) -> f32 {
         effective_run_speed
     }
@@ -393,9 +436,24 @@ impl Style {
 #[repr(u8)]
 pub enum MoveMode {
     #[default]
-    Walk,
-    Ladder,
-    Noclip,
+    Walk = 0,
+    Ladder = 1,
+    Noclip = 2,
+}
+
+impl MoveMode {
+    pub const fn wire_id(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_wire_id(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Walk),
+            1 => Some(Self::Ladder),
+            2 => Some(Self::Noclip),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
