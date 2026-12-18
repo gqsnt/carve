@@ -370,8 +370,8 @@ fn course_frames(p: &mut Play, frame: &Frame, base: carve_net::View, mode: &str)
         }
         assert_eq!(p.ui.flow.surface(), expected, "{tag}");
         frame.check(p, &format!("{mode}-{tag}"), None)?;
-        if tag == "peek" {
-            p.hud.check_peek()?;
+        if matches!(expected, Peek | EndSummary) {
+            p.hud.check_clear_center()?;
         }
     }
     Ok(())

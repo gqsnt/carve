@@ -36,6 +36,23 @@ impl PhysicalInput {
 }
 
 impl Controls {
+    /// A target can disappear or decline a request. Only the next local
+    /// movement/weapon press may reclaim Play, never the received snapshot.
+    pub fn play_press(&mut self, key: Key, stance: carve_sim::game::Stance) -> Option<Event> {
+        if self.owner == InputOwner::Watch && stance != carve_sim::game::Stance::Spectate {
+            let bound = self.bound_key(key);
+            if self
+                .bindings
+                .entries
+                .iter()
+                .any(|e| e.key == bound && matches!(e.action, Action::Hold(_) | Action::Select(_)))
+            {
+                self.route(InputOwner::Play);
+            }
+        }
+        self.key(key, true)
+    }
+
     pub fn route(&mut self, owner: InputOwner) {
         let [pitch, yaw] = self.look();
         self.aim(pitch, yaw);
@@ -153,6 +170,31 @@ mod tests {
                 assert_eq!(
                     c.sample_mode(carve_sim::Mode::Bhop, false, carve_sim::TickRate::Hundred)
                         .buttons,
+                    Equip::Knife.bits()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lost_target_waits_for_a_local_press_and_never_steals_a_digit() -> anyhow::Result<()> {
+        use carve_sim::{Mode, TickRate, game::Stance};
+        let mut c = Controls::default();
+        for digit in 1..=9 {
+            let key = Key::parse(&digit.to_string()).unwrap();
+            c.bindings.rebind(None, Some(key), "slot3")?;
+            for stance in [Stance::Run, Stance::Practice] {
+                c.route(InputOwner::Watch);
+                c.play_press(key, Stance::Spectate);
+                c.key(key, false);
+                assert_eq!(c.buttons(), 0);
+                assert_eq!(c.owner, InputOwner::Watch);
+                c.play_press(key, stance);
+                c.key(key, false);
+                assert_eq!(c.owner, InputOwner::Play);
+                assert_eq!(
+                    c.sample_mode(Mode::Bhop, false, TickRate::Hundred).buttons,
                     Equip::Knife.bits()
                 );
             }

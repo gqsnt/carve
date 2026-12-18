@@ -75,9 +75,9 @@ impl Hud {
     }
 
     #[cfg(feature = "audio")]
-    pub(crate) fn check_peek(&self) -> Result<()> {
+    pub(crate) fn check_clear_center(&self) -> Result<()> {
         let [w, h] = self.logical.map(|v| v * self.atlas.scale);
-        ensure!(self.data.len() > 20, "empty Peek");
+        ensure!(self.data.len() > 20, "empty corner UI");
         for q in &self.data {
             let [x, y, a, b] = q.rect;
             ensure!(
@@ -85,7 +85,7 @@ impl Hud {
                     || x - a * 0.5 >= 0.7 * w
                     || y + b * 0.5 <= 0.2 * h
                     || y - b * 0.5 >= 0.8 * h,
-                "Peek covers aim at {x},{y}"
+                "corner UI covers aim at {x},{y}"
             );
         }
         Ok(())

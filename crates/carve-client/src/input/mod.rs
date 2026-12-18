@@ -186,6 +186,13 @@ impl Controls {
         self.released = 0;
         self.pending = [0.; 2];
     }
+    fn bound_key(&self, key: Key) -> Key {
+        if self.bindings.action(key).is_none() {
+            key.chord(0)
+        } else {
+            key
+        }
+    }
     pub fn key(&mut self, key: Key, down: bool) -> Option<Event> {
         // Releases reconcile accepted presses even through an editor.
         // Never promote keys first typed in text fields into movement.
@@ -193,11 +200,7 @@ impl Controls {
             return None;
         }
         let key = if down {
-            if self.bindings.action(key).is_none() {
-                key.chord(0)
-            } else {
-                key
-            }
+            self.bound_key(key)
         } else {
             self.physical.release(key);
             self.bindings

@@ -194,7 +194,15 @@ impl Canvas<'_> {
                 self.group(ui, boxes, R::Standings, |c| c.standings(g, ui));
             }
         }
-        if ui.hud {
+        // The settled result owns the corner. Keep the centre clear until
+        // the next approach while retaining chat and the two editors.
+        let settled = ui.flow.surface() == crate::interface::ContextSurface::EndSummary
+            && !preview
+            && m.show_context;
+        if ui.hud && settled && ui.panel == Panel::Play && m.show_chat {
+            self.group(ui, boxes, R::Chat, |c| c.message(g, ui));
+        }
+        if ui.hud && !settled {
             if m.show_timer {
                 self.group(ui, boxes, R::Timer, |c| c.timer(g, ui));
             }
@@ -242,15 +250,13 @@ impl Canvas<'_> {
                 self.performance(g, ui);
             }
             if ui.panel == Panel::Play {
-                {
-                    if m.show_group && peek == 0. {
-                        self.group(ui, boxes, R::Group, |c| c.group_bar(g, ui));
-                    }
-                    if let Some(t) = g.view.playback {
-                        self.scrub(t);
-                    } else if m.show_chat {
-                        self.group(ui, boxes, R::Chat, |c| c.message(g, ui));
-                    }
+                if m.show_group && peek == 0. {
+                    self.group(ui, boxes, R::Group, |c| c.group_bar(g, ui));
+                }
+                if let Some(t) = g.view.playback {
+                    self.scrub(t);
+                } else if m.show_chat {
+                    self.group(ui, boxes, R::Chat, |c| c.message(g, ui));
                 }
                 if ui.zones && w >= 890. {
                     self.rule_legend(ui);

@@ -375,7 +375,10 @@ impl Session {
                 game.turn_scores(k == PageDown);
                 return Intent::None;
             }
-            if game.controls.owner == InputOwner::Watch && matches!(k, Escape | Backspace) {
+            if matches!(k, Escape | Backspace)
+                && (game.controls.owner == InputOwner::Watch
+                    || game.stance() == carve_sim::game::Stance::Spectate)
+            {
                 return command("!spec off");
             }
             if game.stance() == carve_sim::game::Stance::Spectate {
@@ -425,7 +428,7 @@ impl Session {
                     Escape if down => Some(Event::Pause),
                     Enter | NumpadEnter if unbound => Some(Event::Chat),
                     Backquote if unbound => Some(Event::Console),
-                    _ => game.controls.key(chord, true),
+                    _ => game.controls.play_press(chord, game.stance()),
                 };
                 if let Some(event) = event {
                     return ui.event(game, event);
