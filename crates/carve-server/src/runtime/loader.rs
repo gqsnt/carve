@@ -70,11 +70,18 @@ impl ServerRuntime {
             let name = load.name.clone();
             let target = load.target.clone();
             let warm = load.warm.take();
+            #[cfg(feature = "test-support")]
+            let delay = self.loader.delay;
             match thread::Builder::new()
                 .name("carve-preload".into())
                 .stack_size(4 * 1024 * 1024)
-                .spawn(move || rotation.load_world(&name, &target, warm))
-            {
+                .spawn(move || {
+                    #[cfg(feature = "test-support")]
+                    if !delay.is_zero() {
+                        thread::sleep(delay);
+                    }
+                    rotation.load_world(&name, &target, warm)
+                }) {
                 Ok(worker) => self.loader.job = Some(Job { load, worker }),
                 Err(e) => self.finish_load(load, Err(e.into()), now)?,
             }

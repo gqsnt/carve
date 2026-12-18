@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(test)]
+#[cfg(feature = "test-support")]
 pub(crate) type AcceptedInputs = fn(&World, &mut [Option<TickInput>]);
 
 pub(crate) const EXPIRY: Duration = Duration::from_secs(10);
@@ -173,9 +173,9 @@ pub(crate) struct Endpoint {
     pub(crate) deadlines: Deadlines,
     pub(crate) info: ServerInfo,
     pub(crate) traffic: Traffic,
-    #[cfg(test)]
+    #[cfg(feature = "test-support")]
     pub(crate) planted_delay: Duration,
-    #[cfg(test)]
+    #[cfg(feature = "test-support")]
     pub(crate) accepted: Option<AcceptedInputs>,
     next_roster: u32,
     grid: interest::Interest,
@@ -221,6 +221,10 @@ fn protected_in_place(
     }
 }
 impl Endpoint {
+    #[cfg(feature = "test-support")]
+    pub(crate) fn probes(&self) -> usize {
+        self.grid.probes
+    }
     pub(crate) fn describe(server: &Server, name: &str) -> Result<ServerInfo> {
         let name = ServerName::from(name)
             .ok()
@@ -268,9 +272,9 @@ impl Endpoint {
             deadlines: Default::default(),
             info,
             traffic: Traffic::default(),
-            #[cfg(test)]
+            #[cfg(feature = "test-support")]
             planted_delay: Duration::ZERO,
-            #[cfg(test)]
+            #[cfg(feature = "test-support")]
             accepted: None,
             next_roster: 0,
             grid: interest::Interest::new(capacity),
@@ -1031,7 +1035,7 @@ impl Endpoint {
 
     pub fn tick(&mut self, net: &Network, now: Instant) -> TickStats {
         let start = Instant::now();
-        #[cfg(test)]
+        #[cfg(feature = "test-support")]
         if !self.planted_delay.is_zero() {
             std::thread::sleep(self.planted_delay);
         }
@@ -1072,7 +1076,7 @@ impl Endpoint {
                 p.credits = p.credits.saturating_sub(1);
             }
         }
-        #[cfg(test)]
+        #[cfg(feature = "test-support")]
         if let Some(inject) = self.accepted {
             inject(&self.server, &mut batch);
         }

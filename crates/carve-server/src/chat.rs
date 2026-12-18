@@ -441,7 +441,6 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use carve_plugins::command::Chat;
     #[test]
     fn refill_slow_mode_and_transfer_keep_one_budget() -> Result<()> {
         let p = Policy {

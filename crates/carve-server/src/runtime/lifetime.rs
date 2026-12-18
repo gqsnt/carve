@@ -192,8 +192,23 @@ impl ServerRuntime {
             let protected = self.protected(epoch) || incoming.contains(&epoch);
             let old = w.state;
             let reserved = w.reservation.slot;
+            // Keep the lazy head's own reservation until teardown. Neither
+            // this fallback nor its protected runs borrow a rotation slot.
+            if old.active()
+                && w.target.presence == Presence::Lazy
+                && w.overrun_streak >= self.config().overrun_limit
+            {
+                self.worlds[i].evacuating = true;
+                self.worlds[i]
+                    .game
+                    .server
+                    .broadcast(format_args!("World over budget • returning to landing"));
+                self.detach(i, None, now);
+            }
             let w = &mut self.worlds[i];
-            if let Slot::Head(id) = reserved {
+            if let Slot::Head(id) = reserved
+                && !w.evacuating
+            {
                 let hot = match w.target.presence {
                     Presence::Lazy => false,
                     Presence::Above(n) => population >= usize::from(n),

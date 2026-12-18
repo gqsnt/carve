@@ -4,8 +4,11 @@ use super::*;
 use carve_db::{
     AccountId, Action, Decision, FileBlobStore, StorageService, Zone, ZoneKind, blob::Probe,
 };
+use carve_server::TickStats;
+use carve_sim::{Bounds, Vec3};
 use std::process::Command;
 use std::sync::atomic::Ordering::{Acquire, Release};
+use std::{path::PathBuf, sync::Arc};
 
 const NAMES: [&str; 10] = [
     "bhop_a", "bhop_b", "bhop_c", "bhop_d", "bhop_e", "bhop_f", "bhop_g", "bhop_h", "bhop_i",
@@ -235,7 +238,7 @@ impl Database {
     }
 }
 struct Site {
-    hub: Hub,
+    hub: RuntimeHarness,
     probe: Arc<Probe>,
 }
 impl Site {
@@ -244,7 +247,7 @@ impl Site {
         cfg.mapcycle = NAMES.map(str::to_owned).into();
         cfg.hub.capacity = 512;
         cfg.hub.max_worlds = 10;
-        cfg.hub.rally_enabled = false;
+        cfg.auth.issuer = auth::Issuer::generate()?.public_key();
         cfg.hub.tail_reserve = 9;
         cfg.hub.key_file = db.dir.0.join(format!("site{index}.seed"));
         if db.pg.is_some() {
@@ -253,18 +256,13 @@ impl Site {
         }
         let mut rotation = cfg.prepare(Some(NAMES[0]), None)?;
         let probe = Arc::<Probe>::default();
-        rotation.probe = Some(probe.clone());
-        let mut hub = Hub::bind(rotation)?;
+        rotation.monitor_blobs(probe.clone());
+        let mut hub = RuntimeHarness::bind(rotation)?;
         for name in &NAMES[1..] {
-            let load = hub.reserve(
-                hub.channels[0].target.clone(),
-                (*name).into(),
-                Purpose::Rotate(0),
-                None,
-            )?;
-            hub.attach(
-                hub.rotation.load_world(name, &load.target, None)?,
-                load,
+            let world = hub.load(0, name)?;
+            hub.mount(
+                0,
+                world,
                 Lifecycle::Overtime {
                     since: Instant::now(),
                 },
@@ -277,7 +275,7 @@ impl Site {
         Ok(site)
     }
     fn service(&self) -> &StorageService {
-        self.hub.rotation.storage.as_ref().unwrap()
+        self.hub.service()
     }
     fn barrier(&self) -> Result<()> {
         // Queue one open for an existing world. Reply follows all prior writes
@@ -285,12 +283,12 @@ impl Site {
         drop(self.service().world(NAMES[0], 42)?);
         Ok(())
     }
-    fn map(&mut self, i: usize) -> &mut MapWorld {
-        &mut self.hub.worlds[i].game.server
+    fn map(&mut self, i: usize) -> &mut World {
+        self.hub.world_mut(i)
     }
     fn policy(&mut self, peer: &mut Self, target: AccountId) -> Result<u64> {
         let start = Instant::now();
-        self.map(4).host.admin().moderate(Decision {
+        self.map(4).host.storage().moderate(Decision {
             actor: AccountId(17),
             reason: "cross-hub policy".into(),
             action: Action::Mute {
@@ -299,14 +297,14 @@ impl Site {
             },
         })?;
         loop {
-            for realm in &mut peer.hub.worlds {
-                realm.game.server.poll_storage()?
+            for i in 0..peer.hub.snapshot().worlds {
+                peer.hub.world_mut(i).refresh_storage()?;
             }
-            if peer.hub.worlds.iter_mut().all(|w| {
-                w.game
-                    .server
+            if (0..peer.hub.snapshot().worlds).all(|i| {
+                peer.hub
+                    .world(i)
                     .host
-                    .storage()
+                    .boards()
                     .access()
                     .is_some_and(|p| p.muted(target, 0))
             }) {
@@ -325,7 +323,7 @@ fn p99(values: &[u64]) -> u64 {
     v.sort_unstable();
     v[(v.len() * 99).div_ceil(100) - 1]
 }
-fn join(world: &mut MapWorld, first: u64, n: u64) -> Result<()> {
+fn join(world: &mut World, first: u64, n: u64) -> Result<()> {
     for i in 0..n {
         let player = first + i;
         let slot = world.join_as(
@@ -338,11 +336,11 @@ fn join(world: &mut MapWorld, first: u64, n: u64) -> Result<()> {
     }
     Ok(())
 }
-fn tick(world: &mut MapWorld, n: usize, forward: f32) -> TickStats {
+fn tick(world: &mut World, n: usize, forward: f32) -> TickStats {
     let mut inputs = [None; 500];
     for (i, p) in inputs[..n].iter_mut().enumerate() {
         *p = Some(carve_net::TickInput {
-            tick: world.clock + 1,
+            tick: world.clock() + 1,
             input: carve_net::Input {
                 view_epoch: world.session(i).unwrap().runner.view_epoch,
                 cmd: UserCmd {
@@ -375,7 +373,7 @@ fn quiet(db: &Database, a: &mut Site, b: &mut Site) -> Result<()> {
     for i in 0..1000 {
         let w = a.map(3);
         let revision = w.arena.map.revision(45, 0);
-        let store = w.host.storage();
+        let store = w.host.admin();
         store.account(actor, "suite", "Pilot50001")?;
         store.mount(revision)?;
         for action in [
@@ -397,7 +395,7 @@ fn quiet(db: &Database, a: &mut Site, b: &mut Site) -> Result<()> {
         }
         if i % 100 == 99 {
             a.barrier()?;
-            a.map(3).poll_storage()?;
+            a.map(3).refresh_storage()?;
         }
     }
     b.barrier()?;
@@ -416,7 +414,7 @@ fn quiet(db: &Database, a: &mut Site, b: &mut Site) -> Result<()> {
     Ok(())
 }
 fn drive(
-    world: &mut MapWorld,
+    world: &mut World,
     n: usize,
     sections: u64,
     storage: &mut Vec<u64>,
@@ -451,7 +449,7 @@ fn drive(
         world.host.eligible_finishes() - before
     )
 }
-fn release(w: &mut MapWorld, n: usize) {
+fn release(w: &mut World, n: usize) {
     for i in 0..n {
         w.leave(i)
     }
@@ -484,7 +482,7 @@ fn burst(
         &mut storage,
         None,
     )?;
-    // Writes from a second Hub overlap both a serialized leaderboard
+    // Writes from a second RuntimeHarness overlap both a serialized leaderboard
     // transaction and the injected 50 ms media delay on its own worker.
     for j in 0..4 {
         let runner = first + 500 + j;
@@ -601,14 +599,15 @@ fn outage(db: &Database, a: &mut Site, b: &mut Site) -> Result<()> {
     )?;
     let up = Instant::now();
     for site in [&mut *a, &mut *b] {
-        site.hub.control.population(1)?;
+        // Wake both reconnecting control workers with an idempotent request.
+        site.hub.request(NAMES[0])?;
     }
     a.map(0).flush_records()?;
     db.verify(id, 500, 5)?;
     let recovered = ns(up);
     for site in [&mut *a, &mut *b] {
-        for w in &mut site.hub.worlds {
-            if let Err(e) = w.game.server.poll_storage() {
+        for i in 0..site.hub.snapshot().worlds {
+            if let Err(e) = site.hub.world_mut(i).refresh_storage() {
                 eprintln!("outage notification {e:#}");
                 errors += 1;
             }

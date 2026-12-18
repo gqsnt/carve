@@ -4,9 +4,11 @@ mod arena;
 mod catalog;
 pub mod chat;
 mod config;
-pub use config::{Rotation, ServerConfig};
+pub use config::{Asset, Rotation, ServerConfig};
 mod endpoint;
 pub mod runtime;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 mod world;
 pub use runtime::ServerRuntime;
 pub use world::{DEFAULT_CAPACITY, Server, Session, TickStats, World, WorldPolicy};

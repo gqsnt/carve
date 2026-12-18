@@ -1,0 +1,1422 @@
+//! Exercise the demo pool with additional lazy and role-restricted channels.
+use super::*;
+use carve_db::{
+    MediaReader,
+    admin::Role,
+    authority::{self, Operation, Provision},
+    hub as ledger,
+};
+use carve_net::world::{DirectoryState, flags};
+use carve_server::runtime::{Access, AccessGate, Control, Gravity, Listing, Pool, Presence};
+#[cfg(feature = "postgres")]
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub(super) fn fleet() -> Result<(Fixture, ServerConfig)> {
+    let mut c: ServerConfig = toml::from_str(include_str!("../../../../config/bhop-eu.toml"))?;
+    c.mapcycle
+        .extend(["bhop_strvfe02".into(), "bhop_aztec".into()]);
+    c.hub.channels[1].presence = Presence::Above(12);
+    c.hub.channels[1].capacity = 160;
+    let mut extra = c.hub.channels[1].clone();
+    extra.presence = Presence::Lazy;
+    extra.id = 3;
+    extra.slug = "expert".into();
+    extra.label = "Expert".into();
+    extra.capacity = 128;
+    extra.lease_offset = 0;
+    extra.pool = Pool::NamedCycle(c.mapcycle[4..].to_vec());
+    c.hub.channels.push(extra.clone());
+    extra.id = 4;
+    extra.slug = "staff".into();
+    extra.label = "Staff".into();
+    extra.capacity = 8;
+    extra.pool = Pool::Fixed("bhop_aztec".to_string());
+    extra.access = restricted(Role::Moderator, Role::Moderator);
+    c.hub.channels.push(extra);
+    c.hub.max_worlds = 8;
+    c.hub.tail_reserve = 3;
+    c.auth.issuer = auth::Issuer::generate()?.public_key();
+    let f = Fixture::with_maps(&c.mapcycle.iter().map(String::as_str).collect::<Vec<_>>())?;
+    c.database = f.0.join("hub.sqlite");
+    c.maps_dir = f.0.clone();
+    c.cache_enabled = false;
+    c.bind = "127.0.0.1:0".parse()?;
+    c.hub.key_file = f.0.join("id.seed");
+    c.hub.countdown_seconds = 1;
+    Ok((f, c))
+}
+fn restricted(play: Role, watch: Role) -> Access {
+    Access {
+        play: AccessGate::Staff(play),
+        watch: AccessGate::Staff(watch),
+    }
+}
+fn role(f: &Fixture, n: i64, role: Role) -> Result<AccountId> {
+    manage(f, Operation::Account(principal(n)?, Provision::Role(role)))?.context("provision role")
+}
+pub(super) fn principal(n: i64) -> Result<carve_db::Principal> {
+    carve_db::Principal::new("carve-dev", "test", &n.to_string())
+}
+pub(super) fn manage(f: &Fixture, op: Operation) -> Result<Option<AccountId>> {
+    authority::manage(ledger::Source::Sqlite(f.0.join("hub.sqlite")), op)
+}
+pub(super) fn ticket(issuer: &auth::Issuer, n: i64, name: &str) -> Result<auth::Ticket> {
+    issuer.mint(n, "test", name, "dev", "carve", auth::now() + 1800)
+}
+fn sid(r: &Remote) -> Result<SessionId> {
+    r.resume()
+        .and_then(|v| v.session_id())
+        .context("no signed grant")
+}
+fn wait(
+    h: &mut RuntimeHarness,
+    now: Instant,
+    predicate: impl Fn(&RuntimeHarness) -> bool,
+) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        h.schedule(now)?;
+        if predicate(h) {
+            return Ok(());
+        }
+        ensure!(start.elapsed() < seconds(5), "scheduler timeout");
+        thread::yield_now()
+    }
+}
+fn accept(h: &mut RuntimeHarness, r: &mut Remote) -> Result<()> {
+    pump(h, r, 12, None)?;
+    let offer = r.transition().context("missing transfer")?;
+    ensure!(offer.phase == Phase::Prepare, "missing Prepare");
+    r.prepared(world::Prepared {
+        destination: offer.destination,
+        ready: true,
+    })?;
+    pump(h, r, 8, None)?;
+    ensure!(
+        r.transition().is_some_and(|o| o.phase == Phase::Commit),
+        "missing Commit"
+    );
+    complete(h, r, Instant::now)
+}
+
+#[test]
+fn typed_pools_ruleset_slot_validation_and_legacy_toml() -> Result<()> {
+    let old: ServerConfig = toml::from_str(include_str!("../../../../config/server.toml"))?;
+    old.hub.validate()?;
+    assert!(old.hub.channels.is_empty());
+    let (_f, mut c) = fleet()?;
+    c.hub.validate()?;
+    for mutation in 0..8 {
+        let mut bad = c.hub.clone();
+        match mutation {
+            0 => bad.tail_reserve = 9,
+            1 => bad.channels[0].presence = Presence::Lazy,
+            2 => bad.channels[2].id = 2,
+            3 => bad.channels[2].capacity = 501,
+            4 => bad.channels[0].listing = Listing::Hidden,
+            5 => bad.ruleset = None,
+            6 => bad.tail_reserve = usize::MAX,
+            _ => bad.channels[1].access.watch = AccessGate::Staff(Role::Player),
+        }
+        assert!(bad.validate().is_err(), "mutation {mutation}");
+    }
+    let (_f, mut missing) = fleet()?;
+    missing.mapcycle.clear();
+    assert!(missing.prepare(None, None).is_err());
+    c.tickrate = Some(128.);
+    assert!(RuntimeHarness::bind(c.prepare(None, None)?).is_err());
+    let (_f, mut c) = fleet()?;
+    c.mode = "surf".into();
+    assert!(RuntimeHarness::bind(c.prepare(None, None)?).is_err());
+    let (_f, mut c) = fleet()?;
+    c.plugins.retain(|name| name != "zones");
+    assert!(
+        c.prepare(None, None)
+            .is_err_and(|e| e.to_string().contains("ranked play requires zones"))
+    );
+    let (_f, mut c) = fleet()?;
+    let mut db = Sqlite::open(&c.database)?;
+    let map = db.map(&c.mapcycle[4], 46)?;
+    db.set_tier(
+        map,
+        carve_db::MapTier {
+            tier: Some(6),
+            provenance: "test".into(),
+        },
+    )?;
+    c.hub.channels[2].pool = Pool::Tiers([5, 7]);
+    let h = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    assert_eq!(h.pool(2), ["bhop_strvfe02"]);
+    assert_eq!(h.snapshot().worlds, 1);
+    assert_eq!(h.snapshot().arena_loads, 1);
+    Ok(())
+}
+
+#[test]
+fn live_arenas_survive_zero_cache_and_last_pin_releases() -> Result<()> {
+    for mib in [0, 1] {
+        let (_f, mut c) = fleet()?;
+        c.hub.arena_cache_mb = mib;
+        let h = RuntimeHarness::bind(c.prepare(None, None)?)?;
+        let world = h.world(0);
+        let name = &world.arena.name;
+        let pin = h.warm(name).context("live weak reference")?;
+        assert!(Arc::ptr_eq(&pin, &world.arena));
+        let other = "bhop_aztec";
+        let server = h.load(2, other)?;
+        assert!(server.arena.bytes() < 1 << 20);
+        let last = Arc::downgrade(&server.arena);
+        drop(server);
+        assert_eq!(last.upgrade().is_some(), mib != 0);
+        let server = h.load(2, other)?;
+        assert_eq!(h.snapshot().arena_loads, if mib == 0 { 3 } else { 2 });
+        assert!(Arc::ptr_eq(&server.arena, &h.warm(other).unwrap()));
+    }
+    Ok(())
+}
+
+// The native preloader runs a separate, authenticated no-slot catalog
+// exchange. Sockets that are handed an already loaded arena skip this path.
+fn manifest(
+    h: &mut RuntimeHarness,
+    info: carve_net::ServerInfo,
+    prior: Option<&auth::Resume>,
+    ticket: Option<&auth::Ticket>,
+) -> Result<carve_net::Manifest> {
+    let addr = h.local_addr()?;
+    thread::scope(|s| {
+        let task = s.spawn(move || {
+            Remote::manifest_for(addr, "loader", info.identity, ticket, prior, || true)
+        });
+        let start = Instant::now();
+        while !task.is_finished() {
+            h.poll(Instant::now())?;
+            ensure!(start.elapsed() < seconds(5), "catalog exchange timeout");
+            thread::yield_now()
+        }
+        let (bound, manifest) = task.join().ok().context("manifest worker panicked")??;
+        ensure!(
+            bound.identity == info.identity && bound.map == info.map,
+            "wrong manifest"
+        );
+        Ok(manifest)
+    })
+}
+
+#[test]
+fn preflight_uses_live_serial_and_resume_uses_only_previous_grant() -> Result<()> {
+    let (f, mut c) = fleet()?;
+    let issuer = auth::Issuer::generate()?;
+    c.auth.issuer = issuer.public_key();
+    staff(&f, 401)?;
+    let cert = ticket(&issuer, 401, "loader")?;
+    let mut h = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut user = connect_with(&mut h, 0, "loader", None, Some(&cert))?;
+    let id = sid(&user)?;
+    let home = user.info;
+    h.navigate(id, Navigate::Channel(4), Instant::now())?;
+    wait(&mut h, Instant::now(), |h| h.snapshot().worlds == 2)?;
+    pump(&mut h, &mut user, 10, None)?;
+    let offer = user.transition().context("Prepare")?;
+    assert_eq!(offer.info.map.as_str(), "bhop_aztec");
+    let lease = user.resume().unwrap().clone();
+    let preview = lease.preflight(offer);
+    assert!(manifest(&mut h, offer.info, None, Some(&cert)).is_err());
+    assert!(manifest(&mut h, offer.info, Some(&lease), Some(&cert)).is_err());
+    let mut stale = offer;
+    stale.destination.serial += 1;
+    assert!(
+        manifest(
+            &mut h,
+            offer.info,
+            Some(&lease.preflight(stale)),
+            Some(&cert)
+        )
+        .is_err()
+    );
+    let data = manifest(&mut h, offer.info, Some(&preview), Some(&cert))?;
+    assert_eq!(data.content, h.world(1).arena.map.collision.content);
+    assert_eq!(h.population(), 1);
+    assert_eq!(h.status(1).traffic.joined, 0);
+    assert_eq!(h.locate(id).unwrap().0, 0);
+    accept(&mut h, &mut user)?;
+    assert_eq!(user.resume().unwrap().scene().unwrap().map, offer.info.map);
+    assert!(manifest(&mut h, offer.info, Some(&preview), Some(&cert)).is_err());
+    let actual = manifest(&mut h, offer.info, user.resume(), Some(&cert))?;
+    assert_eq!(actual.content, data.content);
+    user = relog(&mut h, &mut user, "loader", &cert)?;
+    assert_eq!(h.locate(id).unwrap().0, 1);
+    revoke(&mut h, &f, 401)?;
+    assert!(manifest(&mut h, offer.info, user.resume(), Some(&cert)).is_err());
+    let public = manifest(&mut h, home, user.resume(), Some(&cert))?;
+    assert_ne!(public.content, data.content);
+    assert_eq!(h.population(), 1);
+    Ok(())
+}
+
+#[test]
+fn scoped_catalog_can_prepare_before_promotion_and_bad_summary_recovers() -> Result<()> {
+    let (_f, c) = fleet()?;
+    let mut h = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut user = connect(&mut h, 0, "loader", None)?;
+    let (i, p) = h.locate(sid(&user)?).unwrap();
+    let start = Instant::now();
+    h.plan(0, "bhop_eazy_v2", start + seconds(60));
+    wait(&mut h, start, |h| h.snapshot().worlds == 2)?;
+    pump(&mut h, &mut user, 10, None)?;
+    let offer = user.transition().context("Prepare")?;
+    let preview = user.resume().unwrap().preflight(offer);
+    assert_eq!(h.status(1).state, Lifecycle::Preparing);
+    let data = manifest(&mut h, offer.info, Some(&preview), None)?;
+    assert_eq!(data.content, h.world(1).arena.map.collision.content);
+    assert!(user.hub().is_some());
+    h.corrupt_directory(i, p, start + seconds(60))?;
+    pump(&mut h, &mut user, 10, None)?;
+    assert!(user.hub().is_none());
+    assert_eq!(user.summary_errors(), 1);
+    h.publish();
+    pump(&mut h, &mut user, 10, None)?;
+    assert!(user.hub().is_some());
+    assert_eq!(user.summary_errors(), 1);
+    assert_eq!(h.population(), 1);
+    Ok(())
+}
+
+fn discovery(h: &mut RuntimeHarness) -> Result<carve_net::ServerInfo> {
+    let addr = h.local_addr()?;
+    thread::scope(|s| {
+        let reply = s.spawn(move || carve_net::query(addr, seconds(2)));
+        while !reply.is_finished() {
+            h.poll(Instant::now())?;
+            thread::yield_now();
+        }
+        Ok(reply.join().unwrap()?.info)
+    })
+}
+
+#[test]
+fn discovery_uses_hub_capacity_even_when_public_population_exceeds_one_head() -> Result<()> {
+    for gravity in [Gravity::Landing, Gravity::MostPopulated] {
+        let (_f, mut c) = fleet()?;
+        c.hub.gravity = gravity;
+        c.hub.channels[0].capacity = 1;
+        c.hub.channels[2].presence = Presence::AlwaysHot;
+        c.hub.channels[2].capacity = 3;
+        let mut h = RuntimeHarness::bind(c.prepare(None, None)?)?;
+        let landing = h.head(0).context("no landing")?;
+        let expert = h.head(2).context("no expert")?;
+        h.world_mut(landing).join("first", false)?;
+        h.world_mut(expert).join("second", false)?;
+        h.world_mut(expert).join("third", false)?;
+        let info = discovery(&mut h)?;
+        assert_eq!((info.players, info.capacity), (3, 500));
+        let target = match gravity {
+            Gravity::Landing => landing,
+            Gravity::MostPopulated => expert,
+        };
+        assert_eq!(info.map.as_str(), h.world(target).arena.name);
+        assert_eq!(h.status(landing).info.capacity, 1);
+        assert_eq!(h.status(expert).info.capacity, 3);
+    }
+    Ok(())
+}
+
+#[test]
+fn independent_heads_coalesce_sleep_and_recover() -> Result<()> {
+    let (f, c) = fleet()?;
+    let mut h = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut a = connect(&mut h, 0, "first", None)?;
+    let mut b = connect(&mut h, 0, "second", None)?;
+    let (x, y) = (sid(&a)?, sid(&b)?);
+    let now = Instant::now();
+    let panel = h.directory(x)?;
+    assert_eq!(panel.landing, 1);
+    assert_eq!(panel.worlds.len(), 4);
+    assert!(
+        panel.worlds[1..]
+            .iter()
+            .all(|w| w.state == DirectoryState::Dormant && w.epoch == 0)
+    );
+    assert_ne!(panel.worlds[3].flags & flags::LOCKED, 0);
+    assert!(h.navigate(x, Navigate::Channel(4), now).is_err());
+    assert!(h.snapshot().queued == 0 && h.channel(3).waiters == 0);
+    for id in [x, x, y] {
+        h.navigate(id, Navigate::Channel(3), now)?;
+    }
+    assert_eq!(h.snapshot().queued, 1);
+    assert_eq!(h.channel(2).waiters, 2);
+    assert!(h.waiting(2, x) && h.waiting(2, y));
+    h.publish();
+    assert_eq!(h.directory(x)?.worlds[2].state, DirectoryState::Preparing);
+    assert_eq!(h.world(0).online(), 2);
+    wait(&mut h, now, |h| h.head(2).is_some())?;
+    accept(&mut h, &mut a)?;
+    accept(&mut h, &mut b)?;
+    let expert = h.head(2).unwrap();
+    assert_eq!(h.world(expert).online(), 2);
+    assert_eq!(h.snapshot().arena_loads, 2);
+    for n in 0..9 {
+        h.world_mut(0).join(&format!("extra{n}"), false)?;
+    }
+    h.schedule(now)?;
+    assert!(h.head(1).is_none() && !h.snapshot().loading);
+    let extra = h.world_mut(0).join("twelfth", false)?;
+    wait(&mut h, now, |h| h.head(1).is_some())?;
+    let intermediate = h.head(1).map(|i| h.status(i).id.generation);
+    let original = h.head(2).map(|i| h.status(i).id.generation);
+    h.request_rotation("beginner", "bhop_eazy_v2")?;
+    wait(&mut h, now, |h| {
+        matches!(h.channel(0).activation, Some((_, true)))
+    })?;
+    h.schedule(now + seconds(2))?;
+    assert_eq!(h.world(h.head(0).unwrap()).arena.name, "bhop_eazy_v2");
+    assert_eq!(h.head(1).map(|i| h.status(i).id.generation), intermediate);
+    assert_eq!(h.head(2).map(|i| h.status(i).id.generation), original);
+    assert!((0..h.world(expert).capacity()).all(|p| !h.travelling(expert, p)));
+    h.request_rotation("expert", "bhop_aztec")?;
+    wait(&mut h, now, |h| {
+        matches!(h.channel(2).activation, Some((_, true)))
+    })?;
+    h.schedule(now + seconds(2))?;
+    assert_eq!(h.head(1).map(|i| h.status(i).id.generation), intermediate);
+    assert_eq!(h.channel(2).cursor, 1);
+    for (client, id) in [(&mut a, x), (&mut b, y)] {
+        assert!(h.world(expert).lookup(id).is_some());
+        client.disconnect();
+    }
+    wait_for_disconnects(&mut h, expert)?;
+    h.world_mut(0).leave(extra);
+    h.schedule(now + seconds(4))?;
+    let live = h.head(2).context("expert head")?;
+    assert!(matches!(h.status(live).state, Lifecycle::Draining { .. }));
+    h.schedule(now + GRACE + seconds(5))?;
+    assert!(h.head(2).is_none() && h.head(1).is_none());
+    assert_eq!(h.channel(2).cursor, 1);
+    let db = rusqlite::Connection::open(f.0.join("hub.sqlite"))?;
+    let start = Instant::now();
+    while db.query_row(
+        "SELECT COUNT(DISTINCT channel) FROM hub_commands WHERE outcome='applied'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? != 2
+    {
+        h.schedule(Instant::now())?;
+        ensure!(start.elapsed() < seconds(4), "durable ACK missing");
+        thread::yield_now();
+    }
+    drop(h);
+    let (_, mut resumed) = fleet()?;
+    resumed.database = f.0.join("hub.sqlite");
+    resumed.maps_dir = f.0.clone();
+    resumed.hub.key_file = f.0.join("id.seed");
+    let h = RuntimeHarness::bind(resumed.prepare(None, None)?)?;
+    assert_eq!(h.snapshot().worlds, 1);
+    assert_eq!(h.world(0).arena.name, "bhop_eazy_v2");
+    assert_eq!(h.channel(2).cursor, 1);
+    assert_eq!(h.snapshot().arena_loads, 1);
+    Ok(())
+}
+fn wait_for_disconnects(h: &mut RuntimeHarness, i: usize) -> Result<()> {
+    let start = Instant::now();
+    while h.world(i).online() != 0 {
+        h.poll(Instant::now())?;
+        ensure!(start.elapsed() < seconds(2), "missing disconnect");
+    }
+    Ok(())
+}
+
+pub(super) fn staff(f: &Fixture, n: i64) -> Result<AccountId> {
+    manage(
+        f,
+        Operation::Account(
+            principal(n)?,
+            Provision::Role(carve_db::admin::Role::Moderator),
+        ),
+    )?
+    .context("provision staff")
+}
+
+fn relog(
+    h: &mut RuntimeHarness,
+    r: &mut Remote,
+    name: &str,
+    ticket: &auth::Ticket,
+) -> Result<Remote> {
+    let old = sid(r)?;
+    let next = connect_with(h, 0, name, r.resume(), Some(ticket))?;
+    assert_eq!(old, sid(&next)?);
+    assert!(r.superseded_by(&next));
+    Ok(next)
+}
+fn revoke(h: &mut RuntimeHarness, f: &Fixture, n: i64) -> Result<()> {
+    let account = role(f, n, Role::Player)?;
+    let start = Instant::now();
+    loop {
+        for i in 0..h.snapshot().worlds {
+            h.world_mut(i).refresh_storage()?;
+        }
+        if (0..h.snapshot().worlds).all(|i| {
+            !h.world(i)
+                .host
+                .access()
+                .unwrap()
+                .grants(account, auth::now() as i64)
+                .moderate
+        }) {
+            break;
+        }
+        ensure!(start.elapsed() < seconds(4), "role still projected");
+        thread::yield_now()
+    }
+    Ok(())
+}
+fn account(h: &RuntimeHarness, id: SessionId) -> AccountId {
+    let (i, p) = h.locate(id).unwrap();
+    h.world(i).session(p).unwrap().runner.id
+}
+fn switch(h: &mut RuntimeHarness, r: &mut Remote, channel: usize) -> Result<usize> {
+    let id = sid(r)?;
+    let now = Instant::now();
+    h.navigate(id, Navigate::Channel(h.config().channels[channel].id), now)?;
+    wait(h, now, |h| h.head(channel).is_some())?;
+    accept(h, r)?;
+    let target = h.head(channel).context("channel not ready")?;
+    assert_eq!(h.locate(id).unwrap().0, target);
+    assert_eq!(h.arrival(r.resume()), Some(target));
+    Ok(target)
+}
+#[test]
+fn duplicate_map_signed_routing_and_audience_isolation() -> Result<()> {
+    let (f, mut c) = fleet()?;
+    let issuer = auth::Issuer::generate()?;
+    c.auth.issuer = issuer.public_key();
+    let owner = role(&f, 101, Role::Admin)?;
+    let admin = staff(&f, 102)?;
+    c.hub.channels[3].access = restricted(Role::Admin, Role::Moderator);
+    c.hub.channels[3].listing = Listing::Hidden;
+    c.hub.channels[3].pool = Pool::Fixed(c.mapcycle[0].clone());
+    let mut review = c.hub.channels[3].clone();
+    review.id = 5;
+    review.slug = "review".into();
+    review.label = "Review".into();
+    review.capacity = 4;
+    review.access = restricted(Role::Moderator, Role::Moderator);
+    c.hub.channels.push(review);
+    let mut h = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let a = ticket(&issuer, 101, "host")?;
+    let b = ticket(&issuer, 102, "judge")?;
+    let mut host = connect_with(&mut h, 0, "host", None, Some(&a))?;
+    let mut judge = connect_with(&mut h, 0, "judge", None, Some(&b))?;
+    let (x, y) = (sid(&host)?, sid(&judge)?);
+    assert_eq!(account(&h, x), owner);
+    assert_eq!(account(&h, y), admin);
+    let staff = switch(&mut h, &mut host, 3)?;
+    let hidden = switch(&mut h, &mut judge, 4)?;
+    assert_eq!(h.snapshot().arena_loads, 1);
+    let public = h.head(0).unwrap();
+    let private = h.status(staff).id.generation;
+    let review = h.status(hidden).id.generation;
+    for (i, cap) in [(public, 500), (staff, 8), (hidden, 4)] {
+        assert_eq!(h.world(i).capacity(), cap);
+        assert!(Arc::ptr_eq(&h.world(i).arena, &h.world(public).arena));
+        assert!(h.world(i).host.competition().ranked());
+    }
+    // A public map match is deliberately last. Force the same index
+    // change the scheduler makes when reclaiming an older generation.
+    h.swap_routes(public, hidden);
+    let public = h.head(0).unwrap();
+    let hidden = h.find(review).unwrap();
+    let mut visitor = connect(&mut h, public, "visitor", None)?;
+    let friend = connect_with(
+        &mut h,
+        public,
+        "friend",
+        None,
+        Some(&ticket(&issuer, 103, "friend")?),
+    )?;
+    let (guest, z) = (sid(&visitor)?, sid(&friend)?);
+    assert_eq!(h.locate(guest).unwrap().0, public);
+    assert_eq!(h.locate(z).unwrap().0, public);
+    assert_eq!(h.status(hidden).traffic.joined, 0);
+    host = relog(&mut h, &mut host, "host", &a)?;
+    judge = relog(&mut h, &mut judge, "judge", &b)?;
+    assert_eq!(h.locate(x).unwrap().0, staff);
+    assert_eq!(h.locate(y).unwrap().0, hidden);
+    for id in [guest, z] {
+        for nav in [
+            Navigate::Channel(4),
+            Navigate::World(private),
+            Navigate::World(review),
+            Navigate::Watch(x),
+            Navigate::Watch(y),
+        ] {
+            assert!(h.navigate(id, nav, Instant::now()).is_err());
+        }
+    }
+    for cmd in ["!spec host", "!spec judge"] {
+        pump(&mut h, &mut visitor, 12, Some(cmd))?;
+        assert!(visitor.transition().is_none());
+        assert!(
+            visitor
+                .events()
+                .latest()
+                .unwrap()
+                .line
+                .text
+                .contains("unavailable")
+        );
+    }
+    h.publish();
+    for r in [&mut visitor, &mut judge, &mut host] {
+        pump(&mut h, r, 12, None)?;
+    }
+    let shared = visitor.hub().unwrap();
+    assert_eq!(shared.total, 2);
+    assert!(
+        shared
+            .worlds
+            .iter()
+            .all(|w| w.epoch != private && w.epoch != review)
+    );
+    for r in [&host, &judge] {
+        let list = &r.hub().unwrap().worlds;
+        assert!(list.iter().any(|w| w.epoch == private));
+        assert!(list.iter().any(|w| w.epoch == review));
+    }
+    let watch = judge
+        .hub()
+        .unwrap()
+        .worlds
+        .iter()
+        .find(|w| w.epoch == private)
+        .unwrap();
+    assert_ne!(watch.flags & flags::WATCH_ONLY, 0);
+    assert!(watch.navigate(review).is_none());
+    let before = h.snapshot().directory_encodes;
+    h.publish();
+    h.publish();
+    assert_eq!(h.snapshot().directory_encodes, before);
+    assert!(!h.metrics().contains(&format!("generation=\"{review}\"")));
+    let response = discovery(&mut h)?;
+    assert_eq!((response.players, response.capacity), (2, 500));
+    assert_eq!(response.map, h.status(public).info.map);
+    pump(&mut h, &mut judge, 10, Some(&format!("!spec #{x}")))?;
+    accept(&mut h, &mut judge)?;
+    pump(&mut h, &mut judge, 12, None)?;
+    assert_eq!(judge.view().focus, Some(x));
+    let (i, p) = h.locate(y).unwrap();
+    assert!(h.watch_only(i, p));
+    pump(&mut h, &mut judge, 6, Some("!r"))?;
+    assert_ne!(
+        h.world(i).session(p).unwrap().runner.phase(),
+        carve_plugins::Phase::Running
+    );
+    revoke(&mut h, &f, 101)?;
+    assert_eq!(h.locate(x).unwrap().0, staff);
+    let returned = relog(&mut h, &mut host, "host", &a)?;
+    assert_eq!(h.locate(sid(&returned)?).unwrap().0, public);
+    assert_eq!(h.snapshot().arena_loads, 1);
+    Ok(())
+}
+
+fn run_to_finish(h: &mut RuntimeHarness, r: &mut Remote, forward: f32) -> Result<carve_db::Board> {
+    let board = run_to_edge(h, r, forward)?;
+    h.flush()?;
+    Ok(board)
+}
+fn run_to_edge(h: &mut RuntimeHarness, r: &mut Remote, forward: f32) -> Result<carve_db::Board> {
+    let (i, p) = h.locate(sid(r)?).context("runner")?;
+    let arena = h.world(i).arena.clone();
+    pump(h, r, 6, Some("!r"))?;
+    let mut running = false;
+    for _ in 0..2500 {
+        r.step(
+            &arena.map,
+            UserCmd {
+                forward,
+                ..Default::default()
+            },
+            None,
+        )?;
+        let t = Instant::now();
+        h.release_at(i, t);
+        h.advance_to(t)?;
+        r.poll(&arena.map)?;
+        let runner = &h.world(i).session(p).context("departed")?.runner;
+        match runner.phase() {
+            carve_plugins::Phase::Running => running = true,
+            carve_plugins::Phase::Invalid => anyhow::bail!("run invalid"),
+            carve_plugins::Phase::Finished => {
+                let board = runner.board();
+                ensure!(running, "no timed start");
+                return Ok(board);
+            }
+            _ => {}
+        }
+    }
+    anyhow::bail!("missing finish")
+}
+
+#[test]
+fn listed_wr_survives_udp_disconnect_during_verification() -> Result<()> {
+    let (f, mut c) = fleet()?;
+    let issuer = auth::Issuer::generate()?;
+    c.auth.issuer = issuer.public_key();
+    let mut hub = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut witness = connect(&mut hub, 0, "witness", None)?;
+    let mut runner = connect_with(
+        &mut hub,
+        0,
+        "ace",
+        None,
+        Some(&ticket(&issuer, 619, "ace")?),
+    )?;
+    let id = sid(&runner)?;
+    let (_, slot) = hub.locate(id).context("admission")?;
+    let who = hub.world(0).session(slot).context("source")?.runner.id;
+    assert!(who.0 > 0);
+    let db = Sqlite::open(f.0.join("hub.sqlite"))?;
+    hub.inject_verifier_delay(Duration::from_millis(250));
+    let board = run_to_edge(&mut hub, &mut runner, 400.)?;
+    let begin = Instant::now();
+    while hub.snapshot().verifications == 0 {
+        ensure!(begin.elapsed() < seconds(4), "verification did not start");
+        thread::yield_now();
+    }
+    runner.disconnect();
+    while hub.locate(id).is_some() {
+        hub.poll(Instant::now())?;
+        ensure!(begin.elapsed() < seconds(4), "runner still online");
+    }
+    assert!(db.best(board, None)?.is_none());
+    assert_eq!(hub.population(), 1);
+    pump(&mut hub, &mut witness, 10, None)?;
+    hub.flush()?;
+    let record = db.best(board, None)?.context("missing durable record")?;
+    assert_eq!(record.run.player, who);
+    let (_, _, raw) = db.stored_inputs(record.id)?;
+    let proof = carve_plugins::cin::verify(&hub.world(0).arena.map, &raw)?;
+    assert_eq!(proof.run, record.run);
+    assert_eq!(proof.signals.samples, u64::from(proof.applied));
+    assert_eq!(proof.signals.dropped, 0);
+    assert_eq!(hub.snapshot().verifications, 1);
+    pump(&mut hub, &mut witness, 40, None)?;
+    let mut last = None;
+    let mut announcements = 0;
+    while let Some(event) = witness.events().after(last) {
+        last = Some(event.line.id);
+        if event.tone == carve_net::ordered::NoticeTone::WR {
+            assert!(
+                event
+                    .line
+                    .text
+                    .ends_with(&format!("record #{}", record.id.0))
+            );
+            announcements += 1;
+        }
+    }
+    assert_eq!(announcements, 1);
+    Ok(())
+}
+
+#[test]
+fn signed_staff_finish_publishes_verified_records_and_pb_proofs() -> Result<()> {
+    let (f, mut c) = fleet()?;
+    let issuer = auth::Issuer::generate()?;
+    c.auth.issuer = issuer.public_key();
+    let owner = staff(&f, 201)?;
+    let other = staff(&f, 202)?;
+    c.hub.channels[3].pool = Pool::Fixed(c.mapcycle[0].clone());
+    c.hub.channels[3].listing = Listing::Hidden;
+    let mut hub = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut host = connect_with(
+        &mut hub,
+        0,
+        "host",
+        None,
+        Some(&ticket(&issuer, 201, "host")?),
+    )?;
+    let private = switch(&mut hub, &mut host, 3)?;
+    let board = run_to_finish(&mut hub, &mut host, 400.)?;
+    let db = Sqlite::open(f.0.join("hub.sqlite"))?;
+    let wr = db.best(board, None)?.context("missing WR")?;
+    assert_eq!(wr.run.player, owner);
+    assert_eq!(hub.snapshot().verifications, 1);
+    let (run, splits, raw) = db.stored_inputs(wr.id)?;
+    let proof = carve_plugins::cin::verify(&hub.world(0).arena.map, &raw)?;
+    assert_eq!(run, proof.run);
+    assert_eq!(splits, proof.splits);
+    assert!(!db.replay(wr.id)?.is_empty());
+    let mut second = connect_with(
+        &mut hub,
+        0,
+        "other",
+        None,
+        Some(&ticket(&issuer, 202, "other")?),
+    )?;
+    assert_eq!(switch(&mut hub, &mut second, 3)?, private);
+    assert_eq!(run_to_finish(&mut hub, &mut second, 160.)?, board);
+    let pb = db.rank(board, other)?.personal.context("missing PB")?;
+    assert_eq!(pb.0, 2);
+    assert!(pb.1.run.elapsed_ns > run.elapsed_ns);
+    let (saved, splits, proof) = db.stored_inputs(pb.1.id)?;
+    let playback = carve_plugins::cin::verify(&hub.world(0).arena.map, &proof)?;
+    assert_eq!(playback.run, saved);
+    assert_eq!(playback.splits, splits);
+    assert!(!db.replay(pb.1.id)?.is_empty());
+    assert_eq!(hub.snapshot().verifications, 1);
+    assert_eq!(db.rank(board, owner)?.total, 2);
+    let start = Instant::now();
+    loop {
+        for i in 0..hub.snapshot().worlds {
+            hub.world_mut(i).refresh_storage()?;
+        }
+        if hub.world(0).host.standing(owner).is_some() {
+            break;
+        }
+        ensure!(start.elapsed() < seconds(4), "rank not published");
+        thread::yield_now()
+    }
+    assert_eq!(
+        hub.world(0).host.boards().best(board, None)?.unwrap().run,
+        run
+    );
+    Ok(())
+}
+
+#[test]
+fn revocation_aborts_at_both_commit_boundaries() -> Result<()> {
+    aborted_transfer(false)
+}
+
+#[test]
+fn fresh_attempt_aborts_at_both_commit_boundaries() -> Result<()> {
+    aborted_transfer(true)
+}
+
+fn aborted_transfer(restart: bool) -> Result<()> {
+    for enter in [false, true] {
+        let (f, mut c) = fleet()?;
+        let issuer = auth::Issuer::generate()?;
+        c.auth.issuer = issuer.public_key();
+        staff(&f, 301)?;
+        c.hub.channels[2].access.play = AccessGate::Staff(Role::Moderator);
+        let mut h = RuntimeHarness::bind(c.prepare(None, None)?)?;
+        let mut r = connect_with(
+            &mut h,
+            0,
+            "voter",
+            None,
+            Some(&ticket(&issuer, 301, "voter")?),
+        )?;
+        let id = sid(&r)?;
+        let original = r.audio_session();
+        r.navigate(Navigate::Channel(3))?;
+        pump(&mut h, &mut r, 8, None)?;
+        wait(&mut h, Instant::now(), |h| h.head(2).is_some())?;
+        pump(&mut h, &mut r, 12, None)?;
+        let offer = r.transition().context("missing prepare")?;
+        let interrupt = |hub: &mut RuntimeHarness| -> Result<()> {
+            if restart {
+                let (i, p) = hub.locate(id).context("runner")?;
+                let before = hub.attempt(id).context("old attempt")?;
+                hub.world_mut(i).command(p, "!r")?;
+                assert_ne!(before, hub.attempt(id).context("new attempt")?);
+                Ok(())
+            } else {
+                revoke(hub, &f, 301)
+            }
+        };
+        if !enter {
+            interrupt(&mut h)?;
+        }
+        r.prepared(world::Prepared {
+            destination: offer.destination,
+            ready: true,
+        })?;
+        pump(&mut h, &mut r, 10, None)?;
+        let dest = h.head(2).unwrap();
+        if enter {
+            let commit = r.transition().context("missing commit")?;
+            assert_eq!(commit.phase, Phase::Commit);
+            interrupt(&mut h)?;
+            let arena = h.world(dest).arena.clone();
+            let start = Instant::now();
+            while r.transition().is_some() {
+                assert!(!r.poll_commit(&arena.map, commit)?);
+                h.poll(Instant::now())?;
+                h.transfers(Instant::now());
+                ensure!(start.elapsed() < seconds(2), "missing Stay");
+            }
+        }
+        assert!(r.transition().is_none());
+        pump(&mut h, &mut r, 10, None)?;
+        assert_eq!(h.locate(id).unwrap().0, 0);
+        assert_eq!(h.world(dest).online(), 0);
+        assert_eq!(r.audio_session(), original);
+        assert_eq!(h.traffic().transfers, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn staff_gate_revocation_checks_admission_without_disrupting_an_attempt() -> Result<()> {
+    let (f, mut c) = fleet()?;
+    let issuer = auth::Issuer::generate()?;
+    c.auth.issuer = issuer.public_key();
+    staff(&f, 275)?;
+    let mut h = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut user = connect_with(
+        &mut h,
+        0,
+        "official",
+        None,
+        Some(&ticket(&issuer, 275, "official")?),
+    )?;
+    let guest = connect(&mut h, 0, "guest", None)?;
+    let x = sid(&user)?;
+    assert!(
+        h.navigate(sid(&guest)?, Navigate::Channel(4), Instant::now())
+            .is_err()
+    );
+    assert_eq!(h.snapshot().queued, 0);
+    let i = switch(&mut h, &mut user, 3)?;
+    let arena = h.world(i).arena.clone();
+    for _ in 0..50 {
+        user.step(
+            &arena.map,
+            UserCmd {
+                forward: 400.,
+                ..Default::default()
+            },
+            None,
+        )?;
+        let t = Instant::now();
+        h.release_at(i, t);
+        h.advance_to(t)?;
+        user.poll(&arena.map)?;
+    }
+    let (_, slot) = h.locate(x).unwrap();
+    assert!(h.world(i).session(slot).unwrap().protected_run());
+    revoke(&mut h, &f, 275)?;
+    assert!(h.world(i).session(slot).unwrap().protected_run());
+    assert!(h.navigate(x, Navigate::Channel(4), Instant::now()).is_err());
+    assert_eq!(h.locate(x), Some((i, slot)));
+    Ok(())
+}
+
+#[test]
+fn repeated_requests_coalesce_and_votes_stay_per_channel() -> Result<()> {
+    let (_f, c) = fleet()?;
+    let mut h = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut a = connect(&mut h, 0, "Alpha", None)?;
+    let mut b = connect(&mut h, 0, "Beta", None)?;
+    let (x, y) = (sid(&a)?, sid(&b)?);
+    let now = Instant::now();
+    for id in [x, x, x, y] {
+        h.navigate(id, Navigate::Channel(2), now)?;
+        assert_eq!(h.snapshot().queued, 1);
+    }
+    assert_eq!(h.channel(1).waiters, 2);
+    wait(&mut h, now, |h| h.head(1).is_some())?;
+    accept(&mut h, &mut a)?;
+    accept(&mut h, &mut b)?;
+    let first = h.locate(x).unwrap().0;
+    for id in [x, y] {
+        let (j, p) = h.locate(id).unwrap();
+        assert_eq!(j, first);
+        assert!(h.world_mut(j).command(p, "!nominate bhop_eazy_v2").is_err());
+        h.world_mut(j).command(p, "!nominate bhop_octagon")?;
+        h.world_mut(j).command(p, "!rtv")?;
+    }
+    wait(&mut h, now, |h| h.snapshot().worlds == 3)?;
+    assert_eq!(h.world(2).arena.name, "bhop_octagon");
+    assert_eq!(h.status(2).state, Lifecycle::Preparing);
+    assert_eq!(h.world(0).arena.name, "bhop_2easy");
+    assert!(h.channel(0).due.is_none());
+    let due = h.channel(1).due.unwrap();
+    h.schedule(due)?;
+    assert!(matches!(h.status(first).state, Lifecycle::Overtime { .. }));
+    accept(&mut h, &mut a)?;
+    accept(&mut h, &mut b)?;
+    assert_eq!(h.world(2).online(), 2);
+    Ok(())
+}
+
+#[test]
+fn staff_channel_requires_a_role_and_locked_maps_refuse_votes() -> Result<()> {
+    let (f, mut c) = fleet()?;
+    let issuer = auth::Issuer::generate()?;
+    c.auth.issuer = issuer.public_key();
+    staff(&f, 441)?;
+    staff(&f, 442)?;
+    c.hub.channels[3].pool = Pool::Fixed(c.mapcycle[0].clone());
+    c.hub.channels[3].control = Control::Locked;
+    c.hub.channels[3].listing = Listing::Hidden;
+    let mut h = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut a = connect_with(
+        &mut h,
+        0,
+        "organizer",
+        None,
+        Some(&ticket(&issuer, 441, "organizer")?),
+    )?;
+    let mut b = connect_with(
+        &mut h,
+        0,
+        "entrant",
+        None,
+        Some(&ticket(&issuer, 442, "entrant")?),
+    )?;
+    let guest = connect(&mut h, 0, "outsider", None)?;
+    let outsider = sid(&guest)?;
+    let event = switch(&mut h, &mut a, 3)?;
+    let epoch = h.status(event).id.generation;
+    assert_eq!(h.snapshot().arena_loads, 1);
+    assert!(
+        h.navigate(outsider, Navigate::World(epoch), Instant::now())
+            .is_err()
+    );
+    assert!(
+        h.navigate(outsider, Navigate::Watch(sid(&a)?), Instant::now())
+            .is_err()
+    );
+    h.navigate(sid(&b)?, Navigate::World(epoch), Instant::now())?;
+    accept(&mut h, &mut b)?;
+    let (i, p) = h.locate(sid(&b)?).unwrap();
+    assert_eq!(i, event);
+    let why = h.world_mut(i).command(p, "!rtv").unwrap_err();
+    assert_eq!(why.to_string(), "Voting is closed in this world");
+    assert!(h.world(i).host.requested_change().is_none());
+    assert!(h.request_rotation("staff", "bhop_aztec").is_err());
+    Ok(())
+}
+
+#[test]
+fn lazy_wakes_do_not_borrow_heads_or_delay_a_rotation() -> Result<()> {
+    let (_f, mut c) = fleet()?;
+    c.hub.tail_reserve = 1;
+    c.hub.max_worlds = 5;
+    let mut h = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let a = connect(&mut h, 0, "first", None)?;
+    let b = connect(&mut h, 0, "second", None)?;
+    let now = Instant::now();
+    h.navigate(sid(&a)?, Navigate::Channel(2), now)?;
+    h.navigate(sid(&b)?, Navigate::Channel(3), now)?;
+    h.plan(0, "bhop_eazy_v2", now + seconds(1));
+    h.rotate(0, now)?;
+    assert_eq!(
+        h.queued_maps().collect::<Vec<_>>(),
+        ["bhop_eazy_v2", "bhop_lego2", "bhop_strvfe02"]
+    );
+    assert_eq!(h.snapshot().reservations, 4);
+    let begun = Instant::now();
+    h.inject_loader_delay(Duration::from_millis(25));
+    wait(&mut h, now, |h| h.channel(0).ready.is_some())?;
+    assert!(begun.elapsed() < seconds(1));
+    assert!(h.head(1).is_none() && h.head(2).is_none());
+    h.schedule(now + seconds(1))?;
+    assert_eq!(h.world(h.head(0).unwrap()).arena.name, "bhop_eazy_v2");
+    wait(&mut h, now + seconds(1), |h| {
+        h.snapshot().queued == 0 && !h.snapshot().loading
+    })?;
+    assert_eq!(h.snapshot().reservations, 4);
+    assert!(h.snapshot().reservations <= h.config().max_worlds);
+    assert_eq!(h.world(h.head(2).unwrap()).arena.name, "bhop_strvfe02");
+    assert_eq!(h.world(h.head(1).unwrap()).arena.name, "bhop_lego2");
+    assert_eq!(h.snapshot().arena_loads, 4);
+    Ok(())
+}
+
+#[test]
+fn pending_rotation_waits_out_retirement_and_stale_preload_frees_reserve() -> Result<()> {
+    let (_f, c) = fleet()?;
+    let mut h = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let start = Instant::now();
+    let release = h.hold_retirement(2)?;
+    h.request_rotation("expert", "bhop_aztec")?;
+    wait(&mut h, start, |h| h.channel(2).due.is_some())?;
+    for _ in 0..10 {
+        h.schedule(start)?;
+        assert_eq!(h.snapshot().reservations, 2);
+        assert!(h.head(2).is_none());
+    }
+    release.send(())?;
+    wait(&mut h, start, |h| {
+        matches!(h.channel(2).activation, Some((_, true)))
+    })?;
+    h.schedule(start + seconds(2))?;
+    assert_eq!(h.world(h.head(2).unwrap()).arena.name, "bhop_aztec");
+
+    // A competing operator closed the command before Activate. The
+    // unreferenced preloader must be reclaimed, even with no later requests.
+    let now = start + seconds(3);
+    h.plan_activation(0, "bhop_eazy_v2", now, i64::MAX);
+    h.schedule(now)?;
+    wait(&mut h, now, |h| {
+        h.channel(0).due.is_none() && h.snapshot().retiring == 0
+    })?;
+    assert_eq!(h.world(h.head(0).unwrap()).arena.name, "bhop_2easy");
+    assert!(
+        h.snapshot().reservations
+            == h.worlds()
+                .filter(|(_, s, _, _)| !matches!(s, Lifecycle::Overtime { .. }))
+                .count()
+    );
+    Ok(())
+}
+
+#[test]
+fn channel_reservation_lasts_through_worker_teardown() -> Result<()> {
+    let (_f, c) = fleet()?;
+    let mut h = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let client = connect(&mut h, 0, "guest", None)?;
+    let id = sid(&client)?;
+    let start = Instant::now();
+    let tx = h.hold_retirement(2)?;
+    let later = start + seconds(121);
+    for _ in 0..50 {
+        assert!(h.navigate(id, Navigate::Channel(3), later).is_err());
+        assert_eq!(h.snapshot().reservations, 2);
+    }
+    tx.send(())?;
+    wait(&mut h, start, |h| h.snapshot().retiring == 0)?;
+    h.navigate(id, Navigate::Channel(3), later)?;
+    assert_eq!(h.snapshot().reservations, 2);
+    Ok(())
+}
+
+#[test]
+fn signed_lazy_rotation_and_slow_map_evacuation_keep_the_route() -> Result<()> {
+    let (_f, mut c) = fleet()?;
+    let issuer = auth::Issuer::generate()?;
+    c.auth.issuer = issuer.public_key();
+    c.hub.overrun_limit = 2;
+    c.hub.channels[2].capacity = 8;
+    let mut h = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut r = connect_with(
+        &mut h,
+        0,
+        "host",
+        None,
+        Some(&ticket(&issuer, 444, "host")?),
+    )?;
+    let id = sid(&r)?;
+    let audio = r.audio_session();
+    let initial = switch(&mut h, &mut r, 2)?;
+    let now = Instant::now();
+    h.plan(2, "bhop_aztec", now);
+    wait(&mut h, now, |h| h.head(2) != Some(initial))?;
+    accept(&mut h, &mut r)?;
+    let next = h.head(2).context("rotated head")?;
+    assert_eq!(h.locate(id), Some((next, 0)));
+    assert_eq!(h.world(next).arena.name, "bhop_aztec");
+    assert_eq!(h.world(next).capacity(), 8);
+    assert!(h.world_mut(next).command(0, "!zone start 1").is_err());
+    assert_eq!(h.world(next).host.physics(), h.world(0).host.physics());
+    assert_eq!(h.world(initial).online(), 0);
+    assert_eq!(r.audio_session(), audio);
+    let sibling = connect(&mut h, 0, "witness", None)?;
+    let ticks = h.status(0).traffic.ticks;
+    let reserved = h.snapshot().reservations;
+    h.inject_tick_delay(next, Duration::from_millis(12));
+    pump(&mut h, &mut r, 1, None)?;
+    assert!(!h.status(next).evacuating);
+    pump(&mut h, &mut r, 1, None)?;
+    h.inject_tick_delay(next, Duration::ZERO);
+    assert!(h.status(next).evacuating);
+    assert!(matches!(h.status(next).state, Lifecycle::Overtime { .. }));
+    assert!(h.status(next).traffic.over_budget >= 2);
+    assert!(h.status(0).traffic.ticks >= ticks + 2);
+    assert!(!h.status(0).evacuating);
+    assert_eq!(h.snapshot().reservations, reserved);
+    accept(&mut h, &mut r)?;
+    assert_eq!(r.audio_session(), audio);
+    assert_eq!(h.locate(id).unwrap().0, h.head(0).unwrap());
+    assert_eq!(h.population(), 2);
+    assert!(
+        h.navigate(sid(&sibling)?, Navigate::Channel(3), Instant::now())
+            .is_err()
+    );
+    assert_eq!(h.snapshot().reservations, reserved);
+    Ok(())
+}
+
+#[test]
+fn tail_saturation_announces_extension_preserves_running_and_closes_new_starts() -> Result<()> {
+    let (_f, mut c) = fleet()?;
+    c.hub.channels[1].presence = Presence::AlwaysHot;
+    c.hub.tail_reserve = 1;
+    c.hub.overtime_seconds = 180;
+    let mut h = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut athlete = connect(&mut h, 0, "athlete", None)?;
+    let mut observer = connect(&mut h, 0, "observer", None)?;
+    let mut afk = connect(&mut h, 0, "idle watcher", None)?;
+    let z = sid(&afk)?;
+    let x = sid(&athlete)?;
+    let y = sid(&observer)?;
+    let peer = h.world_mut(1).join("witness", false)?;
+    let arena = h.world(0).arena.clone();
+    for _ in 0..50 {
+        athlete.step(
+            &arena.map,
+            UserCmd {
+                forward: 400.,
+                ..Default::default()
+            },
+            None,
+        )?;
+        let t = Instant::now();
+        h.release_at(0, t);
+        h.advance_to(t)?;
+        athlete.poll(&arena.map)?;
+    }
+    let (_, slot) = h.locate(x).unwrap();
+    assert!(h.world(0).session(slot).unwrap().protected_run());
+    pump(&mut h, &mut observer, 8, Some(&format!("!spec #{x}")))?;
+    assert_eq!(observer.view().focus, Some(x));
+    pump(&mut h, &mut afk, 8, Some(&format!("!spec #{x}")))?;
+    assert_eq!(afk.view().focus, Some(x));
+    let now = Instant::now();
+    h.plan(0, "bhop_eazy_v2", now);
+    wait(&mut h, now, |h| h.head(0) != Some(0))?;
+    assert!(matches!(h.status(0).state, Lifecycle::Overtime { .. }));
+    assert!(!h.travelling(0, slot));
+    accept(&mut h, &mut observer)?;
+    assert_eq!(h.locate(y).unwrap().0, h.head(0).unwrap());
+    let idle = h.locate(z).context("AFK spectator")?.1;
+    let away = seconds(h.config().afk_seconds + 1);
+    assert!(h.travelling(0, idle));
+    h.last_active(0, idle, now.checked_sub(away).context("clock")?)?;
+    h.maintain_at(now);
+    h.schedule(now)?;
+    assert!(h.locate(z).is_none());
+    assert_eq!(h.world(0).online(), 1);
+    let when = now + seconds(1);
+    h.plan(1, "bhop_octagon", when);
+    h.schedule(when)?;
+    assert!(h.channel(1).due.unwrap() > when);
+    assert!(
+        h.world(1)
+            .session(peer)
+            .unwrap()
+            .runner
+            .notices()
+            .any(|n| n.text.as_str() == "Rotation delayed — protecting active runs")
+    );
+    assert!(!h.snapshot().loading && h.snapshot().queued == 0);
+    assert_eq!(h.locate(x), Some((0, slot)));
+    assert!(h.world(0).session(slot).unwrap().protected_run());
+    assert!(
+        h.navigate(y, Navigate::World(h.status(0).id.generation), when)
+            .is_err()
+    );
+    h.schedule(now + GRACE + seconds(1))?;
+    assert!(h.world(0).session(slot).unwrap().protected_run());
+    pump(&mut h, &mut athlete, 8, Some("!r"))?;
+    for _ in 0..40 {
+        athlete.step(
+            &arena.map,
+            UserCmd {
+                forward: 400.,
+                ..Default::default()
+            },
+            None,
+        )?;
+        let t = Instant::now();
+        h.release_at(0, t);
+        h.advance_to(t)?;
+        athlete.poll(&arena.map)?;
+    }
+    assert_eq!(
+        h.world(0).session(slot).unwrap().runner.phase(),
+        carve_plugins::Phase::Practice
+    );
+    let limit = now + seconds(h.config().overtime_seconds);
+    h.schedule(limit)?;
+    assert!(h.status(0).evacuating);
+    assert!(h.locate(x).is_some());
+    let expired = h.status(0).id.generation;
+    h.schedule(limit + GRACE)?;
+    assert!(h.locate(x).is_none());
+    // The other channel is waiting for this slot. Once the unresponsive
+    // session expires, the old tail can be reclaimed without waiting again.
+    assert!(h.find(expired).is_none());
+    println!(
+        "reserved tail occupied • rotation announced and extended • spectator moved • 0 protected kicks • new timed start refused at grace"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+#[ignore = "tools/bench/pg-cluster.sh, disposable PostgreSQL 18 only"]
+fn pg_private_wr_and_crash_with_two_activated_heads() -> Result<()> {
+    use carve_db::{
+        FileBlobStore, StorageService,
+        archive::{Media, MediaId, Request},
+    };
+    let scratch = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scratch")
+        .canonicalize()?;
+    let root = PathBuf::from(std::env::var("PGHOST")?).canonicalize()?;
+    let dsn = std::env::var("CARVE_TEST_POSTGRES")?;
+    ensure!(
+        root.parent() == Some(&scratch)
+            && root.join("data/postmaster.pid").is_file()
+            && dsn
+                == format!(
+                    "host={} dbname=postgres user={}",
+                    root.display(),
+                    std::env::var("PGUSER")?
+                ),
+        "private test cluster required"
+    );
+    let (f, mut c) = fleet()?;
+    let issuer = auth::Issuer::generate()?;
+    let configure = |c: &mut ServerConfig| {
+        c.maps_dir = f.0.clone();
+        c.database = f.0.join("hub.sqlite");
+        c.hub.key_file = f.0.join("id.seed");
+        c.auth.issuer = issuer.public_key();
+        c.postgres_env = Some("CARVE_TEST_POSTGRES".into());
+        c.blob_dir = Some(root.join("blobs"));
+        c.hub.channels[2].presence = Presence::AlwaysHot;
+        c.hub.channels[3].pool = Pool::Fixed(c.mapcycle[0].clone());
+        c.hub.channels[3].listing = Listing::Hidden;
+    };
+    configure(&mut c);
+    let primary =
+        StorageService::postgres(&dsn, FileBlobStore::new(root.join("blobs")), &c.mapcycle)?;
+    let source = ledger::Source::Postgres(dsn.clone());
+    let owner = authority::manage(
+        source.clone(),
+        Operation::Account(principal(511)?, Provision::Role(Role::Moderator)),
+    )?
+    .context("reserve")?;
+    let mut origin = Sqlite::open(&c.database)?;
+    let mut first = primary.world(&c.mapcycle[0], 42)?;
+    let original = origin.map(&c.mapcycle[0], 42)?;
+    let local = first.map(&c.mapcycle[0], 42)?;
+    first.replace_zones(local, &origin.zones(original)?)?;
+    primary.observe_drained(|| Ok(()))?;
+    let mut h = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut client = connect_with(
+        &mut h,
+        0,
+        "host",
+        None,
+        Some(&ticket(&issuer, 511, "host")?),
+    )?;
+    let staff = switch(&mut h, &mut client, 3)?;
+    let board = run_to_finish(&mut h, &mut client, 400.)?;
+    let start = Instant::now();
+    let record = loop {
+        first.poll()?;
+        if let Some(record) = first.best(board, None)? {
+            break record;
+        }
+        ensure!(
+            start.elapsed() < seconds(4),
+            "missing public WR on second service"
+        );
+        thread::yield_now()
+    };
+    assert_eq!(record.run.player, owner);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    first.request_media(Request {
+        id: MediaId::Record(record.id),
+        done: Box::new(move |result| {
+            let _ = tx.send(result);
+        }),
+    })?;
+    let Media::Record {
+        record,
+        splits,
+        ghost,
+        inputs,
+    } = rx.recv_timeout(seconds(5))??
+    else {
+        anyhow::bail!("wrong proof media");
+    };
+    let w = h.world(staff);
+    let rules = w.host.competition().rules().context("signed rules")?;
+    let expected = rules.expected(record.run.board)?;
+    let attempt = carve_db::Submission {
+        ticket: Default::default(),
+        expected_course: expected.course_sha256,
+        verifier: None,
+        retention: rules.proof().retention(),
+        run: record.run,
+        splits: splits.into(),
+        inputs: Some(inputs.context("missing proof")?.to_vec()),
+        replay: Some(ghost.to_vec()),
+    };
+    carve_plugins::cin::verify_submission(&w.arena.map, rules, expected, &attempt)?;
+    assert!(!ghost.is_empty());
+    let now = Instant::now();
+    h.request_rotation("beginner", "bhop_eazy_v2")?;
+    h.request_rotation("expert", "bhop_aztec")?;
+    wait(&mut h, now, |h| {
+        [0, 2]
+            .into_iter()
+            .all(|i| matches!(h.channel(i).activation, Some((_, true))))
+    })?;
+    assert_eq!(h.world(h.head(0).unwrap()).arena.name, "bhop_2easy");
+    assert_eq!(h.world(h.head(2).unwrap()).arena.name, "bhop_strvfe02");
+    drop(h);
+    let (_, mut cold) = fleet()?;
+    configure(&mut cold);
+    let mut h = RuntimeHarness::bind(cold.prepare(None, None)?)?;
+    assert_eq!(h.snapshot().worlds, 2);
+    assert_eq!(h.world(h.head(0).unwrap()).arena.name, "bhop_eazy_v2");
+    assert_eq!(h.world(h.head(2).unwrap()).arena.name, "bhop_aztec");
+    wait(&mut h, Instant::now(), |h| {
+        [0, 2].into_iter().all(|i| h.channel(i).finished_seq > 0)
+    })?;
+    assert_eq!(h.snapshot().arena_loads, 2);
+    authority::manage(
+        source,
+        Operation::Account(principal(511)?, Provision::Role(Role::Player)),
+    )?;
+    let start = Instant::now();
+    loop {
+        first.poll()?;
+        if !first
+            .access()
+            .unwrap()
+            .grants(owner, auth::now() as i64)
+            .moderate
+        {
+            break;
+        }
+        ensure!(start.elapsed() < seconds(4), "cross-service revoke");
+        thread::yield_now();
+    }
+    println!(
+        "PostgreSQL verified private WR and replay across services • activation before crash • 2 recovered heads • role revoked"
+    );
+    Ok(())
+}
+
+#[test]
+fn overlay_fuzzy_search_is_limited_to_the_channel_pool() -> Result<()> {
+    let (_f, c) = fleet()?;
+    let mut h = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut user = connect(&mut h, 0, "player", None)?;
+    pump(&mut h, &mut user, 12, Some("!maps lgo2"))?;
+    assert!(user.sheet().is_none_or(|s| s.maps.is_empty()));
+    switch(&mut h, &mut user, 1)?;
+    pump(&mut h, &mut user, 12, Some("!maps lgo2"))?;
+    let sheet = user.sheet().context("missing map sheet")?;
+    assert_eq!(sheet.kind, carve_net::menu::Kind::Maps);
+    assert!(sheet.maps.iter().any(|m| m.as_str() == "bhop_lego2"));
+    assert!(
+        sheet
+            .maps
+            .iter()
+            .all(|m| h.pool(1).iter().any(|n| n == m.as_str()))
+    );
+    Ok(())
+}

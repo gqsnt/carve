@@ -35,10 +35,10 @@ pub struct TickStats {
     pub teleports: u32,
     pub overflows: u32,
     pub errors: u32,
-    #[cfg(test)]
-    pub(crate) storage_ns: u64,
-    #[cfg(test)]
-    pub(crate) publication_errors: u32,
+    #[cfg(feature = "test-support")]
+    pub storage_ns: u64,
+    #[cfg(feature = "test-support")]
+    pub publication_errors: u32,
 }
 
 pub const DEFAULT_CAPACITY: usize = 32;
@@ -549,11 +549,11 @@ impl World {
 
     pub fn tick(&mut self, batch: &[Option<TickInput>]) -> TickStats {
         self.clock = self.clock.wrapping_add(1);
-        #[cfg(test)]
+        #[cfg(feature = "test-support")]
         let start = std::time::Instant::now();
         let mut errors = std::mem::take(&mut self.deferred_errors);
         let publication = self.poll_storage();
-        #[cfg(test)]
+        #[cfg(feature = "test-support")]
         let publication_errors = u32::from(publication.is_err());
         if let Err(e) = publication {
             errors += 1;
@@ -565,7 +565,7 @@ impl World {
             errors: errors + self.receipts(false),
             ..TickStats::default()
         };
-        #[cfg(test)]
+        #[cfg(feature = "test-support")]
         {
             stats.publication_errors = publication_errors;
             stats.storage_ns = start.elapsed().as_nanos() as u64;
@@ -633,13 +633,13 @@ impl World {
             self.announce();
         }
         self.finish_watches();
-        #[cfg(test)]
+        #[cfg(feature = "test-support")]
         let start = std::time::Instant::now();
         if let Err(e) = self.host.dispatch_records() {
             eprintln!("Record dispatch error  {e:#}");
             stats.errors += 1;
         }
-        #[cfg(test)]
+        #[cfg(feature = "test-support")]
         {
             stats.storage_ns += start.elapsed().as_nanos() as u64;
         }

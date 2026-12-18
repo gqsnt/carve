@@ -35,13 +35,13 @@ use std::{
 };
 mod access;
 mod directory;
+#[cfg(feature = "test-support")]
+mod harness;
 mod lifetime;
 mod loader;
 mod schedule;
 mod spec;
 mod state;
-#[cfg(test)]
-mod tests;
 mod transfer;
 mod wire;
 
@@ -57,6 +57,7 @@ struct Realm {
     next: Instant,
     tick_micros: u64,
     tick_peak: u64,
+    overrun_streak: u32,
     timings: carve_net::latency::Histogram,
     idle: bool,
     quarantined: bool,
@@ -84,7 +85,7 @@ impl Realm {
             );
         }
     }
-    fn advance(&mut self, net: &Network, now: Instant, started: Instant) {
+    fn advance(&mut self, net: &Network, now: Instant, started: Option<Instant>) {
         self.game
             .server
             .host
@@ -92,6 +93,7 @@ impl Realm {
         let dt = self.game.info.physics.rate.interval();
         if self.population() == 0 {
             self.idle = true;
+            self.overrun_streak = 0;
             self.next = now;
             self.game.deadlines = Default::default();
             return;
@@ -102,13 +104,20 @@ impl Realm {
         }
         // One release per world per round. The Hub drains new inputs and
         // ACKs between catch-up rounds, retaining the original deadline.
-        let now = now + started.elapsed();
+        let now = now + started.map_or(Duration::ZERO, |t| t.elapsed());
         if now >= self.next {
             let behind = now.saturating_duration_since(self.next);
             if behind >= dt {
                 self.game.shed(2);
             }
             let duration = self.game.released_tick(net, now, self.next);
+            // The deadline sensor includes earlier siblings. Charge only
+            // this world's own tick body to its evacuation threshold.
+            self.overrun_streak = if duration.saturating_sub(behind) > dt {
+                self.overrun_streak.saturating_add(1)
+            } else {
+                0
+            };
             self.timings.record(duration);
             let elapsed = duration.as_micros() as u64;
             self.next += dt;
@@ -170,6 +179,8 @@ struct Channel {
 
 #[derive(Default)]
 struct WorldLoader {
+    #[cfg(feature = "test-support")]
+    delay: Duration,
     queue: VecDeque<Load>,
     job: Option<Job>,
 }
@@ -470,6 +481,7 @@ impl ServerRuntime {
             next: now,
             tick_micros: 0,
             tick_peak: 0,
+            overrun_streak: 0,
             timings: Default::default(),
             idle: true,
             quarantined: false,
@@ -495,12 +507,6 @@ impl ServerRuntime {
         self.worlds
             .iter()
             .map(|w| (w.id, w.state, w.name(), w.population()))
-    }
-    #[cfg(test)]
-    fn index(&self, map: &str) -> Option<usize> {
-        self.worlds
-            .iter()
-            .position(|w| w.name().eq_ignore_ascii_case(map))
     }
     fn find(&self, generation: u32) -> Option<usize> {
         self.worlds
@@ -739,9 +745,11 @@ impl ServerRuntime {
         out
     }
     pub fn step(&mut self, now: Instant) -> Result<()> {
-        let started = Instant::now();
+        self.run_due(now, Some(Instant::now()))
+    }
+    fn run_due(&mut self, now: Instant, started: Option<Instant>) -> Result<()> {
         for round in 0..4 {
-            let available = now + started.elapsed();
+            let available = now + started.map_or(Duration::ZERO, |t| t.elapsed());
             let next = self
                 .worlds
                 .iter()

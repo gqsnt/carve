@@ -33,4 +33,5 @@ allocation-counter = "0.8"
 rusqlite = {version = "0.44", default-features = false,features=["bundled"]}
 
 [features]
+test-support = ["carve-db/test-support"]
 postgres = ["carve-db/postgres"]

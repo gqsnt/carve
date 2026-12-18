@@ -1,10 +1,12 @@
-//! Row 9 diagnostic only. This synthetic clock cannot measure Hub deadlines.
+//! Row 9 diagnostic only. This synthetic clock cannot measure runtime deadlines.
 //! W1-M22. Real signed loopback clients, one authority thread. Advance
-//! the Hub clock by 10 ms per pass, independent of host scheduling. Every
+//! the scheduler clock by 10 ms per pass, independent of host scheduling. Every
 //! test world here is a 100 Hz synthetic flat course in the parent fixture.
 use super::*;
-use carve_net::group::{Stage, Status};
+use carve_net::world::{Destination, flags};
+use carve_server::runtime::{Listing, Pool, Presence};
 use carve_sim::game::Phase as RunPhase;
+use std::collections::HashSet;
 
 struct Rider {
     id: SessionId,
@@ -13,7 +15,7 @@ struct Rider {
     accepted: Option<Destination>,
 }
 struct Soak {
-    hub: Hub,
+    hub: RuntimeHarness,
     riders: Vec<Rider>,
     now: Instant,
     frames: u64,
@@ -26,7 +28,7 @@ fn name(i: usize) -> String {
     format!("Pilot{i:03}")
 }
 fn attach(
-    h: &mut Hub,
+    h: &mut RuntimeHarness,
     now: Instant,
     i: usize,
     target: usize,
@@ -34,7 +36,7 @@ fn attach(
     ticket: Option<&auth::Ticket>,
 ) -> Result<Rider> {
     let addr = h.local_addr()?;
-    let arena = h.worlds[target].game.server.arena.clone();
+    let arena = h.world(target).arena.clone();
     let client = thread::scope(|s| -> Result<Remote> {
         let worker = s.spawn(move || {
             Remote::connect_resume(
@@ -50,7 +52,10 @@ fn attach(
         let start = Instant::now();
         while !worker.is_finished() {
             h.poll(now)?;
-            ensure!(start.elapsed() < seconds(7), "Hub connection timed out");
+            ensure!(
+                start.elapsed() < seconds(7),
+                "RuntimeHarness connection timed out"
+            );
             thread::yield_now()
         }
         worker.join().ok().context("driver crashed")?
@@ -73,13 +78,34 @@ fn attach(
 impl Soak {
     fn new(f: &Fixture, n: usize) -> Result<Self> {
         let mut cfg = f.config();
+        let issuer = auth::Issuer::generate()?;
+        cfg.auth.issuer = issuer.public_key();
+        cfg.mode = "bhop".into();
+        cfg.tickrate = Some(100.);
+        cfg.mapcycle = [MAPS[0], MAPS[1], MAPS[3]].map(str::to_owned).into();
+        let demo: ServerConfig = toml::from_str(include_str!("../../../../config/bhop-eu.toml"))?;
+        cfg.hub.ruleset = demo.hub.ruleset;
+        cfg.hub.channels = demo.hub.channels;
+        cfg.hub.channels[0].pool = Pool::NamedCycle(cfg.mapcycle[..2].to_vec());
+        cfg.hub.channels[1].pool = Pool::Fixed(MAPS[3].into());
+        cfg.hub.channels[1].presence = Presence::Lazy;
+        for spec in &mut cfg.hub.channels {
+            spec.capacity = n as u16;
+        }
+        cfg.hub.tail_reserve = 3;
         cfg.hub.capacity = n;
-        let mut hub = Hub::bind(cfg.prepare(None, None)?)?;
+        let mut hub = RuntimeHarness::bind(cfg.prepare(None, None)?)?;
         let now = Instant::now();
         let mut riders = Vec::with_capacity(n);
         for i in 0..n {
+            // Signed runners make the simultaneous kernel signal check meaningful.
+            let k = ((n - 4) / 2).min(200);
+            let ticket = (2 * k..n - 3)
+                .contains(&i)
+                .then(|| channels::ticket(&issuer, i as i64 + 1, &name(i)))
+                .transpose()?;
             riders.push(
-                attach(&mut hub, now, i, 0, None, None)
+                attach(&mut hub, now, i, 0, None, ticket.as_ref())
                     .with_context(|| format!("join {}", i + 1))?,
             );
         }
@@ -110,7 +136,7 @@ impl Soak {
         self.reconnects += 1;
         Ok(())
     }
-    // Return the measured time in the Hub (including socket operations).
+    // Return the measured time in the RuntimeHarness (including socket operations).
     // Drain in chunks to avoid requiring any change to kernel UDP limits.
     fn tick(&mut self, mut play: impl FnMut(usize) -> (UserCmd, Option<Text>)) -> Result<Duration> {
         self.now += Duration::from_millis(10);
@@ -118,8 +144,7 @@ impl Soak {
         let h = &mut self.hub;
         for (i, r) in self.riders.iter_mut().enumerate() {
             let (cmd, line) = play(i);
-            r.client
-                .step(&h.worlds[r.world].game.server.arena.map, cmd, line)?;
+            r.client.step(&h.world(r.world).arena.map, cmd, line)?;
             if i % 32 == 31 {
                 let begin = Instant::now();
                 h.poll(self.now)?;
@@ -127,20 +152,21 @@ impl Soak {
             }
         }
         let start = Instant::now();
-        h.step(self.now)?;
+        h.advance_to(self.now)?;
         server += start.elapsed();
         self.frames += 1;
-        for w in &h.worlds {
+        for i in 0..h.snapshot().worlds {
+            let w = h.status(i);
             assert!(!w.quarantined);
-            self.max_probes = self.max_probes.max(w.game.grid.probes);
+            self.max_probes = self.max_probes.max(w.probes);
         }
         for (i, r) in self.riders.iter_mut().enumerate() {
-            r.client.poll(&h.worlds[r.world].game.server.arena.map)?;
+            r.client.poll(&h.world(r.world).arena.map)?;
             if let Some(t) = r.client.transition() {
                 match t.phase {
                     Phase::Prepare if r.accepted != Some(t.destination) => {
                         let target = h.find(t.destination.world_epoch).context("stale epoch")?;
-                        assert_eq!(h.worlds[target].game.info.identity, t.info.identity);
+                        assert_eq!(h.status(target).info.identity, t.info.identity);
                         r.client.prepared(world::Prepared {
                             destination: t.destination,
                             ready: true,
@@ -196,7 +222,7 @@ impl Soak {
         for _ in 0..200 {
             self.tick(|_| (UserCmd::default(), None))?;
         }
-        let map = &self.hub.worlds[0].game.server;
+        let map = self.hub.world(0);
         let origin = map.session(0).unwrap().runner.player.position;
         for r in &self.riders {
             let i = map.lookup(r.id).unwrap();
@@ -223,13 +249,13 @@ impl Soak {
         let after = self.hub.traffic();
         assert_eq!(after.ticks - before.ticks, 1200);
         assert_eq!(after.snapshots - before.snapshots, 1200 * n as u64);
-        let map = &self.hub.worlds[0].game.server;
+        let map = self.hub.world(0);
         assert!((0..n).all(|i| map.session(i).unwrap().runner.player.speed() > 100.));
         samples.sort_unstable();
         let us = |pct: usize| samples[pct * samples.len() / 100 - 1] as f64 / 1000.;
         let mbps = (after.bytes_sent - before.bytes_sent) as f64 * 8. / 12e6;
         println!(
-            "single world {n}p, dense max {dense} probes, 1200 active ticks, signed UDP Hub p50/95/99 {:.3}/{:.3}/{:.3} us, {mbps:.4} Mbps, {} snapshots",
+            "single world {n}p, dense max {dense} probes, 1200 active ticks, signed UDP runtime p50/95/99 {:.3}/{:.3}/{:.3} us, {mbps:.4} Mbps, {} snapshots",
             us(50),
             us(95),
             us(99),
@@ -266,9 +292,9 @@ impl Soak {
     fn rotation(&mut self) -> Result<()> {
         let n = self.riders.len();
         let k = ((n - 4) / 2).min(200);
-        let (grinder, stay, watcher, rally) = (2 * k, n - 3, n - 2, n - 1);
+        let (grinder, stay, watcher, traveller) = (2 * k, n - 3, n - 2, n - 1);
         let chase = format!("!spec #{}", self.riders[grinder].id);
-        let first = self.hub.worlds[0].epoch();
+        let first = self.hub.status(0).id.generation;
         let mut turns = 0;
         let mut request = None;
         let mut next = 165;
@@ -278,7 +304,7 @@ impl Soak {
         let mut concurrent = 0;
         let mut overtime = 0;
         let mut completed = false;
-        let mut seeded = false;
+        let mut started = false;
         for t in 0..3600 {
             if t == 118 {
                 self.resume(1, true)?;
@@ -294,7 +320,7 @@ impl Soak {
             if t >= next
                 && request.is_none()
                 && turns < 3
-                && self.riders[rally].world != 0
+                && self.riders[traveller].world != 0
                 && (turns == 0 || watched > 0 && beta)
             {
                 let target = MAPS[usize::from(turns != 1)];
@@ -304,11 +330,7 @@ impl Soak {
             self.tick(|i| {
                 let command = match (i, t) {
                     (_, 0) => line("!r"),
-                    (_, 20) if i < k => line("!race"),
-                    (_, 20) if i < grinder => line("!knockout"),
-                    (0, 86) => line("!race start"),
-                    (_, 86) if i == k => line("!knockout start"),
-                    (_, 135) if i == rally => line("!rally bhop_epsilon"),
+                    (_, 135) if i == traveller => line("!channel 2"),
                     _ if i == watcher && spectate => line(&chase),
                     _ => None,
                 };
@@ -327,15 +349,15 @@ impl Soak {
             })
             .with_context(|| format!("{n} players tick {t}"))?;
             let landing = self.hub.head(0).context("missing landing")?;
-            if request == Some(self.hub.worlds[landing].name()) {
+            if request == Some(self.hub.world(landing).arena.name.as_str()) {
                 turns += 1;
                 next = t + 125;
                 request = None;
             }
             if t == 12 {
-                // All ungrouped drivers above turned 135° together. Check
+                // All signed drivers above turned 135° together. Check
                 // the burst was observed as well as the absence of drops.
-                let world = &self.hub.worlds[0].game.server;
+                let world = self.hub.world(0);
                 for r in &self.riders[grinder..stay] {
                     let runner = &world.session(world.lookup(r.id).unwrap()).unwrap().runner;
                     let signals = runner.signals().context("missing signals")?;
@@ -343,21 +365,24 @@ impl Soak {
                 }
                 println!("simultaneous review signals={} dropped=0", stay - grinder);
             }
-            if t == 80 {
+            if t == 145 {
+                // Both cohorts must start on this world before promotion.
+                let map = self.hub.world(0);
                 for r in &self.riders[..grinder] {
-                    let g = r.client.standings().context("missing grid")?;
-                    assert_eq!((g.rows.len(), g.phase), (k, Stage::Forming));
+                    let p = map.lookup(r.id).context("missing driver")?;
+                    assert_eq!(map.view(p, 0).unwrap().hud.phase, RunPhase::Running);
                 }
+                started = true;
             }
             if t > 180 {
-                let w = &self.hub.worlds[0];
-                assert_eq!(w.epoch(), first);
+                let w = self.hub.status(0);
+                assert_eq!(w.id.generation, first);
                 let r = &self.riders[grinder];
                 assert!(
                     r.world == 0 && r.client.transition().is_none(),
                     "active run prompted"
                 );
-                let s = &w.game.server;
+                let s = self.hub.world(0);
                 let id = s.lookup(r.id).unwrap();
                 let hud = s.view(id, 0).unwrap().hud;
                 assert_eq!(hud.phase, RunPhase::Running);
@@ -366,27 +391,12 @@ impl Soak {
                 if matches!(w.state, Lifecycle::Overtime { .. }) {
                     overtime += 1;
                 }
-                let a = self.riders[0]
-                    .client
-                    .standings()
-                    .context("lost running grid")?;
-                let b = self.riders[k]
-                    .client
-                    .standings()
-                    .context("lost knockout grid")?;
-                if a.phase == Stage::Running && b.phase == Stage::Running {
+                let phase = |i: usize| self.riders[i].client.view().hud.phase;
+                if [0, k].into_iter().all(|i| phase(i) == RunPhase::Running) {
                     concurrent += 1;
                 }
-                if a.phase == Stage::Complete {
-                    assert_eq!(a.rows[0].status, Status::Winner);
-                    assert!(
-                        a.rows
-                            .iter()
-                            .all(|p| matches!(p.status, Status::Winner | Status::Finished))
-                    );
-                    completed = true;
-                }
-                seeded |= b.round > 0 && b.rows.iter().any(|p| p.status == Status::Out);
+                // Overtime releases completed players to the current head.
+                completed |= self.riders[..grinder].iter().all(|r| r.world != 0);
                 if self.riders[watcher].client.view().focus == Some(r.id) {
                     assert_eq!(self.riders[watcher].world, 0);
                     watched += 1;
@@ -395,40 +405,61 @@ impl Soak {
         }
         let t = self.hub.traffic();
         println!(
-            "soak {n}p, {} frames, {turns} rotations, {overtime} Overtime ticks, {k}+{k} grid entries, {concurrent} concurrent race ticks, {} transfers, max preloaded in-place commit {:.3} ms, {} resumes, {watched} cross-world viewing ticks, max {} probes, {t:?}",
+            "soak {n}p, {} frames, {turns} rotations, {overtime} Overtime ticks, {k}+{k} runners, {concurrent} concurrent running ticks, {} transfers, max preloaded in-place commit {:.3} ms, {} resumes, {watched} cross-world viewing ticks, max {} probes, {t:?}",
             self.frames,
             self.transfers,
             self.max_commit.as_secs_f64() * 1000.,
             self.reconnects,
             self.max_probes
         );
-        assert!(completed && seeded);
-        assert_eq!((turns, self.transfers, self.reconnects), (3, 4, 2));
+        assert!(started && completed);
+        assert_eq!(
+            (turns, self.transfers, self.reconnects),
+            (3, 4 + grinder, 2)
+        );
         assert!(overtime > 1500 && watched > 1200 && concurrent > 500);
         assert!(self.max_commit < Duration::from_millis(200));
-        assert_eq!(self.hub.worlds.len(), 3);
-        assert_eq!(self.hub.rally_count(), 1);
+        assert_eq!(self.hub.snapshot().worlds, 3);
+        assert_eq!(self.hub.head(1), Some(self.riders[traveller].world));
         assert!(matches!(
-            self.hub.worlds[0].state,
+            self.hub.status(0).state,
             Lifecycle::Overtime { .. }
         ));
-        assert_eq!(self.hub.worlds[self.hub.head(0).unwrap()].name(), MAPS[1]);
+        assert_eq!(
+            self.hub.world(self.hub.head(0).unwrap()).arena.name,
+            MAPS[1]
+        );
         self.check();
         Ok(())
     }
 }
 
 #[test]
-#[ignore = "Release synthetic clock, 500 real UDP clients and authenticated room owners"]
+#[ignore = "Release synthetic clock, 500 real UDP clients and authenticated staff"]
 fn multichannel_500() -> Result<()> {
     let (f, mut cfg) = channels::fleet()?;
     let issuer = auth::Issuer::generate()?;
     cfg.auth.issuer = issuer.public_key();
-    for n in 1..=3 {
-        channels::entitle(&f, n)?;
+    for n in 1..=4 {
+        channels::staff(&f, n)?;
     }
-    channels::staff(&f, 4)?;
-    let mut hub = Hub::bind(cfg.prepare(None, None)?)?;
+    // Three extra private heads including duplicate map identities, with
+    // the same aggregate populations and transfer pressure as the old soak.
+    cfg.hub.channels[3].pool = Pool::Fixed("bhop_2easy".into());
+    cfg.hub.max_worlds = 10;
+    for (n, map) in ["bhop_2easy", "bhop_octagon", "bhop_2easy"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut head = cfg.hub.channels[3].clone();
+        head.listing = Listing::Hidden;
+        head.id = 5 + n as u16;
+        head.slug = format!("staff{}", head.id);
+        head.label = head.slug.clone();
+        head.pool = Pool::Fixed(map.into());
+        cfg.hub.channels.push(head);
+    }
+    let mut hub = RuntimeHarness::bind(cfg.prepare(None, None)?)?;
     let now = Instant::now();
     let mut riders = Vec::with_capacity(500);
     for i in 0..500 {
@@ -454,19 +485,22 @@ fn multichannel_500() -> Result<()> {
         }
         s.tick(|i| {
             let command = match (i, frame) {
-                (0, 100) | (1, 102) => line("!room bhop_2easy private"),
-                (2, 104) => line("!room bhop_octagon"),
-                (3, 106) => line("!room staff bhop_2easy"),
+                (0, 100) => line("!channel 5"),
+                (1, 102) => line("!channel 6"),
+                (2, 104) => line("!channel 7"),
+                (3, 106) => line("!channel 4"),
                 _ => None,
             };
             (UserCmd::default(), command)
         })?;
     }
     assert_eq!(s.transfers, 232);
-    assert_eq!(s.hub.worlds.len(), 7);
+    assert_eq!(s.hub.snapshot().worlds, 7);
     for (i, pop) in [268, 128, 100].into_iter().enumerate() {
-        let w = &s.hub.worlds[s.hub.head(i).context("missing head")?];
-        assert_eq!(w.population(), pop);
+        assert_eq!(
+            s.hub.world(s.hub.head(i).context("missing head")?).online(),
+            pop
+        );
     }
     let places = s.riders[..4]
         .iter()
@@ -478,68 +512,72 @@ fn multichannel_500() -> Result<()> {
         .hub()
         .context("no public view")?
         .clone();
-    assert_eq!(public.hidden_rooms, 3);
     assert_eq!(public.worlds.len(), 4);
+    assert!(public.worlds[3].flags & flags::LOCKED != 0);
+    let staff = s.riders[0]
+        .client
+        .hub()
+        .context("missing staff view")?
+        .clone();
+    assert_eq!(staff.worlds.len(), 7);
+    assert!(staff.worlds.iter().all(|r| r.flags & flags::LOCKED == 0));
     for (n, r) in s.riders.iter().enumerate() {
         assert_eq!(
             r.client.hub(),
-            Some(&public),
-            "shared directory mismatch on client {n}"
-        );
-        let panel = r.client.personal().context("no personal publication")?;
-        assert_eq!(
-            panel.private_worlds.len(),
-            match n {
-                0..=2 => 1,
-                3 => 4,
-                _ => 0,
-            }
+            Some(if n < 4 { &staff } else { &public }),
+            "directory mismatch for client {n}"
         );
         assert_eq!(r.client.summary_errors(), 0);
     }
-    let encodes = s.hub.directory.public_encodes;
-    let personal = s.hub.directory.personal_encodes;
+    let encodes = s.hub.snapshot().directory_encodes;
     for _ in 0..8 {
-        s.hub.publish(s.now);
+        s.hub.publish();
     }
-    assert_eq!(s.hub.directory.public_encodes, encodes);
-    assert_eq!(s.hub.directory.personal_encodes, personal);
-    let expert = s.hub.channels[2].head;
-    s.hub.changelevel("beginner", "bhop_eazy_v2")?;
+    assert_eq!(s.hub.snapshot().directory_encodes, encodes);
+    let expert = s.hub.status(s.hub.head(2).unwrap()).id;
+    s.hub.request_rotation("beginner", "bhop_eazy_v2")?;
     for _ in 0..380 {
         s.tick(|_| (UserCmd::default(), None))?;
     }
     assert_eq!(s.transfers, 500);
-    assert_eq!(s.hub.worlds[s.hub.head(0).unwrap()].name(), "bhop_eazy_v2");
-    assert_eq!(s.hub.worlds[s.hub.head(1).unwrap()].name(), "bhop_lego2");
-    s.hub.changelevel("intermediate", "bhop_octagon")?;
+    assert_eq!(
+        s.hub.world(s.hub.head(0).unwrap()).arena.name,
+        "bhop_eazy_v2"
+    );
+    assert_eq!(s.hub.world(s.hub.head(1).unwrap()).arena.name, "bhop_lego2");
+    s.hub.request_rotation("intermediate", "bhop_octagon")?;
     for _ in 0..420 {
         s.tick(|_| (UserCmd::default(), None))?;
     }
     assert_eq!(s.transfers, 628);
-    assert_eq!(s.hub.worlds[s.hub.head(1).unwrap()].name(), "bhop_octagon");
-    assert_eq!(s.hub.channels[2].head, expert);
+    assert_eq!(
+        s.hub.world(s.hub.head(1).unwrap()).arena.name,
+        "bhop_octagon"
+    );
+    assert_eq!(s.hub.status(s.hub.head(2).unwrap()).id, expert);
     for (i, r) in s.riders.iter().enumerate() {
         assert_eq!(s.hub.locate(r.id).unwrap().0, r.world);
         if i < 4 {
             assert!(places.contains(&r.world));
         }
-        let w = &s.hub.worlds[r.world];
-        assert_eq!(s.hub.grants[&r.id].epoch, w.epoch());
-        assert_eq!(r.client.hub(), s.riders[499].client.hub());
+        let w = s.hub.status(r.world);
+        assert_eq!(s.hub.granted_epoch(r.id), Some(w.id.generation));
+        assert_eq!(
+            r.client.hub(),
+            s.riders[if i < 4 { 0 } else { 499 }].client.hub()
+        );
         assert_eq!(r.client.summary_errors(), 0);
     }
-    assert_eq!(s.hub.rotation.arena_loads(), 5);
+    assert_eq!(s.hub.snapshot().arena_loads, 5);
     assert_eq!(s.hub.traffic().joined, 500);
     assert_eq!(s.hub.traffic().transfers, 628);
     assert!(s.max_commit < Duration::from_millis(200));
     println!(
-        "synthetic 100 Hz • 6 synthetic catalog maps • {} frames • 500 clients • 3 channels, 3 VIP rooms, 1 staff • 2 promotions • {} transfers • max preloaded Commit→Enter {:.3} ms • {} shared encodes, {} personal encodes • {:?}",
+        "synthetic 100 Hz • 6 synthetic catalog maps • {} frames • 500 clients • 3 public and 4 restricted channels • 2 promotions • {} transfers • max preloaded Commit→Enter {:.3} ms • {} shared directory encodes • {:?}",
         s.frames,
         s.transfers,
         s.max_commit.as_secs_f64() * 1000.,
-        s.hub.directory.public_encodes,
-        s.hub.directory.personal_encodes,
+        s.hub.snapshot().directory_encodes,
         s.hub.traffic()
     );
     s.check();

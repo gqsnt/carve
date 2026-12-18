@@ -254,7 +254,7 @@ impl ServerConfig {
             config: self,
             storage: None,
             arenas: ArenaCache::default(),
-            #[cfg(all(feature = "postgres", test))]
+            #[cfg(all(feature = "postgres", feature = "test-support"))]
             probe: None,
             library,
             features,
@@ -269,7 +269,7 @@ pub struct Rotation {
     pub config: ServerConfig,
     pub first: String,
     pub(crate) storage: Option<carve_db::StorageService>,
-    #[cfg(all(feature = "postgres", test))]
+    #[cfg(all(feature = "postgres", feature = "test-support"))]
     pub(crate) probe: Option<Arc<carve_db::blob::Probe>>,
     library: Catalog,
     arenas: ArenaCache,
@@ -298,7 +298,7 @@ impl Rotation {
             first,
             storage: None,
             arenas: ArenaCache::default(),
-            #[cfg(all(feature = "postgres", test))]
+            #[cfg(all(feature = "postgres", feature = "test-support"))]
             probe: None,
             library: Catalog::default(),
             features: server.host.setup().features,
@@ -314,7 +314,7 @@ impl Rotation {
                 let dsn = std::env::var(key)
                     .with_context(|| format!("missing PostgreSQL environment variable {key}"))?;
                 let blobs = carve_db::FileBlobStore::new(dir);
-                #[cfg(test)]
+                #[cfg(feature = "test-support")]
                 let blobs = {
                     let mut store = blobs;
                     store.probe = self.probe.clone();

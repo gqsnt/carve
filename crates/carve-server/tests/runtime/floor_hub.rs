@@ -1,4 +1,4 @@
-//! Row 9. One real Hub, no connected runners. Explicit empty tick after each idle poll.
+//! Row 9. One real RuntimeHarness, no connected runners. Explicit empty tick after each idle poll.
 use super::*;
 
 fn pss() -> Result<u64> {
@@ -16,7 +16,7 @@ fn floor_hub() -> Result<()> {
     let fixture = Fixture::new()?;
     let baseline = pss()?;
     let mut hub = fixture.hub()?;
-    let interval = hub.worlds[0].game.info.physics.rate.interval();
+    let interval = hub.status(0).info.physics.rate.interval();
     let mut release = Instant::now();
     let mut jitter = Vec::with_capacity(64);
     let mut idle = Vec::with_capacity(64);
@@ -29,12 +29,11 @@ fn floor_hub() -> Result<()> {
         hub.step(start)?;
         idle.push(start.elapsed().as_nanos());
         let tick = Instant::now();
-        let world = &mut hub.worlds[0].game;
-        assert_eq!(world.traffic.ticks, forced.len() as u64);
-        assert_eq!(world.tick(tick).players, 0);
+        assert_eq!(hub.status(0).traffic.ticks, forced.len() as u64);
+        assert_eq!(hub.tick(0, tick).players, 0);
         forced.push(tick.elapsed().as_nanos());
     }
-    assert_eq!(hub.worlds[0].game.traffic.ticks, 64);
+    assert_eq!(hub.status(0).traffic.ticks, 64);
     println!(
         "floor_hub diagnostic ticks=64 baseline_kib={baseline} pss_kib={} interval_ns={} wake_ns={jitter:?} idle_ns={idle:?} forced_ns={forced:?}",
         pss()?,

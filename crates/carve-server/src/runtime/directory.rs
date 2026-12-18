@@ -31,7 +31,9 @@ fn describe(
     } else {
         flags::WATCH_ONLY
     };
-    if !play {
+    if live.is_some_and(|w| w.evacuating) {
+        flags |= flags::LOCKED;
+    } else if !play {
         flags |= if watch {
             flags::WATCH_ONLY
         } else {
@@ -55,7 +57,7 @@ fn describe(
 }
 
 impl ServerRuntime {
-    fn summary(&self, grants: Grants) -> HubSummary {
+    pub(super) fn summary(&self, grants: Grants) -> HubSummary {
         let mut summary = HubSummary {
             landing: self.channels[self.landing].target.id,
             total: self.public_population() as u32,

@@ -16,7 +16,7 @@ fn input(s: &Session, tick: u32, cmd: UserCmd, line: Option<Line>) -> Option<Tic
         missing: false,
     })
 }
-fn drive(w: &mut MapWorld, n: usize, forward: f32) {
+fn drive(w: &mut World, n: usize, forward: f32) {
     let v: Vec<_> = (0..n)
         .map(|i| {
             input(
@@ -41,7 +41,7 @@ fn target(tick: u32, i: usize, last: u32) -> u32 {
         % (last + 1)
 }
 
-fn seeks(w: &MapWorld, dst: &mut [Option<TickInput>]) {
+fn seeks(w: &World, dst: &mut [Option<TickInput>]) {
     let tick = w.clock() + 1;
     for (i, p) in dst[..w.online()].iter_mut().enumerate() {
         let s = w.session(i).unwrap();
@@ -53,13 +53,13 @@ fn seeks(w: &MapWorld, dst: &mut [Option<TickInput>]) {
             tick,
             UserCmd::default(),
             Some(Line {
-                id: s.line_ack.wrapping_add(1),
+                id: s.next_line(),
                 text,
             }),
         );
     }
 }
-fn sibling(w: &MapWorld, dst: &mut [Option<TickInput>]) {
+fn sibling(w: &World, dst: &mut [Option<TickInput>]) {
     for (i, p) in dst[..w.online()].iter_mut().enumerate() {
         let cmd = UserCmd {
             yaw: (w.clock() + i as u32) as f32 % 180.,
@@ -69,12 +69,13 @@ fn sibling(w: &MapWorld, dst: &mut [Option<TickInput>]) {
         *p = input(w.session(i).unwrap(), w.clock() + 1, cmd, None)
     }
 }
-fn mount(n: usize, hz: f64) -> Result<(Fixture, Hub)> {
+fn mount(n: usize, hz: f64) -> Result<(Fixture, RuntimeHarness)> {
     let f = Fixture::new()?;
     let mut c = f.config();
     c.tickrate = Some(hz);
     c.hub.capacity = 500;
-    let mut h = Hub::bind(c.prepare(None, None)?)?;
+    c.auth.issuer = auth::Issuer::generate()?.public_key();
+    let mut h = RuntimeHarness::bind(c.prepare(None, None)?)?;
     add(
         &mut h,
         1,
@@ -82,7 +83,7 @@ fn mount(n: usize, hz: f64) -> Result<(Fixture, Hub)> {
             since: Instant::now(),
         },
     )?;
-    let w = &mut h.worlds[0].game.server;
+    let w = h.world_mut(0);
     w.join_as(AccountId(1), "issuer", "Runner", false)?;
     for _ in 0..1100 {
         drive(w, 1, 400.);
@@ -110,7 +111,7 @@ fn mount(n: usize, hz: f64) -> Result<(Fixture, Hub)> {
         let p = r.playback().unwrap();
         assert!(p.cin && p.quarters == 0 && p.last > 256 && r.capture_bytes() == 0);
     }
-    let other = &mut h.worlds[1].game.server;
+    let other = h.world_mut(1);
     for i in 0..32 {
         other.join_as(
             AccountId(i as i64 + 2),
@@ -119,50 +120,55 @@ fn mount(n: usize, hz: f64) -> Result<(Fixture, Hub)> {
             false,
         )?;
     }
-    h.worlds[0].game.accepted = Some(seeks);
-    h.worlds[1].game.accepted = Some(sibling);
+    h.inject_inputs(0, seeks);
+    h.inject_inputs(1, sibling);
     Ok((f, h))
 }
 
 fn cell(n: usize, rate: f64, ticks: u32) -> Result<()> {
     let (_dir, mut h) = mount(n, rate)?;
-    let interval = h.worlds[0].game.info.physics.rate.interval();
-    let before = [
-        h.worlds[0].game.server.clock(),
-        h.worlds[1].game.server.clock(),
-    ];
-    let paused = h.worlds[0].game.server.host.replay_counts().1;
+    let interval = h.status(0).info.physics.rate.interval();
+    let before = [h.world(0).clock(), h.world(1).clock()];
+    let paused = h.world(0).host.replay_counts().1;
     assert_eq!(paused, n as u64);
     let start = Instant::now() + Duration::from_millis(20);
-    for w in &mut h.worlds {
-        assert_eq!(w.game.info.physics.rate.interval(), interval);
-        w.idle = false;
-        w.next = start;
-    }
-    while h.worlds[1].timings.count < u64::from(ticks) {
-        let due = h.worlds[1].next;
+    assert!(h.worlds().all(|(id, _, _, _)| {
+        h.status(h.find(id.generation).unwrap())
+            .info
+            .physics
+            .rate
+            .interval()
+            == interval
+    }));
+    h.release_all(start);
+    while h.status(1).timings.count < u64::from(ticks) {
+        let due = h.status(1).next;
         thread::sleep(due.saturating_duration_since(Instant::now()));
         h.step(Instant::now())?;
-        ensure!(h.worlds.iter().all(|w| !w.quarantined), "quarantine");
-        let viewers = &h.worlds[0].game.server;
+        ensure!(
+            (0..h.snapshot().worlds).all(|i| !h.status(i).quarantined),
+            "quarantine"
+        );
+        let viewers = h.world(0);
         let i = viewers.clock() as usize % n;
         let p = viewers.session(i).unwrap().runner.playback().unwrap();
         assert_eq!(p.tick, target(viewers.clock(), i, p.last));
     }
-    let (built, jumps) = h.worlds[0].game.server.host.replay_counts();
+    let (built, jumps) = h.world(0).host.replay_counts();
     let jumps = jumps - paused;
-    let rounds = h.worlds[0].timings.count;
+    let rounds = h.status(0).timings.count;
     ensure!(
         built == 1 && jumps == rounds * n as u64,
         "missing seeks {jumps} for {n} x {rounds}"
     );
-    assert_eq!(h.worlds[0].population(), n);
-    assert_eq!(h.worlds[1].population(), 32);
-    for (i, w) in h.worlds.iter().enumerate() {
-        let t = w.game.traffic;
-        let hist = &w.timings;
+    assert_eq!(h.world(0).online(), n);
+    assert_eq!(h.world(1).online(), 32);
+    for (i, &before) in before.iter().enumerate() {
+        let w = h.status(i);
+        let t = w.traffic;
+        let hist = w.timings;
         assert_eq!(hist.count, rounds);
-        assert_eq!(u64::from(w.game.server.clock() - before[i]), rounds);
+        assert_eq!(u64::from(h.world(i).clock() - before), rounds);
         assert_eq!(w.next, start + interval * rounds as u32);
         assert_eq!(t.plugin_errors + t.io_overflows + t.gaps, 0);
         println!(
@@ -176,16 +182,7 @@ fn cell(n: usize, rate: f64, ticks: u32) -> Result<()> {
             hist.occupied().collect::<Vec<_>>()
         );
     }
-    assert!((0..n).all(|i| {
-        h.worlds[0]
-            .game
-            .server
-            .session(i)
-            .unwrap()
-            .runner
-            .capture_bytes()
-            == 0
-    }));
+    assert!((0..n).all(|i| { h.world(0).session(i).unwrap().runner.capture_bytes() == 0 }));
     let rss = std::fs::read_to_string("/proc/self/smaps_rollup")?;
     let pss = rss
         .lines()
@@ -197,21 +194,19 @@ fn cell(n: usize, rate: f64, ticks: u32) -> Result<()> {
     println!("seek resident_kib={pss}");
     // Keep this outside the measured histograms, but on the same releases.
     let delay = Duration::from_millis(2);
-    h.worlds[0].game.planted_delay = delay;
+    h.inject_tick_delay(0, delay);
     let due = Instant::now();
-    for w in &mut h.worlds {
-        w.next = due;
-        w.timings = Default::default();
-    }
+    h.release_all(due);
+    h.reset_timings();
     h.step(due)?;
     ensure!(
-        h.worlds[1].timings.max >= delay.as_nanos() as u64,
+        h.status(1).timings.max >= delay.as_nanos() as u64,
         "sibling wait unobserved"
     );
     println!(
         "seek control delay_ns={} sibling_ns={}",
         delay.as_nanos(),
-        h.worlds[1].timings.max
+        h.status(1).timings.max
     );
     Ok(())
 }

@@ -22,7 +22,7 @@ pub struct Arena {
 }
 
 impl Arena {
-    pub(crate) fn bytes(&self) -> u64 {
+    pub fn bytes(&self) -> u64 {
         (size_of::<Self>() + self.name.capacity() + self.map.heap_bytes()) as u64
     }
 

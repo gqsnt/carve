@@ -38,6 +38,10 @@ impl ServerRuntime {
             "runner unavailable"
         );
         if let Some(j) = self.head(i) {
+            ensure!(
+                !self.worlds[j].evacuating,
+                "channel temporarily unavailable"
+            );
             if matches!(self.worlds[j].state, Lifecycle::Draining { .. }) {
                 self.promote(i, j, now)?;
             }
@@ -211,6 +215,7 @@ impl ServerRuntime {
         w.successor = None;
         w.detached_at = None;
         w.evacuating = false;
+        w.overrun_streak = 0;
         w.game.server.host.set_control(w.target.control);
         w.game.server.host.close_starts(false);
         w.game.server.host.set_overtime(false);

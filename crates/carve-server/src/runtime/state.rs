@@ -20,6 +20,8 @@ pub struct Config {
     pub overtime_seconds: u32,
     pub countdown_seconds: u32,
     pub afk_seconds: u32,
+    /// Consecutive over-budget ticks before a lazy destination drains.
+    pub overrun_limit: u32,
     pub bytes_per_second: u32,
     pub min_version: u8,
     pub key_file: std::path::PathBuf,
@@ -40,6 +42,7 @@ impl Default for Config {
             overtime_seconds: 3600,
             countdown_seconds: 15,
             afk_seconds: 300,
+            overrun_limit: 30,
             bytes_per_second: 65536,
             min_version: carve_net::VERSION,
             key_file: "carve-hub.seed".into(),
@@ -60,7 +63,8 @@ impl Config {
             (2..=86400).contains(&self.rotation_seconds)
                 && self.countdown_seconds < self.rotation_seconds
                 && self.countdown_seconds > 0
-                && self.afk_seconds >= 10,
+                && self.afk_seconds >= 10
+                && (1..=3600).contains(&self.overrun_limit),
             "invalid world lifetime"
         );
         ensure!(
