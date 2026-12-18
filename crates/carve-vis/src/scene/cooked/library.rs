@@ -160,8 +160,8 @@ pub(super) fn read(bytes: &[u8]) -> Result<(Library, u64)> {
             "blend slot"
         );
         ensure!(
-            flags >> 12 == semantic as u32
-                && flags & 0x800 == 0
+            (flags & !materials::BENEATH) >> 12 == semantic as u32
+                && (flags & materials::BENEATH == 0 || flags & 64 != 0)
                 && f32::from_bits(cutoff).is_finite(),
             "bad material flags"
         );

@@ -142,7 +142,7 @@ fn block(tokens: &mut Tokens<'_>, d: &mut Definition, group: Group, depth: u8) -
             Group::Replace => &mut d.replace,
             Group::Skip => continue,
         };
-        if key.starts_with(['$', '%']) || key == "include" {
+        if key.starts_with(['$', '%']) || key == "include" || key.starts_with("srgb?$") {
             target.insert(key.to_owned(), value.trim().to_owned());
         }
     }
@@ -320,6 +320,9 @@ pub struct Material {
     pub no_draw: bool,
     pub no_fog: bool,
     pub fog_color: Option<[f32; 3]>,
+    pub fog_end: Option<f32>,
+    pub refract_tint: Option<[f32; 3]>,
+    pub above_water: bool,
     pub frame: u16,
 }
 
@@ -346,8 +349,14 @@ impl Material {
             "sky" | "sky_dx9" => Shader::Sky,
             _ => Shader::Lightmapped,
         };
-        let c = get("$color").and_then(color).unwrap_or([1.; 3]);
-        let m = get("$color2").and_then(color).unwrap_or([1.; 3]);
+        // Resolve conditional colours after patch inheritance, regardless of key order.
+        let rgb = |conditional: &str, base: &str| {
+            get(conditional)
+                .and_then(color)
+                .or_else(|| get(base).and_then(color))
+        };
+        let c = rgb("srgb?$color", "$color").unwrap_or([1.; 3]);
+        let m = rgb("srgb?$color2", "$color2").unwrap_or([1.; 3]);
         let opacity = unit("$alpha", 1.);
         let alpha = if on("$additive") {
             Alpha::Add
@@ -383,7 +392,12 @@ impl Material {
             double_sided: on("$nocull"),
             no_draw: on("$no_draw") || on("$nodraw") || on("%compilenodraw"),
             no_fog: on("$nofog"),
-            fog_color: get("$fogcolor").and_then(color),
+            fog_color: rgb("srgb?$fogcolor", "$fogcolor"),
+            refract_tint: rgb("srgb?$refracttint", "$refracttint"),
+            above_water: unit("$abovewater", 1.) != 0.,
+            fog_end: get("$fogend")
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v > 0.),
             frame: get("$frame").and_then(|v| v.parse().ok()).unwrap_or(0),
         }
     }
@@ -413,6 +427,37 @@ impl Assets {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn patched_water_prefers_srgb_and_preserves_underside() -> Result<()> {
+        let mut budget = MAX_TEXT;
+        let parent=br#"Water { "sRGB?$fogcolor" "{120 200 255}" "$fogcolor" "{255 255 255}" "$refracttint" "[.9 .9 .9]" "$fogend" "3500" }"#;
+        let top = Material::from(parse(parent)?);
+        assert!(top.above_water);
+        assert_eq!(top.fog_color, color("{120 200 255}"));
+        let mut load = |path: &str| {
+            Ok(Some(if path == "materials/top.vmt" {
+                parent.to_vec()
+            } else {
+                br#"Patch { include "top" replace { "$abovewater" 0 "srgb?$color" "[.5 .5 .5]" } }"#
+                    .to_vec()
+            }))
+        };
+        let m = Material::from(
+            resolve(&mut load, "patch", &mut vec![], &mut budget)?.context("water")?,
+        );
+        assert!(!m.above_water);
+        assert_eq!(m.shader, Shader::Water);
+        assert_eq!(m.fog_end, Some(3500.));
+        assert_eq!(m.fog_color, top.fog_color);
+        assert_eq!(m.refract_tint, Some([0.9; 3]));
+        assert_eq!(m.tint, [0.5, 0.5, 0.5, 1.]);
+        let bad = Material::from(parse(
+            br#"Water { "$fogend" NaN "$fogcolor" "[0 0 1]" "srgb?$fogcolor" "broken" }"#,
+        )?);
+        assert_eq!(bad.fog_end, None);
+        assert_eq!(bad.fog_color, Some([0., 0., 1.]));
+        Ok(())
+    }
     #[test]
     fn resolves_patches_and_ignores_nested_proxy_fields() -> Result<()> {
         let mut load = |path: &str| -> Result<Option<Vec<u8>>> {

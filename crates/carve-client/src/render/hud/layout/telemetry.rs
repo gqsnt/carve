@@ -53,7 +53,7 @@ pub(super) fn delta_color(ms: i32, world: bool) -> Color {
 impl Canvas<'_> {
     // Tabular advances centre the live digit count without moving the
     // pivot when a value changes within a column count.
-    fn speed_field(&self, g: &Game) -> (Face, f32, f32, f32) {
+    fn speed_field(&self, g: &Game, ui: &Interface) -> (Face, f32, f32, f32) {
         let watching = g.view.hud.watching.is_some();
         let bhop = !watching && g.mode() == Mode::Bhop;
         let face = if bhop { Label } else { Speed };
@@ -61,7 +61,7 @@ impl Canvas<'_> {
         let width = self.width(face, "0") * digits as f32;
         let mut center = self.size[0] * 0.5;
         let y = if watching {
-            center -= spectator::WING;
+            center += spectator::shift(g, ui) - spectator::WING;
             self.size[1] - spectator::SHELF
         } else {
             self.size[1] * if bhop { 0.914 } else { 0.61 }
@@ -70,7 +70,7 @@ impl Canvas<'_> {
     }
 
     pub(super) fn speed(&mut self, g: &Game, ui: &Interface) {
-        let (face, right, y, w) = self.speed_field(g);
+        let (face, right, y, w) = self.speed_field(g, ui);
         let ink = if g.view.hud.watching.is_some() {
             PAPER
         } else if g.mode() == Mode::Bhop && g.view.hud.phase == Phase::Ready {
@@ -116,7 +116,7 @@ impl Canvas<'_> {
         if opacity <= 0. {
             return;
         }
-        let (face, edge, y, w) = self.speed_field(g);
+        let (face, edge, y, w) = self.speed_field(g, ui);
         let surf = face == Speed && g.view.hud.watching.is_none();
         let field = self.width(
             Label,
@@ -314,8 +314,32 @@ impl Canvas<'_> {
 
     pub(super) fn state(&mut self, g: &Game, ui: &Interface) {
         let s = g.view.hud;
+        let tracking = 12. * 0.08;
         let (tag, color) = if let Some(id) = g.view.focus {
-            (label!("WATCHING · #{id}"), theme::SKY)
+            let mut tag = label!("WATCHING · ");
+            if let Some(name) = g.session_name(id) {
+                // Leave both Full side columns clear, including the tracked advances.
+                let limit = (ui.options.safe_zone.width(self.size) * 0.30).min(360.);
+                let mut width = self.width(Small, &tag) + tracking * tag.chars().count() as f32;
+                let ellipsis = self.width(Small, "…");
+                let mut cut = tag.len();
+                for ch in name.chars() {
+                    let advance = self.a.glyph(Small, ch).advance / self.a.scale;
+                    if width + advance > limit {
+                        tag.truncate(cut);
+                        let _ = tag.try_push('…');
+                        break;
+                    }
+                    let _ = tag.try_push(ch);
+                    width += advance + tracking;
+                    if width + ellipsis <= limit {
+                        cut = tag.len();
+                    }
+                }
+            } else {
+                let _ = write!(tag, "#{id}");
+            }
+            (tag, theme::SKY)
         } else if let Some(playback) = g.view.playback {
             let name = if s.watching.is_some_and(|w| w.world) {
                 "WATCHING · WR"
@@ -352,7 +376,6 @@ impl Canvas<'_> {
         } else {
             return;
         };
-        let tracking = 12. * 0.08;
         let width =
             self.width(Small, &tag) + tracking * tag.chars().count().saturating_sub(1) as f32;
         let mut x = (self.size[0] - width) * 0.5;

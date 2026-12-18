@@ -237,16 +237,18 @@ impl Canvas<'_> {
                 if m.show_strafetrainer {
                     self.group(ui, boxes, R::Trainer, |c| c.watch_trainer(g));
                 }
+                let shift = spectator::shift(g, ui);
+                let progress = spectator::progress(g, ui);
                 if m.show_actions {
-                    self.group(ui, boxes, R::Actions, |c| c.actions(g));
+                    self.group(ui, boxes, R::Actions, |c| c.actions(g, shift));
                 }
                 if m.show_turn {
-                    self.group(ui, boxes, R::Turn, |c| c.turn(g));
+                    self.group(ui, boxes, R::Turn, |c| c.turn(g, shift));
                 }
                 if m.show_sync {
-                    self.group(ui, boxes, R::Sync, |c| c.sync(g, m.show_stage));
+                    self.group(ui, boxes, R::Sync, |c| c.sync(g, progress));
                 }
-                if m.show_stage && g.mode() == carve_sim::Mode::Surf {
+                if progress {
                     self.group(ui, boxes, R::Stage, |c| c.stage(g));
                 }
                 if g.view.playback.is_none() || preview {

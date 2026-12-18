@@ -4,7 +4,11 @@ use std::ops::Range;
 
 pub(super) enum Members {
     Face(usize),
-    Brush { entity: u32, visible: bool },
+    Brush {
+        entity: u32,
+        visible: bool,
+        leaves: Range<usize>,
+    },
     Prop(Range<usize>),
     Free,
 }
@@ -59,6 +63,33 @@ impl Plan {
             switches: Vec::with_capacity(64),
             cull: true,
             full: false,
+        }
+    }
+    // Entity faces have no world leaf-face membership. Classify their
+    // complete world bounds, never a single origin or a moving pose.
+    pub(super) fn index_brushes(&mut self, vertices: &[super::Vertex]) {
+        for p in &mut self.pieces {
+            if let Members::Brush { leaves, .. } = &mut p.members
+                && p.instance == 0
+                && p.batch.pass >= Pass::Blend
+            {
+                let mut bounds = carve_bsp::Bounds::EMPTY;
+                for &index in &self.source[p.indices.start as usize..p.indices.end as usize] {
+                    bounds = bounds.union(carve_bsp::Bounds::point(
+                        vertices[index as usize].position.into(),
+                    ));
+                }
+                let start = self.prop_leaves.len();
+                if self
+                    .visibility
+                    .append_leaves(bounds.expand(Vec3::splat(1.)), &mut self.prop_leaves)
+                    && self.prop_leaves.len() <= 1 << 22
+                {
+                    *leaves = start..self.prop_leaves.len();
+                } else {
+                    self.prop_leaves.truncate(start);
+                }
+            }
         }
     }
     pub fn capacity(&self) -> usize {
@@ -127,7 +158,9 @@ impl Plan {
             if !self.full && planes.iter().any(|n| delta.dot(*n) < -p.radius - 48.) {
                 continue;
             }
-            if let Members::Brush { entity, visible } = p.members
+            if let Members::Brush {
+                entity, visible, ..
+            } = p.members
                 && !self
                     .switches
                     .iter()
@@ -139,7 +172,7 @@ impl Plan {
             if !self.row.is_empty() {
                 match &p.members {
                     Members::Face(id) if !visible(self.visibility.face(*id)) => continue,
-                    Members::Prop(ids)
+                    Members::Prop(ids) | Members::Brush { leaves: ids, .. }
                         if !ids.is_empty()
                             && !self.prop_leaves[ids.clone()].iter().any(|&id| {
                                 self.visibility
@@ -242,7 +275,11 @@ mod tests {
                 radius: 4.,
                 indices: at..at + 3,
                 instance: 0,
-                members: Members::Brush { entity, visible },
+                members: Members::Brush {
+                    entity,
+                    visible,
+                    leaves: 0..0,
+                },
             });
         }
         let camera = Camera {

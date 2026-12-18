@@ -157,3 +157,13 @@ fn mutations_bounded_and_semantic_rejections_survive_rehash() -> Result<()> {
     assert!(decode(&encode(&scene, &id)?).is_err());
     Ok(())
 }
+
+#[test]
+fn rejects_pre_water_and_volume_cache_before_decompression() -> Result<()> {
+    let (scene, id) = fixture()?;
+    let mut bytes = encode(&scene, &id)?;
+    assert_eq!(&bytes[8..10], &2u16.to_le_bytes());
+    bytes[8..10].copy_from_slice(&1u16.to_le_bytes());
+    assert!(matches!(decode(&bytes),Err(e) if e.to_string()=="bad CVMAPVIS header"));
+    Ok(())
+}

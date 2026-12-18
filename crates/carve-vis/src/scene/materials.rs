@@ -32,6 +32,7 @@ struct ImageRef {
     sheet: u16,
     layer: u16,
     clamp: u32,
+    transparent: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -114,6 +115,23 @@ impl Stats {
 /// Eight fixed views plus a spill sheet, detail and lightmap all fit
 /// WebGPU's base limits. No nonuniform binding array feature is needed.
 pub const BLEND_SHEETS: usize = 8;
+pub(super) const NO_CULL: u32 = 1 << 11;
+pub(super) const BENEATH: u32 = 1 << 18;
+
+// A representative 448-unit path through water, since the single-pass
+// renderer has no refracted scene depth. Fog is in-scattered light.
+fn water_tint(mat: &Material) -> [f32; 4] {
+    let path = 448. / mat.fog_end.unwrap_or(768.);
+    let opacity = (1. - (-path).exp()).clamp(0.06, 0.55);
+    let fog = mat.fog_color.unwrap_or([0.035, 0.27, 0.35]);
+    let refract = mat.refract_tint.unwrap_or([1.; 3]);
+    let mut tint = mat.tint;
+    for i in 0..3 {
+        tint[i] *= fog[i] * refract[i].min(1.);
+    }
+    tint[3] *= opacity;
+    tint
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -273,6 +291,13 @@ impl Library {
             entry.paint.params[1] = u32::from(b.layer);
             entry.paint.params[2] |=
                 u32::from(a.sheet != 0) | (u32::from(b.sheet != 0) << 1) | a.clamp;
+            if entry.batch.pass >= Pass::Blend
+                && a.transparent
+                && b.sheet == 0
+                && entry.paint.params[2] & 64 == 0
+            {
+                entry.skip = true;
+            }
             if a.sheet == 0 && !entry.skip {
                 entry.paint.tint = fallback;
                 self.stats.fallbacks += 1;
@@ -356,6 +381,7 @@ impl Library {
             sheet: sheet as u16,
             layer: layers.len() as u16,
             clamp: vtf.flags() & 12,
+            transparent: vtf.zero_alpha(),
         };
         self.stats.retained += vtf.byte_len();
         layers.push(Layer {
@@ -424,19 +450,14 @@ impl Library {
             Alpha::Add => Pass::Add,
         };
         let unlit = matches!(mat.shader, Shader::Unlit | Shader::Sky);
-        let mut tint = mat.tint;
-        if water {
-            tint[3] *= 0.72;
-        }
+        let tint = if water { water_tint(&mat) } else { mat.tint };
         let mut fallback = tint;
         if !mat.no_draw {
             let base = reflectivity.clamp(Vec3::splat(0.004), Vec3::splat(1.));
             // Use authored reflectivity to keep route markings distinct
             // even without installed art. Give black materials a soft floor.
             let c = if water {
-                mat.fog_color
-                    .map(Vec3::from_array)
-                    .unwrap_or(Vec3::new(0.035, 0.27, 0.35))
+                Vec3::ONE
             } else if glass {
                 Vec3::new(0.38, 0.66, 0.79)
             } else if name == "tools/toolsblack" {
@@ -463,7 +484,13 @@ impl Library {
             | u32::from(water) << 6
             | u32::from(mat.self_illum) << 7
             | u32::from(mat.no_fog) << 8
-            | u32::from(alpha == Alpha::Blend || alpha == Alpha::Add) << 9;
+            | u32::from(alpha == Alpha::Blend || alpha == Alpha::Add) << 9
+            | if mat.double_sided { NO_CULL } else { 0 }
+            | if water && !mat.above_water {
+                BENEATH
+            } else {
+                0
+            };
         let row = |[a, b, c]: [f32; 3]| [a, b, c, 0.];
         let paint = Paint {
             tint,
@@ -497,6 +524,20 @@ mod tests {
         plan::{Members, Piece},
     };
     use carve_bsp::Bsp;
+    #[test]
+    fn water_path_tracks_clarity_and_tint() {
+        let mut m = Material {
+            fog_color: Some([0.2, 0.6, 1.]),
+            refract_tint: Some([0.9; 3]),
+            fog_end: Some(3500.),
+            ..Default::default()
+        };
+        let clear = water_tint(&m);
+        m.fog_end = Some(600.);
+        let dark = water_tint(&m);
+        assert!(clear[0] < clear[1] && clear[2] == 0.9);
+        assert!((0.11..0.13).contains(&clear[3]) && (0.51..0.54).contains(&dark[3]));
+    }
     #[test]
     fn only_sampled_dynamic_sheets_constrain_a_batch() {
         let batch = |primary, secondary| Batch {

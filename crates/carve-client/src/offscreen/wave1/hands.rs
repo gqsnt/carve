@@ -451,7 +451,7 @@ fn spectator_frames(p: &mut Play, frame: &Frame, base: carve_net::View, mode: &s
     for (tag, live) in [("spectate", true), ("replay", false)] {
         observe(p, base, surf, live)?;
         frame.check(p, &format!("{mode}-{tag}"), None)?;
-        p.hud.check_strip(surf, live)?;
+        p.hud.check_strip(surf, live, false)?;
     }
     Ok(())
 }
@@ -469,7 +469,7 @@ fn observe(p: &mut Play, base: carve_net::View, surf: bool, live: bool) -> Resul
     let v = &mut g.view;
     let rate = g.physics.rate;
     let slot = usize::from(!live);
-    v.focus = live.then_some(SessionId(154));
+    v.focus = live.then_some(SessionId(20));
     v.playback = (!live).then_some(ReplayTimeline {
         tick: 3462,
         last: 8122,
@@ -564,6 +564,21 @@ fn cinema_gallery() -> Result<()> {
             for (tag, live) in [("live", true), ("replay", false)] {
                 observe(&mut p, base, surf, live)?;
                 feel::setup_card(&mut p)?;
+                if !surf {
+                    p.game.view.hud.checkpoints = 0;
+                    p.game.view.hud.checkpoint = 0;
+                }
+                if live {
+                    let row = p.game.test_scores.as_mut().context("scores")?.slots[0]
+                        .as_mut()
+                        .context("runner")?;
+                    row.name = if surf {
+                        "Runner"
+                    } else {
+                        "Étoile_Übergröße_WWWWWWWWWWWWWWWWWWWWWWWWW"
+                    }
+                    .try_into()?;
+                }
                 p.ui.zones = true;
                 p.ui.message("Marin   ·   Good luck on the next run!");
                 if let Some(t) = p.game.view.playback.as_mut() {
@@ -572,13 +587,13 @@ fn cinema_gallery() -> Result<()> {
                 let name = format!("{map}-{tag}");
                 if w > 192 {
                     frame.check(&mut p, &format!("{name}-normal"), None)?;
-                    p.hud.check_strip(surf, live)?;
+                    p.hud.check_strip(surf, live, !surf)?;
                     let shelf = p.hud.broadcast(false)?;
                     assert_eq!(p.actors.zones, 0);
                     p.ui.cycle_watch(false);
                     frame.check(&mut p, &format!("{name}-full"), None)?;
                     assert_eq!(p.actors.zones, 0);
-                    p.hud.check_strip(surf, live)?;
+                    p.hud.check_strip(surf, live, !surf)?;
                     assert_eq!(shelf, p.hud.broadcast(!live)?);
                     println!("BAND {name} {w}x{h} shelf_shift_px=0");
                     p.ui.cycle_watch(false);

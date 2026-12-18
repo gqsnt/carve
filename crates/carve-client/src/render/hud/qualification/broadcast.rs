@@ -109,8 +109,8 @@ impl Hud {
             _ => {}
         }
         // Include both Surf chevrons even in the Bhop sky stress case.
-        c.pad(true, FORWARD | LEFT | RIGHT | DUCK | TURN_LEFT);
-        c.turn(g);
+        c.pad(true, FORWARD | LEFT | RIGHT | DUCK | TURN_LEFT, 0.);
+        c.turn(g, 0.);
         c.split(g, ui);
         self.upload_quads(gpu);
     }
@@ -279,6 +279,66 @@ impl Hud {
         ui.mode_hud = ModeHud::blank(mode);
         self.prepare(gpu, g, ui);
         assert!(!self.visible());
+        if !replay {
+            ui.mode_hud.show_state = true;
+            if mode == carve_sim::Mode::Bhop {
+                self.prepare(gpu, g, ui);
+                assert_eq!(
+                    self.data.last().unwrap().uv,
+                    self.atlas.glyph(Face::Small, '…').uv
+                );
+                let center = size[0] * self.atlas.scale * 0.5;
+                assert!(
+                    self.data
+                        .iter()
+                        .all(|q| (q.rect[0] - center).abs() < 185. * self.atlas.scale)
+                );
+            }
+            for (index, name) in ["Runner", "Étoile", "Mika", "Zoë"].into_iter().enumerate() {
+                let id = g.focus_target(index).unwrap();
+                let board = g.test_scores.as_mut().unwrap();
+                let row = board
+                    .slots
+                    .iter_mut()
+                    .flatten()
+                    .find(|r| r.session == id)
+                    .unwrap();
+                row.name = name.try_into().unwrap();
+                g.view.focus = Some(id);
+                self.prepare(gpu, g, ui);
+                glyphs(self, Face::Small, &format!("WATCHING · {name}"));
+            }
+            g.view.focus = Some(carve_net::SessionId(312785164));
+            self.prepare(gpu, g, ui);
+            glyphs(self, Face::Small, "WATCHING · #312785164");
+            g.view = original;
+            ui.mode_hud.show_state = false;
+        }
+        ui.mode_hud.show_stage = true;
+        for (stage, cp, value, caption) in [
+            (1, 4, "4/10", "CHECKPOINT"),
+            (1, 5, "5/10", "CHECKPOINT"),
+            (3, 0, "S3/7", "STAGE"),
+            (4, 0, "S4/7", "STAGE"),
+        ] {
+            g.view.hud.stages = if cp == 0 { 7 } else { 1 };
+            g.view.hud.stage = stage;
+            g.view.hud.checkpoints = if cp == 0 { 0 } else { 10 };
+            g.view.hud.checkpoint = cp;
+            self.prepare(gpu, g, ui);
+            assert!(
+                self.data.iter().map(|q| q.uv).eq(value
+                    .chars()
+                    .map(|c| self.atlas.glyph(Face::Time, c).uv)
+                    .chain(caption.chars().map(|c| self.atlas.glyph(Face::Small, c).uv)))
+            );
+        }
+        g.view = original;
+        println!(
+            "WATCH mode={mode:?} replay={replay} progress=CP4/10,CP5/10,S3/7,S4/7 names={}",
+            !replay
+        );
+        ui.mode_hud.show_stage = false;
         ui.mode_hud.show_sync = true;
         for (sync, jumps, expected) in [(9840, 20, "98.4%"), (0, 1, "0.0%"), (0, 0, "0.0%")] {
             let h = &mut g.view.hud;

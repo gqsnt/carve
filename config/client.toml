@@ -95,10 +95,12 @@ delta = [10.0, 30.0, 60.0]
 # show_vz = false
 
 # Vertical speed is opt-in in each Play and Spectate profile.
+# Spectate Sync is opt-in for both modes. Progress follows stages or checkpoints.
 # Ctrl+F7 while watching edits Normal. Full and Clean are fixed.
 # [hud.watch.surf]
 # show_sync = true
 # [hud.watch.bhop]
+# show_sync = true
 # show_scrub = true
 
 [mouse]

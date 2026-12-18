@@ -49,6 +49,7 @@ pub const USAGE: &str = "carve-client [map.bsp] [options]   (no map opens the ma
   --rgba             decode block textures on the CPU
   --no-pvs           disable cluster visibility culling
   --size WxH         initial window or offscreen image, default 1600x900
+  --no-blur-pause    keep Spectate visible on focus loss (testing only)
   --fullscreen       borderless on the current monitor
   --fps RATE         frame cap, default 360, 0 uncapped
   --vsync            request FIFO presentation
@@ -180,6 +181,7 @@ pub struct Options {
     pub native_bc: bool,
     pub cull: bool,
     pub size: [u32; 2],
+    pub no_blur_pause: bool,
     pub fullscreen: bool,
     pub fps: u32,
     pub vsync: bool,
@@ -309,6 +311,7 @@ impl Options {
             native_bc: true,
             cull: true,
             size: [c.video.width, c.video.height],
+            no_blur_pause: false,
             fullscreen: c.video.fullscreen,
             fps: c.video.fps,
             vsync: c.video.vsync,
@@ -357,6 +360,7 @@ impl Options {
                 "--textured" => o.shaded = false,
                 "--rgba" => o.native_bc = false,
                 "--no-pvs" => o.cull = false,
+                "--no-blur-pause" => o.no_blur_pause = true,
                 "--fullscreen" => o.fullscreen = true,
                 "--vsync" => o.vsync = true,
                 "--stats" => o.stats = true,
@@ -949,6 +953,8 @@ mod tests {
     fn browser_and_direct_launch_do_not_require_a_positional_map() -> Result<()> {
         let home = options(&["--no-config", "--no-cfg"])?;
         assert!(home.in_lobby());
+        assert!(!home.no_blur_pause);
+        assert!(options(&["--no-config", "--no-cfg", "--no-blur-pause"])?.no_blur_pause);
         assert_eq!(home.page, Page::Home);
         let remote = options(&["--no-config", "--connect", "[::1]:27025", "--no-cfg"])?;
         assert!(!remote.in_lobby());

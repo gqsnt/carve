@@ -1,16 +1,22 @@
-# Carve v0.4.10 · Playtest and verification
+# Carve v0.4.11 · Playtest and verification
 
-Wave 1.7.2c keeps [CRV18](docs/UDP.md) with required capability bit 11. Upgrade client and server together. New Bhop courses use CRS2 and distinct boards. Keep the original databases and blob trees together for CRS1 and legacy replay. The local qualification record is `artifacts/wave1_7_2c/summary.md` and the gallery is `artifacts/wave1_7_2c/views.md`.
+Wave 1.7.2d keeps [CRV18](docs/UDP.md) with required capability bit 11. Upgrade client and server together. New Bhop courses use CRS2 and distinct boards. Keep the original databases and blob trees together for CRS1 and legacy replay. The local qualification record is `artifacts/wave1_7_2d/summary.md` and the gallery is `artifacts/wave1_7_2d/views.md`.
 
 ## Check the broadcast HUD
 
 Use a disposable profile on `bhop_lego2` and `surf_4am`. Try both a live runner and a replay.
 
-1. Expect **Normal** on entry. Check the clock, brief PB/WR comparisons, clear centre and bottom shelf. Compare live SYNC with whole-run RUN SYNC on Bhop. Look for stage progress and two turnbind chevrons on Surf. The bottom lane should be empty.
+1. Expect **Normal** on entry. Check the clock, brief PB/WR comparisons, clear centre and bottom shelf. Check **WATCHING · Runner** with a live runner named Runner. Switch targets with 1–4, then page the scoreboard. A previously unseen session can briefly show its number. On staged or checkpointed courses look for live progress on the right. On linear courses Speed and the action pad share the centre. Both modes start with Sync off in Normal and Full. Opt in with Ctrl+F7 → Sync for live SYNC or recorded RUN SYNC in Normal. Play keeps its own defaults. The bottom lane should be empty.
 2. Press V for **Full**. Live adds context, standings and chat. Replay adds the seek bar below the stationary shelf. Press V again for **Clean**. Try Shift+V from Normal for a direct cut to Clean. With F12 and F8 enabled before entry, check that Clean hides all overlays and the pointer. Open and dismiss chat and console. Cycle back and check the debug preference.
 3. In Normal and Clean, click where the timeline would be. Playback should continue unchanged. Try Space, arrows, Page Up/Down and Home/End. Pause, seek or change live focus and check the view holds. Leave with Esc or Backspace and watch again to start in Normal.
 4. From Full or Clean, use Ctrl+F7. Try **Copy Full**, move and resize the bar, then save with Enter or F7. Test the new hit targets. Try **Clear All**, add individual marks and cancel with Esc. Use **Reset Broadcast** to restore stock. Check the sparse changes in `[hud.watch.surf]` or `[hud.watch.bhop]` and verify Play and the other mode are intact.
 5. Every Play preset and watch view starts with `show_vz = false`. Use **Vertical** in Studio to opt in separately for Play or Normal. Full and Clean stay fixed.
+
+## Water, fog and window focus
+
+- Open the Stage 2 pit on `surf_4am` and look down past the pipes. Check the submerged ledges, then skim the surface for sky reflections. Compare the darker pool in `surf_me`. Local visual pairs rebuild automatically. Recook standalone v1 visuals for `CVMAPVIS` v2.
+- Check both approaches to the smoke portal at `10330.8 3593.8 -15248` and the dense bank around `-2570 14352 5828`. The latter contains 144 parallel smoke slices. See the local qualification report for the measured cameras.
+- For side-by-side testing, launch the watching client with `--no-blur-pause`. On focus loss it clears inputs and releases capture while Spectate stays visible. Run and Practice still open Home. Without the flag every stance opens Home. The switch is local to the process.
 
 ## Playtest Hands
 
@@ -47,7 +53,7 @@ target/release/carve-client --game "$CSS" --maps-dir "$MAPS" --map bhop_lego2
 
 - On surf, enable Vertical in HUD Studio and leave the start. Look for vertical speed next to horizontal speed. Hold Tab while steering and check the centre clears. Listen for a single split through each portal and silence on the spawn drop after `!r`.
 - On bhop, check the clear centre, jump history and bottom-centre timer. Try `!ssj` and `!ssj off`. Compare `subtle`, `classic` and `minimal` under Movement sound. Move or mute Movement, Timer and Weapons during play.
-- Use Ctrl+F7, move a region and press Enter. Reopen Studio and check that Esc restores the saved layout. See [movement tools](README.md#movement-tools-in-v0410) for the controls.
+- Use Ctrl+F7, move a region and press Enter. Reopen Studio and check that Esc restores the saved layout. See [movement tools](README.md#movement-tools-in-v0411) for the controls.
 
 The offscreen timing test measures input through completion of the matching GPU submission. Its null device exercises the stereo callback. Record actual display feel, pointer capture and listening impressions separately.
 

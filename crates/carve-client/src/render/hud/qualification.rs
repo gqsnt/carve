@@ -20,9 +20,9 @@ impl Hud {
     }
 
     #[cfg(feature = "audio")]
-    pub(crate) fn check_strip(&self, surf: bool, left: bool) -> Result<()> {
+    pub(crate) fn check_strip(&self, surf: bool, left: bool, linear: bool) -> Result<()> {
         let scale = self.atlas.scale;
-        let cx = self.logical[0] * 0.5;
+        let cx = self.logical[0] * 0.5 + if linear { 78. } else { 0. };
         let bottom = self.logical[1];
         let mut keys = 0;
         let mut dot = false;

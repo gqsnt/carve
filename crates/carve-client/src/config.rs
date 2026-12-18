@@ -662,8 +662,8 @@ mod tests {
                 for m in [hud.watch(mode), ModeHud::watch_full(mode)] {
                     assert!(!m.show_vz && !m.show_strafetrainer && !m.show_crosshair);
                     assert!(m.show_actions && m.show_turn);
-                    assert_eq!(m.show_sync, mode == Bhop);
-                    assert_eq!(m.show_stage, mode == Surf);
+                    assert!(!m.show_sync && m.show_stage);
+                    assert_eq!(hud.mode(mode).show_sync, mode == Bhop);
                 }
             }
             assert!(!toml::to_string(&hud)?.contains("watch"));
@@ -673,6 +673,7 @@ mod tests {
         assert!(old.hud.surf.show_vz);
         assert_eq!(old.hud.spectate_bhop, ModeHud::broadcast(Bhop));
         let mut next = old.clone();
+        next.hud.spectate_bhop.show_sync = true;
         next.hud.spectate_bhop.show_scrub = true;
         next.hud.spectate_bhop.layout.scrub.x = 34;
         next.hud.spectate_surf.show_vz = true;

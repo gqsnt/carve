@@ -1,4 +1,4 @@
-//! CVMAPVIS v1. The canonical identity covers tagged uncompressed sections,
+//! CVMAPVIS v2. The canonical identity covers tagged uncompressed sections,
 //! independent of zstd output or native struct layout. Only baked *lighting*
 //! is pixel data. All material layers are virtual paths and frame numbers.
 mod geometry;
@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"CVMAPVIS";
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 const N: usize = 6;
 const HEADER: usize = 48 + N * 8;
 pub const MAX_FILE: usize = 256 << 20;

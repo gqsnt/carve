@@ -7,6 +7,19 @@ pub(super) const WING: f32 = 156.;
 pub(super) const SHELF: f32 = 128.;
 const RIM: Color = theme::HALO;
 
+pub(super) fn progress(g: &Game, ui: &Interface) -> bool {
+    let h = g.view.hud;
+    ui.mode_hud.show_stage && (h.stages > 1 || h.checkpoints > 0)
+}
+
+pub(super) fn shift(g: &Game, ui: &Interface) -> f32 {
+    if progress(g, ui) || ui.mode_hud.show_sync {
+        0.
+    } else {
+        WING * 0.5
+    }
+}
+
 impl Canvas<'_> {
     fn chevron(&mut self, [x, y]: [f32; 2], [dx, dy]: [f32; 2], stroke: f32, ink: Color) {
         let tip = [x + 2.5 * dx, y + 2.5 * dy];
@@ -20,17 +33,17 @@ impl Canvas<'_> {
         }
     }
 
-    pub(super) fn actions(&mut self, g: &Game) {
+    pub(super) fn actions(&mut self, g: &Game, shift: f32) {
         let Some(w) = g.view.hud.watching else { return };
         let m = &g.motion.spectator;
         let buttons = w.buttons
             | if m.jumping() { JUMP } else { 0 }
             | if m.overlap() { LEFT | RIGHT } else { 0 };
-        self.pad(g.mode() == Mode::Surf, buttons);
+        self.pad(g.mode() == Mode::Surf, buttons, shift);
     }
 
-    pub(in crate::render::hud) fn pad(&mut self, surf: bool, buttons: u32) {
-        let cx = self.size[0] * 0.5;
+    pub(in crate::render::hud) fn pad(&mut self, surf: bool, buttons: u32, shift: f32) {
+        let cx = self.size[0] * 0.5 + shift;
         let y = self.size[1] - 148.;
         let pad = cx - 16.;
         // The pulse preserves single-tick wheel jumps and brief A+D overlaps.
@@ -87,8 +100,8 @@ impl Canvas<'_> {
         }
     }
 
-    pub(in crate::render::hud) fn turn(&mut self, g: &Game) {
-        let x = self.size[0] * 0.5;
+    pub(in crate::render::hud) fn turn(&mut self, g: &Game, shift: f32) {
+        let x = self.size[0] * 0.5 + shift;
         let y = self.size[1] - 106.;
         let r = if g.mode() == Mode::Surf { 67. } else { 55. };
         self.field = Some([x - r - 9., y - 6., 2. * r + 18., 12.]);
@@ -144,10 +157,8 @@ impl Canvas<'_> {
         let y = self.size[1] - SHELF;
         let (value, caption) = if h.stages > 1 {
             (label!("S{}/{}", h.stage.max(1), h.stages), "STAGE")
-        } else if h.checkpoints > 0 {
-            (label!("{}/{}", h.checkpoint, h.checkpoints), "CHECKPOINT")
         } else {
-            (label!("S1/1"), "STAGE")
+            (label!("{}/{}", h.checkpoint, h.checkpoints), "CHECKPOINT")
         };
         self.field = Some([x - 50., y - 23., 100., 48.]);
         self.center(Time, &value, x, y - 6., PAPER);

@@ -416,3 +416,73 @@ fn paced(rate: u64, seconds: u64) -> Result<()> {
     }
     Ok(())
 }
+
+/// Fixed-camera stress test, independent of the movement pacing workload.
+#[test]
+#[ignore = "requires a local BSP, CARVE_CAMERA and timestamp queries"]
+fn fixed_camera_overdraw() -> Result<()> {
+    let gpu = Gpu::new(&Instance::default(), None, true)?;
+    let target = Target::new(&gpu, 1920, 1080)?;
+    let name = std::env::var("CARVE_MAP")?;
+    let mut play = stage(outfit("stress", &name, true)?, &gpu, &target)?;
+    println!(
+        "adapter={} map={name} 1920x1080 tickrate={}",
+        gpu.adapter.get_info().name,
+        play.game.physics.rate.label()
+    );
+    const FRAMES: u32 = 720;
+    for view in std::env::var("CARVE_CAMERA")?.split(';') {
+        let coords = view
+            .split_whitespace()
+            .map(str::parse)
+            .collect::<Result<Vec<f32>, _>>()?;
+        play.eye = Some(coords.try_into().ok().context("expected x y z pitch yaw")?);
+        for _ in 0..48 {
+            gpu.wait(play.frame(&gpu, &target.color, &target.depth)?)?;
+        }
+        let mut timer = PassTimer::new(&gpu)?;
+        timer.reserve(&gpu, FRAMES);
+        let mut elapsed = Vec::with_capacity(FRAMES as usize);
+        let mut owned = 0;
+        let start = Instant::now();
+        for _ in 0..FRAMES {
+            let frame = Instant::now();
+            gpu.upload_counts();
+            let mut prepared = Ok(());
+            let alloc = allocation_counter::measure(|| prepared = play.prepare_frame(&gpu, None));
+            prepared?;
+            owned += alloc.count_total - gpu.upload_counts().2;
+            gpu.wait(play.submit_prepared(
+                &gpu,
+                &target.color,
+                &target.depth,
+                Some(&mut timer),
+            )?)?;
+            elapsed.push(frame.elapsed().as_nanos());
+        }
+        let fps = f64::from(FRAMES) / start.elapsed().as_secs_f64();
+        let stamps = timer.nanoseconds(&gpu)?;
+        let plan = &play.world.plan;
+        let mut draws = 0;
+        let mut tris = 0;
+        for d in &plan.draws {
+            if d.batch.pass >= crate::scene::Pass::Blend {
+                draws += 1;
+                tris += d.indices.len() / 3;
+            }
+        }
+        println!(
+            "view={view} cluster={} draws={} blend={draws} blend_tris={tris} fps={fps:.2} owned={owned} validation={}",
+            plan.cluster(),
+            play.ui.draws,
+            gpu.errors()
+        );
+        println!("fence_ns={elapsed:?}");
+        println!("pass_ns={stamps:?}");
+        ensure!(
+            owned == 0 && gpu.errors() == 0 && stamps.len() == FRAMES as usize,
+            "invalid stress samples"
+        );
+    }
+    Ok(())
+}

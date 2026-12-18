@@ -9,6 +9,7 @@ mod materials;
 mod plan;
 mod props;
 mod proxy;
+mod volume;
 pub use props::Placement;
 
 use anyhow::{Context, Result, ensure};
@@ -31,6 +32,7 @@ pub use plan::{Draw, Plan};
 
 const SKY_BOX: u32 = 1 << 16;
 const SKY_WORLD: u32 = 1 << 17;
+const ONE_SIDED: u32 = 1 << 19;
 const MAX_VERTICES: usize = 3_650_000;
 const MAX_INDICES: usize = 18_000_000;
 
@@ -243,6 +245,7 @@ impl Scene {
         let mut library = Library::new(limit);
         let mut moving = Vec::<MovingBrush>::new();
         let mut seen = vec![false; mesh.faces.len()];
+        let mut slices = Vec::new();
         for (m, model) in models.iter().enumerate() {
             let brush = model
                 .entity
@@ -340,7 +343,13 @@ impl Scene {
                     }
                     (material, batch)
                 };
-                let id = material | if is_sky { SKY_WORLD } else { 0 };
+                let mut id = material | if is_sky { SKY_WORLD } else { 0 };
+                if batch.pass >= Pass::Blend
+                    && disp.is_none()
+                    && library.entries[material as usize].paint.params[2] & materials::NO_CULL == 0
+                {
+                    id |= ONE_SIDED;
+                }
                 let mut add = |flat: Vec3, local: Vec3, normal: Vec3, alpha: f32| {
                     let p = model.point(local);
                     let p = if is_sky { sky.position(p) } else { p };
@@ -394,9 +403,30 @@ impl Scene {
                         "func_wall_toggle" => e.flags() & 1 == 0 && !e.disabled(),
                         _ => !e.disabled(),
                     };
+                    if visible
+                        && batch.pass == Pass::Blend
+                        && travel.is_none()
+                        && disp.is_none()
+                        && matches!(e.class(), "func_illusionary" | "func_brush")
+                        && e.get("targetname").is_none()
+                        && library.entries[material as usize].paint.tint[3] < 1.
+                        && !matches!(
+                            library.references[material as usize].semantic,
+                            Semantic::Glass | Semantic::Water
+                        )
+                        && let Some(s) = volume::Slice::new(
+                            bounds,
+                            plan.pieces.len(),
+                            base as usize,
+                            &vertices[base as usize..],
+                        )
+                    {
+                        slices.push(s);
+                    }
                     Members::Brush {
                         entity: e.id,
                         visible,
+                        leaves: 0..0,
                     }
                 } else if is_sky || m > 0 || leaves.is_empty() {
                     Members::Free
@@ -464,7 +494,19 @@ impl Scene {
         if let Some(assets) = assets.as_deref_mut() {
             scene.props(assets, bsp.static_props()?)?;
         }
+        volume::integrate(&mut slices, &mut scene.plan.pieces, &mut scene.vertices);
         scene.library.finish(assets, &mut scene.plan)?;
+        // Some brush shells cover entire volumes with transparent backs.
+        // Drop them before leaf indexing, even on a cold streaming frame.
+        scene.plan.pieces.retain(|p| {
+            if p.instance != 0 || p.batch.pass < Pass::Blend {
+                return true;
+            }
+            let vertex = scene.plan.source[p.indices.start as usize];
+            let material = scene.vertices[vertex as usize].id & 65535;
+            !scene.library.entries[material as usize].skip
+        });
+        scene.plan.index_brushes(&scene.vertices);
         scene.plan.pieces.sort_by_key(|p| p.batch);
         scene.library.group_blends(&mut scene.plan);
         Ok(scene)

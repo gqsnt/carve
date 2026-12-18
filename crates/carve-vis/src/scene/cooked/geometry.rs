@@ -237,7 +237,8 @@ pub(super) fn read_vertices(data: &[u8], materials: usize) -> Result<Vec<Vertex>
             id: r.word()?,
         };
         ensure!(
-            (v.id & 65535) < materials as u32 && v.id & !(65535 | SKY_BOX | SKY_WORLD) == 0,
+            (v.id & 65535) < materials as u32
+                && v.id & !(65535 | SKY_BOX | SKY_WORLD | ONE_SIDED | volume::MASK) == 0,
             "invalid vertex material"
         );
         vertices.push(v);
@@ -269,10 +270,16 @@ pub(super) fn plan(p: &Plan) -> Vec<u8> {
                 w.byte(1);
                 w.word(*id as u32);
             }
-            Members::Brush { entity, visible } => {
+            Members::Brush {
+                entity,
+                visible,
+                leaves,
+            } => {
                 w.byte(2);
                 w.word(*entity);
                 w.byte(u8::from(*visible));
+                w.word(leaves.start as u32);
+                w.word(leaves.end as u32);
             }
             Members::Prop(range) => {
                 w.byte(3);
@@ -320,6 +327,11 @@ pub(super) fn read_plan(
             2 => Members::Brush {
                 entity: r.count(1_000_000)? as u32,
                 visible: r.flag()?,
+                leaves: {
+                    let range = r.count(leaves)?..r.count(leaves)?;
+                    ensure!(range.start <= range.end, "bad brush leaf range");
+                    range
+                },
             },
             3 => {
                 let range = r.count(leaves)?..r.count(leaves)?;

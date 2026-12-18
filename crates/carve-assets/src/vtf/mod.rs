@@ -295,6 +295,31 @@ impl Vtf {
     pub fn byte_len(&self) -> usize {
         self.data.len()
     }
+    /// Conservative proof for a selected 2D surface. A zero first BC3
+    /// endpoint with every selector zero is independent of interpolation
+    /// and rounding differences between native BC and CPU decode.
+    pub fn zero_alpha(&self) -> bool {
+        self.frames == 1
+            && self.faces == 1
+            && self.levels[0].depth == 1
+            && (0..self.count).all(|m| {
+                self.mip(m).is_some_and(|image| match image.block() {
+                    Some(Block::Bc3) => image
+                        .bytes
+                        .as_chunks::<16>()
+                        .0
+                        .iter()
+                        .all(|b| b[0] == 0 && b[2..8] == [0; 6]),
+                    Some(Block::Bc2) => image
+                        .bytes
+                        .as_chunks::<16>()
+                        .0
+                        .iter()
+                        .all(|b| b[..8] == [0; 8]),
+                    _ => false,
+                })
+            })
+    }
     pub fn mip(&self, i: u8) -> Option<Image<'_>> {
         self.image(i, 0, 0, 0)
     }
@@ -432,6 +457,25 @@ mod tests {
         assert!(Vtf::read_surface(&b[..size - 1], size, crc, 0, 32).is_err());
         b[size - 1] ^= 1;
         assert!(Vtf::read_surface(&b[..], size, crc, 0, 32).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn empty_blocks_must_cover_every_mip() -> Result<()> {
+        for format in [14, 15] {
+            let mut data = file(4, 4, 4, format, 3);
+            let mut block = [0; 16];
+            if format == 15 {
+                block[1] = 255;
+            }
+            data.extend(block.repeat(3));
+            assert!(Vtf::parse(data.clone())?.zero_alpha());
+            for mip in 0..3 {
+                let mut visible = data.clone();
+                visible[88 + mip * 16 + 2] = 1;
+                assert!(!Vtf::parse(visible)?.zero_alpha());
+            }
+        }
         Ok(())
     }
 

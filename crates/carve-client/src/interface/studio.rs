@@ -68,7 +68,7 @@ regions! {
     Sync, "Sync", sync, show_sync;
     Actions, "Actions", actions, show_actions;
     Turn, "Turn dot", turn, show_turn;
-    Stage, "Stage", stage, show_stage;
+    Stage, "Progress", stage, show_stage;
     Scrub, "Scrub", scrub, show_scrub;
 }
 
@@ -177,12 +177,24 @@ impl Studio {
             .iter()
             .copied()
             .filter(|item| match self.target {
-                Some((mode, true)) => match item {
-                    Stage => mode == Mode::Surf,
-                    Timer | Speed | State | Split | Chat | Vertical | Trainer | Standings
-                    | Crosshair | Sync | Actions | Turn | Scrub | Card => true,
-                    _ => false,
-                },
+                Some((_, true)) => matches!(
+                    item,
+                    Timer
+                        | Speed
+                        | State
+                        | Split
+                        | Chat
+                        | Vertical
+                        | Trainer
+                        | Standings
+                        | Crosshair
+                        | Sync
+                        | Actions
+                        | Turn
+                        | Stage
+                        | Scrub
+                        | Card
+                ),
                 _ => !matches!(item, Actions | Turn | Stage | Scrub),
             })
     }
@@ -449,10 +461,7 @@ mod tests {
             ui.edit_hud();
             assert!(!ui.cinema() && ui.studio.watching());
             assert_eq!(ui.mode_hud, normal);
-            assert_eq!(
-                ui.studio.toggles().any(|t| t == Toggle::Stage),
-                mode == Mode::Surf
-            );
+            assert!(ui.studio.toggles().any(|t| t == Toggle::Stage));
             assert!(
                 !ui.studio
                     .toggles()

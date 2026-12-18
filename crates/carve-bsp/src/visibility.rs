@@ -56,6 +56,51 @@ impl Visibility {
         }
         None
     }
+    /// Append the non-solid world leaves touched by a static object's box.
+    /// On incomplete traversal the caller must discard the partial result
+    /// and keep the object visible. Bound both depth and work on bad BSPs.
+    pub fn append_leaves(&self, bounds: crate::Bounds, out: &mut Vec<u16>) -> bool {
+        let center = bounds.center();
+        let half = bounds.half_size();
+        let mut pending = [self.root; 64];
+        let mut len = 1;
+        for _ in 0..1024 {
+            if len == 0 {
+                return true;
+            }
+            len -= 1;
+            let key = pending[len];
+            if key < 0 {
+                let Ok(index) = u16::try_from(!key) else {
+                    return false;
+                };
+                let Some(leaf) = self.leaf(index) else {
+                    return false;
+                };
+                if leaf.cluster >= 0 {
+                    out.push(index);
+                }
+                continue;
+            }
+            let Some(split) = self.tree.get(key as usize) else {
+                return false;
+            };
+            if len + 2 > pending.len() {
+                return false;
+            }
+            let d = split.normal.dot(center) - split.distance;
+            let radius = split.normal.abs().dot(half);
+            if d >= -radius {
+                pending[len] = split.sides[0];
+                len += 1;
+            }
+            if d <= radius {
+                pending[len] = split.sides[1];
+                len += 1;
+            }
+        }
+        false
+    }
     pub fn face(&self, i: usize) -> &[Leaf] {
         let Some(&[start, end]) = self.ranges.get(i..).and_then(|v| v.first_chunk::<2>()) else {
             return &[];
@@ -231,4 +276,40 @@ mod tests {
             assert!(!decode(data, 0, 4, &mut vec![]));
         }
     }
+}
+
+#[test]
+fn static_boxes_keep_both_sides_of_splits_and_fail_open_on_cycles() {
+    use crate::Bounds;
+    let mut vis = Visibility {
+        root: 0,
+        tree: vec![Split {
+            normal: Vec3::X,
+            distance: 0.,
+            sides: [-1, -2],
+        }],
+        leaves: vec![
+            Leaf {
+                cluster: 0,
+                area: 1,
+            },
+            Leaf {
+                cluster: 1,
+                area: 2,
+            },
+        ],
+        ranges: vec![],
+        membership: vec![],
+        bytes: vec![],
+        clusters: 2,
+    };
+    let mut out = vec![];
+    assert!(vis.append_leaves(Bounds::point(Vec3::X), &mut out));
+    assert_eq!(out, [0]);
+    out.clear();
+    assert!(vis.append_leaves(Bounds::point(Vec3::X).expand(Vec3::splat(2.)), &mut out));
+    out.sort_unstable();
+    assert_eq!(out, [0, 1]);
+    vis.tree[0].sides[0] = 0;
+    assert!(!vis.append_leaves(Bounds::point(Vec3::X), &mut out));
 }

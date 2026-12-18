@@ -1,4 +1,5 @@
 //! Tick and camera bridge shared by windowed and offscreen play.
+mod names;
 use crate::{
     input::{Bindings, Controls},
     scene::Camera,
@@ -37,6 +38,7 @@ pub struct Game {
     #[cfg(test)]
     pub(crate) test_sheet: Option<Box<carve_net::menu::Sheet>>,
     link: Link,
+    names: names::Names,
     pub arena: Arc<Arena>,
     pub physics: Physics,
     pub controls: Controls,
@@ -104,6 +106,11 @@ impl Game {
             #[cfg(test)]
             test_sheet: None,
             arena,
+            names: if matches!(link, Link::Remote(_)) {
+                names::Names::new()
+            } else {
+                Default::default()
+            },
             link,
             physics,
             controls: Controls::new(binds, view.player.pitch, view.player.yaw),
@@ -472,6 +479,18 @@ impl Game {
             r.turn_scores(forward)
         }
     }
+    pub(crate) fn session_name(&self, id: carve_net::SessionId) -> Option<&str> {
+        if let Some(row) = self
+            .scores()
+            .and_then(|b| b.slots.iter().flatten().find(|r| r.session == id))
+        {
+            return Some(row.name.as_str());
+        }
+        match &self.link {
+            Link::Local(l) => Some(&l.server.session(l.server.lookup(id)?)?.runner.name),
+            Link::Remote(_) => self.names.get(id),
+        }
+    }
     pub fn scores(&self) -> Option<&carve_net::Scoreboard> {
         #[cfg(test)]
         if let Some(s) = self.test_scores.as_deref() {
@@ -642,11 +661,20 @@ impl Game {
             // Use one sample for the bot camera, head clearance, platforms,
             // runner poses and report. GPU submission can span several ticks.
             self.remote_fraction = (r.age().as_secs_f32() / self.physics.rate.dt()).min(1.);
-            if (self.controls.scores || self.view.hud.watching.is_some()) && r.change.is_none() {
-                r.request_scores()?;
-            }
             let previous = self.view;
             self.view = r.view();
+            if r.change.is_none() {
+                if let Some(page) = self.names.observe(
+                    r.scores(),
+                    r.personal(),
+                    self.view.focus,
+                    self.controls.scores,
+                ) {
+                    r.score_page(page)?;
+                } else if self.controls.scores || self.view.hud.watching.is_some() {
+                    r.request_scores()?;
+                }
+            }
             #[cfg(feature = "audio")]
             if let Some(output) = &mut self.sound {
                 output.authority(

@@ -174,7 +174,8 @@ impl ModeHud {
         Self {
             show_actions: true,
             show_turn: true,
-            show_stage: mode == Mode::Surf,
+            show_stage: true,
+            show_sync: false,
             show_jumps: false,
             show_ssj: false,
             show_strafetrainer: false,

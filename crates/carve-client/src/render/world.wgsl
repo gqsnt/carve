@@ -50,6 +50,8 @@ struct Varying {
 }
 const BACKDROP = 65536u;
 const DISTANT = 131072u;
+const BENEATH = 262144u;
+const ONE_SIDED = 524288u;
 
 @vertex
 fn vs(@builtin(vertex_index) key:u32) -> Varying {
@@ -194,15 +196,29 @@ fn color(i:Varying, texel:vec4f,dx:vec4f,dy:vec4f,grad:vec3f)->vec4f {
     if (flags&128u)!=0u{ambient=mix(ambient,vec3f(1.),image.a);}
     var c=image.rgb*i.tint.rgb*ambient;
     var alpha=i.tint.a*select(1.,image.a,(flags&512u)!=0u);
-    if !textured {
+    if !textured && (flags&64u)==0u {
         c=architecture(i.tint.rgb,(flags>>12u)&15u,i.world,n,v/max(eye_distance,0.01),grad)
             *ambient*(0.87+0.17*hemi);
     }
     if (flags&64u)!=0u {
         let d=v/max(eye_distance,0.01);
-        let fresnel=pow(1.-clamp(abs(dot(d,n)),0.,1.),4.);
-        c=mix(c*0.8,sky(reflect(-d,n)),0.13+0.58*fresnel);
-        alpha=max(alpha,0.56+0.31*fresnel);
+        // World-space slopes remain continuous across BSP cuts. Fade
+        // small waves as the projected footprint grows at the horizon.
+        let q=i.world.xy;
+        let p=q+vec2f(9.*sin(q.y*0.037+sin(q.x*0.043)),7.*sin(q.x*0.041+sin(q.y*0.062)));
+        let waves=vec2f(sin(dot(p,vec2f(0.028,0.071)))+sin(dot(p,vec2f(-0.15,0.12))),
+                        sin(dot(p,vec2f(0.064,-0.037)))+sin(dot(p,vec2f(0.21,0.10))));
+        let ripple=0.035*(1.-smoothstep(0.04,0.23,max(grad.x,grad.y)));
+        let surface=normalize(vec3f(waves*ripple,1.));
+        let cosine=clamp(abs(dot(d,surface)),0.,1.);
+        let reflection=0.022+0.70*pow(1.-cosine,4.);
+        // Below the interface Snell's law limits the path multiplier.
+        let path=inverseSqrt(1.-0.5625*(1.-cosine*cosine));
+        let body=(1.-pow(1.-alpha,path))*(1.-reflection);
+        alpha=body+reflection;
+        // Diffuse sky light scattered along the submerged part of the ray.
+        let scatter=mix(i.tint.rgb,sky(vec3f(0.,0.,1.)),0.32*body);
+        c=(scatter*body+sky(reflect(-d,surface))*reflection)/alpha;
     }
     let fog=select(view.fog,view.sky_fog,is_sky);
     let range=select(view.distance,view.sky_distance,is_sky);
@@ -223,7 +239,13 @@ fn fs(i: Varying) -> @location(0) vec4f {
 }
 
 @fragment
-fn translucent(i: Varying) -> @location(0) vec4f {
+fn translucent(i: Varying, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    // Source BSP polygons wind clockwise. Paired water faces sometimes
+    // share a plane normal, so the authored medium chooses the side.
+    let flags=i.params.z;
+    if (flags&64u)!=0u {
+        if (view.eye.z < i.world.z) != ((flags&BENEATH)!=0u) { discard; }
+    } else if (flags&ONE_SIDED)!=0u && front { discard; }
     let dx=dpdx(i.uv);
     let dy=dpdy(i.uv);
     let grad=max(fwidth(i.world/96.),vec3f(0.00001));
@@ -244,7 +266,9 @@ fn translucent(i: Varying) -> @location(0) vec4f {
     // Premultiplied normal and additive surfaces may share a draw in
     // depth order. For additive light leave destination weight at one.
     let c=color(i,image,dx,dy,grad);
-    let a=clamp(c.a,0.,1.);
+    var a=clamp(c.a,0.,1.);
+    let layers=flags>>20u;
+    if layers>1u { a=1.-pow(1.-a,f32(layers)); }
     return vec4f(c.rgb*a,select(a,0.,(i.params.z&1024u)!=0u));
 }
 

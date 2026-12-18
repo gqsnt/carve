@@ -13,6 +13,19 @@ use winit::{
     window::{CursorGrabMode, CursorIcon, Fullscreen},
 };
 
+fn pause_on_blur(no_blur_pause: bool, stance: carve_sim::game::Stance) -> bool {
+    !no_blur_pause || stance != carve_sim::game::Stance::Spectate
+}
+
+#[test]
+fn blur_only_opts_out_during_spectate() {
+    use carve_sim::game::Stance::*;
+    for stance in [Run, Practice, Spectate] {
+        assert!(pause_on_blur(false, stance));
+        assert_eq!(pause_on_blur(true, stance), stance != Spectate);
+    }
+}
+
 impl Session {
     pub fn focus(&mut self, focused: bool) {
         if self.focused && !focused {
@@ -20,7 +33,9 @@ impl Session {
             // remote play keeps sending neutral input.
             if let Screen::Game(p) = &mut self.screen {
                 p.game.controls.clear();
-                self.lobby.overlay(p, Page::Home);
+                if pause_on_blur(self.lobby.options.no_blur_pause, p.game.stance()) {
+                    self.lobby.overlay(p, Page::Home);
+                }
             }
             self.ctrl = false;
             self.lobby.modifiers = 0;

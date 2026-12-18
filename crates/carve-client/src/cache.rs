@@ -105,7 +105,7 @@ pub(crate) fn references(
 // Partition by cooker version and options. No network string becomes a path.
 fn source_key(o: &Options, level: &Selection, running: &impl Fn() -> bool) -> Result<Hash> {
     let mut sha = Sha256::new();
-    sha.update(b"carve/local-pair/1");
+    sha.update(b"carve/local-pair/2");
     sha.update(o.texture_limit.to_le_bytes());
     sha.update([o.shaded as u8, o.no_game as u8, level.auto_props as u8]);
     let mut input = |path: Option<&Path>| -> Result<()> {
