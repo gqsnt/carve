@@ -8,7 +8,7 @@ use carve_net::{
     auth::{self, Initiator, Issuer},
     decode, encode,
 };
-use carve_server::{Arena, Dedicated, Server};
+use carve_server::{Arena, Server, ServerRuntime};
 use carve_sim::Physics;
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -32,7 +32,7 @@ fn main() -> Result<()> {
     let issuer = Issuer::generate()?;
     server.auth.allow_guest = false;
     server.auth.issuer = issuer.public_key();
-    let mut service = Dedicated::bind(server, "127.0.0.1:0".parse()?)?;
+    let mut service = ServerRuntime::single(server, "127.0.0.1:0".parse()?)?;
     let socket = UdpSocket::bind("127.0.0.1:0")?;
     socket.connect(service.local_addr()?)?;
     socket.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -83,7 +83,7 @@ fn main() -> Result<()> {
         let bye = encode::bye(client.token()).context("bye")?;
         socket.send(&client.seal(&bye).context("disconnect")?)?;
         service.poll()?;
-        ensure!(service.server.online() == 0);
+        ensure!(service.landing().context("missing world")?.online() == 0);
 
         // Independently time just the client's exact possession signature,
         // with key parsing and hash construction outside this one interval.
@@ -108,7 +108,12 @@ fn main() -> Result<()> {
         "{} dt_us={} backend={} loopback fresh_certificates={TRIALS} warmup={WARM}",
         arena.name,
         physics.rate.interval().as_micros(),
-        service.server.host.backend().durability()
+        service
+            .landing_mut()
+            .context("missing world")?
+            .host
+            .backend()
+            .durability()
     );
     println!("single_ns,exchange_ns,join_ns,total_ns");
     for [v, x, j, a] in &samples {

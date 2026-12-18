@@ -1,6 +1,6 @@
 use super::*;
 
-impl Hub {
+impl ServerRuntime {
     pub(super) fn next_map(&self, i: usize, advance: bool) -> Option<(String, usize)> {
         let ch = &self.channels[i];
         let maps = ch.target.maps();
@@ -19,7 +19,7 @@ impl Hub {
             let (name, cursor) = self
                 .next_map(i, false)
                 .context("channel has no available map")?;
-            let load = self.reserve(ch.target.clone(), name, Purpose::Wake(i), None)?;
+            let load = self.reserve(ch.target.clone(), name, Purpose::Wake(i))?;
             self.channels[i].cursor = cursor;
             self.queue_load(load);
         }
@@ -34,8 +34,7 @@ impl Hub {
             .context("runner unavailable")?;
         let ch = &self.channels[i];
         ensure!(
-            self.policy(&ch.target, None)
-                .authorize(self.viewer(id)?, Action::Play),
+            ch.target.authorize(self.viewer(id)?, Action::Play),
             "runner unavailable"
         );
         if let Some(j) = self.head(i) {
@@ -73,17 +72,17 @@ impl Hub {
         }
     }
     fn retry_control(&mut self) {
+        let Some(control) = &self.control else { return };
         for ch in &mut self.channels {
             if let Some((seq, ok)) = ch.acknowledge
-                && self.control.complete(seq, ok).is_ok()
+                && control.complete(seq, ok).is_ok()
             {
                 ch.acknowledge = None;
             }
         }
         if let Some((i, name)) = &self.blocked_request
-            && self
-                .control
-                .changelevel(&self.channels[*i].target.slug, name.clone())
+            && control
+                .rotate(&self.channels[*i].target.slug, name.clone())
                 .is_ok()
         {
             self.blocked_request = None;
@@ -115,7 +114,7 @@ impl Hub {
     }
     fn poll_control(&mut self) {
         self.retry_control();
-        while let Some(event) = self.control.poll() {
+        while let Some(event) = self.control.as_ref().and_then(HubControl::poll) {
             match event {
                 Update::Persisted(seq) => println!("Persisted  {seq}"),
                 Update::Stale(seq) => {
@@ -124,7 +123,9 @@ impl Hub {
                 }
                 Update::Pending(cmd) => {
                     let Some(i) = self.channel(&cmd.channel) else {
-                        if let Err(e) = self.control.complete(cmd.seq, false) {
+                        if let Some(ctrl) = &self.control
+                            && let Err(e) = ctrl.complete(cmd.seq, false)
+                        {
                             eprintln!("Unknown channel  {e}");
                         }
                         continue;
@@ -149,7 +150,6 @@ impl Hub {
                 Update::Applied(seq) => println!("Applied  {seq}"),
                 Update::Failed(seq) => eprintln!("Failed  {seq}"),
                 Update::Error(e) => eprintln!("Hub control storage  {e}"),
-                Update::Presence(p) => self.global = p,
             }
         }
     }
@@ -256,11 +256,15 @@ impl Hub {
         let Lifecycle::Active { lease } = &mut w.state else {
             return;
         };
-        if let Some(d) = w.game.server.host.take_extension() {
-            *lease += d;
+        let request = w.game.server.ballot();
+        if let Some(Upcall::Extend(d)) = &request {
+            *lease += *d;
         }
-        let (map, due) = if let Some(map) = w.game.server.host.take_change() {
-            (map, now + countdown)
+        let (map, due) = if let Some(Upcall::Rotate(index)) = request {
+            let Some(name) = w.target.maps().get(index) else {
+                return;
+            };
+            (name.clone(), now + countdown)
         } else if *lease <= now + countdown {
             let due = *lease;
             let Some((map, _)) = self.next_map(i, true) else {
@@ -288,7 +292,7 @@ impl Hub {
         }
         let w = &mut self.worlds[j];
         w.game.server.host.delay_rotation();
-        if let Some(extension) = w.game.server.host.take_extension() {
+        if let Some(Upcall::Extend(extension)) = w.game.server.ballot() {
             plan.due = now + extension;
             w.state = Lifecycle::Active { lease: plan.due };
             w.game
@@ -321,7 +325,12 @@ impl Hub {
             if let Some(seq) = plan.ack
                 && ch.activation != Some((seq, true))
             {
-                if ch.activation.is_none() && self.control.activate(seq).is_ok() {
+                if ch.activation.is_none()
+                    && self
+                        .control
+                        .as_ref()
+                        .is_some_and(|control| control.activate(seq).is_ok())
+                {
                     self.channels[i].activation = Some((seq, false));
                 }
                 return Ok(());
@@ -372,12 +381,7 @@ impl Hub {
                     self.delay(i, now);
                 }
             } else {
-                let load = self.reserve(
-                    ch.target.clone(),
-                    plan.map.clone(),
-                    Purpose::Rotate(i),
-                    None,
-                )?;
+                let load = self.reserve(ch.target.clone(), plan.map.clone(), Purpose::Rotate(i))?;
                 self.queue_load(load);
             }
         }
@@ -387,8 +391,7 @@ impl Hub {
         self.poll_control();
         self.cleanup(now)?;
         let population = self.public_population();
-        let budget = self.rallies.budget(now, population);
-        self.loaded(now, budget)?;
+        self.loaded(now)?;
         for i in 0..self.channels.len() {
             self.rotate(i, now)?;
             let ch = &self.channels[i];
@@ -407,8 +410,6 @@ impl Hub {
                 }
             }
         }
-        self.room_votes(now);
-        self.rally(now, budget);
         self.start_load(now)
     }
 }

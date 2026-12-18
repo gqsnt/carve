@@ -2,7 +2,7 @@
 //! Commit. No new cookie, key exchange, login, lease redemption or socket.
 use super::*;
 
-impl Hub {
+impl ServerRuntime {
     pub(super) fn attempt(&self, id: SessionId) -> Option<(u32, u64)> {
         let (i, p) = self.locate(id)?;
         let w = &self.worlds[i];
@@ -11,43 +11,12 @@ impl Hub {
 
     pub(super) fn navigate(&mut self, id: SessionId, nav: Navigate, now: Instant) -> Result<()> {
         let (i, p) = self.locate(id).context("not connected")?;
-        let nav = if let Navigate::Invite(token) = nav {
-            if let Ok(epoch) = token.verify_room(self.key.public(), auth::now(), id) {
-                let j = self.find(epoch).context("runner unavailable")?;
-                let w = &mut self.worlds[j];
-                ensure!(
-                    w.state.active()
-                        && w.target.presence.spawn() == Some(SpawnPolicy::Vip)
-                        && w.invited.len() < self.rotation.config.hub.capacity,
-                    "runner unavailable"
-                );
-                w.invited.insert(id);
-                self.dirty = true;
-                Navigate::World(epoch)
-            } else {
-                token
-                    .verify(self.key.public(), auth::now())
-                    .map_err(|_| anyhow::anyhow!("runner unavailable"))?
-            }
-        } else {
-            nav
-        };
         let (j, watch) = match nav {
-            Navigate::Invite(_) => anyhow::bail!("runner unavailable"),
-            Navigate::Report(n) | Navigate::Record(n) => {
-                use carve_db::archive::MediaId;
-                let media = if matches!(nav, Navigate::Record(_)) {
-                    MediaId::Record(carve_db::RecordId(n))
-                } else {
-                    MediaId::Report(n)
-                };
-                return self.worlds[i].game.server.archive(p, media);
-            }
             Navigate::Channel(key) => return self.request_channel(id, key, now),
             Navigate::World(g) => (self.find(g).context("runner unavailable")?, None),
-            Navigate::Watch(s) | Navigate::Join(s) => {
+            Navigate::Watch(s) => {
                 let (j, _) = self.locate(s).context("runner unavailable")?;
-                (j, matches!(nav, Navigate::Watch(_)).then_some(s))
+                (j, Some(s))
             }
         };
         let v = self.viewer(id)?;
@@ -66,7 +35,7 @@ impl Hub {
         }
         self.prepare(i, p, j, false, watch, now)
     }
-    fn can_enter(&self, v: Viewer<'_>, j: usize, watch: Option<SessionId>) -> bool {
+    fn can_enter(&self, v: Viewer, j: usize, watch: Option<SessionId>) -> bool {
         let w = &self.worlds[j];
         self.authorize(v, w, Action::for_target(watch))
             && !w.evacuating
@@ -236,10 +205,8 @@ impl Hub {
                 if let Some(nav) = peer.navigation.take()
                     && let Some(s) = w.game.server.session(p)
                 {
-                    self.commands.push_back(Request {
-                        from: s.session,
-                        action: RequestAction::Travel(nav),
-                    });
+                    self.commands
+                        .push_back(Upcall::Travel(s.session, TravelTarget::Route(nav)));
                 }
                 if peer.enter.is_some() || peer.travel.is_some() {
                     let _ = pending.try_push((i, p, peer.enter.take()));
@@ -251,7 +218,7 @@ impl Hub {
             if let Some(dest) = enter
                 && let Err(e) = self.enter(i, p, dest, now)
             {
-                self.worlds[i].game.stay(p, dest, e);
+                self.worlds[i].game.stay(&self.net, p, dest, e);
             }
         }
     }
@@ -319,7 +286,6 @@ impl Hub {
         let next = dst.server.session_mut(slot).context("new slot")?;
         let temp = std::mem::replace(&mut next.session, session);
         next.principal = prev.principal.take();
-        next.party = prev.party;
         next.watch_only = watch_only;
         next.address = prev.address;
         next.chat.level = prev.chat.level;
@@ -348,22 +314,22 @@ impl Hub {
             s.notice(format_args!("{e}"))
         }
         dst.traffic.transfers += 1;
-        dst.snapshot(slot, true);
+        dst.snapshot(&self.net, slot, true);
         self.remember(j, slot);
         self.dirty = true;
         Ok(())
     }
 }
 
-impl Dedicated {
-    pub(super) fn stay(&mut self, p: usize, dest: Destination, err: anyhow::Error) {
+impl Endpoint {
+    pub(super) fn stay(&mut self, net: &Network, p: usize, dest: Destination, err: anyhow::Error) {
         self.traffic.declined += 1;
         let Some(peer) = self.peers[p].as_mut() else {
             return;
         };
         if let Some(reply) = dest.stay(peer.invite.token) {
             protected(
-                &self.socket,
+                &net.socket,
                 &mut self.traffic,
                 peer.invite.addr,
                 &mut peer.invite.security,

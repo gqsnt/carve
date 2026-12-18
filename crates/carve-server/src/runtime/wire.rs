@@ -1,5 +1,4 @@
 use super::*;
-use access::Policy;
 
 impl Realm {
     /// Resolve a manifest request only through this session's own pending
@@ -17,7 +16,7 @@ impl Realm {
     }
 }
 
-impl Hub {
+impl ServerRuntime {
     fn reentry(&self, route: auth::ResumeRoute, now: Instant) -> Option<usize> {
         let grant = self.grants.get(&route.session)?;
         if now >= grant.expires || !route.valid(grant.holder) {
@@ -44,28 +43,28 @@ impl Hub {
     }
     fn receive(&mut self, addr: SocketAddr, bytes: &[u8], now: Instant) -> Option<()> {
         if let Some(reply) = carve_net::upgrade_reply(bytes) {
-            transmit(&self.socket, &mut self.traffic, addr, &reply);
+            transmit(&self.net.socket, &mut self.traffic, addr, &reply);
             return Some(());
         }
         if let Some(p) = decode(bytes) {
             match p.kind {
                 PacketKind::Query if p.is_query() => {
-                    let i = self.gravity()?;
-                    let mut info = self.worlds[i].game.info();
-                    // Discovery reports the whole Hub. Keep the per-world
-                    // capacity in signed offers and destination rows.
-                    info.capacity = self.config().capacity as u16;
-                    info.players = self.public_population().min(self.config().capacity) as u16;
+                    let info = self.info()?;
                     let response = encode::info(p.token, info)?;
-                    transmit(&self.socket, &mut self.traffic, addr, &response);
+                    transmit(&self.net.socket, &mut self.traffic, addr, &response);
                     self.traffic.queries += 1;
                     return Some(());
                 }
                 PacketKind::Query | PacketKind::Hello => {
-                    // Ignore client-declared map identity. Hello gets a
-                    // stateless cookie at a public destination only.
-                    let i = self.gravity()?;
-                    return self.worlds[i].game.handle(addr, bytes, now);
+                    let reply = if let Some(nonce) = p.upgrade_nonce(self.config().min_version) {
+                        encode::reject(nonce, "Upgrade Carve • this server requires CRV19 + CRS2")?
+                    } else if p.kind == PacketKind::Hello && p.token == 0 {
+                        self.gate.cookie(addr, p.hello()?, auth::now())?
+                    } else {
+                        return None;
+                    };
+                    transmit(&self.net.socket, &mut self.traffic, addr, &reply);
+                    return Some(());
                 }
                 PacketKind::Prove => {
                     let verified = self.gate.validate(addr, &p, auth::now())?;
@@ -73,6 +72,7 @@ impl Hub {
                     if route.is_none() && verified.route.is_some_and(|r| r.preview != 0) {
                         let j = self.gravity()?;
                         self.worlds[j].game.reject(
+                            &self.net,
                             addr,
                             verified.hello.nonce,
                             "runner unavailable",
@@ -83,7 +83,7 @@ impl Hub {
                     let w = &mut self.worlds[i];
                     let old = w.game.pending.offered(addr, now).map(|p| p.token);
                     let mut accepted = None;
-                    w.guard(|w| accepted = w.game.invite(addr, verified, now));
+                    w.guard(|w| accepted = w.game.invite(&self.net, addr, verified, now));
                     if let Some(token) = old {
                         self.routes.remove(&(addr, token));
                     }
@@ -99,20 +99,20 @@ impl Hub {
         let token = auth::Session::routing(bytes)?;
         let &i = self.routes.get(&(addr, token))?;
         let w = self.worlds.get_mut(i)?;
-        if w.game.peer(addr, token).is_some() {
+        if let Some(slot) = w.game.peer(addr, token) {
             let mut accepted = None;
             w.guard(|w| {
                 w.game.traffic.received += 1;
-                accepted = w.game.handle(addr, bytes, now);
+                accepted = w.game.handle(&self.net, slot, bytes, now);
             });
             return accepted;
         }
         let pending = w.game.pending.lookup(addr, token)?;
         w.game.pending.offered(addr, now)?;
         let fleet = self.rotation.storage.clone();
-        self.dispatch(i, addr, token, now, |game, check| {
+        self.dispatch(i, addr, token, now, |net, game, check| {
             game.traffic.received += 1;
-            game.join(pending, bytes, now, check, fleet.as_ref())
+            game.join(net, pending, bytes, now, check, fleet.as_ref())
         })
     }
 
@@ -122,7 +122,7 @@ impl Hub {
         addr: SocketAddr,
         token: u64,
         now: Instant,
-        action: impl FnOnce(&mut Dedicated, &mut AdmissionFilter) -> Option<()>,
+        action: impl FnOnce(&Network, &mut Endpoint, &mut AdmissionFilter) -> Option<()>,
     ) -> Option<()> {
         let max = self.config().capacity;
         let public = self.worlds[i].target.public()
@@ -136,14 +136,8 @@ impl Hub {
         let mut accepted = None;
         let mut watch = None;
         target.guard(|w| {
-            let policy = Policy {
-                spec: &w.target,
-                owner: w.reservation.owner,
-                invited: Some(&w.invited),
-                parties: &self.parties,
-                grants: &self.grants,
-            };
-            let mut check = |server: &MapWorld,
+            let policy = &w.target;
+            let mut check = |server: &World,
                              account: AccountId,
                              prior: Option<SessionId>,
                              action: Admission,
@@ -230,7 +224,7 @@ impl Hub {
                 ensure!(total < max || replacing, "Hub full");
                 Ok(())
             };
-            accepted = action(&mut w.game, &mut check);
+            accepted = action(&self.net, &mut w.game, &mut check);
         });
         if target.game.traffic.joined != old {
             let p = target.game.peer(addr, token)?;
@@ -250,9 +244,8 @@ impl Hub {
         }
         accepted
     }
-    #[cfg(test)]
-    pub(super) fn poll(&mut self, now: Instant) -> io::Result<()> {
-        self.drain_until(now, Instant::now() + Duration::from_millis(2))
+    pub fn poll(&mut self) -> io::Result<()> {
+        self.drain_until(Instant::now(), Instant::now() + Duration::from_millis(2))
     }
     pub(super) fn drain_until(&mut self, now: Instant, until: Instant) -> io::Result<()> {
         let start = Instant::now();
@@ -270,8 +263,8 @@ impl Hub {
                 if let Some((j, addr)) = self.worlds[i].game.pending.next()
                     && let Some(token) = self.worlds[i].game.pending.get(j).map(|p| p.token)
                 {
-                    self.dispatch(i, addr, token, now, |game, check| {
-                        game.complete_login(j, now, check)
+                    self.dispatch(i, addr, token, now, |net, game, check| {
+                        game.complete_login(net, j, now, check)
                     });
                 }
             }
@@ -285,7 +278,7 @@ impl Hub {
                 self.traffic.deadline_yields += 1;
                 return Ok(());
             }
-            match self.socket.recv_from(&mut bytes) {
+            match self.net.socket.recv_from(&mut bytes) {
                 Ok((n, addr)) => {
                     self.traffic.received += 1;
                     if self.receive(addr, &bytes[..n], now).is_none() {

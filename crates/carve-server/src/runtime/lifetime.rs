@@ -1,6 +1,6 @@
 use super::*;
 
-impl Hub {
+impl ServerRuntime {
     pub(super) fn detach(&mut self, i: usize, successor: Option<u32>, now: Instant) {
         let w = &mut self.worlds[i];
         w.state = Lifecycle::Overtime { since: now };
@@ -61,6 +61,7 @@ impl Hub {
                 self.promote(ch, j, now)?;
             }
         }
+        dead.game.close(&self.net);
         self.traffic.include_world(dead.game.traffic);
         println!("Despawned  {} generation {epoch}", dead.name());
         self.retire(dead.reservation, move || {
@@ -108,7 +109,7 @@ impl Hub {
                     self.dirty = true;
                 }
             }
-            w.game.disconnect_removed();
+            w.game.disconnect_removed(&self.net);
         }
         self.routes.retain(|&(addr, token), j| {
             self.worlds.get(*j).is_some_and(|w| {
@@ -116,10 +117,6 @@ impl Hub {
             })
         });
         self.grants.retain(|_, g| g.expires > now);
-        self.rooms.clean(now);
-        if let Err(e) = self.control.population(self.public_population() as u16) {
-            eprintln!("Hub heartbeat  {e}");
-        }
     }
     fn successor(&self, i: usize) -> Option<usize> {
         let w = &self.worlds[i];
@@ -195,21 +192,6 @@ impl Hub {
             let protected = self.protected(epoch) || incoming.contains(&epoch);
             let old = w.state;
             let reserved = w.reservation.slot;
-            let runaway = reserved == Slot::Dynamic
-                && w.streak >= self.config().overrun_limit
-                && !w.evacuating;
-            if runaway {
-                self.worlds[i].evacuating = true;
-                self.worlds[i]
-                    .game
-                    .server
-                    .broadcast(format_args!("World over budget • returning to landing"));
-                self.detach(i, None, now);
-            } else if reserved == Slot::Dynamic
-                && matches!(old,Lifecycle::Active{lease} if now>=lease)
-            {
-                self.detach(i, None, now);
-            }
             let w = &mut self.worlds[i];
             if let Slot::Head(id) = reserved {
                 let hot = match w.target.presence {
@@ -269,7 +251,7 @@ impl Hub {
                 self.despawn(i, now)?;
                 continue;
             }
-            if w.population() != 0 && (maintain || runaway || old != w.state) {
+            if w.population() != 0 && (maintain || old != w.state) {
                 self.move_idle(i, now);
             }
             i += 1;

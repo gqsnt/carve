@@ -18,7 +18,7 @@ pub struct Protected {
     flight: Vec<Packet>,
     acks: Vec<Packet>,
     widgets: u32,
-    menu: u32,
+    sheet: u32,
 }
 
 impl Protected {
@@ -48,13 +48,15 @@ impl Protected {
             mode: cfg.mode,
             players: 0,
             capacity: s.capacity() as u16,
-            practice: cfg.features.practice,
-            zones: cfg.features.zones,
-            replays: cfg.features.replays,
-            mapvote: cfg.features.mapvote,
-            ssj: cfg.features.ssj,
-            strafetrainer: cfg.features.strafetrainer,
-            fastdl: false,
+            features: [
+                (cfg.features.practice, ServerInfo::PRACTICE),
+                (cfg.features.zones, ServerInfo::ZONES),
+                (cfg.features.replays, ServerInfo::REPLAYS),
+                (cfg.features.mapvote, ServerInfo::MAPVOTE),
+                (s.host.competition().ranked(), ServerInfo::RANKED),
+            ]
+            .into_iter()
+            .fold(0, |acc, (on, flag)| if on { acc | flag } else { acc }),
         };
         let (server, offer) = valid.offer(info)?;
         let (_, client, _) = init.accept(&offer, None)?;
@@ -66,7 +68,7 @@ impl Protected {
             rules: active.manifest.digest(),
             files: vec![],
         };
-        let mut outgoing = Channel::default();
+        let mut outgoing = Channel::server();
         outgoing.publish(Key::Manifest, Some(manifest.encode()?))?;
         outgoing.publish(Key::Course, Some(active.encode()))?;
         Ok(Self {
@@ -77,7 +79,7 @@ impl Protected {
             flight: Vec::with_capacity(6),
             acks: Vec::with_capacity(6),
             widgets: 0,
-            menu: 0,
+            sheet: 0,
         })
     }
 
@@ -102,11 +104,10 @@ impl Protected {
     }
     pub fn publish(&mut self, s: &Server, i: usize) -> Result<(u32, usize)> {
         let v = s.session(i).context("no session")?;
-        let menu = v.menu().map_or(0, |m| m.generation);
-        if self.menu != menu {
-            self.outgoing
-                .publish(Key::Menu, v.menu().and_then(|m| m.encode()))?;
-            self.menu = menu;
+        let sheet = v.sheet().map_or(0, |m| m.generation);
+        if self.sheet != sheet {
+            self.outgoing.publish_sheet(v.sheet())?;
+            self.sheet = sheet;
         }
         if self.widgets != v.runner.widget_epoch() {
             let defs = v.runner.widgets();

@@ -1,7 +1,7 @@
 //! Test-only pose injection over the real CRV18 client and dedicated server.
 use super::*;
 use carve_net::{MAX_PACKET, PacketKind, Remote};
-use carve_server::{Arena, Dedicated, Server};
+use carve_server::{Arena, Server, ServerRuntime};
 use carve_sim::{Player, UserCmd, buttons, game::MapState};
 use std::{
     io::ErrorKind,
@@ -32,7 +32,7 @@ impl Bridge {
             lose_reliable: false,
         })
     }
-    fn forward(&mut self, service: &mut Dedicated, tick: u32) -> Result<()> {
+    fn forward(&mut self, service: &mut ServerRuntime, tick: u32) -> Result<()> {
         let endpoint = service.local_addr()?;
         let mut buf = [0; MAX_PACKET + 1];
         for _ in 0..3 {
@@ -71,8 +71,8 @@ impl Bridge {
         }
         Ok(())
     }
-    fn connect(&mut self, service: &mut Dedicated) -> Result<Remote> {
-        let arena = service.server.arena.clone();
+    fn connect(&mut self, service: &mut ServerRuntime) -> Result<Remote> {
+        let arena = service.landing().context("missing world")?.arena.clone();
         let addr = self.link.local_addr()?;
         std::thread::scope(|s| {
             let joining =
@@ -96,7 +96,7 @@ pub(super) fn exercise(path: &Path, db: Sqlite, poses: &[Player]) -> Result<()> 
     let arena = Arena::open(path, cvp.exists().then_some(cvp.as_path()))?;
     let map = &arena.map;
     let service = Server::new(arena.clone(), Physics::SURF, Box::new(db))?;
-    let mut d = Dedicated::bind(service, "127.0.0.1:0".parse()?)?;
+    let mut d = ServerRuntime::single(service, "127.0.0.1:0".parse()?)?;
     let mut bridge = Bridge::new()?;
     bridge.lose_reliable = true;
     bridge.lose_state = true;
@@ -107,9 +107,19 @@ pub(super) fn exercise(path: &Path, db: Sqlite, poses: &[Player]) -> Result<()> 
         let mut a = bridge.connect(&mut d)?;
         assert_eq!(
             a.client.course().unwrap().rules.digest(),
-            d.server.host.courses().track(0).unwrap().digest()
+            d.landing()
+                .context("missing world")?
+                .host
+                .courses()
+                .track(0)
+                .unwrap()
+                .digest()
         );
-        let slot = d.server.session_mut(0).context("runner")?;
+        let slot = d
+            .landing_mut()
+            .context("missing world")?
+            .session_mut(0)
+            .context("runner")?;
         slot.runner.player = pose;
         slot.runner.io = MapState::default();
         a.client.current.player = pose;
@@ -127,12 +137,16 @@ pub(super) fn exercise(path: &Path, db: Sqlite, poses: &[Player]) -> Result<()> 
                 }
             }
             bridge.forward(&mut d, t)?;
-            let stats = d.tick(Instant::now());
+            let stats = d.release(Instant::now())?;
             assert_eq!(stats.gaps, 0);
             bridge.forward(&mut d, t)?;
             a.poll(map)?;
             if t == 3 {
-                let s = d.server.session(0).context("runner")?;
+                let s = d
+                    .landing()
+                    .context("missing world")?
+                    .session(0)
+                    .context("runner")?;
                 assert_eq!(s.last.movement.jumped, i != poses.len(), "case {i}");
                 if i == poses.len() + 1 {
                     assert!(s.runner.player.speed() == 250.);
@@ -150,27 +164,44 @@ pub(super) fn exercise(path: &Path, db: Sqlite, poses: &[Player]) -> Result<()> 
             let id = match mapper {
                 Some(id) => id,
                 None => {
-                    let id = d.server.join("mapper", true)?;
+                    let id = d
+                        .landing_mut()
+                        .context("missing world")?
+                        .join("mapper", true)?;
                     mapper = Some(id);
                     id
                 }
             };
             let current = a.client.course().unwrap().rules.digest();
             let at = poses[if i + 2 == poses.len() { 0 } else { 1 }];
-            d.server.session_mut(id).context("mapper")?.runner.player = at;
+            d.landing_mut()
+                .context("missing world")?
+                .session_mut(id)
+                .context("mapper")?
+                .runner
+                .player = at;
             let edit = if i + 2 == poses.len() {
                 "!zone nobhop 1"
             } else {
                 "!zone antiprespeed 1 350/250"
             };
-            d.server.command(id, edit)?;
-            let next = d.server.host.courses().track(0).context("track")?.digest();
+            d.landing_mut()
+                .context("missing world")?
+                .command(id, edit)?;
+            let next = d
+                .landing()
+                .context("missing world")?
+                .host
+                .courses()
+                .track(0)
+                .context("track")?
+                .digest();
             assert_ne!(current, next);
             bridge.lose_reliable = true;
             for t in 65..=112 {
                 a.step(map, UserCmd::default(), None)?;
                 bridge.forward(&mut d, t)?;
-                d.tick(Instant::now());
+                d.release(Instant::now())?;
                 bridge.forward(&mut d, t)?;
                 a.poll(map)?;
             }
@@ -184,12 +215,18 @@ pub(super) fn exercise(path: &Path, db: Sqlite, poses: &[Player]) -> Result<()> 
             );
             assert_eq!(
                 a.client.authority.player.words(),
-                d.server.session(0).unwrap().runner.player.words()
+                d.landing()
+                    .context("missing world")?
+                    .session(0)
+                    .unwrap()
+                    .runner
+                    .player
+                    .words()
             );
         }
         a.disconnect();
         bridge.forward(&mut d, 0)?;
-        assert!(d.server.session(0).is_none());
+        assert!(d.landing().context("missing world")?.session(0).is_none());
     }
     let drops = bridge.reliable_drops + bridge.state_drops + bridge.input_drops;
     assert!(drops > 50);

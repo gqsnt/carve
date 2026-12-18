@@ -27,10 +27,7 @@ pub(super) fn load(config: &carve_plugins::Extensions) -> Vec<Mode> {
 }
 
 impl Server {
-    pub(super) fn mode_command(&mut self, id: usize, text: &str) -> Result<bool> {
-        let Some(command) = text.strip_prefix("!mode ") else {
-            return Ok(false);
-        };
+    pub(super) fn mode_command(&mut self, id: usize, command: &str) -> Result<()> {
         let (name, args) = command.split_once(' ').unwrap_or((command, ""));
         let user = self.session(id).context("not connected")?.session;
         let mode = self
@@ -41,8 +38,7 @@ impl Server {
         let args = Message::from(args)
             .ok()
             .context("world mode arguments too long")?;
-        self.dispatch_mode(mode, Signal::Command { user, args })?;
-        Ok(true)
+        self.dispatch_mode(mode, Signal::Command { user, args })
     }
 
     pub(super) fn mode_depart(&mut self, id: usize) {

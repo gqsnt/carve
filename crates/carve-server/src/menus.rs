@@ -1,13 +1,75 @@
 //! Action authority for structured CRV19 sheets. Only the server keeps
 //! record ids and the authorizing attempt.
 use super::*;
-use carve_db::{Board, RecordId, archive::MediaId};
+use carve_db::{Board, MapRow, RecordId, archive::MediaId};
 use carve_net::{
     Name, Text,
     menu::{Ask, Choice, Kind, ROWS, Row, Selector, Sheet, Table, fuzzy},
 };
+use carve_plugins::{Command, command::Action};
 use carve_sim::Style;
+const STYLES: [Style; 2] = [Style::Normal, Style::Scroll];
 use std::fmt::Write;
+
+/// The immutable channel pool may be narrower than the database catalog.
+/// Build it and reserve fuzzy-search scratch on the loader, once per world.
+/// Page turns only touch the five visible rows unless a search is active.
+pub(super) struct MapIndex {
+    pool: Arc<[MapRow]>,
+    matches: Vec<(usize, usize)>,
+}
+impl MapIndex {
+    pub(super) fn new(host: &Host) -> Result<Self> {
+        let catalog = host.boards().catalog_index()?;
+        let pool = &host.setup().rotation;
+        ensure!(pool.len() <= 65_536, "excessive channel pool");
+        let mut names: Vec<_> = pool.iter().filter(|n| carve_net::valid_stem(n)).collect();
+        names.sort_by_cached_key(|n| n.to_ascii_lowercase());
+        let pool = if catalog.len() == names.len()
+            && catalog.iter().zip(&names).all(|(r, n)| &r.name == *n)
+        {
+            catalog
+        } else {
+            names
+                .into_iter()
+                .map(|name| MapRow::new(name.clone(), None, None))
+                .collect::<Result<Vec<_>>>()?
+                .into()
+        };
+        Ok(Self {
+            matches: Vec::with_capacity(pool.len()),
+            pool,
+        })
+    }
+    fn search(&mut self, query: &str) -> usize {
+        if query.is_empty() {
+            return self.pool.len();
+        }
+        self.matches.clear();
+        for (i, row) in self.pool.iter().enumerate() {
+            if let Some(score) = fuzzy(query, &row.folded) {
+                self.matches.push((score, i));
+            }
+        }
+        self.matches.sort_unstable();
+        self.matches.len()
+    }
+    fn row<'a>(&'a self, at: usize, filtered: bool, catalog: &'a Arc<[MapRow]>) -> &'a MapRow {
+        let i = if filtered { self.matches[at].1 } else { at };
+        let row = &self.pool[i];
+        if Arc::ptr_eq(&self.pool, catalog) {
+            return row;
+        }
+        // Follow current tier and map ID after a catalog replacement.
+        catalog
+            .binary_search_by(|m| {
+                m.folded
+                    .cmp(&row.folded)
+                    .then_with(|| m.name.cmp(&row.name))
+            })
+            .map_or(row, |j| &catalog[j])
+    }
+}
 
 pub(super) struct Open {
     sheet: Sheet,
@@ -27,7 +89,7 @@ impl Session {
     pub fn sheet(&self) -> Option<&Sheet> {
         self.open.as_ref().map(|m| &m.sheet)
     }
-    fn table(&self, kind: Kind, page: u16, query: Text) -> Box<Open> {
+    fn table(&self, kind: Kind, page: u16, query: Text) -> Open {
         let origin = self.runner.board();
         let table = Table {
             generation: self.menu_epoch.wrapping_add(1).max(1),
@@ -36,15 +98,15 @@ impl Session {
             pages: 1,
             rows: Default::default(),
         };
-        Box::new(Open {
+        Open {
             sheet: Sheet::new(table, selector(origin)),
             origin,
             attempt: self.runner.attempt(),
             records: Default::default(),
             query,
-        })
+        }
     }
-    fn publish(&mut self, open: Box<Open>) {
+    fn publish(&mut self, open: Open) {
         self.menu_epoch = open.sheet.generation;
         self.open = Some(open);
     }
@@ -56,26 +118,7 @@ impl Session {
 }
 
 impl Server {
-    pub(super) fn menu_command(&mut self, id: usize, cmd: &str) -> Result<bool> {
-        let word = cmd.trim().trim_start_matches(['!', '/']);
-        let word = word.strip_prefix("sm_").unwrap_or(word);
-        let (op, query) = word.split_once(' ').unwrap_or((word, ""));
-        let features = &self.host.setup().features;
-        let mut op = Text::from(op).ok().context("command too long")?;
-        op.make_ascii_lowercase();
-        let kind = match op.as_str() {
-            "style" | "styles" if query.is_empty() => Kind::Styles,
-            "wr" | "top" | "maptop" if features.zones && query.is_empty() => Kind::Records,
-            "maps" | "maplist" => Kind::Maps,
-            "saves" if features.practice && query.is_empty() => Kind::Saves,
-            _ => return Ok(false),
-        };
-        let query = Text::from(query.trim()).ok().context("search too long")?;
-        self.open_sheet(id, kind, 1, None, query)?;
-        Ok(true)
-    }
-
-    fn open_sheet(
+    pub(super) fn open_sheet(
         &mut self,
         id: usize,
         kind: Kind,
@@ -83,7 +126,11 @@ impl Server {
         display: Option<Selector>,
         query: Text,
     ) -> Result<()> {
-        let session = self.session(id).context("not connected")?;
+        let session = self
+            .slots
+            .get(id)
+            .and_then(Option::as_deref)
+            .context("not connected")?;
         let mut open = session.table(kind, page, query);
         let board = open.origin;
         let viewer = session.runner.id;
@@ -145,27 +192,19 @@ impl Server {
                 total
             }
             Kind::Maps => {
-                let names = self.host.setup().rotation.clone();
-                let mut progress = std::collections::BTreeMap::new();
-                self.host
-                    .boards()
-                    .map_progress(viewer, board.style, &mut |name, tier, done| {
-                        progress.insert(name.to_owned(), (tier, done));
-                    })?;
-                let mut matches = Vec::new();
-                for name in names.iter().filter(|s| carve_net::valid_stem(s)) {
-                    let Some(score) = fuzzy(&query, name) else {
-                        continue;
-                    };
-                    let (tier, done) = progress.get(name).copied().unwrap_or_default();
-                    matches.push((score, name, tier, done));
-                }
-                if !query.is_empty() {
-                    matches.sort_unstable_by_key(|(score, name, _, _)| (*score, *name));
-                }
-                for &(_, name, tier, done) in matches.iter().skip(offset).take(ROWS) {
+                let db = self.host.boards();
+                let catalog = db.catalog_index()?;
+                let count = self.map_index.search(&query);
+                for at in offset..count.min(offset + ROWS) {
+                    let row = self.map_index.row(at, !query.is_empty(), &catalog);
+                    let name = &row.name;
+                    let done = row
+                        .id
+                        .map(|id| db.completed(id, viewer, board.style))
+                        .transpose()?
+                        .unwrap_or(false);
                     let mut detail = Name::new();
-                    if let Some(t) = tier {
+                    if let Some(t) = row.tier {
                         write!(&mut detail, "T{t}  ")?;
                     }
                     detail.push_str(if name == &self.arena.name {
@@ -186,7 +225,7 @@ impl Server {
                         .maps
                         .push(Text::from(name).ok().context("invalid map")?);
                 }
-                matches.len()
+                count
             }
             Kind::Saves => {
                 let saves = session.runner.saves();
@@ -206,14 +245,14 @@ impl Server {
                 total
             }
             Kind::Styles => {
-                for style in Style::ALL.into_iter().skip(offset).take(ROWS) {
+                for style in STYLES.into_iter().skip(offset).take(ROWS) {
                     let detail = if style == board.style { "Active" } else { "" };
                     rows.push(Row {
                         label: style.label().try_into()?,
                         detail: detail.try_into()?,
                     });
                 }
-                Style::ALL.len()
+                STYLES.len()
             }
         };
         let pages = u16::try_from(total.div_ceil(ROWS).max(1)).unwrap_or(u16::MAX);
@@ -260,9 +299,11 @@ impl Server {
             Choice::Alternate => {
                 s.dismiss();
                 match kind {
-                    Kind::Records => self.command(id, "!pr"),
-                    Kind::Styles => self.command(id, "!style normal"),
-                    Kind::Maps => self.command(id, "!mapinfo"),
+                    Kind::Records => self.execute(id, Command::new(Action::PersonalBest, "")),
+                    Kind::Styles => {
+                        self.execute(id, Command::new(Action::SetStyle(Style::Normal), ""))
+                    }
+                    Kind::Maps => self.execute(id, Command::new(Action::MapInfo, "")),
                     _ => Ok(()),
                 }
             }
@@ -273,20 +314,21 @@ impl Server {
                 s.dismiss();
                 match kind {
                     Kind::Styles => {
-                        let style = Style::ALL.get(number).context("missing style")?;
-                        self.command(id, &format!("!style {}", style.label()))
+                        let style = STYLES.get(number).context("missing style")?;
+                        self.execute(id, Command::new(Action::SetStyle(*style), ""))
                     }
-                    Kind::Saves => self.command(id, &format!("!tele {}", number + 1)),
+                    Kind::Saves => {
+                        self.execute(id, Command::new(Action::TeleportTo(number + 1), ""))
+                    }
                     Kind::Maps => {
                         let name = map.context("missing map")?;
                         if name.as_str() == self.arena.name {
-                            self.command(id, "!mapinfo")
+                            self.execute(id, Command::new(Action::MapInfo, ""))
                         } else if self.host.setup().features.mapvote {
-                            self.command(id, &format!("!nominate {name}"))
+                            self.execute(id, Command::new(Action::Nominate, &name))
                         } else {
                             self.session_mut(id)
                                 .context("not connected")?
-                                .runner
                                 .notice(format_args!("Map  •  {name}"));
                             Ok(())
                         }

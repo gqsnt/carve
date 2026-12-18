@@ -5,10 +5,14 @@ maps_dir = "../maps"
 mapcycle = ["bhop_lego2", "bhop_octagon", "bhop_strvfe02", "bhop_eazy_v2"]
 mode = "bhop"
 tickrate = 100
-plugins = ["practice", "zones", "replays", "mapvote", "strafetrainer", "ssj"]
+plugins = ["practice", "zones", "replays", "mapvote", "admin"]
 database = "../carve-bhop.sqlite"
 props_dir = "../props"
 cache = "../carve-cache"
+
+[extensions]
+runner = []
+world = []
 
 [physics]
 air_accel = 1000

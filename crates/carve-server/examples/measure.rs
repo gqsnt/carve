@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use carve_db::{FileBlobStore, Sqlite, Store};
 use carve_net::{Input, Line, Text, TickInput, VISIBLE_PEERS, encode};
 use carve_server::{
-    Arena, Dedicated, Server, catalog,
+    Arena, Server, ServerRuntime, catalog,
     interest::{Budget, Interest, Slots},
 };
 use carve_sim::{Mode, Physics, UserCmd, buttons};
@@ -123,11 +123,11 @@ const MIX: [&str; 10] = [
     "!pr",
     "!mapsleft",
     "!style",
-    "!strafetrainer on",
+    "!maps",
     "!rank",
     "!mapinfo",
     "!save",
-    "!ssj all",
+    "!saves",
 ];
 impl Pilot {
     fn mixed(&mut self, s: &Server, v: &mut TickInput) -> Result<bool> {
@@ -136,7 +136,7 @@ impl Pilot {
         if v.line.is_some() || !at.is_multiple_of(span) {
             return Ok(false);
         }
-        let count = MIX.len() - usize::from(s.host.setup().mode == Mode::Surf);
+        let count = MIX.len();
         self.line += 1;
         v.line = Some(Line {
             id: self.line,
@@ -184,14 +184,6 @@ fn exercise(s: &mut Server, n: usize, ticks: u32, mode: &str) -> Result<(Vec<u64
     let mut pilots = (0..n)
         .map(|id| Pilot::new(s, id))
         .collect::<Result<Vec<_>>>()?;
-    if expanded {
-        for i in 0..n {
-            s.command(i, "!strafetrainer on")?;
-            if s.host.setup().mode == Mode::Bhop {
-                s.command(i, "!ssj all")?;
-            }
-        }
-    }
     let mut connections = if wire {
         (0..n)
             .map(|i| Wire::new(s, i, expanded))
@@ -252,7 +244,7 @@ fn exercise(s: &mut Server, n: usize, ticks: u32, mode: &str) -> Result<(Vec<u64
         }
         if wire && n > 1 && tick.is_multiple_of(s.host.physics().rate.ticks(0.05)) {
             // The same shared 32-slot path and per-recipient overflow
-            // selection as Dedicated::tick, at the same roster period.
+            // selection as Endpoint::tick, at the same roster period.
             frame += 1;
             let common = if n <= VISIBLE_PEERS {
                 Some(encode::Roster::new(&s.peers()).context("pose list")?)
@@ -375,21 +367,16 @@ fn main() -> Result<()> {
     let mut server = Server::new(arena.clone(), cfg, store)?;
     if mode == "hub" {
         server.set_capacity(n)?;
-        for name in ["race", "knockout", "wrpace"] {
-            server.enable_event(name)?;
-        }
     }
     let backend = server.host.backend().durability();
-    let surf = server.host.setup().mode == Mode::Surf;
-    let mode_modules = if surf { "surf" } else { "bhop+ssj" };
-    let mut modules =
-        format!("{mode_modules}+practice+zones+replays+mapvote+admin+anticheat+strafetrainer");
-    for plugin in server.event_names() {
-        modules.push('+');
-        modules.push_str(plugin);
-    }
+    let mode_modules = if server.host.setup().mode == Mode::Surf {
+        "surf"
+    } else {
+        "bhop"
+    };
+    let modules = format!("{mode_modules}+practice+zones+replays+mapvote+admin+detector");
     let mix = if matches!(mode, "secure" | "capture" | "hub") {
-        format!("!r+{}", MIX[..MIX.len() - usize::from(surf)].join("+"))
+        format!("!r+{}", MIX.join("+"))
     } else if n > 0 {
         "!r".into()
     } else {
@@ -403,7 +390,7 @@ fn main() -> Result<()> {
     };
     let [pg_rss, pg_hwm, pg_pss] = if pg { bench_support::daemon()? } else { [0; 3] };
     let (rss, peak) = if n == 0 {
-        let service = Dedicated::bind(server, "127.0.0.1:0".parse()?)?;
+        let service = ServerRuntime::single(server, "127.0.0.1:0".parse()?)?;
         let pair = memory()?;
         black_box(service);
         pair

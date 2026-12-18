@@ -129,28 +129,10 @@ fn safe(s: &Services<'_>, p: &Player, io: &MapState) -> bool {
 
 pub(super) struct PracticeCommands;
 impl Plugin for PracticeCommands {
-    fn commands(&self) -> &'static [&'static str] {
-        &[
-            "saveloc",
-            "save",
-            "tele",
-            "prev",
-            "next",
-            "teleprev",
-            "telenext",
-            "noclip",
-            "n",
-            "practice",
-            "p",
-            "end",
-            "clearsaves",
-        ]
-    }
-
     fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
         ensure!(!r.watching(), "Leave replay with !spec or !r");
-        match cmd.name {
-            "saveloc" | "save" => {
+        match cmd.action {
+            Action::Save => {
                 let mut p = r.player;
                 if p.mode == MoveMode::Noclip {
                     ensure!(safe(s, &p, &r.io), "choose a clear save position");
@@ -162,17 +144,19 @@ impl Plugin for PracticeCommands {
                 let n = r.practice.counts().1;
                 r.notice(format_args!("Saved location {n}"));
             }
-            "clearsaves" => {
+            Action::ClearSaves => {
                 r.practice.clear();
                 r.notice(format_args!("Saved locations cleared"));
             }
-            "tele" | "prev" | "next" | "teleprev" | "telenext" => {
-                let delta = match cmd.name {
-                    "prev" | "teleprev" => -1,
-                    "next" | "telenext" => 1,
+            Action::Teleport | Action::Previous | Action::Next | Action::TeleportTo(_) => {
+                let delta = match cmd.action {
+                    Action::Previous => -1,
+                    Action::Next => 1,
                     _ => 0,
                 };
-                let n = if cmd.args.is_empty() {
+                let n = if let Action::TeleportTo(n) = cmd.action {
+                    Some(n)
+                } else if cmd.args.is_empty() {
                     None
                 } else {
                     Some(cmd.args.parse::<usize>().context("!tele [number]")?)
@@ -186,7 +170,7 @@ impl Plugin for PracticeCommands {
                 let (i, len) = r.practice.counts();
                 r.notice(format_args!("Practice • location {i}/{len}"));
             }
-            "noclip" | "n" => {
+            Action::Noclip => {
                 let active = r.player.mode != MoveMode::Noclip;
                 if !active {
                     ensure!(safe(s, &r.player, &r.io), "inside solid geometry");
@@ -208,7 +192,7 @@ impl Plugin for PracticeCommands {
                     if active { "on" } else { "off" }
                 ));
             }
-            "practice" | "p" => {
+            Action::Practice => {
                 if r.stance() == Stance::Practice {
                     r.restart(s, r.track)?;
                     r.notice(format_args!("Practice off • run reset"));
@@ -217,7 +201,7 @@ impl Plugin for PracticeCommands {
                     r.notice(format_args!("Practice on"));
                 }
             }
-            "end" => {
+            Action::End => {
                 let end = s
                     .course(r.track)?
                     .zones

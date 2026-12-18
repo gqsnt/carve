@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use carve_server::{Dedicated, ServerConfig, map_name};
+use carve_server::{ServerConfig, ServerRuntime, map_name};
 use std::{
     io::{self, BufRead, IsTerminal, Read},
     path::{Path, PathBuf},
@@ -13,7 +13,7 @@ const USAGE: &str = "carve-server [map.bsp|map.cvmap-sim] [options]
   --name NAME          server browser name
   --bind IP:PORT       listen address, default 127.0.0.1:27025
   --hub                multi-world Hub, configured by [hub]
-  --max-players N      single-map slots, 1..32 (Hub uses [hub].capacity)
+  --max-players N      single-map slots, 1..512 (Hub uses [hub].capacity)
   --maps-dir DIR       directory containing BSP or cooked simulation files
   --map NAME           start here instead of the first mapcycle entry
   --mapcycle A,B,C     ordered vote rotation, defaults to matching maps
@@ -235,39 +235,15 @@ fn main() -> Result<()> {
     let rotation = config
         .prepare(map.as_deref(), props)
         .context("preparing server, see --help")?;
-    if rotation.config.hub.enabled {
-        let mut hub = carve_server::hub::Hub::bind(rotation)?;
-        println!(
-            "carve-hub UDP {} ready in {:.3} ms  {}",
-            hub.local_addr()?,
-            start.elapsed().as_secs_f64() * 1000.,
-            carve_db::blob::hex(hub.public_key())
-        );
-        let rx = if interactive { Some(console()?) } else { None };
-        hub.serve(limit, rx)?;
-        println!("{:?}", hub.traffic());
-        return Ok(());
-    }
-    let server = rotation.load(&rotation.first)?;
-    let c = &rotation.config;
-    let mut service = Dedicated::named(server, c.bind, &c.name)?;
+    let mut service = ServerRuntime::bind(rotation)?;
     println!(
-        "UDP {} ready in {:.3} ms  {}",
+        "carve-hub UDP {} ready in {:.3} ms  {}",
         service.local_addr()?,
         start.elapsed().as_secs_f64() * 1000.,
-        if c.postgres_env.is_some() {
-            "PostgreSQL".to_owned()
-        } else {
-            format!("SQLite WAL {}", c.database.display())
-        }
+        carve_db::blob::hex(service.public_key())
     );
-    let rx = if interactive {
-        println!("Admin   status   changelevel <map>   say <text>   quit");
-        Some(console()?)
-    } else {
-        None
-    };
-    service.serve(limit, Some(&rotation), rx)?;
+    let rx = if interactive { Some(console()?) } else { None };
+    service.serve(limit, rx)?;
     println!("{:?}", service.traffic());
     Ok(())
 }

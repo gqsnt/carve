@@ -103,10 +103,23 @@ impl Key {
         }
     }
 }
+enum Payload {
+    Shared(Arc<[u8]>),
+    Sheet(Box<crate::menu::SheetBytes>),
+}
+impl std::ops::Deref for Payload {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Shared(b) => b,
+            Self::Sheet(b) => b,
+        }
+    }
+}
 #[derive(Default)]
 struct Out {
     generation: u32,
-    data: Option<Arc<[u8]>>,
+    data: Option<Payload>,
     missing: u128,
     sent: u128,
     retry: u32,
@@ -181,11 +194,35 @@ pub struct Response {
     pub update: Option<Update>,
 }
 impl Channel {
+    /// Reserve one reusable sheet buffer at admission. All retransmissions
+    /// and recoveries read the same immutable bytes until the next generation.
+    pub fn server() -> Self {
+        let mut ch = Self::default();
+        ch.out[Key::Sheet.index()].data = Some(Payload::Sheet(Box::default()));
+        ch
+    }
+
+    pub fn publish_sheet(&mut self, sheet: Option<&crate::menu::Sheet>) -> Result<u32> {
+        let i = Key::Sheet.index();
+        let s = &mut self.out[i];
+        let Some(Payload::Sheet(buffer)) = &mut s.data else {
+            anyhow::bail!("missing server sheet buffer")
+        };
+        if let Some(sheet) = sheet {
+            **buffer = sheet.bytes().context("invalid sheet")?;
+        } else {
+            buffer.clear();
+        }
+        s.reset();
+        self.pending |= 1 << i;
+        Ok(s.generation)
+    }
+
     /// Publishing an unchanged shared value must not rewind its fragments
     /// or discard outstanding selective acknowledgements.
     pub fn share(&mut self, key: Key, value: &Arc<[u8]>) -> Result<u32> {
         let s = &self.out[key.index()];
-        if s.data.as_ref().is_some_and(|old| Arc::ptr_eq(old, value)) {
+        if matches!(s.data.as_ref(),Some(Payload::Shared(old)) if Arc::ptr_eq(old,value)) {
             return Ok(s.generation);
         }
         self.publish(key, Some(value.clone()))
@@ -198,7 +235,7 @@ impl Channel {
             "reliable state size"
         );
         let s = &mut self.out[key.index()];
-        s.data = value;
+        s.data = value.map(Payload::Shared);
         s.reset();
         self.pending |= 1 << key.index();
         Ok(s.generation)

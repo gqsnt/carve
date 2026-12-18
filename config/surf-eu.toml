@@ -1,0 +1,64 @@
+# Paths resolve beside this file. Substitute maps installed on this host.
+name = "surf-eu"
+bind = "0.0.0.0:27025"
+maps_dir = "../maps"
+mapcycle = ["surf_beginner", "surf_me", "surf_ace", "surf_quirky", "surf_nuclear", "surf_4am"]
+mode = "surf"
+tickrate = 66.666
+database = "surf-eu.sqlite"
+plugins = ["practice", "zones", "replays", "mapvote", "admin"]
+
+[extensions]
+runner = []
+world = []
+
+[auth]
+# Guest play is unranked. Configure a trusted issuer to rank signed accounts.
+allow_guest = true
+# issuer = "<32-byte Ed25519 public key in hex>"
+
+[hub]
+enabled = true
+key_file = "surf-eu.seed"
+capacity = 500
+max_worlds = 6
+tail_reserve = 3
+landing = "beginner"
+rotation_seconds = 1800
+countdown_seconds = 15
+overtime_seconds = 300
+min_version = 19
+
+[hub.ruleset]
+mode = "surf"
+tickrate = 66.666
+
+[[hub.channels]]
+id = 1
+slug = "beginner"
+label = "Beginner"
+presence = "always_hot"
+pool = { named_cycle = ["surf_beginner", "surf_me"] }
+control = "vote"
+capacity = 500
+lease_offset = 0
+
+[[hub.channels]]
+id = 2
+slug = "intermediate"
+label = "Intermediate"
+presence = "always_hot"
+pool = { named_cycle = ["surf_ace", "surf_quirky"] }
+control = "vote"
+capacity = 500
+lease_offset = 600
+
+[[hub.channels]]
+id = 3
+slug = "expert"
+label = "Expert"
+presence = "always_hot"
+pool = { named_cycle = ["surf_nuclear", "surf_4am"] }
+control = "vote"
+capacity = 500
+lease_offset = 1200

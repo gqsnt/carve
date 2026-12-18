@@ -15,9 +15,9 @@ from window import desktop, process, wait_for
 
 def run(root, logs, maps):
     config = root / "server.toml"
-    template = Path("config/hub.toml").read_text()
+    template = Path("config/server.toml").read_text()
     config.write_text(template.replace('"127.0.0.1:27025"', '"127.0.0.1:0"')
-                      .replace("countdown_seconds = 15", "countdown_seconds = 2"))
+                      + "\n[hub]\nenabled = true\ncountdown_seconds = 2\n")
     source = maps / "bhop_lego2.bsp"
     sim = root / "bhop_lego2.cvmap-sim"
     vis = root / "bhop_lego2.cvmap-vis"

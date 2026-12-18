@@ -1,6 +1,6 @@
 //! Configuration is resolved before binding the socket. Only the server core
 //! handles paths and creates arenas, database connections and plugin instances.
-use super::{Arena, Catalog, Rules, Server, hub::Target};
+use super::{Arena, Catalog, Rules, Server, runtime::Target};
 mod arenas;
 use anyhow::{Context, Result, ensure};
 use arenas::ArenaCache;
@@ -24,7 +24,7 @@ use std::{
 pub struct ServerConfig {
     pub competition: Option<NetworkCompetition>,
     pub chat: crate::chat::Policy,
-    pub hub: crate::hub::Config,
+    pub hub: crate::runtime::Config,
     pub name: String,
     pub bind: SocketAddr,
     pub max_players: usize,
@@ -221,7 +221,7 @@ impl ServerConfig {
         let mut cycle = vec![];
         if self.mapcycle.is_empty() {
             ensure!(
-                self.hub.channels.is_empty() && self.hub.templates.is_empty(),
+                self.hub.channels.is_empty(),
                 "explicit Hub destinations require a certified mapcycle"
             );
             let automatic = matches!(self.mode.as_str(), "auto" | "sdk");
@@ -279,6 +279,33 @@ pub struct Rotation {
 }
 
 impl Rotation {
+    pub(crate) fn resident(server: &Server, name: &str) -> Self {
+        let first = server.arena.name.clone();
+        let config = ServerConfig {
+            name: name.into(),
+            max_players: server.capacity(),
+            hub: crate::runtime::Config {
+                capacity: server.capacity(),
+                max_worlds: 2,
+                tail_reserve: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        Self {
+            config,
+            cycle: Arc::from([first.clone()]),
+            first,
+            storage: None,
+            arenas: ArenaCache::default(),
+            #[cfg(all(feature = "postgres", test))]
+            probe: None,
+            library: Catalog::default(),
+            features: server.host.setup().features,
+            props: None,
+        }
+    }
+
     pub(crate) fn share_storage(&mut self) -> Result<()> {
         let c = &self.config;
         self.storage = Some(match (&c.postgres_env, &c.blob_dir) {

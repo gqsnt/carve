@@ -99,10 +99,10 @@ fn independently_routed_chat_practice_names_and_reuse() -> Result<()> {
     s.command(b, "say hello")?;
     for id in [a, b] {
         assert!(
-            s.view(id, 0)
+            s.session(id)
                 .unwrap()
+                .runner
                 .notice
-                .unwrap()
                 .text
                 .contains("bob  ›  hello")
         );
@@ -193,7 +193,7 @@ fn connected_runners_receive_finishes_and_active_board_splits() -> Result<()> {
     let second = s.view(b, 0).context("other")?;
     assert_eq!(first.hud.phase, Phase::Finished);
     assert_eq!(second.hud.wr_ns, first.hud.pr_ns);
-    let announcement = second.notice.context("announcement")?;
+    let announcement = s.session(b).context("observer")?.runner.notice;
     assert!(announcement.text.contains("Ace") && announcement.text.contains("New WR"));
     for t in 1..=90 {
         let mut batch = [None; DEFAULT_CAPACITY];
@@ -414,8 +414,8 @@ fn committed_world_records_survive_restart_disconnect_and_shutdown() -> Result<(
                         Some(carve_sim::game::Gate::Finish)
                     ));
                     assert!(
-                        s.view(watcher, 0)
-                            .and_then(|v| v.notice)
+                        s.session(watcher)
+                            .map(|s| &s.runner.notice)
                             .is_some_and(|v| v.text.contains("New WR"))
                     );
                 }

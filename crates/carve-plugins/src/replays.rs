@@ -470,13 +470,8 @@ impl GhostBot {
 }
 
 impl Plugin for Replays {
-    fn commands(&self) -> &'static [&'static str] {
-        &[
-            "ghost", "bot", "replay", "spec", "spectate", "seek", "rival",
-        ]
-    }
     fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
-        if cmd.name == "rival" {
+        if cmd.action == Action::Rival {
             if cmd.args == "off" {
                 r.pending_replay = None;
                 if r.ghosts[1].as_ref().is_some_and(|b| b.rival) {
@@ -502,7 +497,7 @@ impl Plugin for Replays {
             r.pending_replay = Some(Box::new(Pending::Rival { rows, load }));
             return self.poll(s, r);
         }
-        if cmd.name == "seek" {
+        if cmd.action == Action::Seek {
             let bot = r
                 .watching
                 .and_then(|i| r.ghosts.get_mut(i)?.as_mut())
@@ -519,10 +514,9 @@ impl Plugin for Replays {
             r.pending_replay.take().as_deref(),
             Some(Pending::Spectate { .. })
         );
-        let watching = cmd.name != "ghost";
-        let toggle = matches!(cmd.name, "spec" | "spectate")
-            && cmd.args.is_empty()
-            && (r.watching() || pending);
+        let watching = cmd.action != Action::Ghost;
+        let toggle =
+            cmd.action == Action::Spectate && cmd.args.is_empty() && (r.watching() || pending);
         if toggle || matches!(cmd.args, "off" | "none" | "stop") {
             if r.watching() {
                 r.back();

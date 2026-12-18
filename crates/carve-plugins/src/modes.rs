@@ -3,8 +3,7 @@
 use super::*;
 use carve_sim::Style;
 
-fn change_style(s: &mut Services<'_>, r: &mut Runner, name: &str) -> Result<()> {
-    let style = Style::parse(name).context("unknown style, use !styles")?;
+fn change_style(s: &mut Services<'_>, r: &mut Runner, style: Style) -> Result<()> {
     let previous = r.player.style;
     r.player.style = style;
     if let Err(e) = r.restart(s, r.track) {
@@ -18,12 +17,6 @@ fn change_style(s: &mut Services<'_>, r: &mut Runner, name: &str) -> Result<()> 
 
 pub(super) struct Navigation;
 impl Plugin for Navigation {
-    fn commands(&self) -> &'static [&'static str] {
-        &[
-            "r", "restart", "m", "main", "b", "bonus", "bonuses", "style", "styles", "s", "stage",
-            "knife", "glock", "usp", "scout", "drop", "slot1", "slot2", "slot3", "lastinv",
-        ]
-    }
     fn on_move(
         &mut self,
         s: &mut Services<'_>,
@@ -37,14 +30,14 @@ impl Plugin for Navigation {
         Ok(())
     }
     fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
-        if let Some(tool) = carve_sim::Equip::parse(cmd.name) {
+        if let Action::Equip(tool) = cmd.action {
             ensure!(cmd.args.is_empty(), "Unexpected weapon arguments");
             ensure!(!r.watching(), "Leave spectate to equip a weapon");
             r.selection = Some(tool);
             return Ok(());
         }
-        match cmd.name {
-            "bonuses" => {
+        match cmd.action {
+            Action::Bonuses => {
                 let courses = &s.courses().tracks;
                 let count = courses.len().saturating_sub(1);
                 ensure!(count > 0, "No bonus routes on this map");
@@ -64,10 +57,10 @@ impl Plugin for Navigation {
                     ));
                 }
             }
-            "r" | "restart" | "m" | "main" | "b" | "bonus" => {
-                let track = match cmd.name {
-                    "m" | "main" => 0,
-                    "b" | "bonus" if cmd.args.is_empty() => s
+            Action::Restart | Action::Main | Action::Bonus => {
+                let track = match cmd.action {
+                    Action::Main => 0,
+                    Action::Bonus if cmd.args.is_empty() => s
                         .courses()
                         .tracks
                         .iter()
@@ -77,11 +70,11 @@ impl Plugin for Navigation {
                         })
                         .map(|t| t.track)
                         .context("no bonus start defined")?,
-                    "b" | "bonus" => s.courses().bonus_id(cmd.args)?,
+                    Action::Bonus => s.courses().bonus_id(cmd.args)?,
                     _ => r.track,
                 };
                 let previous = r.board;
-                if matches!(cmd.name, "r" | "restart") {
+                if cmd.action == Action::Restart {
                     let drill = r.repeat;
                     r.restart(s, track)?;
                     if let Some(repeat) = drill.filter(|_| r.board.stage > 0) {
@@ -97,7 +90,7 @@ impl Plugin for Navigation {
                 }
                 // Restart is acknowledged by the authoritative reset, timer
                 // and start card. Repeating it should not fill the chat log.
-                if matches!(cmd.name, "r" | "restart") {
+                if cmd.action == Action::Restart {
                     return Ok(());
                 }
                 let style = r.player.style.label();
@@ -114,7 +107,7 @@ impl Plugin for Navigation {
                     }
                 }
             }
-            "stage" | "s" => {
+            Action::Stage => {
                 let mut words = cmd.args.split_ascii_whitespace();
                 let (n, branch) = words
                     .next()
@@ -141,13 +134,23 @@ impl Plugin for Navigation {
                 }
                 r.notice(format_args!("Stage {n}  •  !r to retry  •  !m for main"));
             }
-            "style" | "styles" => {
+            Action::SetStyle(style) => change_style(s, r, style)?,
+            Action::Shortcut(style) => {
+                ensure!(cmd.args.is_empty(), "use !styles for style help");
+                change_style(s, r, style)?;
+            }
+            Action::Style => {
                 if cmd.args.is_empty() {
                     r.notice(format_args!(
                         "!style normal / scroll / sw / hsw / w-only / low-grav"
                     ));
                 } else {
-                    change_style(s, r, &cmd.args.to_ascii_lowercase())?;
+                    let mut token = ArrayString::<20>::from(cmd.args)
+                        .ok()
+                        .context("style too long")?;
+                    token.make_ascii_lowercase();
+                    let style = Style::parse(&token).context("unknown style, use !styles")?;
+                    change_style(s, r, style)?;
                 }
             }
             _ => bail!("unknown course command"),
@@ -158,12 +161,9 @@ impl Plugin for Navigation {
 
 pub(super) struct Surf;
 impl Plugin for Surf {
-    fn commands(&self) -> &'static [&'static str] {
-        &["wrs", "wrb"]
-    }
     fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
         ensure!(s.setup().features.zones, "Timing disabled");
-        let (board, kind, n) = if cmd.name == "wrs" {
+        let (board, kind, n) = if cmd.action == Action::StageBest {
             let n = if cmd.args.is_empty() {
                 r.timer.stage
             } else {
@@ -217,36 +217,5 @@ impl Plugin for Surf {
             r.notice(format_args!("{kind} {n}  •  No WR yet"));
         }
         Ok(())
-    }
-}
-
-pub(super) struct Bhop;
-impl Plugin for Bhop {
-    fn commands(&self) -> &'static [&'static str] {
-        // !n remains the established noclip shortcut.
-        &[
-            "normal",
-            "nm",
-            "auto",
-            "sw",
-            "side",
-            "sideways",
-            "w",
-            "wonly",
-            "scroll",
-            "scr",
-            "legit",
-            "le",
-            "hsw",
-            "halfside",
-            "halfsideways",
-            "lg",
-            "lowgrav",
-            "lowgravity",
-        ]
-    }
-    fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
-        ensure!(cmd.args.is_empty(), "use !styles for style help");
-        change_style(s, r, cmd.name)
     }
 }

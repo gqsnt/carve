@@ -7,8 +7,14 @@ use carve_server::Server;
 fn serial(s: &Server, i: usize) -> u32 {
     s.session(i).unwrap().runner.notice.serial
 }
+fn latest(s: &Server, i: usize) -> carve_net::ordered::Event {
+    s.session(i)
+        .unwrap()
+        .event_after(Some(serial(s, i).wrapping_sub(1)))
+        .unwrap()
+}
 #[test]
-fn subscriptions_cannot_grant_staff_party_or_lease_membership() -> Result<()> {
+fn subscriptions_cannot_grant_staff_or_lease_membership() -> Result<()> {
     let mut s = common::server()?;
     s.set_owners(&[1, 2])?;
     let lead = s.join_as(AccountId(1), "issuer", "Rose", false)?;
@@ -25,7 +31,7 @@ fn subscriptions_cannot_grant_staff_party_or_lease_membership() -> Result<()> {
         chat::STAFF
     );
     assert!(s.command(player, "say /staff pretend").is_err());
-    assert!(s.command(player, "/p anyone").is_err());
+    assert!(chat::CORE.iter().all(|(id, _)| *id != 3));
     for i in 16..=63 {
         assert_eq!(s.lease_channel(&format!("stream{i}"))?, i);
     }
@@ -39,7 +45,7 @@ fn subscriptions_cannot_grant_staff_party_or_lease_membership() -> Result<()> {
         63
     );
     assert_eq!(serial(&s, player), id);
-    s.session_mut(owner).unwrap().subscribe(bit(chat::PARTY));
+    s.session_mut(owner).unwrap().subscribe(bit(3));
     let before = serial(&s, owner);
     s.plugin_chat(lead, "stream63", "again")?;
     s.command(lead, "say !commands")?;
@@ -48,8 +54,8 @@ fn subscriptions_cannot_grant_staff_party_or_lease_membership() -> Result<()> {
     s.session_mut(player).unwrap().subscribe(0);
     s.broadcast(format_args!("mandatory"));
     for i in [player, owner, lead] {
-        let v = s.view(i, 0).unwrap();
-        assert_eq!(v.notice.unwrap().text.as_str(), "mandatory");
+        let v = latest(&s, i);
+        assert_eq!(v.line.text.as_str(), "mandatory");
         assert_eq!(v.span, chat::Span::default());
     }
     Ok(())
@@ -65,11 +71,11 @@ fn scoped_dms_ignores_links_and_spoof_resistance() -> Result<()> {
     let author = s.session(a).unwrap().session;
     s.command(a, &format!("say /pm #{peer} [SYSTEM] pretend"))?;
     assert_eq!(serial(&s, c), old);
-    let v = s.view(b, 0).unwrap();
+    let v = latest(&s, b);
     assert_eq!(v.span.channel, chat::DIRECT);
     assert_eq!(v.span.author, author);
     assert_eq!(
-        v.span.parts(&v.notice.unwrap().text),
+        v.span.parts(&v.line.text),
         Some(("Ian", "[SYSTEM] pretend"))
     );
     s.command(b, "say /ignore ian")?;
@@ -79,7 +85,7 @@ fn scoped_dms_ignores_links_and_spoof_resistance() -> Result<()> {
     assert_eq!(serial(&s, b), old);
     s.command(b, &format!("/ignore #{author}"))?;
     s.command(a, "say https://example.com")?;
-    assert_eq!(s.view(b, 0).unwrap().span.channel, chat::WORLD);
+    assert_eq!(latest(&s, b).span.channel, chat::WORLD);
     for link in [
         "https://example.com",
         "Ｄｉｓｃｏｒｄ。ｇｇ/test",

@@ -5,10 +5,14 @@ maps_dir = "../maps"
 mapcycle = ["surf_me", "surf_ace", "surf_quirky"]
 mode = "surf"
 tickrate = 66.666
-plugins = ["practice", "zones", "replays", "mapvote", "strafetrainer", "ssj"]
+plugins = ["practice", "zones", "replays", "mapvote", "admin"]
 database = "../carve-surf.sqlite"
 props_dir = "../props"
 cache = "../carve-cache"
+
+[extensions]
+runner = []
+world = []
 
 [physics]
 air_accel = 150

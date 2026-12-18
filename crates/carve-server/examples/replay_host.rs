@@ -3,10 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use carve_db::FileBlobStore;
 use carve_net::auth::{self, Issuer, Policy};
-use carve_server::{
-    ServerConfig,
-    hub::{self, Hub},
-};
+use carve_server::{ServerConfig, ServerRuntime, runtime};
 use std::{
     fs,
     io::{self, BufRead, Write},
@@ -88,17 +85,16 @@ fn main() -> Result<()> {
             issuer: issuer.public_key(),
             ..Default::default()
         },
-        hub: hub::Config {
+        hub: runtime::Config {
             enabled: true,
             capacity: players.max(32),
             key_file: dir.join("test.seed"),
             rotation_seconds: 3600,
-            rally_enabled: true,
             ..Default::default()
         },
         ..Default::default()
     };
-    let mut hub = Hub::bind(cfg.prepare(None, None)?)?;
+    let mut hub = ServerRuntime::bind(cfg.prepare(None, None)?)?;
     let buf = hub.buffers();
     println!(
         "SOCKET requested={} rcvbuf={} sndbuf={} valid={}",

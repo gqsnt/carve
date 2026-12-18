@@ -1,7 +1,7 @@
 //! Rebuild once per roster frame. Linked buckets are circular, so even
 //! 500 identical positions cost at most K successors per viewer. A stage
 //! ring supplies distant avatars if no adjacent cell can fill the roster.
-use super::{MapWorld, Session};
+use super::{Session, World};
 use arrayvec::ArrayVec;
 use carve_net::{Avatar, Peers, SessionId, VISIBLE_PEERS};
 use std::collections::HashMap;
@@ -68,7 +68,7 @@ impl Interest {
             probes: 0,
         }
     }
-    pub fn rebuild(&mut self, world: &MapWorld) {
+    pub fn rebuild(&mut self, world: &World) {
         self.cells.clear();
         self.stages.clear();
         self.probes = 0;
@@ -96,11 +96,11 @@ impl Interest {
             self.entries[i] = item;
         }
     }
-    /// shed=0 is full rate. 1/2 reduce only distant non-party poses to
+    /// shed=0 is full rate. 1/2 reduce only distant poses to
     /// half/quarter rate. Always send the generation even while holding.
     pub fn select(
         &mut self,
-        world: &MapWorld,
+        world: &World,
         viewer: usize,
         slots: &mut Slots,
         shed: u8,
@@ -128,15 +128,6 @@ impl Interest {
             if let Some(&j) = world.by_session.get(key) {
                 self.entries[j].preferred = mark;
                 self.entries[j].slot = k as u8;
-            }
-        }
-        let mut party = 0;
-        for key in s.party {
-            if key.0 != 0
-                && let Some(&j) = world.by_session.get(&key)
-                && self.pick(j, &mut chosen)
-            {
-                party += 1;
             }
         }
         let start = if self.entries[viewer].visible {
@@ -188,7 +179,7 @@ impl Interest {
                 available &= !(1 << self.entries[j].slot)
             }
         }
-        for (order, &j) in chosen.iter().enumerate() {
+        for &j in &chosen {
             let e = self.entries[j];
             let slot = if e.preferred == mark {
                 e.slot as usize
@@ -201,8 +192,7 @@ impl Interest {
                 continue;
             };
             out.occupants[slot] = other.session;
-            if order >= party
-                && e.preferred == mark
+            if e.preferred == mark
                 && !here.near(&e, 1)
                 && frame.wrapping_add(slot as u32) & ((1u32 << shed.min(2)) - 1) != 0
             {

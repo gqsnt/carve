@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use carve_db::Sqlite;
 use carve_net::{Remote, Text};
 use carve_server::DEFAULT_CAPACITY;
-use carve_server::{Arena, Dedicated, Server};
+use carve_server::{Arena, Server, ServerRuntime};
 use carve_sim::{Physics, UserCmd, buttons};
 use std::{
     path::PathBuf,
@@ -109,11 +109,11 @@ fn main() -> Result<()> {
     let maps = path.parent().context("missing maps directory")?;
     let arena = Arena::open(&path, None)?;
     let server = Server::new(arena.clone(), Physics::BHOP, Box::new(Sqlite::memory()?))?;
-    let mut service = Dedicated::named(server, "127.0.0.1:0".parse()?, "Carve • Bhop")?;
+    let mut service = ServerRuntime::named(server, "127.0.0.1:0".parse()?, "Carve • Bhop")?;
     let addr = service.local_addr()?;
     let (tx, rx) = mpsc::channel();
     thread::scope(|scope| -> Result<()> {
-        let host = scope.spawn(|| service.serve(Some(Duration::from_secs(30)), None, Some(rx)));
+        let host = scope.spawn(|| service.serve(Some(Duration::from_secs(30)), Some(rx)));
         let mut players = vec![];
         for name in NAMES {
             players.push(Remote::connect(addr, name, arena.identity, &arena.map)?);

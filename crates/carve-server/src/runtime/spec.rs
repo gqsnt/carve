@@ -40,50 +40,24 @@ pub enum Gravity {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SpawnPolicy {
-    Vip,
-    Staff,
-    Event,
-    Rally,
-    Quorum(u16),
-}
-impl SpawnPolicy {
-    // Both alternatives bind the same !rally request.
-    pub fn rally(self) -> bool {
-        matches!(self, Self::Rally | Self::Quorum(_))
-    }
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Presence {
     AlwaysHot,
     Above(u16),
     Lazy,
-    Ephemeral { lease: u32, spawn: SpawnPolicy },
 }
-impl Presence {
-    pub fn spawn(self) -> Option<SpawnPolicy> {
-        match self {
-            Self::Ephemeral { spawn, .. } => Some(spawn),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Listing {
     #[default]
     Listed,
-    Unlisted,
     Hidden,
 }
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Access {
-    pub play: Gate,
-    pub watch: Gate,
+    pub play: AccessGate,
+    pub watch: AccessGate,
 }
 fn role<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Role, D::Error> {
     String::deserialize(d)?
@@ -92,33 +66,17 @@ fn role<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Role, D::Error> {
 }
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Gate {
+pub enum AccessGate {
     #[default]
     Public,
-    RankAtMost(u32),
-    Claim(String),
     Staff(#[serde(deserialize_with = "role")] Role),
-    Owner,
-    Invited,
-    Party,
-    Roster,
-    Any(Vec<Gate>),
 }
-impl Gate {
+impl AccessGate {
     pub fn public(&self) -> bool {
-        matches!(self, Self::Public) || matches!(self, Self::Any(v) if v.iter().any(Self::public))
+        matches!(self, Self::Public)
     }
-    fn valid(&self, depth: u8) -> bool {
-        match self {
-            Self::Claim(tag) => valid_tag(tag),
-            Self::Staff(Role::Player) | Self::RankAtMost(0) => false,
-            Self::Any(v) => {
-                depth < 4
-                    && (1..=8).contains(&v.len())
-                    && v.iter().all(|gate| gate.valid(depth + 1))
-            }
-            _ => true,
-        }
+    fn valid(&self) -> bool {
+        !matches!(self, Self::Staff(Role::Player))
     }
 }
 
@@ -157,10 +115,10 @@ pub struct Spec {
     pub pool: Pool,
     pub control: Control,
     #[serde(default)]
-    pub roster: Vec<i64>,
+    pub lease_offset: u32,
 }
 impl Spec {
-    fn legacy(cfg: &Config) -> Self {
+    pub(super) fn single(cfg: &Config) -> Self {
         Self {
             id: 1,
             slug: "main".into(),
@@ -171,13 +129,13 @@ impl Spec {
             access: Access::default(),
             pool: Pool::CertifiedCatalog,
             control: Control::Vote,
-            roster: vec![],
+            lease_offset: 0,
         }
     }
     pub(super) fn public(&self) -> bool {
         self.listing == Listing::Listed && self.access.play.public()
     }
-    fn validate(&self, cfg: &Config, template: bool) -> Result<()> {
+    fn validate(&self, cfg: &Config) -> Result<()> {
         ensure!(
             self.id != 0 && valid_tag(&self.slug),
             "invalid destination ID or slug"
@@ -193,38 +151,18 @@ impl Spec {
             "invalid destination capacity"
         );
         ensure!(
-            self.access.play.valid(0) && self.access.watch.valid(0),
+            self.access.play.valid() && self.access.watch.valid(),
             "invalid access gate"
         );
         ensure!(
-            self.roster.len() <= cfg.capacity && self.roster.iter().all(|id| *id > 0),
-            "invalid roster"
-        );
-        ensure!(
-            self.presence.spawn().is_some() == template,
-            "only templates have ephemeral presence"
+            self.lease_offset < cfg.rotation_seconds,
+            "lease_offset must be shorter than a rotation"
         );
         if let Presence::Above(n) = self.presence {
             ensure!(
                 (1..=cfg.capacity).contains(&usize::from(n)),
                 "invalid population threshold"
             );
-        }
-        if let Presence::Ephemeral { lease, spawn } = self.presence {
-            ensure!((1..=86400).contains(&lease), "invalid lease");
-            match spawn {
-                SpawnPolicy::Vip => ensure!(
-                    self.listing == Listing::Unlisted
-                        && self.control == Control::Owner
-                        && !self.access.play.public()
-                        && !self.access.watch.public(),
-                    "VIP rooms must be private, owner-controlled and ranked"
-                ),
-                SpawnPolicy::Quorum(n) => {
-                    ensure!((1..=self.capacity).contains(&n), "invalid quorum")
-                }
-                _ => {}
-            }
         }
         if self.listing == Listing::Hidden {
             ensure!(
@@ -235,34 +173,26 @@ impl Spec {
         if let Pool::Tiers([lo, hi]) = self.pool {
             ensure!(lo > 0 && lo <= hi && hi <= 8, "invalid tiers");
         }
-        ensure!(
-            self.control != Control::Owner || template,
-            "owner control requires a room"
-        );
         Ok(())
     }
 }
 
 impl Config {
     pub(super) fn specs(&self) -> Result<Vec<Spec>> {
-        let mut specs = if self.channels.is_empty() {
-            vec![Spec::legacy(self)]
+        let specs = if self.channels.is_empty() {
+            vec![Spec::single(self)]
         } else {
             self.channels.clone()
         };
         let heads = specs.len();
         ensure!(
-            heads <= world::CHANNEL_BITS
+            heads <= world::WORLDS
                 && (1..=self.max_worlds).contains(&self.tail_reserve)
                 && heads + self.tail_reserve <= self.max_worlds,
             "reserve one head per channel and at least one rotation slot"
         );
         ensure!(
-            self.templates.is_empty() || heads + self.tail_reserve < self.max_worlds,
-            "templates require dynamic slots"
-        );
-        ensure!(
-            self.ruleset.is_some() || self.channels.is_empty() && self.templates.is_empty(),
+            self.ruleset.is_some() || self.channels.is_empty(),
             "configure hub.ruleset for explicit destinations"
         );
         let landing = specs
@@ -279,34 +209,8 @@ impl Config {
                 && landing.access.watch.public(),
             "landing must be public and always hot"
         );
-        for (slug, template) in &self.templates {
-            let mut s = template.clone();
-            ensure!(
-                s.slug.is_empty() || s.slug == *slug,
-                "template slug and name disagree"
-            );
-            s.slug = slug.clone();
-            specs.push(s);
-        }
-        if self.rally_enabled {
-            let mut rally = Spec::legacy(self);
-            rally.id = u16::MAX;
-            rally.slug = "rally".into();
-            rally.label = "Rally".into();
-            rally.presence = Presence::Ephemeral {
-                lease: self.rally_seconds,
-                spawn: SpawnPolicy::Rally,
-            };
-            rally.control = Control::Locked;
-            specs.push(rally);
-        }
-        ensure!(
-            specs.len() <= 64
-                && (heads == specs.len() || heads + self.tail_reserve < self.max_worlds),
-            "invalid template budget"
-        );
         for (i, s) in specs.iter().enumerate() {
-            s.validate(self, i >= heads)
+            s.validate(self)
                 .with_context(|| format!("invalid destination {}", s.slug))?;
             ensure!(
                 !specs[..i]
@@ -314,15 +218,6 @@ impl Config {
                     .any(|other| s.id == other.id || s.slug == other.slug),
                 "duplicate destination id or slug"
             );
-            if let Some(spawn) = s.presence.spawn() {
-                ensure!(
-                    !specs[..i]
-                        .iter()
-                        .filter_map(|other| other.presence.spawn())
-                        .any(|p| p == spawn || p.rally() && spawn.rally()),
-                    "duplicate spawn preset"
-                );
-            }
         }
         Ok(specs)
     }

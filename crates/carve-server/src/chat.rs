@@ -7,6 +7,7 @@ use carve_net::{
     Name, SessionId, Text,
     chat::{self, Span, bit},
 };
+use carve_plugins::command::Chat;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, serde::Deserialize)]
@@ -221,13 +222,7 @@ fn split(text: &str) -> (&str, &str) {
         .map_or((text, ""), |(op, a)| (op, a.trim()))
 }
 impl Intent {
-    pub fn parse(line: &str) -> Result<Option<Self>> {
-        let say = line.strip_prefix("say ");
-        let words = say.unwrap_or(line).trim();
-        if words.starts_with('!') {
-            return Ok(None);
-        }
-        let (op, body) = split(words);
+    fn new(op: Chat, body: &str) -> Result<Self> {
         let who = |s: &str| {
             Name::from(s)
                 .ok()
@@ -235,28 +230,25 @@ impl Intent {
                 .context("specify name or #session")
         };
         let (channel, target, body) = match op {
-            "/ignore" => {
-                return Ok(Some(Self {
+            Chat::Ignore => {
+                return Ok(Self {
                     to: Destination::Ignore(who(body)?),
                     text: Text::new(),
-                }));
+                });
             }
-            "/pm" => {
+            Chat::Direct => {
                 let (target, msg) = split(body);
                 (chat::DIRECT, Some(who(target)?), msg)
             }
-            "/world" => (chat::WORLD, None, body),
-            "/hub" => (chat::HUB, None, body),
-            "/p" => (chat::PARTY, None, body),
-            "/staff" | "/admin" => (chat::STAFF, None, body),
-            _ if say.is_some() && !words.starts_with('/') => (chat::WORLD, None, words),
-            _ => return Ok(None),
+            Chat::World => (chat::WORLD, None, body),
+            Chat::Hub => (chat::HUB, None, body),
+            Chat::Staff => (chat::STAFF, None, body),
         };
         ensure!(chat::clean(body), "empty or hidden chat text");
-        Ok(Some(Self {
+        Ok(Self {
             to: Destination::Speak { channel, target },
             text: Text::from(body).ok().context("message too long")?,
-        }))
+        })
     }
     pub(super) fn target(&self) -> Option<&str> {
         match &self.to {
@@ -276,7 +268,6 @@ pub(super) struct Envelope {
     body: Text,
     epoch: u32,
     target: Option<SessionId>,
-    party: [SessionId; 4],
 }
 impl Envelope {
     fn legal(&self, epoch: u32, s: &Session, staff: bool) -> bool {
@@ -285,7 +276,6 @@ impl Envelope {
         match self.tag.channel {
             chat::WORLD => here,
             chat::HUB => true,
-            chat::PARTY => id == self.tag.author || self.party.contains(&id),
             chat::DIRECT => id == self.tag.author || self.target == Some(id),
             chat::STAFF => staff,
             ch @ 16..=63 => here && (s.chat.joined & bit(ch)) != 0,
@@ -293,9 +283,9 @@ impl Envelope {
         }
     }
 }
-impl MapWorld {
+impl World {
     /// These three methods form the trusted plugin-side boundary. Neither
-    /// leasing nor group membership is exposed to UserCmd or chat text.
+    /// leasing nor membership is exposed to UserCmd or chat text.
     pub fn lease_channel(&mut self, name: &str) -> Result<u8> {
         self.channels.lease(name)
     }
@@ -349,20 +339,18 @@ impl MapWorld {
         let s = matches.next()?;
         matches.next().is_none().then_some((s.session, s.runner.id))
     }
-    pub(super) fn chat_command(&mut self, slot: usize, text: &str) -> Result<bool> {
-        let Some(intent) = Intent::parse(text)? else {
-            return Ok(false);
-        };
+    pub(super) fn chat_command(&mut self, slot: usize, channel: Chat, body: &str) -> Result<()> {
+        let intent = Intent::new(channel, body)?;
         if !matches!(
             intent.to,
             Destination::Speak {
                 channel: chat::WORLD,
                 ..
             }
-        ) && self.hub_requests.is_some()
+        ) && self.policy().routed
         {
             self.route_chat(slot, intent)?;
-            return Ok(true);
+            return Ok(());
         }
         let target = intent
             .target()
@@ -371,7 +359,7 @@ impl MapWorld {
         if let Some(msg) = self.authorize(slot, intent, target, Instant::now())? {
             self.deliver(&msg)
         }
-        Ok(true)
+        Ok(())
     }
     fn staff(&mut self, i: usize) -> bool {
         let Some(s) = self.session(i) else {
@@ -409,7 +397,6 @@ impl MapWorld {
         let epoch = self.world_epoch;
         let s = self.session_mut(i).context("runner")?;
         match channel {
-            chat::PARTY => ensure!(s.party.iter().any(|id| id.0 != 0), "join a party first"),
             chat::DIRECT => ensure!(target.is_some(), "player unavailable"),
             chat::WORLD | chat::HUB | chat::STAFF => {}
             c @ 16..=63 => ensure!(s.chat.joined & bit(c) != 0, "not a channel member"),
@@ -430,7 +417,6 @@ impl MapWorld {
             name,
             body,
             epoch,
-            party: s.party,
             target: target.map(|p| p.0),
             tag: Span {
                 channel,
@@ -455,6 +441,7 @@ impl MapWorld {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use carve_plugins::command::Chat;
     #[test]
     fn refill_slow_mode_and_transfer_keep_one_budget() -> Result<()> {
         let p = Policy {

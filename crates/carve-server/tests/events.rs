@@ -135,3 +135,66 @@ fn full_world_registered_admission_and_synchronized_finish() -> Result<()> {
     assert_eq!(s.host.boards().rank(board, account)?.total as usize, COUNT);
     Ok(())
 }
+
+#[test]
+fn map_sheets_search_page_and_publish_without_allocating() -> Result<()> {
+    use carve_net::{
+        menu::{Choice, Kind},
+        reliable::Channel,
+    };
+    let mut db = Sqlite::memory()?;
+    let mut names: Vec<_> = (0..1_024)
+        .rev()
+        .map(|n| format!("bhop_run_{n:04}"))
+        .collect();
+    let allowed = names.clone();
+    names.push("bhop_outside".into());
+    db.install_catalog(&names)?;
+    let mut setup = carve_plugins::Setup::for_map("test");
+    setup.rotation = allowed.into();
+    let mut s = Server::configured(common::arena()?, Physics::BHOP, Box::new(db), setup)?;
+    let id = s.join("Visitor", false)?;
+    let mut channel = Channel::server();
+    for query in ["!maps", "/SM_maplist RUN", "say !MAPS"] {
+        let allocations = allocation_counter::measure(|| {
+            s.command(id, query).unwrap();
+            for turn in 0..128 {
+                let sheet = s.session(id).unwrap().sheet().unwrap();
+                assert_eq!((sheet.kind, sheet.pages), (Kind::Maps, 205));
+                assert_eq!(
+                    sheet.maps[0].as_str(),
+                    if turn % 2 == 0 {
+                        "bhop_run_0000"
+                    } else {
+                        "bhop_run_0005"
+                    }
+                );
+                channel.publish_sheet(Some(sheet)).unwrap();
+                channel
+                    .emit(23, turn, false, |p| {
+                        std::hint::black_box(p);
+                    })
+                    .unwrap();
+                let action = if turn % 2 == 0 {
+                    Choice::Next
+                } else {
+                    Choice::Previous
+                };
+                s.ask(id, sheet.ask(action)).unwrap();
+            }
+            s.ask(
+                id,
+                s.session(id).unwrap().sheet().unwrap().ask(Choice::Close),
+            )
+            .unwrap();
+            channel.publish_sheet(None).unwrap();
+        });
+        assert_eq!(allocations.count_total, 0, "{query} {allocations:?}");
+    }
+    assert!(s.command(id, "!nominate bhop_outside").is_err());
+    assert!(s.command(id, "!nominate ../bhop_run_0000").is_err());
+    s.command(id, "!nominate bhop_run_0000")?;
+    s.command(id, "!rtv")?;
+    assert_eq!(s.host.requested_change(), Some("bhop_run_0000"));
+    Ok(())
+}

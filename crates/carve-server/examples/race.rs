@@ -77,12 +77,6 @@ fn main() -> Result<()> {
     let mut wire = Vec::new();
     for i in 0..n {
         ensure!(server.join(&format!("racer-{i}"), false)? == i);
-        if secure {
-            server.command(i, "!strafetrainer on")?;
-            if server.host.setup().mode == carve_sim::Mode::Bhop {
-                server.command(i, "!ssj all")?;
-            }
-        }
         wire.push(Wire::new(&server, i, secure)?);
     }
     let board = server.session(0).context("runner")?.runner.board();

@@ -30,14 +30,22 @@ fn dense_pad_and_separated_cells_bound_probes_and_preserve_generations() -> Resu
     let stats = allocation_counter::measure(|| pass(1));
     assert_eq!(stats.count_total, 0);
     let previous = views[0].session(1);
-    let party = world.session(200).unwrap().session;
-    world.session_mut(0).unwrap().party[0] = party;
+    let distant = world.session(200).unwrap().session;
     world.session_mut(200).unwrap().runner.player.position = Vec3::splat(9000.);
     grid.rebuild(&world);
     let list = grid.select(&world, 0, &mut views[0], 2, 1);
     assert_eq!(views[0].session(1), previous);
-    let j = list.occupants.iter().position(|v| *v == party).unwrap();
+    assert!(!list.occupants.contains(&distant));
+    // Switching the eye to the distant runner prioritizes their neighborhood.
+    world.session_mut(201).unwrap().runner.player.position = Vec3::splat(9001.);
+    world.watch(0, distant)?;
+    grid.rebuild(&world);
+    let list = grid.select(&world, 0, &mut views[0], 0, 2);
+    assert!(!list.occupants.contains(&distant));
+    let neighbor = world.session(201).unwrap().session;
+    let j = list.occupants.iter().position(|v| *v == neighbor).unwrap();
     assert!(list.poses[j].is_some());
+    world.command(0, "!spec off")?;
     for i in 1..N {
         world.session_mut(i).unwrap().runner.player.position =
             Vec3::new(i as f32 * 36. + 2400., 0., 0.)

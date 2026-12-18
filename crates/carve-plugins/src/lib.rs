@@ -1,6 +1,9 @@
 //! Typed, compiled-in time trial plugins. The host owns shared services.
 //! All mutable runner state is slot-local, including map I/O and ghosts.
 pub mod cin;
+pub mod command;
+use command::{Action, Handler};
+pub use command::{Command, CommandTable, bindable, runner_commands};
 mod competition;
 pub use competition::*;
 pub mod courses;
@@ -8,7 +11,7 @@ pub mod detect;
 mod extensions;
 pub use extensions::Extensions;
 pub mod ghost;
-mod mapvote;
+pub mod mapvote;
 mod modes;
 pub use detect::{Monitor, SignalCounts, observe};
 mod pages;
@@ -170,47 +173,6 @@ impl Events {
     }
 }
 
-pub struct Command<'a> {
-    pub name: &'a str,
-    pub args: &'a str,
-}
-
-fn shorthand(name: &str) -> Option<(&str, &str)> {
-    let (kind, arg) = name.split_at_checked(1)?;
-    let digits = match kind {
-        "s" => arg.strip_suffix(['a', 'b']).unwrap_or(arg),
-        "b" => arg,
-        _ => return None,
-    };
-    (!digits.is_empty() && digits.bytes().all(|v| v.is_ascii_digit())).then_some((kind, arg))
-}
-
-/// Public runner shortcuts accepted in a client profile or cfg import.
-/// The active server still checks that the relevant module is enabled.
-/// Local administration and course editing are intentionally excluded.
-pub fn bindable(name: &str) -> bool {
-    shorthand(name).is_some() || runner_commands(None, Features::ALL).any(|word| word == name)
-}
-
-/// Read the same command lists used for dispatch, filtered by the server's
-/// advertised features. Profiles can accept both modes before connecting.
-pub fn runner_commands(mode: Option<Mode>, f: Features) -> impl Iterator<Item = &'static str> {
-    [
-        (true, &["help", "commands"][..]),
-        (true, modes::Navigation.commands()),
-        (mode != Some(Mode::Bhop), modes::Surf.commands()),
-        (mode != Some(Mode::Surf), modes::Bhop.commands()),
-        (true, mapvote::Maps.commands()),
-        (f.mapvote, mapvote::Vote::default().commands()),
-        (f.zones, records::PersonalBests.commands()),
-        (f.replays, replays::Replays::default().commands()),
-        (f.practice, practice::PracticeCommands.commands()),
-    ]
-    .into_iter()
-    .filter(|(active, _)| *active)
-    .flat_map(|(_, commands)| commands.iter().copied())
-}
-
 pub trait Plugin: Send {
     fn on_audio(&mut self, _: &Runner, _: AudioCue) {}
     fn commands(&self) -> &'static [&'static str] {
@@ -240,7 +202,6 @@ pub trait Plugin: Send {
 #[serde(rename_all = "snake_case")]
 pub enum Control {
     Vote,
-    Owner,
     Staff,
     Locked,
 }
@@ -254,14 +215,9 @@ struct Shared {
     name: String,
     setup: Setup,
     announcement: Option<Announcement>,
-    change: Option<usize>,
-    control: Control,
     // These are world properties, independent of restartable runner state.
     scratch: bool,
     starts_closed: bool,
-    ballot_generation: u32,
-    extension_ticks: u32,
-    extension_pending: bool,
     db: Box<dyn Store>,
     courses: Arc<Courses>,
     saved_digest: carve_sim::Hash,
@@ -336,6 +292,8 @@ impl Services<'_> {
 /// A standard plugin can maintain state keyed by the player ID. The host
 /// delivers movement before derived events and resolves commands at registration.
 pub struct Host {
+    handlers: [Option<usize>; Handler::Presentation as usize + 1],
+    ballot: mapvote::Ballot,
     shared: Shared,
     plugins: Vec<Box<dyn Plugin>>,
     events: Events,
@@ -835,6 +793,8 @@ impl Host {
         };
         let mode = setup.mode;
         let mut host = Self {
+            handlers: Default::default(),
+            ballot: mapvote::Ballot::new(Control::Vote),
             shared: Shared {
                 competition: Competition::Practice,
                 content: map.collision.content,
@@ -855,11 +815,6 @@ impl Host {
                 name: name.into(),
                 setup,
                 announcement: None,
-                change: None,
-                control: Control::Vote,
-                ballot_generation: 0,
-                extension_ticks: 0,
-                extension_pending: false,
             },
             plugins: vec![],
             events: Events::default(),
@@ -869,27 +824,23 @@ impl Host {
         } else {
             host.shared.certify(None);
         }
-        host.register(mapvote::Maps)?;
-        host.register(modes::Navigation)?;
+        host.install(Handler::Maps, mapvote::Maps);
+        host.install(Handler::Navigation, modes::Navigation);
         if !host.setup().extensions.runner.is_empty() {
-            host.register(extensions::Presentation)?;
+            host.install(Handler::Presentation, extensions::Presentation);
         }
-        match mode {
-            Mode::Bhop => host.register(modes::Bhop)?,
-            Mode::Surf => host.register(modes::Surf)?,
+        if mode == Mode::Surf {
+            host.install(Handler::Surf, modes::Surf);
         }
         if features.zones {
-            host.register(timer::Timing::default())?;
-            host.register(records::PersonalBests)?;
+            host.install(Handler::Timing, timer::Timing::default());
+            host.install(Handler::Records, records::PersonalBests);
         }
         if features.replays {
-            host.register(replays::Replays::default())?;
+            host.install(Handler::Replays, replays::Replays::default());
         }
         if features.practice {
-            host.register(practice::PracticeCommands)?;
-        }
-        if features.mapvote {
-            host.register(mapvote::Vote::default())?;
+            host.install(Handler::Practice, practice::PracticeCommands);
         }
         Ok(host)
     }
@@ -922,48 +873,52 @@ impl Host {
     }
     /// Changing channel control also retires any partially filled ballot.
     pub fn set_control(&mut self, control: Control) {
-        let s = &mut self.shared;
-        if s.control != control {
-            s.control = control;
-            s.ballot_generation = s.ballot_generation.wrapping_add(1);
-            s.change = None;
-            s.extension_ticks = 0;
-            s.extension_pending = false;
-        }
+        self.ballot.control(control);
+    }
+    pub fn ballot(&mut self) -> &mut mapvote::Ballot {
+        &mut self.ballot
     }
     pub fn delay_rotation(&mut self) {
-        self.shared.extension_pending = true;
-        self.shared.extension_ticks = self.shared.cfg.rate.ticks(mapvote::EXTENSION.as_secs_f32());
-        self.shared.change = None;
+        self.ballot.extend(self.shared.cfg.rate);
     }
     pub fn take_extension(&mut self) -> Option<std::time::Duration> {
-        std::mem::take(&mut self.shared.extension_pending).then_some(mapvote::EXTENSION)
+        let mapvote::Decision::Extend(duration) = self.ballot.pending()? else {
+            return None;
+        };
+        self.ballot.take();
+        Some(duration)
     }
     pub fn requested_change(&self) -> Option<&str> {
-        self.shared
-            .setup
-            .rotation
-            .get(self.shared.change?)
-            .map(String::as_str)
+        let mapvote::Decision::Rotate(i) = self.ballot.pending()? else {
+            return None;
+        };
+        self.setup().rotation.get(i).map(String::as_str)
     }
     pub fn take_change(&mut self) -> Option<String> {
-        self.shared
-            .setup
-            .rotation
-            .get(self.shared.change.take()?)
-            .cloned()
+        let map = self.requested_change()?.to_owned();
+        self.ballot.take();
+        Some(map)
     }
+    fn install(&mut self, handler: Handler, plugin: impl Plugin + 'static) {
+        let slot = &mut self.handlers[handler as usize];
+        debug_assert!(slot.is_none());
+        *slot = Some(self.plugins.len());
+        self.plugins.push(Box::new(plugin));
+    }
+
     pub fn register(&mut self, plugin: impl Plugin + 'static) -> Result<()> {
         for (i, &name) in plugin.commands().iter().enumerate() {
             ensure!(
                 !name.is_empty()
+                    && name.len() <= 20
                     && name
                         .bytes()
                         .all(|v| v.is_ascii_lowercase() || v.is_ascii_digit() || v == b'_'),
                 "invalid command name"
             );
             ensure!(
-                !plugin.commands()[..i].contains(&name)
+                !CommandTable::reserved(name)
+                    && !plugin.commands()[..i].contains(&name)
                     && self
                         .plugins
                         .iter()
@@ -1082,9 +1037,13 @@ impl Host {
         for plugin in &mut self.plugins {
             plugin.on_join(&mut services, &mut runner);
         }
+        if self.setup().features.mapvote {
+            self.ballot.join(runner.id);
+        }
         Ok(runner)
     }
     pub fn leave(&mut self, map: &Map, r: &Runner) {
+        self.ballot.leave(r.id);
         let mut services = Services {
             map,
             shared: &mut self.shared,
@@ -1158,7 +1117,7 @@ impl Host {
         r.ranks(&services)
     }
     pub fn tick(&mut self, map: &Map, clock: u32) {
-        self.shared.extension_ticks = self.shared.extension_ticks.saturating_sub(1);
+        self.ballot.tick();
         let mut services = Services {
             map,
             shared: &mut self.shared,
@@ -1169,46 +1128,32 @@ impl Host {
     }
 
     pub fn command(&mut self, map: &Map, runner: &mut Runner, line: &str) -> Result<()> {
-        ensure!(
-            line.len() <= NOTICE_BYTES && !line.chars().any(char::is_control),
-            "invalid command"
-        );
-        let text = line.trim().trim_start_matches(['!', '/']);
-        let (word, args) = text.split_once(' ').unwrap_or((text, ""));
-        let mut word = ArrayString::<NOTICE_BYTES>::from(word)
-            .ok()
-            .context("command too long")?;
-        word.make_ascii_lowercase();
-        let name = word.strip_prefix("sm_").unwrap_or(&word);
-        let short = shorthand(name);
-        let repeat = matches!(short, Some(("s", _)))
-            && matches!(args.trim(), "" | "p" | "practice" | "repeat");
-        let drill = repeat && !args.trim().is_empty();
-        // Common short forms such as !s3 and sm_b2.
-        let (name, args) = if args.is_empty() || repeat {
-            short.unwrap_or((name, args))
-        } else {
-            (name, args)
-        };
+        self.execute(map, runner, CommandTable::parse(line)?)
+    }
+
+    pub fn execute(&mut self, map: &Map, runner: &mut Runner, cmd: Command<'_>) -> Result<()> {
+        let args = cmd.args;
         let mut services = Services {
             map,
             shared: &mut self.shared,
         };
-        if repeat
-            && services.setup().features.practice
-            && services.setup().features.zones
-            && services.setup().mode == Mode::Surf
-            && services.course(runner.track)?.stages > 0
-        {
-            return practice::repeat(&mut services, runner, args, drill);
+        if let Some(drill) = cmd.repeat() {
+            if services.setup().features.practice
+                && services.setup().features.zones
+                && services.setup().mode == Mode::Surf
+                && services.course(runner.track)?.stages > 0
+            {
+                return practice::repeat(&mut services, runner, args, drill);
+            }
+            ensure!(
+                !drill,
+                "Stage repeat requires a staged surf course and practice"
+            );
         }
-        ensure!(
-            !drill,
-            "Stage repeat requires a staged surf course and practice"
-        );
-        if matches!(name, "delwr" | "invalidate") {
+        if matches!(cmd.action, Action::DeleteRecord | Action::Invalidate) {
+            let name = cmd.name.as_str();
             ensure!(runner.administrator, "administrator permission required");
-            let (id, reason) = if name == "delwr" {
+            let (id, reason) = if cmd.action == Action::DeleteRecord {
                 let wr = services
                     .db()
                     .best(runner.board, None)?
@@ -1227,53 +1172,33 @@ impl Host {
             runner.notice(format_args!("Invalidation requested for run {}", id.0));
             return Ok(());
         }
-        if name == "help" || name == "commands" {
-            let f = services.setup().features;
-            let mode = match services.setup().mode {
-                Mode::Surf if f.zones => "!s !wrs !wrb",
-                Mode::Surf if f.practice => "!s",
-                Mode::Surf | Mode::Bhop => "",
-            };
-            runner.notice(format_args!(
-                "!r !m !b !bonuses !style {mode} !maps !mapinfo !hide{}{}{}{}",
-                if f.zones {
-                    " !wr !pr !top !rank !mapsleft !zone"
-                } else {
-                    ""
-                },
-                if f.practice {
-                    " !noclip !save !tele !prev !next"
-                } else {
-                    ""
-                },
-                if f.replays {
-                    " !spec !bot !ghost !seek !rival"
-                } else {
-                    ""
-                },
-                if f.mapvote {
-                    " !rtv !nominate !extend"
-                } else {
-                    ""
-                }
-            ));
-            return Ok(());
+        match cmd.action {
+            Action::Help => {
+                runner.notice(format_args!("{}", CommandTable::help(services.setup())));
+                return Ok(());
+            }
+            Action::Nominate | Action::NextMap | Action::Extend | Action::RockTheVote
+                if services.setup().features.mapvote =>
+            {
+                return self.ballot.command(&mut services, runner, cmd);
+            }
+            Action::Shortcut(_) if services.setup().mode != Mode::Bhop => {
+                bail!("style shortcuts require bhop")
+            }
+            _ => {}
         }
-        let Some(plugin) = self
-            .plugins
-            .iter_mut()
-            .find(|p| p.commands().contains(&name))
-        else {
-            bail!("unknown command, try !help");
-        };
-        plugin.on_command(
-            &mut services,
-            runner,
-            Command {
-                name,
-                args: args.trim(),
-            },
-        )
+        let plugin = if cmd.action == Action::Custom {
+            self.plugins
+                .iter_mut()
+                .find(|p| p.commands().contains(&cmd.name.as_str()))
+        } else {
+            cmd.action
+                .handler()
+                .and_then(|h| self.handlers[h as usize])
+                .and_then(|i| self.plugins.get_mut(i))
+        }
+        .context("unknown command, try !help")?;
+        plugin.on_command(&mut services, runner, cmd)
     }
 
     /// The caller decides when a fixed tick occurs. A command has no

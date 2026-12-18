@@ -1,7 +1,8 @@
 mod common;
+mod fixtures;
 use anyhow::{Context, Result, bail};
 use carve_net::{Remote, Text};
-use carve_server::Dedicated;
+use carve_server::ServerRuntime;
 use carve_sim::{MoveMode, UserCmd, game::Phase};
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ fn wait_until(label: &str, mut done: impl FnMut() -> Result<bool>) -> Result<()>
     }
     Ok(())
 }
-fn recv_server(service: &mut Dedicated, target: u64) -> Result<()> {
+fn recv_server(service: &mut ServerRuntime, target: u64) -> Result<()> {
     wait_until("server receive", || {
         service.poll()?;
         Ok(service.traffic().received >= target)
@@ -28,17 +29,17 @@ fn recv_snapshot(client: &mut Remote, map: &carve_sim::game::Map, target: u64) -
     })
 }
 
-fn connect(service: &mut Dedicated, name: &str, wrong: bool) -> Result<Remote> {
+fn connect(service: &mut ServerRuntime, name: &str, wrong: bool) -> Result<Remote> {
     connect_as(service, name, wrong, None)
 }
 fn connect_as(
-    service: &mut Dedicated,
+    service: &mut ServerRuntime,
     name: &str,
     wrong: bool,
     ticket: Option<&carve_net::auth::Ticket>,
 ) -> Result<Remote> {
     let addr = service.local_addr()?;
-    let arena = service.server.arena.clone();
+    let arena = service.landing().context("missing world")?.arena.clone();
     let mut id = arena.identity;
     if wrong {
         id.supplement = 123;
@@ -59,14 +60,17 @@ fn connect_as(
 
 #[test]
 fn two_players_actual_dedicated_sockets_chat_authority_and_timeout() -> Result<()> {
-    let mut d = Dedicated::bind(common::server()?, "127.0.0.1:0".parse()?)?;
+    let mut d = ServerRuntime::single(common::server()?, "127.0.0.1:0".parse()?)?;
     assert!(connect(&mut d, "bad", true).is_err());
     let mut a = connect(&mut d, "alpha", false)?;
     assert!(connect(&mut d, "ALPHA", false).is_err());
     let mut b = connect(&mut d, "beta", false)?;
-    let arena = d.server.arena.clone();
-    assert_eq!(d.server.online(), 2);
-    assert_eq!(a.physics, d.server.host.physics());
+    let arena = d.landing().context("missing world")?.arena.clone();
+    assert_eq!(d.landing().context("missing world")?.online(), 2);
+    assert_eq!(
+        a.physics,
+        d.landing().context("missing world")?.host.physics()
+    );
     for i in 1..=140 {
         let text = match i {
             10 => Some("say hi"),
@@ -100,7 +104,7 @@ fn two_players_actual_dedicated_sockets_chat_authority_and_timeout() -> Result<(
         let prev_snaps = d.traffic().snapshots;
         let prev_a = a.stats().snapshots;
         let prev_b = b.stats().snapshots;
-        let stats = d.tick(Instant::now());
+        let stats = d.release(Instant::now())?;
         assert_eq!(stats.players, if i < 3 { 0 } else { 2 });
         if d.traffic().snapshots >= prev_snaps + 2 {
             recv_snapshot(&mut a, &arena.map, prev_a + 1)?;
@@ -110,11 +114,25 @@ fn two_players_actual_dedicated_sockets_chat_authority_and_timeout() -> Result<(
             b.poll(&arena.map)?;
         }
         if i == 20 {
-            assert!(b.view().notice.unwrap().text.contains("alpha"));
+            assert!(
+                b.events()
+                    .latest()
+                    .context("event")?
+                    .line
+                    .text
+                    .contains("alpha")
+            );
             assert_eq!(a.peers().iter().flatten().count(), 1);
         }
         if i == 36 {
-            assert!(a.view().notice.unwrap().text.contains("editors"));
+            assert!(
+                a.events()
+                    .latest()
+                    .context("event")?
+                    .line
+                    .text
+                    .contains("editors")
+            );
         }
         if i == 65 {
             assert_eq!(a.view().player.mode, MoveMode::Noclip);
@@ -123,7 +141,13 @@ fn two_players_actual_dedicated_sockets_chat_authority_and_timeout() -> Result<(
     assert!(a.stats().corrections > 0 && b.stats().snapshots > 100);
     assert_eq!(
         a.context().copied(),
-        Some(d.server.session(0).context("runner")?.context())
+        Some(
+            d.landing()
+                .context("missing world")?
+                .session(0)
+                .context("runner")?
+                .context()
+        )
     );
     assert_eq!(
         d.traffic().context_updates,
@@ -168,23 +192,26 @@ fn two_players_actual_dedicated_sockets_chat_authority_and_timeout() -> Result<(
     assert_eq!(d.traffic().scoreboards, 1);
     drop(b);
     d.poll()?;
-    assert_eq!(d.server.online(), 1);
-    d.tick(Instant::now() + Duration::from_secs(11));
-    assert_eq!(d.server.online(), 0);
+    assert_eq!(d.landing().context("missing world")?.online(), 1);
+    // Signed sessions retain the resume lease beyond the guest UDP timeout.
+    d.release(Instant::now() + Duration::from_secs(11))?;
+    assert_eq!(d.population(), 1);
+    d.release(Instant::now() + carve_server::runtime::GRACE)?;
+    assert_eq!(d.landing().context("missing world")?.online(), 0);
     Ok(())
 }
 
 #[test]
 fn disconnect_releases_the_slot_once_and_keeps_the_last_frame() -> Result<()> {
-    let mut d = Dedicated::bind(common::server()?, "127.0.0.1:0".parse()?)?;
+    let mut d = ServerRuntime::single(common::server()?, "127.0.0.1:0".parse()?)?;
     let mut a = connect(&mut d, "alpha", false)?;
-    let arena = d.server.arena.clone();
+    let arena = d.landing().context("missing world")?.arena.clone();
     d.poll()?;
     let before = d.traffic().received;
     let last = a.view();
     a.disconnect();
     recv_server(&mut d, before + 1)?;
-    assert_eq!(d.server.online(), 0);
+    assert_eq!(d.landing().context("missing world")?.online(), 0);
     assert_eq!(a.view(), last);
     assert!(a.poll(&arena.map).is_err());
     assert!(a.step(&arena.map, UserCmd::default(), None).is_err());
@@ -200,9 +227,9 @@ fn disconnect_releases_the_slot_once_and_keeps_the_last_frame() -> Result<()> {
 
 #[test]
 fn idle_socket_wait_does_not_run_empty_ticks() -> Result<()> {
-    let mut d = Dedicated::bind(common::server()?, "127.0.0.1:0".parse()?)?;
+    let mut d = ServerRuntime::single(common::server()?, "127.0.0.1:0".parse()?)?;
     let start = Instant::now();
-    d.run(Some(Duration::from_millis(12)))?;
+    d.serve(Some(Duration::from_millis(12)), None)?;
     assert!(start.elapsed() >= Duration::from_millis(12));
     assert_eq!(d.traffic().ticks, 0);
     Ok(())
@@ -213,7 +240,7 @@ fn discovery_never_reserves_a_slot_or_starts_the_clock() -> Result<()> {
     use carve_net::{Browser, query};
     let mut server = common::server()?;
     server.set_capacity(1)?;
-    let mut d = Dedicated::named(server, "127.0.0.1:0".parse()?, "Carve test • sprint")?;
+    let mut d = ServerRuntime::named(server, "127.0.0.1:0".parse()?, "Carve test • sprint")?;
     let addr = d.local_addr()?;
     let mut browser = Browser::default();
     for _ in 0..96 {
@@ -226,13 +253,13 @@ fn discovery_never_reserves_a_slot_or_starts_the_clock() -> Result<()> {
             std::thread::yield_now();
         }
         let reply = reply.context("missing info")?;
-        assert_eq!(reply.info, d.info().advertised());
+        assert_eq!(reply.info, d.info().context("discovery")?.advertised());
         assert_eq!(reply.address, addr);
     }
     assert_eq!(d.traffic().queries, 96);
     assert_eq!(d.traffic().joined, 0);
     assert_eq!(d.traffic().ticks, 0);
-    assert_eq!(d.server.online(), 0);
+    assert_eq!(d.landing().context("missing world")?.online(), 0);
     let r = connect(&mut d, "player", false)?;
     assert_eq!(r.info.players, 0);
     assert_eq!(r.info.capacity, 1);
@@ -246,73 +273,23 @@ fn discovery_never_reserves_a_slot_or_starts_the_clock() -> Result<()> {
         }
         q.join().ok().context("query thread failed")?
     })?;
-    assert_eq!(reply.info, d.info().advertised());
+    assert_eq!(reply.info, d.info().context("discovery")?.advertised());
     assert_eq!(reply.info.players, 1);
     assert_eq!(d.traffic().ticks, 0);
     Ok(())
 }
 
 #[test]
-fn changelevel_validates_before_swap_and_recovers_a_lost_notice() -> Result<()> {
-    use carve_db::Sqlite;
-    use carve_server::Server;
-    use carve_sim::{Mode, Physics};
-    use std::sync::Arc;
-    let mut d = Dedicated::bind(common::server()?, "127.0.0.1:0".parse()?)?;
-    let original = d.server.arena.clone();
-    let mut a = connect(&mut d, "alpha", false)?;
-    let mut b = connect(&mut d, "beta", false)?;
-    let mut invalid = common::server()?;
-    invalid.join("local", true)?;
-    assert!(d.changelevel(invalid).is_err());
-    assert_eq!(d.server.online(), 2);
-    let mut next = common::arena()?;
-    let new = Arc::get_mut(&mut next).context("unique arena")?;
-    new.name = "surf_horizon".into();
-    new.identity.gameplay += 1;
-    let next = Server::new(next, Physics::SURF, Box::new(Sqlite::memory()?))?;
-    d.changelevel(next)?;
-    assert_eq!(d.traffic().levels, 1);
-    assert_eq!(d.server.online(), 0);
-    wait_until("changelevel notice", || {
-        a.poll(&original.map)?;
-        b.poll(&original.map)?;
-        Ok(a.change.is_some() && b.change.is_some())
-    })?;
-    assert_eq!(a.change, Some(d.info()));
-    let lost = b.change.take().context("missing Level")?;
-    assert_eq!(lost.mode, Mode::Surf);
-    assert_eq!(lost.map.as_str(), "surf_horizon");
-    assert_eq!(lost.physics, Physics::SURF);
-    std::thread::sleep(Duration::from_millis(110));
-    b.step(
-        &original.map,
-        UserCmd::default(),
-        Some(Text::from("!noclip").unwrap()),
-    )?;
-    wait_until("changelevel recovery", || {
-        d.poll()?;
-        b.poll(&original.map)?;
-        Ok(b.change.is_some())
-    })?;
-    assert_eq!(b.change, Some(lost));
-    assert_eq!(d.server.clock(), 0);
-    assert_eq!(d.server.online(), 0);
-    drop((a, b));
-    d.poll()?;
-    let next = connect(&mut d, "alpha", false)?;
-    assert_eq!(next.info, lost);
-    assert_eq!(d.server.online(), 1);
-    assert_eq!(d.traffic().invalid, 0);
-    Ok(())
+fn rotation_validates_before_swap_and_recovers_a_lost_notice() -> Result<()> {
+    rotate(true)
 }
 
 #[test]
 fn same_tick_broadcasts_arrive_in_order_across_a_lost_snapshot_window() -> Result<()> {
     use carve_net::{Hello, Inputs, MAX_PACKET, Receiver, decode, encode};
     use std::net::UdpSocket;
-    let mut server = Dedicated::bind(common::server()?, "127.0.0.1:0".parse()?)?;
-    let arena = server.server.arena.clone();
+    let mut server = ServerRuntime::single(common::server()?, "127.0.0.1:0".parse()?)?;
+    let arena = server.landing().context("missing world")?.arena.clone();
     let socket = UdpSocket::bind("127.0.0.1:0")?;
     socket.connect(server.local_addr()?)?;
     socket.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -379,10 +356,13 @@ fn same_tick_broadcasts_arrive_in_order_across_a_lost_snapshot_window() -> Resul
         recv_server(&mut server, prev + 1)?;
         if t == 5 {
             for n in 1..=10 {
-                server.server.broadcast(format_args!("finish {n}"));
+                server
+                    .landing_mut()
+                    .context("missing world")?
+                    .broadcast(format_args!("finish {n}"));
             }
         }
-        server.tick(Instant::now());
+        server.release(Instant::now())?;
         for _ in sent..server.traffic().sent {
             let n = socket.recv(&mut data)?;
             // Outlast the 64-frame delta history and drop every other
@@ -397,8 +377,8 @@ fn same_tick_broadcasts_arrive_in_order_across_a_lost_snapshot_window() -> Resul
                 while let Some(e) = events.after(delivered.last().map(|l: &carve_net::Line| l.id)) {
                     delivered.push(e.line)
                 }
-            } else if let Some(state) = receiver.accept(&arena.map, &p) {
-                assert!(state.view.notice.is_none());
+            } else {
+                let _ = receiver.accept(&arena.map, &p);
             }
         }
     }
@@ -430,9 +410,9 @@ fn overlay_is_opt_in_cached_and_obeys_feature_selection() -> Result<()> {
             setup.features = Features::NONE;
         }
         let server = Server::configured(arena.clone(), Physics::BHOP, Box::new(db), setup)?;
-        let mut d = Dedicated::bind(server, "127.0.0.1:0".parse()?)?;
+        let mut d = ServerRuntime::single(server, "127.0.0.1:0".parse()?)?;
         let mut a = connect(&mut d, "runner", false)?;
-        assert_eq!(a.info.zones, enabled);
+        assert_eq!(a.info.has(carve_net::ServerInfo::ZONES), enabled);
         assert!(a.zones(0).is_empty());
         d.poll()?;
         assert_eq!(d.traffic().course_updates, 1);
@@ -446,7 +426,8 @@ fn overlay_is_opt_in_cached_and_obeys_feature_selection() -> Result<()> {
         assert_eq!(d.traffic().received, before);
         if enabled {
             let course = d
-                .server
+                .landing()
+                .context("missing world")?
                 .host
                 .courses()
                 .track(0)
@@ -496,7 +477,7 @@ fn stored_local_and_lossy_udp_inputs_reproduce_subtick_finishes() -> Result<()> 
             let mut server = server;
             server.auth.issuer = issuer.public_key();
             server.auth.allow_guest = false;
-            let mut d = Dedicated::bind(server, "127.0.0.1:0".parse()?)?;
+            let mut d = ServerRuntime::single(server, "127.0.0.1:0".parse()?)?;
             let cert = issuer.mint(
                 8001,
                 "issuer",
@@ -507,7 +488,11 @@ fn stored_local_and_lossy_udp_inputs_reproduce_subtick_finishes() -> Result<()> 
             )?;
             assert!(connect(&mut d, "tester", false).is_err());
             let mut a = connect_as(&mut d, "tester", false, Some(&cert))?;
-            let slot = d.server.session(0).context("slot")?;
+            let slot = d
+                .landing()
+                .context("missing world")?
+                .session(0)
+                .context("slot")?;
             let local:i64=rusqlite::Connection::open(&file)?.query_row("SELECT account_id FROM identities WHERE issuer='carve-dev' AND provider='issuer' AND subject='8001'",[],|r|r.get(0))?;
             assert_eq!(slot.runner.id.0, local);
             assert_ne!(local, 8001);
@@ -526,7 +511,7 @@ fn stored_local_and_lossy_udp_inputs_reproduce_subtick_finishes() -> Result<()> 
                 }
                 let prev_snaps = d.traffic().snapshots;
                 let prev_a = a.stats().snapshots;
-                let stats = d.tick(Instant::now());
+                let stats = d.release(Instant::now())?;
                 assert_eq!(stats.errors, 0);
                 gaps += stats.gaps;
                 if d.traffic().snapshots > prev_snaps {
@@ -536,8 +521,14 @@ fn stored_local_and_lossy_udp_inputs_reproduce_subtick_finishes() -> Result<()> 
                 }
             }
             assert!(gaps > 0);
-            board = d.server.session(0).context("UDP runner")?.runner.board();
-            d.server.flush_records()?;
+            board = d
+                .landing()
+                .context("missing world")?
+                .session(0)
+                .context("UDP runner")?
+                .runner
+                .board();
+            d.landing_mut().context("missing world")?.flush_records()?;
         } else {
             let mut l = Local::new(server, "tester")?;
             for i in 1..=620 {
@@ -582,7 +573,7 @@ fn stored_local_and_lossy_udp_inputs_reproduce_subtick_finishes() -> Result<()> 
 #[test]
 fn no_pre_cookie_public_key_work_or_slot_reservations() -> Result<()> {
     use carve_net::{Hello, encode};
-    let mut d = Dedicated::bind(common::server()?, "127.0.0.1:0".parse()?)?;
+    let mut d = ServerRuntime::single(common::server()?, "127.0.0.1:0".parse()?)?;
     let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
     socket.connect(d.local_addr()?)?;
     for n in 1..=512 {
@@ -590,7 +581,7 @@ fn no_pre_cookie_public_key_work_or_slot_reservations() -> Result<()> {
             0,
             Hello {
                 nonce: n,
-                identity: d.server.arena.identity,
+                identity: d.landing().context("missing world")?.arena.identity,
                 name: "bad".try_into()?,
             },
         )
@@ -605,22 +596,36 @@ fn no_pre_cookie_public_key_work_or_slot_reservations() -> Result<()> {
     assert_eq!(d.traffic().exchanges, 0);
     assert_eq!(d.traffic().admissions, 0);
     assert_eq!(d.traffic().received, 512);
-    assert_eq!(d.server.online(), 0);
+    assert_eq!(d.landing().context("missing world")?.online(), 0);
     let guest = connect(&mut d, "guest", false)?;
-    assert!(d.server.session(0).unwrap().runner.id.unranked());
+    assert!(
+        d.landing()
+            .context("missing world")?
+            .session(0)
+            .unwrap()
+            .runner
+            .id
+            .unranked()
+    );
     drop(guest);
     Ok(())
 }
 
 #[test]
 fn signed_menu_channel_pages_both_boards_and_rejects_stale_input() -> Result<()> {
-    use carve_net::menu::{Kind, Selection};
+    use carve_net::menu::Kind;
     use carve_sim::{Style, TickRate};
-    let mut d = Dedicated::bind(common::server()?, "127.0.0.1:0".parse()?)?;
+    let mut d = ServerRuntime::single(common::server()?, "127.0.0.1:0".parse()?)?;
     let mut r = connect(&mut d, "menu", false)?;
-    let arena = d.server.arena.clone();
-    let board = d.server.session(0).context("no slot")?.runner.board();
-    let db = d.server.host.storage();
+    let arena = d.landing().context("missing world")?.arena.clone();
+    let board = d
+        .landing()
+        .context("missing world")?
+        .session(0)
+        .context("no slot")?
+        .runner
+        .board();
+    let db = d.landing_mut().context("missing world")?.host.storage();
     for i in 0..7 {
         let player = db.player(&format!("runner-{i}"))?;
         let ticks = 1200 + i * 25;
@@ -640,7 +645,7 @@ fn signed_menu_channel_pages_both_boards_and_rejects_stale_input() -> Result<()>
             None,
         )?;
     }
-    let pump = |r: &mut Remote, d: &mut Dedicated, line: Option<&str>| -> Result<()> {
+    let pump = |r: &mut Remote, d: &mut ServerRuntime, line: Option<&str>| -> Result<()> {
         for tick in 0..15 {
             r.step(
                 &arena.map,
@@ -652,45 +657,76 @@ fn signed_menu_channel_pages_both_boards_and_rejects_stale_input() -> Result<()>
                 },
             )?;
             d.poll()?;
-            d.tick(Instant::now());
+            d.release(Instant::now())?;
             r.poll(&arena.map)?;
         }
         Ok(())
     };
-    for (command, kind) in [("!wr", Kind::Records), ("sm_style", Kind::Styles)] {
-        pump(&mut r, &mut d, Some(command))?;
-        let m = r.menu().context("missing menu")?;
-        assert_eq!((m.kind, m.page, m.pages, m.rows.len()), (kind, 1, 2, 5));
-        assert_eq!(d.server.session(0).and_then(|s| s.menu()), Some(m));
-        let next = Selection {
-            generation: m.generation,
-            digit: 8,
-        };
-        r.select(next)?;
-        pump(&mut r, &mut d, None)?;
-        let m = r.menu().cloned().context("missing page 2")?;
-        assert_eq!(m.page, 2);
-        let pick = Selection {
-            generation: m.generation,
-            digit: 1,
-        };
-        assert_ne!(pick.generation, next.generation);
-        assert!(d.server.select(0, next).is_err());
-        assert!(r.select(next).is_err());
-        if kind == Kind::Records {
-            assert_eq!(m.rows[0].label.as_str(), "runner-5");
-        }
-        r.select(pick)?;
-        pump(&mut r, &mut d, None)?;
-        assert!(r.menu().is_none());
-        assert!(d.server.select(0, pick).is_err());
-    }
-    assert_eq!(r.view().player.style, Style::ALL[5]);
-    assert!(r.widgets().0[0].is_some());
-    pump(&mut r, &mut d, Some("!strafetrainer on"))?;
-    assert!(r.widgets().0.iter().all(Option::is_some));
-    pump(&mut r, &mut d, Some("!ssj off"))?;
-    assert!(r.widgets().0[0].is_none());
+    pump(&mut r, &mut d, Some("!wr"))?;
+    let m = r.sheet().context("missing records")?;
+    assert_eq!(
+        (m.kind, m.page, m.pages, m.rows.len()),
+        (Kind::Records, 1, 2, 5)
+    );
+    assert_eq!(
+        d.landing()
+            .context("missing world")?
+            .session(0)
+            .and_then(|s| s.sheet()),
+        Some(m)
+    );
+    let next = m.digit(8).context("next")?;
+    r.ask(next)?;
+    pump(&mut r, &mut d, None)?;
+    let m = r.sheet().context("missing page 2")?;
+    assert_eq!(m.page, 2);
+    let pick = m.digit(1).context("pick")?;
+    assert_eq!(m.rows[0].label.as_str(), "runner-5");
+    assert_ne!(pick.generation, next.generation);
+    assert!(
+        d.landing_mut()
+            .context("missing world")?
+            .ask(0, next)
+            .is_err()
+    );
+    assert!(r.ask(next).is_err());
+    r.ask(pick)?;
+    pump(&mut r, &mut d, None)?;
+    assert!(r.sheet().is_none());
+    assert!(
+        d.landing_mut()
+            .context("missing world")?
+            .ask(0, pick)
+            .is_err()
+    );
+    pump(&mut r, &mut d, Some("sm_style"))?;
+    let m = r.sheet().context("styles")?;
+    assert_eq!(
+        (m.kind, m.page, m.pages, m.rows.len()),
+        (Kind::Styles, 1, 1, 2)
+    );
+    assert_eq!(m.rows[0].label.as_str(), Style::Normal.label());
+    assert_eq!(m.rows[1].label.as_str(), Style::Scroll.label());
+    assert!(m.digit(8).is_none());
+    assert_eq!(
+        d.landing()
+            .context("missing world")?
+            .session(0)
+            .and_then(|s| s.sheet()),
+        Some(m)
+    );
+    let pick = m.digit(2).context("scroll")?;
+    r.ask(pick)?;
+    pump(&mut r, &mut d, None)?;
+    assert!(r.sheet().is_none());
+    assert!(
+        d.landing_mut()
+            .context("missing world")?
+            .ask(0, pick)
+            .is_err()
+    );
+    assert_eq!(r.view().player.style, Style::Scroll);
+    assert!(r.widgets().0.iter().all(Option::is_none));
     assert_eq!(d.traffic().plugin_errors, 0);
     Ok(())
 }
@@ -704,21 +740,30 @@ fn network_bans_cover_other_accounts_before_slot_reservation() -> Result<()> {
     s.auth.issuer = issuer.public_key();
     s.set_owners(&[1])?;
     let ticket = issuer.mint(2, "issuer", "visitor", "dev", "carve", auth::now() + 60)?;
-    let mut d = Dedicated::bind(s, "127.0.0.1:0".parse()?)?;
-    let owner = d.server.join_as(AccountId(1), "issuer", "owner", false)?;
+    let mut d = ServerRuntime::single(s, "127.0.0.1:0".parse()?)?;
+    let owner = d.landing_mut().context("missing world")?.join_as(
+        AccountId(1),
+        "issuer",
+        "owner",
+        false,
+    )?;
     for scope in ["cidr=127.0.0.0/24", "ip"] {
         let mut peer = connect_as(&mut d, "visitor", false, Some(&ticket))?;
-        assert_eq!(d.server.online(), 2);
+        assert_eq!(d.landing().context("missing world")?.online(), 2);
         assert!(
-            d.server
+            d.landing_mut()
+                .context("missing world")?
                 .command(owner, "!ban visitor 1h cidr=10.10.0.0/16 unrelated")
                 .is_err()
         );
-        d.server
+        d.landing_mut()
+            .context("missing world")?
             .command(owner, &format!("!ban visitor 1h {scope} conduct"))?;
-        d.tick(Instant::now());
+        d.release(Instant::now())?;
         wait_until("ban disconnect", || {
-            Ok(peer.poll(&d.server.arena.map).is_err())
+            Ok(peer
+                .poll(&d.landing().context("missing world")?.arena.map)
+                .is_err())
         })?;
         let before = d.traffic().joined;
         assert!(
@@ -726,9 +771,11 @@ fn network_bans_cover_other_accounts_before_slot_reservation() -> Result<()> {
         );
         assert!(connect_as(&mut d, "visitor", false, Some(&ticket)).is_err());
         assert_eq!(d.traffic().joined, before);
-        assert_eq!(d.server.online(), 1);
-        d.server.command(owner, "!unban 2 reviewed")?;
-        d.tick(Instant::now());
+        assert_eq!(d.landing().context("missing world")?.online(), 1);
+        d.landing_mut()
+            .context("missing world")?
+            .command(owner, "!unban 2 reviewed")?;
+        d.release(Instant::now())?;
     }
     Ok(())
 }
@@ -908,19 +955,30 @@ fn golden_cin_wr_regression() -> Result<()> {
 #[test]
 fn two_spectators_one_target_packet_and_no_slot_alias() -> Result<()> {
     use carve_sim::buttons;
-    let mut d = Dedicated::bind(common::server()?, "127.0.0.1:0".parse()?)?;
-    let arena = d.server.arena.clone();
+    let mut d = ServerRuntime::single(common::server()?, "127.0.0.1:0".parse()?)?;
+    let arena = d.landing().context("missing world")?.arena.clone();
     let mut target = connect(&mut d, "Pilot", false)?;
     let mut watchers = [
         connect(&mut d, "Blue", false)?,
         connect(&mut d, "Mint", false)?,
     ];
-    let id = d.server.session(0).context("pilot")?.session;
+    let id = d
+        .landing()
+        .context("missing world")?
+        .session(0)
+        .context("pilot")?
+        .session;
     assert!(id.0 > 32);
-    assert!(d.server.command(1, "!spec 0").is_err());
+    assert!(
+        d.landing_mut()
+            .context("missing world")?
+            .command(1, "!spec 0")
+            .is_err()
+    );
     let watch = Text::from(&format!("!spec {id}")).unwrap();
-    d.server.command(0, "!strafetrainer on")?;
-    d.server.command(0, "!scout")?;
+    d.landing_mut()
+        .context("missing world")?
+        .command(0, "!scout")?;
     for i in 0..96 {
         let prev_srv = d.traffic().received;
         target.step(
@@ -941,7 +999,7 @@ fn two_spectators_one_target_packet_and_no_slot_alias() -> Result<()> {
         let prev_snaps = d.traffic().snapshots;
         let prev_t = target.stats().snapshots;
         let prev_w = [watchers[0].stats().snapshots, watchers[1].stats().snapshots];
-        assert_eq!(d.tick(Instant::now()).errors, 0);
+        assert_eq!(d.release(Instant::now())?.errors, 0);
         if d.traffic().snapshots >= prev_snaps + 3 {
             recv_snapshot(&mut target, &arena.map, prev_t + 1)?;
         } else {
@@ -961,7 +1019,11 @@ fn two_spectators_one_target_packet_and_no_slot_alias() -> Result<()> {
                 assert_eq!(info.buttons, buttons::JUMP | buttons::RIGHT);
                 assert_eq!(v.widgets, target.view().widgets);
                 assert_eq!(v.hud.split_ns, target.view().hud.split_ns);
-                let live = d.server.session(0).context("pilot")?;
+                let live = d
+                    .landing()
+                    .context("missing world")?
+                    .session(0)
+                    .context("pilot")?;
                 assert_eq!(v.hud.elapsed_ns, live.runner.hud_facts().elapsed_ns);
                 assert!(
                     v.ghosts[0]
@@ -973,41 +1035,60 @@ fn two_spectators_one_target_packet_and_no_slot_alias() -> Result<()> {
             }
         }
     }
-    let live_ssj = target.view().widgets;
-    let [jump, speed, delta] = live_ssj.get(carve_net::HudSlot::SSJ);
-    assert!(jump >= 2 && speed > 0 && delta != 0, "{live_ssj:?}");
-    assert!(live_ssj.1.sync > 0 && live_ssj.1.gain != 0);
+    assert_eq!(target.view().widgets, carve_net::Values::default());
     for peer in &watchers {
-        assert_eq!(peer.view().widgets, live_ssj);
+        assert_eq!(peer.view().widgets, target.view().widgets);
     }
-    println!(
-        "two viewers {jump} jumps {speed} speed {delta} delta {:?}",
-        live_ssj.1
-    );
     let traffic = d.traffic();
     assert!(traffic.feed_encodes > 80);
     assert_eq!(traffic.feed_recipients, traffic.feed_encodes * 2);
     assert_eq!(traffic.send_errors, 0);
+    let viewer = d
+        .landing()
+        .context("missing world")?
+        .session(1)
+        .context("viewer")?
+        .session;
     assert!(
-        d.server
-            .watch(0, d.server.session(1).context("viewer")?.session)
+        d.landing_mut()
+            .context("missing world")?
+            .watch(0, viewer)
             .is_err()
     );
     let prev_srv = d.traffic().received;
     target.disconnect();
     recv_server(&mut d, prev_srv + 1)?;
     let _next = connect(&mut d, "Other", false)?;
-    assert_ne!(id, d.server.session(0).context("replacement")?.session);
-    assert!(d.server.focus(1).is_none());
-    d.tick(Instant::now());
-    assert!(!d.server.session(1).context("viewer")?.runner.watching());
-    assert!(d.server.watch(1, id).is_err());
+    assert_ne!(
+        id,
+        d.landing()
+            .context("missing world")?
+            .session(0)
+            .context("replacement")?
+            .session
+    );
+    assert!(d.landing().context("missing world")?.focus(1).is_none());
+    d.release(Instant::now())?;
+    assert!(
+        !d.landing()
+            .context("missing world")?
+            .session(1)
+            .context("viewer")?
+            .runner
+            .watching()
+    );
+    assert!(
+        d.landing_mut()
+            .context("missing world")?
+            .watch(1, id)
+            .is_err()
+    );
     Ok(())
 }
 
 #[test]
-fn maps_and_ssj_menus_are_server_authorized() -> Result<()> {
-    use carve_net::menu::{Kind, Selection};
+fn map_sheets_are_server_authorized() -> Result<()> {
+    use carve_net::menu::Kind;
     use carve_plugins::Setup;
     let mut setup = Setup::for_map("bhop_test");
     setup.rotation = (0..9).map(|i| format!("bhop_{i}")).collect();
@@ -1019,84 +1100,179 @@ fn maps_and_ssj_menus_are_server_authorized() -> Result<()> {
     )?;
     let id = server.join("Sam", false)?;
     let choose = |s: &mut carve_server::Server, digit| -> Result<()> {
-        let generation = s.session(id).unwrap().menu().unwrap().generation;
-        s.select(id, Selection { generation, digit })
+        let ask = s
+            .session(id)
+            .unwrap()
+            .sheet()
+            .unwrap()
+            .digit(digit)
+            .context("digit")?;
+        s.ask(id, ask)
     };
     server.command(id, "!maps")?;
     choose(&mut server, 8)?;
-    let menu = server.session(id).unwrap().menu().unwrap();
+    let menu = server.session(id).unwrap().sheet().unwrap();
     assert_eq!((menu.kind, menu.page, menu.pages), (Kind::Maps, 2, 2));
     assert_eq!(
-        carve_net::menu::Menu::decode(&menu.encode().unwrap()).as_ref(),
+        carve_net::menu::Sheet::decode(&menu.encode().unwrap()).as_ref(),
         Some(menu)
     );
     choose(&mut server, 1)?;
-    server.command(id, "sm_ssj")?;
-    let menu = server.session(id).unwrap().menu().unwrap();
-    assert_eq!(menu.kind, Kind::Ssj);
-    assert!(choose(&mut server, 5).is_err());
-    choose(&mut server, 3)?;
-    assert!(server.session(id).unwrap().runner.widgets().0[0].is_none());
+    assert!(server.session(id).unwrap().sheet().is_none());
+    assert!(
+        server
+            .session(id)
+            .unwrap()
+            .runner
+            .notice
+            .text
+            .contains("bhop_5")
+    );
     Ok(())
 }
 
 #[test]
 fn signed_prepare_ready_commit_is_generation_bound() -> Result<()> {
+    rotate(false)
+}
+
+// Proxy both directions on the same socket. During the blackout the client
+// sends input but receives neither the original Prepare nor its first retry.
+fn rotate(blackout: bool) -> Result<()> {
     use carve_net::{
-        WorldTransition,
-        world::{Destination, Phase, Prepared},
+        MAX_PACKET,
+        world::{Phase, Prepared},
     };
-    let mut d = Dedicated::bind(common::server()?, "127.0.0.1:0".parse()?)?;
-    let map = d.server.arena.clone();
-    let mut r = connect(&mut d, "Map preload", false)?;
-    let mut transition = WorldTransition {
-        destination: Destination {
-            serial: 65,
-            world_epoch: 9,
-        },
-        phase: Phase::Prepare,
-        info: r.info,
-    };
-    transition.info.map = Text::from("surf_stage").unwrap();
-    let mut commit = transition;
-    commit.phase = Phase::Commit;
-    let pump = |d: &mut Dedicated, r: &mut Remote| -> Result<()> {
-        for tick in 0..15 {
-            r.step(&map.map, UserCmd::default(), None)?;
-            d.poll()?;
-            d.tick(Instant::now());
-            if tick > 3 {
-                r.poll(&map.map)?;
+    use std::{io::ErrorKind, net::UdpSocket};
+    let f = fixtures::Fixture::new()?;
+    let mut c = f.config();
+    c.hub.enabled = false;
+    c.hub.rotation_seconds = 5;
+    c.hub.countdown_seconds = 2;
+    let mut h = ServerRuntime::bind(c.prepare(None, None)?)?;
+    let server = h.local_addr()?;
+    let proxy = UdpSocket::bind("127.0.0.1:0")?;
+    proxy.set_nonblocking(true)?;
+    let mut client = None;
+    let mut forward = |drop: bool| -> Result<usize> {
+        let mut bytes = [0; MAX_PACKET + 1];
+        let mut lost = 0;
+        loop {
+            let (n, from) = match proxy.recv_from(&mut bytes) {
+                Ok(packet) => packet,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(lost),
+                Err(e) => return Err(e.into()),
+            };
+            if from == server {
+                if drop {
+                    lost += 1;
+                } else {
+                    proxy.send_to(&bytes[..n], client.context("missing client")?)?;
+                }
+            } else {
+                client = Some(from);
+                proxy.send_to(&bytes[..n], server)?;
             }
         }
-        Ok(())
     };
-    assert!(d.transition(0, Some(commit)).is_err());
-    d.transition(0, Some(transition))?;
-    pump(&mut d, &mut r)?;
-    assert_eq!(r.transition(), Some(transition));
+    let original = h.landing().context("head")?.arena.clone();
+    let mut r = std::thread::scope(|s| -> Result<Remote> {
+        let addr = proxy.local_addr()?;
+        let map = &original;
+        let join = s.spawn(move || Remote::connect(addr, "Rider", map.identity, &map.map));
+        wait_until("signed connection", || {
+            forward(false)?;
+            h.poll()?;
+            Ok(join.is_finished())
+        })?;
+        join.join().ok().context("client panicked")?
+    })?;
+    let second = connect(&mut h, "Other", false)?;
+    assert!(h.request("unknown_map").is_err());
+    assert_eq!(h.population(), 2);
+    let epoch = r.view().world_epoch;
+    let (_, carve_server::runtime::Lifecycle::Active { lease }, _, _) =
+        h.worlds().next().context("head")?
+    else {
+        bail!("inactive head")
+    };
+    let mut t = lease - Duration::from_millis(1800);
+    wait_until("preload", || {
+        h.step(t)?;
+        Ok(h.worlds().count() == 2)
+    })?;
+    let mut lost = 0;
+    for i in 0..110 {
+        let drop = blackout && i < 24;
+        r.step(&original.map, UserCmd::default(), None)?;
+        lost += forward(drop)?;
+        t += Duration::from_millis(10);
+        h.step(t)?;
+        lost += forward(drop)?;
+        r.poll(&original.map)?;
+        if drop {
+            assert!(r.transition().is_none());
+        }
+        if r.transition().is_some() {
+            break;
+        }
+    }
+    assert_eq!(lost > 0, blackout);
+    let prepare = r.transition().context("lost prepare")?;
+    assert_eq!(prepare.phase, Phase::Prepare);
+    assert_eq!(prepare.info.map.as_str(), fixtures::MAPS[1]);
+    let mut stale = prepare.destination;
+    stale.serial = stale.serial.wrapping_add(1);
     assert!(
         r.prepared(Prepared {
-            destination: Destination {
-                serial: 64,
-                world_epoch: 9
-            },
+            destination: stale,
             ready: true
         })
         .is_err()
     );
     let ack = Prepared {
-        destination: transition.destination,
+        destination: prepare.destination,
         ready: true,
     };
     r.prepared(ack)?;
-    pump(&mut d, &mut r)?;
-    assert_eq!(d.prepared(0), Some(ack));
-    d.transition(0, Some(commit))?;
-    pump(&mut d, &mut r)?;
-    assert_eq!(r.transition(), Some(commit));
-    assert_ne!(r.info.map, transition.info.map);
-    assert_eq!(r.view().world_epoch, 1);
+    for _ in 0..10 {
+        r.step(&original.map, UserCmd::default(), None)?;
+        forward(false)?;
+        t += Duration::from_millis(10);
+        h.step(t)?;
+        forward(false)?;
+        r.poll(&original.map)?;
+        assert_eq!(r.transition(), Some(prepare));
+    }
+    assert!(r.poll_commit(&original.map, prepare).is_err());
+    t = lease;
+    wait_until("commit", || {
+        forward(false)?;
+        h.step(t)?;
+        t += Duration::from_millis(10);
+        forward(false)?;
+        r.poll(&original.map)?;
+        Ok(r.transition().is_some_and(|v| v.phase == Phase::Commit))
+    })?;
+    let commit = r.transition().context("missing commit")?;
+    assert_eq!(commit.destination, prepare.destination);
+    assert_eq!(commit.info, prepare.info);
+    assert_eq!(r.view().world_epoch, epoch);
+    assert_ne!(r.info.map, commit.info.map);
+    assert!(r.prepared(ack).is_err());
+    let target = h.landing().context("successor")?.arena.clone();
+    wait_until("handoff", || {
+        forward(false)?;
+        h.step(t)?;
+        forward(false)?;
+        r.poll_commit(&target.map, commit)
+    })?;
+    assert_eq!(r.view().world_epoch, prepare.destination.world_epoch);
+    assert_eq!(r.info.map, prepare.info.map);
+    assert_eq!(h.population(), 2);
+    assert_eq!(h.traffic().transfers, 1);
+    assert_eq!(second.info.map.as_str(), original.name.as_str());
+    assert_eq!(h.traffic().invalid, 0);
     Ok(())
 }
 
@@ -1149,22 +1325,48 @@ fn external_identities(source: carve_db::hub::Source) -> Result<()> {
         });
     }
     server.auth.validate()?;
-    let mut d = Dedicated::bind(server, "127.0.0.1:0".parse()?)?;
+    let mut d = ServerRuntime::single(server, "127.0.0.1:0".parse()?)?;
     let exp = auth::now() + 60;
     let first = aa.mint_claims(42, "steam", "one", "a", "carve", exp, ("one", Some(steam)))?;
     let second = bb.mint_claims(42, "steam", "two", "a", "carve", exp, ("two", Some(steam)))?;
     assert!(
         matches!(connect_as(&mut d,"one",false,Some(&first)),Err(e) if e.to_string().contains("banned"))
     );
-    assert_eq!((d.server.online(), d.traffic().joined), (0, 0));
+    assert_eq!(
+        (
+            d.landing().context("missing world")?.online(),
+            d.traffic().joined
+        ),
+        (0, 0)
+    );
     let _peer = connect_as(&mut d, "two", false, Some(&second))?;
-    let b = d.server.session(0).context("missing seat")?.runner.id;
+    let b = d
+        .landing()
+        .context("missing world")?
+        .session(0)
+        .context("missing seat")?
+        .runner
+        .id;
     assert_ne!(a, b);
     assert!(a.0 != 42 && b.0 != 42);
     manage(source, Operation::Account(subject, Provision::Unban))?;
     let _peer1 = connect_as(&mut d, "one", false, Some(&first))?;
-    assert_eq!(d.server.session(1).context("missing seat")?.runner.id, a);
-    let acl = d.server.host.storage().access().context("ACL")?;
+    assert_eq!(
+        d.landing()
+            .context("missing world")?
+            .session(1)
+            .context("missing seat")?
+            .runner
+            .id,
+        a
+    );
+    let acl = d
+        .landing_mut()
+        .context("missing world")?
+        .host
+        .storage()
+        .access()
+        .context("ACL")?;
     assert!(acl.muted(a, 0) && acl.grants(a, 0).edit && !acl.banned(a, None, 0));
     assert!(!acl.muted(b, 0) && !acl.grants(b, 0).edit && !acl.banned(b, None, 0));
     println!(
@@ -1252,7 +1454,7 @@ fn ranked_bhop_prehops_clamp_in_prediction_and_on_the_server() -> Result<()> {
         server.auth.issuer = issuer.public_key();
         server.auth.allow_guest = false;
         let ticket = issuer.mint(13, "issuer", "Hopper", "dev", "carve", now() + 60)?;
-        let mut d = Dedicated::bind(server, "127.0.0.1:0".parse()?)?;
+        let mut d = ServerRuntime::single(server, "127.0.0.1:0".parse()?)?;
         let mut client = connect_as(&mut d, "Hopper", false, Some(&ticket))?;
         let mut jumps = 0;
         let mut capped = 0;
@@ -1296,14 +1498,18 @@ fn ranked_bhop_prehops_clamp_in_prediction_and_on_the_server() -> Result<()> {
             recv_server(&mut d, prev + 1)?;
             let sent = d.traffic().snapshots;
             let received = client.stats().snapshots;
-            let stats = d.tick(Instant::now());
+            let stats = d.release(Instant::now())?;
             assert_eq!((stats.errors, stats.gaps), (0, 0));
             if d.traffic().snapshots > sent {
                 recv_snapshot(&mut client, &arena.map, received + 1)?;
             } else {
                 client.poll(&arena.map)?;
             }
-            let slot = d.server.session(0).context("ranked runner")?;
+            let slot = d
+                .landing()
+                .context("missing world")?
+                .session(0)
+                .context("ranked runner")?;
             let runner = &slot.runner;
             assert!(!runner.id.unranked() && !runner.context().invalid_prespeed);
             if !exited {
@@ -1325,7 +1531,12 @@ fn ranked_bhop_prehops_clamp_in_prediction_and_on_the_server() -> Result<()> {
                 break;
             }
         }
-        let runner = &d.server.session(0).context("runner")?.runner;
+        let runner = &d
+            .landing()
+            .context("missing world")?
+            .session(0)
+            .context("runner")?
+            .runner;
         println!(
             "bhop 100 Hz single={single} peak={peak} cap={run_speed} jumps={jumps} capped_ticks={capped} phase={:?} speed_after={} corrections={} snapshots={}",
             runner.phase(),
@@ -1349,8 +1560,8 @@ fn ranked_bhop_prehops_clamp_in_prediction_and_on_the_server() -> Result<()> {
 #[test]
 fn structured_sheet_asks_roundtrip_and_reject_cross_attempt_actions() -> Result<()> {
     use carve_net::menu::{Choice, Kind, Selector};
-    let mut d = Dedicated::bind(common::server()?, "127.0.0.1:0".parse()?)?;
-    let arena = d.server.arena.clone();
+    let mut d = ServerRuntime::single(common::server()?, "127.0.0.1:0".parse()?)?;
+    let arena = d.landing().context("missing world")?.arena.clone();
     let mut r = connect(&mut d, "Client", false)?;
     let mut pump = |r: &mut Remote, cmd: Option<&str>| -> Result<()> {
         for tick in 0..18 {
@@ -1364,7 +1575,7 @@ fn structured_sheet_asks_roundtrip_and_reject_cross_attempt_actions() -> Result<
                 },
             )?;
             d.poll()?;
-            d.tick(Instant::now());
+            d.release(Instant::now())?;
             r.poll(&arena.map)?;
         }
         Ok(())
@@ -1377,9 +1588,7 @@ fn structured_sheet_asks_roundtrip_and_reject_cross_attempt_actions() -> Result<
         ("!styles", Kind::Styles),
         ("!maps", Kind::Maps),
         ("!maplist", Kind::Maps),
-        ("!ssj", Kind::Ssj),
         ("!saves", Kind::Saves),
-        ("!mapsleft", Kind::Unfinished),
     ] {
         if kind == Kind::Saves {
             pump(&mut r, Some("!save"))?;
@@ -1411,8 +1620,58 @@ fn structured_sheet_asks_roundtrip_and_reject_cross_attempt_actions() -> Result<
     let styles = r.sheet().context("styles")?;
     let pick = styles.ask(Choice::Pick(1));
     let alternate = styles.ask(Choice::Alternate);
-    d.server.command(0, "!r")?;
-    assert!(d.server.ask(0, pick).is_err());
-    assert!(d.server.ask(0, alternate).is_err());
+    d.landing_mut().context("missing world")?.command(0, "!r")?;
+    assert!(
+        d.landing_mut()
+            .context("missing world")?
+            .ask(0, pick)
+            .is_err()
+    );
+    assert!(
+        d.landing_mut()
+            .context("missing world")?
+            .ask(0, alternate)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn plugin_notices_interleave_with_chat_identically_on_local_and_udp() -> Result<()> {
+    use carve_server::Local;
+    let mut local = Local::new(common::server()?, "Ace")?;
+    let mut d = ServerRuntime::single(common::server()?, "127.0.0.1:0".parse()?)?;
+    let mut client = connect(&mut d, "Ace", false)?;
+    let arena = d.landing().context("head")?.arena.clone();
+    for line in ["!saveloc", "say interleaved", "!tele"] {
+        local.step(UserCmd::default(), Some(Text::from(line).unwrap()))?;
+        d.landing_mut().context("head")?.command(0, line)?;
+    }
+    for _ in 0..15 {
+        client.step(&arena.map, UserCmd::default(), None)?;
+        d.poll()?;
+        d.release(Instant::now())?;
+        client.poll(&arena.map)?;
+    }
+    let slot = local.server.session(local.id()).context("runner")?;
+    let mut id = None;
+    let mut values = vec![];
+    while let Some(event) = slot.event_after(id) {
+        id = Some(event.line.id);
+        values.push((event.line.text, event.tone, event.span.channel));
+    }
+    let mut id = None;
+    let mut wire = vec![];
+    while let Some(event) = client.events().after(id) {
+        id = Some(event.line.id);
+        wire.push((event.line.text, event.tone, event.span.channel));
+    }
+    assert_eq!(values, wire);
+    assert_eq!(wire.len(), 3);
+    assert_eq!(wire[1].0.as_str(), "Ace  ›  interleaved");
+    assert_eq!(wire[1].2, carve_net::chat::WORLD);
+    assert_eq!(wire[0].2, carve_net::chat::SYSTEM);
+    assert_eq!(wire[2].2, carve_net::chat::SYSTEM);
+    assert_eq!(d.traffic().event_drops + d.traffic().event_overflow, 0);
     Ok(())
 }

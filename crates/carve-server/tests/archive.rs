@@ -637,7 +637,7 @@ fn frozen_render_tapes() -> Result<()> {
 }
 
 #[test]
-fn sheet_races_and_watches_the_selected_proof_but_drops_a_stale_load() -> Result<()> {
+fn sheet_watches_the_selected_proof_but_drops_a_stale_load() -> Result<()> {
     use carve_db::{
         Principal,
         authority::{Operation, Provision, manage},
@@ -680,17 +680,6 @@ fn sheet_races_and_watches_the_selected_proof_but_drops_a_stale_load() -> Result
     assert_ne!(runner.attempt(), attempt);
     assert_eq!(runner.stance(), Stance::Run);
     assert!(runner.playback().is_none());
-    ask(&mut server, Choice::Race(0))?;
-    for _ in 0..500 {
-        assert_eq!(server.tick(&empty).errors, 0);
-        if server.view(slot, 0).context("viewer")?.ghosts[0].is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    assert!(server.view(slot, 0).context("racing")?.ghosts[0].is_some());
-    let runner = &server.session(slot).context("runner")?.runner;
-    assert_eq!(runner.stance(), Stance::Run);
     let parked = runner.player.position;
     ask(&mut server, Choice::Watch(0))?;
     playback(&mut server, slot, result.run.ticks, true)?;

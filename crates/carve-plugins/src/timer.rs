@@ -122,9 +122,6 @@ impl Timing {
 }
 
 impl Plugin for Timing {
-    fn commands(&self) -> &'static [&'static str] {
-        &["zone", "zones"]
-    }
     fn on_move(
         &mut self,
         s: &mut Services<'_>,
@@ -153,7 +150,7 @@ impl Plugin for Timing {
     }
 
     fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
-        if cmd.name == "zones" || cmd.args.is_empty() {
+        if cmd.action == Action::Zones || cmd.args.is_empty() {
             let course = s.course(r.track)?;
             r.notice(format_args!(
                 "{:?} zones • {} volume{} • {} stage{} • {}{}",

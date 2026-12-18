@@ -1,28 +1,22 @@
 use super::*;
-#[path = "hub/mod.rs"]
-pub mod hub;
 mod ingress;
-use arrayvec::ArrayVec;
 use carve_net::{
-    ActiveCourse, Hello, Inbox, MAX_PACKET, Manifest, Packet, PacketKind, Sender, ServerInfo,
-    ServerName, Text,
-    auth::{self, Gate},
-    decode, encode,
+    ActiveCourse, Hello, Inbox, Manifest, Packet, PacketKind, Sender, ServerInfo, ServerName, Text,
+    auth, encode,
     reliable::{Channel, Key},
 };
 pub use ingress::Buffers;
 use ingress::{Deadlines, Pending};
 use std::{
-    io::{self, ErrorKind},
+    io,
     net::{SocketAddr, UdpSocket},
-    sync::mpsc::{Receiver, TryRecvError},
     time::{Duration, Instant},
 };
 
 #[cfg(test)]
-type AcceptedInputs = fn(&MapWorld, &mut [Option<TickInput>]);
+pub(crate) type AcceptedInputs = fn(&World, &mut [Option<TickInput>]);
 
-const EXPIRY: Duration = Duration::from_secs(10);
+pub(crate) const EXPIRY: Duration = Duration::from_secs(10);
 const CHALLENGE: Duration = Duration::from_secs(5);
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -62,7 +56,6 @@ pub struct Traffic {
     pub admissions: u64,
     /// Rejected offers and logins, including unsuccessful world entries.
     pub declined: u64,
-    pub levels: u64,
 }
 
 struct Login {
@@ -73,52 +66,57 @@ struct Login {
     expires: u64,
     lookup: Option<carve_db::Lookup>,
 }
-struct Invite {
+pub(crate) struct Invite {
     login: Option<Box<Login>>,
-    addr: SocketAddr,
+    pub(crate) addr: SocketAddr,
     hello: Hello,
-    token: u64,
+    pub(crate) token: u64,
     issued: Instant,
     verified: auth::Verified,
     catalog: Option<Box<Channel>>,
     response: Packet,
-    security: auth::Session,
+    pub(crate) security: auth::Session,
 }
 
-struct Peer {
-    enter: Option<carve_net::world::Destination>,
-    travel: Option<hub::Travel>,
+pub(crate) struct Peer {
+    pub(crate) enter: Option<carve_net::world::Destination>,
+    pub(crate) travel: Option<runtime::Travel>,
     plugin_channels: usize,
-    holder: Option<carve_sim::Hash>,
+    pub(crate) holder: Option<carve_sim::Hash>,
     refresh: Instant,
-    last_active: Instant,
+    pub(crate) last_active: Instant,
     activity: (f32, f32),
     slots: interest::Slots,
     budget: interest::Budget,
-    offer: Option<carve_net::WorldTransition>,
-    ready: Option<carve_net::world::Prepared>,
-    navigation: Option<carve_net::world::Navigate>,
-    invite: Invite,
-    last: Instant,
+    pub(crate) offer: Option<carve_net::WorldTransition>,
+    pub(crate) ready: Option<carve_net::world::Prepared>,
+    pub(crate) navigation: Option<carve_net::world::Navigate>,
+    pub(crate) invite: Invite,
+    pub(crate) last: Instant,
     inbox: Inbox,
     snapshots: Sender,
-    event_counts: (u64, u64),
+    pub(crate) event_counts: (u64, u64),
     last_board: Option<Instant>,
-    state: Channel,
+    pub(crate) state: Channel,
     active: Option<carve_sim::Hash>,
     widgets: (carve_net::SessionId, u32),
     context: Option<carve_net::CourseContext>,
     menu: u32,
     probe: Option<(u32, Instant)>,
-    ping_ms: Option<u16>,
+    pub(crate) ping_ms: Option<u16>,
     // A small burst makes scroll binds responsive. Repeated lines can
     // wait for a credit, while movement still advances at the normal rate.
     refill: u32,
-    credits: u8,
+    pub(crate) credits: u8,
 }
 
 impl Peer {
-    fn new(invite: Invite, holder: Option<carve_sim::Hash>, now: Instant, clock: u32) -> Self {
+    pub(crate) fn new(
+        invite: Invite,
+        holder: Option<carve_sim::Hash>,
+        now: Instant,
+        clock: u32,
+    ) -> Self {
         Self {
             enter: None,
             travel: None,
@@ -138,7 +136,7 @@ impl Peer {
             snapshots: Sender::default(),
             event_counts: (0, 0),
             last_board: None,
-            state: Channel::default(),
+            state: Channel::server(),
             active: None,
             widgets: Default::default(),
             context: None,
@@ -151,55 +149,42 @@ impl Peer {
     }
 }
 
-struct Retired {
-    addr: SocketAddr,
-    token: u64,
-    security: auth::Session,
-    until: Instant,
-    retry: Instant,
-}
-
 #[derive(Clone, Copy)]
-enum Admission {
+pub(crate) enum Admission {
     Catalog(u32),
     Join { existing: bool },
 }
 
-type AdmissionFilter<'a> = dyn FnMut(
-        &MapWorld,
-        carve_db::AccountId,
-        Option<carve_net::SessionId>,
-        Admission,
-        &str,
-    ) -> Result<()>
+pub(crate) type AdmissionFilter<'a> = dyn FnMut(&World, carve_db::AccountId, Option<carve_net::SessionId>, Admission, &str) -> Result<()>
     + 'a;
-pub struct Dedicated {
+/// Owned once by the runtime. An endpoint can send only during a call
+/// from its scheduler, and cannot retain the socket or the signing key.
+pub(crate) struct Network {
+    pub socket: UdpSocket,
+    pub key: auth::ServerKey,
+}
+
+pub(crate) struct Endpoint {
     pub server: Server,
-    signer: Option<auth::ServerKey>,
-    min_version: u8,
-    socket: Arc<UdpSocket>,
-    peers: Vec<Option<Box<Peer>>>,
-    routes: std::collections::HashMap<(SocketAddr, u64), usize>,
+    pub(crate) peers: Vec<Option<Box<Peer>>>,
+    pub(crate) routes: std::collections::HashMap<(SocketAddr, u64), usize>,
     batch: Vec<Option<TickInput>>,
-    pending: Pending,
-    buffers: Buffers,
-    deadlines: Deadlines,
-    info: ServerInfo,
-    retired: ArrayVec<Retired, { VISIBLE_PEERS * 2 }>,
-    gate: Gate,
-    traffic: Traffic,
+    pub(crate) pending: Pending,
+    pub(crate) deadlines: Deadlines,
+    pub(crate) info: ServerInfo,
+    pub(crate) traffic: Traffic,
     #[cfg(test)]
-    planted_delay: Duration,
+    pub(crate) planted_delay: Duration,
     #[cfg(test)]
-    accepted: Option<AcceptedInputs>,
+    pub(crate) accepted: Option<AcceptedInputs>,
     next_roster: u32,
     grid: interest::Interest,
-    bps: u32,
+    pub(crate) bps: u32,
     frame: u32,
     load: u8,
 }
 
-fn transmit(sock: &UdpSocket, stats: &mut Traffic, addr: SocketAddr, packet: &[u8]) {
+pub(crate) fn transmit(sock: &UdpSocket, stats: &mut Traffic, addr: SocketAddr, packet: &[u8]) {
     match sock.send_to(packet, addr) {
         Ok(bytes) => {
             stats.sent += 1;
@@ -209,7 +194,7 @@ fn transmit(sock: &UdpSocket, stats: &mut Traffic, addr: SocketAddr, packet: &[u
     }
 }
 
-fn protected(
+pub(crate) fn protected(
     sock: &UdpSocket,
     stats: &mut Traffic,
     addr: SocketAddr,
@@ -235,8 +220,11 @@ fn protected_in_place(
         stats.send_errors += 1;
     }
 }
-impl Dedicated {
-    fn describe(server: &Server, name: ServerName) -> Result<ServerInfo> {
+impl Endpoint {
+    pub(crate) fn describe(server: &Server, name: &str) -> Result<ServerInfo> {
+        let name = ServerName::from(name)
+            .ok()
+            .context("server name exceeds 80 bytes")?;
         server.auth.validate()?;
         ensure!(server.online() == 0, "server already has local sessions");
         let setup = server.host.setup();
@@ -269,48 +257,16 @@ impl Dedicated {
         Ok(info)
     }
 
-    pub fn bind(server: Server, addr: SocketAddr) -> Result<Self> {
-        Self::named(server, addr, "Carve")
-    }
-
-    pub fn named(server: Server, addr: SocketAddr, name: &str) -> Result<Self> {
-        Self::on_socket(server, UdpSocket::bind(addr)?, name)
-    }
-    pub fn on_socket(mut server: Server, socket: UdpSocket, name: &str) -> Result<Self> {
-        server.prepare_network()?;
-        let buffers = Buffers::configure(&socket, server.capacity())?;
-        let parts = Self::validate(&server, &socket, name)?;
-        Ok(Self::endpoint(server, Arc::new(socket), buffers, parts))
-    }
-    fn validate(server: &Server, socket: &UdpSocket, name: &str) -> Result<(ServerInfo, Gate)> {
-        let name = ServerName::from(name)
-            .ok()
-            .context("server name exceeds 80 bytes")?;
-        let info = Self::describe(server, name)?;
-        socket.set_nonblocking(true)?;
-        Ok((info, Gate::new()?))
-    }
-    fn endpoint(
-        server: Server,
-        socket: Arc<UdpSocket>,
-        buffers: Buffers,
-        (info, gate): (ServerInfo, Gate),
-    ) -> Self {
+    pub(crate) fn new(server: Server, info: ServerInfo) -> Self {
         let capacity = server.capacity();
         Self {
             server,
-            signer: None,
-            min_version: carve_net::VERSION,
-            socket,
             peers: (0..capacity).map(|_| None).collect(),
             routes: Default::default(),
             batch: vec![None; capacity],
             pending: Pending::default(),
-            buffers,
             deadlines: Default::default(),
-            retired: ArrayVec::new(),
             info,
-            gate,
             traffic: Traffic::default(),
             #[cfg(test)]
             planted_delay: Duration::ZERO,
@@ -322,16 +278,6 @@ impl Dedicated {
             frame: 0,
             load: 0,
         }
-    }
-    pub fn buffers(&self) -> Buffers {
-        self.buffers
-    }
-    pub fn identify(&mut self, signer: auth::ServerKey, min_version: u8) {
-        self.signer = Some(signer);
-        self.min_version = min_version;
-    }
-    pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.socket.local_addr()
     }
     pub fn transition(
         &mut self,
@@ -362,16 +308,6 @@ impl Dedicated {
         p.ready = None;
         Ok(())
     }
-    pub fn prepared(&self, id: usize) -> Option<carve_net::world::Prepared> {
-        self.peers.get(id)?.as_ref()?.ready
-    }
-    pub fn take_navigation(&mut self, id: usize) -> Option<carve_net::world::Navigate> {
-        self.peers.get_mut(id)?.as_mut()?.navigation.take()
-    }
-    pub fn traffic(&self) -> Traffic {
-        self.traffic
-    }
-
     pub fn info(&self) -> ServerInfo {
         ServerInfo {
             players: self.server.online() as u16,
@@ -380,89 +316,22 @@ impl Dedicated {
         }
     }
 
-    /// Build and validate the replacement before retiring *any* connection.
-    /// The socket stays open. Inputs bearing a previous token can provoke a
-    /// retransmit of Level, but can never reach the new simulation.
-    pub fn changelevel(&mut self, mut next: Server) -> Result<()> {
-        let info = Self::describe(&next, self.info.name)?;
-        self.server.flush_records()?;
-        let now = Instant::now();
-        self.retired.retain(|v| now < v.until);
-        for slot in &mut self.peers {
-            let Some(peer) = slot.take() else { continue };
-            let Invite {
-                addr,
-                token,
-                mut security,
-                ..
-            } = peer.invite;
-            if let Some(packet) = encode::level(token, info) {
-                protected(
-                    &self.socket,
-                    &mut self.traffic,
-                    addr,
-                    &mut security,
-                    &packet,
-                );
-            }
-            if self.retired.is_full() {
-                self.retired.remove(0);
-            }
-            self.retired.push(Retired {
-                addr,
-                token,
-                security,
-                until: now + EXPIRY,
-                retry: now + Duration::from_millis(100),
-            });
-        }
-        self.pending.clear();
-        self.buffers = Buffers::configure(&self.socket, next.capacity())?;
-        self.deadlines = Default::default();
-        self.next_roster = 0;
-        next.world_epoch = self.server.world_epoch.wrapping_add(1).max(1);
-        self.routes.clear();
-        self.peers.resize_with(next.capacity(), || None);
-        self.batch.resize(next.capacity(), None);
-        self.server = next;
-        self.info = info;
-        self.traffic.levels += 1;
-        Ok(())
-    }
-
-    fn redirect(&mut self, addr: SocketAddr, token: u64, bytes: &[u8], now: Instant) -> Option<()> {
-        let info = self.info();
-        let old = self
-            .retired
-            .iter_mut()
-            .find(|r| r.addr == addr && r.token == token && now < r.until)?;
-        let mut plain = Packet::new();
-        let p = old.security.open_into(bytes, &mut plain)?;
-        if p.kind == PacketKind::Bye {
-            old.until = now;
-        } else if now >= old.retry {
-            old.retry = now + Duration::from_millis(100);
-            let packet = encode::level(token, info)?;
-            protected(
-                &self.socket,
-                &mut self.traffic,
-                addr,
-                &mut old.security,
-                &packet,
-            );
-        }
-        Some(())
-    }
-    fn reject(&mut self, addr: SocketAddr, nonce: u64, reason: &str) {
+    pub(crate) fn reject(&mut self, net: &Network, addr: SocketAddr, nonce: u64, reason: &str) {
         self.traffic.declined += 1;
         if let Some(packet) = encode::reject(nonce, reason) {
-            transmit(&self.socket, &mut self.traffic, addr, &packet);
+            transmit(&net.socket, &mut self.traffic, addr, &packet);
         }
     }
-    fn invite(&mut self, addr: SocketAddr, verified: auth::Verified, now: Instant) -> Option<()> {
+    pub(crate) fn invite(
+        &mut self,
+        net: &Network,
+        addr: SocketAddr,
+        verified: auth::Verified,
+        now: Instant,
+    ) -> Option<()> {
         let hello = verified.hello;
         if hello.identity != self.server.arena.identity {
-            self.reject(addr, hello.nonce, "Map revision or collision mismatch");
+            self.reject(net, addr, hello.nonce, "Map revision or collision mismatch");
             return Some(());
         }
         self.pending.expire(now);
@@ -471,19 +340,17 @@ impl Dedicated {
             .offered(addr, now)
             .filter(|v| v.verified == verified)
         {
-            transmit(&self.socket, &mut self.traffic, addr, &v.response);
+            transmit(&net.socket, &mut self.traffic, addr, &v.response);
             return Some(());
         }
         self.pending.remove_address(addr);
-        if self.pending.len() >= self.server.capacity().max(64)
-            || (self.signer.is_none() && self.server.online() >= self.server.capacity())
-        {
-            self.reject(addr, hello.nonce, "Server full");
+        if self.pending.len() >= self.server.capacity().max(64) {
+            self.reject(net, addr, hello.nonce, "Server full");
             return Some(());
         }
-        let (security, response) = verified.offer_as(self.info(), self.signer.as_ref()).ok()?;
+        let (security, response) = verified.offer_as(self.info(), Some(&net.key)).ok()?;
         self.traffic.exchanges += 1;
-        transmit(&self.socket, &mut self.traffic, addr, &response);
+        transmit(&net.socket, &mut self.traffic, addr, &response);
         self.pending.push(Invite {
             login: None,
             addr,
@@ -497,8 +364,9 @@ impl Dedicated {
         });
         Some(())
     }
-    fn join(
+    pub(crate) fn join(
         &mut self,
+        net: &Network,
         i: usize,
         bytes: &[u8],
         now: Instant,
@@ -518,7 +386,7 @@ impl Dedicated {
                 PacketKind::Catalog => {
                     state.emit(token, 0, true, |p| {
                         protected(
-                            &self.socket,
+                            &net.socket,
                             &mut self.traffic,
                             addr,
                             &mut pending.security,
@@ -543,13 +411,11 @@ impl Dedicated {
         let hello = pending.hello;
         self.traffic.admissions += 1;
         let result = (|| -> Result<Login> {
-            let reentry = self
-                .signer
-                .as_ref()
-                .map(|k| k.unpack(packet.payload, pending.security.challenge(), auth::now()))
-                .transpose()?;
+            let reentry =
+                net.key
+                    .unpack(packet.payload, pending.security.challenge(), auth::now())?;
             let claim = self.server.auth.admit(
-                reentry.as_ref().map_or(packet.payload, |r| r.proof),
+                reentry.proof,
                 &hello.name,
                 pending.security.challenge(),
                 auth::now(),
@@ -574,8 +440,8 @@ impl Dedicated {
                 .transpose()?;
             Ok(Login {
                 kind: packet.kind,
-                holder: reentry.as_ref().map(|r| r.client),
-                restored: reentry.as_ref().and_then(|r| r.restored),
+                holder: Some(reentry.client),
+                restored: reentry.restored,
                 principal,
                 expires: claim.map_or(u64::MAX, |c| c.exp),
                 lookup,
@@ -585,13 +451,13 @@ impl Dedicated {
             Ok(v) => pending.login = Some(Box::new(v)),
             Err(e) => {
                 let mut invite = self.pending.swap_remove(i);
-                return self.decline(&mut invite, e);
+                return self.decline(net, &mut invite, e);
             }
         }
-        self.complete_login(i, now, check)
+        self.complete_login(net, i, now, check)
     }
 
-    fn decline(&mut self, invite: &mut Invite, err: anyhow::Error) -> Option<()> {
+    fn decline(&mut self, net: &Network, invite: &mut Invite, err: anyhow::Error) -> Option<()> {
         self.traffic.declined += 1;
         let reason = err.to_string();
         let reject = encode::reject(
@@ -603,7 +469,7 @@ impl Dedicated {
             },
         )?;
         protected(
-            &self.socket,
+            &net.socket,
             &mut self.traffic,
             invite.addr,
             &mut invite.security,
@@ -612,8 +478,9 @@ impl Dedicated {
         Some(())
     }
 
-    fn complete_login(
+    pub(crate) fn complete_login(
         &mut self,
+        net: &Network,
         i: usize,
         now: Instant,
         check: &mut AdmissionFilter,
@@ -687,7 +554,7 @@ impl Dedicated {
             // Refresh even on a previously idle server. No slot or
             // artifact catalog is reserved before account and IP checks.
             let storage = self.server.poll_storage();
-            self.disconnect_removed();
+            self.disconnect_removed(net);
             if let Err(e) = storage {
                 self.server.deferred_errors = self.server.deferred_errors.saturating_add(1);
                 eprintln!("Storage update failed during admission  {e:#}");
@@ -728,7 +595,7 @@ impl Dedicated {
                 state
                     .emit(token, 0, true, |p| {
                         protected(
-                            &self.socket,
+                            &net.socket,
                             &mut self.traffic,
                             addr,
                             &mut invite.security,
@@ -780,17 +647,17 @@ impl Dedicated {
                     self.server.clock(),
                 )));
                 self.traffic.joined += 1;
-                self.snapshot(id, true);
+                self.snapshot(net, id, true);
             }
-            Err(err) => return self.decline(&mut invite, err),
+            Err(err) => return self.decline(net, &mut invite, err),
         }
         Some(())
     }
-    fn peer(&self, addr: SocketAddr, token: u64) -> Option<usize> {
+    pub(crate) fn peer(&self, addr: SocketAddr, token: u64) -> Option<usize> {
         self.routes.get(&(addr, token)).copied()
     }
 
-    fn disconnect_removed(&mut self) {
+    pub(crate) fn disconnect_removed(&mut self, net: &Network) {
         for (i, p) in self.peers.iter_mut().enumerate() {
             if self.server.session(i).is_none()
                 && let Some(mut peer) = p.take()
@@ -800,7 +667,7 @@ impl Dedicated {
                     continue;
                 };
                 protected(
-                    &self.socket,
+                    &net.socket,
                     &mut self.traffic,
                     peer.invite.addr,
                     &mut peer.invite.security,
@@ -809,13 +676,13 @@ impl Dedicated {
             }
         }
     }
-    fn leave(&mut self, id: usize) {
+    pub(crate) fn leave(&mut self, id: usize) {
         if let Some(peer) = self.peers[id].take() {
             self.routes.remove(&(peer.invite.addr, peer.invite.token));
         }
         self.server.leave(id);
     }
-    fn scores(&mut self, id: usize, now: Instant, page: u8) -> Option<()> {
+    fn scores(&mut self, net: &Network, id: usize, now: Instant, page: u8) -> Option<()> {
         let peer = self.peers[id].as_mut()?;
         if peer
             .last_board
@@ -832,7 +699,7 @@ impl Dedicated {
         table.send(token, |packet| {
             if let Some(p) = self.peers[id].as_mut() {
                 protected(
-                    &self.socket,
+                    &net.socket,
                     &mut self.traffic,
                     addr,
                     &mut p.invite.security,
@@ -843,74 +710,24 @@ impl Dedicated {
         self.traffic.scoreboards += 1;
         Some(())
     }
-    fn handle(&mut self, addr: SocketAddr, bytes: &[u8], now: Instant) -> Option<()> {
-        self.handle_check(addr, bytes, now, &mut |_, _, _, _, _| Ok(()))
-    }
-    fn handle_check(
+    pub(crate) fn handle(
         &mut self,
-        addr: SocketAddr,
+        net: &Network,
+        id: usize,
         bytes: &[u8],
         now: Instant,
-        check: &mut AdmissionFilter,
     ) -> Option<()> {
-        if let Some(reply) = carve_net::upgrade_reply(bytes) {
-            transmit(&self.socket, &mut self.traffic, addr, &reply);
-            return Some(());
-        }
-        if let Some(p) = decode(bytes) {
-            if p.kind == PacketKind::Query
-                && let Some(nonce) = p.upgrade_nonce(self.min_version)
-            {
-                self.reject(addr, nonce, "Upgrade Carve • incompatible server protocol");
-                return Some(());
-            }
-            match p.kind {
-                PacketKind::Query if p.is_query() => {
-                    let reply = encode::info(p.token, self.info())?;
-                    self.traffic.queries += 1;
-                    transmit(&self.socket, &mut self.traffic, addr, &reply);
-                    return Some(());
-                }
-                PacketKind::Hello if p.token == 0 => {
-                    if let Some(nonce) = p.upgrade_nonce(self.min_version) {
-                        self.reject(
-                            addr,
-                            nonce,
-                            "Upgrade Carve • server requires a newer protocol",
-                        );
-                        return Some(());
-                    }
-                    let reply = self.gate.cookie(addr, p.hello()?, auth::now())?;
-                    transmit(&self.socket, &mut self.traffic, addr, &reply);
-                    return Some(());
-                }
-                PacketKind::Prove => {
-                    let verified = self.gate.validate(addr, &p, auth::now())?;
-                    return self.invite(addr, verified, now);
-                }
-                _ => {}
-            }
-        }
-        let token = auth::Session::routing(bytes)?;
-        let Some(id) = self.peer(addr, token) else {
-            if let Some(i) = self.pending.lookup(addr, token)
-                && self.pending.offered(addr, now).is_some()
-            {
-                return self.join(i, bytes, now, check, None);
-            }
-            return self.redirect(addr, token, bytes, now);
-        };
         let peer = self.peers[id].as_mut()?;
         let mut plain = Packet::new();
         let p = peer.invite.security.open_into(bytes, &mut plain)?;
         match p.kind {
-            PacketKind::Join => self.snapshot(id, true),
-            PacketKind::Enter if self.signer.is_some() => {
+            PacketKind::Join => self.snapshot(net, id, true),
+            PacketKind::Enter => {
                 let dest = carve_net::world::Destination::read_packet(&p)?;
                 if peer.invite.security.world() == dest.serial
                     && self.server.world_epoch == dest.world_epoch
                 {
-                    self.snapshot(id, true)
+                    self.snapshot(net, id, true)
                 } else {
                     peer.enter = Some(dest);
                 }
@@ -919,15 +736,15 @@ impl Dedicated {
             PacketKind::ScoreRequest
                 if p.payload.len() == 1 && p.payload[0] < carve_net::SCORE_PAGES =>
             {
-                self.scores(id, now, p.payload[0])?
+                self.scores(net, id, now, p.payload[0])?
             }
             PacketKind::Reliable | PacketKind::Ack | PacketKind::Recover => {
                 let reply = peer.state.receive_at(&p, true, self.server.clock()).ok()?;
                 if let Some(ack) = reply.ack {
                     protected(
-                        &self.socket,
+                        &net.socket,
                         &mut self.traffic,
-                        addr,
+                        peer.invite.addr,
                         &mut peer.invite.security,
                         &ack,
                     );
@@ -1009,74 +826,7 @@ impl Dedicated {
         }
         Some(())
     }
-    fn receive(&mut self) -> io::Result<bool> {
-        let mut bytes = [0u8; MAX_PACKET + 1];
-        match self.socket.recv_from(&mut bytes) {
-            Ok((n, addr)) => {
-                self.traffic.received += 1;
-                if self.handle(addr, &bytes[..n], Instant::now()).is_none() {
-                    self.traffic.invalid += 1;
-                }
-                Ok(true)
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                ) =>
-            {
-                Ok(false)
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused
-                ) =>
-            {
-                self.traffic.invalid += 1;
-                Ok(true)
-            }
-            // WSAEMSGSIZE for a datagram larger than the receive buffer.
-            #[cfg(windows)]
-            Err(e) if e.raw_os_error() == Some(10040) => {
-                self.traffic.invalid += 1;
-                Ok(true)
-            }
-            Err(e) => Err(e),
-        }
-    }
-
-    fn admissions(&mut self, now: Instant, until: Instant) {
-        for _ in 0..self.pending.len() {
-            if Instant::now() >= until {
-                break;
-            }
-            if let Some((i, _)) = self.pending.next() {
-                self.complete_login(i, now, &mut |_, _, _, _, _| Ok(()));
-            }
-        }
-    }
-
-    pub fn poll(&mut self) -> io::Result<()> {
-        self.drain_until(Instant::now() + Duration::from_millis(2))
-    }
-    fn drain_until(&mut self, until: Instant) -> io::Result<()> {
-        let now = Instant::now();
-        self.admissions(now, now + until.saturating_duration_since(now) / 2);
-        for _ in 0..self.peers.len().max(32) * 8 {
-            if Instant::now() >= until {
-                self.traffic.deadline_yields += 1;
-                return Ok(());
-            }
-            if !self.receive()? {
-                return Ok(());
-            }
-        }
-        self.traffic.drain_yields += 1;
-        Ok(())
-    }
-
-    fn snapshot(&mut self, id: usize, force: bool) {
+    pub(crate) fn snapshot(&mut self, net: &Network, id: usize, force: bool) {
         let Some(peer) = &mut self.peers[id] else {
             return;
         };
@@ -1090,10 +840,10 @@ impl Dedicated {
         let Some(course) = s.runner.active_course() else {
             return;
         };
-        if let (Some(k), Some(key)) = (&self.signer, peer.holder)
+        if let Some(key) = peer.holder
             && Instant::now() >= peer.refresh
         {
-            let lease = k.issue(s.session, s.runner.id.0, key, auth::now());
+            let lease = net.key.issue(s.session, s.runner.id.0, key, auth::now());
             if peer.state.publish(Key::Session, Some(lease)).is_err() {
                 self.traffic.send_errors += 1;
                 return;
@@ -1125,8 +875,7 @@ impl Dedicated {
             peer.active = Some(digest);
         }
         if peer.menu != s.menu_epoch {
-            let data = s.sheet().and_then(|m| m.encode());
-            if peer.state.publish(Key::Sheet, data).is_err() {
+            if peer.state.publish_sheet(s.sheet()).is_err() {
                 self.traffic.send_errors += 1;
                 return;
             }
@@ -1180,7 +929,7 @@ impl Dedicated {
             peer.state
                 .emit(invite.token, self.server.clock(), force, |p| {
                     protected(
-                        &self.socket,
+                        &net.socket,
                         &mut self.traffic,
                         invite.addr,
                         &mut invite.security,
@@ -1208,7 +957,7 @@ impl Dedicated {
             live,
             |p| {
                 protected_in_place(
-                    &self.socket,
+                    &net.socket,
                     &mut self.traffic,
                     peer.invite.addr,
                     &mut peer.invite.security,
@@ -1232,7 +981,7 @@ impl Dedicated {
                     .emit(peer.invite.token, tick, peer.state.rto(), |packet| {
                         self.traffic.event_packets += 1;
                         protected_in_place(
-                            &self.socket,
+                            &net.socket,
                             &mut self.traffic,
                             peer.invite.addr,
                             &mut peer.invite.security,
@@ -1256,22 +1005,19 @@ impl Dedicated {
         }
     }
 
-    pub fn bandwidth(&mut self, bytes_per_second: u32) -> Result<()> {
-        ensure!(
-            (8192..=1024 * 1024).contains(&bytes_per_second),
-            "invalid bandwidth"
-        );
-        self.bps = bytes_per_second;
-        Ok(())
-    }
     pub fn shed(&mut self, level: u8) {
         self.load = level.min(2)
     }
     /// The caller supplies its scheduler time at entry. In tests it can
     /// be a virtual clock. Body execution is always measured on the host.
-    fn released_tick(&mut self, now: Instant, release: Instant) -> Duration {
+    pub(crate) fn released_tick(
+        &mut self,
+        net: &Network,
+        now: Instant,
+        release: Instant,
+    ) -> Duration {
         let start = Instant::now();
-        self.tick(now);
+        self.tick(net, now);
         let duration = now
             .saturating_duration_since(release)
             .saturating_add(start.elapsed());
@@ -1283,7 +1029,7 @@ impl Dedicated {
         duration
     }
 
-    pub fn tick(&mut self, now: Instant) -> TickStats {
+    pub fn tick(&mut self, net: &Network, now: Instant) -> TickStats {
         let start = Instant::now();
         #[cfg(test)]
         if !self.planted_delay.is_zero() {
@@ -1298,7 +1044,7 @@ impl Dedicated {
             };
             if now.saturating_duration_since(p.last)
                 >= if p.holder.is_some() {
-                    hub::GRACE
+                    runtime::GRACE
                 } else {
                     EXPIRY
                 }
@@ -1333,7 +1079,7 @@ impl Dedicated {
         let eligible = self.server.host.eligible_finishes();
         let stats = self.server.tick(&batch);
         self.traffic.eligible_finishes += self.server.host.eligible_finishes() - eligible;
-        self.disconnect_removed();
+        self.disconnect_removed(net);
         self.traffic.ticks += 1;
         self.traffic.gaps += u64::from(stats.gaps);
         self.traffic.plugin_errors += u64::from(stats.errors);
@@ -1344,7 +1090,7 @@ impl Dedicated {
                     .as_ref()
                     .is_some_and(|p| now.saturating_duration_since(p.last) < EXPIRY)
             {
-                self.snapshot(i, false);
+                self.snapshot(net, i, false);
             }
         }
         self.batch = batch;
@@ -1383,7 +1129,7 @@ impl Dedicated {
                     }
                     p.budget.debit(bytes as u64);
                     protected_in_place(
-                        &self.socket,
+                        &net.socket,
                         &mut self.traffic,
                         p.invite.addr,
                         &mut p.invite.security,
@@ -1402,166 +1148,12 @@ impl Dedicated {
         stats
     }
 
-    /// Sleep on the socket while empty. Once occupied use absolute deadlines
-    /// and fixed dt, capping catch-up work after a long scheduling pause.
-    pub fn run(&mut self, limit: Option<Duration>) -> Result<()> {
-        self.serve(limit, None, None)
-    }
-
-    /// The console is a local input channel. Chat cannot issue admin commands.
-    pub fn serve(
-        &mut self,
-        limit: Option<Duration>,
-        rotation: Option<&Rotation>,
-        mut console: Option<Receiver<String>>,
-    ) -> Result<()> {
-        let start = Instant::now();
-        let end = if let Some(limit) = limit {
-            Some(start.checked_add(limit).context("invalid run duration")?)
-        } else {
-            None
-        };
-        let mut next = start;
-        let mut pending: Option<(Instant, String)> = None;
-        loop {
-            let now = Instant::now();
-            if end.is_some_and(|e| now >= e) {
-                return self.server.flush_records();
-            }
-            if let Some(rx) = &console {
-                match rx.try_recv() {
-                    Ok(line) => {
-                        let line = line.trim();
-                        let (cmd, args) =
-                            line.split_once(char::is_whitespace).unwrap_or((line, ""));
-                        let args = args.trim();
-                        match cmd {
-                            "quit" | "exit" => return self.server.flush_records(),
-                            "status" => {
-                                let v = self.info();
-                                println!(
-                                    "{}  {}  {} Hz  {}  {}/{}  {:?}",
-                                    v.name,
-                                    v.mode.label(),
-                                    v.physics.rate.label(),
-                                    v.map,
-                                    v.players,
-                                    v.capacity,
-                                    self.traffic
-                                );
-                            }
-                            "say" if !args.is_empty() => {
-                                self.server.broadcast(format_args!("Server  •  {args}"))
-                            }
-                            "changelevel" | "map" if pending.is_some() => {
-                                eprintln!("Map change already pending")
-                            }
-                            "changelevel" | "map" => {
-                                match rotation
-                                    .context("no rotation")
-                                    .and_then(|r| r.resolve(args))
-                                {
-                                    Ok(name) => {
-                                        self.server.broadcast(format_args!("Changing to {name}"));
-                                        pending = Some((now + Duration::from_secs(1), name.into()));
-                                        println!("changelevel {name}");
-                                    }
-                                    Err(e) => eprintln!("changelevel failed  {e:#}"),
-                                }
-                            }
-                            "" => (),
-                            _ => println!(
-                                "Commands   status   changelevel <map>   say <text>   quit"
-                            ),
-                        }
-                    }
-                    Err(TryRecvError::Disconnected) => console = None,
-                    Err(TryRecvError::Empty) => (),
-                }
-            }
-            if let Some(r) = rotation {
-                if pending.is_none()
-                    && let Some(map) = self.server.host.requested_change()
-                {
-                    println!("RTV   changelevel {map}");
-                    pending = Some((now + Duration::from_secs(1), map.to_owned()));
-                }
-                if let Some((_, name)) = pending.take_if(|(at, _)| now >= *at) {
-                    self.server.host.take_change();
-                    match r.load(&name).and_then(|next| self.changelevel(next)) {
-                        Ok(()) => println!("UDP {} switched to {name}", self.local_addr()?),
-                        Err(err) => {
-                            eprintln!("changelevel {name} failed  {err:#}");
-                            self.server.broadcast(format_args!(
-                                "Could not load {name}. Current map retained."
-                            ));
-                        }
-                    }
-                    next = Instant::now() + self.server.host.physics().rate.interval();
-                    continue;
-                }
-            }
-            let step = self.server.host.physics().rate.interval();
-            if self.server.online() == 0 {
-                self.admissions(now, Instant::now() + Duration::from_millis(1));
-            }
-            if self.server.online() == 0 {
-                // A disconnect can leave a final record in flight. Resolve
-                // that before sleeping indefinitely on the UDP socket.
-                if let Err(e) = self.server.flush_records() {
-                    eprintln!("Record save failed  {e:#}");
-                }
-                let deadline = end
-                    .into_iter()
-                    .chain(pending.as_ref().map(|(at, _)| *at))
-                    .chain(console.as_ref().map(|_| now + Duration::from_millis(100)))
-                    .chain(
-                        self.pending
-                            .waiting()
-                            .then_some(now + Duration::from_millis(2)),
-                    )
-                    .min();
-                self.socket.set_read_timeout(deadline.map(|e| {
-                    e.saturating_duration_since(now)
-                        .max(Duration::from_millis(1))
-                }))?;
-                self.socket.set_nonblocking(false)?;
-                let received = self.receive();
-                self.socket.set_nonblocking(true)?;
-                received?;
-                next = Instant::now() + step;
-                continue;
-            }
-            if now < next {
-                let deadline = end.map_or(next, |e| next.min(e));
-                self.drain_until(deadline)?;
-                let rest = deadline.saturating_duration_since(Instant::now());
-                if !rest.is_zero() {
-                    std::thread::sleep(rest.min(Duration::from_millis(1)));
-                }
-                continue;
-            }
-            // Even while behind, service a short ingress slice. Keep the
-            // original release so no simulation step or wall slot disappears.
-            let slice = if now.saturating_duration_since(next) >= step / 4 {
-                step / 4
-            } else {
-                step / 64
-            };
-            self.drain_until(Instant::now() + slice)?;
-            self.released_tick(Instant::now(), next);
-            next += step;
-        }
-    }
-}
-
-impl Drop for Dedicated {
-    fn drop(&mut self) {
+    pub(crate) fn close(&mut self, net: &Network) {
         for p in self.peers.iter_mut().flatten() {
             if let Some(packet) =
                 encode::bye(p.invite.token).and_then(|v| p.invite.security.seal(&v))
             {
-                let _ = self.socket.send_to(&packet, p.invite.addr);
+                let _ = net.socket.send_to(&packet, p.invite.addr);
             }
         }
     }

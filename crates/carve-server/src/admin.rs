@@ -6,6 +6,7 @@ use carve_db::{
     AccountId, Action, Decision, MapTier,
     admin::{Grants, Network},
 };
+use carve_plugins::command::Moderation;
 use std::net::IpAddr;
 
 pub(crate) struct Admin {
@@ -148,34 +149,28 @@ impl Server {
         ensure!(found.next().is_none(), "ambiguous target, specify #session");
         Ok(result)
     }
-    pub(super) fn admin_command(&mut self, id: usize, line: &str) -> Result<bool> {
+    pub(super) fn refresh_authority(&mut self, id: usize) -> Result<Actor> {
         let t = now();
         let s = self.session(id).context("not connected")?;
-        let (actor, local, map) = (s.runner.id, s.local_editor, s.runner.board().map);
+        let (actor, local) = (s.runner.id, s.local_editor);
         let mut grants = self.grants(actor, local, t);
-        if self.zone_locked {
+        if self.policy().lock_layout {
             grants.edit = false;
         }
         self.session_mut(id)
             .context("not connected")?
             .runner
             .set_authority(grants);
-        let (cmd, args) = split(line.trim_start_matches(['!', '/']));
-        let mut lower = carve_net::Text::from(cmd)
-            .ok()
-            .context("command too long")?;
-        lower.make_ascii_lowercase();
-        let cmd = lower.strip_prefix("sm_").unwrap_or(&lower);
-        if !matches!(
-            cmd,
-            "kick" | "ban" | "unban" | "mute" | "report" | "settier"
-        ) {
-            return Ok(false);
-        }
+        Ok(Actor { id: actor, grants })
+    }
+    pub(super) fn admin_command(&mut self, id: usize, cmd: Moderation, args: &str) -> Result<()> {
+        let Actor { id: actor, grants } = self.refresh_authority(id)?;
+        let s = self.session(id).context("not connected")?;
+        let (local, map) = (s.local_editor, s.runner.board().map);
         ensure!(self.admin.enabled || local, "administration disabled");
         let (who, args) = split(args);
         let (action, reason) = match cmd {
-            "settier" => {
+            Moderation::SetTier => {
                 ensure!(grants.edit, "mapper permission required");
                 let tier = if matches!(who, "none" | "unset") {
                     None
@@ -192,7 +187,7 @@ impl Server {
                     if args.is_empty() { "map review" } else { args },
                 )
             }
-            "unban" => {
+            Moderation::Unban => {
                 ensure!(grants.admin, "administrator permission required");
                 // Unban only takes an account. Retain the old #id spelling
                 // for this offline-only operation.
@@ -208,7 +203,7 @@ impl Server {
             }
             _ => {
                 let (slot, target) = self.target(who)?.context("player not found")?;
-                let context = if cmd == "report" {
+                let context = if cmd == Moderation::Report {
                     self.session(id).context("reporter")?.report_context(target)
                 } else {
                     String::new()
@@ -218,7 +213,7 @@ impl Server {
                     .context("not connected")?
                     .runner
                     .notice(format_args!("{cmd} submitted for {who}"));
-                return Ok(true);
+                return Ok(());
             }
         };
         ensure!(!reason.is_empty(), "provide a reason");
@@ -231,7 +226,7 @@ impl Server {
             .context("not connected")?
             .runner
             .notice(format_args!("{cmd} submitted for {who}"));
-        Ok(true)
+        Ok(())
     }
     /// The Hub resolves a live session, then calls the same service as a
     /// standalone world. Context and target permissions come from its world.
@@ -239,7 +234,7 @@ impl Server {
         &mut self,
         who: Actor,
         slot: usize,
-        cmd: &str,
+        cmd: Moderation,
         args: &str,
         context: String,
         control: Option<&carve_db::hub::Control>,
@@ -247,13 +242,16 @@ impl Server {
         let Actor { id: actor, grants } = who;
         let t = now();
         ensure!(
-            matches!(cmd, "kick" | "mute" | "ban" | "report"),
+            matches!(
+                cmd,
+                Moderation::Kick | Moderation::Mute | Moderation::Ban | Moderation::Report
+            ),
             "unsupported action"
         );
         let target = self.session(slot).context("player left")?.runner.id;
         let mut kick = None;
         let (action, reason) = match cmd {
-            "report" => {
+            Moderation::Report => {
                 ensure!(
                     target != actor && !args.is_empty(),
                     "!report <player> <reason>"
@@ -273,7 +271,7 @@ impl Server {
                     grants.level() > self.grants(target, trusted, t).level(),
                     "protected account"
                 );
-                if cmd == "kick" {
+                if cmd == Moderation::Kick {
                     kick = Some(slot);
                     (
                         Action::Kick { target },
@@ -288,7 +286,7 @@ impl Server {
                             "moderators may apply at most 24 hours"
                         );
                     }
-                    if cmd == "mute" {
+                    if cmd == Moderation::Mute {
                         (Action::Mute { target, until }, rest)
                     } else {
                         let (word, reason) = split(rest);

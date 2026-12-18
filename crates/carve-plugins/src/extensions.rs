@@ -149,9 +149,6 @@ impl Runner {
 
 pub(super) struct Presentation;
 impl Plugin for Presentation {
-    fn commands(&self) -> &'static [&'static str] {
-        &["widget"]
-    }
     fn on_join(&mut self, s: &mut Services<'_>, r: &mut Runner) {
         let enabled = &s.setup().extensions.runner;
         r.ext = Some(Box::new(Runtime::new(

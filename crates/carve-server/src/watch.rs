@@ -4,6 +4,7 @@ use super::*;
 use carve_db::archive::MediaId;
 use carve_net::{LiveFeed, SessionId};
 use carve_plugins::ReplayLoad;
+use carve_plugins::command::Action;
 pub(super) struct Pending {
     attempt: u64,
     review: bool,
@@ -158,14 +159,8 @@ impl Server {
         }
     }
 
-    pub(super) fn watch_command(&mut self, id: usize, text: &str) -> Result<bool> {
-        let word = text.trim_start_matches(['!', '/']);
-        let (op, args) = word
-            .strip_prefix("sm_")
-            .unwrap_or(word)
-            .split_once(' ')
-            .unwrap_or((word.strip_prefix("sm_").unwrap_or(word), ""));
-        let spec = op.eq_ignore_ascii_case("spec") || op.eq_ignore_ascii_case("spectate");
+    pub(super) fn watch_command(&mut self, id: usize, op: Action, args: &str) -> Result<bool> {
+        let spec = op == Action::Spectate;
         if spec
             && let Some((kind, value)) = args.trim().split_once(' ')
             && matches!(kind, "record" | "report")
@@ -182,12 +177,7 @@ impl Server {
             )?;
             return Ok(true);
         }
-        if (spec
-            || matches!(
-                op,
-                "r" | "restart" | "bot" | "replay" | "ghost" | "rival" | "m" | "b"
-            ))
-            && let Some(s) = self.session_mut(id)
+        if let Some(s) = self.session_mut(id)
             && s.archive.take().is_some()
             && spec
             && args.is_empty()
@@ -196,20 +186,33 @@ impl Server {
             s.notice(format_args!("Playback cancelled"));
             return Ok(true);
         }
-        if spec {
-            let arg = args.trim().trim_start_matches('#');
-            if let Ok(value) = arg.parse::<u32>() {
-                self.watch(id, SessionId(value))?;
+        if spec && !matches!(args, "" | "stop" | "none" | "off" | "wr" | "pr") {
+            let key = args.strip_prefix('#').unwrap_or(args);
+            let target = if key.bytes().all(|c| c.is_ascii_digit()) {
+                let serial = key.parse::<u32>().context("invalid session")?;
+                ensure!(serial != 0, "invalid session");
+                Some(SessionId(serial))
+            } else {
+                None
+            };
+            if self.policy().routed {
+                let from = self.session(id).context("not connected")?.session;
+                let travel = if let Some(target) = target {
+                    TravelTarget::Route(carve_net::world::Navigate::Watch(target))
+                } else {
+                    TravelTarget::WatchName(Text::from(args).ok().context("runner unavailable")?)
+                };
+                self.emit(Upcall::Travel(from, travel))?;
                 return Ok(true);
             }
+            let target = target
+                .or_else(|| self.find_chat(args).map(|p| p.0))
+                .context("runner unavailable")?;
+            self.watch(id, target)?;
+            return Ok(true);
         }
         let live = self.session(id).is_some_and(|s| s.runner.live());
-        if live
-            && (spec
-                || ["replay", "bot", "ghost", "rival"]
-                    .iter()
-                    .any(|k| op.eq_ignore_ascii_case(k)))
-        {
+        if live && (spec || matches!(op, Action::Replay | Action::Ghost | Action::Rival)) {
             let s = self.session_mut(id).context("Not connected")?;
             s.runner.back();
             s.focus = None;

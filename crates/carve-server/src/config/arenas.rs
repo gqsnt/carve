@@ -60,14 +60,6 @@ impl Rotation {
     pub(crate) fn warm(&self, name: &str) -> Option<Arc<Arena>> {
         self.arenas.registry.try_lock().ok()?.get(name)
     }
-    pub(crate) fn estimate(&self, name: &str) -> Result<u64> {
-        Ok(self
-            .library
-            .get(name)?
-            .bytes
-            .saturating_mul(2)
-            .saturating_add(8 << 20))
-    }
     // The Hub has exactly one loader. All potentially blocking work and
     // destruction of the LRU's last strong references stays on this path.
     pub(super) fn acquire_arena(&self, name: &str, warm: Option<Arc<Arena>>) -> Result<Arc<Arena>> {

@@ -137,7 +137,7 @@ pub(super) fn readout(r: &Runner) -> Readout {
     }
 }
 
-impl MapWorld {
+impl World {
     pub fn view(&self, id: usize, queued: u8) -> Option<View> {
         let s = self.session(id)?;
         let r = &s.runner;

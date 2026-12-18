@@ -262,12 +262,9 @@ impl fmt::Display for Time {
 }
 
 impl Plugin for PersonalBests {
-    fn commands(&self) -> &'static [&'static str] {
-        &["wr", "pr", "pb", "mapsleft", "top", "rank", "maptop"]
-    }
     fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
-        match cmd.name {
-            "wr" | "pr" | "pb" => {
+        match cmd.action {
+            Action::WorldRecord | Action::PersonalBest => {
                 let stage = if cmd.args.is_empty() {
                     r.board.stage
                 } else {
@@ -282,7 +279,7 @@ impl Plugin for PersonalBests {
                         .board_rules(s.setup().mode, stage, r.board.style),
                     ..r.board
                 };
-                let world = cmd.name == "wr";
+                let world = cmd.action == Action::WorldRecord;
                 let title = if world { "WR" } else { "PR" };
                 let record = s.db().best(board, (!world).then_some(r.id))?;
                 if board == r.board {
@@ -315,8 +312,8 @@ impl Plugin for PersonalBests {
                     r.notice(format_args!("No {title} on this course yet"));
                 }
             }
-            "top" | "maptop" => leaders(s, r, cmd.args)?,
-            "rank" => {
+            Action::Top => leaders(s, r, cmd.args)?,
+            Action::Rank => {
                 let board = r.board();
                 let rank = s.db().rank(board, r.id)?;
                 if let Some((place, rec)) = rank.personal {
@@ -333,7 +330,7 @@ impl Plugin for PersonalBests {
                     ));
                 }
             }
-            "mapsleft" => {
+            Action::MapsLeft => {
                 let left = s.db().maps_left(r.id, r.player.style, cmd.args)?;
                 let names = left.preview.join(", ");
                 r.notice(format_args!(

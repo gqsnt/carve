@@ -313,13 +313,10 @@ issuer="{}"
     };
     for viewer in [&mut x, &mut y] {
         play(&arena, &mut [viewer], 14, 0., Some("!top"))?;
-        let menu = viewer.menu().context("missing synchronized board")?;
+        let menu = viewer.sheet().context("missing synchronized board")?;
         assert_eq!(menu.rows.len(), 2);
         assert_eq!(menu.rows[0].label.as_str(), expected);
-        viewer.select(carve_net::menu::Selection {
-            generation: menu.generation,
-            digit: 9,
-        })?;
+        viewer.ask(menu.digit(9).context("close board")?)?;
     }
     let loser = if winner == anna.to_string() {
         &mut y
@@ -330,13 +327,13 @@ issuer="{}"
     ensure!(
         loser.view().hud.watching.is_some_and(|w| w.world),
         "WR playback not active {:?}",
-        loser.view().notice
+        loser.events().latest()
     );
     ensure!(
         loser
-            .view()
-            .notice
-            .is_some_and(|line| line.text.contains(expected)),
+            .events()
+            .latest()
+            .is_some_and(|event| event.line.text.contains(expected)),
         "watching a local copy of the losing run"
     );
     let eye = loser.view().ghosts[0].context("missing WR ghost")?.position;
