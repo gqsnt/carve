@@ -535,6 +535,8 @@ impl Course {
         }
     }
 
+    /// Frozen V1/V2 identity. Only Surf stages after the first have a
+    /// separate domain. Replays must keep this even for identical overrides.
     pub fn board_rules(&self, mode: Mode, stage: u16, style: Style) -> carve_sim::Hash {
         use sha2::{Digest, Sha256};
         let digest = carve_sim::RulesManifest {
@@ -550,6 +552,24 @@ impl Course {
         } else {
             digest
         }
+    }
+
+    /// Candidate for successor boards only. Bind the mode even when two
+    /// profiles resolve to identical physics, zones and start policies.
+    pub fn successor_board_rules(&self, mode: Mode, stage: u16, style: Style) -> carve_sim::Hash {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"carve/board-rules/v3\0");
+        h.update([mode.wire_id()]);
+        h.update(stage.to_le_bytes());
+        h.update(
+            carve_sim::RulesManifest {
+                style,
+                ..self.manifest
+            }
+            .digest(),
+        );
+        h.finalize().into()
     }
 }
 

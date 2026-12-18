@@ -59,6 +59,111 @@ fn board(map: &Map, course: &Course) -> Board {
 }
 
 #[test]
+fn shipped_ranked_boards_are_distinct_across_modes_and_stages() -> Result<()> {
+    use std::{collections::HashSet, sync::Arc};
+    let (map, _) = fixture()?;
+    let mut keys = HashSet::new();
+    let mut digests = HashSet::new();
+    for mode in [Mode::Surf, Mode::Bhop] {
+        let cfg = mode.physics();
+        let courses = Arc::new(Courses::compile(
+            &map,
+            cfg,
+            mode,
+            0,
+            Source::Saved,
+            courses::parse(GATES)?,
+        )?);
+        let signed = crate::CertifiedRules::for_layout(
+            mode,
+            cfg,
+            map.collision.content,
+            courses.clone(),
+            false,
+            crate::IdentityScope::Signed,
+        );
+        let course = &courses.tracks[0];
+        assert_eq!(course.stages, 2);
+        // Use the same map ID, content and track for both ranked policies.
+        for style in Style::ALL.into_iter().filter(|&s| signed.allows_style(s)) {
+            for stage in 0..=course.stages + 1 {
+                let key = Board {
+                    sim_version: cfg.sim_version(),
+                    stage,
+                    style,
+                    rules: course.board_rules(mode, stage, style),
+                    ..board(&map, course)
+                };
+                assert_eq!(signed.expected(key)?.rules_sha256, key.rules);
+                assert!(keys.insert(key), "duplicate {mode:?} board {key:?}");
+                // The digest itself must distinguish the two shipped modes
+                // even without the separate sim_version dimension.
+                assert!(digests.insert((stage, style, key.rules)));
+            }
+        }
+    }
+    assert_eq!(keys.len(), 16); // two modes × two signed styles × four stages
+    Ok(())
+}
+
+#[test]
+fn successor_distinguishes_the_legacy_cross_mode_collision() -> Result<()> {
+    use std::collections::HashSet;
+    let (map, _) = fixture()?;
+    let mut successors = HashSet::new();
+    for revision in [SimRevision::V1, SimRevision::V2] {
+        let cfg = Physics {
+            revision,
+            ..Physics::BHOP
+        };
+        let courses = Courses::compile(
+            &map,
+            cfg,
+            Mode::Bhop,
+            0,
+            Source::Saved,
+            courses::parse(GATES)?,
+        )?;
+        let course = &courses.tracks[0];
+        // Intentionally reuse a single compiled course, right down to the
+        // encoded start policies. Only the mode argument changes.
+        for style in Style::ALL {
+            let manifest = carve_sim::RulesManifest {
+                style,
+                ..course.manifest
+            }
+            .digest();
+            for stage in 0..=course.stages + 1 {
+                let legacy = |mode| Board {
+                    sim_version: cfg.sim_version(),
+                    stage,
+                    style,
+                    rules: course.board_rules(mode, stage, style),
+                    ..board(&map, course)
+                };
+                let surf = legacy(Mode::Surf);
+                let bhop = legacy(Mode::Bhop);
+                assert_eq!(bhop.rules, manifest);
+                if stage <= 1 {
+                    assert_eq!(surf, bhop);
+                } else {
+                    assert_ne!(surf.rules, bhop.rules);
+                }
+                for mode in [Mode::Surf, Mode::Bhop] {
+                    let next = course.successor_board_rules(mode, stage, style);
+                    assert_ne!(next, legacy(mode).rules);
+                    assert!(
+                        successors.insert(next),
+                        "{revision:?} {mode:?} {stage} {style:?}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn same_tick_sections_keep_their_own_splits_ghosts_and_terminal_proofs() -> Result<()> {
     let (map, courses) = fixture()?;
     let courses = std::sync::Arc::new(courses);

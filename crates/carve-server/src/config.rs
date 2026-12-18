@@ -503,6 +503,36 @@ mod tests {
     use super::*;
     use carve_sim::{Body, Physics};
     #[test]
+    fn shipped_ranked_templates_resolve_to_the_guarded_presets() -> Result<()> {
+        // The plugin board guard covers these two byte-exact profiles. Check
+        // all five templates after applying each map's overrides and enabling ranking.
+        let issuer = carve_net::auth::Issuer::generate()?;
+        for text in [
+            include_str!("../../../config/server.toml"),
+            include_str!("../../../config/surf.toml"),
+            include_str!("../../../config/bhop.toml"),
+            include_str!("../../../config/surf-eu.toml"),
+            include_str!("../../../config/bhop-eu.toml"),
+        ] {
+            let mut cfg: ServerConfig = toml::from_str(text)?;
+            cfg.auth.issuer = issuer.public_key();
+            cfg.validate()?;
+            assert_eq!(cfg.network_competition()?, NetworkCompetition::Ranked);
+            assert!(!cfg.mapcycle.is_empty());
+            for name in &cfg.mapcycle {
+                let mode = cfg.physics.mode(name)?;
+                assert_eq!(mode, Mode::for_map(name));
+                let physics = cfg.maps.resolve(name, &cfg.physics)?;
+                assert_eq!(physics.bytes(), mode.physics().bytes(), "{name}");
+                if let Some(hub) = cfg.hub.ruleset {
+                    assert_eq!((hub.mode, hub.tickrate), (mode, physics.rate));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn toml_config_loads_typed_modules_and_preserves_css_defaults() -> Result<()> {
         let mut c: ServerConfig = toml::from_str(
             r#"
