@@ -1407,8 +1407,11 @@ fn structured_sheet_asks_roundtrip_and_reject_cross_attempt_actions() -> Result<
         assert!(r.ask(stale).is_err());
     }
     pump(&mut r, Some("!styles"))?;
-    let pick = r.sheet().context("styles")?.ask(Choice::Pick(1));
+    let styles = r.sheet().context("styles")?;
+    let pick = styles.ask(Choice::Pick(1));
+    let alternate = styles.ask(Choice::Alternate);
     d.server.command(0, "!r")?;
     assert!(d.server.ask(0, pick).is_err());
+    assert!(d.server.ask(0, alternate).is_err());
     Ok(())
 }

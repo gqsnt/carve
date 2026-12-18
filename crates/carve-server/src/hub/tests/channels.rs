@@ -777,6 +777,15 @@ fn signed_private_finish_public_proofs_rank_admission_and_scratch_restart() -> R
 
 #[test]
 fn revocation_aborts_at_both_commit_boundaries() -> Result<()> {
+    aborted_transfer(false)
+}
+
+#[test]
+fn fresh_attempt_aborts_at_both_commit_boundaries() -> Result<()> {
+    aborted_transfer(true)
+}
+
+fn aborted_transfer(restart: bool) -> Result<()> {
     for enter in [false, true] {
         let (f, mut c) = fleet()?;
         let issuer = auth::Issuer::generate()?;
@@ -798,8 +807,19 @@ fn revocation_aborts_at_both_commit_boundaries() -> Result<()> {
         wait(&mut h, Instant::now(), |h| h.head(2).is_some())?;
         pump(&mut h, &mut r, 12, None)?;
         let offer = r.transition().context("missing prepare")?;
+        let interrupt = |hub: &mut Hub| -> Result<()> {
+            if restart {
+                let (i, p) = hub.locate(id).context("runner")?;
+                let before = hub.attempt(id).context("old attempt")?;
+                hub.worlds[i].game.server.command(p, "!r")?;
+                assert_ne!(before, hub.attempt(id).context("new attempt")?);
+                Ok(())
+            } else {
+                revoke(hub, &f, owner)
+            }
+        };
         if !enter {
-            revoke(&mut h, &f, owner)?;
+            interrupt(&mut h)?;
         }
         r.prepared(world::Prepared {
             destination: offer.destination,
@@ -810,7 +830,7 @@ fn revocation_aborts_at_both_commit_boundaries() -> Result<()> {
         if enter {
             let commit = r.transition().context("missing commit")?;
             assert_eq!(commit.phase, Phase::Commit);
-            revoke(&mut h, &f, owner)?;
+            interrupt(&mut h)?;
             let arena = h.worlds[dest].game.server.arena.clone();
             let start = Instant::now();
             while r.transition().is_some() {

@@ -298,6 +298,12 @@ impl Server {
             m.accepts(ask) && open.origin == s.runner.board(),
             "stale or invalid sheet action"
         );
+        if matches!(
+            ask.choice,
+            Choice::Pick(_) | Choice::Watch(_) | Choice::Race(_) | Choice::Alternate
+        ) {
+            ensure!(open.attempt == s.runner.attempt(), "attempt changed");
+        }
         let (page, kind, board, query) = (m.page, m.kind, m.board, open.query);
         match ask.choice {
             Choice::Close => {
@@ -314,7 +320,6 @@ impl Server {
             }
             Choice::Board(next) => self.open_sheet(id, kind, 1, Some(next), query),
             Choice::Watch(i) | Choice::Race(i) => {
-                ensure!(open.attempt == s.runner.attempt(), "attempt changed");
                 let record = *open.records.get(usize::from(i)).context("missing record")?;
                 let race = matches!(ask.choice, Choice::Race(_));
                 ensure!(
@@ -335,7 +340,6 @@ impl Server {
                 }
             }
             Choice::Pick(i) => {
-                ensure!(open.attempt == s.runner.attempt(), "attempt changed");
                 let row = m.rows.get(usize::from(i)).copied().context("missing row")?;
                 let number = usize::from(page - 1) * ROWS + usize::from(i);
                 let extension = open.extension;
