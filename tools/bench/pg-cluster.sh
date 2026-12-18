@@ -17,16 +17,19 @@ if [[ ${1:-} == --million-rows ]]; then
 shared_buffers = 1GB
 max_wal_size = 4GB
 wal_buffers = 32MB
-# Avoid a second write of each WAL segment while seeding the SSD.
-# All WAL data must still reach durable storage before commit returns.
-wal_init_zero = off
-wal_sync_method = fdatasync
+# Keep whole segments allocated. Extending sparse WAL files during the
+# first record burst made synchronous commits stall on the test SSD.
+wal_init_zero = on
 wal_compression = lz4
 track_wal_io_timing = on
 track_io_timing = on
 log_autovacuum_min_duration = 0
 log_checkpoints = on
 PG
+    # Synchronous writes on Linux keep the durability boundary at commit.
+    if [[ $(uname -s) == Linux ]]; then
+        echo 'wal_sync_method = open_datasync' >> "$cluster/data/postgresql.conf"
+    fi
 fi
 function stop_carve_test_postgres() {
     if [[ -f "$cluster/data/postmaster.pid" ]]; then

@@ -118,7 +118,8 @@ def oracle(r):
 
 
 def controls(r):
-    units = {name: r.compile(name, "lib") for name in ("server", "sim", "lab", "client")}
+    units = {name: r.compile(name, "lib") for name in ("sim", "lab", "client")}
+    units["server"] = r.compile("server", "test", "runtime", "test-support")
     r.begin()
     results = {}
 
