@@ -651,7 +651,10 @@ impl Game {
                 self.from_height = previous.hud.watching.map_or(0, |w| w.eye);
             }
             self.observe_attempt(&previous);
-            if previous.hud.phase != self.view.hud.phase {
+            if self.view.hud.watching.is_some() {
+                // A fresh authoritative pose can arrive between input ticks.
+                self.motion.watch(&self.view, &self.physics);
+            } else if previous.hud.phase != self.view.hud.phase {
                 self.motion.snap(&self.view);
             }
             if adjust.cut || changed_camera(&previous, &self.view) {

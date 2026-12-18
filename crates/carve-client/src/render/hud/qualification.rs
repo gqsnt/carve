@@ -18,6 +18,63 @@ impl Hud {
     }
 
     #[cfg(feature = "audio")]
+    pub(crate) fn check_strip(&self, surf: bool, left: bool) -> Result<()> {
+        let scale = self.atlas.scale;
+        let cx = self.logical[0] * 0.5;
+        let y = self.logical[1] * 0.58 + 44.;
+        let half = if surf { 106. } else { 78. };
+        let mut count = 0;
+        let mut dot = false;
+        let mut turns = 0;
+        let mut lit = 0;
+        for q in &self.data {
+            let [u, v, w, h] = q.rect.map(|f| f / scale);
+            if (u - cx).abs() > half || !(y - 19. ..=y + 62.).contains(&v) {
+                continue;
+            }
+            ensure!(q.style[0] >= 0. && q.uv == [0.; 4], "text in strip");
+            ensure!(
+                v - h * 0.5 > self.logical[1] * 0.5 + 28.,
+                "strip covers aim"
+            );
+            count += 1;
+            if w == 8. && h == 8. && q.color == theme::MINT {
+                ensure!(
+                    (u < cx) == left && (u - cx).abs() >= 12.,
+                    "turn dot direction"
+                );
+                dot = true;
+            }
+            if surf
+                && (44. ..60.).contains(&(u - (cx - 40.)).abs())
+                && (v - y - 26.).abs() < 5.
+                && w < 13.
+                && q.style[3].abs() > 0.1
+            {
+                turns += 1;
+                if q.color == theme::MINT {
+                    ensure!((u < cx - 40.) == left, "wrong turn icon");
+                    lit += 1;
+                }
+            }
+        }
+        ensure!(
+            dot && count == if surf { 40 } else { 32 },
+            "strip shapes {count} dot {dot}"
+        );
+        ensure!(
+            (turns, lit) == if surf { (8, 4) } else { (0, 0) },
+            "turns {turns} lit {lit}"
+        );
+        println!(
+            "HANDS strip shapes={count} glyphs=0 dot={dot} surf_turns={} active={}",
+            turns / 4,
+            lit / 4
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "audio")]
     pub(crate) fn check_peek(&self) -> Result<()> {
         let [w, h] = self.logical.map(|v| v * self.atlas.scale);
         ensure!(self.data.len() > 20, "empty Peek");

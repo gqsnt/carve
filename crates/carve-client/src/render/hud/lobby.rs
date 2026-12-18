@@ -262,7 +262,7 @@ impl Canvas<'_> {
         }
     }
 
-    fn line(&mut self, a: [f32; 2], b: [f32; 2], stroke: f32, color: Color) {
+    pub(super) fn line(&mut self, a: [f32; 2], b: [f32; 2], stroke: f32, color: Color) {
         let (x, y) = (b[0] - a[0], b[1] - a[1]);
         let len = x.hypot(y) + stroke;
         self.shape(

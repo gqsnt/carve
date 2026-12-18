@@ -261,6 +261,7 @@ fn hands_course() -> Result<()> {
             };
             course_frames(&mut play, &frame, base, mode)?;
             typing_frames(&mut play, &frame, mode)?;
+            spectator_frames(&mut play, &frame, base, mode)?;
         }
     }
     Ok(())
@@ -366,5 +367,68 @@ fn typing_frames(p: &mut Play, frame: &Frame, mode: &str) -> Result<()> {
         }
     }
     p.ui.open(&mut p.game, Panel::Play);
+    Ok(())
+}
+
+fn spectator_frames(p: &mut Play, frame: &Frame, base: carve_net::View, mode: &str) -> Result<()> {
+    use carve_net::{Avatar, SessionId};
+    use carve_sim::{
+        Weapon,
+        buttons::*,
+        game::{ReplayTimeline, Stance, Watching},
+    };
+    let surf = mode == "surf";
+    for (tag, live) in [("spectate", true), ("replay", false)] {
+        p.game.view = base;
+        feel::frame(p, "flow")?;
+        let g = &mut p.game;
+        let v = &mut g.view;
+        let rate = g.physics.rate;
+        let slot = usize::from(!live);
+        v.focus = live.then_some(SessionId(154));
+        v.playback = (!live).then_some(ReplayTimeline {
+            tick: 3462,
+            last: 8122,
+            quarters: 8,
+            cin: true,
+            trainer: -65,
+        });
+        v.hud.watching = Some(Watching {
+            world: live,
+            weapon: Weapon::Knife,
+            speed: if surf { 162844 } else { 47402 },
+            buttons: if live { JUMP } else { DUCK },
+            eye: 4096,
+        });
+        v.hud.phase = if live { Phase::Running } else { Phase::Invalid };
+        v.ghosts = [None, None];
+        let pose = Avatar::player(&v.player, 13);
+        let mut start = pose;
+        let dt = rate.dt() * if live { 1. } else { 2. };
+        start.position.z += 516. * dt;
+        start.yaw -= if live { 120. } else { -120. } * dt;
+        v.ghosts[slot] = Some(start);
+        g.motion.cut(v, &g.physics);
+        assert!(!g.motion.show_vz);
+        v.tick = v.tick.wrapping_add(1);
+        if let Some(t) = v.playback.as_mut() {
+            t.tick += 2
+        }
+        v.ghosts[slot] = Some(pose);
+        v.hud.watching.as_mut().unwrap().buttons = match (surf, live) {
+            (true, true) => LEFT | TURN_LEFT,
+            (true, false) => RIGHT | TURN_RIGHT | DUCK,
+            (false, true) => FORWARD | RIGHT,
+            (false, false) => LEFT | RIGHT | DUCK,
+        };
+        g.motion.watch(v, &g.physics);
+        assert!(g.motion.show_vz);
+        assert_eq!(g.motion.vz, -516);
+        assert_eq!(g.motion.spectator.jumping(), live);
+        assert_eq!(g.stance(), Stance::Spectate);
+        p.ui.update(g, Duration::from_millis(300));
+        frame.check(p, &format!("{mode}-{tag}"), None)?;
+        p.hud.check_strip(surf, live)?;
+    }
     Ok(())
 }

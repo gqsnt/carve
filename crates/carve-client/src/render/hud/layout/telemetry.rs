@@ -54,17 +54,27 @@ impl Canvas<'_> {
     // Tabular advances centre the live digit count without moving the
     // pivot when a value changes within a column count.
     fn speed_field(&self, g: &Game) -> (Face, f32, f32, f32) {
-        let bhop = g.mode() == Mode::Bhop;
+        let watching = g.view.hud.watching.is_some();
+        let bhop = !watching && g.mode() == Mode::Bhop;
         let face = if bhop { Label } else { Speed };
         let digits = g.motion.vh.unsigned_abs().checked_ilog10().unwrap_or(0) + 1;
         let width = self.width(face, "0") * digits as f32;
-        let y = self.size[1] * if bhop { 0.914 } else { 0.61 };
+        let y = self.size[1]
+            * if watching {
+                0.58
+            } else if bhop {
+                0.914
+            } else {
+                0.61
+            };
         (face, self.size[0] * 0.5 + width * 0.5, y, width)
     }
 
     pub(super) fn speed(&mut self, g: &Game, ui: &Interface) {
         let (face, right, y, w) = self.speed_field(g);
-        let ink = if g.mode() == Mode::Bhop && g.view.hud.phase == Phase::Ready {
+        let ink = if g.view.hud.watching.is_some() {
+            PAPER
+        } else if g.mode() == Mode::Bhop && g.view.hud.phase == Phase::Ready {
             match g.motion.prespeed {
                 Prespeed::Warning => theme::AMBER,
                 Prespeed::Over => RED,
@@ -94,12 +104,17 @@ impl Canvas<'_> {
     }
 
     pub(super) fn vertical(&mut self, g: &Game, ui: &Interface) {
-        let opacity = if ui.studio.active || ui.options.preset == Preset::Telemetry {
+        let opacity = if g.view.hud.watching.is_some() {
+            if !g.motion.show_vz {
+                return;
+            }
+            1.
+        } else if ui.studio.active || ui.options.preset == Preset::Telemetry {
             1.
         } else {
             ui.flow.vertical()
         };
-        if opacity <= 0. || g.view.hud.watching.is_some() {
+        if opacity <= 0. {
             return;
         }
         let (face, edge, y, w) = self.speed_field(g);
@@ -119,7 +134,9 @@ impl Canvas<'_> {
         };
         let y = if surf { y + 8. } else { y };
         let z = g.motion.vz;
-        let color = if g.motion.capped {
+        let color = if g.view.hud.watching.is_some() {
+            SUB
+        } else if g.motion.capped {
             RED
         } else if !ui.options.vz_dir_color || z == 0 {
             SUB
@@ -149,7 +166,7 @@ impl Canvas<'_> {
         let s = g.view.hud;
         let paused = g.view.playback.is_some_and(|p| p.quarters == 0);
         let preview = ui.studio.active && s.phase != Phase::Running && !paused;
-        if !paused && !preview && s.phase != Phase::Running {
+        if g.view.playback.is_none() && !preview && s.phase != Phase::Running {
             return;
         }
         if s.phase == Phase::Finished && ui.mode_hud.show_finish && !preview {
@@ -162,7 +179,11 @@ impl Canvas<'_> {
         let bhop = g.mode() == Mode::Bhop;
         let field = self.width(Time, &value);
         let right = (self.size[0] + field) * 0.5;
-        let y = self.size[1] * if bhop { 0.88 } else { 0.665 };
+        let y = if s.watching.is_some() {
+            self.size[1] * 0.035 + 32.
+        } else {
+            self.size[1] * if bhop { 0.88 } else { 0.665 }
+        };
         let split = value.find('.').unwrap_or(value.len());
         let (whole, tail) = value.split_at(split);
         self.field = Some([right - field, y - 15., field, 30.]);
@@ -239,7 +260,11 @@ impl Canvas<'_> {
             + 7.;
         let width = prefix + count as f32 * cell;
         let right = (self.size[0] + width) * 0.5;
-        let y = self.size[1] * if bhop { 0.944 } else { 0.71 };
+        let y = if s.watching.is_some() {
+            self.size[1] * 0.035 + 61.
+        } else {
+            self.size[1] * if bhop { 0.944 } else { 0.71 }
+        };
         let mut x = right - width + prefix;
         self.field = Some([right - width, y - 10., width, 20.]);
         let start = self.data.len();
@@ -266,6 +291,8 @@ impl Canvas<'_> {
         let s = g.view.hud;
         let (tag, color) = if let Some(id) = g.view.focus {
             (label!("WATCHING   #{id}"), theme::SKY)
+        } else if g.view.playback.is_some() {
+            (label!("WATCHING   REPLAY"), theme::SKY)
         } else if let Some(w) = s.watching {
             (
                 label!("WATCHING   {}", if w.world { "WR" } else { "PB" }),
@@ -347,10 +374,7 @@ impl Canvas<'_> {
     }
 
     pub(super) fn keys(&mut self, g: &Game, ui: &Interface, keys: &[String; 6]) {
-        let current = g.view.hud.watching.map_or_else(
-            || g.controls.buttons() | g.last_input.buttons & (JUMP | USE),
-            |w| w.buttons,
-        );
+        let current = g.controls.buttons() | g.last_input.buttons & (JUMP | USE);
         let x = self.anchor(ui, 0.975) - 94.;
         let y = self.size[1] * 0.63;
         for (i, key) in [FORWARD, LEFT, BACK, RIGHT, JUMP, DUCK]
@@ -410,12 +434,14 @@ impl Canvas<'_> {
         let mut y = self.size[1] * 0.72;
         let mut widgets = g.widgets().0;
         widgets.sort_unstable_by_key(|item| item.map(|d| d.order));
+        let show_trainer = ui.mode_hud.show_strafetrainer
+            && !(g.view.hud.watching.is_some() && g.mode() == Mode::Surf);
         let mut trainer = false;
         for d in widgets.into_iter().flatten() {
             let [n, count, _] = g.view.widgets.get(d.slot);
             let (value, ink) = match d.slot {
                 HudSlot::SSJ => continue,
-                HudSlot::TRAINER if !ui.mode_hud.show_strafetrainer => continue,
+                HudSlot::TRAINER if !show_trainer => continue,
                 HudSlot::TRAINER => {
                     trainer = true;
                     let value = g.view.playback.map_or(n, |t| i32::from(t.trainer));
@@ -444,7 +470,7 @@ impl Canvas<'_> {
             self.right(Body, &value, right, y, ink);
             y += 22.;
         }
-        if !trainer && ui.mode_hud.show_strafetrainer {
+        if !trainer && show_trainer {
             if let Some(t) = g.view.playback {
                 self.right(Body, &label!("Strafe    {}%", t.trainer), right, y, SUB);
             } else if ui.studio.active {

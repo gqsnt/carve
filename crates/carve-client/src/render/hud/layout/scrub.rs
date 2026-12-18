@@ -80,7 +80,11 @@ impl Scrub {
 }
 fn bar([w, h]: [f32; 2]) -> Option<[f32; 3]> {
     let l = (w - 44.).min(760.);
-    (h >= 400. && w >= 630.).then_some([(w - l) * 0.5, h - 183., l])
+    (h >= 400. && w >= 630.).then_some([
+        (w - l) * 0.5,
+        (h - 183.).max(0.58 * h + 114.).min(h - 76.),
+        l,
+    ])
 }
 impl Canvas<'_> {
     pub(super) fn scrub(&mut self, t: ReplayTimeline) {

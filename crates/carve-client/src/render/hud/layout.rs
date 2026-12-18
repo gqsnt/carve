@@ -26,6 +26,7 @@ mod context;
 mod group;
 mod scoreboard;
 mod scrub;
+mod spectator;
 mod ssj;
 mod studio;
 mod telemetry;
@@ -197,11 +198,20 @@ impl Canvas<'_> {
             if m.show_timer {
                 self.group(ui, boxes, R::Timer, |c| c.timer(g, ui));
             }
-            if m.show_speed {
-                self.group(ui, boxes, R::Speed, |c| c.speed(g, ui));
-            }
-            if m.show_vz {
-                self.group(ui, boxes, R::Vertical, |c| c.vertical(g, ui));
+            let watching = g.view.hud.watching.is_some();
+            if watching {
+                // Use a single fixed anchor independent of the runner's
+                // Studio layout. This also keeps local key labels out of view.
+                self.speed(g, ui);
+                self.vertical(g, ui);
+                self.actions(g);
+            } else {
+                if m.show_speed {
+                    self.group(ui, boxes, R::Speed, |c| c.speed(g, ui));
+                }
+                if m.show_vz {
+                    self.group(ui, boxes, R::Vertical, |c| c.vertical(g, ui));
+                }
             }
             if m.show_weapon {
                 self.group(ui, boxes, R::Weapon, |c| c.weapon(g, ui));
@@ -218,7 +228,7 @@ impl Canvas<'_> {
             if m.show_ssj && !editing {
                 self.group(ui, boxes, R::Ssj, |c| c.history(g, ui));
             }
-            if m.show_keypresses || g.view.hud.watching.is_some() {
+            if m.show_keypresses && !watching {
                 self.group(ui, boxes, R::Keys, |c| c.keys(g, ui, keys));
             }
             if m.show_saves {

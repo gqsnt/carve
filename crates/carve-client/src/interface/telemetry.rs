@@ -85,6 +85,7 @@ pub(crate) struct Motion {
     pub capped: bool,
     pub prespeed: Prespeed,
     pub accel: [f32; 3],
+    pub spectator: super::spectator::Spectator,
     phase: Phase,
     serial: u32,
     gate: u32,
@@ -108,10 +109,13 @@ impl Motion {
             accel: self.accel,
             ..Default::default()
         };
+        if v.hud.watching.is_some() {
+            self.watch(v, cfg);
+            return;
+        }
         self.snap(v);
         self.capped = v.player.velocity.z.abs() >= cfg.max_velocity * 0.95;
-        self.show_vz =
-            !v.player.grounded() && v.hud.watching.is_none() && v.player.velocity.z.abs() >= 120.;
+        self.show_vz = !v.player.grounded() && v.player.velocity.z.abs() >= 120.;
         self.acceleration.append(
             Point {
                 ns: 0,
@@ -120,6 +124,14 @@ impl Motion {
             self.accel,
         );
     }
+    pub fn watch(&mut self, v: &View, cfg: &Physics) {
+        self.spectator.observe(v, cfg.rate);
+        self.phase = v.hud.phase;
+        self.vh = vh(v).round() as i32;
+        self.show_vz = self.spectator.vertical.is_some();
+        self.vz = self.spectator.vertical.unwrap_or(0);
+        self.capped = false;
+    }
     pub fn snap(&mut self, v: &View) {
         self.phase = v.hud.phase;
         self.vh = vh(v).round() as i32;
@@ -127,6 +139,10 @@ impl Motion {
         self.gate = 0;
     }
     pub fn tick(&mut self, v: &View, step: &Step, cfg: &Physics, limit: Option<f32>) {
+        if v.hud.watching.is_some() {
+            self.watch(v, cfg);
+            return;
+        }
         let dt = u64::from(cfg.rate.interval().subsec_nanos());
         self.ns += dt;
         let speed = vh(v);
@@ -146,14 +162,12 @@ impl Motion {
             }
         }
 
-        // Ghost packets without measured vertical velocity must never
-        // borrow the local spectator's velocity.
         let z = v.player.velocity.z.abs();
         let grounded = v.player.grounded() && !step.movement.ramp_touch;
         self.capped = z >= cfg.max_velocity * if self.capped { 0.92 } else { 0.95 };
         self.quiet = if z < 60. { self.quiet + dt } else { 0 };
         self.ground = if grounded { self.ground + dt } else { 0 };
-        if v.hud.watching.is_some() || self.quiet >= 250_000_000 || self.ground >= 100_000_000 {
+        if self.quiet >= 250_000_000 || self.ground >= 100_000_000 {
             self.show_vz = false;
         } else if !grounded && z >= 120. && !self.show_vz {
             self.show_vz = true;

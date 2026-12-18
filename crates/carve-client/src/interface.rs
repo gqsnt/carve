@@ -4,6 +4,7 @@ mod completion;
 mod context;
 pub(crate) use context::{ContextSurface, ResultKind};
 mod protect;
+mod spectator;
 pub use protect::Protection;
 pub mod studio;
 pub(crate) mod telemetry;
