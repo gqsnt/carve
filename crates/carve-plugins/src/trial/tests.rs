@@ -254,7 +254,6 @@ fn same_tick_sections_keep_their_own_splits_ghosts_and_terminal_proofs() -> Resu
         assert_eq!(verified.run, run);
         assert_eq!(verified.splits, splits);
         assert_eq!(verified.signals.samples, u64::from(verified.applied));
-        assert_eq!(verified.signals.dropped, 0);
         let expected = signed.expected(run.board)?;
         let mut attempt = carve_db::Submission {
             run,

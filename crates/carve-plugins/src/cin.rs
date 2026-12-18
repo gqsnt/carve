@@ -534,11 +534,7 @@ pub fn verify_submission(
             && fields.manifest.course_sha256 == expected.course_sha256,
         "attempt and proof disagree"
     );
-    let proof = replay_stream(map, None, &mut r, fields)?;
-    ensure!(
-        proof.signals.samples == u64::from(proof.applied) && proof.signals.dropped == 0,
-        "incomplete telemetry"
-    );
+    replay_stream(map, None, &mut r, fields)?;
     Ok(())
 }
 
@@ -643,6 +639,10 @@ fn replay_stream(
     }
     ensure!(r.0.is_empty(), "trailing input bytes");
     ensure!(digest(&p, &io)? == finish_sha256, "finish state mismatch");
+    ensure!(
+        monitor.counts.samples == u64::from(applied),
+        "incomplete telemetry"
+    );
     Ok(Verification {
         signals: monitor.counts,
         run,

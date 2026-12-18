@@ -132,8 +132,7 @@ def main():
                  f"pg_rss_kib={statistics.median(int(r['pg_rss_kib']) for r in rows)} "
                  f"pg_pss_kib={statistics.median(int(r['pg_pss_kib']) for r in rows)} "
                  f"cin_bytes={r['cin_bytes']} "
-                 f"flags_dropped/total={sum(int(r['dropped_flags']) for r in rows)}/"
-                 f"{sum(int(r['flags']) for r in rows)}")
+                 f"flags={sum(int(r['flags']) for r in rows)}")
             if opts.suite == "hub":
                 emit(f"UDP payload Mbps={statistics.median(float(v['udp_payload_mbps']) for v in rows):.5f} "
                      f"max_probes={max(int(v['max_probes']) for v in rows)} "

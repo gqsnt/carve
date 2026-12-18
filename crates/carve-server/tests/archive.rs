@@ -523,7 +523,6 @@ fn direct_offline_host_retains_every_ranked_proof_through_fiftieth() -> Result<(
         assert_eq!(verified.run, record.run);
         assert_eq!(verified.splits, proof.splits);
         assert_eq!(verified.signals.samples, u64::from(verified.applied));
-        assert_eq!(verified.signals.dropped, 0);
     }
     Ok(())
 }

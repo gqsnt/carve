@@ -370,11 +370,6 @@ impl World {
         if let Some(slot) = self.slots.get_mut(id)
             && let Some(s) = slot.take()
         {
-            if let Some(signals) = s.runner.signals()
-                && signals.dropped > 0
-            {
-                eprintln!("Dropped {} telemetry samples", signals.dropped);
-            }
             self.by_session.remove(&s.session);
             self.by_account.remove(&s.runner.id);
             self.generations[id] = s.epoch;
@@ -603,7 +598,6 @@ impl World {
                 s.last = Step::default();
                 continue;
             }
-            let before = r.signals().map_or(0, |t| t.dropped);
             s.last = match self.host.step(&self.arena.map, r, cmd) {
                 Ok(result) => result,
                 Err(e) => {
@@ -615,7 +609,6 @@ impl World {
                     Step::default()
                 }
             };
-            stats.errors += r.signals().map_or(0, |t| t.dropped.saturating_sub(before));
             if epoch != r.view_epoch || s.last.teleported {
                 s.epoch = s.epoch.wrapping_add(1);
             }

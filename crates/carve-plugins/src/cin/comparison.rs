@@ -113,7 +113,7 @@ fn compare_legacy_movement() -> Result<()> {
             // After a divergence these inputs no longer describe human
             // play. Count all signals anyway and report the first one.
             ensure!(
-                signals.counts.samples == truth.signals.samples && signals.counts.dropped == 0,
+                signals.counts.samples == truth.signals.samples,
                 "incomplete comparison"
             );
             ensure!(

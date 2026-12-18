@@ -156,7 +156,6 @@ struct Counters {
     vm_kib: u64,
     pg_peak: u64,
     signals: u64,
-    dropped: u64,
     moving: u64,
     airborne: u64,
     timed: u64,
@@ -309,7 +308,6 @@ fn exercise(s: &mut Server, n: usize, ticks: u32, mode: &str) -> Result<(Vec<u64
         c.capture += r.capture_bytes();
         let stats = r.signals().context("missing telemetry")?;
         c.signals += u64::from(stats.flags.into_iter().sum::<u32>());
-        c.dropped += u64::from(stats.dropped);
         ensure!(
             stats.samples + u64::from(*skip) == u64::from(ticks + WARM),
             "runner {id} got {stats} and {skip} skipped hooks in {ticks}+{WARM} ticks"
@@ -411,7 +409,9 @@ fn main() -> Result<()> {
         "map,dt_us,players,ticks,mode,cache,map_us,ready_us,rss_kib,hwm_kib,bsp_bytes,cache_bytes,hits,writes,p50_us,p95_us,p99_us,max_us,mean_us,moving_pct,air_pct,timed_pct,jumps,restarts,teleports,wire_bytes,gaps,errors,overflows,backend,modules,command_mix,extra_commands,cin_bytes,flags,dropped_flags,pg_rss_kib,pg_sum_hwm_kib,pg_pss_kib,warm_cin_bytes,warm_rss_kib,wall_ms,vm_kib,pg_sample_peak_kib,udp_payload_mbps,avatar_shed,held_poses,max_probes"
     );
     println!(
-        "{},{},{n},{ticks},{},{},{load_us},{ready_us},{rss},{peak},{},{},{},{},{:.3},{:.3},{:.3},{:.3},{mean:.3},{:.2},{:.2},{:.2},{},{},{},{},{},{},{},{backend},{modules},{mix},{},{},{},{},{pg_rss},{pg_hwm},{pg_pss},{},{},{},{},{},{:.5},{},{},{}",
+        // Legacy CSV reserves dropped_flags as zero. Monitoring is synchronous,
+        // and a missing sample fails the per-runner check in exercise().
+        "{},{},{n},{ticks},{},{},{load_us},{ready_us},{rss},{peak},{},{},{},{},{:.3},{:.3},{:.3},{:.3},{mean:.3},{:.2},{:.2},{:.2},{},{},{},{},{},{},{},{backend},{modules},{mix},{},{},{},0,{pg_rss},{pg_hwm},{pg_pss},{},{},{},{},{},{:.5},{},{},{}",
         arena.name,
         cfg.rate.interval().as_micros(),
         args[5],
@@ -437,7 +437,6 @@ fn main() -> Result<()> {
         c.commands,
         c.capture,
         c.signals,
-        c.dropped,
         c.warm_bytes,
         c.warm_rss,
         c.wall_ms,

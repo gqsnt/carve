@@ -699,7 +699,6 @@ fn listed_wr_survives_udp_disconnect_during_verification() -> Result<()> {
     let proof = carve_plugins::cin::verify(&hub.world(0).arena.map, &raw)?;
     assert_eq!(proof.run, record.run);
     assert_eq!(proof.signals.samples, u64::from(proof.applied));
-    assert_eq!(proof.signals.dropped, 0);
     assert_eq!(hub.snapshot().verifications, 1);
     pump(&mut hub, &mut witness, 40, None)?;
     let mut last = None;

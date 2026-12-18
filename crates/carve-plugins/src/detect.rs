@@ -203,14 +203,13 @@ impl Detector for AnticheatDetector {
 pub struct SignalCounts {
     pub samples: u64,
     pub flags: [u32; 3],
-    pub dropped: u32,
 }
 impl std::fmt::Display for SignalCounts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "samples={} cadence={} reversals={} yaw_snap={} dropped={}",
-            self.samples, self.flags[0], self.flags[1], self.flags[2], self.dropped
+            "samples={} cadence={} reversals={} yaw_snap={}",
+            self.samples, self.flags[0], self.flags[1], self.flags[2]
         )
     }
 }
@@ -274,6 +273,7 @@ mod tests {
         for dt_ns in [15_000_000, 10_000_000, 7_812_500] {
             let mut a = AnticheatDetector::default();
             let mut b = AnticheatDetector::default();
+            let mut monitor = Monitor::default();
             let mut flags = [0; 3];
             let stats = allocation_counter::measure(|| {
                 for tick in 1..=200 {
@@ -311,10 +311,22 @@ mod tests {
                     };
                     let mut second = None;
                     b.sample(event, &mut |e| second = Some(bytes(e)));
+                    monitor.observe(event);
                     assert_eq!(native.map(bytes), second);
                 }
             });
             assert_eq!(flags, [1, 1, 1]);
+            assert_eq!(
+                monitor.counts,
+                SignalCounts {
+                    samples: 200,
+                    flags
+                }
+            );
+            assert_eq!(
+                monitor.counts.to_string(),
+                "samples=200 cadence=1 reversals=1 yaw_snap=1"
+            );
             assert_eq!(stats.count_total, 0);
         }
     }

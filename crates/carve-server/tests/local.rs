@@ -809,7 +809,7 @@ fn kernel_signals_are_allocation_free_and_never_write_incident_rows() -> Result<
             stats.count_total
         );
         assert_eq!(counts.flags, [1, 1, 1]);
-        assert_eq!(counts.dropped, 0);
+        assert_eq!(counts.samples, u64::from(time + 60));
         assert_eq!(stats.count_total, 0);
         assert_eq!(s.online(), 1);
         drop(s);
