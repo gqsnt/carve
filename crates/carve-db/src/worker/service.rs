@@ -99,7 +99,11 @@ impl StorageService {
                         db.refresh(&mut view, part)?;
                     }
                     Ok(Worker {
-                        lane: verify::Lane::start(tasks.0.clone())?,
+                        lane: verify::Lane::start(
+                            tasks.0.clone(),
+                            #[cfg(feature = "test-support")]
+                            metrics.clone(),
+                        )?,
                         db,
                         cursor,
                         view: Arc::new(view),
@@ -341,7 +345,7 @@ impl<D: Engine> Worker<D> {
         self.counters.published.store(high, Ordering::Release);
         Ok(())
     }
-    fn handle(&mut self, id: u64, job: Work) -> Result<()> {
+    fn handle(&mut self, mail: &Mailbox, id: u64, job: Work) -> Result<()> {
         let world = self.worlds.get_mut(&id).context("inactive map instance")?;
         let map = world.map;
         match job {
@@ -379,7 +383,7 @@ impl<D: Engine> Worker<D> {
             }
             Work::Batch(batch) => {
                 let results = world.results.clone();
-                return self.batch(id, map, &results, batch);
+                return self.batch(mail, id, map, &results, batch);
             }
             Work::Ghost(id) => {
                 // Multiple worlds can request the same replay before any
@@ -394,7 +398,14 @@ impl<D: Engine> Worker<D> {
         }
         self.reconcile(true)
     }
-    fn batch(&mut self, id: u64, map: MapId, results: &Replies, batch: Staged) -> Result<()> {
+    fn batch(
+        &mut self,
+        mail: &Mailbox,
+        id: u64,
+        map: MapId,
+        results: &Replies,
+        batch: Staged,
+    ) -> Result<()> {
         let quantum = if batch.atomic {
             batch.rows.len()
         } else {
@@ -409,22 +420,34 @@ impl<D: Engine> Worker<D> {
         while !rows.as_slice().is_empty() {
             let mut chunk: Vec<_> = rows.by_ref().take(quantum).collect();
             let mut permits: Vec<_> = credits.by_ref().take(chunk.len()).collect();
-            let mut candidates = Vec::new();
             while !chunk.is_empty() {
+                // A release can span hundreds of transactions. Respect
+                // completion priority here and on each rolled-back retry.
+                // A tie on a new board may already have become an ordinary PB.
+                while self.lane.in_flight != 0
+                    && let Some(done) = Inbox::completed(mail)
+                {
+                    self.complete(done);
+                }
                 let answer = RecordGate::candidates(&chunk, map)
                     .and_then(|gate| self.db.commit(&chunk, gate));
                 if let Err(e) = &answer
                     && let Some(&gate::Replay(i)) = e.downcast_ref()
                     && let Some(verifier) = chunk.get(i).and_then(|r| r.verifier.clone())
                 {
-                    // SQL has rolled back. Retry only the remaining rows,
-                    // in original order, before handing off any replays.
-                    candidates.push(verify::VerifyJob {
+                    // The transaction has rolled back. Hand off this row
+                    // without blocking and retry only the remaining rows
+                    // in original order. Keep the original credit and ticket.
+                    let job = verify::VerifyJob {
                         world_id: id,
                         submission: chunk.remove(i),
                         credit: permits.remove(i),
                         verifier,
-                    });
+                    };
+                    let world = self.worlds.get_mut(&id).context("inactive map instance")?;
+                    if self.lane.submit(job, results) {
+                        world.verifying += 1;
+                    }
                     continue;
                 }
                 update |= answer
@@ -432,14 +455,6 @@ impl<D: Engine> Worker<D> {
                     .is_ok_and(|v| v.iter().any(|r| r.saved.is_some()));
                 answers.push((permits, answer));
                 break;
-            }
-            if !candidates.is_empty() {
-                let world = self.worlds.get_mut(&id).context("inactive map instance")?;
-                for job in candidates {
-                    if self.lane.submit(job, results) {
-                        world.verifying += 1;
-                    }
-                }
             }
             // A long burst must still publish remote moderation.
             if checkpoint.elapsed() >= Duration::from_millis(200) {
@@ -593,7 +608,7 @@ impl<D: Engine> Worker<D> {
                     if !lag.is_zero() {
                         thread::sleep(lag)
                     }
-                    if let Err(e) = self.handle(id, job)
+                    if let Err(e) = self.handle(mail, id, job)
                         && let Some(w) = self.worlds.get(&id)
                     {
                         failed(&w.output, format!("{e:#}"));

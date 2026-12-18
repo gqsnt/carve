@@ -792,15 +792,50 @@ mod tests {
         };
         for (resets, n) in [(true, 12_000u32), (false, 500_005)] {
             let mut s = Stream::new(cfg);
+            // The incident recorder is gone. Check every retained byte at
+            // the append boundary, including the last command before each
+            // reset, page rollover and the fail-closed capacity limit.
+            let mut last = [0; 6];
+            let mut checked = 0;
+            let mut checkpoints = 0;
+            let mut hash = Sha256::new();
             let coverage = allocation_counter::measure(|| {
                 for tick in 0..n {
                     if resets {
                         s.restart();
                     }
+                    let offset = s.len();
+                    let index = s.count;
                     s.push(&player, &io, input(tick)).unwrap();
+                    if s.truncated {
+                        assert_eq!(s.len(), 0);
+                        continue;
+                    }
+                    let encoded = &s.bytes[offset - s.pages.used..];
+                    hash.update(encoded);
+                    let mut r = Reader(encoded);
+                    if index.is_multiple_of(INTERVAL) {
+                        let (p, state) = r.anchor(&map, index == 0).unwrap();
+                        assert_eq!(p.words(), player.words());
+                        assert_eq!(state, io);
+                        last = [0; 6];
+                        checkpoints += 1;
+                    }
+                    assert_eq!(
+                        words(decode(&mut r, &mut last, SimRevision::V2).unwrap()),
+                        words(input(tick))
+                    );
+                    assert!(r.0.is_empty());
+                    checked += 1;
                 }
             });
             assert_eq!(coverage.count_total, 0);
+            if resets {
+                assert_eq!((checked, checkpoints), (n, n));
+            } else {
+                assert!(checked > 250_000 && checked < n);
+                assert_eq!(checkpoints, checked.div_ceil(INTERVAL));
+            }
             assert_eq!(s.truncated, !resets);
             assert!(s.pages.blocks.is_empty() && s.len() < 1024);
             // Once an overlong proof is discarded, the next attempt
@@ -819,7 +854,10 @@ mod tests {
                 words(input(n - 1))
             );
             assert!(r.0.is_empty());
-            println!("stream ticks={n} resets={resets} alloc=0 bytes={}", s.len());
+            println!(
+                "stream ticks={n} resets={resets} alloc=0 checked={checked} checkpoints={checkpoints} sha={:x}",
+                hash.finalize()
+            );
         }
         Ok(())
     }

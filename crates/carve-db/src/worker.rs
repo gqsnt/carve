@@ -528,6 +528,8 @@ pub fn delayed(
 #[cfg(feature = "test-support")]
 #[derive(Default)]
 pub struct Counters {
+    pub verifier_delay_ns: std::sync::atomic::AtomicU64,
+    pub verifications: std::sync::atomic::AtomicU64,
     pub score_queries: std::sync::atomic::AtomicU64,
     pub full_loads: std::sync::atomic::AtomicU64,
     pub policy_reads: std::sync::atomic::AtomicU64,

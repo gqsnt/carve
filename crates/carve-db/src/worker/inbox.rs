@@ -50,6 +50,13 @@ impl Inbox {
             .push_back(result);
         wake.notify_one();
     }
+    pub fn completed(mail: &Mailbox) -> Option<VerifyDone> {
+        mail.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .verified
+            .pop_front()
+    }
     pub fn next(mail: &Mailbox, due: Option<Instant>) -> Next {
         let (lock, wake) = mail.as_ref();
         let mut inbox = lock.lock().unwrap_or_else(|e| e.into_inner());

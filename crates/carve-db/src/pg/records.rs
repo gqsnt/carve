@@ -49,6 +49,7 @@ pub(super) struct Plan {
     pub publish: postgres::Statement,
     revision: postgres::Statement,
     hint: postgres::Statement,
+    eligible: postgres::Statement,
     standings: postgres::Statement,
     append: postgres::Statement,
     split: postgres::Statement,
@@ -60,6 +61,9 @@ impl Plan {
             publish: db.prepare(authority::PG_PUBLISH)?,
             revision: db.prepare(authority::REVISION)?,
             hint: db.prepare(blob::PREFLIGHT)?,
+            eligible: db.prepare("SELECT NOT EXISTS(SELECT 1 FROM erased_accounts WHERE account_id=$1)
+                 AND NOT EXISTS(SELECT 1 FROM bans WHERE account_id=$1 AND revoked IS NULL
+                 AND (expires IS NULL OR expires>extract(epoch FROM now())))")?,
             standings: db.prepare("WITH board AS NOT MATERIALIZED (
                   SELECT * FROM records WHERE map=$1 AND map_sha256=$2 AND supplement_sha256=$3
                     AND rules_sha256=$4 AND track=$5 AND stage=$6 AND style=$7 AND sim_version=$9),
@@ -120,14 +124,7 @@ impl Plan {
     ) -> Result<Outcome> {
         let run = attempt.run;
         if gate.signed(index) {
-            let eligible: bool = tx
-                .query_one(
-                    "SELECT NOT EXISTS(SELECT 1 FROM erased_accounts WHERE account_id=$1)
-                 AND NOT EXISTS(SELECT 1 FROM bans WHERE account_id=$1 AND revoked IS NULL
-                 AND (expires IS NULL OR expires>extract(epoch FROM now())))",
-                    &[&run.player.0],
-                )?
-                .try_get(0)?;
+            let eligible: bool = tx.query_one(&self.eligible, &[&run.player.0])?.try_get(0)?;
             ensure!(eligible, "account banned or erased");
         }
         let b = run.board;

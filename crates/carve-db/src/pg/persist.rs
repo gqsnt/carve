@@ -33,7 +33,7 @@ impl PgStore {
         let mut uncertain = None;
         let mut delay = Duration::from_millis(25);
         loop {
-            let result = self.attempt(rows, &mut uncertain, gate);
+            let result = self.attempt(rows, &mut uncertain, gate, deadline);
             match result {
                 Ok(v) => return Ok(v),
                 Err(e)
@@ -61,6 +61,7 @@ impl PgStore {
         batch: &[Submission],
         uncertain: &mut Option<Attempt>,
         gate: RecordGate<'_>,
+        deadline: Instant,
     ) -> Result<Vec<Outcome>> {
         if let Some(previous) = uncertain {
             let status: Option<String> = self
@@ -95,18 +96,38 @@ impl PgStore {
                     )
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let mut tx = self
-                .sql
-                .build_transaction()
-                .isolation_level(postgres::IsolationLevel::Serializable)
-                .start()?;
-            // These fixed-shape, indexed board queries are reused across
-            // thousands of players. Avoid parameter-specific replanning
-            // while holding the cursor. Keep admission and reads on auto.
-            tx.batch_execute("SET LOCAL plan_cache_mode = force_generic_plan")?;
+            // A competing publisher may have advanced the singleton while
+            // this serializable transaction waited for it. In that case no
+            // writes have run. Retry with a fresh snapshot and the same
+            // staged files. Eligibility is always checked under the lock.
             #[cfg(feature = "test-support")]
-            let start = Instant::now();
-            let xid: String = tx.query_one(&self.plan.lock, &[])?.try_get(0)?;
+            let mut first_lock = None;
+            let (mut tx, xid) = loop {
+                let mut tx = self
+                    .sql
+                    .build_transaction()
+                    .isolation_level(postgres::IsolationLevel::Serializable)
+                    .start()?;
+                // These fixed-shape, indexed board queries are reused across
+                // thousands of players. Avoid parameter-specific replanning
+                // while holding the cursor. Keep admission and reads on auto.
+                tx.batch_execute("SET LOCAL plan_cache_mode = force_generic_plan")?;
+                #[cfg(feature = "test-support")]
+                first_lock.get_or_insert_with(Instant::now);
+                match tx.query_one(&self.plan.lock, &[]) {
+                    Ok(row) => break (tx, row.try_get::<_, String>(0)?),
+                    Err(e)
+                        if e.code()
+                            == Some(&postgres::error::SqlState::T_R_SERIALIZATION_FAILURE)
+                            && Instant::now() < deadline =>
+                    {
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            #[cfg(feature = "test-support")]
+            let start = first_lock.context("missing lock sample")?;
             #[cfg(feature = "test-support")]
             let wait = start.elapsed().as_nanos() as u64;
             let mut outcomes = Vec::with_capacity(batch.len());

@@ -193,14 +193,18 @@ const SCORES: &str = "SELECT r.id, r.player, p.display_name, r.tick_ns, r.ticks,
       AND r.map_sha256=?9 AND r.supplement_sha256=?10 AND r.sim_version=?11 AND (?6 IS NULL OR r.player=?6)
     ORDER BY r.elapsed_ns, r.id LIMIT ?7 OFFSET ?8";
 
-// An optional player expressed as an OR disables the personal_times
-// index in SQLite. An absent PB then scans the entire leaderboard.
-const PERSONAL: &str = "SELECT r.id, r.player, p.display_name, r.tick_ns, r.ticks, r.elapsed_ns,
-           r.jumps, r.strafes, r.sync, r.finish_speed
-    FROM records AS r INNER JOIN players AS p ON r.player=p.id
-    WHERE r.map=?1 AND r.rules_sha256=?2 AND r.track=?3 AND r.stage=?4 AND r.style=?5
-      AND r.map_sha256=?9 AND r.supplement_sha256=?10 AND r.sim_version=?11 AND r.player=?6
-    ORDER BY r.elapsed_ns, r.id LIMIT ?7 OFFSET ?8";
+// Keep the player lookup independent of the board's content hashes.
+// With bound parameters SQLite can otherwise choose leaderboard and
+// scan every tied time on the board just to establish that no PB exists.
+const PERSONAL: &str = "WITH mine AS MATERIALIZED (
+    SELECT id,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync,finish_speed,
+           rules_sha256,map_sha256,supplement_sha256,sim_version
+    FROM records WHERE player=?6 AND map=?1 AND track=?3 AND stage=?4 AND style=?5)
+    SELECT r.id,r.player,p.display_name,r.tick_ns,r.ticks,r.elapsed_ns,
+           r.jumps,r.strafes,r.sync,r.finish_speed
+    FROM mine r JOIN players p ON p.id=r.player
+    WHERE r.rules_sha256=?2 AND r.map_sha256=?9 AND r.supplement_sha256=?10 AND r.sim_version=?11
+    ORDER BY r.elapsed_ns,r.id LIMIT ?7 OFFSET ?8";
 
 fn best(db: &Connection, b: Board, player: Option<PlayerId>) -> Result<Option<Record>> {
     let mut statement = db.prepare_cached(if player.is_some() { PERSONAL } else { SCORES })?;
@@ -279,13 +283,13 @@ fn insert(
 ) -> Result<Outcome> {
     let b = run.board;
     if gate.signed(index) {
-        let eligible: bool = tx.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM erased_accounts WHERE account_id=?1)
+        let eligible: bool = tx
+            .prepare_cached(
+                "SELECT NOT EXISTS(SELECT 1 FROM erased_accounts WHERE account_id=?1)
              AND NOT EXISTS(SELECT 1 FROM bans WHERE account_id=?1 AND revoked IS NULL
              AND (expires IS NULL OR expires>unixepoch()))",
-            [run.player.0],
-            |r| r.get(0),
-        )?;
+            )?
+            .query_row([run.player.0], |r| r.get(0))?;
         ensure!(eligible, "account banned or erased");
     }
     let old = best(tx, b, Some(run.player))?;

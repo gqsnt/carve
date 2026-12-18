@@ -27,12 +27,23 @@ pub(super) struct Lane {
 }
 
 impl Lane {
-    pub fn start(mail: Mailbox) -> Result<Self> {
+    pub fn start(
+        mail: Mailbox,
+        #[cfg(feature = "test-support")] metrics: Arc<Counters>,
+    ) -> Result<Self> {
         let (tx, rx) = mpsc::sync_channel::<VerifyJob>(VERIFIER_DEPTH);
         let thread = thread::Builder::new()
             .name("carve-verifier".into())
             .spawn(move || {
                 for job in rx {
+                    #[cfg(feature = "test-support")]
+                    {
+                        metrics.verifications.fetch_add(1, Ordering::Release);
+                        let ns = metrics.verifier_delay_ns.load(Ordering::Acquire);
+                        if ns != 0 {
+                            thread::sleep(std::time::Duration::from_nanos(ns));
+                        }
+                    }
                     let verdict =
                         catch_unwind(AssertUnwindSafe(|| (job.verifier)(&job.submission)))
                             .unwrap_or_else(|_| Err(anyhow::anyhow!("verifier panicked")))
