@@ -208,17 +208,17 @@ def storage(r):
         report = test(r, archive, backend + "_incident_retention", ignored=ignored)
         need("report playback ready" in report, "report playback")
         incidents.extend(re.findall(r"EVD1 unranked after GC visible=3000 resets=3 checkpoints=14 state=(\w+)", report))
-        report = test(r, archive, backend + "_portable", ignored=ignored)
-        proofs.extend(re.findall(r"VFY3 byte-identical across databases local_ids=absent tampered=8/8 ns=(\d+)", report))
+        report = test(r, archive, backend + "_stored_lcl1", ignored=ignored)
+        proofs.extend(re.findall(r"LCL1 stored sha256=([a-f0-9]{64}) tampered=8/8 ns=(\d+)", report))
         r.measured(backend)
     test(r, archive, "legacy_versions_remain_readable")
     need("sealed CGH1 CGH2 CGH3 CGH4" in test(r, archive, "frozen_render_tapes"), "ghost compatibility")
     test(r, admission, "stored_local_and_lossy_udp_inputs_reproduce_subtick_finishes")
     need(len(incidents) == 4 and len(set(incidents)) == 1, "incident state mismatch")
     need(len(migrations) == 6 and len(set(migrations)) == 1, "migration content mismatch")
-    need(proofs == ["1731091123"] * 2, "wrong proof time")
-    r.metrics.update(incidents=incidents, migrations=migrations, portable_ns=proofs, first_join_denied=2,
-                     rejected_portable_tampers=16, legacy=["VFY1", "VFY2", "CGH1", "CGH2", "CGH3", "CGH4"])
+    need(len(proofs) == 2 and proofs[0] == proofs[1] and proofs[0][1] == "1731091123", "stored LCL1 mismatch")
+    r.metrics.update(incidents=incidents, migrations=migrations, lcl1_sha256=proofs[0][0], lcl1_ns=proofs[0][1], first_join_denied=2,
+                     rejected_lcl1_tampers=16, legacy=["VFY1", "VFY2", "CGH1", "CGH2", "CGH3", "CGH4"])
     r.measured("reopen", "evidence")
     r.witness.update(completeness=True, perturbation=True)
 

@@ -220,7 +220,7 @@ impl Hub {
         }
         let _ = game.transition(p, None);
         if !cancel && let Some(s) = game.server.session_mut(p) {
-            s.runner.notice(format_args!("runner unavailable"))
+            s.notice(format_args!("runner unavailable"))
         }
     }
     pub(super) fn transfers(&mut self, now: Instant) {
@@ -324,7 +324,8 @@ impl Hub {
         next.address = prev.address;
         next.chat.level = prev.chat.level;
         next.chat.follow(&mut prev.chat);
-        next.runner.ordered = prev.runner.ordered.take();
+        prev.drain_notices();
+        next.ordered = prev.ordered.take();
         dst.server.by_session.remove(&temp);
         dst.server.by_session.insert(session, slot);
         dst.server.event_resume(slot);
@@ -345,7 +346,7 @@ impl Hub {
             && let Err(e) = dst.server.watch(slot, watch)
             && let Some(s) = dst.server.session_mut(slot)
         {
-            s.runner.notice(format_args!("{e}"))
+            s.notice(format_args!("{e}"))
         }
         dst.traffic.transfers += 1;
         dst.snapshot(slot, true);
@@ -374,7 +375,7 @@ impl Dedicated {
             peer.travel = None;
             let _ = self.transition(p, None);
             if let Some(s) = self.server.session_mut(p) {
-                s.runner.notice(format_args!("Transfer cancelled · {err}"));
+                s.notice(format_args!("Transfer cancelled · {err}"));
             }
         }
     }

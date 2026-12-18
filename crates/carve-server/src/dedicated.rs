@@ -758,7 +758,7 @@ impl Dedicated {
                 self.server.session_mut(id)?.principal = principal;
                 self.server.session_mut(id)?.address = Some(invite.addr.ip());
                 self.server.session_mut(id)?.chat.level = level;
-                self.server.session_mut(id)?.runner.begin_delivery();
+                self.server.session_mut(id)?.begin_delivery();
                 self.routes.insert((addr, token), id);
                 self.peers[id] = Some(Box::new(Peer::new(
                     invite,
@@ -902,13 +902,7 @@ impl Dedicated {
                     peer.enter = Some(dest);
                 }
             }
-            PacketKind::EventsAck => self
-                .server
-                .session_mut(id)?
-                .runner
-                .ordered
-                .as_mut()?
-                .ack(&p)?,
+            PacketKind::EventsAck => self.server.session_mut(id)?.ordered.as_mut()?.ack(&p)?,
             PacketKind::ScoreRequest
                 if p.payload.len() == 1 && p.payload[0] < carve_net::SCORE_PAGES =>
             {
@@ -1010,7 +1004,7 @@ impl Dedicated {
                         && let Some(s) = self.server.session_mut(id)
                     {
                         s.runner
-                            .notify(carve_net::NoticeTone::Error, format_args!("{e}"));
+                            .notify(carve_plugins::Tone::Error, format_args!("{e}"));
                     }
                 }
             }
@@ -1275,10 +1269,10 @@ impl Dedicated {
         );
         let tick = self.server.clock();
         if !force
-            && let Some(lane) = self
-                .server
-                .session_mut(id)
-                .and_then(|s| s.runner.ordered.as_mut())
+            && let Some(lane) = self.server.session_mut(id).and_then(|s| {
+                s.drain_notices();
+                s.ordered.as_mut()
+            })
         {
             self.traffic.event_drops += lane.counters.dropped.saturating_sub(peer.event_counts.0);
             self.traffic.event_overflow +=
@@ -1662,7 +1656,7 @@ impl Server {
                 s.session,
                 Name::from(&r.name).ok()?,
                 r.player.style,
-                r.readout(),
+                view::readout(r),
                 ping(id),
             ));
         }

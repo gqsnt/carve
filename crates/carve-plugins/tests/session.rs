@@ -119,13 +119,13 @@ fn ranked_main_stage_bonus_styles_and_bots_across_wal_reopen() -> Result<()> {
         let mut r = h.join(&map, "sam", false)?;
         assert_eq!(r.phase(), Phase::Idle);
         step(&mut h, &map, &mut r, 1)?;
-        assert_eq!(r.readout().phase, Phase::Ready);
+        assert_eq!(r.hud_facts().phase, Phase::Ready);
         step(&mut h, &map, &mut r, 74)?;
-        let split = r.readout();
+        let split = r.hud_facts();
         assert_eq!(split.phase, Phase::Running);
         assert!(split.split_ns > 0 && split.split_ns < split.elapsed_ns);
         step(&mut h, &map, &mut r, 190)?;
-        let fin = r.readout();
+        let fin = r.hud_facts();
         assert_eq!(fin.phase, Phase::Finished);
         assert!(fin.elapsed_ns > 1_800_000_000 && fin.elapsed_ns < 2_000_000_000);
         assert_ne!(
@@ -153,7 +153,7 @@ fn ranked_main_stage_bonus_styles_and_bots_across_wal_reopen() -> Result<()> {
         assert_eq!(r.track(), 1);
         assert_eq!(r.pr_ns, None);
         step(&mut h, &map, &mut r, 100)?;
-        assert_eq!(r.readout().phase, Phase::Finished);
+        assert_eq!(r.hud_facts().phase, Phase::Finished);
         assert!(r.pr_ns.is_some());
         h.command(&map, &mut r, "!m")?;
         assert_eq!(r.pr_ns, Some(fin.elapsed_ns));
@@ -259,7 +259,7 @@ fn practice_restores_player_and_delayed_contacts_and_never_awards_records() -> R
     let second = r.player;
     h.command(&map, &mut r, "!prev")?;
     assert_eq!(r.player, first);
-    assert_eq!(r.readout().selection, 1);
+    assert_eq!(r.hud_facts().selection, 1);
     assert_ne!(r.io.targetname(&map), "delayed");
     step(&mut h, &map, &mut r, 20)?;
     assert_eq!(r.io.targetname(&map), "delayed");
@@ -270,10 +270,10 @@ fn practice_restores_player_and_delayed_contacts_and_never_awards_records() -> R
     assert_eq!(r.player, first);
     h.command(&map, &mut r, "!tele 2")?;
     assert_eq!(r.player, second);
-    assert_eq!(r.readout().phase, Phase::Practice);
+    assert_eq!(r.hud_facts().phase, Phase::Practice);
     step(&mut h, &map, &mut r, 250)?;
     assert!(h.storage().best(r.board(), None)?.is_none());
-    let end = r.readout();
+    let end = r.hud_facts();
     assert_eq!((end.phase, end.elapsed_ns), (Phase::Practice, 0));
     assert_eq!(
         end.comparison.map(|c| c.gate),
@@ -281,7 +281,7 @@ fn practice_restores_player_and_delayed_contacts_and_never_awards_records() -> R
     );
     assert!(r.context().finish.is_none());
     h.command(&map, &mut r, "!noclip")?;
-    assert!(r.readout().comparison.is_none());
+    assert!(r.hud_facts().comparison.is_none());
     assert_eq!(r.player.mode, MoveMode::Noclip);
     h.command(&map, &mut r, "!noclip")?;
     assert_eq!(r.player.mode, MoveMode::Walk);
@@ -290,11 +290,11 @@ fn practice_restores_player_and_delayed_contacts_and_never_awards_records() -> R
     h.command(&map, &mut r, "!p")?;
     assert_eq!(r.phase(), Phase::Idle);
     h.step(&map, &mut r, UserCmd::default())?;
-    assert_eq!(r.readout().phase, Phase::Ready);
+    assert_eq!(r.hud_facts().phase, Phase::Ready);
     h.command(&map, &mut r, "!r")?;
-    assert_eq!(r.readout().saved, 2);
+    assert_eq!(r.hud_facts().saved, 2);
     h.command(&map, &mut r, "!style sw")?;
-    assert_eq!(r.readout().saved, 0);
+    assert_eq!(r.hud_facts().saved, 0);
     Ok(())
 }
 
@@ -318,13 +318,13 @@ fn reject_prespeed_skipped_checkpoints_and_unauthorized_edits() -> Result<()> {
     guest.player.ground = None;
     guest.player.velocity = Vec3::X * 2000.;
     step(&mut h, &map, &mut guest, 6)?;
-    assert_eq!(guest.readout().phase, Phase::Invalid);
+    assert_eq!(guest.hud_facts().phase, Phase::Invalid);
     assert!(guest.context().invalid_prespeed);
     h.command(&map, &mut guest, "!r")?;
     step(&mut h, &map, &mut guest, 50)?;
     guest.player.position.x = 250.;
     step(&mut h, &map, &mut guest, 30)?;
-    assert_eq!(guest.readout().phase, Phase::Invalid);
+    assert_eq!(guest.hud_facts().phase, Phase::Invalid);
     assert!(!guest.context().invalid_prespeed);
     for cmd in [
         "!zone start",
@@ -342,12 +342,12 @@ fn reject_prespeed_skipped_checkpoints_and_unauthorized_edits() -> Result<()> {
     let mut editor = h.join(&map, "creator", true)?;
     editor.player.position.x = 55.;
     h.command(&map, &mut editor, "!zone start")?;
-    assert_eq!(editor.readout().phase, Phase::Practice);
+    assert_eq!(editor.hud_facts().phase, Phase::Practice);
     assert_ne!(editor.board(), board);
     assert_eq!(guest.board(), board);
     step(&mut h, &map, &mut guest, 1)?;
     assert_eq!(guest.board(), editor.board());
-    assert_eq!(guest.readout().phase, Phase::Ready);
+    assert_eq!(guest.hud_facts().phase, Phase::Ready);
     Ok(())
 }
 
@@ -410,10 +410,10 @@ fn thin_gate_is_seen_between_endpoints_but_teleport_does_not_skip_it() -> Result
     r.player.velocity = Vec3::X * 10_000.;
     r.player.position.z = 30.;
     step(&mut h, &m, &mut r, 1)?;
-    assert_eq!(r.readout().phase, Phase::Running);
-    assert!(r.readout().split_ns > 0);
+    assert_eq!(r.hud_facts().phase, Phase::Running);
+    assert!(r.hud_facts().split_ns > 0);
     step(&mut h, &m, &mut r, 1)?;
-    assert_eq!(r.readout().phase, Phase::Finished);
+    assert_eq!(r.hud_facts().phase, Phase::Finished);
     let time = r.pr_ns.context("timing")?;
     assert!((6_600_000..6_800_000).contains(&time));
 
@@ -444,7 +444,7 @@ fn thin_gate_is_seen_between_endpoints_but_teleport_does_not_skip_it() -> Result
     r.player.position.z = 30.;
     let result = h.step(&t, &mut r, UserCmd::default())?;
     assert!(result.teleported);
-    assert_eq!(r.readout().phase, Phase::Invalid);
+    assert_eq!(r.hud_facts().phase, Phase::Invalid);
     assert_eq!(r.pr_ns, None);
     Ok(())
 }
@@ -528,7 +528,7 @@ fn modules_control_commands_capture_and_mode_hooks() -> Result<()> {
     }
     h.command(&m, &mut a, "!r")?;
     h.command(&m, &mut a, "sm_hide")?;
-    assert!(a.readout().hidden);
+    assert!(a.hud_facts().hidden);
     h.command(&m, &mut a, "!mapinfo")?;
     assert!(a.notice.text.contains("bhop") && a.notice.text.contains("100 Hz"));
     assert!(h.command(&m, &mut a, "!ssj all").is_err());
@@ -595,7 +595,7 @@ fn signed_checkpoint_and_finish_deltas_and_board_commands() -> Result<()> {
     let mut h = with_features(&m, carve_sim::Mode::Surf, carve_plugins::Features::ALL)?;
     let mut first = h.join(&m, "Mira", false)?;
     step(&mut h, &m, &mut first, 200)?;
-    let record = first.readout().comparison.context("first finish")?;
+    let record = first.hud_facts().comparison.context("first finish")?;
     assert_eq!(record.gate, Gate::Finish);
     assert_eq!(record.speed, 26000);
     assert_eq!((record.world, record.personal), (None, None));
@@ -613,7 +613,7 @@ fn signed_checkpoint_and_finish_deltas_and_board_commands() -> Result<()> {
     for _ in 0..80 {
         h.step(&m, &mut second, walk)?;
     }
-    let c = second.readout().comparison.context("checkpoint")?;
+    let c = second.hud_facts().comparison.context("checkpoint")?;
     assert_eq!(c.gate, Gate::Checkpoint(1));
     assert_eq!(c.personal, None);
     let world = c.world.context("wr comparison")?;
@@ -623,7 +623,7 @@ fn signed_checkpoint_and_finish_deltas_and_board_commands() -> Result<()> {
         h.step(&m, &mut second, walk)?;
     }
     assert_eq!(second.phase(), Phase::Finished);
-    let outcome = second.readout().comparison.context("finish")?;
+    let outcome = second.hud_facts().comparison.context("finish")?;
     assert_eq!(outcome.gate, Gate::Finish);
     assert_eq!(outcome.world.context("wr comparison")?.speed, Some(-8000));
     h.command(&m, &mut second, "sm_rank")?;
@@ -631,10 +631,10 @@ fn signed_checkpoint_and_finish_deltas_and_board_commands() -> Result<()> {
     h.command(&m, &mut second, "!top")?;
     assert!(second.notice.text.contains("#1 Mira") && second.notice.text.contains("#2 Jon"));
     h.command(&m, &mut second, "!r")?;
-    assert!(second.readout().comparison.is_none());
+    assert!(second.hud_facts().comparison.is_none());
     let info = allocation_counter::measure(|| step(&mut h, &m, &mut second, 58).unwrap());
     assert_eq!(info.count_total, 0);
-    let pace = second.readout().comparison.context("running")?;
+    let pace = second.hud_facts().comparison.context("running")?;
     assert_eq!(pace.gate, Gate::Checkpoint(1));
     let pr = pace.personal.context("PR")?;
     assert!(pr.millis < 0);
@@ -642,20 +642,20 @@ fn signed_checkpoint_and_finish_deltas_and_board_commands() -> Result<()> {
     assert_eq!(pace.world.context("tied")?.millis, 0);
     step(&mut h, &m, &mut second, 50)?;
     assert_eq!(
-        second.readout().comparison.context("next stage")?.gate,
+        second.hud_facts().comparison.context("next stage")?.gate,
         Gate::Stage(2)
     );
     step(&mut h, &m, &mut second, 100)?;
-    let finish = second.readout().comparison.context("finish")?;
+    let finish = second.hud_facts().comparison.context("finish")?;
     assert_eq!(finish.world.context("WR")?.millis, 0);
     assert!(finish.personal.context("PR")?.millis < 0);
     assert_eq!(finish.personal.context("PR")?.speed, Some(8000));
     h.command(&m, &mut second, "!b")?;
-    assert!(second.readout().comparison.is_none());
+    assert!(second.hud_facts().comparison.is_none());
     step(&mut h, &m, &mut second, 90)?;
     assert!(
         second
-            .readout()
+            .hud_facts()
             .comparison
             .context("bonus")?
             .personal
@@ -665,7 +665,7 @@ fn signed_checkpoint_and_finish_deltas_and_board_commands() -> Result<()> {
     step(&mut h, &m, &mut second, 90)?;
     assert_eq!(
         second
-            .readout()
+            .hud_facts()
             .comparison
             .context("bonus")?
             .personal
@@ -691,7 +691,7 @@ fn spectating_a_bot_holds_player_io_and_restarts_safely() -> Result<()> {
         let io = r.io.clone();
         let epoch = r.view_epoch;
         step(&mut h, &m, &mut r, 36)?;
-        let view = r.readout();
+        let view = r.hud_facts();
         let watch = view.watching.context("bot")?;
         assert_eq!(watch.world, world);
         assert!(watch.speed.abs_diff(26000) < 160);
@@ -733,7 +733,7 @@ fn surf_stages_launch_independently_and_reuse_full_run_section_records() -> Resu
     let stage = a.board();
     assert_eq!(stage.stage, 2);
     assert_eq!(a.phase(), Phase::Ready);
-    assert!(a.readout().single_stage);
+    assert!(a.hud_facts().single_stage);
     let best = a.pr_ns.context("in-run stage record")?;
     // The full-speed runner leaves the stage area at x=317 and crosses
     // the finish at x=533. Arrival at x=283 is not the stage start.
@@ -766,10 +766,10 @@ fn surf_stages_launch_independently_and_reuse_full_run_section_records() -> Resu
     for _ in 0..50 {
         h.step(&m, &mut b, UserCmd::default())?;
     }
-    assert_eq!(b.readout().elapsed_ns, 0);
+    assert_eq!(b.hud_facts().elapsed_ns, 0);
     step(&mut h, &m, &mut b, 110)?;
     assert_eq!(b.phase(), Phase::Finished);
-    let report = b.readout().comparison.context("stage finish")?;
+    let report = b.hud_facts().comparison.context("stage finish")?;
     assert_eq!(report.gate, Gate::Finish);
     assert!(report.world.context("stage WR")?.millis > 0);
     assert!(report.personal.is_none());
@@ -790,7 +790,7 @@ fn surf_stages_launch_independently_and_reuse_full_run_section_records() -> Resu
     assert_eq!(splits[0].number, 1);
     h.command(&m, &mut b, "!m")?;
     assert_eq!(b.board(), full);
-    assert!(!b.readout().single_stage);
+    assert!(!b.hud_facts().single_stage);
     assert_eq!(b.pr_ns, None);
     h.command(&m, &mut b, "sm_b1")?;
     assert_eq!(b.board().track, 1);
@@ -831,7 +831,7 @@ fn solo_stage_requires_its_own_checkpoints_and_practice_stays_unranked() -> Resu
         }
     }
     assert_eq!(r.phase(), Phase::Ready);
-    assert_eq!(r.readout().elapsed_ns, 0);
+    assert_eq!(r.hud_facts().elapsed_ns, 0);
     h.command(&m, &mut r, "!r")?;
     step(&mut h, &m, &mut r, 110)?;
     assert_eq!(r.phase(), Phase::Finished);
@@ -890,7 +890,7 @@ fn style_shortcuts_strafe_edges_and_previous_tick_sync() -> Result<()> {
                 ..UserCmd::default()
             };
             h.step(&m, &mut a, cmd)?;
-            let read = a.readout();
+            let read = a.hud_facts();
             assert_eq!(read.strafes, [1, 1, 1, 2][i], "{alias} tick {i}");
             assert_eq!(read.sync, [0, 10000, 10000, 6666][i], "{alias} tick {i}");
         }
@@ -926,7 +926,7 @@ fn paired_stage_and_checkpoint_brushes_are_alternatives_on_one_board() -> Result
     db.replace_zones(id, &gates)?;
     let mut h = Host::new(&m, Physics::SURF, Box::new(db), "surf_test", 42, 0)?;
     let mut a = h.join(&m, "Mira", false)?;
-    assert_eq!(a.readout().stages, 2);
+    assert_eq!(a.hud_facts().stages, 2);
     step(&mut h, &m, &mut a, 175)?;
     assert_eq!(a.phase(), Phase::Finished);
     let id = h.storage().best(a.board(), None)?.context("main")?.id;
@@ -1090,39 +1090,39 @@ fn spectating_uses_recorded_splits_and_seeks_without_advancing_live_state() -> R
         .context("missing record")?;
     let splits = h.storage().splits(best.id)?;
     assert_eq!(splits.len(), 2);
-    assert_eq!(r.readout().stage, 2);
+    assert_eq!(r.hud_facts().stage, 2);
     h.command(&m, &mut r, "!spec")?;
     let player = r.player;
     let io = r.io.clone();
-    assert_eq!((r.readout().stage, r.readout().elapsed_ns), (1, 0));
+    assert_eq!((r.hud_facts().stage, r.hud_facts().elapsed_ns), (1, 0));
     let before = r.view_epoch;
     for args in ["NaN", "-inf", "1e200", "bad"] {
         assert!(h.command(&m, &mut r, &format!("!seek {args}")).is_err());
     }
     assert_eq!(before, r.view_epoch);
     h.command(&m, &mut r, "sm_seek 1.15")?;
-    assert_eq!(r.readout().stage, 2);
+    assert_eq!(r.hud_facts().stage, 2);
     assert_ne!(before, r.view_epoch);
-    assert_eq!(r.readout().split_ns, splits[1].elapsed_ns);
-    let cmp = r.readout().comparison.context("stage delta")?;
+    assert_eq!(r.hud_facts().split_ns, splits[1].elapsed_ns);
+    let cmp = r.hud_facts().comparison.context("stage delta")?;
     assert_eq!(cmp.personal.context("PR")?.millis, 0);
     h.command(&m, &mut r, "!seek -0.5")?;
     assert_eq!(
-        (r.readout().stage, r.readout().elapsed_ns),
+        (r.hud_facts().stage, r.hud_facts().elapsed_ns),
         (1, 650_000_000)
     );
-    assert_eq!(r.readout().split_ns, splits[0].elapsed_ns);
+    assert_eq!(r.hud_facts().split_ns, splits[0].elapsed_ns);
     h.command(&m, &mut r, "!seek +0.5")?;
     assert_eq!(
-        (r.readout().stage, r.readout().elapsed_ns),
+        (r.hud_facts().stage, r.hud_facts().elapsed_ns),
         (2, 1_150_000_000)
     );
     h.command(&m, &mut r, "!seek end")?;
-    assert_eq!(r.readout().elapsed_ns, best.run.elapsed_ns);
+    assert_eq!(r.hud_facts().elapsed_ns, best.run.elapsed_ns);
     step(&mut h, &m, &mut r, 100)?;
-    assert_eq!((r.readout().stage, r.readout().elapsed_ns), (1, 0));
-    assert_eq!(r.readout().split_ns, 0);
-    assert!(r.readout().comparison.is_none());
+    assert_eq!((r.hud_facts().stage, r.hud_facts().elapsed_ns), (1, 0));
+    assert_eq!(r.hud_facts().split_ns, 0);
+    assert!(r.hud_facts().comparison.is_none());
     assert_eq!((r.player, &r.io), (player, &io));
     Ok(())
 }
@@ -1245,14 +1245,14 @@ fn keep_the_launch_jump_without_counting_unused_hops_or_changing_the_clock() -> 
     h.step(&m, &mut r, UserCmd::default())?;
     let unused = h.step(&m, &mut r, jump)?;
     assert!(unused.movement.jumped);
-    assert_eq!(r.readout().jumps, 1);
+    assert_eq!(r.hud_facts().jumps, 1);
     // Keep this first hop under the top face of the zone.
     for _ in 0..87 {
         h.step(&m, &mut r, UserCmd::default())?;
     }
     assert!(r.player.grounded());
     assert_eq!(r.phase(), Phase::Ready);
-    assert_eq!(r.readout().jumps, 0);
+    assert_eq!(r.hud_facts().jumps, 0);
     step(&mut h, &m, &mut r, 16)?;
     let takeoff = h.step(
         &m,
@@ -1265,25 +1265,25 @@ fn keep_the_launch_jump_without_counting_unused_hops_or_changing_the_clock() -> 
     )?;
     assert!(takeoff.movement.jumped);
     assert_eq!(r.phase(), Phase::Ready);
-    assert_eq!(r.readout().jumps, 1);
-    assert_eq!(r.readout().elapsed_ns, 0);
+    assert_eq!(r.hud_facts().jumps, 1);
+    assert_eq!(r.hud_facts().elapsed_ns, 0);
     for _ in 0..60 {
         step(&mut h, &m, &mut r, 1)?;
         if r.phase() == Phase::Running {
-            assert_eq!(r.readout().jumps, 1);
-            assert!(r.readout().elapsed_ns <= 10_000_000);
+            assert_eq!(r.hud_facts().jumps, 1);
+            assert!(r.hud_facts().elapsed_ns <= 10_000_000);
             break;
         }
     }
     assert_eq!(r.phase(), Phase::Running);
     step(&mut h, &m, &mut r, 300)?;
     assert_eq!(r.phase(), Phase::Finished);
-    let read = r.readout();
+    let read = r.hud_facts();
     assert_eq!(read.jumps, 1);
     h.command(&m, &mut r, "!wr")?;
     assert!(r.notice.text.contains("1 jump"));
     h.command(&m, &mut r, "!r")?;
-    assert_eq!(r.readout().jumps, 0);
+    assert_eq!(r.hud_facts().jumps, 0);
     Ok(())
 }
 
@@ -1326,14 +1326,14 @@ fn practice_and_untimed_maps_have_live_movement_counters() -> Result<()> {
                 },
             )?;
         }
-        let read = r.readout();
+        let read = r.hud_facts();
         assert_eq!(read.jumps, 1);
         assert_eq!(read.strafes, 1);
         assert_eq!(read.sync, 10000);
         assert_eq!(read.phase, phase);
         assert_eq!(read.elapsed_ns, 0);
         h.command(&m, &mut r, "!r")?;
-        assert_eq!(r.readout().strafes, 0);
+        assert_eq!(r.hud_facts().strafes, 0);
     }
     Ok(())
 }
@@ -1733,16 +1733,16 @@ fn anchored_scrubber_holds_steps_and_jumps_across_stage_boundaries() -> Result<(
         h.command(&m, &mut r, &format!("!seek tick {dest}"))?;
         step(&mut h, &m, &mut r, 4)?;
         assert_eq!(cursor(&r).tick, dest);
-        let frame = r.readout().watching.unwrap();
+        let frame = r.hud_facts().watching.unwrap();
         assert!(frame.speed > 22000);
         assert_eq!(frame.buttons, buttons::FORWARD);
         h.command(&m, &mut r, "!seek back")?;
         assert_eq!(cursor(&r).tick, dest - 1);
         h.command(&m, &mut r, "!seek step")?;
-        assert_eq!(r.readout().watching.unwrap(), frame);
+        assert_eq!(r.hud_facts().watching.unwrap(), frame);
     }
     h.command(&m, &mut r, "!seek stage 2")?;
-    assert_eq!(r.readout().stage, 2);
+    assert_eq!(r.hud_facts().stage, 2);
     assert!(h.command(&m, &mut r, "!seek stage 3").is_err());
     h.command(&m, &mut r, "!seek stage 1")?;
     for (rate, per_four) in [("0.25", 1), ("0.5", 2), ("1", 4), ("2", 8)] {
@@ -1822,9 +1822,9 @@ fn long_start_wait_keeps_a_verifiable_takeoff() -> Result<()> {
                 ..Default::default()
             },
         )?;
-        assert!(!r.player.grounded() && r.readout().phase == Phase::Ready);
+        assert!(!r.player.grounded() && r.hud_facts().phase == Phase::Ready);
         step(&mut h, &map, &mut r, 300)?;
-        let fin = r.readout();
+        let fin = r.hud_facts();
         assert_eq!(fin.phase, Phase::Finished);
         let rec = h
             .storage()
@@ -1889,7 +1889,7 @@ fn command_equipped_shot_breaks_glass_and_replays_the_applied_run() -> Result<()
         let mut r = host.join(&map, "runner", false)?;
         assert_eq!(r.player.equipment.active, Weapon::Empty);
         step(&mut host, &map, &mut r, 45)?;
-        assert_eq!(r.readout().phase, Phase::Running);
+        assert_eq!(r.hud_facts().phase, Phase::Running);
         host.command(&map, &mut r, "!glock")?;
         let fire = UserCmd {
             forward: 400.,
@@ -1913,12 +1913,12 @@ fn command_equipped_shot_breaks_glass_and_replays_the_applied_run() -> Result<()
             assert_eq!(r.player.equipment.active, expected);
         }
         step(&mut host, &map, &mut r, 220)?;
-        assert_eq!(r.readout().phase, Phase::Finished);
+        assert_eq!(r.hud_facts().phase, Phase::Finished);
         let rec = host
             .storage()
             .best(r.board(), None)?
             .context("missing record")?;
-        let ns = r.readout().elapsed_ns;
+        let ns = r.hud_facts().elapsed_ns;
         host.command(&map, &mut r, "!r")?;
         assert_eq!(r.player.equipment.active, Weapon::Empty);
         (rec.id, ns)
@@ -1975,14 +1975,17 @@ fn linear_progress_counts_alternate_volumes_once_and_compares_previous_splits() 
     )?;
     let mut h = Host::new(&m, Physics::SURF, Box::new(db), "surf_test", 42, 0)?;
     let mut r = h.join(&m, "Nova", false)?;
-    assert_eq!((r.readout().checkpoint, r.readout().checkpoints), (0, 2));
+    assert_eq!(
+        (r.hud_facts().checkpoint, r.hud_facts().checkpoints),
+        (0, 2)
+    );
     step(&mut h, &m, &mut r, 175)?;
     assert_eq!(r.phase(), Phase::Finished);
-    assert_eq!(r.readout().checkpoint, 2);
+    assert_eq!(r.hud_facts().checkpoint, 2);
     h.command(&m, &mut r, "!r")?;
-    assert_eq!(r.readout().checkpoint, 0);
+    assert_eq!(r.hud_facts().checkpoint, 0);
     step(&mut h, &m, &mut r, 75)?;
-    let row = r.readout();
+    let row = r.hud_facts();
     assert_eq!((row.checkpoint, row.checkpoints), (1, 2));
     let split = row.comparison.context("no split")?;
     assert_eq!(split.personal.context("PB")?.millis, 0);
@@ -1992,7 +1995,8 @@ fn linear_progress_counts_alternate_volumes_once_and_compares_previous_splits() 
 
 #[test]
 fn authoritative_stage_splits_ranked_and_guest_finishes() -> Result<()> {
-    use carve_sim::game::{Gate, TimerTone::*};
+    use carve_plugins::TimerEdge::*;
+    use carve_sim::game::Gate;
     let m = map()?;
     let mut h = with_features(&m, carve_sim::Mode::Surf, carve_plugins::Features::ALL)?;
     let mut r = h.join(&m, "Mira", false)?;
@@ -2018,7 +2022,10 @@ fn authoritative_stage_splits_ranked_and_guest_finishes() -> Result<()> {
                 && tick == r.clock()
             {
                 tones.push(tone);
-                if matches!(r.readout().comparison.map(|c| c.gate), Some(Gate::Stage(2))) {
+                if matches!(
+                    r.hud_facts().comparison.map(|c| c.gate),
+                    Some(Gate::Stage(2))
+                ) {
                     assert_eq!(tone, expected_split);
                     assert_eq!(r.context().stage, 2);
                 }
@@ -2044,13 +2051,14 @@ fn authoritative_stage_splits_ranked_and_guest_finishes() -> Result<()> {
     assert_eq!(guest.timer_tone.map(|e| e.1), Some(Finish));
     assert_eq!(guest.context().finish, Some(Finish));
     assert!(guest.pr_ns.is_none());
-    assert_eq!(guest.notice.tone, carve_net::NoticeTone::Finish);
+    assert_eq!(guest.notice.tone, carve_plugins::Tone::Finish);
     Ok(())
 }
 
 #[test]
 fn late_section_receipts_cannot_overwrite_the_split_or_the_finish() -> Result<()> {
-    use carve_sim::game::{Gate, TimerTone};
+    use carve_plugins::TimerEdge;
+    use carve_sim::game::Gate;
     let world = map()?;
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/test-data")
@@ -2069,9 +2077,9 @@ fn late_section_receipts_cannot_overwrite_the_split_or_the_finish() -> Result<()
         let mut runner = host.join(&world, "Lake", false)?;
         step(&mut host, &world, &mut runner, 155)?;
         let split = runner.timer_tone.context("stage split")?;
-        assert_eq!(split.1, TimerTone::Split);
+        assert_eq!(split.1, TimerEdge::Split);
         assert_eq!(
-            runner.readout().comparison.context("stage")?.gate,
+            runner.hud_facts().comparison.context("stage")?.gate,
             Gate::Stage(2)
         );
         // Deliver all three durable receipts after the full finish. Neither
@@ -2089,10 +2097,10 @@ fn late_section_receipts_cannot_overwrite_the_split_or_the_finish() -> Result<()
                 assert_eq!(runner.timer_tone, Some(split));
                 assert_eq!(runner.context().finish, None);
             } else {
-                assert_eq!(runner.timer_tone.map(|v| v.1), Some(TimerTone::WorldRecord));
-                assert_eq!(runner.context().finish, Some(TimerTone::WorldRecord));
+                assert_eq!(runner.timer_tone.map(|v| v.1), Some(TimerEdge::WorldRecord));
+                assert_eq!(runner.context().finish, Some(TimerEdge::WorldRecord));
                 assert_eq!(
-                    runner.readout().comparison.context("finish")?.gate,
+                    runner.hud_facts().comparison.context("finish")?.gate,
                     Gate::Finish
                 );
             }
@@ -2262,7 +2270,7 @@ fn private_wr_replays_before_receipt_scratch_survives_restarts() -> Result<()> {
 
 #[test]
 fn spectate_parks_one_body_and_cannot_recover_a_competitive_clock() -> Result<()> {
-    use carve_sim::game::Stance;
+    use carve_plugins::Stance;
     let map = map()?;
     let mut h = host(&map)?;
     let mut r = h.join(&map, "runner", false)?;
@@ -2301,7 +2309,8 @@ fn spectate_parks_one_body_and_cannot_recover_a_competitive_clock() -> Result<()
 
 #[test]
 fn identical_attempts_only_promote_the_matching_receipt() -> Result<()> {
-    use carve_sim::game::{Gate, TimerTone};
+    use carve_plugins::TimerEdge;
+    use carve_sim::game::Gate;
     let world = map()?;
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/test-data")
@@ -2319,7 +2328,7 @@ fn identical_attempts_only_promote_the_matching_receipt() -> Result<()> {
         host.start_writer()?;
         let mut r = host.join(&world, "Lake", false)?;
         step(&mut host, &world, &mut r, 275)?;
-        let elapsed = r.readout().elapsed_ns;
+        let elapsed = r.hud_facts().elapsed_ns;
         let attempt = r.attempt();
         assert_eq!(r.phase(), Phase::Finished);
         host.dispatch_records()?;
@@ -2327,7 +2336,7 @@ fn identical_attempts_only_promote_the_matching_receipt() -> Result<()> {
         step(&mut host, &world, &mut r, 275)?;
         assert_eq!(r.phase(), Phase::Finished);
         assert_ne!(r.attempt(), attempt);
-        assert_eq!(r.readout().elapsed_ns, elapsed);
+        assert_eq!(r.hud_facts().elapsed_ns, elapsed);
         host.dispatch_records()?;
         let split = r.timer_tone;
         for i in 0..6 {
@@ -2337,11 +2346,11 @@ fn identical_attempts_only_promote_the_matching_receipt() -> Result<()> {
             if i < 5 {
                 assert_eq!(r.timer_tone, split);
                 assert_eq!(r.context().finish, None);
-                assert_ne!(r.readout().comparison.map(|c| c.gate), Some(Gate::Finish));
+                assert_ne!(r.hud_facts().comparison.map(|c| c.gate), Some(Gate::Finish));
             }
         }
-        assert_eq!(r.context().finish, Some(TimerTone::Finish));
-        assert_eq!(r.readout().comparison.map(|c| c.gate), Some(Gate::Finish));
+        assert_eq!(r.context().finish, Some(TimerEdge::Finish));
+        assert_eq!(r.hud_facts().comparison.map(|c| c.gate), Some(Gate::Finish));
     }
     std::fs::remove_dir_all(path)?;
     Ok(())
@@ -2388,7 +2397,7 @@ fn replay_readout_preserves_whole_run_statistics_across_seeks() -> Result<()> {
     assert!(stats.0 > 0 && stats.1 > 0 && stats.2 > 0, "{stats:?}");
     let mut viewer = h.join(&m, "Viewer", false)?;
     let read = |r: &Runner| {
-        let v = r.readout();
+        let v = r.hud_facts();
         (v.jumps, v.strafes, v.sync)
     };
     assert_eq!(read(&viewer), (0, 0, 0));

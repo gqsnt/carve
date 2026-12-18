@@ -18,18 +18,16 @@ pub(super) enum Pending {
 pub(super) struct Playback {
     rate: u8,
     paused: bool,
-    trainer: i16,
     inputs: Option<Arc<cin::Table>>,
 }
 impl Runner {
-    pub fn playback(&self) -> Option<carve_sim::game::ReplayTimeline> {
+    pub fn playback(&self) -> Option<PlaybackStatus> {
         let bot = self.ghosts.get(self.watching?)?.as_ref()?;
         let p = bot.playback.as_ref()?;
-        Some(carve_sim::game::ReplayTimeline {
+        Some(PlaybackStatus {
             tick: bot.cursor,
             last: bot.record.run.ticks,
             quarters: if p.paused { 0 } else { p.rate },
-            trainer: p.trainer,
             cin: p.inputs.is_some(),
         })
     }
@@ -294,7 +292,6 @@ impl GhostBot {
         bot.playback = Some(Box::new(Playback {
             rate: 4,
             paused: false,
-            trainer: 0,
             inputs,
         }));
         bot.sample(0, false)?;
@@ -380,29 +377,10 @@ impl GhostBot {
         } else {
             ((frame.position - previous.position).truncate().length() * 100. / dt).round() as u32
         };
-        if let Some(p) = self.playback.as_mut() {
-            use carve_sim::buttons;
-            if let Some(table) = p.inputs.as_ref() {
-                let sample = table.sample(tick).context("missing telemetry")?;
-                self.pose.buttons = sample.buttons;
-                self.speed = sample.speed;
-                p.trainer = sample.trainer;
-                return Ok(());
-            }
-            let side = i32::from(frame.buttons & buttons::RIGHT != 0)
-                - i32::from(frame.buttons & buttons::LEFT != 0);
-            let event = carve_ext_abi::ExtTelemetry {
-                speed: self.speed as f32 / 100.,
-                side: side as f32 * 400.,
-                flags: if frame.teleport {
-                    0
-                } else {
-                    carve_ext_abi::WALK | carve_ext_abi::AIR
-                },
-                yaw_delta: (frame.yaw - previous.yaw + 180.).rem_euclid(360.) - 180.,
-                ..Default::default()
-            };
-            p.trainer = carve_extensions::StrafeTrainer::readout(event)[0] as i16;
+        if let Some(table) = self.playback.as_ref().and_then(|p| p.inputs.as_ref()) {
+            let sample = table.sample(tick).context("missing telemetry")?;
+            self.pose.buttons = sample.buttons;
+            self.speed = sample.speed;
         }
         Ok(())
     }

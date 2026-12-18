@@ -24,13 +24,14 @@ pub use writer::Receipt;
 use anyhow::{Context, Result, bail, ensure};
 use arrayvec::{ArrayString, ArrayVec};
 use carve_db::{Board, MapId, Outcome, PlayerId, Record, Run, Split, Storage, ZoneKind};
-use carve_net::NoticeTone;
-pub use carve_sim::game::{Phase, Readout, Stance};
+mod facts;
+pub use carve_sim::game::Phase;
 use carve_sim::{
     Mode, Physics, Player, UserCmd,
     game::{Map, MapState, Step},
 };
 use courses::{Course, Courses};
+pub use facts::*;
 use ghost::{Frame, Ghost};
 pub use records::{Time, WorldRecord};
 use std::collections::VecDeque;
@@ -71,7 +72,6 @@ pub enum AudioCue {
     Split,
     SplitFaster,
     SplitSlower,
-    GroupUp,
     Finish,
     PersonalBest,
     WorldRecord,
@@ -80,7 +80,6 @@ impl AudioCue {
     fn priority(self) -> u8 {
         match self {
             Self::WorldRecord => 6,
-            Self::GroupUp => 5,
             Self::PersonalBest => 4,
             Self::Finish => 3,
             Self::Split | Self::SplitFaster | Self::SplitSlower => 2,
@@ -93,17 +92,15 @@ impl AudioCue {
             *selected = Some(self);
         }
     }
-    fn timer(self) -> Option<carve_sim::game::TimerTone> {
-        use carve_sim::game::TimerTone;
+    fn timer(self) -> Option<TimerEdge> {
         Some(match self {
-            Self::Start => TimerTone::Start,
-            Self::Split => TimerTone::Split,
-            Self::SplitFaster => TimerTone::SplitFaster,
-            Self::SplitSlower => TimerTone::SplitSlower,
-            Self::GroupUp => TimerTone::GroupUp,
-            Self::Finish => TimerTone::Finish,
-            Self::PersonalBest => TimerTone::PersonalBest,
-            Self::WorldRecord => TimerTone::WorldRecord,
+            Self::Start => TimerEdge::Start,
+            Self::Split => TimerEdge::Split,
+            Self::SplitFaster => TimerEdge::SplitFaster,
+            Self::SplitSlower => TimerEdge::SplitSlower,
+            Self::Finish => TimerEdge::Finish,
+            Self::PersonalBest => TimerEdge::PersonalBest,
+            Self::WorldRecord => TimerEdge::WorldRecord,
             _ => return None,
         })
     }
@@ -111,14 +108,7 @@ impl AudioCue {
 #[test]
 fn single_timer_celebration_is_independent_of_event_order() {
     use AudioCue::*;
-    let cues = [
-        Start,
-        SplitFaster,
-        Finish,
-        PersonalBest,
-        GroupUp,
-        WorldRecord,
-    ];
+    let cues = [Start, SplitFaster, Finish, PersonalBest, WorldRecord];
     for (i, &a) in cues.iter().enumerate() {
         for (j, &b) in cues.iter().enumerate() {
             let mut selected = None;
@@ -372,14 +362,14 @@ pub const NOTICE_BYTES: usize = 192;
 pub const NOTICE_HISTORY: usize = 32;
 
 #[derive(Clone, Copy, Default, Debug)]
-pub struct Notice {
-    pub tone: NoticeTone,
-    pub span: carve_net::chat::Span,
+pub struct PluginNotice {
+    pub tone: Tone,
+    pub span: SourceTag,
     pub serial: u32,
     pub text: ArrayString<NOTICE_BYTES>,
 }
 
-impl Write for Notice {
+impl Write for PluginNotice {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         let mut n = (NOTICE_BYTES - self.text.len()).min(s.len());
         while !s.is_char_boundary(n) {
@@ -395,19 +385,20 @@ pub struct Runner {
     pub player: Player,
     selection: Option<carve_sim::Equip>,
     pub io: MapState,
-    pub notice: Notice,
-    previous_notices: VecDeque<Notice>,
+    pub notice: PluginNotice,
+    previous_notices: VecDeque<PluginNotice>,
     pub history_evicted: u64,
-    pub ordered: Option<Box<carve_net::ordered::Outbox>>,
+    undelivered: usize,
+    pub notice_overflow: u64,
     editor: bool,
     administrator: bool,
     pub hidden: bool,
-    pub timer_tone: Option<(u64, carve_sim::game::TimerTone)>,
+    pub timer_tone: Option<(u64, TimerEdge)>,
     monitor: Monitor,
     previous: [f32; 2],
     ext: extensions::Runtime,
     lines: records::Lines,
-    card: carve_net::CourseContext,
+    card: CourseSummary,
     launch_rank: Option<u32>,
     /// Changed by explicit view/position resets. Clients discard stale look deltas.
     pub view_epoch: u32,
@@ -483,33 +474,31 @@ impl Runner {
     pub fn board(&self) -> Board {
         self.board
     }
-    pub fn begin_delivery(&mut self) {
-        let mut lane = Box::<carve_net::ordered::Outbox>::default();
-        for n in self.notices() {
-            lane.push_tone(n.text, n.span, n.tone);
+    /// Deliver only fresh lines. Local consumers can still read the bounded
+    /// history after the transport has drained its share.
+    pub fn drain_notices(&mut self, mut deliver: impl FnMut(&PluginNotice)) {
+        let count = std::mem::take(&mut self.undelivered);
+        if count == 0 {
+            return;
         }
-        self.ordered = Some(lane);
+        let skip = self.previous_notices.len() + 1 - count;
+        self.notices().skip(skip).for_each(&mut deliver);
     }
     pub fn notice(&mut self, message: fmt::Arguments<'_>) {
-        self.notify(NoticeTone::Reply, message)
+        self.notify(Tone::Reply, message)
     }
-    pub fn notify(&mut self, tone: NoticeTone, message: fmt::Arguments<'_>) {
+    pub fn notify(&mut self, tone: Tone, message: fmt::Arguments<'_>) {
         self.post(tone, Default::default(), message)
     }
-    pub fn tagged(&mut self, span: carve_net::chat::Span, message: fmt::Arguments<'_>) {
-        self.post(NoticeTone::Plain, span, message)
+    pub fn tagged(&mut self, span: SourceTag, message: fmt::Arguments<'_>) {
+        self.post(Tone::Plain, span, message)
     }
-    pub fn post(
-        &mut self,
-        tone: NoticeTone,
-        span: carve_net::chat::Span,
-        message: fmt::Arguments<'_>,
-    ) {
-        let mut next = Notice {
+    pub fn post(&mut self, tone: Tone, span: SourceTag, message: fmt::Arguments<'_>) {
+        let mut next = PluginNotice {
             tone,
             span,
             serial: self.notice.serial.wrapping_add(1),
-            ..Notice::default()
+            ..PluginNotice::default()
         };
         let _ = next.write_fmt(message);
         if next.text.is_empty() {
@@ -522,20 +511,22 @@ impl Runner {
             }
             self.previous_notices.push_back(self.notice);
         }
-        if let Some(lane) = &mut self.ordered {
-            lane.push_tone(next.text, span, tone);
+        if self.undelivered == NOTICE_HISTORY {
+            self.notice_overflow = self.notice_overflow.saturating_add(1);
+        } else {
+            self.undelivered += 1;
         }
         self.notice = next;
     }
 
     /// Oldest unseen line still in the ring. Several runners can finish
     /// or chat in the same tick. The last line stays available for views.
-    pub fn notices(&self) -> impl DoubleEndedIterator<Item = &Notice> {
+    pub fn notices(&self) -> impl DoubleEndedIterator<Item = &PluginNotice> {
         self.previous_notices
             .iter()
             .chain(std::iter::once(&self.notice).filter(|n| !n.text.is_empty()))
     }
-    pub fn notice_after(&self, seen: Option<u32>) -> Option<&Notice> {
+    pub fn notice_after(&self, seen: Option<u32>) -> Option<&PluginNotice> {
         let prior = &self.previous_notices;
         if self.notice.text.is_empty() || seen == Some(self.notice.serial) {
             return None;
@@ -619,7 +610,13 @@ impl Runner {
             .unwrap_or(&self.io)
     }
 
-    pub fn readout(&self) -> Readout {
+    /// Compatibility for command-only launch fixtures.
+    #[doc(hidden)]
+    pub fn readout(&self) -> HudFacts {
+        self.hud_facts()
+    }
+
+    pub fn hud_facts(&self) -> HudFacts {
         let bot = self
             .watching
             .and_then(|slot| self.ghosts.get(slot)?.as_ref());
@@ -627,7 +624,7 @@ impl Runner {
         let completed = bot.map(GhostBot::progress);
         let progress = completed.and_then(|rows| rows.last());
         let (selection, saved) = self.practice.counts();
-        Readout {
+        HudFacts {
             phase: t.main.phase,
             track: self.track,
             stage: bot.map_or(t.stage, |b| {
@@ -655,14 +652,13 @@ impl Runner {
             comparison: progress
                 .map(|p| records::compare(p.1, &self.lines))
                 .or(t.comparison),
-            watching: bot.map(|b| carve_sim::game::Watching {
+            watching: bot.map(|b| GhostStatus {
                 world: b.world,
                 weapon: carve_sim::Weapon::Empty,
                 eye: b.replay.eye(),
                 speed: b.speed,
                 buttons: b.pose.buttons,
             }),
-            ..Readout::default()
         }
     }
 
@@ -1001,8 +997,8 @@ impl Host {
             monitor: Monitor::default(),
             previous: [0.; 2],
             lines: Default::default(),
-            card: carve_net::CourseContext {
-                map: carve_net::Text::from(services.name()).unwrap_or_default(),
+            card: CourseSummary {
+                map: ArrayString::from(services.name()).unwrap_or_default(),
                 interval_ns: services.physics().rate.interval().as_nanos() as u32,
                 max_velocity: services.physics().max_velocity,
                 ..Default::default()
@@ -1011,10 +1007,11 @@ impl Host {
             player: Player::default(),
             selection: None,
             io: MapState::default(),
-            notice: Notice::default(),
+            notice: PluginNotice::default(),
             previous_notices: VecDeque::with_capacity(NOTICE_HISTORY - 1),
             history_evicted: 0,
-            ordered: None,
+            undelivered: 0,
+            notice_overflow: 0,
             track: 0,
             branch: 0,
             layout: 0,

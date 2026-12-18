@@ -32,7 +32,7 @@ pub struct SpectateTarget {
 #[derive(Default)]
 pub(super) struct Count {
     pending: u16,
-    published: u16,
+    pub(super) published: u16,
     last_change: Option<u32>,
 }
 impl Count {
@@ -50,11 +50,6 @@ impl Count {
 }
 
 impl Session {
-    pub fn context(&self) -> carve_net::CourseContext {
-        let mut card = self.runner.context();
-        card.spectators = self.watching.published;
-        card
-    }
     pub fn target(&self) -> Option<SpectateTarget> {
         self.focus.filter(|_| self.runner.live())
     }
@@ -97,7 +92,7 @@ impl Server {
         s.archive = None;
         s.reviewing = false;
         s.runner.watch_live();
-        s.runner.notice(format_args!(
+        s.notice(format_args!(
             "Live  •  #{session}  {name}  •  !spec to return"
         ));
         Ok(())
@@ -145,8 +140,7 @@ impl Server {
             if let Some(s) = self.session_mut(id) {
                 s.reviewing = false;
                 s.archive = None;
-                s.runner
-                    .notice(format_args!("Moderator permission expired"));
+                s.notice(format_args!("Moderator permission expired"));
             }
             return;
         }
@@ -165,7 +159,7 @@ impl Server {
         match result {
             Ok(Some(bot)) if job.race => {
                 if let Err(e) = s.runner.race_archive(bot, rate) {
-                    s.runner.notice(format_args!("{e}"))
+                    s.notice(format_args!("{e}"))
                 }
             }
             Ok(Some(bot)) => {
@@ -174,7 +168,7 @@ impl Server {
                 s.runner.watch_archive(bot)
             }
             Ok(None) => s.archive = Some(job),
-            _ => s.runner.notice(format_args!(
+            _ => s.notice(format_args!(
                 "Playback unavailable for this map revision and rate"
             )),
         }
@@ -215,7 +209,7 @@ impl Server {
             && args.is_empty()
             && !s.runner.watching()
         {
-            s.runner.notice(format_args!("Playback cancelled"));
+            s.notice(format_args!("Playback cancelled"));
             return Ok(true);
         }
         if spec {
@@ -266,7 +260,7 @@ impl Server {
                 if let Some(s) = self.session_mut(i) {
                     s.runner.back();
                     s.focus = None;
-                    s.runner.notice(format_args!("Runner left the feed"));
+                    s.notice(format_args!("Runner left the feed"));
                 }
             }
         }
@@ -275,28 +269,5 @@ impl Server {
         for s in self.slots.iter_mut().flatten() {
             s.watching.commit(self.clock, interval);
         }
-    }
-
-    pub(super) fn live_view(&self, viewer: usize, v: &mut View) {
-        let Some(target) = self.focus(viewer) else {
-            return;
-        };
-        let r = &target.runner;
-        v.focus = Some(target.session);
-        let mut hud = r.readout();
-        hud.watching = Some(carve_sim::game::Watching {
-            world: true,
-            weapon: r.player.equipment.active,
-            eye: (r.player.eye_height * 64.).round().clamp(64., 8192.) as u16,
-            speed: (r.player.speed() * 100.).round() as u32,
-            buttons: r.player.old_buttons & carve_sim::buttons::ALL,
-        });
-        v.hud = hud;
-        v.widgets = r.widget_values().into();
-        v.ghosts = [Some(Avatar::player(&r.player, target.epoch)), None];
-        v.timer_tone = r.timer_tone.and_then(|(clock, tone)| {
-            let age = r.clock().wrapping_sub(clock);
-            (age < 256).then_some((v.tick.wrapping_sub(age as u32), tone))
-        });
     }
 }

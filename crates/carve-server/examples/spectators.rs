@@ -100,7 +100,7 @@ fn main() -> Result<()> {
         }
         for i in 0..DEFAULT_CAPACITY {
             let r = &server.session(i).context("lost viewer")?.runner;
-            let hud = r.readout();
+            let hud = r.hud_facts();
             ensure!(
                 r.watching() && hud.elapsed_ns == dt * u64::from(tick) + i as u64 * 1_000_000_000,
                 "viewer {i}, tick {tick}"

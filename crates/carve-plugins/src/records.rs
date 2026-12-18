@@ -16,7 +16,7 @@ impl Runner {
 
     /// Read by both the local HUD and the change-only reliable publisher.
     /// No board queries are made by either presentation path.
-    pub fn context(&self) -> carve_net::CourseContext {
+    pub fn context(&self) -> CourseSummary {
         let mut card = self.card;
         card.track = self.board.track;
         card.style = self.board.style;
@@ -60,9 +60,7 @@ impl Runner {
         let wr = db.best(self.board, None)?;
         let ranking = db.rank(self.board, self.id)?;
         self.card.tier = db.tier(self.board.map)?.and_then(|t| t.tier);
-        self.card.holder = wr
-            .as_ref()
-            .and_then(|r| carve_net::Name::from(&r.name).ok());
+        self.card.holder = wr.as_ref().and_then(|r| ArrayString::from(&r.name).ok());
         self.card.rank = ranking.personal.as_ref().and_then(|(place, _)| {
             Some(((*place).try_into().ok()?, ranking.total.try_into().ok()?))
         });
@@ -227,7 +225,7 @@ fn leaders(s: &mut Services<'_>, r: &mut Runner, args: &str) -> Result<()> {
     let offset = usize::from(page - 1) * 4;
     let rows = s.db().top(r.board(), offset, 4)?;
     ensure!(!rows.is_empty(), "No times on this page");
-    let mut msg = Notice::default();
+    let mut msg = PluginNotice::default();
     for (i, rec) in rows.iter().enumerate() {
         if i != 0 {
             msg.write_str("   ")?;
@@ -361,7 +359,7 @@ impl Plugin for PersonalBests {
             Event::Split(split) => {
                 r.timer.comparison = Some(compare(split, &r.lines));
                 r.notify(
-                    NoticeTone::Split,
+                    Tone::Split,
                     format_args!(
                         "{:?} {}  •  {}",
                         split.kind,
@@ -378,7 +376,7 @@ impl Plugin for PersonalBests {
                     world: None,
                 });
                 r.notify(
-                    NoticeTone::Finish,
+                    Tone::Finish,
                     format_args!("Finish  •  {}  •  unranked", Time(run.elapsed_ns)),
                 );
             }
@@ -398,11 +396,11 @@ impl Plugin for PersonalBests {
                         write!(course, "Bonus {}", run.board.track)?;
                     }
                     let tone = if result.world_record {
-                        NoticeTone::WR
+                        Tone::WR
                     } else if result.saved.is_some() {
-                        NoticeTone::PB
+                        Tone::PB
                     } else {
-                        NoticeTone::Finish
+                        Tone::Finish
                     };
                     s.announce(
                         crate::Topic::Records,
@@ -432,7 +430,7 @@ impl Plugin for PersonalBests {
                     );
                 } else {
                     r.notify(
-                        NoticeTone::Split,
+                        Tone::Split,
                         format_args!(
                             "Stage {}  •  {status}  {}",
                             run.board.stage,

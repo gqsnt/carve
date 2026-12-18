@@ -1,6 +1,6 @@
 use super::*;
 use crate::codec::{self, Buffer, Reader};
-use carve_sim::game::{Comparison, Delta, Gate, Map, MapState, Phase, Readout, Watching};
+use carve_sim::game::{Comparison, Delta, Gate, Map, MapState, Phase};
 
 const HISTORY: usize = 64;
 const HUD_WORDS: usize = 28;
@@ -22,9 +22,9 @@ pub struct View {
     pub player: Player,
     pub hud: Readout,
     pub widgets: Values,
-    pub timer_tone: Option<(u32, carve_sim::game::TimerTone)>,
+    pub timer_tone: Option<(u32, TimerTone)>,
     pub ghosts: [Option<Avatar>; 2],
-    pub playback: Option<carve_sim::game::ReplayTimeline>,
+    pub playback: Option<ReplayTimeline>,
     pub focus: Option<SessionId>,
     pub world_epoch: u32,
     pub notice: Option<Line>,
@@ -176,7 +176,7 @@ fn unhud(s: [u32; HUD_WORDS]) -> Option<Readout> {
         hidden: flags & 64 != 0,
         target_delta_ms: (high(26) & TARGET_PRESENT != 0).then_some(s[23] as i32),
         target_speed_delta: (high(26) & TARGET_SPEED_PRESENT != 0).then_some(s[24] as i32),
-        rewind: carve_sim::game::Rewind {
+        rewind: Rewind {
             back_deci_s: low(25),
             available_deci_s: high(25),
             stage: low(26),
@@ -313,7 +313,6 @@ fn write_state(
             b.u32(t.tick)?;
             b.u32(t.last)?;
             b.u8(t.quarters | (u8::from(t.cin) << 7))?;
-            b.u16(t.trainer as u16)?;
         }
         for &pose in v.ghosts.iter().flatten() {
             b.avatar(pose)?;
@@ -396,20 +395,17 @@ fn read_state(
             let at = r.u32()?;
             let last = r.u32()?;
             let rate = r.u8()?;
-            let trainer = r.u16()? as i16;
             if last == 0
                 || last > 4_000_000
                 || at > last
                 || !matches!(rate & 127, 0 | 1 | 2 | 4 | 8)
-                || !(-999..=999).contains(&trainer)
             {
                 return None;
             }
-            playback = Some(carve_sim::game::ReplayTimeline {
+            playback = Some(ReplayTimeline {
                 tick: at,
                 last,
                 quarters: rate & 127,
-                trainer,
                 cin: rate & 128 != 0,
             });
         }
@@ -431,16 +427,13 @@ fn read_state(
     let [when, kind] = r.lanes(base.timer)?;
     let timer_tone = match kind {
         0 if when == 0 => None,
-        1.. if tick.wrapping_sub(when) < 256 => {
-            use carve_sim::game::TimerTone;
-            Some((
-                when,
-                TimerTone::ALL
-                    .get(kind as usize - 1)
-                    .copied()
-                    .unwrap_or(TimerTone::Split),
-            ))
-        }
+        1.. if tick.wrapping_sub(when) < 256 => Some((
+            when,
+            u8::try_from(kind)
+                .ok()
+                .and_then(TimerTone::decode)
+                .unwrap_or(TimerTone::Split),
+        )),
         _ => return None,
     };
     let widgets = Values::from_lanes(fields)?;

@@ -10,6 +10,7 @@ pub mod events;
 pub mod interest;
 mod local;
 mod menus;
+mod view;
 mod watch;
 pub use arena::{Arena, MapRules, Rules, map_name};
 pub use catalog::{Catalog, MapFile, catalog};
@@ -51,6 +52,7 @@ pub struct Session {
     archive: Option<watch::Pending>,
     feed: std::cell::OnceCell<Option<carve_net::LiveFeed>>,
     pub runner: Runner,
+    ordered: Option<Box<carve_net::ordered::Outbox>>,
     pub last: Step,
     local_editor: bool,
     watch_only: bool,
@@ -210,7 +212,7 @@ impl MapWorld {
 
     pub fn broadcast(&mut self, message: std::fmt::Arguments<'_>) {
         for s in self.slots.iter_mut().flatten() {
-            s.runner.notice(message);
+            s.notice(message);
         }
     }
 
@@ -279,6 +281,7 @@ impl MapWorld {
         self.by_account.insert(account, id);
         self.slots[id] = Some(Box::new(Session {
             runner,
+            ordered: None,
             principal: None,
             reviewing: false,
             archive: None,
@@ -299,6 +302,9 @@ impl MapWorld {
             line_ack: 0,
             last_tick: 0,
         }));
+        if let Some(session) = self.session_mut(id) {
+            session.drain_notices();
+        }
         Ok(id)
     }
 
@@ -323,6 +329,14 @@ impl MapWorld {
     }
 
     pub fn command(&mut self, id: usize, text: &str) -> Result<()> {
+        let result = self.command_inner(id, text);
+        if let Some(s) = self.session_mut(id) {
+            s.drain_notices();
+        }
+        result
+    }
+
+    fn command_inner(&mut self, id: usize, text: &str) -> Result<()> {
         let text = text.trim();
         ensure!(
             !text.is_empty()
@@ -351,6 +365,7 @@ impl MapWorld {
             let board = s.runner.board();
             self.host
                 .command(&self.arena.map, &mut s.runner, line.unwrap_or(text))?;
+            s.drain_notices();
             if s.runner.board() != board {
                 s.dismiss();
             }
@@ -397,6 +412,7 @@ impl MapWorld {
                     eprintln!("Record confirmation error  {e:#}");
                     errors += 1;
                 }
+                s.drain_notices();
                 receipt.publish(&mut s.runner);
             } else if let Some(e) = receipt.failure() {
                 eprintln!("Record save failed for disconnected runner  {e}");
@@ -420,7 +436,7 @@ impl MapWorld {
             if count > 1 {
                 use std::fmt::Write;
                 message.except = None;
-                message.tone = carve_net::NoticeTone::Finish;
+                message.tone = carve_plugins::Tone::Finish;
                 message.text.clear();
                 let _ = write!(message.text, "{count} finishes  •  !top for standings");
             }
@@ -476,7 +492,8 @@ impl MapWorld {
                     s.line_ack = line.id;
                     if let Err(e) = result {
                         s.runner
-                            .notify(carve_net::NoticeTone::Error, format_args!("{e}"));
+                            .notify(carve_plugins::Tone::Error, format_args!("{e}"));
+                        s.drain_notices();
                     }
                 }
             }
@@ -500,7 +517,7 @@ impl MapWorld {
                 Ok(result) => result,
                 Err(e) => {
                     r.notify(
-                        carve_net::NoticeTone::Critical,
+                        carve_plugins::Tone::Critical,
                         format_args!("Game service error • {e}"),
                     );
                     stats.errors += 1;
@@ -513,6 +530,7 @@ impl MapWorld {
             }
             stats.teleports += u32::from(s.last.teleported);
             stats.overflows += u32::from(s.last.overflow);
+            s.drain_notices();
             for ri in 0..self.host.world_records().len() {
                 let record = &self.host.world_records()[ri];
                 for other in self.slots.iter_mut().flatten() {
@@ -541,52 +559,6 @@ impl MapWorld {
         stats
     }
 
-    pub fn view(&self, id: usize, queued: u8) -> Option<View> {
-        let s = self.session(id)?;
-        let r = &s.runner;
-        let ghosts = std::array::from_fn(|i| {
-            let bot = r.ghosts[i].as_ref()?;
-            let f = bot.pose;
-            Some(Avatar {
-                position: f.position,
-                pitch: f.pitch,
-                yaw: f.yaw,
-                ducked: f.ducked,
-                // Archived ghosts lack support flags. Never infer steps from z alone.
-                grounded: false,
-                cut: bot.cut,
-            })
-        });
-        let notice = (!r.notice.text.is_empty()).then_some(Line {
-            id: r.notice.serial,
-            text: r.notice.text,
-        });
-        let mut view = View {
-            tick: s.last_tick,
-            group: s.event.membership(self.clock, s.session),
-            focus: None,
-            playback: r.playback(),
-            world_epoch: self.world_epoch,
-            timer_tone: r.timer_tone.and_then(|(clock, tone)| {
-                let age = r.clock().wrapping_sub(clock);
-                (age < 256).then_some((s.last_tick.wrapping_sub(age as u32), tone))
-            }),
-            course_generation: 0,
-            view_epoch: r.view_epoch,
-            line_ack: s.line_ack,
-            queued,
-            player: r.player,
-            hud: r.readout(),
-            widgets: r.widget_values().into(),
-            ghosts,
-            span: notice.map_or_else(Default::default, |n| s.span(n.id)),
-            notice,
-        };
-        if s.target().is_some() {
-            self.live_view(id, &mut view);
-        }
-        Some(view)
-    }
     pub fn peers(&self) -> Peers {
         Peers {
             held: 0,

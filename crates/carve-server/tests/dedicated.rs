@@ -961,7 +961,7 @@ fn two_spectators_one_target_packet_and_no_slot_alias() -> Result<()> {
                 assert_eq!(v.widgets, target.view().widgets);
                 assert_eq!(v.hud.split_ns, target.view().hud.split_ns);
                 let live = d.server.session(0).context("pilot")?;
-                assert_eq!(v.hud.elapsed_ns, live.runner.readout().elapsed_ns);
+                assert_eq!(v.hud.elapsed_ns, live.runner.hud_facts().elapsed_ns);
                 assert!(
                     v.ghosts[0]
                         .context("target")?
@@ -1312,7 +1312,7 @@ fn ranked_bhop_prehops_clamp_in_prediction_and_on_the_server() -> Result<()> {
                     assert!(runner.player.speed() <= run_speed);
                     if single && jumps == 1 {
                         landed = true;
-                        assert_eq!(runner.readout().jumps, 0);
+                        assert_eq!(runner.hud_facts().jumps, 0);
                     }
                 }
                 jumps += u32::from(slot.last.movement.jumped);

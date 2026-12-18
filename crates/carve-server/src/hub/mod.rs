@@ -643,7 +643,7 @@ impl Hub {
         if let Some((i, p)) = self.locate(id)
             && let Some(s) = self.worlds[i].game.server.session_mut(p)
         {
-            s.runner.notice(message)
+            s.notice(message)
         }
     }
     pub fn population(&self) -> usize {

@@ -21,33 +21,6 @@ type Id = u16;
 const NONE: Id = Id::MAX;
 const PLAYER: Id = 1;
 
-/// The latest server-confirmed timer edge. Its command tick is stable
-/// across retransmissions and independent of client wall-clock time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum TimerTone {
-    Start = 1,
-    Split,
-    Finish,
-    PersonalBest,
-    WorldRecord,
-    SplitFaster,
-    SplitSlower,
-    GroupUp,
-}
-impl TimerTone {
-    pub const ALL: [Self; 8] = [
-        Self::Start,
-        Self::Split,
-        Self::Finish,
-        Self::PersonalBest,
-        Self::WorldRecord,
-        Self::SplitFaster,
-        Self::SplitSlower,
-        Self::GroupUp,
-    ];
-}
-
 // Plain gameplay observations shared by local play, remote clients and timer plugins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[repr(u8)]
@@ -93,84 +66,6 @@ pub struct Comparison {
     pub speed: u32,
     pub personal: Option<Delta>,
     pub world: Option<Delta>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct ReplayTimeline {
-    pub tick: u32,
-    pub last: u32,
-    /// Quarter ticks of playback per simulation tick. Zero holds the camera.
-    pub quarters: u8,
-    pub trainer: i16,
-    pub cin: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Watching {
-    pub world: bool,
-    pub weapon: crate::Weapon,
-    pub speed: u32,
-    pub buttons: u32,
-    /// Recorded first-person eye offset, in 64ths of a unit. Legacy
-    /// recordings use zero to request a view trace on the client.
-    pub eye: u16,
-}
-
-/// Display-only practice cursor. No fields participate in simulation or proofs.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Rewind {
-    pub back_deci_s: u16,
-    pub available_deci_s: u16,
-    pub stage: u16,
-    pub flags: u16,
-}
-impl Rewind {
-    pub const REWINDING: u16 = 1;
-    pub const FROZEN: u16 = 2;
-    pub const EXACT: u16 = 4;
-    pub const APPROX: u16 = 8;
-    pub const SLOT: u16 = 16;
-    pub const CROSSED_TP: u16 = 32;
-    pub const BEFORE_RESTART: u16 = 64;
-}
-
-/// What this participant is doing, independent of the displayed timer
-/// and camera. Spectators can be looking at a ranked runner.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum Stance {
-    #[default]
-    Run,
-    Practice,
-    Spectate,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Readout {
-    pub phase: Phase,
-    pub track: u16,
-    pub stage: u16,
-    pub stages: u16,
-    /// Number of completed intermediate gates on a linear course, independent
-    /// of the mapper's IDs, branch count and remote overlay subscription.
-    pub checkpoint: u16,
-    pub checkpoints: u16,
-    pub single_stage: bool,
-    pub elapsed_ns: u64,
-    pub split_ns: u64,
-    pub jumps: u32,
-    pub strafes: u32,
-    pub sync: u16,
-    pub saved: u16,
-    pub selection: u16,
-    pub wr_ns: Option<u64>,
-    pub pr_ns: Option<u64>,
-    pub comparison: Option<Comparison>,
-    pub watching: Option<Watching>,
-    pub hidden: bool,
-    pub target_delta_ms: Option<i32>,
-    /// Signed whole units per second, independent of the legacy split scale.
-    pub target_speed_delta: Option<i32>,
-    pub rewind: Rewind,
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq)]

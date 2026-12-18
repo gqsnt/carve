@@ -181,9 +181,7 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
-    if let Some(action @ ("inspect-incident" | "export-proof" | "verify-proof" | "gc-blobs")) =
-        command.to_str()
-    {
+    if let Some(action @ ("inspect-incident" | "gc-blobs")) = command.to_str() {
         return carve_lab::archive::run(action, args);
     }
     if command == "import-zones-bulk" {

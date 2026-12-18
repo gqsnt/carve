@@ -45,15 +45,15 @@ impl Practice {
         self.selected = 0;
     }
 
-    fn push(&mut self, player: Player, io: &MapState, hud: Readout) {
+    fn push(&mut self, player: Player, io: &MapState, stage: u16, elapsed_ns: u64) {
         if self.stack.len() == SAVE_LIMIT {
             self.stack.pop_front();
         }
         self.stack.push_back(Save {
             info: SaveInfo {
-                stage: hud.stage,
+                stage,
                 speed: player.velocity.truncate().length().round() as u32,
-                elapsed_ns: hud.elapsed_ns,
+                elapsed_ns,
             },
             player,
             io: io.clone(),
@@ -157,7 +157,8 @@ impl Plugin for PracticeCommands {
                     p.mode = MoveMode::Walk;
                     p.velocity = carve_sim::Vec3::ZERO;
                 }
-                r.practice.push(p, &r.io, r.readout());
+                r.practice
+                    .push(p, &r.io, r.timer.stage, r.timer.main.elapsed);
                 let n = r.practice.counts().1;
                 r.notice(format_args!("Saved location {n}"));
             }

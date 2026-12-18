@@ -142,3 +142,109 @@ impl Definitions {
         r.0.is_empty().then_some(out)
     }
 }
+
+use carve_sim::game::{Comparison, Phase};
+/// The latest server-confirmed timer edge. Its command tick is stable
+/// across retransmissions and independent of client wall-clock time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TimerTone {
+    Start = 1,
+    Split = 2,
+    Finish = 3,
+    PersonalBest = 4,
+    WorldRecord = 5,
+    SplitFaster = 6,
+    SplitSlower = 7,
+}
+impl TimerTone {
+    pub fn decode(tag: u8) -> Option<Self> {
+        Some(match tag {
+            1 => Self::Start,
+            2 => Self::Split,
+            3 => Self::Finish,
+            4 => Self::PersonalBest,
+            5 => Self::WorldRecord,
+            6 => Self::SplitFaster,
+            7 => Self::SplitSlower,
+            _ => return None,
+        })
+    }
+
+    pub const ALL: [Self; 7] = [
+        Self::Start,
+        Self::Split,
+        Self::Finish,
+        Self::PersonalBest,
+        Self::WorldRecord,
+        Self::SplitFaster,
+        Self::SplitSlower,
+    ];
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ReplayTimeline {
+    pub tick: u32,
+    pub last: u32,
+    /// Quarter ticks of playback per simulation tick. Zero holds the camera.
+    pub quarters: u8,
+    pub cin: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Watching {
+    pub world: bool,
+    pub weapon: carve_sim::Weapon,
+    pub speed: u32,
+    pub buttons: u32,
+    /// Recorded first-person eye offset, in 64ths of a unit. Legacy
+    /// recordings use zero to request a view trace on the client.
+    pub eye: u16,
+}
+
+/// Display-only practice cursor. No fields participate in simulation or proofs.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Rewind {
+    pub back_deci_s: u16,
+    pub available_deci_s: u16,
+    pub stage: u16,
+    pub flags: u16,
+}
+impl Rewind {
+    pub const REWINDING: u16 = 1;
+    pub const FROZEN: u16 = 2;
+    pub const EXACT: u16 = 4;
+    pub const APPROX: u16 = 8;
+    pub const SLOT: u16 = 16;
+    pub const CROSSED_TP: u16 = 32;
+    pub const BEFORE_RESTART: u16 = 64;
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Readout {
+    pub phase: Phase,
+    pub track: u16,
+    pub stage: u16,
+    pub stages: u16,
+    /// Number of completed intermediate gates on a linear course, independent
+    /// of the mapper's IDs, branch count and remote overlay subscription.
+    pub checkpoint: u16,
+    pub checkpoints: u16,
+    pub single_stage: bool,
+    pub elapsed_ns: u64,
+    pub split_ns: u64,
+    pub jumps: u32,
+    pub strafes: u32,
+    pub sync: u16,
+    pub saved: u16,
+    pub selection: u16,
+    pub wr_ns: Option<u64>,
+    pub pr_ns: Option<u64>,
+    pub comparison: Option<Comparison>,
+    pub watching: Option<Watching>,
+    pub hidden: bool,
+    pub target_delta_ms: Option<i32>,
+    /// Signed whole units per second, independent of the legacy split scale.
+    pub target_speed_delta: Option<i32>,
+    pub rewind: Rewind,
+}

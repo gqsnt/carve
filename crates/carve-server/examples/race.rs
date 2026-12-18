@@ -187,7 +187,7 @@ fn main() -> Result<()> {
         let r = &server.session(i).context("player")?.runner;
         ensure!(
             r.phase() == Phase::Finished
-                && r.readout().elapsed_ns == expected
+                && r.hud_facts().elapsed_ns == expected
                 && r.pr_ns == Some(expected)
                 && r.wr_ns == Some(expected),
             "runner {i}"

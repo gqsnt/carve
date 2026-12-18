@@ -24,7 +24,7 @@ fn list(s: &Services<'_>, r: &mut Runner, args: &str) -> Result<()> {
     ensure!(total > 0, "No matching maps");
     let offset = page * 4;
     ensure!(offset < total, "Only {} pages", total.div_ceil(4));
-    let mut message = Notice::default();
+    let mut message = PluginNotice::default();
     let _ = write!(message, "Maps {}/{}  ", page + 1, total.div_ceil(4));
     for (i, name) in names.by_ref().skip(offset).take(4).enumerate() {
         let _ = write!(message, "{}{}", if i == 0 { "" } else { "  •  " }, name);
@@ -189,11 +189,11 @@ impl Plugin for Vote {
             .iter_mut()
             .find(|v| v.id == r.id)
             .context("No voting slot")?;
-        let mut note = Notice::default();
+        let mut note = PluginNotice::default();
         match cmd.name {
             "nextmap" => {
                 r.notify(
-                    NoticeTone::MapChange,
+                    Tone::MapChange,
                     format_args!("Next map  •  {}", s.setup().rotation[winner]),
                 );
                 return Ok(());
@@ -246,9 +246,9 @@ impl Plugin for Vote {
             _ => bail!("unknown vote command"),
         }
         let tone = if s.shared.change.is_some() {
-            NoticeTone::MapChange
+            Tone::MapChange
         } else {
-            NoticeTone::Vote
+            Tone::Vote
         };
         r.notify(tone, format_args!("{}", note.text));
         s.announce(

@@ -326,8 +326,7 @@ impl Stream {
             m.sim_version == m.physics.sim_version() && run.board.sim_version == m.sim_version,
             "wrong simulation version"
         );
-        // Private local capture. Public proofs are issued separately after
-        // replaying this body and checking the durable eligibility state.
+        // Local capture includes both durable identifiers.
         out.extend_from_slice(b"LCL1");
         out.extend_from_slice(&(m.physics.revision as u16).to_le_bytes());
         let tag = m.sim_version.name().as_bytes();
@@ -500,8 +499,6 @@ pub fn verify_pair(map: &Map, cooked: &Map, bytes: &[u8]) -> Result<Verification
     );
     replay(map, Some(cooked), bytes)
 }
-mod portable;
-pub use portable::{Portable, export_proof, verify_proof};
 mod incident;
 pub(super) use incident::replay_incident;
 pub use incident::{Incident, inspect_incident};
@@ -510,7 +507,6 @@ pub(super) use timeline::Table;
 
 struct Header<'a> {
     program: Option<Map>,
-    local_ids: usize,
     encoded: &'a [u8],
     manifest: VerificationManifest,
     course: Course,
@@ -523,13 +519,9 @@ fn header<'a>(map: &Map, r: &mut Reader<'a>) -> Result<Header<'a>> {
     let format = r.bytes(4)?;
     ensure!(
         matches!(format, b"VFY1" | b"VFY2" | b"LCL1"),
-        "expected a local or archival capture, use verify-proof for portable files"
+        "expected a local or archival capture"
     );
-    body(map, r, format != b"VFY1", false)
-}
-
-fn body<'a>(map: &Map, r: &mut Reader<'a>, versioned: bool, portable: bool) -> Result<Header<'a>> {
-    let start = r.0.len();
+    let versioned = format != b"VFY1";
     let revision = r.u16()?;
     ensure!(
         (1..=SIM_VERSION).contains(&revision) && (revision == 1 || versioned),
@@ -577,10 +569,9 @@ fn body<'a>(map: &Map, r: &mut Reader<'a>, versioned: bool, portable: bool) -> R
     let entry_stage = r.u16()?;
     let stage = r.u16()?;
     let style = *Style::ALL.get(r.u8()? as usize).context("bad style")?;
-    let local_ids = start - r.0.len();
     let board = Board {
         sim_version,
-        map: MapId(if portable { 0 } else { r.u64()? as i64 }),
+        map: MapId(r.u64()? as i64),
         content,
         rules,
         track: course_rules.track,
@@ -589,7 +580,7 @@ fn body<'a>(map: &Map, r: &mut Reader<'a>, versioned: bool, portable: bool) -> R
     };
     let run = Run {
         board,
-        player: AccountId(if portable { 0 } else { r.u64()? as i64 }),
+        player: AccountId(r.u64()? as i64),
         rate: physics.rate,
         ticks: r.u32()?,
         elapsed_ns: r.u64()?,
@@ -646,7 +637,6 @@ fn body<'a>(map: &Map, r: &mut Reader<'a>, versioned: bool, portable: bool) -> R
     );
     Ok(Header {
         program,
-        local_ids,
         encoded,
         manifest,
         course,

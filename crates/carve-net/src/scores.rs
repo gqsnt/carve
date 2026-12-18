@@ -30,7 +30,7 @@ impl Standing {
         session: SessionId,
         name: Name,
         style: Style,
-        hud: carve_sim::game::Readout,
+        hud: Readout,
         ping_ms: Option<u16>,
     ) -> Self {
         Self {

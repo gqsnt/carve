@@ -226,7 +226,7 @@ impl MapWorld {
                     Effect::Notice { user, text } => {
                         if user.0 != 0 {
                             if let Some(s) = self.event_user(user) {
-                                s.runner.notice(format_args!("{text}"));
+                                s.notice(format_args!("{text}"));
                             }
                         } else {
                             for s in self
@@ -237,7 +237,7 @@ impl MapWorld {
                             {
                                 s.channel_notice(
                                     carve_net::chat::EVENTS,
-                                    carve_net::NoticeTone::Plain,
+                                    carve_plugins::Tone::Plain,
                                     &text,
                                 );
                             }
@@ -317,7 +317,7 @@ impl MapWorld {
         seat.last = phase;
         seat.gate = gate;
         let user = s.session;
-        let hud = s.runner.readout();
+        let hud = s.runner.hud_facts();
         let delta_ms = hud
             .comparison
             .and_then(|c| c.world)

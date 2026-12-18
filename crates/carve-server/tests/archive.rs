@@ -411,11 +411,7 @@ fn postgres_compact() -> Result<()> {
     compact(Fixture::pg()?)
 }
 
-fn proof_from(
-    source: Fixture,
-    key: &carve_net::auth::ServerKey,
-    pad: bool,
-) -> Result<(Vec<u8>, carve_db::Run)> {
+fn proof_from(source: Fixture) -> Result<(Vec<u8>, carve_db::Run)> {
     use carve_db::{
         Principal,
         authority::{Operation, Provision, manage},
@@ -427,10 +423,6 @@ fn proof_from(
         )?
         .context("reserve")
     };
-    if pad {
-        reserve("other")?;
-        drop(source.store(99)?);
-    }
     let player = reserve("42")?;
     {
         let mut course = source.store(42)?;
@@ -445,7 +437,7 @@ fn proof_from(
     drop(server);
     let mut archive = source.archive()?;
     let record = archive.ranked(result.id)?;
-    let bytes = cin::export_proof(&record, key)?;
+    let bytes = record.data;
     assert_eq!(record.run, result.run);
     manage(
         source.source(),
@@ -456,7 +448,7 @@ fn proof_from(
         source.source(),
         Operation::Review(result.id, carve_db::authority::Eligibility::Active),
     )?;
-    assert_eq!(cin::export_proof(&archive.ranked(result.id)?, key)?, bytes);
+    assert_eq!(archive.ranked(result.id)?.data, bytes);
     manage(
         source.source(),
         Operation::Account(record.subject, Provision::Erase),
@@ -465,38 +457,27 @@ fn proof_from(
     Ok((bytes, result.run))
 }
 
-// No database connection or service is available to this verifier.
-fn portable(source: Fixture) -> Result<()> {
+// LCL1 contains real account and map IDs. Use matching fresh databases,
+// then compare both stored CIN1 bytes and uncompressed proof bodies.
+fn stored_lcl1(source: Fixture) -> Result<()> {
     use carve_db::blob::{pack_inputs, unpack_inputs};
+    use sha2::{Digest, Sha256};
     let arena = common::arena()?;
-    let key = carve_net::auth::ServerKey::generate()?;
-    let (a, run_a) = proof_from(source, &key, false)?;
-    let (b, run_b) = proof_from(Fixture::sqlite()?, &key, true)?;
-    assert_ne!(run_a.player, run_b.player);
-    assert_ne!(run_a.board.map, run_b.board.map);
+    let (a, run) = proof_from(source)?;
+    let (b, reference) = proof_from(Fixture::sqlite()?)?;
+    assert_eq!(run, reference);
     assert_eq!(a, b);
-    let trust = key.public();
-    let proof = cin::verify_proof(&arena.map, &a, trust)?;
-    assert_eq!(
-        proof.subject,
-        carve_db::Principal::new("root", "test", "42")?
-    );
-    let mut result = proof.verification.run;
-    assert_eq!((result.player.0, result.board.map.0), (0, 0));
-    result.player = run_a.player;
-    result.board.map = run_a.board.map;
-    assert_eq!(result, run_a);
-    assert!(cin::verify(&arena.map, &a).is_err());
-    assert!(cin::verify_proof(&arena.map, &a, [1; 32]).is_err());
     let raw = unpack_inputs(&a)?;
-    let body = 4 + 32 + 5 + 5 + 3;
-    assert_eq!(&raw[body - 2..body], b"42");
-    let map = body + 2 + 1 + run_a.board.sim_version.name().len() + 1 + Physics::WIDTH;
-    assert_eq!(&raw[map..map + 32], &run_a.board.content.map_sha256);
-    assert_eq!(&raw[map + 96..map + 128], &run_a.board.rules);
+    assert_eq!(&raw[..4], b"LCL1");
+    assert_eq!(raw, unpack_inputs(&b)?);
+    let result = cin::verify(&arena.map, &a)?;
+    assert_eq!(result.run, run);
+    let map = 4 + 2 + 1 + run.board.sim_version.name().len() + 1 + Physics::WIDTH;
+    assert_eq!(&raw[map..map + 32], &run.board.content.map_sha256);
+    assert_eq!(&raw[map + 96..map + 128], &run.board.rules);
     for pos in [
-        body - 2,
-        body + 3,
+        0,
+        7,
         map,
         map + 32,
         map + 64,
@@ -506,25 +487,26 @@ fn portable(source: Fixture) -> Result<()> {
     ] {
         let mut damaged = raw.clone();
         damaged[pos] ^= 1;
-        assert!(cin::verify_proof(&arena.map, &pack_inputs(&damaged)?, trust).is_err());
+        assert!(cin::verify(&arena.map, &pack_inputs(&damaged)?).is_err());
     }
-    assert!(cin::verify_proof(&replaced()?.map, &a, trust).is_err());
+    assert!(cin::verify(&replaced()?.map, &a).is_err());
     println!(
-        "VFY3 byte-identical across databases local_ids=absent tampered=8/8 ns={}",
-        result.elapsed_ns
+        "LCL1 stored sha256={:x} tampered=8/8 ns={}",
+        Sha256::digest(&raw),
+        run.elapsed_ns
     );
     Ok(())
 }
 
 #[test]
-fn sqlite_portable() -> Result<()> {
-    portable(Fixture::sqlite()?)
+fn sqlite_stored_lcl1() -> Result<()> {
+    stored_lcl1(Fixture::sqlite()?)
 }
 #[cfg(feature = "postgres")]
 #[test]
 #[ignore = "tools/bench/pg-cluster.sh"]
-fn postgres_portable() -> Result<()> {
-    portable(Fixture::pg()?)
+fn postgres_stored_lcl1() -> Result<()> {
+    stored_lcl1(Fixture::pg()?)
 }
 
 #[test]
@@ -591,7 +573,7 @@ fn sheet_races_and_watches_the_selected_proof_but_drops_a_stale_load() -> Result
         authority::{Operation, Provision, manage},
     };
     use carve_net::menu::Choice;
-    use carve_sim::game::Stance;
+    use carve_plugins::Stance;
     let source = Fixture::sqlite()?;
     let player = manage(
         source.source(),

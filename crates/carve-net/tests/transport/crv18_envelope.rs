@@ -1,6 +1,6 @@
 //! Frozen values are independent of the current encoder's enum order.
 use super::*;
-use carve_sim::game::{Rewind, TimerTone};
+use carve_net::{Rewind, TimerTone};
 use reliable::{Channel, Key};
 
 #[test]
@@ -73,11 +73,10 @@ fn snapshot_lanes_idle_delta_and_unknown_timer() -> Result<()> {
             PersonalBest,
             WorldRecord,
             SplitFaster,
-            SplitSlower,
-            GroupUp
+            SplitSlower
         ]
         .map(|v| v as u8),
-        [1, 2, 3, 4, 5, 6, 7, 8]
+        [1, 2, 3, 4, 5, 6, 7]
     );
     assert_eq!(
         [
@@ -115,7 +114,10 @@ fn snapshot_lanes_idle_delta_and_unknown_timer() -> Result<()> {
             };
         }
         if tick >= 4 {
-            a.view.timer_tone = Some((tick, TimerTone::ALL[(tick as usize - 4) % 8]));
+            a.view.timer_tone = Some((
+                tick,
+                TimerTone::ALL[(tick as usize - 4) % TimerTone::ALL.len()],
+            ));
         }
         let mut packet = Packet::new();
         let stats = tx
@@ -137,8 +139,9 @@ fn snapshot_lanes_idle_delta_and_unknown_timer() -> Result<()> {
                 assert_eq!(packet.len(), 39);
                 assert_eq!(packet[21], 129);
             }
-            12 => {
-                packet[37] = 201;
+            11 | 12 => {
+                packet[37] = if tick == 11 { 8 } else { 201 };
+                assert_eq!(TimerTone::decode(packet[37]), None);
                 a.view.timer_tone = Some((tick, Split));
             }
             _ => {

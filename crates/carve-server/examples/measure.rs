@@ -297,7 +297,8 @@ fn exercise(s: &mut Server, n: usize, ticks: u32, mode: &str) -> Result<(Vec<u64
             let p = session.runner.player;
             c.moving += u64::from(p.speed() > 32.);
             c.airborne += u64::from(!p.grounded());
-            c.timed += u64::from(session.runner.readout().phase == carve_sim::game::Phase::Running);
+            c.timed +=
+                u64::from(session.runner.hud_facts().phase == carve_sim::game::Phase::Running);
             c.jumps += u64::from(session.last.movement.jumped);
         }
         if paced {

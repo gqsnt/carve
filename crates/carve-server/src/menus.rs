@@ -378,7 +378,7 @@ impl Server {
                     }
                     Kind::RoomMaps => Ok(()),
                     Kind::Records => {
-                        s.runner.notice(format_args!(
+                        s.notice(format_args!(
                             "#{}  •  {}  •  {}",
                             number + 1,
                             row.label,

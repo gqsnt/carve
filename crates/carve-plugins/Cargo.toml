@@ -20,7 +20,6 @@ arrayvec.workspace = true
 carve-bsp.workspace = true
 carve-sim.workspace = true
 carve-db.workspace = true
-carve-net.workspace = true
 crc32fast.workspace = true
 
 [dev-dependencies]

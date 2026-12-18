@@ -231,7 +231,7 @@ fn trigger_storm_reassembles_only_complete_state_even_across_wrap() -> Result<()
     let m = world(240)?;
     let mut s = initial();
     s.view.tick = u32::MAX;
-    s.view.timer_tone = Some((u32::MAX, carve_sim::game::TimerTone::Start));
+    s.view.timer_tone = Some((u32::MAX, carve_net::TimerTone::Start));
     s.view.notice = Some(line(37, "Ready"));
     s.view.hud.pr_ns = Some(377_555_812_321);
     s.view.hud.wr_ns = Some(297_555_002_321);
@@ -263,7 +263,7 @@ fn trigger_storm_reassembles_only_complete_state_even_across_wrap() -> Result<()
     for n in 0..5 {
         s.view.tick = n;
         if n == 2 {
-            s.view.timer_tone = Some((2, carve_sim::game::TimerTone::PersonalBest));
+            s.view.timer_tone = Some((2, carve_net::TimerTone::PersonalBest));
         }
         s.view.player.position.z += 1.;
         packets.clear();
@@ -1101,7 +1101,7 @@ fn selective_retries_follow_measured_echoes_across_wrap() -> Result<()> {
 
 #[test]
 fn third_widget_is_independent_of_audio_for_spectator_and_runner() -> Result<()> {
-    use carve_sim::game::{TimerTone, Watching};
+    use carve_net::{TimerTone, Watching};
     let slot = HudSlot::new(2).context("third slot")?;
     let mut defs = Definitions::default();
     defs.set(hud::Definition {

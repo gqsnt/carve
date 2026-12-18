@@ -117,7 +117,7 @@ fn surf_4am_full_run() -> Result<()> {
             }
             assert!(clamped);
             assert_eq!(r.phase(), Phase::Running);
-            assert_eq!(r.readout().stage, 1);
+            assert_eq!(r.hud_facts().stage, 1);
             // Stage only the physical approaches. The map executes both
             // teleports, including every authored stage-2 failure return.
             let mut stage2 = None;
@@ -132,7 +132,7 @@ fn surf_4am_full_run() -> Result<()> {
                 };
                 let mut departed = false;
                 for tick in 0..rate.ticks(2.5) {
-                    let before = r.readout();
+                    let before = r.hud_facts();
                     let cmd = UserCmd {
                         buttons: if ducked && tick < 3 {
                             buttons::DUCK
@@ -144,7 +144,7 @@ fn surf_4am_full_run() -> Result<()> {
                     };
                     let step = host.step(map, &mut r, cmd)?;
                     assert!(!step.overflow && !r.context().invalid_prespeed);
-                    let hud = r.readout();
+                    let hud = r.hud_facts();
                     assert_eq!(hud.phase, Phase::Running, "portal {id} t={tick}");
                     assert!(hud.elapsed_ns > before.elapsed_ns);
                     if tick < 2 {
@@ -190,7 +190,7 @@ fn surf_4am_full_run() -> Result<()> {
                 }
                 assert!(next == 3 || departed, "stage 2 exit after {id}");
             }
-            assert_eq!(r.readout().stage, 3);
+            assert_eq!(r.hud_facts().stage, 3);
             // A genuine skip still fails at the very same destination.
             host.command(map, &mut r, "!r")?;
             for _ in 0..rate.ticks(5.) {
@@ -240,7 +240,7 @@ fn surf_4am_recorded_commands() -> Result<()> {
             !step.overflow && r.phase() != Phase::Invalid,
             "invalid at {i}"
         );
-        let hud = r.readout();
+        let hud = r.hud_facts();
         if hud.stage != stage {
             assert_eq!(hud.stage, stage + 1);
             stage = hud.stage;
@@ -256,12 +256,12 @@ fn surf_4am_recorded_commands() -> Result<()> {
         "full run {} Hz phase={:?} elapsed={} original={} position={:?}",
         proof.manifest.physics.rate.label(),
         r.phase(),
-        r.readout().elapsed_ns,
+        r.hud_facts().elapsed_ns,
         proof.run.elapsed_ns,
         r.player.position
     );
     assert_eq!(r.phase(), Phase::Finished);
-    assert_eq!(r.readout().elapsed_ns, proof.run.elapsed_ns);
+    assert_eq!(r.hud_facts().elapsed_ns, proof.run.elapsed_ns);
     Ok(())
 }
 
@@ -333,7 +333,7 @@ fn bhop_lego2_first_strafe_from_spawn() -> Result<()> {
         assert_eq!(step.movement.jumped, i == 0);
         assert_eq!(reference.words(), r.player.words(), "tick {i}");
         assert!(
-            !r.player.grounded() && r.readout().jumps == 1,
+            !r.player.grounded() && r.hud_facts().jumps == 1,
             "tick {i} {:?} speed {}",
             r.player.position,
             r.player.speed()
@@ -347,7 +347,7 @@ fn bhop_lego2_first_strafe_from_spawn() -> Result<()> {
                 first.context("takeoff")?,
                 r.player.speed(),
                 i + 1,
-                r.readout().elapsed_ns
+                r.hud_facts().elapsed_ns
             );
             assert!(first.context("takeoff")? > cfg.run_speed && r.player.speed() > 350.);
             assert!(!r.context().invalid_prespeed);

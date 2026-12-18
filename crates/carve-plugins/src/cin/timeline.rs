@@ -7,7 +7,6 @@ use super::*;
 pub(crate) struct Sample {
     pub speed: u32,
     pub buttons: u32,
-    pub trainer: i16,
 }
 
 pub(crate) struct Table(Box<[Sample]>);
@@ -41,7 +40,6 @@ impl Table {
                 );
             }
             let input = decode(&mut r, &mut last, map.sim_revision())?;
-            let before = player;
             let result = map.step_course(
                 &manifest.physics,
                 Some(&course),
@@ -54,20 +52,9 @@ impl Table {
                 "invalid movement in capture"
             );
             if i + 1 >= skip {
-                let event = observe(
-                    i + 1,
-                    manifest.physics,
-                    &player,
-                    &Movement {
-                        before,
-                        input,
-                        result,
-                    },
-                );
                 let sample = Sample {
-                    speed: (event.after * 100.).round() as u32,
+                    speed: (player.speed() * 100.).round() as u32,
                     buttons: input.buttons,
-                    trainer: carve_extensions::StrafeTrainer::readout(event.into())[0] as i16,
                 };
                 // No prestart command. Tick zero has always displayed the
                 // first applied command in this case.

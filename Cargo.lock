@@ -420,7 +420,6 @@ dependencies = [
  "carve-db",
  "carve-ext-abi",
  "carve-extensions",
- "carve-net",
  "carve-sim",
  "crc32fast",
  "libm",

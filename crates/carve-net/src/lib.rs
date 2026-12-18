@@ -11,7 +11,7 @@ pub use ordered::NoticeTone;
 pub mod reliable;
 pub use browser::{Browser, Reply, query, query_while};
 pub mod hud;
-pub use hud::{Definitions, HudSlot, Values};
+pub use hud::{Definitions, HudSlot, Readout, ReplayTimeline, Rewind, TimerTone, Values, Watching};
 mod codec;
 pub mod latency;
 pub mod menu;

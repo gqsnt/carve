@@ -125,7 +125,7 @@ impl Session {
             .notices()
             .rev()
             .find(|n| n.serial == id)
-            .map_or_else(Default::default, |n| n.span)
+            .map_or_else(Default::default, |n| view::span(n.span))
     }
     fn receive_chat(&mut self, msg: &Envelope) {
         if self.chat.sub_mask & bit(msg.tag.channel) == 0
@@ -134,9 +134,14 @@ impl Session {
             return;
         }
         self.runner.tagged(
-            msg.tag,
+            carve_plugins::SourceTag {
+                channel: msg.tag.channel,
+                author: msg.tag.author.0,
+                name_len: msg.tag.name_len,
+            },
             format_args!("{}{}{}", msg.name, chat::SEPARATOR, msg.body),
         );
+        self.drain_notices();
         if self.chat.context.len() == 32 {
             self.chat.context.pop_front();
             self.chat.evicted = self.chat.evicted.saturating_add(1);
@@ -145,16 +150,17 @@ impl Session {
             .context
             .push_back((self.runner.notice.serial, *msg));
     }
-    pub(crate) fn channel_notice(&mut self, channel: u8, tone: carve_net::NoticeTone, text: &str) {
+    pub(crate) fn channel_notice(&mut self, channel: u8, tone: carve_plugins::Tone, text: &str) {
         if self.chat.sub_mask & bit(channel) != 0 {
             self.runner.post(
                 tone,
-                Span {
+                carve_plugins::SourceTag {
                     channel,
                     ..Default::default()
                 },
                 format_args!("{text}"),
             );
+            self.drain_notices();
         }
     }
     pub(super) fn report_context(&self, target: AccountId) -> String {
@@ -184,10 +190,7 @@ impl Session {
         let mut out = format!(
             "CTX1 source=authorized scope=recipient window=32 evicted={} lane_dropped={} byte_omitted={omitted} included={}\n",
             self.chat.evicted,
-            self.runner
-                .ordered
-                .as_ref()
-                .map_or(0, |q| q.counters.dropped),
+            self.ordered.as_ref().map_or(0, |q| q.counters.dropped),
             lines.len()
         );
         for line in lines.into_iter().rev() {
@@ -393,7 +396,7 @@ impl MapWorld {
             } else {
                 "Listening to"
             };
-            s.runner.notice(format_args!("{action} {who}"));
+            s.notice(format_args!("{action} {who}"));
             return Ok(None);
         }
         let body = intent.text;

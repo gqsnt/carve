@@ -195,7 +195,7 @@ impl Host {
                     r.timer.main.phase = Phase::Invalid;
                     r.timer.comparison = None;
                 }
-                r.notify(NoticeTone::Error, format_args!("Time not saved  •  {e}"));
+                r.notify(Tone::Error, format_args!("Time not saved  •  {e}"));
                 bail!("record save failed: {e}");
             }
         };

@@ -159,6 +159,13 @@ pub struct Span {
 }
 pub const SEPARATOR: &str = "  ›  ";
 impl Span {
+    pub const fn new(channel: u8, author: SessionId, name_len: u8) -> Self {
+        Self {
+            channel,
+            author,
+            name_len,
+        }
+    }
     pub fn parts(self, s: &str) -> Option<(&str, &str)> {
         if self.author.0 == 0 {
             return None;

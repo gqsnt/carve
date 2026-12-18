@@ -1,13 +1,14 @@
 //! Reliable course context. Each field is [tag: u8, byte length: u16 LE,
 //! value]. A new generation replaces the complete card, including omissions.
 //! Unknown tags are skipped without interpreting or allocating their payload.
+use super::TimerTone;
 use super::{
     Name, Text,
     codec::{Buffer, Reader},
     reliable::Key,
     valid_stem,
 };
-use carve_sim::{Style, game::TimerTone};
+use carve_sim::Style;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -144,11 +145,7 @@ impl CourseContext {
                 13 => x.stage_pb_ns = Some(field.u64()?),
                 14 => x.spectators = field.u16()?,
                 15 => x.prespeed_limit = Some(f32::from_bits(field.u32()?)),
-                16 => {
-                    x.finish = TimerTone::ALL
-                        .get(usize::from(field.u8()?).wrapping_sub(1))
-                        .copied()
-                }
+                16 => x.finish = TimerTone::decode(field.u8()?),
                 17 => x.rank_gain = Some(field.u32()? as i32),
                 18 => x.invalid_prespeed = true,
                 _ => return None,
