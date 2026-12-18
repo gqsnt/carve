@@ -26,7 +26,6 @@ pub struct Remote {
     token: u64,
     pub physics: Physics,
     pub info: ServerInfo,
-    pub change: Option<ServerInfo>,
     pub client: Client,
     receiver: Receiver,
     stats: NetworkStats,
@@ -58,15 +57,12 @@ struct Handoff {
 struct Sync {
     context: Option<CourseContext>,
     channels: chat::Channels,
-    group: Option<Box<group::Table>>,
     hub: Option<Box<world::HubSummary>>,
-    personal: Option<Box<world::Personal>>,
     summary_errors: u64,
     resume: Option<auth::Resume>,
     transition: Option<WorldTransition>,
     lane: Channel,
     widgets: Definitions,
-    menu: Option<Box<menu::Menu>>,
     sheet: Option<Box<menu::Sheet>>,
     manifest: Option<Manifest>,
     course: Option<ActiveCourse>,
@@ -74,21 +70,9 @@ struct Sync {
     installed: u32,
 }
 impl Sync {
-    fn directory(&mut self, key: Key, value: Option<&[u8]>) {
-        // These are independently replaceable hints. A tombstone or a
-        // malformed value must never strand a live player in a transfer.
-        let empty = match key {
-            Key::Hub => {
-                self.hub = value.and_then(world::HubSummary::decode).map(Box::new);
-                self.hub.is_none()
-            }
-            Key::Personal => {
-                self.personal = value.and_then(world::Personal::decode).map(Box::new);
-                self.personal.is_none()
-            }
-            _ => return,
-        };
-        if empty && value.is_some() {
+    fn directory(&mut self, value: Option<&[u8]>) {
+        self.hub = value.and_then(world::HubSummary::decode).map(Box::new);
+        if self.hub.is_none() && value.is_some() {
             self.summary_errors = self.summary_errors.saturating_add(1);
         }
     }
@@ -112,17 +96,7 @@ impl Sync {
                     .as_mut()
                     .context("unsigned Hub")?
                     .update(u.value.as_deref().context("missing resume grant")?)?,
-                Key::Hub | Key::Personal => self.directory(u.key, u.value.as_deref()),
-                Key::Group => {
-                    self.group = u
-                        .value
-                        .map(|b| {
-                            group::Table::decode(&b)
-                                .map(Box::new)
-                                .context("invalid group standings")
-                        })
-                        .transpose()?;
-                }
+                Key::Hub => self.directory(u.value.as_deref()),
                 Key::ChatMap => {
                     self.channels = chat::Channels::decode(
                         u.value.as_deref().context("missing chat channel names")?,
@@ -153,12 +127,6 @@ impl Sync {
                         .as_deref()
                         .and_then(menu::Sheet::decode)
                         .map(Box::new);
-                }
-                Key::Menu => {
-                    self.menu = u
-                        .value
-                        .map(|b| menu::Menu::decode(&b).map(Box::new).context("invalid menu"))
-                        .transpose()?;
                 }
                 Key::Widgets => {
                     self.widgets = match u.value {
@@ -261,7 +229,6 @@ impl Remote {
             token: security.token(),
             physics: info.physics,
             info,
-            change: None,
             client,
             receiver,
             stats: NetworkStats::default(),
@@ -396,7 +363,7 @@ impl Remote {
                             anchor = Some(a);
                         }
                     }
-                    PacketKind::Level | PacketKind::Bye => bail!("map changed during handshake"),
+                    PacketKind::Bye => bail!("map changed during handshake"),
                     _ => {}
                 }
                 if (map.is_none() && sync.manifest.is_some())
@@ -450,8 +417,7 @@ impl Remote {
                     auth = Some((info, session, Receiver::new(p.token)));
                     request = if map.is_none() {
                         let proof = decode(&join).context("proof size")?;
-                        codec::packet(PacketKind::Catalog, p.token, |b| b.bytes(proof.payload))
-                            .context("catalog request")?
+                        encode::catalog(&proof).context("catalog request")?
                     } else {
                         join
                     };
@@ -465,14 +431,6 @@ impl Remote {
     pub fn peer_ids(&self) -> [SessionId; VISIBLE_PEERS] {
         self.peers.occupants()
     }
-    pub fn standings(&self) -> Option<&group::Table> {
-        let v = &self.client.authority;
-        let g = v.group?;
-        self.sync
-            .group
-            .as_deref()
-            .filter(|t| t.epoch == v.world_epoch && t.id == g.id)
-    }
     pub fn channels(&self) -> &chat::Channels {
         &self.sync.channels
     }
@@ -484,9 +442,6 @@ impl Remote {
     }
     pub fn hub(&self) -> Option<&world::HubSummary> {
         self.sync.hub.as_deref()
-    }
-    pub fn personal(&self) -> Option<&world::Personal> {
-        self.sync.personal.as_deref()
     }
     pub fn summary_errors(&self) -> u64 {
         self.sync.summary_errors
@@ -657,9 +612,6 @@ impl Remote {
             .publish(Key::Navigate, Some(action.encode()))?;
         Ok(())
     }
-    pub fn menu(&self) -> Option<&menu::Menu> {
-        self.sheet().map(|s| &s.table).or(self.sync.menu.as_deref())
-    }
     pub fn sheet(&self) -> Option<&menu::Sheet> {
         self.sync.sheet.as_deref()
     }
@@ -671,18 +623,6 @@ impl Remote {
         self.sync
             .lane
             .publish(Key::Ask, Some(ask.encode().context("invalid request")?))?;
-        Ok(())
-    }
-    pub fn select(&mut self, choice: menu::Selection) -> Result<()> {
-        if self.sheet().is_some() {
-            return self.ask(choice.try_into().map_err(anyhow::Error::msg)?);
-        }
-        let m = self.menu().context("menu closed")?;
-        ensure!(
-            choice.generation == m.generation && m.allows(choice.digit),
-            "invalid selection"
-        );
-        self.sync.lane.publish(Key::Select, Some(choice.encode()))?;
         Ok(())
     }
     pub fn context(&self) -> Option<&CourseContext> {
@@ -750,7 +690,7 @@ impl Remote {
     /// The overlay references the exact generation used by prediction.
     pub fn request_zones(&mut self, track: u16) -> Result<()> {
         ensure!(self.token != 0, "disconnected");
-        self.show = self.info.zones.then_some(track);
+        self.show = self.info.has(ServerInfo::ZONES).then_some(track);
         Ok(())
     }
     pub fn zones(&self, track: u16) -> &[carve_sim::game::Zone] {
@@ -846,12 +786,6 @@ impl Remote {
                         self.waiting = Some(state);
                     }
                 }
-                PacketKind::Level => {
-                    if let Some(info) = p.info() {
-                        self.change = Some(info);
-                        break;
-                    }
-                }
                 PacketKind::Bye if p.payload.is_empty() => bail!("server closed the connection"),
                 _ => {}
             }
@@ -877,10 +811,7 @@ impl Remote {
                 total.replayed += adjust.replayed;
             }
         }
-        ensure!(
-            self.change.is_some() || self.age() < Duration::from_secs(10),
-            "server timed out"
-        );
+        ensure!(self.age() < Duration::from_secs(10), "server timed out");
         Ok(total)
     }
     pub fn step(&mut self, map: &Map, cmd: UserCmd, command: Option<Text>) -> Result<Step> {
@@ -923,23 +854,7 @@ impl Remote {
         &self.events
     }
     pub fn view(&self) -> View {
-        let latest = self.events.latest();
         View {
-            notice: latest.map(|e| e.line),
-            span: latest.map_or_else(Default::default, |e| e.span),
-            group: self.client.authority.group.map(|mut g| {
-                let ahead = self
-                    .client
-                    .current
-                    .tick
-                    .wrapping_sub(self.client.authority.tick)
-                    .min(128);
-                g.freeze_ticks = g.freeze_ticks.saturating_sub(ahead as u16);
-                if g.elapsed > 0 {
-                    g.elapsed = g.elapsed.saturating_add(ahead);
-                }
-                g
-            }),
             player: self.client.current.player,
             view_epoch: self.client.current.view_epoch,
             ..self.client.authority
@@ -981,19 +896,16 @@ impl Drop for Remote {
 fn crv18_envelope_malformed_summaries_clear_and_recover_independently() -> Result<()> {
     let mut s = Sync::default();
     let hub = world::HubSummary::default().encode().context("shared")?;
-    let personal = world::Personal::default().encode().context("personal")?;
-    s.directory(Key::Personal, Some(&personal));
-    s.directory(Key::Hub, Some(&hub));
-    assert!(s.hub.is_some() && s.personal.is_some());
-    s.directory(Key::Hub, Some(&hub[..4]));
-    assert!(s.hub.is_none() && s.personal.is_some());
-    s.directory(Key::Hub, Some(&hub));
-    s.directory(Key::Personal, Some(&[255]));
-    assert!(s.personal.is_none() && s.hub.is_some());
-    s.directory(Key::Personal, Some(&personal));
-    assert!(s.personal.is_some());
-    s.directory(Key::Personal, None);
-    assert!(s.personal.is_none());
+    s.directory(Some(&hub));
+    assert!(s.hub.is_some());
+    for bytes in [&hub[..4], &[255][..]] {
+        s.directory(Some(bytes));
+        assert!(s.hub.is_none());
+        s.directory(Some(&hub));
+        assert!(s.hub.is_some());
+    }
+    s.directory(None);
+    assert!(s.hub.is_none());
     assert_eq!(s.summary_errors, 2);
     Ok(())
 }

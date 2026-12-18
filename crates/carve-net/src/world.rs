@@ -42,10 +42,11 @@ impl Destination {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Phase {
-    Prepare,
-    Commit,
-    Abort,
+    Prepare = 0,
+    Commit = 1,
+    Abort = 2,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WorldTransition {
@@ -65,7 +66,12 @@ impl WorldTransition {
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader(bytes);
         let destination = Destination::read(&mut r)?;
-        let phase = *[Phase::Prepare, Phase::Commit, Phase::Abort].get(usize::from(r.u8()?))?;
+        let phase = match r.u8()? {
+            0 => Phase::Prepare,
+            1 => Phase::Commit,
+            2 => Phase::Abort,
+            _ => return None,
+        };
         let info = r.info(true)?;
         r.0.is_empty().then_some(Self {
             destination,
@@ -98,66 +104,38 @@ impl Prepared {
 
 /// A deep link cannot carry arbitrary server commands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Navigate {
-    Join(SessionId),
-    Watch(SessionId),
-    World(u32),
-    Record(i64),
-    Report(i64),
-    Invite(auth::Invite),
-    Channel(u16),
+    Watch(SessionId) = 1,
+    World(u32) = 2,
+    Channel(u16) = 6,
 }
 impl Navigate {
     pub fn encode(self) -> Arc<[u8]> {
-        let mut b = Vec::with_capacity(82);
-        let (op, id) = match self {
-            Self::Join(s) => (0, s.0),
+        let mut b = [0; 5];
+        let (tag, id) = match self {
             Self::Watch(s) => (1, s.0),
-            Self::World(w) => (2, w),
-            Self::Record(n) | Self::Report(n) => {
-                b.push(if matches!(self, Self::Record(_)) {
-                    3
-                } else {
-                    4
-                });
-                b.extend_from_slice(&n.to_le_bytes());
-                return b.into();
-            }
+            Self::World(epoch) => (2, epoch),
             Self::Channel(channel) => {
-                b.push(6);
-                b.extend_from_slice(&channel.to_le_bytes());
-                return b.into();
-            }
-            Self::Invite(i) => {
-                b.push(5);
-                b.extend_from_slice(i.bytes());
-                return b.into();
+                let [lo, hi] = channel.to_le_bytes();
+                return Arc::from([6, lo, hi]);
             }
         };
-        b.push(op);
-        b.extend_from_slice(&id.to_le_bytes());
+        b[0] = tag;
+        b[1..].copy_from_slice(&id.to_le_bytes());
         b.into()
     }
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let (&op, raw) = bytes.split_first()?;
         match op {
-            0..=2 => {
+            1 => {
                 let id = u32::from_le_bytes(raw.try_into().ok()?);
-                (id != 0).then_some(match op {
-                    0 => Self::Join(SessionId(id)),
-                    1 => Self::Watch(SessionId(id)),
-                    _ => Self::World(id),
-                })
+                (id != 0).then_some(Self::Watch(SessionId(id)))
             }
-            3 | 4 => {
-                let id = i64::from_le_bytes(raw.try_into().ok()?);
-                (id > 0).then_some(if op == 3 {
-                    Self::Record(id)
-                } else {
-                    Self::Report(id)
-                })
+            2 => {
+                let id = u32::from_le_bytes(raw.try_into().ok()?);
+                (id != 0).then_some(Self::World(id))
             }
-            5 => Some(Self::Invite(auth::Invite::decode(raw)?)),
             6 => {
                 let id = u16::from_le_bytes(raw.try_into().ok()?);
                 (id != 0).then_some(Self::Channel(id))

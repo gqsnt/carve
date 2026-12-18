@@ -1,4 +1,4 @@
-//! CRV18 first verifies return reachability without allocating a slot or
+//! CRV19 first verifies return reachability without allocating a slot or
 //! performing any public-key operation. An ephemeral X25519 exchange binds
 //! the possession proof to this transcript. It authenticates client identity
 //! to the server. Hubs sign the transcript. The first Join and all session traffic use directional AEAD.
@@ -16,10 +16,8 @@ use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 
 mod credential;
-mod invite;
 mod resume;
 pub use credential::{Claim, Issuer, IssuerKey, Policy, Ticket};
-pub use invite::Invite;
 pub use resume::{Reentry, Resume, ResumeRoute, ServerKey, session_base};
 type Mac256 = Hmac<Sha256>;
 pub const OVERHEAD: usize = 24;
@@ -483,13 +481,10 @@ mod tests {
             mode: Mode::Surf,
             players: 0,
             capacity: 32,
-            practice: true,
-            zones: true,
-            replays: true,
-            mapvote: true,
-            ssj: true,
-            strafetrainer: true,
-            fastdl: false,
+            features: ServerInfo::PRACTICE
+                | ServerInfo::ZONES
+                | ServerInfo::REPLAYS
+                | ServerInfo::MAPVOTE,
         })?;
         let steam = 0x4000_feed_abcd_0042u64;
         let ticket = Issuer::generate()?.mint_claims(
@@ -514,18 +509,15 @@ mod tests {
         input.commands.push(Input::default());
         let chat = encode::inputs(client.token(), &input).context("encode")?;
         let protected_chat = client.seal(&chat).context("encrypt chat")?;
-        let invite = ServerKey::generate()?.invite(world::Navigate::Report(2), 22, 20)?;
+        let navigation = world::Navigate::Watch(SessionId(0xabcd1234)).encode();
         let mut channel = reliable::Channel::default();
-        channel.publish(
-            reliable::Key::Navigate,
-            Some(world::Navigate::Invite(invite).encode()),
-        )?;
+        channel.publish(reliable::Key::Navigate, Some(navigation.clone()))?;
         let mut sent = vec![];
         channel
             .emit(client.token(), 1, false, |p| {
                 sent.push(client.seal(p).unwrap())
             })
-            .context("invite")?;
+            .context("navigation")?;
         assert!(!sent.is_empty());
         assert!(join.windows(8).any(|p| p == steam.to_le_bytes()));
         assert!(chat.windows(phrase.len()).any(|p| p == phrase.as_bytes()));
@@ -539,7 +531,11 @@ mod tests {
             let mut raw = [0; MAX_PACKET];
             let n = b.recv(&mut raw)?;
             assert_eq!(frame.as_slice(), &raw[..n]);
-            for needle in [b"/pm ".as_slice(), &steam.to_le_bytes(), invite.bytes()] {
+            for needle in [
+                b"/pm ".as_slice(),
+                &steam.to_le_bytes(),
+                navigation.as_ref(),
+            ] {
                 assert!(!raw[..n].windows(needle.len()).any(|p| p == needle))
             }
             if i >= 3 {
@@ -551,8 +547,8 @@ mod tests {
                     _ => assert!(
                         clear
                             .payload
-                            .windows(invite.bytes().len())
-                            .any(|p| p == invite.bytes())
+                            .windows(navigation.as_ref().len())
+                            .any(|p| p == navigation.as_ref())
                     ),
                 }
             }

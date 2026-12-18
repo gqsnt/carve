@@ -1,102 +1,46 @@
-//! CRV18 presentation slots. The two built-in displays are adapters. A
-//! third extension needs a definition and three values, not a wire change.
-use super::{ArrayString, ArrayVec, codec};
+//! CRV19 carries eight independent presentation slots. Only scalar
+//! lanes appear in State. Definitions travel on a reliable channel.
+use super::codec;
+pub use carve_ext_abi::{MAX_SLOTS as SLOTS, SlotId, Values, WidgetDef as Definition};
 use std::sync::Arc;
-pub const SLOTS: usize = 8;
-const PRIMARY: usize = SLOTS * 3;
-pub(super) const WORDS: usize = PRIMARY + 3;
-const _: () = assert!(carve_ext_abi::MAX_WIDGETS <= SLOTS && WORDS <= 32);
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HudSlot(u8);
-impl HudSlot {
-    pub const SSJ: Self = Self(0);
-    pub const TRAINER: Self = Self(1);
-    pub fn new(id: u8) -> Option<Self> {
-        (usize::from(id) < SLOTS).then_some(Self(id))
-    }
-    pub fn index(self) -> usize {
-        self.0.into()
-    }
+pub(super) const WORDS: usize = SLOTS * 3;
+const _: () = assert!(WORDS == 24);
+pub(super) fn lanes(v: &Values) -> [u32; WORDS] {
+    std::array::from_fn(|i| v.0[i / 3][i % 3] as u32)
 }
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Values(pub [[i32; 3]; SLOTS], pub carve_ext_abi::JumpStats);
-impl Values {
-    pub fn set(&mut self, slot: HudSlot, values: [i32; 3]) {
-        self.0[slot.index()] = values
-    }
-    pub fn get(&self, slot: HudSlot) -> [i32; 3] {
-        self.0[slot.index()]
-    }
-    pub(super) fn lanes(&self) -> [u32; WORDS] {
-        let quality = self.1.words();
-        std::array::from_fn(|i| {
-            if i < PRIMARY {
-                self.0[i / 3][i % 3] as u32
-            } else {
-                quality[i - PRIMARY]
-            }
-        })
-    }
-    pub(super) fn from_lanes(fields: [u32; WORDS]) -> Option<Self> {
-        let stats = carve_ext_abi::JumpStats::from_words([
-            fields[PRIMARY],
-            fields[PRIMARY + 1],
-            fields[PRIMARY + 2],
-        ])?;
-        Some(Self(
-            std::array::from_fn(|i| std::array::from_fn(|j| fields[i * 3 + j] as i32)),
-            stats,
-        ))
-    }
+pub(super) fn from_lanes(fields: [u32; WORDS]) -> Values {
+    Values(std::array::from_fn(|i| {
+        std::array::from_fn(|j| fields[i * 3 + j] as i32)
+    }))
 }
-impl From<carve_ext_abi::Values> for Values {
-    fn from(v: carve_ext_abi::Values) -> Self {
-        let mut out = Self::default();
-        out.0[..v.0.len()].copy_from_slice(&v.0);
-        out.1 = v.1;
-        out
-    }
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Definition {
-    pub hints: carve_ext_abi::Hints,
-    pub slot: HudSlot,
-    pub order: u8,
-    pub accent: u8,
-    pub caption: ArrayString<20>,
-}
+
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
-pub struct Definitions(pub ArrayVec<Option<Definition>, SLOTS>);
+pub struct Definitions(pub [Option<Definition>; SLOTS]);
 impl From<&carve_ext_abi::Definitions> for Definitions {
     fn from(d: &carve_ext_abi::Definitions) -> Self {
-        Self(
-            d.0.iter()
-                .map(|def| {
-                    def.map(|v| Definition {
-                        hints: v.hints,
-                        slot: HudSlot(v.kind as u8),
-                        order: v.order,
-                        accent: v.accent,
-                        caption: v.caption,
-                    })
-                })
-                .collect(),
-        )
+        Self(d.0)
     }
 }
 impl Definitions {
     pub fn set(&mut self, v: Definition) {
-        while self.0.len() <= v.slot.index() {
-            self.0.push(None)
-        }
-        self.0[v.slot.index()] = Some(v)
+        self.0[v.slot.index()] = Some(v);
     }
     pub fn encode(&self) -> Option<Arc<[u8]>> {
         let mut b = codec::Buffer::<{ 1 + SLOTS * (24 + carve_ext_abi::Hints::WIDTH) }>::default();
-        b.u8(self.0.len() as u8)?;
-        for (i, d) in self.0.iter().enumerate() {
+        let n = self
+            .0
+            .iter()
+            .rposition(Option::is_some)
+            .map_or(0, |i| i + 1);
+        b.u8(n as u8)?;
+        for (i, d) in self.0[..n].iter().enumerate() {
             if let Some(v) = d {
-                if v.slot.index() != i {
+                if v.slot.index() != i
+                    || v.accent > 3
+                    || v.caption.trim().is_empty()
+                    || v.caption.chars().any(char::is_control)
+                    || carve_ext_abi::Hints::decode(&v.hints.encode()) != Some(v.hints)
+                {
                     return None;
                 }
                 b.u8(i as u8)?;
@@ -117,13 +61,12 @@ impl Definitions {
         if n > SLOTS {
             return None;
         }
-        for i in 0..n {
+        for (i, dst) in out.0.iter_mut().take(n).enumerate() {
             let tag = r.u8()?;
             if tag == 255 {
-                out.0.push(None);
                 continue;
             }
-            let slot = HudSlot::new(tag)?;
+            let slot = SlotId::new(tag)?;
             if slot.index() != i {
                 return None;
             }
@@ -134,10 +77,10 @@ impl Definitions {
                 caption: r.string()?,
                 hints: carve_ext_abi::Hints::decode(r.take(carve_ext_abi::Hints::WIDTH)?)?,
             };
-            if v.caption.trim().is_empty() {
+            if v.accent > 3 || v.caption.trim().is_empty() {
                 return None;
             }
-            out.0.push(Some(v));
+            *dst = Some(v);
         }
         r.0.is_empty().then_some(out)
     }

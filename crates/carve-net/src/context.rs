@@ -133,7 +133,7 @@ impl CourseContext {
                 1 => x.map = Text::from(text(field.take(len)?)?).ok()?,
                 2 => x.tier = Some(field.u8()?),
                 3 => x.track = field.u16()?,
-                4 => x.style = *Style::ALL.get(usize::from(field.u8()?))?,
+                4 => x.style = crate::codec::style(field.u8()?)?,
                 5 => x.interval_ns = field.u32()?,
                 6 => x.max_velocity = f32::from_bits(field.u32()?),
                 7 => x.wr_ns = Some(field.u64()?),

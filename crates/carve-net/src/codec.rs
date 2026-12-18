@@ -9,13 +9,14 @@ pub(super) const MAGIC: [u8; 4] = [b'C', b'R', b'V', VERSION];
 // A response to an unconnected endpoint never exceeds the request.
 const REQUEST: usize = 352 - 17;
 const HELLO: usize = 432;
-pub const VERSION: u8 = 18;
+pub const VERSION: u8 = 19;
 pub const CRV17: u32 = 1 << 9;
 pub const CRV18: u32 = 1 << 10;
 /// CRS2 course programs and the checkpoint landing-lock bit must be
 /// understood before prediction can safely consume a Bhop baseline.
 pub const CRS2: u32 = 1 << 11;
-pub const CAPS: u32 = 0x1ff | CRV17 | CRV18 | CRS2;
+pub const CRV19: u32 = 1 << 12;
+pub const CAPS: u32 = 0x1ff | CRV17 | CRV18 | CRS2 | CRV19;
 
 pub type Packet = ArrayVec<u8, MAX_PACKET>;
 pub(super) const PAYLOAD: usize = MAX_PACKET - 13 - auth::OVERHEAD;
@@ -26,29 +27,28 @@ pub(super) const PAYLOAD: usize = MAX_PACKET - 13 - auth::OVERHEAD;
 #[repr(u8)]
 pub enum PacketKind {
     Hello = 1,
-    Offer,
-    Join,
-    Reject,
-    Input,
-    State,
-    Fragment,
-    Peers,
-    Bye,
-    Query,
-    Info,
-    Level,
-    Scores,
-    ScoreRequest,
-    Cookie,
-    Prove,
-    Reliable,
-    Ack,
-    Recover,
-    Catalog,
-    Events,
-    EventsAck,
-    Enter,
-    Stay,
+    Offer = 2,
+    Join = 3,
+    Reject = 4,
+    Input = 5,
+    State = 6,
+    Fragment = 7,
+    Peers = 8,
+    Bye = 9,
+    Query = 10,
+    Info = 11,
+    Scores = 13,
+    ScoreRequest = 14,
+    Cookie = 15,
+    Prove = 16,
+    Reliable = 17,
+    Ack = 18,
+    Recover = 19,
+    Catalog = 20,
+    Events = 21,
+    EventsAck = 22,
+    Enter = 23,
+    Stay = 24,
 }
 impl PacketKind {
     fn clear(self) -> bool {
@@ -63,36 +63,59 @@ impl PacketKind {
                 | Self::Offer
         )
     }
-    pub(super) fn parse(n: u8) -> Option<Self> {
-        use PacketKind::*;
-        [
-            Hello,
-            Offer,
-            Join,
-            Reject,
-            Input,
-            State,
-            Fragment,
-            Peers,
-            Bye,
-            Query,
-            Info,
-            Level,
-            Scores,
-            ScoreRequest,
-            Cookie,
-            Prove,
-            Reliable,
-            Ack,
-            Recover,
-            Catalog,
-            Events,
-            EventsAck,
-            Enter,
-            Stay,
-        ]
-        .get(n.checked_sub(1)? as usize)
-        .copied()
+    pub const ALL: [Self; 23] = [
+        Self::Hello,
+        Self::Offer,
+        Self::Join,
+        Self::Reject,
+        Self::Input,
+        Self::State,
+        Self::Fragment,
+        Self::Peers,
+        Self::Bye,
+        Self::Query,
+        Self::Info,
+        Self::Scores,
+        Self::ScoreRequest,
+        Self::Cookie,
+        Self::Prove,
+        Self::Reliable,
+        Self::Ack,
+        Self::Recover,
+        Self::Catalog,
+        Self::Events,
+        Self::EventsAck,
+        Self::Enter,
+        Self::Stay,
+    ];
+    pub const fn parse(n: u8) -> Option<Self> {
+        // 12 is retired. Never decode by position in ALL.
+        match n {
+            1 => Some(Self::Hello),
+            2 => Some(Self::Offer),
+            3 => Some(Self::Join),
+            4 => Some(Self::Reject),
+            5 => Some(Self::Input),
+            6 => Some(Self::State),
+            7 => Some(Self::Fragment),
+            8 => Some(Self::Peers),
+            9 => Some(Self::Bye),
+            10 => Some(Self::Query),
+            11 => Some(Self::Info),
+            13 => Some(Self::Scores),
+            14 => Some(Self::ScoreRequest),
+            15 => Some(Self::Cookie),
+            16 => Some(Self::Prove),
+            17 => Some(Self::Reliable),
+            18 => Some(Self::Ack),
+            19 => Some(Self::Recover),
+            20 => Some(Self::Catalog),
+            21 => Some(Self::Events),
+            22 => Some(Self::EventsAck),
+            23 => Some(Self::Enter),
+            24 => Some(Self::Stay),
+            _ => None,
+        }
     }
 }
 
@@ -138,13 +161,7 @@ impl<const N: usize> Buffer<N> {
         self.u8(u8::from(info.mode == Mode::Bhop))?;
         self.u16(info.players)?;
         self.u16(info.capacity)?;
-        self.u8(u8::from(info.practice)
-            | u8::from(info.zones) << 1
-            | u8::from(info.replays) << 2
-            | u8::from(info.mapvote) << 3
-            | u8::from(info.fastdl) << 4
-            | u8::from(info.ssj) << 5
-            | u8::from(info.strafetrainer) << 6)?;
+        self.u16(info.features)?;
         if full {
             physics(self, info.physics)
         } else {
@@ -234,8 +251,7 @@ impl<'a> Reader<'a> {
         let mode = if self.flag()? { Mode::Bhop } else { Mode::Surf };
         let players = self.u16()?;
         let capacity = self.u16()?;
-        let mask = self.u8()?;
-        (mask <= 127).then_some(())?;
+        let features = self.u16()?;
         let v = ServerInfo {
             name,
             map,
@@ -243,17 +259,17 @@ impl<'a> Reader<'a> {
             mode,
             players,
             capacity,
-            practice: mask & 1 != 0,
-            zones: mask & 2 != 0,
-            replays: mask & 4 != 0,
-            mapvote: mask & 8 != 0,
-            fastdl: mask & 16 != 0,
-            ssj: mask & 32 != 0,
-            strafetrainer: mask & 64 != 0,
+            features,
             physics: if full {
                 read_physics(self)?
             } else {
-                let rate = *carve_sim::TickRate::ALL.get(self.u8()? as usize)?;
+                use carve_sim::TickRate;
+                let rate = match self.u8()? {
+                    0 => TickRate::Source,
+                    1 => TickRate::Hundred,
+                    2 => TickRate::OneTwentyEight,
+                    _ => return None,
+                };
                 let max_velocity = f32::from_bits(self.u32()?);
                 (1.0..=1e7).contains(&max_velocity).then_some(())?;
                 let rules = self.u8()?;
@@ -366,6 +382,43 @@ fn read_physics(r: &mut Reader<'_>) -> Option<Physics> {
         .then_some(p)
 }
 
+// Simulation enums are shared with archives. Decoding the network format
+// must remain independent of their presentation order.
+pub(super) fn style(tag: u8) -> Option<carve_sim::Style> {
+    use carve_sim::Style::*;
+    Some(match tag {
+        0 => Normal,
+        1 => Scroll,
+        2 => Sideways,
+        3 => HalfSideways,
+        4 => WOnly,
+        5 => LowGravity,
+        _ => return None,
+    })
+}
+pub(super) fn phase(tag: u16) -> Option<carve_sim::game::Phase> {
+    use carve_sim::game::Phase::*;
+    Some(match tag {
+        0 => Idle,
+        1 => Ready,
+        2 => Running,
+        3 => Finished,
+        4 => Practice,
+        5 => Invalid,
+        _ => return None,
+    })
+}
+pub(super) fn weapon(tag: u16) -> Option<carve_sim::Weapon> {
+    use carve_sim::Weapon::*;
+    Some(match tag {
+        0 => Empty,
+        1 => Knife,
+        2 => Glock,
+        3 => Usp,
+        4 => Scout,
+        _ => return None,
+    })
+}
 fn command(input: Input) -> [u32; 7] {
     let c = input.cmd;
     [
@@ -459,14 +512,10 @@ impl PacketRef<'_> {
             && self.payload[2..].iter().all(|&b| b == 0)
     }
     pub fn info(&self) -> Option<ServerInfo> {
-        if self.token == 0 || !matches!(self.kind, PacketKind::Info | PacketKind::Level) {
-            return None;
-        }
-        self.parse(self.kind, |r| {
-            if self.kind == PacketKind::Info {
-                (r.u8()? == VERSION).then_some(())?;
-            }
-            r.info(self.kind == PacketKind::Level)
+        (self.token != 0).then_some(())?;
+        self.parse(PacketKind::Info, |r| {
+            (r.u8()? == VERSION).then_some(())?;
+            r.info(false)
         })
     }
     pub fn rejection(&self) -> Option<Text> {
@@ -597,14 +646,16 @@ pub mod encode {
             b.info(info, false)
         })
     }
-    pub fn level(token: u64, info: ServerInfo) -> Option<Packet> {
-        packet(PacketKind::Level, token, |b| b.info(info, true))
-    }
     pub fn reject(nonce: u64, text: &str) -> Option<Packet> {
         if text.len() > TEXT {
             return None;
         }
         packet(PacketKind::Reject, nonce, |b| b.string(text))
+    }
+    /// Reuse the admission proof for catalog-only requests without joining.
+    pub fn catalog(join: &PacketRef<'_>) -> Option<Packet> {
+        (join.kind == PacketKind::Join && join.token != 0).then_some(())?;
+        packet(PacketKind::Catalog, join.token, |b| b.bytes(join.payload))
     }
     pub fn score_request(token: u64, page: u8) -> Option<Packet> {
         (page < SCORE_PAGES).then_some(())?;
@@ -700,34 +751,10 @@ pub mod encode {
     }
 }
 
-/// Frozen, checksummed v13/v14 outer headers. Never interpret old claims
-/// or snapshots. A rejection stays smaller than the original padded request.
+/// Only the permanent negotiation header accepts other protocol versions.
 pub fn upgrade_reply(bytes: &[u8]) -> Option<Packet> {
-    // v15 and later use the permanent (version zero) negotiation header.
-    if bytes.starts_with(&CONTROL) {
-        let request = decode(bytes)?;
-        let nonce = request.upgrade_nonce(VERSION)?;
-        return encode::reject(nonce, "Upgrade Carve • this Hub requires CRV18 + CRS2");
-    }
-    if !bytes.starts_with(b"CRV") || !matches!(bytes.get(3), Some(13 | 14)) {
-        return None;
-    }
-    let (data, crc) = bytes.split_last_chunk::<4>()?;
-    let token = u64::from_le_bytes(data.get(5..13)?.try_into().ok()?);
-    let nonce = match PacketKind::parse(data[4])? {
-        PacketKind::Hello if token == 0 && data.len() == 13 + HELLO => {
-            u64::from_le_bytes(data[19..27].try_into().ok()?)
-        }
-        PacketKind::Query if data.len() == 13 + REQUEST && data[13..].iter().all(|&x| x == 0) => {
-            token
-        }
-        _ => return None,
-    };
-    (nonce != 0 && u32::from_le_bytes(*crc) == crc32fast::hash(data)).then_some(())?;
-    let mut reply = encode::reject(nonce, "Upgrade Carve • this Hub requires CRV18 + CRS2")?;
-    reply[3] = bytes[3];
-    let n = reply.len() - 4;
-    let crc = crc32fast::hash(&reply[..n]);
-    reply[n..].copy_from_slice(&crc.to_le_bytes());
-    Some(reply)
+    bytes.starts_with(&CONTROL).then_some(())?;
+    let nonce = decode(bytes)?.upgrade_nonce(VERSION)?;
+    let reply = encode::reject(nonce, "Upgrade Carve • this server requires CRV19 + CRS2")?;
+    (reply.len() <= bytes.len()).then_some(reply)
 }

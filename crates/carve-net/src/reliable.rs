@@ -7,38 +7,30 @@ use std::sync::Arc;
 
 const PART: usize = 1024;
 const BURST: usize = 6;
-pub const KEYS: usize = 19;
+pub const KEYS: usize = 13;
 const _: () = assert!(KEYS <= u32::BITS as usize);
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Key {
-    Manifest,
-    Course,
-    Widgets,
-    Menu,
-    Select,
-    Transition,
-    Prepared,
-    Navigate,
-    Session,
-    Hub,
-    ChatMap,
-    Subscribe,
-    Group,
-    Sheet,
-    Ask,
-    Context,
-    Slots,
-    Ribbon,
-    Personal = 19,
+    Manifest = 0,
+    Course = 1,
+    Widgets = 2,
+    Transition = 5,
+    Prepared = 6,
+    Navigate = 7,
+    Session = 8,
+    Hub = 9,
+    ChatMap = 10,
+    Subscribe = 11,
+    Sheet = 13,
+    Ask = 14,
+    Context = 15,
 }
 impl Key {
     pub const ALL: [Self; KEYS] = [
         Self::Manifest,
         Self::Course,
         Self::Widgets,
-        Self::Menu,
-        Self::Select,
         Self::Transition,
         Self::Prepared,
         Self::Navigate,
@@ -46,44 +38,68 @@ impl Key {
         Self::Hub,
         Self::ChatMap,
         Self::Subscribe,
-        Self::Group,
         Self::Sheet,
         Self::Ask,
         Self::Context,
-        Self::Slots,
-        Self::Ribbon,
-        Self::Personal,
     ];
-    // The permanent wire tag 18 stays unassigned. Keep storage dense.
-    const fn index(self) -> usize {
+    pub const fn tag(self) -> u8 {
+        self as u8
+    }
+    /// Dense internal indices never go on the wire.
+    pub const fn index(self) -> usize {
         match self {
-            Self::Personal => 18,
-            _ => self as usize,
+            Self::Manifest => 0,
+            Self::Course => 1,
+            Self::Widgets => 2,
+            Self::Transition => 3,
+            Self::Prepared => 4,
+            Self::Navigate => 5,
+            Self::Session => 6,
+            Self::Hub => 7,
+            Self::ChatMap => 8,
+            Self::Subscribe => 9,
+            Self::Sheet => 10,
+            Self::Ask => 11,
+            Self::Context => 12,
         }
     }
-    fn read(b: u8) -> Option<Self> {
+    pub const fn read(b: u8) -> Option<Self> {
         match b {
-            19 => Some(Self::Personal),
-            18 => None,
-            _ => Self::ALL.get(b as usize).copied(),
+            0 => Some(Self::Manifest),
+            1 => Some(Self::Course),
+            2 => Some(Self::Widgets),
+            5 => Some(Self::Transition),
+            6 => Some(Self::Prepared),
+            7 => Some(Self::Navigate),
+            8 => Some(Self::Session),
+            9 => Some(Self::Hub),
+            10 => Some(Self::ChatMap),
+            11 => Some(Self::Subscribe),
+            13 => Some(Self::Sheet),
+            14 => Some(Self::Ask),
+            15 => Some(Self::Context),
+            _ => None,
         }
+    }
+    pub const fn from_client(self) -> bool {
+        matches!(
+            self,
+            Self::Prepared | Self::Navigate | Self::Subscribe | Self::Ask
+        )
     }
     pub const fn cap(self) -> usize {
         match self {
             Self::Manifest => 4096,
             Self::Course => 72 * 1024,
-            Self::Widgets | Self::Menu => 4096,
-            Self::Select | Self::Prepared => 16,
-            Self::Navigate => 82,
+            Self::Widgets => 4096,
+            Self::Prepared => 16,
+            Self::Navigate => 8,
             Self::Transition | Self::Session => 512,
             Self::Hub | Self::ChatMap => 4096,
             Self::Subscribe => 8,
-            Self::Group => group::MAX_BYTES,
             Self::Sheet => 4096,
             Self::Ask => 128,
-            Self::Context | Self::Personal => 1024,
-            Self::Slots => 2048,
-            Self::Ribbon => 512,
+            Self::Context => 1024,
         }
     }
 }
@@ -242,7 +258,7 @@ impl Channel {
             let start = part * PART;
             let end = data.len().min(start + PART);
             let p = codec::packet(PacketKind::Reliable, token, |b| {
-                b.u8(Key::ALL[i] as u8)?;
+                b.u8(Key::ALL[i].tag())?;
                 b.u32(s.generation)?;
                 b.u32(data.len() as u32)?;
                 b.u8(part as u8)?;
@@ -325,14 +341,7 @@ impl Channel {
                     response.ack = ack(bit);
                     return Ok(response);
                 };
-                ensure!(
-                    server
-                        == matches!(
-                            key,
-                            Key::Select | Key::Prepared | Key::Navigate | Key::Subscribe | Key::Ask
-                        ),
-                    "wrong channel direction"
-                );
+                ensure!(server == key.from_client(), "wrong channel direction");
                 let s = &mut self.incoming[key.index()];
                 if generation != s.generation {
                     if s.generation != 0 && !after(generation, s.generation) {

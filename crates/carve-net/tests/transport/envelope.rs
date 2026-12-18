@@ -6,8 +6,8 @@ use reliable::{Channel, Key};
 #[test]
 fn discovery_and_frozen_crv16_crv17_refusal() -> Result<()> {
     assert_eq!(
-        (VERSION, CRV17, CRV18, CRS2, CAPS, MAX_PACKET),
-        (18, 512, 1024, 2048, 4095, 1200)
+        (VERSION, CRV17, CRV18, CRS2, CRV19, CAPS, MAX_PACKET),
+        (19, 512, 1024, 2048, 4096, 8191, 1200)
     );
     assert_eq!(encode::query(4).unwrap().len(), 352);
     // A pre-CRS2 CRV18 peer must fail negotiation before any snapshot.
@@ -29,7 +29,7 @@ fn discovery_and_frozen_crv16_crv17_refusal() -> Result<()> {
             .unwrap()
             .contains("CRS2")
     );
-    for (v, caps) in [(16, 511u32), (17, 1023)] {
+    for (v, caps) in [(16, 511u32), (17, 1023), (18, 4095)] {
         for (kind, len) in [(1, 449usize), (10, 352)] {
             let mut bytes = vec![0; len];
             bytes[..4].copy_from_slice(b"CRV\0");
@@ -51,7 +51,7 @@ fn discovery_and_frozen_crv16_crv17_refusal() -> Result<()> {
             assert!(reply.len() < len);
             let refusal = decode(&reply).context("readable")?;
             assert_eq!(refusal.token, 987);
-            assert!(refusal.rejection().unwrap().contains("requires CRV18"));
+            assert!(refusal.rejection().unwrap().contains("requires CRV19"));
             bytes[15] ^= 1;
             assert!(upgrade_reply(&bytes).is_none());
         }
@@ -106,12 +106,7 @@ fn snapshot_lanes_idle_delta_and_unknown_timer() -> Result<()> {
                 stage: 4,
                 flags: 127,
             };
-            a.view.widgets.1 = carve_ext_abi::JumpStats {
-                strafes: 3,
-                air_ticks: 71,
-                flags: 1,
-                ..Default::default()
-            };
+            a.view.widgets.0[7][2] = 0x01004703;
         }
         if tick >= 4 {
             a.view.timer_tone = Some((
@@ -124,29 +119,34 @@ fn snapshot_lanes_idle_delta_and_unknown_timer() -> Result<()> {
             .send(TOKEN, &a.view, &a.io, rx.last(), |p| packet = p.clone())
             .context("snapshot")?;
         assert_eq!(stats.packets, 1);
-        assert_eq!(&packet[..5], b"CRV\x12\x06");
+        assert_eq!(&packet[..5], b"CRV\x13\x06");
         match tick {
-            1 => assert_eq!(packet.len(), 43),
+            1 => assert_eq!(packet.len(), 42),
             2 => {
-                assert_eq!(packet.len(), 63);
+                assert_eq!(packet.len(), 62);
                 assert_eq!(&packet[28..32], &[0, 0, 128, 7]);
                 assert_eq!(&packet[32..36], &(-340i32).to_le_bytes());
                 assert_eq!(&packet[36..40], &95i32.to_le_bytes());
                 assert_eq!(&packet[40..48], &[12, 0, 44, 1, 4, 0, 255, 1]);
-                assert_eq!(&packet[48..56], &[0, 0, 0, 4, 3, 71, 0, 1]);
+                assert_eq!(&packet[48..55], &[0, 0, 128, 3, 71, 0, 1]);
             }
             3 => {
-                assert_eq!(packet.len(), 39);
+                assert_eq!(packet.len(), 38);
                 assert_eq!(packet[21], 129);
             }
             11 | 12 => {
-                packet[37] = if tick == 11 { 8 } else { 201 };
-                assert_eq!(TimerTone::decode(packet[37]), None);
-                a.view.timer_tone = Some((tick, Split));
+                packet[36] = if tick == 11 { 8 } else { 201 };
+                assert_eq!(TimerTone::decode(packet[36]), None);
+                if tick == 11 {
+                    assert!(rx.accept(&map, &decode(&packet).unwrap()).is_none());
+                    packet[36] = Start as u8;
+                } else {
+                    a.view.timer_tone = Some((tick, Split));
+                }
             }
             _ => {
-                assert_eq!(packet.len(), 47);
-                assert_eq!(packet[37], (tick - 3) as u8);
+                assert_eq!(packet.len(), 46);
+                assert_eq!(packet[36], (tick - 3) as u8);
             }
         }
         assert_eq!(
@@ -162,32 +162,26 @@ fn snapshot_lanes_idle_delta_and_unknown_timer() -> Result<()> {
 fn reliable_limits_and_unknown_ack() -> Result<()> {
     use Key::*;
     let keys = [
-        Manifest, Course, Widgets, Menu, Select, Transition, Prepared, Navigate, Session, Hub,
-        ChatMap, Subscribe, Group, Sheet, Ask, Context, Slots, Ribbon, Personal,
+        Manifest, Course, Widgets, Transition, Prepared, Navigate, Session, Hub, ChatMap,
+        Subscribe, Sheet, Ask, Context,
     ];
     assert_eq!(Key::ALL, keys);
-    // Future Ask lanes cannot accidentally trigger a legacy menu action.
-    let mut update = reliable::Update {
-        key: Ask,
-        generation: 1,
-        value: Some(vec![9, 0, 0, 0, 3]),
-    };
-    assert!(menu::Selection::from_update(&update).is_none());
-    update.key = Select;
-    let legacy = menu::Selection::from_update(&update).context("legacy select")?;
-    assert_eq!((legacy.generation, legacy.digit), (9, 3));
+    assert!(menu::Ask::decode(&[9, 0, 0, 0, 3]).is_none());
     assert_eq!(
         keys.map(Key::cap),
         [
-            4096, 73728, 4096, 4096, 16, 512, 16, 82, 512, 4096, 4096, 8, 8192, 4096, 128, 1024,
-            2048, 512, 1024
+            4096, 73728, 4096, 512, 16, 8, 512, 4096, 4096, 8, 4096, 128, 1024
         ]
     );
+    assert_eq!(
+        keys.map(Key::tag),
+        [0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15]
+    );
     for (i, key) in keys.into_iter().enumerate() {
-        assert_eq!(key as usize, if i == 18 { 19 } else { i });
+        assert_eq!(key.index(), i);
         let mut tx = Channel::default();
         let mut rx = Channel::default();
-        let server = matches!(key, Select | Prepared | Navigate | Subscribe | Ask);
+        let server = matches!(key, Prepared | Navigate | Subscribe | Ask);
         let size = key.cap();
         assert!(tx.publish(key, Some(vec![0; size + 1].into())).is_err());
         let original: std::sync::Arc<[u8]> = vec![42; size].into();
@@ -322,15 +316,15 @@ fn tlv_skip_column_fallback_and_notice_bytes() -> Result<()> {
     }
     use NoticeTone::*;
     let tones = [
-        Plain, Reply, Error, Split, Finish, PB, WR, GroupUp, Vote, MapChange, Critical,
+        Plain, Reply, Error, Split, Finish, PB, WR, Vote, MapChange, Critical,
     ];
-    for (i, tone) in tones.into_iter().enumerate() {
+    for (i, tone) in [0u8, 1, 2, 3, 4, 5, 6, 8, 9, 10].into_iter().zip(tones) {
         let mut out = ordered::Outbox::default();
         assert!(out.push_tone("ok".try_into()?, Default::default(), tone));
         let mut packet = Packet::new();
         out.emit(TOKEN, 1, 8, |p| packet = p.clone()).unwrap();
-        assert_eq!(&packet[18..], &[i as u8, 2, b'o', b'k', 0]);
-        for tag in [i as u8, 255] {
+        assert_eq!(&packet[18..], &[i, 2, b'o', b'k', 0]);
+        for tag in [i, 255] {
             let mut rx = ordered::Inbox::default();
             packet[18] = tag;
             assert!(rx.receive(&decode(&packet).unwrap()).is_some());
@@ -363,41 +357,34 @@ fn public_directory_lengths_extensions_duplicates_and_unknown_state() -> Result<
     let mut hub = HubSummary {
         landing: 1,
         total: 14,
-        hidden_rooms: 2,
         ..Default::default()
     };
     hub.worlds.push(row(1)?);
     hub.worlds.push(row(2)?); // same stem, different epochs
     let mut wire = hub.encode().context("shared")?.to_vec();
-    assert_eq!(&wire[..12], &[1, 1, 0, 14, 0, 0, 0, 2, 0, 0, 0, 2]);
+    assert_eq!(&wire[..8], &[1, 1, 0, 14, 0, 0, 0, 2]);
     assert_eq!(
-        &wire[12..30],
+        &wire[8..26],
         &[24, 0, 1, 0, 2, 0, 0, 0, 2, 1, 0, 2, 0, 244, 1, 3, 5, b'S']
     );
     assert_eq!(HubSummary::decode(&wire), Some(hub.clone()));
     for n in 0..wire.len() {
         assert!(HubSummary::decode(&wire[..n]).is_none());
     }
-    wire.splice(38..38, [6, 9, 17]);
-    wire[12] += 3;
+    wire.splice(34..34, [6, 9, 17]);
+    wire[8] += 3;
     assert_eq!(HubSummary::decode(&wire), Some(hub.clone()));
-    wire[20] = DirectoryState::Draining as u8;
+    wire[16] = DirectoryState::Draining as u8;
     let waking = HubSummary::decode(&wire).context("draining")?;
-    assert_eq!(
-        waking.worlds[0].navigate(0, 0, 0),
-        Some(Navigate::Channel(1))
-    );
-    wire[20] = 255;
+    assert_eq!(waking.worlds[0].navigate(0), Some(Navigate::Channel(1)));
+    wire[16] = 255;
     let future = HubSummary::decode(&wire).context("unknown lifecycle")?;
     assert_eq!(future.worlds[0].state, DirectoryState::Draining);
-    assert_eq!(future.worlds[0].navigate(0, 0, u32::MAX), None);
-    assert_eq!(
-        future.worlds[1].navigate(0, 1, 0),
-        Some(Navigate::Channel(2))
-    );
-    wire[45..49].copy_from_slice(&2u32.to_le_bytes());
+    assert_eq!(future.worlds[0].navigate(0), None);
+    assert_eq!(future.worlds[1].navigate(0), Some(Navigate::Channel(2)));
+    wire[41..45].copy_from_slice(&2u32.to_le_bytes());
     assert!(HubSummary::decode(&wire).is_none());
-    wire[12] = 1;
+    wire[8] = 1;
     assert!(HubSummary::decode(&wire).is_none());
     for w in &mut hub.worlds {
         w.epoch = 0;
@@ -408,79 +395,43 @@ fn public_directory_lengths_extensions_duplicates_and_unknown_state() -> Result<
     }
     let raw = hub.encode().context("dormant")?;
     assert_eq!(HubSummary::decode(&raw), Some(hub.clone()));
-    assert_eq!(hub.worlds[1].navigate(9, 1, 1), None);
-    assert_eq!(hub.worlds[1].navigate(9, 1, 2), Some(Navigate::Channel(2)));
+    assert_eq!(hub.worlds[1].navigate(9), None);
+    hub.worlds[1].flags &= !flags::LOCKED;
+    assert_eq!(hub.worlds[1].navigate(9), Some(Navigate::Channel(2)));
     hub.worlds[1].channel_id = 1;
     assert!(hub.encode().is_none());
     Ok(())
 }
 
 #[test]
-fn all_32_channels_and_full_personal_fit_without_dropping_destinations() -> Result<()> {
+fn all_32_channels_fit_without_dropping_destinations() -> Result<()> {
     use world::*;
     let mut h = HubSummary {
         landing: u16::MAX,
         total: u32::MAX,
-        hidden_rooms: u16::MAX,
-        recommended: "r".repeat(80).as_str().try_into().ok().context("size")?,
-        address: "a".repeat(80).as_str().try_into().ok().context("size")?,
         ..Default::default()
     };
-    let mut p = Personal {
-        viewer_caps: u32::MAX,
-        ..Default::default()
-    };
-    for i in 1..=5 {
-        p.party.push(Member {
-            name: "n".repeat(48).as_str().try_into().ok().context("size")?,
-            session: SessionId(i),
-            epoch: if i == 1 { 0 } else { 500 },
-        });
-    }
     for i in 1..=32 {
         let mut r = row(i)?;
         r.label = "z".repeat(32).as_str().try_into().ok().context("size")?;
         r.map = Some(
-            "m".repeat(if i == 1 { 92 } else { 72 })
+            "m".repeat(if i == 1 { 101 } else { 77 })
                 .as_str()
                 .try_into()
                 .ok()
                 .context("size")?,
         );
-        h.worlds.push(r.clone());
-        if i <= 8 {
-            r.flags = flags::PRIVATE | flags::UNLISTED;
-            r.map = Some(
-                "m".repeat(if i == 1 { 52 } else { 40 })
-                    .as_str()
-                    .try_into()
-                    .ok()
-                    .context("size")?,
-            );
-            p.private_worlds.push(r);
-        }
+        h.worlds.push(r);
     }
     let shared = h.encode().context("max public")?;
-    let personal = p.encode().context("max personal")?;
-    assert_eq!((shared.len(), personal.len()), (4096, 1024));
+    assert_eq!(shared.len(), 4096);
     assert_eq!(HubSummary::decode(&shared), Some(h.clone()));
-    assert_eq!(Personal::decode(&personal), Some(p.clone()));
-    for w in h.worlds.iter_mut().chain(&mut p.private_worlds) {
+    for w in &mut h.worlds {
         w.map = Some("x".repeat(TEXT).as_str().try_into().ok().context("size")?);
     }
     let decoded = HubSummary::decode(&h.encode().context("maximal hints")?).context("shared")?;
-    let private = Personal::decode(&p.encode().context("maximal hints")?).context("authorized")?;
-    assert_eq!(
-        (decoded.worlds.len(), private.private_worlds.len()),
-        (32, 8)
-    );
-    assert_eq!(private.party, p.party);
-    for (w, original) in decoded
-        .worlds
-        .iter()
-        .chain(&private.private_worlds)
-        .zip(h.worlds.iter().chain(&p.private_worlds))
-    {
+    assert_eq!(decoded.worlds.len(), 32);
+    for (w, original) in decoded.worlds.iter().zip(&h.worlds) {
         assert!(w.map.is_none() || w.map == original.map);
         assert_eq!((w.epoch, w.label), (original.epoch, original.label));
     }
@@ -488,7 +439,7 @@ fn all_32_channels_and_full_personal_fit_without_dropping_destinations() -> Resu
 }
 
 #[test]
-fn channel_navigation_and_signed_room_scope() -> Result<()> {
+fn channel_navigation_rejects_retired_scopes() -> Result<()> {
     use world::Navigate;
     let channel = Navigate::Channel(0x4567);
     assert_eq!(channel.encode().as_ref(), &[6, 0x67, 0x45]);
@@ -496,32 +447,11 @@ fn channel_navigation_and_signed_room_scope() -> Result<()> {
     for raw in [&[6, 0, 0][..], &[6, 9], &[6, 9, 0, 1]] {
         assert_eq!(Navigate::decode(raw), None);
     }
-    let signer = auth::ServerKey::generate()?;
-    let viewer = SessionId(u32::MAX);
-    let invite = signer.room_invite(45, viewer, 100, 50)?;
-    let wire = Navigate::Invite(invite).encode();
-    assert_eq!(wire.len(), 82);
-    assert_eq!(&wire[..10], &[5, 4, 45, 0, 0, 0, 255, 255, 255, 255]);
-    assert_eq!(Navigate::decode(&wire), Some(Navigate::Invite(invite)));
-    assert_eq!(auth::Invite::from_hex(&invite.hex())?, invite);
-    assert_eq!(invite.verify_room(signer.public(), 149, viewer)?, 45);
-    assert!(invite.verify(signer.public(), 149).is_err());
-    assert!(invite.verify_room(signer.public(), 150, viewer).is_err());
-    assert!(
-        invite
-            .verify_room(signer.public(), 100, SessionId(1))
-            .is_err()
-    );
-    assert!(
-        invite
-            .verify_room(auth::ServerKey::generate()?.public(), 100, viewer)
-            .is_err()
-    );
-    for i in 1..wire.len() {
-        let mut raw = wire.to_vec();
-        raw[i] ^= 1;
-        if let Some(Navigate::Invite(other)) = Navigate::decode(&raw) {
-            assert!(other.verify_room(signer.public(), 100, viewer).is_err());
+    for op in [0, 3, 4, 5] {
+        for size in [3, 5, 9, 82] {
+            let mut raw = vec![1; size];
+            raw[0] = op;
+            assert_eq!(Navigate::decode(&raw), None);
         }
     }
     Ok(())

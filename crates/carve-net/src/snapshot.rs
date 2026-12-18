@@ -1,6 +1,6 @@
 use super::*;
 use crate::codec::{self, Buffer, Reader};
-use carve_sim::game::{Comparison, Delta, Gate, Map, MapState, Phase};
+use carve_sim::game::{Comparison, Delta, Gate, Map, MapState};
 
 const HISTORY: usize = 64;
 const HUD_WORDS: usize = 28;
@@ -27,9 +27,6 @@ pub struct View {
     pub playback: Option<ReplayTimeline>,
     pub focus: Option<SessionId>,
     pub world_epoch: u32,
-    pub notice: Option<Line>,
-    pub span: chat::Span,
-    pub group: Option<group::Membership>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -112,7 +109,7 @@ fn unhud(s: [u32; HUD_WORDS]) -> Option<Readout> {
         let v = long(i);
         (v > 0).then_some(v)
     };
-    let phase = *Phase::ALL.get(low(0) as usize)?;
+    let phase = codec::phase(low(0))?;
     if low(8) > 10000 || low(9) > high(8) {
         return None;
     }
@@ -149,7 +146,7 @@ fn unhud(s: [u32; HUD_WORDS]) -> Option<Readout> {
     });
     let watching = (flags & 128 != 0).then_some(Watching {
         world: flags & 256 != 0,
-        weapon: *carve_sim::Weapon::ALL.get(usize::from(flags >> 10))?,
+        weapon: codec::weapon(flags >> 10)?,
         eye: high(9),
         speed: s[20],
         buttons: s[21],
@@ -194,7 +191,6 @@ struct Base {
     hud: [u32; HUD_WORDS],
     widgets: [u32; hud::WORDS],
     timer: [u32; 2],
-    notice_id: Option<u32>,
 }
 impl Base {
     fn new(v: &View) -> Self {
@@ -202,9 +198,8 @@ impl Base {
             tick: v.tick,
             player: player(v.player),
             hud: hud(v.hud),
-            widgets: v.widgets.lanes(),
+            widgets: hud::lanes(&v.widgets),
             timer: v.timer_tone.map_or([0, 0], |(t, k)| [t, k as u32]),
-            notice_id: v.notice.map(|n| n.id),
         }
     }
 }
@@ -232,7 +227,7 @@ impl History {
     }
 }
 
-/// A spectator's tick, notice ACK and command history stay private.
+/// A spectator's tick and command history stay private.
 /// Everything about the watched runner is encoded once per simulation tick.
 pub struct LiveFeed {
     session: SessionId,
@@ -245,7 +240,7 @@ impl LiveFeed {
         b.u32(session.0)?;
         b.avatar(v.ghosts[0]?)?;
         b.lanes(hud(v.hud), [0; HUD_WORDS])?;
-        b.lanes(v.widgets.lanes(), [0; hud::WORDS])?;
+        b.lanes(hud::lanes(&v.widgets), [0; hud::WORDS])?;
         Some(Self {
             session,
             bytes: b.0,
@@ -268,8 +263,6 @@ fn write_state(
     let same_hud = delta != 0 && v.focus.is_none() && base.hud == next.hud;
     b.u8(delta | (u8::from(same_hud) << 7))?;
     let mut flags = u8::from(v.view_epoch != 0) | u8::from(v.line_ack != 0) << 1;
-    let notice = v.notice.filter(|n| Some(n.id) != base.notice_id);
-    flags |= u8::from(notice.is_some()) << 2;
     if v.focus.is_some() {
         flags |= 64;
     } else {
@@ -281,19 +274,12 @@ fn write_state(
     if v.queued > 64 {
         return None;
     }
-    b.u8(v.queued | u8::from(v.group.is_some()) << 7)?;
-    if let Some(g) = v.group {
-        g.write(b)?;
-    }
+    b.u8(v.queued)?;
     if v.view_epoch != 0 {
         b.u32(v.view_epoch)?;
     }
     if v.line_ack != 0 {
         b.u32(v.line_ack)?;
-    }
-    if let Some(line) = notice {
-        b.line(line)?;
-        v.span.write(b, &line.text)?;
     }
     if v.world_epoch != 0 {
         b.u32(v.world_epoch)?;
@@ -327,12 +313,7 @@ fn write_state(
     Some(())
 }
 
-fn read_state(
-    map: &Map,
-    bytes: &[u8],
-    history: &History,
-    prior: Option<(Line, chat::Span)>,
-) -> Option<Authoritative> {
+fn read_state(map: &Map, bytes: &[u8], history: &History) -> Option<Authoritative> {
     let mut r = Reader(bytes);
     let tick = r.u32()?;
     let course_generation = r.u32()?;
@@ -351,27 +332,13 @@ fn read_state(
     if (same_hud && (delta == 0 || flags & 64 != 0)) || flags & 64 != 0 && flags & 56 != 0 {
         return None;
     }
-    let word = r.u8()?;
-    let queued = word & 127;
-    if queued > 64 {
+    let queued = r.u8()?;
+    // State flags bit 2 and queued bit 7 are permanently reserved.
+    if flags & 4 != 0 || queued > 64 {
         return None;
     }
-    let group = if word & 128 != 0 {
-        Some(group::Membership::read(&mut r)?)
-    } else {
-        None
-    };
     let view_epoch = if flags & 1 != 0 { r.u32()? } else { 0 };
     let line_ack = if flags & 2 != 0 { r.u32()? } else { 0 };
-    let (notice, span) = if flags & 4 != 0 {
-        let line = r.line()?;
-        (Some(line), chat::Span::read(&mut r, &line.text)?)
-    } else if let Some(id) = base.notice_id {
-        let (line, span) = prior.filter(|n| n.0.id == id)?;
-        (Some(line), span)
-    } else {
-        (None, chat::Span::default())
-    };
     let world_epoch = if flags & 128 != 0 { r.u32()? } else { 0 };
     let player = unplayer(r.lanes(base.player)?)?;
     let mut ghosts = [None; 2];
@@ -427,6 +394,7 @@ fn read_state(
     let [when, kind] = r.lanes(base.timer)?;
     let timer_tone = match kind {
         0 if when == 0 => None,
+        8 => return None, // retired tone
         1.. if tick.wrapping_sub(when) < 256 => Some((
             when,
             u8::try_from(kind)
@@ -436,7 +404,7 @@ fn read_state(
         )),
         _ => return None,
     };
-    let widgets = Values::from_lanes(fields)?;
+    let widgets = hud::from_lanes(fields);
     let io = map.read_checkpoint(&mut r.0)?;
     if !r.0.is_empty() {
         return None;
@@ -448,7 +416,7 @@ fn read_state(
             view_epoch,
             line_ack,
             queued,
-            group,
+
             player,
             hud,
             widgets,
@@ -457,8 +425,6 @@ fn read_state(
             world_epoch,
             playback,
             focus,
-            notice,
-            span,
         },
         io,
     })
@@ -477,12 +443,6 @@ pub struct Transmission {
 }
 
 impl Sender {
-    /// The notice carried by the exact frame the peer has confirmed.
-    /// This also works for delta frames which inherited that notice.
-    pub fn notice_at(&self, tick: u32) -> Option<u32> {
-        self.history.get(tick)?.notice_id
-    }
-
     /// Delta only against a complete snapshot acknowledged by this peer.
     /// Keyframes are also sent if an ACK is stale, absent, or unknown.
     pub fn send(
@@ -605,7 +565,6 @@ pub struct Receiver {
     history: History,
     parts: Box<[Parts]>,
     last: Option<u32>,
-    notice: Option<(Line, chat::Span)>,
 }
 
 impl Receiver {
@@ -615,7 +574,6 @@ impl Receiver {
             history: History::default(),
             parts: (0..4).map(|_| Parts::new()).collect(),
             last: None,
-            notice: None,
         }
     }
     pub fn last(&self) -> Option<u32> {
@@ -635,10 +593,10 @@ impl Receiver {
             PacketKind::Fragment => self.parts[tick as usize % 4].add(tick, r)?,
             _ => return None,
         };
-        let value = read_state(map, state, &self.history, self.notice)?;
+        let value = read_state(map, state, &self.history)?;
         self.history.save(Base::new(&value.view));
         self.last = Some(value.view.tick);
-        self.notice = value.view.notice.map(|n| (n, value.view.span));
+
         Some(value)
     }
 }

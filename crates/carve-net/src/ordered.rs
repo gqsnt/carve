@@ -14,20 +14,19 @@ const _: () = assert!(5 + BATCH * (2 + TEXT + 6) <= codec::PAYLOAD);
 #[repr(u8)]
 pub enum NoticeTone {
     #[default]
-    Plain,
-    Reply,
-    Error,
-    Split,
-    Finish,
-    PB,
-    WR,
-    GroupUp,
-    Vote,
-    MapChange,
-    Critical,
+    Plain = 0,
+    Reply = 1,
+    Error = 2,
+    Split = 3,
+    Finish = 4,
+    PB = 5,
+    WR = 6,
+    Vote = 8,
+    MapChange = 9,
+    Critical = 10,
 }
 impl NoticeTone {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 10] = [
         Self::Plain,
         Self::Reply,
         Self::Error,
@@ -35,16 +34,24 @@ impl NoticeTone {
         Self::Finish,
         Self::PB,
         Self::WR,
-        Self::GroupUp,
         Self::Vote,
         Self::MapChange,
         Self::Critical,
     ];
-    pub fn decode(index: u8) -> Self {
-        Self::ALL
-            .get(usize::from(index))
-            .copied()
-            .unwrap_or_default()
+    pub const fn decode(index: u8) -> Option<Self> {
+        match index {
+            0 => Some(Self::Plain),
+            1 => Some(Self::Reply),
+            2 => Some(Self::Error),
+            3 => Some(Self::Split),
+            4 => Some(Self::Finish),
+            5 => Some(Self::PB),
+            6 => Some(Self::WR),
+            8 => Some(Self::Vote),
+            9 => Some(Self::MapChange),
+            10 => Some(Self::Critical),
+            _ => None,
+        }
     }
 }
 
@@ -219,7 +226,11 @@ impl Inbox {
             let mut set = ArrayVec::<Event, BATCH>::new();
             for offset in 0..n {
                 let id = first.wrapping_add(offset as u32);
-                let tone = NoticeTone::decode(r.u8()?);
+                let raw = r.u8()?;
+                if raw == 7 {
+                    return None;
+                }
+                let tone = NoticeTone::decode(raw).unwrap_or_default();
                 let text: Text = r.string()?;
                 if text.is_empty() {
                     return None;

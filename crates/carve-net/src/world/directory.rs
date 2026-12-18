@@ -1,36 +1,25 @@
-//! Two independent reliable values. Never put audience-specific fields
-//! (even a party location) in the shared public directory.
+//! One bounded public directory for static channels.
 use super::*;
 use reliable::Key;
 
 const FORMAT: u8 = 1;
 pub const WORLDS: usize = 32;
-pub const PRIVATE_WORLDS: usize = 8;
-pub const CHANNEL_BITS: usize = 30;
-pub const CAN_CREATE_VIP: u32 = 1 << 30;
-pub const IS_STAFF: u32 = 1 << 31;
-
 pub mod flags {
     pub const CHANNEL: u16 = 1;
     pub const ROTATING: u16 = 2;
     pub const LOCKED: u16 = 4;
-    pub const PRIVATE: u16 = 8;
-    pub const UNLISTED: u16 = 16;
     pub const UNRANKED: u16 = 32;
     pub const WATCH_ONLY: u16 = 64;
-    // Recipient-only hints in the existing flags field. Authorization stays at the Hub.
-    pub const OWNER: u16 = 128;
-    pub const SOLO: u16 = 256;
 }
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum DirectoryState {
-    Dormant,
-    Preparing,
-    Active,
-    Overtime,
-    Draining,
+    Dormant = 0,
+    Preparing = 1,
+    Active = 2,
+    Overtime = 3,
+    Draining = 4,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Hash)]
@@ -60,26 +49,14 @@ impl DirectoryRow {
                 w.epoch == self.epoch && (self.epoch != 0 || w.channel_id == self.channel_id)
             })
     }
-    pub fn locked(&self, index: usize, caps: u32) -> bool {
-        self.flags & flags::LOCKED != 0
-            && (self.flags & flags::CHANNEL == 0
-                || index >= CHANNEL_BITS
-                || caps & (1 << index) == 0)
-    }
-    /// UI hint only. The Hub checks authorization again on every move.
-    pub fn navigate(&self, current: u32, index: usize, caps: u32) -> Option<Navigate> {
+    /// The Hub always checks access again when handling a transfer.
+    pub fn navigate(&self, current: u32) -> Option<Navigate> {
         if self.epoch != 0 && self.epoch == current
-            || self.locked(index, caps)
-            || self.flags & flags::WATCH_ONLY != 0
-            || self.state == DirectoryState::Draining && self.flags & flags::CHANNEL == 0
+            || self.flags & (flags::WATCH_ONLY | flags::LOCKED) != 0
         {
             return None;
         }
-        if self.flags & flags::CHANNEL != 0 {
-            Some(Navigate::Channel(self.channel_id))
-        } else {
-            (self.epoch != 0).then_some(Navigate::World(self.epoch))
-        }
+        Some(Navigate::Channel(self.channel_id))
     }
 }
 
@@ -183,10 +160,6 @@ fn read_rows<const N: usize>(mut r: Reader<'_>) -> Option<ArrayVec<DirectoryRow,
 pub struct HubSummary {
     pub landing: u16,
     pub total: u32,
-    /// Count of unlisted rooms only. Hidden rooms are entirely absent.
-    pub hidden_rooms: u16,
-    pub recommended: ServerName,
-    pub address: ServerName,
     pub worlds: ArrayVec<DirectoryRow, WORLDS>,
 }
 impl HubSummary {
@@ -195,9 +168,6 @@ impl HubSummary {
         b.u8(FORMAT)?;
         b.u16(self.landing)?;
         b.u32(self.total)?;
-        b.u16(self.hidden_rooms)?;
-        b.string(&self.recommended)?;
-        b.string(&self.address)?;
         rows(&mut b, &self.worlds)
     }
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -208,72 +178,7 @@ impl HubSummary {
         Some(Self {
             landing: r.u16()?,
             total: r.u32()?,
-            hidden_rooms: r.u16()?,
-            recommended: r.string()?,
-            address: r.string()?,
             worlds: read_rows(r)?,
-        })
-    }
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Hash)]
-pub struct Member {
-    pub session: SessionId,
-    pub name: Name,
-    /// Zero when the location is outside this viewer's audience.
-    pub epoch: u32,
-}
-
-#[derive(Default, Clone, PartialEq, Eq, Debug, Hash)]
-pub struct Personal {
-    /// Leader first. A party is scoped to the current Hub.
-    pub party: ArrayVec<Member, 5>,
-    pub private_worlds: ArrayVec<DirectoryRow, PRIVATE_WORLDS>,
-    /// Low bits correspond to the stable leading public channel rows.
-    pub viewer_caps: u32,
-}
-impl Personal {
-    pub fn encode(&self) -> Option<Arc<[u8]>> {
-        let mut b = Buffer::<{ Key::Personal.cap() }>::default();
-        b.u8(FORMAT)?;
-        b.u32(self.viewer_caps)?;
-        b.u8(self.party.len() as u8)?;
-        for p in &self.party {
-            b.u32(p.session.0)?;
-            b.u32(p.epoch)?;
-            b.string(&p.name)?;
-        }
-        rows(&mut b, &self.private_worlds)
-    }
-    pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader(bytes);
-        if bytes.len() > Key::Personal.cap() || r.u8()? != FORMAT {
-            return None;
-        }
-        let viewer_caps = r.u32()?;
-        let mut party = ArrayVec::<Member, 5>::new();
-        for _ in 0..r.u8()? {
-            let session = SessionId(r.u32()?);
-            let epoch = r.u32()?;
-            let name: Name = r.string()?;
-            if name.trim().is_empty()
-                || session.0 == 0
-                || party.iter().any(|m| m.session == session)
-            {
-                return None;
-            }
-            party
-                .try_push(Member {
-                    session,
-                    epoch,
-                    name,
-                })
-                .ok()?;
-        }
-        Some(Self {
-            party,
-            viewer_caps,
-            private_worlds: read_rows(r)?,
         })
     }
 }

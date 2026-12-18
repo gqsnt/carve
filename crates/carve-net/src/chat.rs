@@ -12,21 +12,27 @@ use unicode_security::{MixedScript, skeleton};
 pub const SYSTEM: u8 = 0;
 pub const WORLD: u8 = 1;
 pub const HUB: u8 = 2;
-pub const PARTY: u8 = 3;
+// Channel 3 is permanently reserved.
 pub const DIRECT: u8 = 4;
 pub const STAFF: u8 = 5;
 pub const RECORDS: u8 = 6;
 pub const EVENTS: u8 = 7;
 pub const FIRST_PLUGIN: u8 = 16;
-pub const CORE: [&str; 8] = [
-    "system", "world", "hub", "party", "direct", "staff", "records", "events",
+pub const CORE: [(u8, &str); 7] = [
+    (SYSTEM, "system"),
+    (WORLD, "world"),
+    (HUB, "hub"),
+    (DIRECT, "direct"),
+    (STAFF, "staff"),
+    (RECORDS, "records"),
+    (EVENTS, "events"),
 ];
 
 pub const fn bit(channel: u8) -> u64 {
     if channel < 64 { 1u64 << channel } else { 0 }
 }
 pub const fn mandatory(mask: u64) -> u64 {
-    mask | bit(SYSTEM)
+    (mask | bit(SYSTEM)) & !bit(3)
 }
 pub fn subscription(mask: u64) -> Arc<[u8]> {
     mandatory(mask).to_le_bytes().into()
@@ -41,7 +47,7 @@ pub struct Channels {
 }
 impl Channels {
     pub fn all(&self) -> impl Iterator<Item = (u8, &str)> {
-        CORE.iter().enumerate().map(|(i, &s)| (i as u8, s)).chain(
+        CORE.into_iter().chain(
             self.plugins
                 .iter()
                 .enumerate()
@@ -52,15 +58,17 @@ impl Channels {
         self.all().find(|(_, s)| *s == name).map(|p| p.0)
     }
     pub fn name(&self, id: u8) -> Option<&str> {
-        CORE.get(usize::from(id)).copied().or_else(|| {
-            self.plugins
-                .get(usize::from(id.checked_sub(FIRST_PLUGIN)?))
-                .map(Name::as_str)
-        })
+        CORE.iter()
+            .find_map(|&(tag, name)| (tag == id).then_some(name))
+            .or_else(|| {
+                self.plugins
+                    .get(usize::from(id.checked_sub(FIRST_PLUGIN)?))
+                    .map(Name::as_str)
+            })
     }
     pub fn lease(&mut self, name: &str) -> Result<u8> {
         ensure!(
-            valid_channel(name) && !CORE.contains(&name),
+            valid_channel(name) && !CORE.iter().any(|&(_, n)| n == name),
             "unavailable channel name"
         );
         if let Some(id) = self.resolve(name) {
@@ -178,7 +186,7 @@ impl Span {
             return self.name_len == 0
                 && matches!(self.channel, SYSTEM | RECORDS | EVENTS | 16..=63);
         }
-        matches!(self.channel,1..=5|16..=63)
+        matches!(self.channel, WORLD | HUB | DIRECT | STAFF | 16..=63)
             && self
                 .parts(s)
                 .is_some_and(|(name, body)| name.len() <= 48 && clean(name) && clean(body))

@@ -5,13 +5,12 @@ mod browser;
 pub mod chat;
 mod context;
 pub use context::CourseContext;
-pub mod group;
 pub mod ordered;
 pub use ordered::NoticeTone;
 pub mod reliable;
 pub use browser::{Browser, Reply, query, query_while};
 pub mod hud;
-pub use hud::{Definitions, HudSlot, Readout, ReplayTimeline, Rewind, TimerTone, Values, Watching};
+pub use hud::{Definitions, Readout, ReplayTimeline, Rewind, SlotId, TimerTone, Values, Watching};
 mod codec;
 pub mod latency;
 pub mod menu;
@@ -29,8 +28,8 @@ pub use scores::{SCORE_PAGE, SCORE_PAGES, Scoreboard, Standing};
 use arrayvec::{ArrayString, ArrayVec};
 use carve_sim::{Mode, Physics, Player, UserCmd, Vec3};
 pub use codec::{
-    CAPS, CRS2, CRV17, CRV18, MAX_PACKET, Packet, PacketKind, PacketRef, VERSION, decode, encode,
-    upgrade_reply,
+    CAPS, CRS2, CRV17, CRV18, CRV19, MAX_PACKET, Packet, PacketKind, PacketRef, VERSION, decode,
+    encode, upgrade_reply,
 };
 pub use prediction::{Adjust, Client, Inbox, PeerView, Position, TickInput};
 pub use snapshot::{Authoritative, Receiver, Sender, Transmission, View};
@@ -85,13 +84,8 @@ pub struct ServerInfo {
     pub mode: Mode,
     pub players: u16,
     pub capacity: u16,
-    pub practice: bool,
-    pub zones: bool,
-    pub replays: bool,
-    pub mapvote: bool,
-    pub ssj: bool,
-    pub strafetrainer: bool,
-    pub fastdl: bool,
+    /// Future bits 9..15 survive decode and re-encoding.
+    pub features: u16,
 }
 
 /// Only a stem may cross the wire. Resolve it by matching a local catalog
@@ -106,6 +100,18 @@ pub fn valid_stem(s: &str) -> bool {
         && !s.chars().any(char::is_control)
 }
 impl ServerInfo {
+    pub const PRACTICE: u16 = 1 << 0;
+    pub const ZONES: u16 = 1 << 1;
+    pub const REPLAYS: u16 = 1 << 2;
+    pub const MAPVOTE: u16 = 1 << 3;
+    pub const FASTDL: u16 = 1 << 4;
+    // Bits 5 and 6 are permanently reserved.
+    pub const RANKED: u16 = 1 << 7;
+    pub const WIDGETS: u16 = 1 << 8;
+    pub const fn has(&self, feature: u16) -> bool {
+        self.features & feature == feature
+    }
+
     /// Stateless browser replies carry the mode, tick interval, axis cap
     /// and contact/equipment policies. The bound offer carries all movement rules.
     pub fn advertised(self) -> Self {
@@ -122,7 +128,8 @@ impl ServerInfo {
     }
 
     pub fn valid(&self) -> bool {
-        !self.name.is_empty()
+        self.features & 0x60 == 0
+            && !self.name.is_empty()
             && self.name.trim() == self.name.as_str()
             && !self.name.chars().any(char::is_control)
             && valid_stem(&self.map)

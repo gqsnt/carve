@@ -1,4 +1,4 @@
-//! CRV18 authoritative content identity and activation epochs. All variable
+//! CRV19 authoritative content identity and activation epochs. All variable
 //! state travels over reliable::Channel. A snapshot only names its generation.
 use super::*;
 use crate::codec::{Buffer, Reader};
@@ -11,10 +11,11 @@ use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[repr(u8)]
 pub enum Format {
-    Bsp,
-    CvmapSim,
-    CvmapVis,
+    Bsp = 0,
+    CvmapSim = 1,
+    CvmapVis = 2,
 }
 impl Format {
     pub fn extension(self) -> &'static str {

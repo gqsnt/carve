@@ -10,32 +10,8 @@ use carve_sim::{
 };
 use std::{net::UdpSocket, time::Duration};
 
-fn world(outputs: usize) -> Result<Map> {
-    let mut b = CollisionBuilder::default();
-    b.cuboid(
-        Bounds::new(Vec3::splat(-20000.), Vec3::new(20000., 20000., 0.)),
-        SOLID,
-        0,
-    )?;
-    b.cuboid(
-        Bounds::new(Vec3::new(-100., -100., 0.), Vec3::new(100., 100., 18.)),
-        TRIGGER,
-        1,
-    )?;
-    let actions =
-        r#""OnStartTouch" "!activator,AddOutput,targetname fast,0.20,-1" "#.repeat(outputs);
-    let source = format!(
-        r#"{{"classname" "worldspawn"}}
-        {{"classname" "trigger_multiple" "spawnflags" "1" {actions}
-          "OnStartTouch" "!activator,AddOutput,gravity 0.8,0.05,1"
-          "OnEndTouch" "!activator,AddOutput,gravity 1,0.04,-1"}}"#
-    );
-    Map::compile(Level {
-        collision: b.finish(),
-        entities: Entities::parse(source.into_bytes())?,
-        models: vec![],
-    })
-}
+mod support;
+use support::world;
 
 fn initial() -> Authoritative {
     let mut s = Authoritative::default();
@@ -99,13 +75,7 @@ fn round_trip_control_inputs_and_peers() -> Result<()> {
                 mode: carve_sim::Mode::Surf,
                 players: 31,
                 capacity: 32,
-                practice: true,
-                zones: false,
-                replays: true,
-                mapvote: false,
-                ssj: false,
-                strafetrainer: false,
-                fastdl: false,
+                features: ServerInfo::PRACTICE | ServerInfo::REPLAYS | 0xfe00,
                 physics: Physics {
                     rate,
                     jump_align: true,
@@ -124,23 +94,25 @@ fn round_trip_control_inputs_and_peers() -> Result<()> {
         assert!(p.len() <= encode::hello(0, h).unwrap().len());
         let q = encode::query(TOKEN).unwrap();
         assert!(decode(&q).unwrap().is_query());
-        for v in [encode::info(TOKEN, o.info), encode::level(TOKEN, o.info)] {
-            let v = v.unwrap();
-            let protected = decode(&v).unwrap().kind == PacketKind::Level;
-            if !protected {
-                assert!(v.len() <= q.len() && q.len() <= 352);
-            }
-            assert_eq!(
-                decode(&v).unwrap().info(),
-                Some(if protected {
-                    o.info
-                } else {
-                    o.info.advertised()
-                })
-            );
-            for len in 0..v.len() {
-                assert!(decode(&v[..len]).and_then(|packet| packet.info()).is_none());
-            }
+        let v = encode::info(TOKEN, o.info).context("info")?;
+        assert!(v.len() <= q.len() && q.len() == 352);
+        assert!(decode(&v).unwrap().payload.len() <= 335);
+        assert_eq!(decode(&v).unwrap().info(), Some(o.info.advertised()));
+        for len in 0..v.len() {
+            assert!(decode(&v[..len]).and_then(|packet| packet.info()).is_none());
+        }
+        let transition = WorldTransition {
+            destination: world::Destination {
+                serial: 1,
+                world_epoch: 2,
+            },
+            phase: world::Phase::Prepare,
+            info: o.info,
+        };
+        let full = transition.encode().context("transition")?;
+        assert_eq!(WorldTransition::decode(&full), Some(transition));
+        for n in 0..full.len() {
+            assert!(WorldTransition::decode(&full[..n]).is_none());
         }
         for bad in [
             "..",
@@ -232,7 +204,7 @@ fn trigger_storm_reassembles_only_complete_state_even_across_wrap() -> Result<()
     let mut s = initial();
     s.view.tick = u32::MAX;
     s.view.timer_tone = Some((u32::MAX, carve_net::TimerTone::Start));
-    s.view.notice = Some(line(37, "Ready"));
+    s.view.line_ack = 37;
     s.view.hud.pr_ns = Some(377_555_812_321);
     s.view.hud.wr_ns = Some(297_555_002_321);
     s.view.hud.elapsed_ns = 35_400_000_000;
@@ -413,7 +385,7 @@ fn apply(m: &Map, cfg: &Physics, auth: &mut Authoritative, inbox: &Inbox, i: Tic
         assert_eq!(line.text.as_str(), "!r");
         auth.view.player = initial().view.player;
         auth.io = Default::default();
-        auth.view.notice = Some(line);
+
         auth.view.view_epoch += 1;
     }
     let v = &mut auth.view;
@@ -558,7 +530,7 @@ fn no_heap_traffic_for_steady_batched_commands_corrections_and_snapshots() -> Re
 fn packet_readers_tolerate_truncated_and_damaged_payloads_with_valid_envelopes() -> Result<()> {
     let m = world(4)?;
     let mut auth = initial();
-    auth.view.notice = Some(line(3, "practice"));
+    auth.view.line_ack = 3;
     let mut sender = Sender::default();
     let mut packet = Vec::new();
     sender
@@ -566,19 +538,7 @@ fn packet_readers_tolerate_truncated_and_damaged_payloads_with_valid_envelopes()
         .unwrap();
     let body = decode(&packet).unwrap().payload;
     let mut receiver = Receiver::new(TOKEN);
-    for kind in [
-        PacketKind::Hello,
-        PacketKind::Join,
-        PacketKind::Offer,
-        PacketKind::Query,
-        PacketKind::Info,
-        PacketKind::Level,
-        PacketKind::Input,
-        PacketKind::Reject,
-        PacketKind::State,
-        PacketKind::Fragment,
-        PacketKind::Peers,
-    ] {
+    for kind in PacketKind::ALL {
         let mut random = 7u32;
         for i in 0..2048 {
             let mut data = [0u8; MAX_PACKET];
@@ -760,13 +720,10 @@ fn channels(rate: TickRate) -> Result<(auth::Session, auth::Session)> {
         mode: carve_sim::Mode::Surf,
         players: 0,
         capacity: 32,
-        practice: true,
-        zones: true,
-        replays: true,
-        mapvote: true,
-        ssj: true,
-        strafetrainer: true,
-        fastdl: false,
+        features: ServerInfo::PRACTICE
+            | ServerInfo::ZONES
+            | ServerInfo::REPLAYS
+            | ServerInfo::MAPVOTE,
     })?;
     let (_, mut client, join) = client.accept(&offer, None)?;
     let mut protected = client.seal(&join).unwrap();
@@ -798,7 +755,7 @@ fn signed_bidirectional_generation_replacement_tombstones_and_recovery() -> Resu
             match tick {
                 0 => {
                     a.publish(Key::Course, Some(vec![1; 72 * 1024].into()))?;
-                    a.publish(Key::Menu, Some(vec![1; 1203].into()))?;
+                    a.publish(Key::Sheet, Some(vec![1; 1203].into()))?;
                 }
                 7 => {
                     a.publish(Key::Course, Some(vec![2; 72003].into()))?;
@@ -806,11 +763,11 @@ fn signed_bidirectional_generation_replacement_tombstones_and_recovery() -> Resu
                 180 => {
                     assert_eq!(current, vec![2; 72003]);
                     assert_eq!(menu.as_deref(), Some(vec![1; 1203].as_slice()));
-                    b.publish(Key::Select, Some(vec![7; 9].into()))?;
+                    b.publish(Key::Ask, Some(vec![7; 9].into()))?;
                 }
                 280 => {
                     assert_eq!(chosen.as_deref(), Some(vec![7; 9].as_slice()));
-                    a.publish(Key::Menu, None)?;
+                    a.publish(Key::Sheet, None)?;
                 }
                 500 => {
                     assert!(menu.is_none());
@@ -861,7 +818,7 @@ fn signed_bidirectional_generation_replacement_tombstones_and_recovery() -> Resu
                                 recovered += 1;
                             }
                         }
-                        Key::Menu => menu = v.value,
+                        Key::Sheet => menu = v.value,
                         _ => panic!("unexpected update"),
                     }
                 }
@@ -881,7 +838,7 @@ fn signed_bidirectional_generation_replacement_tombstones_and_recovery() -> Resu
                     down.send(tick, &server.seal(&ack).unwrap(), false);
                 }
                 if let Some(v) = r.update {
-                    assert_eq!(v.key, Key::Select);
+                    assert_eq!(v.key, Key::Ask);
                     chosen = v.value;
                 }
                 false
@@ -932,7 +889,7 @@ fn generation_stops_slot_blending_even_when_cut_byte_wraps() {
 }
 
 #[test]
-fn padded_crv13_hello_receives_an_older_readable_upgrade_error() {
+fn padded_crv13_hello_is_ignored_even_with_valid_crc() {
     let mut h = encode::hello(
         0,
         Hello {
@@ -951,16 +908,11 @@ fn padded_crv13_hello_receives_an_older_readable_upgrade_error() {
     let n = h.len() - 4;
     let crc = crc32fast::hash(&h[..n]);
     h[n..].copy_from_slice(&crc.to_le_bytes());
-    let reply = upgrade_reply(&h).unwrap();
-    assert!(reply.len() <= h.len());
-    assert_eq!(&reply[..4], b"CRV\x0d");
-    assert_eq!(reply[4], PacketKind::Reject as u8);
-    assert_eq!(&reply[5..13], &4321u64.to_le_bytes());
-    assert!(reply.windows(7).any(|s| s == b"Upgrade"));
+    assert!(decode(&h).is_none() && upgrade_reply(&h).is_none());
 }
 
 #[test]
-fn frozen_crv14_query_and_hello_both_get_readable_rejection() -> Result<()> {
+fn frozen_crv14_headers_are_ignored_and_permanent_negotiation_is_readable() -> Result<()> {
     for (kind, len) in [(1, 449usize), (10, 352)] {
         // Fixed v14 byte offsets, independent of today's encoder.
         let mut raw = vec![0u8; len];
@@ -976,14 +928,7 @@ fn frozen_crv14_query_and_hello_both_get_readable_rejection() -> Result<()> {
         raw[pos..pos + 8].copy_from_slice(&987u64.to_le_bytes());
         let hash = crc32fast::hash(&raw[..len - 4]);
         raw[len - 4..].copy_from_slice(&hash.to_le_bytes());
-        let reply = upgrade_reply(&raw).context("legacy upgrade")?;
-        assert!(reply.len() < raw.len());
-        let (header, sum) = reply.split_last_chunk::<4>().context("v14 crc")?;
-        assert_eq!(crc32fast::hash(header).to_le_bytes(), *sum);
-        assert_eq!(&header[..5], b"CRV\x0e\x04");
-        assert_eq!(&header[5..13], &987u64.to_le_bytes());
-        assert_eq!(usize::from(header[13]), header.len() - 14);
-        assert!(std::str::from_utf8(&header[14..])?.contains("requires CRV18"));
+        assert!(decode(&raw).is_none() && upgrade_reply(&raw).is_none());
         raw[11] ^= 1;
         assert!(upgrade_reply(&raw).is_none());
     }
@@ -1102,13 +1047,17 @@ fn selective_retries_follow_measured_echoes_across_wrap() -> Result<()> {
 #[test]
 fn third_widget_is_independent_of_audio_for_spectator_and_runner() -> Result<()> {
     use carve_net::{TimerTone, Watching};
-    let slot = HudSlot::new(2).context("third slot")?;
+    let slot = SlotId::new(2).context("third slot")?;
     let mut defs = Definitions::default();
     defs.set(hud::Definition {
         slot,
         order: 7,
         caption: "TELEMETRY".try_into()?,
-        hints: carve_ext_abi::Hints::SSJ,
+        hints: carve_ext_abi::Hints {
+            anchor: Some(carve_ext_abi::Anchor::Log),
+            mode: carve_ext_abi::ModeHint::Surf,
+            bands: [[12, 55, 87]; 3],
+        },
         accent: 2,
     });
     let raw = defs.encode().context("encode")?;
@@ -1116,7 +1065,7 @@ fn third_widget_is_independent_of_audio_for_spectator_and_runner() -> Result<()>
     for n in 0..raw.len() {
         assert!(Definitions::decode(&raw[..n]).is_none())
     }
-    assert!(HudSlot::new(hud::SLOTS as u8).is_none());
+    assert!(SlotId::new(hud::SLOTS as u8).is_none());
     let m = world(0)?;
     let mut state = initial();
     let mut writer = Sender::default();
@@ -1136,14 +1085,10 @@ fn third_widget_is_independent_of_audio_for_spectator_and_runner() -> Result<()>
             v.ghosts[0] = Some(Avatar::default());
         }
         v.widgets.set(slot, [-23, tick as i32, i32::MAX]);
-        v.widgets.1 = carve_ext_abi::JumpStats {
-            gain: -380 + tick as i32,
-            sync: 8400,
-            efficiency: 9910,
-            strafes: 3,
-            air_ticks: 78,
-            flags: 1,
-        };
+        v.widgets.set(
+            SlotId::new(7).context("slot 7")?,
+            [-380 + tick as i32, 8400, 9910],
+        );
         v.timer_tone = (tick % 3 != 0).then_some((tick, TimerTone::WorldRecord));
         let mut got = None;
         writer
@@ -1259,5 +1204,5 @@ fn thousand_ordered_events_with_loss_reorder_and_explicit_overflow() -> Result<(
     Ok(())
 }
 
-#[path = "transport/crv18_envelope.rs"]
-mod crv18_envelope;
+#[path = "transport/envelope.rs"]
+mod envelope;

@@ -1,4 +1,4 @@
-//! CRV18 structured tables. Reuse the bounded row codec, with a separate
+//! CRV19 structured tables. Reuse the bounded row codec, with a separate
 //! action grammar. No command strings, account or record ids come back
 //! from a client. The authority resolves a row inside its own snapshot.
 use super::*;
@@ -20,14 +20,14 @@ impl Selector {
         Some(Self {
             track: r.u16()?,
             stage: r.u16()?,
-            style: *Style::ALL.get(usize::from(r.u8()?))?,
+            style: crate::codec::style(r.u8()?)?,
         })
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sheet {
-    pub table: Menu,
+    pub table: Table,
     pub columns: [Column; 2],
     pub board: Selector,
     pub stages: u16,
@@ -36,17 +36,17 @@ pub struct Sheet {
     pub maps: ArrayVec<Text, ROWS>,
 }
 impl std::ops::Deref for Sheet {
-    type Target = Menu;
-    fn deref(&self) -> &Menu {
+    type Target = Table;
+    fn deref(&self) -> &Table {
         &self.table
     }
 }
 
 impl Sheet {
-    pub fn new(table: Menu, board: Selector) -> Self {
+    pub fn new(table: Table, board: Selector) -> Self {
         let detail = match table.kind {
             Kind::Records => Column::Time,
-            Kind::Styles | Kind::Maps | Kind::Unfinished | Kind::RoomMaps => Column::Badge,
+            Kind::Styles | Kind::Maps => Column::Badge,
             _ => Column::Text,
         };
         Self {
@@ -71,16 +71,14 @@ impl Sheet {
             }
     }
     pub fn is_maps(&self) -> bool {
-        matches!(self.kind, Kind::Maps | Kind::Unfinished | Kind::RoomMaps)
+        matches!(self.kind, Kind::Maps)
     }
     pub fn accepts(&self, ask: Ask) -> bool {
         use Choice::*;
         self.generation == ask.generation
             && match ask.choice {
                 Pick(i) => usize::from(i) < self.rows.len(),
-                Watch(i) | Race(i) => {
-                    self.kind == Kind::Records && usize::from(i) < self.rows.len()
-                }
+                Watch(i) => self.kind == Kind::Records && usize::from(i) < self.rows.len(),
                 Previous => self.page > 1,
                 Next => self.page < self.pages,
                 Board(_) => self.kind == Kind::Records,
@@ -94,6 +92,9 @@ impl Sheet {
         }
     }
     pub fn encode(&self) -> Option<Arc<[u8]>> {
+        Some(Arc::from(self.bytes()?.as_slice()))
+    }
+    pub fn bytes(&self) -> Option<SheetBytes> {
         self.valid().then_some(())?;
         let mut b = Buffer::<{ reliable::Key::Sheet.cap() }>::default();
         b.u8(1)?;
@@ -110,8 +111,8 @@ impl Sheet {
         for col in self.columns {
             b.u8(col as u8)?;
         }
-        b.bytes(&self.table.encode()?)?;
-        Some(b.0.as_slice().into())
+        self.table.write(&mut b)?;
+        Some(b.0)
     }
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader(bytes);
@@ -130,7 +131,7 @@ impl Sheet {
         }
         let columns = [Column::decode(r.u8()?), Column::decode(r.u8()?)];
         let sheet = Self {
-            table: Menu::decode(r.0)?,
+            table: Table::read(&mut r)?,
             columns,
             board,
             stages,
@@ -142,15 +143,15 @@ impl Sheet {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Choice {
-    Pick(u8),
-    Watch(u8),
-    Race(u8),
-    Previous,
-    Next,
-    Alternate,
-    Close,
-    Board(Selector),
+    Pick(u8) = 1,
+    Watch(u8) = 2,
+    Previous = 4,
+    Next = 5,
+    Alternate = 6,
+    Close = 7,
+    Board(Selector) = 8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,15 +168,11 @@ impl Ask {
         }
         b.u32(self.generation)?;
         match self.choice {
-            Pick(i) | Watch(i) | Race(i) => {
+            Pick(i) | Watch(i) => {
                 if usize::from(i) >= ROWS {
                     return None;
                 }
-                b.u8(match self.choice {
-                    Pick(_) => 1,
-                    Watch(_) => 2,
-                    _ => 3,
-                })?;
+                b.u8(if matches!(self.choice, Pick(_)) { 1 } else { 2 })?;
                 b.u8(i)?;
             }
             Previous => b.u8(4)?,
@@ -193,15 +190,14 @@ impl Ask {
         let mut r = Reader(bytes);
         let generation = r.u32()?;
         let choice = match r.u8()? {
-            op @ 1..=3 => {
+            op @ 1..=2 => {
                 let i = r.u8()?;
                 if usize::from(i) >= ROWS {
                     return None;
                 }
                 match op {
                     1 => Choice::Pick(i),
-                    2 => Choice::Watch(i),
-                    _ => Choice::Race(i),
+                    _ => Choice::Watch(i),
                 }
             }
             4 => Choice::Previous,
@@ -214,21 +210,17 @@ impl Ask {
         (generation != 0 && r.0.is_empty()).then_some(Self { generation, choice })
     }
 }
-impl TryFrom<Selection> for Ask {
-    type Error = &'static str;
-    fn try_from(value: Selection) -> Result<Self, Self::Error> {
-        let choice = match value.digit {
-            1..=5 => Choice::Pick(value.digit - 1),
+impl Sheet {
+    pub fn digit(&self, digit: u8) -> Option<Ask> {
+        let ask = self.ask(match digit {
+            1..=5 => Choice::Pick(digit - 1),
             6 => Choice::Alternate,
             7 => Choice::Previous,
             8 => Choice::Next,
             9 => Choice::Close,
-            _ => return Err("invalid selection"),
-        };
-        Ok(Self {
-            generation: value.generation,
-            choice,
-        })
+            _ => return None,
+        });
+        self.accepts(ask).then_some(ask)
     }
 }
 #[cfg(test)]
@@ -236,22 +228,13 @@ mod tests {
     use super::*;
     #[test]
     fn bounded_sheets_and_typed_asks() {
-        for kind in [
-            Kind::Records,
-            Kind::Maps,
-            Kind::Styles,
-            Kind::Extension,
-            Kind::Ssj,
-            Kind::Saves,
-            Kind::Unfinished,
-            Kind::RoomMaps,
-        ] {
+        for kind in [Kind::Records, Kind::Maps, Kind::Styles, Kind::Saves] {
             let row = Row {
                 label: Name::from("Field").unwrap(),
                 detail: Name::from("Result").unwrap(),
             };
             let mut s = Sheet::new(
-                Menu {
+                Table {
                     generation: 17,
                     kind,
                     page: 1,
@@ -272,7 +255,6 @@ mod tests {
             for choice in [
                 Choice::Pick(4),
                 Choice::Watch(2),
-                Choice::Race(1),
                 Choice::Next,
                 Choice::Close,
                 Choice::Board(s.board),
