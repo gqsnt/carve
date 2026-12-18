@@ -290,7 +290,7 @@ impl Site {
     }
     fn policy(&mut self, peer: &mut Self, target: AccountId) -> Result<u64> {
         let start = Instant::now();
-        self.map(4).host.storage().moderate(Decision {
+        self.map(4).host.admin().moderate(Decision {
             actor: AccountId(17),
             reason: "cross-hub policy".into(),
             action: Action::Mute {

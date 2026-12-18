@@ -7,6 +7,8 @@ use std::{path::Path, time::Duration};
 pub struct Sqlite {
     pub(super) db: Connection,
     blobs: Option<FileBlobStore>,
+    access: Option<Access>,
+    epoch: i64,
 }
 
 fn name_ok(s: &str, max: usize) -> bool {
@@ -71,6 +73,8 @@ impl Sqlite {
         );
         Ok(Self {
             db,
+            access: None,
+            epoch: 0,
             blobs: Some(FileBlobStore::for_db(&path)),
         })
     }
@@ -147,9 +151,34 @@ impl Sqlite {
             db.execute_batch("PRAGMA synchronous=FULL;")?;
         }
         Ok(Self {
+            access: Some(admin_sql::read(&db)?),
+            epoch: db.query_row("SELECT COALESCE(max(epoch),0) FROM publication", [], |r| {
+                r.get(0)
+            })?,
             db,
             blobs: path.as_deref().map(FileBlobStore::for_db),
         })
+    }
+
+    pub fn install_catalog(&mut self, names: &[String]) -> Result<()> {
+        ensure!(names.len() <= 65_536, "excessive catalog");
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut changed = false;
+        {
+            let mut add =
+                tx.prepare("INSERT INTO catalog(name) VALUES (?1) ON CONFLICT(name) DO NOTHING")?;
+            for name in names {
+                ensure!(name_ok(name, 256), "invalid map in catalog");
+                changed |= add.execute([name])? > 0;
+            }
+        }
+        if changed {
+            authority::Tx::Sqlite(&tx).publish(publication::CATALOG, 0)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn journal_mode(&self) -> Result<String> {
@@ -238,49 +267,6 @@ fn preflight(db: &Connection, run: Run, force: bool) -> Result<(bool, bool)> {
         ],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?)
-}
-impl BatchWriter for Sqlite {
-    fn commit(&mut self, batch: &[Submission]) -> Result<Vec<Outcome>> {
-        let first = batch.first().context("empty record batch")?;
-        self.commit_checked(batch, RecordGate::candidates(batch, first.run.board.map)?)
-    }
-    fn commit_checked(
-        &mut self,
-        batch: &[Submission],
-        gate: RecordGate<'_>,
-    ) -> Result<Vec<Outcome>> {
-        ensure!(!batch.is_empty(), "empty record batch");
-        blob::staged(|force| {
-            let staged = batch
-                .iter()
-                .map(|v| {
-                    blob::Prepared::stage(
-                        self.blobs.as_ref(),
-                        v.run,
-                        &v.splits,
-                        v.replay.as_deref(),
-                        v.inputs.as_deref(),
-                        v.retention,
-                        || preflight(&self.db, v.run, force),
-                    )
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let tx = self
-                .db
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let mut results = Vec::with_capacity(batch.len());
-            for (index, (v, media)) in batch.iter().zip(staged).enumerate() {
-                let inline = if self.blobs.is_none() {
-                    v.replay.as_deref()
-                } else {
-                    None
-                };
-                results.push(insert(&tx, media, v.run, &v.splits, inline, gate, index)?);
-            }
-            tx.commit()?;
-            Ok(results)
-        })
-    }
 }
 fn insert(
     tx: &rusqlite::Transaction<'_>,
@@ -409,74 +395,77 @@ fn write_zones(tx: &Connection, map: MapId, zones: &[Zone]) -> Result<()> {
 }
 mod admin_sql;
 
-impl Storage for Sqlite {
-    fn read_media(&self, id: archive::MediaId) -> Result<archive::Media> {
-        archive::Reader::Sqlite(self).media(id)
+impl BoardReader for Sqlite {
+    fn best(&self, b: Board, player: Option<PlayerId>) -> Result<Option<Record>> {
+        best(&self.db, b, player)
     }
-    fn mount(&mut self, revision: Revision) -> Result<()> {
-        if let Some(store) = &mut self.blobs {
-            let c = revision.content();
-            store.mount(revision);
-            // A v5 proof can predate the archive. Backfill as soon as its
-            // exact map and supplement are available, even without a new PB.
-            if self.db.prepare_cached("SELECT 1 FROM runs WHERE map_sha256=? AND supplement_sha256=? AND cin_sha256 IS NOT NULL")?.exists(params![c.map_sha256,c.supplement_sha256])? {
-                let hash=store.pin(c)?.context("missing mounted revision")?;
-                let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                authority::Tx::Sqlite(&tx).revision(c,hash)?;
-                tx.commit()?;
-            }
+    fn top(&self, b: Board, offset: usize, count: usize) -> Result<Vec<Record>> {
+        ensure!((1..=100).contains(&count), "invalid page size");
+        let mut statement = self.db.prepare_cached(SCORES)?;
+        let mut rows = statement.query(params![
+            b.map.0,
+            b.rules,
+            b.track,
+            b.stage,
+            b.style as u8,
+            Option::<i64>::None,
+            count as i64,
+            i64::try_from(offset)?,
+            b.content.map_sha256,
+            b.content.supplement_sha256,
+            b.sim_version.name()
+        ])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            result.push(read_record(row, b)?);
         }
-        Ok(())
+        Ok(result)
     }
-    fn moderate(&mut self, d: Decision) -> Result<()> {
-        admin_sql::apply(self, d)
+    fn rank(&self, b: Board, player: PlayerId) -> Result<Ranking> {
+        let own = best(&self.db, b, Some(player))?;
+        let mut query = self.db.prepare_cached(
+            "SELECT count(*), count(*) FILTER (WHERE (elapsed_ns,id) < (?6,?7))
+             FROM records WHERE map=?1 AND rules_sha256=?2 AND track=?3 AND stage=?4 AND style=?5 AND map_sha256=?8 AND supplement_sha256=?9 AND sim_version=?10",
+        )?;
+        let (total, faster): (i64, i64) = query.query_row(
+            params![
+                b.map.0,
+                b.rules,
+                b.track,
+                b.stage,
+                b.style as u8,
+                own.as_ref().map(|r| r.run.elapsed_ns as i64),
+                own.as_ref().map(|r| r.id.0),
+                b.content.map_sha256,
+                b.content.supplement_sha256,
+                b.sim_version.name()
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let position = usize::try_from(faster + 1)?;
+        Ok(Ranking {
+            personal: own.map(|r| (position, r)),
+            total: usize::try_from(total)?,
+        })
     }
-    fn resolve(&mut self, p: &Principal) -> Result<(AccountId, Access)> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let id = authority::Tx::Sqlite(&tx).resolve(p)?;
-        let access = admin_sql::read(&tx)?;
-        tx.commit()?;
-        Ok((id, access))
-    }
-    fn account(&mut self, id: AccountId, provider: &str, name: &str) -> Result<()> {
-        validate_account(id, provider, name)?;
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current: Option<String> = tx
-            .query_row(
-                "SELECT provider FROM identities WHERE account_id=?",
-                [id.0],
-                |r| r.get(0),
-            )
-            .optional()?;
-        ensure!(
-            current.as_deref().is_none_or(|p| p == provider),
-            "account already bound to another provider"
-        );
-        ensure!(
-            !tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM erased_accounts WHERE account_id=?)",
-                [id.0],
-                |r| r.get::<_, bool>(0)
-            )?,
-            "account erased"
-        );
-        if tx.execute("INSERT INTO players(id,display_name) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name WHERE display_name<>excluded.display_name",params![id.0,name])?>0 && current.is_some() {
-            authority::Tx::Sqlite(&tx).publish(publication::RENAME,id.0)?;
+    fn splits(&self, record: RecordId) -> Result<Vec<Split>> {
+        let mut q = self.db.prepare_cached(
+            "SELECT kind,number,tick,elapsed_ns,speed FROM splits WHERE record=? ORDER BY ordinal",
+        )?;
+        let mut rows = q.query([record.0])?;
+        let mut result = vec![];
+        while let Some(row) = rows.next()? {
+            ensure!(result.len() < MAX_ZONES, "excessive split count");
+            result.push(Split {
+                kind: kind(row.get(0)?)?,
+                number: row.get(1)?,
+                tick: row.get(2)?,
+                elapsed_ns: row.get::<_, i64>(3)?.try_into()?,
+                speed: row.get(4)?,
+            });
         }
-        if current.is_none() {
-            tx.execute(
-                "INSERT INTO identities VALUES('@device',?,?,?)",
-                params![provider, id.0.to_string(), id.0],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+        Ok(result)
     }
-
     fn tier(&self, map: MapId) -> Result<Option<MapTier>> {
         let v = self
             .db
@@ -496,79 +485,6 @@ impl Storage for Sqlite {
         }
         Ok(v)
     }
-    fn set_tier(&mut self, map: MapId, tier: MapTier) -> Result<()> {
-        tier.validate()?;
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("INSERT INTO map_tiers(map,tier,provenance) VALUES(?,?,?) ON CONFLICT(map) DO UPDATE SET tier=excluded.tier,provenance=excluded.provenance",params![map.0,tier.tier,tier.provenance])?;
-        authority::Tx::Sqlite(&tx).publish(publication::RULES, map.0)?;
-        tx.commit()?;
-        Ok(())
-    }
-    fn invalidate(&mut self, id: RecordId, actor: AccountId, reason: &str) -> Result<()> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        authority::Tx::Sqlite(&tx).review(
-            id,
-            actor,
-            authority::Eligibility::Invalidated,
-            reason,
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    fn existing_map(&mut self, name: &str, directory: u32) -> Result<Option<MapId>> {
-        Ok(self
-            .db
-            .query_row(
-                "SELECT id FROM maps WHERE name=?1 AND revision=?2",
-                params![name, directory],
-                |r| Ok(MapId(r.get(0)?)),
-            )
-            .optional()?)
-    }
-    fn map(&mut self, name: &str, revision: u32) -> Result<MapId> {
-        ensure!(name_ok(name, 256), "invalid map name");
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO maps(name,revision) VALUES (?1,?2) ON CONFLICT(name,revision) DO NOTHING",
-            params![name, revision],
-        )?;
-        let id = MapId(tx.query_row(
-            "SELECT id FROM maps WHERE name=?1 AND revision=?2",
-            params![name, revision],
-            |r| r.get(0),
-        )?);
-        if tx.execute("INSERT INTO catalog(name,current_id) VALUES (?1,?2)
-            ON CONFLICT(name) DO UPDATE SET current_id=excluded.current_id WHERE current_id IS NOT excluded.current_id",params![name,id.0])?>0{
-            authority::Tx::Sqlite(&tx).publish(publication::CATALOG,0)?;
-        }
-        tx.commit()?;
-        Ok(id)
-    }
-
-    fn catalog(&mut self, names: &[String]) -> Result<()> {
-        ensure!(names.len() <= 65_536, "excessive catalog");
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        {
-            let mut add =
-                tx.prepare("INSERT INTO catalog(name) VALUES (?1) ON CONFLICT(name) DO NOTHING")?;
-            for name in names {
-                ensure!(name_ok(name, 256), "invalid map in catalog");
-                add.execute([name])?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
     fn map_progress(
         &self,
         player: AccountId,
@@ -631,7 +547,217 @@ impl Storage for Sqlite {
         }
         Ok(zones)
     }
+    fn existing_map(&self, name: &str, directory: u32) -> Result<Option<MapId>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT id FROM maps WHERE name=?1 AND revision=?2",
+                params![name, directory],
+                |r| Ok(MapId(r.get(0)?)),
+            )
+            .optional()?)
+    }
 
+    fn access(&self) -> Option<&Access> {
+        self.access.as_ref()
+    }
+    fn lookup(&self, principal: Principal) -> Result<Lookup> {
+        principal.validate()?;
+        let tx = self.db.unchecked_transaction()?;
+        let id = tx
+            .query_row(
+                "SELECT account_id FROM identities WHERE issuer=? AND provider=? AND subject=?",
+                params![principal.issuer, principal.provider, principal.subject],
+                |r| r.get(0).map(AccountId),
+            )
+            .optional()?
+            .context("unknown principal")?;
+        let access = std::sync::Arc::new(admin_sql::read(&tx)?);
+        tx.commit()?;
+        let (send, recv) = std::sync::mpsc::sync_channel(1);
+        let _ = send.try_send(Ok(Admission { id, access }));
+        Ok(Lookup(recv))
+    }
+    fn standing(&self, id: AccountId) -> Option<u32> {
+        self.db.query_row("SELECT rank FROM (
+            SELECT player, row_number() OVER (ORDER BY COUNT(DISTINCT map) DESC,player) AS rank
+            FROM records WHERE player>0 AND style=? AND track=0 AND stage=0 AND status<>'legacy' GROUP BY player
+        ) WHERE player=?",params![Style::Normal as u8,id.0],|r|r.get(0)).ok()
+    }
+    fn completed(&self, map: MapId, player: PlayerId, style: Style) -> Result<bool> {
+        Ok(self.db.prepare_cached("SELECT 1 FROM records WHERE status<>'legacy' AND map=? AND player=? AND style=? AND track=0 AND stage=0 LIMIT 1")?
+            .exists(params![map.0,player.0,style as u8])?)
+    }
+    fn catalog_index(&self) -> Result<std::sync::Arc<[MapRow]>> {
+        let mut query = self.db.prepare(
+            "SELECT name,current_id,tier FROM catalog LEFT JOIN map_tiers ON map=current_id",
+        )?;
+        let mut rows = query.query([])?;
+        let mut catalog = Vec::new();
+        while let Some(r) = rows.next()? {
+            ensure!(catalog.len() < 65_536, "excessive catalog");
+            catalog.push(MapRow::new(
+                r.get(0)?,
+                r.get::<_, Option<i64>>(1)?.map(MapId),
+                r.get(2)?,
+            )?);
+        }
+        Ok(MapRow::index(catalog))
+    }
+}
+
+impl RecordSink for Sqlite {
+    fn submit(&mut self, run: Run, splits: &[Split], replay: Option<&[u8]>) -> Result<Outcome> {
+        self.submit_capture(run, splits, replay, None)
+    }
+    fn submit_capture(
+        &mut self,
+        run: Run,
+        splits: &[Split],
+        replay: Option<&[u8]>,
+        inputs: Option<&[u8]>,
+    ) -> Result<Outcome> {
+        blob::staged(|force| {
+            let media = blob::Prepared::stage(
+                self.blobs.as_ref(),
+                run,
+                splits,
+                replay,
+                inputs,
+                Retention::default(),
+                || preflight(&self.db, run, force),
+            )?;
+            let inline = if self.blobs.is_none() { replay } else { None };
+            let tx = self
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let result = insert(&tx, media, run, splits, inline, RecordGate::default(), 0)?;
+            tx.commit()?;
+            Ok(result)
+        })
+    }
+    fn commit(&mut self, batch: &[Submission]) -> Result<Vec<Outcome>> {
+        let first = batch.first().context("empty record batch")?;
+        self.commit_checked(batch, RecordGate::candidates(batch, first.run.board.map)?)
+    }
+    fn commit_checked(
+        &mut self,
+        batch: &[Submission],
+        gate: RecordGate<'_>,
+    ) -> Result<Vec<Outcome>> {
+        gate.check_batch(batch)?;
+        blob::staged(|force| {
+            let staged = batch
+                .iter()
+                .map(|v| {
+                    blob::Prepared::stage(
+                        self.blobs.as_ref(),
+                        v.run,
+                        &v.splits,
+                        v.replay.as_deref(),
+                        v.inputs.as_deref(),
+                        v.retention,
+                        || preflight(&self.db, v.run, force),
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let tx = self
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut results = Vec::with_capacity(batch.len());
+            for (index, (v, media)) in batch.iter().zip(staged).enumerate() {
+                let inline = if self.blobs.is_none() {
+                    v.replay.as_deref()
+                } else {
+                    None
+                };
+                results.push(insert(&tx, media, v.run, &v.splits, inline, gate, index)?);
+            }
+            tx.commit()?;
+            Ok(results)
+        })
+    }
+
+    fn writer(&mut self) -> Option<BatchPort> {
+        // Direct connections are synchronous. serve() moves the connection to a writer.
+        None
+    }
+}
+
+impl AdminPort for Sqlite {
+    fn account(&mut self, id: AccountId, provider: &str, name: &str) -> Result<()> {
+        validate_account(id, provider, name)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT provider FROM identities WHERE account_id=?",
+                [id.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        ensure!(
+            current.as_deref().is_none_or(|p| p == provider),
+            "account already bound to another provider"
+        );
+        ensure!(
+            !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM erased_accounts WHERE account_id=?)",
+                [id.0],
+                |r| r.get::<_, bool>(0)
+            )?,
+            "account erased"
+        );
+        if tx.execute("INSERT INTO players(id,display_name) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name WHERE display_name<>excluded.display_name",params![id.0,name])?>0 && current.is_some() {
+            authority::Tx::Sqlite(&tx).publish(publication::RENAME,id.0)?;
+        }
+        if current.is_none() {
+            tx.execute(
+                "INSERT INTO identities VALUES('@device',?,?,?)",
+                params![provider, id.0.to_string(), id.0],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    fn resolve(&mut self, p: &Principal) -> Result<(AccountId, Access)> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = authority::Tx::Sqlite(&tx).resolve(p)?;
+        let access = admin_sql::read(&tx)?;
+        tx.commit()?;
+        Ok((id, access))
+    }
+    fn moderate(&mut self, d: Decision) -> Result<()> {
+        admin_sql::apply(self, d)
+    }
+    fn set_tier(&mut self, map: MapId, tier: MapTier) -> Result<()> {
+        tier.validate()?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("INSERT INTO map_tiers(map,tier,provenance) VALUES(?,?,?) ON CONFLICT(map) DO UPDATE SET tier=excluded.tier,provenance=excluded.provenance",params![map.0,tier.tier,tier.provenance])?;
+        authority::Tx::Sqlite(&tx).publish(publication::RULES, map.0)?;
+        authority::Tx::Sqlite(&tx).publish(publication::CATALOG, 0)?;
+        tx.commit()?;
+        Ok(())
+    }
+    fn review(
+        &mut self,
+        id: RecordId,
+        actor: AccountId,
+        status: authority::Eligibility,
+        reason: &str,
+    ) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        authority::Tx::Sqlite(&tx).review(id, actor, status, reason)?;
+        tx.commit()?;
+        Ok(())
+    }
     fn replace_zones(&mut self, map: MapId, zones: &[Zone]) -> Result<()> {
         ensure!(zones.len() <= MAX_ZONES, "too many zones");
         let tx = self
@@ -642,10 +768,103 @@ impl Storage for Sqlite {
         tx.commit()?;
         Ok(())
     }
-
+    fn map(&mut self, name: &str, revision: u32) -> Result<MapId> {
+        ensure!(name_ok(name, 256), "invalid map name");
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO maps(name,revision) VALUES (?1,?2) ON CONFLICT(name,revision) DO NOTHING",
+            params![name, revision],
+        )?;
+        let id = MapId(tx.query_row(
+            "SELECT id FROM maps WHERE name=?1 AND revision=?2",
+            params![name, revision],
+            |r| r.get(0),
+        )?);
+        if tx.execute("INSERT INTO catalog(name,current_id) VALUES (?1,?2)
+            ON CONFLICT(name) DO UPDATE SET current_id=excluded.current_id WHERE current_id IS NOT excluded.current_id",params![name,id.0])?>0{
+            authority::Tx::Sqlite(&tx).publish(publication::CATALOG,0)?;
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+    fn mount(&mut self, revision: Revision) -> Result<()> {
+        if let Some(store) = &mut self.blobs {
+            let c = revision.content();
+            store.mount(revision);
+            // A v5 proof can predate the archive. Backfill as soon as its
+            // exact map and supplement are available, even without a new PB.
+            if self.db.prepare_cached("SELECT 1 FROM runs WHERE map_sha256=? AND supplement_sha256=? AND cin_sha256 IS NOT NULL")?.exists(params![c.map_sha256,c.supplement_sha256])? {
+                let hash=store.pin(c)?.context("missing mounted revision")?;
+                let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                authority::Tx::Sqlite(&tx).revision(c,hash)?;
+                tx.commit()?;
+            }
+        }
+        Ok(())
+    }
     fn unmount(&mut self, c: ContentIdentity) {
         if let Some(b) = &mut self.blobs {
             b.unmount(c);
+        }
+    }
+
+    fn provisioned(&self, id: AccountId) -> bool {
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM identities WHERE account_id=? AND provider<>'legacy')",
+                [id.0],
+                |r| r.get(0),
+            )
+            .unwrap_or(false)
+    }
+}
+
+impl MediaReader for Sqlite {
+    fn read_media(&self, id: archive::MediaId) -> Result<archive::Media> {
+        archive::Reader::Sqlite(self).media(id)
+    }
+    fn replay(&self, record: RecordId) -> Result<Vec<u8>> {
+        if let Some(store) = &self.blobs
+            && let Some(sha256) = self
+                .db
+                .query_row(
+                    "SELECT cgh_sha256 FROM records WHERE id=? AND cgh_sha256 IS NOT NULL",
+                    [record.0],
+                    |r| r.get::<_, Hash>(0),
+                )
+                .optional()?
+        {
+            return store
+                .get(Blob {
+                    kind: Kind::Ghost,
+                    sha256,
+                })?
+                .context("missing ghost blob");
+        }
+        self.db
+            .query_row(
+                "SELECT frames FROM ghosts JOIN records ON record=records.id WHERE record=? AND length(frames) BETWEEN 1 AND ?",
+                params![record.0, MAX_REPLAY as u32],
+                |r| r.get(0),
+            )
+            .optional()?
+            .context("missing or oversized replay")
+    }
+
+    fn request_media(&self, job: archive::Request) -> Result<()> {
+        (job.done)(self.read_media(job.id));
+        Ok(())
+    }
+}
+
+impl Backend for Sqlite {
+    fn durability(&self) -> Durability {
+        if self.blobs.is_some() {
+            Durability::SqliteWal
+        } else {
+            Durability::Volatile
         }
     }
     fn cursor(&self) -> Result<i64> {
@@ -661,13 +880,6 @@ impl Storage for Sqlite {
             q.query_map([after], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<rusqlite::Result<_>>()?,
         )
-    }
-    fn backend(&self) -> &'static str {
-        if self.blobs.is_some() {
-            "sqlite-wal"
-        } else {
-            "volatile"
-        }
     }
     fn refresh(&mut self, p: &mut Projection, scope: Refresh) -> Result<()> {
         use std::sync::Arc;
@@ -703,25 +915,7 @@ impl Storage for Sqlite {
                     Arc::make_mut(&mut p.identities).insert(AccountId(r.get(0)?), (provider, name));
                 }
             }
-            Refresh::Catalog => {
-                p.catalog = Arc::default();
-                p.catalog_tiers = Arc::default();
-                let mut query = tx.prepare("SELECT name,current_id,tier FROM catalog LEFT JOIN map_tiers ON map=current_id ORDER BY name")?;
-                let mut rows = query.query([])?;
-                while let Some(r) = rows.next()? {
-                    let name: String = r.get(0)?;
-                    ensure!(
-                        valid_text(&name, 256) && p.catalog.len() < 65536,
-                        "invalid catalog"
-                    );
-                    if let Some(tier) = r.get::<_, Option<u8>>(2)? {
-                        ensure!((1..=8).contains(&tier), "invalid catalog tier");
-                        Arc::make_mut(&mut p.catalog_tiers).insert(name.clone(), tier);
-                    }
-                    Arc::make_mut(&mut p.catalog)
-                        .push((name, r.get::<_, Option<i64>>(1)?.map(MapId)));
-                }
-            }
+            Refresh::Catalog => p.catalog = self.catalog_index()?,
             Refresh::Completed(filter) => {
                 p.clear_completed(filter);
                 let mut query=tx.prepare("SELECT DISTINCT player,style,map FROM records WHERE status<>'legacy' AND track=0 AND stage=0 AND (?1 IS NULL OR map=?1)")?;
@@ -773,136 +967,20 @@ impl Storage for Sqlite {
         Ok(())
     }
 
-    fn submit(&mut self, run: Run, splits: &[Split], replay: Option<&[u8]>) -> Result<Outcome> {
-        self.submit_capture(run, splits, replay, None)
+    fn scratch(&self) -> bool {
+        false
     }
-    fn submit_capture(
-        &mut self,
-        run: Run,
-        splits: &[Split],
-        replay: Option<&[u8]>,
-        inputs: Option<&[u8]>,
-    ) -> Result<Outcome> {
-        blob::staged(|force| {
-            let media = blob::Prepared::stage(
-                self.blobs.as_ref(),
-                run,
-                splits,
-                replay,
-                inputs,
-                Retention::default(),
-                || preflight(&self.db, run, force),
-            )?;
-            let inline = if self.blobs.is_none() { replay } else { None };
-            let tx = self
-                .db
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let result = insert(&tx, media, run, splits, inline, RecordGate::default(), 0)?;
-            tx.commit()?;
-            Ok(result)
-        })
+    fn live(&self) -> bool {
+        false
     }
-
-    fn best(&self, b: Board, player: Option<PlayerId>) -> Result<Option<Record>> {
-        best(&self.db, b, player)
-    }
-
-    fn top(&self, b: Board, offset: usize, count: usize) -> Result<Vec<Record>> {
-        ensure!((1..=100).contains(&count), "invalid page size");
-        let mut statement = self.db.prepare_cached(SCORES)?;
-        let mut rows = statement.query(params![
-            b.map.0,
-            b.rules,
-            b.track,
-            b.stage,
-            b.style as u8,
-            Option::<i64>::None,
-            count as i64,
-            i64::try_from(offset)?,
-            b.content.map_sha256,
-            b.content.supplement_sha256,
-            b.sim_version.name()
-        ])?;
-        let mut result = Vec::new();
-        while let Some(row) = rows.next()? {
-            result.push(read_record(row, b)?);
+    fn poll(&mut self) -> Result<bool> {
+        let epoch = self.cursor()?;
+        if epoch == self.epoch {
+            return Ok(false);
         }
-        Ok(result)
-    }
-
-    fn rank(&self, b: Board, player: PlayerId) -> Result<Ranking> {
-        let own = best(&self.db, b, Some(player))?;
-        let mut query = self.db.prepare_cached(
-            "SELECT count(*), count(*) FILTER (WHERE (elapsed_ns,id) < (?6,?7))
-             FROM records WHERE map=?1 AND rules_sha256=?2 AND track=?3 AND stage=?4 AND style=?5 AND map_sha256=?8 AND supplement_sha256=?9 AND sim_version=?10",
-        )?;
-        let (total, faster): (i64, i64) = query.query_row(
-            params![
-                b.map.0,
-                b.rules,
-                b.track,
-                b.stage,
-                b.style as u8,
-                own.as_ref().map(|r| r.run.elapsed_ns as i64),
-                own.as_ref().map(|r| r.id.0),
-                b.content.map_sha256,
-                b.content.supplement_sha256,
-                b.sim_version.name()
-            ],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let position = usize::try_from(faster + 1)?;
-        Ok(Ranking {
-            personal: own.map(|r| (position, r)),
-            total: usize::try_from(total)?,
-        })
-    }
-
-    fn splits(&self, record: RecordId) -> Result<Vec<Split>> {
-        let mut q = self.db.prepare_cached(
-            "SELECT kind,number,tick,elapsed_ns,speed FROM splits WHERE record=? ORDER BY ordinal",
-        )?;
-        let mut rows = q.query([record.0])?;
-        let mut result = vec![];
-        while let Some(row) = rows.next()? {
-            ensure!(result.len() < MAX_ZONES, "excessive split count");
-            result.push(Split {
-                kind: kind(row.get(0)?)?,
-                number: row.get(1)?,
-                tick: row.get(2)?,
-                elapsed_ns: row.get::<_, i64>(3)?.try_into()?,
-                speed: row.get(4)?,
-            });
-        }
-        Ok(result)
-    }
-
-    fn replay(&self, record: RecordId) -> Result<Vec<u8>> {
-        if let Some(store) = &self.blobs
-            && let Some(sha256) = self
-                .db
-                .query_row(
-                    "SELECT cgh_sha256 FROM records WHERE id=? AND cgh_sha256 IS NOT NULL",
-                    [record.0],
-                    |r| r.get::<_, Hash>(0),
-                )
-                .optional()?
-        {
-            return store
-                .get(Blob {
-                    kind: Kind::Ghost,
-                    sha256,
-                })?
-                .context("missing ghost blob");
-        }
-        self.db
-            .query_row(
-                "SELECT frames FROM ghosts JOIN records ON record=records.id WHERE record=? AND length(frames) BETWEEN 1 AND ?",
-                params![record.0, MAX_REPLAY as u32],
-                |r| r.get(0),
-            )
-            .optional()?
-            .context("missing or oversized replay")
+        self.access = Some(admin_sql::read(&self.db)?);
+        self.epoch = epoch;
+        Ok(true)
     }
 }
 
@@ -1133,7 +1211,7 @@ mod tests {
         let path = dir.join(format!("records-{}-{id}.sqlite", std::process::id()));
         let mut db = Sqlite::open(&path)?;
         assert_eq!(db.journal_mode()?, "wal");
-        db.catalog(&["bhop_1".into(), "bhop_2".into(), "surf_3".into()])?;
+        db.install_catalog(&["bhop_1".into(), "bhop_2".into(), "surf_3".into()])?;
         let map = db.map("bhop_1", 123)?;
         let a = db.player("a'lice")?;
         let b = db.player("bob")?;

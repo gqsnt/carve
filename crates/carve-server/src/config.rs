@@ -4,7 +4,7 @@ use super::{Arena, Catalog, Rules, Server, events, hub::Target};
 mod arenas;
 use anyhow::{Context, Result, ensure};
 use arenas::ArenaCache;
-use carve_db::{Sqlite, Storage};
+use carve_db::{Sqlite, Store};
 use carve_net::MAX_RUNNERS;
 use carve_plugins::{Features, NetworkCompetition, Setup};
 use carve_sim::{Mode, TickRate};
@@ -389,7 +389,7 @@ impl Rotation {
                 "ranked Hub ruleset mismatch"
             );
         }
-        let db: Box<dyn Storage> = if let Some(service) = &self.storage {
+        let db: Box<dyn Store> = if let Some(service) = &self.storage {
             service.world(name, arena.identity.directory)?
         } else if let (Some(key), Some(dir)) = (&c.postgres_env, &c.blob_dir) {
             let dsn = std::env::var(key)
@@ -403,12 +403,13 @@ impl Rotation {
             )?
         } else {
             let mut db = Sqlite::open(&c.database).context("open SQLite")?;
-            db.catalog(&self.cycle).context("load map catalog")?;
+            db.install_catalog(&self.cycle)
+                .context("load map catalog")?;
             Box::new(db)
         };
         println!(
             "storage {} competition={}",
-            db.backend(),
+            db.durability(),
             if policy == NetworkCompetition::Ranked {
                 "ranked"
             } else {
@@ -435,7 +436,7 @@ impl Rotation {
         ensure!(
             c.owners
                 .iter()
-                .all(|&id| server.host.storage().provisioned(carve_db::AccountId(id))),
+                .all(|&id| server.host.admin().provisioned(carve_db::AccountId(id))),
             "owners require existing local IDs from --manage reserve"
         );
         server.set_owners(&c.owners)?;

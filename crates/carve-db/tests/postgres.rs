@@ -4,7 +4,7 @@ use carve_db::*;
 use carve_sim::{Bounds, Style, TickRate, Vec3, game::ZoneMeta};
 use std::time::{Duration, Instant};
 
-fn wait(db: &mut dyn Storage, mut ok: impl FnMut(&dyn Storage) -> Result<bool>) -> Result<()> {
+fn wait(db: &mut dyn Store, mut ok: impl FnMut(&dyn BoardReader) -> Result<bool>) -> Result<()> {
     let start = Instant::now();
     loop {
         db.poll()?;
@@ -85,7 +85,12 @@ fn durable_ties_ghosts_zones_and_rollback() -> Result<()> {
     };
     a.replace_zones(map, &[z])?;
     wait(&mut *b, |db| {
-        Ok(db.tier(map)?.as_ref() == Some(&tier) && db.zones(map)? == [z])
+        Ok(db.tier(map)?.as_ref() == Some(&tier)
+            && db.zones(map)? == [z]
+            && db
+                .catalog_index()?
+                .iter()
+                .any(|r| r.id == Some(map) && r.tier == Some(6)))
     })?;
     let run = |player: AccountId, ticks: u32, byte: u8| Submission {
         ticket: Ticket::default(),

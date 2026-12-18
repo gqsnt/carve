@@ -30,8 +30,8 @@ pub struct Projection {
     pub(crate) access: Arc<Access>,
     pub(crate) identities: Arc<Users>,
     pub(crate) renamed: Arc<HashMap<AccountId, String>>,
-    pub(crate) catalog: Arc<Vec<(String, Option<MapId>)>>,
-    pub(crate) catalog_tiers: Arc<BTreeMap<String, u8>>,
+    pub(crate) catalog: Arc<[MapRow]>,
+    pub(crate) epoch: i64,
     completed: Completed,
     // (distinct map completions, rank). Reindex only when the set
     // changes, never during admission or a policy-only refresh.
@@ -47,6 +47,21 @@ pub struct Projection {
     pub(crate) through: HashMap<MapId, i64>,
 }
 impl Projection {
+    fn set_tier(&mut self, map: MapId, tier: MapTier) {
+        for row in Arc::make_mut(&mut self.catalog)
+            .iter_mut()
+            .filter(|r| r.id == Some(map))
+        {
+            row.tier = tier.tier;
+        }
+        self.tier.insert(map, tier);
+    }
+    fn completed(&self, map: MapId, player: PlayerId, style: Style) -> bool {
+        self.completed
+            .get(&map)
+            .is_some_and(|s| s.contains(&(player, style as u8)))
+    }
+
     pub(crate) fn clear_scores(&mut self, map: MapId) {
         self.boards.retain(|b, rows| {
             if b.map != map {
@@ -178,314 +193,42 @@ pub(crate) struct Live {
     pub(crate) names: BTreeMap<AccountId, (String, String)>,
     pub(crate) zone_edit: Option<Vec<Zone>>,
     pub(crate) dirty: bool,
-    pub(crate) directory: BTreeMap<Principal, AccountId>,
+    pub(crate) directory: std::cell::RefCell<BTreeMap<Principal, AccountId>>,
+    pub(crate) name: String,
+    pub(crate) revision: u32,
+    pub(crate) reviews: BTreeMap<RecordId, authority::Eligibility>,
+    pub(crate) saved_splits: BTreeMap<RecordId, Arc<[Split]>>,
     pub(crate) history: Vec<Record>,
 }
 impl Live {
+    fn volatile_id(&self, p: Principal) -> Result<AccountId> {
+        let mut directory = self
+            .directory
+            .try_borrow_mut()
+            .context("identity directory in use")?;
+        // Volatile test and practice worlds do not have a SQL worker.
+        let next = self
+            .names
+            .keys()
+            .chain(self.data.identities.keys())
+            .chain(directory.values())
+            .map(|i| i.0)
+            .max()
+            .unwrap_or_default()
+            .max(0)
+            .checked_add(1)
+            .context("account space exhausted")?;
+        let id = *directory.entry(p).or_insert(AccountId(next));
+
+        Ok(id)
+    }
+
     fn verify_map(&self, m: MapId) -> Result<()> {
         ensure!(m == self.map, "inactive map");
         Ok(())
     }
 }
-impl BatchWriter for Live {
-    fn commit(&mut self, _: &[Submission]) -> Result<Vec<Outcome>> {
-        bail!("use asynchronous record port")
-    }
-}
-impl Storage for Live {
-    fn scratch(&self) -> bool {
-        self.worker.as_ref().is_some_and(worker::Client::scratch)
-    }
-    fn request_media(&self, job: archive::Request) -> Result<()> {
-        if let Some(worker) = &self.worker {
-            return worker.send(worker::Work::Media(job));
-        }
-        let archive::MediaId::Record(id) = job.id else {
-            bail!("no incident archive")
-        };
-        let at = self
-            .history
-            .binary_search_by_key(&id.0, |row| row.id.0)
-            .ok()
-            .context("no volatile run")?;
-        let (_, frames) = self
-            .data
-            .ghosts
-            .iter()
-            .find(|(k, _)| *k == id)
-            .context("no volatile ghost")?;
-        let media = archive::Media::Record {
-            record: self.history[at].clone(),
-            splits: self.splits(id)?,
-            ghost: frames.clone(),
-            inputs: None,
-        };
-        (job.done)(Ok(media));
-        Ok(())
-    }
-    fn mount(&mut self, revision: Revision) -> Result<()> {
-        if let Some(w) = &self.worker
-            && !w.scratch()
-        {
-            w.send(worker::Work::Mount(revision))?;
-        }
-        Ok(())
-    }
-    fn provisioned(&self, id: AccountId) -> bool {
-        self.data
-            .identities
-            .get(&id)
-            .is_some_and(|(provider, _)| provider != "legacy")
-    }
-    fn standing(&self, id: AccountId) -> Option<u32> {
-        self.data.standings.get(&id).map(|(_, rank)| *rank)
-    }
-    fn access(&self) -> Option<&Access> {
-        Some(&self.data.access)
-    }
-    fn moderate(&mut self, d: Decision) -> Result<()> {
-        d.validate()?;
-        if let Action::Edit { map, .. } | Action::Tier { map, .. } = &d.action {
-            self.verify_map(*map)?;
-        }
-        if let Some(w) = &self.worker {
-            let zones = if let Action::Edit { zones, .. } = &d.action {
-                Some(zones.clone())
-            } else {
-                None
-            };
-            w.send(worker::Work::Moderate(d))?;
-            if let Some(zones) = zones {
-                self.zone_edit = Some(zones);
-            }
-        } else {
-            let view = Arc::make_mut(&mut self.data);
-            Arc::make_mut(&mut view.access).apply(&d.action);
-            match d.action {
-                Action::Tier { tier, map } => {
-                    view.tier.insert(map, tier);
-                }
-                Action::Edit { zones, map } => {
-                    view.zones.insert(map, Arc::new(zones));
-                }
-                Action::Report { .. } => {
-                    bail!("moderation notes require persistent storage")
-                }
-                _ => {}
-            }
-            self.dirty = true;
-        }
-        Ok(())
-    }
-    fn live(&self) -> bool {
-        true
-    }
-    fn writer(&mut self) -> Option<BatchPort> {
-        self.port.take()
-    }
-    fn poll(&mut self) -> Result<bool> {
-        let Some(w) = &mut self.worker else {
-            return Ok(std::mem::take(&mut self.dirty));
-        };
-        w.poll(&mut self.data, &mut self.zone_edit)
-    }
-    fn backend(&self) -> &'static str {
-        self.worker.as_ref().map_or("volatile", |w| w.backend)
-    }
-    fn map(&mut self, _: &str, _: u32) -> Result<MapId> {
-        Ok(self.map)
-    }
-    fn lookup(&mut self, p: Principal) -> Result<Lookup> {
-        p.validate()?;
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        if let Some(w) = &self.worker {
-            w.resolve(p, tx)?;
-        } else {
-            // Volatile test and practice worlds do not have a SQL worker.
-            let next = self
-                .names
-                .keys()
-                .chain(self.data.identities.keys())
-                .chain(self.directory.values())
-                .map(|i| i.0)
-                .max()
-                .unwrap_or_default()
-                .max(0)
-                .checked_add(1)
-                .context("account space exhausted")?;
-            let id = *self.directory.entry(p).or_insert(AccountId(next));
-            let _ = tx.try_send(Ok(Admission {
-                id,
-                access: self.data.access.clone(),
-            }));
-        }
-        Ok(Lookup(rx))
-    }
-    fn account(&mut self, id: AccountId, provider: &str, name: &str) -> Result<()> {
-        validate_account(id, provider, name)?;
-        if let Some((bound, prev)) = self
-            .names
-            .get(&id)
-            .or_else(|| self.data.identities.get(&id))
-        {
-            ensure!(
-                bound == provider,
-                "account already bound to another provider"
-            );
-            if prev == name {
-                return Ok(());
-            }
-        }
-        if let Some(w) = &self.worker
-            && !w.scratch()
-        {
-            w.send(worker::Work::Account(id, provider.into(), name.into()))?;
-        }
-        self.names.insert(id, (provider.into(), name.into()));
-        Ok(())
-    }
-    fn catalog(&mut self, _: &[String]) -> Result<()> {
-        bail!("catalog is fixed for the active map")
-    }
-    fn map_progress(
-        &self,
-        player: AccountId,
-        style: Style,
-        visit: &mut dyn FnMut(&str, Option<u8>, bool),
-    ) -> Result<()> {
-        for (name, id) in self.data.catalog.iter() {
-            let finished = id.is_some_and(|m| {
-                self.data
-                    .completed
-                    .get(&m)
-                    .is_some_and(|s| s.contains(&(player, style as u8)))
-            });
-            visit(name, self.data.catalog_tiers.get(name).copied(), finished);
-        }
-        Ok(())
-    }
-    fn zones(&self, map: MapId) -> Result<Vec<Zone>> {
-        self.verify_map(map)?;
-        Ok(self
-            .zone_edit
-            .as_ref()
-            .or_else(|| self.data.zones.get(&map).map(Arc::as_ref))
-            .cloned()
-            .unwrap_or_default())
-    }
-    fn replace_zones(&mut self, map: MapId, zones: &[Zone]) -> Result<()> {
-        self.verify_map(map)?;
-        validate_zones(zones)?;
-        if let Some(w) = &self.worker {
-            w.send(worker::Work::Zones(zones.to_vec()))?;
-            self.zone_edit = Some(zones.to_vec());
-        } else {
-            Arc::make_mut(&mut self.data)
-                .zones
-                .insert(map, Arc::new(zones.to_vec()));
-        }
-        Ok(())
-    }
-    fn tier(&self, map: MapId) -> Result<Option<MapTier>> {
-        self.verify_map(map)?;
-        Ok(self.data.tier.get(&map).cloned())
-    }
-    fn set_tier(&mut self, map: MapId, tier: MapTier) -> Result<()> {
-        self.verify_map(map)?;
-        tier.validate()?;
-        if let Some(w) = &self.worker {
-            w.send(worker::Work::Tier(tier))?
-        } else {
-            Arc::make_mut(&mut self.data).tier.insert(map, tier);
-        }
-        Ok(())
-    }
-    fn invalidate(&mut self, id: RecordId, actor: AccountId, reason: &str) -> Result<()> {
-        ensure!(valid_text(reason, 512), "provide a reason");
-        if let Some(w) = &self.worker {
-            return w.send(worker::Work::Invalidate(id, actor, reason.into()));
-        }
-        let at = self
-            .history
-            .iter()
-            .position(|r| r.id == id)
-            .context("unknown volatile run")?;
-        let gone = self.history.remove(at);
-        self.dirty = true;
-        let b = gone.run.board;
-        let p = gone.run.player;
-        let data = Arc::make_mut(&mut self.data);
-        if let Some(rows) = data.boards.get_mut(&b) {
-            let rows = Arc::make_mut(rows);
-            rows.rows.retain(|r| r.run.player != p);
-            rows.dirty = true;
-            rows.index();
-        }
-        if let Some(next) = self
-            .history
-            .iter()
-            .filter(|r| r.run.board == b && r.run.player == p)
-            .min_by_key(|r| (r.run.elapsed_ns, r.id))
-        {
-            data.add(next.clone(), vec![]);
-        } else if b.stage == 0
-            && b.track == 0
-            && let Some(done) = data.completed.get_mut(&b.map)
-            && Arc::make_mut(done).remove(&(p, b.style as u8))
-        {
-            data.forget(p, b.style as u8);
-        }
-        data.indexed();
-        Ok(())
-    }
-    fn submit(&mut self, run: Run, splits: &[Split], replay: Option<&[u8]>) -> Result<Outcome> {
-        ensure!(
-            self.worker.is_none(),
-            "persistent submissions require the record queue"
-        );
-        self.verify_map(run.board.map)?;
-        validate_attempt(&run, splits, replay)?;
-        let p = run.player;
-        let name = self
-            .names
-            .get(&p)
-            .or_else(|| self.data.identities.get(&p))
-            .context("unknown player")?
-            .1
-            .clone();
-        let previous = self.best(run.board, Some(p))?;
-        let world = self.best(run.board, None)?;
-        let data = Arc::make_mut(&mut self.data);
-        let id = RecordId(data.newest.checked_add(1).context("run ID overflow")?);
-        data.newest = id.0;
-        let v = outcome(run, id, previous.as_ref(), world.as_ref());
-        let record = Record { run, id, name };
-        self.history.push(record.clone());
-        if let Some(bytes) = replay {
-            data.remember(id, bytes.to_vec())
-        }
-        if v.saved.is_some() {
-            // Publish volatile board updates through the same change signal
-            // as durable writes, including PB rank changes for other runners.
-            self.dirty = true;
-            data.add(record, splits.to_vec());
-            data.indexed();
-        }
-        Ok(v)
-    }
-    fn stage_times(&self, board: Board, player: PlayerId) -> Result<(Option<u64>, Option<u64>)> {
-        let Some(t) = self.data.boards.get(&board) else {
-            return Ok((None, None));
-        };
-        let time = |r: &Record| r.run.elapsed_ns;
-        Ok((
-            t.rows.first().map(time),
-            t.by_player
-                .get(&player)
-                .and_then(|&i| t.rows.get(i))
-                .map(time),
-        ))
-    }
+impl BoardReader for Live {
     fn best(&self, b: Board, p: Option<AccountId>) -> Result<Option<Record>> {
         Ok(match p {
             Some(id) => self.data.at(b, id).map(|(_, r)| r),
@@ -516,6 +259,390 @@ impl Storage for Live {
             .get(&id)
             .map_or_else(Vec::new, |v| v.to_vec()))
     }
+    fn stage_times(&self, board: Board, player: PlayerId) -> Result<(Option<u64>, Option<u64>)> {
+        let Some(t) = self.data.boards.get(&board) else {
+            return Ok((None, None));
+        };
+        let time = |r: &Record| r.run.elapsed_ns;
+        Ok((
+            t.rows.first().map(time),
+            t.by_player
+                .get(&player)
+                .and_then(|&i| t.rows.get(i))
+                .map(time),
+        ))
+    }
+    fn tier(&self, map: MapId) -> Result<Option<MapTier>> {
+        self.verify_map(map)?;
+        Ok(self.data.tier.get(&map).cloned())
+    }
+    fn map_progress(
+        &self,
+        player: AccountId,
+        style: Style,
+        visit: &mut dyn FnMut(&str, Option<u8>, bool),
+    ) -> Result<()> {
+        for row in self.data.catalog.iter() {
+            let finished = row
+                .id
+                .is_some_and(|m| self.data.completed(m, player, style));
+            visit(&row.name, row.tier, finished);
+        }
+        Ok(())
+    }
+    fn zones(&self, map: MapId) -> Result<Vec<Zone>> {
+        self.verify_map(map)?;
+        Ok(self
+            .zone_edit
+            .as_ref()
+            .or_else(|| self.data.zones.get(&map).map(Arc::as_ref))
+            .cloned()
+            .unwrap_or_default())
+    }
+    fn standing(&self, id: AccountId) -> Option<u32> {
+        self.data.standings.get(&id).map(|(_, rank)| *rank)
+    }
+    fn access(&self) -> Option<&Access> {
+        Some(&self.data.access)
+    }
+    fn lookup(&self, p: Principal) -> Result<Lookup> {
+        p.validate()?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        if let Some(w) = &self.worker {
+            w.resolve(p, tx)?;
+        } else {
+            let id = self.volatile_id(p)?;
+            let _ = tx.try_send(Ok(Admission {
+                id,
+                access: self.data.access.clone(),
+            }));
+        }
+        Ok(Lookup(rx))
+    }
+
+    fn catalog_index(&self) -> Result<Arc<[MapRow]>> {
+        Ok(self.data.catalog.clone())
+    }
+    fn completed(&self, map: MapId, player: PlayerId, style: Style) -> Result<bool> {
+        Ok(self.data.completed(map, player, style))
+    }
+    fn existing_map(&self, name: &str, directory: u32) -> Result<Option<MapId>> {
+        Ok((self.name == name && self.revision == directory).then_some(self.map))
+    }
+}
+
+impl RecordSink for Live {
+    fn submit(&mut self, run: Run, splits: &[Split], replay: Option<&[u8]>) -> Result<Outcome> {
+        ensure!(
+            self.worker.is_none(),
+            "persistent submissions require the record queue"
+        );
+        self.verify_map(run.board.map)?;
+        validate_attempt(&run, splits, replay)?;
+        let p = run.player;
+        let name = self
+            .names
+            .get(&p)
+            .or_else(|| self.data.identities.get(&p))
+            .context("unknown player")?
+            .1
+            .clone();
+        let previous = self.best(run.board, Some(p))?;
+        let world = self.best(run.board, None)?;
+        let data = Arc::make_mut(&mut self.data);
+        let id = RecordId(data.newest.checked_add(1).context("run ID overflow")?);
+        data.newest = id.0;
+        let v = outcome(run, id, previous.as_ref(), world.as_ref());
+        let record = Record { run, id, name };
+        self.history.push(record.clone());
+        if !splits.is_empty() {
+            self.saved_splits.insert(id, splits.into());
+        }
+        if let Some(bytes) = replay {
+            data.remember(id, bytes.to_vec())
+        }
+        if v.saved.is_some() {
+            // Publish volatile board updates through the same change signal
+            // as durable writes, including PB rank changes for other runners.
+            self.dirty = true;
+            data.add(record, splits.to_vec());
+            data.indexed();
+        }
+        Ok(v)
+    }
+    fn writer(&mut self) -> Option<BatchPort> {
+        self.port.take()
+    }
+    fn commit(&mut self, batch: &[Submission]) -> Result<Vec<Outcome>> {
+        self.commit_checked(batch, RecordGate::candidates(batch, self.map)?)
+    }
+
+    fn submit_capture(
+        &mut self,
+        run: Run,
+        splits: &[Split],
+        replay: Option<&[u8]>,
+        _inputs: Option<&[u8]>,
+    ) -> Result<Outcome> {
+        // Volatile practice keeps only playback. Ranked writes go through
+        // commit_checked on a durable worker with explicit retention.
+        self.submit(run, splits, replay)
+    }
+    fn commit_checked(
+        &mut self,
+        batch: &[Submission],
+        gate: RecordGate<'_>,
+    ) -> Result<Vec<Outcome>> {
+        gate.check_batch(batch)?;
+        ensure!(
+            self.worker.is_none() && !gate.ranked(),
+            "use asynchronous record port"
+        );
+        // Validate the entire volatile batch before exposing any row.
+        self.data
+            .newest
+            .checked_add(i64::try_from(batch.len())?)
+            .context("run ID overflow")?;
+        for s in batch {
+            self.verify_map(s.run.board.map)?;
+            validate_attempt(&s.run, &s.splits, s.replay.as_deref())?;
+            ensure!(
+                s.inputs.is_none() && !s.retention.require_cgh && !s.retention.require_revision,
+                "durable media required"
+            );
+            ensure!(
+                self.names.contains_key(&s.run.player)
+                    || self.data.identities.contains_key(&s.run.player),
+                "unknown player"
+            );
+        }
+        batch
+            .iter()
+            .map(|s| self.submit(s.run, &s.splits, s.replay.as_deref()))
+            .collect()
+    }
+}
+
+impl AdminPort for Live {
+    fn account(&mut self, id: AccountId, provider: &str, name: &str) -> Result<()> {
+        validate_account(id, provider, name)?;
+        if let Some((bound, prev)) = self
+            .names
+            .get(&id)
+            .or_else(|| self.data.identities.get(&id))
+        {
+            ensure!(
+                bound == provider,
+                "account already bound to another provider"
+            );
+            if prev == name {
+                return Ok(());
+            }
+        }
+        if let Some(w) = &self.worker
+            && !w.scratch()
+        {
+            w.send(worker::Work::Account(id, provider.into(), name.into()))?;
+        }
+        self.names.insert(id, (provider.into(), name.into()));
+        Ok(())
+    }
+    fn provisioned(&self, id: AccountId) -> bool {
+        self.data
+            .identities
+            .get(&id)
+            .is_some_and(|(provider, _)| provider != "legacy")
+    }
+    fn moderate(&mut self, d: Decision) -> Result<()> {
+        d.validate()?;
+        if let Action::Edit { map, .. } | Action::Tier { map, .. } = &d.action {
+            self.verify_map(*map)?;
+        }
+        if let Some(w) = &self.worker {
+            let zones = if let Action::Edit { zones, .. } = &d.action {
+                Some(zones.clone())
+            } else {
+                None
+            };
+            w.send(worker::Work::Moderate(d))?;
+            if let Some(zones) = zones {
+                self.zone_edit = Some(zones);
+            }
+        } else {
+            let view = Arc::make_mut(&mut self.data);
+            Arc::make_mut(&mut view.access).apply(&d.action);
+            match d.action {
+                Action::Tier { tier, map } => {
+                    view.set_tier(map, tier);
+                }
+                Action::Edit { zones, map } => {
+                    view.zones.insert(map, Arc::new(zones));
+                }
+                Action::Report { .. } => {
+                    bail!("moderation notes require persistent storage")
+                }
+                _ => {}
+            }
+            self.dirty = true;
+        }
+        Ok(())
+    }
+    fn set_tier(&mut self, map: MapId, tier: MapTier) -> Result<()> {
+        self.verify_map(map)?;
+        tier.validate()?;
+        if let Some(w) = &self.worker {
+            w.send(worker::Work::Tier(tier))?
+        } else {
+            Arc::make_mut(&mut self.data).set_tier(map, tier);
+            self.dirty = true;
+        }
+        Ok(())
+    }
+    fn review(
+        &mut self,
+        id: RecordId,
+        actor: AccountId,
+        status: authority::Eligibility,
+        reason: &str,
+    ) -> Result<()> {
+        ensure!(valid_text(reason, 512), "provide a reason");
+        if let Some(w) = &self.worker {
+            return w.send(worker::Work::Review(id, actor, status, reason.into()));
+        }
+        let gone = self
+            .history
+            .iter()
+            .find(|r| r.id == id)
+            .context("unknown volatile run")?;
+        use authority::Eligibility::{Active, Invalidated, PendingReview, Restored};
+        let current = self.reviews.get(&id).copied().unwrap_or(Active);
+        // Keep volatile reviews consistent with the v9 invalidation trigger.
+        ensure!(
+            matches!(
+                (current, status),
+                (Active | Restored, PendingReview | Invalidated)
+                    | (PendingReview, Active | Invalidated)
+                    | (Invalidated, Active | Restored)
+                    | (Restored, Active)
+            ),
+            "invalid eligibility transition"
+        );
+        self.reviews.insert(id, status);
+        self.dirty = true;
+        let b = gone.run.board;
+        let p = gone.run.player;
+        let data = Arc::make_mut(&mut self.data);
+        if let Some(rows) = data.boards.get_mut(&b) {
+            let rows = Arc::make_mut(rows);
+            if let Some(&i) = rows.by_player.get(&p) {
+                Arc::make_mut(&mut data.splits).remove(&rows.rows[i].id);
+            }
+            rows.rows.retain(|r| r.run.player != p);
+            rows.dirty = true;
+            rows.index();
+        }
+        if let Some(next) = self
+            .history
+            .iter()
+            .filter(|r| {
+                r.run.board == b
+                    && r.run.player == p
+                    && !matches!(self.reviews.get(&r.id), Some(PendingReview | Invalidated))
+            })
+            .min_by_key(|r| (r.run.elapsed_ns, r.id))
+        {
+            data.add(
+                next.clone(),
+                self.saved_splits
+                    .get(&next.id)
+                    .map_or_else(Vec::new, |v| v.to_vec()),
+            );
+        } else if b.stage == 0
+            && b.track == 0
+            && let Some(done) = data.completed.get_mut(&b.map)
+            && Arc::make_mut(done).remove(&(p, b.style as u8))
+        {
+            data.forget(p, b.style as u8);
+        }
+        data.indexed();
+        Ok(())
+    }
+    fn replace_zones(&mut self, map: MapId, zones: &[Zone]) -> Result<()> {
+        self.verify_map(map)?;
+        validate_zones(zones)?;
+        if let Some(w) = &self.worker {
+            w.send(worker::Work::Zones(zones.to_vec()))?;
+            self.zone_edit = Some(zones.to_vec());
+        } else {
+            Arc::make_mut(&mut self.data)
+                .zones
+                .insert(map, Arc::new(zones.to_vec()));
+            self.dirty = true;
+        }
+        Ok(())
+    }
+    fn map(&mut self, name: &str, directory: u32) -> Result<MapId> {
+        self.existing_map(name, directory)?.context("inactive map")
+    }
+    fn mount(&mut self, revision: Revision) -> Result<()> {
+        if let Some(w) = &self.worker
+            && !w.scratch()
+        {
+            w.send(worker::Work::Mount(revision))?;
+        }
+        Ok(())
+    }
+
+    fn unmount(&mut self, content: ContentIdentity) {
+        if let Some(w) = &self.worker
+            && !w.scratch()
+        {
+            // The final endpoint close releases any pin when the queue is full.
+            let _ = w.send(worker::Work::Unmount(content));
+        }
+    }
+    fn resolve(&mut self, p: &Principal) -> Result<(AccountId, Access)> {
+        p.validate()?;
+        ensure!(self.worker.is_none(), "use asynchronous identity lookup");
+        Ok((self.volatile_id(p.clone())?, (*self.data.access).clone()))
+    }
+}
+
+impl MediaReader for Live {
+    fn read_media(&self, media: archive::MediaId) -> Result<archive::Media> {
+        ensure!(self.worker.is_none(), "use asynchronous media request");
+        let archive::MediaId::Record(id) = media else {
+            bail!("no incident archive")
+        };
+        let at = self
+            .history
+            .binary_search_by_key(&id.0, |row| row.id.0)
+            .ok()
+            .context("no volatile run")?;
+        let (_, frames) = self
+            .data
+            .ghosts
+            .iter()
+            .find(|(k, _)| *k == id)
+            .context("no volatile ghost")?;
+        let media = archive::Media::Record {
+            record: self.history[at].clone(),
+            splits: self
+                .saved_splits
+                .get(&id)
+                .map_or_else(Vec::new, |v| v.to_vec()),
+            ghost: frames.clone(),
+            inputs: None,
+        };
+        Ok(media)
+    }
+    fn request_media(&self, job: archive::Request) -> Result<()> {
+        if let Some(worker) = &self.worker {
+            return worker.send(worker::Work::Media(job));
+        }
+        (job.done)(self.read_media(job.id));
+        Ok(())
+    }
     fn replay(&self, id: RecordId) -> Result<Vec<u8>> {
         if let Some((_, frames)) = self.data.ghosts.iter().find(|(k, _)| *k == id) {
             ensure!(!frames.is_empty(), "ghost unavailable");
@@ -526,5 +653,51 @@ impl Storage for Live {
             bail!("ghost requested from storage, retry shortly")
         }
         bail!("ghost unavailable")
+    }
+}
+
+impl Backend for Live {
+    fn durability(&self) -> Durability {
+        self.worker
+            .as_ref()
+            .map_or(Durability::Volatile, |w| w.backend)
+    }
+    fn scratch(&self) -> bool {
+        self.worker.as_ref().is_some_and(worker::Client::scratch)
+    }
+    fn live(&self) -> bool {
+        true
+    }
+    fn poll(&mut self) -> Result<bool> {
+        let Some(w) = &mut self.worker else {
+            let dirty = std::mem::take(&mut self.dirty);
+            if dirty {
+                let v = Arc::make_mut(&mut self.data);
+                v.epoch = v.epoch.checked_add(1).context("epoch exhausted")?;
+            }
+            return Ok(dirty);
+        };
+        w.poll(&mut self.data, &mut self.zone_edit)
+    }
+
+    fn cursor(&self) -> Result<i64> {
+        Ok(self.data.epoch)
+    }
+    fn changes(&mut self, after: i64) -> Result<Vec<(i32, i64, i64)>> {
+        let epoch = self.data.epoch;
+        Ok(if epoch > after {
+            vec![(publication::RESET, self.map.0, epoch)]
+        } else {
+            vec![]
+        })
+    }
+    fn project(&mut self, map: MapId) -> Result<Projection> {
+        self.verify_map(map)?;
+        Ok((*self.data).clone())
+    }
+    fn refresh(&mut self, data: &mut Projection, _scope: Refresh) -> Result<()> {
+        // A live view is already coherent across all scopes.
+        data.clone_from(&self.data);
+        Ok(())
     }
 }

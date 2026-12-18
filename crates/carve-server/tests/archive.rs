@@ -2,7 +2,7 @@ mod common;
 use anyhow::{Context, Result};
 use carve_bsp::collision::cooked;
 use carve_db::{
-    AccountId, BlobStore, FileBlobStore, Kind, Sqlite, Storage,
+    AccountId, AdminPort, BlobStore, FileBlobStore, Kind, Sqlite, Store,
     archive::{Archive, IncidentId},
 };
 use carve_net::{Input, TickInput};
@@ -64,7 +64,7 @@ impl Fixture {
             host.join(name),
         ))
     }
-    fn store(&self, revision: u32) -> Result<Box<dyn Storage>> {
+    fn store(&self, revision: u32) -> Result<Box<dyn Store>> {
         Ok(match self {
             Self::Lite(path) => {
                 let mut sql = Sqlite::open(path)?;
@@ -139,7 +139,9 @@ fn historical_incident(source: &Fixture, arena: &Arena) -> Result<()> {
     let raw = include_str!("fixtures/legacy-incident.hex").trim();
     let data = raw
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
         .collect::<Result<Vec<_>>>()?;
     let cin = store.put(Kind::Inputs, &data)?;

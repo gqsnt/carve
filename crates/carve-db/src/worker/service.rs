@@ -7,16 +7,25 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub struct StorageService {
-    tiers: Arc<BTreeMap<String, u8>>,
+    catalog: Arc<[MapRow]>,
     queue: Arc<Queue>,
-    backend: &'static str,
+    backend: Durability,
 }
 
 impl StorageService {
     /// Immutable startup snapshot for building channel map pools. The
     /// loader checks the currently mounted revision again at admission.
     pub fn catalog_tier(&self, name: &str) -> Option<u8> {
-        self.tiers.get(name).copied()
+        let key = name.to_ascii_lowercase();
+        let i = self
+            .catalog
+            .binary_search_by(|row| {
+                row.folded
+                    .cmp(&key)
+                    .then_with(|| row.name.as_str().cmp(name))
+            })
+            .ok()?;
+        self.catalog[i].tier
     }
 
     /// Identity belongs to the Fleet. In particular a Staff reconnect
@@ -30,17 +39,17 @@ impl StorageService {
     pub fn sqlite(path: &std::path::Path, catalog: &[String]) -> Result<Self> {
         let path = path.to_owned();
         let names = catalog.to_vec();
-        Self::launch("sqlite-wal", Duration::ZERO, move || {
+        Self::launch(Durability::SqliteWal, Duration::ZERO, move || {
             let mut store = Sqlite::open(path)?;
-            store.catalog(&names)?;
-            Ok(Box::new(store) as Box<dyn Storage>)
+            store.install_catalog(&names)?;
+            Ok(Box::new(store) as Box<dyn Store>)
         })
     }
     #[cfg(feature = "postgres")]
     pub fn postgres(dsn: &str, blobs: FileBlobStore, catalog: &[String]) -> Result<Self> {
         let (dsn, catalog) = (dsn.to_owned(), catalog.to_vec());
-        Self::launch("postgres", Duration::ZERO, move || {
-            pg::Store::open(dsn, blobs, catalog)
+        Self::launch(Durability::Postgres, Duration::ZERO, move || {
+            pg::PgStore::open(dsn, blobs, catalog)
         })
     }
     /// Offline observation only. Record receipts can precede unrelated
@@ -63,7 +72,7 @@ impl StorageService {
         self.queue.counters.clone()
     }
     pub(super) fn launch<D: Engine>(
-        backend: &'static str,
+        backend: Durability,
         lag: Duration,
         init: impl FnOnce() -> Result<D> + Send + 'static,
     ) -> Result<Self> {
@@ -80,6 +89,7 @@ impl StorageService {
                 let start = init().and_then(|mut db| {
                     let cursor = db.cursor()?;
                     let mut view = Projection::default();
+                    view.epoch = cursor;
                     for part in [
                         Refresh::Policy,
                         Refresh::Directory,
@@ -103,15 +113,15 @@ impl StorageService {
                         let _ = ready.send(Err(e));
                     }
                     Ok(mut w) => {
-                        if ready.send(Ok(w.view.catalog_tiers.clone())).is_ok() {
+                        if ready.send(Ok(w.view.catalog.clone())).is_ok() {
                             w.run(&tasks.0, lag)
                         }
                     }
                 }
             })?;
-        let tiers = boot.recv().context("storage failed to initialize")??;
+        let catalog = boot.recv().context("storage failed to initialize")??;
         Ok(Self {
-            tiers,
+            catalog,
             backend,
             queue: Arc::new(Queue {
                 mail,
@@ -125,13 +135,13 @@ impl StorageService {
 
     /// Synchronous loader boundary. A fresh token separates simultaneous
     /// active and retiring instances of the same map.
-    pub fn world(&self, name: &str, directory: u32) -> Result<Box<dyn Storage>> {
+    pub fn world(&self, name: &str, directory: u32) -> Result<Box<dyn Store>> {
         self.subscribe(name, directory, false)
     }
-    pub fn world_scratch(&self, name: &str, directory: u32) -> Result<Box<dyn Storage>> {
+    pub fn world_scratch(&self, name: &str, directory: u32) -> Result<Box<dyn Store>> {
         self.subscribe(name, directory, true)
     }
-    fn subscribe(&self, name: &str, directory: u32, scratch: bool) -> Result<Box<dyn Storage>> {
+    fn subscribe(&self, name: &str, directory: u32, scratch: bool) -> Result<Box<dyn Store>> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let (results, rx) = mpsc::channel();
@@ -153,7 +163,7 @@ impl StorageService {
             scratch,
             queue: self.queue.clone(),
         });
-        let mut world = live(map, view);
+        let mut world = live(map, view, name, directory);
         world.worker = Some(Client {
             backend: self.backend,
             map,
@@ -174,6 +184,7 @@ struct World {
     output: Delivery,
     results: Replies,
     mounted: Option<ContentIdentity>,
+    release: bool,
 }
 
 struct Worker<D> {
@@ -229,6 +240,22 @@ impl<D: Engine> Worker<D> {
             self.view = Arc::new(next);
         }
         Ok((map, self.view.clone()))
+    }
+    fn unmount(&mut self, id: u64, content: ContentIdentity) {
+        let Some(world) = self.worlds.get_mut(&id) else {
+            return;
+        };
+        if world.mounted != Some(content) {
+            return;
+        }
+        if world.verifying > 0 {
+            world.release = true;
+            return;
+        }
+        world.mounted = None;
+        if !self.worlds.values().any(|w| w.mounted == Some(content)) {
+            self.db.unmount(content);
+        }
     }
     fn close(&mut self, id: u64) {
         if let Some(w) = self.worlds.get_mut(&id)
@@ -302,6 +329,7 @@ impl<D: Engine> Worker<D> {
             self.load(&mut next, Refresh::Scores(map, after))?;
             dirty.insert(map);
         }
+        next.epoch = high;
         next.indexed();
         self.view = Arc::new(next);
         for w in self.worlds.values() {
@@ -321,16 +349,27 @@ impl<D: Engine> Worker<D> {
                 (r.done)(self.db.media(r.id));
                 return Ok(());
             }
+            Work::Unmount(content) => {
+                self.unmount(id, content);
+                return Ok(());
+            }
             Work::Mount(revision) => {
                 let c = revision.content();
+                ensure!(
+                    world.mounted.is_none_or(|old| old == c),
+                    "different revision already mounted"
+                );
                 self.db.mount(revision)?;
+                world.release = false;
                 world.mounted = Some(c);
                 return Ok(());
             }
             Work::Account(id, provider, name) => return self.db.account(id, &provider, &name),
             Work::Zones(zones) => self.db.replace_zones(map, &zones)?,
             Work::Tier(tier) => self.db.set_tier(map, tier)?,
-            Work::Invalidate(id, actor, reason) => self.db.invalidate(id, actor, &reason)?,
+            Work::Review(id, actor, status, reason) => {
+                self.db.review(id, actor, status, &reason)?
+            }
             Work::Moderate(d) => {
                 let affects = !matches!(d.action, Action::Kick { .. } | Action::Report { .. });
                 self.db.moderate(d)?;
@@ -426,13 +465,16 @@ impl<D: Engine> Worker<D> {
             submission,
             credit,
             ..
-        } = done.job;
+        } = *done.job;
         self.lane.completed(&credit);
         let Some(world) = self.worlds.get_mut(&id) else {
             return;
         };
         world.verifying -= 1;
         let close = world.closing && world.verifying == 0;
+        let release = world
+            .mounted
+            .filter(|_| world.release && world.verifying == 0);
         let results = world.results.clone();
         let result = done.verdict.and_then(|()| {
             self.db.commit(
@@ -451,6 +493,8 @@ impl<D: Engine> Worker<D> {
         deliver(&results, vec![credit], result);
         if close {
             self.close(id);
+        } else if let Some(content) = release {
+            self.unmount(id, content);
         }
     }
     fn fence(&mut self, mail: &Mailbox) {
@@ -516,6 +560,7 @@ impl<D: Engine> Worker<D> {
                                 results,
                                 output,
                                 mounted: None,
+                                release: false,
                             },
                         );
                     }

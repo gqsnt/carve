@@ -19,7 +19,7 @@ pub use local::{Local, LocalFrame};
 pub use watch::SpectateTarget;
 
 use anyhow::{Context, Result, ensure};
-use carve_db::{Sqlite, Storage};
+use carve_db::{Sqlite, Store};
 use carve_net::{Avatar, Line, Peers, TickInput, VISIBLE_PEERS, View};
 use carve_plugins::{Host, Runner, Setup};
 use carve_sim::{Physics, game::Step};
@@ -101,7 +101,7 @@ pub struct MapWorld {
 
 pub type Server = MapWorld;
 impl MapWorld {
-    pub fn new(arena: Arc<Arena>, physics: Physics, db: Box<dyn Storage>) -> Result<Self> {
+    pub fn new(arena: Arc<Arena>, physics: Physics, db: Box<dyn Store>) -> Result<Self> {
         let setup = Setup::for_map(&arena.name);
         Self::configured(arena, physics, db, setup)
     }
@@ -109,7 +109,7 @@ impl MapWorld {
     pub fn configured(
         arena: Arc<Arena>,
         physics: Physics,
-        db: Box<dyn Storage>,
+        db: Box<dyn Store>,
         setup: Setup,
     ) -> Result<Self> {
         Self::configured_capacity(arena, physics, db, setup, DEFAULT_CAPACITY, None)
@@ -118,7 +118,7 @@ impl MapWorld {
     fn configured_capacity(
         arena: Arc<Arena>,
         physics: Physics,
-        db: Box<dyn Storage>,
+        db: Box<dyn Store>,
         setup: Setup,
         capacity: usize,
         network: Option<carve_plugins::NetworkCompetition>,
@@ -209,7 +209,7 @@ impl MapWorld {
         setup.mode = mode;
         if let Some(dir) = library {
             let names = catalog(dir)?;
-            db.catalog(&names)?;
+            db.install_catalog(&names)?;
             if !names.is_empty() {
                 setup.rotation = names.into();
             }
@@ -397,7 +397,7 @@ impl MapWorld {
     fn poll_storage(&mut self) -> Result<()> {
         // The worker may publish a committed policy change and a failure
         // from another request together. Apply the committed view in either case.
-        let result = self.host.storage().poll();
+        let result = self.host.backend().poll();
         if !matches!(result, Ok(false)) {
             self.enforce();
             self.host

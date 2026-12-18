@@ -27,12 +27,13 @@ pub type Reply = Result<Outcome, Arc<str>>;
 pub(super) enum Work {
     Media(archive::Request),
     Mount(Revision),
+    Unmount(ContentIdentity),
     Account(AccountId, String, String),
     Tier(MapTier),
     Zones(Vec<Zone>),
     Moderate(Decision),
     Batch(Staged),
-    Invalidate(RecordId, AccountId, String),
+    Review(RecordId, AccountId, authority::Eligibility, String),
     Ghost(RecordId),
 }
 mod gate;
@@ -124,7 +125,7 @@ pub(super) struct Client {
     endpoint: Arc<Endpoint>,
     map: MapId,
     updates: Arc<Mutex<Updates>>,
-    pub backend: &'static str,
+    pub backend: Durability,
 }
 
 impl Client {
@@ -380,7 +381,7 @@ fn failed(output: &Delivery, error: String) {
     u.errors.push_back(error);
 }
 
-pub fn serve(db: Box<dyn Storage>, name: &str, directory: u32) -> Result<Box<dyn Storage>> {
+pub fn serve(db: Box<dyn Store>, name: &str, directory: u32) -> Result<Box<dyn Store>> {
     if db.live() {
         return Ok(db);
     }
@@ -405,14 +406,20 @@ pub(crate) trait Engine: Send + 'static {
     fn account(&mut self, id: AccountId, provider: &str, name: &str) -> Result<()>;
     fn set_tier(&mut self, map: MapId, tier: MapTier) -> Result<()>;
     fn replace_zones(&mut self, map: MapId, zones: &[Zone]) -> Result<()>;
-    fn invalidate(&mut self, id: RecordId, actor: AccountId, reason: &str) -> Result<()>;
+    fn review(
+        &mut self,
+        id: RecordId,
+        actor: AccountId,
+        status: authority::Eligibility,
+        reason: &str,
+    ) -> Result<()>;
     fn replay(&mut self, id: RecordId) -> Result<Vec<u8>>;
     fn commit(&mut self, batch: &[Submission], gate: RecordGate<'_>) -> Result<Vec<Outcome>>;
     fn interval(&self) -> std::time::Duration {
         std::time::Duration::from_millis(100)
     }
 }
-impl Engine for Box<dyn Storage> {
+impl Engine for Box<dyn Store> {
     fn media(&mut self, id: archive::MediaId) -> Result<archive::Media> {
         self.as_ref().read_media(id)
     }
@@ -452,8 +459,14 @@ impl Engine for Box<dyn Storage> {
     fn replace_zones(&mut self, map: MapId, zones: &[Zone]) -> Result<()> {
         self.as_mut().replace_zones(map, zones)
     }
-    fn invalidate(&mut self, id: RecordId, actor: AccountId, reason: &str) -> Result<()> {
-        self.as_mut().invalidate(id, actor, reason)
+    fn review(
+        &mut self,
+        id: RecordId,
+        actor: AccountId,
+        status: authority::Eligibility,
+        reason: &str,
+    ) -> Result<()> {
+        self.as_mut().review(id, actor, status, reason)
     }
     fn replay(&mut self, id: RecordId) -> Result<Vec<u8>> {
         self.as_ref().replay(id)
@@ -462,8 +475,12 @@ impl Engine for Box<dyn Storage> {
         self.as_mut().commit_checked(batch, gate)
     }
 }
-fn live(map: MapId, data: Arc<Projection>) -> Live {
+fn live(map: MapId, data: Arc<Projection>, name: &str, revision: u32) -> Live {
     Live {
+        saved_splits: Default::default(),
+        reviews: Default::default(),
+        name: name.to_owned(),
+        revision,
         worker: None,
         data,
         map,
@@ -476,21 +493,23 @@ fn live(map: MapId, data: Arc<Projection>) -> Live {
     }
 }
 fn start(
-    mut db: Box<dyn Storage>,
+    mut db: Box<dyn Store>,
     name: &str,
     directory: u32,
     lag: std::time::Duration,
-) -> Result<Box<dyn Storage>> {
-    let backend = db.backend();
-    if backend == "volatile" && lag.is_zero() {
+) -> Result<Box<dyn Store>> {
+    let backend = db.durability();
+    if backend == Durability::Volatile && lag.is_zero() {
         let map = db.map(name, directory)?;
-        let mut live = live(map, Arc::new(db.project(map)?));
+        let mut live = live(map, Arc::new(db.project(map)?), name, directory);
         live.history = live
             .data
             .boards
             .values()
             .flat_map(|t| t.rows.iter().cloned())
             .collect();
+        live.saved_splits.clone_from(&live.data.splits);
+        live.history.sort_unstable_by_key(|r| r.id);
         return Ok(Box::new(live));
     }
     StorageService::launch(backend, lag, move || Ok(db))?.world(name, directory)
@@ -498,11 +517,11 @@ fn start(
 
 #[cfg(feature = "test-support")]
 pub fn delayed(
-    db: Box<dyn Storage>,
+    db: Box<dyn Store>,
     name: &str,
     directory: u32,
     latency: std::time::Duration,
-) -> Result<Box<dyn Storage>> {
+) -> Result<Box<dyn Store>> {
     start(db, name, directory, latency)
 }
 

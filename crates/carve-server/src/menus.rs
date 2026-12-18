@@ -159,7 +159,7 @@ impl Server {
                     rules: course.board_rules(self.host.setup().mode, stage, style),
                     ..board
                 };
-                let db = self.host.storage();
+                let db = self.host.boards();
                 let total = db.rank(board, viewer)?.total;
                 for record in db.top(board, offset, ROWS)? {
                     let mut detail = Name::new();
@@ -185,13 +185,11 @@ impl Server {
                     self.host.setup().rotation.clone()
                 };
                 let mut progress = std::collections::BTreeMap::new();
-                self.host.storage().map_progress(
-                    viewer,
-                    board.style,
-                    &mut |name, tier, done| {
+                self.host
+                    .boards()
+                    .map_progress(viewer, board.style, &mut |name, tier, done| {
                         progress.insert(name.to_owned(), (tier, done));
-                    },
-                )?;
+                    })?;
                 let mut matches = Vec::new();
                 for name in names.iter().filter(|s| carve_net::valid_stem(s)) {
                     let Some(score) = fuzzy(&query, name) else {

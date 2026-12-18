@@ -59,6 +59,7 @@ pub(super) fn apply(db: &mut Sqlite, d: Decision) -> Result<()> {
             );
         }
         Action::Tier { map, tier } => {
+            authority::Tx::Sqlite(&tx).publish(publication::CATALOG, 0)?;
             tx.execute("INSERT INTO map_tiers VALUES(?,?,?) ON CONFLICT(map) DO UPDATE SET tier=excluded.tier,provenance=excluded.provenance",params![map.0,tier.tier,tier.provenance])?;
         }
         Action::Edit { map, zones } => write_zones(&tx, *map, zones)?,

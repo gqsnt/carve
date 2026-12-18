@@ -23,7 +23,7 @@ fn transient(e: &anyhow::Error) -> bool {
                 )
         })
 }
-impl Store {
+impl PgStore {
     pub(super) fn persist(
         &mut self,
         rows: &[Submission],

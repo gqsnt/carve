@@ -51,6 +51,13 @@ impl<'a> RecordGate<'a> {
             state: State::RankedVerified,
         }
     }
+    pub(crate) fn check_batch(self, batch: &[Submission]) -> Result<()> {
+        ensure!(
+            !batch.is_empty() && std::ptr::eq(self.rows, batch),
+            "invalid record gate"
+        );
+        Ok(())
+    }
     pub(crate) fn ranked(self) -> bool {
         self.rows.iter().any(|r| r.retention.require_cin)
     }

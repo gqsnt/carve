@@ -1,7 +1,7 @@
 //! Row 3. Probe process only. Count live Rust allocator bytes across every
 //! thread. The observer separately sees SQLite, allocator slack and stacks in PSS.
 use anyhow::{Context, Result, ensure};
-use carve_db::{Sqlite, Storage};
+use carve_db::{Sqlite, Store};
 use carve_net::{Input, TickInput};
 use carve_server::Server;
 use carve_sim::{Physics, TickRate, UserCmd, buttons};
@@ -83,7 +83,7 @@ fn main() -> Result<()> {
     };
     let arena = common::arena()?;
     let service = pace.then(churn_service).transpose()?;
-    let db: Box<dyn Storage> = if let Some(service) = &service {
+    let db: Box<dyn Store> = if let Some(service) = &service {
         service.world(&arena.name, arena.identity.directory)?
     } else {
         let mut db = Sqlite::memory()?;

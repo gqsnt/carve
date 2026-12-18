@@ -1,6 +1,6 @@
 //! Release benchmark for one map per process. See tools/bench/server.py.
 use anyhow::{Context, Result, ensure};
-use carve_db::{FileBlobStore, Sqlite, Storage};
+use carve_db::{FileBlobStore, Sqlite, Store};
 use carve_net::{Input, Line, Text, TickInput, VISIBLE_PEERS, encode};
 use carve_server::{
     Arena, Dedicated, Server, catalog,
@@ -179,7 +179,7 @@ fn exercise(s: &mut Server, n: usize, ticks: u32, mode: &str) -> Result<(Vec<u64
     let paced = mode == "capture";
     let hub = mode == "hub";
     let expanded = mode == "secure" || paced || hub;
-    let pg = s.host.storage().backend() == "postgres";
+    let pg = s.host.backend().durability() == carve_db::Durability::Postgres;
     let dt = s.host.physics().rate.interval();
     let mut pilots = (0..n)
         .map(|id| Pilot::new(s, id))
@@ -359,7 +359,7 @@ fn main() -> Result<()> {
     let load_us = start.elapsed().as_micros();
     let cfg = Physics::for_map(&arena.name);
     let library = catalog(path.parent().context("missing map directory")?)?;
-    let store: Box<dyn Storage> = if pg {
+    let store: Box<dyn Store> = if pg {
         carve_db::serve_postgres(
             &std::env::var("CARVE_TEST_POSTGRES")?,
             FileBlobStore::for_db(db),
@@ -369,7 +369,7 @@ fn main() -> Result<()> {
         )?
     } else {
         let mut store = Sqlite::open(db)?;
-        store.catalog(&library)?;
+        store.install_catalog(&library)?;
         Box::new(store)
     };
     let mut server = Server::new(arena.clone(), cfg, store)?;
@@ -379,7 +379,7 @@ fn main() -> Result<()> {
             server.enable_event(name)?;
         }
     }
-    let backend = server.host.storage().backend();
+    let backend = server.host.backend().durability();
     let surf = server.host.setup().mode == Mode::Surf;
     let mode_modules = if surf { "surf" } else { "bhop+ssj" };
     let mut modules =

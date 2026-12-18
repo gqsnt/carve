@@ -25,7 +25,7 @@ pub use writer::Receipt;
 
 use anyhow::{Context, Result, bail, ensure};
 use arrayvec::{ArrayString, ArrayVec};
-use carve_db::{Board, MapId, Outcome, PlayerId, Record, Run, Split, Storage, ZoneKind};
+use carve_db::{Board, BoardReader, MapId, Outcome, PlayerId, Record, Run, Split, Store, ZoneKind};
 mod facts;
 pub use carve_sim::game::Phase;
 use carve_sim::{
@@ -265,7 +265,7 @@ struct Shared {
     ballot_generation: u32,
     extension_ticks: u32,
     extension_pending: bool,
-    db: Box<dyn Storage>,
+    db: Box<dyn Store>,
     courses: Arc<Courses>,
     saved_digest: carve_sim::Hash,
     courses_compiled: u64,
@@ -285,7 +285,10 @@ impl Services<'_> {
     pub fn courses(&self) -> &Courses {
         &self.shared.courses
     }
-    pub fn db(&mut self) -> &mut dyn Storage {
+    pub fn db(&self) -> &dyn BoardReader {
+        self.shared.db.as_ref()
+    }
+    fn records(&mut self) -> &mut dyn carve_db::RecordSink {
         self.shared.db.as_mut()
     }
     pub fn physics(&self) -> Physics {
@@ -773,7 +776,7 @@ impl Host {
     pub fn new(
         map: &Map,
         cfg: Physics,
-        db: Box<dyn Storage>,
+        db: Box<dyn Store>,
         name: &str,
         directory: u32,
         supplement: u32,
@@ -792,7 +795,7 @@ impl Host {
     pub fn configured(
         map: &Map,
         cfg: Physics,
-        db: Box<dyn Storage>,
+        db: Box<dyn Store>,
         name: &str,
         directory: u32,
         supplement: u32,
@@ -808,7 +811,7 @@ impl Host {
     pub fn configured_in(
         map: &Map,
         cfg: Physics,
-        mut db: Box<dyn Storage>,
+        mut db: Box<dyn Store>,
         name: &str,
         directory: u32,
         supplement: u32,
@@ -988,7 +991,17 @@ impl Host {
     pub fn map_tier(&self) -> Option<u8> {
         self.shared.db.tier(self.shared.map_id).ok().flatten()?.tier
     }
-    pub fn storage(&mut self) -> &mut dyn Storage {
+    pub fn boards(&self) -> &dyn BoardReader {
+        self.shared.db.as_ref()
+    }
+    pub fn admin(&mut self) -> &mut dyn carve_db::AdminPort {
+        self.shared.db.as_mut()
+    }
+    pub fn backend(&mut self) -> &mut dyn carve_db::Backend {
+        self.shared.db.as_mut()
+    }
+    #[doc(hidden)]
+    pub fn storage(&mut self) -> &mut dyn Store {
         self.shared.db.as_mut()
     }
 
@@ -1009,7 +1022,7 @@ impl Host {
             shared: &mut self.shared,
         };
         if !id.unranked() {
-            services.db().account(id, provider, name)?;
+            services.shared.db.account(id, provider, name)?;
         } else {
             ensure!(provider == "guest", "invalid guest namespace");
         }
@@ -1145,7 +1158,7 @@ impl Host {
         Ok(())
     }
     pub fn refresh_ranks(&mut self, map: &Map, r: &mut Runner) -> Result<()> {
-        let mut services = Services {
+        let services = Services {
             map,
             shared: &mut self.shared,
         };
@@ -1225,7 +1238,7 @@ impl Host {
                 let (number, msg) = args.split_once(' ').unwrap_or((args, ""));
                 (carve_db::RecordId(number.parse()?), msg)
             };
-            services.db().invalidate(
+            services.shared.db.invalidate(
                 id,
                 runner.id,
                 if reason.is_empty() { name } else { reason },

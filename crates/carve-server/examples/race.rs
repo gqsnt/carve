@@ -3,7 +3,7 @@
 pub mod bench_support;
 use anyhow::{Context, Result, ensure};
 use bench_support::{Wire, memory};
-use carve_db::{Sqlite, Storage};
+use carve_db::{Sqlite, Store};
 use carve_net::{Input, TickInput, encode};
 use carve_plugins::{Phase, ghost::Ghost};
 use carve_server::DEFAULT_CAPACITY;
@@ -72,7 +72,7 @@ fn main() -> Result<()> {
     };
     println!(
         "backend={} secure={secure} mix=course_run",
-        server.host.storage().backend()
+        server.host.backend().durability()
     );
     let mut wire = Vec::new();
     for i in 0..n {
@@ -215,7 +215,7 @@ fn main() -> Result<()> {
     );
     black_box(&wire);
     let mut sqlite;
-    let db: &mut dyn Storage = if pg {
+    let db: &mut dyn Store = if pg {
         server.host.storage()
     } else {
         drop(server);

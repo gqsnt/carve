@@ -188,171 +188,11 @@ pub struct Submission {
     pub inputs: Option<Vec<u8>>,
 }
 
-/// A batch is one transaction. Return outcomes in submission order, only
-/// after commit. This interface is also used to test slow and failed stores.
-pub trait BatchWriter: Send {
-    fn commit(&mut self, batch: &[Submission]) -> Result<Vec<Outcome>>;
-    #[doc(hidden)]
-    fn commit_checked(
-        &mut self,
-        batch: &[Submission],
-        gate: RecordGate<'_>,
-    ) -> Result<Vec<Outcome>> {
-        ensure!(!gate.ranked(), "certified uploads unavailable");
-        self.commit(batch)
-    }
-}
-
-/// New records, their splits and optional ghost frames must commit atomically.
-/// In-memory implementations can use synchronous submissions exclusively.
-pub trait Storage: BatchWriter {
-    fn scratch(&self) -> bool {
-        false
-    }
-    #[doc(hidden)]
-    fn existing_map(&mut self, _name: &str, _directory: u32) -> Result<Option<MapId>> {
-        anyhow::bail!("read-only map lookup unavailable")
-    }
-    fn read_media(&self, _id: archive::MediaId) -> Result<archive::Media> {
-        anyhow::bail!("no archive")
-    }
-    fn request_media(&self, _job: archive::Request) -> Result<()> {
-        anyhow::bail!("no archive worker")
-    }
-    #[doc(hidden)]
-    fn cursor(&self) -> Result<i64> {
-        Ok(0)
-    }
-    #[doc(hidden)]
-    fn changes(&mut self, _after: i64) -> Result<Vec<(i32, i64, i64)>> {
-        Ok(vec![])
-    }
-    #[doc(hidden)]
-    fn refresh(&mut self, _data: &mut Projection, _scope: Refresh) -> Result<()> {
-        anyhow::bail!("projection unavailable")
-    }
-    #[doc(hidden)]
-    fn unmount(&mut self, _content: ContentIdentity) {}
-    fn mount(&mut self, _revision: Revision) -> Result<()> {
-        Ok(())
-    }
-    fn writer(&mut self) -> Option<BatchPort> {
-        None
-    }
-    fn backend(&self) -> &'static str;
-    fn provisioned(&self, _id: AccountId) -> bool {
-        false
-    }
-    /// Fleet main-course completions in normal style, descending. Ties
-    /// are ordered by stable account ID. Zero completions have no rank.
-    fn standing(&self, _player: AccountId) -> Option<u32> {
-        None
-    }
-    fn access(&self) -> Option<&Access> {
-        None
-    }
-    fn moderate(&mut self, _: Decision) -> Result<()> {
-        anyhow::bail!("administration unavailable")
-    }
-    fn live(&self) -> bool {
-        false
-    }
-    fn poll(&mut self) -> Result<bool> {
-        Ok(false)
-    }
-    fn project(&mut self, map: MapId) -> Result<Projection> {
-        let mut p = Projection::default();
-        for r in [
-            Refresh::Policy,
-            Refresh::Directory,
-            Refresh::Catalog,
-            Refresh::Completed(None),
-            Refresh::Rules(map),
-            Refresh::Scores(map, 0),
-        ] {
-            self.refresh(&mut p, r)?;
-        }
-        p.indexed();
-        Ok(p)
-    }
-    /// Only the storage worker resolves a persistent identity. Game code
-    /// uses lookup and polls the ticket without blocking.
-    fn resolve(&mut self, _: &Principal) -> Result<(AccountId, Access)> {
-        anyhow::bail!("identity store unavailable")
-    }
-    fn lookup(&mut self, _: Principal) -> Result<Lookup> {
-        anyhow::bail!("identity worker unavailable")
-    }
-    fn account(&mut self, id: AccountId, provider: &str, display_name: &str) -> Result<()>;
-    fn player(&mut self, name: &str) -> Result<PlayerId> {
-        let id = AccountId::fixture(name);
-        self.account(id, "fixture", name)?;
-        Ok(id)
-    }
-    fn tier(&self, map: MapId) -> Result<Option<MapTier>>;
-    fn set_tier(&mut self, map: MapId, tier: MapTier) -> Result<()>;
-    fn invalidate(&mut self, id: RecordId, actor: AccountId, reason: &str) -> Result<()>;
-    fn map(&mut self, name: &str, revision: u32) -> Result<MapId>;
-    fn catalog(&mut self, names: &[String]) -> Result<()>;
-    /// Visit the same catalogue used for !mapsleft, including tier when published.
-    fn map_progress(
-        &self,
-        player: PlayerId,
-        style: Style,
-        visit: &mut dyn FnMut(&str, Option<u8>, bool),
-    ) -> Result<()>;
-    fn maps_left(&self, player: PlayerId, style: Style, prefix: &str) -> Result<Remaining> {
-        ensure!(
-            prefix.len() <= 128 && !prefix.chars().any(char::is_control),
-            "bad prefix"
-        );
-        let mut out = Remaining {
-            count: 0,
-            total: 0,
-            preview: vec![],
-        };
-        self.map_progress(player, style, &mut |name, _, finished| {
-            if !name
-                .get(..prefix.len())
-                .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
-            {
-                return;
-            }
-            out.total += 1;
-            if !finished {
-                out.count += 1;
-                if out.preview.len() < 5 {
-                    out.preview.push(name.to_owned());
-                }
-            }
-        })?;
-        Ok(out)
-    }
-    fn zones(&self, map: MapId) -> Result<Vec<Zone>>;
-    fn replace_zones(&mut self, map: MapId, zones: &[Zone]) -> Result<()>;
-    fn submit(&mut self, run: Run, splits: &[Split], replay: Option<&[u8]>) -> Result<Outcome>;
-    fn submit_capture(
-        &mut self,
-        run: Run,
-        splits: &[Split],
-        replay: Option<&[u8]>,
-        _inputs: Option<&[u8]>,
-    ) -> Result<Outcome> {
-        self.submit(run, splits, replay)
-    }
-    fn best(&self, board: Board, player: Option<PlayerId>) -> Result<Option<Record>>;
-    /// Stage transitions need just the clocks, without cloning holder names.
-    fn stage_times(&self, board: Board, player: PlayerId) -> Result<(Option<u64>, Option<u64>)> {
-        Ok((
-            self.best(board, None)?.map(|r| r.run.elapsed_ns),
-            self.best(board, Some(player))?.map(|r| r.run.elapsed_ns),
-        ))
-    }
-    fn top(&self, board: Board, offset: usize, count: usize) -> Result<Vec<Record>>;
-    fn rank(&self, board: Board, player: PlayerId) -> Result<Ranking>;
-    fn splits(&self, record: RecordId) -> Result<Vec<Split>>;
-    fn replay(&self, record: RecordId) -> Result<Vec<u8>>;
-}
+mod ports;
+/// The frozen launch fixture imports the original name for map setup.
+#[doc(hidden)]
+pub use AdminPort as Storage;
+pub use ports::*;
 
 fn validate_account(id: AccountId, provider: &str, name: &str) -> Result<()> {
     ensure!(
@@ -425,7 +265,7 @@ pub fn serve_postgres(
     name: &str,
     directory: u32,
     catalog: &[String],
-) -> Result<Box<dyn Storage>> {
+) -> Result<Box<dyn Store>> {
     StorageService::postgres(dsn, blobs, catalog)?.world(name, directory)
 }
 
@@ -436,6 +276,6 @@ pub fn serve_postgres(
     _: &str,
     _: u32,
     _: &[String],
-) -> Result<Box<dyn Storage>> {
+) -> Result<Box<dyn Store>> {
     anyhow::bail!("enable carve-db/postgres for PostgreSQL storage")
 }

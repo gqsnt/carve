@@ -99,9 +99,12 @@ impl Timing {
                             rules.proof.wr == WrVerification::Local,
                             "ranked record worker unavailable"
                         );
-                        let outcome =
-                            s.db()
-                                .submit_capture(run, splits, replay.as_deref(), Some(&inputs))?;
+                        let outcome = s.records().submit_capture(
+                            run,
+                            splits,
+                            replay.as_deref(),
+                            Some(&inputs),
+                        )?;
                         if outcome.world_record {
                             let mut record = WorldRecord::new(run, splits);
                             record.committed = outcome.saved;

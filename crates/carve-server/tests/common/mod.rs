@@ -46,7 +46,7 @@ pub fn server() -> Result<Server> {
     Server::new(arena()?, Physics::BHOP, Box::new(Sqlite::memory()?))
 }
 
-pub fn add_course(db: &mut dyn carve_db::Storage) -> Result<()> {
+pub fn add_course(db: &mut dyn carve_db::AdminPort) -> Result<()> {
     use carve_db::{Zone, ZoneKind};
     use carve_sim::{Bounds, Vec3, game::Pose};
     let map = db.map("test", 42)?;

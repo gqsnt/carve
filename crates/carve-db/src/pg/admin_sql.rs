@@ -28,7 +28,7 @@ pub(super) fn read(tx: &mut Transaction<'_>) -> Result<Access> {
     }
     Ok(access)
 }
-pub(super) fn apply(store: &mut Store, d: Decision) -> Result<()> {
+pub(super) fn apply(store: &mut PgStore, d: Decision) -> Result<()> {
     d.validate()?;
     let mut tx = transaction(&mut store.sql)?;
     match &d.action {
@@ -38,6 +38,7 @@ pub(super) fn apply(store: &mut Store, d: Decision) -> Result<()> {
             ensure!(tx.execute("UPDATE bans SET revoked=extract(epoch FROM now())::bigint WHERE account_id=$1 AND revoked IS NULL",&[&target.0])?>0,"no active ban");
         }
         Action::Tier { map, tier } => {
+            authority::Tx::Pg(&mut tx).publish(publication::CATALOG, 0)?;
             tx.execute("INSERT INTO map_tiers VALUES($1,$2,$3) ON CONFLICT(map) DO UPDATE SET tier=excluded.tier,provenance=excluded.provenance",&[&map.0,&tier.tier.map(i32::from),&tier.provenance])?;
         }
         Action::Edit { map, zones } => write_zones(&mut tx, *map, zones)?,

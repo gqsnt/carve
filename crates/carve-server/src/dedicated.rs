@@ -564,7 +564,7 @@ impl Dedicated {
                 .clone()
                 .map(|p| match fleet {
                     Some(service) => service.lookup(p),
-                    None => self.server.host.storage().lookup(p),
+                    None => self.server.host.boards().lookup(p),
                 })
                 .transpose()?;
             Ok(Login {

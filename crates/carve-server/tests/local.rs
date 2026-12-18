@@ -233,7 +233,7 @@ fn notice_history_is_bounded_and_serials_wrap() -> Result<()> {
 
 #[test]
 fn full_run_updates_both_section_boards_for_current_runners() -> Result<()> {
-    use carve_db::{Sqlite, Storage, Zone, ZoneKind};
+    use carve_db::{AdminPort, Sqlite, Zone, ZoneKind};
     use carve_plugins::Setup;
     use carve_sim::{Bounds, Physics, Vec3, game::Pose};
     let arena = common::arena()?;
@@ -340,7 +340,7 @@ fn full_run_updates_both_section_boards_for_current_runners() -> Result<()> {
 
 #[test]
 fn committed_world_records_survive_restart_disconnect_and_shutdown() -> Result<()> {
-    use carve_db::{Sqlite, Storage};
+    use carve_db::{BoardReader, MediaReader, Sqlite};
     use carve_sim::Physics;
     use std::{fs, path::Path, time::SystemTime};
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
@@ -531,7 +531,7 @@ fn standalone_and_fallback_cooked_arena() -> Result<()> {
 
 #[test]
 fn signed_roles_invalidation_zone_and_thirty_second_report() -> Result<()> {
-    use carve_db::{AccountId, Run, Sqlite, Storage};
+    use carve_db::{AccountId, AdminPort, BoardReader, RecordSink, Run, Sqlite};
     use carve_server::Server;
     use carve_sim::Physics;
     use std::{
@@ -738,7 +738,7 @@ fn signed_roles_invalidation_zone_and_thirty_second_report() -> Result<()> {
 
 #[test]
 fn kernel_signals_are_allocation_free_and_never_write_incident_rows() -> Result<()> {
-    use carve_db::{AccountId, Sqlite, Storage};
+    use carve_db::{AccountId, AdminPort, Sqlite};
     use carve_server::Server;
     use carve_sim::Physics;
     use std::{path::Path, time::SystemTime};
@@ -903,7 +903,7 @@ fn competition_binds_only_validated_trusted_issuers() -> Result<()> {
 #[test]
 fn practice_and_guests_finish_without_writes_signed_cin_survives_disconnect_without_ghost()
 -> Result<()> {
-    use carve_db::{AccountId, Sqlite, Storage};
+    use carve_db::{AccountId, BoardReader, MediaReader, Sqlite};
     use carve_plugins::{
         NetworkCompetition::{Practice, Ranked},
         Setup, Tone,

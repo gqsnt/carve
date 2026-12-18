@@ -108,7 +108,7 @@ fn main() -> Result<()> {
         "{} dt_us={} backend={} loopback fresh_certificates={TRIALS} warmup={WARM}",
         arena.name,
         physics.rate.interval().as_micros(),
-        service.server.host.storage().backend()
+        service.server.host.backend().durability()
     );
     println!("single_ns,exchange_ns,join_ns,total_ns");
     for [v, x, j, a] in &samples {

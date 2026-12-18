@@ -9,7 +9,7 @@ mod persist;
 pub(super) mod projection;
 pub(super) mod records;
 
-pub(super) struct Store {
+pub(super) struct PgStore {
     sql: Client,
     plan: records::Plan,
     config: Config,
@@ -111,7 +111,7 @@ pub(super) fn migrate(sql: &mut Client, blobs: Option<&FileBlobStore>) -> Result
     }
     Ok(())
 }
-impl Store {
+impl PgStore {
     pub(super) fn open(
         dsn: String,
         blobs: FileBlobStore,
@@ -192,7 +192,7 @@ fn write_zones(tx: &mut Transaction<'_>, map: MapId, zones: &[Zone]) -> Result<(
     Ok(())
 }
 mod admin_sql;
-impl Engine for Store {
+impl Engine for PgStore {
     // Keep serialized work short. Four-row groups increased both concurrent
     // lock wait and the time from lock request through durable acknowledgement.
     const TRANSACTION_ROWS: usize = 2;
@@ -347,6 +347,7 @@ impl Engine for Store {
         let mut tx = transaction(&mut self.sql)?;
         tx.execute("INSERT INTO map_tiers VALUES($1,$2,$3) ON CONFLICT(map) DO UPDATE SET tier=excluded.tier, provenance=excluded.provenance",&[&map.0,&tier.tier.map(i32::from),&tier.provenance])?;
         authority::Tx::Pg(&mut tx).publish(publication::RULES, map.0)?;
+        authority::Tx::Pg(&mut tx).publish(publication::CATALOG, 0)?;
         tx.commit()?;
         Ok(())
     }
@@ -359,17 +360,18 @@ impl Engine for Store {
         Ok(())
     }
     fn commit(&mut self, batch: &[Submission], gate: RecordGate<'_>) -> Result<Vec<Outcome>> {
-        ensure!(!batch.is_empty(), "empty record batch");
+        gate.check_batch(batch)?;
         self.persist(batch, gate)
     }
-    fn invalidate(&mut self, id: RecordId, actor: AccountId, reason: &str) -> Result<()> {
+    fn review(
+        &mut self,
+        id: RecordId,
+        actor: AccountId,
+        status: authority::Eligibility,
+        reason: &str,
+    ) -> Result<()> {
         let mut tx = transaction(&mut self.sql)?;
-        authority::Tx::Pg(&mut tx).review(
-            id,
-            actor,
-            authority::Eligibility::Invalidated,
-            reason,
-        )?;
+        authority::Tx::Pg(&mut tx).review(id, actor, status, reason)?;
         tx.commit()?;
         Ok(())
     }

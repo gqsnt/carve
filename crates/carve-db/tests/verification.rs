@@ -27,7 +27,7 @@ impl Drop for Directory {
 
 struct Fixture {
     port: BatchPort,
-    world: Box<dyn Storage>,
+    world: Box<dyn Store>,
     service: StorageService,
     db: Sqlite,
     board: Board,
@@ -343,5 +343,126 @@ fn disconnect_world_close_and_queue_shutdown_wait_for_the_last_verdict() -> Resu
     wait.recv_timeout(LIMIT)?;
     worker.join().unwrap();
     assert!(f.db.best(f.board, None)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn shared_catalog_changes_once_per_publication_and_read_only_roles_agree() -> Result<()> {
+    fn check(db: &dyn BoardReader, board: Board) -> Result<()> {
+        assert_eq!(db.existing_map("trial", 42)?, Some(board.map));
+        assert_eq!(db.catalog()?, ["trial"]);
+        assert!(db.completed(board.map, AccountId(1), Style::Normal)?);
+        assert!(!db.completed(board.map, AccountId(1), Style::Scroll)?);
+        assert_eq!(db.standing(AccountId(1)), Some(1));
+        assert_eq!(db.standing(AccountId(2)), None);
+        Ok(())
+    }
+    let mut f = Fixture::new()?;
+    let map = f.board.map;
+    let initial = f.world.catalog_index()?;
+    assert_eq!(initial[0].tier, None);
+    assert_eq!(f.world.durability(), Durability::SqliteWal);
+    f.send(f.row(1, 100, pass()))?;
+    let id = saved(f.next()?)?.saved.context("record missing")?;
+    f.world.poll()?;
+    check(&f.db, f.board)?;
+    check(&*f.world, f.board)?;
+    assert!(Arc::ptr_eq(&initial, &f.world.catalog_index()?));
+    f.world.set_tier(
+        map,
+        MapTier {
+            tier: Some(4),
+            provenance: "test".into(),
+        },
+    )?;
+    let start = Instant::now();
+    loop {
+        f.world.poll()?;
+        if f.world.tier(map)?.is_some_and(|t| t.tier == Some(4)) {
+            break;
+        }
+        ensure!(start.elapsed() < LIMIT, "missing tier");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let updated = f.world.catalog_index()?;
+    assert_eq!(initial[0].tier, None);
+    assert_eq!(updated[0].tier, Some(4));
+    assert_eq!(updated, f.db.catalog_index()?);
+    assert!(Arc::ptr_eq(&updated, &f.world.catalog_index()?));
+    for (state, published) in [
+        (authority::Eligibility::PendingReview, false),
+        (authority::Eligibility::Active, true),
+        (authority::Eligibility::Invalidated, false),
+        (authority::Eligibility::Restored, true),
+    ] {
+        f.world.review(id, AccountId(1), state, "review")?;
+        let start = Instant::now();
+        while f.world.completed(map, AccountId(1), Style::Normal)? != published {
+            f.world.poll()?;
+            ensure!(start.elapsed() < LIMIT, "missing review");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(f.db.completed(map, AccountId(1), Style::Normal)?, published);
+        assert_eq!(f.world.standing(AccountId(1)), published.then_some(1));
+        assert!(Arc::ptr_eq(&updated, &f.world.catalog_index()?));
+    }
+    Ok(())
+}
+
+#[test]
+fn volatile_review_restores_the_original_pb_and_split_line() -> Result<()> {
+    use authority::Eligibility::{Active, Invalidated, PendingReview, Restored};
+    let f = Fixture::new()?;
+    let mut db = serve(Box::new(Sqlite::memory()?), "trial", 42)?;
+    assert_eq!(db.durability(), Durability::Volatile);
+    let account = AccountId(1);
+    let board = Board {
+        map: db.map("trial", 42)?,
+        ..f.board
+    };
+    db.account(account, "test", "offline")?;
+    let split = Split {
+        kind: ZoneKind::Checkpoint,
+        number: 1,
+        tick: 20,
+        elapsed_ns: 199_999_999,
+        speed: None,
+    };
+    let old = db
+        .submit(
+            Run {
+                board,
+                ..f.row(1, 100, pass()).run
+            },
+            &[split],
+            None,
+        )?
+        .saved
+        .context("first")?;
+    let fast = db
+        .submit(
+            Run {
+                board,
+                ..f.row(1, 85, pass()).run
+            },
+            &[],
+            None,
+        )?
+        .saved
+        .context("second")?;
+    assert!(db.review(fast, account, Restored, "wrong state").is_err());
+    for (state, pb) in [
+        (PendingReview, old),
+        (Active, fast),
+        (Invalidated, old),
+        (Restored, fast),
+    ] {
+        db.review(fast, account, state, "exercise transition")?;
+        assert_eq!(db.best(board, None)?.context("pb")?.id, pb);
+        if pb == old {
+            assert_eq!(db.splits(pb)?, [split]);
+        }
+        assert!(db.poll()?);
+    }
     Ok(())
 }

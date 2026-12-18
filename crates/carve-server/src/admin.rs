@@ -222,7 +222,7 @@ impl Server {
             }
         };
         ensure!(!reason.is_empty(), "provide a reason");
-        self.host.storage().moderate(Decision {
+        self.host.admin().moderate(Decision {
             actor,
             reason: reason.into(),
             action,
@@ -339,7 +339,7 @@ impl Server {
         {
             control.moderate(decision)?;
         } else {
-            self.host.storage().moderate(decision)?;
+            self.host.admin().moderate(decision)?;
         }
         if let Some(slot) = kick {
             self.leave(slot);

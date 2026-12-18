@@ -15,7 +15,7 @@ pub(super) struct VerifyJob {
 }
 
 pub(super) struct VerifyDone {
-    pub job: VerifyJob,
+    pub job: Box<VerifyJob>,
     pub verdict: Result<()>,
 }
 
@@ -37,7 +37,13 @@ impl Lane {
                         catch_unwind(AssertUnwindSafe(|| (job.verifier)(&job.submission)))
                             .unwrap_or_else(|_| Err(anyhow::anyhow!("verifier panicked")))
                             .context("world record verification failed");
-                    Inbox::verified(&mail, VerifyDone { job, verdict });
+                    Inbox::verified(
+                        &mail,
+                        VerifyDone {
+                            job: Box::new(job),
+                            verdict,
+                        },
+                    );
                 }
             })?;
         Ok(Self {

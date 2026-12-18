@@ -96,25 +96,7 @@ pub(super) fn load(
         Arc::make_mut(&mut p.identities).insert(AccountId(r.try_get(0)?),(provider,name));
     }
         }
-        Refresh::Catalog=>{
-        p.catalog=Arc::default();
-        p.catalog_tiers=Arc::default();
-    let mut known = BTreeMap::new();
-    for row in tx.query(
-        "SELECT name,current_id,tier FROM catalog LEFT JOIN map_tiers ON map=current_id WHERE name=ANY($1)",
-        &[&catalog],
-    )? {
-        let name: String = row.try_get(0)?;
-        if let Some(tier) = row.try_get::<_,Option<i32>>(2)? {
-            ensure!((1..=8).contains(&tier), "invalid catalog tier");
-            Arc::make_mut(&mut p.catalog_tiers).insert(name.clone(), tier as u8);
-        }
-        known.insert(name, MapId(row.try_get(1)?));
-    }
-    for name in catalog {
-        Arc::make_mut(&mut p.catalog).push((name.clone(), known.get(name).copied()));
-    }
-        }
+        Refresh::Catalog => p.catalog = catalog_index(tx, catalog)?,
         Refresh::Completed(filter)=>{
             p.clear_completed(filter);
             for r in tx.query("SELECT DISTINCT player,style,map FROM records WHERE status<>'legacy' AND stage=0 AND track=0 AND ($1::bigint IS NULL OR map=$1)",&[&filter.map(|m|m.0)])? {
@@ -145,6 +127,25 @@ pub(super) fn load(
         }
     }
     Ok(())
+}
+
+fn catalog_index(tx: &mut Transaction<'_>, catalog: &[String]) -> Result<std::sync::Arc<[MapRow]>> {
+    ensure!(catalog.len() <= 65_536, "excessive catalog");
+    let mut known = BTreeMap::new();
+    for row in tx.query(
+        "SELECT name,current_id,tier FROM catalog LEFT JOIN map_tiers ON map=current_id WHERE name=ANY($1)",
+        &[&catalog],
+    )? {
+        let name: String = row.try_get(0)?;
+        let tier=row.try_get::<_,Option<i32>>(2)?.map(u8::try_from).transpose()?;
+        known.insert(name, (row.try_get::<_,Option<i64>>(1)?.map(MapId),tier));
+    }
+    let mut rows = Vec::with_capacity(catalog.len());
+    for name in catalog {
+        let (id, tier) = known.get(name).copied().unwrap_or_default();
+        rows.push(MapRow::new(name.clone(), id, tier)?);
+    }
+    Ok(MapRow::index(rows))
 }
 
 pub(crate) fn split(r: &Row) -> Result<Split> {

@@ -465,7 +465,7 @@ fn overlay_is_opt_in_cached_and_obeys_feature_selection() -> Result<()> {
 
 #[test]
 fn stored_local_and_lossy_udp_inputs_reproduce_subtick_finishes() -> Result<()> {
-    use carve_db::{Sqlite, Storage};
+    use carve_db::{BoardReader, Sqlite};
     use carve_plugins::cin;
     use carve_server::{Local, Server};
     use carve_sim::{Physics, buttons};
@@ -737,7 +737,7 @@ fn network_bans_cover_other_accounts_before_slot_reservation() -> Result<()> {
 /// rates. Compare decompressed bytes so a zstd encoder upgrade is harmless.
 #[test]
 fn golden_cin_wr_regression() -> Result<()> {
-    use carve_db::{Sqlite, Storage};
+    use carve_db::{AdminPort, BoardReader, Sqlite};
     use carve_server::{Local, Server};
     use carve_sim::{Physics, buttons};
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
@@ -1102,7 +1102,7 @@ fn signed_prepare_ready_commit_is_generation_bound() -> Result<()> {
 
 fn external_identities(source: carve_db::hub::Source) -> Result<()> {
     use carve_db::{
-        Principal, Sqlite, Storage,
+        Principal, Sqlite, Store,
         admin::Role,
         authority::{Operation, Provision, manage},
         hub::Source,
@@ -1125,7 +1125,7 @@ fn external_identities(source: carve_db::hub::Source) -> Result<()> {
         source.clone(),
         Operation::Account(subject.clone(), Provision::Role(Role::ZoneMapper)),
     )?;
-    let db: Box<dyn Storage> = match &source {
+    let db: Box<dyn Store> = match &source {
         Source::Sqlite(path) => Box::new(Sqlite::open(path)?),
         #[cfg(feature = "postgres")]
         Source::Postgres(dsn) => carve_db::serve_postgres(
@@ -1239,7 +1239,7 @@ fn ranked_bhop_prehops_clamp_in_prediction_and_on_the_server() -> Result<()> {
         if !single {
             // The authored Ceiling opt-in retains the original pre/post
             // cap across multiple hops, including the exit tick.
-            use carve_db::Storage;
+            use carve_db::AdminPort;
             let id = db.map("test", 42)?;
             let mut zones =
                 carve_plugins::courses::Courses::discover(map, physics, "test", 42, 0, vec![])?

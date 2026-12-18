@@ -3,7 +3,7 @@ use carve_bsp::{
     Entities,
     collision::{CollisionBuilder, EPSILON, Level, SOLID, TRIGGER},
 };
-use carve_db::{Board, Sqlite, Storage, Zone, ZoneKind};
+use carve_db::{AdminPort, Board, BoardReader, MediaReader, Sqlite, Zone, ZoneKind};
 use carve_plugins::{Command, Event, Host, Phase, Plugin, Runner, Services, Time};
 use carve_sim::{
     Bounds, MoveMode, Physics, Style, UserCmd, Vec3, buttons,
@@ -67,7 +67,7 @@ fn zone(track: u16, kind: ZoneKind, number: u16, x: f32) -> Zone {
 fn init(db: &mut Sqlite) -> Result<()> {
     use ZoneKind::*;
     let id = db.map("test", 42)?;
-    db.catalog(&["bhop_one".into(), "surf_two".into()])?;
+    db.install_catalog(&["bhop_one".into(), "surf_two".into()])?;
     db.replace_zones(
         id,
         &[

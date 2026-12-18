@@ -9,7 +9,7 @@ pub(super) struct Lines {
 }
 
 impl Runner {
-    fn line(db: &dyn Storage, id: carve_db::RecordId) -> Result<Option<Arc<[Split]>>> {
+    fn line(db: &dyn BoardReader, id: carve_db::RecordId) -> Result<Option<Arc<[Split]>>> {
         let splits = db.splits(id)?;
         Ok((!splits.is_empty()).then(|| Arc::from(splits)))
     }
@@ -50,13 +50,12 @@ impl Runner {
                 rules: course.board_rules(s.setup().mode, stage, self.board.style),
                 ..self.board
             };
-            (self.card.stage_wr_ns, self.card.stage_pb_ns) =
-                s.shared.db.stage_times(board, self.id)?;
+            (self.card.stage_wr_ns, self.card.stage_pb_ns) = s.db().stage_times(board, self.id)?;
         }
         Ok(())
     }
     pub(super) fn ranks(&mut self, s: &Services<'_>) -> Result<()> {
-        let db = s.shared.db.as_ref();
+        let db = s.db();
         let wr = db.best(self.board, None)?;
         let ranking = db.rank(self.board, self.id)?;
         self.card.tier = db.tier(self.board.map)?.and_then(|t| t.tier);
@@ -384,7 +383,9 @@ impl Plugin for PersonalBests {
                 let status = status(result);
                 if run.board == r.board {
                     finish(r, run, result);
-                    if !s.shared.db.live() || s.shared.db.backend() == "volatile" {
+                    if !s.shared.db.live()
+                        || s.shared.db.durability() == carve_db::Durability::Volatile
+                    {
                         r.ranks(s)?;
                     }
                     let mut course = ArrayString::<24>::new();
