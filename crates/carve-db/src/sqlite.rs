@@ -310,7 +310,8 @@ fn preflight(db: &Connection, run: Run, force: bool) -> Result<(bool, bool)> {
 }
 impl BatchWriter for Sqlite {
     fn commit(&mut self, batch: &[Submission]) -> Result<Vec<Outcome>> {
-        self.commit_checked(batch, RecordGate::default())
+        let first = batch.first().context("empty record batch")?;
+        self.commit_checked(batch, RecordGate::candidates(batch, first.run.board.map)?)
     }
     fn commit_checked(
         &mut self,
@@ -328,7 +329,7 @@ impl BatchWriter for Sqlite {
                         &v.splits,
                         v.replay.as_deref(),
                         v.inputs.as_deref(),
-                        gate.ranked(),
+                        v.retention,
                         || preflight(&self.db, v.run, force),
                     )
                 })
@@ -360,12 +361,24 @@ fn insert(
     index: usize,
 ) -> Result<Outcome> {
     let b = run.board;
+    if gate.signed(index) {
+        let eligible: bool = tx.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM erased_accounts WHERE account_id=?1)
+             AND NOT EXISTS(SELECT 1 FROM bans WHERE account_id=?1 AND revoked IS NULL
+             AND (expires IS NULL OR expires>unixepoch()))",
+            [run.player.0],
+            |r| r.get(0),
+        )?;
+        ensure!(eligible, "account banned or erased");
+    }
     let old = best(tx, b, Some(run.player))?;
     let world = best(tx, b, None)?;
     let improved = old
         .as_ref()
         .is_none_or(|r| run.elapsed_ns < r.run.elapsed_ns);
-    let media = media.select(improved, gate.ranked(), || Ok(preflight(tx, run, false)?.1))?;
+    let media = media.select(improved, gate.retention(index), || {
+        Ok(preflight(tx, run, false)?.1)
+    })?;
     let mut result = gate.result(
         index,
         outcome(run, RecordId(0), old.as_ref(), world.as_ref()),
@@ -846,7 +859,7 @@ impl Storage for Sqlite {
                 splits,
                 replay,
                 inputs,
-                false,
+                Retention::default(),
                 || preflight(&self.db, run, force),
             )?;
             let inline = if self.blobs.is_none() { replay } else { None };
@@ -1105,6 +1118,10 @@ mod tests {
         let a = db.player("a")?;
         let z = db.player("z")?;
         let make = |player| Submission {
+            ticket: Ticket::default(),
+            expected_course: [0; 32],
+            retention: Retention::default(),
+            verifier: None,
             run: test_run(b, player, 130),
             inputs: None,
             splits: vec![].into(),
@@ -1564,8 +1581,12 @@ mod tests {
             ));
         let store = FileBlobStore::new(&dir);
         let run = test_run(board(MapId(2)), AccountId(17), 100);
+        let keep = Retention {
+            require_cin: true,
+            ..Default::default()
+        };
         let stage = |raw: &[u8], top| {
-            blob::Prepared::stage(Some(&store), run, &[], None, Some(raw), true, || {
+            blob::Prepared::stage(Some(&store), run, &[], None, Some(raw), keep, || {
                 Ok((true, top))
             })
         };
@@ -1575,13 +1596,13 @@ mod tests {
             let data = stage(b"new entry", force)?;
             assert_eq!(data.cin_inline.is_some(), !force);
             // A faster record was invalidated between preflight and the write.
-            data.select(true, true, || Ok(true))
+            data.select(true, keep, || Ok(true))
         })?;
         assert_eq!(passes, 2);
         let large: Vec<u8> = (0..256_u32)
             .flat_map(|i| Sha256::digest(i.to_le_bytes()))
             .collect();
-        let lower = stage(&large, false)?.select(true, true, || Ok(false))?;
+        let lower = stage(&large, false)?.select(true, keep, || Ok(false))?;
         for (proof, raw) in [
             (promoted, b"new entry".as_slice()),
             (lower, large.as_slice()),
@@ -1623,7 +1644,7 @@ mod tests {
                 &[],
                 Some(b"ghost"),
                 Some(b"input"),
-                false,
+                Retention::default(),
                 || preflight(&db.db, run, force),
             )?;
             if !force {

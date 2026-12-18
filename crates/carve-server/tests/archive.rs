@@ -329,7 +329,7 @@ fn finish(
 
 fn compact(source: Fixture) -> Result<()> {
     use carve_db::{
-        Blob, Principal, StorageService, WorldRecords,
+        Blob, Principal, StorageService,
         authority::{Operation, Provision, manage},
     };
     use sha2::{Digest, Sha256};
@@ -353,10 +353,13 @@ fn compact(source: Fixture) -> Result<()> {
         Fixture::Pg(dsn, _) => StorageService::postgres(dsn, source.blobs(), &[])?,
     };
     let arena = common::arena()?;
-    let store = service.world_ranked("test", 42, WorldRecords::Auto)?;
+    let store = service.world("test", 42)?;
     let mut server = Server::new(arena.clone(), Physics::BHOP, store)?;
     let last = players.pop().context("last")?;
     let mut top = Vec::new();
+    server
+        .host
+        .network(carve_plugins::NetworkCompetition::Ranked)?;
     for player in players {
         let slot = server.join_as(player, "test", "Aster", false)?;
         top.push(finish(&mut server, slot, player, 400.)?);
@@ -430,6 +433,9 @@ fn proof_from(source: Fixture) -> Result<(Vec<u8>, carve_db::Run)> {
     }
     let arena = common::arena()?;
     let mut server = Server::new(arena.clone(), Physics::BHOP, source.store(42)?)?;
+    server
+        .host
+        .network(carve_plugins::NetworkCompetition::Ranked)?;
     let slot = server.join_as(player, "test", "Aster", false)?;
     let result = finish(&mut server, slot, player, 400.)?;
     server.command(slot, &format!("!spec record {}", result.id.0))?;
@@ -583,6 +589,9 @@ fn sheet_races_and_watches_the_selected_proof_but_drops_a_stale_load() -> Result
     let mut store = source.store(42)?;
     common::add_course(store.as_mut())?;
     let mut server = Server::new(common::arena()?, Physics::BHOP, store)?;
+    server
+        .host
+        .network(carve_plugins::NetworkCompetition::Ranked)?;
     let slot = server.join_as(player, "test", "Aster", false)?;
     let result = finish(&mut server, slot, player, 400.)?;
     let ask = |server: &mut Server, choice| -> Result<()> {

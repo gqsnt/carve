@@ -135,9 +135,7 @@ impl ReplayLoad {
 
 impl Host {
     pub fn set_playback_map(&mut self, map: SharedMap) {
-        if self.shared.setup.features.replays {
-            self.shared.playback_map = Some(map);
-        }
+        self.shared.playback_map = Some(map);
     }
     pub fn archive(&self, board: Board, media: MediaId) -> Result<ReplayLoad> {
         let job = ReplayLoad::new(media, board);

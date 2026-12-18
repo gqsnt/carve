@@ -16,9 +16,7 @@ use carve_net::{
 };
 pub use carve_plugins::Control;
 pub(crate) use spec::Target;
-pub use spec::{
-    Access, Gate, Gravity, Ledger, Listing, Pool, Presence, PrivateWr, Ruleset, SpawnPolicy, Spec,
-};
+pub use spec::{Access, Gate, Gravity, Listing, Pool, Presence, Ruleset, SpawnPolicy, Spec};
 pub(super) use state::Travel;
 pub use state::{Config, GRACE, Lifecycle, WorldId};
 use state::{RallyQueue, Slot, WorldReservation, seconds};
@@ -622,7 +620,6 @@ impl Hub {
                 let w = &self.worlds[i];
                 w.state.active()
                     && w.target.public()
-                    && w.target.ledger.ranked()
                     && w.population() < usize::from(w.target.capacity)
                     && landing.is_none_or(|j| {
                         self.worlds[j].game.info.physics.rate == w.game.info.physics.rate

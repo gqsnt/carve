@@ -15,6 +15,13 @@ use std::{
 // A full 512-runner world can enqueue every account before the first
 // worker turn, or finish a stage and the main course on one tick.
 const DEPTH: usize = 1024;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Ticket(pub u64);
+#[derive(Debug)]
+pub struct RecordReply {
+    pub ticket: Ticket,
+    pub result: Reply,
+}
 pub type Reply = Result<Outcome, Arc<str>>;
 
 pub(super) enum Work {
@@ -28,10 +35,12 @@ pub(super) enum Work {
     Invalidate(RecordId, AccountId, String),
     Ghost(RecordId),
 }
-mod ledger;
+mod gate;
+mod inbox;
 mod service;
-use ledger::Ledger;
-pub use ledger::{RecordGate, WorldRecords};
+mod verify;
+pub use gate::{RecordGate, Verifier};
+use inbox::{Inbox, Mailbox, Next, ReceiverGuard};
 pub use service::StorageService;
 type Delivery = Arc<Mutex<Updates>>;
 type Boot = Result<(MapId, Arc<Projection>)>;
@@ -44,7 +53,7 @@ enum Message {
     },
     Open {
         id: u64,
-        ledger: Ledger,
+        scratch: bool,
         name: String,
         directory: u32,
         results: Replies,
@@ -55,7 +64,7 @@ enum Message {
     Close(u64),
 }
 struct Queue {
-    tx: Option<SyncSender<Message>>,
+    mail: Mailbox,
     thread: Option<JoinHandle<()>>,
     buffers: Mutex<[Pool; 3]>,
     charged: Arc<AtomicUsize>,
@@ -64,40 +73,41 @@ struct Queue {
 }
 struct Endpoint {
     id: u64,
-    ledger: Ledger,
+    scratch: bool,
     queue: Arc<Queue>,
 }
 impl Endpoint {
     fn send(&self, job: Work) -> Result<()> {
-        self.ledger.allow(&job)?;
+        ensure!(
+            !self.scratch || matches!(job, Work::Media(_) | Work::Ghost(_)),
+            "Scratch storage is read-only"
+        );
         self.queue.send(Message::Job(self.id, job))
     }
 }
 impl Queue {
     fn send(&self, msg: Message) -> Result<()> {
-        self.tx
-            .as_ref()
-            .context("storage stopped")?
-            .try_send(msg)
-            .map_err(|e| match e {
-                mpsc::TrySendError::Full(_) => anyhow::anyhow!("storage queue full"),
-                mpsc::TrySendError::Disconnected(_) => anyhow::anyhow!("storage worker stopped"),
-            })
+        ensure!(
+            Inbox::push(&self.mail, msg, false)?.is_none(),
+            "storage queue full"
+        );
+        Ok(())
+    }
+    fn wait(&self, msg: Message) -> Result<()> {
+        Inbox::push(&self.mail, msg, true)?;
+        Ok(())
     }
 }
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        // Final view teardown is confined to the retirement worker.
-        if self.id != 0
-            && let Some(tx) = &self.queue.tx
-        {
-            let _ = tx.send(Message::Close(self.id));
+        if self.id != 0 {
+            let _ = self.queue.wait(Message::Close(self.id));
         }
     }
 }
 impl Drop for Queue {
     fn drop(&mut self) {
-        self.tx.take();
+        Inbox::close(&self.mail);
         if self.thread.take().is_some_and(|t| t.join().is_err()) {
             eprintln!("storage worker stopped unexpectedly")
         }
@@ -154,7 +164,7 @@ impl Client {
         self.endpoint.queue.send(Message::Resolve(p, tx))
     }
     pub fn scratch(&self) -> bool {
-        self.endpoint.ledger.scratch()
+        self.endpoint.scratch
     }
     pub fn flag(
         &self,
@@ -190,11 +200,7 @@ impl Client {
                 evidence,
             },
         });
-        self.endpoint
-            .queue
-            .tx
-            .as_ref()
-            .is_some_and(|tx| tx.try_send(Message::Job(self.endpoint.id, work)).is_ok())
+        self.endpoint.send(work).is_ok()
     }
 
     pub fn send(&self, job: Work) -> Result<()> {
@@ -238,6 +244,7 @@ impl Client {
 /// them. The 4 KiB floor bounds small-job and channel metadata as well.
 const FLOOR: usize = 4096;
 struct Credit {
+    ticket: Ticket,
     charged: Arc<AtomicUsize>,
     bytes: usize,
 }
@@ -246,7 +253,7 @@ impl Drop for Credit {
         self.charged.fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
-type Replies = mpsc::Sender<(Reply, Credit)>;
+type Replies = mpsc::Sender<(RecordReply, Credit)>;
 #[derive(Default)]
 pub struct Staged {
     rows: Vec<Submission>,
@@ -265,14 +272,24 @@ pub struct BatchPort {
     endpoint: Arc<Endpoint>,
     // This channel always carries a non-cloneable permit. At most
     // BYTE_BUDGET/FLOOR results can exist across all worlds combined.
-    rx: Receiver<(Reply, Credit)>,
+    rx: Receiver<(RecordReply, Credit)>,
 }
 impl BatchPort {
     pub const BYTE_BUDGET: usize = 256 * 1024 * 1024;
     pub fn charged(&self) -> usize {
         self.endpoint.queue.charged.load(Ordering::Relaxed)
     }
-    pub fn admit(&self, staged: &mut Staged, mut v: Submission) -> Result<()> {
+    pub fn admit(&self, staged: &mut Staged, mut v: Submission) -> Result<Ticket> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let mut current = NEXT.load(Ordering::Relaxed);
+        let ticket = loop {
+            let next = current.checked_add(1).context("record tickets exhausted")?;
+            match NEXT.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(n) => break Ticket(n),
+                Err(n) => current = n,
+            }
+        };
+        v.ticket = ticket;
         for bytes in [&mut v.replay, &mut v.inputs].into_iter().flatten() {
             if bytes.capacity() > bytes.len().saturating_mul(2).max(FLOOR) {
                 bytes.shrink_to_fit();
@@ -296,11 +313,12 @@ impl BatchPort {
             }
         }
         staged.credits.push(Credit {
+            ticket,
             charged: charged.clone(),
             bytes,
         });
         staged.rows.push(v);
-        Ok(())
+        Ok(ticket)
     }
     /// A full FIFO returns ownership for retry next tick. Only an explicit
     /// teardown barrier may wait here.
@@ -308,21 +326,14 @@ impl BatchPort {
         if staged.is_empty() {
             return Ok(true);
         }
-        let tx = self.endpoint.queue.tx.as_ref().context("storage stopped")?;
         let msg = Message::Job(self.endpoint.id, Work::Batch(std::mem::take(staged)));
-        if wait {
-            tx.send(msg)
-                .map_err(|_| anyhow::anyhow!("storage worker stopped"))?;
-            return Ok(true);
+        if let Some(Message::Job(_, Work::Batch(batch))) =
+            Inbox::push(&self.endpoint.queue.mail, msg, wait)?
+        {
+            *staged = batch;
+            return Ok(false);
         }
-        match tx.try_send(msg) {
-            Ok(()) => Ok(true),
-            Err(mpsc::TrySendError::Full(Message::Job(_, Work::Batch(batch)))) => {
-                *staged = batch;
-                Ok(false)
-            }
-            Err(_) => bail!("storage worker stopped"),
-        }
+        Ok(true)
     }
     /// Direct callers request an atomic transaction. A server tick uses
     /// independently admitted finishes, divided into small transactions.
@@ -338,7 +349,7 @@ impl BatchPort {
         ensure!(self.flush(&mut staged, false)?, "storage queue full");
         Ok(())
     }
-    pub fn next(&self, wait: bool) -> Option<Reply> {
+    pub fn next(&self, wait: bool) -> Option<RecordReply> {
         let r = if wait {
             self.rx.recv().ok()
         } else {
@@ -348,27 +359,41 @@ impl BatchPort {
                 Err(TryRecvError::Disconnected) => None,
             }
         };
-        Some(r.map_or_else(|| Err("storage stopped".into()), |(v, _)| v))
+        Some(r.map_or_else(
+            || RecordReply {
+                ticket: Ticket::default(),
+                result: Err("storage stopped".into()),
+            },
+            |(v, _)| v,
+        ))
     }
     /// For an independently injected writer with no read backend.
     pub fn isolated(mut backend: Box<dyn BatchWriter>) -> Result<Self> {
-        let (tx, work) = mpsc::sync_channel(DEPTH);
+        let mail = Mailbox::default();
+        let work = ReceiverGuard(mail.clone());
         let (results, rx) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("carve-test-store".into())
             .spawn(move || {
-                for job in work {
-                    if let Message::Job(_, Work::Batch(batch)) = job {
-                        deliver(&results, batch.credits, backend.commit(&batch.rows));
+                loop {
+                    match Inbox::next(
+                        &work.0,
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+                    ) {
+                        Next::Task(Message::Job(_, Work::Batch(batch))) => {
+                            deliver(&results, batch.credits, backend.commit(&batch.rows))
+                        }
+                        Next::Closed => break,
+                        _ => {}
                     }
                 }
             })?;
         Ok(Self {
             endpoint: Arc::new(Endpoint {
                 id: 0,
-                ledger: Ledger::Standard,
+                scratch: false,
                 queue: Arc::new(Queue {
-                    tx: Some(tx),
+                    mail,
                     thread: Some(thread),
                     buffers: Mutex::new(std::array::from_fn(|_| Pool::new(0, 0))),
                     charged: Arc::default(),
@@ -380,6 +405,15 @@ impl BatchPort {
         })
     }
 }
+fn reply(tx: &Replies, permit: Credit, result: Reply) {
+    let _ = tx.send((
+        RecordReply {
+            ticket: permit.ticket,
+            result,
+        },
+        permit,
+    ));
+}
 fn deliver(tx: &Replies, credits: Vec<Credit>, results: Result<Vec<Outcome>>) {
     match results.and_then(|rows| {
         ensure!(rows.len() == credits.len(), "wrong result count");
@@ -387,13 +421,13 @@ fn deliver(tx: &Replies, credits: Vec<Credit>, results: Result<Vec<Outcome>>) {
     }) {
         Ok(rows) => {
             for (row, permit) in rows.into_iter().zip(credits) {
-                let _ = tx.send((Ok(row), permit));
+                reply(tx, permit, Ok(row));
             }
         }
         Err(e) => {
             let message: Arc<str> = format!("{e:#}").into();
             for permit in credits {
-                let _ = tx.send((Err(message.clone()), permit));
+                reply(tx, permit, Err(message.clone()));
             }
         }
     }

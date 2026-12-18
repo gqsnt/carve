@@ -61,6 +61,15 @@ fn board(map: &Map, course: &Course) -> Board {
 #[test]
 fn same_tick_sections_keep_their_own_splits_ghosts_and_terminal_proofs() -> Result<()> {
     let (map, courses) = fixture()?;
+    let courses = std::sync::Arc::new(courses);
+    let signed = crate::CertifiedRules::for_layout(
+        Mode::Bhop,
+        Physics::BHOP,
+        map.collision.content,
+        courses.clone(),
+        false,
+        crate::IdentityScope::Signed,
+    );
     let course = &courses.tracks[0];
     let cfg = Physics::BHOP;
     let mut player = course.spawn.spawn();
@@ -142,6 +151,33 @@ fn same_tick_sections_keep_their_own_splits_ghosts_and_terminal_proofs() -> Resu
         assert_eq!(verified.splits, splits);
         assert_eq!(verified.signals.samples, u64::from(verified.applied));
         assert_eq!(verified.signals.dropped, 0);
+        let expected = signed.expected(run.board)?;
+        let mut attempt = carve_db::Submission {
+            run,
+            splits: splits.into(),
+            replay: None,
+            inputs: Some(stream.seal(&manifest, course, run, splits)?),
+            expected_course: expected.course_sha256,
+            ticket: Default::default(),
+            verifier: None,
+            retention: signed.proof().retention(),
+        };
+        cin::verify_submission(&map, &signed, expected, &attempt)?;
+        let mut wrong_stage = expected;
+        wrong_stage.rules_sha256[0] ^= 0x80;
+        attempt.run.board.rules = wrong_stage.rules_sha256;
+        assert!(cin::verify_submission(&map, &signed, wrong_stage, &attempt).is_err());
+        attempt.run = run;
+        let mut wrong_layout = expected;
+        wrong_layout.course_sha256[0] ^= 0x80;
+        attempt.expected_course = wrong_layout.course_sha256;
+        assert!(cin::verify_submission(&map, &signed, wrong_layout, &attempt).is_err());
+        attempt.expected_course = expected.course_sha256;
+        attempt.run.player = PlayerId::LOCAL;
+        assert!(cin::verify_submission(&map, &signed, expected, &attempt).is_err());
+        attempt.run = run;
+        attempt.run.board.style = Style::WOnly;
+        assert!(cin::verify_submission(&map, &signed, expected, &attempt).is_err());
         let mut wrong = splits.to_vec();
         wrong[0].elapsed_ns = run.elapsed_ns + 1;
         assert!(carve_db::validate_attempt(&run, &wrong, None).is_err());

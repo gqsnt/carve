@@ -119,6 +119,17 @@ impl Plan {
         index: usize,
     ) -> Result<Outcome> {
         let run = attempt.run;
+        if gate.signed(index) {
+            let eligible: bool = tx
+                .query_one(
+                    "SELECT NOT EXISTS(SELECT 1 FROM erased_accounts WHERE account_id=$1)
+                 AND NOT EXISTS(SELECT 1 FROM bans WHERE account_id=$1 AND revoked IS NULL
+                 AND (expires IS NULL OR expires>extract(epoch FROM now())))",
+                    &[&run.player.0],
+                )?
+                .try_get(0)?;
+            ensure!(eligible, "account banned or erased");
+        }
         let b = run.board;
         let elapsed = i64::try_from(run.elapsed_ns)?;
         let (mut old, mut world, mut top) = (None, None, true);
@@ -133,7 +144,7 @@ impl Plan {
         let improved = old
             .as_ref()
             .is_none_or(|r| run.elapsed_ns < r.run.elapsed_ns);
-        let media = media.select(improved, gate.ranked(), || Ok(top))?;
+        let media = media.select(improved, gate.retention(index), || Ok(top))?;
         let mut result = gate.result(
             index,
             outcome(run, RecordId(0), old.as_ref(), world.as_ref()),

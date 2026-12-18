@@ -90,12 +90,16 @@ impl Store {
                         &v.splits,
                         v.replay.as_deref(),
                         v.inputs.as_deref(),
-                        gate.ranked(),
+                        v.retention,
                         || self.plan.preflight(&mut self.sql, v.run, force),
                     )
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let mut tx = self.sql.transaction()?;
+            let mut tx = self
+                .sql
+                .build_transaction()
+                .isolation_level(postgres::IsolationLevel::Serializable)
+                .start()?;
             // These fixed-shape, indexed board queries are reused across
             // thousands of players. Avoid parameter-specific replanning
             // while holding the cursor. Keep admission and reads on auto.

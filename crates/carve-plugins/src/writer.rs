@@ -1,9 +1,10 @@
 //! Queue completed attempts by server tick. Ordinary movement never touches
-//! SQLite. A receipt is delivered in submission order, after durable commit.
+//! SQLite. Durable receipts may arrive in any order, keyed by ticket.
 use super::*;
 #[cfg(test)]
 use carve_db::BatchWriter;
-use carve_db::{BatchPort, Reply, Staged, Submission};
+use carve_db::{BatchPort, Reply, Staged, Submission, Ticket};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -31,6 +32,25 @@ impl Receipt {
         }
         Some((outcome.saved?, self.pending.record.run))
     }
+    /// A disconnected or restarted player no longer has a matching
+    /// finish panel. The rest of the world still sees a durable win.
+    pub fn detached_announcement(&self) -> Option<Announcement> {
+        let (id, run) = self.durable_wr()?;
+        let mut text = ArrayString::new();
+        let _ = write!(
+            text,
+            "WR  •  {}  •  {}  •  record #{}",
+            Time(run.elapsed_ns),
+            run.board.style.label(),
+            id.0
+        );
+        Some(Announcement {
+            tone: Tone::WR,
+            topic: Topic::Records,
+            except: None,
+            text,
+        })
+    }
     pub fn failure(&self) -> Option<&str> {
         self.result.as_ref().err().map(AsRef::as_ref)
     }
@@ -54,8 +74,7 @@ impl Receipt {
 
 pub(super) struct Writer {
     port: BatchPort,
-    next: u64,
-    pending: VecDeque<Pending>,
+    pending: BTreeMap<Ticket, Pending>,
     staged: Staged,
 }
 
@@ -67,13 +86,13 @@ impl Writer {
     fn from_port(port: BatchPort) -> Self {
         Self {
             port,
-            next: 0,
-            pending: VecDeque::new(),
+            pending: BTreeMap::new(),
             staged: Staged::default(),
         }
     }
 
-    pub(super) fn stage(
+    #[cfg(test)]
+    fn stage(
         &mut self,
         run: Run,
         main: bool,
@@ -82,30 +101,45 @@ impl Writer {
         replay: Option<Vec<u8>>,
         inputs: Option<Vec<u8>>,
     ) -> Result<u64> {
-        let splits: Arc<[Split]> = Arc::from(splits);
-        self.next = self.next.wrapping_add(1);
-        let record = WorldRecord {
-            committed: None,
-            run,
-            splits: (!splits.is_empty()).then(|| splits.clone()),
-        };
-        self.port.admit(
-            &mut self.staged,
+        self.enqueue(
             Submission {
                 run,
-                splits,
+                splits: Arc::from(splits),
                 replay,
                 inputs,
+                ticket: Default::default(),
+                expected_course: [0; 32],
+                retention: Default::default(),
+                verifier: None,
             },
-        )?;
-        self.pending.push_back(Pending {
-            failed: None,
-            id: self.next,
             main,
             clock,
-            record,
-        });
-        Ok(self.next)
+        )
+    }
+
+    pub(super) fn enqueue(
+        &mut self,
+        submission: Submission,
+        main: bool,
+        clock: u64,
+    ) -> Result<u64> {
+        let record = WorldRecord {
+            committed: None,
+            run: submission.run,
+            splits: (!submission.splits.is_empty()).then(|| submission.splits.clone()),
+        };
+        let ticket = self.port.admit(&mut self.staged, submission)?;
+        self.pending.insert(
+            ticket,
+            Pending {
+                failed: None,
+                id: ticket.0,
+                main,
+                clock,
+                record,
+            },
+        );
+        Ok(ticket.0)
     }
 
     fn dispatch(&mut self) -> Result<()> {
@@ -117,7 +151,7 @@ impl Writer {
             && let Err(e) = self.port.flush(&mut self.staged, wait)
         {
             let msg: Arc<str> = format!("{e:#}").into();
-            for p in self.pending.iter_mut().rev().take(count) {
+            for p in self.pending.values_mut().rev().take(count) {
                 p.failed = Some(msg.clone());
             }
             return Err(e);
@@ -135,13 +169,22 @@ impl Writer {
         if self.pending.len() == self.staged.len() {
             return None;
         }
-        let result = if let Some(e) = &self.pending.front()?.failed {
-            Err(e.clone())
+        let (&first, head) = self.pending.first_key_value()?;
+        let (ticket, result) = if let Some(e) = &head.failed {
+            (first, Err(e.clone()))
         } else {
-            self.port.next(wait)?
+            let reply = self.port.next(wait)?;
+            // A disconnected port can no longer identify individual
+            // outstanding requests. Fail all remaining tickets closed.
+            let ticket = if reply.ticket == Ticket::default() {
+                first
+            } else {
+                reply.ticket
+            };
+            (ticket, reply.result)
         };
         Some(Receipt {
-            pending: self.pending.pop_front()?,
+            pending: self.pending.remove(&ticket)?,
             result,
         })
     }

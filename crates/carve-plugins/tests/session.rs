@@ -2113,9 +2113,8 @@ fn late_section_receipts_cannot_overwrite_the_split_or_the_finish() -> Result<()
 
 #[test]
 fn private_wr_replays_before_receipt_scratch_survives_restarts() -> Result<()> {
-    use carve_db::{AccountId, StorageService, Submission, WorldRecords};
-    use carve_plugins::{Setup, cin};
-    use carve_sim::Mode;
+    use carve_db::{AccountId, StorageService, Submission};
+    use carve_plugins::{NetworkCompetition, Setup, cin};
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/test-data")
         .join(format!(
@@ -2161,16 +2160,18 @@ fn private_wr_replays_before_receipt_scratch_survives_restarts() -> Result<()> {
     assert_eq!(db.zones(id)?, zones);
 
     let checked = Arc::<AtomicUsize>::default();
-    let rules = {
-        let map = map.clone();
-        let checked = checked.clone();
-        WorldRecords::Verify(Arc::new(move |submission| {
-            assert_eq!(std::thread::current().name(), Some("carve-storage"));
-            checked.fetch_add(1, Ordering::Relaxed);
-            cin::verify_submission(&map, Physics::BHOP, Mode::Bhop, submission)
-        }))
-    };
-    let mut vip = make(service.world_ranked(name, 42, rules.clone())?)?;
+    struct Pinned(Arc<Map>, Arc<AtomicUsize>);
+    impl AsRef<Map> for Pinned {
+        fn as_ref(&self) -> &Map {
+            assert_eq!(std::thread::current().name(), Some("carve-verifier"));
+            self.1.fetch_add(1, Ordering::Relaxed);
+            &self.0
+        }
+    }
+    let pinned = Arc::new(Pinned(map.clone(), checked.clone()));
+    let mut vip = make(service.world(name, 42)?)?;
+    vip.set_playback_map(pinned.clone());
+    vip.network(NetworkCompetition::Ranked)?;
     vip.start_writer()?;
     let mut runner = vip.join_as(&map, AccountId(102), "suite", "Pilot", false)?;
     step(&mut vip, &map, &mut runner, 265)?;
@@ -2214,24 +2215,63 @@ fn private_wr_replays_before_receipt_scratch_survives_restarts() -> Result<()> {
     assert_eq!(vip.standing(runner.id), Some(1));
     assert_eq!(vip.standing(other.id), Some(2));
 
-    let mut store = service.world_ranked(name, 42, rules)?;
+    let rules = runner
+        .competition()
+        .rules()
+        .context("missing pinned rules")?
+        .clone();
+    let expected = rules.expected(run.board)?;
+    let mut store = service.world(name, 42)?;
     let writer = store.writer().context("writer")?;
     let row = |run| -> Result<_> {
+        let rules = rules.clone();
+        let pinned = pinned.clone();
         Ok(Submission {
+            ticket: Default::default(),
+            expected_course: expected.course_sha256,
+            retention: rules.proof().retention(),
+            verifier: Some(Arc::new(move |attempt| {
+                cin::verify_submission(pinned.as_ref().as_ref(), &rules, expected, attempt)
+            })),
             run,
             splits: splits.clone().into(),
             inputs: Some(carve_db::blob::unpack_inputs(&bytes)?),
             replay: Some(tape.clone()),
         })
     };
+    let mut attempt = row(run)?;
+    cin::verify_submission(&map, &rules, expected, &attempt)?;
+    let mut bad = expected;
+    bad.rules_sha256[0] ^= 1;
+    assert!(cin::verify_submission(&map, &rules, bad, &attempt).is_err());
+    bad = expected;
+    bad.course_sha256[0] ^= 1;
+    attempt.expected_course = bad.course_sha256;
+    assert!(cin::verify_submission(&map, &rules, bad, &attempt).is_err());
+    attempt.expected_course = expected.course_sha256;
+    attempt.replay = None;
+    assert!(cin::verify_submission(&map, &rules, expected, &attempt).is_err());
+
+    // Recompile from an independent layout. Even a consistent archived
+    // proof, envelope and rules hash cannot authorize this different course.
+    let mut other_db = Sqlite::memory()?;
+    let other_id = other_db.map(name, 42)?;
+    other_db.replace_zones(other_id, &[zones[0], zone(0, ZoneKind::Finish, 0, 620.)])?;
+    let mut changed = make(Box::new(other_db))?;
+    changed.network(NetworkCompetition::Ranked)?;
+    let changed_rules = changed.competition().rules().context("new policy")?;
+    assert_ne!(changed_rules.layout_digest(), rules.layout_digest());
+    assert!(cin::verify_submission(&map, changed_rules, expected, &row(run)?).is_err());
+    cin::verify_submission(&map, &rules, expected, &row(run)?)?;
+
     let mut forged = run;
     forged.elapsed_ns -= 1;
     writer.dispatch(vec![row(forged)?])?;
-    assert!(writer.next(true).context("tampered time")?.is_err());
+    assert!(writer.next(true).context("tampered time")?.result.is_err());
     assert_eq!(checked.load(Ordering::Relaxed), 2);
     forged.player = AccountId::guest(7);
     writer.dispatch(vec![row(forged)?])?;
-    assert!(writer.next(true).context("unranked")?.is_err());
+    assert!(writer.next(true).context("unranked")?.result.is_err());
     assert_eq!(checked.load(Ordering::Relaxed), 2);
     assert_eq!(db.best(run.board, None)?.context("still WR")?.id, record);
     assert!(scratch.storage().submit(run, &splits, Some(&tape)).is_err());
@@ -2241,18 +2281,26 @@ fn private_wr_replays_before_receipt_scratch_survives_restarts() -> Result<()> {
     let raw = corrupt.inputs.as_mut().context("input")?;
     *raw.last_mut().context("empty")? ^= 8;
     writer.dispatch(vec![corrupt])?;
-    assert!(writer.next(true).context("tampered input")?.is_err());
+    assert!(writer.next(true).context("tampered input")?.result.is_err());
     assert_eq!(checked.load(Ordering::Relaxed), 3);
-    let review = service
-        .world_ranked(name, 42, WorldRecords::Review)?
-        .writer()
-        .context("review")?;
-    review.dispatch(vec![row(run)?])?;
-    let pending = review
+    // A reviewer can still hold a verified result via the audit path.
+    // Review is no longer an alternative way to bypass replay.
+    writer.dispatch(vec![row(run)?])?;
+    let restored = writer
         .next(true)
-        .context("review reply")?
+        .context("valid re-submit")?
+        .result
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    assert!(pending.pending_review && pending.saved.is_none() && !pending.world_record);
+    assert!(restored.world_record && !restored.pending_review);
+    let restored = restored.saved.context("restored WR")?;
+    carve_db::authority::manage(
+        carve_db::hub::Source::Sqlite(path.clone()),
+        carve_db::authority::Operation::Review(
+            restored,
+            carve_db::authority::Eligibility::PendingReview,
+        ),
+    )?;
+    assert_eq!(writer.charged(), 0);
     assert_eq!(
         db.best(run.board, None)?
             .context("no publication")?
@@ -2263,7 +2311,7 @@ fn private_wr_replays_before_receipt_scratch_survives_restarts() -> Result<()> {
     println!(
         "certified rank 1 verified off-tick, rank 2 skipped replay, modified time and input rejected, review held, Scratch writes blocked"
     );
-    drop((review, writer, store, vip, scratch, db, service));
+    drop((writer, store, vip, scratch, db, service));
     std::fs::remove_dir_all(root)?;
     Ok(())
 }

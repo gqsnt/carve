@@ -84,7 +84,7 @@ impl Prepared {
         splits: &[Split],
         frames: Option<&[u8]>,
         inputs: Option<&[u8]>,
-        certified: bool,
+        retention: Retention,
         hint: impl FnOnce() -> Result<(bool, bool)>,
     ) -> Result<Self> {
         validate_attempt(&run, splits, frames)?;
@@ -102,7 +102,7 @@ impl Prepared {
             }
         }
         if let Some(raw) = inputs {
-            if pb && (top || certified) {
+            if pb && (top || retention.require_cin) {
                 let proof = pack_inputs(raw)?;
                 // Short, lower-ranked PBs share the existing durable commit.
                 // Keep top-ten recordings and large objects in the blob store.
@@ -123,7 +123,7 @@ impl Prepared {
     pub fn select(
         mut self,
         pb: bool,
-        certified: bool,
+        retention: Retention,
         top: impl FnOnce() -> Result<bool>,
     ) -> Result<Self> {
         if !pb {
@@ -132,7 +132,7 @@ impl Prepared {
         if self.omitted_ghost {
             bail!(Restage)
         }
-        if certified {
+        if retention.require_cin {
             // A concurrent invalidation may promote this run to the top
             // ten. Retry outside the lock to install the individual file.
             if self.omitted_input || self.cin_inline.is_some() && top()? {

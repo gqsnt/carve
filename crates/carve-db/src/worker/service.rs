@@ -50,12 +50,7 @@ impl StorageService {
     pub fn observe_drained(&self, sample: impl FnOnce() -> Result<()>) -> Result<()> {
         let (ready, wait) = mpsc::sync_channel(0);
         let (resume, release) = mpsc::sync_channel(0);
-        self.queue
-            .tx
-            .as_ref()
-            .context("storage stopped")?
-            .send(Message::Drain { ready, release })
-            .map_err(|_| anyhow::anyhow!("storage worker stopped"))?;
+        self.queue.wait(Message::Drain { ready, release })?;
         wait.recv_timeout(Duration::from_secs(30))
             .context("storage drain")?;
         let result = sample();
@@ -73,7 +68,8 @@ impl StorageService {
         init: impl FnOnce() -> Result<D> + Send + 'static,
     ) -> Result<Self> {
         let (ready, boot) = mpsc::sync_channel(1);
-        let (tx, tasks) = mpsc::sync_channel(DEPTH);
+        let mail = Mailbox::default();
+        let tasks = ReceiverGuard(mail.clone());
         #[cfg(feature = "test-support")]
         let counters = Arc::<Counters>::default();
         #[cfg(feature = "test-support")]
@@ -93,6 +89,7 @@ impl StorageService {
                         db.refresh(&mut view, part)?;
                     }
                     Ok(Worker {
+                        lane: verify::Lane::start(tasks.0.clone())?,
                         db,
                         cursor,
                         view: Arc::new(view),
@@ -107,7 +104,7 @@ impl StorageService {
                     }
                     Ok(mut w) => {
                         if ready.send(Ok(w.view.catalog_tiers.clone())).is_ok() {
-                            w.run(tasks, lag)
+                            w.run(&tasks.0, lag)
                         }
                     }
                 }
@@ -125,7 +122,7 @@ impl StorageService {
             tiers,
             backend,
             queue: Arc::new(Queue {
-                tx: Some(tx),
+                mail,
                 thread: Some(thread),
                 charged: Arc::default(),
                 buffers,
@@ -138,45 +135,31 @@ impl StorageService {
     /// Synchronous loader boundary. A fresh token separates simultaneous
     /// active and retiring instances of the same map.
     pub fn world(&self, name: &str, directory: u32) -> Result<Box<dyn Storage>> {
-        self.subscribe(name, directory, Ledger::Standard)
+        self.subscribe(name, directory, false)
     }
     pub fn world_scratch(&self, name: &str, directory: u32) -> Result<Box<dyn Storage>> {
-        self.subscribe(name, directory, Ledger::Scratch)
+        self.subscribe(name, directory, true)
     }
-    pub fn world_ranked(
-        &self,
-        name: &str,
-        directory: u32,
-        wr: WorldRecords,
-    ) -> Result<Box<dyn Storage>> {
-        self.subscribe(name, directory, Ledger::Ranked(wr))
-    }
-    fn subscribe(&self, name: &str, directory: u32, ledger: Ledger) -> Result<Box<dyn Storage>> {
+    fn subscribe(&self, name: &str, directory: u32, scratch: bool) -> Result<Box<dyn Storage>> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let (results, rx) = mpsc::channel();
         let (ready, boot) = mpsc::sync_channel(1);
         let output = Arc::new(Mutex::new(Updates::default()));
         drop(output.try_lock());
-        self.queue
-            .tx
-            .as_ref()
-            .context("storage closed")?
-            .send(Message::Open {
-                id,
-                ledger: ledger.clone(),
-                name: name.into(),
-                directory,
-                results,
-                ready,
-                output: output.clone(),
-            })
-            .map_err(|_| anyhow::anyhow!("storage closed"))?;
+        self.queue.wait(Message::Open {
+            id,
+            scratch,
+            name: name.into(),
+            directory,
+            results,
+            ready,
+            output: output.clone(),
+        })?;
         let (map, view) = boot.recv().context("storage worker stopped")??;
-        let scratch = ledger.scratch();
         let endpoint = Arc::new(Endpoint {
             id,
-            ledger,
+            scratch,
             queue: self.queue.clone(),
         });
         let mut world = live(map, view);
@@ -195,13 +178,15 @@ impl StorageService {
 
 struct World {
     map: MapId,
-    ledger: Ledger,
+    closing: bool,
+    verifying: usize,
     output: Delivery,
     results: Replies,
     mounted: Option<ContentIdentity>,
 }
 
 struct Worker<D> {
+    lane: verify::Lane,
     db: D,
     cursor: i64,
     view: Arc<Projection>,
@@ -255,6 +240,13 @@ impl<D: Backend> Worker<D> {
         Ok((map, self.view.clone()))
     }
     fn close(&mut self, id: u64) {
+        if let Some(w) = self.worlds.get_mut(&id)
+            && w.verifying > 0
+        {
+            // Keep the map revision mounted until the final transaction.
+            w.closing = true;
+            return;
+        }
         let Some(world) = self.worlds.remove(&id) else {
             return;
         };
@@ -333,7 +325,6 @@ impl<D: Backend> Worker<D> {
     fn handle(&mut self, id: u64, job: Work) -> Result<()> {
         let world = self.worlds.get_mut(&id).context("inactive map instance")?;
         let map = world.map;
-        world.ledger.allow(&job)?;
         match job {
             Work::Media(r) => {
                 (r.done)(self.db.media(r.id));
@@ -361,41 +352,7 @@ impl<D: Backend> Worker<D> {
             }
             Work::Batch(batch) => {
                 let results = world.results.clone();
-                let ledger = world.ledger.clone();
-                let quantum = if batch.atomic {
-                    batch.rows.len()
-                } else {
-                    D::TRANSACTION_ROWS
-                };
-                let mut update = false;
-                let mut checkpoint = Instant::now();
-                let mut publication = Ok(());
-                let mut answers = Vec::new();
-                for chunk in batch.rows.chunks(quantum) {
-                    let answer = ledger.commit(&mut self.db, map, chunk);
-                    update |= answer
-                        .as_ref()
-                        .is_ok_and(|v| v.iter().any(|r| r.saved.is_some()));
-                    answers.push((chunk.len(), answer));
-                    // A long burst must still publish remote moderation.
-                    // Never let a transient read error discard commit receipts.
-                    if checkpoint.elapsed() >= Duration::from_millis(200) {
-                        match self.reconcile(true) {
-                            Ok(()) => update = false,
-                            Err(e) => publication = Err(e),
-                        }
-                        checkpoint = Instant::now();
-                    }
-                }
-                drop(batch.rows);
-                if update && let Err(e) = self.reconcile(true) {
-                    publication = Err(e)
-                }
-                let mut credits = batch.credits.into_iter();
-                for (n, result) in answers {
-                    deliver(&results, credits.by_ref().take(n).collect(), result);
-                }
-                return publication;
+                return self.batch(id, map, &results, batch);
             }
             Work::Ghost(id) => {
                 // Multiple worlds can request the same replay before any
@@ -410,7 +367,112 @@ impl<D: Backend> Worker<D> {
         }
         self.reconcile(true)
     }
-    fn run(&mut self, tasks: Receiver<Message>, lag: Duration) {
+    fn batch(&mut self, id: u64, map: MapId, results: &Replies, batch: Staged) -> Result<()> {
+        let quantum = if batch.atomic {
+            batch.rows.len()
+        } else {
+            D::TRANSACTION_ROWS
+        };
+        let mut update = false;
+        let mut checkpoint = Instant::now();
+        let mut publication = Ok(());
+        let mut answers = Vec::new();
+        let mut rows = batch.rows.into_iter();
+        let mut credits = batch.credits.into_iter();
+        while !rows.as_slice().is_empty() {
+            let mut chunk: Vec<_> = rows.by_ref().take(quantum).collect();
+            let mut permits: Vec<_> = credits.by_ref().take(chunk.len()).collect();
+            let mut candidates = Vec::new();
+            while !chunk.is_empty() {
+                let answer = RecordGate::candidates(&chunk, map)
+                    .and_then(|gate| self.db.commit(&chunk, gate));
+                if let Err(e) = &answer
+                    && let Some(&gate::Replay(i)) = e.downcast_ref()
+                    && let Some(verifier) = chunk.get(i).and_then(|r| r.verifier.clone())
+                {
+                    // SQL has rolled back. Retry only the remaining rows,
+                    // in original order, before handing off any replays.
+                    candidates.push(verify::VerifyJob {
+                        world_id: id,
+                        submission: chunk.remove(i),
+                        credit: permits.remove(i),
+                        verifier,
+                    });
+                    continue;
+                }
+                update |= answer
+                    .as_ref()
+                    .is_ok_and(|v| v.iter().any(|r| r.saved.is_some()));
+                answers.push((permits, answer));
+                break;
+            }
+            if !candidates.is_empty() {
+                let world = self.worlds.get_mut(&id).context("inactive map instance")?;
+                for job in candidates {
+                    if self.lane.submit(job, results) {
+                        world.verifying += 1;
+                    }
+                }
+            }
+            // A long burst must still publish remote moderation.
+            if checkpoint.elapsed() >= Duration::from_millis(200) {
+                match self.reconcile(true) {
+                    Ok(()) => update = false,
+                    Err(e) => publication = Err(e),
+                }
+                checkpoint = Instant::now();
+            }
+        }
+        if update && let Err(e) = self.reconcile(true) {
+            publication = Err(e);
+        }
+        // Never let a transient read error discard commit receipts.
+        for (permits, result) in answers {
+            deliver(results, permits, result);
+        }
+        publication
+    }
+    fn complete(&mut self, done: verify::VerifyDone) {
+        let verify::VerifyJob {
+            world_id: id,
+            submission,
+            credit,
+            ..
+        } = done.job;
+        self.lane.completed(&credit);
+        let Some(world) = self.worlds.get_mut(&id) else {
+            return;
+        };
+        world.verifying -= 1;
+        let close = world.closing && world.verifying == 0;
+        let results = world.results.clone();
+        let result = done.verdict.and_then(|()| {
+            self.db.commit(
+                std::slice::from_ref(&submission),
+                RecordGate::verified(&submission),
+            )
+        });
+        if result
+            .as_ref()
+            .is_ok_and(|v| v.iter().any(|r| r.saved.is_some()))
+            && let Err(e) = self.reconcile(true)
+            && let Some(w) = self.worlds.get(&id)
+        {
+            failed(&w.output, format!("{e:#}"));
+        }
+        deliver(&results, vec![credit], result);
+        if close {
+            self.close(id);
+        }
+    }
+    fn fence(&mut self, mail: &Mailbox) {
+        while self.lane.in_flight != 0 {
+            if let Next::Verified(done) = Inbox::next(mail, None) {
+                self.complete(done);
+            }
+        }
+    }
+    fn run(&mut self, mail: &Mailbox, lag: Duration) {
         let mut due = Instant::now();
         let mut warn = due;
         loop {
@@ -425,34 +487,44 @@ impl<D: Backend> Worker<D> {
                 }
                 due = Instant::now() + self.db.interval();
             }
-            let job = match tasks.recv_timeout(due.saturating_duration_since(Instant::now())) {
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Ok(job) => job,
+            let job = match Inbox::next(mail, Some(due)) {
+                Next::Closed => {
+                    self.lane.close();
+                    self.fence(mail);
+                    break;
+                }
+                Next::Timeout => continue,
+                Next::Verified(done) => {
+                    self.complete(done);
+                    continue;
+                }
+                Next::Task(job) => job,
             };
             match job {
                 #[cfg(feature = "test-support")]
                 Message::Drain { ready, release } => {
+                    self.fence(mail);
                     if ready.send(()).is_ok() {
                         let _ = release.recv();
                     }
                 }
                 Message::Open {
                     id,
-                    ledger,
+                    scratch,
                     name,
                     directory,
                     results,
                     ready,
                     output,
                 } => {
-                    let answer = self.open(&name, directory, ledger.scratch());
+                    let answer = self.open(&name, directory, scratch);
                     if let Ok((map, _)) = &answer {
                         self.worlds.insert(
                             id,
                             World {
                                 map: *map,
-                                ledger,
+                                closing: false,
+                                verifying: 0,
                                 results,
                                 output,
                                 mounted: None,

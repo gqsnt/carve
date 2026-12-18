@@ -87,6 +87,7 @@ pub struct MapWorld {
     pub host: Host,
     pub downloads: Vec<carve_net::Download>,
     pub auth: carve_net::auth::Policy,
+    network: Option<carve_plugins::NetworkCompetition>,
     admin: admin::Admin,
     zone_locked: bool,
     slots: Vec<Option<Box<Session>>>,
@@ -111,7 +112,7 @@ impl MapWorld {
         db: Box<dyn Storage>,
         setup: Setup,
     ) -> Result<Self> {
-        Self::configured_capacity(arena, physics, db, setup, DEFAULT_CAPACITY)
+        Self::configured_capacity(arena, physics, db, setup, DEFAULT_CAPACITY, None)
     }
 
     fn configured_capacity(
@@ -120,6 +121,7 @@ impl MapWorld {
         db: Box<dyn Storage>,
         setup: Setup,
         capacity: usize,
+        network: Option<carve_plugins::NetworkCompetition>,
     ) -> Result<Self> {
         ensure!(
             (1..=carve_net::MAX_RUNNERS).contains(&capacity),
@@ -127,7 +129,7 @@ impl MapWorld {
         );
         let id = arena.identity;
         let db = carve_db::serve(db, &arena.name, id.directory)?;
-        let mut host = Host::configured(
+        let mut host = Host::configured_in(
             &arena.map,
             physics,
             db,
@@ -135,6 +137,7 @@ impl MapWorld {
             id.directory,
             id.supplement,
             setup,
+            network,
         )?;
         host.set_playback_map(arena.clone());
         host.start_writer()?;
@@ -149,6 +152,7 @@ impl MapWorld {
             host,
             downloads: vec![],
             auth: Default::default(),
+            network,
             admin: Default::default(),
             zone_locked: false,
             slots: (0..capacity).map(|_| None).collect(),
@@ -159,6 +163,25 @@ impl MapWorld {
             clock: 0,
             capacity,
         })
+    }
+
+    fn prepare_network(&mut self) -> Result<()> {
+        use carve_plugins::NetworkCompetition;
+        ensure!(self.online() == 0, "server already has local sessions");
+        self.auth.validate()?;
+        let trusted = self.auth.has_trusted_issuer();
+        let policy = self.network.unwrap_or(if trusted {
+            NetworkCompetition::Ranked
+        } else {
+            NetworkCompetition::Practice
+        });
+        ensure!(
+            trusted || policy != NetworkCompetition::Ranked,
+            "ranked play requires a trusted issuer"
+        );
+        self.host.network(policy)?;
+        self.network = Some(policy);
+        Ok(())
     }
 
     pub fn open(
@@ -391,7 +414,7 @@ impl MapWorld {
 
     fn receipts(&mut self, wait: bool) -> u32 {
         // A synchronized finish can return thousands of receipts. Confirm
-        // owners in FIFO order and broadcast once for each bounded turn.
+        // owners by ticket and broadcast once for each bounded turn.
         // The indexed projection already carries every committed WR and
         // split line; no finish-by-slot product is needed.
         let mut errors = 0;
@@ -421,7 +444,11 @@ impl MapWorld {
             if let Some((id, run)) = receipt.durable_wr() {
                 self.record_event(id, run);
             }
-            if let Some(message) = self.host.take_announcement() {
+            if let Some(message) = self
+                .host
+                .take_announcement()
+                .or_else(|| receipt.detached_announcement())
+            {
                 count += 1;
                 note = Some(message);
             }

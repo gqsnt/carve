@@ -62,16 +62,16 @@ impl Timing {
                 TrialEdge::Finish(index) => {
                     let (run, splits, replay) = self.0.take(index);
                     let main = run.board == frame.board;
-                    if s.shared.scratch
-                        || r.event_unranked
-                        || r.id.unranked()
-                        || r.repeat.is_some_and(|v| v.drill)
-                    {
+                    let Some(rules) = r
+                        .competition
+                        .eligible(r.id, run.board.style)
+                        .filter(|_| !r.event_unranked && !r.repeat.is_some_and(|v| v.drill))
+                    else {
                         if main {
                             events.emit(Event::Unranked(run))?;
                         }
                         continue;
-                    }
+                    };
                     events.eligible += 1;
                     let manifest = cin::VerificationManifest::new(
                         frame.cfg,
@@ -83,12 +83,22 @@ impl Timing {
                     )?;
                     let inputs = r.inputs.seal(&manifest, frame.course, run, splits)?;
                     if let Some(writer) = &mut events.writer {
-                        let id =
-                            writer.stage(run, main, events.clock, splits, replay, Some(inputs))?;
+                        let attempt = rules.submission(
+                            s.shared.playback_map.as_ref(),
+                            run,
+                            splits,
+                            replay,
+                            inputs,
+                        )?;
+                        let id = writer.enqueue(attempt, main, events.clock)?;
                         if main {
                             r.pending_finish = Some(id);
                         }
                     } else {
+                        ensure!(
+                            rules.proof.wr == WrVerification::Local,
+                            "ranked record worker unavailable"
+                        );
                         let outcome =
                             s.db()
                                 .submit_capture(run, splits, replay.as_deref(), Some(&inputs))?;
@@ -231,6 +241,7 @@ impl Plugin for Timing {
         // Let the editor move directly to the next mark. Their run is
         // invalid until an explicit restart, even if they are in a start.
         r.active = s.shared.courses.clone();
+        r.competition = s.shared.competition.clone();
         r.pinned = false;
         r.layout = s.shared.epoch;
         r.inputs.select(&s.course(r.track)?.rules);

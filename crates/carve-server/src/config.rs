@@ -1,15 +1,12 @@
 //! Configuration is resolved before binding the socket. Only the server core
 //! handles paths and creates arenas, database connections and plugin instances.
-use super::{
-    Arena, Catalog, Rules, Server, events,
-    hub::{Ledger, Listing, PrivateWr, Target},
-};
+use super::{Arena, Catalog, Rules, Server, events, hub::Target};
 mod arenas;
 use anyhow::{Context, Result, ensure};
 use arenas::ArenaCache;
 use carve_db::{Sqlite, Storage};
 use carve_net::MAX_RUNNERS;
-use carve_plugins::{Features, Setup};
+use carve_plugins::{Features, NetworkCompetition, Setup};
 use carve_sim::{Mode, TickRate};
 use serde::Deserialize;
 use std::{
@@ -25,6 +22,7 @@ use std::{
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
+    pub competition: Option<NetworkCompetition>,
     pub chat: crate::chat::Policy,
     pub hub: crate::hub::Config,
     pub name: String,
@@ -53,6 +51,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            competition: None,
             name: "Carve".into(),
             chat: Default::default(),
             hub: Default::default(),
@@ -144,8 +143,22 @@ impl ServerConfig {
         Ok(config)
     }
 
-    fn validate(&mut self) -> Result<Features> {
+    pub fn network_competition(&self) -> Result<NetworkCompetition> {
+        let trusted = self.auth.has_trusted_issuer();
+        ensure!(
+            trusted || self.competition != Some(NetworkCompetition::Ranked),
+            "competition = ranked requires a trusted Ed25519 issuer in auth.issuer or auth.keys"
+        );
         self.auth.validate()?;
+        Ok(self.competition.unwrap_or(if trusted {
+            NetworkCompetition::Ranked
+        } else {
+            NetworkCompetition::Practice
+        }))
+    }
+
+    fn validate(&mut self) -> Result<Features> {
+        let competition = self.network_competition()?;
         self.chat.validate()?;
         ensure!(
             self.postgres_env.is_some() == self.blob_dir.is_some(),
@@ -197,12 +210,17 @@ impl ServerConfig {
             self.plugins.iter().all(|s| seen.insert(s)),
             "duplicate plugin"
         );
-        Features::from_names(
+        let features = Features::from_names(
             self.plugins
                 .iter()
                 .map(String::as_str)
                 .filter(|s| *s != "admin" && !events::known(s)),
-        )
+        )?;
+        ensure!(
+            competition == NetworkCompetition::Practice || features.zones,
+            "ranked play requires zones"
+        );
+        Ok(features)
     }
 
     /// The CLI may pick a starting level outside the voting cycle. All names
@@ -347,14 +365,6 @@ impl Rotation {
         }
     }
 
-    pub(crate) fn require_ranked_features(&self) -> Result<()> {
-        ensure!(
-            self.features.anticheat && self.features.zones && self.features.replays,
-            "ranked worlds require anticheat, zones and replays"
-        );
-        Ok(())
-    }
-
     fn instantiate_world(
         &self,
         arena: Arc<Arena>,
@@ -370,44 +380,17 @@ impl Rotation {
             features: self.features,
             rotation: target.map_or(&self.cycle, |t| t.maps()).clone(),
         };
+        let policy = c.network_competition()?;
+        if policy == NetworkCompetition::Ranked {
+            ensure!(
+                c.hub
+                    .ruleset
+                    .is_none_or(|r| r.mode == setup.mode && r.tickrate == physics.rate),
+                "ranked Hub ruleset mismatch"
+            );
+        }
         let db: Box<dyn Storage> = if let Some(service) = &self.storage {
-            use carve_db::WorldRecords;
-            let dir = arena.identity.directory;
-            match target {
-                None => service.world(name, dir)?,
-                Some(t) if t.ledger == Ledger::Scratch => service.world_scratch(name, dir)?,
-                Some(t) => {
-                    let mode = setup.mode;
-                    self.require_ranked_features()?;
-                    ensure!(
-                        c.hub
-                            .ruleset
-                            .is_none_or(|r| r.mode == mode && r.tickrate == physics.rate),
-                        "ranked Hub ruleset mismatch"
-                    );
-                    let wr = match t.ledger {
-                        _ if t.listing == Listing::Listed => WorldRecords::Auto,
-                        Ledger::Ranked {
-                            private_wr: PrivateWr::Verify,
-                        } => {
-                            let shared = arena.clone();
-                            WorldRecords::Verify(Arc::new(move |attempt| {
-                                carve_plugins::cin::verify_submission(
-                                    &shared.map,
-                                    physics,
-                                    mode,
-                                    attempt,
-                                )
-                            }))
-                        }
-                        Ledger::Ranked {
-                            private_wr: PrivateWr::Review,
-                        } => WorldRecords::Review,
-                        _ => WorldRecords::Auto,
-                    };
-                    service.world_ranked(name, dir, wr)?
-                }
-            }
+            service.world(name, arena.identity.directory)?
         } else if let (Some(key), Some(dir)) = (&c.postgres_env, &c.blob_dir) {
             let dsn = std::env::var(key)
                 .with_context(|| format!("missing PostgreSQL environment variable {key}"))?;
@@ -423,8 +406,17 @@ impl Rotation {
             db.catalog(&self.cycle).context("load map catalog")?;
             Box::new(db)
         };
-        println!("storage {}", db.backend());
-        let mut server = Server::configured_capacity(arena.clone(), physics, db, setup, capacity)?;
+        println!(
+            "storage {} competition={}",
+            db.backend(),
+            if policy == NetworkCompetition::Ranked {
+                "ranked"
+            } else {
+                "unranked"
+            }
+        );
+        let mut server =
+            Server::configured_capacity(arena.clone(), physics, db, setup, capacity, Some(policy))?;
         if let Some(target) = target {
             ensure!(
                 target.pool.permits(server.host.map_tier()),

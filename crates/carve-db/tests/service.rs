@@ -143,6 +143,10 @@ fn committed_receipt_and_policy_epoch_are_exactly_once() -> Result<()> {
         .try_get(0)?;
     let writer = db.writer().ok_or_else(|| anyhow::anyhow!("no port"))?;
     let v = Submission {
+        ticket: Ticket::default(),
+        expected_course: [0; 32],
+        retention: Retention::default(),
+        verifier: None,
         run: Run {
             player,
             board: Board {
@@ -173,6 +177,7 @@ fn committed_receipt_and_policy_epoch_are_exactly_once() -> Result<()> {
     let ack = writer
         .next(true)
         .unwrap()
+        .result
         .map_err(|s| anyhow::anyhow!("{s}"))?;
     assert!(ack.world_record && ack.saved.is_some());
     assert_eq!(writer.charged(), 0);

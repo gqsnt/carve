@@ -435,7 +435,14 @@ fn committed_world_records_survive_restart_disconnect_and_shutdown() -> Result<(
 fn latency_injected_worker_never_blocks_32_active_slots() -> Result<()> {
     use carve_db::{Sqlite, delayed};
     use std::time::{Duration, Instant};
-    let mut db = Sqlite::memory()?;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
+    std::fs::create_dir_all(&root)?;
+    let path = root.join(format!(
+        "lag-{}-{}.db",
+        std::process::id(),
+        std::time::UNIX_EPOCH.elapsed()?.as_nanos()
+    ));
+    let mut db = Sqlite::open(&path)?;
     common::add_course(&mut db)?;
     let latency = Duration::from_millis(50);
     let worker = delayed(Box::new(db), "test", 42, latency)?;
@@ -483,6 +490,17 @@ fn latency_injected_worker_never_blocks_32_active_slots() -> Result<()> {
     println!("32 joins + 256 ticks with 50ms/operation, longest foreground call {worst:?}");
     assert!(worst < latency);
     server.flush_records()?;
+    drop(server);
+    // Slot 0 edited a start, each of the 31 finishers kept its CIN.
+    let sql = rusqlite::Connection::open(path)?;
+    assert_eq!(
+        sql.query_row(
+            "SELECT count(*) FROM runs WHERE cin_sha256 IS NOT NULL",
+            [],
+            |row| row.get::<_, i64>(0)
+        )?,
+        31
+    );
     Ok(())
 }
 
@@ -858,5 +876,178 @@ fn context_tracks_live_watchers_without_polling() -> Result<()> {
         server.tick(&[]);
     }
     assert_eq!(count(&server), 0);
+    Ok(())
+}
+
+#[test]
+fn competition_binds_only_validated_trusted_issuers() -> Result<()> {
+    use carve_net::auth::{Issuer, IssuerKey};
+    use carve_plugins::{
+        IdentityScope,
+        NetworkCompetition::{Practice, Ranked},
+    };
+    use carve_server::ServerConfig;
+    let mut config = ServerConfig::default();
+    assert_eq!(config.network_competition()?, Practice);
+    config.competition = Some(Ranked);
+    assert!(
+        config
+            .network_competition()
+            .unwrap_err()
+            .to_string()
+            .contains("trusted")
+    );
+    config.auth.issuer = "invalid".into();
+    assert!(config.network_competition().is_err());
+    config.auth.issuer = Issuer::generate()?.public_key();
+    config.competition = None;
+    assert_eq!(config.network_competition()?, Ranked);
+    config.auth.keys.push(IssuerKey {
+        iss: "example".into(),
+        kid: "current".into(),
+        issuer: std::mem::take(&mut config.auth.issuer),
+        revoked: vec![],
+    });
+    assert_eq!(config.network_competition()?, Ranked);
+    config.competition = Some(Practice);
+    assert_eq!(config.network_competition()?, Practice);
+    assert!(!IdentityScope::Signed.allows(carve_db::AccountId::LOCAL));
+    assert!(!IdentityScope::Signed.allows(carve_db::AccountId::guest(17)));
+    assert!(IdentityScope::Local.allows(carve_db::AccountId::LOCAL));
+    Ok(())
+}
+
+#[test]
+fn practice_and_guests_finish_without_writes_signed_cin_survives_disconnect_without_ghost()
+-> Result<()> {
+    use carve_db::{AccountId, Sqlite, Storage};
+    use carve_plugins::{
+        NetworkCompetition::{Practice, Ranked},
+        Setup, Tone,
+    };
+    use carve_server::{Arena, Server};
+    use carve_sim::{Physics, game::Map};
+    use std::{
+        sync::{Arc, Mutex, mpsc},
+        time::Duration,
+    };
+
+    struct Blocked {
+        arena: Arc<Arena>,
+        entered: mpsc::SyncSender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl AsRef<Map> for Blocked {
+        fn as_ref(&self) -> &Map {
+            assert_eq!(std::thread::current().name(), Some("carve-verifier"));
+            self.entered.send(()).unwrap();
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(8))
+                .unwrap();
+            &self.arena.map
+        }
+    }
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
+    std::fs::create_dir_all(&root)?;
+    for (policy, id) in [
+        (Practice, AccountId(101)),
+        (Ranked, AccountId::guest(9)),
+        (Ranked, AccountId(101)),
+    ] {
+        let path = root.join(format!(
+            "matrix-{}-{}.db",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed()?.as_nanos()
+        ));
+        let mut db = Sqlite::open(&path)?;
+        common::add_course(&mut db)?;
+        let mut setup = Setup::for_map("test");
+        setup.features.replays = false;
+        let arena = common::arena()?;
+        let mut world = Server::configured(arena.clone(), Physics::BHOP, Box::new(db), setup)?;
+        world.host.network(policy)?;
+        let (entered, wait) = mpsc::sync_channel(1);
+        let (resume, release) = mpsc::sync_channel(1);
+        world.host.set_playback_map(Arc::new(Blocked {
+            arena: arena.clone(),
+            entered,
+            release: Mutex::new(release),
+        }));
+        let runner = world.join_as(
+            id,
+            if id.unranked() { "guest" } else { "test" },
+            "Racer",
+            false,
+        )?;
+        let observer = world.join_as(AccountId::guest(42), "guest", "Viewer", false)?;
+        for tick in 1..250 {
+            let view = world.view(runner, 0).context("runner")?;
+            if view.hud.phase == Phase::Finished {
+                break;
+            }
+            let mut batch = [None; DEFAULT_CAPACITY];
+            batch[runner] = Some(TickInput {
+                tick,
+                input: Input {
+                    view_epoch: view.view_epoch,
+                    cmd: UserCmd {
+                        forward: 400.,
+                        ..Default::default()
+                    },
+                },
+                line: None,
+                missing: false,
+            });
+            assert_eq!(world.tick(&batch).errors, 0);
+        }
+        let r = &world.session(runner).context("runner")?.runner;
+        assert_eq!(r.phase(), Phase::Finished);
+        let board = r.board();
+        let official = policy == Ranked && id.0 > 0;
+        assert_eq!(r.signals().is_some(), policy == Ranked);
+        if official {
+            wait.recv_timeout(Duration::from_secs(8))?;
+            world.leave(runner);
+            assert!(Sqlite::open(&path)?.best(board, None)?.is_none());
+            resume.send(())?;
+            world.flush_records()?;
+            assert!(
+                world
+                    .session(observer)
+                    .context("observer")?
+                    .runner
+                    .notices()
+                    .any(|n| n.tone == Tone::WR)
+            );
+        } else {
+            assert!(r.notices().any(|n| n.text.contains("unranked")));
+            world.flush_records()?;
+        }
+        drop(world);
+        let count = rusqlite::Connection::open(&path)?.query_row(
+            "SELECT count(*) FROM runs",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?;
+        assert_eq!(count, i64::from(official));
+        let db = Sqlite::open(&path)?;
+        if official {
+            let record = db.best(board, None)?.context("missing WR")?;
+            let (_, _, proof) = db.stored_inputs(record.id)?;
+            assert_eq!(
+                carve_plugins::cin::verify(&arena.map, &proof)?.run,
+                record.run
+            );
+            assert!(db.replay(record.id).is_err());
+            assert!(rusqlite::Connection::open(&path)?.query_row(
+                "SELECT cgh_sha256 IS NULL FROM runs WHERE id=?1",
+                [record.id.0],
+                |row| row.get::<_, bool>(0)
+            )?);
+        }
+    }
     Ok(())
 }

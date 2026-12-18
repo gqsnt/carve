@@ -88,6 +88,10 @@ fn durable_ties_ghosts_zones_and_rollback() -> Result<()> {
         Ok(db.tier(map)?.as_ref() == Some(&tier) && db.zones(map)? == [z])
     })?;
     let run = |player: AccountId, ticks: u32, byte: u8| Submission {
+        ticket: Ticket::default(),
+        expected_course: [0; 32],
+        retention: Retention::default(),
+        verifier: None,
         run: Run {
             player,
             board,
@@ -117,6 +121,7 @@ fn durable_ties_ghosts_zones_and_rollback() -> Result<()> {
     let out = |port: &BatchPort| -> Result<Outcome> {
         port.next(true)
             .context("no reply")?
+            .result
             .map_err(|e| anyhow::anyhow!("{e}"))
     };
     let (one, two) = (out(&wa)?, out(&wb)?);

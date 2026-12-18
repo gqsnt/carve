@@ -1537,19 +1537,20 @@ fn pg_private_wr_and_crash_with_two_activated_heads() -> Result<()> {
     else {
         anyhow::bail!("wrong proof media");
     };
+    let w = &h.worlds[vip].game.server;
+    let rules = w.host.competition().rules().context("signed rules")?;
+    let expected = rules.expected(record.run.board)?;
     let attempt = carve_db::Submission {
+        ticket: Default::default(),
+        expected_course: expected.course_sha256,
+        verifier: None,
+        retention: rules.proof().retention(),
         run: record.run,
         splits: splits.into(),
         inputs: Some(inputs.context("missing proof")?.to_vec()),
         replay: Some(ghost.to_vec()),
     };
-    let w = &h.worlds[vip].game.server;
-    carve_plugins::cin::verify_submission(
-        &w.arena.map,
-        w.host.physics(),
-        w.host.setup().mode,
-        &attempt,
-    )?;
+    carve_plugins::cin::verify_submission(&w.arena.map, rules, expected, &attempt)?;
     assert!(!ghost.is_empty());
     let now = Instant::now();
     h.changelevel("beginner", "bhop_eazy_v2")?;

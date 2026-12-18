@@ -271,7 +271,8 @@ impl Dedicated {
     pub fn named(server: Server, addr: SocketAddr, name: &str) -> Result<Self> {
         Self::on_socket(server, UdpSocket::bind(addr)?, name)
     }
-    pub fn on_socket(server: Server, socket: UdpSocket, name: &str) -> Result<Self> {
+    pub fn on_socket(mut server: Server, socket: UdpSocket, name: &str) -> Result<Self> {
+        server.prepare_network()?;
         let buffers = Buffers::configure(&socket, server.capacity())?;
         let parts = Self::validate(&server, &socket, name)?;
         Ok(Self::endpoint(server, Arc::new(socket), buffers, parts))
@@ -646,6 +647,10 @@ impl Dedicated {
                 "address already playing"
             );
             ensure!(auth::now() < expires, "expired certificate");
+            ensure!(
+                restored.is_none_or(|(_, id)| id != carve_db::AccountId::LOCAL.0),
+                "offline identity"
+            );
             let (id, provider) = match (&principal, answer) {
                 (Some(p), Some(v)) => {
                     let a = v.map_err(|e| {
@@ -656,6 +661,10 @@ impl Dedicated {
                     ensure!(
                         !a.access.banned(a.id, Some(addr.ip()), auth::now() as i64),
                         "account or network banned"
+                    );
+                    ensure!(
+                        a.id.0 > 0 && p.provider != "local",
+                        "invalid network identity"
                     );
                     (a.id, p.provider.as_str())
                 }

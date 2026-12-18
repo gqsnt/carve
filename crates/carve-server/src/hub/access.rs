@@ -81,7 +81,7 @@ impl Policy<'_> {
     /// directory can describe a full channel without handing out a slot.
     pub fn authorize(&self, v: Viewer<'_>, action: Action) -> bool {
         let spec = self.spec;
-        if action == Action::Spectate && spec.ledger.ranked() && v.staff() {
+        if action == Action::Spectate && v.staff() {
             return true;
         }
         if spec.listing == Listing::Hidden && !v.staff() {

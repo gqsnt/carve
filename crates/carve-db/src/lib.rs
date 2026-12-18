@@ -15,7 +15,9 @@ pub use publication::Refresh;
 mod sqlite;
 mod worker;
 pub use projection::Projection;
-pub use worker::{BatchPort, RecordGate, Reply, Staged, StorageService, WorldRecords, serve};
+pub use worker::{
+    BatchPort, RecordGate, RecordReply, Reply, Staged, StorageService, Ticket, Verifier, serve,
+};
 #[cfg(feature = "test-support")]
 pub use worker::{Counters, delayed};
 
@@ -164,8 +166,21 @@ pub struct Ranking {
     pub total: usize,
 }
 
+/// Retention is set by the world's proof policy. Raw archival imports
+/// may omit proof material without changing the rules for live players.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Retention {
+    pub require_cin: bool,
+    pub require_revision: bool,
+    pub require_cgh: bool,
+}
+
 /// Owned contents of a completed attempt for a separate database writer.
 pub struct Submission {
+    pub ticket: Ticket,
+    pub expected_course: Hash,
+    pub retention: Retention,
+    pub verifier: Option<Verifier>,
     pub run: Run,
     pub splits: std::sync::Arc<[Split]>,
     pub replay: Option<Vec<u8>>,

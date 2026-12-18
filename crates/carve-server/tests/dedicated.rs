@@ -492,10 +492,11 @@ fn stored_local_and_lossy_udp_inputs_reproduce_subtick_finishes() -> Result<()> 
         let board;
         let mut gaps = 0;
         if udp {
-            let mut d = Dedicated::bind(server, "127.0.0.1:0".parse()?)?;
             let issuer = carve_net::auth::Issuer::generate()?;
-            d.server.auth.issuer = issuer.public_key();
-            d.server.auth.allow_guest = false;
+            let mut server = server;
+            server.auth.issuer = issuer.public_key();
+            server.auth.allow_guest = false;
+            let mut d = Dedicated::bind(server, "127.0.0.1:0".parse()?)?;
             let cert = issuer.mint(
                 8001,
                 "issuer",

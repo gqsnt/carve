@@ -650,19 +650,38 @@ fn header<'a>(map: &Map, r: &mut Reader<'a>) -> Result<Header<'a>> {
 /// submitted by the timer. The frame tape cannot authorize a record.
 pub fn verify_submission(
     map: &Map,
-    physics: Physics,
-    mode: Mode,
+    rules: &CertifiedRules,
+    expected: ExpectedCourse,
     attempt: &carve_db::Submission,
 ) -> Result<()> {
+    let run = attempt.run;
+    ensure!(
+        rules.identity.allows(run.player) && rules.allows_style(run.board.style),
+        "uncertified identity or style"
+    );
+    ensure!(
+        expected == rules.expected(run.board)?
+            && attempt.expected_course == expected.course_sha256
+            && run.board.rules == expected.rules_sha256,
+        "attempt differs from pinned course or stage rules"
+    );
+    ensure!(
+        !rules.proof.require_ghost || attempt.replay.as_ref().is_some_and(|v| !v.is_empty()),
+        "missing required ghost"
+    );
     let raw = attempt.inputs.as_deref().context("missing input proof")?;
+    ensure!(raw.starts_with(b"LCL1"), "expected LCL1");
     let mut r = Reader(raw);
     let fields = header(map, &mut r)?;
+    // The LCL1 content hashes are decoded directly into the run board.
     ensure!(
-        attempt.run.player.0 > 0
-            && fields.run == attempt.run
+        fields.run == run
             && fields.splits == attempt.splits.as_ref()
-            && fields.manifest.physics == physics
-            && fields.manifest.mode == mode,
+            && fields.manifest.sim_version == rules.sim_version
+            && fields.manifest.physics == rules.physics
+            && fields.manifest.mode == rules.mode
+            && fields.run.board.content == rules.content
+            && fields.manifest.course_sha256 == expected.course_sha256,
         "attempt and proof disagree"
     );
     let proof = replay_stream(map, None, &mut r, fields)?;

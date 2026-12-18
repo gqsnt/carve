@@ -1,6 +1,8 @@
 //! Typed, compiled-in time trial plugins. The host owns shared services.
 //! All mutable runner state is slot-local, including map I/O and ghosts.
 pub mod cin;
+mod competition;
+pub use competition::*;
 pub mod courses;
 pub mod detect;
 mod extensions;
@@ -247,6 +249,8 @@ pub enum Control {
 }
 
 struct Shared {
+    competition: Competition,
+    content: carve_db::ContentIdentity,
     prepared: Arc<std::sync::atomic::AtomicU64>,
     seeks: u64,
     playback_map: Option<replays::SharedMap>,
@@ -319,7 +323,7 @@ impl Services<'_> {
         })?;
         self.shared.saved_digest = digest;
         self.shared.courses_compiled += 1;
-        self.shared.courses = Arc::new(courses);
+        self.shared.replace_courses(courses);
         self.shared.epoch = self.shared.epoch.wrapping_add(1);
         Ok(())
     }
@@ -418,6 +422,7 @@ pub struct Runner {
     branch: u16,
     layout: u32,
     active: Arc<Courses>,
+    competition: Competition,
     pinned: bool,
     board: Board,
     pub wr_ns: Option<u64>,
@@ -441,7 +446,7 @@ impl Runner {
         self.administrator = grants.admin;
     }
     pub fn signals(&self) -> Option<SignalCounts> {
-        Some(self.monitor.counts)
+        self.competition.ranked().then_some(self.monitor.counts)
     }
     pub fn stage(&self) -> u16 {
         self.timer.stage
@@ -744,6 +749,7 @@ impl Runner {
             self.practice.clear();
         }
         self.active = services.shared.courses.clone();
+        self.competition = services.shared.competition.clone();
         self.pinned = false;
         self.layout = services.shared.epoch;
         self.board = board;
@@ -790,11 +796,28 @@ impl Host {
     pub fn configured(
         map: &Map,
         cfg: Physics,
+        db: Box<dyn Storage>,
+        name: &str,
+        directory: u32,
+        supplement: u32,
+        setup: Setup,
+    ) -> Result<Self> {
+        Self::configured_in(map, cfg, db, name, directory, supplement, setup, None)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The map identity and network policy are independent loader inputs"
+    )]
+    pub fn configured_in(
+        map: &Map,
+        cfg: Physics,
         mut db: Box<dyn Storage>,
         name: &str,
         directory: u32,
         supplement: u32,
         setup: Setup,
+        network: Option<NetworkCompetition>,
     ) -> Result<Self> {
         pages::warmup();
         let id = db.map(name, directory)?;
@@ -821,6 +844,8 @@ impl Host {
         let mode = setup.mode;
         let mut host = Self {
             shared: Shared {
+                competition: Competition::Practice,
+                content: map.collision.content,
                 prepared: Default::default(),
                 seeks: 0,
                 playback_map: None,
@@ -847,6 +872,11 @@ impl Host {
             plugins: vec![],
             events: Events::default(),
         };
+        if let Some(policy) = network {
+            host.network(policy)?;
+        } else {
+            host.shared.certify(None);
+        }
         host.register(mapvote::Maps)?;
         host.register(modes::Navigation)?;
         let presentation = extensions::Presentation::new(mode, features);
@@ -1016,6 +1046,7 @@ impl Host {
             branch: 0,
             layout: 0,
             active: services.shared.courses.clone(),
+            competition: services.shared.competition.clone(),
             pinned: false,
             board: Board {
                 map: services.map_id(),
@@ -1114,7 +1145,7 @@ impl Host {
         if s.courses.layout_digest() != next.layout_digest() {
             s.epoch = s.epoch.wrapping_add(1);
         }
-        s.courses = Arc::new(next);
+        s.replace_courses(next);
         Ok(())
     }
     pub fn refresh_ranks(&mut self, map: &Map, r: &mut Runner) -> Result<()> {
@@ -1351,7 +1382,9 @@ impl Host {
                 &movement,
                 &mut runner.previous,
             );
-            runner.monitor.observe(t);
+            if runner.competition.ranked() {
+                runner.monitor.observe(t);
+            }
             runner.present_sample(t);
         }
         for plugin in &mut self.plugins {

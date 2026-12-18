@@ -140,36 +140,6 @@ impl Pool {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PrivateWr {
-    Auto,
-    #[default]
-    Verify,
-    Review,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum Ledger {
-    Ranked {
-        #[serde(default)]
-        private_wr: PrivateWr,
-    },
-    Scratch,
-}
-impl Ledger {
-    pub fn ranked(self) -> bool {
-        matches!(self, Self::Ranked { .. })
-    }
-}
-impl Default for Ledger {
-    fn default() -> Self {
-        Self::Ranked {
-            private_wr: PrivateWr::Verify,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
@@ -187,8 +157,6 @@ pub struct Spec {
     pub pool: Pool,
     pub control: Control,
     #[serde(default)]
-    pub ledger: Ledger,
-    #[serde(default)]
     pub roster: Vec<i64>,
 }
 impl Spec {
@@ -203,7 +171,6 @@ impl Spec {
             access: Access::default(),
             pool: Pool::CertifiedCatalog,
             control: Control::Vote,
-            ledger: Ledger::default(),
             roster: vec![],
         }
     }
@@ -249,7 +216,6 @@ impl Spec {
                 SpawnPolicy::Vip => ensure!(
                     self.listing == Listing::Unlisted
                         && self.control == Control::Owner
-                        && self.ledger.ranked()
                         && !self.access.play.public()
                         && !self.access.watch.public(),
                     "VIP rooms must be private, owner-controlled and ranked"
@@ -384,9 +350,6 @@ impl Target {
         let c = &r.config;
         let catalog = &r.cycle;
         let storage = r.storage.as_ref().context("missing storage")?;
-        if spec.ledger.ranked() {
-            r.require_ranked_features()?;
-        }
         let pool = match &spec.pool {
             Pool::CertifiedCatalog => catalog.clone(),
             Pool::Fixed(s) => vec![r.resolve(s)?.to_owned()].into(),
@@ -411,7 +374,7 @@ impl Target {
                 "duplicate or uncertified map {name}"
             );
             if let Some(rule) = c.hub.ruleset
-                && spec.ledger.ranked()
+                && c.network_competition()? == carve_plugins::NetworkCompetition::Ranked
             {
                 ensure!(
                     rule.mode == c.physics.mode(name)?

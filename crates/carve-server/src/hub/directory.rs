@@ -32,7 +32,7 @@ fn describe(spec: &Spec, live: Option<&Realm>, channel: bool) -> DirectoryRow {
     } else if !spec.access.play.public() {
         flags |= flags::LOCKED;
     }
-    if !spec.ledger.ranked() {
+    if live.is_some_and(|w| !w.game.server.host.competition().ranked()) {
         flags |= flags::UNRANKED;
     }
     DirectoryRow {

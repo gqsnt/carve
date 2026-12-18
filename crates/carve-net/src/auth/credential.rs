@@ -50,9 +50,12 @@ impl Default for Policy {
     }
 }
 impl Policy {
+    pub fn has_trusted_issuer(&self) -> bool {
+        !self.issuer.is_empty() || !self.keys.is_empty()
+    }
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.allow_guest || !self.issuer.is_empty() || !self.keys.is_empty(),
+            self.allow_guest || self.has_trusted_issuer(),
             "set an issuer or allow guests"
         );
         ensure!(
