@@ -19,15 +19,18 @@ enum Fixture {
 }
 impl Fixture {
     fn sqlite() -> Result<Self> {
+        Ok(Self::Lite(Self::sqlite_path()?))
+    }
+    fn sqlite_path() -> Result<PathBuf> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
         std::fs::create_dir_all(&dir)?;
-        Ok(Self::Lite(dir.join(format!(
+        Ok(dir.join(format!(
             "incident-{}-{seq}-{}.db",
             std::process::id(),
             std::time::UNIX_EPOCH.elapsed()?.as_nanos()
-        ))))
+        )))
     }
     #[cfg(feature = "postgres")]
     fn pg() -> Result<Self> {
@@ -353,6 +356,18 @@ impl Fixture {
     }
 }
 
+fn course_command(tick: u32, forward: f32) -> UserCmd {
+    UserCmd {
+        forward: if tick < 270 { 0. } else { forward },
+        buttons: if tick == 283 {
+            carve_sim::buttons::JUMP
+        } else {
+            0
+        },
+        ..Default::default()
+    }
+}
+
 fn finish(
     server: &mut Server,
     slot: usize,
@@ -366,15 +381,7 @@ fn finish(
             tick,
             input: Input {
                 view_epoch,
-                cmd: UserCmd {
-                    forward: if tick < 270 { 0. } else { forward },
-                    buttons: if tick == 283 {
-                        carve_sim::buttons::JUMP
-                    } else {
-                        0
-                    },
-                    ..Default::default()
-                },
+                cmd: course_command(tick, forward),
             },
             line: None,
             missing: false,
@@ -471,6 +478,56 @@ fn compact(source: Fixture) -> Result<()> {
 fn sqlite_compact() -> Result<()> {
     compact(Fixture::sqlite()?)
 }
+
+#[test]
+fn direct_offline_host_retains_every_ranked_proof_through_fiftieth() -> Result<()> {
+    // Lab tools can drive Host directly, without a World or its asynchronous writer.
+    let path = Fixture::sqlite_path()?;
+    let arena = common::arena()?;
+    let mut store = Sqlite::open(&path)?;
+    common::add_course(&mut store)?;
+    let mut host =
+        carve_plugins::Host::new(&arena.map, Physics::BHOP, Box::new(store), "test", 42, 0)?;
+    let mut records = Vec::new();
+    for rank in 1..=50 {
+        let name = format!("Local {rank}");
+        let (id, provider, forward) = if rank == 50 {
+            (AccountId::LOCAL, "local", 160.)
+        } else {
+            (AccountId::fixture(&name), "fixture", 400.)
+        };
+        let mut runner = host.join_as(&arena.map, id, provider, &name, false)?;
+        assert!(runner.competition().ranked());
+        for tick in 1..=620 {
+            host.step(&arena.map, &mut runner, course_command(tick, forward))?;
+        }
+        let (place, record) = host
+            .boards()
+            .rank(runner.board(), id)?
+            .personal
+            .context("stored result")?;
+        assert_eq!(place, rank);
+        records.push(record);
+    }
+    drop(host);
+    Sqlite::open(&path)?.gc(true)?;
+    let counts: (u32, u32, u32, u32) = rusqlite::Connection::open(&path)?.query_row(
+        "SELECT count(*), count(cin_sha256), count(cin_inline), count(cgh_sha256) FROM runs",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    assert_eq!(counts, (50, 50, 40, 50));
+    for record in records {
+        let proof = Sqlite::immutable_recording(&path, record.id)?;
+        let verified = cin::verify(&arena.map, &proof.data)?;
+        assert_eq!(verified.run, record.run);
+        assert_eq!(verified.splits, proof.splits);
+        assert_eq!(verified.signals.samples, u64::from(verified.applied));
+        assert_eq!(verified.signals.dropped, 0);
+    }
+    Ok(())
+}
+
 #[cfg(feature = "postgres")]
 #[test]
 #[ignore = "tools/bench/pg-cluster.sh"]

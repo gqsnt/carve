@@ -241,8 +241,16 @@ impl Services<'_> {
     pub fn db(&self) -> &dyn BoardReader {
         self.shared.db.as_ref()
     }
-    fn records(&mut self) -> &mut dyn carve_db::RecordSink {
-        self.shared.db.as_mut()
+    fn save_local(&mut self, attempt: &carve_db::Submission) -> Result<Outcome> {
+        // A direct offline Host has no writer. Preserve the certified retention
+        // policy on disk. Volatile boards have no proof store or revision pins.
+        let db = &mut self.shared.db;
+        if db.durability() == carve_db::Durability::Volatile {
+            return db.submit(attempt.run, &attempt.splits, attempt.replay.as_deref());
+        }
+        db.commit(std::slice::from_ref(attempt))?
+            .pop()
+            .context("missing local record receipt")
     }
     pub fn physics(&self) -> Physics {
         self.shared.cfg

@@ -82,14 +82,14 @@ impl Timing {
                         frame.io,
                     )?;
                     let inputs = r.inputs.seal(&manifest, frame.course, run, splits)?;
+                    let attempt = rules.submission(
+                        s.shared.playback_map.as_ref(),
+                        run,
+                        splits,
+                        replay,
+                        inputs,
+                    )?;
                     if let Some(writer) = &mut events.writer {
-                        let attempt = rules.submission(
-                            s.shared.playback_map.as_ref(),
-                            run,
-                            splits,
-                            replay,
-                            inputs,
-                        )?;
                         let id = writer.enqueue(attempt, main, events.clock)?;
                         if main {
                             r.pending_finish = Some(id);
@@ -99,12 +99,7 @@ impl Timing {
                             rules.proof.wr == WrVerification::Local,
                             "ranked record worker unavailable"
                         );
-                        let outcome = s.records().submit_capture(
-                            run,
-                            splits,
-                            replay.as_deref(),
-                            Some(&inputs),
-                        )?;
+                        let outcome = s.save_local(&attempt)?;
                         if outcome.world_record {
                             let record = WorldRecord::new(run, splits);
                             events
