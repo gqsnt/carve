@@ -57,7 +57,7 @@ Surf caps each velocity component at 3,500 u/s. For maps designed for a differen
 max_velocity = 10000.0
 ```
 
-Map overrides take effect after the preset and global settings. In multiplayer, the server supplies the rules. Update clients and servers together for [CRV19](docs/UDP.md). Earlier recordings keep their original simulation and leaderboard identity.
+Map overrides take effect after the preset and global settings. In multiplayer, the server supplies the rules. Update clients and servers together for [CRV20](docs/UDP.md), replace earlier tickets with CET3 and set `[hub] min_version = 20` if configured. Pin the [Hub public key](docs/UDP.md#hub-identity-and-key-rotation) for official addresses. Community servers use signed trust on first use. Earlier recordings keep their original simulation and leaderboard identity.
 
 ## Host on loopback
 
@@ -78,13 +78,13 @@ Install every map in the selected cycle, or edit the list and the channel pools 
 - Select **Play → Channels** or use `!channel 2`. Use `!spec #123` to watch a runner by session ID.
 - Use `!nominate surf_me` on Surf Beginner and `!rtv` to vote. Each channel accepts nominations from its own pool. From the Surf console, use `changelevel expert surf_4am` or `changelevel surf_me` for the landing channel.
 - Continue playing during preload. Overtime protects a timed attempt in the departing world while new players enter the successor. Standalone servers use the same handoff.
-- When upgrading, start from a current [template](config/server.toml). Remove retired module names, webhook settings and Rally options. Both optional extension lists default to empty.
+- When upgrading, start from a current [template](config/server.toml). Remove retired module names, webhook settings and Rally options. Both optional extension lists default to empty. Their runtime hosts require the off-by-default `experimental-extensions` feature.
 
 ### Records and upgrades
 
 A network server without a trusted issuer runs in **Practice**. To rank signed accounts, set the top-level `competition = "ranked"` and configure a trusted Ed25519 public key in `auth.issuer` or `auth.keys`. Ranked servers also require the shared PostgreSQL authority, blob directory and sanction key described in the [storage guide](docs/STORAGE.md). With a trusted issuer, ranked play is the default unless you set `competition = "practice"`. Guests can time runs but never publish records. Signed competition accepts Normal and Scroll. Every saved ranked PB retains an input proof. A network world record must also pass independent replay before publication.
 
-Local play saves records under the offline account. SQLite creates v10 databases and upgrades v9 on the first writable open, saving a `.v9.bak` first. Keep the adjacent `.blobs` tree together with the database. For writable files older than v9, upgrade a copy to v9 with Carve 0.4.11 first. Sealed v8 through v10 recordings remain readable with `carve-lab verify-run --immutable`.
+Local play saves records under the offline account. SQLite creates v11 databases and upgrades v9 or v10 on the first writable open, saving a `.v9.bak` or `.v10.bak` first. Keep the adjacent `.blobs` tree together with the database. For writable files older than v9, upgrade a copy to v9 with Carve 0.4.11 first. Sealed v8 through v11 recordings remain readable with `carve-lab verify-run --immutable`.
 
 Use [Surf EU](config/deploy/surf-eu.toml) and [Bhop EU](config/deploy/bhop-eu.toml) for ranked deployment on one PostgreSQL 18 instance. The [operator guide](docs/STORAGE.md) covers transport, key provisioning, map repacks, historical records, erasure, backup, restore, repair and offline collection.
 

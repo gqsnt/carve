@@ -1,8 +1,68 @@
 # UDP deployment and qualification
 
-## CRV19
+## CRV20
 
-The version-zero `CRV\0` header remains available for discovery and negotiation. Gameplay requires version 19 and capabilities `0x1fff`. Bit 11 selects CRS2 with checkpoint flag 12 for the Start landing lock. Bit 12 selects CRV19. An incompatible v18 Hello receives “Upgrade Carve • this server requires CRV19 + CRS2” before any baseline. Datagram size is bounded by 1,200 bytes. Discovery and negotiation replies fit the padded request. See the [frozen vectors](../crates/carve-net/tests/crv19_envelope.rs) and [transport budgets](../crates/carve-net/tests/transport/envelope.rs).
+Set `[hub] min_version = 20`, issue CET3 tickets and distribute the Hub public keys before switching players over. Keep each Hub seed private and stable across restarts. The [CRV20 vectors](../crates/carve-net/tests/crv20_envelope.rs) pin the 23 packet kinds and 13 reliable keys. The [CRV19 source](../crates/carve-net/tests/crv19_envelope.rs) remains a frozen historical fixture.
+
+### Discovery and admission
+
+Every datagram fits 1,200 bytes. Integers are little-endian. Strings have a one-byte UTF-8 byte count. The clear control envelope uses `CRV\0`, a tag, a 64-bit nonce or token and a trailing CRC32. Discovery is an untrusted hint. The client waits for a verified Offer and authenticated manifest before selecting files.
+
+1. Query advertises a minimum and maximum version, padded to 448 bytes including framing. Info identifies the selected version. Hello has the same two bytes followed by a `u32` capability mask, a nonzero `u64` nonce, a fresh 32-byte X25519 public key, Identity and player name. Zero padding brings Hello to 625 bytes including framing.
+2. Select the lower of the two maxima if it reaches both minima. This release supports only 20. A client advertising 20–21 can use 20. Mandatory bits are `0x3fff`, including CRS2 at bit 11, CRV19 at bit 12 and CRV20 at bit 13. Extra Hello bits are allowed. A disjoint range or missing required capability gets `UpgradeRequired`. CRV19 Query and Hello get the same message in their original length-prefixed text grammar. The new decoder recognises that exact historical frame as code 1. No gameplay parser runs on those requests.
+3. Cookie authenticates the domain `carve/cookie/20`, five-second bucket, return endpoint and complete serialized Hello using HMAC-SHA256. Prove echoes the bucket, MAC, public key and length-prefixed Hello. Only the current and previous buckets are accepted. Both copies of the key must agree and the MAC must verify before the Hub looks up an invite or touches a public key.
+4. Offer commits to the selected version, capabilities, client nonce, ServerInfo, ephemeral server key and challenge. The Hub signs the client key, Hello and unsigned Offer transcript with Ed25519. The signed Offer fits 608 bytes. Cookie, Info, upgrade replies and admission rejections fit their initiating requests. The client verifies the signer before sending any certificate or lease. X25519 and HKDF-SHA256 derive independent directional keys. Protected packets carry the selected version, high tag bit, routing token, ChaCha20-Poly1305 tag and monotonic 64-bit sequence. The receive window covers 128 sequences.
+5. The encrypted Join carries the possession proof. Catalog requests use the same authentication without allocating a player. A verified manifest binds downloads to the signed scene. Identity carries three `u32` package hints (directory, gameplay and supplement CRCs), then the gameplay and supplement SHA-256 values. Admission compares both digests. A texture or lighting repack may change the directory ID without changing either digest. A changed plane or collision supplement requires a new match.
+
+One Hub shares admission budgets across its worlds. There is one invite per socket address for five seconds, at most four per canonical IP, and at most `max(64, hub.capacity)` in total. IPv4-mapped IPv6 addresses share the IPv4 allowance. Public-key work requires a token from each of two buckets, including before Resume route verification. The IP bucket holds 12 and refills at 8/s. The Hub bucket holds 32 and refills at 125/s. The table holds at most 512 source buckets. Excess requests can receive `RateLimited`. An identical Prove reuses the exact cached Offer without spending tokens or extending its lifetime. A conflicting request cannot displace it. Once admitted, Join and matching Enter retries share a 100 ms full-snapshot cooldown. Reliable delivery and normal input-driven snapshots continue independently.
+
+### Hub identity and key rotation
+
+Each server prints its 32-byte Ed25519 public key as 64 hex digits at the end of its ready line. Distribute this value through an authenticated channel. The Hub signs Offers and Resume leases. The credential issuer signs player certificates and has its own key.
+
+For official addresses add a top-level table in `client.toml`. Replace the placeholders with public keys. Keys are indexed by literal socket address including the port. Use brackets around IPv6 addresses.
+
+```toml
+[pinned_hubs]
+"192.0.2.10:27025" = ["<active public key>", "<next public key>"]
+"[2001:db8::1]:27026" = ["<public key>"]
+```
+
+- `HubTrust::Pinned` accepts one or two distinct configured keys. Generate the next seed on an isolated instance, verify its ready line and distribute both pins while the old key is active. After clients have the overlap, switch the Hub to the new private seed. New connections accept either pin. An old Resume lease requires its original signer, so use a fresh Join after the switch. During rollback retain both pins and restore the old seed. After rollout remove the retired pin. Remove a compromised pin immediately.
+- A community address without pins uses `HubTrust::Tofu`. The client requires a valid signature on first contact. The first authenticated catalog fixes the key in `client.toml.hubs/<address>` beside the profile, with colons replaced by underscores. A custom profile gets the same `.hubs` suffix. With `--no-config` the record lives in memory. An unauthenticated first contact cannot establish who owns a server. Verify its fingerprint independently when identity matters. A malformed record or changed signer fails closed. To move intentionally, verify the new key with the operator and install an explicit pin.
+- An absent signature gives `NetError::UnsignedOffer`. An invalid signature or wrong signer gives `NetError::HubIdentityMismatch`. Only explicitly configured loopback fixtures may use `AllowUnsignedLocalOnly`. There is no client setting for it.
+- A prepared transfer stays on its authenticated transport. A second connection for Resume or transfer preflight must verify the same signer. FastDL disables HTTP redirects, checks each file's size and SHA-256, then verifies a new catalog under the exact original key before committing staged files. A second pin permits a fresh connection, never a signer change during a download.
+
+### Player credentials
+
+Reissue CET2 tickets. The CET3 local ticket holds a private client seed. Only the signed certificate and fresh possession proof cross the encrypted connection. Configure trusted issuer public keys in `[auth]` or `[[auth.keys]]`. The exact signed pair `(iss, kid)` selects the issuer key. The server verifies the audience, assurance, name, issuer signature and client proof.
+
+```toml
+[auth]
+max_ttl_seconds = 604800
+clock_skew_seconds = 60
+```
+
+The example shows the defaults. The three signed `u64` times are Unix seconds. Issued-at (`iat`) and not-before (`nbf`) may lead the server clock by at most the configured skew. Expiry (`exp`) must exceed `iat`, reach `nbf` and be strictly later than the current time. Skew never extends expiry. The maximum lifetime must be positive. The server rejects a longer lifetime and the unbounded value `u64::MAX`.
+
+The signed CRR2 lease binds session, local account, client key and, for an authenticated player, issuer, key ID, signed account ID and certificate expiry. Each grant lasts at most 180 seconds and ends by `exp`. The short-lived in-memory route also respects that deadline. A returning player proves possession and presents matching credentials. A different expiry or issuer requires a fresh Join. Tick, transfer and renewal recheck expiry and the [published key revocations](STORAGE.md#revoke-a-credential-key). An expired or revoked player receives an encrypted refusal before removal. A terminal refusal can cross a transfer boundary even if the two ends disagree about the current world.
+
+### Refusals
+
+CRV20 Reject carries a `u8` reason and optional length-prefixed display text of up to 192 bytes. Unknown codes become `Other`. The text is for display only. Recovery uses `NetError::Rejected { reason: MapMismatch, .. }` for a changed map and the separate local `NetError::TimedOut` for silence. Timeouts have no wire code.
+
+| Code | Reason | Code | Reason |
+|---:|---|---:|---|
+| 0 | Other | 6 | AuthExpired |
+| 1 | UpgradeRequired | 7 | AuthRevoked |
+| 2 | MapMismatch | 8 | Banned |
+| 3 | ServerFull | 9 | InvalidSession |
+| 4 | RateLimited | 10 | HubIdentityMismatch |
+| 5 | AuthRequired | | |
+
+### Gameplay fields
+
+ServerInfo, Offer and WorldTransition carry the full `u8` mode ID and a framed Physics block. Format 1 has a one-byte format, a `u16` payload length of 58, then a `u16` simulation revision, arithmetic, tick rate and body bytes. Five independent 0/1 bytes select autobhop, jump alignment, ramp fix, equalized weapon speed and contact offset. Twelve binary32 values follow in [codec order](../crates/carve-net/src/physics.rs). Live play requires portable V2. Proof and replay readers retain their original 51-byte physics layout and recorded revision. Scores use separate style, phase and flags bytes. Bit 0 means spectating and bit 1 means single stage. The remaining flags are reserved.
 
 The packet tags in order are Hello (1), Offer, Join, Reject, Input, State, Fragment, Peers, Bye, Query and Info (11). Tag 12 is reserved. The remaining tags are Scores (13), ScoreRequest, Cookie, Prove, Reliable, Ack, Recover, Catalog, Events, EventsAck, Enter and Stay (24).
 
@@ -14,7 +74,7 @@ State flag bit 2 and queue bit 7 are reserved and must be clear. The queue is bo
 
 The HUD uses 28 little-endian words and a four-byte change mask. On an unchanged delta, bit 7 of the baseline distance omits the HUD mask. Words 23 and 24 carry signed target differences in ms and u/s. Word 25 packs back and available time in deciseconds, low half first. Word 26 packs the stage and flags. The flag bits in order are rewinding, frozen, exact, approximate, slot, crossed teleport, before restart, target present and target speed present. Word 27 is zero.
 
-Widget values occupy 24 words, three signed integers per slot. The reliable definition list starts with the number of slots through the last definition. Each slot contains its zero-based ID, order, accent, caption and v4 hints, or a single `0xff` for an unused slot. A replay timeline carries no extra widget values.
+`carve-net` owns the eight presentation slots and all 24 signed scalar lanes, three per slot. The reliable definition list starts with the number of slots through the last definition. Each occupied slot contains its zero-based ID, order, accent, caption (up to 20 bytes), a one-byte `hints_len` and exactly 11 bytes of hints. Invalid lengths and truncation fail decoding. An unused slot takes one `0xff` byte. Eight maximum definitions take 289 payload bytes. A replay timeline carries no extra widget values.
 
 ### Reliable messages
 

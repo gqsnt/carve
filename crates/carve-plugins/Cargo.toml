@@ -10,7 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-carve-extensions.workspace = true
+carve-extensions = { workspace = true, optional = true }
 carve-ext-abi.workspace = true
 libm.workspace = true
 sha2.workspace = true
@@ -24,3 +24,6 @@ crc32fast.workspace = true
 
 [dev-dependencies]
 allocation-counter = "0.8"
+
+[features]
+experimental-extensions = ["dep:carve-extensions"]

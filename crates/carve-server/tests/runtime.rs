@@ -62,16 +62,21 @@ fn connect_with(
     let source = h.arrival(prior).context("no public landing")?;
     let arena = h.world(source).arena.clone();
     let mut client = thread::scope(|s| {
+        let trust = auth::HubTrust::Pinned(vec![h.public_key()]);
         let worker = s.spawn(move || {
             Remote::connect_resume(
                 addr,
                 name,
                 arena.identity,
                 &arena.map,
-                ticket,
-                prior,
+                auth::Credentials {
+                    ticket,
+                    resume: prior,
+                    trust: &trust,
+                },
                 || true,
             )
+            .map_err(anyhow::Error::from)
         });
         let start = Instant::now();
         while !worker.is_finished() {
@@ -327,11 +332,7 @@ fn new_client_required_before_any_key_or_admission_work() -> Result<()> {
     socket.set_read_timeout(Some(seconds(2)))?;
     let mut hello = carve_net::encode::hello(
         0,
-        carve_net::Hello {
-            nonce: 3,
-            name: "old".try_into()?,
-            identity: hub.status(0).info.identity,
-        },
+        carve_net::Hello::new(3, hub.status(0).info.identity, "old".try_into()?),
     )
     .unwrap();
     hello[13..15].copy_from_slice(&[18, 18]);
@@ -345,8 +346,8 @@ fn new_client_required_before_any_key_or_admission_work() -> Result<()> {
     let len = socket.recv(&mut packet)?;
     let reject = carve_net::decode(&packet[..len]).context("upgrade response")?;
     assert_eq!(
-        reject.rejection().unwrap().as_str(),
-        "Upgrade Carve • this server requires CRV19 + CRS2"
+        reject.rejection().unwrap().text.as_str(),
+        "Upgrade Carve • this server requires CRV20 + CRS2"
     );
     assert_eq!(hub.status(0).traffic.exchanges, 0);
     assert_eq!(hub.population(), 0);

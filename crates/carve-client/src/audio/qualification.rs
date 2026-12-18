@@ -937,7 +937,7 @@ fn loopback_restart_and_position_only_cut_silence_a_real_floor_drop() -> Result<
         identity: carve_net::Identity {
             directory: 42,
             gameplay: 99,
-            supplement: 0,
+            ..Default::default()
         },
         map,
         reads: Default::default(),
@@ -955,6 +955,7 @@ fn loopback_restart_and_position_only_cut_silence_a_real_floor_drop() -> Result<
         )?;
         let mut service = ServerRuntime::single(server, "127.0.0.1:0".parse()?)?;
         let addr = service.local_addr()?;
+        let trust = carve_net::HubTrust::Pinned(vec![service.public_key()]);
         let remote = thread::scope(|scope| -> Result<_> {
             let client = scope.spawn(|| {
                 carve_net::Remote::connect_as(
@@ -963,8 +964,10 @@ fn loopback_restart_and_position_only_cut_silence_a_real_floor_drop() -> Result<
                     arena.identity,
                     &arena.map,
                     None,
+                    &trust,
                     || true,
                 )
+                .map_err(anyhow::Error::from)
             });
             let start = Instant::now();
             while !client.is_finished() {

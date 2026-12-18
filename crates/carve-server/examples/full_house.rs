@@ -111,12 +111,20 @@ fn main() -> Result<()> {
     let server = Server::new(arena.clone(), Physics::BHOP, Box::new(Sqlite::memory()?))?;
     let mut service = ServerRuntime::named(server, "127.0.0.1:0".parse()?, "Carve • Bhop")?;
     let addr = service.local_addr()?;
+    let trust = carve_net::HubTrust::Pinned(vec![service.public_key()]);
     let (tx, rx) = mpsc::channel();
     thread::scope(|scope| -> Result<()> {
         let host = scope.spawn(|| service.serve(Some(Duration::from_secs(30)), Some(rx)));
         let mut players = vec![];
         for name in NAMES {
-            players.push(Remote::connect(addr, name, arena.identity, &arena.map)?);
+            thread::sleep(Duration::from_millis(125));
+            players.push(Remote::connect(
+                addr,
+                name,
+                arena.identity,
+                &arena.map,
+                &trust,
+            )?);
         }
         let frames = scope.spawn(|| -> Result<()> {
             capture(addr, maps, "standings", "1280x720", DEFAULT_CAPACITY)?;

@@ -38,7 +38,13 @@ impl Server {
         let args = Message::from(args)
             .ok()
             .context("world mode arguments too long")?;
-        self.dispatch_mode(mode, Signal::Command { user, args })
+        self.dispatch_mode(
+            mode,
+            Signal::Command {
+                user: carve_ext_abi::SessionId(user.0),
+                args,
+            },
+        )
     }
 
     pub(super) fn mode_depart(&mut self, id: usize) {
@@ -53,7 +59,7 @@ impl Server {
                 .dispatch_mode(
                     i,
                     Signal::Depart {
-                        user,
+                        user: carve_ext_abi::SessionId(user.0),
                         tick: self.clock,
                     },
                 )
@@ -84,6 +90,7 @@ impl Server {
         ensure!(!overflow, "world mode output limit exceeded");
         for effect in output {
             let (Effect::Notice { user, .. } | Effect::Restart { user }) = effect;
+            let user = SessionId(user.0);
             let Some(&slot) = self.by_session.get(&user) else {
                 continue;
             };
@@ -99,7 +106,7 @@ impl Server {
                 {
                     s.notice(format_args!("{text}"))
                 }
-                Effect::Restart { .. } if !s.watch_only => {
+                Effect::Restart { .. } if !s.watch_only && !s.protected_run() => {
                     self.host.restart(&self.arena.map, &mut s.runner)?;
                     s.drain_notices();
                     s.dismiss();
@@ -107,6 +114,78 @@ impl Server {
                 _ => {}
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use carve_net::Input;
+    use carve_sim::UserCmd;
+
+    struct Reset(carve_ext_abi::SessionId);
+    impl WorldMode for Reset {
+        fn dispatch(&mut self, signal: Signal, emit: &mut dyn FnMut(Effect)) {
+            if let Signal::Command { user, .. } = signal {
+                assert_ne!(self.0, user);
+                emit(Effect::Restart { user: self.0 });
+            }
+        }
+    }
+
+    #[test]
+    fn cross_session_restart_cannot_interrupt_a_protected_run() -> Result<()> {
+        let mut db = Sqlite::memory()?;
+        common::add_course(&mut db)?;
+        let mut world = Server::new(common::arena()?, Physics::BHOP, Box::new(db))?;
+        let target = world.join("runner", false)?;
+        let caller = world.join("caller", false)?;
+        let id = world.session(target).context("target")?.session;
+        assert!(world.modes.is_empty());
+        world.modes.push(Mode {
+            name: "reset",
+            generation: None,
+            instance: Box::new(Reset(carve_ext_abi::SessionId(id.0))),
+        });
+        // Positive control verifies actual dispatch and session lookup.
+        let attempt = world.session(target).unwrap().runner.attempt();
+        world.command(caller, "!mode reset")?;
+        assert_ne!(world.session(target).unwrap().runner.attempt(), attempt);
+        let mut batch = vec![None; world.capacity()];
+        for tick in 1..=50 {
+            batch[target] = Some(TickInput {
+                tick,
+                input: Input {
+                    cmd: UserCmd {
+                        forward: 400.,
+                        ..Default::default()
+                    },
+                    view_epoch: world.session(target).unwrap().runner.view_epoch,
+                },
+                line: None,
+                missing: false,
+            });
+            assert_eq!(world.tick(&batch).errors, 0);
+        }
+        let current = world.session(target).unwrap();
+        assert!(current.protected_run());
+        let before = (
+            current.runner.attempt(),
+            current.runner.player.position,
+            current.runner.view_epoch,
+        );
+        world.command(caller, "!mode reset")?;
+        let current = world.session(target).unwrap();
+        assert!(current.protected_run());
+        assert_eq!(
+            (
+                current.runner.attempt(),
+                current.runner.player.position,
+                current.runner.view_epoch
+            ),
+            before
+        );
         Ok(())
     }
 }

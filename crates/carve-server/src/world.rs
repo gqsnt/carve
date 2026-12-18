@@ -44,6 +44,7 @@ pub struct TickStats {
 pub const DEFAULT_CAPACITY: usize = 32;
 
 pub struct Session {
+    pub(crate) claim: Option<carve_net::auth::ClaimScope>,
     pub principal: Option<carve_db::Principal>,
     pub(crate) chat: chat::Seat,
     pub session: carve_net::SessionId,
@@ -84,6 +85,7 @@ impl Session {
 pub struct World {
     pub channels: carve_net::chat::Channels,
     pub(crate) chat_policy: chat::Policy,
+    #[cfg(feature = "experimental-extensions")]
     pub(crate) modes: Vec<extensions::Mode>,
     pub world_epoch: u32,
     pub arena: Arc<Arena>,
@@ -153,6 +155,7 @@ impl World {
         host.start_writer()?;
         Ok(Self {
             world_epoch: 1,
+            #[cfg(feature = "experimental-extensions")]
             modes: extensions::load(&host.setup().extensions),
             channels: Default::default(),
             chat_policy: Default::default(),
@@ -326,7 +329,10 @@ impl World {
             !self.by_account.contains_key(&account),
             "account already connected"
         );
-        ensure!(self.online() < self.capacity, "server full");
+        ensure!(
+            self.online() < self.capacity,
+            carve_net::RejectReason::ServerFull
+        );
         ensure!(
             !self.slots.iter().flatten().any(|s| s.chat.key == key),
             "name already in use"
@@ -335,7 +341,7 @@ impl World {
             .slots
             .iter()
             .position(Option::is_none)
-            .context("server full")?;
+            .context(carve_net::RejectReason::ServerFull)?;
         let runner = self
             .host
             .join_as(&self.arena.map, account, provider, name, editor)?;
@@ -347,6 +353,7 @@ impl World {
             runner,
             ordered: None,
             principal: None,
+            claim: None,
             reviewing: false,
             archive: None,
             chat: chat::Seat::new(key, u8::from(account.0 > 0), self.chat_policy),
@@ -371,6 +378,7 @@ impl World {
     }
 
     pub fn leave(&mut self, id: usize) {
+        #[cfg(feature = "experimental-extensions")]
         self.mode_depart(id);
         if let Some(slot) = self.slots.get_mut(id)
             && let Some(s) = slot.take()
@@ -400,7 +408,10 @@ impl World {
         let arg = cmd.args;
         match cmd.action {
             Action::Chat(channel) => return self.chat_command(id, channel, arg),
+            #[cfg(feature = "experimental-extensions")]
             Action::Mode => return self.mode_command(id, arg),
+            #[cfg(not(feature = "experimental-extensions"))]
+            Action::Mode => anyhow::bail!("world mode disabled"),
             Action::Admin(op)
                 if self.policy.routed
                     && !matches!(op, Moderation::Unban | Moderation::SetTier)

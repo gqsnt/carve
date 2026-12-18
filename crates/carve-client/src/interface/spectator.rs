@@ -257,7 +257,7 @@ fn live_focus_and_keyboard_playback_without_a_transport() -> anyhow::Result<()> 
         identity: carve_net::Identity {
             directory: 42,
             gameplay: 91,
-            supplement: 0,
+            ..Default::default()
         },
         map: Map::compile(Level {
             collision: b.finish(),

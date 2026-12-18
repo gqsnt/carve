@@ -139,20 +139,12 @@ fn transfer(
     );
     Ok(())
 }
-fn check(
-    data: &mut Decoded,
-    path: &Path,
-    info: ServerInfo,
-    manifest: &Manifest,
-    file: &Download,
-) -> Result<()> {
+fn check(data: &mut Decoded, path: &Path, manifest: &Manifest, file: &Download) -> Result<()> {
     match file.format {
         Format::Bsp => {
-            let bsp = carve_bsp::Bsp::open(path)?;
-            ensure!(
-                bsp.header().directory_id() == info.identity.directory,
-                "downloaded BSP has different directory"
-            );
+            // The signed file SHA covers the whole package. The canonical
+            // gameplay digest is checked with the selected hulls at load.
+            carve_bsp::Bsp::open(path)?;
         }
         Format::CvmapVis => {
             let (scene, m) = Reads::visual(&mut data.reads.vis, path)?;
@@ -162,10 +154,7 @@ fn check(
                 "FastDL visual requires matching distributable provenance"
             );
             ensure!(
-                id.content == manifest.content
-                    && id.source.directory == info.identity.directory
-                    && id.source.gameplay == info.identity.gameplay
-                    && id.source.supplement == info.identity.supplement,
+                id.content == manifest.content,
                 "downloaded visual identity mismatch"
             );
             data.vis = Some(Box::new((scene, m)));
@@ -178,10 +167,7 @@ fn check(
                 "FastDL simulation requires matching distributable provenance"
             );
             ensure!(
-                level.collision.content == manifest.content
-                    && m.source.directory == info.identity.directory
-                    && m.source.gameplay == info.identity.gameplay
-                    && m.source.supplement == info.identity.supplement,
+                level.collision.content == manifest.content,
                 "downloaded simulation identity mismatch"
             );
             data.sim = Some(Box::new((level, m)));
@@ -282,6 +268,10 @@ impl FastDl {
         current: impl FnOnce() -> Result<ServerInfo>,
     ) -> Result<Ready> {
         ensure!(self.enabled, "FastDL disabled");
+        ensure!(
+            manifest.content == info.identity.content(),
+            "invalid FastDL manifest identity"
+        );
         // Only one loading task may reserve this process's cache quota.
         static RESERVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _reservation = RESERVE
@@ -294,7 +284,7 @@ impl FastDl {
         let mut checked = |file: &Download| -> Result<Staged> {
             let item = self.stage(dir, file, &running)?;
             let path = item.temp.as_ref().map_or(&item.path, |t| &t.0);
-            check(&mut data, path, info, manifest, file)?;
+            check(&mut data, path, manifest, file)?;
             Ok(item)
         };
         let vis = find(Format::CvmapVis).map(&mut checked).transpose()?;
@@ -311,7 +301,7 @@ impl FastDl {
         ensure!(running(), "download cancelled");
         let now = current()?;
         ensure!(
-            running() && now.identity == info.identity && now.map == info.map,
+            running() && now.identity.same_gameplay(info.identity) && now.map == info.map,
             "map changed during download"
         );
         ensure!(

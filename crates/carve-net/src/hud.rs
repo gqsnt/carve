@@ -1,7 +1,9 @@
-//! CRV19 carries eight independent presentation slots. Only scalar
+//! CRV20 carries eight independent presentation slots. Only scalar
 //! lanes appear in State. Definitions travel on a reliable channel.
 use super::codec;
-pub use carve_ext_abi::{MAX_SLOTS as SLOTS, SlotId, Values, WidgetDef as Definition};
+pub use super::presentation::{
+    Anchor, Caption, Definition, Hints, ModeHint, SLOTS, SlotId, Values,
+};
 use std::sync::Arc;
 pub(super) const WORDS: usize = SLOTS * 3;
 const _: () = assert!(WORDS == 24);
@@ -16,17 +18,12 @@ pub(super) fn from_lanes(fields: [u32; WORDS]) -> Values {
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct Definitions(pub [Option<Definition>; SLOTS]);
-impl From<&carve_ext_abi::Definitions> for Definitions {
-    fn from(d: &carve_ext_abi::Definitions) -> Self {
-        Self(d.0)
-    }
-}
 impl Definitions {
     pub fn set(&mut self, v: Definition) {
         self.0[v.slot.index()] = Some(v);
     }
     pub fn encode(&self) -> Option<Arc<[u8]>> {
-        let mut b = codec::Buffer::<{ 1 + SLOTS * (24 + carve_ext_abi::Hints::WIDTH) }>::default();
+        let mut b = codec::Buffer::<{ 1 + SLOTS * (25 + Hints::WIDTH) }>::default();
         let n = self
             .0
             .iter()
@@ -39,7 +36,7 @@ impl Definitions {
                     || v.accent > 3
                     || v.caption.trim().is_empty()
                     || v.caption.chars().any(char::is_control)
-                    || carve_ext_abi::Hints::decode(&v.hints.encode()) != Some(v.hints)
+                    || Hints::decode(&v.hints.encode()) != Some(v.hints)
                 {
                     return None;
                 }
@@ -47,6 +44,7 @@ impl Definitions {
                 b.u8(v.order)?;
                 b.u8(v.accent)?;
                 b.string(&v.caption)?;
+                b.u8(Hints::WIDTH as u8)?;
                 b.bytes(&v.hints.encode())?;
             } else {
                 b.u8(255)?;
@@ -75,7 +73,11 @@ impl Definitions {
                 order: r.u8()?,
                 accent: r.u8()?,
                 caption: r.string()?,
-                hints: carve_ext_abi::Hints::decode(r.take(carve_ext_abi::Hints::WIDTH)?)?,
+                hints: {
+                    let len = usize::from(r.u8()?);
+                    (len == Hints::WIDTH).then_some(())?;
+                    Hints::decode(r.take(len)?)?
+                },
             };
             if v.accent > 3 || v.caption.trim().is_empty() {
                 return None;

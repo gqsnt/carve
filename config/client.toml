@@ -12,6 +12,11 @@ auto_props = true
 steam_autodiscovery = true
 # auth_ticket = "client.ticket"
 
+# Use one or two verified 64-digit Ed25519 public keys per official Hub.
+# Unlisted addresses use signed trust on first use. See docs/UDP.md.
+# [pinned_hubs]
+# "192.0.2.10:27025" = ["<active public key>", "<next public key>"]
+
 # Optional individual map settings, after global defaults. Use a map stem.
 # [maps."surf_fast"]
 # max_velocity = 10000.0

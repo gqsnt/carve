@@ -1,5 +1,77 @@
 use super::*;
 
+use carve_net::RejectReason;
+use std::net::IpAddr;
+
+const PENDING_PER_IP: usize = 4;
+const MAX_BUCKETS: usize = 512;
+
+// A token costs one interval of saved time. Integer durations preserve
+// fractional credit, including when several packets arrive in one poll.
+struct Bucket {
+    at: Instant,
+    credit: Duration,
+}
+impl Bucket {
+    fn full(now: Instant, capacity: Duration) -> Self {
+        Self {
+            at: now,
+            credit: capacity,
+        }
+    }
+    fn refill(&mut self, now: Instant, capacity: Duration) {
+        self.credit = capacity.min(
+            self.credit
+                .saturating_add(now.saturating_duration_since(self.at)),
+        );
+        self.at = now.max(self.at);
+    }
+}
+
+pub(super) struct Exchanges {
+    global: Bucket,
+    sources: HashMap<IpAddr, Bucket>,
+    sweep: Instant,
+}
+impl Exchanges {
+    const GLOBAL: Duration = Duration::from_millis(8);
+    const SOURCE: Duration = Duration::from_millis(125);
+    const BURST: Duration = Self::GLOBAL.saturating_mul(32);
+    const SOURCE_BURST: Duration = Self::SOURCE.saturating_mul(12);
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            global: Bucket::full(now, Self::BURST),
+            sources: HashMap::new(),
+            sweep: now + seconds(1),
+        }
+    }
+    fn take(&mut self, ip: IpAddr, now: Instant) -> bool {
+        self.global.refill(now, Self::BURST);
+        if self.global.credit < Self::GLOBAL {
+            return false;
+        }
+        if now >= self.sweep {
+            self.sources
+                .retain(|_, bucket| now.saturating_duration_since(bucket.at) < Self::SOURCE_BURST);
+            self.sweep = now + seconds(1);
+        }
+        if self.sources.len() >= MAX_BUCKETS && !self.sources.contains_key(&ip) {
+            return false;
+        }
+        let source = self
+            .sources
+            .entry(ip)
+            .or_insert_with(|| Bucket::full(now, Self::SOURCE_BURST));
+        source.refill(now, Self::SOURCE_BURST);
+        if source.credit < Self::SOURCE {
+            return false;
+        }
+        source.credit -= Self::SOURCE;
+        self.global.credit -= Self::GLOBAL;
+        true
+    }
+}
+
 impl Realm {
     /// Resolve a manifest request only through this session's own pending
     /// transfer. A map name, CRC or guessed epoch confers no authority.
@@ -17,11 +89,7 @@ impl Realm {
 }
 
 impl ServerRuntime {
-    fn reentry(&self, route: auth::ResumeRoute, now: Instant) -> Option<usize> {
-        let grant = self.grants.get(&route.session)?;
-        if now >= grant.expires || !route.valid(grant.holder) {
-            return None;
-        }
+    fn reentry(&self, route: auth::ResumeRoute, grant: Grant) -> Option<usize> {
         let i = self.find(grant.epoch)?;
         let w = &self.worlds[i];
         if route.preview != 0 {
@@ -41,56 +109,103 @@ impl ServerRuntime {
         let watch = grant.watch.filter(|id| w.game.server.lookup(*id).is_some());
         self.authorize(v, w, Action::for_target(watch)).then_some(i)
     }
+    fn prove(&mut self, addr: SocketAddr, verified: auth::Verified, now: Instant) -> Option<()> {
+        let ip = addr.ip().to_canonical();
+        let mut total = 0;
+        let mut from_ip = 0;
+        // Pending tables belong to worlds. The socket, IP budgets and
+        // total capacity are shared. At most 32 constant-time lookups.
+        for w in &mut self.worlds {
+            let game = &mut w.game;
+            game.pending.expire(now);
+            if let Some(old) = game.pending.offered(addr, now) {
+                if old.verified == verified && !w.quarantined {
+                    transmit(&self.net.socket, &mut game.traffic, addr, &old.response);
+                } else {
+                    game.reject(
+                        &self.net,
+                        addr,
+                        verified.hello.nonce,
+                        RejectReason::RateLimited,
+                    );
+                }
+                return Some(());
+            }
+            total += game.pending.len();
+            from_ip += game.pending.count_for(ip);
+        }
+        let nonce = verified.hello.nonce;
+        if total >= self.config().capacity.max(64)
+            || from_ip >= PENDING_PER_IP
+            || !self.exchanges.take(ip, now)
+        {
+            let j = self.gravity()?;
+            self.worlds[j]
+                .game
+                .reject(&self.net, addr, nonce, RejectReason::RateLimited);
+            return Some(());
+        }
+        // Resume route verification is itself public-key work. A cached
+        // Prove above never verifies another signature or consumes tokens.
+        let mut destination = None;
+        if let Some(route) = verified.route {
+            if let Some(&grant) = self.grants.get(&route.session)
+                && route.valid(grant.holder)
+            {
+                if let Some(i) = self.find(grant.epoch)
+                    && let Err(reason) = self.worlds[i]
+                        .game
+                        .server
+                        .check_claim(grant.claim, auth::now())
+                {
+                    self.worlds[i].game.reject(&self.net, addr, nonce, reason);
+                    return Some(());
+                }
+                if now < grant.expires {
+                    destination = self.reentry(route, grant);
+                }
+            }
+            if destination.is_none() && route.preview != 0 {
+                let j = self.gravity()?;
+                self.worlds[j]
+                    .game
+                    .reject(&self.net, addr, nonce, RejectReason::InvalidSession);
+                return Some(());
+            }
+        }
+        let i = destination.or_else(|| self.gravity())?;
+        let w = &mut self.worlds[i];
+        let mut accepted = None;
+        w.guard(|w| accepted = w.game.invite(&self.net, addr, verified, now));
+        if let Some(p) = w.game.pending.offered(addr, now) {
+            self.routes.insert((addr, p.token), i);
+        }
+        accepted
+    }
+
     fn receive(&mut self, addr: SocketAddr, bytes: &[u8], now: Instant) -> Option<()> {
-        if let Some(reply) = carve_net::upgrade_reply(bytes) {
+        if let Some(reply) = carve_net::upgrade_reply_for(bytes, self.config().min_version) {
             transmit(&self.net.socket, &mut self.traffic, addr, &reply);
             return Some(());
         }
         if let Some(p) = decode(bytes) {
             match p.kind {
-                PacketKind::Query if p.is_query() => {
+                PacketKind::Query => {
+                    let version = p.query_version()?;
                     let info = self.info()?;
-                    let response = encode::info(p.token, info)?;
+                    let response = encode::info_at(p.token, info, version)?;
                     transmit(&self.net.socket, &mut self.traffic, addr, &response);
                     self.traffic.queries += 1;
                     return Some(());
                 }
-                PacketKind::Query | PacketKind::Hello => {
-                    let reply = if let Some(nonce) = p.upgrade_nonce(self.config().min_version) {
-                        encode::reject(nonce, "Upgrade Carve • this server requires CRV19 + CRS2")?
-                    } else if p.kind == PacketKind::Hello && p.token == 0 {
-                        self.gate.cookie(addr, p.hello()?, auth::now())?
-                    } else {
-                        return None;
-                    };
+                PacketKind::Hello if p.token == 0 => {
+                    let reply = self.gate.cookie(addr, p.hello()?, auth::now())?;
                     transmit(&self.net.socket, &mut self.traffic, addr, &reply);
                     return Some(());
                 }
                 PacketKind::Prove => {
                     let verified = self.gate.validate(addr, &p, auth::now())?;
-                    let route = verified.route.and_then(|r| self.reentry(r, now));
-                    if route.is_none() && verified.route.is_some_and(|r| r.preview != 0) {
-                        let j = self.gravity()?;
-                        self.worlds[j].game.reject(
-                            &self.net,
-                            addr,
-                            verified.hello.nonce,
-                            "runner unavailable",
-                        );
-                        return Some(());
-                    }
-                    let i = route.or_else(|| self.gravity())?;
-                    let w = &mut self.worlds[i];
-                    let old = w.game.pending.offered(addr, now).map(|p| p.token);
-                    let mut accepted = None;
-                    w.guard(|w| accepted = w.game.invite(&self.net, addr, verified, now));
-                    if let Some(token) = old {
-                        self.routes.remove(&(addr, token));
-                    }
-                    if let Some(p) = w.game.pending.offered(addr, now) {
-                        self.routes.insert((addr, p.token), i);
-                    }
-                    return accepted;
+                    return self.prove(addr, verified, now);
                 }
                 _ => return None,
             }
@@ -221,7 +336,7 @@ impl ServerRuntime {
                         "account already connected to Hub"
                     );
                 }
-                ensure!(total < max || replacing, "Hub full");
+                ensure!(total < max || replacing, RejectReason::ServerFull);
                 Ok(())
             };
             accepted = action(&self.net, &mut w.game, &mut check);
@@ -307,3 +422,6 @@ impl ServerRuntime {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

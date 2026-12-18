@@ -1,6 +1,6 @@
 use super::*;
 use crate::reliable::{Channel, Key};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use auth::{Initiator, Session, Ticket};
 use carve_sim::game::{Map, Step};
 use std::{
@@ -180,18 +180,19 @@ struct Welcome {
     anchor: Option<Authoritative>,
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "The bounded display text stays inline in NetError"
+)]
 impl Remote {
-    pub fn connect(address: SocketAddr, name: &str, identity: Identity, map: &Map) -> Result<Self> {
-        Self::connect_while(address, name, identity, map, || true)
-    }
-    pub fn connect_while(
+    pub fn connect(
         address: SocketAddr,
         name: &str,
         identity: Identity,
         map: &Map,
-        running: impl Fn() -> bool,
-    ) -> Result<Self> {
-        Self::connect_as(address, name, identity, map, None, running)
+        trust: &HubTrust,
+    ) -> Result<Self, NetError> {
+        Self::connect_as(address, name, identity, map, None, trust, || true)
     }
     pub fn connect_as(
         address: SocketAddr,
@@ -199,19 +200,30 @@ impl Remote {
         identity: Identity,
         map: &Map,
         ticket: Option<&Ticket>,
+        trust: &HubTrust,
         running: impl Fn() -> bool,
-    ) -> Result<Self> {
-        Self::connect_resume(address, name, identity, map, ticket, None, running)
+    ) -> Result<Self, NetError> {
+        Self::connect_resume(
+            address,
+            name,
+            identity,
+            map,
+            auth::Credentials {
+                ticket,
+                trust,
+                resume: None,
+            },
+            running,
+        )
     }
     pub fn connect_resume(
         address: SocketAddr,
         name: &str,
         identity: Identity,
         map: &Map,
-        ticket: Option<&Ticket>,
-        resume: Option<&auth::Resume>,
+        credentials: auth::Credentials<'_>,
         running: impl Fn() -> bool,
-    ) -> Result<Self> {
+    ) -> Result<Self, NetError> {
         let Welcome {
             socket,
             info,
@@ -219,7 +231,7 @@ impl Remote {
             receiver,
             mut sync,
             anchor,
-        } = Self::handshake(address, name, identity, Some(map), ticket, resume, running)?;
+        } = Self::handshake(address, name, identity, Some(map), credentials, running)?;
         let auth = anchor.context("no initial snapshot")?;
         let mut client = Client::new(info.physics, &auth);
         client.activate(map, sync.course.clone().context("missing initial course")?);
@@ -246,41 +258,34 @@ impl Remote {
             handoff: None,
         })
     }
-    /// Missing-map preflight uses exactly the same post-cookie admission.
-    /// An authenticated catalog request never takes a runner slot.
-    pub fn manifest(
-        address: SocketAddr,
-        name: &str,
-        identity: Identity,
-        ticket: Option<&Ticket>,
-        running: impl Fn() -> bool,
-    ) -> Result<(ServerInfo, Manifest)> {
-        Self::manifest_for(address, name, identity, ticket, None, running)
-    }
-    /// Use the same signed route as a reconnect or an outstanding Prepare.
+    /// Authenticated catalog-only preflight. The caller retains the verified
+    /// identity before fetching any file or starting a separate Join.
     pub fn manifest_for(
         address: SocketAddr,
         name: &str,
         identity: Identity,
-        ticket: Option<&Ticket>,
-        route: Option<&auth::Resume>,
+        credentials: auth::Credentials<'_>,
         running: impl Fn() -> bool,
-    ) -> Result<(ServerInfo, Manifest)> {
-        let mut w = Self::handshake(address, name, identity, None, ticket, route, running)?;
+    ) -> Result<(ServerInfo, Manifest, carve_sim::Hash), NetError> {
+        let mut w = Self::handshake(address, name, identity, None, credentials, running)?;
         if let Some(p) = encode::bye(w.security.token()) {
             let _ = send(&w.socket, &mut w.security, &p);
         }
-        Ok((w.info, w.sync.manifest.context("no asset manifest")?))
+        let server = w.sync.resume.ok_or(NetError::UnsignedOffer)?.server();
+        Ok((
+            w.info,
+            w.sync.manifest.context("no asset manifest")?,
+            server,
+        ))
     }
     fn handshake(
         address: SocketAddr,
         name: &str,
         identity: Identity,
         map: Option<&Map>,
-        ticket: Option<&Ticket>,
-        resume: Option<&auth::Resume>,
+        credentials: auth::Credentials<'_>,
         running: impl Fn() -> bool,
-    ) -> Result<Welcome> {
+    ) -> Result<Welcome, NetError> {
         let socket = UdpSocket::bind(if address.is_ipv4() {
             "0.0.0.0:0"
         } else {
@@ -291,17 +296,17 @@ impl Remote {
         let nonce = RandomState::new()
             .hash_one((address, socket.local_addr()?, Instant::now()))
             .max(1);
-        let hello = Hello {
+        let hello = Hello::new(
             nonce,
             identity,
-            name: Name::from(name).ok().context("name exceeds 48 bytes")?,
-        };
-        ensure!(
-            !name.is_empty() && name.trim() == name && !name.chars().any(char::is_control),
-            "invalid player name"
+            Name::from(name).ok().context("name exceeds 48 bytes")?,
         );
-        let mut init = Some(Initiator::new(hello)?);
-        let mut request = encode::hello(0, hello).context("hello")?;
+        if name.is_empty() || name.trim() != name || name.chars().any(char::is_control) {
+            return Err(anyhow::anyhow!("invalid player name").into());
+        }
+        let initiator = Initiator::new(hello)?;
+        let mut request = encode::hello(0, initiator.hello).context("hello")?;
+        let mut init = Some(initiator);
         let mut auth: Option<(ServerInfo, Session, Receiver)> = None;
         let mut sync = Sync::default();
         let mut anchor: Option<Authoritative> = None;
@@ -315,7 +320,7 @@ impl Remote {
                 {
                     let _ = send(&socket, session, &p);
                 }
-                bail!("Connection cancelled");
+                return Err(anyhow::anyhow!("Connection cancelled").into());
             }
             let now = Instant::now();
             if now >= retry {
@@ -346,16 +351,15 @@ impl Remote {
                     continue;
                 };
                 match p.kind {
-                    PacketKind::Reject => bail!(
-                        "server declined connection • {}",
-                        p.rejection().context("bad rejection")?
-                    ),
+                    PacketKind::Reject => {
+                        return Err(p.rejection().context("bad rejection")?.into());
+                    }
                     PacketKind::Reliable | PacketKind::Ack | PacketKind::Recover => {
                         if let Err(e) = sync.receive(&socket, session, &p, map, info.physics, 0) {
                             if let Some(bye) = encode::bye(session.token()) {
                                 let _ = send(&socket, session, &bye);
                             }
-                            return Err(e);
+                            return Err(e.into());
                         }
                     }
                     PacketKind::State | PacketKind::Fragment => {
@@ -363,7 +367,9 @@ impl Remote {
                             anchor = Some(a);
                         }
                     }
-                    PacketKind::Bye => bail!("map changed during handshake"),
+                    PacketKind::Bye => {
+                        return Err(anyhow::anyhow!("map changed during handshake").into());
+                    }
                     _ => {}
                 }
                 if (map.is_none() && sync.manifest.is_some())
@@ -371,6 +377,13 @@ impl Remote {
                         .as_ref()
                         .is_some_and(|s| sync.ready(s.view.course_generation))
                 {
+                    if sync
+                        .manifest
+                        .as_ref()
+                        .is_none_or(|m| m.content != info.identity.content())
+                    {
+                        return Err(anyhow::anyhow!("manifest differs from signed offer").into());
+                    }
                     socket.set_read_timeout(None)?;
                     socket.set_nonblocking(true)?;
                     let (info, security, receiver) = auth.context("missing admission")?;
@@ -391,25 +404,27 @@ impl Remote {
             match p.kind {
                 PacketKind::Reject if p.token == nonce => {
                     if let Some(reason) = p.rejection() {
-                        bail!("server declined connection • {reason}");
+                        return Err(reason.into());
                     }
                 }
                 PacketKind::Cookie => {
-                    if let Some(answer) =
-                        init.as_ref().and_then(|c| c.answer_with_resume(&p, resume))
+                    if let Some(answer) = init
+                        .as_ref()
+                        .and_then(|c| c.answer_with_resume(&p, credentials.resume))
                     {
                         request = answer;
                         retry = now;
                     }
                 }
                 PacketKind::Offer
-                    if p.offer()
-                        .is_some_and(|o| o.nonce == nonce && o.info.identity == identity) =>
+                    if p.offer().is_some_and(|o| {
+                        o.nonce == nonce && o.info.identity.same_gameplay(identity)
+                    }) =>
                 {
                     let (info, session, join, next) = init
                         .take()
                         .context("unexpected offer")?
-                        .accept_hub(bytes, ticket, resume)?;
+                        .accept_hub(bytes, address, credentials)?;
                     sync.resume = next;
                     if let Some(r) = &mut sync.resume {
                         r.scene = Some(info);
@@ -426,7 +441,7 @@ impl Remote {
                 _ => {}
             }
         }
-        bail!("timed out connecting to {address}")
+        Err(NetError::TimedOut)
     }
     pub fn peer_ids(&self) -> [SessionId; VISIBLE_PEERS] {
         self.peers.occupants()
@@ -462,13 +477,14 @@ impl Remote {
     /// Advance a committed, preloaded world without opening a new socket.
     /// The old view stays visible while waiting for an authenticated baseline.
     /// If Enter or its reply is lost, re-send Enter with a fresh AEAD counter.
-    pub fn poll_commit(&mut self, map: &Map, offer: WorldTransition) -> Result<bool> {
-        ensure!(
-            offer.phase == world::Phase::Commit
-                && self.transition() == Some(offer)
-                && self.token != 0,
-            "stale world commit"
-        );
+    pub fn poll_commit(&mut self, map: &Map, offer: WorldTransition) -> Result<bool, NetError> {
+        if offer.phase != world::Phase::Commit
+            || self.transition() != Some(offer)
+            || self.token == 0
+            || offer.info.identity.content() != map.collision.content
+        {
+            return Err(anyhow::anyhow!("stale world commit").into());
+        }
         let dest = offer.destination;
         let now = Instant::now();
         if self.handoff.is_none() {
@@ -488,11 +504,12 @@ impl Remote {
             self.security.enter_world(dest.serial);
         }
         let h = self.handoff.as_mut().context("missing transfer")?;
-        ensure!(h.destination == dest, "transfer in progress");
-        ensure!(
-            now.duration_since(h.started) < Duration::from_secs(8),
-            "destination timed out"
-        );
+        if h.destination != dest {
+            return Err(anyhow::anyhow!("transfer in progress").into());
+        }
+        if now.duration_since(h.started) >= Duration::from_secs(8) {
+            return Err(NetError::TimedOut);
+        }
         if now >= h.retry {
             let enter = dest.enter(self.token).context("invalid destination")?;
             match send(&self.socket, &mut self.security, &enter) {
@@ -544,7 +561,10 @@ impl Remote {
                         send(&self.socket, &mut self.security, &ack)?;
                     }
                 }
-                PacketKind::Bye if p.payload.is_empty() => bail!("server closed the connection"),
+                PacketKind::Reject => return Err(p.rejection().context("bad rejection")?.into()),
+                PacketKind::Bye if p.payload.is_empty() => {
+                    return Err(anyhow::anyhow!("server closed the connection").into());
+                }
                 _ => {}
             }
             if h.anchor
@@ -699,6 +719,14 @@ impl Remote {
             .filter(|c| self.show == Some(track) && c.rules.track == track)
             .map_or(&[], |c| &c.rules.zones)
     }
+    /// Re-request the initial full snapshot on an admitted session. The
+    /// Hub shares its retry cooldown with Enter. This sends no game input.
+    pub fn retry_snapshot(&mut self) -> Result<(), NetError> {
+        let join = codec::packet(PacketKind::Join, self.token, |_| Some(())).context("Join")?;
+        send(&self.socket, &mut self.security, &join)?;
+        Ok(())
+    }
+
     pub fn request_full_state(&mut self) -> Result<()> {
         send(
             &self.socket,
@@ -710,7 +738,7 @@ impl Remote {
     pub fn age(&self) -> Duration {
         self.last_snapshot.elapsed()
     }
-    pub fn poll(&mut self, map: &Map) -> Result<Adjust> {
+    pub fn poll(&mut self, map: &Map) -> Result<Adjust, NetError> {
         self.poll_observed(map, |_| {})
     }
 
@@ -719,14 +747,16 @@ impl Remote {
         &mut self,
         map: &Map,
         mut on_snapshot: impl FnMut(Instant),
-    ) -> Result<Adjust> {
+    ) -> Result<Adjust, NetError> {
         if self.handoff.is_some() {
             return Ok(Adjust {
                 matched: true,
                 ..Default::default()
             });
         }
-        ensure!(self.token != 0, "disconnected");
+        if self.token == 0 {
+            return Err(anyhow::anyhow!("disconnected").into());
+        }
         let mut buf = [0; MAX_PACKET + 1];
         let mut total = Adjust {
             matched: true,
@@ -786,7 +816,10 @@ impl Remote {
                         self.waiting = Some(state);
                     }
                 }
-                PacketKind::Bye if p.payload.is_empty() => bail!("server closed the connection"),
+                PacketKind::Reject => return Err(p.rejection().context("bad rejection")?.into()),
+                PacketKind::Bye if p.payload.is_empty() => {
+                    return Err(anyhow::anyhow!("server closed the connection").into());
+                }
                 _ => {}
             }
             if self.sync.installed != self.sync.generation && self.sync.ready(self.sync.generation)
@@ -811,7 +844,9 @@ impl Remote {
                 total.replayed += adjust.replayed;
             }
         }
-        ensure!(self.age() < Duration::from_secs(10), "server timed out");
+        if self.age() >= Duration::from_secs(10) {
+            return Err(NetError::TimedOut);
+        }
         Ok(total)
     }
     pub fn step(&mut self, map: &Map, cmd: UserCmd, command: Option<Text>) -> Result<Step> {

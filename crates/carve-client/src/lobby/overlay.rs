@@ -1,4 +1,4 @@
-//! Read-only projection of the CRV19 channel directory. Refreshing
+//! Read-only projection of the CRV20 channel directory. Refreshing
 //! the model never opens a page or grabs focus.
 use super::*;
 use crate::{game::Game, interface::Interface};

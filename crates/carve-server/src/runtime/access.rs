@@ -18,11 +18,28 @@ impl Action {
 
 #[derive(Clone, Copy)]
 pub(super) struct Grant {
+    pub claim: Option<auth::ClaimScope>,
     pub epoch: u32,
     pub account: AccountId,
     pub holder: carve_sim::Hash,
     pub expires: Instant,
     pub watch: Option<SessionId>,
+}
+
+impl Grant {
+    // Limit the routing hint as well as the signed lease. The absolute
+    // claim time is checked separately, including on clock adjustments.
+    pub(super) fn deadline(
+        last: Instant,
+        claim: Option<auth::ClaimScope>,
+        now: Instant,
+        wall: u64,
+    ) -> Instant {
+        let grace = last + GRACE;
+        claim.map_or(grace, |c| {
+            grace.min(now + GRACE.min(Duration::from_secs(c.exp.saturating_sub(wall))))
+        })
+    }
 }
 
 /// The snapshot belongs to the calling session. An empty destination
@@ -113,10 +130,11 @@ impl ServerRuntime {
         self.grants.insert(
             s.session,
             Grant {
+                claim: s.claim,
                 epoch: w.epoch(),
                 account: s.runner.id,
                 holder,
-                expires: peer.last + GRACE,
+                expires: Grant::deadline(peer.last, s.claim, peer.last, auth::now()),
                 watch: s.target().map(|t| t.session),
             },
         );

@@ -53,20 +53,12 @@ type Hash = [u8; 32];
 
 /// Validate before publishing either member, including when a server supplies
 /// no downloadable files. The wire CRCs alone cannot identify a revision.
-pub(crate) fn verify(
-    level: &Selection,
-    source: sim::Source,
-    content: ContentIdentity,
-) -> Result<()> {
+pub(crate) fn verify(level: &Selection, content: ContentIdentity) -> Result<()> {
     if let Some(info) = level.info {
         let expected = level
             .expected
             .context("Missing authenticated content hashes")?;
-        if expected != content
-            || source.directory != info.identity.directory
-            || source.gameplay != info.identity.gameplay
-            || source.supplement != info.identity.supplement
-        {
+        if expected != content || expected != info.identity.content() {
             return Err(crate::options::MapIssue::new(info, expected, &level.checked, true).into());
         }
     }
@@ -308,16 +300,7 @@ pub(crate) fn raw(
     {
         match pair.restore(o, level, running) {
             Ok((scene, arena, assets)) => {
-                let id = arena.identity;
-                verify(
-                    level,
-                    sim::Source {
-                        directory: id.directory,
-                        gameplay: id.gameplay,
-                        supplement: id.supplement,
-                    },
-                    arena.map.collision.content,
-                )?;
+                verify(level, arena.map.collision.content)?;
                 return Ok((scene, arena, assets));
             }
             Err(e) => eprintln!("Ignoring stale local map cache  {e:#}"),
@@ -366,7 +349,7 @@ pub(crate) fn raw(
         gameplay: reads.gameplay_crc,
         supplement,
     };
-    verify(level, source, data.collision.content)?;
+    verify(level, data.collision.content)?;
     ensure!(running(), "Loading cancelled");
     let mut scene = Scene::load(&mut bsp, textured.then_some(&mut assets), o.texture_limit)?;
     scene.complete_props(&data.collision)?;

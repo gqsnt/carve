@@ -90,6 +90,15 @@ pub enum Provision {
 }
 pub enum Operation {
     Account(Principal, Provision),
+    RevokeKey {
+        issuer: String,
+        kid: String,
+        reason: String,
+    },
+    UnrevokeKey {
+        issuer: String,
+        kid: String,
+    },
     EraseLocal(AccountId),
     Review(RecordId, Eligibility),
     /// Trusted operator import onto a specifically identified board.
@@ -630,9 +639,53 @@ impl Tx<'_, '_> {
         );
         self.publish(publication::RENAME, id)
     }
+    fn set_revocation(&mut self, issuer: &str, kid: &str, reason: Option<&str>) -> Result<()> {
+        ensure!(
+            valid_text(issuer, 64) && !issuer.starts_with('@') && valid_text(kid, 32),
+            "invalid issuer or key id"
+        );
+        let action = if let Some(reason) = reason {
+            ensure!(valid_text(reason, 512), "provide a valid revocation reason");
+            exec!(self,"INSERT INTO revoked_keys(issuer,kid,revoked_at,reason) VALUES($1,$2,$3,$4)
+                ON CONFLICT(issuer,kid) DO UPDATE SET revoked_at=excluded.revoked_at,reason=excluded.reason",
+                issuer,kid,now()?,reason);
+            "revoke-key"
+        } else {
+            ensure!(
+                exec!(
+                    self,
+                    "DELETE FROM revoked_keys WHERE issuer=$1 AND kid=$2",
+                    issuer,
+                    kid
+                ) == 1,
+                "key is not revoked"
+            );
+            "unrevoke-key"
+        };
+        // The policy trigger and audit event commit atomically.
+        self.audit(
+            AccountId(0),
+            action,
+            &format!("issuer {issuer:?} kid {kid:?}"),
+            None,
+            reason.unwrap_or_default(),
+        )
+    }
     fn apply(&mut self, op: Operation, key: Option<&SanctionKey>) -> Result<Option<AccountId>> {
         let console = AccountId(0);
         let (p, action) = match op {
+            Operation::RevokeKey {
+                issuer,
+                kid,
+                reason,
+            } => {
+                self.set_revocation(&issuer, &kid, Some(&reason))?;
+                return Ok(None);
+            }
+            Operation::UnrevokeKey { issuer, kid } => {
+                self.set_revocation(&issuer, &kid, None)?;
+                return Ok(None);
+            }
             Operation::ImportLegacyRun(run) => {
                 self.import(run)?;
                 return Ok(None);

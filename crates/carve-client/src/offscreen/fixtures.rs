@@ -98,19 +98,19 @@ fn volumes(play: &mut Play) -> Result<()> {
     Ok(())
 }
 pub(super) fn widget_bank(game: &mut crate::game::Game) -> Result<()> {
-    use carve_ext_abi::{MAX_SLOTS, SlotId, WidgetDef};
     use carve_net::Definitions;
+    use carve_net::hud::{Definition as WidgetDef, SLOTS as MAX_SLOTS, SlotId};
     let mut defs = Definitions::default();
     for i in 0..MAX_SLOTS as u8 {
         let slot = SlotId::new(i).context("invalid test slot")?;
         defs.set(WidgetDef {
             slot,
             order: MAX_SLOTS as u8 - i,
-            caption: carve_ext_abi::Caption::from(&format!("Metric {}", i + 1))
+            caption: carve_net::hud::Caption::from(&format!("Metric {}", i + 1))
                 .ok()
                 .context("test caption")?,
             accent: i % 4,
-            hints: carve_ext_abi::Hints {
+            hints: carve_net::hud::Hints {
                 bands: [[5, 10, 20], [0; 3], [5, 10, 20]],
                 ..Default::default()
             },

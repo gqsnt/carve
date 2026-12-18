@@ -112,11 +112,14 @@ struct Process {
 }
 impl Process {
     fn new(root: &Path, tag: &str) -> Result<Self> {
+        Self::configured(root, tag, &root.join("server.toml"))
+    }
+    fn configured(root: &Path, tag: &str, config: &Path) -> Result<Self> {
         let log = root.join(format!("{tag}.log"));
         let out = fs::File::create(&log)?;
         let child = Command::new(env!("CARGO_BIN_EXE_carve-server"))
             .arg("--config")
-            .arg(root.join("server.toml"))
+            .arg(config)
             .args(["--console", "--seconds", "40"])
             .stdout(out.try_clone()?)
             .stderr(out)
@@ -205,9 +208,7 @@ fn play(
     }
     Ok(())
 }
-#[test]
-#[ignore = "run inside tools/bench/pg-cluster.sh"]
-fn two_servers_shared_finishes_ghost_and_listener_resync() -> Result<()> {
+fn private_cluster() -> Result<PathBuf> {
     let root = PathBuf::from(std::env::var("PGHOST")?).canonicalize()?;
     let scratch = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../scratch")
@@ -230,6 +231,13 @@ fn two_servers_shared_finishes_ghost_and_listener_resync() -> Result<()> {
             ),
         "unexpected cluster configuration"
     );
+    Ok(root)
+}
+
+#[test]
+#[ignore = "run inside tools/bench/pg-cluster.sh"]
+fn two_servers_shared_finishes_ghost_and_listener_resync() -> Result<()> {
+    let root = private_cluster()?;
     let arena = test_arena(&root)?;
     let issuer = Issuer::generate()?;
     use carve_db::{
@@ -276,6 +284,9 @@ issuer="{}"
     fs::write(root.join("sanction.key"), [42; 32])?;
     let mut a = Process::new(&root, "alpha")?;
     let mut b = Process::new(&root, "bravo")?;
+    let trust = auth::HubTrust::Pinned(vec![
+        auth::ServerKey::load(&root.join("carve-hub.seed"))?.public(),
+    ]);
     let open = |s: &Process, id: i64, name: &str| -> Result<Remote> {
         let ticket = issuer.mint(id, "test", name, "dev", "carve", auth::now() + 180)?;
         Remote::connect_as(
@@ -284,8 +295,10 @@ issuer="{}"
             arena.identity,
             &arena.map,
             Some(&ticket),
+            &trust,
             || true,
         )
+        .map_err(Into::into)
     };
     let mut x = open(&a, 71, "Anna")?;
     let mut y = open(&b, 72, "Bob")?;
@@ -388,7 +401,9 @@ issuer="{}"
         Some("!ban Bob 2h test propagation"),
     )?;
     ensure!(y.poll(&arena.map).is_err(), "remote ban did not disconnect");
-    assert!(matches!(open(&b,72,"Bob"),Err(e) if e.to_string().contains("banned")));
+    assert!(
+        matches!(open(&b,72,"Bob"),Err(e) if matches!(e.downcast_ref::<carve_net::NetError>(),Some(carve_net::NetError::Rejected{reason:carve_net::RejectReason::Banned,..})))
+    );
     play(
         &arena,
         &mut [&mut x],
@@ -451,9 +466,197 @@ issuer="{}"
     if start.elapsed() >= Duration::from_millis(1500) {
         bail!("missed ban not enforced before periodic poll");
     }
-    assert!(matches!(open(&b,72,"Bob"),Err(e) if e.to_string().contains("banned")));
+    assert!(
+        matches!(open(&b,72,"Bob"),Err(e) if matches!(e.downcast_ref::<carve_net::NetError>(),Some(carve_net::NetError::Rejected{reason:carve_net::RejectReason::Banned,..})))
+    );
     x.disconnect();
     a.stop()?;
     b.stop()?;
     Ok(())
+}
+
+#[test]
+#[ignore = "requires a new disposable PostgreSQL 18 cluster"]
+fn two_hubs_publish_issuer_key_revocation_without_restart() -> Result<()> {
+    use carve_net::{
+        NetError, RejectReason,
+        auth::{Credentials, HubTrust},
+    };
+    let root = private_cluster()?;
+    let arena = test_arena(&root)?;
+    let first = Issuer::generate()?;
+    let second = Issuer::generate()?;
+    fs::write(root.join("sanction.key"), [42; 32])?;
+    let start = |tag: &str| -> Result<_> {
+        let config = root.join(format!("{tag}.toml"));
+        let key = auth::ServerKey::open_or_create(&root.join(format!("{tag}.seed")))?;
+        fs::write(
+            &config,
+            format!(
+                r#"
+bind="127.0.0.1:0"
+maps_dir="."
+mode="bhop"
+cache_enabled=false
+postgres_env="CARVE_TEST_POSTGRES"
+blob_dir="shared"
+[hub]
+key_file="{tag}.seed"
+[auth]
+allow_guest=false
+sanction_hmac_key_file="sanction.key"
+max_ttl_seconds=900
+clock_skew_seconds=10
+[[auth.keys]]
+iss="carve-dev"
+kid="kid1"
+issuer="{}"
+[[auth.keys]]
+iss="carve-dev"
+kid="kid2"
+issuer="{}"
+"#,
+                first.public_key(),
+                second.public_key()
+            ),
+        )?;
+        Ok((
+            Process::configured(&root, tag, &config)?,
+            HubTrust::Pinned(vec![key.public()]),
+        ))
+    };
+    let (mut a, trust_a) = start("alpha")?;
+    let (mut b, trust_b) = start("bravo")?;
+    assert_ne!(trust_a, trust_b);
+    let listeners = format!(
+        "SELECT count(DISTINCT application_name) FROM pg_stat_activity WHERE application_name IN ('carve-listen-{}','carve-listen-{}')",
+        a.child.id(),
+        b.child.id()
+    );
+    assert_eq!(query(&listeners)?, "2");
+    let open = |s: &Process,
+                trust: &HubTrust,
+                name: &str,
+                ticket: &auth::Ticket,
+                resume: Option<&auth::Resume>|
+     -> Result<Remote> {
+        Ok(Remote::connect_resume(
+            s.addr,
+            name,
+            arena.identity,
+            &arena.map,
+            Credentials {
+                trust,
+                ticket: Some(ticket),
+                resume,
+            },
+            || true,
+        )?)
+    };
+    let expires = auth::now() + 300;
+    let old = first.mint(101, "test", "Pilot", "kid1", "carve", expires)?;
+    let good = second.mint(102, "test", "Racer", "kid2", "carve", expires)?;
+    let mut x = open(&a, &trust_a, "Pilot", &old, None)?;
+    let mut y = open(&b, &trust_b, "Pilot", &old, None)?;
+    let mut stable = open(&a, &trust_a, "Racer", &good, None)?;
+    play(&arena, &mut [&mut x, &mut y, &mut stable], 10, 0., None)?;
+    let prior = x.resume().context("missing grant")?.clone();
+    assert!(prior.available());
+    let snapshots = stable.stats().snapshots;
+    let manage = |verb: &str| -> Result<()> {
+        let result = Command::new(env!("CARGO_BIN_EXE_carve-server"))
+            .arg("--config")
+            .arg(root.join("bravo.toml"))
+            .args(["--manage", verb, "carve-dev", "kid1"])
+            .output()?;
+        ensure!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        ensure!(
+            String::from_utf8(result.stdout)?.contains("Operation committed"),
+            "operation failed"
+        );
+        Ok(())
+    };
+    let epoch = || -> Result<u64> { Ok(query("SELECT epoch FROM carve.meta")?.parse()?) };
+    let before = epoch()?;
+    manage("revoke-key")?;
+    let updated = epoch()?;
+    assert!(updated > before);
+    assert_eq!(
+        query("SELECT epoch FROM carve.publication WHERE scope=0 AND subject=0")?,
+        updated.to_string()
+    );
+    assert_eq!(
+        query("SELECT issuer,kid,reason FROM carve.revoked_keys")?,
+        "carve-dev|kid1|operator"
+    );
+    let limit = Instant::now() + Duration::from_secs(5);
+    for player in [&mut x, &mut y] {
+        loop {
+            match player.poll(&arena.map) {
+                Err(NetError::Rejected {
+                    reason: RejectReason::AuthRevoked,
+                    ..
+                }) => break,
+                Err(err) => return Err(err.into()),
+                Ok(_) => {}
+            }
+            ensure!(Instant::now() < limit, "active session still playing");
+            play(&arena, &mut [&mut stable], 1, 0., None)?;
+        }
+    }
+    let revoked = |r: Result<Remote>| -> Result<()> {
+        let err = r.err().context("revoked credential accepted")?;
+        ensure!(
+            matches!(
+                err.downcast_ref::<NetError>(),
+                Some(NetError::Rejected {
+                    reason: RejectReason::AuthRevoked,
+                    ..
+                })
+            ),
+            "unexpected {err:#}"
+        );
+        Ok(())
+    };
+    revoked(open(&a, &trust_a, "Pilot", &old, Some(&prior)))?;
+    revoked(open(&a, &trust_a, "Pilot", &old, None))?;
+    revoked(open(&b, &trust_b, "Pilot", &old, None))?;
+    let mut fresh = open(&b, &trust_b, "Racer", &good, None)?;
+    play(&arena, &mut [&mut stable, &mut fresh], 12, 0., None)?;
+    assert!(stable.stats().snapshots > snapshots);
+    println!(
+        "PG18 policy epoch {before} → {updated}. Both kid1 sessions closed with AuthRevoked. Resume and new joins denied. Existing and new kid2 sessions advanced."
+    );
+    manage("unrevoke-key")?;
+    assert!(epoch()? > updated);
+    assert_eq!(query("SELECT count(*) FROM carve.revoked_keys")?, "0");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut restored = loop {
+        match open(&a, &trust_a, "Pilot", &old, None) {
+            Ok(p) => break p,
+            Err(e) if Instant::now() < deadline => {
+                revoked(Err(e))?;
+                play(&arena, &mut [&mut stable, &mut fresh], 15, 0., None)?;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    play(
+        &arena,
+        &mut [&mut restored, &mut stable, &mut fresh],
+        12,
+        0.,
+        None,
+    )?;
+    assert_eq!(query(&listeners)?, "2");
+    assert!(a.child.try_wait()?.is_none() && b.child.try_wait()?.is_none());
+    println!(
+        "Both original Hub processes and listeners still live after unrevoke-key. New kid1 login accepted."
+    );
+    a.stop()?;
+    b.stop()
 }

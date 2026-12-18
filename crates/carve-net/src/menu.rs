@@ -73,7 +73,7 @@ impl Table {
         })
     }
 }
-/// CRV19 sheet cells always carry a bounded text representation. A client
+/// CRV20 sheet cells always carry a bounded text representation. A client
 /// unfamiliar with a column's formatting hint still shows its contents.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]

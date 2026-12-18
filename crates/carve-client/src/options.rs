@@ -149,6 +149,7 @@ pub struct Level {
     pub props: Option<PathBuf>,
     pub auto_props: bool,
     pub(crate) decoded: crate::cache::Decoded,
+    pub(crate) hub_key: Option<carve_sim::Hash>,
     pub(crate) expected: Option<carve_sim::ContentIdentity>,
     pub(crate) checked: Vec<PathBuf>,
 }
@@ -755,26 +756,34 @@ impl Options {
         } else {
             None
         };
-        // The small discovery packet contains CRCs. Only the authenticated
-        // preflight binds both canonical SHA-256 values before a local cook.
-        let manifest = info
-            .map(|i| -> Result<_> {
-                let addr = self.connect.context("missing server address")?;
-                let (bound, manifest) = carve_net::Remote::manifest_for(
-                    addr,
-                    &self.name,
-                    i.identity,
-                    self.ticket()?.as_ref(),
-                    route,
-                    &running,
-                )?;
-                ensure!(
-                    bound.identity == i.identity && bound.map == i.map,
-                    "server rotated before preflight"
-                );
-                Ok(manifest)
-            })
-            .transpose()?;
+        // Discovery is an untrusted routing hint. Only the signed preflight
+        // selects the scene, download descriptors and signer for this Join.
+        let preflight = |address, identity, trust: &carve_net::HubTrust| -> Result<_> {
+            Ok(carve_net::Remote::manifest_for(
+                address,
+                &self.name,
+                identity,
+                carve_net::auth::Credentials {
+                    trust,
+                    ticket: self.ticket()?.as_ref(),
+                    resume: route,
+                },
+                &running,
+            )?)
+        };
+        let (info, manifest, hub_key) = if let Some(hint) = info {
+            let addr = self.connect.context("missing server address")?;
+            let (bound, manifest, key) =
+                preflight(addr, hint.identity, &self.profile.hub_trust(addr)?)?;
+            ensure!(
+                bound.identity.same_gameplay(hint.identity) && bound.map == hint.map,
+                "server rotated before preflight"
+            );
+            self.profile.remember_hub(addr, key)?;
+            (Some(bound), Some(manifest), Some(key))
+        } else {
+            (None, None, None)
+        };
         let expected = manifest.as_ref().map(|m| m.content);
         let mut checked = vec![];
         let mut decoded = crate::cache::Decoded::default();
@@ -829,16 +838,14 @@ impl Options {
                     manifest,
                     &running,
                     || {
-                        if let Some(next) = destination {
-                            ensure!(running(), "World changed");
-                            return Ok(next);
-                        }
-                        Ok(carve_net::query_while(
-                            address,
-                            std::time::Duration::from_secs(3),
-                            &running,
-                        )?
-                        .info)
+                        ensure!(running(), "World changed");
+                        let trust = carve_net::HubTrust::Pinned(vec![
+                            hub_key.context("missing Hub signer")?,
+                        ]);
+                        let (now, current, _) = preflight(address, info.identity, &trust)
+                            .context("Hub or map changed during download")?;
+                        ensure!(&current == manifest, "manifest changed during download");
+                        Ok(now)
                     },
                 )?;
                 cooked = ready.cooked;
@@ -887,6 +894,7 @@ impl Options {
             props,
             auto_props,
             decoded,
+            hub_key,
             expected,
             checked,
         })

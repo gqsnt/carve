@@ -81,8 +81,8 @@ pub(super) fn migrate(sql: &mut Client, blobs: Option<&FileBlobStore>) -> Result
             .query_one("SELECT schema_version FROM meta", &[])?
             .try_get::<_, i32>(0)?;
         ensure!(
-            matches!(version, 5..=10),
-            "unsupported PostgreSQL schema v{version} (supported v5..=10)"
+            matches!(version, 5..=11),
+            "unsupported PostgreSQL schema v{version} (supported v5..=11)"
         );
         if version == 5 {
             tx.batch_execute(include_str!("v6.sql"))?;
@@ -154,6 +154,10 @@ pub(super) fn migrate(sql: &mut Client, blobs: Option<&FileBlobStore>) -> Result
             tx.batch_execute(include_str!("010.sql"))?;
             authority::Tx::Pg(&mut tx).lineage()?;
         }
+        if version < 11 {
+            tx.batch_execute(include_str!("011.sql"))?;
+        }
+        tx.prepare("SELECT issuer,kid,revoked_at,reason FROM revoked_keys LIMIT 0")?;
         tx.prepare("SELECT r.provenance,r.revision_sha256,o.canonical_sha256,p.revision_sha256,
             m.map_sha256,t.token_hmac,a.map_id FROM records r,sim_revision_objects o,incident_pins p,
             maps m,sanction_blocks t,map_packages a LIMIT 0")?;
@@ -163,7 +167,8 @@ pub(super) fn migrate(sql: &mut Client, blobs: Option<&FileBlobStore>) -> Result
             "SELECT name FROM (VALUES
              ('runs','invalidation_only'),('runs','keep_run'),('runs','immutable_run'),
              ('runs','insert_run'),('audit_log','immutable_audit'),
-             ('sim_revision_objects','immutable_revision'),('incident_pins','immutable_pin')
+             ('sim_revision_objects','immutable_revision'),('incident_pins','immutable_pin'),
+             ('revoked_keys','revoked_key_change')
              ) AS required(tbl,name)
              WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_trigger
                WHERE tgrelid=to_regclass('carve.' || tbl) AND tgname=name

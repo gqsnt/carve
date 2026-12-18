@@ -16,6 +16,13 @@ pub(super) fn read(tx: &mut Transaction<'_>) -> Result<Access> {
     for r in tx.query("SELECT account_id,network,expires FROM bans WHERE revoked IS NULL AND (expires IS NULL OR expires>extract(epoch FROM now()))",&[])?{
         access.bans.push(Ban{target:r.try_get::<_,Option<i64>>(0)?.map(AccountId),network:r.try_get::<_,Option<&str>>(1)?.map(str::parse).transpose()?,until:r.try_get(2)?});
     }
+    for r in tx.query("SELECT issuer,kid FROM revoked_keys", &[])? {
+        access
+            .revoked_keys
+            .entry(r.try_get(0)?)
+            .or_default()
+            .insert(r.try_get(1)?);
+    }
     Ok(access)
 }
 pub(super) fn apply(store: &mut PgStore, d: Decision) -> Result<()> {

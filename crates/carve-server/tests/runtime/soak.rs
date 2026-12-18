@@ -38,16 +38,21 @@ fn attach(
     let addr = h.local_addr()?;
     let arena = h.world(target).arena.clone();
     let client = thread::scope(|s| -> Result<Remote> {
+        let trust = auth::HubTrust::Pinned(vec![h.public_key()]);
         let worker = s.spawn(move || {
             Remote::connect_resume(
                 addr,
                 &name(i),
                 arena.identity,
                 &arena.map,
-                ticket,
-                prior,
+                auth::Credentials {
+                    ticket,
+                    resume: prior,
+                    trust: &trust,
+                },
                 || true,
             )
+            .map_err(anyhow::Error::from)
         });
         let start = Instant::now();
         while !worker.is_finished() {
@@ -95,7 +100,7 @@ impl Soak {
         cfg.hub.tail_reserve = 3;
         cfg.hub.capacity = n;
         let mut hub = RuntimeHarness::bind(cfg.prepare(None, None)?)?;
-        let now = Instant::now();
+        let mut now = Instant::now();
         let mut riders = Vec::with_capacity(n);
         for i in 0..n {
             // Signed runners make the simultaneous kernel signal check meaningful.
@@ -108,7 +113,11 @@ impl Soak {
                 attach(&mut hub, now, i, 0, None, ticket.as_ref())
                     .with_context(|| format!("join {}", i + 1))?,
             );
+            // Advance the same-source admission clock without simulating
+            // any extra frames or changing the measured release cadence.
+            now += Duration::from_millis(125);
         }
+        hub.release_all(now + Duration::from_millis(10));
         assert_eq!(hub.population(), n);
         Ok(Self {
             hub,
@@ -459,14 +468,16 @@ fn multichannel_500() -> Result<()> {
         cfg.hub.channels.push(head);
     }
     let mut hub = RuntimeHarness::bind(cfg.prepare(None, None)?)?;
-    let now = Instant::now();
+    let mut now = Instant::now();
     let mut riders = Vec::with_capacity(500);
     for i in 0..500 {
         let cert = (i < 4)
             .then(|| channels::ticket(&issuer, i as i64 + 1, &name(i)))
             .transpose()?;
         riders.push(attach(&mut hub, now, i, 0, None, cert.as_ref())?);
+        now += Duration::from_millis(125);
     }
+    hub.release_all(now + Duration::from_millis(10));
     let mut s = Soak {
         hub,
         riders,

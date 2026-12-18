@@ -1,4 +1,4 @@
-//! Exact v9 and v10 SQLite layouts, PostgreSQL upgrades and common administrative semantics.
+//! Exact v9, v10 and v11 SQLite layouts, PostgreSQL upgrades and common administrative semantics.
 use anyhow::{Context, Result};
 use carve_db::{
     Principal, RecordId,
@@ -72,7 +72,7 @@ impl Inspect {
     fn seed(&mut self, version: u8) -> Result<()> {
         match self {
             Self::Lite(_) => {
-                assert_eq!(version, 9);
+                assert!(matches!(version, 9 | 10));
                 self.exec(include_str!("../src/sqlite/v9.sql"))?;
                 self.exec(
                     "INSERT INTO maps(id,name,revision) VALUES(1,'course',9);
@@ -125,7 +125,7 @@ impl Inspect {
             )?;
         }
         #[cfg(feature = "postgres")]
-        if version == 9 && matches!(self, Self::Pg(_)) {
+        if version >= 9 && matches!(self, Self::Pg(_)) {
             self.exec(include_str!("../src/pg/009.sql"))?;
             self.exec(
                 "ALTER TABLE runs ADD COLUMN cin_inline BYTEA CHECK(cin_inline IS NULL
@@ -135,6 +135,16 @@ impl Inspect {
                 UPDATE meta SET schema_version=9;",
             )?;
             self.exec(include_str!("../src/pg/publication.sql"))?;
+        }
+        if version == 10 {
+            match self {
+                Self::Lite(_) => self.exec(include_str!("../src/sqlite/v10.sql"))?,
+                #[cfg(feature = "postgres")]
+                Self::Pg(_) => {
+                    self.exec(include_str!("../src/pg/schema.sql"))?;
+                    self.exec(include_str!("../src/pg/010.sql"))?;
+                }
+            }
         }
         Ok(())
     }
@@ -165,6 +175,70 @@ impl Inspect {
         Ok(())
     }
 }
+fn revocations(db: &mut Inspect, source: &Source) -> Result<()> {
+    let epoch = "SELECT coalesce(max(epoch),0) FROM publication";
+    let before = db.scalar(epoch)?;
+    let revoke = |issuer: &str, kid: &str, reason: &str| {
+        manage(
+            source.clone(),
+            Operation::RevokeKey {
+                issuer: issuer.into(),
+                kid: kid.into(),
+                reason: reason.into(),
+            },
+        )
+    };
+    let clear = || {
+        manage(
+            source.clone(),
+            Operation::UnrevokeKey {
+                issuer: "east".into(),
+                kid: "one".into(),
+            },
+        )
+    };
+    for (iss, kid, reason) in [
+        ("@outside", "one", "why"),
+        ("east", "", "why"),
+        (
+            "east", "one", "
+",
+        ),
+        ("east", "one", &"x".repeat(513)),
+    ] {
+        assert!(revoke(iss, kid, reason).is_err());
+    }
+    assert!(clear().is_err());
+    assert_eq!(db.scalar(epoch)?, before);
+    revoke("east", "one", "rotation")?;
+    assert_eq!(db.scalar(epoch)?, before + 1);
+    assert_eq!(db.scalar("SELECT count(*) FROM revoked_keys WHERE issuer='east' AND kid='one' AND reason='rotation' AND revoked_at>0")?,1);
+    revoke("east", "one", "retire")?;
+    assert_eq!(db.scalar(epoch)?, before + 2);
+    revoke("west", "one", "rotation")?;
+    revoke("east", "two", "rotation")?;
+    assert_eq!(db.scalar("SELECT count(*) FROM revoked_keys")?, 3);
+    clear()?;
+    assert_eq!(db.scalar(epoch)?, before + 5);
+    assert_eq!(
+        db.scalar("SELECT count(*) FROM revoked_keys WHERE issuer='west' OR kid='two'")?,
+        2
+    );
+    assert_eq!(
+        db.scalar("SELECT count(*) FROM revoked_keys WHERE issuer='east' AND kid='one'")?,
+        0
+    );
+    assert_eq!(
+        db.scalar("SELECT count(*) FROM audit_log WHERE action IN ('revoke-key','unrevoke-key')")?,
+        5
+    );
+    assert_eq!(
+        db.scalar("SELECT epoch FROM publication WHERE scope=0 AND subject=0")?,
+        before + 5
+    );
+    Ok(())
+}
+
 fn exercise(mut db: Inspect, source: Source, version: u8) -> Result<()> {
     db.seed(version)?;
     let digest = db.run_digest()?;
@@ -417,24 +491,18 @@ fn exercise(mut db: Inspect, source: Source, version: u8) -> Result<()> {
         "active-ban erasure: plaintext gone, HMAC vector exact, unkeyed erase rolled back, blocked login allocated no ID, operator unban, no active ban, two linked subjects, max expiry and purge passed"
     );
     drop(service);
+    revocations(&mut db, &source)?;
     db.exec("ALTER TABLE hub_commands RENAME COLUMN outcome TO unsupported")?;
     assert!(operate(&pb, Provision::Reserve).is_err());
     println!(
-        "schema {version}->10 rows and SHA-256 preserved {digest:x?}, two issuers, prior PB, review, erasure, incompatible Hub rejected"
+        "schema {version}->11 rows and SHA-256 preserved {digest:x?}, two issuers, prior PB, review, erasure, incompatible Hub rejected"
     );
     Ok(())
 }
 #[test]
 fn sqlite_conformance() -> Result<()> {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
-    std::fs::create_dir_all(&dir)?;
-    {
-        let v = 9;
-        let path = dir.join(format!(
-            "schema-{}-{}-{v}.sqlite",
-            std::process::id(),
-            std::time::UNIX_EPOCH.elapsed()?.as_nanos()
-        ));
+    for v in [9, 10] {
+        let path = fresh(&format!("schema-{v}"))?;
         exercise(
             Inspect::Lite(rusqlite::Connection::open(&path)?),
             Source::Sqlite(path),
@@ -464,7 +532,7 @@ fn postgres_conformance() -> Result<()> {
         "private test cluster required"
     );
     let mut admin = postgres::Client::connect(&dsn, postgres::NoTls)?;
-    for version in [6, 7, 8, 9] {
+    for version in [6, 7, 8, 9, 10] {
         let name = format!("conformance_{version}_{}", std::process::id());
         admin.batch_execute(&format!("CREATE DATABASE {name}"))?;
         let uri = dsn.replace("dbname=postgres", &format!("dbname={name}"));
@@ -479,7 +547,7 @@ fn postgres_conformance() -> Result<()> {
 mod migrations;
 
 fn fresh(label: &str) -> Result<PathBuf> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scratch/w22");
     fs::create_dir_all(&dir)?;
     Ok(dir.join(format!(
         "{}-{}-{}.sqlite",
@@ -519,7 +587,9 @@ fn rejects_pre_v9_and_foreign_databases_without_mutation() -> Result<()> {
         "CREATE TABLE hub_presence(x)",
         "PRAGMA application_id=0x43525645;PRAGMA user_version=9",
         "PRAGMA application_id=1234;PRAGMA user_version=9",
+        "PRAGMA application_id=0x43525645;PRAGMA user_version=10",
         "PRAGMA application_id=0x43525645;PRAGMA user_version=11",
+        "PRAGMA application_id=0x43525645;PRAGMA user_version=12",
     ] {
         let path = fresh("foreign")?;
         Connection::open(&path)?.execute_batch(ddl)?;
@@ -551,6 +621,7 @@ fn structure(c: &Connection, version: u32) -> Result<Vec<String>> {
     let (tables, indexes, triggers) = match version {
         9 => (25, 11, 18),
         10 => (28, 16, 25),
+        11 => (29, 16, 28),
         _ => anyhow::bail!("unexpected version"),
     };
     assert_eq!(objects.len(), tables + indexes + triggers + 1);
@@ -597,7 +668,7 @@ fn snapshot(path: &Path) -> Result<(Vec<String>, [u8; 32])> {
     let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let names = columns(
         &c,
-        "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT IN ('map_packages','sanction_blocks','sim_revision_objects') ORDER BY name",
+        "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT IN ('map_packages','sanction_blocks','sim_revision_objects','revoked_keys') ORDER BY name",
     )?;
     let counts = names
         .iter()
@@ -641,7 +712,7 @@ fn sqlite_baseline_matches_installed_legacy_and_owner_copy() -> Result<()> {
     let path = fresh("baseline")?;
     drop(carve_db::Sqlite::open(&path)?);
     let db = Connection::open(&path)?;
-    let installed = structure(&db, 10)?;
+    let installed = structure(&db, 11)?;
     let digest = |v: &[String]| format!("{:x}", Sha256::digest(v.join("\n")));
     let v9 = Connection::open_in_memory()?;
     v9.execute_batch(include_str!("../src/sqlite/v9.sql"))?;
@@ -652,11 +723,35 @@ fn sqlite_baseline_matches_installed_legacy_and_owner_copy() -> Result<()> {
         digest(&old),
         "228cfd351d503d027654092efc35e327d5d9699a75da0f0546525a85e353ec57"
     );
+    let path = fresh("installed-v10")?;
+    let v10 = Connection::open(&path)?;
+    v10.execute_batch(include_str!("../src/sqlite/v9.sql"))?;
+    v10.execute_batch(include_str!("../src/sqlite/v10.sql"))?;
+    let ten = structure(&v10, 10)?;
     assert_eq!(
-        digest(&installed),
+        digest(&ten),
         "f13f4fe67af50a1e68460e07885651b5df4e87848c43008b57628c4dde72cd86"
     );
-    println!("fresh v10 shape {}", digest(&installed));
+    drop(v10);
+    drop(carve_db::Sqlite::open(&path)?);
+    assert_eq!(
+        structure(
+            &Connection::open(path.with_extension("sqlite.v10.bak"))?,
+            10
+        )?,
+        ten
+    );
+    assert_eq!(structure(&Connection::open(&path)?, 11)?, installed);
+    assert_eq!(
+        digest(&installed),
+        "bb5490d8ddd4cda942c86fab3a61b7b4d74796a28183c709811d152ce1bb542d"
+    );
+    println!("fresh v11 shape {}", digest(&installed));
+    println!(
+        "installed v10 {} → v11 {}",
+        digest(&ten),
+        digest(&installed)
+    );
     for label in ["embedded", "CARVE_LEGACY_V9", "CARVE_OWNER_V9_COPY"] {
         let path = if label == "embedded" {
             let path = fresh("embedded")?;
@@ -667,7 +762,7 @@ fn sqlite_baseline_matches_installed_legacy_and_owner_copy() -> Result<()> {
                 continue;
             };
             let reference = Path::new(&reference);
-            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scratch/w21");
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scratch/w22");
             fs::create_dir_all(&dir)?;
             let path = dir.join(
                 fresh("reference")?
@@ -706,9 +801,9 @@ fn sqlite_baseline_matches_installed_legacy_and_owner_copy() -> Result<()> {
         assert_eq!(snapshot(&backup)?, before);
         assert_eq!(structure(&Connection::open(&backup)?, 9)?, previous);
         let upgraded = Connection::open(&path)?;
-        let current = structure(&upgraded, 10)?;
+        let current = structure(&upgraded, 11)?;
         println!(
-            "{label} v9 {} → v10 {}",
+            "{label} v9 {} → v11 {}",
             digest(&previous),
             digest(&current)
         );

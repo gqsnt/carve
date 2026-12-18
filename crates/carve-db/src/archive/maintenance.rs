@@ -61,7 +61,7 @@ fn digest(bytes: Option<&[u8]>) -> Result<Hash> {
 
 pub(crate) fn references(tx: &mut Tx<'_, '_>, version: i64) -> Result<HashSet<Blob>> {
     ensure!(
-        matches!(version, 9 | 10),
+        matches!(version, 9..=11),
         "unsupported GC schema v{version}"
     );
     let mut keep = HashSet::new();

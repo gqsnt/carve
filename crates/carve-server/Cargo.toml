@@ -19,8 +19,8 @@ carve-sim.workspace = true
 carve-net.workspace = true
 carve-db.workspace = true
 carve-plugins.workspace = true
-carve-ext-abi.workspace = true
-carve-extensions.workspace = true
+carve-ext-abi = { workspace = true, optional = true }
+carve-extensions = { workspace = true, optional = true }
 crc32fast.workspace = true
 sha2.workspace = true
 socket2.workspace = true
@@ -35,3 +35,4 @@ rusqlite = {version = "0.44", default-features = false,features=["bundled"]}
 [features]
 test-support = ["carve-db/test-support"]
 postgres = ["carve-db/postgres"]
+experimental-extensions = ["carve-plugins/experimental-extensions", "dep:carve-ext-abi", "dep:carve-extensions"]

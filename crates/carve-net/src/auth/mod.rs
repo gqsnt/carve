@@ -1,4 +1,4 @@
-//! CRV19 first verifies return reachability without allocating a slot or
+//! CRV20 first verifies return reachability without allocating a slot or
 //! performing any public-key operation. An ephemeral X25519 exchange binds
 //! the possession proof to this transcript. It authenticates client identity
 //! to the server. Hubs sign the transcript. The first Join and all session traffic use directional AEAD.
@@ -17,8 +17,12 @@ use std::net::SocketAddr;
 
 mod credential;
 mod resume;
-pub use credential::{Claim, Issuer, IssuerKey, Policy, Ticket};
-pub use resume::{Reentry, Resume, ResumeRoute, ServerKey, session_base};
+pub use credential::{
+    Claim, ClaimScope, Issuer, IssuerKey, Policy, Ticket, Validity, parse_public_key,
+};
+pub use resume::{
+    Credentials, HubTrust, RESUME_TTL, Reentry, Resume, ResumeRoute, ServerKey, session_base,
+};
 type Mac256 = Hmac<Sha256>;
 pub const OVERHEAD: usize = 24;
 
@@ -62,7 +66,7 @@ impl Gate {
     }
     fn tag(&self, addr: SocketAddr, hello: Hello, bucket: u64) -> Option<Mac256> {
         let mut h = self.secret.clone();
-        h.update(b"carve/cookie/15");
+        h.update(b"carve/cookie/20");
         h.update(&bucket.to_le_bytes());
         h.update(&addr.port().to_le_bytes());
         match addr {
@@ -92,7 +96,10 @@ impl Gate {
             let n = r.u16()?;
             let packet = decode(r.take(n as usize)?)?;
             let hello = packet.hello()?;
-            (packet.kind == PacketKind::Hello && packet.token == 0 && p.token == hello.nonce)
+            (packet.kind == PacketKind::Hello
+                && packet.token == 0
+                && p.token == hello.nonce
+                && key == hello.key)
                 .then_some(())?;
             self.tag(addr, hello, bucket)?.verify_slice(tag).ok()?;
             let route = if r.0.is_empty() {
@@ -119,9 +126,11 @@ impl Verified {
         info: ServerInfo,
         signer: Option<&ServerKey>,
     ) -> Result<(Session, Packet)> {
+        let version = self.hello.negotiated().context("no common protocol")?;
         let token = u64::from_le_bytes(random()?).max(1);
         let (private, key) = ephemeral()?;
         let mut offer = Offer {
+            version,
             signature: None,
             nonce: self.hello.nonce,
             info,
@@ -133,9 +142,8 @@ impl Verified {
             offer.signature = Some(k.sign_offer(self.key, self.hello, &packet)?);
             packet = encode::offer(token, offer).context("signed offer too long")?;
         }
-        let session = Session::derive(
-            private, self.key, self.key, self.hello, &packet, token, true,
-        )?;
+        let session =
+            Session::derive(private, self.key, version, self.hello, &packet, token, true)?;
         Ok((session, packet))
     }
 }
@@ -145,8 +153,9 @@ pub struct Initiator {
     key: Hash,
 }
 impl Initiator {
-    pub fn new(hello: Hello) -> Result<Self> {
+    pub fn new(mut hello: Hello) -> Result<Self> {
         let (private, key) = ephemeral()?;
+        hello.key = key;
         Ok(Self {
             hello,
             private,
@@ -177,14 +186,6 @@ impl Initiator {
             Some(())
         })
     }
-    pub fn accept(
-        self,
-        packet: &[u8],
-        ticket: Option<&Ticket>,
-    ) -> Result<(ServerInfo, Session, Packet)> {
-        let (info, session, p, _) = self.accept_hub(packet, ticket, None)?;
-        Ok((info, session, p))
-    }
     fn accept_plain(
         self,
         packet: &[u8],
@@ -195,13 +196,14 @@ impl Initiator {
         ensure!(
             p.token != 0
                 && offer.nonce == self.hello.nonce
-                && offer.info.identity == self.hello.identity,
+                && (self.hello.min_version..=self.hello.max_version).contains(&offer.version)
+                && offer.info.identity.same_gameplay(self.hello.identity),
             "wrong offer"
         );
         let session = Session::derive(
             self.private,
             offer.key,
-            self.key,
+            offer.version,
             self.hello,
             packet,
             p.token,
@@ -221,6 +223,7 @@ impl Initiator {
 /// replay window. Reliable retransmissions always use a fresh counter.
 pub struct Session {
     token: u64,
+    version: u8,
     nonce: Hash,
     write: LessSafeKey,
     read: LessSafeKey,
@@ -233,16 +236,16 @@ impl Session {
     fn derive(
         private: EphemeralPrivateKey,
         peer: Hash,
-        client: Hash,
+        version: u8,
         hello: Hello,
         offer: &[u8],
         token: u64,
         server: bool,
     ) -> Result<Self> {
         let transcript = Sha256::new()
-            .chain_update(b"carve/15/x25519")
+            .chain_update(b"carve/20/x25519")
             .chain_update(encode::hello(0, hello).context("invalid hello")?.as_slice())
-            .chain_update(client)
+            .chain_update(hello.key)
             .chain_update(offer)
             .finalize();
         let mut prk = mac(&transcript)?;
@@ -272,6 +275,7 @@ impl Session {
         }
         Ok(Self {
             token,
+            version,
             nonce: expand(b"server nonce")?,
             write,
             read,
@@ -306,9 +310,12 @@ impl Session {
     // counter never rolls back, even for retries or in-place world changes.
     fn nonce(&self, seq: u64, kind: PacketKind) -> Nonce {
         let mut value = [0; 12];
-        // The confirmation and its negative acknowledgement must work on
-        // either side of the atomic move, including after a lost reply.
-        if !matches!(kind, PacketKind::Enter | PacketKind::Stay) {
+        // Enter, Stay and a terminal refusal must cross the atomic move
+        // even if the two ends temporarily disagree about the world.
+        if !matches!(
+            kind,
+            PacketKind::Enter | PacketKind::Stay | PacketKind::Reject
+        ) {
             value[..4].copy_from_slice(&self.world.to_le_bytes());
         }
         value[4..].copy_from_slice(&seq.to_le_bytes());
@@ -323,7 +330,7 @@ impl Session {
         // Reject can occur both before and after the key exchange. Drop
         // discovery framing, including its CRC, before encrypting it.
         packet.truncate(size);
-        packet[..4].copy_from_slice(&codec::MAGIC);
+        packet[3] = self.version;
         packet[4] |= 0x80;
         self.sent = self.sent.checked_add(1)?;
         let (header, body) = packet.split_at_mut(13);
@@ -336,7 +343,8 @@ impl Session {
     }
     pub fn routing(bytes: &[u8]) -> Option<u64> {
         if !(13 + OVERHEAD..=MAX_PACKET).contains(&bytes.len())
-            || !bytes.starts_with(&codec::MAGIC)
+            || !bytes.starts_with(b"CRV")
+            || !(MIN_SUPPORTED..=VERSION).contains(&bytes[3])
             || bytes[4] & 0x80 == 0
         {
             return None;
@@ -354,7 +362,7 @@ impl Session {
         self.open(scratch)
     }
     pub fn open<'a>(&mut self, bytes: &'a mut [u8]) -> Option<PacketRef<'a>> {
-        (Self::routing(bytes)? == self.token).then_some(())?;
+        (Self::routing(bytes)? == self.token && bytes[3] == self.version).then_some(())?;
         let (sealed, counter) = bytes.split_last_chunk_mut::<8>()?;
         let seq = u64::from_le_bytes(*counter);
         let age = self.high.saturating_sub(seq);
@@ -399,16 +407,32 @@ mod tests {
             ..Policy::default()
         };
         let ticket = issuer
-            .mint(42, "issuer", "kite", "dev", "carve", 200)
-            .unwrap();
-        let linked = issuer
-            .mint_claims(
+            .mint_at(
                 42,
                 "issuer",
                 "kite",
                 "dev",
                 "carve",
-                200,
+                Validity {
+                    iat: 100,
+                    nbf: 100,
+                    exp: 200,
+                },
+                ("carve-dev", None),
+            )
+            .unwrap();
+        let linked = issuer
+            .mint_at(
+                42,
+                "issuer",
+                "kite",
+                "dev",
+                "carve",
+                Validity {
+                    iat: 100,
+                    nbf: 100,
+                    exp: 200,
+                },
                 ("community", Some(TEST_SUBJECT)),
             )
             .unwrap()
@@ -461,19 +485,15 @@ mod tests {
     fn echo_before_keys_mac_replay_and_reorder() -> Result<()> {
         let gate = Gate::new()?;
         let addr = "127.0.0.1:101".parse()?;
-        let hello = Hello {
-            nonce: 63,
-            name: "guest".try_into()?,
-            identity: Identity::default(),
-        };
+        let hello = Hello::new(63, Identity::default(), "guest".try_into()?);
         let init = Initiator::new(hello)?;
-        let cookie = gate.cookie(addr, hello, 41).unwrap();
+        let cookie = gate.cookie(addr, init.hello, 41).unwrap();
         let reply = init.answer(&decode(&cookie).unwrap()).unwrap();
         let r = decode(&reply).unwrap();
         assert!(gate.validate("127.0.0.1:102".parse()?, &r, 41).is_none());
         assert!(gate.validate(addr, &r, 55).is_none());
-        let addr = gate.validate(addr, &r, 41).unwrap();
-        let (mut server, offer) = addr.offer(ServerInfo {
+        let verified = gate.validate(addr, &r, 41).unwrap();
+        let (mut server, offer) = verified.offer(ServerInfo {
             name: "server".try_into()?,
             map: "test".try_into()?,
             identity: hello.identity,
@@ -493,10 +513,18 @@ mod tests {
             "guest",
             "dev",
             "carve",
-            200,
+            now() + 200,
             ("test", Some(steam)),
         )?;
-        let (_, mut client, join) = init.accept(&offer, Some(&ticket))?;
+        let (_, mut client, join, _) = init.accept_hub(
+            &offer,
+            addr,
+            Credentials {
+                trust: &HubTrust::AllowUnsignedLocalOnly,
+                ticket: Some(&ticket),
+                resume: None,
+            },
+        )?;
         let protected_join = client.seal(&join).context("seal Join")?;
         let phrase = "/pm 7 private note";
         let mut input = Inputs {
@@ -589,6 +617,19 @@ mod tests {
                 Some(dest)
             );
             assert!(client.open(&mut old).is_none());
+            // A revocation racing Enter is terminal on both sides of the move.
+            let reject =
+                encode::reject(server.token(), RejectReason::AuthRevoked, "retired").unwrap();
+            let mut sealed = server.seal(&reject).unwrap();
+            assert_eq!(
+                client
+                    .open(&mut sealed)
+                    .and_then(|p| p.rejection())
+                    .unwrap()
+                    .reason,
+                RejectReason::AuthRevoked
+            );
+            assert!(client.open(&mut sealed).is_none());
             server.enter_world(serial);
             assert!(server.open(&mut late).is_none());
             assert!(server.open(&mut client.seal(&chat).unwrap()).is_some());

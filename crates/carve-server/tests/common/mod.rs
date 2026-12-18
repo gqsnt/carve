@@ -24,7 +24,7 @@ pub fn arena() -> Result<Arc<Arena>> {
         identity: carve_net::Identity {
             directory: 42,
             gameplay: 99,
-            supplement: 0,
+            ..Default::default()
         },
         map: Map::compile(Level {
             collision: b.finish(),

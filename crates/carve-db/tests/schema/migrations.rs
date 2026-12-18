@@ -179,7 +179,7 @@ fn sqlite_interrupted_migration_and_backfill() -> Result<()> {
     })?;
     drop(Sqlite::open(&path)?);
     assert_eq!(saved, Sha256::digest(fs::read(&backup)?));
-    assert_eq!(db.scalar("PRAGMA user_version")?, 10);
+    assert_eq!(db.scalar("PRAGMA user_version")?, 11);
     assert_eq!(db.run_digest()?, original);
     check_pins(&mut db, StorageService::sqlite(&path, &[])?)?;
     db.exec("PRAGMA recursive_triggers=OFF")?;
@@ -225,7 +225,7 @@ fn sqlite_backup_includes_committed_wal() -> Result<()> {
     let mut backup = Inspect::Lite(Connection::open(path.with_extension("sqlite.v9.bak"))?);
     assert_eq!(backup.scalar("PRAGMA user_version")?, 9);
     assert_eq!(backup.run_digest()?, digest);
-    assert_eq!(db.scalar("PRAGMA user_version")?, 10);
+    assert_eq!(db.scalar("PRAGMA user_version")?, 11);
     Ok(())
 }
 
@@ -233,7 +233,7 @@ fn sqlite_backup_includes_committed_wal() -> Result<()> {
 pub(super) fn postgres(admin: &mut postgres::Client, dsn: &str, root: &Path) -> Result<()> {
     use carve_db::archive::Archive;
     let mut baseline = None;
-    for version in [0, 5, 9] {
+    for version in [0, 5, 6, 7, 8, 9, 10] {
         let name = format!("upgrade_{version}_{}", std::process::id());
         admin.batch_execute(&format!("CREATE DATABASE {name}"))?;
         let uri = dsn.replace("dbname=postgres", &format!("dbname={name}"));
@@ -244,6 +244,15 @@ pub(super) fn postgres(admin: &mut postgres::Client, dsn: &str, root: &Path) -> 
             db.exec("CREATE SCHEMA carve; SET search_path=carve,pg_catalog")?;
             db.exec(include_str!("../../src/pg/v5.sql"))?;
             db.exec("INSERT INTO maps(name,revision) VALUES('course',9)")?;
+        }
+        if matches!(version, 6..=8 | 10) {
+            db.seed(version)?;
+        }
+        if version == 10 {
+            db.exec("CREATE TABLE revoked_keys(wrong integer)")?;
+            assert!(Archive::postgres(&uri, &path).is_err());
+            assert_eq!(db.scalar("SELECT schema_version::bigint FROM meta")?, 10);
+            db.exec("DROP TABLE revoked_keys")?;
         }
         if version == 9 {
             let packed = seed_pins(&mut db, &store)?;
@@ -276,7 +285,7 @@ pub(super) fn postgres(admin: &mut postgres::Client, dsn: &str, root: &Path) -> 
         }
         let service = StorageService::postgres(&uri, store, &[])?;
         db.exec("SET search_path=carve,pg_catalog")?;
-        assert_eq!(db.scalar("SELECT schema_version::bigint FROM meta")?, 10);
+        assert_eq!(db.scalar("SELECT schema_version::bigint FROM meta")?, 11);
         if version == 9 {
             check_pins(&mut db, service)?;
             println!(
@@ -304,8 +313,10 @@ pub(super) fn postgres(admin: &mut postgres::Client, dsn: &str, root: &Path) -> 
         );
         let shape = String::from_utf8(dump.stdout)?;
         assert!(shape.contains("CREATE TABLE carve.sim_revision_objects"));
+        assert!(shape.contains("CREATE TABLE carve.revoked_keys"));
+        assert!(shape.contains("CREATE TRIGGER revoked_key_change"));
         let digest = hex(Sha256::digest(shape.as_bytes()).into());
-        println!("PostgreSQL v{version} → v10 full pg_dump DDL SHA-256 {digest}");
+        println!("PostgreSQL v{version} → v11 full pg_dump DDL SHA-256 {digest}");
         let reference = baseline.get_or_insert_with(|| shape.clone());
         assert_eq!(shape.lines().count(), reference.lines().count());
         for (old, new) in reference.lines().zip(shape.lines()) {
@@ -321,16 +332,44 @@ pub(super) fn postgres(admin: &mut postgres::Client, dsn: &str, root: &Path) -> 
                 .contains("missing or disabled immutable_revision trigger")
         );
         db.exec("ALTER TABLE sim_revision_objects ENABLE TRIGGER immutable_revision")?;
-        db.exec("UPDATE meta SET schema_version=11")?;
+        db.exec("ALTER TABLE revoked_keys DISABLE TRIGGER revoked_key_change")?;
+        let err = Archive::postgres(&uri, &path)
+            .err()
+            .context("missing policy guard accepted")?;
+        assert!(
+            err.to_string()
+                .contains("missing or disabled revoked_key_change trigger")
+        );
+        db.exec("ALTER TABLE revoked_keys ENABLE TRIGGER revoked_key_change")?;
+        db.exec("UPDATE meta SET schema_version=12")?;
         let error = Archive::postgres(&uri, &path)
             .err()
             .context("opened future version")?;
         assert!(
             error
                 .to_string()
-                .contains("unsupported PostgreSQL schema v11")
+                .contains("unsupported PostgreSQL schema v12")
         );
-        assert_eq!(db.scalar("SELECT schema_version::bigint FROM meta")?, 11);
+        assert_eq!(db.scalar("SELECT schema_version::bigint FROM meta")?, 12);
     }
+    Ok(())
+}
+
+#[test]
+fn sqlite_v10_failure_is_atomic_and_v11_requires_publication_guards() -> Result<()> {
+    let path = fresh("v10-rollback")?;
+    let mut db = Inspect::Lite(Connection::open(&path)?);
+    db.seed(10)?;
+    let digest = db.run_digest()?;
+    db.exec("CREATE TABLE revoked_keys(wrong INTEGER)")?;
+    assert!(Sqlite::open(&path).is_err());
+    assert_eq!(db.scalar("PRAGMA user_version")?, 10);
+    assert_eq!(db.run_digest()?, digest);
+    db.exec("DROP TABLE revoked_keys")?;
+    drop(Sqlite::open(&path)?);
+    assert_eq!(db.scalar("PRAGMA user_version")?, 11);
+    assert_eq!(db.run_digest()?, digest);
+    db.exec("DROP TRIGGER policy_revoked_keys_DELETE")?;
+    assert!(Sqlite::open(&path).is_err());
     Ok(())
 }

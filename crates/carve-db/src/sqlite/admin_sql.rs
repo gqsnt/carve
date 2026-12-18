@@ -30,6 +30,15 @@ pub(super) fn read(tx: &Connection) -> Result<Access> {
             until: r.get(2)?,
         });
     }
+    let mut keys = tx.prepare("SELECT issuer,kid FROM revoked_keys")?;
+    let mut rows = keys.query([])?;
+    while let Some(r) = rows.next()? {
+        access
+            .revoked_keys
+            .entry(r.get(0)?)
+            .or_default()
+            .insert(r.get(1)?);
+    }
     Ok(access)
 }
 pub(super) fn apply(db: &mut Sqlite, d: Decision) -> Result<()> {

@@ -21,6 +21,7 @@ cache_enabled = true
 # Omit tickrate to choose 66.666 for surf and 100 for bhop on each level.
 # tickrate = 128
 
+# Optional hosts require the experimental-extensions Cargo feature.
 [extensions]
 runner = []
 world = []
@@ -54,6 +55,9 @@ allow_guest = true   # Guests are unranked.
 audience = "carve"
 kid = "dev"
 min_assurance = 1
+# CET3 skew applies to issued-at and not-before only.
+max_ttl_seconds = 604800
+clock_skew_seconds = 60
 revoked = []
 # issuer = "32-byte public key in hex from carve-lab mint-token"
 

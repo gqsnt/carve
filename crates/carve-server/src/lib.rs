@@ -13,6 +13,7 @@ mod world;
 pub use runtime::ServerRuntime;
 pub use world::{DEFAULT_CAPACITY, Server, Session, TickStats, World, WorldPolicy};
 use world::{TravelTarget, Upcall};
+#[cfg(feature = "experimental-extensions")]
 mod extensions;
 pub mod interest;
 mod local;
@@ -31,3 +32,9 @@ use carve_net::{Avatar, Line, Peers, SessionId, Text, TickInput, VISIBLE_PEERS, 
 use carve_plugins::{Host, Runner, Setup};
 use carve_sim::{Physics, game::Step};
 use std::{path::Path, sync::Arc};
+
+#[cfg(test)]
+extern crate self as carve_server;
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;

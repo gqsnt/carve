@@ -1,4 +1,4 @@
-//! Test-only pose injection over the real CRV19 client and server runtime.
+//! Test-only pose injection over the real CRV20 client and server runtime.
 use super::*;
 use carve_net::{MAX_PACKET, PacketKind, Remote};
 use carve_server::{Arena, Server, ServerRuntime};
@@ -74,9 +74,12 @@ impl Bridge {
     fn connect(&mut self, service: &mut ServerRuntime) -> Result<Remote> {
         let arena = service.landing().context("missing world")?.arena.clone();
         let addr = self.link.local_addr()?;
+        let trust = carve_net::HubTrust::Pinned(vec![service.public_key()]);
         std::thread::scope(|s| {
-            let joining =
-                s.spawn(move || Remote::connect(addr, "pose", arena.identity, &arena.map));
+            let joining = s.spawn(move || {
+                Remote::connect(addr, "pose", arena.identity, &arena.map, &trust)
+                    .map_err(anyhow::Error::from)
+            });
             let now = Instant::now();
             while !joining.is_finished() {
                 self.forward(service, 0)?;

@@ -1,4 +1,4 @@
-//! Action authority for structured CRV19 sheets. Only the server keeps
+//! Action authority for structured CRV20 sheets. Only the server keeps
 //! record ids and the authorizing attempt.
 use super::*;
 use carve_db::{Board, MapRow, RecordId, archive::MediaId};

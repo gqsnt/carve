@@ -2,7 +2,9 @@
 //! game sessions, with one issued ticket per seat. No packet synthesis.
 use anyhow::{Context, Result, ensure};
 use carve_bsp::collision::cooked;
-use carve_net::{Identity, Remote, auth::Ticket, latency::Histogram};
+use carve_net::{
+    HubTrust, Identity, NetError, RejectReason, Remote, auth::Ticket, latency::Histogram,
+};
 use carve_sim::{
     Physics, UserCmd,
     game::{Map, Phase},
@@ -72,6 +74,8 @@ impl Scenario {
             directory: source.directory,
             gameplay: source.gameplay,
             supplement: source.supplement,
+            gameplay_sha256: level.collision.content.map_sha256,
+            supplement_sha256: level.collision.content.supplement_sha256,
         };
         let map = Map::compile(level)?.with_gameplay_crc(identity.gameplay);
         let path = PathBuf::from(args.next().context(USAGE)?);
@@ -108,19 +112,34 @@ impl Scenario {
         })
     }
 
-    fn attach(&self, i: usize) -> Result<Seat> {
+    fn attach(&self, i: usize, trust: &HubTrust) -> Result<Seat> {
         let name = format!("Runner{i:03}");
         let ticket = Ticket::load(&self.tickets.join(format!("{name}.ticket")))?;
-        let attach = |prior| {
-            Remote::connect_resume(
-                self.address,
-                &name,
-                self.identity,
-                &self.map,
-                Some(&ticket),
-                prior,
-                || true,
-            )
+        let attach = |prior| -> Result<_> {
+            let start = Instant::now();
+            loop {
+                let result = Remote::connect_resume(
+                    self.address,
+                    &name,
+                    self.identity,
+                    &self.map,
+                    carve_net::auth::Credentials {
+                        ticket: Some(&ticket),
+                        resume: prior,
+                        trust,
+                    },
+                    || true,
+                );
+                match result {
+                    Err(NetError::Rejected {
+                        reason: RejectReason::RateLimited,
+                        ..
+                    }) if start.elapsed() < Duration::from_secs(2) => {
+                        thread::sleep(Duration::from_millis(125))
+                    }
+                    other => return Ok(other?),
+                }
+            }
         };
         let mut client = attach(None)?;
         ensure!(
@@ -151,22 +170,30 @@ impl Scenario {
     }
 
     fn prepare(&self) -> Result<Vec<Vec<Seat>>> {
-        thread::scope(|s| {
-            let joins = (0..self.workers)
-                .map(|id| {
-                    s.spawn(move || {
-                        (id..self.players)
-                            .step_by(self.workers)
-                            .map(|i| self.attach(i))
-                            .collect::<Result<Vec<_>>>()
-                    })
-                })
-                .collect::<Vec<_>>();
-            joins
-                .into_iter()
-                .map(|j| j.join().ok().context("admission worker")?)
-                .collect()
-        })
+        // A single source shares one admission bucket. Stage the roster
+        // before the measured release, pinning the first verified signer.
+        let mut trust = HubTrust::first_contact();
+        let mut groups = (0..self.workers).map(|_| Vec::new()).collect::<Vec<_>>();
+        let mut last = Instant::now();
+        for i in 0..self.players {
+            let seat = self.attach(i, &trust)?;
+            if i == 0 {
+                trust = HubTrust::Pinned(vec![
+                    seat.client.resume().context("missing signer")?.server(),
+                ]);
+            }
+            groups[i % self.workers].push(seat);
+            if last.elapsed() >= Duration::from_secs(1) {
+                for player in groups.iter_mut().flatten() {
+                    player.client.poll(&self.map)?;
+                    if player.client.age() >= Duration::from_secs(4) {
+                        player.client.retry_snapshot()?;
+                    }
+                }
+                last = Instant::now();
+            }
+        }
+        Ok(groups)
     }
 
     fn drive(&self, start: Instant, mut seats: Vec<Seat>) -> Result<Measures> {

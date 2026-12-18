@@ -156,12 +156,13 @@ fn load_while(
             let id = m.identity;
             ensure!(
                 id.content == arena.map.collision.content
-                    && id.source.directory == arena.identity.directory
-                    && id.source.gameplay == arena.identity.gameplay
-                    && id.source.supplement == arena.identity.supplement
-                    && render
-                        .as_ref()
-                        .is_none_or(|b| b.header().directory_id() == id.source.directory),
+                    && (level.info.is_some()
+                        || (id.source.directory == arena.identity.directory
+                            && id.source.gameplay == arena.identity.gameplay
+                            && id.source.supplement == arena.identity.supplement
+                            && render
+                                .as_ref()
+                                .is_none_or(|b| b.header().directory_id() == id.source.directory))),
                 "visual cache and simulation identity mismatch"
             );
             if o.shaded || o.no_game {
@@ -173,16 +174,7 @@ fn load_while(
         scene.complete_props(&arena.map.collision)?;
         Ok((scene, arena))
     })?;
-    let id = result.1.identity;
-    crate::cache::verify(
-        level,
-        carve_bsp::collision::cooked::Source {
-            directory: id.directory,
-            gameplay: id.gameplay,
-            supplement: id.supplement,
-        },
-        result.1.map.collision.content,
-    )?;
+    crate::cache::verify(level, result.1.map.collision.content)?;
     Ok((result.0, result.1, assets))
 }
 
@@ -296,13 +288,12 @@ impl PreparedScene {
                 .context("shared preflight arena")?
                 .name = info.map.to_string();
             ensure!(
-                info.identity.directory == arena.identity.directory
-                    && info.identity.gameplay == arena.identity.gameplay,
+                info.identity.gameplay_sha256 == arena.identity.gameplay_sha256,
                 "Map revision mismatch for {}",
                 info.map
             );
             ensure!(
-                info.identity.supplement == arena.identity.supplement,
+                info.identity.supplement_sha256 == arena.identity.supplement_sha256,
                 "Collision mismatch for {}. Supply a matching .cvp",
                 info.map
             );
@@ -455,8 +446,13 @@ impl PreparedScene {
                 &o.name,
                 arena.identity,
                 &arena.map,
-                o.ticket()?.as_ref(),
-                prior,
+                carve_net::auth::Credentials {
+                    ticket: o.ticket()?.as_ref(),
+                    resume: prior,
+                    trust: &carve_net::HubTrust::Pinned(vec![
+                        level.hub_key.context("missing verified Hub signer")?,
+                    ]),
+                },
                 &running,
             )?;
             if let Some(info) = level.info {

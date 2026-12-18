@@ -489,7 +489,7 @@ impl Canvas<'_> {
     }
 
     pub(super) fn widgets(&mut self, g: &Game, ui: &Interface) {
-        use carve_ext_abi::ModeHint;
+        use carve_net::hud::ModeHint;
         let mut widgets = g.widgets().0;
         widgets.sort_unstable_by_key(|item| item.map(|d| (d.order, d.slot.get())));
         let right = self.anchor(ui, 0.975);

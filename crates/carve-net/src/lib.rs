@@ -1,6 +1,7 @@
 //! Native fixed-step time trial protocol. Only Carve peers use this format.
 //! No representation depends on endianness, padding or the Rust ABI.
 pub mod auth;
+pub use auth::HubTrust;
 mod browser;
 pub mod chat;
 mod context;
@@ -14,6 +15,7 @@ pub use hud::{Definitions, Readout, ReplayTimeline, Rewind, SlotId, TimerTone, V
 mod codec;
 pub mod latency;
 pub mod menu;
+mod physics;
 mod prediction;
 mod remote;
 pub use remote::{NetworkStats, Remote};
@@ -28,8 +30,8 @@ pub use scores::{SCORE_PAGE, SCORE_PAGES, Scoreboard, Standing};
 use arrayvec::{ArrayString, ArrayVec};
 use carve_sim::{Mode, Physics, Player, UserCmd, Vec3};
 pub use codec::{
-    CAPS, CRS2, CRV17, CRV18, CRV19, MAX_PACKET, Packet, PacketKind, PacketRef, VERSION, decode,
-    encode, upgrade_reply,
+    CAPS, CRS2, CRV17, CRV18, CRV19, CRV20, MAX_PACKET, MIN_SUPPORTED, Packet, PacketKind,
+    PacketRef, VERSION, decode, encode, upgrade_reply, upgrade_reply_for,
 };
 pub use prediction::{Adjust, Client, Inbox, PeerView, Position, TickInput};
 pub use snapshot::{Authoritative, Receiver, Sender, Transmission, View};
@@ -37,7 +39,10 @@ pub use snapshot::{Authoritative, Receiver, Sender, Transmission, View};
 /// Wire interest window, independent of world population.
 pub const VISIBLE_PEERS: usize = 32;
 pub const MAX_RUNNERS: usize = 512;
-pub use carve_ext_abi::{AvatarStyle, SessionId};
+mod presentation;
+pub use presentation::{AvatarStyle, SessionId};
+mod error;
+pub use error::{NetError, RejectReason, Rejection};
 pub use snapshot::LiveFeed;
 pub const REDUNDANCY: usize = 4;
 pub const TEXT: usize = 192;
@@ -52,20 +57,57 @@ pub fn after(a: u32, b: u32) -> bool {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Identity {
+    /// Package and cache hints. These do not identify gameplay.
     pub directory: u32,
     pub gameplay: u32,
     pub supplement: u32,
+    pub gameplay_sha256: carve_sim::Hash,
+    pub supplement_sha256: carve_sim::Hash,
+}
+impl Identity {
+    pub fn content(self) -> carve_sim::ContentIdentity {
+        carve_sim::ContentIdentity {
+            map_sha256: self.gameplay_sha256,
+            supplement_sha256: self.supplement_sha256,
+        }
+    }
+    pub fn same_gameplay(self, other: Self) -> bool {
+        self.content() == other.content()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Hello {
+    pub min_version: u8,
+    pub max_version: u8,
+    pub capabilities: u32,
+    pub key: carve_sim::Hash,
     pub nonce: u64,
     pub identity: Identity,
     pub name: Name,
 }
+impl Hello {
+    /// Initiator fills the ephemeral key before sending this request.
+    pub fn new(nonce: u64, identity: Identity, name: Name) -> Self {
+        Self {
+            min_version: MIN_SUPPORTED,
+            max_version: VERSION,
+            capabilities: CAPS,
+            key: [0; 32],
+            nonce,
+            identity,
+            name,
+        }
+    }
+    pub fn negotiated(&self) -> Option<u8> {
+        (self.capabilities & CAPS == CAPS).then_some(())?;
+        codec::negotiate(self.min_version, self.max_version, MIN_SUPPORTED, VERSION)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Offer {
+    pub version: u8,
     pub signature: Option<([u8; 32], [u8; 64])>,
     pub key: [u8; 32],
     pub challenge: [u8; 32],
@@ -110,21 +152,6 @@ impl ServerInfo {
     pub const WIDGETS: u16 = 1 << 8;
     pub const fn has(&self, feature: u16) -> bool {
         self.features & feature == feature
-    }
-
-    /// Stateless browser replies carry the mode, tick interval, axis cap
-    /// and contact/equipment policies. The bound offer carries all movement rules.
-    pub fn advertised(self) -> Self {
-        Self {
-            physics: Physics {
-                rate: self.physics.rate,
-                max_velocity: self.physics.max_velocity,
-                equalize_weapon_speed: self.physics.equalize_weapon_speed,
-                contact_offset: self.physics.contact_offset,
-                ..self.mode.physics()
-            },
-            ..self
-        }
     }
 
     pub fn valid(&self) -> bool {

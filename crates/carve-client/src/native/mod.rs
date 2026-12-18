@@ -29,6 +29,33 @@ use winit::{
     window::WindowId,
 };
 
+fn map_mismatch(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<carve_net::NetError>(),
+        Some(carve_net::NetError::Rejected {
+            reason: carve_net::RejectReason::MapMismatch,
+            ..
+        })
+    )
+}
+
+fn interrupted(error: &anyhow::Error) -> bool {
+    use carve_net::NetError;
+    use std::io::ErrorKind;
+    let io = match error.downcast_ref::<NetError>() {
+        Some(NetError::TimedOut) => return true,
+        Some(NetError::Io(e)) => Some(e),
+        Some(_) => None,
+        None => error.downcast_ref::<std::io::Error>(),
+    };
+    io.is_some_and(|e| {
+        matches!(
+            e.kind(),
+            ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused | ErrorKind::TimedOut
+        )
+    })
+}
+
 pub fn run(options: Options) -> Result<()> {
     let instance = if let Some(path) = options.profile.path.as_deref() {
         let Some(primary) = instance::Instance::open(path, options.link)? else {
@@ -387,11 +414,7 @@ impl Session {
                         .resume(&options, Some(&lease), running)
                     };
                     match join(Some(&lease)) {
-                        Err(e)
-                            if lease.scene().is_some()
-                                && running()
-                                && e.to_string().contains("Map revision or collision mismatch") =>
-                        {
+                        Err(e) if lease.scene().is_some() && running() && map_mismatch(&e) => {
                             join(None)?
                         }
                         result => result?,
@@ -466,16 +489,9 @@ impl Session {
         self.last_tick = now;
         if let Screen::Game(play) = &mut self.screen {
             if let Err(e) = play.advance(delta, !self.focused || play.paused()) {
-                let interrupted = e.to_string() == "server timed out"
-                    || e.downcast_ref::<std::io::Error>().is_some_and(|io| {
-                        matches!(
-                            io.kind(),
-                            std::io::ErrorKind::ConnectionReset
-                                | std::io::ErrorKind::ConnectionRefused
-                                | std::io::ErrorKind::TimedOut
-                        )
-                    });
-                if interrupted && let Some(lease) = play.game.resume().cloned() {
+                if interrupted(&e)
+                    && let Some(lease) = play.game.resume().cloned()
+                {
                     self.load_with("Resuming Hub session".into(), Some(lease))?;
                     return Ok(());
                 }
@@ -778,5 +794,39 @@ mod tests {
         let woke = deadline + Duration::from_secs(10);
         assert_eq!(next_frame(deadline, woke, p), woke + p);
         assert_eq!(next_frame(deadline, woke, Duration::ZERO), woke);
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use carve_net::{NetError, RejectReason};
+
+    #[test]
+    fn rejoin_and_resume_ignore_display_text() -> Result<()> {
+        let timeout = NetError::TimedOut.to_string();
+        for text in [
+            "",
+            "The arena changed",
+            &timeout,
+            RejectReason::MapMismatch.message(),
+        ] {
+            let rejected = |reason| {
+                anyhow::Error::new(NetError::Rejected {
+                    reason,
+                    text: text.try_into().unwrap(),
+                })
+                .context("joining")
+            };
+            assert!(map_mismatch(&rejected(RejectReason::MapMismatch)));
+            assert!(!map_mismatch(&rejected(RejectReason::AuthRevoked)));
+            assert!(!interrupted(&rejected(RejectReason::MapMismatch)));
+            assert!(!interrupted(&anyhow::anyhow!("{text}")));
+        }
+        assert!(interrupted(
+            &anyhow::Error::new(NetError::TimedOut).context("polling")
+        ));
+        assert!(!interrupted(&NetError::HubIdentityMismatch.into()));
+        Ok(())
     }
 }

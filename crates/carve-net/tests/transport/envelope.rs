@@ -6,10 +6,10 @@ use reliable::{Channel, Key};
 #[test]
 fn discovery_and_frozen_crv16_crv17_refusal() -> Result<()> {
     assert_eq!(
-        (VERSION, CRV17, CRV18, CRS2, CRV19, CAPS, MAX_PACKET),
-        (19, 512, 1024, 2048, 4096, 8191, 1200)
+        (VERSION, CRV17, CRV18, CRS2, CRV19, CRV20, CAPS, MAX_PACKET),
+        (20, 512, 1024, 2048, 4096, 8192, 16383, 1200)
     );
-    assert_eq!(encode::query(4).unwrap().len(), 352);
+    assert_eq!(encode::query(4).unwrap().len(), 448);
     // A pre-CRS2 CRV18 peer must fail negotiation before any snapshot.
     let mut legacy = vec![0; 449];
     legacy[..4].copy_from_slice(b"CRV\0");
@@ -27,9 +27,10 @@ fn discovery_and_frozen_crv16_crv17_refusal() -> Result<()> {
             .unwrap()
             .rejection()
             .unwrap()
+            .text
             .contains("CRS2")
     );
-    for (v, caps) in [(16, 511u32), (17, 1023), (18, 4095)] {
+    for (v, caps) in [(16, 511u32), (17, 1023), (18, 4095), (19, 8191)] {
         for (kind, len) in [(1, 449usize), (10, 352)] {
             let mut bytes = vec![0; len];
             bytes[..4].copy_from_slice(b"CRV\0");
@@ -51,7 +52,7 @@ fn discovery_and_frozen_crv16_crv17_refusal() -> Result<()> {
             assert!(reply.len() < len);
             let refusal = decode(&reply).context("readable")?;
             assert_eq!(refusal.token, 987);
-            assert!(refusal.rejection().unwrap().contains("requires CRV19"));
+            assert!(refusal.rejection().unwrap().text.contains("requires CRV20"));
             bytes[15] ^= 1;
             assert!(upgrade_reply(&bytes).is_none());
         }
@@ -119,7 +120,7 @@ fn snapshot_lanes_idle_delta_and_unknown_timer() -> Result<()> {
             .send(TOKEN, &a.view, &a.io, rx.last(), |p| packet = p.clone())
             .context("snapshot")?;
         assert_eq!(stats.packets, 1);
-        assert_eq!(&packet[..5], b"CRV\x13\x06");
+        assert_eq!(&packet[..5], b"CRV\x14\x06");
         match tick {
             1 => assert_eq!(packet.len(), 42),
             2 => {

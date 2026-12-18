@@ -76,14 +76,14 @@ impl WorldTransition {
         b.u32(self.destination.serial)?;
         b.u32(self.destination.world_epoch)?;
         b.u8(self.phase.wire_id())?;
-        b.info(self.info, true)?;
+        b.info(self.info)?;
         Some(b.0.as_slice().into())
     }
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader(bytes);
         let destination = Destination::read(&mut r)?;
         let phase = Phase::from_wire_id(r.u8()?)?;
-        let info = r.info(true)?;
+        let info = r.info()?;
         r.0.is_empty().then_some(Self {
             destination,
             phase,

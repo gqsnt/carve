@@ -1,6 +1,6 @@
 use super::*;
 use socket2::SockRef;
-use std::collections::HashMap;
+use std::{collections::HashMap, net::IpAddr};
 
 /// Requested and observed sizes in bytes. Linux reports twice the request
 /// (packet bookkeeping). A clamped endpoint can run but cannot qualify.
@@ -52,7 +52,8 @@ impl Buffers {
 pub(crate) struct Pending {
     entries: Vec<Invite>,
     index: HashMap<SocketAddr, usize>,
-    sweep: Option<Instant>,
+    by_ip: HashMap<IpAddr, usize>,
+    expires: Option<Instant>,
     cursor: usize,
 }
 impl Pending {
@@ -60,10 +61,8 @@ impl Pending {
         let i = *self.index.get(&addr)?;
         (self.entries.get(i)?.token == token).then_some(i)
     }
-    pub(crate) fn remove_address(&mut self, addr: SocketAddr) {
-        if let Some(&i) = self.index.get(&addr) {
-            self.swap_remove(i);
-        }
+    pub(crate) fn count_for(&self, ip: IpAddr) -> usize {
+        self.by_ip.get(&ip).copied().unwrap_or_default()
     }
     pub(crate) fn offered(&self, addr: SocketAddr, now: Instant) -> Option<&Invite> {
         self.entries
@@ -72,25 +71,38 @@ impl Pending {
     }
     pub(crate) fn push(&mut self, v: Invite) {
         debug_assert!(!self.index.contains_key(&v.addr));
+        let expires = v.issued + CHALLENGE;
+        self.expires = Some(self.expires.map_or(expires, |t| t.min(expires)));
+        *self.by_ip.entry(v.addr.ip().to_canonical()).or_default() += 1;
         self.index.insert(v.addr, self.entries.len());
         self.entries.push(v);
     }
     pub(crate) fn swap_remove(&mut self, i: usize) -> Invite {
         let old = self.entries.swap_remove(i);
         self.index.remove(&old.addr);
+        let ip = old.addr.ip().to_canonical();
+        if let Some(count) = self.by_ip.get_mut(&ip) {
+            *count -= 1;
+            if *count == 0 {
+                self.by_ip.remove(&ip);
+            }
+        }
         if let Some(moved) = self.entries.get(i) {
             self.index.insert(moved.addr, i);
         }
         old
     }
     pub(crate) fn expire(&mut self, now: Instant) {
-        if self.sweep.is_some_and(|at| now < at) {
+        if self.expires.is_none_or(|at| now < at) {
             return;
         }
-        self.sweep = Some(now + Duration::from_secs(1));
+        self.expires = None;
         for i in (0..self.len()).rev() {
-            if now.saturating_duration_since(self.entries[i].issued) >= CHALLENGE {
+            let expires = self.entries[i].issued + CHALLENGE;
+            if now >= expires {
                 self.swap_remove(i);
+            } else {
+                self.expires = Some(self.expires.map_or(expires, |t| t.min(expires)));
             }
         }
     }

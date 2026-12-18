@@ -2,7 +2,11 @@
 //! the trusted game server. Extensions never receive handles to these types.
 use super::*;
 use anyhow::bail;
-use std::{collections::BTreeMap, net::IpAddr, str::FromStr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
+    str::FromStr,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Network {
@@ -113,6 +117,7 @@ pub struct Access {
     pub(crate) roles: BTreeMap<AccountId, Vec<(Role, Expiry)>>,
     pub(crate) mutes: BTreeMap<AccountId, Expiry>,
     pub(crate) bans: Vec<Ban>,
+    pub(crate) revoked_keys: BTreeMap<String, BTreeSet<String>>,
 }
 fn active(until: Expiry, now: i64) -> bool {
     until.is_none_or(|t| t > now)
@@ -124,6 +129,11 @@ pub fn valid_tag(tag: &str) -> bool {
         })
 }
 impl Access {
+    pub fn key_revoked(&self, issuer: &str, kid: &str) -> bool {
+        self.revoked_keys
+            .get(issuer)
+            .is_some_and(|keys| keys.contains(kid))
+    }
     /// Admission checks wall time even when the policy cursor has not moved.
     pub fn grants(&self, id: AccountId, now: i64) -> Grants {
         let mut g = Grants::default();

@@ -252,6 +252,7 @@ quota_mib=1
                 client.identity,
                 &client.map,
                 options.ticket()?.as_ref(),
+                &options.profile.hub_trust(addr)?,
                 || true,
             )?;
             assert_eq!(remote.info.map.as_str(), "surf_after");
@@ -569,10 +570,15 @@ fn private_pair_first_play_rejoin_and_changed_sources() -> Result<()> {
             let original_hash = arena.map.collision.content;
             assert_eq!(second.expected, Some(original_hash));
             assert_eq!(client.map.collision.content, original_hash);
-            let player =
-                Remote::connect_as(addr, &opts.name, client.identity, &client.map, None, || {
-                    true
-                })?;
+            let player = Remote::connect_as(
+                addr,
+                &opts.name,
+                client.identity,
+                &client.map,
+                None,
+                &opts.profile.hub_trust(addr)?,
+                || true,
+            )?;
             drop(player);
 
             // The compact discovery identity alone must never suffice.
@@ -691,4 +697,293 @@ fn map_help_render() -> Result<()> {
     gpu.check()?;
     println!("Map help renders=2 errors={}", gpu.errors());
     Ok(())
+}
+
+/// A single stored ZIP member containing an original one-pixel RGBA texture.
+/// Only the PAK lump and its directory entry change.
+fn textured_floor() -> Vec<u8> {
+    let name = b"materials/test/swatch.vtf";
+    let mut image = [0u8; 68];
+    image[..4].copy_from_slice(b"VTF\0");
+    image[4] = 7;
+    image[12] = 64;
+    for offset in [16, 18, 24, 56] {
+        image[offset] = 1;
+    }
+    image[57..61].fill(255);
+    image[64..].copy_from_slice(&[42, 87, 192, 255]);
+
+    let mut entry = vec![20, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    entry.extend(crc32fast::hash(&image).to_le_bytes());
+    entry.extend((image.len() as u32).to_le_bytes().repeat(2));
+    entry.extend((name.len() as u16).to_le_bytes());
+    entry.extend([0, 0]);
+    let mut pak = b"PK\x03\x04".to_vec();
+    pak.extend(&entry);
+    pak.extend(name);
+    pak.extend(image);
+    let central = pak.len() as u32;
+    pak.extend(b"PK\x01\x02\x14\x00");
+    pak.extend(&entry);
+    pak.extend([0; 14]);
+    pak.extend(name);
+    let size = pak.len() as u32 - central;
+    pak.extend(b"PK\x05\x06\0\0\0\0\x01\0\x01\0");
+    pak.extend(size.to_le_bytes());
+    pak.extend(central.to_le_bytes());
+    pak.extend([0, 0]);
+    let mut raw = floor();
+    let at = 8 + 16 * PAK;
+    let offset = raw.len() as u32;
+    raw[at..at + 4].copy_from_slice(&offset.to_le_bytes());
+    raw[at + 4..at + 8].copy_from_slice(&(pak.len() as u32).to_le_bytes());
+    raw.extend(pak);
+    raw
+}
+
+#[test]
+fn texture_repack_joins_but_changed_plane_or_hull_gets_typed_map_mismatch() -> Result<()> {
+    use carve_bsp::{
+        Bounds, Vec3,
+        collision::{Hull, Plane},
+    };
+    use carve_net::{NetError, RejectReason};
+    let root = directory()?;
+    let original = root.join("surf_test.bsp");
+    let repack = root.join("empty/surf_test.bsp");
+    fs::write(&original, floor())?;
+    fs::write(&repack, textured_floor())?;
+    let mut assets = carve_assets::Assets::default();
+    assets.mount_bsp(&repack)?;
+    let vtf = assets.surface("materials/test/swatch.vtf", 0, 16)?;
+    assert_eq!(
+        vtf.mip(0).context("missing pixel")?.rgba8()?,
+        [42, 87, 192, 255]
+    );
+    let arena = Arena::open(&original, None)?;
+    let hull = Hull {
+        bounds: Bounds::new(Vec3::splat(-1.), Vec3::ONE),
+        planes: [Vec3::X, Vec3::Y, Vec3::Z]
+            .into_iter()
+            .flat_map(|axis| [axis, -axis])
+            .map(|normal| Plane {
+                normal,
+                distance: 1.,
+            })
+            .collect(),
+    };
+    let supplement = Arena::compile(&original, Bsp::open(&original)?, vec![hull])?;
+    assert_eq!(
+        arena.identity.gameplay_sha256,
+        supplement.identity.gameplay_sha256
+    );
+    assert_ne!(
+        arena.identity.supplement_sha256,
+        supplement.identity.supplement_sha256
+    );
+    let mut changed = floor();
+    let at = 8 + 16 * PLANES;
+    let plane = u32::from_le_bytes(changed[at..at + 4].try_into()?) as usize;
+    changed[plane + 12..plane + 16].copy_from_slice(&240f32.to_le_bytes());
+    let other = root.join("other.bsp");
+    fs::write(&other, changed)?;
+    let geometry = Arena::open(&other, None)?;
+    assert_eq!(geometry.identity.directory, arena.identity.directory);
+    assert_ne!(
+        geometry.identity.gameplay_sha256,
+        arena.identity.gameplay_sha256
+    );
+    let server = Server::new(
+        arena.clone(),
+        Physics::SURF,
+        Box::new(carve_db::Sqlite::memory()?),
+    )?;
+    let mut hub = ServerRuntime::single(server, "127.0.0.1:0".parse()?)?;
+    let addr = hub.local_addr()?;
+    let key = hub.public_key();
+    let opts = Options::parse(vec![
+        "--no-config".into(),
+        "--no-game".into(),
+        "--no-cfg".into(),
+        "--maps-dir".into(),
+        root.join("empty").into(),
+        "--cache".into(),
+        root.join("cache").into(),
+        "--connect".into(),
+        addr.to_string().into(),
+    ])?
+    .context("no options")?;
+    std::thread::scope(|s| -> Result<()> {
+        let worker = s.spawn(|| -> Result<()> {
+            let mut level = opts.resolve_level(|| true)?;
+            assert_eq!(level.hub_key, Some(key));
+            assert_eq!(level.path, repack);
+            let (_, client, _) = play::load(&opts, &mut level)?;
+            assert_ne!(arena.identity.directory, client.identity.directory);
+            assert!(arena.identity.same_gameplay(client.identity));
+            let trust = opts.profile.hub_trust(addr)?;
+            assert_eq!(trust, auth::HubTrust::Tofu { known: Some(key) });
+            let remote = Remote::connect(addr, "runner", client.identity, &client.map, &trust)?;
+            assert_eq!(remote.info.identity, arena.identity);
+            for wrong in [geometry, supplement] {
+                assert!(matches!(
+                    Remote::connect(addr, "runner", wrong.identity, &wrong.map, &trust),
+                    Err(NetError::Rejected {
+                        reason: RejectReason::MapMismatch,
+                        ..
+                    })
+                ));
+            }
+            Ok(())
+        });
+        let start = Instant::now();
+        while !worker.is_finished() {
+            hub.poll()?;
+            ensure!(
+                start.elapsed() < Duration::from_secs(12),
+                "repack join timed out"
+            );
+            std::thread::yield_now();
+        }
+        worker.join().ok().context("client panicked")??;
+        assert_eq!(hub.traffic().joined, 1);
+        assert_eq!(hub.traffic().exchanges, 2); // catalog + Join
+        Ok(())
+    })
+}
+
+#[test]
+fn fastdl_and_resume_keep_the_original_signer_during_dual_pin_rotation() -> Result<()> {
+    use carve_net::{HubTrust, NetError};
+
+    let _reservation = DOWNLOAD.lock().unwrap();
+    let root = directory()?;
+    let raw = floor();
+    let bsp = root.join("surf_test.bsp");
+    fs::write(&bsp, &raw)?;
+    let arena = Arena::open(&bsp, None)?;
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let addr = socket.local_addr()?;
+    let web = TcpListener::bind("127.0.0.1:0")?;
+    web.set_nonblocking(true)?;
+    let make = || -> Result<ServerRuntime> {
+        let mut world = Server::new(
+            arena.clone(),
+            Physics::SURF,
+            Box::new(carve_db::Sqlite::memory()?),
+        )?;
+        world.downloads.push(Download {
+            format: Format::Bsp,
+            bytes: raw.len() as u64,
+            sha256: Sha256::digest(&raw).into(),
+            url: format!("http://{}/bsp", web.local_addr()?),
+            rights: "original test fixture".into(),
+        });
+        ServerRuntime::on_socket(world, socket.try_clone()?, "Hub")
+    };
+    let mut before = make()?;
+    let mut after = make()?;
+    let a = before.public_key();
+    let b = after.public_key();
+    assert_ne!(a, b);
+    let cfg = root.join("client.toml");
+    let prefs = "name='test'\nsteam_autodiscovery=false\nmaps_dir='empty'\ncache='dl'\n[fastdl]\nallow_loopback=true\n";
+    let options = || -> Result<Options> {
+        Options::parse(vec![
+            "--config".into(),
+            cfg.clone().into(),
+            "--connect".into(),
+            addr.to_string().into(),
+        ])?
+        .context("no options")
+    };
+    let mismatch = |e: anyhow::Error| {
+        assert!(
+            matches!(
+                e.downcast_ref::<NetError>(),
+                Some(NetError::HubIdentityMismatch)
+            ),
+            "{e:#}"
+        );
+    };
+    std::thread::scope(|s| -> Result<()> {
+        let worker = s.spawn(|| -> Result<()> {
+            fs::write(&cfg, prefs)?;
+            let first = options()?;
+            let trust = first.profile.hub_trust(addr)?;
+            assert_eq!(trust, HubTrust::first_contact());
+            let session = Remote::connect(addr, "test", arena.identity, &arena.map, &trust)?;
+            let prior = session.resume().context("missing grant")?;
+            first.profile.remember_hub(addr, prior.server())?;
+            fs::write(
+                &cfg,
+                format!(
+                    "{prefs}[pinned_hubs]\n'{addr}' = ['{}', '{}']\n",
+                    carve_db::blob::hex(a),
+                    carve_db::blob::hex(b)
+                ),
+            )?;
+            let dual = options()?;
+            assert_eq!(dual.profile.hub_trust(addr)?, HubTrust::Pinned(vec![a, b]));
+            // The server changes between the initial catalog and the last byte.
+            mismatch(
+                dual.resolve_level(|| true)
+                    .err()
+                    .context("accepted changed signer")?,
+            );
+            assert_eq!(used(&root.join("dl/fastdl"))?, 0);
+            mismatch(
+                dual.resolve_world(Some(prior), || true)
+                    .err()
+                    .context("moved grant across keys")?,
+            );
+            // A fresh Join may use the other pin. A remembered community key cannot.
+            let level = dual.resolve_level(|| true)?;
+            assert_eq!(level.hub_key, Some(b));
+            assert_eq!(fs::read(level.path)?, raw);
+            fs::write(&cfg, prefs)?;
+            let saved = options()?;
+            assert_eq!(
+                saved.profile.hub_trust(addr)?,
+                HubTrust::Tofu { known: Some(a) }
+            );
+            mismatch(
+                saved
+                    .resolve_level(|| true)
+                    .err()
+                    .context("replaced TOFU signer")?,
+            );
+            Ok(())
+        });
+        let start = Instant::now();
+        let mut requests = 0;
+        while !worker.is_finished() {
+            ensure!(
+                start.elapsed() < Duration::from_secs(12),
+                "rotation timeout"
+            );
+            if requests == 0 {
+                before.poll()?;
+            } else {
+                after.poll()?;
+            }
+            if let Ok((mut stream, _)) = web.accept() {
+                stream.set_nonblocking(false)?;
+                stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                let mut buf = [0; 2048];
+                ensure!(stream.read(&mut buf)? > 0, "missing request");
+                requests += 1;
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    raw.len()
+                )?;
+                stream.write_all(&raw)?;
+            }
+            std::thread::yield_now();
+        }
+        worker.join().ok().context("client panicked")??;
+        assert_eq!(requests, 2);
+        Ok(())
+    })
 }

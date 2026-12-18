@@ -52,18 +52,17 @@ fn round_trip_control_inputs_and_peers() -> Result<()> {
         directory: 42,
         gameplay: 99,
         supplement: 987,
+        gameplay_sha256: [0x44; 32],
+        supplement_sha256: [0x22; 32],
     };
-    let h = Hello {
-        nonce: 123,
-        identity,
-        name: Name::from("mø").unwrap(),
-    };
+    let h = Hello::new(123, identity, Name::from("mø").unwrap());
     for token in [0, TOKEN] {
         let p = encode::hello(token, h).unwrap();
         assert_eq!(decode(&p).and_then(|v| v.hello()), Some(h));
     }
     for rate in TickRate::ALL {
         let o = Offer {
+            version: VERSION,
             signature: None,
             key: [2; 32],
             challenge: [3; 32],
@@ -86,18 +85,40 @@ fn round_trip_control_inputs_and_peers() -> Result<()> {
                 },
             },
         };
-        assert_eq!(o.info.advertised().physics.max_velocity, 10000.);
-        assert!(o.info.advertised().physics.equalize_weapon_speed);
-        assert!(o.info.advertised().physics.contact_offset);
+        assert_eq!(
+            decode(&encode::info(TOKEN, o.info).unwrap())
+                .unwrap()
+                .info()
+                .unwrap()
+                .physics
+                .max_velocity,
+            10000.
+        );
+        assert!(
+            decode(&encode::info(TOKEN, o.info).unwrap())
+                .unwrap()
+                .info()
+                .unwrap()
+                .physics
+                .equalize_weapon_speed
+        );
+        assert!(
+            decode(&encode::info(TOKEN, o.info).unwrap())
+                .unwrap()
+                .info()
+                .unwrap()
+                .physics
+                .contact_offset
+        );
         let p = encode::offer(TOKEN, o).unwrap();
         assert_eq!(decode(&p).and_then(|v| v.offer()), Some(o));
         assert!(p.len() <= encode::hello(0, h).unwrap().len());
         let q = encode::query(TOKEN).unwrap();
         assert!(decode(&q).unwrap().is_query());
         let v = encode::info(TOKEN, o.info).context("info")?;
-        assert!(v.len() <= q.len() && q.len() == 352);
-        assert!(decode(&v).unwrap().payload.len() <= 335);
-        assert_eq!(decode(&v).unwrap().info(), Some(o.info.advertised()));
+        assert!(v.len() <= q.len() && q.len() == 448);
+        assert!(decode(&v).unwrap().payload.len() <= 431);
+        assert_eq!(decode(&v).unwrap().info(), Some(o.info));
         for len in 0..v.len() {
             assert!(decode(&v[..len]).and_then(|packet| packet.info()).is_none());
         }
@@ -700,13 +721,9 @@ fn a_delayed_snapshot_rewinds_a_reversing_platform_and_its_rider() -> Result<()>
 fn channels(rate: TickRate) -> Result<(auth::Session, auth::Session)> {
     let addr = "127.0.0.1:1024".parse()?;
     let gate = auth::Gate::new()?;
-    let hello = Hello {
-        nonce: 123,
-        identity: Identity::default(),
-        name: "peer".try_into()?,
-    };
+    let hello = Hello::new(123, Identity::default(), "peer".try_into()?);
     let client = auth::Initiator::new(hello)?;
-    let cookie = gate.cookie(addr, hello, 100).unwrap();
+    let cookie = gate.cookie(addr, client.hello, 100).unwrap();
     let reply = client.answer(&decode(&cookie).unwrap()).unwrap();
     let verified = gate.validate(addr, &decode(&reply).unwrap(), 100).unwrap();
     let (mut server, offer) = verified.offer(ServerInfo {
@@ -725,7 +742,15 @@ fn channels(rate: TickRate) -> Result<(auth::Session, auth::Session)> {
             | ServerInfo::REPLAYS
             | ServerInfo::MAPVOTE,
     })?;
-    let (_, mut client, join) = client.accept(&offer, None)?;
+    let (_, mut client, join, _) = client.accept_hub(
+        &offer,
+        addr,
+        auth::Credentials {
+            trust: &HubTrust::AllowUnsignedLocalOnly,
+            ticket: None,
+            resume: None,
+        },
+    )?;
     let mut protected = client.seal(&join).unwrap();
     assert_eq!(server.open(&mut protected).unwrap().kind, PacketKind::Join);
     Ok((server, client))
@@ -892,11 +917,7 @@ fn generation_stops_slot_blending_even_when_cut_byte_wraps() {
 fn padded_crv13_hello_is_ignored_even_with_valid_crc() {
     let mut h = encode::hello(
         0,
-        Hello {
-            nonce: 4321,
-            identity: Identity::default(),
-            name: Name::from("runner").unwrap(),
-        },
+        Hello::new(4321, Identity::default(), Name::from("runner").unwrap()),
     )
     .unwrap();
     assert!(upgrade_reply(&h).is_none());
@@ -934,15 +955,7 @@ fn frozen_crv14_headers_are_ignored_and_permanent_negotiation_is_readable() -> R
     }
     for mut raw in [
         encode::query(23).unwrap(),
-        encode::hello(
-            0,
-            Hello {
-                nonce: 23,
-                identity: Identity::default(),
-                name: "kite".try_into()?,
-            },
-        )
-        .unwrap(),
+        encode::hello(0, Hello::new(23, Identity::default(), "kite".try_into()?)).unwrap(),
     ] {
         assert_eq!(&raw[..4], b"CRV\0");
         raw[13..15].copy_from_slice(&[VERSION + 1, VERSION + 2]);
@@ -953,10 +966,14 @@ fn frozen_crv14_headers_are_ignored_and_permanent_negotiation_is_readable() -> R
             .and_then(|p| p.upgrade_nonce(VERSION))
             .context("future negotiation")?;
         assert_eq!(nonce, 23);
-        let reply = encode::reject(nonce, "Upgrade Carve").unwrap();
+        let reply = encode::reject(nonce, RejectReason::UpgradeRequired, "Upgrade Carve").unwrap();
         assert_eq!(&reply[..4], b"CRV\0");
         assert_eq!(
-            decode(&reply).and_then(|p| p.rejection()).unwrap().as_str(),
+            decode(&reply)
+                .and_then(|p| p.rejection())
+                .unwrap()
+                .text
+                .as_str(),
             "Upgrade Carve"
         );
     }
@@ -1053,9 +1070,9 @@ fn third_widget_is_independent_of_audio_for_spectator_and_runner() -> Result<()>
         slot,
         order: 7,
         caption: "TELEMETRY".try_into()?,
-        hints: carve_ext_abi::Hints {
-            anchor: Some(carve_ext_abi::Anchor::Log),
-            mode: carve_ext_abi::ModeHint::Surf,
+        hints: hud::Hints {
+            anchor: Some(hud::Anchor::Log),
+            mode: hud::ModeHint::Surf,
             bands: [[12, 55, 87]; 3],
         },
         accent: 2,

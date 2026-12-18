@@ -1,4 +1,4 @@
-//! One pending CRV19 destination, shared by interactive play and timed captures.
+//! One pending CRV20 destination, shared by interactive play and timed captures.
 use super::{Gpu, Options, Play, PreparedScene};
 use anyhow::{Context, Result};
 use carve_net::{

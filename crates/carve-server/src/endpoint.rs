@@ -1,8 +1,8 @@
 use super::*;
 mod ingress;
 use carve_net::{
-    ActiveCourse, Hello, Inbox, Manifest, Packet, PacketKind, Sender, ServerInfo, ServerName, Text,
-    auth, encode,
+    ActiveCourse, Inbox, Manifest, Packet, PacketKind, RejectReason, Sender, ServerInfo,
+    ServerName, Text, auth, encode,
     reliable::{Channel, Key},
 };
 pub use ingress::Buffers;
@@ -18,6 +18,7 @@ pub(crate) type AcceptedInputs = fn(&World, &mut [Option<TickInput>]);
 
 pub(crate) const EXPIRY: Duration = Duration::from_secs(10);
 const CHALLENGE: Duration = Duration::from_secs(5);
+const SNAPSHOT_RETRY: Duration = Duration::from_millis(100);
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct Traffic {
@@ -63,18 +64,18 @@ struct Login {
     holder: Option<carve_sim::Hash>,
     restored: Option<(carve_net::SessionId, i64)>,
     principal: Option<carve_db::Principal>,
-    expires: u64,
+    claim: Option<auth::ClaimScope>,
     lookup: Option<carve_db::Lookup>,
 }
 pub(crate) struct Invite {
     login: Option<Box<Login>>,
     pub(crate) addr: SocketAddr,
-    hello: Hello,
+    claim: Option<auth::ClaimScope>,
     pub(crate) token: u64,
     issued: Instant,
-    verified: auth::Verified,
-    catalog: Option<Box<Channel>>,
-    response: Packet,
+    pub(crate) verified: auth::Verified,
+    catalog: Option<(Box<Channel>, Instant)>,
+    pub(crate) response: Packet,
     pub(crate) security: auth::Session,
 }
 
@@ -84,6 +85,7 @@ pub(crate) struct Peer {
     plugin_channels: usize,
     pub(crate) holder: Option<carve_sim::Hash>,
     refresh: Instant,
+    retry_snapshot: Instant,
     pub(crate) last_active: Instant,
     activity: (f32, f32),
     slots: interest::Slots,
@@ -123,6 +125,7 @@ impl Peer {
             plugin_channels: 0,
             holder,
             refresh: now,
+            retry_snapshot: now + SNAPSHOT_RETRY,
             last_active: now,
             activity: (0., 0.),
             slots: Default::default(),
@@ -356,9 +359,15 @@ impl Endpoint {
         }
     }
 
-    pub(crate) fn reject(&mut self, net: &Network, addr: SocketAddr, nonce: u64, reason: &str) {
+    pub(crate) fn reject(
+        &mut self,
+        net: &Network,
+        addr: SocketAddr,
+        nonce: u64,
+        reason: RejectReason,
+    ) {
         self.traffic.declined += 1;
-        if let Some(packet) = encode::reject(nonce, reason) {
+        if let Some(packet) = encode::reject(nonce, reason, reason.message()) {
             transmit(&net.socket, &mut self.traffic, addr, &packet);
         }
     }
@@ -370,31 +379,19 @@ impl Endpoint {
         now: Instant,
     ) -> Option<()> {
         let hello = verified.hello;
-        if hello.identity != self.server.arena.identity {
-            self.reject(net, addr, hello.nonce, "Map revision or collision mismatch");
+        if !hello.identity.same_gameplay(self.server.arena.identity) {
+            self.reject(net, addr, hello.nonce, RejectReason::MapMismatch);
             return Some(());
         }
-        self.pending.expire(now);
-        if let Some(v) = self
-            .pending
-            .offered(addr, now)
-            .filter(|v| v.verified == verified)
-        {
-            transmit(&net.socket, &mut self.traffic, addr, &v.response);
-            return Some(());
-        }
-        self.pending.remove_address(addr);
-        if self.pending.len() >= self.server.capacity().max(64) {
-            self.reject(net, addr, hello.nonce, "Server full");
-            return Some(());
-        }
-        let (security, response) = verified.offer_as(self.info(), Some(&net.key)).ok()?;
+        // The Hub has reserved capacity and charged both token buckets.
+        // Count attempts, including a failed key agreement.
         self.traffic.exchanges += 1;
+        let (security, response) = verified.offer_as(self.info(), Some(&net.key)).ok()?;
         transmit(&net.socket, &mut self.traffic, addr, &response);
         self.pending.push(Invite {
             login: None,
             addr,
-            hello,
+            claim: None,
             verified,
             catalog: None,
             token: security.token(),
@@ -418,12 +415,21 @@ impl Endpoint {
         let packet = pending.security.open_into(bytes, &mut plain)?;
         let token = pending.token;
         let addr = pending.addr;
-        if let Some(state) = pending.catalog.as_mut() {
+        if let Some((state, retry)) = pending.catalog.as_mut() {
+            if let Err(reason) = self.server.check_claim(pending.claim, auth::now()) {
+                let mut invite = self.pending.swap_remove(i);
+                Self::refuse(net, &mut self.traffic, &mut invite, reason);
+                return Some(());
+            }
             match packet.kind {
                 PacketKind::Ack => {
                     state.receive(&packet, true).ok()?;
                 }
                 PacketKind::Catalog => {
+                    if now < *retry {
+                        return Some(());
+                    }
+                    *retry = now + SNAPSHOT_RETRY;
                     state.emit(token, 0, true, |p| {
                         protected(
                             &net.socket,
@@ -448,18 +454,36 @@ impl Endpoint {
             // A retry never re-runs signature checks or allocates another identity.
             return Some(());
         }
-        let hello = pending.hello;
+        let hello = pending.verified.hello;
         self.traffic.admissions += 1;
         let result = (|| -> Result<Login> {
-            let reentry =
-                net.key
-                    .unpack(packet.payload, pending.security.challenge(), auth::now())?;
-            let claim = self.server.auth.admit(
-                reentry.proof,
-                &hello.name,
-                pending.security.challenge(),
-                auth::now(),
-            )?;
+            let time = auth::now();
+            let reentry = net
+                .key
+                .unpack(packet.payload, pending.security.challenge(), time)
+                .map_err(|e| {
+                    e.downcast::<RejectReason>()
+                        .unwrap_or(RejectReason::InvalidSession)
+                })?;
+            let claim = self
+                .server
+                .auth
+                .admit(
+                    reentry.proof,
+                    &hello.name,
+                    pending.security.challenge(),
+                    time,
+                )
+                .map_err(|e| {
+                    e.downcast::<RejectReason>()
+                        .unwrap_or(RejectReason::AuthRequired)
+                })?;
+            let scope = claim.map(auth::ClaimScope::from);
+            if reentry.restored.is_some() {
+                self.server.check_claim(reentry.claim, time)?;
+                ensure!(scope == reentry.claim, RejectReason::InvalidSession);
+            }
+            self.server.check_claim(scope, time)?;
             let principal = claim
                 .as_ref()
                 .map(|c| {
@@ -483,7 +507,7 @@ impl Endpoint {
                 holder: Some(reentry.client),
                 restored: reentry.restored,
                 principal,
-                expires: claim.map_or(u64::MAX, |c| c.exp),
+                claim: scope,
                 lookup,
             })
         })();
@@ -499,9 +523,14 @@ impl Endpoint {
 
     fn decline(&mut self, net: &Network, invite: &mut Invite, err: anyhow::Error) -> Option<()> {
         self.traffic.declined += 1;
+        let code = err
+            .downcast_ref::<RejectReason>()
+            .copied()
+            .unwrap_or(RejectReason::Other);
         let reason = err.to_string();
         let reject = encode::reject(
             invite.token,
+            code,
             if reason.len() < 160 {
                 &reason
             } else {
@@ -543,39 +572,44 @@ impl Endpoint {
         let mut invite = self.pending.swap_remove(i);
         let token = invite.token;
         let addr = invite.addr;
-        let hello = invite.hello;
+        let hello = invite.verified.hello;
         let Login {
             holder,
             restored,
             kind,
             principal,
-            expires,
+            claim,
             ..
         } = *invite.login.take()?;
+        invite.claim = claim;
         let level = u8::from(principal.is_some());
         let result = (|| -> Result<Option<usize>> {
             ensure!(
                 !self.peers.iter().flatten().any(|p| p.invite.addr == addr),
                 "address already playing"
             );
-            ensure!(auth::now() < expires, "expired certificate");
+            self.server.check_claim(claim, auth::now())?;
             ensure!(
                 restored.is_none_or(|(_, id)| id != carve_db::AccountId::LOCAL.0),
-                "offline identity"
+                RejectReason::InvalidSession
             );
             let (id, provider) = match (&principal, answer) {
                 (Some(p), Some(v)) => {
                     let a = v.map_err(|e| {
                         if e.is::<carve_db::authority::Banned>() {
-                            return anyhow::anyhow!("account or network banned");
+                            return anyhow::anyhow!(RejectReason::Banned);
                         }
                         self.server.deferred_errors = self.server.deferred_errors.saturating_add(1);
                         eprintln!("Account lookup failed  {e:#}");
                         anyhow::anyhow!("identity store unavailable")
                     })?;
                     ensure!(
+                        !claim.is_some_and(|c| a.access.key_revoked(&c.iss, &c.kid)),
+                        RejectReason::AuthRevoked
+                    );
+                    ensure!(
                         !a.access.banned(a.id, Some(addr.ip()), auth::now() as i64),
-                        "account or network banned"
+                        RejectReason::Banned
                     );
                     ensure!(
                         a.id.0 > 0 && p.provider != "local",
@@ -603,10 +637,11 @@ impl Endpoint {
                 eprintln!("Storage update failed during admission  {e:#}");
                 anyhow::bail!("storage update failed, retry");
             }
+            self.server.check_claim(claim, auth::now())?;
             self.server.check_admission(id, Some(addr.ip()))?;
             ensure!(
                 restored.is_none_or(|(_, account)| account == id.0),
-                "session account mismatch"
+                RejectReason::InvalidSession
             );
             let prior = restored.map(|(session, _)| session);
             let preview = invite.verified.route.map_or(0, |r| r.preview);
@@ -646,7 +681,7 @@ impl Endpoint {
                         )
                     })
                     .context("artifact manifest too large")?;
-                invite.catalog = Some(state);
+                invite.catalog = Some((state, now + SNAPSHOT_RETRY));
                 return Ok(None);
             }
             if let Some(session) = prior {
@@ -655,7 +690,7 @@ impl Endpoint {
                     let s = self.server.session_mut(slot).context("runner")?;
                     ensure!(
                         s.runner.id == id && s.runner.name == hello.name.as_str(),
-                        "different session"
+                        RejectReason::InvalidSession
                     );
                     if let Some(old) = self.peers[slot].take() {
                         self.routes.remove(&(old.invite.addr, old.invite.token));
@@ -678,10 +713,12 @@ impl Endpoint {
         match result {
             Ok(None) => self.pending.push(invite),
             Ok(Some(id)) => {
-                self.server.session_mut(id)?.principal = principal;
-                self.server.session_mut(id)?.address = Some(invite.addr.ip());
-                self.server.session_mut(id)?.chat.level = level;
-                self.server.session_mut(id)?.begin_delivery();
+                let session = self.server.session_mut(id)?;
+                session.claim = claim;
+                session.principal = principal;
+                session.address = Some(invite.addr.ip());
+                session.chat.level = level;
+                session.begin_delivery();
                 self.routes.insert((addr, token), id);
                 self.peers[id] = Some(Box::new(Peer::new(
                     invite,
@@ -706,6 +743,10 @@ impl Endpoint {
                 && let Some(mut peer) = p.take()
             {
                 self.routes.remove(&(peer.invite.addr, peer.invite.token));
+                if let Err(reason) = self.server.check_claim(peer.invite.claim, auth::now()) {
+                    Self::refuse(net, &mut self.traffic, &mut peer.invite, reason);
+                    continue;
+                }
                 let Some(packet) = encode::bye(peer.invite.token) else {
                     continue;
                 };
@@ -764,13 +805,13 @@ impl Endpoint {
         let mut plain = Packet::new();
         let p = peer.invite.security.open_into(bytes, &mut plain)?;
         match p.kind {
-            PacketKind::Join => self.snapshot(net, id, true),
+            PacketKind::Join => self.retry_snapshot(net, id, now),
             PacketKind::Enter => {
                 let dest = carve_net::world::Destination::read_packet(&p)?;
                 if peer.invite.security.world() == dest.serial
                     && self.server.world_epoch == dest.world_epoch
                 {
-                    self.snapshot(net, id, true)
+                    self.retry_snapshot(net, id, now)
                 } else {
                     peer.enter = Some(dest);
                 }
@@ -869,6 +910,28 @@ impl Endpoint {
         }
         Some(())
     }
+    fn retry_snapshot(&mut self, net: &Network, id: usize, now: Instant) {
+        if let Some(peer) = &mut self.peers[id]
+            && now >= peer.retry_snapshot
+        {
+            peer.retry_snapshot = now + SNAPSHOT_RETRY;
+            self.snapshot(net, id, true);
+        }
+    }
+
+    pub(crate) fn close_session(&mut self, net: &Network, id: usize, reason: RejectReason) {
+        if let Some(peer) = &mut self.peers[id] {
+            Self::refuse(net, &mut self.traffic, &mut peer.invite, reason);
+        }
+        self.leave(id);
+    }
+    fn refuse(net: &Network, traffic: &mut Traffic, invite: &mut Invite, reason: RejectReason) {
+        traffic.declined += 1;
+        if let Some(p) = encode::reject(invite.token, reason, reason.message()) {
+            protected(&net.socket, traffic, invite.addr, &mut invite.security, &p);
+        }
+    }
+
     pub(crate) fn snapshot(&mut self, net: &Network, id: usize, force: bool) {
         let Some(peer) = &mut self.peers[id] else {
             return;
@@ -886,7 +949,15 @@ impl Endpoint {
         if let Some(key) = peer.holder
             && Instant::now() >= peer.refresh
         {
-            let lease = net.key.issue(s.session, s.runner.id.0, key, auth::now());
+            let time = auth::now();
+            if let Err(reason) = self.server.check_claim(s.claim, time) {
+                self.close_session(net, id, reason);
+                return;
+            }
+            let Ok(lease) = net.key.issue(s.session, s.runner.id.0, key, s.claim, time) else {
+                self.close_session(net, id, RejectReason::InvalidSession);
+                return;
+            };
             if peer.state.publish(Key::Session, Some(lease)).is_err() {
                 self.traffic.send_errors += 1;
                 return;
@@ -957,12 +1028,12 @@ impl Endpoint {
         }
         let epoch = (source.session, source.runner.widget_epoch());
         if peer.widgets != epoch {
-            let defs = source.runner.widgets();
+            let defs = source.widget_definitions();
             let data = defs
                 .0
                 .iter()
                 .any(Option::is_some)
-                .then(|| carve_net::Definitions::from(defs).encode())
+                .then(|| defs.encode())
                 .flatten();
             if peer.state.publish(Key::Widgets, data).is_err() {
                 self.traffic.send_errors += 1;
@@ -1095,12 +1166,19 @@ impl Endpoint {
             std::thread::sleep(self.planted_delay);
         }
         let dt = self.server.host.physics().rate.dt();
+        let time = auth::now();
         let mut batch = std::mem::take(&mut self.batch);
         for (i, dst) in batch.iter_mut().enumerate() {
             *dst = None;
             let Some(p) = &mut self.peers[i] else {
                 continue;
             };
+            if let Some(s) = self.server.session(i)
+                && let Err(reason) = self.server.check_claim(s.claim, time)
+            {
+                self.close_session(net, i, reason);
+                continue;
+            }
             if now.saturating_duration_since(p.last)
                 >= if p.holder.is_some() {
                     runtime::GRACE

@@ -26,6 +26,7 @@ flamegraph.*
 /artifacts
 
 /client.toml
+*.toml.hubs/
 /server.toml
 *.cvmap-sim
 *.cvmap-vis

@@ -12,6 +12,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use toml_edit::{DocumentMut, Table};
+mod trust;
 mod writer;
 
 pub const FAVORITES: usize = 128;
@@ -117,6 +118,8 @@ pub struct ClientConfig {
     pub auto_props: bool,
     pub steam_autodiscovery: bool,
     pub auth_ticket: Option<PathBuf>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub pinned_hubs: BTreeMap<SocketAddr, Vec<String>>,
     pub fastdl: crate::fastdl::FastDl,
     pub video: Video,
     pub chat: crate::chat::Settings,
@@ -146,6 +149,7 @@ impl Default for ClientConfig {
             auto_props: true,
             steam_autodiscovery: true,
             auth_ticket: None,
+            pinned_hubs: BTreeMap::new(),
             fastdl: Default::default(),
             video: Video::default(),
             chat: Default::default(),
@@ -175,6 +179,7 @@ impl ClientConfig {
     pub fn validate(&self) -> Result<()> {
         carve_net::chat::name_key(&self.name)?;
         self.chat.validate()?;
+        self.validate_pins()?;
         self.maps.validate()?;
         self.hud.validate()?;
         ensure!(self.audio.valid(), "audio levels must be between 0 and 100");
@@ -254,6 +259,7 @@ pub struct Profile {
     pub path: Option<PathBuf>,
     pub data: ClientConfig,
     pub loaded: bool,
+    known_hubs: trust::Known,
     writer: Option<std::sync::Arc<writer::Writer>>,
 }
 
@@ -436,6 +442,7 @@ impl Profile {
             path,
             data,
             loaded,
+            known_hubs: Default::default(),
             writer: None,
         })
     }

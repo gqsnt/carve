@@ -226,10 +226,11 @@ def storage(r):
     hashes = re.findall(r"v([1-8]) refused unchanged ([0-9a-f]{64})", rejected)
     need([v for v, _ in hashes] == list("12345678"), "missing unchanged SQLite archives")
     shape = test(r, schema, "sqlite_baseline_matches_installed_legacy_and_owner_copy")
-    layouts = re.findall(r"([A-Za-z0-9_]+) v10 shape ([0-9a-f]{64})", shape)
-    layouts += re.findall(r"([A-Za-z0-9_]+) v9 [0-9a-f]{64} → v10 ([0-9a-f]{64})", shape)
-    need([label for label, _ in layouts[:2]] == ["fresh", "embedded"] and
-         len({d for _, d in layouts}) == 1, "SQLite v10 shape")
+    layouts = re.findall(r"([A-Za-z0-9_]+) v11 shape ([0-9a-f]{64})", shape)
+    layouts += re.findall(r"([A-Za-z0-9_]+) v(?:9|10) [0-9a-f]{64} → v11 ([0-9a-f]{64})", shape)
+    need([label for label, _ in layouts[:3]] == ["fresh", "installed", "embedded"] and
+         len({d for _, d in layouts}) == 1, "SQLite v11 shape")
+    test(r, schema, "sqlite_v10_failure_is_atomic_and_v11_requires_publication_guards")
     test(r, schema, "sqlite_interrupted_migration_and_backfill")
     test(r, schema, "sqlite_backup_includes_committed_wal")
     r.metrics.update(uri_fuzz=8192, sqlite_rejections=dict(hashes), sqlite_layouts=dict(layouts))
@@ -240,12 +241,12 @@ def storage(r):
         ignored = backend == "postgres"
         report = test(r, schema, backend + "_conformance", ignored=ignored)
         if ignored:
-            ddl = re.findall(r"PostgreSQL v([059]) → v10 full pg_dump DDL SHA-256 ([0-9a-f]{64})", report)
-            need([v for v, _ in ddl] == ["0", "5", "9"] and len({d for _, d in ddl}) == 1,
-                 "PostgreSQL v10 shape")
+            ddl = re.findall(r"PostgreSQL v([056789]|10) → v11 full pg_dump DDL SHA-256 ([0-9a-f]{64})", report)
+            need([v for v, _ in ddl] == ["0", "5", "6", "7", "8", "9", "10"] and len({d for _, d in ddl}) == 1,
+                 "PostgreSQL v11 shape")
             r.metrics["postgres_layouts"] = dict(ddl)
-        for v in ((6, 7, 8, 9) if ignored else (9,)):
-            found = re.search(rf"schema {v}->10 rows and SHA-256 preserved \[(.*?)\]", report)
+        for v in ((6, 7, 8, 9, 10) if ignored else (9, 10)):
+            found = re.search(rf"schema {v}->11 rows and SHA-256 preserved \[(.*?)\]", report)
             need(found and "incompatible Hub rejected" in report, "migration evidence")
             migrations.append(bytes(int(x, 16) for x in found[1].split(", ")).hex())
         test(r, archive, backend + "_storage_contracts", ignored=ignored)
@@ -262,7 +263,7 @@ def storage(r):
     need("sealed CGH1 CGH2 CGH3 CGH4" in test(r, archive, "frozen_render_tapes"), "ghost compatibility")
     test(r, admission, "stored_local_and_lossy_udp_inputs_reproduce_subtick_finishes")
     need(len(incidents) == 4 and len(set(incidents)) == 1, "incident state mismatch")
-    need(len(migrations) == 5 and len(set(migrations)) == 1, "migration content mismatch")
+    need(len(migrations) == 7 and len(set(migrations)) == 1, "migration content mismatch")
     need(len(proofs) == 2 and proofs[0] == proofs[1] and proofs[0][1] == "1731091123", "stored LCL1 mismatch")
     r.metrics.update(incidents=incidents, migrations=migrations, lcl1_sha256=proofs[0][0],
                      lcl1_ns=int(proofs[0][1]), first_join_denied=2,
@@ -274,7 +275,10 @@ def storage(r):
 def protocol(r):
     net = r.compile("net", "lib")
     transport = r.compile("net", "test", "transport")
-    envelope = r.compile("net", "test", "crv19_envelope")
+    archive = r.compile("net", "test", "crv19_envelope")
+    envelope = r.compile("net", "test", "crv20_envelope")
+    handshake = r.compile("net", "test", "handshake")
+    endpoint = r.compile("server", "lib")
     server = r.compile("server", "test", "runtime", "test-support")
     dedicated = r.compile("server", "test", "dedicated")
     client = r.compile("client", "lib")
@@ -283,13 +287,27 @@ def protocol(r):
     match = re.search(r"wire capture packets=(\d+) clear_private_fields=0", capture)
     need(match and int(match[1]) >= 6, "missing private datagram capture")
     report = test(r, transport, "", 24)
-    freeze = test(r, envelope, "", 6)
+    old = test(r, archive, "", 2)
+    need("original_source_all_23_packets_and_13_reliable_keys" in old and
+         "frozen_hello_and_query_get_readable_typed_upgrade" in old, "CRV19 preservation")
+    test(r, net, "version_windows_choose_the_highest_common_protocol")
+    test(r, net, "frame_bounds_revision_and_switches_are_independent_of_archived_physics")
+    test(r, net, "cet3_signed_time_bounds_and_exclusive_expiry")
+    test(r, net, "lease_clamps_to_claim_and_retains_issuer_key_and_subject")
+    test(r, handshake, "", 4)
+    test(r, endpoint, "runtime::wire::tests", 5)
+    test(r, client, "config::trust::tests", 2)
+    test(r, client, "rejoin_and_resume_ignore_display_text")
+    test(r, client, "fastdl_and_resume_keep_the_original_signer_during_dual_pin_rotation")
+    test(r, client, "texture_repack_joins_but_changed_plane_or_hull_gets_typed_map_mismatch")
+    freeze = test(r, envelope, "", 7)
     for check in ("all_23_packet_envelopes", "all_13_reliable_envelopes_and_directions",
                   "reserved_tags_and_state_bits_cannot_alias_live_actions",
                   "unassigned_keys_ack_only_the_fragment_received_without_assembly",
                   "discovery_rejects_v18_preserves_future_bits_and_never_amplifies",
-                  "one_hundred_thousand_mutated_and_arbitrary_inputs_do_not_panic"):
-        need(check in freeze, "missing CRV19 test " + check)
+                  "one_hundred_thousand_mutated_and_arbitrary_inputs_do_not_panic",
+                  "eight_maximum_definitions_and_all_24_signed_lanes_fit_sealed_packets"):
+        need(check in freeze, "missing CRV20 test " + check)
     for check in ("discovery_and_frozen_crv16_crv17_refusal", "channel_navigation_rejects_retired_scopes",
                   "all_32_channels_fit_without_dropping_destinations",
                   "frozen_crv14_headers_are_ignored", "third_widget_is_independent", "spaced_samples_survive",
@@ -313,7 +331,7 @@ def protocol(r):
     sound = test(r, client, "commit_retargets_soundscape_without_reopening_the_device")
     need("soundscape_switches=150 device_opens=1" in sound, "audio handle lost")
     test(r, client, "transfer_silences_queued_old_map_music")
-    r.metrics.update(version=19, packet_kinds=23, reliable_keys=13, wire_fuzz=100000,
+    r.metrics.update(version=20, archived_version=19, packet_kinds=23, reliable_keys=13, wire_fuzz=100000,
                      encrypted_capture=int(match[1]), plaintext_private=0, ordered=complete,
                      hidden_roster=500, rtv=300, commits_reconnected=0, audio_null_device_opens=1)
     r.measured("packets", "recovery", "device")

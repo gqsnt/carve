@@ -78,6 +78,7 @@ impl ServerRuntime {
     fn maintain(&mut self, now: Instant) {
         self.housekeeping = now + seconds(1);
         let away = seconds(self.config().afk_seconds);
+        let wall = auth::now();
         for w in &mut self.worlds {
             if w.quarantined {
                 continue;
@@ -97,7 +98,7 @@ impl ServerRuntime {
                     continue;
                 };
                 if let Some(g) = self.grants.get_mut(&s.session) {
-                    g.expires = peer.last + GRACE;
+                    g.expires = Grant::deadline(peer.last, g.claim, now, wall);
                     g.watch = s.target().map(|t| t.session);
                 }
                 if now.saturating_duration_since(peer.last_active) > away

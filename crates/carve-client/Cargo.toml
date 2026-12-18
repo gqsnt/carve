@@ -26,7 +26,6 @@ miniaudio = { package = "om-fork-miniaudio", version = "=0.12.2", default-featur
 rtrb = { version = "0.3", optional = true }
 libm = {workspace=true, optional=true}
 crc32fast.workspace = true
-carve-ext-abi.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 toml = { workspace = true, features = ["display"] }

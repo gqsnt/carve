@@ -1,5 +1,5 @@
 //! Open holds the writer reservation across the pre-upgrade snapshot and
-//! the entire v9 → v10 change. A second opener observes one version only.
+//! the entire v9 → v10 → v11 change. A second opener observes one version only.
 use super::*;
 use rusqlite::{OpenFlags, backup::NO_PROGRESS};
 use std::fs;
@@ -10,12 +10,15 @@ fn quick_check(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn backup(path: &Path) -> Result<()> {
+fn backup(path: &Path, version: i64) -> Result<()> {
     let mut name = path.as_os_str().to_owned();
-    name.push(".v9.bak");
+    name.push(format!(".v{version}.bak"));
     let dest = Path::new(&name);
     if dest.try_exists()? {
-        ensure!(dest.symlink_metadata()?.is_file(), "invalid v9 backup path");
+        ensure!(
+            dest.symlink_metadata()?.is_file(),
+            "invalid v{version} backup path"
+        );
         return Ok(());
     }
 
@@ -49,7 +52,7 @@ fn backup(path: &Path) -> Result<()> {
 pub(super) fn schema(db: &mut Connection, path: Option<&Path>) -> Result<Option<FileBlobStore>> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let tx = db.transaction_with_behavior(match version {
-        0 | 9 => TransactionBehavior::Immediate,
+        0 | 9 | 10 => TransactionBehavior::Immediate,
         _ => TransactionBehavior::Deferred,
     })?;
     let id: i64 = tx.query_row("PRAGMA application_id", [], |r| r.get(0))?;
@@ -62,26 +65,27 @@ pub(super) fn schema(db: &mut Connection, path: Option<&Path>) -> Result<Option<
             );
             tx.execute_batch(include_str!("v9.sql"))?;
         }
-        (0x43525645, 9) => {
+        (0x43525645, 9 | 10) => {
             hub::check_sqlite(&tx)?;
             publication::check(&tx)?;
             quick_check(&tx)?;
             if let Some(path) = path {
-                backup(path).context("could not save v9 backup")?;
+                backup(path, version)
+                    .with_context(|| format!("could not save v{version} backup"))?;
             }
         }
-        (0x43525645, 10) => {}
+        (0x43525645, 11) => {}
         (0x43525645, 1..=8) => {
             anyhow::bail!("schema v{version}: open once with Carve 0.4.11 to upgrade to v9")
         }
-        (0x43525645, 11..) => {
-            anyhow::bail!("schema v{version}: upgrade Carve (supported through v10)")
+        (0x43525645, 12..) => {
+            anyhow::bail!("schema v{version}: upgrade Carve (supported through v11)")
         }
         _ => anyhow::bail!("unsupported database identity or version"),
     }
     let blobs = path.map(FileBlobStore::for_db).transpose()?;
-    if version != 10 {
-        tx.execute_batch(include_str!("../baseline.sql"))?;
+    if version < 10 {
+        tx.execute_batch(include_str!("v10.sql"))?;
         let mut writer = authority::Tx::Sqlite(&tx);
         let mut revisions =
             tx.prepare("SELECT map_sha256,supplement_sha256,revision_sha256 FROM sim_revisions")?;
@@ -105,8 +109,12 @@ pub(super) fn schema(db: &mut Connection, path: Option<&Path>) -> Result<Option<
             "migration would orphan stored data"
         );
     }
+    if version < 11 {
+        tx.execute_batch(include_str!("../baseline.sql"))?;
+    }
     hub::check_sqlite(&tx)?;
     publication::check(&tx)?;
+    tx.prepare("SELECT issuer,kid,revoked_at,reason FROM revoked_keys LIMIT 0")?;
     tx.prepare("SELECT provenance,revision_sha256 FROM records LIMIT 0")?;
     tx.prepare("SELECT packed_sha256,canonical_sha256,map_sha256,supplement_sha256,created FROM sim_revision_objects LIMIT 0")?;
     tx.prepare("SELECT revision_sha256 FROM incident_pins LIMIT 0")?;
@@ -137,6 +145,14 @@ pub(super) fn schema(db: &mut Connection, path: Option<&Path>) -> Result<Option<
             &["insert_pin", "immutable_pin", "keep_pin"][..],
         ),
         ("audit_log", &["immutable_audit", "keep_audit"][..]),
+        (
+            "revoked_keys",
+            &[
+                "policy_revoked_keys_INSERT",
+                "policy_revoked_keys_UPDATE",
+                "policy_revoked_keys_DELETE",
+            ][..],
+        ),
     ] {
         for name in triggers {
             ensure!(

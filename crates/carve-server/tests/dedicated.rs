@@ -42,10 +42,14 @@ fn connect_as(
     let arena = service.landing().context("missing world")?.arena.clone();
     let mut id = arena.identity;
     if wrong {
-        id.supplement = 123;
+        id.supplement_sha256[0] ^= 1;
     }
+    let trust = carve_net::HubTrust::Pinned(vec![service.public_key()]);
     std::thread::scope(|s| {
-        let join = s.spawn(move || Remote::connect_as(addr, name, id, &arena.map, ticket, || true));
+        let join = s.spawn(move || {
+            Remote::connect_as(addr, name, id, &arena.map, ticket, &trust, || true)
+                .map_err(anyhow::Error::from)
+        });
         let start = Instant::now();
         while !join.is_finished() {
             service.poll()?;
@@ -253,7 +257,7 @@ fn discovery_never_reserves_a_slot_or_starts_the_clock() -> Result<()> {
             std::thread::yield_now();
         }
         let reply = reply.context("missing info")?;
-        assert_eq!(reply.info, d.info().context("discovery")?.advertised());
+        assert_eq!(reply.info, d.info().context("discovery")?);
         assert_eq!(reply.address, addr);
     }
     assert_eq!(d.traffic().queries, 96);
@@ -273,7 +277,7 @@ fn discovery_never_reserves_a_slot_or_starts_the_clock() -> Result<()> {
         }
         q.join().ok().context("query thread failed")?
     })?;
-    assert_eq!(reply.info, d.info().context("discovery")?.advertised());
+    assert_eq!(reply.info, d.info().context("discovery")?);
     assert_eq!(reply.info.players, 1);
     assert_eq!(d.traffic().ticks, 0);
     Ok(())
@@ -293,17 +297,13 @@ fn same_tick_broadcasts_arrive_in_order_across_a_lost_snapshot_window() -> Resul
     let socket = UdpSocket::bind("127.0.0.1:0")?;
     socket.connect(server.local_addr()?)?;
     socket.set_read_timeout(Some(Duration::from_secs(2)))?;
-    let hello = Hello {
-        nonce: 31,
-        name: "Reader".try_into()?,
-        identity: arena.identity,
-    };
+    let hello = Hello::new(31, arena.identity, "Reader".try_into()?);
+    let init = carve_net::auth::Initiator::new(hello)?;
     let mut data = [0; MAX_PACKET];
     let prev = server.traffic().received;
-    socket.send(&encode::hello(0, hello).context("hello")?)?;
+    socket.send(&encode::hello(0, init.hello).context("hello")?)?;
     recv_server(&mut server, prev + 1)?;
     let n = socket.recv(&mut data)?;
-    let init = carve_net::auth::Initiator::new(hello)?;
     let prev = server.traffic().received;
     socket.send(
         &init
@@ -317,7 +317,15 @@ fn same_tick_broadcasts_arrive_in_order_across_a_lost_snapshot_window() -> Resul
     assert_eq!(offer.offer().context("missing offer")?.nonce, hello.nonce);
     let token = offer.token;
     let mut receiver = Receiver::new(token);
-    let (_, mut security, join) = init.accept(&data[..n], None)?;
+    let (_, mut security, join, _) = init.accept_hub(
+        &data[..n],
+        server.local_addr()?,
+        carve_net::auth::Credentials {
+            trust: &carve_net::HubTrust::Pinned(vec![server.public_key()]),
+            ticket: None,
+            resume: None,
+        },
+    )?;
     let prev = server.traffic().received;
     socket.send(&security.seal(&join).context("protected join")?)?;
     recv_server(&mut server, prev + 1)?;
@@ -579,11 +587,11 @@ fn no_pre_cookie_public_key_work_or_slot_reservations() -> Result<()> {
     for n in 1..=512 {
         let mut hello = encode::hello(
             0,
-            Hello {
-                nonce: n,
-                identity: d.landing().context("missing world")?.arena.identity,
-                name: "bad".try_into()?,
-            },
+            Hello::new(
+                n,
+                d.landing().context("missing world")?.arena.identity,
+                "bad".try_into()?,
+            ),
         )
         .unwrap();
         if n % 2 == 0 {
@@ -1191,7 +1199,11 @@ fn rotate(blackout: bool) -> Result<()> {
     let mut r = std::thread::scope(|s| -> Result<Remote> {
         let addr = proxy.local_addr()?;
         let map = &original;
-        let join = s.spawn(move || Remote::connect(addr, "Rider", map.identity, &map.map));
+        let trust = carve_net::HubTrust::Pinned(vec![h.public_key()]);
+        let join = s.spawn(move || {
+            Remote::connect(addr, "Rider", map.identity, &map.map, &trust)
+                .map_err(anyhow::Error::from)
+        });
         wait_until("signed connection", || {
             forward(false)?;
             h.poll()?;
@@ -1277,7 +1289,7 @@ fn rotate(blackout: bool) -> Result<()> {
         forward(false)?;
         h.step(t)?;
         forward(false)?;
-        r.poll_commit(&target.map, commit)
+        r.poll_commit(&target.map, commit).map_err(Into::into)
     })?;
     assert_eq!(r.view().world_epoch, prepare.destination.world_epoch);
     assert_eq!(r.info.map, prepare.info.map);

@@ -72,8 +72,8 @@ impl Config {
             "invalid bandwidth"
         );
         ensure!(
-            self.min_version == carve_net::VERSION,
-            "set min_version to CRV19 (19)"
+            (carve_net::MIN_SUPPORTED..=carve_net::VERSION).contains(&self.min_version),
+            "set min_version to CRV20 (20)"
         );
         ensure!(
             (120..=86400).contains(&self.overtime_seconds) && self.arena_cache_mb <= 16384,

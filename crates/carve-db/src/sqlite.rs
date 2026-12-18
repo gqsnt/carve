@@ -70,7 +70,7 @@ impl Sqlite {
             db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? == 0x43525645
                 && matches!(
                     db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-                    8..=10
+                    8..=11
                 ),
             "unsupported recording archive"
         );
@@ -1482,7 +1482,7 @@ mod tests {
             .is_err()
         );
         assert_eq!(db.zones(m)?, [z, end]);
-        db.db.execute_batch("PRAGMA user_version=11;")?;
+        db.db.execute_batch("PRAGMA user_version=12;")?;
         assert!(Sqlite::init(db.db, None).is_err());
         Ok(())
     }
@@ -1493,7 +1493,7 @@ mod tests {
         assert_eq!(
             db.db
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, u8>(0))?,
-            10
+            11
         );
         let b = board(MapId(1));
         assert_eq!(

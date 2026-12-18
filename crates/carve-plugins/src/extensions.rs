@@ -4,12 +4,6 @@ use super::*;
 use carve_ext_abi::*;
 use carve_extensions::{Descriptor, RUNNER, WORLD};
 
-#[derive(Clone, Debug, Default, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Extensions {
-    pub runner: Vec<String>,
-    pub world: Vec<String>,
-}
 impl Extensions {
     pub fn validate(&self) -> Result<()> {
         let mut slots = [false; MAX_SLOTS];

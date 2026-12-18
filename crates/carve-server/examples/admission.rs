@@ -44,13 +44,15 @@ fn main() -> Result<()> {
         let id = (nonce % 32 + 1) as i64;
         let name = format!("bench-{id:02}");
         let ticket = issuer.mint(id, "benchmark", &name, "dev", "carve", auth::now() + 600)?;
-        let hello = Hello {
+        // Pace loopback exchanges outside measured intervals.
+        std::thread::sleep(Duration::from_millis(125));
+        let hello = Hello::new(
             nonce,
-            name: name.as_str().try_into().ok().context("long name")?,
-            identity: arena.identity,
-        };
+            arena.identity,
+            name.as_str().try_into().ok().context("long name")?,
+        );
         let init = Initiator::new(hello)?;
-        socket.send(&encode::hello(0, hello).context("hello")?)?;
+        socket.send(&encode::hello(0, init.hello).context("hello")?)?;
         service.poll()?;
         let n = socket.recv(&mut buf)?;
         let echo = init
@@ -61,7 +63,15 @@ fn main() -> Result<()> {
         service.poll()?;
         let exchange = start.elapsed();
         let n = socket.recv(&mut buf)?;
-        let (_, mut client, join) = init.accept(&buf[..n], Some(&ticket))?;
+        let (_, mut client, join, _) = init.accept_hub(
+            &buf[..n],
+            service.local_addr()?,
+            auth::Credentials {
+                ticket: Some(&ticket),
+                trust: &auth::HubTrust::Pinned(vec![service.public_key()]),
+                resume: None,
+            },
+        )?;
         let sent = service.traffic().sent;
         socket.send(&client.seal(&join).context("join")?)?;
         let start = Instant::now();
@@ -87,12 +97,12 @@ fn main() -> Result<()> {
 
         // Independently time just the client's exact possession signature,
         // with key parsing and hash construction outside this one interval.
-        let proof = decode(&join).context("join packet")?.payload;
+        let proof = ticket.prove(client.challenge())?;
         let (cert, sig) = proof.split_last_chunk::<64>().context("signature")?;
         let (claims, _) = cert.split_last_chunk::<64>().context("issuer")?;
         let key = VerifyingKey::from_bytes(claims.last_chunk::<32>().context("key")?)?;
         let message = Sha256::new()
-            .chain_update(b"carve/proof/v1\0")
+            .chain_update(b"carve/proof/v3\0")
             .chain_update(client.challenge())
             .chain_update(cert)
             .finalize();

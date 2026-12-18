@@ -1,4 +1,4 @@
-//! CRV19 structured tables. Reuse the bounded row codec, with a separate
+//! CRV20 structured tables. Reuse the bounded row codec, with a separate
 //! action grammar. No command strings, account or record ids come back
 //! from a client. The authority resolves a row inside its own snapshot.
 use super::*;

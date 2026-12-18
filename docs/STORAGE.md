@@ -36,11 +36,31 @@ For backups supply one explicit host. The server runs `pg_dump` on the same inst
 
 ## Upgrade together
 
-Stop old writers and take a separate recovery copy of the complete realm before the first writable open. Rehearse on a copy. Never point an older binary at v10.
+Stop old writers and take a separate recovery copy of the complete realm before the first writable open. Rehearse on a copy. Both backends now use **schema v11**. To roll back, restore the complete pre-upgrade backup and matching blobs before starting the old version.
 
-- **SQLite** creates v10 from the frozen v9 layout. For v9, the first writable open reserves the writer, checks the database, saves `<database>.v9.bak` including committed WAL pages and upgrades in one transaction. An existing backup is preserved. The backup is database-only and needs the original adjacent `<database>.blobs` tree. Use Carve 0.4.11 on a copy to bring earlier writable schemas to v9. For a stopped, checkpointed v8, v9 or v10 recording use `carve-lab verify-run --immutable DATABASE RUN_ID` to avoid migration.
-- **PostgreSQL** migrates schemas 5 through 9 in one transaction under a migration advisory lock. Open an existing realm first with the shared blob directory available. Run `--manage check` before restarting both Hubs.
-- **Both stores** read every v9 simulation pointer, check the exact packed SHA-256 and decode the object before committing v10. A missing, corrupt or mismatched simulation aborts the upgrade. Restore the original object from a trusted copy and retry. A newer schema needs a newer binary. A check on v9 includes the writable upgrade. Use the dry run below for a read-only retention estimate.
+- **SQLite** starts fresh databases from the frozen v9 layout. A writable v9 open applies the [v10 simulation migration](../crates/carve-db/src/sqlite/v10.sql) and [v11 key revocations](../crates/carve-db/src/baseline.sql) in one transaction. A v10 open applies only the final step. The migrator reserves the writer and saves the original database including committed WAL pages as `<database>.v9.bak` or `<database>.v10.bak` before changing it. It preserves any existing backup. Keep the adjacent `<database>.blobs` tree with this database-only backup. Use Carve 0.4.11 on a copy to bring earlier writable schemas to v9. For stopped, checkpointed v8 through v11 recordings use `carve-lab verify-run --immutable DATABASE RUN_ID` to avoid migration.
+- **PostgreSQL 18** upgrades schemas 5 through 10 in one transaction under a migration advisory lock. Fresh and migrated installations apply the [same v11 delta](../crates/carve-db/src/pg/011.sql). Mount the shared blob directory and run `--manage check` before restarting both Hubs.
+- **Both stores** read every v9 simulation pointer, check the exact packed SHA-256 and decode the object during the v10 step. A missing, corrupt or mismatched simulation aborts the whole upgrade. Restore the original object from a trusted copy and retry. The v11 step adds no new simulation data and leaves runs, records and proof bytes in place. A check on v9 or v10 includes the writable upgrade. Use the dry run below for a read-only retention estimate.
+
+## Revoke a credential key
+
+Use the signed issuer name (`iss`, up to 64 bytes) and key ID (`kid`, up to 32 bytes). They identify the credential issuer key across both EU Hubs. The separate [Hub signing key](UDP.md#hub-identity-and-key-rotation) identifies the server to players.
+
+```sh
+target/release/carve-server --config deploy/bhop-eu.toml --manage revoke-key league spring "issuer rotation"
+```
+
+The optional reason is a single argument up to 512 bytes and defaults to `operator`. Revoking again updates the reason and time. The command commits the audit entry and the `revoked_keys` row together. The primary key is `(issuer, kid)`. The other columns are `revoked_at` in Unix seconds and `reason`.
+
+A table trigger advances the policy publication epoch. PostgreSQL uses transactional NOTIFY to wake the listeners on both Hubs. SQLite uses its local publication table. Each Hub installs the refreshed access snapshot. New joins, transfers and Resume requests using the pair fail with `AuthRevoked`, and active sessions using it close. Other key IDs remain valid. No Hub restart is required. Publication is asynchronous, so allow both Hubs to consume the change before verifying enforcement.
+
+To undo a mistaken revocation, use either Hub's configuration against the same database.
+
+```sh
+target/release/carve-server --config deploy/surf-eu.toml --manage unrevoke-key league spring
+```
+
+This removes the row and publishes the change. It fails if the pair was absent. Only still-valid tickets under configured keys can be used again. Previously disconnected players must reconnect. For a compromised key, keep the old ID revoked and issue replacement CET3 tickets under a new ID.
 
 ## Interpret the records
 
@@ -117,4 +137,4 @@ target/release/carve-lab gc-blobs practice.sqlite
 target/release/carve-lab gc-blobs --postgres-env CARVE_EU_DATABASE_URL deploy/shared/blobs
 ```
 
-Preview is read-only and can run alongside a live v10 server. Stop **all** processes using the realm, verify the database and blob path belong together, then repeat with `--delete` at the end. Destructive collection requires an exclusive file lock plus a PostgreSQL advisory lock on that backend. It retains all immutable simulation objects, including superseded cooks, and every database reference. It removes only correctly named unreferenced objects. A failed publication can leave such files. Budget space for every successful cook.
+Preview is read-only and can run alongside a live v11 server. Stop **all** processes using the realm, verify the database and blob path belong together, then repeat with `--delete` at the end. Destructive collection requires an exclusive file lock plus a PostgreSQL advisory lock on that backend. It retains all immutable simulation objects, including superseded cooks, and every database reference. It removes only correctly named unreferenced objects. A failed publication can leave such files. Budget space for every successful cook.

@@ -152,6 +152,8 @@ impl Arena {
             directory: source.directory,
             gameplay: source.gameplay,
             supplement: source.supplement,
+            gameplay_sha256: level.collision.content.map_sha256,
+            supplement_sha256: level.collision.content.supplement_sha256,
         };
         let map = Map::compile(level)?
             .with_gameplay_crc(identity.gameplay)

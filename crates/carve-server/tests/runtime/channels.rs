@@ -186,8 +186,20 @@ fn manifest(
 ) -> Result<carve_net::Manifest> {
     let addr = h.local_addr()?;
     thread::scope(|s| {
+        let trust = auth::HubTrust::Pinned(vec![h.public_key()]);
         let task = s.spawn(move || {
-            Remote::manifest_for(addr, "loader", info.identity, ticket, prior, || true)
+            Remote::manifest_for(
+                addr,
+                "loader",
+                info.identity,
+                auth::Credentials {
+                    ticket,
+                    resume: prior,
+                    trust: &trust,
+                },
+                || true,
+            )
+            .map_err(anyhow::Error::from)
         });
         let start = Instant::now();
         while !task.is_finished() {
@@ -195,9 +207,9 @@ fn manifest(
             ensure!(start.elapsed() < seconds(5), "catalog exchange timeout");
             thread::yield_now()
         }
-        let (bound, manifest) = task.join().ok().context("manifest worker panicked")??;
+        let (bound, manifest, key) = task.join().ok().context("manifest worker panicked")??;
         ensure!(
-            bound.identity == info.identity && bound.map == info.map,
+            key == h.public_key() && bound.identity == info.identity && bound.map == info.map,
             "wrong manifest"
         );
         Ok(manifest)

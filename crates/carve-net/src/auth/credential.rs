@@ -7,9 +7,9 @@ use std::{
     path::Path,
 };
 
-const CERT: &[u8] = b"carve/issuer/v2\0";
-const PROOF: &[u8] = b"carve/proof/v2\0";
-const TICKET: &[u8] = b"CET2";
+const CERT: &[u8] = b"carve/issuer/v3\0";
+const PROOF: &[u8] = b"carve/proof/v3\0";
+const TICKET: &[u8] = b"CET3";
 
 /// A key is selected by the exact (issuer, kid) pair. Rotating keys
 /// within an issuer preserves the subject namespace.
@@ -34,6 +34,8 @@ pub struct Policy {
     pub audience: String,
     pub revoked: Vec<i64>,
     pub min_assurance: u8,
+    pub max_ttl_seconds: u64,
+    pub clock_skew_seconds: u64,
 }
 impl Default for Policy {
     fn default() -> Self {
@@ -46,8 +48,27 @@ impl Default for Policy {
             audience: "carve".into(),
             revoked: vec![],
             min_assurance: 1,
+            max_ttl_seconds: 7 * 86_400,
+            clock_skew_seconds: 60,
         }
     }
+}
+fn verifier(key: &str) -> Result<VerifyingKey> {
+    ensure!(
+        key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()),
+        "expected 32-byte Ed25519 public key hex"
+    );
+    let mut bytes = [0; 32];
+    for (i, pair) in key.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        bytes[i] = u8::from_str_radix(std::str::from_utf8(pair)?, 16)?;
+    }
+    let k = VerifyingKey::from_bytes(&bytes)?;
+    ensure!(!k.is_weak(), "invalid Ed25519 public key");
+    Ok(k)
+}
+/// Parse an operator-provided Ed25519 verification key, including weak-key rejection.
+pub fn parse_public_key(hex: &str) -> Result<Hash> {
+    Ok(verifier(hex)?.to_bytes())
 }
 impl Policy {
     pub fn has_trusted_issuer(&self) -> bool {
@@ -65,6 +86,7 @@ impl Policy {
                 && self.min_assurance > 0,
             "invalid issuer policy"
         );
+        ensure!(self.max_ttl_seconds > 0, "max_ttl_seconds must be positive");
         ensure!(self.keys.len() <= 64, "too many issuer keys");
         let mut pairs = std::collections::BTreeSet::new();
         for (iss, kid, key, _) in self.trusted() {
@@ -75,7 +97,7 @@ impl Policy {
                     && pairs.insert((iss, kid)),
                 "invalid or duplicate (issuer,kid)"
             );
-            Self::verifier(key)?;
+            verifier(key)?;
         }
         Ok(())
     }
@@ -97,19 +119,6 @@ impl Policy {
                 )
             }))
     }
-    fn verifier(key: &str) -> Result<VerifyingKey> {
-        ensure!(
-            key.len() == 64 && key.is_ascii(),
-            "expected issuer public key hex"
-        );
-        let mut bytes = [0; 32];
-        for (i, pair) in key.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-            bytes[i] = u8::from_str_radix(std::str::from_utf8(pair)?, 16)?;
-        }
-        let k = VerifyingKey::from_bytes(&bytes)?;
-        ensure!(!k.is_weak(), "invalid issuer key");
-        Ok(k)
-    }
     pub fn admit(
         &self,
         bytes: &[u8],
@@ -118,7 +127,7 @@ impl Policy {
         now: u64,
     ) -> Result<Option<Claim>> {
         if bytes.is_empty() {
-            ensure!(self.allow_guest, "certificate required");
+            ensure!(self.allow_guest, RejectReason::AuthRequired);
             return Ok(None);
         }
         let (certificate, proof) = bytes.split_last_chunk::<64>().context("missing proof")?;
@@ -136,15 +145,24 @@ impl Policy {
             .trusted()
             .find(|&(iss, kid, _, _)| iss == claim.iss.as_str() && kid == claim.kid.as_str())
             .context("untrusted issuer or key id")?;
+        let ahead = now.saturating_add(self.clock_skew_seconds);
         ensure!(
-            now < claim.exp
-                && !self
-                    .trusted()
-                    .any(|(iss, _, _, revoked)| iss == claim.iss.as_str()
-                        && revoked.contains(&claim.account_id)),
-            "expired or revoked certificate"
+            claim.exp != u64::MAX
+                && claim.exp > claim.iat
+                && claim.exp >= claim.nbf
+                && claim.exp - claim.iat <= self.max_ttl_seconds
+                && ahead >= claim.nbf
+                && ahead >= claim.iat
+                && now < claim.exp,
+            RejectReason::AuthExpired
         );
-        Self::verifier(key)?
+        ensure!(
+            !self.trusted().any(|(iss, _, _, revoked)| {
+                iss == claim.iss.as_str() && revoked.contains(&claim.account_id)
+            }),
+            RejectReason::AuthRevoked
+        );
+        verifier(key)?
             .verify_strict(payload, &Signature::from_bytes(signature))
             .context("invalid issuer signature")?;
         let client = VerifyingKey::from_bytes(&claim.client_pubkey)?;
@@ -178,6 +196,8 @@ pub struct Claim {
     pub kid: ArrayString<32>,
     pub aud: ArrayString<80>,
     pub assurance: u8,
+    pub iat: u64,
+    pub nbf: u64,
     pub exp: u64,
     pub client_pubkey: Hash,
 }
@@ -199,6 +219,8 @@ impl Claim {
         let kid = r.string()?;
         let aud = r.string()?;
         let assurance = r.u8()?;
+        let iat = r.u64()?;
+        let nbf = r.u64()?;
         let exp = r.u64()?;
         let client_pubkey = r.take(32)?.try_into().ok()?;
         (r.0.is_empty()
@@ -219,11 +241,40 @@ impl Claim {
             kid,
             aud,
             assurance,
+            iat,
+            nbf,
             exp,
             client_pubkey,
         })
     }
 }
+/// Only the authenticated issuer scope and hard deadline are retained
+/// after admission. The subject ID is distinct from the DB account ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClaimScope {
+    pub iss: ArrayString<64>,
+    pub kid: ArrayString<32>,
+    pub account_id: i64,
+    pub exp: u64,
+}
+impl From<Claim> for ClaimScope {
+    fn from(c: Claim) -> Self {
+        Self {
+            iss: c.iss,
+            kid: c.kid,
+            account_id: c.account_id,
+            exp: c.exp,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Validity {
+    pub iat: u64,
+    pub nbf: u64,
+    pub exp: u64,
+}
+
 pub struct Issuer(SigningKey);
 impl Issuer {
     pub fn generate() -> Result<Self> {
@@ -281,6 +332,36 @@ impl Issuer {
         expiry: u64,
         (iss, steam_id64): (&str, Option<u64>),
     ) -> Result<Ticket> {
+        let iat = now();
+        self.mint_at(
+            account,
+            provider,
+            name,
+            kid,
+            aud,
+            Validity {
+                iat,
+                nbf: iat,
+                exp: expiry,
+            },
+            (iss, steam_id64),
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The explicit timestamp variant of mint_claims"
+    )]
+    pub fn mint_at(
+        &self,
+        account: i64,
+        provider: &str,
+        name: &str,
+        kid: &str,
+        aud: &str,
+        validity: Validity,
+        (iss, steam_id64): (&str, Option<u64>),
+    ) -> Result<Ticket> {
         let key = SigningKey::from_bytes(&random()?);
         let mut out = Buffer::<512>::default();
         (|| {
@@ -295,7 +376,9 @@ impl Issuer {
                 out.string(v)?;
             }
             out.u8(1)?;
-            out.u64(expiry)?;
+            out.u64(validity.iat)?;
+            out.u64(validity.nbf)?;
+            out.u64(validity.exp)?;
             out.bytes(key.verifying_key().as_bytes())
         })()
         .context("certificate too long")?;
@@ -386,7 +469,19 @@ mod policy_tests {
         policy.validate()?;
         let verify = |policy: &Policy, issuer: &Issuer, iss: &str, kid: &str| -> Result<()> {
             let proof = issuer
-                .mint_claims(42, "runner", "Zed", kid, "carve", 200, (iss, None))?
+                .mint_at(
+                    42,
+                    "runner",
+                    "Zed",
+                    kid,
+                    "carve",
+                    Validity {
+                        iat: 50,
+                        nbf: 50,
+                        exp: 200,
+                    },
+                    (iss, None),
+                )?
                 .prove([7; 32])?;
             let claim = policy
                 .admit(&proof, "Zed", [7; 32], 99)?
@@ -407,6 +502,88 @@ mod policy_tests {
         verify(&policy, &b, "B", "k")?;
         policy.keys.push(policy.keys[0].clone());
         assert!(policy.validate().is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod validity_tests {
+    use super::*;
+
+    #[test]
+    fn cet3_signed_time_bounds_and_exclusive_expiry() -> Result<()> {
+        let issuer = Issuer::generate()?;
+        let mut policy = Policy {
+            issuer: issuer.public_key(),
+            allow_guest: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            (policy.clock_skew_seconds, policy.max_ttl_seconds),
+            (60, 604_800)
+        );
+        policy.max_ttl_seconds = 0;
+        assert!(policy.validate().is_err());
+        policy.max_ttl_seconds = 600;
+        policy.validate()?;
+        let proof = |iat, nbf, exp| {
+            issuer
+                .mint_at(
+                    7,
+                    "test",
+                    "runner",
+                    "dev",
+                    "carve",
+                    Validity { iat, nbf, exp },
+                    ("carve-dev", None),
+                )?
+                .prove([1; 32])
+        };
+        let good = proof(1060, 1060, 1660)?;
+        let admit = |bytes: &[u8], time| policy.admit(bytes, "runner", [1; 32], time);
+        let claim = admit(&good, 1000)?.context("missing certificate")?;
+        assert_eq!((claim.iat, claim.nbf, claim.exp), (1060, 1060, 1660));
+        assert!(admit(&good, 1659).is_ok());
+        for (iat, nbf, exp) in [
+            (1000, 1000, u64::MAX),
+            (1000, 1000, 1601),
+            (1001, 999, 1001),
+            (1002, 999, 1001),
+            (1000, 1002, 1001),
+            (1061, 1000, 1200),
+            (1000, 1061, 1200),
+            (999, 999, 1000),
+        ] {
+            let error = admit(&proof(iat, nbf, exp)?, 1000).unwrap_err();
+            assert_eq!(error.downcast_ref(), Some(&RejectReason::AuthExpired));
+        }
+        let edge = proof(u64::MAX - 10, u64::MAX - 5, u64::MAX - 1)?;
+        assert!(admit(&edge, u64::MAX - 6).is_ok());
+        assert!(admit(&edge, u64::MAX).is_err());
+        assert_eq!(
+            admit(&good, 1660).unwrap_err().downcast_ref(),
+            Some(&RejectReason::AuthExpired)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_cet3_tickets_are_accepted() -> Result<()> {
+        let ticket = Issuer::generate()?.mint(2, "test", "runner", "dev", "carve", now() + 120)?;
+        let path = std::env::temp_dir().join(format!(
+            "carve-ticket-{}-{:x}",
+            std::process::id(),
+            u64::from_le_bytes(random()?)
+        ));
+        ticket.save(&path)?;
+        let mut bytes = std::fs::read(&path)?;
+        assert_eq!(&bytes[..4], b"CET3");
+        assert_eq!(Ticket::load(&path)?.prove([2; 32])?, ticket.prove([2; 32])?);
+        bytes[..4].copy_from_slice(b"CET2");
+        std::fs::write(&path, bytes)?;
+        let rejected = Ticket::load(&path).is_err();
+        std::fs::remove_file(path)?;
+        assert!(rejected);
         Ok(())
     }
 }

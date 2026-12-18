@@ -1,6 +1,6 @@
 # Carve v0.5.0-alpha.1 · Playtest and verification
 
-Upgrade both endpoints to [CRV19 + CRS2](docs/UDP.md). Start with [server setup and upgrades](README.md#host-on-loopback). Both databases use [schema v10](docs/STORAGE.md). The [v3 decision record](docs/ADR_V3_FREEZE.md) sets the protocol and rollout boundaries.
+Upgrade both endpoints to [CRV20 + CRS2 and CET3](docs/UDP.md). Start with [server setup and upgrades](README.md#host-on-loopback). Both databases use [schema v11](docs/STORAGE.md). The [v3 decision record](docs/ADR_V3_FREEZE.md) sets the protocol and rollout boundaries.
 
 ## Wave 2.0 · verification
 
@@ -77,7 +77,7 @@ Use a stopped, checkpointed SQLite archive and keep its adjacent `.blobs` direct
 target/release/carve-lab verify-run --immutable /path/to/recordings.sqlite 1
 ```
 
-This command replays the pinned simulation and course without writing to the archive. It accepts v8 through v10 and refuses an archive with a pending journal. A successful replay reports the recorded time, applied commands, checkpoints and detector counts. See [records and upgrades](README.md#records-and-upgrades) before opening an older database for play.
+This command replays the pinned simulation and course without writing to the archive. It accepts v8 through v11 and refuses an archive with a pending journal. A successful replay reports the recorded time, applied commands, checkpoints and detector counts. See [records and upgrades](README.md#records-and-upgrades) before opening an older database for play.
 
 ## Historical checks for earlier releases
 

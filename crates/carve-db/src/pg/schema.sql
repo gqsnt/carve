@@ -1,6 +1,8 @@
 -- v10 storage objects. Both empty and deployed authorities arrive through
 -- the versioned schema chain under the migration advisory lock. Rust
 -- verifies each existing blob before 010.sql binds its foreign keys.
+-- 011.sql adds revoked_keys and its publication trigger to this layout
+-- for both fresh installs and existing v10 realms in the same transaction.
 CREATE TABLE sim_revision_objects (
     packed_sha256 bytea PRIMARY KEY CHECK(length(packed_sha256)=32),
     canonical_sha256 bytea NOT NULL CHECK(length(canonical_sha256)=32),

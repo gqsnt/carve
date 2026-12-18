@@ -70,6 +70,9 @@ def check(profile, graph):
             allowed.add("carve-extensions")
         require(allowed == names, f"{profile}: extension boundary {names ^ allowed}")
     else:
+        forbidden.add("carve-extensions")
+        require(all("experimental-extensions" not in feats for feats in graph.values()),
+                f"{profile}: experimental extension host")
         require("bundled" in graph["libsqlite3-sys"], "system SQLite")
         require(not graph["zstd-sys"] & {"pkg-config", "bindgen"}, "system zstd")
         require("scalar-math" in graph["glam"], "non-scalar glam")
@@ -103,6 +106,8 @@ def resolve(profile, target):
 
 def snapshot(profiles, target):
     workspace()
+    net = run("cargo", "tree", "--locked", "-p", "carve-net", "--target", target)
+    require("carve-ext-abi" not in net, "carve-net must own its wire presentation types")
     return {p: resolve(p, target) for p in profiles}
 
 

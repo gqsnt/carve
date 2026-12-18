@@ -85,13 +85,33 @@ impl Server {
             .map_or_else(Grants::default, |a| a.grants(actor, t))
     }
 
+    pub(crate) fn check_claim(
+        &self,
+        claim: Option<carve_net::auth::ClaimScope>,
+        time: u64,
+    ) -> Result<(), carve_net::RejectReason> {
+        if let Some(c) = claim {
+            if time >= c.exp {
+                return Err(carve_net::RejectReason::AuthExpired);
+            }
+            if self
+                .host
+                .access()
+                .is_some_and(|a| a.key_revoked(&c.iss, &c.kid))
+            {
+                return Err(carve_net::RejectReason::AuthRevoked);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn check_admission(&self, id: AccountId, addr: Option<IpAddr>) -> Result<()> {
         ensure!(
             !self
                 .host
                 .access()
                 .is_some_and(|a| a.banned(id, addr, now())),
-            "account or network banned"
+            carve_net::RejectReason::Banned
         );
         Ok(())
     }
@@ -99,10 +119,11 @@ impl Server {
         let t = now();
         for i in 0..self.slots.len() {
             if let Some(s) = &self.slots[i]
-                && self
-                    .host
-                    .access()
-                    .is_some_and(|a| a.banned(s.runner.id, s.address, t))
+                && (self.check_claim(s.claim, t as u64).is_err()
+                    || self
+                        .host
+                        .access()
+                        .is_some_and(|a| a.banned(s.runner.id, s.address, t)))
             {
                 self.leave(i);
             }

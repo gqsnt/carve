@@ -7,16 +7,28 @@ pub const MAX_PACKET: usize = 1200;
 const CONTROL: [u8; 4] = *b"CRV\0";
 pub(super) const MAGIC: [u8; 4] = [b'C', b'R', b'V', VERSION];
 // A response to an unconnected endpoint never exceeds the request.
-const REQUEST: usize = 352 - 17;
-const HELLO: usize = 432;
-pub const VERSION: u8 = 19;
+const REQUEST: usize = 448 - 17;
+const LEGACY_REQUEST: usize = 352 - 17;
+const HELLO: usize = 608;
+pub const MIN_SUPPORTED: u8 = 20;
+pub const VERSION: u8 = 20;
+
+/// Choose the greatest common version, including during a rolling upgrade.
+pub(crate) fn negotiate(low: u8, high: u8, min: u8, max: u8) -> Option<u8> {
+    let v = high.min(max);
+    (v >= low.max(min)).then_some(v)
+}
+
 pub const CRV17: u32 = 1 << 9;
 pub const CRV18: u32 = 1 << 10;
 /// CRS2 course programs and the checkpoint landing-lock bit must be
 /// understood before prediction can safely consume a Bhop baseline.
 pub const CRS2: u32 = 1 << 11;
 pub const CRV19: u32 = 1 << 12;
-pub const CAPS: u32 = 0x1ff | CRV17 | CRV18 | CRS2 | CRV19;
+pub const CRV20: u32 = 1 << 13;
+pub const CAPS: u32 = 0x1ff | CRV17 | CRV18 | CRS2 | CRV19 | CRV20;
+const CRV20_MIN: u8 = 20;
+const UPGRADE: &str = RejectReason::UpgradeRequired.message();
 
 pub type Packet = ArrayVec<u8, MAX_PACKET>;
 pub(super) const PAYLOAD: usize = MAX_PACKET - 13 - auth::OVERHEAD;
@@ -151,9 +163,11 @@ impl<const N: usize> Buffer<N> {
     pub fn identity(&mut self, id: Identity) -> Option<()> {
         self.u32(id.directory)?;
         self.u32(id.gameplay)?;
-        self.u32(id.supplement)
+        self.u32(id.supplement)?;
+        self.bytes(&id.gameplay_sha256)?;
+        self.bytes(&id.supplement_sha256)
     }
-    pub fn info(&mut self, info: ServerInfo, full: bool) -> Option<()> {
+    pub fn info(&mut self, info: ServerInfo) -> Option<()> {
         info.valid().then_some(())?;
         self.string(&info.name)?;
         self.string(&info.map)?;
@@ -162,14 +176,7 @@ impl<const N: usize> Buffer<N> {
         self.u16(info.players)?;
         self.u16(info.capacity)?;
         self.u16(info.features)?;
-        if full {
-            physics(self, info.physics)
-        } else {
-            self.u8(info.physics.rate.wire_id())?;
-            self.u32(info.physics.max_velocity.to_bits())?;
-            self.u8(u8::from(info.physics.equalize_weapon_speed)
-                | u8::from(info.physics.contact_offset) << 1)
-        }
+        physics::write(self, info.physics)
     }
     pub fn line(&mut self, v: Line) -> Option<()> {
         self.u32(v.id)?;
@@ -242,9 +249,11 @@ impl<'a> Reader<'a> {
             directory: self.u32()?,
             gameplay: self.u32()?,
             supplement: self.u32()?,
+            gameplay_sha256: self.take(32)?.try_into().ok()?,
+            supplement_sha256: self.take(32)?.try_into().ok()?,
         })
     }
-    pub fn info(&mut self, full: bool) -> Option<ServerInfo> {
+    pub fn info(&mut self) -> Option<ServerInfo> {
         let name = self.string()?;
         let map = self.string()?;
         let identity = self.identity()?;
@@ -260,23 +269,7 @@ impl<'a> Reader<'a> {
             players,
             capacity,
             features,
-            physics: if full {
-                read_physics(self)?
-            } else {
-                use carve_sim::TickRate;
-                let rate = TickRate::from_wire_id(self.u8()?)?;
-                let max_velocity = f32::from_bits(self.u32()?);
-                (1.0..=1e7).contains(&max_velocity).then_some(())?;
-                let rules = self.u8()?;
-                (rules < 4).then_some(())?;
-                Physics {
-                    rate,
-                    max_velocity,
-                    equalize_weapon_speed: rules & 1 != 0,
-                    contact_offset: rules & 2 != 0,
-                    ..mode.physics()
-                }
-            },
+            physics: physics::read(self)?,
         };
         v.valid().then_some(v)
     }
@@ -365,18 +358,6 @@ pub fn decode(bytes: &[u8]) -> Option<PacketRef<'_>> {
     })
 }
 
-fn physics<const N: usize>(b: &mut Buffer<N>, p: Physics) -> Option<()> {
-    if p.arithmetic != carve_sim::Arithmetic::Portable || p.revision != carve_sim::SimRevision::V2 {
-        return None;
-    }
-    b.bytes(&p.bytes())
-}
-fn read_physics(r: &mut Reader<'_>) -> Option<Physics> {
-    let p = Physics::from_v1_v2_bytes(r.take(Physics::V1_V2_WIDTH)?)?;
-    (p.arithmetic == carve_sim::Arithmetic::Portable && p.revision == carve_sim::SimRevision::V2)
-        .then_some(p)
-}
-
 fn command(input: Input) -> [u32; 7] {
     let c = input.cmd;
     [
@@ -404,10 +385,15 @@ impl PacketRef<'_> {
         r.0.is_empty().then_some(v)
     }
     pub fn upgrade_nonce(&self, min_version: u8) -> Option<u64> {
-        if self.kind == PacketKind::Query && self.token != 0 && self.payload.len() == REQUEST {
+        if self.kind == PacketKind::Query
+            && self.token != 0
+            && matches!(self.payload.len(), REQUEST | LEGACY_REQUEST)
+        {
             let (&low, tail) = self.payload.split_first()?;
             let (&high, _) = tail.split_first()?;
-            return (high < min_version.max(VERSION) || low > VERSION).then_some(self.token);
+            return negotiate(low, high, min_version.max(MIN_SUPPORTED), VERSION)
+                .is_none()
+                .then_some(self.token);
         }
         // The first fourteen payload bytes of Hello are frozen even
         // when a future client pads the body or changes its layout.
@@ -419,7 +405,9 @@ impl PacketRef<'_> {
         let high = r.u8()?;
         let caps = r.u32()?;
         let nonce = r.u64()?;
-        (nonce != 0 && (high < min_version.max(VERSION) || low > VERSION || caps & CAPS != CAPS))
+        (nonce != 0
+            && (negotiate(low, high, min_version.max(MIN_SUPPORTED), VERSION).is_none()
+                || caps & CAPS != CAPS))
             .then_some(nonce)
     }
     pub fn hello(&self) -> Option<Hello> {
@@ -427,8 +415,11 @@ impl PacketRef<'_> {
             return None;
         }
         self.parse(self.kind, |r| {
-            (r.u8()? <= VERSION && r.u8()? >= VERSION && r.u32()? & CAPS == CAPS).then_some(())?;
+            let min_version = r.u8()?;
+            let max_version = r.u8()?;
+            let capabilities = r.u32()?;
             let nonce = r.u64()?;
+            let key = r.take(32)?.try_into().ok()?;
             let identity = r.identity()?;
             let name: Name = r.string()?;
             if name.trim() != name.as_str() || name.is_empty() {
@@ -438,19 +429,27 @@ impl PacketRef<'_> {
                 (self.payload.len() == HELLO && r.0.iter().all(|&b| b == 0)).then_some(())?;
                 r.0 = &[];
             }
-            Some(Hello {
+            let hello = Hello {
+                min_version,
+                max_version,
+                capabilities,
+                key,
                 nonce,
                 identity,
                 name,
-            })
+            };
+            hello.negotiated()?;
+            (nonce != 0).then_some(hello)
         })
     }
     pub fn offer(&self) -> Option<Offer> {
         self.parse(PacketKind::Offer, |r| {
-            (r.u8()? == VERSION && r.u32()? == CAPS).then_some(())?;
+            let version = r.u8()?;
+            ((MIN_SUPPORTED..=VERSION).contains(&version) && r.u32()? == CAPS).then_some(())?;
             Some(Offer {
+                version,
                 nonce: r.u64()?,
-                info: r.info(true)?,
+                info: r.info()?,
                 key: r.take(32)?.try_into().ok()?,
                 challenge: r.take(32)?.try_into().ok()?,
                 signature: if r.0.is_empty() {
@@ -461,23 +460,45 @@ impl PacketRef<'_> {
             })
         })
     }
-    pub fn is_query(&self) -> bool {
-        self.kind == PacketKind::Query
+    pub fn query_version(&self) -> Option<u8> {
+        (self.kind == PacketKind::Query
             && self.token != 0
             && self.payload.len() == REQUEST
-            && self.payload[0] <= VERSION
-            && self.payload[1] >= VERSION
-            && self.payload[2..].iter().all(|&b| b == 0)
+            && self.payload[2..].iter().all(|&b| b == 0))
+        .then_some(())?;
+        negotiate(self.payload[0], self.payload[1], MIN_SUPPORTED, VERSION)
+    }
+    pub fn is_query(&self) -> bool {
+        self.query_version().is_some()
     }
     pub fn info(&self) -> Option<ServerInfo> {
         (self.token != 0).then_some(())?;
         self.parse(PacketKind::Info, |r| {
-            (r.u8()? == VERSION).then_some(())?;
-            r.info(false)
+            (MIN_SUPPORTED..=VERSION).contains(&r.u8()?).then_some(())?;
+            r.info()
         })
     }
-    pub fn rejection(&self) -> Option<Text> {
-        self.parse(PacketKind::Reject, |r| r.string())
+    pub fn rejection(&self) -> Option<Rejection> {
+        self.parse(PacketKind::Reject, |r| {
+            let code = r.u8()?;
+            // Only the exact frozen legacy upgrade frame uses the CRV19
+            // length-first grammar. All CRV20 rejects are code-first.
+            if usize::from(code) == UPGRADE.len() && r.0 == UPGRADE.as_bytes() {
+                r.0 = &[];
+                return Some(Rejection {
+                    reason: RejectReason::UpgradeRequired,
+                    text: Text::from(UPGRADE).ok()?,
+                });
+            }
+            Some(Rejection {
+                reason: RejectReason::from_wire_id(code),
+                text: if r.0.is_empty() {
+                    Text::new()
+                } else {
+                    r.string()?
+                },
+            })
+        })
     }
     pub fn inputs(&self) -> Option<Inputs> {
         self.parse(PacketKind::Input, |r| {
@@ -562,14 +583,15 @@ pub mod encode {
             token,
             |b| {
                 let start = b.0.len();
-                b.u8(VERSION)?;
-                b.u8(VERSION)?;
-                b.u32(CAPS)?;
+                b.u8(h.min_version)?;
+                b.u8(h.max_version)?;
+                b.u32(h.capabilities)?;
                 b.u64(h.nonce)?;
+                b.bytes(&h.key)?;
                 b.identity(h.identity)?;
                 b.string(&h.name)?;
                 if token == 0 {
-                    b.bytes(&[0; HELLO][b.0.len() - start..])?;
+                    b.bytes([0; HELLO].get(b.0.len() - start..)?)?;
                 }
                 Some(())
             },
@@ -577,10 +599,13 @@ pub mod encode {
     }
     pub fn offer(token: u64, o: Offer) -> Option<Packet> {
         packet(PacketKind::Offer, token, |b| {
-            b.u8(VERSION)?;
+            (MIN_SUPPORTED..=VERSION)
+                .contains(&o.version)
+                .then_some(())?;
+            b.u8(o.version)?;
             b.u32(CAPS)?;
             b.u64(o.nonce)?;
-            b.info(o.info, true)?;
+            b.info(o.info)?;
             b.bytes(&o.key)?;
             b.bytes(&o.challenge)?;
             if let Some((key, sig)) = o.signature {
@@ -593,22 +618,32 @@ pub mod encode {
     pub fn query(nonce: u64) -> Option<Packet> {
         (nonce != 0).then_some(())?;
         packet(PacketKind::Query, nonce, |b| {
-            b.u8(VERSION)?;
+            b.u8(MIN_SUPPORTED)?;
             b.u8(VERSION)?;
             b.bytes(&[0; REQUEST - 2])
         })
     }
     pub fn info(nonce: u64, info: ServerInfo) -> Option<Packet> {
+        info_at(nonce, info, VERSION)
+    }
+    pub fn info_at(nonce: u64, info: ServerInfo, version: u8) -> Option<Packet> {
+        (MIN_SUPPORTED..=VERSION).contains(&version).then_some(())?;
         packet(PacketKind::Info, nonce, |b| {
-            b.u8(VERSION)?;
-            b.info(info, false)
+            b.u8(version)?;
+            b.info(info)
         })
     }
-    pub fn reject(nonce: u64, text: &str) -> Option<Packet> {
-        if text.len() > TEXT {
+    pub fn reject(nonce: u64, reason: RejectReason, text: &str) -> Option<Packet> {
+        if text.len() > TEXT || text.chars().any(char::is_control) {
             return None;
         }
-        packet(PacketKind::Reject, nonce, |b| b.string(text))
+        packet(PacketKind::Reject, nonce, |b| {
+            b.u8(reason.wire_id())?;
+            if !text.is_empty() {
+                b.string(text)?;
+            }
+            Some(())
+        })
     }
     /// Reuse the admission proof for catalog-only requests without joining.
     pub fn catalog(join: &PacketRef<'_>) -> Option<Packet> {
@@ -711,8 +746,33 @@ pub mod encode {
 
 /// Only the permanent negotiation header accepts other protocol versions.
 pub fn upgrade_reply(bytes: &[u8]) -> Option<Packet> {
+    upgrade_reply_for(bytes, MIN_SUPPORTED)
+}
+pub fn upgrade_reply_for(bytes: &[u8], minimum: u8) -> Option<Packet> {
     bytes.starts_with(&CONTROL).then_some(())?;
-    let nonce = decode(bytes)?.upgrade_nonce(VERSION)?;
-    let reply = encode::reject(nonce, "Upgrade Carve • this server requires CRV19 + CRS2")?;
+    let p = decode(bytes)?;
+    let nonce = p.upgrade_nonce(minimum)?;
+    let reply = if *p.payload.get(1)? < CRV20_MIN {
+        // Old discovery parsers know only a length-prefixed display string.
+        packet(PacketKind::Reject, nonce, |b| b.string(UPGRADE))?
+    } else {
+        encode::reject(nonce, RejectReason::UpgradeRequired, UPGRADE)?
+    };
     (reply.len() <= bytes.len()).then_some(reply)
+}
+
+#[test]
+fn version_windows_choose_the_highest_common_protocol() {
+    for (client, server, expected) in [
+        ((20, 20), (20, 21), Some(20)),
+        ((20, 21), (20, 20), Some(20)),
+        ((20, 21), (20, 21), Some(21)),
+        ((21, 22), (20, 21), Some(21)),
+        ((21, 22), (20, 20), None),
+        ((19, 19), (20, 21), None),
+        ((21, 20), (20, 21), None),
+        ((20, 21), (21, 20), None),
+    ] {
+        assert_eq!(negotiate(client.0, client.1, server.0, server.1), expected);
+    }
 }

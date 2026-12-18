@@ -8,8 +8,9 @@ mod competition;
 pub use competition::*;
 pub mod courses;
 pub mod detect;
+#[cfg(feature = "experimental-extensions")]
 mod extensions;
-pub use extensions::Extensions;
+
 pub mod ghost;
 pub mod mapvote;
 mod modes;
@@ -17,7 +18,7 @@ pub use detect::{Monitor, SignalCounts, observe};
 mod pages;
 mod practice;
 mod setup;
-pub use setup::{Announcement, Features, Setup, Topic};
+pub use setup::{Announcement, Extensions, Features, Setup, Topic};
 mod records;
 mod replays;
 pub use replays::ReplayLoad;
@@ -366,6 +367,7 @@ pub struct Runner {
     pub timer_tone: Option<(u64, TimerEdge)>,
     monitor: Monitor,
     previous: [f32; 2],
+    #[cfg(feature = "experimental-extensions")]
     ext: Option<Box<extensions::Runtime>>,
     lines: records::Lines,
     card: CourseSummary,
@@ -720,6 +722,7 @@ impl Runner {
         if self.card.stage != self.card_stage() {
             self.stage_ranks(services)?;
         }
+        #[cfg(feature = "experimental-extensions")]
         self.reset_observers();
         self.previous = [0.; 2];
         self.monitor.reset();
@@ -834,6 +837,7 @@ impl Host {
         }
         host.install(Handler::Maps, mapvote::Maps);
         host.install(Handler::Navigation, modes::Navigation);
+        #[cfg(feature = "experimental-extensions")]
         if !host.setup().extensions.runner.is_empty() {
             host.install(Handler::Presentation, extensions::Presentation);
         }
@@ -987,6 +991,7 @@ impl Host {
             editor,
             administrator: editor,
             hidden: false,
+            #[cfg(feature = "experimental-extensions")]
             ext: Default::default(),
             monitor: Monitor::default(),
             previous: [0.; 2],
@@ -1295,7 +1300,10 @@ impl Host {
             input,
             result,
         };
-        if !runner.watching() && (runner.competition.ranked() || runner.ext.is_some()) {
+        let observe = runner.competition.ranked();
+        #[cfg(feature = "experimental-extensions")]
+        let observe = observe || runner.ext.is_some();
+        if !runner.watching() && observe {
             let t = detect::sample(
                 runner.clock as u32,
                 services.physics(),
@@ -1306,6 +1314,7 @@ impl Host {
             if runner.competition.ranked() {
                 runner.monitor.observe(t);
             }
+            #[cfg(feature = "experimental-extensions")]
             runner.present_sample(t);
         }
         for plugin in &mut self.plugins {

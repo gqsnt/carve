@@ -258,7 +258,7 @@ impl Game {
                 .server
                 .focus(l.id())
                 .or_else(|| l.server.session(l.id()))
-                .map_or_else(Default::default, |s| s.runner.widgets().into()),
+                .map_or_else(Default::default, |s| s.widget_definitions()),
             Link::Remote(r) => r.widgets().clone(),
         }
     }
@@ -312,7 +312,10 @@ impl Game {
         let Link::Remote(r) = &mut self.link else {
             anyhow::bail!("no Hub connection")
         };
-        ensure!(offer.info.identity == arena.identity, "destination changed");
+        ensure!(
+            offer.info.identity.same_gameplay(arena.identity),
+            "destination changed"
+        );
         if !r.poll_commit(&arena.map, offer)? {
             return Ok(false);
         }

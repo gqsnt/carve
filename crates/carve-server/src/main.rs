@@ -35,6 +35,8 @@ const USAGE: &str = "carve-server [map.bsp|map.cvmap-sim] [options]
   --max-velocity NUM   per-axis velocity cap
   --manage ACTION ISSUER PROVIDER SUBJECT [ROLE]
                        offline reserve, ban, unban, mute, role, erase
+  --manage revoke-key ISSUER KID [REASON]
+  --manage unrevoke-key ISSUER KID
   --manage erase-local ID     erase an archived or local profile by database ID
   --manage backup DIR         save a database and blob snapshot with SHA-256 manifest
   --manage check [--repair-from BLOBS]
@@ -103,6 +105,15 @@ fn manage(config: &ServerConfig, args: impl Iterator<Item = std::ffi::OsString>)
         return Ok(());
     }
     let op = match fields.as_slice() {
+        ["revoke-key", issuer, kid, reason @ ..] if reason.len() <= 1 => Operation::RevokeKey {
+            issuer: issuer.to_string(),
+            kid: kid.to_string(),
+            reason: reason.first().copied().unwrap_or("operator").to_string(),
+        },
+        ["unrevoke-key", issuer, kid] => Operation::UnrevokeKey {
+            issuer: issuer.to_string(),
+            kid: kid.to_string(),
+        },
         ["erase-local", id] => Operation::EraseLocal(carve_db::AccountId(id.parse()?)),
         ["review", id, state] => Operation::Review(
             RecordId(id.parse()?),

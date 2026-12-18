@@ -26,14 +26,14 @@ impl Protected {
         let r = &s.session(i).context("session")?.runner;
         let cfg = s.host.setup();
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 5000 + i as u16));
-        let hello = Hello {
-            nonce: i as u64 + 1,
-            identity: s.arena.identity,
-            name: r.name.as_str().try_into().ok().context("name")?,
-        };
+        let hello = Hello::new(
+            i as u64 + 1,
+            s.arena.identity,
+            r.name.as_str().try_into().ok().context("name")?,
+        );
         let init = Initiator::new(hello)?;
         let gate = Gate::new()?;
-        let cookie = gate.cookie(addr, hello, 1).context("cookie")?;
+        let cookie = gate.cookie(addr, init.hello, 1).context("cookie")?;
         let echo = init
             .answer(&decode(&cookie).context("cookie packet")?)
             .context("answer")?;
@@ -58,8 +58,17 @@ impl Protected {
             .into_iter()
             .fold(0, |acc, (on, flag)| if on { acc | flag } else { acc }),
         };
-        let (server, offer) = valid.offer(info)?;
-        let (_, client, _) = init.accept(&offer, None)?;
+        let signer = carve_net::auth::ServerKey::generate()?;
+        let (server, offer) = valid.offer_as(info, Some(&signer))?;
+        let (_, client, _, _) = init.accept_hub(
+            &offer,
+            addr,
+            carve_net::auth::Credentials {
+                ticket: None,
+                trust: &carve_net::HubTrust::Pinned(vec![signer.public()]),
+                resume: None,
+            },
+        )?;
         let course = s.host.courses().track(r.track()).context("course")?;
         let active = ActiveCourse::new(0, info.physics, course.rules.clone());
         let manifest = Manifest {
@@ -110,12 +119,12 @@ impl Protected {
             self.sheet = sheet;
         }
         if self.widgets != v.runner.widget_epoch() {
-            let defs = v.runner.widgets();
+            let defs = v.widget_definitions();
             let data = defs
                 .0
                 .iter()
                 .any(Option::is_some)
-                .then(|| carve_net::Definitions::from(defs).encode())
+                .then(|| defs.encode())
                 .flatten();
             self.outgoing.publish(Key::Widgets, data)?;
             self.widgets = v.runner.widget_epoch();

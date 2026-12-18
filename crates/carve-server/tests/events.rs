@@ -198,3 +198,17 @@ fn map_sheets_search_page_and_publish_without_allocating() -> Result<()> {
     assert_eq!(s.host.requested_change(), Some("bhop_run_0000"));
     Ok(())
 }
+
+#[cfg(not(feature = "experimental-extensions"))]
+#[test]
+fn default_build_rejects_optional_hosts_before_dispatch() -> Result<()> {
+    for name in ["runner", "world"] {
+        let c: ServerConfig = toml::from_str(&format!("[extensions]\n{name} = [\"reset\"]"))?;
+        assert!(c.extensions.validate().is_err());
+    }
+    let mut s = world(1, TickRate::Hundred)?;
+    assert!(s.command(0, "!mode reset").is_err());
+    assert!(s.command(0, "!widget reset 1").is_err());
+    assert_eq!(s.session(0).unwrap().runner.extension_dispatch_count(), 0);
+    Ok(())
+}

@@ -58,6 +58,10 @@ impl ServerRuntime {
         watch: Option<SessionId>,
         now: Instant,
     ) -> Result<()> {
+        let source = &self.worlds[i].game.server;
+        let claim = source.session(p).context("runner unavailable")?.claim;
+        source.check_claim(claim, auth::now())?;
+        self.worlds[j].game.server.check_claim(claim, auth::now())?;
         let v = self.viewer_at(i, p).context("runner unavailable")?;
         let w = &self.worlds[j];
         let prewarm = auto
@@ -165,6 +169,12 @@ impl ServerRuntime {
             }
             if let Some(j) = target
                 && let Some(v) = self.viewer_at(i, p)
+                && game.server.check_claim(s.claim, auth::now()).is_ok()
+                && self.worlds[j]
+                    .game
+                    .server
+                    .check_claim(s.claim, auth::now())
+                    .is_ok()
                 && self.can_enter(v, j, travel.watch)
                 && self.worlds[j].population() < usize::from(self.worlds[j].target.capacity)
                 && self.worlds[j]
@@ -218,7 +228,16 @@ impl ServerRuntime {
             if let Some(dest) = enter
                 && let Err(e) = self.enter(i, p, dest, now)
             {
-                self.worlds[i].game.stay(&self.net, p, dest, e);
+                if let Some(&reason) = e.downcast_ref::<carve_net::RejectReason>()
+                    && matches!(
+                        reason,
+                        carve_net::RejectReason::AuthExpired | carve_net::RejectReason::AuthRevoked
+                    )
+                {
+                    self.worlds[i].game.close_session(&self.net, p, reason);
+                } else {
+                    self.worlds[i].game.stay(&self.net, p, dest, e);
+                }
             }
         }
     }
@@ -257,7 +276,10 @@ impl ServerRuntime {
         );
         let account = old.runner.id;
         let address = old.address;
+        let claim = old.claim;
+        let time = auth::now();
         for w in &mut self.worlds {
+            w.game.server.check_claim(claim, time)?;
             w.game.server.check_admission(account, address)?;
         }
         let (left, right) = self.worlds.split_at_mut(i.max(j));
@@ -286,6 +308,7 @@ impl ServerRuntime {
         let next = dst.server.session_mut(slot).context("new slot")?;
         let temp = std::mem::replace(&mut next.session, session);
         next.principal = prev.principal.take();
+        next.claim = prev.claim;
         next.watch_only = watch_only;
         next.address = prev.address;
         next.chat.level = prev.chat.level;

@@ -1,6 +1,6 @@
 //! Direct, user-selected endpoints only. No master list, account, or background
 //! service. Both forms use the same request and verify its source and nonce.
-use super::{MAX_PACKET, PacketKind, ServerInfo, VERSION, decode, encode};
+use super::{MAX_PACKET, MIN_SUPPORTED, PacketKind, ServerInfo, VERSION, decode, encode};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     hash::{BuildHasher, RandomState},
@@ -226,9 +226,14 @@ pub fn query_while(
                     && pending.iter().any(|q| q.nonce == p.token)
                 {
                     if let Some(reason) = p.rejection() {
-                        bail!("Server declined query • {reason}")
+                        return Err(crate::NetError::from(reason).into());
                     }
-                    if p.kind == PacketKind::Info && p.payload.first() != Some(&VERSION) {
+                    if p.kind == PacketKind::Info
+                        && !p
+                            .payload
+                            .first()
+                            .is_some_and(|v| (MIN_SUPPORTED..=VERSION).contains(v))
+                    {
                         bail!("Upgrade Carve • different server protocol")
                     }
                 }
@@ -249,5 +254,5 @@ pub fn query_while(
             Err(e) => return Err(e.into()),
         }
     }
-    bail!("No response from {address}")
+    Err(crate::NetError::TimedOut).with_context(|| format!("No response from {address}"))
 }

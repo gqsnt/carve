@@ -10,7 +10,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-carve-ext-abi.workspace = true
 anyhow.workspace = true
 carve-sim.workspace = true
 arrayvec.workspace = true
@@ -26,3 +25,9 @@ unicode-normalization = "0.1"
 [dev-dependencies]
 allocation-counter = "0.8"
 carve-bsp.workspace = true
+
+# The frozen source imports the historical protocol and ABI. Keep it byte-for-byte
+# as a fixture, checked and exercised against discovery by this test target.
+[[test]]
+name = "crv19_envelope"
+path = "tests/archive/mod.rs"

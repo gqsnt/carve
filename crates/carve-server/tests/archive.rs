@@ -108,6 +108,8 @@ fn replaced() -> Result<Arc<Arena>> {
         map: Map::compile(level)?,
         identity: carve_net::Identity {
             directory: 43,
+            gameplay_sha256: [91; 32],
+            supplement_sha256: [31; 32],
             ..arena.identity
         },
         reads: Default::default(),

@@ -30,7 +30,7 @@ landing = "beginner"
 rotation_seconds = 1800
 countdown_seconds = 15
 overtime_seconds = 300
-min_version = 19
+min_version = 20
 
 [hub.ruleset]
 mode = "surf"

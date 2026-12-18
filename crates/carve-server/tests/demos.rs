@@ -80,7 +80,7 @@ fn demo(mode: &str, n: usize, port: u16, real: bool, ranked: bool) -> Result<()>
             c.hub.rotation_seconds,
             c.hub.overtime_seconds
         ),
-        (19, 1800, 300)
+        (20, 1800, 300)
     );
     c.hub.validate()?;
     assert_eq!(c.hub.channels.len(), n);

@@ -42,6 +42,42 @@ impl Features {
     }
 }
 
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Extensions {
+    pub runner: Vec<String>,
+    pub world: Vec<String>,
+}
+
+#[cfg(not(feature = "experimental-extensions"))]
+impl Extensions {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.runner.is_empty() && self.world.is_empty(),
+            "enable experimental-extensions to load optional hosts"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(not(feature = "experimental-extensions"))]
+impl Runner {
+    pub fn extension_dispatch_count(&self) -> u64 {
+        0
+    }
+    pub fn widgets(&self) -> &carve_ext_abi::Definitions {
+        static EMPTY: carve_ext_abi::Definitions =
+            carve_ext_abi::Definitions([None; carve_ext_abi::MAX_SLOTS]);
+        &EMPTY
+    }
+    pub fn widget_epoch(&self) -> u32 {
+        0
+    }
+    pub fn widget_values(&self) -> carve_ext_abi::Values {
+        Default::default()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Setup {
     pub mode: Mode,

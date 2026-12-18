@@ -1,0 +1,439 @@
+//! Exercise the real demultiplexer at fixed instants. Every retry gets
+//! a fresh AEAD sequence number so replay rejection cannot mask a resend.
+use super::*;
+use carve_net::{
+    Hello, Packet,
+    auth::{Credentials, HubTrust, Initiator},
+};
+
+fn runtime() -> Result<ServerRuntime> {
+    ServerRuntime::single(common::server()?, "127.0.0.1:0".parse()?)
+}
+
+fn prove(hub: &ServerRuntime, addr: SocketAddr, nonce: u64) -> Result<(Initiator, Packet)> {
+    let identity = hub.info().context("landing")?.identity;
+    let init = Initiator::new(Hello::new(nonce, identity, "tester".try_into()?))?;
+    let cookie = hub
+        .gate
+        .cookie(addr, init.hello, auth::now())
+        .context("cookie")?;
+    let packet = init
+        .answer(&decode(&cookie).context("decode")?)
+        .context("answer")?;
+    Ok((init, packet))
+}
+
+fn socket() -> Result<UdpSocket> {
+    let s = UdpSocket::bind("127.0.0.1:0")?;
+    s.set_read_timeout(Some(seconds(2)))?;
+    Ok(s)
+}
+
+fn recv(s: &UdpSocket) -> Result<Vec<u8>> {
+    let mut b = [0; MAX_PACKET + 1];
+    let n = s.recv(&mut b)?;
+    Ok(b[..n].to_vec())
+}
+
+fn checksum(bytes: &mut [u8]) {
+    let n = bytes.len() - 4;
+    let value = crc32fast::hash(&bytes[..n]);
+    bytes[n..].copy_from_slice(&value.to_le_bytes());
+}
+
+#[test]
+fn altered_client_keys_cost_zero_exchanges_and_never_churn_the_invite() -> Result<()> {
+    let mut hub = runtime()?;
+    let s = socket()?;
+    let addr = s.local_addr()?;
+    let (_, packet) = prove(&hub, addr, 1)?;
+    let now = Instant::now();
+    hub.receive(addr, &packet, now).context("Prove")?;
+    let response = recv(&s)?;
+    let token = decode(&response).context("offer")?.token;
+    let before = hub.traffic();
+    assert_eq!(before.exchanges, 1);
+    let credit = hub.exchanges.global.credit;
+    let end = packet.len() - 4;
+    // 13-byte outer header + cookie, then X25519, u16 length and
+    // a complete nested Hello. Repair both CRCs for every changed byte.
+    let key = 13 + 40;
+    let inner = key + 32 + 2;
+    for i in 0..32 {
+        let mut bad = packet.clone();
+        bad[key + i] ^= 1;
+        checksum(&mut bad);
+        assert!(hub.receive(addr, &bad, now).is_none());
+        bad[inner + 13 + 6 + 8 + i] ^= 1;
+        checksum(&mut bad[inner..end]);
+        checksum(&mut bad);
+        assert!(decode(&bad[inner..end]).and_then(|p| p.hello()).is_some());
+        assert!(hub.receive(addr, &bad, now).is_none());
+    }
+    assert_eq!(hub.traffic().exchanges, before.exchanges);
+    assert_eq!(hub.traffic().sent, before.sent);
+    assert_eq!(hub.exchanges.global.credit, credit);
+    let pending = &hub.worlds[0].game.pending;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending.lookup(addr, token), Some(0));
+    assert_eq!(
+        pending.offered(addr, now).unwrap().response.as_slice(),
+        response
+    );
+    assert_eq!(hub.routes.len(), 1);
+    // Deplete both the IP and global exchange bucket and retry.
+    for _ in 1..12 {
+        assert!(hub.exchanges.take(addr.ip(), now));
+    }
+    assert!(!hub.exchanges.take(addr.ip(), now));
+    let next = socket()?;
+    let another = next.local_addr()?;
+    let (_, fresh) = prove(&hub, another, 2)?;
+    hub.receive(another, &fresh, now).context("limited")?;
+    assert_eq!(hub.traffic().declined, 1);
+    assert_eq!(
+        decode(&recv(&next)?)
+            .and_then(|p| p.rejection())
+            .unwrap()
+            .reason,
+        RejectReason::RateLimited
+    );
+    for n in 2..=3 {
+        for _ in 0..10 {
+            assert!(hub.exchanges.take([127, 0, 0, n].into(), now));
+        }
+    }
+    assert_eq!(hub.exchanges.global.credit, Duration::ZERO);
+    let ip = IpAddr::from([127, 0, 0, 4]);
+    assert!(!hub.exchanges.take(ip, now));
+    hub.receive(addr, &packet, now).context("retry")?;
+    assert_eq!(recv(&s)?, response);
+    assert_eq!(hub.traffic().exchanges, 1);
+    assert_eq!(hub.worlds[0].game.pending.len(), 1);
+    assert_eq!(hub.traffic().admissions, 0);
+    assert!(hub.exchanges.take(ip, now + Exchanges::GLOBAL));
+    assert!(
+        !hub.exchanges
+            .take(addr.ip(), now + Exchanges::SOURCE - Duration::from_nanos(1))
+    );
+    assert!(hub.exchanges.take(addr.ip(), now + Exchanges::SOURCE));
+    Ok(())
+}
+
+#[test]
+fn canonical_ip_cap_spans_ports_and_capacity_returns_after_expiry() -> Result<()> {
+    let mut hub = runtime()?;
+    let now = Instant::now();
+    let ports = (0..=PENDING_PER_IP)
+        .map(|_| socket())
+        .collect::<Result<Vec<_>>>()?;
+    let first = ports[0].local_addr()?;
+    for (i, s) in ports.iter().enumerate() {
+        let addr = s.local_addr()?;
+        let (_, packet) = prove(&hub, addr, 1 + i as u64)?;
+        hub.receive(addr, &packet, now).context("Prove")?;
+        let answer = recv(s)?;
+        assert!(answer.len() <= packet.len());
+        let reply = decode(&answer).context("reply")?;
+        if i < PENDING_PER_IP {
+            assert!(reply.offer().is_some());
+        } else {
+            assert_eq!(reply.rejection().unwrap().reason, RejectReason::RateLimited);
+        }
+    }
+    let mapped = SocketAddr::new("::ffff:127.0.0.1".parse()?, first.port());
+    let (_, request) = prove(&hub, mapped, 10)?;
+    hub.receive(mapped, &request, now).context("mapped")?;
+    assert_eq!(hub.traffic().declined, 2);
+    assert_eq!(hub.traffic().exchanges, PENDING_PER_IP as u64);
+    assert_eq!(
+        hub.worlds[0].game.pending.count_for(first.ip()),
+        PENDING_PER_IP
+    );
+    // A distinct IP completes a real signed exchange and protected Join.
+    let addr = SocketAddr::from(([127, 0, 0, 2], first.port()));
+    let (init, packet) = prove(&hub, addr, 11)?;
+    hub.receive(addr, &packet, now).context("second source")?;
+    let (mut client, join) = accept(&hub, addr, init, now, None)?;
+    let sealed = client.seal(&join).context("seal")?;
+    hub.receive(addr, &sealed, now).context("Join")?;
+    assert_eq!(hub.population(), 1);
+    assert_eq!(hub.worlds[0].game.pending.count_for(addr.ip()), 0);
+    let later = now + seconds(5);
+    let (_, packet) = prove(&hub, first, 12)?;
+    hub.receive(first, &packet, later).context("new offer")?;
+    assert!(decode(&recv(&ports[0])?).unwrap().offer().is_some());
+    let pending = &hub.worlds[0].game.pending;
+    assert_eq!((pending.len(), pending.count_for(first.ip())), (1, 1));
+    Ok(())
+}
+
+#[test]
+fn global_budget_and_pending_ceiling_preserve_live_exchanges() -> Result<()> {
+    let mut hub = runtime()?;
+    let now = Instant::now();
+    let port_guard = UdpSocket::bind("0.0.0.0:0")?;
+    let port = port_guard.local_addr()?.port();
+    let mut originals = Vec::new();
+    let last = socket()?;
+    let addr = last.local_addr()?;
+    let (_, retry) = prove(&hub, addr, 65)?;
+    for burst in 0..2 {
+        let t = now + Exchanges::BURST * burst;
+        for i in 0..32 {
+            let n = 2 + i + 32 * burst;
+            let source = SocketAddr::from(([127, 0, 0, n as u8], port));
+            let (_, packet) = prove(&hub, source, u64::from(n))?;
+            hub.receive(source, &packet, t).context("admit")?;
+            let original = hub.worlds[0]
+                .game
+                .pending
+                .offered(source, t)
+                .context("pending")?;
+            originals.push((source, original.token, packet, original.response.clone()));
+        }
+        let count = originals.len();
+        assert_eq!(hub.exchanges.global.credit, Duration::ZERO);
+        hub.receive(addr, &retry, t).context("global rate")?;
+        assert_eq!(
+            decode(&recv(&last)?)
+                .and_then(|p| p.rejection())
+                .unwrap()
+                .reason,
+            RejectReason::RateLimited
+        );
+        assert_eq!(hub.traffic().exchanges, count as u64);
+        assert_eq!(hub.worlds[0].game.pending.len(), count);
+    }
+    let full = now + Exchanges::BURST * 2;
+    hub.receive(addr, &retry, full).context("global capacity")?;
+    assert_eq!(
+        decode(&recv(&last)?)
+            .and_then(|p| p.rejection())
+            .unwrap()
+            .reason,
+        RejectReason::RateLimited
+    );
+    for (source, token, packet, bytes) in originals {
+        hub.receive(source, &packet, full).context("cached retry")?;
+        let kept = hub.worlds[0]
+            .game
+            .pending
+            .offered(source, full)
+            .context("preserved")?;
+        assert_eq!((kept.token, &kept.response), (token, &bytes));
+    }
+    assert_eq!(hub.traffic().exchanges, 64);
+    assert_eq!(hub.worlds[0].game.pending.len(), 64);
+    assert_eq!(hub.routes.len(), 64);
+    Ok(())
+}
+
+fn accept(
+    hub: &ServerRuntime,
+    addr: SocketAddr,
+    init: Initiator,
+    now: Instant,
+    ticket: Option<&auth::Ticket>,
+) -> Result<(auth::Session, Packet)> {
+    let offer = &hub.worlds[0]
+        .game
+        .pending
+        .offered(addr, now)
+        .context("offer")?
+        .response;
+    let trust = HubTrust::Pinned(vec![hub.public_key()]);
+    let (_, client, join, _) = init.accept_hub(
+        offer,
+        hub.local_addr()?,
+        Credentials {
+            trust: &trust,
+            ticket,
+            resume: None,
+        },
+    )?;
+    Ok((client, join))
+}
+
+#[test]
+fn authenticated_join_and_enter_share_a_full_snapshot_cooldown() -> Result<()> {
+    let mut hub = runtime()?;
+    let s = socket()?;
+    let addr = s.local_addr()?;
+    let (init, prove) = prove(&hub, addr, 20)?;
+    let now = Instant::now();
+    hub.receive(addr, &prove, now).context("Prove")?;
+    let (mut client, join) = accept(&hub, addr, init, now, None)?;
+    let send =
+        |hub: &mut ServerRuntime, client: &mut auth::Session, request: &Packet, t| -> Result<()> {
+            hub.receive(addr, &client.seal(request).context("seal")?, t)
+                .context("authenticated packet")
+        };
+    send(&mut hub, &mut client, &join, now)?;
+    assert_eq!(hub.traffic().snapshots, 1);
+    let dest = Destination {
+        serial: 7,
+        world_epoch: hub.worlds[0].epoch(),
+    };
+    let enter = dest.enter(client.token()).context("enter")?;
+    let slot = hub.worlds[0]
+        .game
+        .peer(addr, client.token())
+        .context("joined")?;
+    for (i, request) in [&join, &enter].into_iter().enumerate() {
+        if i == 1 {
+            hub.worlds[0].game.peers[slot]
+                .as_mut()
+                .unwrap()
+                .invite
+                .security
+                .enter_world(dest.serial);
+            client.enter_world(dest.serial);
+        }
+        let base = now + Duration::from_millis(i as u64 * 100);
+        let before = hub.traffic();
+        for n in 0..100 {
+            send(
+                &mut hub,
+                &mut client,
+                request,
+                base + Duration::from_millis(n),
+            )?;
+        }
+        let after = hub.traffic();
+        assert_eq!(
+            (after.snapshots, after.sent, after.bytes_sent),
+            (before.snapshots, before.sent, before.bytes_sent)
+        );
+        send(
+            &mut hub,
+            &mut client,
+            request,
+            base + Duration::from_millis(100),
+        )?;
+        assert_eq!(hub.traffic().snapshots, before.snapshots + 1);
+        assert_eq!(hub.traffic().deltas, 0);
+        assert_eq!(hub.traffic().admissions, 1);
+    }
+    Ok(())
+}
+
+fn connect(
+    hub: &mut ServerRuntime,
+    ticket: &auth::Ticket,
+    resume: Option<&auth::Resume>,
+) -> Result<carve_net::Remote> {
+    let addr = hub.local_addr()?;
+    let arena = hub.worlds[0].game.server.arena.clone();
+    let trust = HubTrust::Pinned(vec![hub.public_key()]);
+    thread::scope(|s| {
+        let join = s.spawn(|| {
+            carve_net::Remote::connect_resume(
+                addr,
+                "tester",
+                arena.identity,
+                &arena.map,
+                Credentials {
+                    trust: &trust,
+                    ticket: Some(ticket),
+                    resume,
+                },
+                || true,
+            )
+            .map_err(anyhow::Error::from)
+        });
+        while !join.is_finished() {
+            hub.poll()?;
+            thread::yield_now();
+        }
+        join.join().ok().context("client panicked")?
+    })
+}
+
+#[test]
+fn cet3_active_expiry_closes_and_resume_cannot_extend_the_signed_claim() -> Result<()> {
+    use carve_net::NetError;
+    let issuer = auth::Issuer::generate()?;
+    let mut db = Sqlite::memory()?;
+    common::add_course(&mut db)?;
+    let arena = common::arena()?;
+    let mut server = Server::new(arena.clone(), Physics::BHOP, Box::new(db))?;
+    server.auth.issuer = issuer.public_key();
+    server.auth.allow_guest = false;
+    let mut hub = ServerRuntime::single(server, "127.0.0.1:0".parse()?)?;
+    let expired = |result: Result<carve_net::Remote>| -> Result<()> {
+        let err = result.err().context("accepted expired credential")?;
+        ensure!(
+            matches!(
+                err.downcast_ref::<NetError>(),
+                Some(NetError::Rejected {
+                    reason: RejectReason::AuthExpired,
+                    ..
+                })
+            ),
+            "unexpected error {err:#}"
+        );
+        Ok(())
+    };
+    let iat = auth::now();
+    for (nbf, exp) in [(iat, u64::MAX), (iat + 180, iat + 360), (iat - 1, iat)] {
+        let ticket = issuer.mint_at(
+            1,
+            "example",
+            "tester",
+            "dev",
+            "carve",
+            auth::Validity {
+                iat: iat - 1,
+                nbf,
+                exp,
+            },
+            ("carve-dev", None),
+        )?;
+        expired(connect(&mut hub, &ticket, None))?;
+    }
+    assert_eq!(hub.traffic().joined, 0);
+    let exp = auth::now() + 3;
+    let ticket = issuer.mint(1, "example", "tester", "dev", "carve", exp)?;
+    let mut live = connect(&mut hub, &ticket, None)?;
+    let prior = live.resume().context("signed grant")?.clone();
+    let session = prior.session_id().context("missing lease")?;
+    let grant = hub.grants.get(&session).context("routing grant")?;
+    let claim = grant.claim.context("claim")?;
+    assert_eq!(
+        (
+            claim.account_id,
+            claim.exp,
+            claim.iss.as_str(),
+            claim.kid.as_str()
+        ),
+        (1, exp, "carve-dev", "dev")
+    );
+    assert!(grant.expires <= Instant::now() + seconds(3));
+    let before = hub.traffic().snapshots;
+    // The actual wall-time boundary is exercised with a genuine signed
+    // grant. No server, client or credential fields are rewritten.
+    let deadline = std::time::UNIX_EPOCH + Duration::from_secs(exp);
+    if let Ok(wait) = deadline.duration_since(std::time::SystemTime::now()) {
+        thread::sleep(wait);
+    }
+    hub.worlds[0].game.tick(&hub.net, Instant::now());
+    assert_eq!(hub.population(), 0);
+    assert_eq!(hub.traffic().snapshots, before);
+    assert!(matches!(
+        live.poll(&arena.map),
+        Err(NetError::Rejected {
+            reason: RejectReason::AuthExpired,
+            ..
+        })
+    ));
+    expired(connect(&mut hub, &ticket, Some(&prior)))?;
+    // Even without any in-memory hint, a fresh certificate cannot extend
+    // an expired, server-signed session lease on the same key.
+    hub.grants.remove(&session);
+    let fresh = issuer.mint(1, "example", "tester", "dev", "carve", exp + 180)?;
+    expired(connect(&mut hub, &fresh, Some(&prior)))?;
+    let _new = connect(&mut hub, &fresh, None)?;
+    assert_eq!(hub.traffic().joined, 2);
+    Ok(())
+}

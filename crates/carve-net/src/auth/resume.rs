@@ -5,10 +5,10 @@ use super::*;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use std::{path::Path, sync::Arc};
 
-const LEASE: u64 = 180;
-const PREFIX: &[u8; 4] = b"CRR1";
-const SIZE: usize = 4 + 8 + 8 + 4 + 32 + 64;
-type Grant = [u8; SIZE];
+pub const RESUME_TTL: u64 = 180;
+const PREFIX: &[u8; 4] = b"CRR2";
+const SIZE: usize = 4 + 8 + 8 + 4 + 32 + 1 + 8 + 8 + 1 + 64 + 1 + 32 + 64;
+type Grant = ArrayVec<u8, SIZE>;
 
 pub fn session_base() -> Result<SessionId> {
     Ok(SessionId(u32::from_le_bytes(random()?) & 0x3fff_ffff))
@@ -47,16 +47,35 @@ impl ServerKey {
             self.0.sign(&offer_digest(client, hello, plain)?).to_bytes(),
         ))
     }
-    pub fn issue(&self, session: SessionId, account: i64, client: Hash, now: u64) -> Arc<[u8]> {
-        let mut bytes = [0u8; SIZE];
-        bytes[..4].copy_from_slice(PREFIX);
-        bytes[4..12].copy_from_slice(&now.saturating_add(LEASE).to_le_bytes());
-        bytes[12..20].copy_from_slice(&account.to_le_bytes());
-        bytes[20..24].copy_from_slice(&session.0.to_le_bytes());
-        bytes[24..56].copy_from_slice(&client);
-        let sig = self.0.sign(&bytes[..56]).to_bytes();
-        bytes[56..].copy_from_slice(&sig);
-        bytes.into()
+    pub fn issue(
+        &self,
+        session: SessionId,
+        account: i64,
+        client: Hash,
+        claim: Option<ClaimScope>,
+        now: u64,
+    ) -> Result<Arc<[u8]>> {
+        let mut bytes = Buffer::<SIZE>::default();
+        let lease = now.saturating_add(RESUME_TTL);
+        let expires = claim.map_or(lease, |c| lease.min(c.exp));
+        ensure!(expires > now, RejectReason::AuthExpired);
+        (|| {
+            bytes.bytes(PREFIX)?;
+            bytes.u64(expires)?;
+            bytes.bytes(&account.to_le_bytes())?;
+            bytes.u32(session.0)?;
+            bytes.bytes(&client)?;
+            bytes.u8(u8::from(claim.is_some()))?;
+            if let Some(c) = claim {
+                bytes.u64(c.exp)?;
+                bytes.u64(c.account_id.try_into().ok()?)?;
+                bytes.string(&c.iss)?;
+                bytes.string(&c.kid)?;
+            }
+            bytes.bytes(&self.0.sign(&bytes.0).to_bytes())
+        })()
+        .context("invalid lease fields")?;
+        Ok(bytes.0.as_slice().into())
     }
     pub fn unpack<'a>(&self, bytes: &'a [u8], nonce: Hash, now: u64) -> Result<Reentry<'a>> {
         let mut r = Reader(bytes);
@@ -66,23 +85,24 @@ impl ServerKey {
         let client: Hash = r.take(32).context("resume key")?.try_into()?;
         let key = VerifyingKey::from_bytes(&client)?;
         ensure!(!key.is_weak(), "invalid resume key");
-        let restored = if r.0.is_empty() {
-            None
+        let (restored, claim) = if r.0.is_empty() {
+            (None, None)
         } else {
-            let ticket = r.take(SIZE).context("invalid resume ticket")?;
-            let signature = r.take(64).context("missing possession proof")?;
-            ensure!(r.0.is_empty(), "unexpected resume bytes");
-            let (session, account) = validate(&self.public(), ticket, &client, now)?;
+            let (ticket, signature) =
+                r.0.split_last_chunk::<64>()
+                    .context("missing possession proof")?;
+            let (session, account, claim) = validate(&self.public(), ticket, &client, now)?;
             key.verify_strict(
                 &possession(nonce, ticket),
-                &Signature::from_slice(signature)?,
+                &Signature::from_bytes(signature),
             )?;
-            Some((session, account))
+            (Some((session, account)), claim)
         };
         Ok(Reentry {
             proof,
             client,
             restored,
+            claim,
         })
     }
 }
@@ -90,10 +110,11 @@ pub struct Reentry<'a> {
     pub proof: &'a [u8],
     pub client: Hash,
     pub restored: Option<(SessionId, i64)>,
+    pub claim: Option<ClaimScope>,
 }
 fn offer_digest(client: Hash, hello: Hello, packet: &Packet) -> Result<Hash> {
     let mut h = Sha256::new();
-    h.update(b"carve/hub/offer/1");
+    h.update(b"carve/hub/offer/20");
     h.update(client);
     h.update(encode::hello(0, hello).context("hello length")?);
     h.update(packet);
@@ -101,27 +122,53 @@ fn offer_digest(client: Hash, hello: Hello, packet: &Packet) -> Result<Hash> {
 }
 fn possession(nonce: Hash, ticket: &[u8]) -> Hash {
     let mut h = Sha256::new();
-    h.update(b"carve/hub/resume/1");
+    h.update(b"carve/hub/resume/2");
     h.update(nonce);
     h.update(ticket);
     h.finalize().into()
 }
-fn validate(server: &Hash, bytes: &[u8], client: &Hash, now: u64) -> Result<(SessionId, i64)> {
+fn validate(
+    server: &Hash,
+    bytes: &[u8],
+    client: &Hash,
+    now: u64,
+) -> Result<(SessionId, i64, Option<ClaimScope>)> {
     ensure!(
-        bytes.len() == SIZE && bytes.starts_with(PREFIX),
-        "invalid resume grant"
+        bytes.len() <= SIZE && bytes.starts_with(PREFIX),
+        RejectReason::InvalidSession
     );
-    let expires = u64::from_le_bytes(bytes[4..12].try_into()?);
+    let (body, signature) = bytes
+        .split_last_chunk::<64>()
+        .context(RejectReason::InvalidSession)?;
+    VerifyingKey::from_bytes(server)?.verify_strict(body, &Signature::from_bytes(signature))?;
+    let (expires, account, session, claim) = (|| {
+        let mut r = Reader(body);
+        r.take(PREFIX.len())?;
+        let expires = r.u64()?;
+        let account = i64::from_le_bytes(r.take(8)?.try_into().ok()?);
+        let session = SessionId(r.u32()?);
+        (session.0 != 0 && r.take(32)? == client).then_some(())?;
+        let claim = if r.flag()? {
+            Some(ClaimScope {
+                exp: r.u64()?,
+                account_id: r.u64()?.try_into().ok()?,
+                iss: r.string()?,
+                kid: r.string()?,
+            })
+        } else {
+            None
+        };
+        r.0.is_empty().then_some((expires, account, session, claim))
+    })()
+    .context(RejectReason::InvalidSession)?;
+    if let Some(c) = claim {
+        ensure!(now < c.exp && expires <= c.exp, RejectReason::AuthExpired);
+    }
     ensure!(
-        expires >= now && expires <= now.saturating_add(LEASE + 60),
-        "expired session, reconnect to play"
+        now < expires && expires <= now.saturating_add(RESUME_TTL + 60),
+        RejectReason::InvalidSession
     );
-    ensure!(bytes[24..56] == *client, "different client");
-    VerifyingKey::from_bytes(server)?
-        .verify_strict(&bytes[..56], &Signature::from_slice(&bytes[56..])?)?;
-    let id = SessionId(u32::from_le_bytes(bytes[20..24].try_into()?));
-    ensure!(id.0 != 0, "invalid session id");
-    Ok((id, i64::from_le_bytes(bytes[12..20].try_into()?)))
+    Ok((session, account, claim))
 }
 
 /// Only a session, transfer serial and cookie-bound possession proof travel
@@ -214,7 +261,7 @@ impl Resume {
             self.key.verifying_key().as_bytes(),
             now(),
         )?;
-        self.grant = Some(bytes.try_into()?);
+        self.grant = Some(Grant::try_from(bytes).map_err(|_| RejectReason::InvalidSession)?);
         Ok(())
     }
     fn encode(&self, b: &mut Buffer<MAX_PACKET>, nonce: Hash, proof: &[u8]) -> Option<()> {
@@ -229,23 +276,71 @@ impl Resume {
         Some(())
     }
 }
+/// Out-of-band official pins or a community key learned on first contact.
+/// Neither policy permits falling back to an unsigned response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HubTrust {
+    Pinned(Vec<Hash>),
+    Tofu { known: Option<Hash> },
+    AllowUnsignedLocalOnly,
+}
+impl HubTrust {
+    pub fn first_contact() -> Self {
+        Self::Tofu { known: None }
+    }
+
+    fn accepts(&self, server: Hash) -> bool {
+        match self {
+            Self::Pinned(pins) => match pins.as_slice() {
+                [key] => server == *key,
+                [old, new] => old != new && (server == *old || server == *new),
+                _ => false,
+            },
+            Self::Tofu { known } => known.is_none_or(|key| key == server),
+            Self::AllowUnsignedLocalOnly => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Credentials<'a> {
+    pub trust: &'a HubTrust,
+    pub ticket: Option<&'a Ticket>,
+    pub resume: Option<&'a Resume>,
+}
+
 impl Initiator {
+    #[allow(
+        clippy::result_large_err,
+        reason = "The bounded display text stays inline in NetError"
+    )]
     pub fn accept_hub(
         self,
         packet: &[u8],
-        ticket: Option<&Ticket>,
-        resume: Option<&Resume>,
-    ) -> Result<(ServerInfo, Session, Packet, Option<Resume>)> {
+        address: SocketAddr,
+        credentials: Credentials<'_>,
+    ) -> Result<(ServerInfo, Session, Packet, Option<Resume>), NetError> {
+        let Credentials {
+            trust,
+            ticket,
+            resume,
+        } = credentials;
         let p = decode(packet).context("malformed offer")?;
         let mut o = p.offer().context("invalid offer")?;
+        let local = address.ip().to_canonical().is_loopback();
         let next = if let Some((server, sig)) = o.signature.take() {
+            if !trust.accepts(server)
+                || (matches!(trust, HubTrust::AllowUnsignedLocalOnly) && !local)
+                || resume.is_some_and(|prior| prior.server != server)
+            {
+                return Err(NetError::HubIdentityMismatch);
+            }
             let plain = encode::offer(p.token, o).context("offer size")?;
-            VerifyingKey::from_bytes(&server)?.verify_strict(
-                &offer_digest(self.key, self.hello, &plain)?,
-                &Signature::from_bytes(&sig),
-            )?;
+            let digest = offer_digest(self.key, self.hello, &plain)?;
+            VerifyingKey::from_bytes(&server)
+                .and_then(|key| key.verify_strict(&digest, &Signature::from_bytes(&sig)))
+                .map_err(|_| NetError::HubIdentityMismatch)?;
             if let Some(prior) = resume {
-                ensure!(prior.server == server, "Hub identity changed");
                 Some(prior.clone())
             } else {
                 Some(Resume {
@@ -256,9 +351,10 @@ impl Initiator {
                     preview: 0,
                 })
             }
-        } else {
-            ensure!(resume.is_none(), "missing Hub identity");
+        } else if local && matches!(trust, HubTrust::AllowUnsignedLocalOnly) && resume.is_none() {
             None
+        } else {
+            return Err(NetError::UnsignedOffer);
         };
         let (info, session, mut join) = self.accept_plain(packet, ticket)?;
         if let Some(sender) = &next {
@@ -279,7 +375,7 @@ mod tests {
         let k = ServerKey::generate()?;
         let key = Arc::new(SigningKey::from_bytes(&random()?));
         let client = key.verifying_key().to_bytes();
-        let data = k.issue(SessionId(33), -3, client, now());
+        let data = k.issue(SessionId(33), -3, client, None, now())?;
         let mut resume = Resume {
             server: k.public(),
             key,
@@ -319,4 +415,50 @@ mod tests {
         assert!(k.unpack(&b.0, [1; 32], now()).is_err());
         Ok(())
     }
+}
+
+#[test]
+fn lease_clamps_to_claim_and_retains_issuer_key_and_subject() -> Result<()> {
+    let signer = ServerKey::generate()?;
+    let holder = SigningKey::from_bytes(&random()?);
+    let public = holder.verifying_key().to_bytes();
+    let scope = ClaimScope {
+        account_id: 45,
+        iss: "east".try_into()?,
+        kid: "old".try_into()?,
+        exp: 1120,
+    };
+    let grant = signer.issue(SessionId(7), 99, public, Some(scope), 1000)?;
+    assert_eq!(u64::from_le_bytes(grant[4..12].try_into()?), 1120);
+    assert_eq!(
+        validate(&signer.public(), &grant, &public, 1119)?,
+        (SessionId(7), 99, Some(scope))
+    );
+    let expired = validate(&signer.public(), &grant, &public, 1120).unwrap_err();
+    assert_eq!(expired.downcast_ref(), Some(&RejectReason::AuthExpired));
+    assert_eq!(
+        signer
+            .issue(SessionId(7), 99, public, Some(scope), 1120)
+            .unwrap_err()
+            .downcast_ref(),
+        Some(&RejectReason::AuthExpired)
+    );
+    let again = signer.issue(SessionId(7), 99, public, Some(scope), 1119)?;
+    assert_eq!(grant, again);
+    for n in 0..grant.len() {
+        assert!(validate(&signer.public(), &grant[..n], &public, 1000).is_err());
+    }
+    let long = ClaimScope {
+        exp: 2400,
+        iss: "a".repeat(64).as_str().try_into().unwrap(),
+        kid: "z".repeat(32).as_str().try_into().unwrap(),
+        ..scope
+    };
+    let grant = signer.issue(SessionId(7), 99, public, Some(long), 1000)?;
+    assert_eq!(grant.len(), SIZE);
+    assert_eq!(
+        u64::from_le_bytes(grant[4..12].try_into()?),
+        1000 + RESUME_TTL
+    );
+    Ok(())
 }

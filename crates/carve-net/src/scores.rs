@@ -9,7 +9,7 @@ pub const SCORE_PAGE: usize = 32;
 pub const SCORE_PAGES: u8 = MAX_RUNNERS.div_ceil(SCORE_PAGE) as u8;
 const HALF: usize = SCORE_PAGE / 2;
 const _: () =
-    assert!(SCORE_PAGE == 32 && 17 + HALF * (4 + 1 + 48 + 2 + 2 + 1 + 4 + 2) <= codec::PAYLOAD);
+    assert!(SCORE_PAGE == 32 && 17 + HALF * (4 + 1 + 48 + 2 + 2 + 3 + 4 + 2) <= codec::PAYLOAD);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Standing {
@@ -102,10 +102,9 @@ impl Scoreboard {
                     b.string(&row.name)?;
                     b.u16(row.track)?;
                     b.u16(row.stage)?;
-                    b.u8(row.style.wire_id()
-                        | row.phase.wire_id() << 3
-                        | u8::from(row.spectating) << 6
-                        | u8::from(row.single_stage) << 7)?;
+                    b.u8(row.style.wire_id())?;
+                    b.u8(row.phase.wire_id())?;
+                    b.u8(u8::from(row.spectating) | (u8::from(row.single_stage) << 1))?;
                     b.u32(row.elapsed_ms)?;
                     b.u16(row.ping_ms.unwrap_or(u16::MAX))?;
                 }
@@ -160,7 +159,10 @@ impl Page {
                 }
                 let track = r.u16()?;
                 let stage = r.u16()?;
+                let style = Style::from_wire_id(r.u8()?)?;
+                let phase = Phase::from_wire_id(r.u8()?)?;
                 let flags = r.u8()?;
+                (flags & !3 == 0).then_some(())?;
                 let elapsed_ms = r.u32()?;
                 let ping = r.u16()?;
                 *dst = Some(Standing {
@@ -169,10 +171,10 @@ impl Page {
                     track,
                     stage,
                     elapsed_ms,
-                    style: Style::from_wire_id(flags & 7)?,
-                    phase: Phase::from_wire_id((flags >> 3) & 7)?,
-                    spectating: flags & 64 != 0,
-                    single_stage: flags & 128 != 0,
+                    style,
+                    phase,
+                    spectating: flags & 1 != 0,
+                    single_stage: flags & 2 != 0,
                     ping_ms: (ping != u16::MAX).then_some(ping),
                 });
             }
@@ -367,6 +369,8 @@ mod tests {
             (15, 255),
             (67, 7),
             (67, 7 << 3),
+            (68, 7),
+            (69, 4),
         ] {
             let mut payload = frame.payload.to_vec();
             payload[index] = value;

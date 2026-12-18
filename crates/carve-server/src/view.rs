@@ -49,6 +49,27 @@ fn event(n: &PluginNotice) -> ordered::Event {
 }
 
 impl Session {
+    /// Translate the private observer ABI into the network presentation
+    /// model here, for both local play and reliable widget publications.
+    pub fn widget_definitions(&self) -> carve_net::Definitions {
+        #[cfg(feature = "experimental-extensions")]
+        {
+            use carve_net::hud::{Definition, Definitions, Hints, SlotId};
+            Definitions(self.runner.widgets().0.map(|item| {
+                let d = item?;
+                Some(Definition {
+                    slot: SlotId::new(d.slot.get())?,
+                    caption: d.caption,
+                    order: d.order,
+                    accent: d.accent,
+                    hints: Hints::decode(&d.hints.encode())?,
+                })
+            }))
+        }
+        #[cfg(not(feature = "experimental-extensions"))]
+        carve_net::Definitions::default()
+    }
+
     pub fn event_after(&self, seen: Option<u32>) -> Option<ordered::Event> {
         self.runner.notice_after(seen).map(event)
     }
@@ -174,7 +195,7 @@ impl World {
             queued,
             player: r.player,
             hud: readout(r),
-            widgets: r.widget_values(),
+            widgets: carve_net::Values(r.widget_values().0),
             ghosts,
         };
         if s.target().is_some() {
@@ -197,7 +218,7 @@ impl World {
             buttons: r.player.old_buttons & carve_sim::buttons::ALL,
         });
         v.hud = hud;
-        v.widgets = r.widget_values();
+        v.widgets = carve_net::Values(r.widget_values().0);
         v.ghosts = [Some(Avatar::player(&r.player, target.epoch)), None];
         v.timer_tone = r.timer_tone.and_then(|(clock, tone)| {
             let age = r.clock().wrapping_sub(clock);
