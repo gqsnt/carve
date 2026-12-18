@@ -264,3 +264,96 @@ fn surf_4am_recorded_commands() -> Result<()> {
     assert_eq!(r.readout().elapsed_ns, proof.run.elapsed_ns);
     Ok(())
 }
+
+#[test]
+#[ignore = "read-only bhop_lego2 BSP, set MAPS"]
+fn bhop_lego2_first_strafe_from_spawn() -> Result<()> {
+    use carve_sim::game::StartPolicy;
+    let path = PathBuf::from(std::env::var_os("MAPS").context("MAPS")?).join("bhop_lego2.bsp");
+    let arena = Arena::open(&path, None)?;
+    let map = &arena.map;
+    let cfg = Physics::BHOP;
+    let mut host = Host::new(
+        map,
+        cfg,
+        Box::new(Sqlite::memory()?),
+        &arena.name,
+        arena.identity.directory,
+        arena.identity.supplement,
+    )?;
+    assert_eq!(host.courses().source, Source::Local);
+    let mut r = host.join(map, "Runner", false)?;
+    for track in [0, 1] {
+        let c = host.courses().track(track).context("track")?;
+        assert_eq!(c.start_policy(0), StartPolicy::SingleLaunchNoBhop);
+        assert!(!c.floorless(0));
+    }
+    host.command(map, &mut r, "!r")?;
+    for _ in 0..cfg.rate.ticks(2.) {
+        assert_eq!(r.phase(), Phase::Idle);
+        let cmd = r.player.look();
+        host.step(map, &mut r, cmd)?;
+        if r.player.grounded() {
+            break;
+        }
+    }
+    assert!(r.io.start_land_lock && r.player.grounded());
+    // Turn toward the long side of the Start slab. Run up to jump speed,
+    // take off once, then alternate perpendicular air strafes until exit.
+    let origin = r.player.position;
+    for _ in 0..50 {
+        assert_eq!(r.phase(), Phase::Ready);
+        if r.player.position.y <= origin.y - 65. {
+            break;
+        }
+        let cmd = UserCmd {
+            yaw: -90.,
+            forward: 400.,
+            buttons: buttons::FORWARD,
+            ..r.player.look()
+        };
+        host.step(map, &mut r, cmd)?;
+    }
+    assert!(r.player.grounded() && r.player.speed() <= cfg.run_speed);
+    let (mut reference, mut io) = (r.player, r.io.clone());
+    let runup = r.player.speed();
+    let mut first = None;
+    for i in 0..cfg.rate.ticks(1.) {
+        let v = r.player.velocity;
+        let right = i % 2 == 0;
+        let cmd = UserCmd {
+            yaw: v.y.atan2(v.x).to_degrees(),
+            side: if right { 400. } else { -400. },
+            buttons: if right { buttons::RIGHT } else { buttons::LEFT }
+                | if i == 0 { buttons::JUMP } else { 0 },
+            ..r.player.look()
+        };
+        map.step(&cfg, &mut reference, &mut io, cmd);
+        let step = host.step(map, &mut r, cmd)?;
+        assert_eq!(step.movement.jumped, i == 0);
+        assert_eq!(reference.words(), r.player.words(), "tick {i}");
+        assert!(
+            !r.player.grounded() && r.readout().jumps == 1,
+            "tick {i} {:?} speed {}",
+            r.player.position,
+            r.player.speed()
+        );
+        first.get_or_insert(r.player.speed());
+        if r.phase() == Phase::Running {
+            println!(
+                "bhop_lego2 {} Hz runup={} first={} exit={} airborne_ticks={} elapsed_ns={}",
+                cfg.rate.label(),
+                runup,
+                first.context("takeoff")?,
+                r.player.speed(),
+                i + 1,
+                r.readout().elapsed_ns
+            );
+            assert!(first.context("takeoff")? > cfg.run_speed && r.player.speed() > 350.);
+            assert!(!r.context().invalid_prespeed);
+            return Ok(());
+        }
+        assert_eq!(r.phase(), Phase::Ready);
+    }
+    anyhow::bail!("no Start exit on jump 1")
+}

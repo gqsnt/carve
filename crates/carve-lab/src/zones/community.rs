@@ -449,47 +449,78 @@ mod tests {
                     courses::parse(&text)?
                 };
                 let world = World::read(&maps.join(format!("{name}.bsp")), name)?;
+                let layout = Courses::compile(
+                    &world.map,
+                    Physics::BHOP,
+                    carve_sim::Mode::Bhop,
+                    0,
+                    if ext == "json" {
+                        Source::Saved
+                    } else {
+                        Source::Local
+                    },
+                    zones,
+                )
+                .with_context(|| name.to_owned())?;
                 let io = MapState::default();
                 let solid = world.map.world(&io);
-                for z in zones.iter().filter(|z| z.kind == ZoneKind::Start) {
-                    let b = z.bounds;
-                    let origin = z.spawn.map_or(b.center(), |p| p.position);
-                    let probe = |start: Vec3| {
-                        let ground = solid.trace(
-                            start,
-                            start.with_z(b.min.z - hull.max.z - 2.),
-                            hull,
-                            PLAYER_SOLID,
-                        );
-                        (ground.hit()
-                            && !ground.start_solid
-                            && ground.normal.z >= 0.7
-                            && b.overlaps(hull.translated(ground.end)))
-                        .then_some(ground.end.z)
-                    };
-                    let at = probe(origin);
-                    let mut floor = at;
-                    for x in 1..=5 {
-                        for y in 1..=5 {
-                            for n in 1..=3 {
-                                let p = b.min
-                                    + (b.max - b.min)
-                                        * Vec3::new(x as f32 / 6., y as f32 / 6., n as f32 / 4.);
-                                floor = floor.or_else(|| probe(p));
+                for c in &layout.tracks {
+                    for (i, z) in c
+                        .zones
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, z)| z.kind == ZoneKind::Start)
+                    {
+                        let b = z.bounds;
+                        let origin = z.spawn.unwrap_or(c.spawn).position;
+                        let origin = if c.contains(i, origin, hull) {
+                            origin
+                        } else {
+                            b.center()
+                        };
+                        let probe = |start: Vec3| {
+                            let ground = solid.trace(
+                                start,
+                                start.with_z(b.min.z - hull.max.z - 2.),
+                                hull,
+                                PLAYER_SOLID,
+                            );
+                            (ground.hit()
+                                && !ground.start_solid
+                                && ground.normal.z >= 0.7
+                                && b.overlaps(hull.translated(ground.end)))
+                            .then_some(ground.end.z)
+                        };
+                        let at = probe(origin);
+                        let mut floor = at;
+                        for x in 1..=5 {
+                            for y in 1..=5 {
+                                for n in 1..=3 {
+                                    let p = b.min
+                                        + (b.max - b.min)
+                                            * Vec3::new(
+                                                x as f32 / 6.,
+                                                y as f32 / 6.,
+                                                n as f32 / 4.,
+                                            );
+                                    floor = floor.or_else(|| probe(p));
+                                }
                             }
                         }
+                        rows += 1;
+                        println!(
+                            "start {pool} {name} {} {} height={:.3} headroom={:.3} floorless={} origin_floor={} compiled_floorless={} policy={:?} booster={}",
+                            z.track,
+                            z.number,
+                            b.max.z - b.min.z,
+                            floor.map_or(-1., |v| b.max.z - v),
+                            floor.is_none(),
+                            at.is_some(),
+                            c.floorless(i),
+                            c.start_policy(i),
+                            world.map.launch_at(b, hull)
+                        );
                     }
-                    rows += 1;
-                    println!(
-                        "start {pool} {name} {} {} height={:.3} headroom={:.3} floorless={} origin_floor={} booster={}",
-                        z.track,
-                        z.number,
-                        b.max.z - b.min.z,
-                        floor.map_or(-1., |v| b.max.z - v),
-                        floor.is_none(),
-                        at.is_some(),
-                        world.map.launch_at(b, hull)
-                    );
                 }
             }
             ensure!(rows > 0, "empty audit");
