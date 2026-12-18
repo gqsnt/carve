@@ -27,7 +27,6 @@ pub enum Setting {
     Opacity,
     Color,
     Outline,
-    QuietSsj,
     ChatHeight,
     ConsoleHeight,
     CalmChat,
@@ -70,8 +69,7 @@ impl Section {
         match self {
             Self::Controls => &[Name, Sensitivity, Yaw, Pitch, TurnSpeed, Fov],
             Self::Hud => &[
-                HudPreset, Hud, Crosshair, Size, Gap, Thickness, Opacity, Color, Outline, QuietSsj,
-                Zones,
+                HudPreset, Hud, Crosshair, Size, Gap, Thickness, Opacity, Color, Outline, Zones,
             ],
             Self::Audio => &[
                 Volume(Channel::Master),
@@ -109,7 +107,6 @@ impl Setting {
             Self::Opacity => "Opacity",
             Self::Color => "Color",
             Self::Outline => "Outline",
-            Self::QuietSsj => "Quiet SSJ",
             Self::ChatHeight => "Chat height",
             Self::ConsoleHeight => "Console height",
             Self::CalmChat => "Calm chat",
@@ -155,7 +152,6 @@ impl Setting {
             Self::Opacity => "0 to 100 percent",
             Self::Color => "Mint, White, Sky, Gold or Coral",
             Self::Outline => "One pixel keyline",
-            Self::QuietSsj => "Keep jump analysis out of chat",
             Self::ChatHeight | Self::ConsoleHeight => "Ctrl+H to cycle while typing",
             Self::CalmChat => "Hide conversation during runs",
             Self::CalmCommands => "Hide command feedback during runs",
@@ -193,7 +189,6 @@ impl Setting {
             Self::Opacity => write!(text, "{}", r.opacity),
             Self::Color => write!(text, "{:?}", r.color),
             Self::Outline => write!(text, "{}", on(r.outline)),
-            Self::QuietSsj => write!(text, "{}", on(!h.ssj.echo_chat)),
             Self::ChatHeight => write!(text, "{:?}", h.chat_height),
             Self::ConsoleHeight => write!(text, "{:?}", h.console_height),
             Self::CalmChat => write!(text, "{}", on(h.calm_chat)),
@@ -229,7 +224,6 @@ impl Setting {
                 | Self::Crosshair
                 | Self::Outline
                 | Self::Color
-                | Self::QuietSsj
                 | Self::HudPreset
                 | Self::ChatHeight
                 | Self::ConsoleHeight
@@ -330,18 +324,6 @@ impl Lobby {
         play.ui.zones = self.options.zones;
         play.ui.crosshair = self.options.crosshair;
         let hud = self.options.profile.data.hud;
-        let ssj = hud.options.ssj;
-        if play.game.features().ssj && ssj.echo_chat != play.ui.options.ssj.echo_chat {
-            use crate::config::Cadence;
-            let cmd = match (ssj.echo_chat, ssj.cadence) {
-                (false, _) | (_, Cadence::Off) => "!ssj off",
-                (_, Cadence::Every) => "!ssj all",
-                _ => "!ssj 6",
-            };
-            if !play.game.enqueue(cmd) {
-                play.ui.message("SSJ command queue full");
-            }
-        }
         play.game.motion.accel = hud.options.accel;
         play.ui.set_profiles(&play.game, hud);
         self.open(Page::Home);
@@ -408,7 +390,6 @@ impl Lobby {
                 ConsoleHeight => c.hud.options.console_height = c.hud.options.console_height.next(),
                 CalmChat => c.hud.options.calm_chat ^= true,
                 CalmCommands => c.hud.options.calm_commands ^= true,
-                QuietSsj => c.hud.options.ssj.echo_chat ^= true,
                 HudPreset => {
                     use crate::config::Preset::*;
                     let next = match c.hud.options.preset {
@@ -462,7 +443,7 @@ impl Lobby {
             Volume(channel) => self.changed_audio(channel),
             Preset => self.changed_audio(Channel::Movement),
             Teleport | Size | Gap | Thickness | Opacity | Outline | Color | HudPreset
-            | QuietSsj | ChatHeight | ConsoleHeight | CalmChat | CalmCommands => {}
+            | ChatHeight | ConsoleHeight | CalmChat | CalmCommands => {}
         }
         self.edit = None;
         self.replace = false;

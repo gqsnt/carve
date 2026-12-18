@@ -1,7 +1,8 @@
 //! Course presentation follows a single authoritative attempt. A camera cut
 //! is not a restart. In particular a finish teleport cannot restart this clock.
+use carve_net::TimerTone;
 use carve_net::View;
-use carve_sim::game::{Gate, Phase, TimerTone};
+use carve_sim::game::{Gate, Phase};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -21,7 +22,6 @@ pub(crate) enum ResultKind {
     Finish,
     First,
     Personal,
-    Group,
     World,
     Practice,
 }
@@ -69,7 +69,6 @@ impl Context {
         {
             self.result = match tone {
                 TimerTone::WorldRecord => Kind::World,
-                TimerTone::GroupUp => Kind::Group,
                 TimerTone::PersonalBest if c.personal.is_none() => Kind::First,
                 TimerTone::PersonalBest => Kind::Personal,
                 _ => self.result,
@@ -143,7 +142,6 @@ mod tests {
         });
         for (t, k) in [
             (TimerTone::PersonalBest, ResultKind::Personal),
-            (TimerTone::GroupUp, ResultKind::Group),
             (TimerTone::WorldRecord, ResultKind::World),
         ] {
             v.timer_tone = Some((104, t));

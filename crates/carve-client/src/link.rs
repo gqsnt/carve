@@ -2,7 +2,6 @@
 //! path, query parameter, redirect or percent decoding is involved.
 use anyhow::{Context, Result, bail, ensure};
 use arrayvec::ArrayString;
-use carve_net::auth::Invite;
 use carve_net::{SessionId, world::Navigate};
 use std::{
     fmt,
@@ -87,11 +86,9 @@ impl fmt::Display for Endpoint {
 pub enum Route {
     Connect,
     Hub,
-    Join(SessionId),
     Watch(SessionId),
-    Record(i64),
-    Report(i64),
-    Invite(Invite),
+    World(u32),
+    Channel(u16),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Link {
@@ -126,11 +123,9 @@ impl Link {
         let route = match kind {
             "connect" => Route::Connect,
             "hub" => Route::Hub,
-            "join" => Route::Join(SessionId(number()?.try_into()?)),
+            "channel" => Route::Channel(number()?.try_into()?),
+            "world" => Route::World(number()?.try_into()?),
             "watch" => Route::Watch(SessionId(number()?.try_into()?)),
-            "record" => Route::Record(number()?),
-            "report" => Route::Report(number()?),
-            "invite" => Route::Invite(Invite::from_hex(parts.next().context("missing invite")?)?),
             _ => bail!("unknown link action"),
         };
         ensure!(parts.next().is_none(), "unexpected link suffix");
@@ -138,21 +133,17 @@ impl Link {
     }
     pub fn navigation(self) -> Option<Navigate> {
         match self.route {
-            Route::Join(s) => Some(Navigate::Join(s)),
+            Route::Channel(id) => Some(Navigate::Channel(id)),
+            Route::World(epoch) => Some(Navigate::World(epoch)),
             Route::Watch(s) => Some(Navigate::Watch(s)),
-            Route::Record(id) => Some(Navigate::Record(id)),
-            Route::Report(id) => Some(Navigate::Report(id)),
-            Route::Invite(i) => Some(Navigate::Invite(i)),
             _ => None,
         }
     }
     pub fn label(self) -> &'static str {
         match self.route {
-            Route::Join(_) => "Join a runner",
+            Route::Channel(_) => "Visit a channel",
+            Route::World(_) => "Visit a world",
             Route::Watch(_) => "Watch a runner",
-            Route::Record(_) => "Watch a recorded run",
-            Route::Report(_) => "Review a private incident",
-            Route::Invite(_) => "Accept a scoped invitation",
             Route::Hub => "Visit a Hub",
             Route::Connect => "Connect to a server",
         }
@@ -164,17 +155,15 @@ impl std::fmt::Display for Link {
         let route = match self.route {
             Connect => "connect",
             Hub => "hub",
-            Join(_) => "join",
             Watch(_) => "watch",
-            Record(_) => "record",
-            Report(_) => "report",
-            Invite(_) => "invite",
+            World(_) => "world",
+            Channel(_) => "channel",
         };
         write!(f, "carve://v1/{route}/{}", self.address)?;
         match self.route {
-            Join(s) | Watch(s) => write!(f, "/{s}")?,
-            Record(n) | Report(n) => write!(f, "/{n}")?,
-            Invite(i) => write!(f, "/{}", i.hex())?,
+            Watch(s) => write!(f, "/{s}")?,
+            World(epoch) => write!(f, "/{epoch}")?,
+            Channel(id) => write!(f, "/{id}")?,
             _ => (),
         }
         Ok(())
@@ -186,15 +175,11 @@ mod tests {
     use super::*;
     #[test]
     fn scope_roundtrip_and_parser_fuzz() -> Result<()> {
-        use carve_net::auth::ServerKey;
-        let key = ServerKey::generate()?;
-        let grant = key.invite(Navigate::Report(456), 123, 999)?;
-        let url = format!("carve://v1/invite/hub.example:443/{}", grant.hex());
+        let url = String::from("carve://v1/channel/hub.example:443/123");
         let link = Link::parse(&url)?;
         assert_eq!(link.to_string(), url);
         assert!(link.address.literal().is_none());
-        assert_eq!(link.navigation(), Some(Navigate::Invite(grant)));
-        assert!(!format!("{link:?}").contains(&grant.hex()));
+        assert_eq!(link.navigation(), Some(Navigate::Channel(123)));
         let mut state = 12345u32;
         for i in 0..8192 {
             state = state.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -217,11 +202,10 @@ mod tests {
         for action in [
             "connect/127.0.0.1:42",
             "hub/[::1]:42",
-            "join/127.0.0.1:42/100",
             "watch/[::1]:42/101",
+            "world/[::1]:42/4294967295",
+            "channel/club.example:4000/65535",
             "watch/hub-1.carve.example:27025/4294967295",
-            "record/club.example:4000/2147483648",
-            "report/[::1]:65535/9223372036854775807",
         ] {
             let url = format!("carve://v1/{action}");
             assert_eq!(Link::parse(&url)?.to_string(), url);
@@ -229,6 +213,12 @@ mod tests {
         for action in [
             "",
             "console/quit",
+            "join/127.0.0.1:42/100",
+            "record/club.example:4000/2147483648",
+            "report/[::1]:65535/9223372036854775807",
+            "world/[::1]:42/4294967296",
+            "channel/club.example:4000/65536",
+            "channel/club.example:4000/0",
             "connect/host",
             "connect/host:80",
             "connect/bad-.example:80",

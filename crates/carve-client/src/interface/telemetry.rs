@@ -1,8 +1,6 @@
 //! Tick-locked measurements belong to the game. Interpolated presentation
 //! belongs to the interface. A catch-up frame can contain several ticks.
-use crate::config::Cadence;
-use carve_ext_abi::JumpStats;
-use carve_net::{HudSlot, View};
+use carve_net::View;
 use carve_sim::{
     Physics, Weapon,
     game::{Phase, Step},
@@ -189,58 +187,6 @@ fn smooth(v: f32) -> f32 {
     v * v * (3. - 2. * v)
 }
 
-#[derive(Default, Copy, Clone)]
-pub(crate) struct Jump {
-    pub n: i32,
-    pub speed: i32,
-    pub delta: i32,
-    pub stats: JumpStats,
-}
-
-#[derive(Default)]
-pub(crate) struct History {
-    pub jumps: [Jump; 6],
-    last: i32,
-    linger: Duration,
-    age: Duration,
-}
-impl History {
-    pub fn row_blend(&self) -> f32 {
-        smooth(self.age.as_secs_f32() / 0.18)
-    }
-    pub fn opacity(&self) -> f32 {
-        if self.last > 0 {
-            1.
-        } else {
-            smooth(self.linger.as_secs_f32() / 0.5)
-        }
-    }
-    fn update(&mut self, v: &View, cadence: Cadence, dt: Duration) {
-        self.age = self.age.saturating_add(dt);
-        let [n, speed, delta] = v.widgets.get(HudSlot::SSJ);
-        if n == 0 && self.last > 0 {
-            self.linger = Duration::from_millis(6500);
-        } else if n == 0 {
-            self.linger = self.linger.saturating_sub(dt);
-        } else if n != self.last {
-            if n < self.last || self.last == 0 {
-                self.jumps.fill(Jump::default());
-            }
-            if cadence.accepts(n) {
-                self.age = Duration::ZERO;
-                self.jumps.rotate_right(1);
-                self.jumps[0] = Jump {
-                    n,
-                    speed,
-                    delta,
-                    stats: v.widgets.1,
-                };
-            }
-        }
-        self.last = n;
-    }
-}
-
 #[derive(Default)]
 struct Fade(f32);
 impl Fade {
@@ -262,7 +208,6 @@ impl Fade {
 pub(crate) struct Flow {
     cut: Option<u32>,
     pub tint: f32,
-    pub ssj: History,
     context: Fade,
     course: super::context::Context,
     peek: Fade,
@@ -292,14 +237,7 @@ impl Flow {
     pub fn weapon(&self) -> f32 {
         smooth(self.flash.as_secs_f32() / 0.3)
     }
-    pub fn update(
-        &mut self,
-        motion: &Motion,
-        v: &View,
-        peek: bool,
-        cadence: Cadence,
-        dt: Duration,
-    ) {
+    pub fn update(&mut self, motion: &Motion, v: &View, peek: bool, dt: Duration) {
         let active = v
             .hud
             .watching
@@ -315,7 +253,6 @@ impl Flow {
             self.cut = Some(motion.serial);
             self.tint = 0.;
             self.vertical.0 = 0.;
-            self.ssj = History::default();
             self.active = active;
             self.flash = Duration::ZERO;
         }
@@ -337,7 +274,6 @@ impl Flow {
         } else {
             self.flash.saturating_sub(dt)
         };
-        self.ssj.update(v, cadence, dt);
     }
 }
 
@@ -433,8 +369,7 @@ mod tests {
             let v = View::default();
             let mut m = Motion::new(&v, &Physics::SURF);
             let dt = Duration::from_secs_f32(1. / hz);
-            let frame =
-                |ui: &mut Interface, m: &Motion| ui.flow.update(m, &v, false, Cadence::Every, dt);
+            let frame = |ui: &mut Interface, m: &Motion| ui.flow.update(m, &v, false, dt);
             frame(&mut ui, &m);
             assert_eq!(ui.speed_tint(), 0.);
             m.acceleration.classify(30., 0, m.accel);
@@ -533,9 +468,8 @@ mod tests {
         let mut v = View::default();
         let m = Motion::new(&v, &Physics::SURF);
         let mut f = Flow::default();
-        let tick = |f: &mut Flow, v: &View, peek, ms| {
-            f.update(&m, v, peek, Cadence::Sixth, Duration::from_millis(ms))
-        };
+        let tick =
+            |f: &mut Flow, v: &View, peek, ms| f.update(&m, v, peek, Duration::from_millis(ms));
         tick(&mut f, &v, false, 0);
         close(f.context(), 1.);
         v.hud.phase = Phase::Running;
@@ -563,18 +497,5 @@ mod tests {
         close(f.weapon(), 0.5);
         tick(&mut f, &v, false, 150);
         close(f.weapon(), 0.);
-        for n in 1..=17 {
-            v.widgets.set(HudSlot::SSJ, [n, 0, 0]);
-            tick(&mut f, &v, false, 15);
-        }
-        assert_eq!(f.ssj.jumps.map(|j| j.n), [12, 6, 5, 4, 3, 2]);
-        v.widgets.set(HudSlot::SSJ, [0; 3]);
-        tick(&mut f, &v, false, 15);
-        tick(&mut f, &v, false, 6000);
-        close(f.ssj.opacity(), 1.);
-        tick(&mut f, &v, false, 250);
-        close(f.ssj.opacity(), 0.5);
-        tick(&mut f, &v, false, 250);
-        close(f.ssj.opacity(), 0.);
     }
 }

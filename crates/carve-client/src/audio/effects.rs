@@ -122,6 +122,21 @@ impl Bank {
         Self(clips)
     }
 
+    // The sample-exact mixer test includes a retired four-note chord at
+    // tick 201. Supply its PCM only to that fixture, never as a wire tone.
+    #[cfg(test)]
+    pub(super) fn install_archive_chord(&mut self) {
+        let mut samples = vec![0.; (205 + 3 * 300) * MS];
+        for (hz, onset) in [(369.99, 0), (440., 65), (587.33, 135), (659.26, 205)] {
+            pluck(&mut samples[onset * MS..], hz, 7., 300., true);
+        }
+        let gain = libm::powf(10., -14. / 20.) / peak(&samples).max(1e-10);
+        let slot = self.slot(Sound::Timer(TimerTone::Finish), 0).unwrap();
+        self.0[slot].pcm = samples
+            .into_iter()
+            .map(|s| (s * gain * 32767.).round() as i16)
+            .collect();
+    }
     pub fn slot(&self, sound: Sound, variant: u8) -> Option<usize> {
         let sound = match sound {
             Sound::Step(Semantic::Wood | Semantic::Metal | Semantic::Glass | Semantic::Water) => {
@@ -195,12 +210,6 @@ fn score(tone: TimerTone) -> Score {
         Split => (&[(587.33, 0)], 5., 130, -20.),
         Finish => (&[(293.66, 0), (369.99, 8), (440., 16)], 9., 360, -15.),
         PersonalBest => (&[(440., 0), (587.33, 75), (739.99, 155)], 6., 320, -13.),
-        GroupUp => (
-            &[(369.99, 0), (440., 65), (587.33, 135), (659.26, 205)],
-            7.,
-            300,
-            -14.,
-        ),
         WorldRecord => (
             &[
                 (293.66, 0),
@@ -219,7 +228,7 @@ fn score(tone: TimerTone) -> Score {
         attack,
         decay,
         db,
-        glass: matches!(tone, Finish | PersonalBest | GroupUp | WorldRecord),
+        glass: matches!(tone, Finish | PersonalBest | WorldRecord),
     }
 }
 fn duration(sound: Sound, installed: bool) -> usize {

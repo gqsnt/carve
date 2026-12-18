@@ -29,8 +29,6 @@ pub struct RichPresence {
     pub map: Text,
     pub activity: Activity,
     pub hub: bool,
-    pub party_size: u8,
-    pub party_capacity: u8,
     pub join: Option<Link>,
     pub watch: Option<Link>,
 }
@@ -47,7 +45,7 @@ fn invites(
         (
             Some(Link {
                 address: crate::link::Endpoint::Ip(address),
-                route: Route::Join(id),
+                route: Route::Hub,
             }),
             Some(Link {
                 address: crate::link::Endpoint::Ip(address),
@@ -79,10 +77,15 @@ impl RichPresence {
             },
         };
         let session = game.resume().and_then(|r| r.session_id());
-        // Never publish the location of a non-listed runner to integrations.
+        // A viewer's directory can include hidden staff channels. Only the
+        // landing channel is guaranteed public to another viewer.
         let public = hub.map_or_else(
             || game.resume().is_none(),
-            |h| h.worlds.iter().any(|w| w.epoch == game.view.world_epoch),
+            |h| {
+                h.worlds
+                    .iter()
+                    .any(|w| w.channel_id == h.landing && w.epoch == game.view.world_epoch)
+            },
         );
         let (join, watch) = invites(address.filter(|_| public), session, hub.is_some());
         Self {
@@ -94,8 +97,6 @@ impl RichPresence {
             },
             activity,
             hub: hub.is_some(),
-            party_size: game.personal().map_or(1, |h| h.party.len().max(1) as u8),
-            party_capacity: if hub.is_some() { 5 } else { 1 },
             join,
             watch,
         }
@@ -150,8 +151,6 @@ mod tests {
             map: Text::from("surf_test").unwrap(),
             activity: Activity::Ready,
             hub: true,
-            party_size: 2,
-            party_capacity: 5,
             join,
             watch,
         };
@@ -160,8 +159,8 @@ mod tests {
         }
         assert_eq!(rx.try_recv()?, event);
         assert!(rx.try_recv().is_err());
-        for n in 3..=5 {
-            event.party_size = n;
+        for activity in [Activity::Running, Activity::Practice, Activity::Finished] {
+            event.activity = activity;
             feed.publish(event);
         }
         assert_eq!(rx.try_iter().count(), 2);

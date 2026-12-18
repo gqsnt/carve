@@ -36,59 +36,6 @@ impl SafeZone {
         }
     }
 }
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Cadence {
-    #[default]
-    Every,
-    #[serde(rename = "first6_every6")]
-    Sixth,
-    Off,
-}
-impl Cadence {
-    pub fn accepts(self, n: i32) -> bool {
-        n > 0
-            && match self {
-                Self::Every => true,
-                Self::Sixth => n <= 6 || n % 6 == 0,
-                Self::Off => false,
-            }
-    }
-}
-
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DeltaColor {
-    #[default]
-    Gain,
-    Fixed,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Ssj {
-    pub cadence: Cadence,
-    pub echo_chat: bool,
-    pub gain: [f32; 3],
-    pub sync: [f32; 3],
-    pub efficiency: [f32; 3],
-    pub delta_color: DeltaColor,
-    pub delta: [f32; 3],
-}
-impl Default for Ssj {
-    fn default() -> Self {
-        let [gain, sync, efficiency] = carve_ext_abi::Hints::SSJ.bands.map(|b| b.map(f32::from));
-        Self {
-            cadence: Cadence::Every,
-            echo_chat: false,
-            gain,
-            sync,
-            efficiency,
-            delta_color: DeltaColor::Gain,
-            delta: [10., 30., 60.],
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HudOptions {
@@ -107,7 +54,6 @@ pub struct HudOptions {
     pub timer_step_ms: u16,
     pub accel: [f32; 3],
     pub vz_dir_color: bool,
-    pub ssj: Ssj,
 }
 impl Default for HudOptions {
     fn default() -> Self {
@@ -127,7 +73,6 @@ impl Default for HudOptions {
             timer_step_ms: 50,
             accel: [8., 3., 30.],
             vz_dir_color: false,
-            ssj: Ssj::default(),
         }
     }
 }
@@ -143,8 +88,7 @@ pub struct ModeHud {
     pub show_scrub: bool,
     pub show_jumps: bool,
     pub show_keypresses: bool,
-    pub show_ssj: bool,
-    pub show_strafetrainer: bool,
+    pub show_widgets: bool,
     pub speed_delta_color: bool,
     pub show_weapon: bool,
     pub show_speed: bool,
@@ -154,13 +98,10 @@ pub struct ModeHud {
     pub show_finish: bool,
     pub show_context: bool,
     pub show_standings: bool,
-    pub show_group: bool,
     pub show_saves: bool,
     pub show_state: bool,
     pub show_chat: bool,
     pub show_crosshair: bool,
-    pub show_efficiency: bool,
-    pub ssj_rows: u8,
     pub compact_progress: bool,
     pub scale: f32,
 }
@@ -177,14 +118,12 @@ impl ModeHud {
             show_stage: true,
             show_sync: false,
             show_jumps: false,
-            show_ssj: false,
-            show_strafetrainer: false,
+            show_widgets: false,
             speed_delta_color: false,
             show_weapon: false,
             show_finish: false,
             show_context: false,
             show_standings: false,
-            show_group: false,
             show_saves: false,
             show_chat: false,
             show_crosshair: false,
@@ -227,9 +166,8 @@ impl ModeHud {
             show_stage: false,
             show_scrub: false,
             show_jumps: bhop,
-            show_ssj: bhop,
             show_keypresses: telemetry,
-            show_strafetrainer: true,
+            show_widgets: true,
             speed_delta_color: true,
             show_weapon: true,
             show_speed: true,
@@ -239,17 +177,10 @@ impl ModeHud {
             show_finish: true,
             show_context: true,
             show_standings: true,
-            show_group: true,
             show_saves: true,
             show_state: true,
             show_chat: true,
             show_crosshair: !bhop,
-            show_efficiency: preset != Preset::Flow,
-            ssj_rows: match preset {
-                Preset::Flow => 1,
-                Preset::Standard => 3,
-                Preset::Telemetry => 6,
-            },
             compact_progress: preset != Preset::Flow,
             scale: 1.,
         }
@@ -301,7 +232,6 @@ impl HudSettings {
                 "HUD scale must be 0.7 to 1.5"
             );
             ensure!(m.layout.valid(), "invalid HUD placement");
-            ensure!((1..=6).contains(&m.ssj_rows), "SSJ rows must be 1 to 6");
         }
         let options = self.options;
         ensure!(
@@ -317,20 +247,31 @@ impl HudSettings {
             matches!(options.timer_step_ms, 10 | 50 | 100),
             "invalid timer step"
         );
-        let s = options.ssj;
-        for [a, b, c] in [s.gain, s.sync, s.efficiency, s.delta] {
-            ensure!(
-                a >= 0. && a < b && b < c && c.is_finite(),
-                "SSJ bands must be increasing"
-            );
-        }
         Ok(())
     }
 }
 impl<'de> Deserialize<'de> for HudSettings {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         use serde::de::Error;
+        fn remove_obsolete(table: &mut toml::Table) {
+            for key in [
+                "ssj",
+                "ssj_rows",
+                "show_efficiency",
+                "show_ssj",
+                "show_strafetrainer",
+                "show_group",
+            ] {
+                table.remove(key);
+            }
+            if let Some(toml::Value::Table(layout)) = table.get_mut("layout") {
+                for key in ["ssj", "trainer", "group"] {
+                    layout.remove(key);
+                }
+            }
+        }
         let mut table = toml::Table::deserialize(d)?;
+        remove_obsolete(&mut table);
         let surf = table.remove("surf");
         let bhop = table.remove("bhop");
         #[derive(Default, Deserialize)]
@@ -357,6 +298,7 @@ impl<'de> Deserialize<'de> for HudSettings {
                     .ok_or_else(|| D::Error::custom("expected HUD mode table"))?
                     .clone(),
             );
+            remove_obsolete(&mut values);
             values.try_into().map_err(D::Error::custom)
         };
         Ok(Self {

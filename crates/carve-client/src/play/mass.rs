@@ -8,7 +8,7 @@ use carve_net::{
     SessionId,
     world::{Phase, Prepared},
 };
-use carve_server::{ServerConfig, hub::Hub};
+use carve_server::{ServerConfig, ServerRuntime};
 use std::{
     collections::{HashSet, VecDeque},
     io::ErrorKind,
@@ -483,7 +483,7 @@ fn trial(el: &ActiveEventLoop) -> Result<()> {
         adapter.name, adapter.backend
     );
     let rotation = ServerConfig::read(&root.join("server.toml"))?.prepare(Some(SRC), None)?;
-    let mut hub = Hub::bind(rotation)?;
+    let mut hub = ServerRuntime::bind(rotation)?;
     let addr = hub.local_addr()?;
     ensure!(addr.ip().is_loopback(), "local only");
     let sockets = (0..count)

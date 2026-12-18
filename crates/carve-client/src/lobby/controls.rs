@@ -9,7 +9,6 @@ impl Lobby {
             && self.map_issue.is_none()
             && (self.palette.is_some()
                 || self.page.search_maps()
-                || (self.page == Page::Rooms && self.live.room_owner && !self.live.solo)
                 || self.console.panel == Panel::Console
                 || self.edit.is_some()
                 || matches!(self.page, Page::Maps | Page::Connect))
@@ -238,8 +237,6 @@ impl Lobby {
             Some(&mut p.query)
         } else if self.page.search_maps() {
             Some(&mut self.live.query)
-        } else if self.page == Page::Rooms && self.live.room_owner {
-            Some(&mut self.live.recipient)
         } else if self.edit.is_some() {
             Some(&mut self.value)
         } else if self.page == Page::Maps {

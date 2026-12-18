@@ -1,5 +1,5 @@
 //! Release captures use the same Play, world streaming and instanced actor
-//! pipeline as the window. All race positions come from real movement on
+//! pipeline as the window. All peer positions come from real movement on
 //! the start platform. Only the test commands and camera angle are staged.
 use super::*;
 use anyhow::Context;
@@ -51,31 +51,21 @@ fn grid(play: &mut Play) -> Result<(f32, u32)> {
 }
 fn grid_size(play: &mut Play, runners: usize) -> Result<(f32, u32)> {
     let l = play.game.fixture_local()?;
-    l.server.enable_event("race")?;
+    play.actors.peer_style = carve_net::AvatarStyle::Ghost {
+        tint: [60, 203, 255],
+        alpha: 94,
+        fade_near: 118,
+    };
     let me = l.id();
     assert_eq!(me, 0);
     for i in 1..runners {
         l.server.join(&format!("Runner {i:02}"), false)?;
     }
     for i in 0..runners {
-        l.server.command(i, "!race")?;
+        l.server.command(i, "!r")?;
     }
-    l.server.command(me, "!race start")?;
-    for _ in 0..500 {
-        l.server.tick(&[]);
-        if l.server
-            .standings(me)
-            .is_some_and(|g| g.phase == carve_net::group::Stage::Running)
-        {
-            break;
-        }
-    }
-    ensure!(
-        l.server
-            .standings(me)
-            .is_some_and(|g| g.rows.len() == runners && g.phase == carve_net::group::Stage::Running),
-        "grid synchronization"
-    );
+    l.server.tick(&[]);
+    ensure!(l.server.online() == runners, "grid synchronization");
     let yaw = l.view()?.player.yaw;
     let rate = l.server.host.physics().rate;
     Ok((yaw, rate.ticks(1.95)))
@@ -85,7 +75,7 @@ fn movement(play: &mut Play, yaw: f32, tick: u32) -> Result<()> {
 }
 fn travel(play: &mut Play, yaw: f32, tick: u32, forward: f32) -> Result<()> {
     let l = play.game.fixture_local()?;
-    let runners = l.server.standings(l.id()).context("no grid")?.rows.len();
+    let runners = l.server.online();
     let cmd: [_; 32] = std::array::from_fn(|i| {
         let p = l.server.session(i)?;
         let column = ((i * 13) % 31) as f32 - 15.;
@@ -143,7 +133,7 @@ fn travel(play: &mut Play, yaw: f32, tick: u32, forward: f32) -> Result<()> {
 fn wave1_ghosts() -> Result<()> {
     let gpu = Gpu::new(&Instance::default(), None, true)?;
     let target = Target::new(&gpu, 1920, 1080)?;
-    let o = outfit("06-race", "surf_me", true)?;
+    let o = outfit("06-ghosts", "surf_me", true)?;
     let mut play = stage(o.clone(), &gpu, &target)?;
     let (yaw, base) = grid(&mut play)?;
     for tick in 1..=base {
@@ -288,13 +278,13 @@ fn wave1_studio_and_worlds() -> Result<()> {
     {
         let o = outfit("04-studio", "bhop_lego2", true)?;
         let mut play = stage(o.clone(), &gpu, &target)?;
-        super::fixtures::trainer(&mut play)?;
+        super::fixtures::widgets(&mut play)?;
         let ui = &mut play.ui;
         ui.mode_hud.show_keypresses = true;
-        ui.message("Race grid open on bhop_lego2");
+        ui.message("New record on bhop_lego2");
         for (author, channel, name, body) in [
             (2107, chat::HUB, "Nova", "Anyone up for a race?"),
-            (1105, chat::PARTY, "Саша", "Готов!"),
+            (1105, chat::WORLD, "Саша", "Готов!"),
             (2189, chat::WORLD, "André", "Meet you at the start."),
         ] {
             ui.tagged(
@@ -346,18 +336,10 @@ fn wave1_studio_and_worlds() -> Result<()> {
     gpu.check()
 }
 fn directory(play: &mut Play) -> Result<()> {
-    use carve_net::{
-        SessionId,
-        world::{
-            CAN_CREATE_VIP, DirectoryRow, DirectoryState as State, HubSummary, Member, Personal,
-            flags,
-        },
-    };
+    use carve_net::world::{DirectoryRow, DirectoryState as State, HubSummary, flags};
     let mut listing = HubSummary {
         landing: 1,
-        hidden_rooms: 2,
-        total: 183,
-        recommended: "Coast".try_into()?,
+        total: 94,
         ..Default::default()
     };
     let here = play.game.view.world_epoch;
@@ -420,36 +402,6 @@ fn directory(play: &mut Play) -> Result<()> {
             tier: Some(tier),
         });
     }
-    let mut personal = Personal {
-        viewer_caps: CAN_CREATE_VIP,
-        ..Default::default()
-    };
-    personal.private_worlds.push(DirectoryRow {
-        channel_id: 10,
-        label: "Friends".try_into()?,
-        state: State::Active,
-        flags: flags::PRIVATE | flags::UNLISTED,
-        epoch: here + 3,
-        players: 2,
-        capacity: 8,
-        map: Some("surf_me".try_into()?),
-        tier: Some(1),
-    });
-    for (id, name, epoch) in [
-        (2107, "Nova", here + 2),
-        (1105, "Саша", here + 1),
-        (2189, "André", here),
-    ] {
-        personal.party.push(Member {
-            session: SessionId(id),
-            name: name.try_into()?,
-            epoch,
-        });
-    }
-    let raw = personal.encode().context("audience")?;
-    play.game.test_personal = Some(Box::new(
-        Personal::decode(&raw).context("personal round trip")?,
-    ));
     let raw = listing.encode().context("world summary")?;
     play.game.test_hub = Some(Box::new(
         HubSummary::decode(&raw).context("summary round trip")?,

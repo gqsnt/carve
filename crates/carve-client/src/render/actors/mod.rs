@@ -69,6 +69,7 @@ pub struct Actors {
     translucent: RenderPipeline,
     solid_end: u32,
     pub ghost_count: usize,
+    pub(crate) peer_style: AvatarStyle,
     #[cfg(all(test, feature = "audio"))]
     pub(crate) ghost_calls: std::cell::Cell<usize>,
     mesh: Buffer,
@@ -104,7 +105,7 @@ impl Actors {
         let pipeline = |ghost: bool| {
             d.create_render_pipeline(&RenderPipelineDescriptor {
                 label: Some(if ghost {
-                    "Group ghost silhouettes"
+                    "Peer ghost silhouettes"
                 } else {
                     "Runners and courses"
                 }),
@@ -155,6 +156,7 @@ impl Actors {
             translucent: pipeline(true),
             solid_end: 0,
             ghost_count: 0,
+            peer_style: AvatarStyle::Solid,
             #[cfg(all(test, feature = "audio"))]
             ghost_calls: Default::default(),
             mesh,
@@ -193,8 +195,6 @@ impl Actors {
         self.ghost_count = 0;
         self.sample(game);
         let mut ghosts = arrayvec::ArrayVec::<_, RUNNERS>::new();
-        let table = game.standings();
-        let sessions = game.peer_ids();
         let front = cam.axes().0;
         for (i, motion) in self.motions.iter().enumerate() {
             let Some(p) = motion.last else {
@@ -218,10 +218,11 @@ impl Actors {
                 continue;
             }
 
-            let style = i
-                .checked_sub(2)
-                .and_then(|i| table?.participant(sessions[i]))
-                .map_or(AvatarStyle::Solid, |r| r.style);
+            let style = if i < 2 {
+                AvatarStyle::Solid
+            } else {
+                self.peer_style
+            };
             match style {
                 AvatarStyle::Hidden => continue,
                 AvatarStyle::Ghost {

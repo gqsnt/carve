@@ -70,16 +70,6 @@ impl Lobby {
             p.add("Practice", "Toggle practice", Action::Command("!p"));
             p.add("Settings", "HUD Studio", Action::Studio);
             p.add("Session", "Disconnect", Action::Disconnect);
-            if self.live.entitled {
-                p.add("Rooms", "Create private room", Action::RoomMaps(false));
-            }
-            if self.live.extension {
-                p.add(
-                    "Play",
-                    "Event controls",
-                    Action::Open(Page::Sheet(carve_net::menu::Kind::Extension)),
-                );
-            }
             for d in &self.live.worlds {
                 if let Some(to) = d.to {
                     p.add("Channel", &d.row.label, Action::World(to));

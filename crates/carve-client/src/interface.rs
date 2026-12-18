@@ -34,7 +34,6 @@ pub enum Intent {
     Command(Text),
     Navigate(carve_net::world::Navigate),
     Ask(carve_net::menu::Ask, carve_net::menu::Kind),
-    CopyInvite,
     Zones,
     Console,
     Settings,
@@ -278,7 +277,6 @@ impl WatchView {
 }
 
 pub struct Interface {
-    pub invite: Option<(carve_net::auth::Invite, std::time::Instant)>,
     pub protection: Protection,
     pub studio: studio::Studio,
     pub panel: Panel,
@@ -309,7 +307,6 @@ pub struct Interface {
 impl Default for Interface {
     fn default() -> Self {
         Self {
-            invite: None,
             protection: Default::default(),
             hints: Default::default(),
             studio: Default::default(),
@@ -391,7 +388,7 @@ impl Interface {
                 match line.tone {
                     Plain => !running || !self.options.calm_chat,
                     Reply => !running || !self.options.calm_commands,
-                    Split | Finish | PB | WR | GroupUp => false,
+                    Split | Finish | PB | WR => false,
                     Critical | Error | MapChange | Vote => true,
                 }
             })
@@ -449,35 +446,14 @@ impl Interface {
         game: &mut Game,
         settings: crate::config::HudSettings,
     ) -> Result<()> {
-        use crate::config::{Cadence, Preset};
         self.set_profiles(game, settings);
         game.motion.accel = self.options.accel;
         self.flow = Default::default();
         self.hints = game.controls.bindings.course_hints();
         self.last_split = 0;
         self.split_time = Duration::ZERO;
-        let ssj = self.options.ssj;
-        if ssj.echo_chat && game.features().ssj && ssj.cadence != Cadence::Off {
-            ensure!(
-                game.enqueue(if ssj.cadence == Cadence::Every {
-                    "!ssj all"
-                } else {
-                    "!ssj 6"
-                }),
-                "SSJ command queue full"
-            );
-        }
-        if self.options.preset == Preset::Telemetry
-            && self.mode_hud.show_strafetrainer
-            && game.features().strafetrainer
-        {
-            ensure!(
-                game.enqueue("!strafetrainer on"),
-                "trainer command queue full"
-            );
-        }
         self.flow
-            .update(&game.motion, &game.view, false, ssj.cadence, Duration::ZERO);
+            .update(&game.motion, &game.view, false, Duration::ZERO);
         Ok(())
     }
     pub(crate) fn speed_tint(&self) -> f32 {
@@ -504,18 +480,10 @@ impl Interface {
             &game.motion,
             view,
             game.controls.scores && self.panel == Panel::Play,
-            self.options.ssj.cadence,
             delta,
         );
         while let Some(event) = game.notice_after(self.last_notice) {
             self.last_notice = Some(event.line.id);
-            if let Some(raw) = event.line.text.strip_prefix("!room join ")
-                && let Ok(invite) = carve_net::auth::Invite::from_hex(raw)
-            {
-                self.invite = Some((invite, std::time::Instant::now()));
-                self.message("Invite ready in Play · Rooms");
-                continue;
-            }
             self.notice(&event.line.text, event.span, event.tone);
         }
         self.split(view.hud.split_ns, view.hud.elapsed_ns, delta);
@@ -697,7 +665,7 @@ mod tests {
         assert_eq!(ui.recent(true).count(), 4);
         ui.options.calm_chat = true;
         ui.options.calm_commands = true;
-        for tone in [Split, Finish, PB, WR, GroupUp] {
+        for tone in [Split, Split, Finish, PB, WR] {
             ui.notice("result", Default::default(), tone);
         }
         assert_eq!(ui.recent(true).count(), 0);

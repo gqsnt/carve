@@ -1,5 +1,5 @@
 //! Keep identity independent of the two-second lifetime of a score page.
-use carve_net::{MAX_RUNNERS, Name, Scoreboard, SessionId, world::Personal};
+use carve_net::{MAX_RUNNERS, Name, Scoreboard, SessionId};
 use std::collections::VecDeque;
 
 #[derive(Default)]
@@ -39,17 +39,9 @@ impl Names {
     pub fn observe(
         &mut self,
         board: Option<&Scoreboard>,
-        party: Option<&Personal>,
         focus: Option<SessionId>,
         tab: bool,
     ) -> Option<u8> {
-        if let Some(p) = party {
-            for member in &p.party {
-                if self.get(member.session) != Some(member.name.as_str()) {
-                    self.remember(member.session, member.name);
-                }
-            }
-        }
         if let Some(b) = board {
             let key = (b.world_epoch, b.tick, b.requested);
             if self.last != Some(key) {
@@ -93,11 +85,11 @@ fn focus_across_500_players_survives_paging_and_party_changes() -> anyhow::Resul
             };
         }
         assert_eq!(
-            names.observe(Some(&b), None, focus, false),
+            names.observe(Some(&b), focus, false),
             Some((page + 1) % b.pages())
         );
     }
-    assert_eq!(names.observe(None, None, focus, true), None);
+    assert_eq!(names.observe(None, focus, true), None);
     for id in [1, 2, 3, 4, 500] {
         assert_eq!(
             names.get(SessionId(id)),
@@ -105,13 +97,15 @@ fn focus_across_500_players_survives_paging_and_party_changes() -> anyhow::Resul
         );
     }
     assert_eq!(names.get(SessionId(501)), None);
-    let mut personal = Personal::default();
-    personal.party.push(carve_net::world::Member {
-        session: SessionId(501),
-        name: "Ångström".try_into()?,
-        epoch: 1,
-    });
-    names.observe(None, Some(&personal), None, false);
+    b.tick += 1;
+    b.slots[0] = Some(carve_net::Standing::from_hud(
+        SessionId(501),
+        "Ångström".try_into()?,
+        Default::default(),
+        Default::default(),
+        None,
+    ));
+    names.observe(Some(&b), None, false);
     assert_eq!(names.get(SessionId(501)), Some("Ångström"));
     Ok(())
 }

@@ -1,37 +1,15 @@
-//! Local navigation and a read-only projection of the two CRV18
-//! directories. Refreshing this model never opens a page or grabs focus.
+//! Read-only projection of the CRV19 channel directory. Refreshing
+//! the model never opens a page or grabs focus.
 use super::*;
 use crate::{game::Game, interface::Interface};
 use carve_net::{
     menu::{Choice, Kind, Selector, Sheet},
-    world::{CAN_CREATE_VIP, DirectoryRow, Navigate, flags},
+    world::{DirectoryRow, Navigate, flags},
 };
-use carve_sim::{Style, game::Stance};
+use carve_plugins::Stance;
+use carve_sim::Style;
 use std::fmt::Write;
 
-#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Scope {
-    Solo,
-    #[default]
-    Party,
-    Invite,
-}
-impl Scope {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Solo => "Solo",
-            Self::Party => "Friends & Party",
-            Self::Invite => "Invite Only",
-        }
-    }
-    fn token(self) -> &'static str {
-        match self {
-            Self::Solo => "solo",
-            Self::Party => "party",
-            Self::Invite => "invite",
-        }
-    }
-}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
     #[default]
@@ -63,7 +41,7 @@ impl Page {
     pub fn tab(self) -> Tab {
         match self {
             Self::Ranks => Tab::Ranks,
-            Self::Practice | Self::Sheet(Kind::Styles | Kind::Ssj | Kind::Saves) => Tab::Practice,
+            Self::Practice | Self::Sheet(Kind::Styles | Kind::Saves) => Tab::Practice,
             Self::Settings | Self::Binds => Tab::Settings,
             _ => Tab::Play,
         }
@@ -72,39 +50,22 @@ impl Page {
         Some(match self {
             Self::Ranks => Kind::Records,
             Self::Practice => Kind::Saves,
-            Self::RoomMaps => Kind::RoomMaps,
             Self::HubMaps => Kind::Maps,
-            Self::Unfinished => Kind::Unfinished,
             Self::Sheet(k) => k,
             _ => return None,
         })
     }
     pub fn search_maps(self) -> bool {
-        matches!(self, Self::HubMaps | Self::RoomMaps | Self::Unfinished)
+        matches!(self, Self::HubMaps)
     }
     pub fn from_command(cmd: &str) -> Option<Self> {
-        if cmd.starts_with("say ") && !cmd.starts_with("say !") && !cmd.starts_with("say /") {
-            return None;
-        }
-        let line = cmd
-            .strip_prefix("say ")
-            .unwrap_or(cmd)
-            .trim()
-            .trim_start_matches(['!', '/']);
-        let line = line.strip_prefix("sm_").unwrap_or(line);
-        let (op, query) = line.split_once(' ').unwrap_or((line, ""));
-        let mut op = Text::from(op).ok()?;
-        op.make_ascii_lowercase();
-        Some(match op.as_str() {
-            "wr" | "top" | "maptop" if query.is_empty() => Self::Ranks,
-            "style" | "styles" if query.is_empty() => Self::Sheet(Kind::Styles),
-            "ssj" if query.is_empty() => Self::Sheet(Kind::Ssj),
-            "maps" | "maplist" => Self::HubMaps,
-            "unfinished" | "mapsleft" => Self::Unfinished,
-            "room" if query.is_empty() => Self::Rooms,
-            "roommaps" => Self::RoomMaps,
-            "saves" if query.is_empty() => Self::Practice,
-            _ if query == "menu" => Self::Sheet(Kind::Extension),
+        use carve_plugins::command::{Action, CommandTable};
+        let cmd = CommandTable::player(cmd).ok()?;
+        Some(match cmd.action {
+            Action::WorldRecord | Action::Top if cmd.args.is_empty() => Self::Ranks,
+            Action::Style if cmd.args.is_empty() => Self::Sheet(Kind::Styles),
+            Action::Maps => Self::HubMaps,
+            Action::Saves if cmd.args.is_empty() => Self::Practice,
             _ => return None,
         })
     }
@@ -120,20 +81,10 @@ pub struct Destination {
 #[derive(Default)]
 pub struct Overlay {
     pub worlds: Vec<Destination>,
-    pub party: Vec<carve_net::world::Member>,
-    pub room_owner: bool,
-    pub solo: bool,
-    pub entitled: bool,
-    pub scope: Scope,
-    pub switch_map: bool,
-    pub recipient: Text,
-    pub invite_ready: bool,
     pub map: Text,
     pub current_hub: bool,
-    pub extension: bool,
     pub stance: Stance,
     pub style: Style,
-    pub origin: Selector,
     pub tool: carve_sim::Weapon,
     pub hidden: bool,
     pub noclip: bool,
@@ -146,60 +97,29 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    pub fn rows(&self, rooms: bool) -> impl Iterator<Item = (usize, &Destination)> {
-        self.worlds
-            .iter()
-            .enumerate()
-            .filter(move |(_, w)| (w.row.flags & flags::CHANNEL == 0) == rooms)
+    pub fn rows(&self) -> impl Iterator<Item = (usize, &Destination)> {
+        self.worlds.iter().enumerate()
     }
     pub fn sync(&mut self, g: &Game, ui: &Interface) {
         let h = g.view.hud;
         self.stance = g.stance();
-        self.extension = g.sheet().is_some_and(|s| s.kind == Kind::Extension);
         self.map = Text::from(&g.arena.name).unwrap_or_default();
         self.style = g.view.player.style;
-        self.origin = Selector {
-            style: self.style,
-            track: h.track,
-            stage: if h.single_stage { h.stage } else { 0 },
-        };
         self.tool = g.view.player.equipment.active;
         self.noclip = g.view.player.mode == carve_sim::MoveMode::Noclip;
         self.hidden = h.hidden;
         self.hold = ui.protection.progress(Instant::now());
-        self.invite_ready = ui
-            .invite
-            .is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(118));
-        self.directory(g.view.world_epoch, g.hub(), g.personal());
+        self.directory(g.view.world_epoch, g.hub());
     }
-    pub(crate) fn directory(
-        &mut self,
-        epoch: u32,
-        hub: Option<&carve_net::world::HubSummary>,
-        personal: Option<&carve_net::world::Personal>,
-    ) {
+    pub(crate) fn directory(&mut self, epoch: u32, hub: Option<&carve_net::world::HubSummary>) {
         self.worlds.clear();
-        self.party.clear();
         self.current_hub = hub.is_some();
-        let caps = personal.map_or(0, |p| p.viewer_caps);
-        self.entitled = caps & CAN_CREATE_VIP != 0;
-        self.room_owner = false;
-        self.solo = false;
-        if let Some(p) = personal {
-            self.party.extend_from_slice(&p.party);
-        }
-        let public = hub.into_iter().flat_map(|h| h.worlds.iter());
-        let private = personal.into_iter().flat_map(|p| p.private_worlds.iter());
-        for (index, row) in public.chain(private).enumerate() {
-            if row.flags & flags::PRIVATE != 0 && row.flags & flags::OWNER != 0 {
-                self.room_owner = true;
-                self.solo = row.flags & flags::SOLO != 0;
-            }
+        for row in hub.into_iter().flat_map(|h| h.worlds.iter()) {
             self.worlds.push(Destination {
                 row: row.clone(),
                 current: row.epoch != 0 && row.epoch == epoch,
-                locked: row.locked(index, caps),
-                to: row.navigate(epoch, index, caps),
+                locked: row.flags & flags::LOCKED != 0,
+                to: row.navigate(epoch),
             });
         }
     }
@@ -250,9 +170,6 @@ impl Lobby {
             Page::Ranks => "!wr",
             Page::Practice => "!saves",
             Page::HubMaps => "!maps",
-            Page::Unfinished => "!unfinished",
-            Page::RoomMaps => "!roommaps",
-            Page::Sheet(Kind::Ssj) => "!ssj",
             Page::Sheet(Kind::Styles) => "!styles",
             _ => return,
         };
@@ -275,9 +192,9 @@ impl Lobby {
     pub fn table_command(&mut self, page: Page, cmd: Text) {
         self.open(page);
         if page.search_maps() {
-            self.live.query = cmd
-                .split_once(' ')
-                .and_then(|(_, q)| Text::from(q).ok())
+            self.live.query = carve_plugins::command::CommandTable::player(&cmd)
+                .ok()
+                .and_then(|command| Text::from(command.args).ok())
                 .unwrap_or_default();
         }
         if page.table().is_some() {
@@ -287,12 +204,8 @@ impl Lobby {
 
     pub(super) fn choose_row(&mut self, i: usize) -> Result<Intent> {
         match self.page {
-            Page::Home | Page::Rooms => {
-                let (_, dest) = self
-                    .live
-                    .rows(self.page == Page::Rooms)
-                    .nth(i)
-                    .context("No destination")?;
+            Page::Home => {
+                let (_, dest) = self.live.rows().nth(i).context("No destination")?;
                 if dest.current {
                     return Ok(Intent::Resume);
                 }
@@ -300,16 +213,7 @@ impl Lobby {
                 Ok(Intent::Navigate(dest.to.context("Unavailable")?))
             }
             Page::Ranks => self.choose(Choice::Watch(i.try_into()?)),
-            Page::RoomMaps => {
-                let name = self
-                    .live
-                    .sheet
-                    .as_ref()
-                    .and_then(|s| s.maps.get(i))
-                    .context("Select a certified map")?;
-                self.room(name)
-            }
-            Page::HubMaps | Page::Unfinished if self.options.connect.is_none() => {
+            Page::HubMaps if self.options.connect.is_none() => {
                 let name = self
                     .live
                     .sheet
@@ -320,32 +224,6 @@ impl Lobby {
             }
             _ => self.choose(Choice::Pick(i.try_into()?)),
         }
-    }
-    pub fn room(&self, name: &str) -> Result<Intent> {
-        ensure!(
-            self.live.entitled && carve_net::valid_stem(name),
-            "VIP access required"
-        );
-        let mut cmd = Text::new();
-        if self.live.switch_map {
-            write!(cmd, "!room map {name}")?;
-        } else {
-            write!(cmd, "!room {name} private {}", self.live.scope.token())?;
-        }
-        Ok(Intent::Command(cmd))
-    }
-    pub(super) fn invite(&self) -> Result<Intent> {
-        let id = self
-            .live
-            .recipient
-            .trim()
-            .trim_start_matches('#')
-            .parse::<u32>()
-            .context("Enter a runner’s session number")?;
-        ensure!(id > 0, "Invalid session");
-        let mut cmd = Text::new();
-        write!(cmd, "!room invite #{id}")?;
-        Ok(Intent::Command(cmd))
     }
     pub(super) fn choose(&self, choice: Choice) -> Result<Intent> {
         let table = self.live.sheet.as_ref().context("Waiting for table")?;

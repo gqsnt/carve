@@ -4,7 +4,7 @@ use crate::{
     interface::{Interface, Panel},
 };
 use arrayvec::ArrayString;
-use carve_plugins::{Phase, Time as DurationText};
+use carve_plugins::Phase;
 use carve_sim::{MoveMode, buttons::*, game::Gate};
 use std::fmt::Write;
 
@@ -23,11 +23,9 @@ macro_rules! label {
 
 mod chat;
 mod context;
-mod group;
 mod scoreboard;
 mod scrub;
 mod spectator;
-mod ssj;
 mod studio;
 mod telemetry;
 pub use scrub::Scrub;
@@ -234,9 +232,6 @@ impl Canvas<'_> {
                 self.group(ui, boxes, R::Split, |c| c.split(g, ui));
             }
             if watching {
-                if m.show_strafetrainer {
-                    self.group(ui, boxes, R::Trainer, |c| c.watch_trainer(g));
-                }
                 let shift = spectator::shift(g, ui);
                 let progress = spectator::progress(g, ui);
                 if m.show_actions {
@@ -266,27 +261,23 @@ impl Canvas<'_> {
                 if m.show_finish {
                     self.group(ui, boxes, R::Finish, |c| c.finish(g, ui));
                 }
-                if m.show_ssj && !editing {
-                    self.group(ui, boxes, R::Ssj, |c| c.history(g, ui));
-                }
                 if m.show_keypresses {
                     self.group(ui, boxes, R::Keys, |c| c.keys(g, ui, keys));
                 }
                 if m.show_saves {
                     self.group(ui, boxes, R::Saves, |c| c.saves(g, ui));
                 }
-                if (m.show_sync || m.show_jumps) && !m.show_ssj && !editing {
+                if (m.show_sync || m.show_jumps) && !editing {
                     self.group(ui, boxes, R::Stats, |c| c.stats(g, ui));
                 }
-                self.group(ui, boxes, R::Trainer, |c| c.widgets(g, ui));
+            }
+            if m.show_widgets && !editing {
+                self.group(ui, boxes, R::Widgets, |c| c.widgets(g, ui));
             }
             if ui.debug && w >= 940. && (watching || peek == 0.) {
                 self.performance(g, ui);
             }
             if ui.panel == Panel::Play {
-                if !watching && m.show_group && peek == 0. {
-                    self.group(ui, boxes, R::Group, |c| c.group_bar(g, ui));
-                }
                 if watching && m.show_scrub {
                     if let Some(t) = g.view.playback {
                         self.group(ui, boxes, R::Scrub, |c| c.scrub(ui, t));

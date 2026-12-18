@@ -71,7 +71,6 @@ fn prepared_pcm_peaks_and_spectral_bounds() {
         (Sound::Timer(Split), -20.),
         (Sound::Timer(Finish), -15.),
         (Sound::Timer(PersonalBest), -13.),
-        (Sound::Timer(GroupUp), -14.),
         (Sound::Timer(WorldRecord), -12.),
         (Sound::Save, -21.),
         (Sound::Load, -22.),
@@ -783,7 +782,7 @@ fn faders_release_and_timer_survival_across_cuts() {
 
 #[test]
 fn practice_ticks_require_explicit_rewind_and_preview_is_debounced() {
-    use carve_sim::game::Rewind;
+    use carve_net::Rewind;
     let (mut audio, mut mixer, _) =
         Audio::channel(TickRate::Hundred, Volume::default(), Contacts::default());
     let mut prev = View::default();
@@ -926,7 +925,7 @@ fn settings_apply_preview_to_the_live_device_before_leaving_menu() -> Result<()>
 #[test]
 fn loopback_restart_and_position_only_cut_silence_a_real_floor_drop() -> Result<()> {
     use crate::game::Game;
-    use carve_server::{Arena, Dedicated, Server};
+    use carve_server::{Arena, Server, ServerRuntime};
     use carve_sim::game::Pose;
     let mut map = floor()?;
     map.spawns.push(Pose {
@@ -954,7 +953,7 @@ fn loopback_restart_and_position_only_cut_silence_a_real_floor_drop() -> Result<
             physics,
             Box::new(carve_db::Sqlite::memory()?),
         )?;
-        let mut service = Dedicated::bind(server, "127.0.0.1:0".parse()?)?;
+        let mut service = ServerRuntime::single(server, "127.0.0.1:0".parse()?)?;
         let addr = service.local_addr()?;
         let remote = thread::scope(|scope| -> Result<_> {
             let client = scope.spawn(|| {
@@ -992,7 +991,8 @@ fn loopback_restart_and_position_only_cut_silence_a_real_floor_drop() -> Result<
                 assert!(game.enqueue("!r"));
             } else if case == "adjust.cut" || ordinary {
                 let p = &mut service
-                    .server
+                    .landing_mut()
+                    .context("missing world")?
                     .session_mut(0)
                     .context("runner")?
                     .runner
@@ -1018,7 +1018,7 @@ fn loopback_restart_and_position_only_cut_silence_a_real_floor_drop() -> Result<
                 }
                 let sent = service.traffic().snapshots;
                 let seen = game.network().context("remote")?.0.snapshots;
-                assert_eq!(service.tick(Instant::now()).errors, 0);
+                assert_eq!(service.release(Instant::now())?.errors, 0);
                 loop {
                     assert_eq!(game.advance(Duration::ZERO, false)?, 0);
                     if service.traffic().snapshots == sent

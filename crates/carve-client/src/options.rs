@@ -64,7 +64,7 @@ pub const USAGE: &str = "carve-client [map.bsp] [options]   (no map opens the ma
   --render FILE.png  render one offscreen view, no window
   --camera 'X Y Z PITCH YAW'  override the offscreen eye
   --settle SECONDS   advance the local simulation before capture, default 0.75
-  --panel NAME       play, chat, menu, console, scores, home, maps, favorites, connect, ranks, practice, rooms, settings or binds
+  --panel NAME       play, chat, menu, console, scores, home, maps, favorites, connect, ranks, practice, settings or binds
   --benchmark N      time N offscreen frames after a warmup
   --freeze-reference FILE   freeze fully textured pixels for a local benchmark
   --reference FILE   qualify the first matching textured frame in a benchmark
@@ -77,10 +77,7 @@ pub enum Page {
     Home,
     Ranks,
     Practice,
-    Rooms,
-    RoomMaps,
     HubMaps,
-    Unfinished,
     Sheet(carve_net::menu::Kind),
     Maps,
     Favorites,
@@ -455,7 +452,6 @@ impl Options {
                                     o.page = match name {
                                         "home" => Page::Home,
                                         "ranks" => Page::Ranks,
-                                        "rooms" => Page::Rooms,
                                         "practice" => Page::Practice,
                                         "maps" => Page::Maps,
                                         "favorites" => Page::Favorites,
@@ -716,7 +712,7 @@ impl Options {
             self.select_local(name)?;
         }
         self.commands.clear();
-        println!("Following changelevel  {name}");
+        println!("Loading local map  {name}");
         Ok(())
     }
 
@@ -820,7 +816,7 @@ impl Options {
             let has = |kind| manifest.files.iter().any(|f| f.format == kind);
             let standalone = has(carve_net::Format::Bsp)
                 || (has(carve_net::Format::CvmapSim) && has(carve_net::Format::CvmapVis));
-            if info.fastdl
+            if info.has(carve_net::ServerInfo::FASTDL)
                 && prefs.enabled
                 && (local.is_some() || standalone)
                 && let Some(cache) = &self.cache

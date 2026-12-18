@@ -1,10 +1,11 @@
 use super::*;
-use crate::lobby::{Scope, Tab};
+use crate::lobby::Tab;
 use carve_net::{
     menu::{Choice, Kind},
-    world::{DirectoryState, Navigate, flags},
+    world::{DirectoryState, flags},
 };
-use carve_sim::{Style, game::Stance};
+use carve_plugins::Stance;
+use carve_sim::Style;
 
 impl Canvas<'_> {
     pub(in crate::render::hud::lobby) fn pages(&mut self, m: &mut Lobby) {
@@ -87,18 +88,13 @@ impl Canvas<'_> {
             self.play_nav(m, a);
             if matches!(
                 m.page,
-                Page::Maps
-                    | Page::Favorites
-                    | Page::HubMaps
-                    | Page::Unfinished
-                    | Page::RoomMaps
-                    | Page::Sheet(_)
+                Page::Maps | Page::Favorites | Page::HubMaps | Page::Sheet(_)
             ) {
                 a.top += 64.;
             }
         }
         match m.page {
-            Page::Home | Page::Rooms => self.destinations(m, a),
+            Page::Home => self.destinations(m, a),
             Page::Maps => self.maps(m, a),
             Page::Favorites => self.servers(m, a),
             Page::Connect => self.direct(m, a),
@@ -120,16 +116,11 @@ impl Canvas<'_> {
         for (page, label) in [
             (Page::Home, "Channels"),
             (Page::HubMaps, "Maps"),
-            (Page::Rooms, "Rooms"),
             (Page::Maps, "Local"),
             (Page::Favorites, "Favorites"),
             (Page::Connect, "Direct connect"),
         ] {
-            let on = m.page == page
-                || matches!(
-                    (m.page, page),
-                    (Page::Unfinished, Page::HubMaps) | (Page::RoomMaps, Page::Rooms)
-                );
+            let on = m.page == page;
             let w = self.width(Body, label) + 32.;
             let r = [x, 118., w, 38.];
             let hot = self.hit(
@@ -146,16 +137,6 @@ impl Canvas<'_> {
             }
             self.center(Body, label, x + w * 0.5, 137., if on { MINT } else { DULL });
             x += w + 4.;
-        }
-        if m.live.extension {
-            self.button(
-                m,
-                [a.end() - 153., 118., 153., 38.],
-                Action::Open(Page::Sheet(Kind::Extension)),
-                "Event controls",
-                false,
-            );
-            return;
         }
         let tag = if m.live.current_hub && m.in_game {
             "HUB"
@@ -174,7 +155,6 @@ impl Canvas<'_> {
         );
     }
     fn destinations(&mut self, m: &mut Lobby, a: Area) {
-        let rooms = m.page == Page::Rooms;
         let side = (a.w * 0.295).max(340.);
         let width = a.w - side - 20.;
         let y = a.top;
@@ -185,19 +165,13 @@ impl Canvas<'_> {
         let count = m.count();
         let rh = a.rows(m, 74., 74.).min(88.);
         self.panel([left, y, width, height], PAPER);
-        let offline = count == 0 && !rooms;
-        let title = if rooms {
-            "Rooms"
-        } else if offline {
-            "Play"
-        } else {
-            "Channels"
-        };
+        let offline = count == 0;
+        let title = if offline { "Play" } else { "Channels" };
         self.text(Time, title, left + 28., y + 37., WHITE);
         if !offline {
             let total = m
                 .live
-                .rows(rooms)
+                .rows()
                 .map(|(_, d)| u32::from(d.row.players))
                 .sum::<u32>();
             self.right(
@@ -205,26 +179,6 @@ impl Canvas<'_> {
                 &caption!("{total} playing"),
                 right - 30.,
                 y + 37.,
-                DULL,
-            );
-        }
-        if count == 0 && rooms {
-            self.center(
-                Label,
-                "No visible rooms",
-                left + width * 0.5,
-                y + height * 0.47,
-                WHITE,
-            );
-            self.center(
-                Body,
-                if m.live.current_hub {
-                    "Public rooms and private invitations appear here."
-                } else {
-                    "Join a Hub to browse its rooms."
-                },
-                left + width * 0.5,
-                y + height * 0.47 + 34.,
                 DULL,
             );
         }
@@ -254,7 +208,7 @@ impl Canvas<'_> {
             }
             self.text(
                 Body,
-                "Connect to a Hub for live channels and private rooms.",
+                "Connect to a Hub for live channels.",
                 left + 31.,
                 a.bottom - 34.,
                 DULL,
@@ -264,7 +218,7 @@ impl Canvas<'_> {
             let t = y + 74. + (i - m.offset) as f32 * rh;
             let cy = t + rh * 0.5 - 3.;
             let bounds = [left + 14., t, width - 32., rh - 6.];
-            let Some((_, d)) = m.live.rows(rooms).nth(i) else {
+            let Some((_, d)) = m.live.rows().nth(i) else {
                 continue;
             };
             let action = if let Some(to) = d.to {
@@ -273,7 +227,7 @@ impl Canvas<'_> {
                 Action::Choose(i)
             };
             let col = self.row_highlight(m, bounds, action, i);
-            let Some((_, d)) = m.live.rows(rooms).nth(i) else {
+            let Some((_, d)) = m.live.rows().nth(i) else {
                 continue;
             };
             let row = &d.row;
@@ -309,8 +263,8 @@ impl Canvas<'_> {
             }
             if row.state == DirectoryState::Dormant {
                 desc = caption!("{desc}   ·   Dormant");
-            } else if row.flags & flags::PRIVATE != 0 {
-                desc = caption!("{desc}   ·   Private");
+            } else if row.flags & flags::UNRANKED != 0 {
+                desc = caption!("{desc}   ·   Unranked");
             }
             self.text(
                 Body,
@@ -338,214 +292,78 @@ impl Canvas<'_> {
         self.panel([x, y, side, height], PAPER);
         let x = x + 24.;
         let b = side - 48.;
-        if rooms {
-            self.room_tools(m, x, y, b);
-        } else {
-            self.text(
-                Small,
-                if m.in_game {
-                    "CURRENT SESSION"
-                } else {
-                    "LOCAL LIBRARY"
-                },
-                x,
-                y + 34.,
-                MINT,
-            );
-            let title = if m.in_game {
-                caption!("{}", m.live.map)
-            } else {
-                caption!("{} maps", m.maps.files().len())
-            };
-            self.text(Time, self.fit(Time, &title, b), x, y + 77., WHITE);
-            let detail = if m.in_game {
-                caption!("{:?}   ·   {}", m.live.stance, m.live.style.label())
-            } else {
-                caption!("{} saved servers", m.options.profile.data.favorites.len())
-            };
-            self.text(Body, &detail, x, y + 110., DULL);
+        self.text(
+            Small,
             if m.in_game {
-                let r = [x, y + 146., b, 46.];
-                let hot = self.hit(m, r, Action::Resume);
-                self.rect(r, 7., if hot { [157, 255, 225, 255] } else { MINT });
-                self.text(Label, "Resume", x + 20., y + 169., theme::BADGE_INK);
-                self.right(Mono, "ESC", x + b - 20., y + 169., theme::BADGE_INK);
-                self.button(
-                    m,
-                    [x, y + 204., b, 44.],
-                    Action::Command("!r"),
-                    "Restart",
-                    false,
-                );
-                self.button(
-                    m,
-                    [x, y + 260., b, 44.],
-                    Action::Open(Page::Ranks),
-                    "View records",
-                    false,
-                );
-                self.button(
-                    m,
-                    [x, a.bottom - 70., b, 42.],
-                    Action::Disconnect,
-                    "Disconnect",
-                    false,
-                );
+                "CURRENT SESSION"
             } else {
-                self.button(
-                    m,
-                    [x, y + 146., b, 46.],
-                    Action::Open(Page::Maps),
-                    "Browse maps",
-                    true,
-                );
-                self.button(
-                    m,
-                    [x, y + 204., b, 44.],
-                    Action::Open(Page::Connect),
-                    "Direct connect",
-                    false,
-                );
-            }
-            let top = y + 343.;
-            if !m.live.party.is_empty() && top + 64. < a.bottom - 78. {
-                self.text(Small, "PARTY", x, top, MINT);
-                for i in 0..m.live.party.len() {
-                    let cy = top + 35. + 33. * i as f32;
-                    if cy > a.bottom - 87. {
-                        break;
-                    }
-                    let p = &m.live.party[i];
-                    self.text(Body, self.fit(Body, &p.name, b - 90.), x, cy, WHITE);
-                    if p.epoch != 0 && p.epoch != m.live.epoch {
-                        let action = Action::World(Navigate::Join(p.session));
-                        self.button(
-                            m,
-                            [x + b - 81., cy - 14., 81., 28.],
-                            action,
-                            "Follow",
-                            false,
-                        );
-                    } else {
-                        self.right(
-                            Small,
-                            if p.epoch == 0 { "Private" } else { "Here" },
-                            x + b,
-                            cy,
-                            DULL,
-                        );
-                    }
-                }
-            }
-        }
-        self.footer(
-            m,
-            a,
-            if rooms {
-                "Only rooms you can see are listed."
-            } else {
-                "↑ ↓   Select     Enter   Open     Tab   Cycle tabs     `   Console"
+                "LOCAL LIBRARY"
             },
+            x,
+            y + 34.,
+            MINT,
         );
-    }
-    fn room_tools(&mut self, m: &mut Lobby, x: f32, y: f32, w: f32) {
-        self.text(Small, "PRIVATE ROOM", x, y + 34., MINT);
-        if !m.live.entitled {
-            self.text(Label, "Join by invitation", x, y + 88., WHITE);
-            self.text(Body, "VIP access is needed to host.", x, y + 123., DULL);
-            if m.live.current_hub {
-                self.button(
-                    m,
-                    [x, y + 174., w, 44.],
-                    Action::Command("!room accept"),
-                    "Accept invite",
-                    true,
-                );
-            } else {
-                self.button(
-                    m,
-                    [x, y + 174., w, 44.],
-                    Action::Open(Page::Connect),
-                    "Direct connect",
-                    true,
-                );
-            }
-            return;
-        }
-        if !m.live.room_owner {
-            self.text(Label, "Host a VIP room", x, y + 82., WHITE);
-            self.text(
-                Body,
-                "Choose a certified map and access.",
-                x,
-                y + 116.,
-                DULL,
+        let title = if m.in_game {
+            caption!("{}", m.live.map)
+        } else {
+            caption!("{} maps", m.maps.files().len())
+        };
+        self.text(Time, self.fit(Time, &title, b), x, y + 77., WHITE);
+        let detail = if m.in_game {
+            caption!("{:?}   ·   {}", m.live.stance, m.live.style.label())
+        } else {
+            caption!("{} saved servers", m.options.profile.data.favorites.len())
+        };
+        self.text(Body, &detail, x, y + 110., DULL);
+        if m.in_game {
+            let r = [x, y + 146., b, 46.];
+            let hot = self.hit(m, r, Action::Resume);
+            self.rect(r, 7., if hot { [157, 255, 225, 255] } else { MINT });
+            self.text(Label, "Resume", x + 20., y + 169., theme::BADGE_INK);
+            self.right(Mono, "ESC", x + b - 20., y + 169., theme::BADGE_INK);
+            self.button(
+                m,
+                [x, y + 204., b, 44.],
+                Action::Command("!r"),
+                "Restart",
+                false,
             );
             self.button(
                 m,
-                [x, y + 150., w, 44.],
-                Action::RoomMaps(false),
-                "Create room",
+                [x, y + 260., b, 44.],
+                Action::Open(Page::Ranks),
+                "View records",
+                false,
+            );
+            self.button(
+                m,
+                [x, a.bottom - 70., b, 42.],
+                Action::Disconnect,
+                "Disconnect",
+                false,
+            );
+        } else {
+            self.button(
+                m,
+                [x, y + 146., b, 46.],
+                Action::Open(Page::Maps),
+                "Browse maps",
                 true,
             );
             self.button(
                 m,
-                [x, y + 208., w, 44.],
-                Action::Command("!room accept"),
-                "Accept invite",
+                [x, y + 204., b, 44.],
+                Action::Open(Page::Connect),
+                "Direct connect",
                 false,
             );
-            return;
         }
-        self.text(
-            Label,
-            if m.live.solo {
-                "Your solo room"
-            } else {
-                "Your VIP room"
-            },
-            x,
-            y + 81.,
-            WHITE,
-        );
-        self.button(
+        self.footer(
             m,
-            [x, y + 115., w, 40.],
-            Action::RoomMaps(true),
-            "Switch map",
-            false,
-        );
-        if !m.live.solo {
-            self.text(Small, "RECIPIENT", x, y + 197., DULL);
-            let name = m.live.recipient;
-            self.field(m, [x, y + 216., w - 96., 44.], &name, "Session #");
-            self.button(
-                m,
-                [x + w - 87., y + 216., 87., 44.],
-                Action::Invite,
-                "Invite",
-                false,
-            );
-            self.text(Body, "Invites expire after two minutes.", x, y + 284., DULL);
-            if m.live.invite_ready {
-                self.button(
-                    m,
-                    [x, y + 306., w, 42.],
-                    Action::CopyInvite,
-                    "Copy invite",
-                    true,
-                );
-            }
-        }
-        self.button(
-            m,
-            [x, self.size[1] - 175., w, 42.],
-            Action::Command("!room close"),
-            "Close room",
-            false,
+            a,
+            "↑ ↓   Select     Enter   Open     Tab   Cycle tabs     `   Console",
         );
     }
-
     fn no_course(&mut self, m: &mut Lobby, a: Area) {
         let x = a.x + a.w * 0.5;
         let y = 0.46 * self.size[1];
@@ -624,66 +442,25 @@ impl Canvas<'_> {
                 }
             }
         } else if m.page.search_maps() {
-            if kind == Kind::RoomMaps {
-                self.text(
-                    Label,
-                    if m.live.switch_map {
-                        "Switch map"
+            let mut x = a.x;
+            for (page, text) in [(Page::HubMaps, "All maps"), (Page::Maps, "Local files")] {
+                let w = self.width(Body, text) + 41.;
+                let on = m.page == page;
+                let r = [x, y - 20., w, 40.];
+                let hot = self.hit(m, r, Action::Open(page));
+                self.rect(
+                    r,
+                    7.,
+                    if on {
+                        ACTIVE
+                    } else if hot {
+                        RAISED
                     } else {
-                        "Create room"
+                        PAPER
                     },
-                    a.x,
-                    y,
-                    WHITE,
                 );
-                if !m.live.switch_map {
-                    let mut x = a.x + 174.;
-                    for scope in [Scope::Solo, Scope::Party, Scope::Invite] {
-                        let label = scope.label();
-                        let w = self.width(Body, label) + 40.;
-                        let r = [x, y - 20., w, 40.];
-                        let on = scope == m.live.scope;
-                        let hot = self.hit(m, r, Action::Scope(scope));
-                        self.rect(
-                            r,
-                            7.,
-                            if on {
-                                ACTIVE
-                            } else if hot {
-                                RAISED
-                            } else {
-                                PAPER
-                            },
-                        );
-                        self.center(Body, label, x + 0.5 * w, y, if on { MINT } else { DULL });
-                        x += w + 9.;
-                    }
-                }
-            } else {
-                let mut x = a.x;
-                for (page, text) in [
-                    (Page::HubMaps, "All maps"),
-                    (Page::Unfinished, "Unfinished by tier"),
-                    (Page::Maps, "Local files"),
-                ] {
-                    let w = self.width(Body, text) + 41.;
-                    let on = m.page == page;
-                    let r = [x, y - 20., w, 40.];
-                    let hot = self.hit(m, r, Action::Open(page));
-                    self.rect(
-                        r,
-                        7.,
-                        if on {
-                            ACTIVE
-                        } else if hot {
-                            RAISED
-                        } else {
-                            PAPER
-                        },
-                    );
-                    self.center(Body, text, x + 0.5 * w, y, if on { MINT } else { DULL });
-                    x += w + 9.;
-                }
+                self.center(Body, text, x + 0.5 * w, y, if on { MINT } else { DULL });
+                x += w + 9.;
             }
             let search = m.live.query;
             self.field(
@@ -697,8 +474,6 @@ impl Canvas<'_> {
                 Time,
                 match kind {
                     Kind::Styles => "Movement style",
-                    Kind::Ssj => "Speed per jump",
-                    Kind::Extension => "Event controls",
                     _ => "Map list",
                 },
                 a.x,
@@ -710,7 +485,6 @@ impl Canvas<'_> {
         self.sheet_rows(m, a, kind);
         self.footer(m,a,match kind {
             Kind::Records=>"← →   Track     Ctrl + ← →   Style     ↑ ↓   Record     Enter   Watch     PgUp / PgDn   Page",
-            Kind::RoomMaps if !m.live.switch_map=>"Choose a map to create your room. Friends join with an invite. Party members can enter directly with Friends & Party.",
             _=>"↑ ↓   Select     Enter   Choose     PgUp / PgDn   Page     Esc   Close",
         });
     }
@@ -734,8 +508,6 @@ impl Canvas<'_> {
             Kind::Records => ("RANK      RUNNER", "TIME"),
             Kind::Saves => ("SLOT      STAGE", "SPEED     /     TIME"),
             Kind::Styles => ("STYLE", "STATUS"),
-            Kind::Ssj => ("FREQUENCY", "MODE"),
-            Kind::Extension => ("ACTION", ""),
             _ => ("MAP", "STATUS"),
         };
         let end = x + w;
@@ -754,7 +526,6 @@ impl Canvas<'_> {
                 match kind {
                     Kind::Saves => "No saved locations",
                     Kind::Records => "No finishes on this board",
-                    Kind::Unfinished => "No unfinished maps found",
                     _ => "No matches",
                 },
                 x + w * 0.5,
@@ -804,31 +575,17 @@ impl Canvas<'_> {
             if records {
                 self.button(
                     m,
-                    [end - 361., cy - 17., 158., 34.],
+                    [end - 189., cy - 17., 158., 34.],
                     Action::Ask(Choice::Watch(index)),
                     "Watch replay",
                     false,
                 );
-                let active = same_board(m);
-                if active {
-                    self.button(
-                        m,
-                        [end - 188., cy - 17., 154., 34.],
-                        Action::Ask(Choice::Race(index)),
-                        "Race ghost",
-                        false,
-                    );
-                } else {
-                    self.center(Small, "Switch track or style", end - 112., cy, SLATE);
-                }
             } else {
                 let action = match kind {
                     Kind::Saves => "Load",
-                    Kind::RoomMaps if m.live.switch_map => "Switch map",
-                    Kind::RoomMaps => "Create room",
-                    Kind::Styles | Kind::Ssj => "Apply",
-                    Kind::Maps | Kind::Unfinished if m.options.connect.is_none() => "Play local",
-                    Kind::Maps | Kind::Unfinished => "Nominate",
+                    Kind::Styles => "Apply",
+                    Kind::Maps if m.options.connect.is_none() => "Play local",
+                    Kind::Maps => "Nominate",
                     _ => "Select",
                 };
                 self.right(Body, action, end - 36., cy, MINT);
@@ -1084,10 +841,4 @@ impl Canvas<'_> {
             DULL,
         );
     }
-}
-fn same_board(m: &Lobby) -> bool {
-    m.live
-        .sheet
-        .as_ref()
-        .is_some_and(|s| s.board == m.live.origin)
 }

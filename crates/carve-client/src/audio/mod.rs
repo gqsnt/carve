@@ -17,10 +17,11 @@ use crate::{
     volume::{Channel, Volume},
 };
 use carve_assets::Assets;
+use carve_net::TimerTone;
 use carve_net::{Avatar, VISIBLE_PEERS, View};
 use carve_sim::{
     TickRate, Vec3, Weapon,
-    game::{Map, Step, TimerTone},
+    game::{Map, Step},
 };
 use mixer::{Control, Cue, Mixer, Sound};
 use std::sync::{
@@ -433,7 +434,8 @@ impl Audio {
     /// Remote snapshots can deliver a timer event or camera cut between
     /// predicted commands. Only an explicit practice cursor can tick rewind.
     pub fn authority(&mut self, previous: &View, current: &View, cut: bool) {
-        use carve_sim::game::{Phase, Rewind};
+        use carve_net::Rewind;
+        use carve_sim::game::Phase;
         self.timer(current.timer_tone);
         if cut {
             self.cut();

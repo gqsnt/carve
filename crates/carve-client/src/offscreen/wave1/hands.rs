@@ -120,19 +120,12 @@ fn hands_overlay() -> Result<()> {
         };
         for (page, section, tag) in [
             (Page::Home, Section::Controls, "play"),
-            (Page::Rooms, Section::Controls, "rooms"),
             (Page::Maps, Section::Controls, "local"),
             (Page::HubMaps, Section::Controls, "maps"),
-            (Page::Unfinished, Section::Controls, "unfinished"),
             (
                 Page::Sheet(carve_net::menu::Kind::Styles),
                 Section::Controls,
                 "styles",
-            ),
-            (
-                Page::Sheet(carve_net::menu::Kind::Ssj),
-                Section::Controls,
-                "ssj",
             ),
             (Page::Ranks, Section::Controls, "ranks"),
             (Page::Practice, Section::Controls, "practice"),
@@ -171,52 +164,8 @@ fn hands_overlay() -> Result<()> {
             if page.table().is_some() {
                 ensure!(menu.count() > 0, "empty {tag} sheet");
             }
-            if tag == "maps" {
-                room_frames(&mut play, &mut menu, &frame)?;
-            }
         }
     }
-    Ok(())
-}
-
-// The offline renderer has no Hub. Project the first five real catalog
-// entries as a certified list, and round-trip both CRV18 payloads.
-fn room_frames(p: &mut Play, menu: &mut Lobby, frame: &Frame) -> Result<()> {
-    use carve_net::{
-        SessionId, auth,
-        menu::{Kind, Sheet},
-        world::{Personal, flags},
-    };
-    let mut list = p.game.sheet().context("local catalog")?.clone();
-    list.table.kind = Kind::RoomMaps;
-    list.table.pages = 1;
-    for row in &mut list.table.rows {
-        row.detail = "Certified".try_into()?;
-    }
-    let bytes = list.encode().context("certified list")?;
-    p.game.test_sheet = Some(Box::new(Sheet::decode(&bytes).context("certified maps")?));
-    menu.open(Page::RoomMaps);
-    menu.live.request = None;
-    frame.check(p, "room-create", Some(menu))?;
-    assert_eq!(menu.count(), 5);
-    p.game.test_sheet = None;
-    let original = p.game.test_personal.take().context("directory")?;
-    let mut owner = original.clone();
-    owner.private_worlds[0].flags |= flags::OWNER;
-    let epoch = owner.private_worlds[0].epoch;
-    let bytes = owner.encode().context("owner")?;
-    p.game.test_personal = Some(Box::new(
-        Personal::decode(&bytes).context("authorized room")?,
-    ));
-    let invite =
-        auth::ServerKey::generate()?.room_invite(epoch, SessionId(2107), auth::now(), 120)?;
-    p.ui.invite = Some((invite, Instant::now()));
-    menu.open(Page::Rooms);
-    menu.live.recipient = "2107".try_into()?;
-    frame.check(p, "room-owner", Some(menu))?;
-    assert!(menu.live.invite_ready && menu.live.room_owner && !menu.live.solo);
-    p.game.test_personal = Some(original);
-    p.ui.invite = None;
     Ok(())
 }
 
@@ -387,18 +336,18 @@ fn typing_frames(p: &mut Play, frame: &Frame, mode: &str) -> Result<()> {
     use carve_net::{SessionId, chat};
     for (i, (name, channel, body)) in [
         ("Kai", chat::WORLD, "Anyone trying the bonus?"),
-        ("André", chat::PARTY, "Just finished a clean run."),
+        ("André", chat::DIRECT, "Just finished a clean run."),
         ("Rowan", chat::HUB, "Which channel are you on?"),
         ("Nova", chat::WORLD, "I'm still learning the last jump."),
-        ("Marin", chat::PARTY, "Nice time!"),
+        ("Marin", chat::DIRECT, "Nice time!"),
         ("Kai", chat::WORLD, "See you at the start."),
         ("Sol", chat::HUB, "Anyone up for a race?"),
         ("River", chat::WORLD, "I'm in."),
         ("Ezra", chat::WORLD, "Waiting for one more."),
-        ("Nova", chat::PARTY, "Ready."),
+        ("Nova", chat::DIRECT, "Ready."),
         ("Sol", chat::HUB, "Starting in a minute."),
         ("Kai", chat::WORLD, "Good luck!"),
-        ("André", chat::PARTY, "Thanks!"),
+        ("André", chat::DIRECT, "Thanks!"),
         ("River", chat::WORLD, "One more run."),
     ]
     .into_iter()
@@ -457,12 +406,9 @@ fn spectator_frames(p: &mut Play, frame: &Frame, base: carve_net::View, mode: &s
 }
 
 fn observe(p: &mut Play, base: carve_net::View, surf: bool, live: bool) -> Result<()> {
-    use carve_net::{Avatar, SessionId};
-    use carve_sim::{
-        Weapon,
-        buttons::*,
-        game::{ReplayTimeline, Stance, Watching},
-    };
+    use carve_net::{Avatar, ReplayTimeline, SessionId, Watching};
+    use carve_plugins::Stance;
+    use carve_sim::{Weapon, buttons::*};
     p.game.view = base;
     feel::frame(p, "flow")?;
     let g = &mut p.game;
@@ -475,7 +421,6 @@ fn observe(p: &mut Play, base: carve_net::View, surf: bool, live: bool) -> Resul
         last: 8122,
         quarters: 8,
         cin: true,
-        trainer: 83,
     });
     v.hud.watching = Some(Watching {
         world: live,

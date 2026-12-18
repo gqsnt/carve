@@ -74,23 +74,13 @@ opacity = 100
 color = "mint" # mint, white, sky, gold or coral
 outline = true
 
-[hud.ssj]
-cadence = "every" # every, first6_every6 or off
-echo_chat = false
-gain = [55.0, 70.0, 82.0]
-sync = [70.0, 85.0, 94.0]
-efficiency = [55.0, 70.0, 83.0]
-delta_color = "gain" # fixed uses the u/s bands below
-delta = [10.0, 30.0, 60.0]
-
 # Mode overrides are optional. Omit a key to inherit the current preset.
 # [hud.surf]
 # show_vz = true
 # speed_delta_color = true
 # scale = 1.0
 # [hud.bhop]
-# ssj_rows = 3 # 1 through 6
-# show_efficiency = true
+# show_widgets = true
 # show_keypresses = true
 # show_vz = false
 
@@ -165,9 +155,9 @@ send = "world"
 all = true
 
 [[chat.tabs]]
-title = "Party"
-send = "party"
-channels = { party = true, events = true }
+title = "Hub"
+send = "hub"
+channels = { hub = true, events = true }
 
 [[chat.tabs]]
 title = "Direct"

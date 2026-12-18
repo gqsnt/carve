@@ -38,8 +38,8 @@ impl PhysicalInput {
 impl Controls {
     /// A target can disappear or decline a request. Only the next local
     /// movement/weapon press may reclaim Play, never the received snapshot.
-    pub fn play_press(&mut self, key: Key, stance: carve_sim::game::Stance) -> Option<Event> {
-        if self.owner == InputOwner::Watch && stance != carve_sim::game::Stance::Spectate {
+    pub fn play_press(&mut self, key: Key, stance: carve_plugins::Stance) -> Option<Event> {
+        if self.owner == InputOwner::Watch && stance != carve_plugins::Stance::Spectate {
             let bound = self.bound_key(key);
             if self
                 .bindings
@@ -179,7 +179,8 @@ mod tests {
 
     #[test]
     fn lost_target_waits_for_a_local_press_and_never_steals_a_digit() -> anyhow::Result<()> {
-        use carve_sim::{Mode, TickRate, game::Stance};
+        use carve_plugins::Stance;
+        use carve_sim::{Mode, TickRate};
         let mut c = Controls::default();
         for digit in 1..=9 {
             let key = Key::parse(&digit.to_string()).unwrap();

@@ -2,32 +2,12 @@
 //! per-flight metrics are controlled display inputs, never submitted runs.
 use super::*;
 use crate::config::{HudSettings, Palette, Preset};
-use carve_ext_abi::JumpStats;
-use carve_net::{CourseContext, HudSlot, Scoreboard, SessionId, Standing};
+use carve_net::{CourseContext, Readout, Scoreboard, SessionId, Standing, TimerTone};
 use carve_sim::{
     Mode, Weapon,
-    game::{Comparison, Delta, Gate, Readout, Step, TimerTone},
+    game::{Comparison, Delta, Gate, Step},
 };
 
-pub(super) fn jump(v: &mut carve_net::View, n: i32) {
-    let (speed, change, gain, sync, efficiency, strafes) = match n {
-        1 => (286, 0, 0, 0, 0, 0),
-        2 => (340, 54, 6250, 8020, 5332, 2),
-        3 => (412, 72, 8360, 8880, 8600, 4),
-        4 => (474, 62, 7400, 9500, 7710, 3),
-        5 => (470, -4, -300, 4900, 3500, 0),
-        _ => (532, 62, 8490, 9540, 8700, 5),
-    };
-    v.widgets.set(HudSlot::SSJ, [n, speed * 100, change * 100]);
-    v.widgets.1 = JumpStats {
-        gain,
-        sync,
-        efficiency,
-        strafes,
-        air_ticks: if n == 1 { 0 } else { 72 },
-        flags: if n == 1 { 0 } else { JumpStats::FLIGHT },
-    };
-}
 fn scores() -> Result<Scoreboard> {
     let mut board = Scoreboard {
         viewer: 1,
@@ -197,10 +177,8 @@ pub(super) fn frame(p: &mut Play, tag: &str) -> Result<()> {
     ui.update(g, Duration::from_secs(1));
     if phase == Phase::Running {
         if bhop {
-            for n in 1..=if preset == Preset::Telemetry { 6 } else { 4 } {
-                jump(&mut g.view, n);
-                ui.update(g, Duration::from_millis(100));
-            }
+            super::super::fixtures::widget_bank(g)?;
+            ui.update(g, Duration::from_millis(100));
         } else {
             for _ in 0..10 {
                 g.view.player.velocity.x += 4.;
@@ -297,7 +275,6 @@ fn feel_frames() -> Result<()> {
                 } else if *tag == "flow" && p.game.mode() == Mode::Bhop {
                     p.hud
                         .check_speed(&target.pixels(&gpu)?, p.game.motion.vh, true)?;
-                    p.hud.check_history()?;
                 }
                 ensure!(
                     p.world.assets.errors == 0 && !p.world.plan.draws.is_empty(),

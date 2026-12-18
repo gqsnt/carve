@@ -316,29 +316,6 @@ impl Hud {
         Ok(())
     }
 
-    pub(crate) fn check_history(&self) -> Result<()> {
-        let [w, h] = self.logical.map(|v| v * self.atlas.scale);
-        let row = self
-            .data
-            .iter()
-            .filter(|q| q.rect[0] < w * 0.35 && (q.rect[1] / h - 0.66).abs() < 0.02);
-        let mut accents = 0;
-        let mut neutral = 0;
-        for q in row {
-            let mut ink = q.color;
-            ink[3] = 255;
-            if theme::BANDS.contains(&ink) {
-                accents += 1
-            } else {
-                assert!([theme::INK, theme::INK_2].contains(&ink));
-                neutral += 1;
-            }
-        }
-        println!("ssj neutral={neutral} gain_sync_accent={accents}");
-        ensure!(accents == 6 && neutral > accents, "unexpected SSJ accents");
-        Ok(())
-    }
-
     pub(crate) fn check_flow(&self, bhop: bool) -> Result<()> {
         ensure!(
             self.data.capacity() == LIMIT && self.data.len() < LIMIT,

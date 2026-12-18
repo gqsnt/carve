@@ -1,5 +1,5 @@
 use super::*;
-use carve_sim::game::ReplayTimeline;
+use carve_net::ReplayTimeline;
 use winit::keyboard::KeyCode;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -109,7 +109,6 @@ impl Canvas<'_> {
                 last: 3,
                 quarters: 4,
                 cin: false,
-                trainer: 0,
             },
         );
     }
@@ -170,7 +169,6 @@ mod tests {
             last: 200,
             quarters: 4,
             cin: true,
-            trainer: 83,
         };
         let scale = atlas::scale(3440, 1440);
         let size = [3440. / scale, 1440. / scale];
@@ -258,7 +256,6 @@ mod tests {
             last: 161,
             quarters: 4,
             cin: true,
-            trainer: 101,
         };
         let size = [1280., 720.];
         let mut ui = Interface::default();

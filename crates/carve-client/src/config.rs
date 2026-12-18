@@ -590,9 +590,9 @@ mod tests {
             toml::from_str("[hud.bhop]\nshow_keypresses=true\n[hud.surf]\nscale=1.25\n")?;
         let a = prefs.hud.mode(Mode::Surf);
         let b = prefs.hud.mode(Mode::Bhop);
-        assert!(b.show_jumps && b.show_ssj && b.show_sync && b.show_keypresses);
+        assert!(b.show_jumps && b.show_sync && b.show_keypresses);
         assert!(a.show_weapon && b.show_weapon);
-        assert!(!a.show_jumps && !a.show_sync && !a.show_ssj && !a.show_keypresses);
+        assert!(!a.show_jumps && !a.show_sync && !a.show_keypresses);
         assert_eq!(a.scale, 1.25);
         assert_eq!(b.scale, 1.);
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
@@ -626,17 +626,17 @@ mod tests {
     }
     #[test]
     fn presets_keep_sparse_overrides_and_studio_annotations() -> Result<()> {
-        for (preset, rows) in [("flow", 1), ("standard", 3), ("telemetry", 6)] {
+        for preset in ["flow", "standard", "telemetry"] {
             let raw = format!(
                 "[hud]\npreset='{preset}'\n[hud.bhop]\n# camera\nshow_weapon=false # prefer quiet\n[hud.surf]\nscale=1.05\n"
             );
             let old: ClientConfig = toml::from_str(&raw)?;
             let settings = old.hud;
-            assert_eq!(settings.bhop.ssj_rows, rows);
-            assert_eq!(settings.bhop.show_efficiency, rows > 1);
-            assert_eq!(settings.bhop.show_keypresses, rows == 6);
+            assert_eq!(settings.bhop.compact_progress, preset != "flow");
+            assert!(settings.bhop.show_widgets);
+            assert_eq!(settings.bhop.show_keypresses, preset == "telemetry");
             assert!(!settings.bhop.show_vz);
-            assert!(!settings.surf.show_vz && !settings.surf.show_ssj);
+            assert!(!settings.surf.show_vz);
             let mut next = old.clone();
             next.hud.bhop.show_weapon = true;
             next.hud.surf.layout.timer.percent = 130;
@@ -652,6 +652,48 @@ mod tests {
     }
 
     #[test]
+    fn retired_hud_fields_are_ignored_and_owner_profile_loads() -> Result<()> {
+        let retired = r#"
+[hud]
+show_ssj = true
+show_strafetrainer = true
+show_group = true
+[hud.ssj]
+gain = [55.0,55.0,70.0]
+sync = [nan,55.0,70.0]
+cadence = "first6_every6"
+echo_chat = true
+[hud.bhop]
+ssj_rows = 7
+show_efficiency = true
+show_ssj = true
+show_strafetrainer = false
+show_group = false
+[hud.watch.surf]
+show_strafetrainer = true
+[hud.surf.layout.ssj]
+x = 800
+[hud.bhop.layout.trainer]
+percent = 400
+[hud.watch.surf.layout.group]
+y = 120
+"#;
+        let old: ClientConfig = toml::from_str(retired)?;
+        old.validate()?;
+        assert_eq!(old.hud, HudSettings::default());
+        let serialized = toml::to_string(&old.hud)?;
+        for key in ["ssj", "strafetrainer", "show_group"] {
+            assert!(!serialized.contains(key));
+        }
+        if let Some(path) = std::env::var_os("CARVE_OWNER_PROFILE_COPY") {
+            let profile = Profile::load(Some(path.into()), true)?;
+            profile.data.validate()?;
+            println!("owner profile copy loaded");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn legacy_huds_get_sparse_independent_broadcast_profiles() -> Result<()> {
         use carve_sim::Mode::*;
         for preset in [Preset::Flow, Preset::Standard, Preset::Telemetry] {
@@ -660,7 +702,7 @@ mod tests {
                 assert!(!hud.mode(mode).show_vz);
                 assert_eq!(hud.watch(mode), ModeHud::broadcast(mode));
                 for m in [hud.watch(mode), ModeHud::watch_full(mode)] {
-                    assert!(!m.show_vz && !m.show_strafetrainer && !m.show_crosshair);
+                    assert!(!m.show_vz && !m.show_widgets && !m.show_crosshair);
                     assert!(m.show_actions && m.show_turn);
                     assert!(!m.show_sync && m.show_stage);
                     assert_eq!(hud.mode(mode).show_sync, mode == Bhop);
@@ -736,7 +778,7 @@ music = 12 # ambience
         assert_eq!(old.hud.options.preset, Preset::Flow);
         let mut next = old.clone();
         next.audio.ambient = 33;
-        next.hud.bhop.ssj_rows = 3;
+        next.hud.bhop.show_widgets = false;
         let saved = encode(&old, raw, &next)?;
         assert!(!saved.contains("music ="));
         for text in [
@@ -776,9 +818,6 @@ music = 12 # ambience
             "[hud]\ntimer_step_ms=15",
             "[hud]\naccel=[8.0,9.0,30.0]",
             "[hud]\naccel=[8.0,3.0,inf]",
-            "[hud.bhop]\nssj_rows=7",
-            "[hud.ssj]\ngain=[55.0,55.0,70.0]",
-            "[hud.ssj]\ngain=[nan,55.0,70.0]",
             "[mouse]\npitch=0",
             "[mouse]\nsensitivity=nan",
             "[binds]\ne='+forward; exec'",

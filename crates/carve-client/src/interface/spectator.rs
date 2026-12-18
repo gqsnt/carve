@@ -106,10 +106,8 @@ impl Spectator {
 mod tests {
     use super::*;
     use crate::interface::telemetry::Motion;
-    use carve_sim::{
-        Physics, Weapon,
-        game::{ReplayTimeline, Step, Watching},
-    };
+    use carve_net::{ReplayTimeline, Watching};
+    use carve_sim::{Physics, Weapon, game::Step};
 
     fn watching() -> View {
         let mut v = View::default();
@@ -199,7 +197,6 @@ mod tests {
                 quarters,
                 last: 999,
                 cin: true,
-                trainer: 0,
             });
             let a = v.ghosts[1].as_mut().unwrap();
             a.position.z = tick as f32 * 2.;

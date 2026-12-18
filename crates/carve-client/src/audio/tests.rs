@@ -12,6 +12,7 @@ fn render_wav(duplicates: bool) -> Vec<u8> {
         },
         Contacts::default(),
     );
+    mixer.effects.install_archive_chord();
     let mut wav = Vec::with_capacity(44 + RATE as usize * 4 * 3);
     wav.extend(b"RIFF");
     wav.extend((36 + RATE * 4 * 3).to_le_bytes());
@@ -39,7 +40,7 @@ fn render_wav(duplicates: bool) -> Vec<u8> {
             132 => Some(TimerTone::SplitSlower),
             146 => Some(TimerTone::PersonalBest),
             179 => Some(TimerTone::SplitFaster),
-            201 => Some(TimerTone::GroupUp),
+            201 => Some(TimerTone::Finish),
             220 => Some(TimerTone::WorldRecord),
             _ => None,
         };

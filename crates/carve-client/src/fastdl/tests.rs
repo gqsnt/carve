@@ -2,7 +2,7 @@ use super::*;
 use crate::{options::Options, play};
 use carve_bsp::{Bsp, collision::cooked, lump::*};
 use carve_net::{Remote, auth};
-use carve_server::{Arena, Catalog, Dedicated, Server};
+use carve_server::{Arena, Asset, Catalog, Server, ServerConfig, ServerRuntime};
 use carve_sim::Physics;
 use std::{
     net::TcpListener,
@@ -75,46 +75,69 @@ fn directory() -> Result<PathBuf> {
 fn empty_catalog_uses_verified_http_before_session() -> Result<()> {
     let _reservation = DOWNLOAD.lock().unwrap();
     let root = directory()?;
-    let raw = floor();
-    let path = root.join("surf_test.bsp");
-    fs::write(&path, &raw)?;
-    let arena = Arena::open(&path, None)?;
-    let mut bsp = Bsp::open(&path)?;
     let rights = "original unit test arena";
-    let level = bsp.level()?;
-    let cooked = cooked::cook(
-        &level,
-        cooked::Source {
-            directory: arena.identity.directory,
-            gameplay: arena.identity.gameplay,
-            supplement: 0,
-        },
-        cooked::Provenance::Distributable(rights.into()),
-    )?;
+    let level = |name: &str, revision: u8| -> Result<_> {
+        let mut raw = floor();
+        // A different spawn keeps the two gameplay digests distinct. The
+        // live catalog pins both generations during the transfer.
+        let spawn = raw
+            .windows(5)
+            .position(|s| s == b"0 0 1")
+            .context("fixture spawn")?;
+        raw[spawn + 4] = b'0' + revision;
+        let path = root.join(format!("{name}.bsp"));
+        fs::write(&path, &raw)?;
+        let arena = Arena::open(&path, None)?;
+        let mut bsp = Bsp::open(&path)?;
+        let cooked = cooked::cook(
+            &bsp.level()?,
+            cooked::Source {
+                directory: arena.identity.directory,
+                gameplay: arena.identity.gameplay,
+                supplement: 0,
+            },
+            cooked::Provenance::Distributable(rights.into()),
+        )?;
+        Ok((raw, cooked, arena))
+    };
+    let (old, old_cooked, _) = level("surf_test", 1)?;
+    let (raw, cooked, arena) = level("surf_after", 2)?;
     let issuer = auth::Issuer::generate()?;
     issuer
         .mint(103, "example", "test", "dev", "carve", auth::now() + 60)?
         .save(&root.join("test.ticket"))?;
-    let mut s = Server::new(
-        arena.clone(),
-        Physics::SURF,
-        Box::new(carve_db::Sqlite::memory()?),
-    )?;
+    let mut s = ServerConfig {
+        bind: "127.0.0.1:0".parse()?,
+        competition: Some(carve_plugins::NetworkCompetition::Practice),
+        maps_dir: root.clone(),
+        database: root.join("test.sqlite"),
+        cache_enabled: false,
+        mapcycle: vec!["surf_test".into(), "surf_after".into()],
+        ..Default::default()
+    };
+    s.hub.key_file = root.join("hub.seed");
+    s.hub.countdown_seconds = 1;
     s.auth.issuer = issuer.public_key();
     s.auth.allow_guest = false;
     let web = TcpListener::bind("127.0.0.1:0")?;
     web.set_nonblocking(true)?;
     let http = web.local_addr()?;
-    for (format, data) in [(Format::Bsp, &raw), (Format::CvmapSim, &cooked)] {
-        s.downloads.push(Download {
-            format,
-            bytes: data.len() as u64,
-            sha256: Sha256::digest(data).into(),
-            url: format!("http://{http}/{}", format.extension()),
-            rights: rights.into(),
-        });
+    for (map, bsp, sim) in [
+        ("surf_test", &old, &old_cooked),
+        ("surf_after", &raw, &cooked),
+    ] {
+        for (format, data) in [(Format::Bsp, bsp), (Format::CvmapSim, sim)] {
+            s.fastdl.push(Asset {
+                map: map.into(),
+                format,
+                bytes: data.len() as u64,
+                sha256: carve_db::blob::hex(Sha256::digest(data).into()),
+                url: format!("http://{http}/{}", format.extension()),
+                rights: rights.into(),
+            });
+        }
     }
-    let mut d = Dedicated::bind(s, "127.0.0.1:0".parse()?)?;
+    let mut d = ServerRuntime::bind(s.prepare(Some("surf_test"), None)?)?;
     let addr = d.local_addr()?;
     let cfg = root.join("client.toml");
     fs::write(
@@ -153,7 +176,12 @@ quota_mib=1
                     let mut buf = [0; 2048];
                     let n = stream.read(&mut buf)?;
                     let is_bsp = buf[..n].starts_with(b"GET /bsp ");
-                    let mut data = if is_bsp { raw.clone() } else { cooked.clone() };
+                    let (bsp, sim) = if requests < 3 {
+                        (&old, &old_cooked)
+                    } else {
+                        (&raw, &cooked)
+                    };
+                    let mut data = if is_bsp { bsp.clone() } else { sim.clone() };
                     if requests == 0 {
                         data[0] ^= 1;
                     }
@@ -164,18 +192,18 @@ quota_mib=1
                     )?;
                     if requests == 1 {
                         // Rotate after sending the header, before the body is available.
-                        let mut replacement = Arena::open(&path, None)?;
-                        std::sync::Arc::get_mut(&mut replacement)
-                            .context("unique")?
-                            .name = "surf_after".into();
-                        let mut next = Server::new(
-                            replacement,
-                            Physics::SURF,
-                            Box::new(carve_db::Sqlite::memory()?),
-                        )?;
-                        next.auth = d.server.auth.clone();
-                        next.downloads = d.server.downloads.clone();
-                        d.changelevel(next)?;
+                        d.request("surf_after")?;
+                        while !d
+                            .info()
+                            .is_some_and(|info| info.map.as_str() == "surf_after")
+                        {
+                            ensure!(
+                                start.elapsed() < Duration::from_secs(10),
+                                "rotation timeout"
+                            );
+                            d.step(Instant::now())?;
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
                     }
                     stream.write_all(&data)?;
                     requests += 1;
@@ -331,7 +359,9 @@ fn visual_pair_with_no_bsp_checks_rights_before_activation() -> Result<()> {
         Physics::SURF,
         Box::new(carve_db::Sqlite::memory()?),
     )?;
-    let info = Dedicated::bind(s, "127.0.0.1:0".parse()?)?.info();
+    let info = ServerRuntime::single(s, "127.0.0.1:0".parse()?)?
+        .info()
+        .context("missing world")?;
     let cache = root.join("dl/fastdl");
     fs::create_dir_all(&cache)?;
     let spec = |format: Format, b: &[u8]| -> Result<Download> {
@@ -411,7 +441,7 @@ fn visual_pair_with_no_bsp_checks_rights_before_activation() -> Result<()> {
             )?;
             s.auth.allow_guest = true;
             s.downloads = manifest.files.clone();
-            let mut d = Dedicated::bind(s, "127.0.0.1:0".parse()?)?;
+            let mut d = ServerRuntime::single(s, "127.0.0.1:0".parse()?)?;
             let options = Options::parse(vec![
                 "--no-config".into(),
                 "--no-game".into(),
@@ -512,8 +542,13 @@ fn private_pair_first_play_rejoin_and_changed_sources() -> Result<()> {
         Box::new(carve_db::Sqlite::memory()?),
     )?;
     game.auth.allow_guest = true;
-    let mut host = Dedicated::bind(game, "127.0.0.1:0".parse()?)?;
-    assert!(!host.info().fastdl);
+    let mut host = ServerRuntime::single(game, "127.0.0.1:0".parse()?)?;
+    assert!(
+        !host
+            .info()
+            .context("missing world")?
+            .has(carve_net::ServerInfo::FASTDL)
+    );
     let addr = host.local_addr()?;
     opts.select_remote(addr);
     let stop = AtomicBool::new(false);

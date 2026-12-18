@@ -13,13 +13,13 @@ use winit::{
     window::{CursorGrabMode, CursorIcon, Fullscreen},
 };
 
-fn pause_on_blur(no_blur_pause: bool, stance: carve_sim::game::Stance) -> bool {
-    !no_blur_pause || stance != carve_sim::game::Stance::Spectate
+fn pause_on_blur(no_blur_pause: bool, stance: carve_plugins::Stance) -> bool {
+    !no_blur_pause || stance != carve_plugins::Stance::Spectate
 }
 
 #[test]
 fn blur_only_opts_out_during_spectate() {
-    use carve_sim::game::Stance::*;
+    use carve_plugins::Stance::*;
     for stance in [Run, Practice, Spectate] {
         assert!(pause_on_blur(false, stance));
         assert_eq!(pause_on_blur(true, stance), stance != Spectate);
@@ -137,13 +137,6 @@ impl Session {
                     self.lobby.open(page);
                 }
             }
-            Intent::CopyInvite => {
-                if let Err(e) = self.copy_invite() {
-                    self.lobby.error(e);
-                } else {
-                    self.lobby.message("Invite copied for this recipient");
-                }
-            }
             Intent::Zones => {
                 self.lobby.options.zones ^= true;
                 self.intent(Intent::Resume)?;
@@ -168,7 +161,7 @@ impl Session {
                     if intent == Intent::Studio {
                         p.game.controls.route(InputOwner::Overlay);
                         p.ui.edit_hud();
-                    } else if p.game.stance() == carve_sim::game::Stance::Spectate {
+                    } else if p.game.stance() == carve_plugins::Stance::Spectate {
                         p.game.controls.route(InputOwner::Watch);
                     }
                 }
@@ -186,9 +179,6 @@ impl Session {
                                 self.lobby.table_command(page, line);
                                 self.grab();
                                 return Ok(false);
-                            }
-                            if line.starts_with("!room invite ") {
-                                p.ui.invite = None;
                             }
                             if !p.game.enqueue(&line) {
                                 p.ui.message("Command queue is full");
@@ -221,12 +211,6 @@ impl Session {
                         }
                         _ => {}
                     }
-                    if self.lobby.in_game
-                        && matches!(intent,Intent::Command(line) if line.starts_with("!room invite "))
-                    {
-                        self.lobby.message("Preparing recipient invite…");
-                        return Ok(false);
-                    }
                     if self.lobby.in_game {
                         self.lobby.back_to_game(p);
                         self.frame_period = super::frame_period(self.lobby.options.fps);
@@ -238,7 +222,7 @@ impl Session {
                         }
                         if back {
                             p.game.controls.route(InputOwner::Play);
-                        } else if watching || p.game.stance() == carve_sim::game::Stance::Spectate {
+                        } else if watching || p.game.stance() == carve_plugins::Stance::Spectate {
                             p.game.controls.route(InputOwner::Watch);
                         }
                     }
@@ -282,31 +266,6 @@ impl Session {
         self.display.sync(self.lobby.options.vsync);
         self.grab();
         Ok(false)
-    }
-
-    fn copy_invite(&mut self) -> Result<()> {
-        use anyhow::{Context, ensure};
-        use carve_client::link::{Endpoint, Link, Route};
-        let Screen::Game(p) = &self.screen else {
-            anyhow::bail!("Join a Hub first");
-        };
-        let (invite, when) = p.ui.invite.context("Choose a recipient first")?;
-        ensure!(
-            when.elapsed() < std::time::Duration::from_secs(118),
-            "Invite expired"
-        );
-        let link = Link {
-            address: Endpoint::Ip(p.address().context("missing Hub address")?),
-            route: Route::Invite(invite),
-        };
-        if self.clipboard.is_none() {
-            self.clipboard = Some(arboard::Clipboard::new()?);
-        }
-        self.clipboard
-            .as_mut()
-            .context("clipboard unavailable")?
-            .set_text(link.to_string())?;
-        Ok(())
     }
 
     pub fn key(&mut self, e: KeyEvent) -> Intent {
@@ -378,11 +337,11 @@ impl Session {
             }
             if matches!(k, Escape | Backspace)
                 && (game.controls.owner == InputOwner::Watch
-                    || game.stance() == carve_sim::game::Stance::Spectate)
+                    || game.stance() == carve_plugins::Stance::Spectate)
             {
                 return command("!spec off");
             }
-            if game.stance() == carve_sim::game::Stance::Spectate {
+            if game.stance() == carve_plugins::Stance::Spectate {
                 if let Some(slot) = [Digit1, Digit2, Digit3, Digit4]
                     .iter()
                     .position(|key| *key == k)

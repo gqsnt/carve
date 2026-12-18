@@ -25,13 +25,12 @@ macro_rules! regions {
             }
         }
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum Toggle { $($name,)+ Efficiency, Tint, Progress }
+        pub enum Toggle { $($name,)+ Tint, Progress }
         impl Toggle {
-            pub const ALL: &[Self] = &[$(Self::$name,)+ Self::Efficiency, Self::Tint, Self::Progress];
+            pub const ALL: &[Self] = &[$(Self::$name,)+ Self::Tint, Self::Progress];
             pub(crate) fn label(self) -> &'static str {
                 match self {
                     $(Self::$name => $caption,)+
-                    Self::Efficiency => "Efficiency",
                     Self::Tint => "Speed tint",
                     Self::Progress => "Progress",
                 }
@@ -39,7 +38,6 @@ macro_rules! regions {
             pub(crate) fn setting(self, m:&mut ModeHud) -> &mut bool {
                 match self {
                     $(Self::$name => &mut m.$switch,)+
-                    Self::Efficiency => &mut m.show_efficiency,
                     Self::Tint => &mut m.speed_delta_color,
                     Self::Progress => &mut m.compact_progress,
                 }
@@ -57,12 +55,10 @@ regions! {
     Split, "Splits", split, show_split;
     State, "State", state, show_state;
     Finish, "Finish", finish, show_finish;
-    Ssj, "SSJ", ssj, show_ssj;
     Keys, "Keys", keys, show_keypresses;
-    Trainer, "Trainer", trainer, show_strafetrainer;
+    Widgets, "Widgets", widgets, show_widgets;
     Stats, "Jumps", stats, show_jumps;
     Standings, "Standings", standings, show_standings;
-    Group, "Group", group, show_group;
     Saves, "Saves", saves, show_saves;
     Crosshair, "Crosshair", crosshair, show_crosshair;
     Sync, "Sync", sync, show_sync;
@@ -185,7 +181,7 @@ impl Studio {
                         | Split
                         | Chat
                         | Vertical
-                        | Trainer
+                        | Widgets
                         | Standings
                         | Crosshair
                         | Sync
@@ -465,7 +461,7 @@ mod tests {
             assert!(
                 !ui.studio
                     .toggles()
-                    .any(|t| matches!(t, Toggle::Keys | Toggle::Ssj | Toggle::Weapon))
+                    .any(|t| matches!(t, Toggle::Keys | Toggle::Weapon))
             );
             let preset = |ui: &mut Interface, b: PresetButton| {
                 let [x, y, w, h] = b.bounds(ui.studio.panel(size));
@@ -566,10 +562,10 @@ mod tests {
             assert_eq!(ui.mode_hud, initial);
         }
         ui.mode_hud.layout = layout;
-        for toggle in [Toggle::Ssj, Toggle::Weapon] {
+        for toggle in [Toggle::Widgets, Toggle::Weapon] {
             ui.studio_toggle(toggle);
         }
-        assert!(ui.mode_hud.show_ssj && !ui.mode_hud.show_weapon);
+        assert!(!ui.mode_hud.show_widgets && !ui.mode_hud.show_weapon);
         ui.close_studio(false);
         assert_eq!(ui.mode_hud, initial);
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

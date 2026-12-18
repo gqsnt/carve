@@ -97,10 +97,35 @@ fn volumes(play: &mut Play) -> Result<()> {
     play.ui.zones = true;
     Ok(())
 }
-pub(super) fn trainer(play: &mut Play) -> Result<()> {
+pub(super) fn widget_bank(game: &mut crate::game::Game) -> Result<()> {
+    use carve_ext_abi::{MAX_SLOTS, SlotId, WidgetDef};
+    use carve_net::Definitions;
+    let mut defs = Definitions::default();
+    for i in 0..MAX_SLOTS as u8 {
+        let slot = SlotId::new(i).context("invalid test slot")?;
+        defs.set(WidgetDef {
+            slot,
+            order: MAX_SLOTS as u8 - i,
+            caption: carve_ext_abi::Caption::from(&format!("Metric {}", i + 1))
+                .ok()
+                .context("test caption")?,
+            accent: i % 4,
+            hints: carve_ext_abi::Hints {
+                bands: [[5, 10, 20], [0; 3], [5, 10, 20]],
+                ..Default::default()
+            },
+        });
+        let value = 3 * i32::from(i) + 1;
+        game.view.widgets.set(slot, [value, value + 1, value + 2]);
+    }
+    let wire = defs.encode().context("encode widget bank")?;
+    game.test_widgets = Some(Definitions::decode(&wire).context("decode widget bank")?);
+    assert_eq!(defs, game.widgets());
+    Ok(())
+}
+
+pub(super) fn widgets(play: &mut Play) -> Result<()> {
     let game = &mut play.game;
-    let l = game.fixture_local()?;
-    l.server.command(l.id(), "!strafetrainer on")?;
     let mut cmd = game.view.player.look();
     cmd.forward = 400.;
     cmd.buttons = FORWARD;
@@ -116,6 +141,7 @@ pub(super) fn trainer(play: &mut Play) -> Result<()> {
         cmd.yaw -= 6.5;
         game.step(cmd)?;
     }
+    widget_bank(game)?;
     assert!(game.widgets().0.iter().all(Option::is_some));
     let values = game.view.widgets.0;
     println!("movement widgets {values:?}");
@@ -158,7 +184,7 @@ fn four_hud_frames() -> Result<()> {
         assert!(o.offscreen() && o.db.is_none());
         let mut play = settle(o.clone(), &gpu, &mut None, Instant::now(), None)?;
         match tag {
-            "bhop" => trainer(&mut play)?,
+            "bhop" => widgets(&mut play)?,
             "records" => records(&mut play)?,
             "rules" => volumes(&mut play)?,
             _ => {}
@@ -199,7 +225,7 @@ fn movement_hud_views() -> Result<()> {
         "{} {:?} {}",
         adapter.name, adapter.backend, adapter.driver_info
     );
-    for (name, stem) in [("surf", "surf_me"), ("ssj", "bhop_lego2")] {
+    for (name, stem) in [("surf", "surf_me"), ("widgets", "bhop_lego2")] {
         let map = PathBuf::from(
             std::env::var_os("CARVE_DIAGNOSTIC_MAPS").context("CARVE_DIAGNOSTIC_MAPS")?,
         )
@@ -220,9 +246,7 @@ fn movement_hud_views() -> Result<()> {
         assert!(o.offscreen() && o.db.is_none());
         let mut play = settle(o.clone(), &gpu, &mut None, Instant::now(), None)?;
         let game = &mut play.game;
-        if name == "ssj" {
-            let local = game.fixture_local()?;
-            local.server.command(local.id(), "!ssj all")?;
+        if name == "widgets" {
             let mut cmd = game.view.player.look();
             cmd.buttons = Equip::Glock.bits() | FORWARD;
             cmd.forward = 400.;
@@ -238,9 +262,7 @@ fn movement_hud_views() -> Result<()> {
                 game.step(cmd)?;
                 play.ui.update(game, Duration::from_millis(10));
             }
-            let ssj = game.view.widgets.get(carve_net::HudSlot::SSJ);
-            println!("live SSJ values {ssj:?} {:?}", game.view.widgets.1);
-            assert!(ssj[0] >= 2 && game.view.widgets.1.sync > 0);
+            widget_bank(game)?;
             assert_eq!(game.view.player.equipment.active, Weapon::Glock);
         } else {
             let mut cmd = game.view.player.look();

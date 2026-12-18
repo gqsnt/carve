@@ -5,7 +5,7 @@ mod controls;
 mod overlay;
 mod palette;
 use carve_net::menu::Choice;
-pub use overlay::{Overlay, Scope, Tab};
+pub use overlay::{Overlay, Tab};
 pub use palette::Palette;
 mod settings;
 use crate::{
@@ -61,10 +61,6 @@ pub enum Action {
     World(carve_net::world::Navigate),
     Board { style: bool, forward: bool },
     Ask(Choice),
-    Scope(Scope),
-    RoomMaps(bool),
-    Invite,
-    CopyInvite,
     Choose(usize),
     Defaults,
     Scroll(isize),
@@ -227,9 +223,6 @@ impl Lobby {
         self.live.request = None;
         self.live.previous = None;
         self.live.query.clear();
-        if page == Page::Rooms {
-            self.live.recipient.clear();
-        }
         self.request_table();
         self.selected = 0;
         self.offset = 0;
@@ -397,7 +390,7 @@ impl Lobby {
         match self.page {
             Page::Maps => self.filtered.len(),
             Page::Favorites => self.endpoints().len(),
-            Page::Home | Page::Rooms => self.live.rows(self.page == Page::Rooms).count(),
+            Page::Home => self.live.rows().count(),
             Page::Settings => self.section.fields().len(),
             Page::Binds => self.rows.len(),
             _ => self.live.sheet.as_ref().map_or(0, |s| s.rows.len()),
@@ -440,7 +433,6 @@ impl Lobby {
             Page::Connect => Ok(Intent::Connect(address(&self.direct)?)),
             Page::Settings => self.act(Action::Setting(self.selected)),
             Page::Binds => self.act(Action::Bind(self.selected)),
-            Page::Rooms if self.live.room_owner && !self.live.recipient.is_empty() => self.invite(),
             _ => self.choose_row(self.selected),
         }
     }
@@ -538,7 +530,6 @@ impl Lobby {
                     Intent::None
                 });
             }
-            Action::Back if self.page == Page::RoomMaps => self.open(Page::Rooms),
             Action::Back if self.in_game && self.page != Page::Binds => {
                 if self.live.sheet.is_some() {
                     return self.choose(Choice::Close);
@@ -580,8 +571,6 @@ impl Lobby {
                 if self.page.search_maps() {
                     self.live.query.clear();
                     self.request_table();
-                } else if self.page == Page::Rooms {
-                    self.live.recipient.clear();
                 } else if self.page == Page::Maps {
                     self.search.clear();
                     self.filter_maps();
@@ -693,14 +682,6 @@ impl Lobby {
             Action::Choose(i) => return self.choose_row(i),
             Action::Board { style, forward } => return self.rotate_board(style, forward),
             Action::Ask(choice) => return self.choose(choice),
-            Action::Scope(scope) => self.live.scope = scope,
-            Action::RoomMaps(switch) => {
-                ensure!(self.live.entitled, "VIP access required");
-                self.live.switch_map = switch;
-                self.open(Page::RoomMaps);
-            }
-            Action::Invite => return self.invite(),
-            Action::CopyInvite => return Ok(Intent::CopyInvite),
             Action::Command(cmd) => return overlay::command(cmd),
             Action::Style(style) => return overlay::command(&format!("!style {}", style.label())),
             Action::Studio => return Ok(Intent::Studio),
@@ -761,7 +742,7 @@ mod tests {
         assert_eq!(lobby.invitation(link, false), Intent::Link(link));
         assert_eq!(lobby.invitation(link, true), Intent::None);
         assert_eq!(lobby.key(Escape, None, false), Intent::Resume);
-        let remote = Link::parse("carve://v1/record/club.example:27025/900")?;
+        let remote = Link::parse("carve://v1/channel/club.example:27025/900")?;
         assert_eq!(lobby.invitation(remote, false), Intent::None);
         assert_eq!(lobby.question, Some(remote));
         assert_eq!(lobby.key(Escape, None, false), Intent::None);

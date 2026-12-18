@@ -16,7 +16,7 @@ impl Canvas<'_> {
             chat::SYSTEM => SUB,
             chat::STAFF => theme::AMBER,
             chat::RECORDS => MINT,
-            chat::PARTY | chat::DIRECT => theme::SKY,
+            chat::DIRECT => theme::SKY,
             _ => SUB,
         };
         let label = ui.chat.channels.name(tag.channel).unwrap_or("channel");

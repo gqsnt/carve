@@ -18,25 +18,20 @@ impl Canvas<'_> {
         let row = ((h * 0.73 - 104.) / n as f32).clamp(14., 25.);
         let height = 97. + row * n as f32;
         self.scrim([x - 21., y - 24., width + 42., height + 36.]);
-        let room = g
+        let destination = g
             .hub()
             .into_iter()
             .flat_map(|h| h.worlds.iter())
-            .chain(
-                g.personal()
-                    .into_iter()
-                    .flat_map(|p| p.private_worlds.iter()),
-            )
             .find(|row| row.epoch != 0 && row.epoch == g.view.world_epoch);
-        let title = room.map_or_else(
+        let title = destination.map_or_else(
             || server.map_or("Local session", |info| info.name.as_str()),
             |w| w.label.as_str(),
         );
         self.text(Label, self.fit(Label, title, width - 102.), x, y, PAPER);
-        if let Some(room) = room {
+        if let Some(destination) = destination {
             self.right(
                 Body,
-                &label!("{} / {}", room.players, room.capacity),
+                &label!("{} / {}", destination.players, destination.capacity),
                 right,
                 y,
                 SUB,

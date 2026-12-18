@@ -236,7 +236,7 @@ mod tests {
     fn extended_names_have_real_glyphs_at_menu_and_hud_scales() -> Result<()> {
         for (size, menu) in [(0.8, false), (1.2, true), (2.25, true)] {
             let atlas = Atlas::new(size, menu)?;
-            for c in "carveChannelsPlayRoomsRecordsPracticebhop_lego2…".chars() {
+            for c in "carveChannelsPlayMapsRecordsPracticebhop_lego2…".chars() {
                 let g = atlas.glyph(Face::Time, c);
                 assert!(g.advance > 0. && g.size[0] > 0., "heading {c}");
                 assert_ne!(g.uv, atlas.glyph(Face::Time, '?').uv, "{c}");

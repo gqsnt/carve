@@ -1,7 +1,6 @@
 use super::super::Face;
 use super::*;
 use crate::{config::Preset, interface::telemetry::Prespeed};
-use carve_net::HudSlot;
 use carve_sim::{Mode, Weapon};
 
 pub(super) fn clock(ns: u64, step_ms: Option<u16>) -> ArrayString<256> {
@@ -361,7 +360,7 @@ impl Canvas<'_> {
             )
         } else if g.view.player.mode == MoveMode::Noclip {
             (label!("NOCLIP"), SAND)
-        } else if s.rewind.flags & carve_sim::game::Rewind::REWINDING != 0 {
+        } else if s.rewind.flags & carve_net::Rewind::REWINDING != 0 {
             (label!("◀ REWIND"), SAND)
         } else if s.phase == Phase::Invalid {
             if g.context().is_some_and(|c| c.invalid_prespeed) {
@@ -489,67 +488,47 @@ impl Canvas<'_> {
         }
     }
 
-    // Playback has a timeline sample even when the viewer has no extension
-    // loaded. Live values are the focused runner's published widget.
-    pub(super) fn watch_trainer(&mut self, g: &Game) {
-        let [n, count, _] = g.view.widgets.get(HudSlot::TRAINER);
-        let sample = g
-            .view
-            .playback
-            .map(|p| i32::from(p.trainer))
-            .or_else(|| (count > 0).then_some(n));
-        let (value, ink) = trainer_value(sample);
-        let x = self.size[0] * 0.5 + spectator::WING;
-        let y = self.size[1] - 181.;
-        self.field = Some([x - 62., y - 10., 124., 20.]);
-        self.text(Small, "TRAINER", x - 55., y, SUB);
-        self.right(Body, &value, x + 55., y, ink);
-    }
-
     pub(super) fn widgets(&mut self, g: &Game, ui: &Interface) {
-        let right = self.anchor(ui, 0.975);
-        let mut y = self.size[1] * 0.72;
+        use carve_ext_abi::ModeHint;
         let mut widgets = g.widgets().0;
-        widgets.sort_unstable_by_key(|item| item.map(|d| d.order));
-        let show_trainer = ui.mode_hud.show_strafetrainer;
-        let mut trainer = false;
+        widgets.sort_unstable_by_key(|item| item.map(|d| (d.order, d.slot.get())));
+        let right = self.anchor(ui, 0.975);
+        let mut y = (self.size[1] * 0.68).min(self.size[1] - 195.);
         for d in widgets.into_iter().flatten() {
-            let [n, count, _] = g.view.widgets.get(d.slot);
-            let (value, ink) = match d.slot {
-                HudSlot::SSJ => continue,
-                HudSlot::TRAINER if !show_trainer => continue,
-                HudSlot::TRAINER => {
-                    trainer = true;
-                    trainer_value((count > 0).then_some(n))
-                }
-                _ => (label!("{n}"), PAPER),
+            if matches!(
+                (d.hints.mode, g.mode()),
+                (ModeHint::Bhop, Mode::Surf) | (ModeHint::Surf, Mode::Bhop)
+            ) {
+                continue;
+            }
+            let palette = if ui.options.palette == crate::config::Palette::Cvd {
+                theme::CVD
+            } else {
+                theme::BANDS
             };
-            self.right(
-                Small,
-                self.fit(Small, &d.caption, 106.),
-                right - 61.,
-                y,
-                SUB,
-            );
-            self.right(Body, &value, right, y, ink);
+            let accent = [PAPER, MINT, theme::SKY, theme::SAND][usize::from(d.accent.min(3))];
+            let mut x = right;
+            for (value, bands) in g
+                .view
+                .widgets
+                .get(d.slot)
+                .into_iter()
+                .zip(d.hints.bands)
+                .rev()
+            {
+                let ink = if bands == [0; 3] {
+                    accent
+                } else {
+                    palette[bands.partition_point(|&threshold| i32::from(threshold) <= value)]
+                };
+                let text = label!("{value}");
+                self.right(Body, &text, x, y, ink);
+                x -= self.width(Body, &text).max(38.) + 10.;
+            }
+            self.right(Small, self.fit(Small, &d.caption, 120.), x, y, SUB);
             y += 22.;
         }
-        if !trainer && show_trainer && ui.studio.active {
-            self.right(Body, "Strafe trainer", right, y, SUB);
-        }
     }
-}
-
-fn trainer_value(sample: Option<i32>) -> (ArrayString<256>, Color) {
-    let Some(value) = sample else {
-        return (label!("—"), SUB);
-    };
-    let color = match value {
-        90..=110 => MINT,
-        ..0 => RED,
-        _ => PAPER,
-    };
-    (label!("{value}%"), color)
 }
 
 #[cfg(test)]

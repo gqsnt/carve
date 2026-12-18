@@ -371,26 +371,6 @@ impl Hud {
                 .abs()
                 <= 1.
         );
-        ui.mode_hud = ModeHud::blank(mode);
-        ui.mode_hud.show_strafetrainer = true;
-        self.prepare(gpu, g, ui);
-        assert!(
-            self.visible()
-                && self
-                    .data
-                    .iter()
-                    .all(|q| q.rect[0] < size[0] * self.atlas.scale * 0.8)
-        );
-        if replay {
-            assert!(
-                self.data
-                    .iter()
-                    .rev()
-                    .take(3)
-                    .map(|q| q.uv)
-                    .eq("%38".chars().map(|ch| self.atlas.glyph(Face::Body, ch).uv))
-            );
-        }
         ui.edit_hud();
         ui.mode_hud = ModeHud::watch_full(mode);
         self.prepare(gpu, g, ui);
@@ -424,7 +404,7 @@ impl Hud {
         assert!((x - u - size[1] * 0.08).abs() < 1. && (y - v - size[1] * 0.1).abs() < 1.);
         ui.close_studio(false);
         println!(
-            "INTERACTION mode={mode:?} replay={replay} sync=ok clean_modals=ok studio=ok vertical=ok trainer=ok"
+            "INTERACTION mode={mode:?} replay={replay} sync=ok clean_modals=ok studio=ok vertical=ok"
         );
     }
 }

@@ -14,7 +14,9 @@ pub enum SendTo {
     #[default]
     World,
     Hub,
-    Party,
+    // Old profiles may select a retired private stream. Never redirect
+    // those messages to a public channel. Direct requires a recipient.
+    #[serde(alias = "party")]
     Direct,
     Staff,
 }
@@ -23,7 +25,6 @@ impl SendTo {
         match self {
             Self::World => "World",
             Self::Hub => "Hub",
-            Self::Party => "Party",
             Self::Direct => "Direct",
             Self::Staff => "Staff",
         }
@@ -32,7 +33,6 @@ impl SendTo {
         match self {
             Self::World => Some("say "),
             Self::Hub => Some("/hub "),
-            Self::Party => Some("/p "),
             Self::Direct => None,
             Self::Staff => Some("/staff "),
         }
@@ -78,7 +78,7 @@ impl Default for Settings {
             active: 0,
             tabs: vec![
                 tab("All", SendTo::World, true, &[]),
-                tab("Party", SendTo::Party, false, &["party", "events"]),
+                tab("Hub", SendTo::Hub, false, &["hub", "events"]),
                 tab("Direct", SendTo::Direct, false, &["direct"]),
                 tab("Records", SendTo::World, false, &["records", "events"]),
             ],
@@ -273,6 +273,9 @@ mod tests {
     use crate::config::Profile;
     #[test]
     fn names_rebind_tab_filters_and_survive_profile_save() -> Result<()> {
+        let old: Tab = toml::from_str("title = 'Private'\nsend = 'party'")?;
+        assert_eq!(old.send, SendTo::Direct);
+        assert!(old.send.prefix().is_none());
         let mut c = Chat::default();
         c.channels.lease("practice")?;
         c.channels.lease("group")?;
@@ -281,19 +284,19 @@ mod tests {
         let point = |[x, y, _, _]: [f32; 4]| [x + 2., y + 2.];
         assert!(c.click(g, point(g.tab(1, 4))));
         assert!(!c.click(g, point(g.check(0))));
-        assert_eq!(c.active().send, SendTo::Party);
+        assert_eq!(c.active().send, SendTo::Hub);
         assert!(c.click(g, point(g.check(1))));
         assert!(!c.click(g, point(g.more())));
-        assert!(c.click(g, point(g.check(1))));
+        assert!(c.click(g, point(g.check(0))));
         assert_eq!(
             c.active().mask(&c.channels),
-            1 | bit(1) | bit(3) | bit(7) | bit(17)
+            1 | bit(1) | bit(2) | bit(7) | bit(17)
         );
         let mut map = Channels::default();
         map.lease("group")?;
         assert_eq!(
             c.active().mask(&map),
-            1 | bit(1) | bit(3) | bit(7) | bit(16)
+            1 | bit(1) | bit(2) | bit(7) | bit(16)
         );
         let path = std::env::temp_dir().join(format!("carve-chat-{}.toml", std::process::id()));
         std::fs::write(&path, "# preferences\nname='Ben'\n")?;

@@ -24,7 +24,7 @@ enum Link {
 pub enum CameraFeed {
     LocalRunner,
     LiveSpectate(carve_net::SessionId),
-    ReplayTimeline(carve_sim::game::ReplayTimeline),
+    ReplayTimeline(carve_net::ReplayTimeline),
 }
 pub struct Game {
     #[cfg(test)]
@@ -32,11 +32,9 @@ pub struct Game {
     #[cfg(test)]
     pub(crate) test_scores: Option<Box<carve_net::Scoreboard>>,
     #[cfg(test)]
-    pub(crate) test_personal: Option<Box<carve_net::world::Personal>>,
+    pub(crate) test_widgets: Option<carve_net::Definitions>,
     #[cfg(test)]
     pub(crate) test_hub: Option<Box<carve_net::world::HubSummary>>,
-    #[cfg(test)]
-    pub(crate) test_sheet: Option<Box<carve_net::menu::Sheet>>,
     link: Link,
     names: names::Names,
     pub arena: Arc<Arena>,
@@ -100,11 +98,9 @@ impl Game {
             #[cfg(test)]
             test_scores: None,
             #[cfg(test)]
-            test_personal: None,
+            test_widgets: None,
             #[cfg(test)]
             test_hub: None,
-            #[cfg(test)]
-            test_sheet: None,
             arena,
             names: if matches!(link, Link::Remote(_)) {
                 names::Names::new()
@@ -143,16 +139,6 @@ impl Game {
         }
         match &self.link {
             Link::Remote(r) => r.hub(),
-            _ => None,
-        }
-    }
-    pub fn personal(&self) -> Option<&carve_net::world::Personal> {
-        #[cfg(test)]
-        if let Some(p) = self.test_personal.as_deref() {
-            return Some(p);
-        }
-        match &self.link {
-            Link::Remote(r) => r.personal(),
             _ => None,
         }
     }
@@ -219,26 +205,12 @@ impl Game {
     }
     pub fn notice_after(&self, seen: Option<u32>) -> Option<carve_net::ordered::Event> {
         match &self.link {
-            Link::Local(l) => {
-                let n = l.server.session(l.id())?.runner.notice_after(seen)?;
-                Some(carve_net::ordered::Event {
-                    tone: n.tone,
-                    span: n.span,
-                    line: carve_net::Line {
-                        id: n.serial,
-                        text: n.text,
-                    },
-                })
-            }
+            Link::Local(l) => l.server.session(l.id())?.event_after(seen),
             Link::Remote(r) => r.events().after(seen).copied(),
         }
     }
 
     pub fn sheet(&self) -> Option<&carve_net::menu::Sheet> {
-        #[cfg(test)]
-        if let Some(s) = self.test_sheet.as_deref() {
-            return Some(s);
-        }
         match &self.link {
             Link::Local(l) => l.server.session(l.id())?.sheet(),
             Link::Remote(r) => r.sheet(),
@@ -277,6 +249,10 @@ impl Game {
         }
     }
     pub fn widgets(&self) -> carve_net::Definitions {
+        #[cfg(test)]
+        if let Some(defs) = &self.test_widgets {
+            return defs.clone();
+        }
         match &self.link {
             Link::Local(l) => l
                 .server
@@ -294,16 +270,14 @@ impl Game {
     }
 
     pub fn features(&self) -> carve_plugins::Features {
+        use carve_net::ServerInfo;
         match &self.link {
             Link::Local(l) => l.server.host.setup().features,
             Link::Remote(r) => carve_plugins::Features {
-                zones: r.info.zones,
-                practice: r.info.practice,
-                replays: r.info.replays,
-                mapvote: r.info.mapvote,
-                ssj: r.info.ssj,
-                strafetrainer: r.info.strafetrainer,
-                anticheat: false,
+                zones: r.info.has(ServerInfo::ZONES),
+                practice: r.info.has(ServerInfo::PRACTICE),
+                replays: r.info.has(ServerInfo::REPLAYS),
+                mapvote: r.info.has(ServerInfo::MAPVOTE),
             },
         }
     }
@@ -311,7 +285,7 @@ impl Game {
     pub fn changing_to(&self) -> Option<&str> {
         match &self.link {
             Link::Local(l) => l.server.host.requested_change(),
-            Link::Remote(r) => r.change.as_ref().map(|i| i.map.as_str()),
+            Link::Remote(_) => None,
         }
     }
 
@@ -468,12 +442,6 @@ impl Game {
             .filter_map(|(id, pose)| pose.map(|_| id))
             .nth(index)
     }
-    pub fn standings(&self) -> Option<&carve_net::group::Table> {
-        match &self.link {
-            Link::Remote(r) => r.standings(),
-            Link::Local(l) => l.server.standings(l.id()),
-        }
-    }
     pub fn turn_scores(&mut self, forward: bool) {
         if let Link::Remote(r) = &mut self.link {
             r.turn_scores(forward)
@@ -530,8 +498,9 @@ impl Game {
     pub fn fraction(&self) -> f32 {
         (self.elapsed.as_secs_f32() / self.interval.as_secs_f32()).clamp(0., 1.)
     }
-    pub fn stance(&self) -> carve_sim::game::Stance {
-        use carve_sim::game::{Phase, Stance};
+    pub fn stance(&self) -> carve_plugins::Stance {
+        use carve_plugins::Stance;
+        use carve_sim::game::Phase;
         let hud = self.view.hud;
         if hud.watching.is_some() {
             Stance::Spectate
@@ -663,13 +632,11 @@ impl Game {
             self.remote_fraction = (r.age().as_secs_f32() / self.physics.rate.dt()).min(1.);
             let previous = self.view;
             self.view = r.view();
-            if r.change.is_none() {
-                if let Some(page) = self.names.observe(
-                    r.scores(),
-                    r.personal(),
-                    self.view.focus,
-                    self.controls.scores,
-                ) {
+            if r.transition().is_none() {
+                if let Some(page) =
+                    self.names
+                        .observe(r.scores(), self.view.focus, self.controls.scores)
+                {
                     r.score_page(page)?;
                 } else if self.controls.scores || self.view.hud.watching.is_some() {
                     r.request_scores()?;

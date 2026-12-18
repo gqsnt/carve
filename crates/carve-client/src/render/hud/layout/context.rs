@@ -52,7 +52,7 @@ impl Canvas<'_> {
             .context()
             .filter(|c| c.track == h.track && c.style == g.view.player.style);
         let stage = peek && h.stages > 1;
-        let practicing = g.stance() == carve_sim::game::Stance::Practice;
+        let practicing = g.stance() == carve_plugins::Stance::Practice;
         let rows = if peek {
             6 + usize::from(stage)
         } else if practicing {
@@ -225,7 +225,6 @@ impl Canvas<'_> {
                 return;
             }
             ResultKind::World => ("WORLD RECORD", theme::GOLD),
-            ResultKind::Group => ("GROUP UP", MINT),
             ResultKind::Personal => ("PERSONAL BEST", MINT),
             ResultKind::First => ("FIRST COMPLETION", MINT),
             ResultKind::Finish => ("FINISH", PAPER),

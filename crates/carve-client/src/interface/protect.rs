@@ -1,7 +1,9 @@
 use super::*;
 use crate::input::Button;
+use carve_net::Readout;
 use carve_net::world::Navigate;
-use carve_sim::game::{Phase, Readout, Stance};
+use carve_plugins::Stance;
+use carve_sim::game::Phase;
 use std::time::Instant;
 
 const HOLD: Duration = Duration::from_millis(350);
@@ -60,11 +62,9 @@ impl Intent {
                 },
                 _
             )
-        ) || matches!(
-            self,
-            Self::Navigate(Navigate::Watch(_) | Navigate::Record(_) | Navigate::Report(_))
-        ) || matches!(self.word().as_str(), "bot" | "replay" | "spec" | "spectate")
-            && !matches!(self.argument(), Some("off" | "none" | "stop"))
+        ) || matches!(self, Self::Navigate(Navigate::Watch(_)))
+            || matches!(self.word().as_str(), "bot" | "replay" | "spec" | "spectate")
+                && !matches!(self.argument(), Some("off" | "none" | "stop"))
     }
     fn protected(&self) -> bool {
         let word = self.word();
