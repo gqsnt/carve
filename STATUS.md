@@ -44,11 +44,11 @@ Use the [build instructions](README.md#build-and-play). For a disposable profile
 
 The Stage 2 invalidation reproduced with a saved checkpoint and Stage 3 occupying the same box at the Stage 2 launch. The stage gate had replaced the real Stage 3. A matching complete authored route now takes over in memory for that track. The original saved rows stay intact. The game reports recovery in the log and rejects new coincident checkpoint and stage edits. An ambiguous conflict still requires an editor to repair the course.
 
-For multiplayer, use the [channel profile and commands](README.md#regional-hub). Start two clients, open Expert from both, then rotate Beginner at the console. Both Expert sessions should remain on their map. Check that Top 500 is locked for guests. With a verified VIP and a friend, choose Play → Rooms → Create Room, try all three scopes, then use Copy Invite for the friend in an invitation-enabled room. Test joining, switching maps, reconnecting and closing. A third, unrelated client should see only the private room count. Staff can watch a ranked attempt. Use `!room staff <map>` to check that the hidden review room stays unranked after `!r`.
+For multiplayer, start a fresh [Surf region](README.md#regional-hub). Join Expert with `!channel 3` on two clients. Rotate Beginner with `changelevel beginner surf_me` at the console. Both Expert sessions should remain on their map. In Expert, try `!nominate surf_me` and check that the channel rejects it. Enter `!nominate surf_4am` and use `!rtv` from both clients. After any timed attempts finish, check that both clients reach `surf_4am` with their original sessions.
 
 ## Playtest Flow and sound
 
-Start from the [build instructions](README.md#build-and-play). Keep your existing `client.toml`. Explicit mode settings override `flow`, `standard` or `telemetry`. On the next settings save, `music` becomes `ambient` and an existing `footsteps` level remains a trim within Movement. The [example profile](config/client.toml) lists the mixer keys, mute bits and SSJ thresholds.
+Start from the [build instructions](README.md#build-and-play). Keep your existing `client.toml`. Explicit mode settings override `flow`, `standard` or `telemetry`. On the next settings save, `music` becomes `ambient` and an existing `footsteps` level remains a trim within Movement. The [example profile](config/client.toml) lists the mixer keys, mute bits and per-mode HUD settings.
 
 ```sh
 export CSS='/path/to/Counter-Strike Source'
@@ -63,6 +63,16 @@ target/release/carve-client --game "$CSS" --maps-dir "$MAPS" --map bhop_lego2
 
 The offscreen timing test measures input through completion of the matching GPU submission. Its null device exercises the stereo callback. Record actual display feel, pointer capture and listening impressions separately.
 
+## Verify a recording
+
+Use a stopped, checkpointed SQLite archive and keep its adjacent `.blobs` directory with it. Replace `1` with the ID of a run that retained its input proof.
+
+```sh
+target/release/carve-lab verify-run --immutable /path/to/recordings.sqlite 1
+```
+
+This command replays the pinned simulation and course without writing to the archive. It accepts both v8 and v9 and refuses an archive with a pending journal. A successful replay reports the recorded time, applied commands, checkpoints and detector counts. See [records and upgrades](README.md#records-and-upgrades) before opening an older database for play.
+
 ## Historical checks for earlier releases
 
 The commands and feature lists below describe their original versions. For current deployment use the [regional examples](README.md#regional-hub).
@@ -70,8 +80,6 @@ The commands and feature lists below describe their original versions. For curre
 ## v0.4.6 · Earlier proof and trajectory checks
 
 The machine-local Wave 1.6 record is `artifacts/wave1_6/summary.md`. It separates immutable H9 proof replays from experimental cross-version comparisons, unbroken H10 trajectories from timed comparisons, and diagnostic windows from full recordings. The private clips, database and captures stay outside version control.
-
-For a stopped, checkpointed database, use `target/release/carve-lab verify-run --immutable /path/to/recordings.sqlite 1`. Change the final argument to the retained run ID. The command refuses pending journals and uses the pinned revision in the adjacent blob tree.
 
 Both POV tools accept `--jump-align auto|on|off` and `--contact-offset auto|on|off`. Use `--jump-align off` when the server does no takeoff alignment. Enable `--contact-offset on` for CS:S airborne brush separation when required by the recorded server. Choose the policy before verifying. The verifier prints both comparisons described in [design](DESIGN.md). `wr-verify --strict` makes the wire comparison binding. `--diagnose` checks trajectory without a timer claim. An official comparison needs the server's own zones, rules and exact time. A rounded display time is insufficient for a nanosecond match.
 
