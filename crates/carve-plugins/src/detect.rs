@@ -1,6 +1,6 @@
 //! Deterministic telemetry shared by live competition and proof replay.
 //! Review signals have no authority over movement or publication.
-use super::{Movement, Physics, Player, timer};
+use super::{Movement, Physics, Player, trial};
 
 pub const GROUND: u16 = 1;
 pub const JUMP: u16 = 2;
@@ -46,7 +46,7 @@ pub fn sample(
     let air = !player.grounded() && player.water_level == 0;
     let walk = player.mode == carve_sim::MoveMode::Walk;
     let cut = m.result.teleported || m.result.reset_view || m.result.block_reset;
-    let strafe = !cut && air && walk && timer::strafe_edge(player.style, *previous, cmd);
+    let strafe = !cut && air && walk && trial::strafe_edge(player.style, *previous, cmd);
     *previous = if cut {
         [0.; 2]
     } else {

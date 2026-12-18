@@ -374,7 +374,7 @@ fn validate_zones(zones: &[Zone]) -> Result<()> {
     }
     Ok(())
 }
-fn validate_attempt(run: Run, splits: &[Split], replay: Option<&[u8]>) -> Result<()> {
+pub fn validate_attempt(run: &Run, splits: &[Split], replay: Option<&[u8]>) -> Result<()> {
     run.validate()?;
     ensure!(
         replay.is_none_or(|r| !r.is_empty() && r.len() <= MAX_REPLAY),

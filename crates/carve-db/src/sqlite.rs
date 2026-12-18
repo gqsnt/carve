@@ -820,7 +820,7 @@ impl Storage for Sqlite {
                         p.remember(rec.id, frames);
                     }
                     let splits = self.splits(rec.id)?;
-                    validate_attempt(rec.run, &splits, None)?;
+                    validate_attempt(&rec.run, &splits, None)?;
                     p.add(rec, splits);
                 }
             }

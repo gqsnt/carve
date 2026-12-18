@@ -133,7 +133,7 @@ pub(super) fn load(
     for r in tx.query("SELECT r.*,p.display_name FROM records r JOIN players p ON p.id=r.player WHERE map=$1 AND r.id>$2 AND r.status<>'legacy' ORDER BY elapsed_ns,r.id",&[&map.0,&after])?{
         let record=records::read(&r)?;
         let marks=splits.remove(&record.id).unwrap_or_default();
-        validate_attempt(record.run,&marks,None)?;
+        validate_attempt(&record.run,&marks,None)?;
         if size<4*1024*1024 && p.ghosts.len()<32 && p.board(record.run.board).first().is_none_or(|old|record.run.elapsed_ns<old.run.elapsed_ns)
             && let Some(data)=r.try_get::<_,Option<&[u8]>>("cgh_sha256")?
             && let Ok(Some(frames))=blobs.get(Blob{kind:Kind::Ghost,sha256:hash(data)?}) {

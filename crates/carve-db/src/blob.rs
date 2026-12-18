@@ -87,7 +87,7 @@ impl Prepared {
         certified: bool,
         hint: impl FnOnce() -> Result<(bool, bool)>,
     ) -> Result<Self> {
-        validate_attempt(run, splits, frames)?;
+        validate_attempt(&run, splits, frames)?;
         let mut data = Self::default();
         let Some(store) = store else { return Ok(data) };
         if frames.is_none() && inputs.is_none() {

@@ -16,6 +16,7 @@ mod records;
 mod replays;
 pub use replays::ReplayLoad;
 mod timer;
+pub mod trial;
 pub use timer::Observation;
 mod writer;
 pub use writer::Receipt;
@@ -35,7 +36,7 @@ pub use records::{Time, WorldRecord};
 use std::collections::VecDeque;
 use std::fmt::{self, Write};
 use std::sync::Arc;
-pub use timer::Stats;
+pub use trial::Stats;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Movement {
@@ -164,8 +165,8 @@ pub struct Events {
     eligible: u64,
     clock: u64,
     writer: Option<writer::Writer>,
-    pending: ArrayVec<Event, 48>,
-    worlds: ArrayVec<WorldRecord, 48>,
+    pending: ArrayVec<Event, 97>,
+    worlds: ArrayVec<WorldRecord, 64>,
 }
 
 impl Events {
@@ -414,9 +415,10 @@ pub struct Runner {
     watching: Option<usize>,
     stance: Stance,
     attempt: u64,
+    pending_finish: Option<u64>,
     pending_replay: Option<Box<replays::Pending>>,
     event_unranked: bool,
-    timer: timer::Timer,
+    timer: trial::TrialState,
     inputs: cin::Stream,
     practice: practice::Practice,
     repeat: Option<practice::Repeat>,
@@ -860,7 +862,7 @@ impl Host {
             Mode::Surf => host.register(modes::Surf)?,
         }
         if features.zones {
-            host.register(timer::Timing)?;
+            host.register(timer::Timing::default())?;
             host.register(records::PersonalBests)?;
         }
         if features.replays {
@@ -1033,7 +1035,7 @@ impl Host {
             practice: practice::Practice::default(),
             inputs: cin::Stream::new(services.physics()),
             event_unranked: false,
-            timer: timer::Timer::new(
+            timer: trial::TrialState::new(
                 services.physics(),
                 services.setup().features.zones && services.setup().features.replays,
             ),
@@ -1041,6 +1043,7 @@ impl Host {
             watching: None,
             stance: Stance::Run,
             attempt: 0,
+            pending_finish: None,
             pending_replay: None,
             repeat: None,
             wr_ns: None,

@@ -136,7 +136,7 @@ impl Archive {
                 )? {
                     splits.push(pg::projection::split(&row)?);
                 }
-                validate_attempt(run, &splits, None)?;
+                validate_attempt(&run, &splits, None)?;
                 tx.commit()?;
                 Ok(Ranked {
                     subject,
@@ -260,7 +260,7 @@ impl Reader<'_> {
                 (record, splits, ghost, bytes)
             }
         };
-        validate_attempt(record.run, &splits, None)?;
+        validate_attempt(&record.run, &splits, None)?;
         Ok(Media::Record {
             record,
             splits,

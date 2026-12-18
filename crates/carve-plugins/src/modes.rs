@@ -31,8 +31,8 @@ impl Plugin for Navigation {
         m: &Movement,
         _: &mut Events,
     ) -> Result<()> {
-        if !r.watching() {
-            r.timer.main.untimed(s.setup().mode, &r.player, m);
+        if !s.setup().features.zones && !r.watching() {
+            r.timer.observe_untimed(s.setup().mode, &r.player, m);
         }
         Ok(())
     }

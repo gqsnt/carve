@@ -455,7 +455,7 @@ impl Storage for Live {
             "persistent submissions require the record queue"
         );
         self.verify_map(run.board.map)?;
-        validate_attempt(run, splits, replay)?;
+        validate_attempt(&run, splits, replay)?;
         let p = run.player;
         let name = self
             .names
