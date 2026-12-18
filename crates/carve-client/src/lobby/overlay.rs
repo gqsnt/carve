@@ -101,6 +101,7 @@ impl Page {
             "ssj" if query.is_empty() => Self::Sheet(Kind::Ssj),
             "maps" | "maplist" => Self::HubMaps,
             "unfinished" | "mapsleft" => Self::Unfinished,
+            "room" if query.is_empty() => Self::Rooms,
             "roommaps" => Self::RoomMaps,
             "saves" if query.is_empty() => Self::Practice,
             _ if query == "menu" => Self::Sheet(Kind::Extension),
@@ -279,7 +280,9 @@ impl Lobby {
                 .and_then(|(_, q)| Text::from(q).ok())
                 .unwrap_or_default();
         }
-        self.live.request = Some(cmd);
+        if page.table().is_some() {
+            self.live.request = Some(cmd);
+        }
     }
 
     pub(super) fn choose_row(&mut self, i: usize) -> Result<Intent> {

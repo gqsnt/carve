@@ -117,6 +117,8 @@ fn hands_overlay() -> Result<()> {
             (Page::Home, Section::Controls, "play"),
             (Page::Rooms, Section::Controls, "rooms"),
             (Page::Maps, Section::Controls, "local"),
+            (Page::HubMaps, Section::Controls, "maps"),
+            (Page::Unfinished, Section::Controls, "unfinished"),
             (
                 Page::Sheet(carve_net::menu::Kind::Styles),
                 Section::Controls,
@@ -131,6 +133,7 @@ fn hands_overlay() -> Result<()> {
             (Page::Practice, Section::Controls, "practice"),
             (Page::Settings, Section::Controls, "settings"),
             (Page::Binds, Section::Controls, "binds"),
+            (Page::Binds, Section::Controls, "conflict"),
             (Page::Settings, Section::Hud, "crosshair"),
             (Page::Settings, Section::Audio, "audio"),
             (Page::Settings, Section::Video, "video"),
@@ -141,16 +144,74 @@ fn hands_overlay() -> Result<()> {
             menu.section = section;
             if tag == "palette" {
                 menu.palette(false);
+            } else if tag == "conflict" {
+                menu.action(crate::lobby::Action::Bind(0));
+                menu.key(winit::keyboard::KeyCode::KeyD, None, false);
+                ensure!(menu.conflict.is_some(), "expected key conflict");
+            } else if tag == "crosshair" {
+                use crate::config::{Sight, Tint};
+                menu.options.profile.update(|cfg| {
+                    let r = &mut cfg.hud.options.reticle;
+                    r.style = Sight::Both;
+                    r.color = Tint::Mint;
+                    r.size = 10;
+                    r.gap = 5;
+                    Ok(())
+                })?;
             }
             frame.check(&mut play, tag, Some(&mut menu))?;
             if tag == "play" {
                 play.hud.check_pause(&frame.target.pixels(&gpu)?)?;
             }
-            if matches!(page, Page::Ranks | Page::Practice | Page::Sheet(_)) {
+            if page.table().is_some() {
                 ensure!(menu.count() > 0, "empty {tag} sheet");
+            }
+            if tag == "maps" {
+                room_frames(&mut play, &mut menu, &frame)?;
             }
         }
     }
+    Ok(())
+}
+
+// The offline renderer has no Hub. Project the first five real catalog
+// entries as a certified list, and round-trip both CRV18 payloads.
+fn room_frames(p: &mut Play, menu: &mut Lobby, frame: &Frame) -> Result<()> {
+    use carve_net::{
+        SessionId, auth,
+        menu::{Kind, Sheet},
+        world::{Personal, flags},
+    };
+    let mut list = p.game.sheet().context("local catalog")?.clone();
+    list.table.kind = Kind::RoomMaps;
+    list.table.pages = 1;
+    for row in &mut list.table.rows {
+        row.detail = "Certified".try_into()?;
+    }
+    let bytes = list.encode().context("certified list")?;
+    p.game.test_sheet = Some(Box::new(Sheet::decode(&bytes).context("certified maps")?));
+    menu.open(Page::RoomMaps);
+    menu.live.request = None;
+    frame.check(p, "room-create", Some(menu))?;
+    assert_eq!(menu.count(), 5);
+    p.game.test_sheet = None;
+    let original = p.game.test_personal.take().context("directory")?;
+    let mut owner = original.clone();
+    owner.private_worlds[0].flags |= flags::OWNER;
+    let epoch = owner.private_worlds[0].epoch;
+    let bytes = owner.encode().context("owner")?;
+    p.game.test_personal = Some(Box::new(
+        Personal::decode(&bytes).context("authorized room")?,
+    ));
+    let invite =
+        auth::ServerKey::generate()?.room_invite(epoch, SessionId(2107), auth::now(), 120)?;
+    p.ui.invite = Some((invite, Instant::now()));
+    menu.open(Page::Rooms);
+    menu.live.recipient = "2107".try_into()?;
+    frame.check(p, "room-owner", Some(menu))?;
+    assert!(menu.live.invite_ready && menu.live.room_owner && !menu.live.solo);
+    p.game.test_personal = Some(original);
+    p.ui.invite = None;
     Ok(())
 }
 
@@ -224,13 +285,23 @@ fn hands_boot() -> Result<()> {
             (Page::Settings, "boot-settings"),
         ] {
             menu.open(page);
-            let before = hud.calls.get();
             gpu.wait(hud.menu_frame(&gpu, &mut menu, &target.color, &target.depth)?)?;
+            let before = hud.calls.get();
+            gpu.upload_counts();
+            let mut prepared = Ok(());
+            let allocs =
+                allocation_counter::measure(|| prepared = hud.prepare_menu(&gpu, &mut menu))
+                    .count_total;
+            prepared?;
+            let (writes, bytes, driver) = gpu.upload_counts();
+            let owned = allocs - driver;
+            gpu.wait(hud.submit_menu(&gpu, &target.color, &target.depth)?)?;
             assert_eq!(hud.calls.get() - before, 1);
+            assert_eq!(owned, 0, "steady boot {tag}");
             assert_eq!(hud.halos(), 0);
             target.save(&gpu, &out.join(format!("{tag}-{w}x{h}.png")))?;
             println!(
-                "HANDS {w}x{h} boot {tag} hud=1 quads={} halos=0 errors={}",
+                "HANDS {w}x{h} boot {tag} hud=1 quads={} halos=0 writes={writes} bytes={bytes} allocs={allocs} driver={driver} owned={owned} errors={}",
                 hud.quads(),
                 gpu.errors()
             );

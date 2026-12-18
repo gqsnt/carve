@@ -187,6 +187,11 @@ impl Controls {
         self.pending = [0.; 2];
     }
     pub fn key(&mut self, key: Key, down: bool) -> Option<Event> {
+        // Releases reconcile accepted presses even through an editor.
+        // Never promote keys first typed in text fields into movement.
+        if down && matches!(self.owner, InputOwner::Typing | InputOwner::Overlay) {
+            return None;
+        }
         let key = if down {
             if self.bindings.action(key).is_none() {
                 key.chord(0)
@@ -203,7 +208,11 @@ impl Controls {
         };
         let entries = &mut self.bindings.entries;
         let e = entries.iter_mut().find(|e| e.key == key)?;
-        if e.down == down {
+        if e.down == down
+            || down
+                && self.owner == InputOwner::Watch
+                && matches!(e.action, Action::Hold(_) | Action::Select(_))
+        {
             return None;
         }
         e.down = down;

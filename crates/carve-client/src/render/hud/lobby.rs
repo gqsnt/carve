@@ -55,6 +55,11 @@ impl Hud {
         color: &TextureView,
         depth: &TextureView,
     ) -> Result<SubmissionIndex> {
+        self.prepare_menu(gpu, menu)?;
+        self.submit_menu(gpu, color, depth)
+    }
+
+    pub(crate) fn prepare_menu(&mut self, gpu: &Gpu, menu: &mut Lobby) -> Result<()> {
         ensure!(self.aspect.is_some(), "menu atlas not loaded");
         self.data.clear();
         let mut c = Canvas {
@@ -82,6 +87,15 @@ impl Hud {
         }
         ensure!(c.data.len() < LIMIT, "menu overlay is full");
         gpu.write_buffer(&self.buffer, 0, cast_slice(&self.data));
+        Ok(())
+    }
+
+    pub(crate) fn submit_menu(
+        &self,
+        gpu: &Gpu,
+        color: &TextureView,
+        depth: &TextureView,
+    ) -> Result<SubmissionIndex> {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         {
             let mut pass = crate::render::begin(&mut enc, color, depth);

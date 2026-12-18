@@ -161,6 +161,7 @@ fn keyboard_mouse_palette_and_vip_use_the_visible_sheet() -> Result<()> {
         ("!maps", Page::HubMaps),
         ("!maplist", Page::HubMaps),
         ("!mapsleft", Page::Unfinished),
+        ("!room", Page::Rooms),
         ("!race menu", Page::Sheet(Kind::Extension)),
     ] {
         assert_eq!(Page::from_command(alias), Some(page));
@@ -171,6 +172,8 @@ fn keyboard_mouse_palette_and_vip_use_the_visible_sheet() -> Result<()> {
         "!s",
         "!b",
         "!ssj all",
+        "!room accept",
+        "!room private",
         "!style normal",
         "/p hurry",
         "say wr",

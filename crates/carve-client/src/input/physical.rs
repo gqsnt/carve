@@ -104,6 +104,28 @@ mod tests {
     }
 
     #[test]
+    fn a_press_begun_in_an_editor_cannot_leak_into_play() {
+        let mut c = Controls::default();
+        for owner in [InputOwner::Typing, InputOwner::Overlay, InputOwner::Watch] {
+            for code in [KeyW, KeyA, KeyS, KeyD, Space, Digit1] {
+                c.route(owner);
+                assert!(c.key(Key::code(code), true).is_none());
+                assert_eq!(c.buttons(), 0);
+                c.route(InputOwner::Play);
+                assert_eq!(c.buttons(), 0);
+                c.key(Key::code(code), false);
+                assert_eq!(c.buttons(), 0);
+            }
+        }
+        c.key(Key::code(KeyW), true);
+        c.route(InputOwner::Typing);
+        c.key(Key::code(KeyW), false);
+        c.key(Key::code(KeyW), true);
+        c.route(InputOwner::Play);
+        assert_eq!(c.buttons(), 0);
+    }
+
+    #[test]
     fn tab_does_not_recapture_the_watch_cursor() {
         let mut c = Controls::new(Bindings::default(), 0., 0.);
         c.route(InputOwner::Watch);

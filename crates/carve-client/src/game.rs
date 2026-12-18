@@ -34,6 +34,8 @@ pub struct Game {
     pub(crate) test_personal: Option<Box<carve_net::world::Personal>>,
     #[cfg(test)]
     pub(crate) test_hub: Option<Box<carve_net::world::HubSummary>>,
+    #[cfg(test)]
+    pub(crate) test_sheet: Option<Box<carve_net::menu::Sheet>>,
     link: Link,
     pub arena: Arc<Arena>,
     pub physics: Physics,
@@ -99,6 +101,8 @@ impl Game {
             test_personal: None,
             #[cfg(test)]
             test_hub: None,
+            #[cfg(test)]
+            test_sheet: None,
             arena,
             link,
             physics,
@@ -224,6 +228,10 @@ impl Game {
     }
 
     pub fn sheet(&self) -> Option<&carve_net::menu::Sheet> {
+        #[cfg(test)]
+        if let Some(s) = self.test_sheet.as_deref() {
+            return Some(s);
+        }
         match &self.link {
             Link::Local(l) => l.server.session(l.id())?.sheet(),
             Link::Remote(r) => r.sheet(),
