@@ -656,7 +656,7 @@ impl Canvas<'_> {
                 m,
                 [a.end() - 170., y - 20., 170., 40.],
                 Action::Defaults,
-                "Reset WASD",
+                "Reset bindings",
                 false,
             );
         } else {

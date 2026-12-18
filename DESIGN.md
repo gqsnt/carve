@@ -1,6 +1,21 @@
 # Carve design
 
-## v0.4.8 · Flow, timing and sound
+## v0.4.9 · Start, stance and presentation
+
+Keep four decisions independent across Waves 1.7.3, 1.7.4 and 2a/2b.
+
+- **Stance** belongs to the runner. `Stance::{Run, Practice, Spectate}` records what I am doing. The client reconstructs it from the authoritative watching state and practice phase. The timer, route, rules and world eligibility determine whether my attempt can rank. Simply being in Run grants no record. Watching parks my body one level deep. Back returns there, preserving practice and ending any prior competitive attempt.
+- **InputOwner** belongs to the local window. `Play`, `Peek`, `Typing`, `Overlay` and `Watch` decide which physical presses to admit and whether to grab the pointer. A packet can update a directory, table or camera without acquiring input. Keep admitted direction keys through Peek and Typing, suspend them under Overlay, and always process releases. A key first pressed in an editor cannot leak into movement. Reserve digits for player binds in Run and Practice. Only Spectate uses 1–4 for focus.
+- **CameraFeed** selects whose eyes I see. `LocalRunner`, `LiveSpectate(session)` and `ReplayTimeline(cursor)` select the source, independently of local controls. Compute spectator vertical speed and wrapped yaw change from successive positions and angles on the source tick clock. Reset on cuts, discontinuities, seeks and target changes. Draw geometric actions in the existing HUD batch.
+- **ContextSurface** selects exactly one course presentation per frame. `Hidden` leaves the running view clear except for transient splits. `Start` fades over 200 ms, `Finish` shows the time immediately, and `EndSummary` moves the result to the corner after four seconds. The finish survives a map teleport. `Practice` has no competitive awards. `Peek` replaces the other surfaces with two rails. Use the actual attempt receipt to promote a result and retire it on restart, even if the next time is identical.
+
+After five seconds or Stage 1 of a run, leaving for practice or spectating takes a 350 ms hold on the initiating button. Release or a changed attempt cancels the hold. Bind pending loads, links and travel to the attempt that requested them. Validate at both transfer boundaries. Table actions also bind to the visible [Sheet generation](docs/UDP.md#tables). Keep all UI in Play, Ranks, Practice and Settings. Interaction uses the normal frame cadence. Apply profile changes in memory and send the latest snapshot to one writer with a 250 ms quiet interval and a flush on close.
+
+### Ranked visual rules from Wave 1.7.3 onward
+
+**3D trajectory line ribbons are permanently cut everywhere**, including Run, Practice, live Spectate and Replay. Keep the old wire number reserved. Run and Practice may display simple CS:S-style 3D markers for the current session and trigger wireframes from `carve-sim`. Keep markers out of saved profiles and databases. These rules also apply to Wave 1.7.4 and 2a/2b.
+
+### Course identity and launch
 
 The [CRV18 envelope](docs/UDP.md) separates hot snapshot values from reliable board state and ordered notices. It leaves motion, collision, proof digests and recorded revisions untouched. Extension ABI v3 adds semantic widget placement, mode and threshold hints plus a flight word for strafes, air ticks and validity. The adapter classifies style-filtered direction changes with the same function as the timer. The client owns layout and color.
 
@@ -8,13 +23,15 @@ The movement revision and the course policy have independent identities. Surf an
 
 `SingleLaunchNoBhop` disables held jumping in Start. Before a grounded command the effective style and selected weapon set the horizontal limit. Landing inside trims again and latches a free checkpoint flag until a clean grounded release. The first airborne command and all subsequent air strafes are unrestricted. A swept entry cancels a running attempt, including a one-command fly-through. Only actual ground contact inside arms a departure and resets aborted jump counts. A floor probe at compilation permits a stationary reset at the designated floating spawn, never an airborne re-entry. Hull departure remains fractional. V2 Bhop strips turnbinds in the client and rejects turn bits on launch or during timing in both authority and CIN verification. Surf keeps turnbinds. No solver or simulation revision changed.
 
+### Flow, timing and sound
+
 The timer compiles a course before play. If a saved checkpoint exactly coincides with a displaced stage at the previous launch, recovery requires a complete map route, matching remaining stages and finish boxes, and a single conflicting checkpoint. It retains saved movement zones and other tracks. It neither edits the database nor waives the next gate during a run. See the [Stage 2 playtest](STATUS.md#replay-the-wave-171-findings).
 
 The client samples speed at fixed tick intervals, interpolates the 50 ms velocity difference in an eight-point ring and advances opacity with frame deltas. A cut resets the ring. Numeric fields use a shared tabular advance. Surf centres the rendered digit count and anchors vertical speed beyond it. Bhop keeps the core below the landing sightline. Opaque surfaces disable the floating glyph halo. Studio scales around the field before the final pixel snap. The overlay preallocates 8,192 instances of 52 bytes and draws once.
 
 The atlas is `Rg8Unorm`. R holds glyph coverage and G holds an exact Euclidean halo, with 0.94 rounded to 240/255 in its flat core. On a white background, linear blending at that opacity alone leaves coral below 4.5:1. The vertex shader computes the smallest increase toward 4.6:1 needed for a given foreground, leaving its RGB untouched. The fragment shader composites that halo under the glyph. The pixel test compares solid glyph pixels and adjacent flat halo pixels after sRGB readback. Translucent history and fading text intentionally have lower opacity.
 
-Intermediate sections may earn their own records. Only the active board can celebrate a finish. Classify each split against the previous personal line and retain its original tick. Select one celebration in descending order of WR, group promotion, PB and finish. A delayed section receipt cannot overwrite this decision.
+Intermediate sections may earn their own records. Only the active board can celebrate a finish. Classify each split against the previous personal line and retain its original tick. Select one celebration in descending order of WR, group promotion, PB, first completion and finish. A delayed section receipt cannot overwrite this decision.
 
 The client defers a flat landing through the next two commands so a takeoff always wins immediately. A discontinuity cancels pending contacts and arms both a 260 ms settling interval and an 850 ms first-contact guard. An intentional jump, ramp or water contact clears the latter. Timer cues have a separate lane. Only an explicit practice cursor can trigger a rewind click.
 

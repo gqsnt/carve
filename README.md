@@ -26,11 +26,15 @@ target/release/carve-client --no-game "$MAPS/bhop_lego2.bsp"
 
 The first raw load builds a private simulation and visual cache. Keep that cache, your profile, any tickets and your database with its adjacent blob directory outside shared distributions. See [playtest and verification](STATUS.md) for bind import and recording.
 
-## Movement tools in v0.4.8
+## Movement tools in v0.4.9
 
-**Flow** centres horizontal speed under the crosshair on surf, with vertical speed alongside. On bhop the timer, speed and jump or stage count sit at the bottom centre, below the landing sightline. Leave the start to fade out the course card. Hold Tab to see the course and session standings while steering. On a Hub, press F2 while holding Tab to browse worlds. The finish shows milliseconds. Use `!r` to dismiss it and restart.
+Esc opens Play, Ranks, Practice and Settings. Ctrl+K searches maps, channels, styles, actions and settings. Select with the mouse or arrows and Enter. Esc backs out. In Settings → Controls, open Key bindings and choose an action, press a physical key, mouse button, wheel direction or chord, then resolve any conflict with Swap or Replace. F2 still works with a non-US keyboard. Settings → HUD previews your crosshair. Advanced sets the quiet chat options and panel heights. Ctrl+H cycles the open chat or console through three heights.
 
-A capped v2 start trims horizontal speed while you prehop and on the way out. Bhop uses the configured straight run speed. Surf uses the zone limit, often 350 u/s. A launch pad can grant extra speed. Explicit anti-prespeed gates still apply.
+Open Ranks or use `!wr` for boards by track, stage and style. Watch a replay or race a ghost directly from a record. In Spectate, 1–4 select a focus target. Esc or Backspace returns to your parked body. After five seconds or Stage 1 of a run, hold the key or mouse button for 350 ms to enter practice or watch. Release early to cancel.
+
+**Flow** centres horizontal speed under the crosshair on surf, with vertical speed alongside. On bhop the timer, speed and jump or stage count sit at the bottom centre, below the landing sightline. Leave the start to fade out the course card. Hold Tab to see the course and session standings while steering. The finish shows milliseconds and settles into a summary after four seconds. Use `!r` to dismiss it and restart.
+
+In Bhop, touch the Start floor to arm the timer. Run up to your normal weapon or style speed, then jump and air-strafe freely. Landing back inside trims your speed and requires a fresh jump after a grounded release. Flying back through Start cancels the run. Special maps can specify a physical ceiling. Surf keeps its zone limit, often 350 u/s, and launch pad exceptions. Explicit anti-prespeed gates still apply. The `+left` and `+right` turnbinds and `cl_yawspeed` apply to Surf only.
 
 Choose `preset` in `[hud]` in your [profile](config/client.toml). Ctrl+F7 opens HUD Studio for the current mode. Click named controls to toggle regions, drag to move and use a corner or the wheel to resize. Enter saves and Esc discards. Per-mode overrides take precedence over a new preset.
 
@@ -73,8 +77,8 @@ target/release/carve-server --config config/channels.toml --maps-dir "$MAPS" --c
 
 The [single-channel profile](config/hub.toml) supports mixed-rate development. The [channel profile](config/channels.toml) binds loopback port 27026 and runs ranked bhop at 100 Hz. Keep a private copy with a unique Hub key. Set the top-level `mapcycle` to the certified maps you installed and keep every named pool within that list. See [Hub policies and limits](DESIGN.md#regional-hub) for scheduling and privacy.
 
-- Hold Tab and press F2. Click a row or press its digit. Use Page Up, Page Down or the wheel for more rows. `!channel 3` wakes Expert in the example. You can play on the current map while the next one loads.
-- `!room bhop_aztec` opens a certified friends room for a VIP or staff account. Add `private` to confirm when the same map is live publicly. Use `!room invite #123` for a signed-in friend, who can type `!room accept`. The owner can use `!room map bhop_lego2` or `!room close`.
+- Open Play → Channels and select a row. Tab keeps steering live and leaves number keys available for bindings. `!channel 3` wakes Expert in the example. You can play on the current map while the next one loads.
+- Choose Play → Rooms → Create Room with a VIP or staff account. Choose a certified map and Solo, Friends & Party or Invite Only. Server policy limits access. The command form is `!room bhop_aztec private party` (or `solo` or `invite`). For a signed-in friend use `!room invite #123` and Copy Invite, or have them type `!room accept`. Invitations expire in two minutes and work only for their recipient. The owner can use `!room map bhop_lego2` or `!room close`.
 - `!party invite #123`, `!party accept`, `!party follow` and `!party leave` manage a group of up to five. `!spec #123` watches a runner. `!follow #123` requests play access to their world.
 - From the server console use `changelevel expert bhop_aztec` to rotate Expert, or `changelevel bhop_eazy_v2` for the landing channel. `metrics` reports listed worlds.
 

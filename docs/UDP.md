@@ -8,7 +8,7 @@ The HUD uses 28 little-endian words and a four-byte change mask. On an ordinary 
 
 The extension values use 27 words. The new word packs an 8-bit strafe count, 16-bit air duration in ticks and 8 flag bits. Bit 0 marks a measured flight. Bits 1–4 mark values rounded up to the next hundredth for gain, sync, efficiency and speed change respectively. These preserve comparisons at a hundredth boundary. Bit 5 marks positive speed changes rounded to zero. Timer IDs 6, 7 and 8 mean faster split, slower split and group promotion. Unknown nonzero tones play a neutral split. Ordered notices carry a separate semantic byte. Unknown values become plain text.
 
-Reliable key numbers 0–17 stay fixed, including Menu (3) and Select (4). Key 18 stays unassigned. The 19 active keys use dense local storage. Limits below apply before fragmentation.
+Reliable key numbers 0–17 stay fixed, including the retired Menu (3) and Select (4) slots. Key 18 stays unassigned. The 19 active keys use dense local storage. Limits below apply before fragmentation.
 
 | Key | Direction | Bytes | Use |
 |---|---|---:|---|
@@ -17,8 +17,12 @@ Reliable key numbers 0–17 stay fixed, including Menu (3) and Select (4). Key 1
 | 14 Ask | Client to server | 128 | Generation-bound actions |
 | 15 Context | Server to client | 1,024 | Complete replacement on join or change |
 | 16 Slots | Server to client | 2,048 | Saved location metadata |
-| 17 Ribbon | Server to client | 512 | Practice trajectory |
+| 17 Ribbon | Server to client | 512 | Reserved and unused. Trajectory ribbons are permanently cut |
 | 19 Personal | Server to client | 1,024 | Party, authorised private directory and capabilities |
+
+### Tables
+
+Sheet (13) carries format 1, the selected track and stage (`u16` each), style byte, stage count (`u16`), a counted list of bonus tracks, a counted list of complete map stems, two column tags and the bounded five-row table including its generation. Counts are bytes. Unknown column tags fall back to text. Ask (14) names the generation and one action. Actions include row selection, watch, race, paging, board change, alternate and close. The server resolves the row against its own snapshot and rejects stale generations or changed attempts. The client may present a table on local input only. These messages reuse the existing reliable limits.
 
 ### Directories and travel
 
@@ -27,10 +31,10 @@ Both directories start with format byte 1. Integers are little-endian. Strings c
 - Hub carries landing ID (`u16`), total public population (`u32`), count of unlisted rooms (`u16`), recommended server and address strings, then up to 32 rows. Hidden worlds contribute neither a row nor a count.
 - Personal carries viewer capabilities (`u32`), a count and up to five party members, then up to eight private rows. Each member has a session and epoch (`u32` each) plus a name. Epoch zero redacts the location. Bits 0–29 unlock the leading listed channel rows in configuration order. Bits 30 and 31 indicate VIP creation and staff status.
 - A row list has a one-byte count. A `u16` length bounds each row. Its fields are channel ID (`u16`), epoch (`u32`), state byte, flags, players and capacity (`u16` each), tier byte, label and optional map stem. A zero tier or empty stem means unknown. Epochs are unique when nonzero. Dormant rows use epoch zero and distinct channel IDs. Unknown row tails are skipped and unknown states disable navigation.
-- State values 0–4 are Dormant, Preparing, Active, Overtime and Draining. Flag bits 0–6 are channel, rotating, locked, private, unlisted, unranked and watch-only. Labels fit 32 bytes. When full stems would overflow the byte budget, the encoder omits the longest map hints first and preserves every destination.
+- State values 0–4 are Dormant, Preparing, Active, Overtime and Draining. Flag bits 0–6 are channel, rotating, locked, private, unlisted, unranked and watch-only. Personal rows also use bit 7 for the room owner and bit 8 for solo access. Labels fit 32 bytes. When full stems would overflow the byte budget, the encoder omits the longest map hints first and preserves every destination.
 - Navigate operation 6 carries a `u16` channel ID. The 81-byte signed room invitation uses scope 4, expiry, generation and recipient session. The Hub checks the recipient, current access and capacity.
 
-Hello and public discovery always use public gravity. After the stateless cookie, a returning Prove can append a session ID and transfer serial (`u32` each) plus a 64-byte client signature binding both to the cookie and ephemeral client key. Serial zero selects the previously authorised generation when its server-side grant is still valid. A nonzero serial permits only a manifest preflight for that session's outstanding Prepare. An ordinary Join cannot redeem it. The encrypted exchange verifies the lease and account again. The old player keeps playing until Prepared, Commit and Enter succeed. Both Commit and Enter recheck access.
+Hello and public discovery always use public gravity. After the stateless cookie, a returning Prove can append a session ID and transfer serial (`u32` each) plus a 64-byte client signature binding both to the cookie and ephemeral client key. Serial zero selects the previously authorised generation when its server-side grant is still valid. A nonzero serial permits only a manifest preflight for that session's outstanding Prepare. An ordinary Join cannot redeem it. The encrypted exchange verifies the lease and account again. The old player keeps playing until Prepared, Commit and Enter succeed. Both Commit and Enter recheck access and the initiating attempt.
 
 ### Context
 

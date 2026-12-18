@@ -60,6 +60,19 @@ safe_zone = "16:9" # full uses the whole display
 timer_step_ms = 50 # 10, 50 or 100
 accel = [8.0, 3.0, 30.0] # enter, exit and full tint in u/s over 50 ms
 vz_dir_color = false
+chat_height = "normal" # compact, normal or expanded
+console_height = "normal"
+calm_chat = true
+calm_commands = true
+
+[hud.reticle]
+style = "dot" # dot, cross, both or off
+size = 4
+gap = 3
+thickness = 2
+opacity = 100
+color = "mint" # mint, white, sky, gold or coral
+outline = true
 
 [hud.ssj]
 cadence = "every" # every, first6_every6 or off
@@ -85,10 +98,11 @@ delta = [10.0, 30.0, 60.0]
 sensitivity = 3.0
 yaw = 0.022
 pitch = 0.022
-cl_yawspeed = 210.0
+cl_yawspeed = 210.0 # degrees per second, Surf turns only
 
 # This table replaces the built-ins. Multiple keys may share an action.
 [binds]
+# "ctrl+f2" = "!r"
 leftarrow = "+left"
 rightarrow = "+right"
 w = "+forward"

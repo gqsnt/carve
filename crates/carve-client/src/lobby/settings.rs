@@ -519,7 +519,7 @@ impl Lobby {
         Ok(())
     }
     pub(super) fn reset_keys(&mut self) -> Result<()> {
-        const CONFIRM: &str = "Select Reset again to restore the default WASD keys";
+        const CONFIRM: &str = "Select Reset again to replace all bindings with defaults";
         if self.note.as_ref().is_none_or(|(s, _)| s != CONFIRM) {
             self.message(CONFIRM);
             return Ok(());
@@ -527,7 +527,7 @@ impl Lobby {
         let mut b = self.options.binds.clone();
         b.set_pairs(&Bindings::default().pairs())?;
         self.save_keys(b)?;
-        self.message("Default WASD binds restored");
+        self.message("Default bindings restored");
         Ok(())
     }
     pub(super) fn bind_key(&mut self, key: Option<Key>) -> Result<()> {
