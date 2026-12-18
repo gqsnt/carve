@@ -67,7 +67,10 @@ def main():
         result = subprocess.run([release / "examples/measure", bsp, db, str(players),
                                  str(ticks if players else 0), cache if cached else "raw", mode, opts.backend],
                                 check=True, text=True, stdout=subprocess.PIPE)
-        return next(csv.DictReader(result.stdout.splitlines()))
+        # Idle RSS includes a bound ServerRuntime, which announces its world before the CSV.
+        lines = (s for s in result.stdout.splitlines() if not s.startswith("Hub generation "))
+        row, = csv.DictReader(lines)
+        return row
 
     def save(name, rows):
         with (out / name).open("w", newline="") as f:

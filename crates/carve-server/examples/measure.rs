@@ -65,9 +65,9 @@ impl Pilot {
         let heading = self.yaw + ((seed + 11) % 23) as f32 - 11.;
         let mut cmd = UserCmd {
             yaw: heading,
-            // Surf requires a new jump edge. Hold space only on servers
-            // that provide auto-bhop, otherwise press again on contact.
-            buttons: if server.host.physics().autobhop || p.grounded() {
+            // Release jump for a grounded tick on a CRS2 start. Otherwise
+            // holding through the landing blocks every subsequent launch.
+            buttons: if !r.io.start_land_lock && (server.host.physics().autobhop || p.grounded()) {
                 buttons::JUMP
             } else {
                 0
@@ -115,8 +115,8 @@ impl Pilot {
 }
 
 // One extra line per player per two seconds, staggered. A pilot's
-// original restart always wins a collision. Keep the movement in generate()
-// unchanged for the v0.1 comparison and both expanded storage backends.
+// original restart always wins a collision. Both storage backends share
+// the same movement, including the CRS2 release on Bhop starts.
 const MIX: [&str; 10] = [
     "!wr",
     "!top",
