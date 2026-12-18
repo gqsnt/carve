@@ -93,7 +93,7 @@ pub(super) fn migrate(sql: &mut Client, blobs: Option<&FileBlobStore>) -> Result
         }
         hub::check_pg(&mut tx, version < 9)?;
         if version < 9 {
-            tx.batch_execute(include_str!("../migrations/009.sql"))?;
+            tx.batch_execute(include_str!("009.sql"))?;
             tx.batch_execute(
                 "ALTER TABLE runs ADD COLUMN cin_inline BYTEA CHECK(cin_inline IS NULL
                   OR (cin_sha256 IS NOT NULL AND octet_length(cin_inline) BETWEEN 9 AND 4096));
