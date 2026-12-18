@@ -1,6 +1,12 @@
 # Carve v0.5.0-alpha.1 · Playtest and verification
 
-Upgrade both endpoints to [CRV19 + CRS2](docs/UDP.md). Start with [server setup and upgrades](README.md#host-on-loopback). The local Wave 1.8a evidence lives in `artifacts/wave1_8a/`. The prior broadcast and water galleries remain in `artifacts/wave1_7_2d/`.
+Upgrade both endpoints to [CRV19 + CRS2](docs/UDP.md). Start with [server setup and upgrades](README.md#host-on-loopback). Both databases remain at v9. The [v3 decision record](docs/ADR_V3_FREEZE.md) sets the boundaries for the upcoming schema and protocol changes.
+
+## Wave 2.0 · verification
+
+Run `cargo test -p carve-sim --test shipped` in debug and with `--release` for the two production movement hashes. Run `cargo test -p carve-net --test enum_wire_ids --test crv19_envelope` for the frozen IDs and packet vectors. On the provisioned qualification host, `python3 tools/qualify/run.py exact` checks the movement and proof goldens. `python3 tools/qualify/run.py oracle` checks options-off SDK bit equality and requires the sub-tolerance negative control to fail in both builds. Verify human recordings separately [against their pinned maps](#verify-a-recording).
+
+Machine-local evidence lives in `artifacts/wave2_0/summary.md` and `artifacts/wave2_0/census.md`. GPU pacing and the 500-player loopback results remain in `artifacts/wave1_8a/`. The prior broadcast and water galleries remain in `artifacts/wave1_7_2d/`.
 
 ## Check ranking and rotation
 

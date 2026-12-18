@@ -1,5 +1,11 @@
 # Carve design
 
+## Wave 2.0 · compatibility boundary
+
+The [v3 decision record](docs/ADR_V3_FREEZE.md) governs Waves 2.1 through 3.0. The current build keeps CRV19, both v9 stores and the original proof bytes. Simulation and world-transition IDs have [explicit numeric codecs](crates/carve-net/tests/enum_wire_ids.rs). Replay reads the recorded revision before decoding the 51-byte physics block and 25-word player state. It restores the [saved collision tree](crates/carve-bsp/src/collision/tree.rs) in traversal order.
+
+V1 and V2 retain their board digests. The shipped ranked presets distinguish Surf and Bhop on the same course. Identical overrides can collide on stages 0 and 1. The [successor helper](crates/carve-plugins/src/trial.rs) binds mode and stage explicitly and has no live callers. The detector observes movement synchronously. Proof replay checks one sample per applied command.
+
 ## v0.5.0-alpha.1 · From input to record
 
 1. A single `ServerRuntime` owns the UDP socket, cookie gate and scheduled worlds. Each `Endpoint` selects commands and emits snapshots for one `World`. Local play steps the same world directly. The world receives an immutable policy and sends typed requests back to the runtime. A channel owns its map pool and ballot. A prepared successor can take traffic while an existing attempt finishes on its pinned course.
