@@ -258,13 +258,38 @@ impl TextPane {
         self.clear_input();
     }
 }
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchView {
+    #[default]
+    Normal,
+    Full,
+    Clean,
+}
+
+impl WatchView {
+    fn cycle(self, reverse: bool) -> Self {
+        use WatchView::*;
+        match (self, reverse) {
+            (Normal, false) | (Clean, true) => Full,
+            (Full, false) | (Normal, true) => Clean,
+            (Clean, false) | (Full, true) => Normal,
+        }
+    }
+}
+
 pub struct Interface {
     pub invite: Option<(carve_net::auth::Invite, std::time::Instant)>,
     pub protection: Protection,
     pub studio: studio::Studio,
     pub panel: Panel,
     pub hud: bool,
+    /// Effective layout (or Studio draft). Resolve on transitions, never per quad.
     pub mode_hud: crate::config::ModeHud,
+    mode: carve_sim::Mode,
+    watching: bool,
+    watch_view: WatchView,
+    play_hud: crate::config::ModeHud,
+    watch_hud: crate::config::ModeHud,
     pub crosshair: bool,
     pub zones: bool,
     pub debug: bool,
@@ -291,6 +316,11 @@ impl Default for Interface {
             panel: Panel::Play,
             hud: true,
             mode_hud: Default::default(),
+            mode: carve_sim::Mode::Surf,
+            watching: false,
+            watch_view: WatchView::Normal,
+            play_hud: Default::default(),
+            watch_hud: crate::config::ModeHud::broadcast(carve_sim::Mode::Surf),
             crosshair: true,
             zones: false,
             debug: false,
@@ -368,14 +398,59 @@ impl Interface {
             .take(4)
     }
 
+    pub(crate) fn set_profiles(&mut self, game: &Game, settings: crate::config::HudSettings) {
+        self.options = settings.options;
+        self.mode = game.mode();
+        self.play_hud = settings.mode(self.mode);
+        self.watch_hud = settings.watch(self.mode);
+        self.observe_stance(game.view.hud.watching.is_some());
+        self.resolve_hud();
+    }
+
+    fn observe_stance(&mut self, watching: bool) {
+        if self.watching != watching {
+            self.watching = watching;
+            self.watch_view = WatchView::Normal;
+            self.last_split = 0;
+            self.split_time = Duration::ZERO;
+            if !self.studio.active {
+                self.resolve_hud();
+            }
+        }
+    }
+
+    fn resolve_hud(&mut self) {
+        use crate::config::ModeHud;
+        self.mode_hud = match (self.watching, self.watch_view) {
+            (false, _) => self.play_hud,
+            (true, WatchView::Normal) => self.watch_hud,
+            (true, WatchView::Full) => ModeHud::watch_full(self.mode),
+            (true, WatchView::Clean) => ModeHud::blank(self.mode),
+        };
+    }
+
+    pub fn cycle_watch(&mut self, reverse: bool) {
+        if self.watching && self.panel == Panel::Play && !self.studio.active {
+            self.watch_view = self.watch_view.cycle(reverse);
+            self.resolve_hud();
+        }
+    }
+
+    pub fn cinema(&self) -> bool {
+        self.watching && self.watch_view == WatchView::Clean && !self.studio.active
+    }
+
+    pub fn zones_visible(&self) -> bool {
+        self.zones && !self.watching
+    }
+
     pub(crate) fn configure_hud(
         &mut self,
         game: &mut Game,
         settings: crate::config::HudSettings,
     ) -> Result<()> {
         use crate::config::{Cadence, Preset};
-        self.options = settings.options;
-        self.mode_hud = settings.mode(game.mode());
+        self.set_profiles(game, settings);
         game.motion.accel = self.options.accel;
         self.flow = Default::default();
         self.hints = game.controls.bindings.course_hints();
@@ -423,6 +498,7 @@ impl Interface {
             line.life = line.life.saturating_sub(delta);
         }
         let view = &game.view;
+        self.observe_stance(view.hud.watching.is_some());
         self.network = if self.debug { game.network() } else { None };
         self.flow.update(
             &game.motion,
@@ -474,6 +550,7 @@ impl Interface {
             Event::Console => self.open(game, Panel::Console),
             Event::Chat => self.open(game, Panel::Chat),
             Event::Pause => return Intent::Overlay,
+            Event::WatchView { reverse } => self.cycle_watch(reverse),
         }
         Intent::None
     }

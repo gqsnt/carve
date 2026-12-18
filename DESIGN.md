@@ -1,5 +1,14 @@
 # Carve design
 
+## v0.4.10 · Spectate and replay
+
+`Interface` selects the local HUD independently of stance, camera feed and input ownership. Entering Spectate starts in **Normal**. A focus switch, pause or seek keeps the selected view. V advances to **Full**, then **Clean**, then Normal. Shift reverses the order. The server sees only the existing playback requests.
+
+- Normal uses the mode’s broadcast layout plus sparse overrides in `[hud.watch.surf]` or `[hud.watch.bhop]`. Full always starts from the built-in layout, with live context, standings and chat or a replay transport. Changing a Play preset leaves both watch profiles intact. Vertical speed remains available to telemetry but `show_vz` defaults to false in every preset, mode and stance.
+- The clock and comparisons sit above a clear middle. Speed, actions, turn and Sync or Stage share a fixed shelf. Each mark has its own dark rim in the existing quad batch. The replay bar occupies a separate bottom lane. If space runs out, keyboard playback remains available. A focused runner supplies live sync. A replay supplies the recorded run’s totals, labelled RUN SYNC. A clip with no inputs or statistics shows a dash.
+- Clean exits layout before the small-window fallback. It preserves the debug preference and allows explicit editors and menus. All watch views suppress zone geometry. The window hides the watch cursor unless the transport is interactive. Only local input ownership can grab the pointer.
+- Studio captures mode and Play or Spectate on entry. Editing from any watch view opens a Normal draft. Cancel restores the previous view. Saving updates just that profile and selects Normal. The renderer and scrub hit test resolve the same placement. Drag offsets use thousandths of the selected safe width and viewport height, including on ultrawide displays. Studio owns pointer input during a preview.
+
 ## v0.4.9 · Start, stance and presentation
 
 Keep four decisions independent across Waves 1.7.3, 1.7.4 and 2a/2b.
@@ -27,7 +36,7 @@ The movement revision and the course policy have independent identities. Surf an
 
 The timer compiles a course before play. If a saved checkpoint exactly coincides with a displaced stage at the previous launch, recovery requires a complete map route, matching remaining stages and finish boxes, and a single conflicting checkpoint. It retains saved movement zones and other tracks. It neither edits the database nor waives the next gate during a run. See the [Stage 2 playtest](STATUS.md#replay-the-wave-171-findings).
 
-The client samples speed at fixed tick intervals, interpolates the 50 ms velocity difference in an eight-point ring and advances opacity with frame deltas. A cut resets the ring. Numeric fields use a shared tabular advance. Surf centres the rendered digit count and anchors vertical speed beyond it. Bhop keeps the core below the landing sightline. Opaque surfaces disable the floating glyph halo. Studio scales around the field before the final pixel snap. The overlay preallocates 8,192 instances of 52 bytes and draws once.
+The client samples speed at fixed tick intervals, interpolates the 50 ms velocity difference in an eight-point ring and advances opacity with frame deltas. A cut resets the ring. Numeric fields use a shared tabular advance. Surf centres the rendered digit count and anchors optional vertical speed beyond it. Bhop keeps the core below the landing sightline. Opaque surfaces disable the floating glyph halo. Studio scales around the field before the final pixel snap. The overlay preallocates 8,192 instances of 52 bytes and draws once.
 
 The atlas is `Rg8Unorm`. R holds glyph coverage and G holds an exact Euclidean halo, with 0.94 rounded to 240/255 in its flat core. On a white background, linear blending at that opacity alone leaves coral below 4.5:1. The vertex shader computes the smallest increase toward 4.6:1 needed for a given foreground, leaving its RGB untouched. The fragment shader composites that halo under the glyph. The pixel test compares solid glyph pixels and adjacent flat halo pixels after sRGB readback. Translucent history and fading text intentionally have lower opacity.
 

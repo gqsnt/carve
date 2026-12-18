@@ -31,6 +31,8 @@ const _: () = assert!(size_of::<Quad>() == 52);
 pub struct Hud {
     #[cfg(test)]
     pub(crate) calls: std::cell::Cell<u64>,
+    #[cfg(test)]
+    pub(crate) uploads: u64,
     #[cfg(all(test, feature = "audio"))]
     pub(crate) prepare_ns: u128,
     pipeline: RenderPipeline,
@@ -41,6 +43,7 @@ pub struct Hud {
     atlas: Atlas,
     labels: [String; 6],
     data: Vec<Quad>,
+    viewport: [u32; 2],
     pub logical: [f32; 2],
     pub boxes: crate::interface::studio::Regions,
     aspect: Option<f32>,
@@ -183,6 +186,8 @@ impl Hud {
         let mut hud = Self {
             #[cfg(test)]
             calls: Default::default(),
+            #[cfg(test)]
+            uploads: 0,
             #[cfg(all(test, feature = "audio"))]
             prepare_ns: 0,
             pipeline,
@@ -193,6 +198,7 @@ impl Hud {
             group,
             labels,
             data: Vec::with_capacity(LIMIT),
+            viewport: size,
             logical: [0.; 2],
             boxes: Default::default(),
             aspect,
@@ -201,6 +207,19 @@ impl Hud {
         hud.resize(gpu, size)?;
         gpu.check()?;
         Ok(hud)
+    }
+
+    pub(crate) fn sync_viewport(
+        &mut self,
+        gpu: &Gpu,
+        size: [u32; 2],
+        multiplier: f32,
+    ) -> Result<()> {
+        if self.viewport != size || self.multiplier != multiplier {
+            self.multiplier = multiplier;
+            self.resize(gpu, size)?;
+        }
+        Ok(())
     }
 
     pub fn resize(&mut self, gpu: &Gpu, [w, h]: [u32; 2]) -> Result<()> {
@@ -223,9 +242,14 @@ impl Hud {
             );
             self.aspect = menu.then_some(ratio);
         }
+        self.viewport = [w, h];
         let (w, h) = (w.max(1) as f32, h.max(1) as f32);
         self.logical = [w / scale, h / scale];
         gpu.write_buffer(&self.resolution, 0, cast_slice(&[2. / w, -2. / h, 0., 0.]));
+        #[cfg(test)]
+        {
+            self.uploads += 1;
+        }
         Ok(())
     }
 
@@ -240,8 +264,16 @@ impl Hud {
         };
         self.boxes = Default::default();
         canvas.layout(game, ui, &self.labels, &mut self.boxes);
-        if !self.data.is_empty() {
-            gpu.write_buffer(&self.buffer, 0, cast_slice(&self.data));
+        self.upload_quads(gpu);
+    }
+    fn upload_quads(&mut self, gpu: &Gpu) {
+        if self.data.is_empty() {
+            return;
+        }
+        gpu.write_buffer(&self.buffer, 0, cast_slice(&self.data));
+        #[cfg(test)]
+        {
+            self.uploads += 1;
         }
     }
     pub fn visible(&self) -> bool {

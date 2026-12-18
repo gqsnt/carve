@@ -283,6 +283,10 @@ impl Key {
             ..self
         }
     }
+    pub(super) fn without_shift(self) -> Self {
+        self.chord(self.mods & !2)
+    }
+
     pub fn modifier(self) -> u8 {
         match self.button {
             Button::Code(ControlLeft | ControlRight) => 1,

@@ -635,8 +635,8 @@ mod tests {
             assert_eq!(settings.bhop.ssj_rows, rows);
             assert_eq!(settings.bhop.show_efficiency, rows > 1);
             assert_eq!(settings.bhop.show_keypresses, rows == 6);
-            assert_eq!(settings.bhop.show_vz, rows == 6);
-            assert!(settings.surf.show_vz && !settings.surf.show_ssj);
+            assert!(!settings.bhop.show_vz);
+            assert!(!settings.surf.show_vz && !settings.surf.show_ssj);
             let mut next = old.clone();
             next.hud.bhop.show_weapon = true;
             next.hud.surf.layout.timer.percent = 130;
@@ -647,6 +647,60 @@ mod tests {
             }
             assert!(saved.contains("layout.timer") && !saved.contains("layout.movement"));
             assert!(!saved.contains("show_weapon") && !saved.contains("ssj_rows"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_huds_get_sparse_independent_broadcast_profiles() -> Result<()> {
+        use carve_sim::Mode::*;
+        for preset in [Preset::Flow, Preset::Standard, Preset::Telemetry] {
+            let hud = HudSettings::preset(preset);
+            for mode in [Surf, Bhop] {
+                assert!(!hud.mode(mode).show_vz);
+                assert_eq!(hud.watch(mode), ModeHud::broadcast(mode));
+                for m in [hud.watch(mode), ModeHud::watch_full(mode)] {
+                    assert!(!m.show_vz && !m.show_strafetrainer && !m.show_crosshair);
+                    assert!(m.show_actions && m.show_turn);
+                    assert_eq!(m.show_sync, mode == Bhop);
+                    assert_eq!(m.show_stage, mode == Surf);
+                }
+            }
+            assert!(!toml::to_string(&hud)?.contains("watch"));
+        }
+        let raw = "[hud]\npreset='telemetry'\n[hud.surf]\nshow_vz=true # explicit\n[hud.bhop]\nshow_sync=false\n";
+        let old: ClientConfig = toml::from_str(raw)?;
+        assert!(old.hud.surf.show_vz);
+        assert_eq!(old.hud.spectate_bhop, ModeHud::broadcast(Bhop));
+        let mut next = old.clone();
+        next.hud.spectate_bhop.show_scrub = true;
+        next.hud.spectate_bhop.layout.scrub.x = 34;
+        next.hud.spectate_surf.show_vz = true;
+        let saved = encode(&old, raw, &next)?;
+        assert!(saved.contains("[hud.watch.surf]") && saved.contains("[hud.watch.bhop]"));
+        assert!(saved.contains("[hud.watch.bhop.layout.scrub]") && !saved.contains("layout.timer"));
+        assert!(saved.contains("show_vz=true # explicit"));
+        assert_eq!(toml::from_str::<ClientConfig>(&saved)?, next);
+        let reset = encode(&next, &saved, &old)?;
+        assert!(!reset.contains("watch"));
+        assert_eq!(toml::from_str::<ClientConfig>(&reset)?, old);
+        Ok(())
+    }
+
+    #[test]
+    fn supply_watch_shortcut_only_when_missing_and_free() -> Result<()> {
+        use crate::input::Key;
+        use winit::keyboard::KeyCode::KeyV;
+        for (binding, expected) in [
+            ("w='+forward'", Some("watchview")),
+            ("v='+use'", Some("+use")),
+            ("x='watchview'", None),
+        ] {
+            let raw = format!("[binds]\n{binding}\n");
+            let cfg: ClientConfig = toml::from_str(&raw)?;
+            let mut keys = cfg.bindings()?;
+            keys.default_watch_key();
+            assert_eq!(keys.action(Key::code(KeyV)), expected);
         }
         Ok(())
     }
@@ -714,6 +768,10 @@ music = 12 # ambience
             "[audio]\nfootsteps=101",
             "[audio]\nmute_mask=256",
             "[audio]\nmovement_preset='other'",
+            "[hud.watch]\nbhop=1",
+            "[hud.watch]\nfull=true",
+            "[hud.watch.surf]\nshow_scub=true",
+            "[hud.watch.bhop.layout.scrub]\npercent=201",
             "[hud]\ntimer_step_ms=15",
             "[hud]\naccel=[8.0,9.0,30.0]",
             "[hud]\naccel=[8.0,3.0,inf]",

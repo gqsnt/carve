@@ -278,6 +278,7 @@ const ACTIONS: &[(&str, &str)] = &[
     ("!wr", "World record"),
     ("!pr", "Personal record"),
     ("!bot", "Watch replay"),
+    ("watchview", "Cycle spectator HUD"),
     ("!hide", "Hide runners"),
     ("+showscores", "Show records"),
     ("messagemode", "Chat"),
@@ -342,8 +343,7 @@ impl Lobby {
             }
         }
         play.game.motion.accel = hud.options.accel;
-        play.ui.options = hud.options;
-        play.ui.mode_hud = hud.mode(play.game.mode());
+        play.ui.set_profiles(&play.game, hud);
         self.open(Page::Home);
     }
 
@@ -421,6 +421,8 @@ impl Lobby {
                     preset.bhop.layout = c.hud.bhop.layout;
                     preset.surf.show_crosshair = c.hud.surf.show_crosshair;
                     preset.bhop.show_crosshair = c.hud.bhop.show_crosshair;
+                    preset.spectate_surf = c.hud.spectate_surf;
+                    preset.spectate_bhop = c.hud.spectate_bhop;
                     preset.options = c.hud.options;
                     preset.options.preset = next;
                     c.hud = preset;
@@ -507,7 +509,8 @@ impl Lobby {
         }
         self.bound();
     }
-    fn save_keys(&mut self, b: Bindings) -> Result<()> {
+    fn save_keys(&mut self, mut b: Bindings) -> Result<()> {
+        b.default_watch_key();
         self.options.profile.update(|c| {
             c.binds = Some(b.pairs());
             Ok(())
@@ -566,6 +569,47 @@ impl Lobby {
 mod tests {
     use super::*;
     use winit::{event::MouseButton, keyboard::KeyCode::*};
+
+    #[test]
+    fn watch_binding_and_play_presets_stay_independent() -> Result<()> {
+        use crate::input::{Controls, Event, InputOwner};
+        let options =
+            Options::parse(vec!["--no-config".into(), "--no-cfg".into()])?.context("options")?;
+        let mut m = Lobby::new(options);
+        m.open(Page::Binds);
+        let i = m
+            .rows
+            .iter()
+            .position(|r| r.cmd == "watchview")
+            .context("watch binding")?;
+        assert_eq!(m.rows[i].key, Some(Key::code(KeyV)));
+        m.action(Action::Bind(i));
+        m.key(KeyX, None, false);
+        let mut c = Controls::default();
+        c.route(InputOwner::Watch);
+        for key in [KeyV, KeyX] {
+            for reverse in [false, true] {
+                let chord = Key::code(key).chord(if reverse { 2 } else { 0 });
+                assert_eq!(c.key(chord, true), Some(Event::WatchView { reverse }));
+                assert_eq!(c.key(chord, true), None);
+                c.key(Key::code(key), false);
+            }
+            c.bindings = m.options.profile.data.bindings()?;
+            assert_eq!(c.key(Key::code(KeyV), true), None);
+        }
+        m.open(Page::Settings);
+        let hud = &mut m.options.profile.data.hud;
+        hud.spectate_surf.show_scrub = true;
+        hud.spectate_bhop.layout.turn.x = -82;
+        let before = *hud;
+        for _ in 0..3 {
+            m.setting(Setting::HudPreset)?;
+            let hud = m.options.profile.data.hud;
+            assert_eq!(hud.spectate_surf, before.spectate_surf);
+            assert_eq!(hud.spectate_bhop, before.spectate_bhop);
+        }
+        Ok(())
+    }
 
     #[test]
     fn capture_replace_controls_and_reticle_round_trip() -> Result<()> {

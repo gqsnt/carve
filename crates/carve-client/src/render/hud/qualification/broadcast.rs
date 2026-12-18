@@ -1,0 +1,370 @@
+//! Render identical specimens over four backgrounds. Classify pixels from
+//! geometry and atlas coverage only, independently of the observed RGB.
+use super::*;
+use carve_sim::buttons::*;
+
+#[derive(Default)]
+struct Contrast {
+    bright: Option<f64>,
+    dark: f64,
+    ink: usize,
+    rim: usize,
+}
+
+impl Contrast {
+    fn sample(&mut self, foreground: bool, rgb: &[u8]) {
+        let y = luminance(rgb);
+        if foreground {
+            self.ink += 1;
+            self.bright = Some(self.bright.unwrap_or(1.).min(y));
+        } else {
+            self.rim += 1;
+            self.dark = self.dark.max(y);
+        }
+    }
+
+    fn check(&self, name: &str, bg: &str, w: usize, h: usize) -> Result<()> {
+        let fg = self.bright.context("missing solid foreground")?;
+        let ratio = (fg + 0.05) / (self.dark + 0.05);
+        println!(
+            "MARK {w}x{h} {bg} {name} ink={} halo={} fg={fg:.6} dark={:.6} ratio={ratio:.5}",
+            self.ink, self.rim, self.dark
+        );
+        ensure!(self.rim > 0 && ratio >= 4.5, "{bg} {name} ratio={ratio}");
+        Ok(())
+    }
+}
+
+// Signed distance to the rotated roundrect or ring, in physical pixels.
+// Ignore partially covered samples, including where a later edge overlaps.
+fn distance(q: &Quad, x: f32, y: f32) -> f32 {
+    let [cx, cy, w, h] = q.rect;
+    let [r, b, c, s] = q.style;
+    let u = ((x - cx) * c + (y - cy) * s).abs() - w * 0.5 + r;
+    let v = ((y - cy) * c - (x - cx) * s).abs() - h * 0.5 + r;
+    let d = u.max(0.).hypot(v.max(0.)) + u.max(v).min(0.) - r;
+    if b > 0. {
+        (d + b * 0.5).abs() - b * 0.5
+    } else {
+        d
+    }
+}
+
+impl Hud {
+    pub(crate) fn check_play_vertical(&mut self, gpu: &Gpu, g: &mut Game) {
+        use crate::config::{HudSettings, Preset};
+        use carve_sim::game::Phase;
+        let old = g.view.hud.phase;
+        g.motion.vz = -516;
+        g.motion.show_vz = true;
+        for preset in [Preset::Flow, Preset::Standard, Preset::Telemetry] {
+            for phase in [Phase::Running, Phase::Practice] {
+                g.view.hud.phase = phase;
+                let mut ui = Interface::default();
+                ui.set_profiles(g, HudSettings::preset(preset));
+                ui.update(g, std::time::Duration::from_millis(300));
+                let arrow = self.atlas.glyph(Face::Label, '↓').uv;
+                self.prepare(gpu, g, &ui);
+                let stock = self.data.len();
+                assert!(!self.data.iter().any(|q| q.uv == arrow));
+                ui.mode_hud.show_vz = true;
+                self.prepare(gpu, g, &ui);
+                assert_eq!(self.data.len(), stock + 4);
+                let i = self.data.iter().position(|q| q.uv == arrow).unwrap();
+                assert!(
+                    self.data[i..i + 4]
+                        .iter()
+                        .map(|q| q.uv)
+                        .eq("↓516".chars().map(|c| self.atlas.glyph(Face::Label, c).uv))
+                );
+                let y = self.data[i].rect[1];
+                ui.mode_hud.layout.vertical.y = -100;
+                self.prepare(gpu, g, &ui);
+                assert!(
+                    (y - self.data[i].rect[1] - self.logical[1] * 0.1 * self.atlas.scale).abs()
+                        <= 1.
+                );
+                println!(
+                    "VERTICAL {:?} {phase:?} {preset:?} default=off opt_in=ok placement=ok",
+                    g.mode()
+                );
+            }
+        }
+        g.view.hud.phase = old;
+    }
+
+    pub(crate) fn specimens(&mut self, gpu: &Gpu, g: &Game, ui: &Interface, bg: &str) {
+        self.data.clear();
+        let [w, h] = self.logical;
+        let mut c = Canvas {
+            halo: true,
+            field: None,
+            a: &self.atlas,
+            data: &mut self.data,
+            size: self.logical,
+        };
+        match bg {
+            "white" => c.rect([0., 0., w, h], 0., [255; 4]),
+            "night" => c.rect([0., 0., w, h], 0., theme::HALO),
+            _ => {}
+        }
+        // Include both Surf chevrons even in the Bhop sky stress case.
+        c.pad(true, FORWARD | LEFT | RIGHT | DUCK | TURN_LEFT);
+        c.turn(g);
+        c.split(g, ui);
+        self.upload_quads(gpu);
+    }
+
+    pub(crate) fn contrast(&self, pixels: &[u8], bg: &str) -> Result<()> {
+        let scale = self.atlas.scale;
+        let [w, h] = self.logical.map(|x| (x * scale).round() as usize);
+        let at = |x: usize, y: usize| &pixels[4 * (y * w + x)..4 * (y * w + x) + 3];
+        match bg {
+            "white" => assert_eq!(at(4, 4), [255; 3]),
+            "night" => assert_eq!(at(4, 4), &theme::HALO[..3]),
+            _ => {}
+        }
+        // Regions are centred on the sampled controls. Use the last
+        // covering primitive, so internal dark symbols are tested too.
+        let shapes: Vec<_> = self
+            .data
+            .iter()
+            .filter(|q| q.style[0] >= 0. && q.rect[2] < w as f32)
+            .collect();
+        let dot = shapes
+            .iter()
+            .find(|q| q.rect[2] == 8. * scale && q.rect[3] == 8. * scale)
+            .context("dot")?;
+        let offset = (dot.rect[0] - w as f32 / 2.) / scale;
+        for (name, dx, dy, a, b, ink, pressed) in [
+            ("released", -16., 125., 7., 7., theme::INK, false),
+            ("keyline", -16., 125., 12.5, 11., theme::INK_2, false),
+            ("pressed", -16., 148., 12.5, 11., theme::MINT, true),
+            ("conflict-left", -42., 125., 12.5, 11., theme::CORAL, true),
+            ("conflict-right", 10., 125., 12.5, 11., theme::CORAL, true),
+            ("jump", 42., 148., 7., 7., theme::INK, false),
+            ("duck", 42., 125., 12.5, 11., theme::MINT, true),
+            ("turn-active", -68., 125., 9., 8., theme::MINT, false),
+            ("turn-idle", 68., 125., 9., 8., theme::INK_2, false),
+            ("dot", offset, 106., 5., 5., theme::MINT, false),
+            ("rail", 0., 106., 20., 5., theme::INK_2, false),
+        ] {
+            let mut rim = Contrast::default();
+            let mut symbol = Contrast::default();
+            let cx = w as f32 * 0.5 + dx * scale;
+            let cy = h as f32 - dy * scale;
+            for x in (cx - a * scale).ceil() as usize..(cx + a * scale) as usize {
+                for y in (cy - b * scale).ceil() as usize..(cy + b * scale) as usize {
+                    for q in shapes.iter().rev() {
+                        let d = distance(q, x as f32 + 0.5, y as f32 + 0.5);
+                        if d > 0.51 {
+                            continue;
+                        }
+                        if d < -0.51 {
+                            let fg = q.color == ink;
+                            if fg || q.color == theme::HALO {
+                                rim.sample(fg, at(x, y));
+                            }
+                            if pressed && (fg || q.color == theme::BADGE_INK) {
+                                symbol.sample(fg, at(x, y));
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            rim.check(name, bg, w, h)?;
+            if pressed {
+                symbol.check(&format!("{name}-symbol"), bg, w, h)?;
+            }
+        }
+        let source = Atlas::new(scale, false)?;
+        for (name, ink) in [
+            ("PB", theme::INK_2),
+            ("gain", theme::MINT),
+            ("WR", theme::GOLD),
+            ("loss", theme::CORAL),
+        ] {
+            let mut result = Contrast::default();
+            for q in self
+                .data
+                .iter()
+                .filter(|q| q.style[0] == -3. && q.color == ink)
+            {
+                let [x, y, a, b] = q.rect;
+                let left = (x - a * 0.5).round() as usize;
+                let top = (y - b * 0.5).round() as usize;
+                let u = (q.uv[0] * source.width as f32).round() as usize;
+                let v = (q.uv[1] * source.height as f32).round() as usize;
+                for i in 0..a as usize {
+                    for j in 0..b as usize {
+                        let k = 2 * ((v + j) * source.width + u + i);
+                        let rgb = at(left + i, top + j);
+                        match source.pixels[k..k + 2] {
+                            [255, _] => result.sample(true, rgb),
+                            [0, 240] => result.sample(false, rgb),
+                            _ => (),
+                        }
+                    }
+                }
+            }
+            result.check(name, bg, w, h)?;
+        }
+        Ok(())
+    }
+}
+
+impl Hud {
+    /// Exercise the actual layout path with zero or one enabled group, so
+    /// incidental text elsewhere cannot satisfy a telemetry assertion.
+    pub(crate) fn watch_interactions(&mut self, gpu: &Gpu, g: &mut Game, ui: &mut Interface) {
+        use crate::input::{InputOwner, Key};
+        use crate::{
+            config::ModeHud,
+            interface::{Panel, studio::Region},
+        };
+        use winit::keyboard::KeyCode;
+        let mode = g.mode();
+        let size = self.logical;
+        let replay = g.view.playback.is_some();
+        let original = g.view;
+        let glyphs = |h: &Hud, face: Face, text: &str| {
+            assert!(
+                h.data.iter().map(|q| q.uv).eq(text
+                    .chars()
+                    .filter(|&c| c != ' ')
+                    .map(|ch| h.atlas.glyph(face, ch).uv)),
+                "{text}"
+            );
+        };
+        let cycle = |g: &mut Game, ui: &mut Interface, reverse: bool| {
+            let k = Key::code(KeyCode::KeyV);
+            let e = g
+                .controls
+                .play_press(k.chord(if reverse { 2 } else { 0 }), g.stance())
+                .unwrap();
+            ui.event(g, e);
+            g.controls.key(k, false);
+        };
+        g.controls.route(InputOwner::Watch);
+        assert!(!Scrub::interactive(ui, size, g.view.playback));
+        cycle(g, ui, true);
+        assert!(ui.cinema());
+        if let Some(t) = g.view.playback {
+            assert_eq!(
+                Scrub::hit(ui, size, [size[0] * 0.5, size[1] - 68.], t),
+                None
+            );
+            g.view.playback.as_mut().unwrap().tick = 0;
+        } else {
+            g.view.focus = Some(carve_net::SessionId(7));
+        }
+        ui.update(g, std::time::Duration::ZERO);
+        assert!(ui.cinema());
+        for panel in [Panel::Chat, Panel::Console] {
+            ui.open(g, panel);
+            self.prepare(gpu, g, ui);
+            assert!(self.visible());
+            ui.open(g, Panel::Play);
+            g.controls.route(InputOwner::Watch);
+            self.prepare(gpu, g, ui);
+            assert!(ui.cinema() && !self.visible());
+        }
+        g.view = original;
+        cycle(g, ui, true);
+        assert_eq!(ui.mode_hud, ModeHud::watch_full(mode));
+        assert_eq!(Scrub::interactive(ui, size, g.view.playback), replay);
+        cycle(g, ui, true);
+        assert_eq!(ui.mode_hud, ModeHud::broadcast(mode));
+        ui.mode_hud = ModeHud::blank(mode);
+        self.prepare(gpu, g, ui);
+        assert!(!self.visible());
+        ui.mode_hud.show_sync = true;
+        for (sync, jumps, expected) in [(9840, 20, "98.4%"), (0, 1, "0.0%"), (0, 0, "0.0%")] {
+            let h = &mut g.view.hud;
+            h.sync = sync;
+            h.jumps = jumps;
+            h.strafes = 0;
+            self.prepare(gpu, g, ui);
+            let cap = if replay { "RUNSYNC" } else { "SYNC" };
+            let values = expected
+                .chars()
+                .map(|ch| self.atlas.glyph(Face::Time, ch).uv);
+            let caption = cap.chars().map(|ch| self.atlas.glyph(Face::Small, ch).uv);
+            assert!(self.data.iter().map(|q| q.uv).eq(values.chain(caption)));
+        }
+        if let Some(t) = g.view.playback.as_mut() {
+            t.cin = false;
+            self.prepare(gpu, g, ui);
+            assert_eq!(self.data[0].uv, self.atlas.glyph(Face::Label, '—').uv);
+        }
+        g.view = original;
+        ui.mode_hud = ModeHud::blank(mode);
+        ui.mode_hud.show_vz = true;
+        self.prepare(gpu, g, ui);
+        glyphs(self, Face::Label, "↓516");
+        let x = self.data[0].rect[0];
+        ui.mode_hud.layout.vertical.x = 100;
+        self.prepare(gpu, g, ui);
+        assert!(
+            (self.data[0].rect[0] - x - ui.options.safe_zone.width(size) * 0.1 * self.atlas.scale)
+                .abs()
+                <= 1.
+        );
+        ui.mode_hud = ModeHud::blank(mode);
+        ui.mode_hud.show_strafetrainer = true;
+        self.prepare(gpu, g, ui);
+        assert!(
+            self.visible()
+                && self
+                    .data
+                    .iter()
+                    .all(|q| q.rect[0] < size[0] * self.atlas.scale * 0.8)
+        );
+        if replay {
+            assert!(
+                self.data
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .map(|q| q.uv)
+                    .eq("%38".chars().map(|ch| self.atlas.glyph(Face::Body, ch).uv))
+            );
+        }
+        ui.edit_hud();
+        ui.mode_hud = ModeHud::watch_full(mode);
+        self.prepare(gpu, g, ui);
+        for r in [
+            Region::Timer,
+            Region::State,
+            Region::Split,
+            Region::Actions,
+            Region::Turn,
+            Region::Speed,
+            Region::Scrub,
+            Region::Standings,
+            Region::Chat,
+            Region::Card,
+        ] {
+            assert!(self.boxes[r as usize][2] > 0., "{r:?}");
+        }
+        for r in [Region::Actions, Region::Turn, Region::Timer, Region::Split] {
+            let [x, y, w, h] = self.boxes[r as usize];
+            ui.studio_press(size, &self.boxes, [x + w, y + h]);
+            assert_eq!(ui.studio.selected, r as usize, "corner of {r:?}");
+            ui.studio.release();
+        }
+        let [x, y, w, h] = self.boxes[Region::Speed as usize];
+        let at = [x + w * 0.5, y + h * 0.5];
+        ui.studio_press(size, &self.boxes, at);
+        ui.studio_drag(size, [at[0] - size[1] * 0.08, at[1] - size[1] * 0.1]);
+        ui.studio.release();
+        self.prepare(gpu, g, ui);
+        let [u, v, ..] = self.boxes[Region::Speed as usize];
+        assert!((x - u - size[1] * 0.08).abs() < 1. && (y - v - size[1] * 0.1).abs() < 1.);
+        ui.close_studio(false);
+        println!(
+            "INTERACTION mode={mode:?} replay={replay} sync=ok clean_modals=ok studio=ok vertical=ok trainer=ok"
+        );
+    }
+}

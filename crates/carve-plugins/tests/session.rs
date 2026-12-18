@@ -2346,3 +2346,67 @@ fn identical_attempts_only_promote_the_matching_receipt() -> Result<()> {
     std::fs::remove_dir_all(path)?;
     Ok(())
 }
+
+#[test]
+fn replay_readout_preserves_whole_run_statistics_across_seeks() -> Result<()> {
+    let m = map()?;
+    let mut h = host(&m)?;
+    let mut r = h.join(&m, "Orbit", false)?;
+    step(&mut h, &m, &mut r, 40)?;
+    assert_eq!(r.phase(), Phase::Running);
+    h.step(
+        &m,
+        &mut r,
+        UserCmd {
+            buttons: buttons::JUMP,
+            ..Default::default()
+        },
+    )?;
+    for (i, d) in [-1., -1., 1., 1.].into_iter().enumerate() {
+        h.step(
+            &m,
+            &mut r,
+            UserCmd {
+                buttons: if d < 0. {
+                    buttons::LEFT
+                } else {
+                    buttons::RIGHT
+                },
+                yaw: [1., 2., 1., 0.][i],
+                side: 400. * d,
+                ..Default::default()
+            },
+        )?;
+    }
+    step(&mut h, &m, &mut r, 240)?;
+    let run = h
+        .storage()
+        .best(r.board(), None)?
+        .context("saved replay")?
+        .run;
+    let stats = (run.jumps, run.strafes, run.sync);
+    assert!(stats.0 > 0 && stats.1 > 0 && stats.2 > 0, "{stats:?}");
+    let mut viewer = h.join(&m, "Viewer", false)?;
+    let read = |r: &Runner| {
+        let v = r.readout();
+        (v.jumps, v.strafes, v.sync)
+    };
+    assert_eq!(read(&viewer), (0, 0, 0));
+    for command in [
+        "!bot",
+        "!seek pause",
+        "!seek step",
+        "!seek end",
+        "!seek tick 0",
+    ] {
+        h.command(&m, &mut viewer, command)?;
+        assert_eq!(read(&viewer), stats, "{command}");
+    }
+    h.command(&m, &mut viewer, "!spec off")?;
+    assert_eq!(read(&viewer), (0, 0, 0));
+    println!(
+        "replay jumps={} strafes={} sync={} parked=0",
+        stats.0, stats.1, stats.2
+    );
+    Ok(())
+}

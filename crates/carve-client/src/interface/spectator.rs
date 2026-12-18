@@ -222,3 +222,160 @@ mod tests {
         assert_eq!(at(&mut spec, 111, 4, 1), blank);
     }
 }
+
+/// Drive an in-memory course through the ordinary client/server link. The
+/// parked viewer has no statistics. Both camera sources must show the runner.
+#[test]
+fn live_focus_and_keyboard_playback_without_a_transport() -> anyhow::Result<()> {
+    use crate::{game::Game, interface::Interface, render::hud::Scrub};
+    use carve_bsp::{
+        Entities,
+        collision::{CollisionBuilder, EPSILON, Level, SOLID},
+    };
+    use carve_db::{Sqlite, Storage, Zone, ZoneKind};
+    use carve_server::{Arena, Local, Server};
+    use carve_sim::{
+        Bounds, Physics, UserCmd, Vec3,
+        game::{Map, Pose},
+    };
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+    use winit::keyboard::KeyCode::*;
+
+    let mut b = CollisionBuilder::default();
+    b.cuboid(
+        Bounds::new(Vec3::splat(-2000.), Vec3::new(2000., 2000., 0.)),
+        SOLID,
+        0,
+    )?;
+    let entities = Entities::parse(
+        br#"{ "classname" "worldspawn" }
+            { "classname" "info_player_terrorist" "origin" "0 0 1" }"#
+            .to_vec(),
+    )?;
+    let arena = Arc::new(Arena {
+        name: "bhop_cinema".into(),
+        identity: carve_net::Identity {
+            directory: 42,
+            gameplay: 91,
+            supplement: 0,
+        },
+        map: Map::compile(Level {
+            collision: b.finish(),
+            entities,
+            models: vec![],
+        })?,
+        reads: Default::default(),
+        extra_hulls: 0,
+    });
+    let mut db = Sqlite::memory()?;
+    let map = db.map(&arena.name, arena.identity.directory)?;
+    let zone = |kind, x| {
+        let position = Vec3::new(x, 0., EPSILON);
+        Zone {
+            track: 0,
+            branch: 0,
+            brush: 0,
+            kind,
+            number: 0,
+            meta: Default::default(),
+            speed_limit: 350.,
+            spawn: (kind == ZoneKind::Start).then_some(Pose {
+                position,
+                ..Default::default()
+            }),
+            bounds: Bounds::point(position + Vec3::Z * 48.).expand(Vec3::new(32., 96., 60.)),
+        }
+    };
+    db.replace_zones(
+        map,
+        &[zone(ZoneKind::Start, 0.), zone(ZoneKind::Finish, 550.)],
+    )?;
+    let server = Server::new(arena, Physics::BHOP, Box::new(db))?;
+    let mut link = Local::new(server, "Runner")?;
+    let viewer = link.server.join("Observer", false)?;
+    let runner = link.server.session(link.id()).unwrap().session;
+    link.server.watch(viewer, runner)?;
+    let mut g = Game::local(link, Default::default())?;
+    let mut ui = Interface::default();
+    ui.configure_hud(&mut g, Default::default())?;
+    let forward = UserCmd {
+        forward: 400.,
+        buttons: buttons::FORWARD,
+        ..Default::default()
+    };
+    for _ in 0..40 {
+        g.step(forward)?;
+    }
+    g.step(UserCmd {
+        buttons: buttons::JUMP,
+        ..Default::default()
+    })?;
+    for yaw in [1., 2., 3.] {
+        g.step(UserCmd {
+            side: -400.,
+            buttons: buttons::LEFT,
+            yaw,
+            ..Default::default()
+        })?;
+    }
+    let live = g.fixture_local()?.server.view(viewer, 0).unwrap();
+    assert_eq!(live.focus, Some(runner));
+    assert!(live.hud.sync > 0 && live.playback.is_none());
+    assert_eq!(live.hud.sync, g.view.hud.sync);
+    for _ in 0..230 {
+        g.step(forward)?;
+    }
+    let started = Instant::now();
+    while g.view.hud.pr_ns.is_none() {
+        anyhow::ensure!(started.elapsed() < Duration::from_secs(5), "record receipt");
+        g.step(UserCmd::default())?;
+        std::thread::yield_now();
+    }
+    let record = g.view.hud;
+    assert!(record.sync > 0 && record.jumps > 0 && record.strafes > 0);
+    for line in ["!r", "!bot"] {
+        assert!(g.enqueue(line));
+        g.step(UserCmd::default())?;
+    }
+    while g.view.playback.is_none() {
+        anyhow::ensure!(started.elapsed() < Duration::from_secs(10), "replay load");
+        g.step(UserCmd::default())?;
+        std::thread::yield_now();
+    }
+    ui.update(&g, Duration::ZERO);
+    let mut key = |k, ui: &mut Interface| -> anyhow::Result<_> {
+        assert!(!Scrub::interactive(ui, [1600., 900.], g.view.playback));
+        Scrub::key(k).unwrap().apply(&mut g);
+        g.step(UserCmd::default())?;
+        ui.update(&g, Duration::ZERO);
+        let h = g.view.hud;
+        assert_eq!(
+            (h.jumps, h.strafes, h.sync),
+            (record.jumps, record.strafes, record.sync)
+        );
+        let playback = g.view.playback.unwrap();
+        if playback.quarters == 0 {
+            assert_eq!(g.ghost_fraction(), 1.);
+            assert_eq!(g.ghosts(), g.view.ghosts);
+        }
+        Ok(playback)
+    };
+    assert_eq!(key(Space, &mut ui)?.quarters, 0);
+    let t = key(Home, &mut ui)?;
+    assert_eq!(t.tick, 0);
+    assert_eq!(key(ArrowRight, &mut ui)?.tick, 1);
+    ui.cycle_watch(true);
+    assert_eq!(key(ArrowLeft, &mut ui)?.tick, 0);
+    assert_eq!(key(End, &mut ui)?.tick, t.last);
+    assert_eq!(key(Home, &mut ui)?.tick, 0);
+    assert_eq!(key(Space, &mut ui)?.quarters, 4);
+    assert!(ui.cinema());
+    println!(
+        "live_sync={} replay_sync={} jumps={} strafes={} frames={}",
+        live.hud.sync, record.sync, record.jumps, record.strafes, t.last
+    );
+    Ok(())
+}

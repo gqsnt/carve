@@ -17,6 +17,7 @@ impl Frame<'_> {
         let [w, h] = self.size;
         gpu.wait(play.draw(gpu, &t.color, &t.depth, menu.as_deref_mut())?)?;
         let calls = play.hud.calls.get();
+        let uploads = play.hud.uploads;
         gpu.upload_counts();
         let mut prepared = Ok(());
         let alloc =
@@ -27,19 +28,23 @@ impl Frame<'_> {
         gpu.wait(play.submit_prepared(gpu, &t.color, &t.depth, None)?)?;
         gpu.check()?;
         let draws = play.hud.calls.get() - calls;
+        let hud_writes = play.hud.uploads - uploads;
         let halos = play.hud.halos();
         let quads = play.hud.quads();
         println!(
-            "HANDS {w}x{h} {} {}t {tag} hud={draws} quads={quads} halos={halos} writes={writes} bytes={bytes} allocs={} driver={driver} owned={owned} errors={}",
+            "HANDS {w}x{h} {} {}t {tag} hud={draws} quads={quads} halos={halos} writes={writes} bytes={bytes} allocs={} driver={driver} owned={owned} hud_writes={hud_writes} zones={} errors={}",
             play.game.arena.name,
             play.game.physics.rate.label(),
             alloc.count_total,
+            play.actors.zones,
             gpu.errors()
         );
         ensure!(
-            draws == 1
-                && quads > 0
-                && play.world.assets.errors == 0
+            (if tag.ends_with("-clean") {
+                draws == 0 && quads == 0 && hud_writes == 0 && play.actors.zones == 0
+            } else {
+                draws == 1 && quads > 0
+            }) && play.world.assets.errors == 0
                 && !play.world.plan.draws.is_empty(),
             "scene error {tag}"
         );
@@ -63,7 +68,7 @@ fn sizes() -> impl Iterator<Item = [u32; 2]> {
 }
 
 fn setup() -> Result<(Gpu, PathBuf)> {
-    let dir = capture_dir("wave1_7_2b/renders");
+    let dir = capture_dir("wave1_7_2c/renders");
     std::fs::create_dir_all(&dir)?;
     let gpu = Gpu::new(&Instance::default(), None, true)?;
     let a = gpu.adapter.get_info();
@@ -442,64 +447,171 @@ fn typing_frames(p: &mut Play, frame: &Frame, mode: &str) -> Result<()> {
 }
 
 fn spectator_frames(p: &mut Play, frame: &Frame, base: carve_net::View, mode: &str) -> Result<()> {
+    let surf = mode == "surf";
+    for (tag, live) in [("spectate", true), ("replay", false)] {
+        observe(p, base, surf, live)?;
+        frame.check(p, &format!("{mode}-{tag}"), None)?;
+        p.hud.check_strip(surf, live)?;
+    }
+    Ok(())
+}
+
+fn observe(p: &mut Play, base: carve_net::View, surf: bool, live: bool) -> Result<()> {
     use carve_net::{Avatar, SessionId};
     use carve_sim::{
         Weapon,
         buttons::*,
         game::{ReplayTimeline, Stance, Watching},
     };
-    let surf = mode == "surf";
-    for (tag, live) in [("spectate", true), ("replay", false)] {
-        p.game.view = base;
-        feel::frame(p, "flow")?;
-        let g = &mut p.game;
-        let v = &mut g.view;
-        let rate = g.physics.rate;
-        let slot = usize::from(!live);
-        v.focus = live.then_some(SessionId(154));
-        v.playback = (!live).then_some(ReplayTimeline {
-            tick: 3462,
-            last: 8122,
-            quarters: 8,
-            cin: true,
-            trainer: -65,
-        });
-        v.hud.watching = Some(Watching {
-            world: live,
-            weapon: Weapon::Knife,
-            speed: if surf { 162844 } else { 47402 },
-            buttons: if live { JUMP } else { DUCK },
-            eye: 4096,
-        });
-        v.hud.phase = if live { Phase::Running } else { Phase::Invalid };
-        v.ghosts = [None, None];
-        let pose = Avatar::player(&v.player, 13);
-        let mut start = pose;
-        let dt = rate.dt() * if live { 1. } else { 2. };
-        start.position.z += 516. * dt;
-        start.yaw -= if live { 120. } else { -120. } * dt;
-        v.ghosts[slot] = Some(start);
-        g.motion.cut(v, &g.physics);
-        assert!(!g.motion.show_vz);
-        v.tick = v.tick.wrapping_add(1);
-        if let Some(t) = v.playback.as_mut() {
-            t.tick += 2
+    p.game.view = base;
+    feel::frame(p, "flow")?;
+    let g = &mut p.game;
+    let v = &mut g.view;
+    let rate = g.physics.rate;
+    let slot = usize::from(!live);
+    v.focus = live.then_some(SessionId(154));
+    v.playback = (!live).then_some(ReplayTimeline {
+        tick: 3462,
+        last: 8122,
+        quarters: 8,
+        cin: true,
+        trainer: 83,
+    });
+    v.hud.watching = Some(Watching {
+        world: live,
+        weapon: Weapon::Knife,
+        speed: if surf { 162844 } else { 47402 },
+        buttons: if live { JUMP } else { DUCK },
+        eye: 4096,
+    });
+    v.hud.phase = if live { Phase::Running } else { Phase::Invalid };
+    v.ghosts = [None, None];
+    let pose = Avatar::player(&v.player, 13);
+    let mut start = pose;
+    let dt = rate.dt() * if live { 1. } else { 2. };
+    start.position.z += 516. * dt;
+    start.yaw -= if live { 120. } else { -120. } * dt;
+    v.ghosts[slot] = Some(start);
+    g.motion.cut(v, &g.physics);
+    assert!(!g.motion.show_vz);
+    v.tick = v.tick.wrapping_add(1);
+    if let Some(t) = v.playback.as_mut() {
+        t.tick += 2
+    }
+    v.ghosts[slot] = Some(pose);
+    v.hud.watching.as_mut().unwrap().buttons = match (surf, live) {
+        (true, true) => LEFT | TURN_LEFT,
+        (true, false) => RIGHT | TURN_RIGHT | DUCK,
+        (false, true) => FORWARD | RIGHT,
+        (false, false) => LEFT | RIGHT | DUCK,
+    };
+    g.motion.watch(v, &g.physics);
+    assert!(g.motion.show_vz);
+    assert_eq!(g.motion.vz, -516);
+    assert_eq!(g.motion.spectator.jumping(), live);
+    assert_eq!(g.stance(), Stance::Spectate);
+    p.ui.update(g, Duration::from_millis(300));
+    Ok(())
+}
+
+#[test]
+#[ignore = "Local maps and Vulkan, broadcast composition and transport"]
+fn cinema_gallery() -> Result<()> {
+    let (gpu, out) = setup()?;
+    let initial = Target::new(&gpu, 1920, 1080)?;
+    for (map, surf) in [("bhop_lego2", false), ("surf_4am", true)] {
+        let mut p = stage(outfit("cinema", map, true)?, &gpu, &initial)?;
+        directory(&mut p)?;
+        let base = p.game.view;
+        p.hud.check_play_vertical(&gpu, &mut p.game);
+        for size in sizes().chain([[192, 104]]) {
+            let [w, h] = size;
+            p.resize(&gpu, size)?;
+            let frame = Frame {
+                gpu: &gpu,
+                target: Target::new(&gpu, w, h)?,
+                out: out.clone(),
+                size,
+            };
+            if w > 192 {
+                observe(&mut p, base, surf, false)?;
+                let cam = p.camera();
+                let [x, y, z] = cam.eye.to_array();
+                p.eye = Some([x, y, z, if surf { 88. } else { -88. }, cam.yaw]);
+                for bg in if surf {
+                    &["wood"][..]
+                } else {
+                    &["white", "night", "sky"][..]
+                } {
+                    p.prepare_frame(&gpu, None)?;
+                    p.hud.specimens(&gpu, &p.game, &p.ui, bg);
+                    let calls = p.hud.calls.get();
+                    gpu.wait(p.submit_prepared(
+                        &gpu,
+                        &frame.target.color,
+                        &frame.target.depth,
+                        None,
+                    )?)?;
+                    assert_eq!(p.hud.calls.get() - calls, 1);
+                    frame
+                        .target
+                        .save(&gpu, &out.join(format!("contrast-{bg}-{w}x{h}.png")))?;
+                    p.hud.contrast(&frame.target.pixels(&gpu)?, bg)?;
+                    gpu.check()?;
+                }
+                p.eye = None;
+            }
+            for (tag, live) in [("live", true), ("replay", false)] {
+                observe(&mut p, base, surf, live)?;
+                feel::setup_card(&mut p)?;
+                p.ui.zones = true;
+                p.ui.message("Marin   ·   Good luck on the next run!");
+                if let Some(t) = p.game.view.playback.as_mut() {
+                    t.quarters = if surf { 0 } else { 2 };
+                }
+                let name = format!("{map}-{tag}");
+                if w > 192 {
+                    frame.check(&mut p, &format!("{name}-normal"), None)?;
+                    p.hud.check_strip(surf, live)?;
+                    let shelf = p.hud.broadcast(false)?;
+                    assert_eq!(p.actors.zones, 0);
+                    p.ui.cycle_watch(false);
+                    frame.check(&mut p, &format!("{name}-full"), None)?;
+                    assert_eq!(p.actors.zones, 0);
+                    p.hud.check_strip(surf, live)?;
+                    assert_eq!(shelf, p.hud.broadcast(!live)?);
+                    println!("BAND {name} {w}x{h} shelf_shift_px=0");
+                    p.ui.cycle_watch(false);
+                } else {
+                    p.ui.cycle_watch(true);
+                }
+                p.ui.debug = true;
+                p.ui.crosshair = true;
+                p.game.controls.scores = true;
+                p.ui.update(&p.game, Duration::from_millis(100));
+                assert!(p.ui.cinema());
+                let uploads = p.hud.uploads;
+                gpu.upload_counts();
+                p.resize(&gpu, [w - 1, h - 1])?;
+                p.resize(&gpu, size)?;
+                assert_eq!(gpu.upload_counts().0, 0);
+                frame.check(&mut p, &format!("{name}-clean"), None)?;
+                assert_eq!(p.hud.uploads, uploads);
+                println!("CINEMA {name} {w}x{h} resize_uploads=0 first_frame_uploads=0");
+                p.game.controls.scores = false;
+                if w > 192 {
+                    p.ui.edit_hud();
+                    assert!(p.ui.debug);
+                    p.ui.debug = false;
+                    frame.check(&mut p, &format!("{name}-studio"), None)?;
+                    p.ui.close_studio(false);
+                    assert!(p.ui.cinema());
+                    p.ui.cycle_watch(false);
+                    p.hud.watch_interactions(&gpu, &mut p.game, &mut p.ui);
+                }
+            }
         }
-        v.ghosts[slot] = Some(pose);
-        v.hud.watching.as_mut().unwrap().buttons = match (surf, live) {
-            (true, true) => LEFT | TURN_LEFT,
-            (true, false) => RIGHT | TURN_RIGHT | DUCK,
-            (false, true) => FORWARD | RIGHT,
-            (false, false) => LEFT | RIGHT | DUCK,
-        };
-        g.motion.watch(v, &g.physics);
-        assert!(g.motion.show_vz);
-        assert_eq!(g.motion.vz, -516);
-        assert_eq!(g.motion.spectator.jumping(), live);
-        assert_eq!(g.stance(), Stance::Spectate);
-        p.ui.update(g, Duration::from_millis(300));
-        frame.check(p, &format!("{mode}-{tag}"), None)?;
-        p.hud.check_strip(surf, live)?;
+        gpu.check()?;
     }
     Ok(())
 }

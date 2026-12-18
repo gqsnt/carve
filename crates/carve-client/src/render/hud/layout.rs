@@ -35,11 +35,13 @@ pub use scrub::Scrub;
 impl Canvas<'_> {
     fn modal(&mut self, rect: [f32; 4]) {
         // Modal chrome owns its contrast, including dark ink on mint.
+        let halo = self.halo;
         self.halo = false;
         let [x, y, w, h] = rect;
         self.rect([x, y + 2., w, h], 10., [0, 0, 0, 42]);
         self.rect(rect, 10., INK);
         self.shape(rect, 10., 1., 0., LINE);
+        self.halo = halo;
     }
     pub(super) fn mark(&mut self, x: f32, y: f32) {
         self.shape([x - 9., y - 6., 17., 5.], 1., 0., -0.8, MINT);
@@ -69,9 +71,10 @@ impl Canvas<'_> {
         use carve_net::NoticeTone;
         let h = self.size[1];
         let x = self.anchor(ui, 0.025);
+        let watch = g.view.hud.watching.is_some();
         let limit = (ui.options.safe_zone.width(self.size) * 0.31).min(510.);
-        let top = h * 0.70;
-        let mut bottom = h * 0.87;
+        let top = if watch { h * 0.035 + 16. } else { h * 0.70 };
+        let mut bottom = if watch { top + 50. } else { h * 0.87 };
         if ui.studio.active && ui.recent(running).next().is_none() {
             self.text(Body, "Chat", x, bottom - 12., SUB);
         }
@@ -160,6 +163,16 @@ impl Canvas<'_> {
         use crate::interface::studio::Region as R;
         let [w, h] = self.size;
         let m = &ui.mode_hud;
+        let watching = g.view.hud.watching.is_some();
+        if ui.cinema() {
+            self.halo = false;
+            match ui.panel {
+                Panel::Chat => self.chat_panel(ui),
+                Panel::Console => self.console(ui),
+                Panel::Play | Panel::Menu => {}
+            }
+            return;
+        }
         if w < 630. || h < 315. {
             if ui.hud && ui.crosshair && m.show_crosshair {
                 self.reticle(ui.options.reticle, [w * 0.5, h * 0.5], 1.);
@@ -172,7 +185,8 @@ impl Canvas<'_> {
         let preview = ui.studio.active;
         let editing = matches!(ui.panel, Panel::Chat | Panel::Console);
         let peek = ui.flow.peek();
-        if ui.flow.surface() == crate::interface::ContextSurface::Peek
+        if !watching
+            && ui.flow.surface() == crate::interface::ContextSurface::Peek
             && !preview
             && ui.panel == Panel::Play
         {
@@ -186,7 +200,7 @@ impl Canvas<'_> {
             }
             return;
         }
-        if ui.hud || peek > 0. {
+        if !watching && (ui.hud || peek > 0.) {
             if m.show_context {
                 self.group(ui, boxes, R::Card, |c| c.card(g, ui));
             }
@@ -196,7 +210,8 @@ impl Canvas<'_> {
         }
         // The settled result owns the corner. Keep the centre clear until
         // the next approach while retaining chat and the two editors.
-        let settled = ui.flow.surface() == crate::interface::ContextSurface::EndSummary
+        let settled = !watching
+            && ui.flow.surface() == crate::interface::ContextSurface::EndSummary
             && !preview
             && m.show_context;
         if ui.hud && settled && ui.panel == Panel::Play && m.show_chat {
@@ -206,59 +221,81 @@ impl Canvas<'_> {
             if m.show_timer {
                 self.group(ui, boxes, R::Timer, |c| c.timer(g, ui));
             }
-            let watching = g.view.hud.watching.is_some();
-            if watching {
-                // Use a single fixed anchor independent of the runner's
-                // Studio layout. This also keeps local key labels out of view.
-                self.speed(g, ui);
-                self.vertical(g, ui);
-                self.actions(g);
-            } else {
-                if m.show_speed {
-                    self.group(ui, boxes, R::Speed, |c| c.speed(g, ui));
-                }
-                if m.show_vz {
-                    self.group(ui, boxes, R::Vertical, |c| c.vertical(g, ui));
-                }
+            if m.show_speed {
+                self.group(ui, boxes, R::Speed, |c| c.speed(g, ui));
             }
-            if m.show_weapon {
-                self.group(ui, boxes, R::Weapon, |c| c.weapon(g, ui));
+            if m.show_vz {
+                self.group(ui, boxes, R::Vertical, |c| c.vertical(g, ui));
             }
             if m.show_state {
                 self.group(ui, boxes, R::State, |c| c.state(g, ui));
             }
-            if m.show_finish {
-                self.group(ui, boxes, R::Finish, |c| c.finish(g, ui));
-            }
             if m.show_split {
                 self.group(ui, boxes, R::Split, |c| c.split(g, ui));
             }
-            if m.show_ssj && !editing {
-                self.group(ui, boxes, R::Ssj, |c| c.history(g, ui));
+            if watching {
+                if m.show_strafetrainer {
+                    self.group(ui, boxes, R::Trainer, |c| c.watch_trainer(g));
+                }
+                if m.show_actions {
+                    self.group(ui, boxes, R::Actions, |c| c.actions(g));
+                }
+                if m.show_turn {
+                    self.group(ui, boxes, R::Turn, |c| c.turn(g));
+                }
+                if m.show_sync {
+                    self.group(ui, boxes, R::Sync, |c| c.sync(g, m.show_stage));
+                }
+                if m.show_stage && g.mode() == carve_sim::Mode::Surf {
+                    self.group(ui, boxes, R::Stage, |c| c.stage(g));
+                }
+                if g.view.playback.is_none() || preview {
+                    if m.show_context {
+                        self.group(ui, boxes, R::Card, |c| c.watch_context(g, ui));
+                    }
+                    if m.show_standings {
+                        self.group(ui, boxes, R::Standings, |c| c.watch_standings(g, ui));
+                    }
+                }
+            } else {
+                if m.show_weapon {
+                    self.group(ui, boxes, R::Weapon, |c| c.weapon(g, ui));
+                }
+                if m.show_finish {
+                    self.group(ui, boxes, R::Finish, |c| c.finish(g, ui));
+                }
+                if m.show_ssj && !editing {
+                    self.group(ui, boxes, R::Ssj, |c| c.history(g, ui));
+                }
+                if m.show_keypresses {
+                    self.group(ui, boxes, R::Keys, |c| c.keys(g, ui, keys));
+                }
+                if m.show_saves {
+                    self.group(ui, boxes, R::Saves, |c| c.saves(g, ui));
+                }
+                if (m.show_sync || m.show_jumps) && !m.show_ssj && !editing {
+                    self.group(ui, boxes, R::Stats, |c| c.stats(g, ui));
+                }
+                self.group(ui, boxes, R::Trainer, |c| c.widgets(g, ui));
             }
-            if m.show_keypresses && !watching {
-                self.group(ui, boxes, R::Keys, |c| c.keys(g, ui, keys));
-            }
-            if m.show_saves {
-                self.group(ui, boxes, R::Saves, |c| c.saves(g, ui));
-            }
-            if (m.show_sync || m.show_jumps) && !m.show_ssj && !editing {
-                self.group(ui, boxes, R::Stats, |c| c.stats(g, ui));
-            }
-            self.group(ui, boxes, R::Trainer, |c| c.widgets(g, ui));
-            if ui.debug && w >= 940. && peek == 0. {
+            if ui.debug && w >= 940. && (watching || peek == 0.) {
                 self.performance(g, ui);
             }
             if ui.panel == Panel::Play {
-                if m.show_group && peek == 0. {
+                if !watching && m.show_group && peek == 0. {
                     self.group(ui, boxes, R::Group, |c| c.group_bar(g, ui));
                 }
-                if let Some(t) = g.view.playback {
-                    self.scrub(t);
-                } else if m.show_chat {
+                if watching && m.show_scrub {
+                    if let Some(t) = g.view.playback {
+                        self.group(ui, boxes, R::Scrub, |c| c.scrub(ui, t));
+                    } else if preview {
+                        self.group(ui, boxes, R::Scrub, |c| c.scrub_preview(ui));
+                    }
+                }
+                if m.show_chat && (g.view.playback.is_none() || preview) {
                     self.group(ui, boxes, R::Chat, |c| c.message(g, ui));
                 }
-                if ui.zones && w >= 890. {
+                if ui.zones_visible() && w >= 890. {
                     self.rule_legend(ui);
                 }
                 if ui.crosshair && m.show_crosshair {

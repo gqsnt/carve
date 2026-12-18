@@ -137,6 +137,10 @@ impl Default for HudOptions {
 pub struct ModeHud {
     pub layout: crate::interface::studio::Layout,
     pub show_sync: bool,
+    pub show_actions: bool,
+    pub show_turn: bool,
+    pub show_stage: bool,
+    pub show_scrub: bool,
     pub show_jumps: bool,
     pub show_keypresses: bool,
     pub show_ssj: bool,
@@ -166,12 +170,61 @@ impl Default for ModeHud {
     }
 }
 impl ModeHud {
+    pub fn broadcast(mode: Mode) -> Self {
+        Self {
+            show_actions: true,
+            show_turn: true,
+            show_stage: mode == Mode::Surf,
+            show_jumps: false,
+            show_ssj: false,
+            show_strafetrainer: false,
+            speed_delta_color: false,
+            show_weapon: false,
+            show_finish: false,
+            show_context: false,
+            show_standings: false,
+            show_group: false,
+            show_saves: false,
+            show_chat: false,
+            show_crosshair: false,
+            ..Self::preset(Preset::Flow, mode)
+        }
+    }
+
+    pub fn watch_full(mode: Mode) -> Self {
+        Self {
+            show_context: true,
+            show_standings: true,
+            show_chat: true,
+            show_scrub: true,
+            ..Self::broadcast(mode)
+        }
+    }
+
+    pub fn blank(mode: Mode) -> Self {
+        Self {
+            show_speed: false,
+            show_timer: false,
+            show_split: false,
+            show_state: false,
+            show_actions: false,
+            show_turn: false,
+            show_stage: false,
+            show_sync: false,
+            ..Self::broadcast(mode)
+        }
+    }
+
     pub fn preset(preset: Preset, mode: Mode) -> Self {
         let bhop = mode == Mode::Bhop;
         let telemetry = preset == Preset::Telemetry;
         Self {
             layout: Default::default(),
             show_sync: bhop,
+            show_actions: false,
+            show_turn: false,
+            show_stage: false,
+            show_scrub: false,
             show_jumps: bhop,
             show_ssj: bhop,
             show_keypresses: telemetry,
@@ -179,7 +232,7 @@ impl ModeHud {
             speed_delta_color: true,
             show_weapon: true,
             show_speed: true,
-            show_vz: !bhop || telemetry,
+            show_vz: false,
             show_timer: true,
             show_split: true,
             show_finish: true,
@@ -207,6 +260,8 @@ pub struct HudSettings {
     pub options: HudOptions,
     pub surf: ModeHud,
     pub bhop: ModeHud,
+    pub spectate_surf: ModeHud,
+    pub spectate_bhop: ModeHud,
 }
 impl Default for HudSettings {
     fn default() -> Self {
@@ -222,6 +277,8 @@ impl HudSettings {
             },
             surf: ModeHud::preset(preset, Mode::Surf),
             bhop: ModeHud::preset(preset, Mode::Bhop),
+            spectate_surf: ModeHud::broadcast(Mode::Surf),
+            spectate_bhop: ModeHud::broadcast(Mode::Bhop),
         }
     }
     pub fn mode(&self, mode: Mode) -> ModeHud {
@@ -230,8 +287,14 @@ impl HudSettings {
             Mode::Bhop => self.bhop,
         }
     }
+    pub fn watch(&self, mode: Mode) -> ModeHud {
+        match mode {
+            Mode::Surf => self.spectate_surf,
+            Mode::Bhop => self.spectate_bhop,
+        }
+    }
     pub(super) fn validate(&self) -> Result<()> {
-        for m in [self.surf, self.bhop] {
+        for m in [self.surf, self.bhop, self.spectate_surf, self.spectate_bhop] {
             ensure!(
                 (0.7..=1.5).contains(&m.scale),
                 "HUD scale must be 0.7 to 1.5"
@@ -269,9 +332,20 @@ impl<'de> Deserialize<'de> for HudSettings {
         let mut table = toml::Table::deserialize(d)?;
         let surf = table.remove("surf");
         let bhop = table.remove("bhop");
+        #[derive(Default, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Watch {
+            surf: Option<toml::Value>,
+            bhop: Option<toml::Value>,
+        }
+        let watch: Watch = table
+            .remove("watch")
+            .map(toml::Value::try_into)
+            .transpose()
+            .map_err(D::Error::custom)?
+            .unwrap_or_default();
         let options: HudOptions = table.try_into().map_err(D::Error::custom)?;
-        let resolve = |mode, overrides: Option<toml::Value>| {
-            let defaults = ModeHud::preset(options.preset, mode);
+        let resolve = |defaults: ModeHud, overrides: Option<toml::Value>| {
             let Some(extra) = overrides else {
                 return Ok(defaults);
             };
@@ -286,8 +360,10 @@ impl<'de> Deserialize<'de> for HudSettings {
         };
         Ok(Self {
             options,
-            surf: resolve(Mode::Surf, surf)?,
-            bhop: resolve(Mode::Bhop, bhop)?,
+            surf: resolve(ModeHud::preset(options.preset, Mode::Surf), surf)?,
+            bhop: resolve(ModeHud::preset(options.preset, Mode::Bhop), bhop)?,
+            spectate_surf: resolve(ModeHud::broadcast(Mode::Surf), watch.surf)?,
+            spectate_bhop: resolve(ModeHud::broadcast(Mode::Bhop), watch.bhop)?,
         })
     }
 }
@@ -295,17 +371,28 @@ impl Serialize for HudSettings {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::Error;
         let mut table = toml::Table::try_from(self.options).map_err(S::Error::custom)?;
-        for (name, mode) in [("surf", Mode::Surf), ("bhop", Mode::Bhop)] {
-            let defaults = toml::Table::try_from(ModeHud::preset(self.options.preset, mode))
-                .map_err(S::Error::custom)?;
-            let mut fields = toml::Table::try_from(self.mode(mode)).map_err(S::Error::custom)?;
+        let diff = |current: ModeHud, defaults: ModeHud| -> Result<toml::Table, S::Error> {
+            let defaults = toml::Table::try_from(defaults).map_err(S::Error::custom)?;
+            let mut fields = toml::Table::try_from(current).map_err(S::Error::custom)?;
             fields.retain(|k, v| defaults.get(k) != Some(v));
             if let Some(toml::Value::Table(layout)) = fields.get_mut("layout") {
                 let stock = toml::Value::try_from(crate::interface::studio::Placement::default())
                     .map_err(S::Error::custom)?;
                 layout.retain(|_, v| *v != stock);
             }
-            table.insert(name.to_owned(), toml::Value::Table(fields));
+            Ok(fields)
+        };
+        let mut watch = toml::Table::new();
+        for (name, mode) in [("surf", Mode::Surf), ("bhop", Mode::Bhop)] {
+            let play = diff(self.mode(mode), ModeHud::preset(self.options.preset, mode))?;
+            table.insert(name.to_owned(), toml::Value::Table(play));
+            let fields = diff(self.watch(mode), ModeHud::broadcast(mode))?;
+            if !fields.is_empty() {
+                watch.insert(name.to_owned(), toml::Value::Table(fields));
+            }
+        }
+        if !watch.is_empty() {
+            table.insert("watch".into(), toml::Value::Table(watch));
         }
         table.serialize(s)
     }

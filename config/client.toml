@@ -94,6 +94,13 @@ delta = [10.0, 30.0, 60.0]
 # show_keypresses = true
 # show_vz = false
 
+# Vertical speed is opt-in in each Play and Spectate profile.
+# Ctrl+F7 while watching edits Normal. Full and Clean are fixed.
+# [hud.watch.surf]
+# show_sync = true
+# [hud.watch.bhop]
+# show_scrub = true
+
 [mouse]
 sensitivity = 3.0
 yaw = 0.022
@@ -123,6 +130,7 @@ g = "drop"
 q = "lastinv"
 mouse2 = "!tele"
 tab = "+showscores"
+v = "watchview"
 y = "messagemode"
 "`" = "toggleconsole"
 pause = "pause"

@@ -190,7 +190,7 @@ pub struct Options {
     pub zones: bool,
     pub hud: bool,
     pub crosshair: bool,
-    pub commands: Vec<String>,
+    pub commands: Vec<carve_net::Text>,
     pub render: Option<PathBuf>,
     pub camera: Option<[f32; 5]>,
     pub settle: f32,
@@ -411,7 +411,11 @@ impl Options {
                         "--exposure" => o.exposure = text()?.parse()?,
                         "--command" => {
                             ensure!(o.commands.len() < 16, "at most 16 join commands");
-                            o.commands.push(text()?.into());
+                            o.commands.push(
+                                carve_net::Text::from(text()?)
+                                    .ok()
+                                    .context("startup command too long")?,
+                            );
                         }
                         "--render" => o.render = Some(value.into()),
                         "--settle" => o.settle = text()?.parse()?,
@@ -643,6 +647,7 @@ impl Options {
                 imported.ignored_lines
             );
         }
+        o.binds.default_watch_key();
         if let Some(v) = sens {
             ensure!((0.001..=100.).contains(&v), "invalid sensitivity");
             o.binds.sensitivity = v;

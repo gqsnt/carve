@@ -18,6 +18,7 @@ enum Action {
     Console,
     Chat,
     Pause,
+    WatchView,
     Command(String),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +26,7 @@ pub enum Event {
     Console,
     Chat,
     Pause,
+    WatchView { reverse: bool },
     Command(Text),
 }
 
@@ -73,6 +75,7 @@ impl Default for Bindings {
         b.set(Key::code(KeyY), Action::Chat);
         b.set(Key::code(Tab), Action::Scores);
         b.set(Key::code(Pause), Action::Pause);
+        b.set(Key::code(KeyV), Action::WatchView);
         for (key, cmd) in [
             (F1, "!r"),
             (F2, "!m"),
@@ -104,6 +107,20 @@ impl Default for Bindings {
     }
 }
 impl Bindings {
+    /// Pre-broadcast profiles have complete key tables. Supply the new
+    /// shortcut in memory only, and never take over someone else's V.
+    pub(crate) fn default_watch_key(&mut self) {
+        let v = Key::code(KeyCode::KeyV);
+        if self.action(v).is_none()
+            && !self
+                .entries
+                .iter()
+                .any(|e| matches!(e.action, Action::WatchView))
+        {
+            self.set(v, Action::WatchView);
+        }
+    }
+
     fn set(&mut self, key: Key, action: Action) {
         self.entries.retain(|e| e.key != key);
         self.entries.push(Entry {
@@ -187,18 +204,28 @@ impl Controls {
         self.pending = [0.; 2];
     }
     fn bound_key(&self, key: Key) -> Key {
-        if self.bindings.action(key).is_none() {
-            key.chord(0)
-        } else {
+        if self.bindings.action(key).is_some() {
             key
+        } else if self.bindings.action(key.without_shift()) == Some("watchview") {
+            key.without_shift()
+        } else {
+            key.chord(0)
         }
     }
+    pub fn watch_binding(&self, key: Key) -> Option<Event> {
+        let bound = self.bound_key(key);
+        (self.bindings.action(bound) == Some("watchview")).then_some(Event::WatchView {
+            reverse: key != bound && key.without_shift() == bound,
+        })
+    }
+
     pub fn key(&mut self, key: Key, down: bool) -> Option<Event> {
         // Releases reconcile accepted presses even through an editor.
         // Never promote keys first typed in text fields into movement.
         if down && matches!(self.owner, InputOwner::Typing | InputOwner::Overlay) {
             return None;
         }
+        let original = key;
         let key = if down {
             self.bound_key(key)
         } else {
@@ -254,6 +281,11 @@ impl Controls {
             Action::Console => return Some(Event::Console),
             Action::Chat => return Some(Event::Chat),
             Action::Pause => return Some(Event::Pause),
+            Action::WatchView => {
+                return Some(Event::WatchView {
+                    reverse: key != original && original.without_shift() == key,
+                });
+            }
         }
         None
     }

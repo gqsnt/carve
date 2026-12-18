@@ -60,8 +60,21 @@ impl Session {
                 self.captured = false;
                 w.set_cursor(CursorIcon::Default);
             }
-            w.set_cursor_visible(!self.captured);
             self.cursor_pos = None;
+        }
+        // Visibility can change with the view or timeline. Pointer lock is
+        // still decided exclusively by the local input owner above.
+        let watching = match &self.screen {
+            Screen::Game(p) if p.game.controls.owner == InputOwner::Watch => {
+                p.game.view.hud.watching.is_some()
+                    && !Scrub::interactive(&p.ui, p.hud.logical, p.game.view.playback)
+            }
+            _ => false,
+        };
+        let hidden = self.captured || (self.focused && watching);
+        if hidden != self.cursor_hidden {
+            w.set_cursor_visible(!hidden);
+            self.cursor_hidden = hidden;
         }
         let editing = self.focused
             && match &self.screen {
@@ -332,46 +345,19 @@ impl Session {
             }
             return Intent::None;
         }
-        if ui.studio.active {
-            if down && self.focused && !e.repeat {
-                match k {
-                    F7 | Enter | NumpadEnter => {
-                        let prefs = ui.mode_hud;
-                        match self.lobby.options.profile.update(|c| {
-                            if game.mode() == carve_sim::Mode::Bhop {
-                                c.hud.bhop = prefs
-                            } else {
-                                c.hud.surf = prefs
-                            }
-                            Ok(())
-                        }) {
-                            Ok(()) => {
-                                ui.close_studio(true);
-                                ui.message("HUD layout saved");
-                            }
-                            Err(e) => ui.message(&e.to_string()),
-                        }
-                    }
-                    Home => ui.mode_hud.layout = Default::default(),
-                    Escape => ui.close_studio(false),
-                    _ => {}
-                }
-            }
-            if !ui.studio.active {
-                self.lobby.options.profile.flush();
-                return Intent::Resume;
-            }
-            return Intent::None;
+        if let Some(intent) = ui.studio_key(k, self.ctrl, e.repeat, &mut self.lobby.options.profile)
+        {
+            return intent;
         }
         if ui.panel == Panel::Play {
-            if self.ctrl && !e.repeat {
-                match k {
-                    F7 => return Intent::Studio,
-                    KeyK => return Intent::Palette,
-                    _ => {}
-                }
+            if self.ctrl && !e.repeat && k == KeyK {
+                return Intent::Palette;
             }
-            if game.controls.scores && !e.repeat && matches!(k, PageUp | PageDown) {
+            if game.controls.scores
+                && game.view.playback.is_none()
+                && !e.repeat
+                && matches!(k, PageUp | PageDown)
+            {
                 game.turn_scores(k == PageDown);
                 return Intent::None;
             }
@@ -479,10 +465,7 @@ impl Session {
         let y = p.y as f32 * h / s.height.max(1) as f32;
         match &mut self.screen {
             Screen::Game(play) if play.ui.studio.active => {
-                let width = play.ui.options.safe_zone.width([w, h]);
-                play.ui
-                    .studio
-                    .drag(&mut play.ui.mode_hud.layout, [width, h], [x, y]);
+                play.ui.studio_drag([w, h], [x, y]);
             }
             Screen::Game(_) if !self.lobby.in_game => {}
             _ => {
@@ -538,11 +521,7 @@ impl Session {
                         p.x as f32 * w / s.width.max(1) as f32,
                         p.y as f32 * h / s.height.max(1) as f32,
                     ];
-                    if let Some(key) = carve_client::interface::studio::Studio::switch([w, h], at) {
-                        ui.studio_toggle(key);
-                    } else {
-                        ui.studio.press(&play.hud.boxes, ui.mode_hud.layout, at);
-                    }
+                    ui.studio_press([w, h], &play.hud.boxes, at);
                 } else {
                     ui.studio.release();
                 }
@@ -583,18 +562,27 @@ impl Session {
             }
             if game.controls.owner == InputOwner::Watch
                 && let Some(t) = game.view.playback
-                && let Some(action) = Scrub::hit(size, point, t)
+                && let Some(action) = Scrub::hit(ui, size, point, t)
             {
                 if action == Scrub::Exit {
                     return command("!spec off");
                 }
                 action.apply(game);
+                return Intent::None;
             }
-        } else if self.captured
+        }
+        if self.captured
             && down
             && let Some(event) = game
                 .controls
                 .key(Key::mouse(button).chord(self.lobby.modifiers), true)
+        {
+            return ui.event(game, event);
+        } else if down
+            && game.controls.owner == InputOwner::Watch
+            && let Some(event) = game
+                .controls
+                .watch_binding(Key::mouse(button).chord(self.lobby.modifiers))
         {
             return ui.event(game, event);
         } else if down && button == MouseButton::Back && game.controls.owner == InputOwner::Watch {
@@ -613,6 +601,20 @@ impl Session {
             Screen::Menu(_) => self.lobby.scroll(y),
             Screen::Game(p) if p.ui.studio.active => {
                 p.ui.studio.scale(&mut p.ui.mode_hud.layout, y)
+            }
+            Screen::Game(p) if p.game.controls.owner == InputOwner::Watch && y != 0. => {
+                let key = if y > 0. {
+                    Key::WHEEL_UP
+                } else {
+                    Key::WHEEL_DOWN
+                };
+                if let Some(e) = p
+                    .game
+                    .controls
+                    .watch_binding(key.chord(self.lobby.modifiers))
+                {
+                    return p.ui.event(&mut p.game, e);
+                }
             }
             Screen::Game(p) if self.captured => {
                 if let Some(e) = p.game.controls.wheel_chord(y, self.lobby.modifiers) {

@@ -218,6 +218,7 @@ pub(super) fn frame(p: &mut Play, tag: &str) -> Result<()> {
         ui.open(g, crate::interface::Panel::Menu);
     }
     if let Some(speed) = tag.strip_prefix("speed-") {
+        ui.mode_hud.show_vz = true; // Explicit opt-in alignment specimen.
         g.motion.vh = speed.parse()?;
     }
     g.controls.scores = tag == "peek";

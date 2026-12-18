@@ -2,6 +2,8 @@
 //! attachment blending. The CPU mask identifies fully covered and neighboring
 //! flat halo texels. Luminances come exclusively from the GPU readback.
 use super::*;
+#[cfg(feature = "audio")]
+mod broadcast;
 use crate::render::{Target, view_pass};
 use anyhow::{Context, ensure};
 use std::path::PathBuf;
@@ -21,23 +23,30 @@ impl Hud {
     pub(crate) fn check_strip(&self, surf: bool, left: bool) -> Result<()> {
         let scale = self.atlas.scale;
         let cx = self.logical[0] * 0.5;
-        let y = self.logical[1] * 0.58 + 44.;
-        let half = if surf { 106. } else { 78. };
-        let mut count = 0;
+        let bottom = self.logical[1];
+        let mut keys = 0;
         let mut dot = false;
         let mut turns = 0;
         let mut lit = 0;
+        let mut rims = 0;
         for q in &self.data {
             let [u, v, w, h] = q.rect.map(|f| f / scale);
-            if (u - cx).abs() > half || !(y - 19. ..=y + 62.).contains(&v) {
+            if (u - cx).abs() > 84. || !(bottom - 160. ..=bottom - 96.).contains(&v) {
                 continue;
             }
             ensure!(q.style[0] >= 0. && q.uv == [0.; 4], "text in strip");
-            ensure!(
-                v - h * 0.5 > self.logical[1] * 0.5 + 28.,
-                "strip covers aim"
-            );
-            count += 1;
+            ensure!(w < 30. || h < 6., "card behind actions");
+            if w == 25. && h == 22. {
+                ensure!(q.color == theme::HALO, "key rim");
+                rims += 1;
+            }
+            if w == 22. && h == 19. {
+                ensure!(
+                    [theme::INK_2, theme::MINT, theme::CORAL].contains(&q.color),
+                    "key contrast"
+                );
+                keys += 1;
+            }
             if w == 8. && h == 8. && q.color == theme::MINT {
                 ensure!(
                     (u < cx) == left && (u - cx).abs() >= 12.,
@@ -45,33 +54,93 @@ impl Hud {
                 );
                 dot = true;
             }
-            if surf
-                && (44. ..60.).contains(&(u - (cx - 40.)).abs())
-                && (v - y - 26.).abs() < 5.
-                && w < 13.
+            if (u - cx).abs() > 60.
+                && (v - bottom + 125.).abs() < 5.
                 && q.style[3].abs() > 0.1
+                && q.color != theme::HALO
             {
                 turns += 1;
                 if q.color == theme::MINT {
-                    ensure!((u < cx - 40.) == left, "wrong turn icon");
+                    ensure!((u < cx) == left, "wrong turn icon");
                     lit += 1;
                 }
             }
         }
         ensure!(
-            dot && count == if surf { 40 } else { 32 },
-            "strip shapes {count} dot {dot}"
+            dot && keys == 6 && rims == 6,
+            "keys={keys} rims={rims} dot={dot}"
         );
         ensure!(
             (turns, lit) == if surf { (8, 4) } else { (0, 0) },
             "turns {turns} lit {lit}"
         );
         println!(
-            "HANDS strip shapes={count} glyphs=0 dot={dot} surf_turns={} active={}",
+            "HANDS strip keys={keys} rims={rims} glyphs=0 dot={dot} surf_turns={} active={}",
             turns / 4,
             lit / 4
         );
         Ok(())
+    }
+
+    /// Bound the complete vertex coverage, including the shader's 1px AA
+    /// expansion, rotations and padded halo cells, even on ultrawide.
+    #[cfg(feature = "audio")]
+    pub(crate) fn broadcast(&self, scrub: bool) -> Result<Vec<[f32; 4]>> {
+        let scale = self.atlas.scale;
+        let h = self.logical[1];
+        let mut shelf = Vec::new();
+        let mut low = 0f32;
+        let mut lane = h;
+        let mut deltas = [false; 2];
+        for q in &self.data {
+            let [_, y, w, b] = q.rect;
+            let [radius, _, cos, sin] = q.style;
+            let pad = if radius >= 0. { 1. } else { 0. };
+            let half = (b * 0.5 + pad) * cos.abs() + (w * 0.5 + pad) * sin.abs();
+            let top = (y - half) / scale;
+            let end = (y + half) / scale;
+            ensure!(
+                end <= 0.14 * h || top >= 0.81 * h,
+                "middle {top}..{end} / {h}"
+            );
+            if end <= 0.14 * h {
+                for (i, color) in [theme::MINT, theme::CORAL].into_iter().enumerate() {
+                    if q.color == color && q.style[0] == -3. && y / scale > h * 0.035 + 48. {
+                        deltas[i] = true;
+                    }
+                }
+            } else if top < h - 90. {
+                ensure!(
+                    top >= h - 160. && end <= h - 96.,
+                    "shelf bounds {top}..{end} / {h}"
+                );
+                ensure!(
+                    q.style[0] < 0. || w < 30. * scale || b < 6. * scale,
+                    "shelf panel"
+                );
+                ensure!(
+                    !['↑', '↓']
+                        .iter()
+                        .any(|&c| q.uv == self.atlas.glyph(Face::Label, c).uv),
+                    "stock vertical"
+                );
+                low = low.max(end);
+                shelf.push(q.rect);
+            } else {
+                lane = lane.min(top);
+            }
+        }
+        ensure!(deltas == [true, true], "missing opaque comparison");
+        ensure!(
+            shelf.len() > 30 && (lane < h) == scrub && lane - low >= 12.,
+            "lane={lane} low={low} scrub={scrub}"
+        );
+        println!(
+            "BAND middle=0 shelf={} clearance={:.3} scrub={scrub} card=0 deltas=2",
+            shelf.len(),
+            lane - low
+        );
+        Ok(shelf)
     }
 
     #[cfg(feature = "audio")]

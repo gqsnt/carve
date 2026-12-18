@@ -59,15 +59,14 @@ impl Canvas<'_> {
         let face = if bhop { Label } else { Speed };
         let digits = g.motion.vh.unsigned_abs().checked_ilog10().unwrap_or(0) + 1;
         let width = self.width(face, "0") * digits as f32;
-        let y = self.size[1]
-            * if watching {
-                0.58
-            } else if bhop {
-                0.914
-            } else {
-                0.61
-            };
-        (face, self.size[0] * 0.5 + width * 0.5, y, width)
+        let mut center = self.size[0] * 0.5;
+        let y = if watching {
+            center -= spectator::WING;
+            self.size[1] - spectator::SHELF
+        } else {
+            self.size[1] * if bhop { 0.914 } else { 0.61 }
+        };
+        (face, center + width * 0.5, y, width)
     }
 
     pub(super) fn speed(&mut self, g: &Game, ui: &Interface) {
@@ -93,7 +92,7 @@ impl Canvas<'_> {
         // two outer ink edges to the zero cell. An unchanged digit never
         // shifts as its neighbours change. Atlas padding is symmetric.
         let zero = self.a.glyph(face, '0');
-        let center = self.size[0] * self.a.scale * 0.5;
+        let center = (right - w * 0.5) * self.a.scale;
         let half = ((quads.len() as f32 - 1.) * zero.advance + zero.size[0]) * 0.5;
         if let [only] = quads {
             only.rect[0] = (center - only.rect[2] * 0.5).round() + only.rect[2] * 0.5;
@@ -105,7 +104,7 @@ impl Canvas<'_> {
 
     pub(super) fn vertical(&mut self, g: &Game, ui: &Interface) {
         let opacity = if g.view.hud.watching.is_some() {
-            if !g.motion.show_vz {
+            if !g.motion.show_vz && !ui.studio.active {
                 return;
             }
             1.
@@ -118,7 +117,7 @@ impl Canvas<'_> {
             return;
         }
         let (face, edge, y, w) = self.speed_field(g);
-        let surf = face == Speed;
+        let surf = face == Speed && g.view.hud.watching.is_none();
         let field = self.width(
             Label,
             if g.physics.max_velocity >= 10000. {
@@ -165,8 +164,9 @@ impl Canvas<'_> {
     pub(super) fn timer(&mut self, g: &Game, ui: &Interface) {
         let s = g.view.hud;
         let paused = g.view.playback.is_some_and(|p| p.quarters == 0);
-        let preview = ui.studio.active && s.phase != Phase::Running && !paused;
-        if g.view.playback.is_none() && !preview && s.phase != Phase::Running {
+        let preview =
+            ui.studio.active && s.watching.is_none() && s.phase != Phase::Running && !paused;
+        if s.watching.is_none() && !preview && s.phase != Phase::Running {
             return;
         }
         if s.phase == Phase::Finished && ui.mode_hud.show_finish && !preview {
@@ -191,13 +191,14 @@ impl Canvas<'_> {
         self.right(Time, tail, right, y, if paused { PAPER } else { SUB });
     }
 
-    pub(super) fn split(&mut self, g: &Game, ui: &Interface) {
+    pub(in crate::render::hud) fn split(&mut self, g: &Game, ui: &Interface) {
         let s = g.view.hud;
         let preview = ui.studio.active;
-        if s.phase != Phase::Running && !preview {
+        if s.phase != Phase::Running && g.view.playback.is_none() && !preview {
             return;
         }
-        let opacity = (ui.split_time.as_secs_f32() / 0.3).min(1.);
+        let watch = s.watching.is_some();
+        let opacity = (ui.split_time.as_secs_f32() / if watch { 0.12 } else { 0.3 }).min(1.);
         let pop = opacity > 0.;
         let bhop = g.mode() == Mode::Bhop;
         let jumps = bhop && ui.mode_hud.show_jumps;
@@ -205,7 +206,9 @@ impl Canvas<'_> {
         if !pop && !preview && !compact {
             return;
         }
-        let mut progress = if s.stages > 1 {
+        let mut progress = if watch {
+            label!("")
+        } else if s.stages > 1 {
             label!("S{}/{}", s.stage, s.stages)
         } else if s.checkpoints > 0 {
             label!("CP{}/{}", s.checkpoint, s.checkpoints)
@@ -242,14 +245,19 @@ impl Canvas<'_> {
                 targets.swap(0, 1);
             }
         }
+        if watch && preview && targets[0].is_none() {
+            targets = [Some(("PB", -374)), Some(("WR", 146))];
+        }
         let count = targets.iter().flatten().count();
         let gap = if count == 0 { 0. } else { 18. };
         let prefix = self.width(Small, &progress);
         // Keep tag and value together. Each complete cell has a fixed
         // right edge, even when a sub-centisecond split gains a digit.
-        let cell = self.width(Body, "−00.00")
+        let face = if watch { Label } else { Body };
+        let tag = if watch { Body } else { Small };
+        let cell = self.width(face, "−00.00")
             + self.width(
-                Small,
+                tag,
                 if s.target_delta_ms.is_some() {
                     "Target"
                 } else {
@@ -270,17 +278,34 @@ impl Canvas<'_> {
         let start = self.data.len();
         self.right(Small, &progress, x, y, SUB);
         let values = self.data.len();
+        if watch {
+            let width = targets
+                .iter()
+                .flatten()
+                .map(|(role, ms)| self.width(tag, role) + 7. + self.width(face, &delta(*ms, false)))
+                .sum::<f32>()
+                + count.saturating_sub(1) as f32 * gap;
+            x = (self.size[0] - width) * 0.5;
+            self.field = Some([x, y - 11., width, 22.]);
+        }
         for (role, ms) in targets.into_iter().flatten() {
-            x += cell;
             let number = delta(ms, false);
+            x += if watch {
+                self.width(tag, role) + 7. + self.width(face, &number)
+            } else {
+                cell
+            };
             self.right(
-                Small,
+                tag,
                 role,
-                x - self.width(Body, &number) - 7.,
+                x - self.width(face, &number) - 7.,
                 y,
                 if role == "WR" { theme::GOLD } else { SUB },
             );
-            self.right(Body, &number, x, y, delta_color(ms, role == "WR"));
+            self.right(face, &number, x, y, delta_color(ms, role == "WR"));
+            if watch {
+                x += gap;
+            }
         }
         if !preview {
             self.opacity(if compact { values } else { start }, opacity);
@@ -290,12 +315,24 @@ impl Canvas<'_> {
     pub(super) fn state(&mut self, g: &Game, ui: &Interface) {
         let s = g.view.hud;
         let (tag, color) = if let Some(id) = g.view.focus {
-            (label!("WATCHING   #{id}"), theme::SKY)
-        } else if g.view.playback.is_some() {
-            (label!("WATCHING   REPLAY"), theme::SKY)
+            (label!("WATCHING · #{id}"), theme::SKY)
+        } else if let Some(playback) = g.view.playback {
+            let name = if s.watching.is_some_and(|w| w.world) {
+                "WATCHING · WR"
+            } else {
+                "REPLAY"
+            };
+            let cue = match playback.quarters {
+                0 => " · PAUSED",
+                1 => " · 0.25×",
+                2 => " · 0.5×",
+                8 => " · 2×",
+                _ => "",
+            };
+            (label!("{name}{cue}"), theme::SKY)
         } else if let Some(w) = s.watching {
             (
-                label!("WATCHING   {}", if w.world { "WR" } else { "PB" }),
+                label!("WATCHING · {}", if w.world { "WR" } else { "PB" }),
                 theme::SKY,
             )
         } else if g.view.player.mode == MoveMode::Noclip {
@@ -429,13 +466,29 @@ impl Canvas<'_> {
         }
     }
 
+    // Playback has a timeline sample even when the viewer has no extension
+    // loaded. Live values are the focused runner's published widget.
+    pub(super) fn watch_trainer(&mut self, g: &Game) {
+        let [n, count, _] = g.view.widgets.get(HudSlot::TRAINER);
+        let sample = g
+            .view
+            .playback
+            .map(|p| i32::from(p.trainer))
+            .or_else(|| (count > 0).then_some(n));
+        let (value, ink) = trainer_value(sample);
+        let x = self.size[0] * 0.5 + spectator::WING;
+        let y = self.size[1] - 181.;
+        self.field = Some([x - 62., y - 10., 124., 20.]);
+        self.text(Small, "TRAINER", x - 55., y, SUB);
+        self.right(Body, &value, x + 55., y, ink);
+    }
+
     pub(super) fn widgets(&mut self, g: &Game, ui: &Interface) {
         let right = self.anchor(ui, 0.975);
         let mut y = self.size[1] * 0.72;
         let mut widgets = g.widgets().0;
         widgets.sort_unstable_by_key(|item| item.map(|d| d.order));
-        let show_trainer = ui.mode_hud.show_strafetrainer
-            && !(g.view.hud.watching.is_some() && g.mode() == Mode::Surf);
+        let show_trainer = ui.mode_hud.show_strafetrainer;
         let mut trainer = false;
         for d in widgets.into_iter().flatten() {
             let [n, count, _] = g.view.widgets.get(d.slot);
@@ -444,19 +497,7 @@ impl Canvas<'_> {
                 HudSlot::TRAINER if !show_trainer => continue,
                 HudSlot::TRAINER => {
                     trainer = true;
-                    let value = g.view.playback.map_or(n, |t| i32::from(t.trainer));
-                    let color = if (90..=110).contains(&value) {
-                        MINT
-                    } else if value < 0 {
-                        RED
-                    } else {
-                        PAPER
-                    };
-                    if count > 0 || g.view.playback.is_some() {
-                        (label!("{value}%"), color)
-                    } else {
-                        (label!("—"), SUB)
-                    }
+                    trainer_value((count > 0).then_some(n))
                 }
                 _ => (label!("{n}"), PAPER),
             };
@@ -470,14 +511,22 @@ impl Canvas<'_> {
             self.right(Body, &value, right, y, ink);
             y += 22.;
         }
-        if !trainer && show_trainer {
-            if let Some(t) = g.view.playback {
-                self.right(Body, &label!("Strafe    {}%", t.trainer), right, y, SUB);
-            } else if ui.studio.active {
-                self.right(Body, "Strafe trainer", right, y, SUB);
-            }
+        if !trainer && show_trainer && ui.studio.active {
+            self.right(Body, "Strafe trainer", right, y, SUB);
         }
     }
+}
+
+fn trainer_value(sample: Option<i32>) -> (ArrayString<256>, Color) {
+    let Some(value) = sample else {
+        return (label!("—"), SUB);
+    };
+    let color = match value {
+        90..=110 => MINT,
+        ..0 => RED,
+        _ => PAPER,
+    };
+    (label!("{value}%"), color)
 }
 
 #[cfg(test)]

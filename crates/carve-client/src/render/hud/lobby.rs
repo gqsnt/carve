@@ -44,7 +44,7 @@ impl Hud {
             c.pages(menu);
         }
         ensure!(c.data.len() < LIMIT, "settings overlay is full");
-        gpu.write_buffer(&self.buffer, 0, cast_slice(&self.data));
+        self.upload_quads(gpu);
         Ok(())
     }
 
@@ -86,7 +86,7 @@ impl Hud {
             c.landing(menu);
         }
         ensure!(c.data.len() < LIMIT, "menu overlay is full");
-        gpu.write_buffer(&self.buffer, 0, cast_slice(&self.data));
+        self.upload_quads(gpu);
         Ok(())
     }
 

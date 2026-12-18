@@ -1,6 +1,7 @@
 use crate::{
     game::Game,
-    interface::{Interface, Panel},
+    input::InputOwner,
+    interface::{Intent, Interface, Panel},
     options::{Level, Options},
     render::{Gpu, PassTimer, World, actors::Actors, hud::Hud, view_pass},
     scene::{Camera, Scene},
@@ -488,6 +489,14 @@ impl PreparedScene {
         }
         for line in &o.commands {
             ensure!(game.enqueue(line), "invalid startup command");
+            // A local --command !bot owns the pointer just like a typed
+            // request. Never change capture on an incoming camera update.
+            let request = Intent::Command(*line);
+            if request.back(game.stance()) {
+                game.controls.route(InputOwner::Play);
+            } else if request.watch() {
+                game.controls.route(InputOwner::Watch);
+            }
         }
 
         let mut ui = Interface::default();
@@ -554,6 +563,11 @@ impl Play {
     }
     pub fn resize(&mut self, gpu: &Gpu, size: [u32; 2]) -> Result<()> {
         self.size = size;
+        // Clean has no HUD resources to refresh. Catch up on the first
+        // visible view or explicitly opened editor, even after a resize.
+        if self.ui.cinema() {
+            return Ok(());
+        }
         self.hud.resize(gpu, size)
     }
     pub fn camera(&self) -> Camera {
@@ -569,7 +583,7 @@ impl Play {
     }
     pub fn advance(&mut self, delta: Duration, paused: bool) -> Result<u32> {
         let n = self.game.advance(delta, paused)?;
-        if self.ui.zones {
+        if self.ui.zones && self.game.view.hud.watching.is_none() {
             self.game.request_zones()?;
         }
         self.ui.chat.sync(&mut self.game)?;
@@ -605,9 +619,18 @@ impl Play {
         let camera = self.camera();
         self.world.sync_brushes(gpu, &self.game);
         self.world.prepare(gpu, camera);
-        self.actors
-            .prepare(gpu, &self.game, camera, self.size[1], self.ui.zones);
+        self.actors.prepare(
+            gpu,
+            &self.game,
+            camera,
+            self.size[1],
+            self.ui.zones_visible(),
+        );
         self.ui.draws = self.world.plan.draws.len() + 1 + self.actors.draws();
+        if !self.ui.cinema() || self.ui.panel != Panel::Play || settings.is_some() {
+            self.hud
+                .sync_viewport(gpu, self.size, self.ui.mode_hud.scale)?;
+        }
         if let Some(menu) = settings {
             #[cfg(feature = "audio")]
             menu.apply_audio(self.game.sound.as_deref_mut());

@@ -636,9 +636,9 @@ impl Runner {
                 .map(|p| &p.1)
                 .or_else(|| t.main.splits.last())
                 .map_or(0, |s| s.elapsed_ns),
-            jumps: t.main.stats.jumps,
-            strafes: t.main.stats.strafes,
-            sync: t.main.stats.sync(),
+            jumps: bot.map_or(t.main.stats.jumps, |b| b.record.run.jumps),
+            strafes: bot.map_or(t.main.stats.strafes, |b| b.record.run.strafes),
+            sync: bot.map_or_else(|| t.main.stats.sync(), |b| b.record.run.sync),
             saved,
             selection,
             wr_ns: self.wr_ns,

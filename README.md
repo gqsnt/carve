@@ -26,23 +26,27 @@ target/release/carve-client --no-game "$MAPS/bhop_lego2.bsp"
 
 The first raw load builds a private simulation and visual cache. Keep that cache, your profile, any tickets and your database with its adjacent blob directory outside shared distributions. See [playtest and verification](STATUS.md) for bind import and recording.
 
-## Movement tools in v0.4.9
+## Movement tools in v0.4.10
 
 Esc opens Play, Ranks, Practice and Settings. Ctrl+K searches maps, channels, styles, actions and settings. Select with the mouse or arrows and Enter. Esc backs out. In Settings → Controls, open Key bindings and choose an action, press a physical key, mouse button, wheel direction or chord, then resolve any conflict with Swap or Replace. F2 still works with a non-US keyboard. Settings → HUD previews your crosshair. Advanced sets the quiet chat options and panel heights. Ctrl+H cycles the open chat or console through three heights.
 
 Open Ranks or use `!wr` for boards by track, stage and style. Watch a replay or race a ghost directly from a record. In Spectate, 1–4 select a focus target. Esc or Backspace returns to your parked body. After five seconds or Stage 1 of a run, hold the key or mouse button for 350 ms to enter practice or watch. Release early to cancel.
 
-**Flow** centres horizontal speed under the crosshair on surf, with vertical speed alongside. On bhop the timer, speed and jump or stage count sit at the bottom centre, below the landing sightline. Leave the start to fade out the course card. Hold Tab to see the course and session standings while steering. The finish shows milliseconds and settles into a summary after four seconds. Use `!r` to dismiss it and restart.
+**Spectate** opens in Normal with a clock and a floating shelf. Bhop shows live sync or whole-run replay sync. Surf shows stage progress. Press **V** for Full with live standings and chat or a replay seek bar, then V for Clean footage. **Shift+V** cycles backwards. Rebind Cycle spectator HUD in Settings → Controls. Space pauses or resumes a replay, arrows step, Page Up/Down change stage and Home/End seek even when the bar is hidden.
+
+**Flow** centres horizontal speed under the crosshair on surf. On bhop the timer, speed and jump or stage count sit at the bottom centre, below the landing sightline. Leave the start to fade out the course card. Hold Tab to see the course and session standings while steering. The finish shows milliseconds and settles into a summary after four seconds. Use `!r` to dismiss it and restart.
 
 In Bhop, touch the Start floor to arm the timer. Run up to your normal weapon or style speed, then jump and air-strafe freely. Landing back inside trims your speed and requires a fresh jump after a grounded release. Flying back through Start cancels the run. Special maps can specify a physical ceiling. Surf keeps its zone limit, often 350 u/s, and launch pad exceptions. Explicit anti-prespeed gates still apply. The `+left` and `+right` turnbinds and `cl_yawspeed` apply to Surf only.
 
-Choose `preset` in `[hud]` in your [profile](config/client.toml). Ctrl+F7 opens HUD Studio for the current mode. Click named controls to toggle regions, drag to move and use a corner or the wheel to resize. Enter saves and Esc discards. Per-mode overrides take precedence over a new preset.
+Choose `preset` in `[hud]` in your [profile](config/client.toml). Ctrl+F7 opens HUD Studio for the current mode. Click named controls to toggle regions, drag to move and use a corner or the wheel to resize. Enter saves and Esc discards. Vertical speed is off in every preset. Enable Vertical in Studio or set `show_vz = true` in the desired mode table.
+
+While watching, Studio always edits Normal. Use Reset Broadcast, Copy Full or Clear All, then turn on just the regions you want. Save to `[hud.watch.surf]` or `[hud.watch.bhop]` with Enter or F7. Esc restores the previous view. Play keeps its own `[hud.surf]` and `[hud.bhop]` layouts.
 
 | Preset | Bhop jump history | Other readouts |
 |---|---|---|
-| `flow` | Latest jump | Temporary splits, vertical speed on surf |
+| `flow` | Latest jump | Temporary splits |
 | `standard` | Three jumps, including efficiency | Compact progress between splits |
-| `telemetry` | Six jumps, including efficiency | Vertical speed, keys and strafe trainer where available |
+| `telemetry` | Six jumps, including efficiency | Keys and strafe trainer where available |
 
 **SSJ** shows takeoff speed, speed change and the previous flight's gain (`G`), sync (`Sy`), efficiency (`Eff`) and style-filtered strafe count (`Stf`). Gain compares actual with ideal speed gain. Sync measures air ticks gaining speed. Efficiency measures turning against the ideal turn. Set `ssj_rows = 1` through `6` under `[hud.bhop]`. In `[hud.ssj]`, set `cadence` to `"every"`, `"first6_every6"` or `"off"`, adjust metric bands or enable `echo_chat`. Chat is quiet by default. `!ssj` opens the menu. `!ssj all`, `!ssj 6` and `!ssj off` control server notices and the widget. Use `palette = "cvd"` under `[hud]` for an alternate palette with an elite marker.
 
@@ -50,7 +54,7 @@ Choose `preset` in `[hud]` in your [profile](config/client.toml). Ctrl+F7 opens 
 
 Start empty-handed at 260 u/s. Use `1` for Scout, `2` for your last pistol (initially Glock), `3` for knife, `Q` for previous and `G` to drop. The chat commands are `!scout`, `!glock`, `!usp`, `!knife` and `!drop`. Mouse 1 fires or slashes to activate map switches and break glass. Other players cannot take damage. E still works on nearby use buttons and ordinary breakable glass. Knife and pistols limit running to 250 u/s. On a server, set `equalize_weapon_speed = true` in `[physics]` to use full run speed with every weapon.
 
-An existing `[binds]` table replaces the built-ins. Compare it with the [sample profile](config/client.toml) to adopt any missing bindings without losing your own. The `+attack` action, `slot1`, `slot2`, `slot3`, `lastinv` and `drop` work in both TOML and imported configs.
+An existing `[binds]` table replaces the built-ins. If `watchview` is missing and V is free, the client uses V. Compare it with the [sample profile](config/client.toml) to adopt any missing bindings without losing your own. The `+attack` action, `slot1`, `slot2`, `slot3`, `lastinv` and `drop` work in both TOML and imported configs.
 
 Surf caps each velocity component at 3,500 u/s. For maps designed for a different cap, add a table using the BSP stem in `client.toml` for local play or in the dedicated server profile. Replace `surf_fast` with the actual name.
 

@@ -602,6 +602,11 @@ impl Game {
         }
     }
     pub(crate) fn ghost_fraction(&self) -> f32 {
+        // A paused cursor already names the exact frame. Even blending
+        // identical positions can round differently as the render clock moves.
+        if self.view.playback.is_some_and(|p| p.quarters == 0) {
+            return 1.;
+        }
         // The predicting client's next input can occur before the next
         // remote pose arrives. Do not rewind a ghost on that boundary.
         match &self.link {

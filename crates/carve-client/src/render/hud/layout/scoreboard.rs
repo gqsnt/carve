@@ -165,7 +165,7 @@ impl Canvas<'_> {
     }
 }
 
-fn run_status(row: &Standing) -> (ArrayString<256>, Color) {
+pub(super) fn run_status(row: &Standing) -> (ArrayString<256>, Color) {
     if row.spectating {
         return (label!("Watching"), SUB);
     }

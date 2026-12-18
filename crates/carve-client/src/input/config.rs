@@ -48,6 +48,7 @@ fn action(value: &str) -> Option<Action> {
         "messagemode" | "messagemode2" => return Some(Action::Chat),
         "toggleconsole" => return Some(Action::Console),
         "pause" => return Some(Action::Pause),
+        "watchview" => return Some(Action::WatchView),
         _ => {
             let plugin = s
                 .strip_prefix("say ")
@@ -84,6 +85,7 @@ impl Action {
             Self::Console => "toggleconsole",
             Self::Scores => "+showscores",
             Self::Pause => "pause",
+            Self::WatchView => "watchview",
             Self::Command(cmd) => cmd,
         }
     }

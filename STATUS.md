@@ -1,6 +1,16 @@
-# Carve v0.4.9 · Playtest and verification
+# Carve v0.4.10 · Playtest and verification
 
-Wave 1.7.2b keeps [CRV18](docs/UDP.md) with required capability bit 11. Upgrade client and server together. New Bhop courses use CRS2 and distinct boards. Keep the original databases and blob trees together for CRS1 and legacy replay. The local qualification record is `artifacts/wave1_7_2b/summary.md`.
+Wave 1.7.2c keeps [CRV18](docs/UDP.md) with required capability bit 11. Upgrade client and server together. New Bhop courses use CRS2 and distinct boards. Keep the original databases and blob trees together for CRS1 and legacy replay. The local qualification record is `artifacts/wave1_7_2c/summary.md` and the gallery is `artifacts/wave1_7_2c/views.md`.
+
+## Check the broadcast HUD
+
+Use a disposable profile on `bhop_lego2` and `surf_4am`. Try both a live runner and a replay.
+
+1. Expect **Normal** on entry. Check the clock, brief PB/WR comparisons, clear centre and bottom shelf. Compare live SYNC with whole-run RUN SYNC on Bhop. Look for stage progress and two turnbind chevrons on Surf. The bottom lane should be empty.
+2. Press V for **Full**. Live adds context, standings and chat. Replay adds the seek bar below the stationary shelf. Press V again for **Clean**. Try Shift+V from Normal for a direct cut to Clean. With F12 and F8 enabled before entry, check that Clean hides all overlays and the pointer. Open and dismiss chat and console. Cycle back and check the debug preference.
+3. In Normal and Clean, click where the timeline would be. Playback should continue unchanged. Try Space, arrows, Page Up/Down and Home/End. Pause, seek or change live focus and check the view holds. Leave with Esc or Backspace and watch again to start in Normal.
+4. From Full or Clean, use Ctrl+F7. Try **Copy Full**, move and resize the bar, then save with Enter or F7. Test the new hit targets. Try **Clear All**, add individual marks and cancel with Esc. Use **Reset Broadcast** to restore stock. Check the sparse changes in `[hud.watch.surf]` or `[hud.watch.bhop]` and verify Play and the other mode are intact.
+5. Every Play preset and watch view starts with `show_vz = false`. Use **Vertical** in Studio to opt in separately for Play or Normal. Full and Clean stay fixed.
 
 ## Playtest Hands
 
@@ -10,13 +20,13 @@ Use the [build instructions](README.md#build-and-play). For a disposable profile
 2. Hold Tab while steering. Look for Bhop jumps and sync or Surf stage and speeds on the rails. Test 1–3 with Tab held, in Run and in Practice. Open chat while holding a direction, release, type a movement letter and close. Check for clean stops and unchanged aim. Open Esc while moving and resume with the direction still held.
 3. In Settings → Controls → Key bindings, try a wheel direction and modifier chord, then Swap and Replace. Bind Turn Left and Turn Right and adjust Turn Speed. Check that they rotate in Surf only. Try F2 and the HUD crosshair styles, size, gap, thickness, opacity, colour and outline. Reopen the same profile to check persistence.
 4. Type `!wr`, `!styles`, `!maps` and `!ssj` in turn. Use arrows, Enter, Esc and the mouse. Search with Ctrl+K. Inspect Unfinished by Tier, try a missing local map, switch track and style on Ranks and race a compatible ghost. Save a location and select it from Practice. Open chat or console and cycle Ctrl+H while scrolling. Check that ordinary messages and repeated restarts stay out of active Flow with both Calm settings on.
-5. After five seconds or Stage 1, tap a practice or watch action and release it before the hold indicator fills. The timer should survive. Hold for 350 ms to commit. Watch a live runner and a replay, switch focus with 1–4 and seek. Check vertical speed, arrows, jump pulse, duck and turn dot. Only Surf should have turnbind chevrons. Use Backspace or Esc to return to the parked player.
+5. After five seconds or Stage 1, tap a practice or watch action and release it before the hold indicator fills. The timer should survive. Hold for 350 ms to commit. Watch a live runner and a replay, switch focus with 1–4 and seek. Check arrows, jump pulse, duck and turn dot. Only Surf should have turnbind chevrons. Use Backspace or Esc to return to the parked player.
 6. Cross a stage and check the short split. Finish the map and check the immediate time, any later confirmed award and the four-second transition to a corner summary, including after a finish teleport. Restart immediately after another finish and look for stale awards. In Practice, expect a quiet unranked finish.
 
 ## Replay the Wave 1.7.1 findings
 
 - Press Esc and check the dark text on mint. Repeat on the connected overlay and in Channels. Opaque controls should have crisp glyphs.
-- On surf, compare 0, 250 and four-digit speeds beneath the crosshair. The digits stay centred as the field grows. Vertical speed stays to the right.
+- On surf, compare 0, 250 and four-digit speeds beneath the crosshair. The digits stay centred as the field grows. With Vertical enabled, vertical speed stays to the right.
 - On bhop, check that the bottom-centre readouts leave the landing clear. Gain and sync have subtle accents in SSJ. The other values stay neutral.
 - On `surf_4am`, leave the 350 u/s start, take the Stage 1 exit standing and ducked on separate attempts, fall on Stage 2, retry and reach Stage 3. Check that the full timer keeps running and the stages remain ordered.
 
@@ -35,9 +45,9 @@ target/release/carve-client --game "$CSS" --maps-dir "$MAPS" --map surf_4am
 target/release/carve-client --game "$CSS" --maps-dir "$MAPS" --map bhop_lego2
 ```
 
-- On surf, leave the start and look for vertical speed next to horizontal speed. Hold Tab while steering and check the centre clears. Listen for a single split through each portal and silence on the spawn drop after `!r`.
+- On surf, enable Vertical in HUD Studio and leave the start. Look for vertical speed next to horizontal speed. Hold Tab while steering and check the centre clears. Listen for a single split through each portal and silence on the spawn drop after `!r`.
 - On bhop, check the clear centre, jump history and bottom-centre timer. Try `!ssj` and `!ssj off`. Compare `subtle`, `classic` and `minimal` under Movement sound. Move or mute Movement, Timer and Weapons during play.
-- Use Ctrl+F7, move a region and press Enter. Reopen Studio and check that Esc restores the saved layout. See [movement tools](README.md#movement-tools-in-v049) for the controls.
+- Use Ctrl+F7, move a region and press Enter. Reopen Studio and check that Esc restores the saved layout. See [movement tools](README.md#movement-tools-in-v0410) for the controls.
 
 The offscreen timing test measures input through completion of the matching GPU submission. Its null device exercises the stereo callback. Record actual display feel, pointer capture and listening impressions separately.
 
