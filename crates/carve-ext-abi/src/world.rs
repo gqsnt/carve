@@ -1,21 +1,9 @@
 //! Host-neutral world contracts. The host chooses the plugin namespace
 //! and fixes the world generation before dispatching any user operation.
 //! Frame tags 1–63 travel into an extension and 64–127 come back.
-use super::{Caption, Message, VERSION};
+use super::{Message, VERSION};
 use arrayvec::{ArrayString, ArrayVec};
 use core::fmt;
-
-pub const MAX_GROUP: usize = 200;
-pub const COUNTDOWN: u16 = 1;
-pub const GROUP: u16 = 2;
-pub const STANDINGS: u16 = 4;
-pub const PRESENTATION: u16 = 8;
-pub const TIME: u16 = 16;
-pub const STORAGE: u16 = 32;
-pub const WEBHOOK: u16 = 64;
-pub const OBSERVE: u16 = 128;
-
-/// Zero denotes the whole group only for group announcements.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default, Hash)]
 pub struct SessionId(pub u32);
 impl fmt::Display for SessionId {
@@ -36,44 +24,9 @@ pub enum AvatarStyle {
     },
     Hidden,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Stage {
-    Forming,
-    Countdown,
-    Running,
-    Intermission,
-    Complete,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Status {
-    Ready,
-    Running,
-    Finished,
-    Dnf,
-    Away,
-    Out,
-    Winner,
-}
-impl Status {
-    pub fn racing(self) -> bool {
-        matches!(self, Self::Ready | Self::Running)
-    }
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Edge {
-    Start,
-    Split,
-    Finish,
-    Invalid,
-}
-
-/// Dispatch never transfers ownership of host data. Extension state is
-/// scoped to this world. Only registered effects may cross the boundary.
-pub trait WorldExtension: Send {
-    fn capabilities(&self) -> u16;
+/// Privileged world modes are opt-in. The host checks a session generation
+/// before applying any requested action. There is no per-tick callback.
+pub trait WorldMode: Send {
     fn dispatch(&mut self, signal: Signal, emit: &mut dyn FnMut(Effect));
 }
 
@@ -101,19 +54,7 @@ macro_rules! numbers {
         }
     )+}
 }
-numbers!(u8, u16, u32, u64, i32, i64);
-impl Wire for bool {
-    fn put(self, out: &mut Frame) -> Option<()> {
-        (self as u8).put(out)
-    }
-    fn take(input: &mut &[u8]) -> Option<Self> {
-        match u8::take(input)? {
-            0 => Some(false),
-            1 => Some(true),
-            _ => None,
-        }
-    }
-}
+numbers!(u8, u16, u32);
 impl Wire for SessionId {
     fn put(self, out: &mut Frame) -> Option<()> {
         self.0.put(out)
@@ -141,35 +82,6 @@ impl<const N: usize> Wire for ArrayString<N> {
         Self::from(s).ok()
     }
 }
-impl Wire for [Caption; 5] {
-    fn put(self, out: &mut Frame) -> Option<()> {
-        for c in self {
-            c.put(out)?;
-        }
-        Some(())
-    }
-    fn take(input: &mut &[u8]) -> Option<Self> {
-        let mut v = Self::default();
-        for c in &mut v {
-            *c = Caption::take(input)?;
-        }
-        Some(v)
-    }
-}
-macro_rules! tags {
-    ($t:ident: $($v:ident),+) => {
-        impl $t {
-            pub fn read(tag:u8)->Option<Self> { [$(Self::$v),+].get(tag as usize).copied() }
-        }
-        impl Wire for $t {
-            fn put(self,out:&mut Frame)->Option<()>{(self as u8).put(out)}
-            fn take(input:&mut &[u8])->Option<Self>{Self::read(u8::take(input)?)}
-        }
-    }
-}
-tags!(Stage: Forming,Countdown,Running,Intermission,Complete);
-tags!(Status: Ready,Running,Finished,Dnf,Away,Out,Winner);
-tags!(Edge: Start,Split,Finish,Invalid);
 impl Wire for AvatarStyle {
     fn put(self, out: &mut Frame) -> Option<()> {
         match self {
@@ -234,52 +146,14 @@ macro_rules! frames {
 }
 frames!(Signal,
     1=>World{epoch:u32,tick_ns:u32},
-    2=>Command{user:SessionId,args:Message,may_join:bool},
-    3=>Select{user:SessionId,item:u8,may_join:bool},
-    4=>Go{round:u8},
-    5=>Timer{key:u8,tick:u32},
-    6=>Run{user:SessionId,edge:Edge,gate:u16,ticks:u32,elapsed_ns:u64,delta_ms:i32},
+    2=>Command{user:SessionId,args:Message},
     7=>Depart{user:SessionId,tick:u32},
-    8=>Resume{user:SessionId},
-    9=>Value{user:SessionId,key:Caption,value:i64},
-    10=>WorldRecord{run:u64,elapsed_ns:u64,track:u16,stage:u16},
-    11=>Cancel{},
 );
 frames!(Effect,
-    64=>Open{owner:SessionId,capacity:u16,eligible:bool},
-    65=>Join{user:SessionId},
-    66=>Leave{user:SessionId},
-    67=>Close{},
-    68=>SyncStart{round:u8,freeze_ticks:u16},
-    69=>Stage{round:u8,phase:Stage,eligible:bool},
-    70=>Standing{user:SessionId,rank:u16,status:Status,gate:u16,ticks:u32},
     71=>Avatar{user:SessionId,style:AvatarStyle},
-    72=>Spectate{user:SessionId,target:SessionId},
-    73=>Timer{key:u8,after_ticks:u32},
-    74=>Set{user:SessionId,key:Caption,value:i64},
-    75=>Get{user:SessionId,key:Caption},
-    76=>Menu{user:SessionId,labels:[Caption;5]},
     77=>Notice{user:SessionId,text:Message},
-    78=>Webhook{run:u64},
-    79=>Listen{user:SessionId,enabled:bool},
+    80=>Restart{user:SessionId},
 );
-impl Effect {
-    pub fn capability(self) -> u16 {
-        match self {
-            Self::Open { .. } | Self::Join { .. } | Self::Leave { .. } | Self::Close {} => GROUP,
-            Self::SyncStart { .. } => COUNTDOWN,
-            Self::Standing { .. } | Self::Stage { .. } => STANDINGS,
-            Self::Avatar { .. }
-            | Self::Spectate { .. }
-            | Self::Menu { .. }
-            | Self::Notice { .. } => PRESENTATION,
-            Self::Timer { .. } => TIME,
-            Self::Get { .. } | Self::Set { .. } => STORAGE,
-            Self::Webhook { .. } => WEBHOOK,
-            Self::Listen { .. } => OBSERVE,
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -289,7 +163,6 @@ mod tests {
         let value = Signal::Command {
             user: SessionId(1),
             args: Message::from("привет").unwrap(),
-            may_join: true,
         };
         let mut bytes = value.encode().unwrap();
         assert_eq!(Signal::decode(&bytes), Some(value));
@@ -302,17 +175,13 @@ mod tests {
         bytes[0] = VERSION;
         bytes[7] = 0xff;
         assert!(Signal::decode(&bytes).is_none());
-        let max = Caption::from("12345678901234567890").unwrap();
+        let max = Message::from(core::str::from_utf8(&[b'x'; 96]).unwrap()).unwrap();
         for v in [
-            Effect::Menu {
+            Effect::Notice {
                 user: SessionId(2),
-                labels: [max; 5],
+                text: max,
             },
-            Effect::Set {
-                user: SessionId(2),
-                key: max,
-                value: i64::MIN,
-            },
+            Effect::Restart { user: SessionId(3) },
             Effect::Avatar {
                 user: SessionId(4),
                 style: AvatarStyle::Ghost {

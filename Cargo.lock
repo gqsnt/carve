@@ -363,9 +363,7 @@ name = "carve-extensions"
 version = "0.4.11"
 dependencies = [
  "allocation-counter",
- "arrayvec",
  "carve-ext-abi",
- "libm",
 ]
 
 [[package]]

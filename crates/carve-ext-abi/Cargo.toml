@@ -10,4 +10,4 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-arrayvec.workspace = true
+arrayvec = { version = "0.7", default-features = false }

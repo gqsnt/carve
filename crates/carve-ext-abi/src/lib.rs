@@ -1,19 +1,18 @@
 #![no_std]
 //! Internal-unstable until the public WASM boundary.
-//! Version 3 of the extension boundary. No engine handles, borrowed strings,
+//! Version 4 of the extension boundary. No engine handles, borrowed strings,
 //! platform-dependent layout, or authority to mutate simulation or storage.
 //! All integers and IEEE-754 fields use little-endian lanes. Reserved bytes
 //! must be zero, so a value has just one valid wire representation.
 use arrayvec::ArrayString;
 
-pub const VERSION: u8 = 3;
+pub const VERSION: u8 = 4;
 pub mod world;
-pub use world::{AvatarStyle, SessionId};
+pub use world::{AvatarStyle, SessionId, WorldMode};
 pub const EVENT_BYTES: usize = 40;
 pub const EFFECT_BYTES: usize = 112;
 pub const NOTICE: u8 = 1;
 pub const WIDGET: u8 = 2;
-pub const TELEMETRY_FLAG: u8 = 4;
 pub const GROUND: u16 = 1;
 pub const JUMP: u16 = 2;
 pub const TELEPORT: u16 = 4;
@@ -23,136 +22,120 @@ pub const AIR: u16 = 32;
 pub const TURN_KEY: u16 = 64;
 /// A direction change accepted by the host's style-specific run statistics.
 pub const STRAFE: u16 = 128;
-pub const MAX_WIDGETS: usize = 2;
+pub const MAX_SLOTS: usize = 8;
 pub type Caption = ArrayString<20>;
 pub type Message = ArrayString<96>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Widget {
-    Ssj,
-    Trainer,
-}
-impl Widget {
-    pub const ALL: [Self; MAX_WIDGETS] = [Self::Ssj, Self::Trainer];
-    fn get(id: u8) -> Option<Self> {
-        Self::ALL.get(id as usize).copied()
+/// A validated index into the shared wire banks. New observers need only
+/// a free slot, never a new discriminant or an engine type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct SlotId(u8);
+impl SlotId {
+    pub const fn new(id: u8) -> Option<Self> {
+        if (id as usize) < MAX_SLOTS {
+            Some(Self(id))
+        } else {
+            None
+        }
+    }
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+    pub const fn index(self) -> usize {
+        self.0 as usize
     }
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub enum Slot {
+pub enum Anchor {
     Centre = 1,
-    Rail,
-    Log,
-    Card,
+    Rail = 2,
+    Log = 3,
+    Card = 4,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ModeHint {
     #[default]
-    Any,
-    Surf,
-    Bhop,
+    Any = 0,
+    Surf = 1,
+    Bhop = 2,
+}
+impl ModeHint {
+    pub const fn read(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Any),
+            1 => Some(Self::Surf),
+            2 => Some(Self::Bhop),
+            _ => None,
+        }
+    }
 }
 
-/// Three ascending percentage thresholds, in gain, sync and efficiency
-/// order. A zero triple leaves that metric to the client.
+/// Optional ascending percentage thresholds, one triple per scalar lane.
+/// A zero triple leaves that lane to the client.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Hints {
-    pub slot: Option<Slot>,
+    pub anchor: Option<Anchor>,
     pub mode: ModeHint,
     pub bands: [[u8; 3]; 3],
 }
 impl Hints {
     pub const WIDTH: usize = 11;
-    pub const SSJ: Self = Self {
-        slot: Some(Slot::Log),
-        mode: ModeHint::Bhop,
-        bands: [[55, 70, 82], [70, 85, 94], [55, 70, 83]],
-    };
     pub fn encode(self) -> [u8; Self::WIDTH] {
         let mut b = [0; Self::WIDTH];
-        b[0] = self.slot.map_or(0, |s| s as u8);
+        b[0] = self.anchor.map_or(0, |s| s as u8);
         b[1] = self.mode as u8;
         b[2..].copy_from_slice(self.bands.as_flattened());
         b
     }
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let b: &[u8; Self::WIDTH] = bytes.try_into().ok()?;
-        let slot = *[
-            None,
-            Some(Slot::Centre),
-            Some(Slot::Rail),
-            Some(Slot::Log),
-            Some(Slot::Card),
-        ]
-        .get(b[0] as usize)?;
-        let mode = *[ModeHint::Any, ModeHint::Surf, ModeHint::Bhop].get(b[1] as usize)?;
+        let anchor = match b[0] {
+            0 => None,
+            1 => Some(Anchor::Centre),
+            2 => Some(Anchor::Rail),
+            3 => Some(Anchor::Log),
+            4 => Some(Anchor::Card),
+            _ => return None,
+        };
+        let mode = ModeHint::read(b[1])?;
         let mut bands = [[0; 3]; 3];
         bands.as_flattened_mut().copy_from_slice(&b[2..]);
         bands
             .iter()
             .all(|&[a, b, c]| c == 0 && b == 0 && a == 0 || a < b && b < c && c <= 100)
-            .then_some(Self { slot, mode, bands })
+            .then_some(Self {
+                anchor,
+                mode,
+                bands,
+            })
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WidgetDef {
     pub hints: Hints,
-    pub kind: Widget,
+    pub slot: SlotId,
     pub order: u8,
     pub caption: Caption,
     pub accent: u8,
 }
 /// These scalar lanes are the only routinely replicated extension data.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Values(pub [[i32; 3]; MAX_WIDGETS], pub JumpStats);
-
-/// Completed flight, in hundredths of one percent. Speed may decrease
-/// or exceed ideal air acceleration on contact with a moving surface.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct JumpStats {
-    pub gain: i32,
-    pub sync: u16,
-    pub efficiency: u16,
-    pub strafes: u8,
-    pub air_ticks: u16,
-    pub flags: u8,
-}
-
-impl JumpStats {
-    pub const FLIGHT: u8 = 1;
-    // Keep nearest-hundredth readouts, but preserve strict comparisons
-    // against a boundary when a measurement rounded up to that boundary.
-    pub const GAIN_ROUNDED_UP: u8 = 1 << 1;
-    pub const SYNC_ROUNDED_UP: u8 = 1 << 2;
-    pub const EFF_ROUNDED_UP: u8 = 1 << 3;
-    pub const DELTA_ROUNDED_UP: u8 = 1 << 4;
-    pub const TINY_POSITIVE_DELTA: u8 = 1 << 5;
-
-    pub fn words(self) -> [u32; 3] {
-        [
-            self.gain as u32,
-            u32::from(self.sync) | u32::from(self.efficiency) << 16,
-            u32::from(self.strafes) | u32::from(self.air_ticks) << 8 | u32::from(self.flags) << 24,
-        ]
+pub struct Values(pub [[i32; 3]; MAX_SLOTS]);
+impl Values {
+    pub fn set(&mut self, slot: SlotId, values: [i32; 3]) {
+        self.0[slot.index()] = values;
     }
-    pub fn from_words([gain, rates, flight]: [u32; 3]) -> Option<Self> {
-        let v = Self {
-            gain: gain as i32,
-            sync: rates as u16,
-            efficiency: (rates >> 16) as u16,
-            strafes: flight as u8,
-            air_ticks: (flight >> 8) as u16,
-            flags: (flight >> 24) as u8,
-        };
-        (v.sync <= 10000 && v.efficiency <= 10000).then_some(v)
+    pub fn get(&self, slot: SlotId) -> [i32; 3] {
+        self.0[slot.index()]
     }
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Definitions(pub [Option<WidgetDef>; MAX_WIDGETS]);
+pub struct Definitions(pub [Option<WidgetDef>; MAX_SLOTS]);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ExtTelemetry {
@@ -176,21 +159,22 @@ impl ExtTelemetry {
 }
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ExtEvent {
-    Init { bhop: bool },
+    Init { mode: ModeHint },
     Reset,
     Telemetry(ExtTelemetry),
-    Command(Widget, u8),
+    Command { arg: u8 },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtEffect {
-    Notice(Widget, Message),
+    Notice(Message),
     UpsertWidgetDef(WidgetDef),
-    RemoveWidget(Widget),
-    UpdateWidgetVal(Widget, [i32; 3]),
-    UpdateJumpStats(JumpStats),
-    FlagTelemetry { code: u8, tick: u32, value: i32 },
+    RemoveWidget(SlotId),
+    UpdateWidgetVal(SlotId, [i32; 3]),
 }
-pub trait Extension {
+
+/// A per-runner, presentation-only observer. No references to mutable game
+/// state or host services cross this boundary.
+pub trait Observer: Send {
     fn capabilities(&self) -> u8;
     fn dispatch(&mut self, event: ExtEvent, emit: &mut dyn FnMut(ExtEffect));
 }
@@ -202,15 +186,14 @@ impl ExtEvent {
         let mut b = [0; EVENT_BYTES];
         b[0] = VERSION;
         match self {
-            Self::Init { bhop } => {
+            Self::Init { mode } => {
                 b[1] = 1;
-                b[2] = bhop.into();
+                b[2] = mode as u8;
             }
             Self::Reset => b[1] = 2,
-            Self::Command(w, arg) => {
+            Self::Command { arg } => {
                 b[1] = 3;
-                b[2] = w as u8;
-                b[3] = arg;
+                b[2] = arg;
             }
             Self::Telemetry(t) => {
                 b[1] = 4;
@@ -236,9 +219,11 @@ impl ExtEvent {
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let b: &[u8; EVENT_BYTES] = bytes.try_into().ok()?;
         let event = match b[1] {
-            1 => Self::Init { bhop: b[2] != 0 },
+            1 => Self::Init {
+                mode: ModeHint::read(b[2])?,
+            },
             2 => Self::Reset,
-            3 => Self::Command(Widget::get(b[2])?, b[3]),
+            3 => Self::Command { arg: b[2] },
             4 => {
                 let scalar = |i| {
                     let v = f32::from_bits(word(b, i)?);
@@ -275,7 +260,6 @@ impl ExtEffect {
     pub fn capability(self) -> u8 {
         match self {
             Self::Notice(..) => NOTICE,
-            Self::FlagTelemetry { .. } => TELEMETRY_FLAG,
             _ => WIDGET,
         }
     }
@@ -284,14 +268,13 @@ impl ExtEffect {
         b[0] = VERSION;
         let mut label = None;
         match self {
-            Self::Notice(w, text) => {
+            Self::Notice(text) => {
                 b[1] = 1;
-                b[2] = w as u8;
                 label = Some(text);
             }
             Self::UpsertWidgetDef(d) => {
                 b[1] = 2;
-                b[2] = d.kind as u8;
+                b[2] = d.slot.get();
                 b[3] = d.order;
                 b[4] = d.accent;
                 b[26..26 + Hints::WIDTH].copy_from_slice(&d.hints.encode());
@@ -299,27 +282,14 @@ impl ExtEffect {
             }
             Self::RemoveWidget(w) => {
                 b[1] = 3;
-                b[2] = w as u8;
+                b[2] = w.get();
             }
             Self::UpdateWidgetVal(w, values) => {
                 b[1] = 4;
-                b[2] = w as u8;
+                b[2] = w.get();
                 for (out, v) in b[4..].as_chunks_mut::<4>().0.iter_mut().zip(values) {
                     *out = v.to_le_bytes();
                 }
-            }
-            Self::UpdateJumpStats(stats) => {
-                b[1] = 6;
-                let [gain, rates, flight] = stats.words();
-                b[4..8].copy_from_slice(&gain.to_le_bytes());
-                b[8..12].copy_from_slice(&rates.to_le_bytes());
-                b[12..16].copy_from_slice(&flight.to_le_bytes());
-            }
-            Self::FlagTelemetry { code, tick, value } => {
-                b[1] = 5;
-                b[2] = code;
-                b[4..8].copy_from_slice(&tick.to_le_bytes());
-                b[8..12].copy_from_slice(&value.to_le_bytes());
             }
         }
         if let Some(text) = label {
@@ -332,41 +302,31 @@ impl ExtEffect {
         let b: &[u8; EFFECT_BYTES] = bytes.try_into().ok()?;
         let label = || {
             let s = core::str::from_utf8(b.get(6..6 + b[5] as usize)?).ok()?;
-            (!s.is_empty() && !s.chars().any(char::is_control)).then_some(())?;
+            (!s.trim().is_empty() && !s.chars().any(char::is_control)).then_some(())?;
             Some(s)
         };
         let effect = match b[1] {
-            1 => Self::Notice(Widget::get(b[2])?, Message::from(label()?).ok()?),
+            1 => Self::Notice(Message::from(label()?).ok()?),
             2 if b[4] <= 3 => Self::UpsertWidgetDef(WidgetDef {
-                kind: Widget::get(b[2])?,
+                slot: SlotId::new(b[2])?,
                 order: b[3],
                 accent: b[4],
                 caption: Caption::from(label()?).ok()?,
                 hints: Hints::decode(&b[26..26 + Hints::WIDTH])?,
             }),
-            3 => Self::RemoveWidget(Widget::get(b[2])?),
+            3 => Self::RemoveWidget(SlotId::new(b[2])?),
             4 => Self::UpdateWidgetVal(
-                Widget::get(b[2])?,
+                SlotId::new(b[2])?,
                 [word(b, 4)? as i32, word(b, 8)? as i32, word(b, 12)? as i32],
             ),
-            6 => Self::UpdateJumpStats(JumpStats::from_words([
-                word(b, 4)?,
-                word(b, 8)?,
-                word(b, 12)?,
-            ])?),
-            5 => Self::FlagTelemetry {
-                code: b[2],
-                tick: word(b, 4)?,
-                value: word(b, 8)? as i32,
-            },
             _ => return None,
         };
         (effect.encode() == *b).then_some(effect)
     }
 }
 impl Definitions {
-    pub fn encode(self) -> [u8; EFFECT_BYTES * MAX_WIDGETS] {
-        let mut result = [0; EFFECT_BYTES * MAX_WIDGETS];
+    pub fn encode(self) -> [u8; EFFECT_BYTES * MAX_SLOTS] {
+        let mut result = [0; EFFECT_BYTES * MAX_SLOTS];
         for (def, dst) in self
             .0
             .into_iter()
@@ -379,7 +339,7 @@ impl Definitions {
         result
     }
     pub fn decode(data: &[u8]) -> Option<Self> {
-        (data.len() == EFFECT_BYTES * MAX_WIDGETS).then_some(())?;
+        (data.len() == EFFECT_BYTES * MAX_SLOTS).then_some(())?;
         let mut result = Self::default();
         for (i, p) in data.as_chunks::<EFFECT_BYTES>().0.iter().enumerate() {
             if *p == [0; EFFECT_BYTES] {
@@ -388,7 +348,7 @@ impl Definitions {
             let ExtEffect::UpsertWidgetDef(d) = ExtEffect::decode(p)? else {
                 return None;
             };
-            (d.kind as usize == i).then_some(())?;
+            (d.slot.index() == i).then_some(())?;
             result.0[i] = Some(d);
         }
         Some(result)
@@ -399,43 +359,59 @@ impl Definitions {
 mod tests {
     use super::*;
     #[test]
-    fn v3_jump_word_and_semantic_hints() {
-        assert_eq!((VERSION, EVENT_BYTES, EFFECT_BYTES), (3, 40, 112));
+    fn v4_slots_and_semantic_hints() {
         assert_eq!(
-            [
-                JumpStats::FLIGHT,
-                JumpStats::GAIN_ROUNDED_UP,
-                JumpStats::SYNC_ROUNDED_UP,
-                JumpStats::EFF_ROUNDED_UP,
-                JumpStats::DELTA_ROUNDED_UP,
-                JumpStats::TINY_POSITIVE_DELTA
-            ],
-            [1, 2, 4, 8, 16, 32]
+            (VERSION, EVENT_BYTES, EFFECT_BYTES, MAX_SLOTS),
+            (4, 40, 112, 8)
         );
-        let s = JumpStats {
-            gain: -505,
-            sync: 9499,
-            efficiency: 8021,
-            strafes: 5,
-            air_ticks: 513,
-            flags: 1,
-        };
-        assert_eq!(s.words()[2], 0x0102_0105);
-        let fx = ExtEffect::UpdateJumpStats(s);
-        assert_eq!(ExtEffect::decode(&fx.encode()), Some(fx));
-        let mut old = fx.encode();
-        old[0] = 2;
-        assert!(ExtEffect::decode(&old).is_none());
-        let d = ExtEffect::UpsertWidgetDef(WidgetDef {
-            kind: Widget::Ssj,
-            order: 1,
-            accent: 0,
-            hints: Hints::SSJ,
-            caption: Caption::from("jump").unwrap(),
-        });
-        let mut b = d.encode();
-        assert_eq!(ExtEffect::decode(&b), Some(d));
-        b[29] = 0;
-        assert!(ExtEffect::decode(&b).is_none());
+        assert_eq!(core::mem::size_of::<SlotId>(), 1);
+        assert_eq!(core::mem::size_of::<Values>(), 96);
+        assert!(SlotId::new(8).is_none());
+        let mut defs = Definitions::default();
+        for (i, cell) in defs.0.iter_mut().enumerate() {
+            let slot = SlotId::new(i as u8).unwrap();
+            let d = WidgetDef {
+                slot,
+                order: 1,
+                accent: 0,
+                hints: Hints {
+                    anchor: Some(Anchor::Log),
+                    mode: ModeHint::Bhop,
+                    bands: [[25, 50, 75], [10, 20, 30], [0; 3]],
+                },
+                caption: Caption::from("Δ speed").unwrap(),
+            };
+            *cell = Some(d);
+            for fx in [
+                ExtEffect::UpsertWidgetDef(d),
+                ExtEffect::RemoveWidget(slot),
+                ExtEffect::UpdateWidgetVal(slot, [i32::MIN, 0, i32::MAX]),
+                ExtEffect::Notice(Message::from("✓").unwrap()),
+            ] {
+                let mut b = fx.encode();
+                assert_eq!(ExtEffect::decode(&b), Some(fx));
+                b[0] = 3;
+                assert_eq!(ExtEffect::decode(&b), None);
+                b[0] = 4;
+                b[2] = 8;
+                assert_eq!(ExtEffect::decode(&b), None);
+            }
+            let mut b = ExtEffect::UpsertWidgetDef(d).encode();
+            for index in [26, 27, 29] {
+                b[index] = 255;
+                assert!(ExtEffect::decode(&b).is_none());
+                b = ExtEffect::UpsertWidgetDef(d).encode();
+            }
+        }
+        let mut b = defs.encode();
+        assert_eq!(Definitions::decode(&b), Some(defs));
+        b[2] = 1;
+        assert_eq!(Definitions::decode(&b), None);
+        for tag in [0, 5, 6, 255] {
+            let mut b = [0; EFFECT_BYTES];
+            b[0] = VERSION;
+            b[1] = tag;
+            assert_eq!(ExtEffect::decode(&b), None);
+        }
     }
 }

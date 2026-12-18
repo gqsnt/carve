@@ -459,6 +459,7 @@ fn with_features(
     let setup = carve_plugins::Setup {
         mode,
         features,
+        extensions: Default::default(),
         rotation: Arc::from([
             "test".into(),
             "surf_green".into(),
@@ -531,8 +532,7 @@ fn modules_control_commands_capture_and_mode_hooks() -> Result<()> {
     assert!(a.hud_facts().hidden);
     h.command(&m, &mut a, "!mapinfo")?;
     assert!(a.notice.text.contains("bhop") && a.notice.text.contains("100 Hz"));
-    assert!(h.command(&m, &mut a, "!ssj all").is_err());
-    assert!(h.command(&m, &mut a, "!strafetrainer").is_err());
+    assert!(h.command(&m, &mut a, "!widget ticks 1").is_err());
     for _ in 0..10 {
         h.command(&m, &mut a, "!r")?;
         step(&mut h, &m, &mut a, 100)?;
@@ -542,32 +542,25 @@ fn modules_control_commands_capture_and_mode_hooks() -> Result<()> {
         "plain-world extension_dispatch_count={}",
         a.extension_dispatch_count()
     );
-    let mut h = with_features(&m, Mode::Bhop, Features::from_names(["ssj"])?)?;
+    let mut h = host(&m)?;
     let mut a = h.join(&m, "Ben", false)?;
-    assert_eq!(a.extension_dispatch_count(), 1);
-    h.command(&m, &mut a, "!ssj all")?;
-    step(&mut h, &m, &mut a, 10)?;
-    for _ in 0..110 {
-        let cmd = UserCmd {
-            buttons: buttons::JUMP,
-            ..a.player.look()
-        };
-        h.step(&m, &mut a, cmd)?;
-    }
-    assert!(a.notice.text.contains("SSJ  2"), "{}", a.notice.text);
-    for key in ["u/s", "Δ", "Gain", "Sync", "Eff"] {
-        assert!(a.notice.text.contains(key), "{}", a.notice.text);
-    }
-    assert_eq!(a.widget_values().0[0][0], 2);
-    assert!(a.extension_dispatch_count() >= 122);
-    h.command(&m, &mut a, "!ssj off")?;
-    let dispatches = a.extension_dispatch_count();
-    step(&mut h, &m, &mut a, 10)?;
-    assert_eq!(a.extension_dispatch_count(), dispatches);
+    assert!(h.setup().extensions.runner.is_empty() && h.setup().extensions.world.is_empty());
+    step(&mut h, &m, &mut a, 10_000)?;
+    assert_eq!(a.extension_dispatch_count(), 0);
+    assert_eq!(a.widget_epoch(), 0);
+    assert_eq!(a.widget_values(), Default::default());
+    assert!(a.widgets().0.iter().all(Option::is_none));
+    let signals = a.signals().context("missing detector")?;
+    assert_eq!(signals.samples, 10_000);
+    assert_eq!(signals.dropped, 0);
+    println!(
+        "default observer dispatches={} samples={}",
+        a.extension_dispatch_count(),
+        signals.samples
+    );
 
     let mut h = with_features(&m, Mode::Surf, Features::from_names(["zones"])?)?;
     let mut a = h.join(&m, "Lee", false)?;
-    assert!(h.command(&m, &mut a, "!ssj").is_err());
     assert!(h.command(&m, &mut a, "!save").is_err());
     assert!(h.command(&m, &mut a, "!ghost").is_err());
     step(&mut h, &m, &mut a, 170)?;
@@ -1235,7 +1228,6 @@ fn keep_the_launch_jump_without_counting_unused_hops_or_changing_the_clock() -> 
     let m = map()?;
     let mut h = host(&m)?;
     let mut r = h.join(&m, "Kay", false)?;
-    h.command(&m, &mut r, "!ssj all")?;
     h.step(&m, &mut r, UserCmd::default())?;
     let jump = UserCmd {
         buttons: buttons::JUMP,

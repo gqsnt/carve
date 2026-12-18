@@ -6,6 +6,7 @@ pub use competition::*;
 pub mod courses;
 pub mod detect;
 mod extensions;
+pub use extensions::Extensions;
 pub mod ghost;
 mod mapvote;
 mod modes;
@@ -197,10 +198,6 @@ pub fn runner_commands(mode: Option<Mode>, f: Features) -> impl Iterator<Item = 
     [
         (true, &["help", "commands"][..]),
         (true, modes::Navigation.commands()),
-        (
-            true,
-            extensions::Presentation::new(mode.unwrap_or(Mode::Bhop), f).commands(),
-        ),
         (mode != Some(Mode::Bhop), modes::Surf.commands()),
         (mode != Some(Mode::Surf), modes::Bhop.commands()),
         (true, mapvote::Maps.commands()),
@@ -403,7 +400,7 @@ pub struct Runner {
     pub timer_tone: Option<(u64, TimerEdge)>,
     monitor: Monitor,
     previous: [f32; 2],
-    ext: extensions::Runtime,
+    ext: Option<Box<extensions::Runtime>>,
     lines: records::Lines,
     card: CourseSummary,
     launch_rank: Option<u32>,
@@ -762,7 +759,7 @@ impl Runner {
         if self.card.stage != self.card_stage() {
             self.stage_ranks(services)?;
         }
-        self.ext.reset();
+        self.reset_observers();
         self.previous = [0.; 2];
         self.monitor.reset();
         for bot in self.ghosts.iter_mut().flatten() {
@@ -818,6 +815,7 @@ impl Host {
         setup: Setup,
         network: Option<NetworkCompetition>,
     ) -> Result<Self> {
+        setup.extensions.validate()?;
         pages::warmup();
         let id = db.map(name, directory)?;
         db.mount(map.revision(directory, supplement))?;
@@ -878,9 +876,8 @@ impl Host {
         }
         host.register(mapvote::Maps)?;
         host.register(modes::Navigation)?;
-        let presentation = extensions::Presentation::new(mode, features);
-        if !presentation.commands().is_empty() {
-            host.register(presentation)?;
+        if !host.setup().extensions.runner.is_empty() {
+            host.register(extensions::Presentation)?;
         }
         match mode {
             Mode::Bhop => host.register(modes::Bhop)?,
@@ -1255,8 +1252,7 @@ impl Host {
                 Mode::Surf | Mode::Bhop => "",
             };
             runner.notice(format_args!(
-                "!r !m !b !bonuses !style {mode}{} !maps !mapinfo !hide{}{}{}{}",
-                if f.ssj { " !ssj" } else { "" },
+                "!r !m !b !bonuses !style {mode} !maps !mapinfo !hide{}{}{}{}",
                 if f.zones {
                     " !wr !pr !top !rank !mapsleft !zone"
                 } else {
@@ -1383,7 +1379,7 @@ impl Host {
             input,
             result,
         };
-        if !runner.watching() {
+        if !runner.watching() && (runner.competition.ranked() || runner.ext.is_some()) {
             let t = detect::sample(
                 runner.clock as u32,
                 services.physics(),

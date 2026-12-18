@@ -11,8 +11,6 @@ workspace = true
 
 [dependencies]
 carve-ext-abi.workspace = true
-arrayvec.workspace = true
-libm.workspace = true
 
 [dev-dependencies]
 allocation-counter = "0.8"

@@ -9,9 +9,6 @@ pub struct Features {
     pub zones: bool,
     pub replays: bool,
     pub mapvote: bool,
-    pub ssj: bool,
-    pub strafetrainer: bool,
-    pub anticheat: bool,
 }
 
 impl Features {
@@ -20,18 +17,12 @@ impl Features {
         zones: true,
         replays: true,
         mapvote: true,
-        ssj: true,
-        strafetrainer: true,
-        anticheat: true,
     };
     pub const NONE: Self = Self {
         practice: false,
         zones: false,
         replays: false,
         mapvote: false,
-        ssj: false,
-        strafetrainer: false,
-        anticheat: false,
     };
 
     pub fn from_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<Self> {
@@ -42,9 +33,6 @@ impl Features {
                 "zones" => &mut enabled.zones,
                 "replays" => &mut enabled.replays,
                 "mapvote" => &mut enabled.mapvote,
-                "ssj" => &mut enabled.ssj,
-                "strafetrainer" => &mut enabled.strafetrainer,
-                "anticheat" => &mut enabled.anticheat,
                 _ => bail!("unknown plugin '{name}'"),
             };
             ensure!(!*item, "duplicate plugin '{name}'");
@@ -58,6 +46,7 @@ impl Features {
 pub struct Setup {
     pub mode: Mode,
     pub features: Features,
+    pub extensions: Extensions,
     /// Map stems in rotation order. Only the server core holds file paths.
     pub rotation: Arc<[String]>,
 }
@@ -67,6 +56,7 @@ impl Setup {
         Self {
             mode: Mode::for_map(name),
             features: Features::ALL,
+            extensions: Extensions::default(),
             rotation: Arc::from([name.to_owned()]),
         }
     }

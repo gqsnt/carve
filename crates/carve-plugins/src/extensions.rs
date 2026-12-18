@@ -1,144 +1,185 @@
-//! Trusted adapter. Extensions receive copied scalars and can only ask for
-//! explicitly granted presentation effects.
+//! Only enabled descriptors get instances. Observers see copied scalars and
+//! can affect only their own presentation slot and the runner's notices.
 use super::*;
 use carve_ext_abi::*;
-use carve_extensions::{Ssj, StrafeTrainer};
+use carve_extensions::{Descriptor, RUNNER, WORLD};
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Extensions {
+    pub runner: Vec<String>,
+    pub world: Vec<String>,
+}
+impl Extensions {
+    pub fn validate(&self) -> Result<()> {
+        let mut slots = [false; MAX_SLOTS];
+        for name in &self.runner {
+            let d = RUNNER
+                .iter()
+                .find(|d| d.name == name)
+                .with_context(|| format!("unknown observer '{name}'"))?;
+            ensure!(
+                !std::mem::replace(&mut slots[d.slot.index()], true),
+                "duplicate observer slot for '{name}'"
+            );
+        }
+        for (i, name) in self.world.iter().enumerate() {
+            ensure!(
+                WORLD.iter().any(|d| d.name == name),
+                "unknown world mode '{name}'"
+            );
+            ensure!(
+                !self.world[..i].contains(name),
+                "duplicate world mode '{name}'"
+            );
+        }
+        Ok(())
+    }
+}
+
+struct Instance {
+    name: &'static str,
+    slot: SlotId,
+    observer: Box<dyn Observer>,
+}
 pub(super) struct Runtime {
     dispatches: u64,
-    ssj: Option<Ssj>,
-    trainer: Option<StrafeTrainer>,
+    instances: Vec<Instance>,
     defs: Definitions,
     values: Values,
     generation: u32,
 }
 impl Runtime {
-    pub fn reset(&mut self) {
-        self.handle(ExtEvent::Reset);
+    fn new<'a>(descriptors: impl Iterator<Item = &'a Descriptor>) -> Self {
+        Self {
+            dispatches: 0,
+            instances: descriptors
+                .map(|d| Instance {
+                    name: d.name,
+                    slot: d.slot,
+                    observer: (d.build)(d.slot),
+                })
+                .collect(),
+            defs: Definitions::default(),
+            values: Values::default(),
+            generation: 0,
+        }
     }
-    fn handle(&mut self, event: ExtEvent) -> Option<Message> {
+
+    fn handle(&mut self, event: ExtEvent, target: Option<&str>) -> Option<Message> {
         let mut note = None;
-        let mut dispatch = |ext: &mut dyn Extension| {
-            self.dispatches += 1;
-            let granted = ext.capabilities() & (NOTICE | WIDGET);
-            ext.dispatch(event, &mut |e| {
+        for instance in &mut self.instances {
+            if target.is_some_and(|name| name != instance.name) {
+                continue;
+            }
+            let slot = instance.slot;
+            let index = slot.index();
+            self.dispatches = self.dispatches.saturating_add(1);
+            let granted = instance.observer.capabilities() & (NOTICE | WIDGET);
+            instance.observer.dispatch(event, &mut |e| {
                 if granted & e.capability() == 0 {
                     return;
                 }
                 match e {
-                    ExtEffect::Notice(_, msg) => note = Some(msg),
-                    ExtEffect::UpsertWidgetDef(d) => {
-                        self.defs.0[d.kind as usize] = Some(d);
+                    ExtEffect::Notice(text)
+                        if !text.trim().is_empty() && !text.chars().any(char::is_control) =>
+                    {
+                        note = Some(text)
+                    }
+                    ExtEffect::UpsertWidgetDef(d)
+                        if d.slot == slot
+                            && self.defs.0[index] != Some(d)
+                            && ExtEffect::decode(&e.encode()) == Some(e) =>
+                    {
+                        self.defs.0[index] = Some(d);
                         self.generation = self.generation.wrapping_add(1).max(1);
                     }
-                    ExtEffect::RemoveWidget(w) => {
-                        self.defs.0[w as usize] = None;
-                        self.values.0[w as usize] = [0; 3];
-                        if w == Widget::Ssj {
-                            self.values.1 = JumpStats::default();
-                        }
+                    ExtEffect::RemoveWidget(s)
+                        if s == slot && self.defs.0[index].take().is_some() =>
+                    {
+                        self.values.set(slot, [0; 3]);
                         self.generation = self.generation.wrapping_add(1).max(1);
                     }
-                    ExtEffect::UpdateWidgetVal(w, v) => self.values.0[w as usize] = v,
-                    ExtEffect::UpdateJumpStats(v) => self.values.1 = v,
-                    ExtEffect::FlagTelemetry { .. } => {}
+                    ExtEffect::UpdateWidgetVal(s, v)
+                        if s == slot && self.defs.0[index].is_some() =>
+                    {
+                        self.values.set(slot, v)
+                    }
+                    _ => {}
                 }
             });
-        };
-        // An off widget has no resident extension. A later command
-        // instantiates just its handler, without waking any other widget.
-        match event {
-            ExtEvent::Init { .. } | ExtEvent::Command(Widget::Ssj, _) => {
-                dispatch(self.ssj.get_or_insert_default());
-                if self.defs.0[Widget::Ssj as usize].is_none() {
-                    self.ssj = None;
-                }
-            }
-            ExtEvent::Command(Widget::Trainer, _) => {
-                dispatch(self.trainer.get_or_insert_default());
-                if self.defs.0[Widget::Trainer as usize].is_none() {
-                    self.trainer = None;
-                }
-            }
-            ExtEvent::Reset | ExtEvent::Telemetry(_) => {
-                if let Some(ext) = &mut self.ssj {
-                    dispatch(ext);
-                }
-                if let Some(ext) = &mut self.trainer {
-                    dispatch(ext);
-                }
-            }
         }
         note
     }
 }
 impl Runner {
     pub fn extension_dispatch_count(&self) -> u64 {
-        self.ext.dispatches
+        self.ext.as_ref().map_or(0, |runtime| runtime.dispatches)
     }
     pub fn widgets(&self) -> &Definitions {
-        &self.ext.defs
+        static EMPTY: Definitions = Definitions([None; MAX_SLOTS]);
+        self.ext.as_ref().map_or(&EMPTY, |runtime| &runtime.defs)
     }
     pub fn widget_epoch(&self) -> u32 {
-        self.ext.generation
+        self.ext.as_ref().map_or(0, |runtime| runtime.generation)
     }
     pub fn widget_values(&self) -> Values {
-        self.ext.values
+        self.ext
+            .as_ref()
+            .map_or_else(Values::default, |runtime| runtime.values)
     }
-    fn present(&mut self, event: ExtEvent) {
-        if let Some(text) = self.ext.handle(event) {
+    fn present(&mut self, event: ExtEvent, target: Option<&str>) {
+        if let Some(ext) = &mut self.ext
+            && let Some(text) = ext.handle(event, target)
+        {
             self.notice(format_args!("{text}"));
+        }
+    }
+    pub(super) fn reset_observers(&mut self) {
+        if self.ext.is_some() {
+            self.present(ExtEvent::Reset, None);
+        }
+    }
+    pub(super) fn present_sample(&mut self, t: detect::TelemetrySample) {
+        if self.ext.is_some() {
+            self.present(ExtEvent::Telemetry(t.into()), None);
         }
     }
 }
 
-pub(super) struct Presentation {
-    mode: Mode,
-    ssj: bool,
-    trainer: bool,
-}
-impl Presentation {
-    pub fn new(mode: Mode, f: Features) -> Self {
-        Self {
-            mode,
-            ssj: f.ssj,
-            trainer: f.strafetrainer,
-        }
-    }
-}
+pub(super) struct Presentation;
 impl Plugin for Presentation {
     fn commands(&self) -> &'static [&'static str] {
-        match (self.ssj, self.trainer) {
-            (true, true) => &["ssj", "strafetrainer"],
-            (false, true) => &["strafetrainer"],
-            (true, false) => &["ssj"],
-            (false, false) => &[],
-        }
+        &["widget"]
     }
-    fn on_join(&mut self, _: &mut Services<'_>, r: &mut Runner) {
-        if self.ssj {
-            r.present(ExtEvent::Init {
-                bhop: self.mode == Mode::Bhop,
-            });
-        }
+    fn on_join(&mut self, s: &mut Services<'_>, r: &mut Runner) {
+        let enabled = &s.setup().extensions.runner;
+        r.ext = Some(Box::new(Runtime::new(
+            RUNNER
+                .iter()
+                .filter(|d| enabled.iter().any(|n| n == d.name)),
+        )));
+        let mode = match s.setup().mode {
+            Mode::Bhop => ModeHint::Bhop,
+            Mode::Surf => ModeHint::Surf,
+        };
+        r.present(ExtEvent::Init { mode }, None);
     }
-    fn on_command(&mut self, _: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
-        let w = if cmd.name == "ssj" {
-            Widget::Ssj
-        } else {
-            Widget::Trainer
-        };
-        let arg = match cmd.args {
-            "" => 255,
-            "off" | "0" => 0,
-            "on" | "6" if w == Widget::Ssj => 6,
-            "all" if w == Widget::Ssj => 1,
-            "1" | "on" => 1,
-            _ if w == Widget::Ssj => bail!("!ssj [6 / all / off]"),
-            _ => bail!("!strafetrainer [on / off]"),
-        };
-        r.present(ExtEvent::Command(w, arg));
+    fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
+        let (name, arg) = cmd
+            .args
+            .split_once(' ')
+            .context("!widget <name> <0..255>")?;
+        ensure!(
+            s.setup().extensions.runner.iter().any(|n| n == name),
+            "unknown widget"
+        );
+        r.present(
+            ExtEvent::Command {
+                arg: arg.trim().parse()?,
+            },
+            Some(name),
+        );
         Ok(())
     }
 }
@@ -159,13 +200,6 @@ impl From<detect::TelemetrySample> for ExtTelemetry {
     }
 }
 
-impl Runner {
-    pub(super) fn present_sample(&mut self, t: detect::TelemetrySample) {
-        if self.ext.ssj.is_some() || self.ext.trainer.is_some() {
-            self.present(ExtEvent::Telemetry(t.into()));
-        }
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,8 +219,7 @@ mod tests {
                 ..Player::default()
             };
             let mut last = [0.; 2];
-            let mut ext = Runtime::default();
-            ext.handle(ExtEvent::Init { bhop: true });
+            let mut stats = [0; 3];
             for (i, (forward, side)) in [
                 (0., 0.),
                 (0., 300.),
@@ -217,12 +250,66 @@ mod tests {
                 assert_eq!((t.forward, t.side), (applied.forward, applied.side));
                 let event = ExtEvent::Telemetry(t.into());
                 assert_eq!(ExtEvent::decode(&event.encode()), Some(event));
-                ext.handle(event);
+                let ExtEvent::Telemetry(t) = event else {
+                    unreachable!()
+                };
+                stats[0] += u32::from(t.has(JUMP));
+                stats[1] += u32::from(t.has(STRAFE));
+                stats[2] += u32::from(stats[0] == 1 && t.air_cap > 0.);
             }
-            assert_eq!(ext.values.0[0][0], 2);
-            assert_eq!(ext.values.1.strafes, expected, "{style:?}");
-            assert_eq!(ext.values.1.air_ticks, 7);
-            assert_eq!(ext.values.1.flags, JumpStats::FLIGHT);
+            assert_eq!(stats, [2, expected, 7], "{style:?}");
         }
+    }
+
+    #[test]
+    fn observer_can_change_only_its_registered_slot() {
+        struct Widget(SlotId);
+        impl Observer for Widget {
+            fn capabilities(&self) -> u8 {
+                WIDGET
+            }
+            fn dispatch(&mut self, event: ExtEvent, emit: &mut dyn FnMut(ExtEffect)) {
+                if let ExtEvent::Reset = event {
+                    emit(ExtEffect::RemoveWidget(self.0));
+                    return;
+                }
+                for slot in [self.0, SlotId::new(0).unwrap()] {
+                    emit(ExtEffect::UpsertWidgetDef(WidgetDef {
+                        slot,
+                        order: 1,
+                        accent: 1,
+                        caption: Caption::from("ticks").unwrap(),
+                        hints: Default::default(),
+                    }));
+                    emit(ExtEffect::UpdateWidgetVal(slot, [4, 5, 6]));
+                }
+                emit(ExtEffect::Notice(Message::from("denied").unwrap()));
+            }
+        }
+        let d = Descriptor {
+            name: "ticks",
+            slot: SlotId::new(7).unwrap(),
+            build: |slot| Box::new(Widget(slot)),
+        };
+        let mut ext = Runtime::new(std::iter::once(&d));
+        assert_eq!(
+            ext.handle(
+                ExtEvent::Init {
+                    mode: ModeHint::Surf
+                },
+                None
+            ),
+            None
+        );
+        assert!(ext.defs.0[0].is_none());
+        assert_eq!(ext.defs.0[7].unwrap().slot, d.slot);
+        assert_eq!(ext.values.get(d.slot), [4, 5, 6]);
+        assert_eq!(ext.values.0[0], [0; 3]);
+        ext.handle(ExtEvent::Command { arg: 1 }, Some("other"));
+        assert_eq!(ext.dispatches, 1);
+        ext.handle(ExtEvent::Reset, None);
+        assert_eq!(ext.generation, 2);
+        assert_eq!(ext.defs, Definitions::default());
+        assert_eq!(ext.values, Values::default());
     }
 }
