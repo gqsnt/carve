@@ -21,34 +21,24 @@ const PRESENCE: &str =
     "hub:text,label:text,endpoint:text,players:integer,capacity:integer,seen:bigint";
 const COMMANDS: &str = "hub:text,map:text,submitted:bigint,completed:bigint,outcome:text";
 const CONTROL: &str = ",request_key:text,activated:bigint,verb:text";
+#[cfg(feature = "postgres")]
 const UPGRADE: &str = "
 ALTER TABLE hub_commands ADD COLUMN request_key TEXT;
 ALTER TABLE hub_commands ADD COLUMN activated BIGINT;
 ALTER TABLE hub_commands ADD COLUMN verb TEXT NOT NULL DEFAULT 'rotate';
 CREATE UNIQUE INDEX hub_request ON hub_commands(hub,request_key);";
-pub(super) fn check_sqlite(c: &Connection, upgrade: bool) -> Result<()> {
+pub(super) fn check_sqlite(c: &Connection) -> Result<()> {
     for (table, shape, pk) in [
         ("hub_presence", PRESENCE.to_string(), "hub"),
-        ("hub_commands", format!("seq:integer,{COMMANDS}"), "seq"),
+        (
+            "hub_commands",
+            format!("seq:integer,{COMMANDS}{CONTROL},channel:text"),
+            "seq",
+        ),
     ] {
         let (actual,key):(String,String)=c.query_row("SELECT group_concat(name||':'||lower(type),',' ORDER BY cid),max(CASE WHEN pk=1 THEN name END) FROM pragma_table_info(?)",[table],|r|Ok((r.get(0)?,r.get(1)?)))?;
         ensure!(key == pk, "incompatible {table} primary key");
-        if upgrade && table == "hub_commands" && actual == shape {
-            c.execute_batch(UPGRADE)?;
-        } else {
-            ensure!(
-                actual
-                    == if table == "hub_commands" {
-                        format!(
-                            "{shape}{CONTROL}{}",
-                            if upgrade { "" } else { ",channel:text" }
-                        )
-                    } else {
-                        shape
-                    },
-                "incompatible {table} schema"
-            );
-        }
+        ensure!(actual == shape, "incompatible {table} schema");
     }
     Ok(())
 }

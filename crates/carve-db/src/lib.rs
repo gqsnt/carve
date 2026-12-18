@@ -71,6 +71,7 @@ impl MapTier {
 pub(crate) fn valid_text(s: &str, n: usize) -> bool {
     !s.is_empty() && s.trim() == s && s.len() <= n && !s.chars().any(char::is_control)
 }
+#[cfg(test)]
 fn legacy_rules(v: u64) -> Hash {
     let mut sha = Sha256::new();
     sha.update(b"carve/pre-v5/");

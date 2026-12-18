@@ -111,98 +111,32 @@ impl Sqlite {
             PRAGMA temp_store=MEMORY; PRAGMA cache_size=-512;",
         )?;
         {
-            // Serialize the version check with the updates. An interrupted
-            // migration leaves both the previous tables and version intact.
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // Reject older files before changing journal mode or writing
+            // any schema. Serialize competing creators of an empty DB.
+            let first: i64 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+            let tx = db.transaction_with_behavior(if first == 0 {
+                TransactionBehavior::Immediate
+            } else {
+                TransactionBehavior::Deferred
+            })?;
             let id: i64 = tx.query_row("PRAGMA application_id", [], |r| r.get(0))?;
             let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            if id == 0 && version == 0 {
-                let empty: bool = tx.query_row(
-                    "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema
-                         WHERE tbl_name NOT IN ('hub_commands','hub_presence','sqlite_sequence'))",
-                    [],
-                    |r| r.get(0),
-                )?;
-                ensure!(empty, "database already contains unrelated tables");
-                tx.execute_batch(include_str!("migrations/001.sql"))?;
-            } else {
-                ensure!(
-                    id == 0x43525645 && (1..=9).contains(&version),
-                    "unsupported database identity or version"
-                );
-            }
-            if version < 2 {
-                tx.execute_batch(include_str!("migrations/002.sql"))?;
-            }
-            if version < 3 {
-                tx.execute_batch(include_str!("migrations/003.sql"))?;
-            }
-            if version < 4 {
-                tx.execute_batch(include_str!("migrations/004.sql"))?;
-            }
-            if version < 5 {
-                tx.execute_batch("CREATE TEMP TABLE legacy_rules(rules INTEGER PRIMARY KEY,digest BLOB NOT NULL) STRICT;")?;
-                {
-                    let mut keys = tx.prepare("SELECT DISTINCT rules FROM records")?;
-                    let mut add = tx.prepare("INSERT INTO legacy_rules VALUES(?,?)")?;
-                    let mut rows = keys.query([])?;
-                    while let Some(row) = rows.next()? {
-                        let key: i64 = row.get(0)?;
-                        add.execute(params![key, legacy_rules(key as u64)])?;
-                    }
+            match (id, version) {
+                (0, 0) => {
+                    ensure!(
+                        !tx.prepare("SELECT 1 FROM sqlite_schema")?.exists([])?,
+                        "database already contains unrelated tables"
+                    );
+                    tx.execute_batch(include_str!("baseline.sql"))?;
                 }
-                tx.execute_batch(include_str!("migrations/005.sql"))?;
-            }
-            if version < 6 {
-                tx.execute_batch(include_str!("migrations/006.sql"))?;
-                if let Some(path) = path.as_deref() {
-                    let store = FileBlobStore::for_db(path);
-                    let mut migrated = std::collections::HashSet::new();
-                    let mut q = tx.prepare(
-                        "SELECT rules_sha256,cin_sha256 FROM runs WHERE cin_sha256 IS NOT NULL",
-                    )?;
-                    let mut rows = q.query([])?;
-                    while let Some(row) = rows.next()? {
-                        let rules: Hash = row.get(0)?;
-                        if !migrated.contains(&rules)
-                            && let Some(v) = store.legacy_version(row.get(1)?, rules)
-                        {
-                            tx.execute(
-                                "UPDATE runs SET sim_version=? WHERE rules_sha256=?",
-                                params![v.name(), rules],
-                            )?;
-                            migrated.insert(rules);
-                        }
-                    }
+                (0x43525645, 9) => {}
+                (0x43525645, 1..=8) => {
+                    anyhow::bail!("schema v{version}: open once with Carve 0.4.11 to upgrade to v9")
                 }
-                tx.execute_batch("CREATE TRIGGER immutable_profile BEFORE UPDATE OF sim_version ON runs BEGIN SELECT RAISE(ABORT,'immutable simulation version'); END;")?;
+                _ => anyhow::bail!("unsupported database identity or version"),
             }
-            if version < 7 {
-                tx.execute_batch(include_str!("migrations/007.sql"))?;
-            }
-            if version < 8 {
-                tx.execute_batch(include_str!("migrations/008.sql"))?;
-                ensure!(
-                    tx.prepare("PRAGMA foreign_key_check")?
-                        .query([])?
-                        .next()?
-                        .is_none(),
-                    "foreign key mismatch during migration"
-                );
-            }
-            hub::check_sqlite(&tx, version < 9)?;
-            publication::install(&tx)?;
-            if version < 9 {
-                tx.execute_batch(include_str!("migrations/009.sql"))?;
-                tx.execute_batch(
-                    "ALTER TABLE runs ADD COLUMN cin_inline BLOB CHECK(cin_inline IS NULL
-                      OR (cin_sha256 IS NOT NULL AND length(cin_inline) BETWEEN 9 AND 4096));
-                     CREATE TRIGGER immutable_proof BEFORE UPDATE OF cin_inline ON runs
-                     BEGIN SELECT RAISE(ABORT,'immutable attempt'); END;",
-                )?;
-                publication::policy(&tx, "account_entitlements")?;
-                tx.execute_batch("PRAGMA user_version=9;")?;
-            }
+            hub::check_sqlite(&tx)?;
+            publication::check(&tx)?;
             tx.commit()?;
         }
         db.execute_batch("PRAGMA foreign_keys=ON")?;
@@ -1321,17 +1255,31 @@ mod tests {
         Ok(())
     }
 
+    // The v1/v4 conversion is performed by 0.4.11. Keep exercising the
+    // resulting rows, including NULL speeds and disjoint legacy identities.
+    fn upgraded(name: &str) -> Result<Connection> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(include_str!("baseline.sql"))?;
+        c.execute("INSERT INTO players VALUES(1,?)", [name])?;
+        c.execute_batch(
+            "INSERT INTO identities VALUES('@pre8','legacy','1',1);
+             INSERT INTO maps VALUES(1,'surf_test',123);",
+        )?;
+        c.execute("INSERT INTO runs(id,map,map_sha256,supplement_sha256,rules_sha256,
+                track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync,status)
+                VALUES(1,1,zeroblob(32),zeroblob(32),?,0,0,0,1,10000000,120,1200000000,6,9,7511,'legacy')",
+            [legacy_rules(u64::MAX)])?;
+        c.execute_batch("INSERT INTO personal_bests VALUES(1);")?;
+        Ok(c)
+    }
+
     #[test]
     fn migrate_v1_with_saved_ghost_and_no_speed_fabrication() -> Result<()> {
-        let c = Connection::open_in_memory()?;
-        c.execute_batch(include_str!("migrations/001.sql"))?;
+        let c = upgraded("Lee")?;
         c.execute_batch(
-            "INSERT INTO players VALUES(1,'Lee');
-             INSERT INTO maps VALUES(1,'surf_test',123);
-             INSERT INTO zones VALUES(1,0,2,2,1,2,3,4,5,6,2,3,4,0,90,350);
-             INSERT INTO records VALUES (1,1,-1,0,0,0,1,10000000,120,1200000000,6,9,7511,0);
+            "INSERT INTO zones VALUES(1,0,2,2,1,2,3,4,5,6,2,3,4,0,90,350,0,0);
              INSERT INTO ghosts VALUES(1,x'61736369');
-             INSERT INTO splits VALUES(1,0,3,1,42,420000000);",
+             INSERT INTO splits VALUES(1,0,3,1,42,420000000,NULL);",
         )?;
         let mut db = Sqlite::init(c, None)?;
         let b = board(MapId(1));
@@ -1455,19 +1403,7 @@ mod tests {
     }
     #[test]
     fn v4_migration_separates_legacy_names_from_stable_signed_accounts() -> Result<()> {
-        let c = Connection::open_in_memory()?;
-        for migration in [
-            include_str!("migrations/001.sql"),
-            include_str!("migrations/002.sql"),
-            include_str!("migrations/003.sql"),
-            include_str!("migrations/004.sql"),
-        ] {
-            c.execute_batch(migration)?;
-        }
-        c.execute_batch("INSERT INTO players VALUES (1,'Rider');
-            INSERT INTO maps VALUES (1,'surf_test',123);
-            INSERT INTO records(map,rules,track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync)
-            VALUES (1,-1,0,0,0,1,10000000,120,1200000000,6,9,7511);")?;
+        let c = upgraded("Rider")?;
         let mut db = Sqlite::init(c, None)?;
         assert_eq!(
             db.db

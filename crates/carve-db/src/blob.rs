@@ -211,6 +211,7 @@ impl FileBlobStore {
             .entry(revision.content())
             .or_insert_with(|| (revision, OnceLock::new()));
     }
+    #[cfg(feature = "postgres")]
     /// Only promote a v5 board if a hash-checked proof identifies its exact rules.
     pub(super) fn legacy_version(&self, sha256: Hash, rules: Hash) -> Option<SimVersion> {
         let data = self
