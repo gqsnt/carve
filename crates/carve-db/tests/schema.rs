@@ -167,24 +167,7 @@ fn exercise(mut db: Inspect, source: Source, version: u8) -> Result<()> {
         db.scalar("SELECT count(*) FROM hub_commands WHERE channel='' AND map='course'")?,
         1
     );
-    let account = carve_db::AccountId(a);
-    let claim = |tag: &str, expires| {
-        manage(
-            source.clone(),
-            Operation::Entitle(account, tag.into(), expires),
-        )
-    };
-    assert!(claim("Bad tag", None).is_err());
-    assert_eq!(claim("vip", Some(500))?, Some(account));
-    assert_eq!(
-        db.scalar("SELECT expires_at FROM account_entitlements WHERE tag='vip'")?,
-        500
-    );
-    assert_eq!(claim("vip", None)?, Some(account));
-    assert_eq!(db.scalar("SELECT count(*) FROM account_entitlements WHERE expires_at IS NULL AND source='operator'")?,1);
-    manage(source.clone(), Operation::Revoke(account, "vip".into()))?;
     assert_eq!(db.scalar("SELECT count(*) FROM account_entitlements")?, 0);
-    claim("vip", None)?;
     assert_eq!(operate(&pa, Provision::Mute)?, a);
     assert_eq!(operate(&pa, Provision::Ban)?, a);
     assert_eq!(digest, db.run_digest()?);
@@ -264,7 +247,7 @@ fn exercise(mut db: Inspect, source: Source, version: u8) -> Result<()> {
     operate(&pa, Provision::Erase)?;
     assert_eq!(db.scalar("SELECT count(*) FROM audit_log")?, events + 1);
     assert_eq!(db.scalar("SELECT count(*) FROM account_entitlements")?, 0);
-    assert!(claim("vip", None).is_err());
+    assert_eq!(db.scalar("SELECT count(*) FROM hub_presence")?, 1);
     assert!(db.exec("DELETE FROM audit_log").is_err());
     assert!(db.exec("UPDATE runs SET player=42").is_err());
     assert_eq!(digest, db.run_digest()?);

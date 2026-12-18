@@ -1,5 +1,4 @@
 //! Typed control plane for durable rotations and authorized sanctions.
-//! One outbox. Presence is a renewable short lease.
 //! One worker owns all database connections, including LISTEN.
 use super::{Decision, authority::Tx};
 use anyhow::{Context, Result, ensure};
@@ -75,10 +74,6 @@ pub(super) fn check_pg(tx: &mut postgres::Transaction<'_>, upgrade: bool) -> Res
     }
     Ok(())
 }
-const HEARTBEAT:&str="INSERT INTO hub_presence(hub,label,endpoint,players,capacity,seen) VALUES ($1,$2,$3,$4,$5,$6)
-ON CONFLICT(hub) DO UPDATE SET label=excluded.label, endpoint=excluded.endpoint,players=excluded.players,capacity=excluded.capacity,seen=excluded.seen";
-const ONLINE: &str = "SELECT label,endpoint,players,capacity FROM hub_presence WHERE seen>=$1
-ORDER BY players DESC,hub LIMIT 4096";
 const ACTIVATE: &str = "UPDATE hub_commands SET activated=COALESCE(activated,$1)
 WHERE hub=$2 AND seq=$3 AND verb='rotate' AND completed IS NULL";
 // One FIFO per channel. A tail waiting for a protected attempt on one
@@ -104,19 +99,6 @@ enum Ledger {
     #[cfg(feature = "postgres")]
     Postgres(Box<postgres::Client>),
 }
-#[derive(Clone, Debug)]
-pub struct Identity {
-    pub hub: String,
-    pub label: String,
-    pub endpoint: String,
-    pub capacity: u16,
-}
-#[derive(Default, Clone, Debug, Eq, PartialEq)]
-pub struct Population {
-    pub total: u32,
-    pub recommended: String,
-    pub endpoint: String,
-}
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Command {
     pub seq: i64,
@@ -139,52 +121,6 @@ impl Ledger {
                 Ok(Self::Postgres(Box::new(sql)))
             }
         }
-    }
-    fn presence(&mut self, identity: &Identity, n: u16, now: i64) -> Result<Population> {
-        let Identity {
-            hub,
-            label,
-            endpoint,
-            capacity,
-        } = identity;
-        let mut out = Population::default();
-        let mut add = |name: String, addr: String, players: i32, cap: i32| {
-            if (0..=cap).contains(&players)
-                && cap > 0
-                && cap <= 512
-                && !name.is_empty()
-                && name.len() <= 80
-                && addr.len() <= 80
-                && !name.chars().chain(addr.chars()).any(char::is_control)
-            {
-                out.total = out.total.saturating_add(players as u32);
-                if players < cap && out.recommended.is_empty() {
-                    out.recommended = name;
-                    out.endpoint = addr
-                }
-            }
-        };
-        let min = now - 12;
-        let pop = i32::from(n);
-        let capacity = i32::from(*capacity);
-        match self {
-            Self::Sqlite(c) => {
-                c.execute(HEARTBEAT, params![hub, label, endpoint, pop, capacity, now])?;
-                let mut q = c.prepare(ONLINE)?;
-                let mut rows = q.query([min])?;
-                while let Some(r) = rows.next()? {
-                    add(r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)
-                }
-            }
-            #[cfg(feature = "postgres")]
-            Self::Postgres(c) => {
-                c.execute(HEARTBEAT, &[hub, label, endpoint, &pop, &capacity, &now])?;
-                for r in c.query(ONLINE, &[&min])? {
-                    add(r.try_get(0)?, r.try_get(1)?, r.try_get(2)?, r.try_get(3)?)
-                }
-            }
-        }
-        Ok(out)
     }
     fn submit(
         &mut self,
@@ -282,23 +218,9 @@ impl Ledger {
         }
         Ok(false)
     }
-    fn offline(&mut self, hub: &str) -> Result<()> {
-        let sql = "DELETE FROM hub_presence WHERE hub=$1";
-        match self {
-            Self::Sqlite(c) => {
-                c.execute(sql, [hub])?;
-            }
-            #[cfg(feature = "postgres")]
-            Self::Postgres(c) => {
-                c.execute(sql, &[&hub])?;
-            }
-        }
-        Ok(())
-    }
 }
 
 enum Work {
-    Count(u16),
     Submit {
         key: String,
         channel: String,
@@ -310,7 +232,6 @@ enum Work {
 }
 #[derive(Debug)]
 pub enum Update {
-    Presence(Population),
     Persisted(i64),
     Pending(Command),
     Applied(i64),
@@ -326,7 +247,7 @@ pub struct Control {
     recovery: Vec<Command>,
 }
 impl Control {
-    pub fn spawn(source: Source, id: Identity) -> Result<Self> {
+    pub fn spawn(source: Source, hub: String) -> Result<Self> {
         let (tx, tasks) = mpsc::sync_channel(64);
         let (events, rx) = mpsc::sync_channel(128);
         let (ready, init) = mpsc::sync_channel(1);
@@ -342,7 +263,7 @@ impl Control {
                         return;
                     }
                 };
-                if ready.send(sql.commands(&id.hub, RECOVERY)).is_err() {
+                if ready.send(sql.commands(&hub, RECOVERY)).is_err() {
                     return;
                 }
                 let emit = |mut event| {
@@ -358,9 +279,7 @@ impl Control {
                         }
                     }
                 };
-                let mut count = 0;
-                let mut heartbeat = Instant::now();
-                let mut scan = heartbeat;
+                let mut scan = Instant::now();
                 let mut current = BTreeSet::new();
                 let mut retry = false;
                 let mut work = None;
@@ -389,7 +308,6 @@ impl Control {
                         // Retain the same owned task (and key) even when
                         // the connection vanishes during COMMIT.
                         match work.as_ref() {
-                            Some(Work::Count(n)) => count = *n,
                             Some(Work::Submit {
                                 key,
                                 channel,
@@ -397,7 +315,7 @@ impl Control {
                                 policy,
                             }) => {
                                 let (seq, inserted) =
-                                    sql.submit(&id.hub, key, channel, map, policy.as_deref(), now)?;
+                                    sql.submit(&hub, key, channel, map, policy.as_deref(), now)?;
                                 emit(Update::Persisted(seq));
                                 if policy.is_some() && inserted {
                                     emit(Update::Applied(seq));
@@ -405,14 +323,14 @@ impl Control {
                                 scan = Instant::now();
                             }
                             Some(Work::Activate(seq)) => {
-                                if !sql.activate(&id.hub, *seq, now)? {
+                                if !sql.activate(&hub, *seq, now)? {
                                     emit(Update::Stale(*seq));
                                 }
                                 scan = Instant::now();
                             }
                             Some(Work::Done(seq, ok)) => {
                                 if sql.complete(
-                                    &id.hub,
+                                    &hub,
                                     *seq,
                                     if *ok { "applied" } else { "failed" },
                                     now,
@@ -430,14 +348,9 @@ impl Control {
                             None => {}
                         }
                         work = None;
-                        if Instant::now() >= heartbeat {
-                            let _ =
-                                events.try_send(Update::Presence(sql.presence(&id, count, now)?));
-                            heartbeat = Instant::now() + Duration::from_secs(2);
-                        }
                         if sql.notified()? || Instant::now() >= scan {
                             let mut next = BTreeSet::new();
-                            for cmd in sql.commands(&id.hub, PENDING)? {
+                            for cmd in sql.commands(&hub, PENDING)? {
                                 let key = (cmd.seq, cmd.activated);
                                 next.insert(key);
                                 if !current.contains(&key) {
@@ -461,7 +374,6 @@ impl Control {
                         std::thread::park_timeout(Duration::from_millis(200));
                     }
                 }
-                let _ = sql.offline(&id.hub);
             })?;
         let recovery = init.recv().context("Hub storage stopped")??;
         Ok(Self {
@@ -483,13 +395,10 @@ impl Control {
         }
         Ok(())
     }
-    pub fn population(&self, n: u16) -> Result<()> {
-        self.queue(Work::Count(n))
-    }
     pub fn request(&self, map: String) -> Result<()> {
-        self.changelevel("", map)
+        self.rotate("", map)
     }
-    pub fn changelevel(&self, channel: &str, map: String) -> Result<()> {
+    pub fn rotate(&self, channel: &str, map: String) -> Result<()> {
         ensure!(
             channel.is_empty() || super::admin::valid_tag(channel),
             "invalid channel"
@@ -557,58 +466,38 @@ mod tests {
     fn contract(src: Source) -> Result<()> {
         let mut a = Ledger::connect(&src)?;
         let mut b = Ledger::connect(&src)?;
-        let alpha = Identity {
-            hub: "first".into(),
-            label: "Alpha".into(),
-            endpoint: "127.0.0.1:1".into(),
-            capacity: 64,
-        };
-        let beta = Identity {
-            hub: "second".into(),
-            label: "Beta".into(),
-            endpoint: "127.0.0.1:2".into(),
-            capacity: 64,
-        };
-        a.presence(&alpha, 32, 1)?;
-        assert_eq!(
-            b.presence(&beta, 12, 2)?,
-            Population {
-                total: 44,
-                recommended: "Alpha".into(),
-                endpoint: alpha.endpoint.clone()
-            }
-        );
-        assert_eq!(b.presence(&beta, 12, 14)?.total, 12);
-        let (x, new) = b.submit(&alpha.hub, "key-a", "beginner", "surf_one", None, 30)?;
+        let alpha = "first";
+        let beta = "second";
+        let (x, new) = b.submit(alpha, "key-a", "beginner", "surf_one", None, 30)?;
         assert!(new);
         assert_eq!(
-            a.submit(&alpha.hub, "key-a", "beginner", "surf_one", None, 31)?,
+            a.submit(alpha, "key-a", "beginner", "surf_one", None, 31)?,
             (x, false)
         );
-        let (y, _) = b.submit(&alpha.hub, "key-b", "beginner", "surf_two", None, 30)?;
+        let (y, _) = b.submit(alpha, "key-b", "beginner", "surf_two", None, 30)?;
         assert!(
-            b.submit(&alpha.hub, "key-a", "expert", "surf_one", None, 31)
+            b.submit(alpha, "key-a", "expert", "surf_one", None, 31)
                 .is_err()
         );
-        let (z, _) = b.submit(&alpha.hub, "key-expert", "expert", "surf_three", None, 30)?;
+        let (z, _) = b.submit(alpha, "key-expert", "expert", "surf_three", None, 30)?;
         assert_eq!(
-            b.commands(&alpha.hub, PENDING)?
+            b.commands(alpha, PENDING)?
                 .iter()
                 .map(|c| c.seq)
                 .collect::<Vec<_>>(),
             [x, z]
         );
-        assert!(b.activate(&alpha.hub, z, 31)?);
-        assert!(!b.next(&alpha.hub)?.unwrap().activated);
-        assert!(b.activate(&alpha.hub, x, 30)?);
-        assert!(b.activate(&alpha.hub, x, 31)?);
-        assert_eq!(a.next(&alpha.hub)?.unwrap().seq, x);
-        assert!(b.next(&beta.hub)?.is_none() && !b.complete(&beta.hub, x, "applied", 31)?);
+        assert!(b.activate(alpha, z, 31)?);
+        assert!(!b.next(alpha)?.unwrap().activated);
+        assert!(b.activate(alpha, x, 30)?);
+        assert!(b.activate(alpha, x, 31)?);
+        assert_eq!(a.next(alpha)?.unwrap().seq, x);
+        assert!(b.next(beta)?.is_none() && !b.complete(beta, x, "applied", 31)?);
         drop(a);
         let mut a = Ledger::connect(&src)?;
-        assert_eq!(a.next(&alpha.hub)?.unwrap().seq, x);
-        assert!(a.next(&alpha.hub)?.unwrap().activated);
-        let control = Control::spawn(src.clone(), alpha.clone())?;
+        assert_eq!(a.next(alpha)?.unwrap().seq, x);
+        assert!(a.next(alpha)?.unwrap().activated);
+        let control = Control::spawn(src.clone(), alpha.into())?;
         let heads = control.recovering();
         assert_eq!(heads.len(), 2);
         assert_eq!(
@@ -620,20 +509,20 @@ mod tests {
             ("beginner", "surf_one")
         );
         drop(control);
-        assert!(a.complete(&alpha.hub, z, "applied", 31)?);
-        assert!(a.complete(&alpha.hub, x, "applied", 31)?);
-        assert!(!b.activate(&alpha.hub, x, 32)?);
-        assert!(!b.complete(&alpha.hub, x, "applied", 32)?);
-        assert_eq!(a.next(&alpha.hub)?.unwrap().seq, y);
-        a.complete(&alpha.hub, y, "failed", 33)?;
+        assert!(a.complete(alpha, z, "applied", 31)?);
+        assert!(a.complete(alpha, x, "applied", 31)?);
+        assert!(!b.activate(alpha, x, 32)?);
+        assert!(!b.complete(alpha, x, "applied", 32)?);
+        assert_eq!(a.next(alpha)?.unwrap().seq, y);
+        a.complete(alpha, y, "failed", 33)?;
         assert_eq!(
-            a.commands(&alpha.hub, RECOVERY)?
+            a.commands(alpha, RECOVERY)?
                 .iter()
                 .map(|c| c.seq)
                 .collect::<Vec<_>>(),
             [z, x]
         );
-        assert!(a.next(&alpha.hub)?.is_none());
+        assert!(a.next(alpha)?.is_none());
         let d = Decision {
             actor: crate::AccountId(52),
             reason: "durability".into(),
@@ -643,15 +532,15 @@ mod tests {
                 until: Some(3600),
             },
         };
-        let (seq, first) = b.submit(&alpha.hub, "key-c", "", "", Some(&d), 34)?;
+        let (seq, first) = b.submit(alpha, "key-c", "", "", Some(&d), 34)?;
         assert!(first);
         drop(b);
         let mut b = Ledger::connect(&src)?;
         assert_eq!(
-            b.submit(&alpha.hub, "key-c", "", "", Some(&d), 34)?,
+            b.submit(alpha, "key-c", "", "", Some(&d), 34)?,
             (seq, false)
         );
-        assert!(a.next(&alpha.hub)?.is_none());
+        assert!(a.next(alpha)?.is_none());
         let q = "SELECT count(*) FROM bans WHERE account_id=95 AND reason='durability'";
         let count: i64 = match a {
             Ledger::Sqlite(c) => c.query_row(q, [], |r| r.get(0))?,

@@ -111,7 +111,6 @@ pub(crate) struct Ban {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Access {
     pub(crate) roles: BTreeMap<AccountId, Vec<(Role, Expiry)>>,
-    pub(crate) claims: BTreeMap<AccountId, BTreeMap<String, Expiry>>,
     pub(crate) mutes: BTreeMap<AccountId, Expiry>,
     pub(crate) bans: Vec<Ban>,
 }
@@ -126,14 +125,6 @@ pub fn valid_tag(tag: &str) -> bool {
 }
 impl Access {
     /// Admission checks wall time even when the policy cursor has not moved.
-    pub fn claims(&self, id: AccountId, tag: &str, now: i64) -> bool {
-        id.0 > 0
-            && self
-                .claims
-                .get(&id)
-                .and_then(|set| set.get(tag))
-                .is_some_and(|&until| active(until, now))
-    }
     pub fn grants(&self, id: AccountId, now: i64) -> Grants {
         let mut g = Grants::default();
         if id.0 > 0
