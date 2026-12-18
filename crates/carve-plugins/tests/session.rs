@@ -31,6 +31,19 @@ fn map() -> Result<Map> {
     )?;
     build_fixture(b)
 }
+
+// Levels mounted into durable storage must round-trip through CVMAPSIM.
+fn world_model() -> carve_bsp::Model {
+    carve_bsp::Model {
+        bounds: Bounds::new(Vec3::splat(-20000.), Vec3::splat(20000.)),
+        entity: Some(0),
+        origin: Vec3::ZERO,
+        rotation: carve_bsp::Mat3::IDENTITY,
+        head: 0,
+        faces: 0..0,
+    }
+}
+
 fn build_fixture(b: CollisionBuilder) -> Result<Map> {
     let source = br#"
         { "classname" "worldspawn" }
@@ -41,7 +54,7 @@ fn build_fixture(b: CollisionBuilder) -> Result<Map> {
     Map::compile(Level {
         collision: b.finish(),
         entities: Entities::parse(source.to_vec())?,
-        models: vec![],
+        models: vec![world_model()],
     })
 }
 
@@ -1856,7 +1869,7 @@ fn command_equipped_shot_breaks_glass_and_replays_the_applied_run() -> Result<()
     )?;
     let map = Map::compile(Level {
         collision: b.finish(),
-        models: vec![],
+        models: vec![world_model()],
         entities: Entities::parse(
             br#"
         {"classname" "worldspawn"}
@@ -2213,6 +2226,8 @@ fn private_wr_replays_before_receipt_scratch_survives_restarts() -> Result<()> {
         .clone();
     let expected = rules.expected(run.board)?;
     let mut store = service.world(name, 42)?;
+    // This independent writer cannot borrow the VIP world's revision pin.
+    store.mount(map.revision(42, 0))?;
     let writer = store.writer().context("writer")?;
     let row = |run| -> Result<_> {
         let rules = rules.clone();
