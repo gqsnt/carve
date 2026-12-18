@@ -62,7 +62,7 @@ impl StorageService {
     pub fn counters(&self) -> Arc<Counters> {
         self.queue.counters.clone()
     }
-    pub(super) fn launch<D: Backend>(
+    pub(super) fn launch<D: Engine>(
         backend: &'static str,
         lag: Duration,
         init: impl FnOnce() -> Result<D> + Send + 'static,
@@ -195,7 +195,7 @@ struct Worker<D> {
     counters: Arc<Counters>,
 }
 
-impl<D: Backend> Worker<D> {
+impl<D: Engine> Worker<D> {
     fn load(&mut self, view: &mut Projection, part: Refresh) -> Result<()> {
         #[cfg(feature = "test-support")]
         match part {

@@ -4,7 +4,7 @@ use super::*;
 use anyhow::{Context, bail};
 use postgres::{Client, Config, NoTls, Transaction, fallible_iterator::FallibleIterator};
 use std::time::{Duration, Instant};
-use worker::Backend;
+use worker::Engine;
 mod persist;
 pub(super) mod projection;
 pub(super) mod records;
@@ -194,7 +194,7 @@ fn write_zones(tx: &mut Transaction<'_>, map: MapId, zones: &[Zone]) -> Result<(
     Ok(())
 }
 mod admin_sql;
-impl Backend for Store {
+impl Engine for Store {
     // Keep serialized work short. Four-row groups increased both concurrent
     // lock wait and the time from lock request through durable acknowledgement.
     const TRANSACTION_ROWS: usize = 2;

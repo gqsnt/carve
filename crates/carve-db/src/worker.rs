@@ -457,7 +457,7 @@ pub fn serve(db: Box<dyn Storage>, name: &str, directory: u32) -> Result<Box<dyn
 }
 // The backend owns the connection. Networked implementations are created
 // and dropped inside this thread, including all of their runtime resources.
-pub(crate) trait Backend: Send + 'static {
+pub(crate) trait Engine: Send + 'static {
     // Amortize SQLite WAL FULL sync over one small group. Networked
     // transactions have a separate lock hold budget.
     const TRANSACTION_ROWS: usize = 32;
@@ -481,7 +481,7 @@ pub(crate) trait Backend: Send + 'static {
         std::time::Duration::from_millis(100)
     }
 }
-impl Backend for Box<dyn Storage> {
+impl Engine for Box<dyn Storage> {
     fn media(&mut self, id: archive::MediaId) -> Result<archive::Media> {
         self.as_ref().read_media(id)
     }
