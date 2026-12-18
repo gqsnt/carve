@@ -122,16 +122,7 @@ fn load_while(
                         Some(pair) => *pair,
                         None => crate::cache::Reads::simulation(sim_count, source)?,
                     };
-                    Arena::from_level(
-                        source,
-                        data,
-                        m.source,
-                        carve_bsp::ReadStats {
-                            bytes: m.stored as u64,
-                            gameplay_crc: m.source.gameplay,
-                            ..Default::default()
-                        },
-                    )
+                    Arena::from_cooked(source, source, data, m)
                 } else if let Some(hulls) = hulls {
                     let mut file = Bsp::open(path)?;
                     if let Some(dir) = &o.cache {

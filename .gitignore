@@ -5,6 +5,13 @@
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
+*.v9.bak
+*.v9.*.tmp
+*.dump
+.carve-realm.lock
+MANIFEST.sha256
+.manifest.tmp
+/config/deploy/shared/
 *.db
 *.db-shm
 *.db-wal

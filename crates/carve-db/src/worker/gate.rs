@@ -21,10 +21,21 @@ enum State {
     RankedVerified,
 }
 
+/// Only direct single-world writers can inherit the store's local mount.
+/// A worker can host several worlds with the same content and different
+/// cooks. Missing the world pin must never adopt another world's object.
+#[derive(Clone, Copy, Default)]
+enum Binding {
+    #[default]
+    Direct,
+    World(Option<(ContentIdentity, Hash)>),
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct RecordGate<'a> {
     rows: &'a [Submission],
     state: State,
+    binding: Binding,
 }
 
 impl<'a> RecordGate<'a> {
@@ -43,13 +54,30 @@ impl<'a> RecordGate<'a> {
         Ok(Self {
             rows,
             state: State::Candidate,
+            binding: Binding::Direct,
         })
     }
     pub(super) fn verified(row: &'a Submission) -> Self {
         Self {
             rows: std::slice::from_ref(row),
             state: State::RankedVerified,
+            binding: Binding::Direct,
         }
+    }
+    pub(super) fn mounted(mut self, revision: Option<(ContentIdentity, Hash)>) -> Self {
+        self.binding = Binding::World(revision);
+        self
+    }
+    pub(crate) fn pin(self, run: Run, media: &mut blob::Prepared) -> Result<()> {
+        match self.binding {
+            Binding::Direct => {}
+            Binding::World(None) => media.revision = None,
+            Binding::World(Some((content, packed))) => {
+                ensure!(run.board.content == content, "revision differs from run");
+                media.revision = Some(packed);
+            }
+        }
+        Ok(())
     }
     pub(crate) fn check_batch(self, batch: &[Submission]) -> Result<()> {
         ensure!(
@@ -74,11 +102,14 @@ impl<'a> RecordGate<'a> {
         media: &blob::Prepared,
     ) -> Result<Outcome> {
         let keep = self.retention(i);
+        ensure!(
+            !keep.require_revision || media.revision.is_some(),
+            "missing certified proof"
+        );
         if result.saved.is_some() {
             ensure!(
                 (!keep.require_cin || media.cin.is_some())
-                    && (!keep.require_cgh || media.cgh.is_some())
-                    && (!keep.require_revision || media.revision.is_some()),
+                    && (!keep.require_cgh || media.cgh.is_some()),
                 "missing certified proof"
             );
         }

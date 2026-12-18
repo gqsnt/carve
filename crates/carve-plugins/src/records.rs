@@ -229,10 +229,11 @@ fn leaders(s: &mut Services<'_>, r: &mut Runner, args: &str) -> Result<()> {
         }
         write!(
             msg,
-            "#{} {} {}",
+            "#{} {} {}{}",
             offset + i + 1,
             rec.name.chars().take(14).collect::<String>(),
-            Time(rec.run.elapsed_ns)
+            Time(rec.run.elapsed_ns),
+            rec.provenance.badge()
         )?;
     }
     r.notice(format_args!("{}", msg.text));
@@ -298,9 +299,10 @@ impl Plugin for PersonalBests {
                         format!(" S{stage}")
                     };
                     r.notice(format_args!(
-                        "{title}{context}  {}  •  {}  •  {} jump{}  {} strafe{}  {}.{:02}% sync",
+                        "{title}{context}  {}  •  {}{}  •  {} jump{}  {} strafe{}  {}.{:02}% sync",
                         Time(run.elapsed_ns),
                         record.name,
+                        record.provenance.badge(),
                         run.jumps,
                         plural(run.jumps),
                         run.strafes,
@@ -318,9 +320,10 @@ impl Plugin for PersonalBests {
                 let rank = s.db().rank(board, r.id)?;
                 if let Some((place, rec)) = rank.personal {
                     r.notice(format_args!(
-                        "Rank #{place}/{}  •  {}  •  {}",
+                        "Rank #{place}/{}  •  {}{}  •  {}",
                         rank.total,
                         rec.name,
+                        rec.provenance.badge(),
                         Time(rec.run.elapsed_ns)
                     ));
                 } else {

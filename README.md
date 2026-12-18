@@ -82,11 +82,11 @@ Install every map in the selected cycle, or edit the list and the channel pools 
 
 ### Records and upgrades
 
-A network server without a trusted issuer runs in **Practice**. To rank signed accounts, set the top-level `competition = "ranked"` and configure a trusted Ed25519 public key in `auth.issuer` or `auth.keys`. Explicit ranked mode refuses to start without trust. With a trusted issuer, ranked play is the default unless you set `competition = "practice"`. Guests can time runs but never publish records. Signed competition accepts Normal and Scroll. Every saved ranked PB retains an input proof. A network world record must also pass independent replay before publication.
+A network server without a trusted issuer runs in **Practice**. To rank signed accounts, set the top-level `competition = "ranked"` and configure a trusted Ed25519 public key in `auth.issuer` or `auth.keys`. Ranked servers also require the shared PostgreSQL authority, blob directory and sanction key described in the [storage guide](docs/STORAGE.md). With a trusted issuer, ranked play is the default unless you set `competition = "practice"`. Guests can time runs but never publish records. Signed competition accepts Normal and Scroll. Every saved ranked PB retains an input proof. A network world record must also pass independent replay before publication.
 
-Local play saves personal and world records under the offline account. Back up the database together with its adjacent blob tree. New SQLite files start at schema v9. Open an older writable database once with Carve 0.4.11 to upgrade it before using this build. Sealed v8 and v9 recordings remain readable with `carve-lab verify-run --immutable`.
+Local play saves records under the offline account. SQLite creates v10 databases and upgrades v9 on the first writable open, saving a `.v9.bak` first. Keep the adjacent `.blobs` tree together with the database. For writable files older than v9, upgrade a copy to v9 with Carve 0.4.11 first. Sealed v8 through v10 recordings remain readable with `carve-lab verify-run --immutable`.
 
-For the optional PostgreSQL backend, build `cargo build --locked --release -p carve-server --features postgres` and configure the connection environment variable and shared blob directory. See [UDP budgets](docs/UDP.md) and [design](DESIGN.md) for limits.
+Use [Surf EU](config/deploy/surf-eu.toml) and [Bhop EU](config/deploy/bhop-eu.toml) for ranked deployment on one PostgreSQL 18 instance. The [operator guide](docs/STORAGE.md) covers transport, key provisioning, map repacks, historical records, erasure, backup, restore, repair and offline collection.
 
 ## Verify changes
 

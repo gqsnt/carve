@@ -7,14 +7,14 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
 };
 
 /// VFY1 has no length prefix. Its positional hash offsets are permanent.
 pub const VFY1_PHYSICS_WIDTH: usize = 51;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
     Ghost,
     Inputs,
@@ -28,7 +28,7 @@ impl Kind {
             MAX_REPLAY
         }
     }
-    fn ext(self) -> &'static str {
+    pub(super) fn ext(self) -> &'static str {
         match self {
             Self::Ghost => "cgh",
             Self::Inputs => "cin",
@@ -36,7 +36,7 @@ impl Kind {
         }
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Blob {
     pub kind: Kind,
     pub sha256: Hash,
@@ -99,6 +99,7 @@ impl Prepared {
         validate_attempt(&run, splits, frames)?;
         let mut data = Self::default();
         let Some(store) = store else { return Ok(data) };
+        data.revision = store.pin(run.board.content)?;
         if frames.is_none() && inputs.is_none() {
             return Ok(data);
         }
@@ -122,7 +123,6 @@ impl Prepared {
                 } else {
                     store.put(Kind::Inputs, &proof)?.sha256
                 });
-                data.revision = store.pin(run.board.content)?;
             } else {
                 data.omitted_input = true
             }
@@ -136,7 +136,10 @@ impl Prepared {
         top: impl FnOnce() -> Result<bool>,
     ) -> Result<Self> {
         if !pb {
-            return Ok(Self::default());
+            return Ok(Self {
+                revision: self.revision,
+                ..Self::default()
+            });
         }
         if self.omitted_ghost {
             bail!(Restage)
@@ -150,7 +153,6 @@ impl Prepared {
         } else if self.cin.is_some() || self.omitted_input {
             if !top()? {
                 self.cin = None;
-                self.revision = None;
             } else if self.omitted_input {
                 bail!(Restage)
             }
@@ -189,36 +191,68 @@ pub struct Probe {
 pub struct FileBlobStore {
     #[cfg(feature = "test-support")]
     pub probe: Option<std::sync::Arc<Probe>>,
-    mounted: HashMap<ContentIdentity, (Revision, OnceLock<Hash>)>,
-    root: PathBuf,
+    mounted: HashMap<ContentIdentity, Hash>,
+    pub(super) root: PathBuf,
+    // Clones share a single OS lease. Immutable pre-v10 snapshots need
+    // no writable directory or sidecars and never expose a writer.
+    lease: Option<Arc<File>>,
 }
+
+pub(super) const ACTIVE: &str = "realm is active; stop all servers before destructive gc";
+
+#[derive(Clone, Copy)]
+pub(super) struct Object {
+    pub packed: Hash,
+    pub canonical: Hash,
+    pub content: ContentIdentity,
+}
+
+impl Object {
+    pub fn verify(bytes: &[u8], packed: Hash, content: ContentIdentity) -> Result<Self> {
+        let (level, manifest) = carve_bsp::collision::cooked::decode(bytes)?;
+        ensure!(
+            manifest.packed_sha256 == packed,
+            "packed simulation digest mismatch"
+        );
+        ensure!(
+            level.collision.content == content,
+            "simulation content mismatch"
+        );
+        Ok(Self {
+            packed,
+            canonical: manifest.sha256,
+            content,
+        })
+    }
+}
+
 impl FileBlobStore {
     pub(super) fn pin(&self, content: ContentIdentity) -> Result<Option<Hash>> {
-        let Some((source, cached)) = self.mounted.get(&content) else {
-            ensure!(self.mounted.is_empty(), "revision differs from run");
-            return Ok(None);
-        };
-        if let Some(&sha256) = cached.get()
-            && self
-                .path(Blob {
-                    kind: Kind::Simulation,
-                    sha256,
-                })
-                .is_file()
-        {
-            return Ok(Some(sha256));
-        }
-        let hash = self.put(Kind::Simulation, &source.encode()?)?.sha256;
-        let _ = cached.set(hash);
-        Ok(Some(hash))
+        ensure!(
+            self.mounted.is_empty() || self.mounted.contains_key(&content),
+            "revision differs from run"
+        );
+        Ok(self.mounted.get(&content).copied())
     }
     pub(super) fn unmount(&mut self, c: ContentIdentity) {
         self.mounted.remove(&c);
     }
-    pub(super) fn mount(&mut self, revision: Revision) {
-        self.mounted
-            .entry(revision.content())
-            .or_insert_with(|| (revision, OnceLock::new()));
+    pub(super) fn install(&self, revision: &Revision) -> Result<Object> {
+        let bytes = revision.encode()?;
+        let packed = self.put(Kind::Simulation, &bytes)?.sha256;
+        Object::verify(&bytes, packed, revision.content())
+    }
+    pub(super) fn mounted(&mut self, object: Object) {
+        self.mounted.insert(object.content, object.packed);
+    }
+    pub(super) fn backfill(&self, content: ContentIdentity, packed: Hash) -> Result<Object> {
+        let bytes = self
+            .get(Blob {
+                kind: Kind::Simulation,
+                sha256: packed,
+            })?
+            .with_context(|| format!("missing v9 simulation object {}", hex(packed)))?;
+        Object::verify(&bytes, packed, content)
     }
     #[cfg(feature = "postgres")]
     /// Only promote a v5 board if a hash-checked proof identifies its exact rules.
@@ -240,18 +274,76 @@ impl FileBlobStore {
         }
         Some(carve_sim::Physics::from_v1_v2_bytes(p)?.sim_version())
     }
-    pub fn new(path: impl Into<PathBuf>) -> Self {
+    pub fn new(path: impl Into<PathBuf>) -> Result<Self> {
+        let root = path.into();
+        fs::create_dir_all(&root)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join(".carve-realm.lock"))?;
+        file.try_lock_shared()
+            .context("realm is under exclusive maintenance")?;
+        Ok(Self::from_root(root, Some(Arc::new(file))))
+    }
+    fn from_root(root: PathBuf, lease: Option<Arc<File>>) -> Self {
         Self {
-            root: path.into(),
+            root,
+            lease,
             #[cfg(feature = "test-support")]
             probe: None,
             mounted: HashMap::new(),
         }
     }
-    pub fn for_db(path: &Path) -> Self {
+    pub(super) fn db_root(path: &Path) -> PathBuf {
         let mut root = path.as_os_str().to_os_string();
         root.push(".blobs");
-        Self::new(root)
+        root.into()
+    }
+    pub fn for_db(path: &Path) -> Result<Self> {
+        Self::new(Self::db_root(path))
+    }
+    pub(super) fn snapshot(root: PathBuf) -> Result<Self> {
+        let lease = match File::open(root.join(".carve-realm.lock")) {
+            Ok(f) => {
+                f.try_lock_shared()
+                    .context("realm is under exclusive maintenance")?;
+                Some(Arc::new(f))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self::from_root(root, lease))
+    }
+    /// Release only this handle's lease. Never convert a shared OS lock
+    /// in place while another publisher (including a clone) can use it.
+    pub(super) fn with_gc<T>(
+        &mut self,
+        delete: bool,
+        scan: impl FnOnce(&Self) -> Result<T>,
+    ) -> Result<T> {
+        if !delete {
+            return scan(self);
+        }
+        let lease = self.lease.as_mut().context("no realm lease")?;
+        let file = Arc::get_mut(lease).context(ACTIVE)?;
+        file.unlock()?;
+        let result = match file.try_lock() {
+            Ok(()) => {
+                let result = scan(self);
+                self.lease.as_ref().context("lost lease")?.unlock()?;
+                result
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Err(anyhow::anyhow!(ACTIVE)),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        };
+        // A competing sweep might acquire exclusivity during the transition.
+        // Leave this handle read-only if its shared lease cannot be restored.
+        let lease = self.lease.take().context("lost lease")?;
+        lease.try_lock_shared().context(ACTIVE)?;
+        self.lease = Some(lease);
+        result
     }
     pub fn path(&self, blob: Blob) -> PathBuf {
         let hex = hex(blob.sha256);
@@ -259,9 +351,63 @@ impl FileBlobStore {
             .join(&hex[..2])
             .join(format!("{hex}.{}", blob.kind.ext()))
     }
+    // A donor must have already passed get() and (for revisions) decode.
+    pub(super) fn repair(&self, blob: Blob, bytes: &[u8]) -> Result<()> {
+        ensure!(self.lease.is_some(), "read-only blob store");
+        ensure!(
+            (1..=blob.kind.limit()).contains(&bytes.len())
+                && Hash::from(Sha256::digest(bytes)) == blob.sha256,
+            "invalid repair object"
+        );
+        self.write_object(blob, bytes)
+    }
+
+    fn write_object(&self, blob: Blob, bytes: &[u8]) -> Result<()> {
+        static UNIQUE: AtomicU64 = AtomicU64::new(0);
+        let target = self.path(blob);
+        let dir = target.parent().context("missing blob shard")?;
+        fs::create_dir_all(dir)?;
+        ensure!(
+            dir.symlink_metadata()?.is_dir(),
+            "expected a real blob shard"
+        );
+        if let Some(parent) = self.root.parent() {
+            sync_dir(parent)?;
+        }
+        sync_dir(&self.root)?;
+        let (tmp, mut file) = loop {
+            let tmp = dir.join(format!(
+                ".{}-{}.tmp",
+                std::process::id(),
+                UNIQUE.fetch_add(1, Ordering::Relaxed)
+            ));
+            match OpenOptions::new().create_new(true).write(true).open(&tmp) {
+                Ok(f) => break (tmp, f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let result = (|| -> Result<()> {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            if let Err(e) = fs::rename(&tmp, &target) {
+                // Another server may have installed the identical object.
+                if self.get(blob)?.is_none() {
+                    return Err(e.into());
+                }
+                fs::remove_file(&tmp)?;
+            }
+            sync_dir(dir)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
     /// Offline maintenance only. Never follow symlinks or remove foreign
     /// files, malformed names, temporary uploads or a different shard.
-    pub fn gc(&self, keep: &HashSet<Blob>, delete: bool) -> Result<(usize, u64)> {
+    pub(super) fn sweep(&self, keep: &HashSet<Blob>, delete: bool) -> Result<(usize, u64)> {
         let mut count = 0;
         let mut bytes = 0;
         if !self.root.try_exists()? {
@@ -306,7 +452,7 @@ impl FileBlobStore {
     }
 }
 #[cfg(unix)]
-fn sync_dir(p: &Path) -> Result<()> {
+pub(super) fn sync_dir(p: &Path) -> Result<()> {
     File::open(if p.as_os_str().is_empty() {
         Path::new(".")
     } else {
@@ -316,12 +462,12 @@ fn sync_dir(p: &Path) -> Result<()> {
     Ok(())
 }
 #[cfg(not(unix))]
-fn sync_dir(_: &Path) -> Result<()> {
+pub(super) fn sync_dir(_: &Path) -> Result<()> {
     Ok(())
 }
 impl BlobStore for FileBlobStore {
     fn put(&self, kind: Kind, bytes: &[u8]) -> Result<Blob> {
-        static UNIQUE: AtomicU64 = AtomicU64::new(0);
+        ensure!(self.lease.is_some(), "read-only blob store");
         #[cfg(feature = "test-support")]
         if let Some(probe) = &self.probe {
             let delay = probe.delay_ms.load(Ordering::Acquire);
@@ -341,46 +487,25 @@ impl BlobStore for FileBlobStore {
         if self.get(blob)?.is_some() {
             return Ok(blob);
         }
-        let target = self.path(blob);
-        let dir = target.parent().context("missing blob shard")?;
-        fs::create_dir_all(dir)?;
-        if let Some(parent) = self.root.parent() {
-            sync_dir(parent)?;
-        }
-        sync_dir(&self.root)?;
-        let (tmp, mut file) = loop {
-            let tmp = dir.join(format!(
-                ".{}-{}.tmp",
-                std::process::id(),
-                UNIQUE.fetch_add(1, Ordering::Relaxed)
-            ));
-            match OpenOptions::new().create_new(true).write(true).open(&tmp) {
-                Ok(f) => break (tmp, f),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.into()),
-            }
-        };
-        let result = (|| -> Result<()> {
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            drop(file);
-            if let Err(e) = fs::rename(&tmp, &target) {
-                // Another server may have installed the identical object.
-                if self.get(blob)?.is_none() {
-                    return Err(e.into());
-                }
-                fs::remove_file(&tmp)?;
-            }
-            sync_dir(dir)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        result?;
+        self.write_object(blob, bytes)?;
         Ok(blob)
     }
     fn get(&self, blob: Blob) -> Result<Option<Vec<u8>>> {
-        let file = match File::open(self.path(blob)) {
+        let path = self.path(blob);
+        for (entry, dir) in [
+            (path.parent().context("missing blob shard")?, true),
+            (&path, false),
+        ] {
+            match entry.symlink_metadata() {
+                Ok(m) => ensure!(
+                    if dir { m.is_dir() } else { m.is_file() },
+                    "unexpected blob path type"
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let file = match File::open(path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
@@ -498,7 +623,7 @@ mod tests {
                 std::process::id(),
                 std::time::UNIX_EPOCH.elapsed()?.as_nanos()
             ));
-        let store = FileBlobStore::new(&path);
+        let store = FileBlobStore::new(&path)?;
         let mut raw = b"VFY1\x01\0\x01".to_vec();
         raw.extend(
             Physics {
@@ -558,7 +683,7 @@ mod tests {
                 std::process::id(),
                 std::thread::current().id()
             ));
-        let store = FileBlobStore::new(&path);
+        let mut store = FileBlobStore::new(&path)?;
         let data = pack_inputs(b"applied")?;
         let ids = std::thread::scope(|scope| {
             (0..8)
@@ -580,8 +705,8 @@ mod tests {
         assert!(retained(&store, id.sha256, Some(tampered)).is_err());
         let other = store.put(Kind::Ghost, b"x")?;
         let keep = HashSet::from([id]);
-        assert_eq!(store.gc(&keep, false)?, (1, 1));
-        assert_eq!(store.gc(&keep, true)?, (1, 1));
+        assert_eq!(store.sweep(&keep, false)?, (1, 1));
+        assert_eq!(store.with_gc(true, |s| s.sweep(&keep, true))?, (1, 1));
         assert_eq!(store.get(other)?, None);
         fs::write(store.path(id), b"broken")?;
         assert!(store.get(id).is_err());

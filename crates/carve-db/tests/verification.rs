@@ -59,7 +59,14 @@ impl Fixture {
         let map = Map::compile(Level {
             collision: collision.finish(),
             entities: Entities::parse(br#"{ "classname" "worldspawn" }"#.to_vec())?,
-            models: vec![],
+            models: vec![carve_bsp::Model {
+                bounds: Bounds::new(Vec3::splat(-2000.), Vec3::splat(2000.)),
+                entity: Some(0),
+                origin: Vec3::ZERO,
+                rotation: carve_bsp::Mat3::IDENTITY,
+                head: 0,
+                faces: 0..0,
+            }],
         })?;
         let board = Board {
             sim_version: Physics::BHOP.sim_version(),
@@ -247,6 +254,45 @@ fn verified_late_win_becomes_pb_but_failed_proof_never_downgrades() -> Result<()
         assert_eq!(f.db.best(f.board, None)?.context("missing WR")?.run, faster);
         assert_eq!(f.port.charged(), 0);
     }
+    Ok(())
+}
+
+#[test]
+fn a_verified_retry_keeps_the_cook_seen_at_submission() -> Result<()> {
+    use carve_bsp::collision::cooked;
+    let mut f = Fixture::new()?;
+    let (verify, entered, release) = paused();
+    let first = f.send(f.row(1, 100, verify))?;
+    assert_eq!(entered.recv_timeout(LIMIT)?, first);
+    let original = f.db.stored_revision(f.board.content)?;
+    let (level, manifest) = cooked::decode(&original)?;
+    let newer = cooked::cook_with_level(&level, manifest.source, manifest.provenance, 9)?;
+    assert_ne!(original, newer);
+    let path = f.dir.0.join("trial.cvmap-sim");
+    std::fs::write(&path, &newer)?;
+    let (level, manifest) = cooked::open(&path)?;
+    let map = Map::compile(level)?.with_packed_source(Some(manifest.packed_at(&path)?));
+    f.world.mount(map.revision(42, 0))?;
+    drop(f.service.world("trial", 42)?); // Fence the remount, leaving replay paused.
+    assert_eq!(f.db.stored_revision(f.board.content)?, newer);
+    release.send(true)?;
+    let id = saved(f.next()?)?.saved.context("record missing")?;
+    assert_eq!(f.db.run_revision(id)?, original);
+    assert_eq!(f.db.stored_revision(f.board.content)?, newer);
+    Ok(())
+}
+
+#[test]
+fn a_second_world_never_borrows_a_sibling_revision() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut sibling = f.service.world("trial", 42)?;
+    let writer = sibling.writer().context("missing writer")?;
+    writer.dispatch(vec![f.row(2, 120, pass())])?;
+    let result = writer.next(true).context("missing receipt")?.result;
+    assert!(result.unwrap_err().contains("missing certified proof"));
+    assert_eq!(f.count()?, 0);
+    f.send(f.row(1, 105, pass()))?;
+    assert!(saved(f.next()?)?.world_record);
     Ok(())
 }
 

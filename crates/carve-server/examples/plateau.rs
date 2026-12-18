@@ -33,7 +33,7 @@ fn churn_service() -> Result<carve_db::StorageService> {
     let root = std::env::var_os("PGHOST").context("private socket")?;
     carve_db::StorageService::postgres(
         &dsn,
-        carve_db::FileBlobStore::new(std::path::Path::new(&root).join("plateau-blobs")),
+        carve_db::FileBlobStore::new(std::path::Path::new(&root).join("plateau-blobs"))?,
         &[],
     )
 }

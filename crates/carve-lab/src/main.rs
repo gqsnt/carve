@@ -89,7 +89,7 @@ fn main() -> Result<()> {
                 let db = carve_db::Sqlite::open(source)?;
                 let (run, splits, bytes) = db.stored_inputs(id)?;
                 if path == Path::new("--retained") {
-                    revision = Some(db.stored_revision(run.board.content)?);
+                    revision = Some(db.run_revision(id)?);
                 }
                 (bytes, Some((run, splits)))
             }

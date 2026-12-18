@@ -1,9 +1,9 @@
-//! Exact v9 SQLite layout, PostgreSQL upgrades and common administrative semantics.
+//! Exact v9 and v10 SQLite layouts, PostgreSQL upgrades and common administrative semantics.
 use anyhow::{Context, Result};
 use carve_db::{
     Principal, RecordId,
     admin::Role,
-    authority::{Eligibility, Operation, Provision, manage},
+    authority::{Banned, Eligibility, Operation, Provision, SanctionKey, manage, manage_with_key},
     hub::Source,
 };
 use rusqlite::{Connection, OpenFlags};
@@ -73,7 +73,7 @@ impl Inspect {
         match self {
             Self::Lite(_) => {
                 assert_eq!(version, 9);
-                self.exec(include_str!("../src/baseline.sql"))?;
+                self.exec(include_str!("../src/sqlite/v9.sql"))?;
                 self.exec(
                     "INSERT INTO maps(id,name,revision) VALUES(1,'course',9);
                     INSERT INTO players VALUES (42,'archival'),(43,'previous');
@@ -88,7 +88,7 @@ impl Inspect {
             #[cfg(feature = "postgres")]
             Self::Pg(_) => {
                 self.exec("CREATE SCHEMA carve;SET search_path=carve,pg_catalog")?;
-                self.exec(include_str!("../src/pg/schema.sql"))?;
+                self.exec(include_str!("../src/pg/v5.sql"))?;
                 self.exec(include_str!("../src/pg/v6.sql"))?;
                 if version >= 7 {
                     self.exec(include_str!("../src/pg/v7.sql"))?;
@@ -107,7 +107,7 @@ impl Inspect {
             self.exec("CREATE TABLE hub_commands(seq bigserial PRIMARY KEY, hub TEXT NOT NULL, map TEXT NOT NULL, submitted BIGINT NOT NULL,completed BIGINT,outcome TEXT);
             INSERT INTO hub_commands(hub,map,submitted) VALUES('lobby','course',1);")?;
         }
-        self.seed_runs(42, 43)?;
+        self.seed_runs(42, 43, false)?;
         self.exec("INSERT INTO splits(record,ordinal,kind,number,tick,elapsed_ns,speed) VALUES(1,0,1,1,20,200000000,1000);")?;
         let sha = self.sha_literal("a5");
         self.exec(&format!("INSERT INTO reports(reporter,account_id,reason,cin_sha256) VALUES(43,42,'report',{sha})"))?;
@@ -115,7 +115,7 @@ impl Inspect {
             self.exec("UPDATE reports SET chat_context='keep original'")?
         }
         #[cfg(feature = "postgres")]
-        if version == 8 {
+        if version >= 8 && matches!(self, Self::Pg(_)) {
             self.exec(include_str!("../src/pg/v8.sql"))?;
             self.exec(
                 "ALTER TABLE hub_commands ADD COLUMN request_key TEXT;
@@ -123,6 +123,18 @@ impl Inspect {
                 ALTER TABLE hub_commands ADD COLUMN verb TEXT NOT NULL DEFAULT 'rotate';
                 CREATE UNIQUE INDEX hub_request ON hub_commands(hub,request_key);",
             )?;
+        }
+        #[cfg(feature = "postgres")]
+        if version == 9 && matches!(self, Self::Pg(_)) {
+            self.exec(include_str!("../src/pg/009.sql"))?;
+            self.exec(
+                "ALTER TABLE runs ADD COLUMN cin_inline BYTEA CHECK(cin_inline IS NULL
+                  OR (cin_sha256 IS NOT NULL AND octet_length(cin_inline) BETWEEN 9 AND 4096));
+                CREATE TRIGGER entitlement_change AFTER INSERT OR UPDATE OR DELETE
+                ON account_entitlements FOR EACH STATEMENT EXECUTE FUNCTION policy_changed();
+                UPDATE meta SET schema_version=9;",
+            )?;
+            self.exec(include_str!("../src/pg/publication.sql"))?;
         }
         Ok(())
     }
@@ -134,12 +146,18 @@ impl Inspect {
             Self::Pg(_) => format!("decode('{hex}','hex')"),
         }
     }
-    fn seed_runs(&mut self, a: i64, b: i64) -> Result<()> {
+    fn seed_runs(&mut self, a: i64, b: i64, v10: bool) -> Result<()> {
+        // Unmounted synthetic rows must never claim a verified object.
+        let (column, value) = if v10 {
+            (",provenance", ",'unknown_legacy'")
+        } else {
+            ("", "")
+        };
         for (i, (player, ticks)) in [(a, 125), (b, 113), (a, 102)].into_iter().enumerate() {
             let h = self.sha_literal("ab");
             let g = self.sha_literal("cf");
-            self.exec(&format!("INSERT INTO runs(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync,played,finish_speed,cgh_sha256,cin_sha256,sim_version)
-                VALUES(1,{h},{g},{h},0,0,0,{player},10000000,{ticks},{ticks}0000000,4,9,8000,100,14,{g},{h},'css_bhop_v1')"))?;
+            self.exec(&format!("INSERT INTO runs(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync,played,finish_speed,cgh_sha256,cin_sha256,sim_version{column})
+                VALUES(1,{h},{g},{h},0,0,0,{player},10000000,{ticks},{ticks}0000000,4,9,8000,100,14,{g},{h},'css_bhop_v1'{value})"))?;
             if i > 0 {
                 self.exec("INSERT INTO personal_bests SELECT max(id) FROM runs")?;
             }
@@ -152,12 +170,15 @@ fn exercise(mut db: Inspect, source: Source, version: u8) -> Result<()> {
     let digest = db.run_digest()?;
     let pa = Principal::new("A", "test", "42")?;
     let pb = Principal::new("B", "test", "42")?;
+    let key = SanctionKey::from_bytes([42; 32]);
     let operate = |p: &Principal, action| -> Result<i64> {
-        Ok(
-            manage(source.clone(), Operation::Account(p.clone(), action))?
-                .context("missing account")?
-                .0,
-        )
+        Ok(manage_with_key(
+            source.clone(),
+            Operation::Account(p.clone(), action),
+            Some(&key),
+        )?
+        .context("missing account")?
+        .0)
     };
     let a = operate(&pa, Provision::Reserve)?;
     let b = operate(&pb, Provision::Reserve)?;
@@ -203,7 +224,7 @@ fn exercise(mut db: Inspect, source: Source, version: u8) -> Result<()> {
             0
         );
     }
-    db.seed_runs(a, b)?;
+    db.seed_runs(a, b, true)?;
     let sha = db.sha_literal("42");
     db.exec(&format!("UPDATE players SET display_name='private name' WHERE id={a};
         INSERT INTO reports(reporter,account_id,reason,cin_sha256,chat_context) VALUES
@@ -244,7 +265,79 @@ fn exercise(mut db: Inspect, source: Source, version: u8) -> Result<()> {
     }
     assert!(review(Eligibility::Active).is_err());
     let events = db.scalar("SELECT count(*) FROM audit_log")?;
+    let missing = manage(
+        source.clone(),
+        Operation::Account(pa.clone(), Provision::Erase),
+    )
+    .unwrap_err();
+    assert!(missing.to_string().contains("sanction_hmac_key_file"));
+    assert_eq!(db.scalar("SELECT count(*) FROM audit_log")?, events);
+    assert_eq!(
+        db.scalar("SELECT count(*) FROM identities WHERE issuer='A'")?,
+        1
+    );
+    db.exec(&format!(
+        "INSERT INTO account_entitlements(account_id,tag,source) VALUES({a},'member','private');
+          UPDATE bans SET network='127.0.0.1',reason='private ban' WHERE account_id={a}"
+    ))?;
     operate(&pa, Provision::Erase)?;
+    assert_eq!(db.scalar("SELECT count(*) FROM sanction_blocks")?, 1);
+    let known = "f48ffb84a83213aec68990717b485a62e511241dcc52106bdbdc97764b8ff0f9";
+    let token = match db {
+        Inspect::Lite(_) => format!("x'{known}'"),
+        #[cfg(feature = "postgres")]
+        Inspect::Pg(_) => format!("decode('{known}','hex')"),
+    };
+    assert_eq!(db.scalar(&format!("SELECT count(*) FROM sanction_blocks WHERE token_hmac={token} AND expires IS NULL AND reason='active ban'"))?,1);
+    for table in ["roles", "mutes", "identities", "account_entitlements"] {
+        assert_eq!(
+            db.scalar(&format!(
+                "SELECT count(*) FROM {table} WHERE account_id={a}"
+            ))?,
+            0
+        );
+    }
+    assert_eq!(db.scalar(&format!("SELECT count(*) FROM bans WHERE account_id={a} AND network IS NULL AND reason='[erased]'"))?,1);
+    assert_eq!(
+        db.scalar(&format!(
+            "SELECT count(*) FROM players WHERE id={a} AND display_name='[erased]'"
+        ))?,
+        1
+    );
+    let players = db.scalar("SELECT count(*) FROM players")?;
+    assert!(operate(&pa, Provision::Reserve).unwrap_err().is::<Banned>());
+    assert!(
+        manage(
+            source.clone(),
+            Operation::Account(pa.clone(), Provision::Reserve)
+        )
+        .is_err()
+    );
+    let service = match &source {
+        Source::Sqlite(path) => {
+            carve_db::StorageService::sqlite_with_key(path, &[], Some(key.clone()))?
+        }
+        #[cfg(feature = "postgres")]
+        Source::Postgres(dsn) => carve_db::StorageService::postgres_with_key(
+            dsn,
+            carve_db::FileBlobStore::new(Path::new(&std::env::var("PGHOST")?).join("sanctions"))?,
+            &[],
+            Some(key.clone()),
+        )?,
+    };
+    let lookup = |p: &Principal| -> Result<i64> {
+        let ticket = service.lookup(p.clone())?;
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if let Some(admission) = ticket.poll()? {
+                return Ok(admission.id.0);
+            }
+            anyhow::ensure!(std::time::Instant::now() < limit, "lookup timeout");
+            std::thread::yield_now()
+        }
+    };
+    assert!(lookup(&pa).unwrap_err().is::<Banned>());
+    assert_eq!(db.scalar("SELECT count(*) FROM players")?, players);
     assert_eq!(db.scalar("SELECT count(*) FROM audit_log")?, events + 1);
     assert_eq!(db.scalar("SELECT count(*) FROM account_entitlements")?, 0);
     assert_eq!(db.scalar("SELECT count(*) FROM hub_presence")?, 1);
@@ -270,12 +363,64 @@ fn exercise(mut db: Inspect, source: Source, version: u8) -> Result<()> {
     ] {
         assert_eq!(db.scalar(query)?, 0);
     }
-    assert_ne!(operate(&pa, Provision::Reserve)?, a);
+    assert_eq!(db.scalar("SELECT count(*) FROM sanction_blocks")?, 1);
+    assert_eq!(
+        manage_with_key(
+            source.clone(),
+            Operation::Account(pa.clone(), Provision::Unban),
+            Some(&key)
+        )?,
+        None
+    );
+    assert_eq!(db.scalar("SELECT count(*) FROM sanction_blocks")?, 0);
+    let again = lookup(&pa)?;
+    assert!(again > a);
+    assert_eq!(operate(&pa, Provision::Reserve)?, again);
     assert_eq!(operate(&pb, Provision::Reserve)?, b);
+    // Expired and revoked bans retain nothing, even when both existed.
+    db.exec(&format!(
+        "INSERT INTO bans(account_id,expires,reason,revoked)
+         VALUES({b},1,'old',NULL),({b},NULL,'revoked',1)"
+    ))?;
+    manage(
+        source.clone(),
+        Operation::Account(pb.clone(), Provision::Erase),
+    )?;
+    assert_eq!(db.scalar("SELECT count(*) FROM sanction_blocks")?, 0);
+    let new_b = lookup(&pb)?;
+    assert!(new_b > b);
+    // Two identities and multiple finite active bans retain two keyed
+    // tokens to the latest deadline. The shorter one cannot win.
+    let later = i64::try_from(std::time::UNIX_EPOCH.elapsed()?.as_secs())? + 3600;
+    db.exec(&format!(
+        "INSERT INTO identities VALUES('B','test','43',{new_b});
+        INSERT INTO bans(account_id,expires,reason)
+          VALUES({new_b},{later},'a'),({new_b},{later}-1,'b')"
+    ))?;
+    operate(&pb, Provision::Erase)?;
+    assert_eq!(
+        db.scalar(&format!(
+            "SELECT count(*) FROM sanction_blocks WHERE expires={later}"
+        ))?,
+        2
+    );
+    assert!(lookup(&pb).unwrap_err().is::<Banned>());
+    assert!(
+        lookup(&Principal::new("B", "test", "43")?)
+            .unwrap_err()
+            .is::<Banned>()
+    );
+    db.exec("UPDATE sanction_blocks SET expires=1")?;
+    assert!(lookup(&pb)? > new_b);
+    assert_eq!(db.scalar("SELECT count(*) FROM sanction_blocks")?, 0);
+    println!(
+        "active-ban erasure: plaintext gone, HMAC vector exact, unkeyed erase rolled back, blocked login allocated no ID, operator unban, no active ban, two linked subjects, max expiry and purge passed"
+    );
+    drop(service);
     db.exec("ALTER TABLE hub_commands RENAME COLUMN outcome TO unsupported")?;
     assert!(operate(&pb, Provision::Reserve).is_err());
     println!(
-        "schema {version}->9 rows and SHA-256 preserved {digest:x?}, two issuers, prior PB, review, erasure, incompatible Hub rejected"
+        "schema {version}->10 rows and SHA-256 preserved {digest:x?}, two issuers, prior PB, review, erasure, incompatible Hub rejected"
     );
     Ok(())
 }
@@ -319,15 +464,19 @@ fn postgres_conformance() -> Result<()> {
         "private test cluster required"
     );
     let mut admin = postgres::Client::connect(&dsn, postgres::NoTls)?;
-    for version in [6, 7, 8] {
+    for version in [6, 7, 8, 9] {
         let name = format!("conformance_{version}_{}", std::process::id());
         admin.batch_execute(&format!("CREATE DATABASE {name}"))?;
         let uri = dsn.replace("dbname=postgres", &format!("dbname={name}"));
         let c = postgres::Client::connect(&uri, postgres::NoTls)?;
         exercise(Inspect::Pg(Box::new(c)), Source::Postgres(uri), version)?;
     }
+    migrations::postgres(&mut admin, &dsn, &host)?;
     Ok(())
 }
+
+#[path = "schema/migrations.rs"]
+mod migrations;
 
 fn fresh(label: &str) -> Result<PathBuf> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
@@ -370,6 +519,7 @@ fn rejects_pre_v9_and_foreign_databases_without_mutation() -> Result<()> {
         "CREATE TABLE hub_presence(x)",
         "PRAGMA application_id=0x43525645;PRAGMA user_version=9",
         "PRAGMA application_id=1234;PRAGMA user_version=9",
+        "PRAGMA application_id=0x43525645;PRAGMA user_version=11",
     ] {
         let path = fresh("foreign")?;
         Connection::open(&path)?.execute_batch(ddl)?;
@@ -392,17 +542,22 @@ fn columns(c: &Connection, sql: &str) -> Result<Vec<String>> {
 
 // Normalize whitespace only. Include defaults, collations, partial indexes,
 // WITHOUT ROWID, generated columns and all automatically created indexes.
-fn structure(c: &Connection) -> Result<Vec<String>> {
+fn structure(c: &Connection, version: u32) -> Result<Vec<String>> {
     let mut objects = columns(
         c,
         "SELECT type||' '||name||' '||sql FROM sqlite_schema
         WHERE name NOT LIKE 'sqlite_%' AND sql IS NOT NULL ORDER BY type,name",
     )?;
-    assert_eq!(objects.len(), 55);
+    let (tables, indexes, triggers) = match version {
+        9 => (25, 11, 18),
+        10 => (28, 16, 25),
+        _ => anyhow::bail!("unexpected version"),
+    };
+    assert_eq!(objects.len(), tables + indexes + triggers + 1);
     for (kind, expected) in [
-        ("table ", 25),
-        ("index ", 11),
-        ("trigger ", 18),
+        ("table ", tables),
+        ("index ", indexes),
+        ("trigger ", triggers),
         ("view records ", 1),
     ] {
         assert_eq!(
@@ -423,7 +578,7 @@ fn structure(c: &Connection) -> Result<Vec<String>> {
     ] { objects.extend(columns(c,sql)?); }
     assert_eq!(
         c.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?,
-        9
+        version
     );
     assert_eq!(
         c.query_row("PRAGMA application_id", [], |r| r.get::<_, u32>(0))?,
@@ -442,7 +597,7 @@ fn snapshot(path: &Path) -> Result<(Vec<String>, [u8; 32])> {
     let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let names = columns(
         &c,
-        "SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name",
+        "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT IN ('map_packages','sanction_blocks','sim_revision_objects') ORDER BY name",
     )?;
     let counts = names
         .iter()
@@ -456,7 +611,8 @@ fn snapshot(path: &Path) -> Result<(Vec<String>, [u8; 32])> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut h = Sha256::new();
     let mut stmt = c.prepare("SELECT * FROM runs ORDER BY id")?;
-    let width = stmt.column_count();
+    let width = stmt.column_index("cin_inline")? + 1;
+    assert_eq!(width, 22);
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         for col in 0..width {
@@ -485,37 +641,119 @@ fn sqlite_baseline_matches_installed_legacy_and_owner_copy() -> Result<()> {
     let path = fresh("baseline")?;
     drop(carve_db::Sqlite::open(&path)?);
     let db = Connection::open(&path)?;
-    let installed = structure(&db)?;
+    let installed = structure(&db, 10)?;
     let digest = |v: &[String]| format!("{:x}", Sha256::digest(v.join("\n")));
-    // Computed from an untouched 0.4.11 (1f1f8bf) v1→v9 installation,
-    // including the Rust-installed publication, control and proof DDL.
+    let v9 = Connection::open_in_memory()?;
+    v9.execute_batch(include_str!("../src/sqlite/v9.sql"))?;
+    let old = structure(&v9, 9)?;
+    // Untouched 0.4.11 (1f1f8bf) v1→v9 installation, including the
+    // Rust-installed publication, control and proof DDL.
     assert_eq!(
-        digest(&installed),
+        digest(&old),
         "228cfd351d503d027654092efc35e327d5d9699a75da0f0546525a85e353ec57"
     );
-    println!("fresh v9 shape {}", digest(&installed));
-    for label in ["CARVE_LEGACY_V9", "CARVE_OWNER_V9_COPY"] {
-        let Some(reference) = std::env::var_os(label) else {
-            continue;
+    assert_eq!(
+        digest(&installed),
+        "f13f4fe67af50a1e68460e07885651b5df4e87848c43008b57628c4dde72cd86"
+    );
+    println!("fresh v10 shape {}", digest(&installed));
+    for label in ["embedded", "CARVE_LEGACY_V9", "CARVE_OWNER_V9_COPY"] {
+        let path = if label == "embedded" {
+            let path = fresh("embedded")?;
+            Connection::open(&path)?.execute_batch(include_str!("../src/sqlite/v9.sql"))?;
+            path
+        } else {
+            let Some(reference) = std::env::var_os(label) else {
+                continue;
+            };
+            let reference = Path::new(&reference);
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scratch/w21");
+            fs::create_dir_all(&dir)?;
+            let path = dir.join(
+                fresh("reference")?
+                    .file_name()
+                    .context("missing filename")?,
+            );
+            fs::copy(reference, &path)?;
+            let root = reference.with_extension("sqlite.blobs");
+            if root.is_dir() {
+                for entry in fs::read_dir(root)? {
+                    let shard = entry?;
+                    if !shard.file_type()?.is_dir() {
+                        continue;
+                    }
+                    let dest = path.with_extension("sqlite.blobs").join(shard.file_name());
+                    fs::create_dir_all(&dest)?;
+                    for file in fs::read_dir(shard.path())? {
+                        let file = file?;
+                        if file.file_type()?.is_file() {
+                            fs::copy(file.path(), dest.join(file.file_name()))?;
+                        }
+                    }
+                }
+            }
+            path
         };
-        let path = fresh("reference")?;
-        fs::copy(reference, &path)?;
-        let previous = structure(&Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?)?;
-        println!("{label} v9 shape {}", digest(&previous));
-        assert_eq!(installed, previous);
+        let previous = structure(
+            &Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?,
+            9,
+        )?;
+        assert_eq!(previous, old);
         let before = snapshot(&path)?;
         drop(carve_db::Sqlite::open(&path)?);
         assert_eq!(snapshot(&path)?, before);
-        assert_eq!(structure(&Connection::open(&path)?)?, previous);
+        let backup = path.with_extension("sqlite.v9.bak");
+        assert_eq!(snapshot(&backup)?, before);
+        assert_eq!(structure(&Connection::open(&backup)?, 9)?, previous);
+        let upgraded = Connection::open(&path)?;
+        let current = structure(&upgraded, 10)?;
+        println!(
+            "{label} v9 {} → v10 {}",
+            digest(&previous),
+            digest(&current)
+        );
+        assert_eq!(installed, current);
+        if label == "CARVE_OWNER_V9_COPY" {
+            for (query, expected) in [
+                ("SELECT count(*) FROM maps", 71),
+                ("SELECT count(*) FROM map_packages", 71),
+                ("SELECT count(*) FROM runs", 66),
+                (
+                    "SELECT count(*) FROM runs WHERE provenance='unknown_legacy' AND sim_version='legacy' AND revision_sha256 IS NULL",
+                    2,
+                ),
+                (
+                    "SELECT count(*) FROM runs WHERE provenance='verified_carve' AND revision_sha256 IS NOT NULL",
+                    64,
+                ),
+                (
+                    "SELECT count(*) FROM runs WHERE cin_inline IS NULL AND cin_sha256 IS NOT NULL",
+                    37,
+                ),
+                ("SELECT count(*) FROM sim_revision_objects", 2),
+            ] {
+                assert_eq!(
+                    upgraded.query_row(query, [], |r| r.get::<_, i64>(0))?,
+                    expected,
+                    "{query}"
+                );
+            }
+        }
+        let saved = Sha256::digest(fs::read(&backup)?);
+        drop(upgraded);
+        drop(carve_db::Sqlite::open(&path)?);
+        assert_eq!(Sha256::digest(fs::read(&backup)?), saved);
+        if label != "embedded" {
+            fs::remove_file(backup)?;
+            fs::remove_file(&path)?;
+            fs::remove_dir_all(path.with_extension("sqlite.blobs"))?;
+        }
     }
-    db.execute_batch("PRAGMA foreign_keys=ON; INSERT INTO players VALUES(1,'test'); INSERT INTO maps VALUES(1,'test',1);")?;
+    db.execute_batch("PRAGMA foreign_keys=ON; INSERT INTO players VALUES(1,'test'); INSERT INTO maps(id,name,revision) VALUES(1,'test',1);")?;
     let insert = |n, hash: Option<Vec<u8>>| {
         db.execute(
-        "INSERT INTO runs(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync,cin_sha256,cin_inline)
-        VALUES(1,zeroblob(32),zeroblob(32),zeroblob(32),0,0,0,1,10000000,100,1000000000,1,1,0,?1,zeroblob(?2))",
+        "INSERT INTO runs(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync,cin_sha256,cin_inline,provenance)
+        VALUES(1,zeroblob(32),zeroblob(32),zeroblob(32),0,0,0,1,10000000,100,1000000000,1,1,0,?1,zeroblob(?2),'unknown_legacy')",
         rusqlite::params![hash,n])
     };
     assert!(insert(8, Some(vec![7; 32])).is_err());

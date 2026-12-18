@@ -47,9 +47,12 @@ pub fn server() -> Result<Server> {
 }
 
 pub fn add_course(db: &mut dyn carve_db::AdminPort) -> Result<()> {
+    let map = db.map("test", 42)?;
+    add_course_on(db, map)
+}
+pub fn add_course_on(db: &mut dyn carve_db::AdminPort, map: carve_db::MapId) -> Result<()> {
     use carve_db::{Zone, ZoneKind};
     use carve_sim::{Bounds, Vec3, game::Pose};
-    let map = db.map("test", 42)?;
     let zone = |x, kind| {
         let start = kind == ZoneKind::Start;
         Zone {

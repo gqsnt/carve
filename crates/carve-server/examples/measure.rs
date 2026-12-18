@@ -352,7 +352,7 @@ fn main() -> Result<()> {
     let store: Box<dyn Store> = if pg {
         carve_db::serve_postgres(
             &std::env::var("CARVE_TEST_POSTGRES")?,
-            FileBlobStore::for_db(db),
+            FileBlobStore::for_db(db)?,
             &arena.name,
             arena.identity.directory,
             &library,

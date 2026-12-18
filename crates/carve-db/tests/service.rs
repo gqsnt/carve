@@ -131,7 +131,7 @@ fn committed_receipt_and_policy_epoch_are_exactly_once() -> Result<()> {
         "private test database only"
     );
     let probe = std::sync::Arc::<blob::Probe>::default();
-    let mut blobs = FileBlobStore::new(root.join("blobs"));
+    let mut blobs = FileBlobStore::new(root.join("blobs"))?;
     blobs.probe = Some(probe.clone());
     let mut db = serve_postgres(&dsn, blobs, "concurrency", 9, &["concurrency".into()])?;
     let map = db.map("concurrency", 9)?;

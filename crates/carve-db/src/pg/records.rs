@@ -38,7 +38,12 @@ pub(crate) fn read(row: &Row) -> Result<Record> {
     run.validate()?;
     let name: String = row.try_get("display_name")?;
     ensure!(valid_text(&name, 48), "invalid player name");
-    Ok(Record { id, name, run })
+    Ok(Record {
+        id,
+        name,
+        run,
+        provenance: Provenance::parse(row.try_get("provenance")?)?,
+    })
 }
 // A plan belongs to one connection. Preparing outside the serialized
 // region keeps statement setup out of the PB / WR critical section.
@@ -46,7 +51,6 @@ pub(crate) fn read(row: &Row) -> Result<Record> {
 pub(super) struct Plan {
     pub lock: postgres::Statement,
     pub publish: postgres::Statement,
-    revision: postgres::Statement,
     hint: postgres::Statement,
     eligible: postgres::Statement,
     standings: postgres::Statement,
@@ -58,7 +62,6 @@ impl Plan {
         Ok(Self {
             lock: db.prepare("SELECT pg_current_xact_id()::text FROM meta FOR UPDATE")?,
             publish: db.prepare(authority::PG_PUBLISH)?,
-            revision: db.prepare(authority::REVISION)?,
             hint: db.prepare(blob::PREFLIGHT)?,
             eligible: db.prepare("SELECT NOT EXISTS(SELECT 1 FROM erased_accounts WHERE account_id=$1)
                  AND NOT EXISTS(SELECT 1 FROM bans WHERE account_id=$1 AND revoked IS NULL
@@ -74,8 +77,8 @@ impl Plan {
               FROM leaders l JOIN players p ON p.id=l.player")?,
             append: db.prepare("WITH attempt AS (
                   INSERT INTO runs(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player,tick_ns,
-                       ticks,elapsed_ns,jumps,strafes,sync,finish_speed,cgh_sha256,cin_sha256,sim_version,status,cin_inline)
-                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$21,$22) RETURNING id),
+                       ticks,elapsed_ns,jumps,strafes,sync,finish_speed,cgh_sha256,cin_sha256,sim_version,status,cin_inline,revision_sha256,provenance)
+                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$21,$22,$23,$24) RETURNING id),
                 retire AS (DELETE FROM personal_bests WHERE id=$19),
                 retain AS (INSERT INTO personal_bests SELECT id FROM attempt WHERE $20)
               SELECT id FROM attempt")?,
@@ -140,7 +143,8 @@ impl Plan {
         let improved = old
             .as_ref()
             .is_none_or(|r| run.elapsed_ns < r.run.elapsed_ns);
-        let media = media.select(improved, gate.retention(index), || Ok(top))?;
+        let mut media = media.select(improved, gate.retention(index), || Ok(top))?;
+        gate.pin(run, &mut media)?;
         let mut result = gate.result(
             index,
             outcome(run, RecordId(0), old.as_ref(), world.as_ref()),
@@ -154,16 +158,6 @@ impl Plan {
             revision,
             ..
         } = media;
-        if let Some(hash) = revision {
-            tx.execute(
-                &self.revision,
-                &[
-                    &b.content.map_sha256.as_slice(),
-                    &b.content.supplement_sha256.as_slice(),
-                    &hash.as_slice(),
-                ],
-            )?;
-        }
         let retire = old.as_ref().filter(|_| improved).map(|p| p.id.0);
         let id = RecordId(
             tx.query_one(
@@ -195,6 +189,8 @@ impl Plan {
                         "active"
                     },
                     &cin_inline,
+                    &revision.as_ref().map(Hash::as_slice),
+                    &Provenance::for_attempt(revision).as_str(),
                 ],
             )?
             .try_get(0)?,

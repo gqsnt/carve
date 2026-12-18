@@ -19,6 +19,27 @@ use std::{
     time::Instant,
 };
 
+/// Operator-only settings live alongside the wire policy in TOML. Only
+/// the public issuer policy reaches the network endpoint.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerAuth {
+    pub sanction_hmac_key_file: Option<PathBuf>,
+    #[serde(flatten)]
+    pub policy: carve_net::auth::Policy,
+}
+impl std::ops::Deref for ServerAuth {
+    type Target = carve_net::auth::Policy;
+    fn deref(&self) -> &Self::Target {
+        &self.policy
+    }
+}
+impl std::ops::DerefMut for ServerAuth {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.policy
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
@@ -43,7 +64,7 @@ pub struct ServerConfig {
     pub cache_enabled: bool,
     pub physics: Rules,
     pub maps: super::MapRules,
-    pub auth: carve_net::auth::Policy,
+    pub auth: ServerAuth,
     pub owners: Vec<i64>,
     pub fastdl: Vec<Asset>,
 }
@@ -121,6 +142,7 @@ impl ServerConfig {
             &mut config.cache,
         ]
         .into_iter()
+        .chain(config.auth.sanction_hmac_key_file.iter_mut())
         .chain(config.blob_dir.iter_mut())
         .chain(config.props_dir.iter_mut())
         .chain(config.cooked_dir.iter_mut())
@@ -129,6 +151,29 @@ impl ServerConfig {
             *field = dir.join(&*field);
         }
         Ok(config)
+    }
+
+    pub fn sanction_key(&self) -> Result<Option<carve_db::authority::SanctionKey>> {
+        self.auth
+            .sanction_hmac_key_file
+            .as_deref()
+            .map(carve_db::authority::SanctionKey::load)
+            .transpose()
+    }
+    /// Production ranked servers must use the shared authority. In-process
+    /// loopback fixtures can still exercise the local WAL implementation.
+    pub fn require_ranked_authority(&self) -> Result<()> {
+        if self.network_competition()? == NetworkCompetition::Ranked {
+            ensure!(
+                self.postgres_env.is_some() && self.blob_dir.is_some(),
+                "ranked multiplayer requires PostgreSQL and a shared blob_dir"
+            );
+            ensure!(
+                self.auth.sanction_hmac_key_file.is_some(),
+                "ranked multiplayer requires [auth] sanction_hmac_key_file"
+            );
+        }
+        Ok(())
     }
 
     pub fn network_competition(&self) -> Result<NetworkCompetition> {
@@ -217,6 +262,9 @@ impl ServerConfig {
     /// scoped to that starting level, never carried over to a different BSP.
     pub fn prepare(mut self, start: Option<&str>, props: Option<PathBuf>) -> Result<Rotation> {
         let features = self.validate()?;
+        if !self.bind.ip().is_loopback() {
+            self.require_ranked_authority()?;
+        }
         let library = Catalog::scan_server(&self.maps_dir)?;
         let mut cycle = vec![];
         if self.mapcycle.is_empty() {
@@ -313,16 +361,25 @@ impl Rotation {
             (Some(key), Some(dir)) => {
                 let dsn = std::env::var(key)
                     .with_context(|| format!("missing PostgreSQL environment variable {key}"))?;
-                let blobs = carve_db::FileBlobStore::new(dir);
+                let blobs = carve_db::FileBlobStore::new(dir)?;
                 #[cfg(feature = "test-support")]
                 let blobs = {
                     let mut store = blobs;
                     store.probe = self.probe.clone();
                     store
                 };
-                carve_db::StorageService::postgres(&dsn, blobs, &self.cycle)?
+                carve_db::StorageService::postgres_with_key(
+                    &dsn,
+                    blobs,
+                    &self.cycle,
+                    c.sanction_key()?,
+                )?
             }
-            (None, None) => carve_db::StorageService::sqlite(&c.database, &self.cycle)?,
+            (None, None) => carve_db::StorageService::sqlite_with_key(
+                &c.database,
+                &self.cycle,
+                c.sanction_key()?,
+            )?,
             _ => anyhow::bail!(
                 "enable carve-server/postgres and configure postgres_env with blob_dir"
             ),
@@ -407,19 +464,37 @@ impl Rotation {
             );
         }
         let db: Box<dyn Store> = if let Some(service) = &self.storage {
-            service.world(name, arena.identity.directory)?
-        } else if let (Some(key), Some(dir)) = (&c.postgres_env, &c.blob_dir) {
-            let dsn = std::env::var(key)
-                .with_context(|| format!("missing PostgreSQL environment variable {key}"))?;
-            carve_db::serve_postgres(
-                &dsn,
-                carve_db::FileBlobStore::new(dir),
+            service.world_gameplay(
                 name,
                 arena.identity.directory,
-                &self.cycle,
+                arena.map.collision.content.map_sha256,
             )?
+        } else if let (Some(key), Some(dir)) = (&c.postgres_env, &c.blob_dir) {
+            #[cfg(feature = "postgres")]
+            {
+                let dsn = std::env::var(key)
+                    .with_context(|| format!("missing PostgreSQL environment variable {key}"))?;
+                carve_db::StorageService::postgres_with_key(
+                    &dsn,
+                    carve_db::FileBlobStore::new(dir)?,
+                    &self.cycle,
+                    c.sanction_key()?,
+                )?
+                .world_gameplay(
+                    name,
+                    arena.identity.directory,
+                    arena.map.collision.content.map_sha256,
+                )?
+            }
+            #[cfg(not(feature = "postgres"))]
+            {
+                let _ = (key, dir);
+                anyhow::bail!("enable carve-server/postgres")
+            }
         } else {
-            let mut db = Sqlite::open(&c.database).context("open SQLite")?;
+            let mut db = Sqlite::open(&c.database)
+                .context("open SQLite")?
+                .with_sanction_key(c.sanction_key()?);
             db.install_catalog(&self.cycle)
                 .context("load map catalog")?;
             Box::new(db)
@@ -442,7 +517,7 @@ impl Rotation {
             );
             server.host.set_control(target.control);
         }
-        server.auth = c.auth.clone();
+        server.auth = c.auth.policy.clone();
         server.set_chat_policy(c.chat)?;
         ensure!(
             c.owners
@@ -502,6 +577,39 @@ impl Rotation {
 mod tests {
     use super::*;
     use carve_sim::{Body, Physics};
+    #[test]
+    fn deployed_hubs_share_authority_blobs_and_sanctions() -> Result<()> {
+        let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/deploy");
+        let mut surf = ServerConfig::read(&config.join("surf-eu.toml"))?;
+        let mut bhop = ServerConfig::read(&config.join("bhop-eu.toml"))?;
+        let issuer = carve_net::auth::Issuer::generate()?;
+        for c in [&mut surf, &mut bhop] {
+            assert!(c.network_competition().is_err());
+            c.auth.issuer = issuer.public_key();
+            c.validate()?;
+            c.require_ranked_authority()?;
+            assert_eq!(c.postgres_env.as_deref(), Some("CARVE_EU_DATABASE_URL"));
+            assert_eq!(c.blob_dir, Some(config.join("shared/blobs")));
+            assert_eq!(
+                c.auth.sanction_hmac_key_file,
+                Some(config.join("shared/sanction.key"))
+            );
+            assert_eq!(c.network_competition()?, NetworkCompetition::Ranked);
+            for name in &c.mapcycle {
+                assert_eq!(
+                    c.maps.resolve(name, &c.physics)?.bytes(),
+                    Mode::for_map(name).physics().bytes()
+                );
+            }
+        }
+        assert_ne!(surf.hub.key_file, bhop.hub.key_file);
+        surf.auth.sanction_hmac_key_file = None;
+        assert!(surf.require_ranked_authority().is_err());
+        bhop.postgres_env = None;
+        assert!(bhop.require_ranked_authority().is_err());
+        assert!(toml::from_str::<ServerConfig>("[auth]\nsanction_key='typo'").is_err());
+        Ok(())
+    }
     #[test]
     fn shipped_ranked_templates_resolve_to_the_guarded_presets() -> Result<()> {
         // The plugin board guard covers these two byte-exact profiles. Check

@@ -60,7 +60,7 @@ fn main() -> Result<()> {
         std::fs::create_dir(path)?;
         let store = carve_db::serve_postgres(
             &std::env::var("CARVE_TEST_POSTGRES")?,
-            carve_db::FileBlobStore::new(path),
+            carve_db::FileBlobStore::new(path)?,
             &arena.name,
             arena.identity.directory,
             &[],

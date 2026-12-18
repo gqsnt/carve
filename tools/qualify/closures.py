@@ -56,7 +56,8 @@ def check(profile, graph):
     if not profile.startswith("postgres"):
         forbidden |= SQL_NETWORK
     else:
-        require({"postgres", "tokio-postgres"} <= names, "missing PG backend")
+        require(SQL_NETWORK | {"rustls", "webpki-roots"} <= names, "missing PG TLS backend")
+        require({"ring", "std", "tls12"} <= graph["rustls"], "missing PG TLS features")
     if profile != "client":
         forbidden |= AUDIO
     else:
@@ -74,8 +75,10 @@ def check(profile, graph):
         require("scalar-math" in graph["glam"], "non-scalar glam")
     if profile in ("client", "silent"):
         require(graph["carve-server"].isdisjoint({"test-support", "postgres"}), "server feature leak")
-    if profile.startswith(("sqlite", "postgres")):
-        forbidden |= {"ureq", "rustls"}
+    if profile in ("sqlite", "lab"):
+        forbidden |= {"rustls"}
+    if profile in ("sqlite", "lab") or profile.startswith("postgres"):
+        forbidden |= {"ureq"}
     require(not names & forbidden, f"{profile}: forbidden packages {names & forbidden}")
     require(not any("sdk-fixtures" in v for v in graph.values()), f"{profile}: fixture physics")
 

@@ -1287,7 +1287,7 @@ fn pg_private_wr_and_crash_with_two_activated_heads() -> Result<()> {
     };
     configure(&mut c);
     let primary =
-        StorageService::postgres(&dsn, FileBlobStore::new(root.join("blobs")), &c.mapcycle)?;
+        StorageService::postgres(&dsn, FileBlobStore::new(root.join("blobs"))?, &c.mapcycle)?;
     let source = ledger::Source::Postgres(dsn.clone());
     let owner = authority::manage(
         source.clone(),

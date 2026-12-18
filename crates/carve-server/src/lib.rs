@@ -4,7 +4,7 @@ mod arena;
 mod catalog;
 pub mod chat;
 mod config;
-pub use config::{Asset, Rotation, ServerConfig};
+pub use config::{Asset, Rotation, ServerAuth, ServerConfig};
 mod endpoint;
 pub mod runtime;
 #[cfg(feature = "test-support")]

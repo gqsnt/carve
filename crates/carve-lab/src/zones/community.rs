@@ -232,7 +232,8 @@ impl World {
         let mut output = None;
         let mut existing = Vec::new();
         if let Some(db) = db {
-            let key = db.map(name, self.directory)?;
+            let key =
+                db.map_gameplay(name, self.directory, self.map.collision.content.map_sha256)?;
             existing = db.zones(key)?;
             output = Some((db, key));
         }

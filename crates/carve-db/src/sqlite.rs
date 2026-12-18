@@ -4,9 +4,12 @@ use carve_sim::{Bounds, Vec3, game::Pose};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, limits::Limit, params};
 use std::{path::Path, time::Duration};
 
+mod migrate;
+
 pub struct Sqlite {
     pub(super) db: Connection,
     blobs: Option<FileBlobStore>,
+    sanction_key: Option<authority::SanctionKey>,
     access: Option<Access>,
     epoch: i64,
 }
@@ -33,7 +36,7 @@ impl Sqlite {
 
     /// Only for a stopped, checkpointed database. The URI prevents SQLite
     /// from creating shared memory, opening journals or taking write locks.
-    fn immutable(path: &Path) -> Result<Self> {
+    pub(super) fn immutable_db(path: &Path) -> Result<Connection> {
         use rusqlite::OpenFlags;
         let path = std::path::absolute(path)?;
         ensure!(path.is_file(), "missing recording database");
@@ -67,28 +70,39 @@ impl Sqlite {
             db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? == 0x43525645
                 && matches!(
                     db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-                    8 | 9
+                    8..=10
                 ),
             "unsupported recording archive"
         );
+        Ok(db)
+    }
+
+    fn immutable(path: &Path) -> Result<Self> {
+        let blobs = FileBlobStore::snapshot(FileBlobStore::db_root(path))?;
         Ok(Self {
-            db,
+            db: Self::immutable_db(path)?,
+            sanction_key: None,
             access: None,
             epoch: 0,
-            blobs: Some(FileBlobStore::for_db(&path)),
+            blobs: Some(blobs),
         })
     }
 
     pub fn immutable_recording(path: &Path, id: RecordId) -> Result<archive::Recording> {
         let db = Self::immutable(path)?;
         let (run, splits, data) = db.stored_inputs(id)?;
-        let revision = db.stored_revision(run.board.content)?;
+        let revision = db.run_revision(id)?;
         Ok(archive::Recording {
             run,
             splits,
             data,
             revision,
         })
+    }
+
+    pub fn with_sanction_key(mut self, key: Option<authority::SanctionKey>) -> Self {
+        self.sanction_key = key;
+        self
     }
 
     pub fn memory() -> Result<Self> {
@@ -109,38 +123,10 @@ impl Sqlite {
         db.set_limit(Limit::SQLITE_LIMIT_LENGTH, (MAX_REPLAY + 65536) as i32)?;
         db.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
         db.execute_batch(
-            "PRAGMA foreign_keys=OFF; PRAGMA trusted_schema=OFF;
+            "PRAGMA foreign_keys=OFF; PRAGMA trusted_schema=OFF; PRAGMA recursive_triggers=ON;
             PRAGMA temp_store=MEMORY; PRAGMA cache_size=-512;",
         )?;
-        {
-            // Reject older files before changing journal mode or writing
-            // any schema. Serialize competing creators of an empty DB.
-            let first: i64 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
-            let tx = db.transaction_with_behavior(if first == 0 {
-                TransactionBehavior::Immediate
-            } else {
-                TransactionBehavior::Deferred
-            })?;
-            let id: i64 = tx.query_row("PRAGMA application_id", [], |r| r.get(0))?;
-            let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            match (id, version) {
-                (0, 0) => {
-                    ensure!(
-                        !tx.prepare("SELECT 1 FROM sqlite_schema")?.exists([])?,
-                        "database already contains unrelated tables"
-                    );
-                    tx.execute_batch(include_str!("baseline.sql"))?;
-                }
-                (0x43525645, 9) => {}
-                (0x43525645, 1..=8) => {
-                    anyhow::bail!("schema v{version}: open once with Carve 0.4.11 to upgrade to v9")
-                }
-                _ => anyhow::bail!("unsupported database identity or version"),
-            }
-            hub::check_sqlite(&tx)?;
-            publication::check(&tx)?;
-            tx.commit()?;
-        }
+        let blobs = migrate::schema(&mut db, path.as_deref())?;
         db.execute_batch("PRAGMA foreign_keys=ON")?;
         if path.is_some() {
             let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
@@ -151,13 +137,23 @@ impl Sqlite {
             db.execute_batch("PRAGMA synchronous=FULL;")?;
         }
         Ok(Self {
+            sanction_key: None,
             access: Some(admin_sql::read(&db)?),
             epoch: db.query_row("SELECT COALESCE(max(epoch),0) FROM publication", [], |r| {
                 r.get(0)
             })?,
             db,
-            blobs: path.as_deref().map(FileBlobStore::for_db),
+            blobs,
         })
+    }
+
+    fn resolve_map(&mut self, name: &str, directory: u32, gameplay: Option<Hash>) -> Result<MapId> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let map = authority::Tx::Sqlite(&tx).map(name, directory, gameplay)?;
+        tx.commit()?;
+        Ok(map)
     }
 
     pub fn install_catalog(&mut self, names: &[String]) -> Result<()> {
@@ -187,7 +183,7 @@ impl Sqlite {
 }
 
 const SCORES: &str = "SELECT r.id, r.player, p.display_name, r.tick_ns, r.ticks, r.elapsed_ns,
-           r.jumps, r.strafes, r.sync, r.finish_speed
+           r.jumps, r.strafes, r.sync, r.finish_speed, r.provenance
     FROM records AS r INNER JOIN players AS p ON r.player=p.id
     WHERE r.map=?1 AND r.rules_sha256=?2 AND r.track=?3 AND r.stage=?4 AND r.style=?5
       AND r.map_sha256=?9 AND r.supplement_sha256=?10 AND r.sim_version=?11 AND (?6 IS NULL OR r.player=?6)
@@ -198,10 +194,10 @@ const SCORES: &str = "SELECT r.id, r.player, p.display_name, r.tick_ns, r.ticks,
 // scan every tied time on the board just to establish that no PB exists.
 const PERSONAL: &str = "WITH mine AS MATERIALIZED (
     SELECT id,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync,finish_speed,
-           rules_sha256,map_sha256,supplement_sha256,sim_version
+           rules_sha256,map_sha256,supplement_sha256,sim_version,provenance
     FROM records WHERE player=?6 AND map=?1 AND track=?3 AND stage=?4 AND style=?5)
     SELECT r.id,r.player,p.display_name,r.tick_ns,r.ticks,r.elapsed_ns,
-           r.jumps,r.strafes,r.sync,r.finish_speed
+           r.jumps,r.strafes,r.sync,r.finish_speed,r.provenance
     FROM mine r JOIN players p ON p.id=r.player
     WHERE r.rules_sha256=?2 AND r.map_sha256=?9 AND r.supplement_sha256=?10 AND r.sim_version=?11
     ORDER BY r.elapsed_ns,r.id LIMIT ?7 OFFSET ?8";
@@ -246,6 +242,7 @@ fn read_record(r: &Row, b: Board) -> Result<Record> {
     ensure!(name_ok(&name, 48), "invalid stored player");
     Ok(Record {
         id: RecordId(r.get(0)?),
+        provenance: Provenance::parse(r.get_ref("provenance")?.as_str()?)?,
         name,
         run,
     })
@@ -297,9 +294,10 @@ fn insert(
     let improved = old
         .as_ref()
         .is_none_or(|r| run.elapsed_ns < r.run.elapsed_ns);
-    let media = media.select(improved, gate.retention(index), || {
+    let mut media = media.select(improved, gate.retention(index), || {
         Ok(preflight(tx, run, false)?.1)
     })?;
+    gate.pin(run, &mut media)?;
     let mut result = gate.result(
         index,
         outcome(run, RecordId(0), old.as_ref(), world.as_ref()),
@@ -312,12 +310,9 @@ fn insert(
         revision,
         ..
     } = media;
-    if let Some(hash) = revision {
-        authority::Tx::Sqlite(tx).revision(b.content, hash)?;
-    }
-    tx.execute("INSERT INTO runs(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync,finish_speed,cgh_sha256,cin_sha256,sim_version,status,cin_inline)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![b.map.0,b.content.map_sha256,b.content.supplement_sha256,b.rules,b.track,b.stage,b.style.wire_id(),
-            run.player.0,run.rate.interval().as_nanos() as i64, run.ticks, i64::try_from(run.elapsed_ns)?,run.jumps,run.strafes,run.sync,run.finish_speed,cgh,cin,b.sim_version.name(),if result.pending_review {"pending_review"} else {"active"},cin_inline])?;
+    tx.execute("INSERT INTO runs(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player,tick_ns,ticks,elapsed_ns,jumps,strafes,sync,finish_speed,cgh_sha256,cin_sha256,sim_version,status,cin_inline,revision_sha256,provenance)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![b.map.0,b.content.map_sha256,b.content.supplement_sha256,b.rules,b.track,b.stage,b.style.wire_id(),
+            run.player.0,run.rate.interval().as_nanos() as i64, run.ticks, i64::try_from(run.elapsed_ns)?,run.jumps,run.strafes,run.sync,run.finish_speed,cgh,cin,b.sim_version.name(),if result.pending_review {"pending_review"} else {"active"},cin_inline,revision,Provenance::for_attempt(revision).as_str()])?;
     let id = tx.last_insert_rowid();
     if let Some(frames) = inline {
         tx.execute(
@@ -555,7 +550,7 @@ impl BoardReader for Sqlite {
         Ok(self
             .db
             .query_row(
-                "SELECT id FROM maps WHERE name=?1 AND revision=?2",
+                "SELECT map_id FROM map_packages WHERE name=?1 AND directory_revision=?2",
                 params![name, directory],
                 |r| Ok(MapId(r.get(0)?)),
             )
@@ -568,16 +563,18 @@ impl BoardReader for Sqlite {
     fn lookup(&self, principal: Principal) -> Result<Lookup> {
         principal.validate()?;
         let tx = self.db.unchecked_transaction()?;
+        authority::Tx::Sqlite(&tx).check_blocks(&principal, self.sanction_key.as_ref())?;
         let id = tx
             .query_row(
                 "SELECT account_id FROM identities WHERE issuer=? AND provider=? AND subject=?",
                 params![principal.issuer, principal.provider, principal.subject],
                 |r| r.get(0).map(AccountId),
             )
-            .optional()?
-            .context("unknown principal")?;
+            .optional()?;
         let access = std::sync::Arc::new(admin_sql::read(&tx)?);
+        // Keep expiry cleanup even for a lookup that cannot allocate.
         tx.commit()?;
+        let id = id.context("unknown principal")?;
         let (send, recv) = std::sync::mpsc::sync_channel(1);
         let _ = send.try_send(Ok(Admission { id, access }));
         Ok(Lookup(recv))
@@ -729,7 +726,7 @@ impl AdminPort for Sqlite {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let id = authority::Tx::Sqlite(&tx).resolve(p)?;
+        let id = authority::Tx::Sqlite(&tx).resolve(p, self.sanction_key.as_ref())?;
         let access = admin_sql::read(&tx)?;
         tx.commit()?;
         Ok((id, access))
@@ -773,40 +770,23 @@ impl AdminPort for Sqlite {
         Ok(())
     }
     fn map(&mut self, name: &str, revision: u32) -> Result<MapId> {
-        ensure!(name_ok(name, 256), "invalid map name");
+        self.resolve_map(name, revision, None)
+    }
+    fn map_gameplay(&mut self, name: &str, revision: u32, gameplay: Hash) -> Result<MapId> {
+        self.resolve_map(name, revision, Some(gameplay))
+    }
+    fn mount(&mut self, revision: Revision) -> Result<Option<Hash>> {
+        let Some(store) = &mut self.blobs else {
+            return Ok(None);
+        };
+        let object = store.install(&revision)?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO maps(name,revision) VALUES (?1,?2) ON CONFLICT(name,revision) DO NOTHING",
-            params![name, revision],
-        )?;
-        let id = MapId(tx.query_row(
-            "SELECT id FROM maps WHERE name=?1 AND revision=?2",
-            params![name, revision],
-            |r| r.get(0),
-        )?);
-        if tx.execute("INSERT INTO catalog(name,current_id) VALUES (?1,?2)
-            ON CONFLICT(name) DO UPDATE SET current_id=excluded.current_id WHERE current_id IS NOT excluded.current_id",params![name,id.0])?>0{
-            authority::Tx::Sqlite(&tx).publish(publication::CATALOG,0)?;
-        }
+        authority::Tx::Sqlite(&tx).revision(object)?;
         tx.commit()?;
-        Ok(id)
-    }
-    fn mount(&mut self, revision: Revision) -> Result<()> {
-        if let Some(store) = &mut self.blobs {
-            let c = revision.content();
-            store.mount(revision);
-            // A v5 proof can predate the archive. Backfill as soon as its
-            // exact map and supplement are available, even without a new PB.
-            if self.db.prepare_cached("SELECT 1 FROM runs WHERE map_sha256=? AND supplement_sha256=? AND cin_sha256 IS NOT NULL")?.exists(params![c.map_sha256,c.supplement_sha256])? {
-                let hash=store.pin(c)?.context("missing mounted revision")?;
-                let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                authority::Tx::Sqlite(&tx).revision(c,hash)?;
-                tx.commit()?;
-            }
-        }
-        Ok(())
+        store.mounted(object);
+        Ok(Some(object.packed))
     }
     fn unmount(&mut self, c: ContentIdentity) {
         if let Some(b) = &mut self.blobs {
@@ -830,6 +810,7 @@ impl MediaReader for Sqlite {
         archive::Reader::Sqlite(self).media(id)
     }
     fn replay(&self, record: RecordId) -> Result<Vec<u8>> {
+        self.provenance(record)?.check_media()?;
         if let Some(store) = &self.blobs
             && let Some(sha256) = self
                 .db
@@ -931,7 +912,7 @@ impl Backend for Sqlite {
             }
             Refresh::Scores(map, after) => {
                 let mut query=tx.prepare("SELECT r.id, r.player, p.display_name, r.tick_ns, r.ticks, r.elapsed_ns,
-           r.jumps, r.strafes, r.sync, r.finish_speed, r.map_sha256,r.supplement_sha256,r.rules_sha256,r.track,r.stage,r.style,r.sim_version
+           r.jumps, r.strafes, r.sync, r.finish_speed, r.map_sha256,r.supplement_sha256,r.rules_sha256,r.track,r.stage,r.style,r.sim_version,r.provenance
             FROM records r JOIN players p ON p.id=r.player WHERE r.map=? AND r.id>? AND r.status<>'legacy' ORDER BY r.elapsed_ns,r.id")?;
                 let mut rows = query.query([map.0, after])?;
                 let mut bytes = 0;
@@ -993,13 +974,30 @@ impl Sqlite {
             .as_ref()
             .context("volatile database has no blob directory")
     }
+    pub fn provenance(&self, id: RecordId) -> Result<Provenance> {
+        let label: String =
+            self.db
+                .query_row("SELECT provenance FROM runs WHERE id=?", [id.0], |r| {
+                    r.get(0)
+                })?;
+        Provenance::parse(&label)
+    }
     pub(super) fn archived(
         &self,
         id: RecordId,
     ) -> Result<(Record, Option<Hash>, Option<Hash>, String)> {
-        let mut q=self.db.prepare("SELECT r.id,r.player,p.display_name,r.tick_ns,r.ticks,r.elapsed_ns,r.jumps,r.strafes,r.sync,r.finish_speed,
-            r.map,r.map_sha256,r.supplement_sha256,r.rules_sha256,r.track,r.stage,r.style,r.cin_sha256,r.sim_version,r.cgh_sha256,r.status
-            FROM runs r JOIN players p ON p.id=r.player WHERE r.id=?")?;
+        let provenance = if self
+            .db
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?
+            < 10
+        {
+            "CASE WHEN r.sim_version='legacy' AND r.cin_sha256 IS NULL THEN 'unknown_legacy' ELSE 'verified_carve' END"
+        } else {
+            "r.provenance"
+        };
+        let mut q=self.db.prepare(&format!("SELECT r.id,r.player,p.display_name,r.tick_ns,r.ticks,r.elapsed_ns,r.jumps,r.strafes,r.sync,r.finish_speed,
+            r.map,r.map_sha256,r.supplement_sha256,r.rules_sha256,r.track,r.stage,r.style,r.cin_sha256,r.sim_version,r.cgh_sha256,r.status,{provenance} AS provenance
+            FROM runs r JOIN players p ON p.id=r.player WHERE r.id=?"))?;
         let mut rows = q.query([id.0])?;
         let row = rows.next()?.context("unknown run")?;
         let board = Board {
@@ -1039,11 +1037,32 @@ impl Sqlite {
     }
     pub fn stored_inputs(&self, id: RecordId) -> Result<(Run, Vec<Split>, Vec<u8>)> {
         let (record, cin, _, _) = self.archived(id)?;
+        record.provenance.check_media()?;
         let run = record.run;
         let sha256 = cin.context("no retained input stream for this run")?;
         let bytes = self.input_bytes(id, sha256)?;
         Ok((run, self.splits(id)?, bytes))
     }
+    /// Only immutable pre-v10 archives resolve through the legacy pair.
+    /// A v10 NULL pin has no evidence for a later mount.
+    pub fn run_revision(&self, id: RecordId) -> Result<Vec<u8>> {
+        let version: u32 = self.db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < 10 {
+            let content = self.db.query_row("SELECT map_sha256,supplement_sha256 FROM runs WHERE id=? AND sim_version<>'legacy'",[id.0],|r|Ok(ContentIdentity{map_sha256:r.get(0)?,supplement_sha256:r.get(1)?}))?;
+            return self.stored_revision(content);
+        }
+        self.provenance(id)?.check_media()?;
+        let packed = self.db.query_row("SELECT r.revision_sha256 FROM runs r JOIN sim_revision_objects o
+            ON o.packed_sha256=r.revision_sha256 AND o.map_sha256=r.map_sha256 AND o.supplement_sha256=r.supplement_sha256
+            WHERE r.id=?", [id.0], |r|r.get(0)).optional()?.context("no pinned simulation revision")?;
+        self.blobs()?
+            .get(Blob {
+                kind: Kind::Simulation,
+                sha256: packed,
+            })?
+            .context("archived revision unavailable")
+    }
+    /// Current mount only. Historical verification uses run_revision.
     pub fn stored_revision(&self, content: ContentIdentity) -> Result<Vec<u8>> {
         let sha256:Hash=self.db.query_row("SELECT revision_sha256 FROM sim_revisions WHERE map_sha256=? AND supplement_sha256=?",params![content.map_sha256,content.supplement_sha256], |r|r.get(0)).optional()?.context("no archived revision, supply original map")?;
         self.blobs()?
@@ -1054,38 +1073,18 @@ impl Sqlite {
             .context("archived revision unavailable")
     }
     pub fn gc(&mut self, delete: bool) -> Result<(usize, u64)> {
-        let store = self.blobs.as_ref().context("no store")?;
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut keep = std::collections::HashSet::new();
-        {
-            let mut query = tx.prepare(archive::PAYLOADS)?;
-            let mut rows = query.query([])?;
-            while let Some(row) = rows.next()? {
-                for (n, kind) in [Kind::Ghost, Kind::Inputs].into_iter().enumerate() {
-                    if let Some(sha256) = row.get::<_, Option<Hash>>(n)? {
-                        keep.insert(Blob { kind, sha256 });
-                    }
-                }
-            }
-        }
-        {
-            // Invalidated attempts remain reproducible while their proof exists.
-            let mut query = tx.prepare(archive::REVISIONS)?;
-            for sha256 in query.query_map([], |row| row.get::<_, Hash>(0))? {
-                keep.insert(Blob {
-                    kind: Kind::Simulation,
-                    sha256: sha256?,
-                });
-            }
-            if delete {
-                tx.execute(archive::PRUNE, [])?;
-            }
-        }
-        let result = store.gc(&keep, delete)?;
-        tx.commit()?;
-        Ok(result)
+        let store = self.blobs.as_mut().context("no store")?;
+        store.with_gc(delete, |store| {
+            let tx = self.db.transaction_with_behavior(if delete {
+                TransactionBehavior::Immediate
+            } else {
+                TransactionBehavior::Deferred
+            })?;
+            let keep = archive::maintenance::references(&mut authority::Tx::Sqlite(&tx), 10)?;
+            let result = store.sweep(&keep, delete)?;
+            tx.commit()?;
+            Ok(result)
+        })
     }
 }
 
@@ -1194,10 +1193,20 @@ mod tests {
             id.0
         );
         assert!(db.db.execute("DELETE FROM players", []).is_err());
-        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        assert_eq!(fs::read_dir(&dir)?.count(), 2);
+        assert!(
+            FileBlobStore::db_root(&path)
+                .join(".carve-realm.lock")
+                .is_file()
+        );
         drop(db);
         assert_eq!(fs::read(&path)?, before);
-        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        assert_eq!(fs::read_dir(&dir)?.count(), 2);
+        assert!(
+            FileBlobStore::db_root(&path)
+                .join(".carve-realm.lock")
+                .is_file()
+        );
         fs::remove_dir_all(dir)?;
         Ok(())
     }
@@ -1335,7 +1344,7 @@ mod tests {
     // resulting rows, including NULL speeds and disjoint legacy identities.
     fn upgraded(name: &str) -> Result<Connection> {
         let c = Connection::open_in_memory()?;
-        c.execute_batch(include_str!("baseline.sql"))?;
+        c.execute_batch(include_str!("sqlite/v9.sql"))?;
         c.execute("INSERT INTO players VALUES(1,?)", [name])?;
         c.execute_batch(
             "INSERT INTO identities VALUES('@pre8','legacy','1',1);
@@ -1473,7 +1482,7 @@ mod tests {
             .is_err()
         );
         assert_eq!(db.zones(m)?, [z, end]);
-        db.db.execute_batch("PRAGMA user_version=10;")?;
+        db.db.execute_batch("PRAGMA user_version=11;")?;
         assert!(Sqlite::init(db.db, None).is_err());
         Ok(())
     }
@@ -1484,7 +1493,7 @@ mod tests {
         assert_eq!(
             db.db
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, u8>(0))?,
-            9
+            10
         );
         let b = board(MapId(1));
         assert_eq!(
@@ -1591,7 +1600,7 @@ mod tests {
                 std::process::id(),
                 std::time::UNIX_EPOCH.elapsed()?.as_nanos()
             ));
-        let store = FileBlobStore::new(&dir);
+        let store = FileBlobStore::new(&dir)?;
         let run = test_run(board(MapId(2)), AccountId(17), 100);
         let keep = Retention {
             require_cin: true,

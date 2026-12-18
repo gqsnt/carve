@@ -226,8 +226,12 @@ def storage(r):
     hashes = re.findall(r"v([1-8]) refused unchanged ([0-9a-f]{64})", rejected)
     need([v for v, _ in hashes] == list("12345678"), "missing unchanged SQLite archives")
     shape = test(r, schema, "sqlite_baseline_matches_installed_legacy_and_owner_copy")
-    layouts = re.findall(r"([A-Za-z0-9_]+) v9 shape ([0-9a-f]{64})", shape)
-    need(layouts and layouts[0][0] == "fresh" and len({d for _, d in layouts}) == 1, "SQLite v9 shape")
+    layouts = re.findall(r"([A-Za-z0-9_]+) v10 shape ([0-9a-f]{64})", shape)
+    layouts += re.findall(r"([A-Za-z0-9_]+) v9 [0-9a-f]{64} → v10 ([0-9a-f]{64})", shape)
+    need([label for label, _ in layouts[:2]] == ["fresh", "embedded"] and
+         len({d for _, d in layouts}) == 1, "SQLite v10 shape")
+    test(r, schema, "sqlite_interrupted_migration_and_backfill")
+    test(r, schema, "sqlite_backup_includes_committed_wal")
     r.metrics.update(uri_fuzz=8192, sqlite_rejections=dict(hashes), sqlite_layouts=dict(layouts))
     migrations = []
     incidents = []
@@ -235,12 +239,19 @@ def storage(r):
     for backend in ("sqlite", "postgres"):
         ignored = backend == "postgres"
         report = test(r, schema, backend + "_conformance", ignored=ignored)
-        for v in ((6, 7, 8) if ignored else (9,)):
-            found = re.search(rf"schema {v}->9 rows and SHA-256 preserved \[(.*?)\]", report)
+        if ignored:
+            ddl = re.findall(r"PostgreSQL v([059]) → v10 full pg_dump DDL SHA-256 ([0-9a-f]{64})", report)
+            need([v for v, _ in ddl] == ["0", "5", "9"] and len({d for _, d in ddl}) == 1,
+                 "PostgreSQL v10 shape")
+            r.metrics["postgres_layouts"] = dict(ddl)
+        for v in ((6, 7, 8, 9) if ignored else (9,)):
+            found = re.search(rf"schema {v}->10 rows and SHA-256 preserved \[(.*?)\]", report)
             need(found and "incompatible Hub rejected" in report, "migration evidence")
             migrations.append(bytes(int(x, 16) for x in found[1].split(", ")).hex())
+        test(r, archive, backend + "_storage_contracts", ignored=ignored)
         report = test(r, admission, backend + "_first_connection", ignored=ignored)
-        need("denied on connection #1" in report, "prejoin check")
+        need("denied on connection #1" in report and
+             "signed erased principal rejected as banned before slot allocation" in report, "prejoin check")
         report = test(r, archive, backend + "_incident_retention", ignored=ignored)
         need("report playback ready" in report, "report playback")
         incidents.extend(re.findall(r"EVD1 unranked after GC visible=3000 resets=3 checkpoints=14 state=(\w+)", report))
@@ -251,7 +262,7 @@ def storage(r):
     need("sealed CGH1 CGH2 CGH3 CGH4" in test(r, archive, "frozen_render_tapes"), "ghost compatibility")
     test(r, admission, "stored_local_and_lossy_udp_inputs_reproduce_subtick_finishes")
     need(len(incidents) == 4 and len(set(incidents)) == 1, "incident state mismatch")
-    need(len(migrations) == 4 and len(set(migrations)) == 1, "migration content mismatch")
+    need(len(migrations) == 5 and len(set(migrations)) == 1, "migration content mismatch")
     need(len(proofs) == 2 and proofs[0] == proofs[1] and proofs[0][1] == "1731091123", "stored LCL1 mismatch")
     r.metrics.update(incidents=incidents, migrations=migrations, lcl1_sha256=proofs[0][0],
                      lcl1_ns=int(proofs[0][1]), first_join_denied=2,
@@ -337,7 +348,7 @@ def authority(r):
     server = r.compile("server", "test", "runtime", "test-support")
     plugins = r.compile("plugins", "lib")
     r.begin()
-    test(r, verification, "", 8)
+    test(r, verification, "", 10)
     test(r, server, "listed_wr_survives_udp_disconnect_during_verification")
     test(r, db, "newly_eligible_after_staging_retries_without_losing_media")
     test(r, db, "one_transaction_orders_a_tie_and_rolls_back_every_record_on_failure")

@@ -17,6 +17,7 @@ mod worker;
 pub use projection::Projection;
 pub use worker::{
     BatchPort, RecordGate, RecordReply, Reply, Staged, StorageService, Ticket, Verifier, serve,
+    serve_gameplay,
 };
 #[cfg(feature = "test-support")]
 pub use worker::{Counters, delayed};
@@ -135,9 +136,57 @@ pub struct Split {
     pub speed: Option<u32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provenance {
+    VerifiedCarve,
+    LegacyImported,
+    UnknownLegacy,
+}
+impl Provenance {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::VerifiedCarve => "verified_carve",
+            Self::LegacyImported => "legacy_imported",
+            Self::UnknownLegacy => "unknown_legacy",
+        }
+    }
+    pub fn parse(label: &str) -> Result<Self> {
+        match label {
+            "verified_carve" => Ok(Self::VerifiedCarve),
+            "legacy_imported" => Ok(Self::LegacyImported),
+            "unknown_legacy" => Ok(Self::UnknownLegacy),
+            _ => anyhow::bail!("unknown run provenance"),
+        }
+    }
+    /// Short suffix for existing text and leaderboard fields.
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::VerifiedCarve => "",
+            Self::LegacyImported => " [historical]",
+            Self::UnknownLegacy => " [unresolved]",
+        }
+    }
+    fn for_attempt(pin: Option<Hash>) -> Self {
+        // Raw unmounted archive/fixture writes have no certified object.
+        if pin.is_some() {
+            Self::VerifiedCarve
+        } else {
+            Self::UnknownLegacy
+        }
+    }
+    fn check_media(self) -> Result<()> {
+        ensure!(
+            self != Self::LegacyImported,
+            "legacy imported record has no Carve proof"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
     pub id: RecordId,
+    pub provenance: Provenance,
     pub name: String,
     pub run: Run,
 }

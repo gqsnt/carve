@@ -9,7 +9,7 @@ from evidence import ROOT, need, sha
 from exact import test
 
 ASSETS = "bsp vpk dem rec cfg vtf vmt mdl phy wav mp3 cvp cin cgh cvmap-sim cvmap-vis txr".split()
-PRIVATE = ASSETS + "db sqlite seed key ticket pem".split()
+PRIVATE = ASSETS + "db sqlite seed key ticket pem dump bak".split()
 PERSONAL = re.compile(
     r"/(?:home|Users)/[^/\s]+/|[A-Z]:[\\/]Users[\\/][^\\/\s]+[\\/]"
     r"|(?<![a-z0-9])7_?6_?5_?6(?:_?\d){13}(?![a-z0-9])"

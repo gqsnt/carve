@@ -755,15 +755,40 @@ fn kernel_signals_are_allocation_free_and_never_write_incident_rows() -> Result<
         let mut db = Sqlite::open(&path)?;
         let account = AccountId(101);
         db.account(account, "test", "runner")?;
+        drop(db);
+        let arena = common::arena()?;
+        let service = carve_db::StorageService::sqlite(&path, &[])?;
+        let open = || {
+            service.world_gameplay(
+                &arena.name,
+                arena.identity.directory,
+                arena.map.collision.content.map_sha256,
+            )
+        };
         let mut s = Server::new(
-            common::arena()?,
+            arena.clone(),
             Physics {
                 rate,
                 ..Physics::BHOP
             },
-            Box::new(db),
+            open()?,
         )?;
         let id = s.join_as(account, "test", "runner", false)?;
+        // Opening a second endpoint fences the asynchronous mount and join.
+        // Record v10's one mount *before* producing any detector samples.
+        drop(open()?);
+        drop(service);
+        let sql = rusqlite::Connection::open(&path)?;
+        let data_version = || sql.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0));
+        let baseline = data_version()?;
+        use sha2::{Digest, Sha256};
+        let expected = carve_db::Hash::from(Sha256::digest(arena.map.revision(42, 0).encode()?));
+        let mounted = || {
+            sql.query_row("SELECT revision_sha256 FROM sim_revisions", [], |row| {
+                row.get::<_, carve_db::Hash>(0)
+            })
+        };
+        assert_eq!(mounted()?, expected);
         let epoch = s.session(id).context("runner")?.runner.view_epoch;
         let mut batch = [None; DEFAULT_CAPACITY];
         let time = rate.ticks(31.);
@@ -813,16 +838,21 @@ fn kernel_signals_are_allocation_free_and_never_write_incident_rows() -> Result<
         assert_eq!(stats.count_total, 0);
         assert_eq!(s.online(), 1);
         drop(s);
-        let sql = rusqlite::Connection::open(&path)?;
-        assert_eq!(
-            sql.query_row("SELECT count(*) FROM bans", [], |row| row.get::<_, i64>(0))?,
-            0
-        );
+        assert_eq!(data_version()?, baseline, "detector changed the database");
+        assert_eq!(mounted()?, expected);
+        for table in ["sim_revisions", "sim_revision_objects"] {
+            assert_eq!(
+                sql.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))?,
+                1
+            );
+        }
         for table in [
+            "bans",
             "reports",
             "anticheat_flags",
             "incident_pins",
-            "sim_revisions",
+            "runs",
         ] {
             assert_eq!(
                 sql.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row
@@ -885,10 +915,10 @@ fn competition_binds_only_validated_trusted_issuers() -> Result<()> {
     config.auth.issuer = Issuer::generate()?.public_key();
     config.competition = None;
     assert_eq!(config.network_competition()?, Ranked);
-    config.auth.keys.push(IssuerKey {
+    config.auth.policy.keys.push(IssuerKey {
         iss: "example".into(),
         kid: "current".into(),
-        issuer: std::mem::take(&mut config.auth.issuer),
+        issuer: std::mem::take(&mut config.auth.policy.issuer),
         revoked: vec![],
     });
     assert_eq!(config.network_competition()?, Ranked);

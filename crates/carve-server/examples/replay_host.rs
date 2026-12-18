@@ -51,7 +51,7 @@ fn main() -> Result<()> {
         .map(|i| u8::from_str_radix(&raw[i..i + 2], 16))
         .collect::<Result<Vec<_>, _>>()?;
     fs::write(dir.join("golden.cin"), &cin)?;
-    let mut db = carve_db::serve_postgres(&dsn, FileBlobStore::new(&blob_dir), "test", 42, &[])?;
+    let mut db = carve_db::serve_postgres(&dsn, FileBlobStore::new(&blob_dir)?, "test", 42, &[])?;
     let id = db.map("test", 42)?;
     if db.zones(id)?.is_empty() {
         common::add_course(&mut *db)?;
@@ -80,9 +80,12 @@ fn main() -> Result<()> {
         cache_enabled: false,
         mode: "bhop".into(),
         mapcycle: vec!["test".to_owned()],
-        auth: Policy {
-            allow_guest: false,
-            issuer: issuer.public_key(),
+        auth: carve_server::ServerAuth {
+            policy: Policy {
+                allow_guest: false,
+                issuer: issuer.public_key(),
+                ..Default::default()
+            },
             ..Default::default()
         },
         hub: runtime::Config {

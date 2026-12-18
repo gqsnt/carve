@@ -92,14 +92,16 @@ pub enum Operation {
     Account(Principal, Provision),
     EraseLocal(AccountId),
     Review(RecordId, Eligibility),
+    /// Trusted operator import onto a specifically identified board.
+    ImportLegacyRun(Run),
 }
 
 // Shared by the administrative path and the per-connection finish plan.
 #[cfg(feature = "postgres")]
 pub(super) const PG_PUBLISH: &str = "SELECT publish_change($1,$2)";
-pub(super) const REVISION: &str = "INSERT INTO sim_revisions VALUES($1,$2,$3)
-    ON CONFLICT(map_sha256,supplement_sha256) DO UPDATE SET revision_sha256=excluded.revision_sha256
-    WHERE sim_revisions.revision_sha256<>excluded.revision_sha256";
+pub(super) fn now() -> Result<i64> {
+    Ok(std::time::UNIX_EPOCH.elapsed()?.as_secs().try_into()?)
+}
 
 // The same statements and transition order apply to both drivers.
 // Numbered parameters occur in ascending order for SQLite's binding rules.
@@ -127,6 +129,9 @@ macro_rules! id {
     }}
 }
 
+mod sanctions;
+pub use sanctions::{Banned, SanctionKey};
+
 impl Tx<'_, '_> {
     pub(crate) fn publish(&mut self, scope: i32, id: i64) -> Result<()> {
         match self {
@@ -153,16 +158,16 @@ impl Tx<'_, '_> {
     }
     // Called with BEGIN IMMEDIATE or the PostgreSQL account allocator lock.
     // The high-water mark cannot decrease. Erased players retain a tombstone.
-    pub(crate) fn resolve(&mut self, p: &Principal) -> Result<AccountId> {
+    pub(crate) fn resolve(
+        &mut self,
+        p: &Principal,
+        key: Option<&SanctionKey>,
+    ) -> Result<AccountId> {
+        p.validate()?;
+        self.lock_principals()?;
+        self.check_blocks(p, key)?;
         if let Some(id) = self.lookup(p)? {
             return Ok(id);
-        }
-        #[cfg(feature = "postgres")]
-        if let Self::Pg(c) = self {
-            c.execute("SELECT pg_advisory_xact_lock(48355911303212)", &[])?;
-            if let Some(id) = self.lookup(p)? {
-                return Ok(id);
-            }
         }
         let id = id!(
             self,
@@ -208,15 +213,190 @@ impl Tx<'_, '_> {
         }
         Ok(())
     }
-    pub(crate) fn revision(&mut self, c: ContentIdentity, digest: Hash) -> Result<()> {
+    pub(super) fn object(&mut self, obj: blob::Object) -> Result<()> {
+        let c = obj.content;
         exec!(
             self,
-            REVISION,
+            "INSERT INTO sim_revision_objects
+            (packed_sha256,canonical_sha256,map_sha256,supplement_sha256,created)
+            VALUES($1,$2,$3,$4,$5) ON CONFLICT(packed_sha256) DO NOTHING",
+            obj.packed.as_slice(),
+            obj.canonical.as_slice(),
             c.map_sha256.as_slice(),
             c.supplement_sha256.as_slice(),
-            digest.as_slice()
+            now()?
+        );
+        ensure!(
+            id!(
+                self,
+                "SELECT count(*) FROM sim_revision_objects WHERE packed_sha256=$1
+            AND canonical_sha256=$2 AND map_sha256=$3 AND supplement_sha256=$4",
+                obj.packed.as_slice(),
+                obj.canonical.as_slice(),
+                c.map_sha256.as_slice(),
+                c.supplement_sha256.as_slice()
+            ) == Some(1),
+            "conflicting revision object"
         );
         Ok(())
+    }
+    pub(super) fn revision(&mut self, obj: blob::Object) -> Result<()> {
+        self.object(obj)?;
+        let c = obj.content;
+        exec!(self, "INSERT INTO sim_revisions VALUES($1,$2,$3)
+            ON CONFLICT(map_sha256,supplement_sha256) DO UPDATE SET revision_sha256=excluded.revision_sha256
+            WHERE sim_revisions.revision_sha256<>excluded.revision_sha256",
+            c.map_sha256.as_slice(), c.supplement_sha256.as_slice(), obj.packed.as_slice());
+        Ok(())
+    }
+    pub(super) fn incident(
+        &mut self,
+        event: incident::Event<'_>,
+        pin: incident::Pin,
+        obj: blob::Object,
+        cin: Hash,
+    ) -> Result<archive::IncidentId> {
+        use archive::IncidentId;
+        let c = pin.content;
+        ensure!(c == obj.content, "incident and revision disagree");
+        self.object(obj)?;
+        // An imported clip can predate today's mount.
+        exec!(
+            self,
+            "INSERT INTO sim_revisions VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
+            c.map_sha256.as_slice(),
+            c.supplement_sha256.as_slice(),
+            obj.packed.as_slice()
+        );
+        let (report, flag, source) = match event {
+            incident::Event::Report {
+                reporter,
+                target,
+                reason,
+                chat,
+            } => {
+                ensure!(
+                    valid_text(reason, 512) && chat.len() <= 8192 && !chat.contains('\0'),
+                    "invalid report"
+                );
+                let id = id!(
+                    self,
+                    "INSERT INTO reports(reporter,account_id,reason,cin_sha256,chat_context)
+                    VALUES($1,$2,$3,$4,$5) RETURNING id",
+                    reporter.0,
+                    target.0,
+                    reason,
+                    cin.as_slice(),
+                    chat
+                )
+                .context("missing report")?;
+                (Some(id), None, IncidentId::Report(id))
+            }
+            incident::Event::Flag { target, kind, tick } => {
+                ensure!(valid_text(kind, 128), "invalid flag");
+                let id = id!(
+                    self,
+                    "INSERT INTO anticheat_flags(account_id,kind,tick,cin_sha256)
+                    VALUES($1,$2,$3,$4) RETURNING id",
+                    target.0,
+                    kind,
+                    i64::from(tick),
+                    cin.as_slice()
+                )
+                .context("missing flag")?;
+                (None, Some(id), IncidentId::Flag(id))
+            }
+        };
+        exec!(self,"INSERT INTO incident_pins(report,flag,map_sha256,supplement_sha256,rules_sha256,sim_version,revision_sha256)
+            VALUES($1,$2,$3,$4,$5,$6,$7)",report,flag,c.map_sha256.as_slice(),c.supplement_sha256.as_slice(),
+            pin.rules.as_slice(),pin.version.name(),obj.packed.as_slice());
+        Ok(source)
+    }
+    pub(super) fn lineage(&mut self) -> Result<()> {
+        exec!(self, include_str!("lineage.sql"), now()?);
+        exec!(self, include_str!("lineage_current.sql"));
+        Ok(())
+    }
+    /// The caller holds BEGIN IMMEDIATE or the PostgreSQL publisher row.
+    /// A known directory may establish a missing digest, never change one.
+    pub(super) fn map(
+        &mut self,
+        name: &str,
+        directory: u32,
+        gameplay: Option<Hash>,
+    ) -> Result<MapId> {
+        ensure!(valid_text(name, 256), "invalid map name");
+        let directory = i64::from(directory);
+        let package = id!(
+            self,
+            "SELECT map_id FROM map_packages WHERE name=lower($1) AND directory_revision=$2",
+            name,
+            directory
+        );
+        let lineage = if let Some(hash) = gameplay {
+            id!(
+                self,
+                "SELECT id FROM maps WHERE lower(name)=lower($1) AND map_sha256=$2",
+                name,
+                hash.as_slice()
+            )
+        } else {
+            None
+        };
+        let map = match (package, lineage) {
+            (Some(id), _) => {
+                if let Some(hash) = gameplay {
+                    let sha = hash.as_slice();
+                    ensure!(id!(self, "SELECT id FROM maps WHERE id=$1 AND (map_sha256 IS NULL OR map_sha256=$2)", id,sha).is_some()
+                        && id!(self, "SELECT map_id FROM map_packages WHERE name=lower($1) AND directory_revision=$2
+                            AND (map_sha256 IS NULL OR map_sha256=$3)", name,directory,sha) == Some(id),
+                        "map package gameplay digest changed");
+                    if lineage.is_none() {
+                        exec!(
+                            self,
+                            "UPDATE maps SET map_sha256=$1 WHERE id=$2 AND map_sha256 IS NULL",
+                            sha,
+                            id
+                        );
+                    }
+                    exec!(
+                        self,
+                        "UPDATE map_packages SET map_sha256=$1 WHERE map_id=$2 AND map_sha256 IS NULL",
+                        sha,
+                        id
+                    );
+                }
+                id
+            }
+            (None, Some(id)) => id,
+            (None, None) => id!(
+                self,
+                "INSERT INTO maps(name,revision,map_sha256) VALUES($1,$2,$3) RETURNING id",
+                name,
+                directory,
+                gameplay.as_ref().map(Hash::as_slice)
+            )
+            .context("map allocation failed")?,
+        };
+        if package.is_none() {
+            exec!(
+                self,
+                "INSERT INTO map_packages(name,directory_revision,map_id,map_sha256,first_seen)
+                VALUES(lower($1),$2,$3,$4,$5)",
+                name,
+                directory,
+                map,
+                gameplay.as_ref().map(Hash::as_slice),
+                now()?
+            );
+        }
+        if exec!(self, "INSERT INTO catalog(name,current_id)
+                VALUES(coalesce((SELECT name FROM catalog WHERE lower(name)=lower($1) ORDER BY name LIMIT 1),$1),$2)
+                ON CONFLICT(name) DO UPDATE SET current_id=excluded.current_id
+                WHERE catalog.current_id IS DISTINCT FROM excluded.current_id",name,map) > 0 {
+            self.publish(publication::CATALOG,0)?;
+        }
+        Ok(MapId(map))
     }
     /// One policy implementation for standalone worlds, operator requests
     /// and durable Hub commands. Callers authorize before entering SQL.
@@ -342,14 +522,7 @@ impl Tx<'_, '_> {
             id.0
         )
         .context("unknown attempt")?;
-        exec!(self,"DELETE FROM personal_bests WHERE id IN (
-          SELECT r.id FROM runs r JOIN runs changed USING(map,map_sha256,supplement_sha256,rules_sha256,sim_version,track,stage,style,player)
-          WHERE changed.id=$1)",id.0);
-        exec!(self,"INSERT INTO personal_bests(id)
-          SELECT r.id FROM runs r JOIN runs changed USING(map,map_sha256,supplement_sha256,rules_sha256,sim_version,track,stage,style,player)
-          WHERE changed.id=$1 AND r.status IN ('active','restored','legacy') ORDER BY r.elapsed_ns,r.id LIMIT 1",id.0);
-        let map = id!(self, "SELECT map FROM runs WHERE id=$1", id.0).context("unknown record")?;
-        self.publish(publication::RESET, map)?;
+        self.rebuild(id)?;
         let label = if state == Eligibility::Invalidated {
             "invalidate"
         } else {
@@ -363,7 +536,62 @@ impl Tx<'_, '_> {
             reason,
         )
     }
-    fn erase(&mut self, id: i64) -> Result<()> {
+    fn rebuild(&mut self, id: RecordId) -> Result<()> {
+        exec!(self,"DELETE FROM personal_bests WHERE id IN (
+          SELECT r.id FROM runs r JOIN runs changed USING(map,map_sha256,supplement_sha256,rules_sha256,sim_version,track,stage,style,player)
+          WHERE changed.id=$1)",id.0);
+        exec!(self,"INSERT INTO personal_bests(id)
+          SELECT r.id FROM runs r JOIN runs changed USING(map,map_sha256,supplement_sha256,rules_sha256,sim_version,track,stage,style,player)
+          WHERE changed.id=$1 AND r.status IN ('active','restored','legacy') ORDER BY r.elapsed_ns,r.id LIMIT 1",id.0);
+        let map = id!(self, "SELECT map FROM runs WHERE id=$1", id.0).context("unknown record")?;
+        self.publish(publication::RESET, map)?;
+        Ok(())
+    }
+
+    fn import(&mut self, run: Run) -> Result<()> {
+        run.validate()?;
+        let b = run.board;
+        ensure!(
+            b.sim_version != SimVersion::Legacy,
+            "specify a known target board for import"
+        );
+        ensure!(
+            id!(
+                self,
+                "SELECT id FROM maps WHERE id=$1 AND map_sha256=$2",
+                b.map.0,
+                b.content.map_sha256.as_slice()
+            ) == Some(b.map.0),
+            "legacy import needs a matching gameplay map"
+        );
+        ensure!(
+            id!(
+                self,
+                "SELECT id FROM players WHERE id=$1 AND NOT EXISTS
+            (SELECT 1 FROM erased_accounts WHERE account_id=$1)",
+                run.player.0
+            ) == Some(run.player.0),
+            "unknown or erased account"
+        );
+        let id = id!(self, "INSERT INTO runs(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player,tick_ns,
+                ticks,elapsed_ns,jumps,strafes,sync,finish_speed,sim_version,provenance)
+                VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'legacy_imported') RETURNING id",
+            b.map.0,b.content.map_sha256.as_slice(),b.content.supplement_sha256.as_slice(),b.rules.as_slice(),
+            i32::from(b.track),i32::from(b.stage),i32::from(b.style.wire_id()),run.player.0,
+            i64::try_from(run.rate.interval().as_nanos())?,i64::from(run.ticks),i64::try_from(run.elapsed_ns)?,
+            i64::from(run.jumps),i64::from(run.strafes),i32::from(run.sync),run.finish_speed.map(i64::from),b.sim_version.name())
+            .context("legacy run import failed")?;
+        self.rebuild(RecordId(id))?;
+        self.audit(
+            AccountId(0),
+            "import_legacy",
+            &format!("run {id}"),
+            Some(run.player),
+            "",
+        )
+    }
+    fn erase(&mut self, id: i64, key: Option<&SanctionKey>) -> Result<()> {
+        self.retain_blocks(id, key)?;
         exec!(
             self,
             "INSERT INTO erased_accounts(account_id) VALUES($1)",
@@ -389,6 +617,11 @@ impl Tx<'_, '_> {
         );
         exec!(self, "DELETE FROM roles WHERE account_id=$1", id);
         exec!(self, "DELETE FROM mutes WHERE account_id=$1", id);
+        exec!(
+            self,
+            "DELETE FROM account_entitlements WHERE account_id=$1",
+            id
+        );
         exec!(self, "DELETE FROM identities WHERE account_id=$1", id);
         exec!(
             self,
@@ -397,11 +630,16 @@ impl Tx<'_, '_> {
         );
         self.publish(publication::RENAME, id)
     }
-    fn apply(&mut self, op: Operation) -> Result<Option<AccountId>> {
+    fn apply(&mut self, op: Operation, key: Option<&SanctionKey>) -> Result<Option<AccountId>> {
         let console = AccountId(0);
         let (p, action) = match op {
+            Operation::ImportLegacyRun(run) => {
+                self.import(run)?;
+                return Ok(None);
+            }
             Operation::EraseLocal(id) => {
-                self.erase(id.0)?;
+                self.lock_principals()?;
+                self.erase(id.0, key)?;
                 self.audit(console, "erase", &format!("account {}", id.0), Some(id), "")?;
                 return Ok(Some(id));
             }
@@ -411,37 +649,29 @@ impl Tx<'_, '_> {
             }
             Operation::Account(p, action) => (p, action),
         };
-        let id = match action {
-            Provision::Erase | Provision::Unban => self.lookup(&p)?.context("unknown identity")?,
-            _ => self.resolve(&p)?,
-        };
-        let label = match action {
-            Provision::Reserve => return Ok(Some(id)),
+        let (id, label) = match action {
+            Provision::Reserve => return Ok(Some(self.resolve(&p, key)?)),
+            Provision::Unban => {
+                self.lock_principals()?;
+                return self.unban(&p, key);
+            }
             Provision::Ban => {
+                let id = self.resolve(&p, key)?;
                 exec!(
                     self,
                     "INSERT INTO bans(account_id,reason) VALUES($1,'operator')",
                     id.0
                 );
-                "ban"
-            }
-            Provision::Unban => {
-                ensure!(
-                    exec!(
-                        self,
-                        "UPDATE bans SET revoked=0 WHERE account_id=$1 AND revoked IS NULL",
-                        id.0
-                    ) > 0,
-                    "no active ban"
-                );
-                "unban"
+                (id, "ban")
             }
             Provision::Mute => {
+                let id = self.resolve(&p, key)?;
                 exec!(self,"INSERT INTO mutes(account_id,reason) VALUES($1,'operator') ON CONFLICT(account_id)
                      DO UPDATE SET expires=NULL,reason=excluded.reason",id.0);
-                "mute"
+                (id, "mute")
             }
             Provision::Role(role) => {
+                let id = self.resolve(&p, key)?;
                 exec!(self, "DELETE FROM roles WHERE account_id=$1", id.0);
                 if role != Role::Player {
                     exec!(
@@ -451,11 +681,13 @@ impl Tx<'_, '_> {
                         format!("{role:?}")
                     );
                 }
-                "role"
+                (id, "role")
             }
             Provision::Erase => {
-                self.erase(id.0)?;
-                "erase"
+                self.lock_principals()?;
+                let id = self.lookup(&p)?.context("unknown identity")?;
+                self.erase(id.0, key)?;
+                (id, "erase")
             }
         };
         self.audit(console, label, &format!("account {}", id.0), Some(id), "")?;
@@ -466,25 +698,47 @@ impl Tx<'_, '_> {
 /// Blocking, privileged maintenance entry point. Never called on the tick
 /// thread. Uses the same migrations, restrictions and PB transaction as play.
 pub fn manage(source: hub::Source, op: Operation) -> Result<Option<AccountId>> {
+    manage_with_key(source, op, None)
+}
+
+pub fn manage_with_key(
+    source: hub::Source,
+    op: Operation,
+    key: Option<&SanctionKey>,
+) -> Result<Option<AccountId>> {
+    manage_in(source, op, key, None)
+}
+
+/// Operators managing a deployed PG realm can supply its blob root to
+/// verify and backfill existing revisions during the first v10 command.
+pub fn manage_in(
+    source: hub::Source,
+    op: Operation,
+    key: Option<&SanctionKey>,
+    blob_dir: Option<&std::path::Path>,
+) -> Result<Option<AccountId>> {
     match source {
         hub::Source::Sqlite(path) => {
+            ensure!(
+                blob_dir.is_none(),
+                "SQLite uses its database's blob directory"
+            );
             let mut store = Sqlite::open(path)?;
             let tx = store
                 .db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let id = Tx::Sqlite(&tx).apply(op)?;
+            let id = Tx::Sqlite(&tx).apply(op, key)?;
             tx.commit()?;
             Ok(id)
         }
         #[cfg(feature = "postgres")]
         hub::Source::Postgres(dsn) => {
             let mut sql = pg::connect(&dsn.parse()?, "operator")?;
-            pg::migrate(&mut sql, None)?;
+            let blobs = blob_dir.map(FileBlobStore::new).transpose()?;
+            pg::migrate(&mut sql, blobs.as_ref())?;
             let mut tx = sql.transaction()?;
-            if matches!(op, Operation::Review(..)) {
-                tx.execute("SELECT epoch FROM meta FOR UPDATE", &[])?;
-            }
-            let id = Tx::Pg(&mut tx).apply(op)?;
+            tx.execute("SELECT epoch FROM meta FOR UPDATE", &[])?;
+            let id = Tx::Pg(&mut tx).apply(op, key)?;
             tx.commit()?;
             Ok(id)
         }

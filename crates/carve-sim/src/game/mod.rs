@@ -272,9 +272,10 @@ struct Node {
     clients: bool,
 }
 
-/// Shared input for off-thread archival on the first retained proof.
+/// Shared input for off-thread archival at mount.
 #[derive(Clone)]
 pub struct Revision {
+    packed: Option<Arc<cooked::Packed>>,
     level: Arc<Level>,
     source: cooked::Source,
 }
@@ -284,6 +285,9 @@ impl Revision {
         self.level.collision.content
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
+        if let Some(packed) = &self.packed {
+            return packed.bytes(self.source);
+        }
         cooked::cook(&self.level, self.source, cooked::Provenance::LocalCache)
     }
 }
@@ -301,6 +305,10 @@ impl Map {
     }
     fn measure_heap(&self) -> usize {
         size_of::<Level>()
+            + self
+                .packed
+                .as_ref()
+                .map_or(0, |p| size_of::<cooked::Packed>() + p.heap_bytes())
             + self.level.heap_bytes()
             + self.brush_contacts.heap_bytes()
             + self.spawns.capacity() * size_of::<Pose>()
@@ -326,8 +334,13 @@ impl Map {
         self.gameplay = gameplay;
         self
     }
+    pub fn with_packed_source(mut self, origin: Option<cooked::Packed>) -> Self {
+        self.packed = origin.map(Arc::new);
+        self
+    }
     pub fn revision(&self, directory: u32, supplement: u32) -> Revision {
         Revision {
+            packed: self.packed.clone(),
             level: self.level.clone(),
             source: cooked::Source {
                 directory,
@@ -340,6 +353,7 @@ impl Map {
 pub struct Map {
     // Measured once by the loader before sharing a compiled arena.
     compiled_bytes: std::sync::OnceLock<usize>,
+    packed: Option<Arc<cooked::Packed>>,
     revision: crate::SimRevision,
     level: Arc<Level>,
     gameplay: u32,

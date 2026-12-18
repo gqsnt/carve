@@ -133,7 +133,12 @@ impl World {
             "invalid player limit"
         );
         let id = arena.identity;
-        let db = carve_db::serve(db, &arena.name, id.directory)?;
+        let db = carve_db::serve_gameplay(
+            db,
+            &arena.name,
+            id.directory,
+            arena.map.collision.content.map_sha256,
+        )?;
         let mut host = Host::configured_in(
             &arena.map,
             physics,

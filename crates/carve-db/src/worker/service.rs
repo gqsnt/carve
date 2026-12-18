@@ -37,19 +37,35 @@ impl StorageService {
         Ok(Lookup(rx))
     }
     pub fn sqlite(path: &std::path::Path, catalog: &[String]) -> Result<Self> {
+        Self::sqlite_with_key(path, catalog, None)
+    }
+    pub fn sqlite_with_key(
+        path: &std::path::Path,
+        catalog: &[String],
+        key: Option<authority::SanctionKey>,
+    ) -> Result<Self> {
         let path = path.to_owned();
         let names = catalog.to_vec();
         Self::launch(Durability::SqliteWal, Duration::ZERO, move || {
-            let mut store = Sqlite::open(path)?;
+            let mut store = Sqlite::open(path)?.with_sanction_key(key);
             store.install_catalog(&names)?;
             Ok(Box::new(store) as Box<dyn Store>)
         })
     }
     #[cfg(feature = "postgres")]
     pub fn postgres(dsn: &str, blobs: FileBlobStore, catalog: &[String]) -> Result<Self> {
+        Self::postgres_with_key(dsn, blobs, catalog, None)
+    }
+    #[cfg(feature = "postgres")]
+    pub fn postgres_with_key(
+        dsn: &str,
+        blobs: FileBlobStore,
+        catalog: &[String],
+        key: Option<authority::SanctionKey>,
+    ) -> Result<Self> {
         let (dsn, catalog) = (dsn.to_owned(), catalog.to_vec());
         Self::launch(Durability::Postgres, Duration::ZERO, move || {
-            pg::PgStore::open(dsn, blobs, catalog)
+            pg::PgStore::open(dsn, blobs, catalog, key)
         })
     }
     /// Offline observation only. Record receipts can precede unrelated
@@ -140,12 +156,26 @@ impl StorageService {
     /// Synchronous loader boundary. A fresh token separates simultaneous
     /// active and retiring instances of the same map.
     pub fn world(&self, name: &str, directory: u32) -> Result<Box<dyn Store>> {
-        self.subscribe(name, directory, false)
+        self.subscribe(name, directory, None, false)
+    }
+    pub fn world_gameplay(
+        &self,
+        name: &str,
+        directory: u32,
+        gameplay: Hash,
+    ) -> Result<Box<dyn Store>> {
+        self.subscribe(name, directory, Some(gameplay), false)
     }
     pub fn world_scratch(&self, name: &str, directory: u32) -> Result<Box<dyn Store>> {
-        self.subscribe(name, directory, true)
+        self.subscribe(name, directory, None, true)
     }
-    fn subscribe(&self, name: &str, directory: u32, scratch: bool) -> Result<Box<dyn Store>> {
+    pub(super) fn subscribe(
+        &self,
+        name: &str,
+        directory: u32,
+        gameplay: Option<Hash>,
+        scratch: bool,
+    ) -> Result<Box<dyn Store>> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let (results, rx) = mpsc::channel();
@@ -157,6 +187,7 @@ impl StorageService {
             scratch,
             name: name.into(),
             directory,
+            gameplay,
             results,
             ready,
             output: output.clone(),
@@ -183,11 +214,15 @@ impl StorageService {
 
 struct World {
     map: MapId,
+    name: String,
+    directory: u32,
+    gameplay: Option<Hash>,
     closing: bool,
     verifying: usize,
     output: Delivery,
     results: Replies,
     mounted: Option<ContentIdentity>,
+    packed: Option<Hash>,
     release: bool,
 }
 
@@ -229,11 +264,17 @@ impl<D: Engine> Worker<D> {
     fn active(&self, map: MapId) -> bool {
         self.worlds.values().any(|w| w.map == map)
     }
-    fn open(&mut self, name: &str, directory: u32, scratch: bool) -> Result<BootView> {
+    fn open(
+        &mut self,
+        name: &str,
+        directory: u32,
+        gameplay: Option<Hash>,
+        scratch: bool,
+    ) -> Result<BootView> {
         let map = if scratch {
             self.db.existing_map(name, directory)?.unwrap_or(MapId(0))
         } else {
-            self.db.map(name, directory)?
+            self.db.map(name, directory, gameplay)?
         };
         self.reconcile(true)?;
         if !self.active(map) {
@@ -257,6 +298,7 @@ impl<D: Engine> Worker<D> {
             return;
         }
         world.mounted = None;
+        world.packed = None;
         if !self.worlds.values().any(|w| w.mounted == Some(content)) {
             self.db.unmount(content);
         }
@@ -363,7 +405,24 @@ impl<D: Engine> Worker<D> {
                     world.mounted.is_none_or(|old| old == c),
                     "different revision already mounted"
                 );
-                self.db.mount(revision)?;
+                world.packed = None;
+                // Older administrative callers opened by directory alone.
+                // Establish the missing digest on their first real mount.
+                if let Some(digest) = world.gameplay {
+                    ensure!(
+                        digest == c.map_sha256,
+                        "mounted gameplay differs from package"
+                    );
+                } else {
+                    ensure!(
+                        self.db
+                            .map(&world.name, world.directory, Some(c.map_sha256))?
+                            == map,
+                        "map lineage changed"
+                    );
+                    world.gameplay = Some(c.map_sha256);
+                }
+                world.packed = self.db.mount(revision)?;
                 world.release = false;
                 world.mounted = Some(c);
                 return Ok(());
@@ -406,6 +465,8 @@ impl<D: Engine> Worker<D> {
         results: &Replies,
         batch: Staged,
     ) -> Result<()> {
+        let world = self.worlds.get(&id).context("inactive map instance")?;
+        let mounted = world.mounted.zip(world.packed);
         let quantum = if batch.atomic {
             batch.rows.len()
         } else {
@@ -430,7 +491,7 @@ impl<D: Engine> Worker<D> {
                     self.complete(done);
                 }
                 let answer = RecordGate::candidates(&chunk, map)
-                    .and_then(|gate| self.db.commit(&chunk, gate));
+                    .and_then(|gate| self.db.commit(&chunk, gate.mounted(mounted)));
                 if let Err(e) = &answer
                     && let Some(&gate::Replay(i)) = e.downcast_ref()
                     && let Some(verifier) = chunk.get(i).and_then(|r| r.verifier.clone())
@@ -440,6 +501,7 @@ impl<D: Engine> Worker<D> {
                     // in original order. Keep the original credit and ticket.
                     let job = verify::VerifyJob {
                         world_id: id,
+                        mounted,
                         submission: chunk.remove(i),
                         credit: permits.remove(i),
                         verifier,
@@ -477,6 +539,7 @@ impl<D: Engine> Worker<D> {
     fn complete(&mut self, done: verify::VerifyDone) {
         let verify::VerifyJob {
             world_id: id,
+            mounted,
             submission,
             credit,
             ..
@@ -494,7 +557,7 @@ impl<D: Engine> Worker<D> {
         let result = done.verdict.and_then(|()| {
             self.db.commit(
                 std::slice::from_ref(&submission),
-                RecordGate::verified(&submission),
+                RecordGate::verified(&submission).mounted(mounted),
             )
         });
         if result
@@ -560,21 +623,26 @@ impl<D: Engine> Worker<D> {
                     scratch,
                     name,
                     directory,
+                    gameplay,
                     results,
                     ready,
                     output,
                 } => {
-                    let answer = self.open(&name, directory, scratch);
+                    let answer = self.open(&name, directory, gameplay, scratch);
                     if let Ok((map, _)) = &answer {
                         self.worlds.insert(
                             id,
                             World {
                                 map: *map,
+                                name,
+                                directory,
+                                gameplay,
                                 closing: false,
                                 verifying: 0,
                                 results,
                                 output,
                                 mounted: None,
+                                packed: None,
                                 release: false,
                             },
                         );

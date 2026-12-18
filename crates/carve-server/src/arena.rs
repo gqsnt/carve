@@ -74,16 +74,7 @@ impl Arena {
                     );
                 }
             }
-            Self::from_level(
-                path,
-                level,
-                source,
-                ReadStats {
-                    bytes: manifest.stored as u64,
-                    gameplay_crc: source.gameplay,
-                    ..Default::default()
-                },
-            )
+            Self::from_cooked(path, path, level, manifest)
         })();
         match (result, raw) {
             (Err(e), Some(p)) if p.extension().is_some_and(|s| s.eq_ignore_ascii_case("bsp")) => {
@@ -114,12 +105,41 @@ impl Arena {
         Self::from_level(path, level, source, reads)
     }
 
-    /// Consume a validated level without reopening a staged file. The client
-    /// and dedicated server converge here before compiling the entity graph.
+    /// Accept an already decoded file. A private content cache may use a
+    /// different filename from the map, or have renamed a staged download.
+    pub fn from_cooked(
+        map_path: &Path,
+        file: &Path,
+        level: carve_bsp::collision::Level,
+        manifest: cooked::Manifest,
+    ) -> Result<Arc<Self>> {
+        Self::from_source(
+            map_path,
+            level,
+            manifest.source,
+            Some(manifest.packed_at(file)?),
+            ReadStats {
+                bytes: manifest.stored as u64,
+                gameplay_crc: manifest.source.gameplay,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// A raw BSP or synthetic level has no packed file to preserve.
     pub fn from_level(
         path: &Path,
         level: carve_bsp::collision::Level,
         source: cooked::Source,
+        reads: ReadStats,
+    ) -> Result<Arc<Self>> {
+        Self::from_source(path, level, source, None, reads)
+    }
+    fn from_source(
+        path: &Path,
+        level: carve_bsp::collision::Level,
+        source: cooked::Source,
+        packed: Option<cooked::Packed>,
         reads: ReadStats,
     ) -> Result<Arc<Self>> {
         ensure!(
@@ -133,7 +153,9 @@ impl Arena {
             gameplay: source.gameplay,
             supplement: source.supplement,
         };
-        let map = Map::compile(level)?.with_gameplay_crc(identity.gameplay);
+        let map = Map::compile(level)?
+            .with_gameplay_crc(identity.gameplay)
+            .with_packed_source(packed);
         Ok(Arc::new(Self {
             name,
             identity,

@@ -56,7 +56,10 @@ pub struct Source {
 }
 #[derive(Debug)]
 pub struct Manifest {
+    /// Digest of the decoded, ordered sections, independent of zstd packing.
     pub sha256: [u8; 32],
+    /// The original container. This can change across identical recooks.
+    pub packed_sha256: [u8; 32],
     pub source: Source,
     pub provenance: Provenance,
     pub decoded: usize,
@@ -252,7 +255,7 @@ fn feed<'a>(h: &mut Sha256, first: usize, sections: impl Iterator<Item = &'a Sec
 fn canonical(sections: &[Section; N]) -> [u8; 32] {
     prefix(sections).finalize().into()
 }
-fn pack(sections: &[Section; N]) -> Result<Vec<u8>> {
+fn pack(sections: &[Section; N], compression: i32) -> Result<Vec<u8>> {
     let total: usize = sections.iter().map(|s| s.data.len()).sum();
     ensure!(total <= MAX_DECODED, "excessive simulation data");
     let mut output = Write::with_capacity(BASE);
@@ -262,7 +265,7 @@ fn pack(sections: &[Section; N]) -> Result<Vec<u8>> {
     output.u32(N as u32);
     output.0.extend_from_slice(&canonical(sections));
     let mut body = Vec::new();
-    let mut compressor = zstd::bulk::Compressor::new(3)?;
+    let mut compressor = zstd::bulk::Compressor::new(compression)?;
     for (i, s) in sections.iter().enumerate() {
         let compressed = compressor.compress(&s.data)?;
         output.u32(i as u32);
@@ -281,7 +284,26 @@ fn pack(sections: &[Section; N]) -> Result<Vec<u8>> {
 }
 
 pub fn cook(level: &Level, source: Source, provenance: Provenance) -> Result<Vec<u8>> {
-    pack(&sections(level, source, &provenance)?)
+    cook_with_level(level, source, provenance, 3)
+}
+
+/// The compression level affects only the packed object, never its section digest.
+pub fn cook_with_level(
+    level: &Level,
+    source: Source,
+    provenance: Provenance,
+    compression: i32,
+) -> Result<Vec<u8>> {
+    ensure!(
+        (1..=19).contains(&compression),
+        "invalid simulation compression level"
+    );
+    pack(&sections(level, source, &provenance)?, compression)
+}
+
+/// Verify the entire object before trusting the canonical digest in its header.
+pub fn canonical_sha256(bytes: &[u8]) -> Result<[u8; 32]> {
+    Ok(decode(bytes)?.1.sha256)
 }
 
 struct Frame<'a> {
@@ -356,13 +378,50 @@ fn unpack(bytes: &[u8]) -> Result<[Frame<'_>; N]> {
     Ok(result)
 }
 
-pub fn open(path: &std::path::Path) -> Result<(Level, Manifest)> {
+fn read_file(path: &std::path::Path) -> Result<Vec<u8>> {
     let file = std::fs::File::open(path)?;
     let n = usize::try_from(file.metadata()?.len())?;
     ensure!((BASE..=MAX_FILE).contains(&n), "invalid cvmap-sim length");
     let mut bytes = Vec::with_capacity(n);
     file.take(MAX_FILE as u64 + 1).read_to_end(&mut bytes)?;
-    decode(&bytes)
+    ensure!(bytes.len() == n, "simulation file changed during load");
+    Ok(bytes)
+}
+pub fn open(path: &std::path::Path) -> Result<(Level, Manifest)> {
+    decode(&read_file(path)?)
+}
+
+/// A verified file origin avoids keeping a second, compressed copy of
+/// every resident arena. A replacement between load and mount fails closed.
+#[derive(Debug)]
+pub struct Packed {
+    path: std::path::PathBuf,
+    sha256: [u8; 32],
+    source: Source,
+}
+impl Manifest {
+    /// Staging may rename a verified file before mounting it.
+    pub fn packed_at(&self, path: &std::path::Path) -> Result<Packed> {
+        Ok(Packed {
+            path: std::path::absolute(path)?,
+            sha256: self.packed_sha256,
+            source: self.source,
+        })
+    }
+}
+impl Packed {
+    pub fn heap_bytes(&self) -> usize {
+        self.path.capacity()
+    }
+    pub fn bytes(&self, source: Source) -> Result<Vec<u8>> {
+        ensure!(source == self.source, "different simulation source");
+        let bytes = read_file(&self.path)?;
+        ensure!(
+            <[u8; 32]>::from(Sha256::digest(&bytes)) == self.sha256,
+            "mounted simulation file changed"
+        );
+        Ok(bytes)
+    }
 }
 pub fn decode(bytes: &[u8]) -> Result<(Level, Manifest)> {
     let s = unpack(bytes)?;
@@ -492,6 +551,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Level, Manifest)> {
             },
             Manifest {
                 sha256,
+                packed_sha256: Sha256::digest(bytes).into(),
                 source,
                 provenance,
                 decoded,
@@ -738,6 +798,17 @@ mod tests {
         let bytes = cook(&level, source, Provenance::LocalCache)?;
         assert_eq!(bytes, cook(&level, source, Provenance::LocalCache)?);
         let (other, manifest) = decode(&bytes)?;
+        let recooked = cook_with_level(&level, source, Provenance::LocalCache, 9)?;
+        assert_ne!(bytes, recooked);
+        assert_eq!(
+            manifest.packed_sha256,
+            <[u8; 32]>::from(Sha256::digest(&bytes))
+        );
+        assert_ne!(manifest.packed_sha256, decode(&recooked)?.1.packed_sha256);
+        assert_eq!(canonical_sha256(&recooked)?, manifest.sha256);
+        let mut damaged = bytes.clone();
+        damaged[16] ^= 1;
+        assert!(canonical_sha256(&damaged).is_err());
         assert_eq!(other.collision.stats.solid_brushes, 12);
         assert_eq!(manifest.provenance, Provenance::LocalCache);
         for n in 0..bytes.len() {
@@ -770,7 +841,10 @@ mod tests {
         ] {
             let mut s = sections(&l, Source::default(), &Provenance::LocalCache)?;
             s[index].data[at..at + 4].copy_from_slice(&word.to_le_bytes());
-            assert!(decode(&pack(&s)?).is_err(), "accepted {index} {at} {word}");
+            assert!(
+                decode(&pack(&s, 3)?).is_err(),
+                "accepted {index} {at} {word}"
+            );
         }
         let limit = Provenance::Distributable("é".repeat(MAX_RIGHTS / 2));
         let at_limit = cook(&l, Source::default(), limit.clone())?;

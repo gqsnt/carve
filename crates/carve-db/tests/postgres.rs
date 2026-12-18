@@ -43,7 +43,7 @@ fn durable_ties_ghosts_zones_and_rollback() -> Result<()> {
         "requires a disposable cluster"
     );
     let root = host.join("blobs");
-    let store = FileBlobStore::new(root);
+    let store = FileBlobStore::new(root)?;
     let load = || serve_postgres(&dsn, store.clone(), "unit", 123, &["unit".to_string()]);
     let mut a = load()?;
     let mut b = load()?;

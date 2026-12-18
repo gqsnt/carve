@@ -53,14 +53,42 @@ pub fn run(action: &str, mut args: impl Iterator<Item = OsString>) -> Result<()>
             );
         }
         "gc-blobs" => {
-            let mut store = store(&mut args)?;
-            let flag = args.next();
-            ensure!(
-                flag.as_ref().is_none_or(|v| v == "--delete") && args.next().is_none(),
-                "unexpected option"
-            );
-            let delete = flag.is_some();
-            let (count, bytes) = store.gc(delete)?;
+            let mut fields: Vec<_> = args.collect();
+            let delete = fields.last().is_some_and(|s| s == "--delete");
+            if delete {
+                fields.pop();
+            }
+            let (count, bytes) = match fields.as_slice() {
+                [source] if source != "--postgres-env" => {
+                    let path = Path::new(source);
+                    if delete {
+                        Archive::sqlite(path)?.gc(true)?
+                    } else {
+                        carve_db::archive::preview_sqlite(path)?
+                    }
+                }
+                [flag, key, root] if flag == "--postgres-env" => {
+                    #[cfg(feature = "postgres")]
+                    {
+                        let dsn = std::env::var(key)?;
+                        let root = Path::new(root);
+                        if delete {
+                            ensure!(root.is_dir(), "missing blob directory");
+                            Archive::postgres(&dsn, root)?.gc(true)?
+                        } else {
+                            carve_db::archive::preview_postgres(&dsn, root)?
+                        }
+                    }
+                    #[cfg(not(feature = "postgres"))]
+                    {
+                        let _ = (key, root);
+                        bail!("requires the postgres feature")
+                    }
+                }
+                _ => bail!(
+                    "expected DATABASE.sqlite or --postgres-env VAR BLOBS, optionally followed by --delete"
+                ),
+            };
             println!("orphans={count} bytes={bytes} deleted={delete}");
         }
         _ => bail!("unknown archive action"),

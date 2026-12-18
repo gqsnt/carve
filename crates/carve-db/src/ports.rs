@@ -160,7 +160,10 @@ pub trait AdminPort: Send {
     ) -> Result<()>;
     fn replace_zones(&mut self, map: MapId, zones: &[Zone]) -> Result<()>;
     fn map(&mut self, name: &str, revision: u32) -> Result<MapId>;
-    fn mount(&mut self, revision: Revision) -> Result<()>;
+    /// Open using a decoded gameplay digest. Directory-only callers may
+    /// address an existing package before a level is available.
+    fn map_gameplay(&mut self, name: &str, revision: u32, gameplay: Hash) -> Result<MapId>;
+    fn mount(&mut self, revision: Revision) -> Result<Option<Hash>>;
     fn unmount(&mut self, content: ContentIdentity);
 }
 

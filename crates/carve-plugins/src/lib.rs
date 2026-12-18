@@ -778,7 +778,7 @@ impl Host {
     ) -> Result<Self> {
         setup.extensions.validate()?;
         pages::warmup();
-        let id = db.map(name, directory)?;
+        let id = db.map_gameplay(name, directory, map.collision.content.map_sha256)?;
         db.mount(map.revision(directory, supplement))?;
         let features = setup.features;
         let mut saved = if features.zones {

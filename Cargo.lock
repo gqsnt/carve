@@ -326,9 +326,14 @@ dependencies = [
  "anyhow",
  "carve-bsp",
  "carve-sim",
+ "hmac 0.12.1",
  "postgres",
  "rusqlite",
+ "rustls",
  "sha2 0.10.9",
+ "tokio",
+ "tokio-postgres",
+ "webpki-roots",
  "zstd",
 ]
 

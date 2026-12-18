@@ -36,6 +36,9 @@ const USAGE: &str = "carve-server [map.bsp|map.cvmap-sim] [options]
   --manage ACTION ISSUER PROVIDER SUBJECT [ROLE]
                        offline reserve, ban, unban, mute, role, erase
   --manage erase-local ID     erase an archived or local profile by database ID
+  --manage backup DIR         save a database and blob snapshot with SHA-256 manifest
+  --manage check [--repair-from BLOBS]
+                              verify all retained files and optionally repair from a donor
   --manage review RUN STATUS
                        pending_review, active, invalidated, restored
   --console            read admin commands from stdin (automatic on a terminal)
@@ -79,6 +82,26 @@ fn manage(config: &ServerConfig, args: impl Iterator<Item = std::ffi::OsString>)
         .map(|arg| arg.into_string().ok().context("invalid operator argument"))
         .collect::<Result<Vec<_>>>()?;
     let fields: Vec<_> = fields.iter().map(String::as_str).collect();
+    if matches!(fields.first(), Some(&"backup" | &"check")) {
+        use carve_db::archive::Archive;
+        let archive = || match (&config.postgres_env, &config.blob_dir) {
+            (None, None) => Archive::sqlite(&config.database),
+            #[cfg(feature = "postgres")]
+            (Some(k), Some(root)) => Archive::postgres(&std::env::var(k)?, root),
+            _ => bail!("requires postgres feature, postgres_env and blob_dir"),
+        };
+        let report = match fields.as_slice() {
+            ["backup", dest] => archive()?.backup(Path::new(dest))?,
+            ["check"] => archive()?.check(None)?,
+            ["check", "--repair-from", donor] => archive()?.check(Some(Path::new(donor)))?,
+            _ => bail!("expected backup DIR or check [--repair-from BLOBS]"),
+        };
+        println!(
+            "{} ok, {} blobs, {} inline proofs, {} repaired",
+            fields[0], report.files, report.inline, report.repaired
+        );
+        return Ok(());
+    }
     let op = match fields.as_slice() {
         ["erase-local", id] => Operation::EraseLocal(carve_db::AccountId(id.parse()?)),
         ["review", id, state] => Operation::Review(
@@ -112,10 +135,15 @@ fn manage(config: &ServerConfig, args: impl Iterator<Item = std::ffi::OsString>)
         #[cfg(not(feature = "postgres"))]
         Some(_) => bail!("requires the postgres feature"),
     };
-    if let Some(id) = carve_db::authority::manage(source, op)? {
+    if let Some(id) = carve_db::authority::manage_in(
+        source,
+        op,
+        config.sanction_key()?.as_ref(),
+        config.blob_dir.as_deref(),
+    )? {
         println!("Local account #{}", id.0);
     } else {
-        println!("Review committed");
+        println!("Operation committed");
     }
     Ok(())
 }
@@ -232,6 +260,7 @@ fn main() -> Result<()> {
         }
     }
     let start = Instant::now();
+    config.require_ranked_authority()?;
     let rotation = config
         .prepare(map.as_deref(), props)
         .context("preparing server, see --help")?;

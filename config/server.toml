@@ -9,7 +9,8 @@ mode = "auto"
 plugins = ["practice", "zones", "replays", "mapvote", "admin"]
 owners = []  # Existing local IDs from --manage reserve only.
 database = "carve-server.sqlite"
-# For PostgreSQL use both keys below and build with --features postgres.
+# Ranked deployments require both keys below, the postgres feature
+# and the sanction key under [auth]. See docs/STORAGE.md.
 # postgres_env = "CARVE_POSTGRES"
 # blob_dir = "shared-blobs"
 props_dir = "props"
@@ -48,6 +49,7 @@ world = []
 # max_velocity = 10000.0
 
 [auth]
+# sanction_hmac_key_file = "shared/sanction.key"
 allow_guest = true   # Guests are unranked.
 audience = "carve"
 kid = "dev"

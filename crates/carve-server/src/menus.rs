@@ -178,8 +178,9 @@ impl Server {
                     let mut detail = Name::new();
                     write!(
                         &mut detail,
-                        "{}",
-                        carve_plugins::Time(record.run.elapsed_ns)
+                        "{}{}",
+                        carve_plugins::Time(record.run.elapsed_ns),
+                        record.provenance.badge()
                     )?;
                     rows.push(Row {
                         label: Name::from(&record.name)

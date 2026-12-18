@@ -9,6 +9,7 @@ const BUSY: &str = "WR verifier busy • time not published";
 
 pub(super) struct VerifyJob {
     pub world_id: u64,
+    pub mounted: Option<(ContentIdentity, Hash)>,
     pub submission: Submission,
     pub credit: Credit,
     pub verifier: Verifier,

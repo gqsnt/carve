@@ -11,15 +11,18 @@ workspace = true
 
 [dependencies]
 postgres = {workspace=true, optional=true}
+tokio = {workspace=true, optional=true}
+tokio-postgres = {workspace=true, optional=true}
+rustls = {workspace=true, optional=true}
+webpki-roots = {workspace=true, optional=true}
+hmac.workspace = true
+carve-bsp.workspace = true
 zstd.workspace = true
 sha2.workspace = true
 anyhow.workspace = true
 carve-sim.workspace = true
-rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache", "limits"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache", "limits", "backup"] }
 
 [features]
-postgres = ["dep:postgres"]
+postgres = ["dep:postgres", "dep:tokio", "dep:tokio-postgres", "dep:rustls", "dep:webpki-roots"]
 test-support = []
-
-[dev-dependencies]
-carve-bsp.workspace = true

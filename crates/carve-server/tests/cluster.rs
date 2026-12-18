@@ -63,7 +63,7 @@ fn test_arena(root: &Path) -> Result<Arc<Arena>> {
     let arena = Arena::open(&path, None)?;
     let mut db = carve_db::serve_postgres(
         &std::env::var("CARVE_TEST_POSTGRES")?,
-        FileBlobStore::new(root.join("shared")),
+        FileBlobStore::new(root.join("shared"))?,
         &arena.name,
         42,
         &[],
@@ -266,12 +266,14 @@ owners=[{anna}]
 postgres_env="CARVE_TEST_POSTGRES"
 blob_dir="shared"
 [auth]
+sanction_hmac_key_file="sanction.key"
 allow_guest=false
 issuer="{}"
 "#,
             issuer.public_key()
         ),
     )?;
+    fs::write(root.join("sanction.key"), [42; 32])?;
     let mut a = Process::new(&root, "alpha")?;
     let mut b = Process::new(&root, "bravo")?;
     let open = |s: &Process, id: i64, name: &str| -> Result<Remote> {

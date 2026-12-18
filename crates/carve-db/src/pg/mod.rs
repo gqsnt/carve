@@ -2,12 +2,13 @@
 //! of truth. A repeatable-read projection includes the durable commit cursor.
 use super::*;
 use anyhow::{Context, bail};
-use postgres::{Client, Config, NoTls, Transaction, fallible_iterator::FallibleIterator};
+use postgres::{Client, Config, Transaction, fallible_iterator::FallibleIterator};
 use std::time::{Duration, Instant};
 use worker::Engine;
 mod persist;
 pub(super) mod projection;
 pub(super) mod records;
+mod tls;
 
 pub(super) struct PgStore {
     sql: Client,
@@ -15,6 +16,7 @@ pub(super) struct PgStore {
     config: Config,
     listener: Option<Client>,
     blobs: FileBlobStore,
+    sanction_key: Option<authority::SanctionKey>,
     catalog: Vec<String>,
     reconcile: Instant,
     retry: Instant,
@@ -23,11 +25,30 @@ pub(super) struct PgStore {
 pub(super) fn connect(config: &Config, kind: &str) -> Result<Client> {
     let mut c = config.clone();
     c.application_name(&format!("carve-{kind}-{}", std::process::id()))
-        .connect_timeout(Duration::from_secs(3));
-    let mut sql = c.connect(NoTls)?;
+        .connect_timeout(Duration::from_secs(3))
+        .keepalives(true)
+        .keepalives_idle(Duration::from_secs(15))
+        .keepalives_interval(Duration::from_secs(5))
+        .keepalives_retries(3);
+    let mut sql = tls::connect(&mut c)?;
     sql.batch_execute(
         "SET search_path=carve,pg_catalog; SET statement_timeout='10s'; SET lock_timeout='5s'",
     )?;
+    ensure!(
+        sql.query_one(
+            "SELECT current_setting('server_version_num')::integer >= 180000",
+            &[]
+        )?
+        .try_get::<_, bool>(0)?,
+        "PostgreSQL 18 or newer required"
+    );
+    if kind == "storage" {
+        ensure!(
+            sql.query_one("SELECT pg_try_advisory_lock_shared(48355911303213)", &[])?
+                .try_get::<_, bool>(0)?,
+            "realm is locked for destructive gc"
+        );
+    }
     Ok(sql)
 }
 fn listen(config: &Config) -> Result<Client> {
@@ -54,12 +75,15 @@ pub(super) fn migrate(sql: &mut Client, blobs: Option<&FileBlobStore>) -> Result
             .query_one("SELECT to_regclass('carve.meta') IS NOT NULL", &[])?
             .try_get::<_, bool>(0)?
         {
-            tx.batch_execute(include_str!("schema.sql"))?;
+            tx.batch_execute(include_str!("v5.sql"))?;
         }
         let version = tx
             .query_one("SELECT schema_version FROM meta", &[])?
             .try_get::<_, i32>(0)?;
-        ensure!(matches!(version, 5..=9), "unsupported PostgreSQL schema");
+        ensure!(
+            matches!(version, 5..=10),
+            "unsupported PostgreSQL schema v{version} (supported v5..=10)"
+        );
         if version == 5 {
             tx.batch_execute(include_str!("v6.sql"))?;
             // Exclusive DDL lock and transactional trigger restoration.
@@ -107,6 +131,47 @@ pub(super) fn migrate(sql: &mut Client, blobs: Option<&FileBlobStore>) -> Result
         {
             tx.batch_execute(include_str!("publication.sql"))?;
         }
+        if version < 10 {
+            tx.batch_execute(
+                "LOCK TABLE sim_revisions,runs,incident_pins,maps IN ACCESS EXCLUSIVE MODE",
+            )?;
+            tx.batch_execute(include_str!("schema.sql"))?;
+            for row in tx.query(
+                "SELECT map_sha256,supplement_sha256,revision_sha256 FROM sim_revisions",
+                &[],
+            )? {
+                let content = ContentIdentity {
+                    map_sha256: hash(row.try_get(0)?)?,
+                    supplement_sha256: hash(row.try_get(1)?)?,
+                };
+                let packed = hash(row.try_get(2)?)?;
+                let object = blobs
+                    .context("open the map store to migrate simulation objects")?
+                    .backfill(content, packed)
+                    .with_context(|| format!("migrate simulation {}", blob::hex(packed)))?;
+                authority::Tx::Pg(&mut tx).object(object)?;
+            }
+            tx.batch_execute(include_str!("010.sql"))?;
+            authority::Tx::Pg(&mut tx).lineage()?;
+        }
+        tx.prepare("SELECT r.provenance,r.revision_sha256,o.canonical_sha256,p.revision_sha256,
+            m.map_sha256,t.token_hmac,a.map_id FROM records r,sim_revision_objects o,incident_pins p,
+            maps m,sanction_blocks t,map_packages a LIMIT 0")?;
+        // A disabled guard does not protect historical evidence. Check
+        // origin/always triggers before accepting even an existing realm.
+        if let Some(row) = tx.query_opt(
+            "SELECT name FROM (VALUES
+             ('runs','invalidation_only'),('runs','keep_run'),('runs','immutable_run'),
+             ('runs','insert_run'),('audit_log','immutable_audit'),
+             ('sim_revision_objects','immutable_revision'),('incident_pins','immutable_pin')
+             ) AS required(tbl,name)
+             WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_trigger
+               WHERE tgrelid=to_regclass('carve.' || tbl) AND tgname=name
+               AND tgenabled IN ('O','A')) LIMIT 1",
+            &[],
+        )? {
+            bail!("missing or disabled {} trigger", row.try_get::<_, &str>(0)?);
+        }
         tx.commit()?;
     }
     Ok(())
@@ -116,6 +181,7 @@ impl PgStore {
         dsn: String,
         blobs: FileBlobStore,
         mut catalog: Vec<String>,
+        sanction_key: Option<authority::SanctionKey>,
     ) -> Result<Self> {
         ensure!(
             catalog.len() <= 65536 && catalog.iter().all(|n| valid_text(n, 256)),
@@ -135,6 +201,7 @@ impl PgStore {
             sql,
             listener,
             blobs,
+            sanction_key,
             catalog,
             reconcile: Instant::now(),
             retry: Instant::now(),
@@ -199,16 +266,13 @@ impl Engine for PgStore {
     fn media(&mut self, id: archive::MediaId) -> Result<archive::Media> {
         archive::Reader::Postgres(&mut self.sql, &self.blobs).media(id)
     }
-    fn mount(&mut self, revision: Revision) -> Result<()> {
-        let c = revision.content();
-        self.blobs.mount(revision);
-        if self.sql.query_opt("SELECT 1 FROM runs WHERE map_sha256=$1 AND supplement_sha256=$2 AND cin_sha256 IS NOT NULL LIMIT 1",&[&c.map_sha256.as_slice(),&c.supplement_sha256.as_slice()])?.is_some() {
-            let hash=self.blobs.pin(c)?.context("missing mounted revision")?;
-            let mut tx=self.sql.transaction()?;
-            authority::Tx::Pg(&mut tx).revision(c,hash)?;
-            tx.commit()?;
-        }
-        Ok(())
+    fn mount(&mut self, revision: Revision) -> Result<Option<Hash>> {
+        let object = self.blobs.install(&revision)?;
+        let mut tx = self.sql.transaction()?;
+        authority::Tx::Pg(&mut tx).revision(object)?;
+        tx.commit()?;
+        self.blobs.mounted(object);
+        Ok(Some(object.packed))
     }
     fn moderate(&mut self, d: Decision) -> Result<()> {
         admin_sql::apply(self, d)
@@ -228,19 +292,15 @@ impl Engine for PgStore {
     fn existing_map(&mut self, name: &str, directory: u32) -> Result<Option<MapId>> {
         self.sql
             .query_opt(
-                "SELECT id FROM maps WHERE name=$1 AND revision=$2",
+                "SELECT map_id FROM map_packages WHERE name=lower($1) AND directory_revision=$2",
                 &[&name, &i64::from(directory)],
             )?
             .map(|r| Ok(MapId(r.try_get(0)?)))
             .transpose()
     }
-    fn map(&mut self, name: &str, revision: u32) -> Result<MapId> {
-        ensure!(valid_text(name, 256), "invalid map");
+    fn map(&mut self, name: &str, revision: u32, gameplay: Option<Hash>) -> Result<MapId> {
         let mut tx = transaction(&mut self.sql)?;
-        let map=MapId(tx.query_one("INSERT INTO maps(name,revision) VALUES($1,$2) ON CONFLICT(name,revision) DO UPDATE SET name=excluded.name RETURNING id",&[&name,&i64::from(revision)])?.try_get(0)?);
-        if tx.execute("INSERT INTO catalog(name,current_id) VALUES($1,$2) ON CONFLICT(name) DO UPDATE SET current_id=excluded.current_id WHERE catalog.current_id IS DISTINCT FROM excluded.current_id",&[&name,&map.0])?>0{
-            authority::Tx::Pg(&mut tx).publish(publication::CATALOG,0)?;
-        }
+        let map = authority::Tx::Pg(&mut tx).map(name, revision, gameplay)?;
         tx.commit()?;
         Ok(map)
     }
@@ -307,7 +367,7 @@ impl Engine for PgStore {
     }
     fn resolve(&mut self, p: &Principal) -> Result<(AccountId, Access)> {
         let mut tx = self.sql.transaction()?;
-        let id = authority::Tx::Pg(&mut tx).resolve(p)?;
+        let id = authority::Tx::Pg(&mut tx).resolve(p, self.sanction_key.as_ref())?;
         let access = admin_sql::read(&mut tx)?;
         tx.commit()?;
         Ok((id, access))
@@ -378,8 +438,12 @@ impl Engine for PgStore {
     fn replay(&mut self, id: RecordId) -> Result<Vec<u8>> {
         let r = self
             .sql
-            .query_opt("SELECT cgh_sha256 FROM records WHERE id=$1", &[&id.0])?
+            .query_opt(
+                "SELECT cgh_sha256,provenance FROM records WHERE id=$1",
+                &[&id.0],
+            )?
             .context("missing replay")?;
+        Provenance::parse(r.try_get(1)?)?.check_media()?;
         let Some(data): Option<&[u8]> = r.try_get(0)? else {
             bail!("missing replay")
         };

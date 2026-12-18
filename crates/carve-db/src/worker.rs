@@ -57,6 +57,7 @@ enum Message {
         scratch: bool,
         name: String,
         directory: u32,
+        gameplay: Option<Hash>,
         results: Replies,
         output: Delivery,
         ready: SyncSender<Boot>,
@@ -385,7 +386,24 @@ pub fn serve(db: Box<dyn Store>, name: &str, directory: u32) -> Result<Box<dyn S
     if db.live() {
         return Ok(db);
     }
-    start(db, name, directory, std::time::Duration::ZERO)
+    start(db, name, directory, None, std::time::Duration::ZERO)
+}
+pub fn serve_gameplay(
+    db: Box<dyn Store>,
+    name: &str,
+    directory: u32,
+    gameplay: Hash,
+) -> Result<Box<dyn Store>> {
+    if db.live() {
+        return Ok(db);
+    }
+    start(
+        db,
+        name,
+        directory,
+        Some(gameplay),
+        std::time::Duration::ZERO,
+    )
 }
 // The backend owns the connection. Networked implementations are created
 // and dropped inside this thread, including all of their runtime resources.
@@ -394,10 +412,10 @@ pub(crate) trait Engine: Send + 'static {
     // transactions have a separate lock hold budget.
     const TRANSACTION_ROWS: usize = 32;
     fn media(&mut self, id: archive::MediaId) -> Result<archive::Media>;
-    fn mount(&mut self, revision: Revision) -> Result<()>;
+    fn mount(&mut self, revision: Revision) -> Result<Option<Hash>>;
     fn moderate(&mut self, d: Decision) -> Result<()>;
     fn unmount(&mut self, content: ContentIdentity);
-    fn map(&mut self, name: &str, directory: u32) -> Result<MapId>;
+    fn map(&mut self, name: &str, directory: u32, gameplay: Option<Hash>) -> Result<MapId>;
     fn existing_map(&mut self, name: &str, directory: u32) -> Result<Option<MapId>>;
     fn cursor(&mut self) -> Result<i64>;
     fn changes(&mut self, cursor: i64, force: bool) -> Result<Vec<(i32, i64, i64)>>;
@@ -429,8 +447,11 @@ impl Engine for Box<dyn Store> {
     fn existing_map(&mut self, name: &str, directory: u32) -> Result<Option<MapId>> {
         self.as_mut().existing_map(name, directory)
     }
-    fn map(&mut self, name: &str, directory: u32) -> Result<MapId> {
-        self.as_mut().map(name, directory)
+    fn map(&mut self, name: &str, directory: u32, gameplay: Option<Hash>) -> Result<MapId> {
+        match gameplay {
+            Some(digest) => self.as_mut().map_gameplay(name, directory, digest),
+            None => self.as_mut().map(name, directory),
+        }
     }
     fn cursor(&mut self) -> Result<i64> {
         self.as_ref().cursor()
@@ -441,7 +462,7 @@ impl Engine for Box<dyn Store> {
     fn refresh(&mut self, p: &mut Projection, scope: Refresh) -> Result<()> {
         self.as_mut().refresh(p, scope)
     }
-    fn mount(&mut self, revision: Revision) -> Result<()> {
+    fn mount(&mut self, revision: Revision) -> Result<Option<Hash>> {
         self.as_mut().mount(revision)
     }
     fn moderate(&mut self, d: Decision) -> Result<()> {
@@ -496,11 +517,12 @@ fn start(
     mut db: Box<dyn Store>,
     name: &str,
     directory: u32,
+    gameplay: Option<Hash>,
     lag: std::time::Duration,
 ) -> Result<Box<dyn Store>> {
     let backend = db.durability();
     if backend == Durability::Volatile && lag.is_zero() {
-        let map = db.map(name, directory)?;
+        let map = Engine::map(&mut db, name, directory, gameplay)?;
         let mut live = live(map, Arc::new(db.project(map)?), name, directory);
         live.history = live
             .data
@@ -512,7 +534,8 @@ fn start(
         live.history.sort_unstable_by_key(|r| r.id);
         return Ok(Box::new(live));
     }
-    StorageService::launch(backend, lag, move || Ok(db))?.world(name, directory)
+    StorageService::launch(backend, lag, move || Ok(db))?
+        .subscribe(name, directory, gameplay, false)
 }
 
 #[cfg(feature = "test-support")]
@@ -522,7 +545,7 @@ pub fn delayed(
     directory: u32,
     latency: std::time::Duration,
 ) -> Result<Box<dyn Store>> {
-    start(db, name, directory, latency)
+    start(db, name, directory, None, latency)
 }
 
 #[cfg(feature = "test-support")]

@@ -566,6 +566,9 @@ impl Endpoint {
             let (id, provider) = match (&principal, answer) {
                 (Some(p), Some(v)) => {
                     let a = v.map_err(|e| {
+                        if e.is::<carve_db::authority::Banned>() {
+                            return anyhow::anyhow!("account or network banned");
+                        }
                         self.server.deferred_errors = self.server.deferred_errors.saturating_add(1);
                         eprintln!("Account lookup failed  {e:#}");
                         anyhow::anyhow!("identity store unavailable")

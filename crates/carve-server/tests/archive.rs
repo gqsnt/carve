@@ -1,4 +1,6 @@
 mod common;
+#[path = "archive/storage.rs"]
+mod storage;
 use anyhow::{Context, Result};
 use carve_bsp::collision::cooked;
 use carve_db::{
@@ -75,10 +77,12 @@ impl Fixture {
                 Box::new(sql)
             }
             #[cfg(feature = "postgres")]
-            Self::Pg(dsn, _) => carve_db::serve_postgres(dsn, self.blobs(), "test", revision, &[])?,
+            Self::Pg(dsn, _) => {
+                carve_db::serve_postgres(dsn, self.blobs()?, "test", revision, &[])?
+            }
         })
     }
-    fn blobs(&self) -> FileBlobStore {
+    fn blobs(&self) -> Result<FileBlobStore> {
         match self {
             Self::Lite(path) => FileBlobStore::for_db(path),
             #[cfg(feature = "postgres")]
@@ -138,7 +142,7 @@ fn playback(server: &mut Server, slot: usize, ticks: u32, cin: bool) -> Result<(
 // The retired 1f1f8bf producer recorded this synthetic common::arena()
 // session with three resets. Only this fixture writes historical rows.
 fn historical_incident(source: &Fixture, arena: &Arena) -> Result<()> {
-    let store = source.blobs();
+    let store = source.blobs()?;
     let raw = include_str!("fixtures/legacy-incident.hex").trim();
     let data = raw
         .as_bytes()
@@ -148,42 +152,45 @@ fn historical_incident(source: &Fixture, arena: &Arena) -> Result<()> {
         .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
         .collect::<Result<Vec<_>>>()?;
     let cin = store.put(Kind::Inputs, &data)?;
-    let revision = store.put(Kind::Simulation, &arena.map.revision(42, 0).encode()?)?;
     assert_eq!(
         carve_db::blob::hex(cin.sha256),
         "0379607f73400d4d3c4eb8ad40a38a4e7f64c7a740d06e0316b3fdc75512dc05"
     );
-    let literal = |hex: &str| match source {
-        Fixture::Lite(_) => format!("x'{hex}'"),
-        #[cfg(feature = "postgres")]
-        Fixture::Pg(..) => format!("decode('{hex}','hex')"),
+    use carve_db::incident::{Event, Pin};
+    let pin = Pin {
+        content: arena.map.collision.content,
+        rules: carve_db::blob::parse_hash(
+            "7a7edbf4332b7d76466e7e2687faf90dbf28914fd1b78a2d8248cf90d67dc0f2",
+        )?,
+        version: carve_sim::SimVersion::BhopV2,
     };
-    let c = arena.map.collision.content;
-    let map = literal(&carve_db::blob::hex(c.map_sha256));
-    let supplement = literal(&carve_db::blob::hex(c.supplement_sha256));
-    let rules = literal("7a7edbf4332b7d76466e7e2687faf90dbf28914fd1b78a2d8248cf90d67dc0f2");
-    let revision = literal(&carve_db::blob::hex(revision.sha256));
-    let cin = literal(&carve_db::blob::hex(cin.sha256));
-    let guest = AccountId::guest(93).0;
-    let sql = format!("BEGIN;
-        INSERT INTO sim_revisions VALUES({map},{supplement},{revision});
-        INSERT INTO reports(reporter,account_id,reason,cin_sha256,chat_context)
-          VALUES(1,{guest},'check run',{cin},'CTX1 source=authorized scope=recipient window=32 evicted=0 lane_dropped=0 byte_omitted=0 included=1
-1\t1\t1000\tsubject\tonly the reporter should see this\n');
-        INSERT INTO anticheat_flags(account_id,kind,tick,cin_sha256) VALUES({guest},'example',3333,{cin});
-        INSERT INTO incident_pins VALUES(1,NULL,{map},{supplement},{rules},'css_bhop_v2'),
-            (NULL,1,{map},{supplement},{rules},'css_bhop_v2');
-        COMMIT;");
-    match source {
-        Fixture::Lite(p) => rusqlite::Connection::open(p)?.execute_batch(&sql)?,
-        #[cfg(feature = "postgres")]
-        Fixture::Pg(..) => {
-            let Archive::Postgres(mut db, _) = source.archive()? else {
-                anyhow::bail!("wrong archive")
-            };
-            db.batch_execute(&sql)?;
-        }
-    }
+    cin::inspect_incident(&arena.map, &data, pin)?;
+    let target = AccountId::guest(93);
+    let revision = arena.map.revision(42, 0);
+    let mut archive = source.archive()?;
+    let report = Event::Report {
+        reporter: AccountId(1),
+        target,
+        reason: "check run",
+        chat: "CTX1 source=authorized scope=recipient window=32 evicted=0 lane_dropped=0 byte_omitted=0 included=1\n1\t1\t1000\tsubject\tonly the reporter should see this\n",
+    };
+    assert!(matches!(
+        archive.retain_incident(report, pin, &revision, &data)?,
+        IncidentId::Report(1)
+    ));
+    assert!(matches!(
+        archive.retain_incident(
+            Event::Flag {
+                target,
+                kind: "example",
+                tick: 3333
+            },
+            pin,
+            &revision,
+            &data
+        )?,
+        IncidentId::Flag(1)
+    ));
     Ok(())
 }
 
@@ -269,20 +276,48 @@ fn replay_incident(source: Fixture) -> Result<()> {
         0
     );
     drop(server);
+    // Repack the *same* incident content before changing maps. Neither
+    // event may follow the current pointer to this new representation.
+    let original = arena.map.revision(42, 0).encode()?;
+    let (level, manifest) = cooked::decode(&original)?;
+    let recook =
+        cooked::cook_with_level(&level, manifest.source, cooked::Provenance::LocalCache, 9)?;
+    assert_ne!(recook, original);
+    let dir = Fixture::sqlite_path()?.with_extension("recook");
+    std::fs::create_dir(&dir)?;
+    let file = dir.join("test.cvmap-sim");
+    std::fs::write(&file, &recook)?;
+    drop(Server::new(
+        Arena::open(&file, None)?,
+        Physics::BHOP,
+        source.store(42)?,
+    )?);
+    std::fs::remove_dir_all(&dir)?;
     let next = replaced()?;
     assert_ne!(arena.map.collision.content, next.map.collision.content);
     drop(Server::new(next.clone(), Physics::BHOP, source.store(43)?)?);
-    let store = source.blobs();
+    let store = source.blobs()?;
     let extra = store.put(Kind::Inputs, b"garbage")?;
     let mut archive = source.archive()?;
+    assert!(
+        archive
+            .gc(true)
+            .unwrap_err()
+            .to_string()
+            .contains("realm is active")
+    );
+    drop(store);
     assert_eq!(archive.gc(true)?, (1, 7));
     assert_eq!(archive.gc(true)?, (0, 0));
+    // Three representations and one clip, shared by a report and a flag.
+    assert_eq!(archive.check(None)?.files, 4);
     // No ranked proof references this revision. Both historical pins
     // must keep it independently playable through consecutive sweeps.
-    assert!(store.get(extra)?.is_none());
+    assert!(source.blobs()?.get(extra)?.is_none());
     drop(archive);
     for id in [IncidentId::Report(1), IncidentId::Flag(1)] {
         let evidence = source.archive()?.incident(id)?;
+        assert_eq!(evidence.revision, original);
         assert!(cin::inspect_incident(&next.map, &evidence.data, evidence.pin).is_err());
         let archived = Map::compile(cooked::decode(&evidence.revision)?.0)?;
         let replay = cin::inspect_incident(&archived, &evidence.data, evidence.pin)?;
@@ -421,7 +456,7 @@ fn compact(source: Fixture) -> Result<()> {
     let service = match &source {
         Fixture::Lite(path) => StorageService::sqlite(path, &[])?,
         #[cfg(feature = "postgres")]
-        Fixture::Pg(dsn, _) => StorageService::postgres(dsn, source.blobs(), &[])?,
+        Fixture::Pg(dsn, _) => StorageService::postgres(dsn, source.blobs()?, &[])?,
     };
     let arena = common::arena()?;
     let store = service.world("test", 42)?;
@@ -444,8 +479,9 @@ fn compact(source: Fixture) -> Result<()> {
     drop((server, service));
     let mut archive = source.archive()?;
     archive.gc(true)?;
+    let blobs = source.blobs()?;
     let path = |proof: &[u8]| {
-        source.blobs().path(Blob {
+        blobs.path(Blob {
             kind: Kind::Inputs,
             sha256: Sha256::digest(proof).into(),
         })
@@ -454,6 +490,7 @@ fn compact(source: Fixture) -> Result<()> {
         assert!(path(&archive.ranked(record.id)?.data).is_file());
     }
     let proof = archive.ranked(result.id)?;
+    assert_eq!(archive.check(None)?.inline, 1);
     assert!(proof.data.len() <= 4096 && !path(&proof.data).exists());
     assert_eq!(cin::verify(&arena.map, &proof.data)?.run, result.run);
     let update = "UPDATE runs SET cin_inline=NULL WHERE id=$1";
@@ -465,7 +502,7 @@ fn compact(source: Fixture) -> Result<()> {
         ),
         #[cfg(feature = "postgres")]
         Fixture::Pg(..) => {
-            let Archive::Postgres(sql, _) = &mut archive else {
+            let Archive::Postgres(sql, ..) = &mut archive else {
                 anyhow::bail!("wrong archive")
             };
             assert!(sql.execute(update, &[&result.id.0]).is_err());

@@ -32,7 +32,7 @@ use crate::options::{Level as Selection, Options};
 use anyhow::{Context, ensure};
 use carve_assets::{Assets, import_props};
 use carve_bsp::{
-    Bsp, ReadStats,
+    Bsp,
     collision::{ContentIdentity, read_hulls},
     lump,
 };
@@ -214,16 +214,7 @@ impl Pair {
                 && v.identity.source == m.source,
             "mixed local pair"
         );
-        let arena = Arena::from_level(
-            &level.path,
-            data,
-            m.source,
-            ReadStats {
-                bytes: m.stored as u64,
-                gameplay_crc: m.source.gameplay,
-                ..Default::default()
-            },
-        )?;
+        let arena = Arena::from_cooked(&level.path, &self.file("cvmap-sim"), data, m)?;
         let mut assets = Assets::default();
         if !o.no_game && !o.shaded {
             mount(&mut assets, &level.path, stamp.pak)?;

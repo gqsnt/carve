@@ -274,6 +274,7 @@ impl GhostBot {
                 (
                     Record {
                         id: carve_db::RecordId(0),
+                        provenance: carve_db::Provenance::UnknownLegacy,
                         name: "Incident review".into(),
                         run,
                     },

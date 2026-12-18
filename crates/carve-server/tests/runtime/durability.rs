@@ -21,8 +21,8 @@ CREATE TEMP TABLE roster AS SELECT i FROM SERIES;
 INSERT INTO players SELECT i,'Pilot'||i FROM roster;
 INSERT INTO identities SELECT 'qualification','suite',cast(i as text),i FROM roster;
 INSERT INTO runs(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player,
-                tick_ns,ticks,elapsed_ns,jumps,strafes,sync,finish_speed,sim_version)
-SELECT m.id,ZERO32,ZERO32,ZERO32,0,0,0,i,10000000,1000+d,10000000000+10000000*d,10,40,9100,470,'css_bhop_v1'
+                tick_ns,ticks,elapsed_ns,jumps,strafes,sync,finish_speed,sim_version,provenance)
+SELECT m.id,ZERO32,ZERO32,ZERO32,0,0,0,i,10000000,1000+d,10000000000+10000000*d,10,40,9100,470,'css_bhop_v1','unknown_legacy'
 FROM roster JOIN maps m ON m.revision=42+((i-1)%10)
 CROSS JOIN (SELECT 0 AS d UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4
  UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) attempts;
@@ -79,7 +79,7 @@ impl Database {
         let publisher = if postgres {
             Some(StorageService::postgres(
                 &std::env::var(PG)?,
-                FileBlobStore::new(db.dir.0.join("blobs")),
+                FileBlobStore::new(db.dir.0.join("blobs"))?,
                 &[],
             )?)
         } else {

@@ -1292,7 +1292,7 @@ fn external_identities(source: carve_db::hub::Source) -> Result<()> {
     use carve_db::{
         Principal, Sqlite, Store,
         admin::Role,
-        authority::{Operation, Provision, manage},
+        authority::{Operation, Provision, SanctionKey, manage, manage_with_key},
         hub::Source,
     };
     use carve_net::auth::{self, Issuer, IssuerKey};
@@ -1313,18 +1313,19 @@ fn external_identities(source: carve_db::hub::Source) -> Result<()> {
         source.clone(),
         Operation::Account(subject.clone(), Provision::Role(Role::ZoneMapper)),
     )?;
+    let key = SanctionKey::from_bytes([93; 32]);
     let db: Box<dyn Store> = match &source {
-        Source::Sqlite(path) => Box::new(Sqlite::open(path)?),
+        Source::Sqlite(path) => Box::new(Sqlite::open(path)?.with_sanction_key(Some(key.clone()))),
         #[cfg(feature = "postgres")]
-        Source::Postgres(dsn) => carve_db::serve_postgres(
+        Source::Postgres(dsn) => carve_db::StorageService::postgres_with_key(
             dsn,
             carve_db::FileBlobStore::new(
                 std::path::PathBuf::from(std::env::var("PGHOST")?).join("prejoin-blobs"),
-            ),
-            "test",
-            42,
+            )?,
             &[],
-        )?,
+            Some(key.clone()),
+        )?
+        .world("test", 42)?,
     };
     let mut server = carve_server::Server::new(common::arena()?, carve_sim::Physics::BHOP, db)?;
     server.auth.allow_guest = false;
@@ -1351,6 +1352,37 @@ fn external_identities(source: carve_db::hub::Source) -> Result<()> {
         ),
         (0, 0)
     );
+    // The operator erases another banned principal while this server
+    // stays online. No old account identity or cached ACL can match it.
+    let erased = Principal::new("one", "steam", &(steam + 1).to_string())?;
+    for action in [Provision::Ban, Provision::Erase] {
+        manage_with_key(
+            source.clone(),
+            Operation::Account(erased.clone(), action),
+            Some(&key),
+        )?;
+    }
+    let blocked = aa.mint_claims(
+        43,
+        "steam",
+        "erased",
+        "a",
+        "carve",
+        exp,
+        ("one", Some(steam + 1)),
+    )?;
+    let denied = connect_as(&mut d, "erased", false, Some(&blocked))
+        .err()
+        .context("erased principal admitted")?;
+    assert!(denied.to_string().contains("banned"), "{denied:#}");
+    assert_eq!(
+        (
+            d.landing().context("missing world")?.online(),
+            d.traffic().joined
+        ),
+        (0, 0)
+    );
+    println!("signed erased principal rejected as banned before slot allocation");
     let _peer = connect_as(&mut d, "two", false, Some(&second))?;
     let b = d
         .landing()

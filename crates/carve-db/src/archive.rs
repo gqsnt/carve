@@ -6,10 +6,16 @@ use incident::Pin;
 use rusqlite::OptionalExtension;
 use std::path::Path;
 
+mod backup;
+pub(super) mod maintenance;
+#[cfg(feature = "postgres")]
+pub use maintenance::preview_postgres;
+pub use maintenance::{Check, preview_sqlite};
+
 pub enum Archive {
     Sqlite(Box<Sqlite>),
     #[cfg(feature = "postgres")]
-    Postgres(Box<postgres::Client>, FileBlobStore),
+    Postgres(Box<postgres::Client>, FileBlobStore, Box<postgres::Config>),
 }
 
 #[derive(Clone, Copy)]
@@ -40,11 +46,11 @@ pub struct Ranked {
 
 pub(super) const PAYLOADS:&str="SELECT cgh_sha256,CASE WHEN cin_inline IS NULL THEN cin_sha256 END FROM runs WHERE cgh_sha256 IS NOT NULL OR cin_sha256 IS NOT NULL
  UNION ALL SELECT NULL,cin_sha256 FROM reports UNION ALL SELECT NULL,cin_sha256 FROM anticheat_flags";
-pub(super) const REVISIONS:&str="SELECT revision_sha256 FROM sim_revisions JOIN runs USING(map_sha256,supplement_sha256)
- WHERE cin_sha256 IS NOT NULL UNION SELECT revision_sha256 FROM sim_revisions JOIN incident_pins USING(map_sha256,supplement_sha256)";
-pub(super) const PRUNE:&str="DELETE FROM sim_revisions AS s WHERE NOT EXISTS (SELECT 1 FROM runs r
- WHERE r.map_sha256=s.map_sha256 AND r.supplement_sha256=s.supplement_sha256 AND r.cin_sha256 IS NOT NULL)
- AND NOT EXISTS (SELECT 1 FROM incident_pins i WHERE i.map_sha256=s.map_sha256 AND i.supplement_sha256=s.supplement_sha256)";
+// The immutable ledger is itself a backup reference. An object without
+// a remaining PB is not a failed installation and must pass check later.
+pub(super) const REVISIONS:&str="SELECT revision_sha256 FROM runs WHERE revision_sha256 IS NOT NULL
+ UNION SELECT revision_sha256 FROM incident_pins WHERE revision_sha256 IS NOT NULL
+ UNION SELECT revision_sha256 FROM sim_revisions UNION SELECT packed_sha256 FROM sim_revision_objects";
 const AUTHORIZED:&str="SELECT i.issuer,i.provider,i.subject FROM runs r JOIN identities i ON i.account_id=r.player
  WHERE r.id=$1 AND r.status IN ('active','restored') AND i.issuer NOT LIKE '@%' AND r.cin_sha256 IS NOT NULL LIMIT 2";
 
@@ -55,21 +61,70 @@ fn read(store: &FileBlobStore, kind: Kind, sha256: Hash) -> Result<Vec<u8>> {
 }
 impl Archive {
     pub fn sqlite(path: &Path) -> Result<Self> {
-        ensure!(path.is_file(), "missing database");
+        ensure!(
+            path.is_file() && path.metadata()?.len() > 0,
+            "missing or empty database"
+        );
         Ok(Self::Sqlite(Box::new(Sqlite::open(path)?)))
     }
     #[cfg(feature = "postgres")]
     pub fn postgres(dsn: &str, root: &Path) -> Result<Self> {
-        let mut sql = pg::connect(&dsn.parse()?, "archive")?;
-        pg::migrate(&mut sql, None)?;
-        ensure!(root.is_dir(), "missing blob directory");
-        Ok(Self::Postgres(Box::new(sql), FileBlobStore::new(root)))
+        let config = Box::new(dsn.parse()?);
+        let mut sql = pg::connect(&config, "archive")?;
+        ensure!(
+            sql.query_one("SELECT to_regclass('carve.meta') IS NOT NULL", &[])?
+                .try_get::<_, bool>(0)?,
+            "missing PostgreSQL authority"
+        );
+        // An entire shard tree may need restoration from a donor.
+        let store = FileBlobStore::new(root)?;
+        pg::migrate(&mut sql, Some(&store))?;
+        Ok(Self::Postgres(Box::new(sql), store, config))
     }
+    /// Import already qualified historical evidence. Install both immutable
+    /// files first, then commit the event and its exact pin together.
+    pub fn retain_incident(
+        &mut self,
+        event: incident::Event<'_>,
+        pin: Pin,
+        revision: &Revision,
+        data: &[u8],
+    ) -> Result<IncidentId> {
+        ensure!(
+            blob::unpack_inputs(data)?.starts_with(b"EVD1"),
+            "not an EVD1 clip"
+        );
+        let store = match &*self {
+            Self::Sqlite(db) => db.blobs()?,
+            #[cfg(feature = "postgres")]
+            Self::Postgres(_, store, _) => store,
+        };
+        let obj = store.install(revision)?;
+        let cin = store.put(Kind::Inputs, data)?.sha256;
+        match self {
+            Self::Sqlite(db) => {
+                let tx = db
+                    .db
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let id = authority::Tx::Sqlite(&tx).incident(event, pin, obj, cin)?;
+                tx.commit()?;
+                Ok(id)
+            }
+            #[cfg(feature = "postgres")]
+            Self::Postgres(sql, _, _) => {
+                let mut tx = sql.transaction()?;
+                let id = authority::Tx::Pg(&mut tx).incident(event, pin, obj, cin)?;
+                tx.commit()?;
+                Ok(id)
+            }
+        }
+    }
+
     pub fn incident(&mut self, source: IncidentId) -> Result<Incident> {
         match self {
             Self::Sqlite(db) => Reader::Sqlite(db).incident(source, true),
             #[cfg(feature = "postgres")]
-            Self::Postgres(sql, store) => Reader::Postgres(sql, store).incident(source, true),
+            Self::Postgres(sql, store, _) => Reader::Postgres(sql, store).incident(source, true),
         }
     }
 
@@ -79,6 +134,7 @@ impl Archive {
         match self {
             Self::Sqlite(db) => {
                 let tx = db.db.unchecked_transaction()?;
+                db.provenance(id)?.check_media()?;
                 let subject = {
                     let mut q = tx.prepare(AUTHORIZED)?;
                     let mut rows = q.query([id.0])?;
@@ -94,7 +150,7 @@ impl Archive {
                     p
                 };
                 let (run, splits, data) = db.stored_inputs(id)?;
-                let revision = db.stored_revision(run.board.content)?;
+                let revision = db.run_revision(id)?;
                 tx.commit()?;
                 Ok(Ranked {
                     subject,
@@ -105,18 +161,24 @@ impl Archive {
                 })
             }
             #[cfg(feature = "postgres")]
-            Self::Postgres(sql, store) => {
+            Self::Postgres(sql, store, _) => {
                 let mut tx = sql
                     .build_transaction()
                     .read_only(true)
                     .isolation_level(postgres::IsolationLevel::RepeatableRead)
                     .start()?;
+                Provenance::parse(
+                    tx.query_one("SELECT provenance FROM runs WHERE id=$1", &[&id.0])?
+                        .try_get(0)?,
+                )?
+                .check_media()?;
                 let user = tx
                     .query_one(AUTHORIZED, &[&id.0])
                     .context("eligible retained run with unique verified subject required")?;
                 let subject = Principal::new(user.try_get(0)?, user.try_get(1)?, user.try_get(2)?)?;
-                let row=tx.query_one("SELECT r.*,p.display_name,s.revision_sha256 FROM runs r
-                    JOIN players p ON p.id=r.player JOIN sim_revisions s USING(map_sha256,supplement_sha256)
+                let row=tx.query_one("SELECT r.*,p.display_name FROM runs r
+                    JOIN players p ON p.id=r.player JOIN sim_revision_objects o
+                    ON o.packed_sha256=r.revision_sha256 AND o.map_sha256=r.map_sha256 AND o.supplement_sha256=r.supplement_sha256
                     WHERE r.id=$1",&[&id.0])?;
                 let run = pg::records::read(&row)?.run;
                 let data = blob::retained(
@@ -153,34 +215,17 @@ impl Archive {
         match self {
             Self::Sqlite(db) => db.gc(delete),
             #[cfg(feature = "postgres")]
-            Self::Postgres(sql, store) => {
-                use postgres::fallible_iterator::FallibleIterator;
+            Self::Postgres(sql, store, _) => store.with_gc(delete, |store| {
                 let mut tx = sql.transaction()?;
-                tx.batch_execute("LOCK TABLE runs,reports,anticheat_flags,incident_pins,sim_revisions IN SHARE ROW EXCLUSIVE MODE")?;
-                let mut keep = std::collections::HashSet::new();
-                for (statement, kinds) in [
-                    (PAYLOADS, &[Kind::Ghost, Kind::Inputs][..]),
-                    (REVISIONS, &[Kind::Simulation][..]),
-                ] {
-                    let mut rows = tx.query_raw(statement, std::iter::empty::<&i64>())?;
-                    while let Some(row) = rows.next()? {
-                        for (i, &kind) in kinds.iter().enumerate() {
-                            if let Some(b) = row.try_get::<_, Option<&[u8]>>(i)? {
-                                keep.insert(Blob {
-                                    kind,
-                                    sha256: pg::hash(b)?,
-                                });
-                            }
-                        }
-                    }
-                }
                 if delete {
-                    tx.execute(PRUNE, &[])?;
+                    ensure!(tx.query_one("SELECT pg_try_advisory_xact_lock(48355911303213)", &[])?.try_get::<_,bool>(0)?, blob::ACTIVE);
+                    tx.batch_execute("LOCK TABLE runs,reports,anticheat_flags,incident_pins,sim_revisions,sim_revision_objects IN SHARE ROW EXCLUSIVE MODE NOWAIT")?;
                 }
-                let counts = store.gc(&keep, delete)?;
+                let keep=maintenance::references(&mut authority::Tx::Pg(&mut tx),10)?;
+                let counts = store.sweep(&keep, delete)?;
                 tx.commit()?;
                 Ok(counts)
-            }
+            })
         }
     }
 }
@@ -224,6 +269,7 @@ impl Reader<'_> {
         let (record, splits, ghost, inputs) = match self {
             Self::Sqlite(db) => {
                 let (record, cin, cgh, status) = db.archived(id)?;
+                record.provenance.check_media()?;
                 ensure!(
                     matches!(status.as_str(), "active" | "restored"),
                     "record unavailable"
@@ -243,6 +289,7 @@ impl Reader<'_> {
                     &[&id.0],
                 )?;
                 let record = pg::records::read(&row)?;
+                record.provenance.check_media()?;
                 let ghost = read(store, Kind::Ghost, pg::hash(row.try_get("cgh_sha256")?)?)?;
                 let bytes = row
                     .try_get::<_, Option<&[u8]>>("cin_sha256")?
@@ -273,9 +320,9 @@ impl Reader<'_> {
             IncidentId::Report(n) => ("reports", "report", n),
             IncidentId::Flag(n) => ("anticheat_flags", "flag", n),
         };
-        let query=format!("SELECT i.map_sha256,i.supplement_sha256,i.rules_sha256,i.sim_version,s.revision_sha256,e.cin_sha256
-            FROM incident_pins i JOIN {table} e ON e.id=i.{key} JOIN sim_revisions s USING(map_sha256,supplement_sha256)
-            WHERE e.id=$1");
+        let query=format!("SELECT i.map_sha256,i.supplement_sha256,i.rules_sha256,i.sim_version,i.revision_sha256,e.cin_sha256
+            FROM incident_pins i JOIN {table} e ON e.id=i.{key} JOIN sim_revision_objects o ON o.packed_sha256=i.revision_sha256
+            AND o.map_sha256=i.map_sha256 AND o.supplement_sha256=i.supplement_sha256 WHERE e.id=$1");
         let (store, (map_sha256, supplement_sha256, rules, version, rev, cin)) = match self {
             Self::Sqlite(db) => {
                 let row = db

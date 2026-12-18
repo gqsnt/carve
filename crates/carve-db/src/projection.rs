@@ -40,6 +40,8 @@ pub struct Projection {
     pub(crate) boards: HashMap<Board, Arc<Scores>>,
     pub(crate) splits: Arc<BTreeMap<RecordId, Arc<[Split]>>>,
 
+    // Sparse: only current imported PBs need the immediate no-proof response.
+    imported: Arc<BTreeSet<RecordId>>,
     pub(crate) ghosts: VecDeque<(RecordId, Arc<[u8]>)>,
     pub(crate) tier: HashMap<MapId, MapTier>,
     pub(crate) zones: HashMap<MapId, Arc<Vec<Zone>>>,
@@ -66,6 +68,12 @@ impl Projection {
         self.boards.retain(|b, rows| {
             if b.map != map {
                 return true;
+            }
+            if !self.imported.is_empty() {
+                let imported = Arc::make_mut(&mut self.imported);
+                for r in &rows.rows {
+                    imported.remove(&r.id);
+                }
             }
             if !self.splits.is_empty() {
                 let splits = Arc::make_mut(&mut self.splits);
@@ -132,6 +140,9 @@ impl Projection {
     }
     pub(crate) fn add(&mut self, record: Record, splits: Vec<Split>) {
         let id = record.id;
+        if record.provenance == Provenance::LegacyImported {
+            Arc::make_mut(&mut self.imported).insert(id);
+        }
         self.newest = self.newest.max(id.0);
         let b = record.run.board;
         let through = self.through.entry(b.map).or_default();
@@ -143,6 +154,9 @@ impl Projection {
         let table = Arc::make_mut(self.boards.entry(b).or_default());
         if let Some(&i) = table.by_player.get(&player) {
             let old = std::mem::replace(&mut table.rows[i], record);
+            if old.provenance == Provenance::LegacyImported {
+                Arc::make_mut(&mut self.imported).remove(&old.id);
+            }
             if self.splits.contains_key(&old.id) {
                 Arc::make_mut(&mut self.splits).remove(&old.id);
             }
@@ -353,7 +367,12 @@ impl RecordSink for Live {
         let id = RecordId(data.newest.checked_add(1).context("run ID overflow")?);
         data.newest = id.0;
         let v = outcome(run, id, previous.as_ref(), world.as_ref());
-        let record = Record { run, id, name };
+        let record = Record {
+            run,
+            id,
+            name,
+            provenance: Provenance::VerifiedCarve,
+        };
         self.history.push(record.clone());
         if !splits.is_empty() {
             self.saved_splits.insert(id, splits.into());
@@ -584,13 +603,16 @@ impl AdminPort for Live {
     fn map(&mut self, name: &str, directory: u32) -> Result<MapId> {
         self.existing_map(name, directory)?.context("inactive map")
     }
-    fn mount(&mut self, revision: Revision) -> Result<()> {
+    fn map_gameplay(&mut self, name: &str, directory: u32, _: Hash) -> Result<MapId> {
+        self.map(name, directory)
+    }
+    fn mount(&mut self, revision: Revision) -> Result<Option<Hash>> {
         if let Some(w) = &self.worker
             && !w.scratch()
         {
             w.send(worker::Work::Mount(revision))?;
         }
-        Ok(())
+        Ok(None)
     }
 
     fn unmount(&mut self, content: ContentIdentity) {
@@ -644,6 +666,9 @@ impl MediaReader for Live {
         Ok(())
     }
     fn replay(&self, id: RecordId) -> Result<Vec<u8>> {
+        if self.data.imported.contains(&id) {
+            Provenance::LegacyImported.check_media()?;
+        }
         if let Some((_, frames)) = self.data.ghosts.iter().find(|(k, _)| *k == id) {
             ensure!(!frames.is_empty(), "ghost unavailable");
             return Ok(frames.to_vec());

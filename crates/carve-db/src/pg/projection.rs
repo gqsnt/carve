@@ -133,17 +133,21 @@ pub(super) fn load(
 fn catalog_index(tx: &mut Transaction<'_>, catalog: &[String]) -> Result<std::sync::Arc<[MapRow]>> {
     ensure!(catalog.len() <= 65_536, "excessive catalog");
     let mut known = BTreeMap::new();
+    let folded: Vec<_> = catalog
+        .iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
     for row in tx.query(
-        "SELECT name,current_id,tier FROM catalog LEFT JOIN map_tiers ON map=current_id WHERE name=ANY($1)",
-        &[&catalog],
+        "SELECT lower(name),current_id,tier FROM catalog LEFT JOIN map_tiers ON map=current_id WHERE lower(name)=ANY($1)",
+        &[&folded],
     )? {
         let name: String = row.try_get(0)?;
         let tier=row.try_get::<_,Option<i32>>(2)?.map(u8::try_from).transpose()?;
         known.insert(name, (row.try_get::<_,Option<i64>>(1)?.map(MapId),tier));
     }
     let mut rows = Vec::with_capacity(catalog.len());
-    for name in catalog {
-        let (id, tier) = known.get(name).copied().unwrap_or_default();
+    for (name, key) in catalog.iter().zip(folded) {
+        let (id, tier) = known.get(&key).copied().unwrap_or_default();
         rows.push(MapRow::new(name.clone(), id, tier)?);
     }
     Ok(MapRow::index(rows))

@@ -1,0 +1,57 @@
+# Deploy both EU hubs together. Supply a trusted issuer before startup.
+# Relative paths resolve beside this file.
+competition = "ranked"
+name = "bhop-eu"
+bind = "0.0.0.0:27026"
+maps_dir = "../../maps"
+mapcycle = ["bhop_2easy", "bhop_eazy_v2", "bhop_lego2", "bhop_octagon"]
+mode = "bhop"
+tickrate = 100
+postgres_env = "CARVE_EU_DATABASE_URL"
+blob_dir = "shared/blobs"
+plugins = ["practice", "zones", "replays", "mapvote", "admin"]
+
+[extensions]
+runner = []
+world = []
+
+[auth]
+sanction_hmac_key_file = "shared/sanction.key"
+allow_guest = false
+# issuer = "<32-byte Ed25519 public key in hex>"
+
+[hub]
+enabled = true
+key_file = "bhop-eu.seed"
+capacity = 500
+max_worlds = 4
+tail_reserve = 2
+landing = "beginner"
+rotation_seconds = 1800
+countdown_seconds = 15
+overtime_seconds = 300
+min_version = 19
+
+[hub.ruleset]
+mode = "bhop"
+tickrate = 100
+
+[[hub.channels]]
+id = 1
+slug = "beginner"
+label = "Beginner"
+presence = "always_hot"
+pool = { named_cycle = ["bhop_2easy", "bhop_eazy_v2"] }
+control = "vote"
+capacity = 500
+lease_offset = 0
+
+[[hub.channels]]
+id = 2
+slug = "intermediate"
+label = "Intermediate"
+presence = "always_hot"
+pool = { named_cycle = ["bhop_lego2", "bhop_octagon"] }
+control = "vote"
+capacity = 500
+lease_offset = 900
