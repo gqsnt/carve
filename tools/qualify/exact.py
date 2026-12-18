@@ -97,11 +97,16 @@ def oracle(r):
     r.trace["sdk_adapter"] = {p.name: sha(p) for p in (SCRATCH / "oracle").glob("reference*") if p.is_file()}
     r.begin()
     scope = "Source SDK / shared-clip (SlideRule::Shared, options off)"
+    suites = ("Shared", "SurfaceJump", "CssBody", "CssPlanes", "CssAxial")
     r.metrics.update(cpp_scope=scope, cpp=[], perturbations=[])
     for i, path in enumerate(examples):
         out = r.execute([path, "90000"])
         need(scope in out and "jump_align=false bunnyhop_cap=None autobhop=false ramp_fix=false" in out,
              "wrong SDK scope")
+        # Two contact rules at every tick rate. Equal totals alone could mask a skipped suite.
+        for suite in suites:
+            for dt in ("0.015", "0.01", "0.0078125"):
+                need(out.count(f"dt={dt} fixture={suite} ") == 2, f"SDK coverage {suite} dt={dt}")
         need(out.endswith("compared 1080000 shared and 960000 CS:S body cases, "
                           "2040000 exact, 0 exact mismatches, 0 failures\n"), "SDK bitwise parity")
         need(f"Intel SDK arithmetic: {str(bool(i)).lower()}" in out, "wrong fixture")

@@ -372,15 +372,10 @@ fn run(
     let mut results = BufReader::new(stdout).lines();
     let mut stats = std::array::from_fn::<_, 9, _>(|_| Stats::default());
     for (i, c) in cases(n, rate, suite).enumerate() {
-        if i == 0 {
-            ensure!(
-                !c.cfg.jump_align
-                    && c.cfg.bunnyhop_cap.is_none()
-                    && !c.cfg.autobhop
-                    && !c.cfg.ramp_fix,
-                "unexpected production option in SDK fixture"
-            );
-        }
+        ensure!(
+            !c.cfg.jump_align && c.cfg.bunnyhop_cap.is_none() && !c.cfg.autobhop && !c.cfg.ramp_fix,
+            "unexpected production option in SDK fixture"
+        );
         let line = results.next().context("early EOF")??;
         let f = line
             .split_whitespace()
