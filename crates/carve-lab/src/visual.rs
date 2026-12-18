@@ -126,7 +126,8 @@ pub fn cook(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     f.write_all(&bytes)?;
     f.sync_all()?;
     println!(
-        "CVMAPVIS v1  {:?}  sha256={}  stored={} decoded={} vertices={} indices={} materials={} textures={} atlas={}x{} faces={} displacements={} props={} proxies={} clusters={} hdr={} sky_faces={} fog={} sky_fog={} moving={} water={} roundtrip=exact repeat={repeat}",
+        "CVMAPVIS v{}  {:?}  sha256={}  stored={} decoded={} vertices={} indices={} materials={} textures={} atlas={}x{} faces={} displacements={} props={} proxies={} clusters={} hdr={} sky_faces={} fog={} sky_fog={} moving={} water={} roundtrip=exact repeat={repeat}",
+        cooked::VERSION,
         info.identity.provenance,
         carve_db::blob::hex(info.sha256),
         info.stored,

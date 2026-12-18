@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"CVMAPVIS";
-const VERSION: u16 = 2;
+pub const VERSION: u16 = 2;
 const N: usize = 6;
 const HEADER: usize = 48 + N * 8;
 pub const MAX_FILE: usize = 256 << 20;
