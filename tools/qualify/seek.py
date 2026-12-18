@@ -9,7 +9,7 @@ RATES = {"66.666": 15_000_000, "100": 10_000_000, "128": 7_812_500}
 
 
 def measure(r):
-    binary = r.compile("server", "lib")
+    binary = r.compile("server", "test", "runtime", "test-support")
     r.trace["parameters"].update(viewers=[50, 500], sibling=32, intervals_ns=RATES,
                                  minimum_ticks=1000, pairs=4)
     r.trace["before"] = network()

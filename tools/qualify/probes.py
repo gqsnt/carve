@@ -16,7 +16,7 @@ def floors(r):
     from window import desktop
     udp, cvmap = (r.compile("lab", "example", "floor_" + s) for s in ["udp", "cvmap"])
     present = r.compile("client", "example", "floor_present")
-    hub = r.compile("server", "lib")
+    hub = r.compile("server", "test", "runtime", "test-support")
     pair = Path(os.environ["CARVE_FLOOR_MAPS"])
     tmp = BASE / "floor_present"
     tmp.mkdir(parents=True, exist_ok=True)

@@ -72,6 +72,8 @@ def exact(r):
     report = test(r, session, "modules_control_commands_capture_and_mode_hooks")
     need("extension_dispatch_count=0" in report, "dispatch")
     test(r, events, "event_tick_allocation_gate")
+    test(r, events, "zero_default_dispatch_and_allocation_free_views")
+    test(r, events, "map_sheets_search_page_and_publish_without_allocating")
     wav = test(r, client, "synthesized_wav_and_rollback_are_sample_exact")
     test(r, client, "movement_and_mix_no_steady_allocations")
     r.metrics.update(torture=hashes, sim_allocs=0, world_allocs=0, mixer_allocs=0, disabled_dispatch=0,
@@ -189,17 +191,24 @@ def storage(r):
     need(180000 <= int(version) < 190000, "PostgreSQL 18 required")
     r.metrics["postgres_version"] = version
     test(r, auth, "exact_key_selection_rotation_and_issuer_scoped_revocation")
-    test(r, auth, "invite_scope_tamper_expiry_and_wire")
+    test(r, auth, "credentials_and_challenge")
     test(r, client, "link::tests", 2)
+    test(r, client, "retired_hud_fields_are_ignored_and_owner_profile_loads")
     test(r, client, "only_a_known_favorite_can_skip_link_consent_in_lobby")
-    r.metrics.update(uri_fuzz=8192, token_mutations=324)
+    rejected = test(r, schema, "rejects_pre_v9_and_foreign_databases_without_mutation")
+    hashes = re.findall(r"v([1-8]) refused unchanged ([0-9a-f]{64})", rejected)
+    need([v for v, _ in hashes] == list("12345678"), "missing unchanged SQLite archives")
+    shape = test(r, schema, "sqlite_baseline_matches_installed_legacy_and_owner_copy")
+    layouts = re.findall(r"([A-Za-z0-9_]+) v9 shape ([0-9a-f]{64})", shape)
+    need(layouts and layouts[0][0] == "fresh" and len({d for _, d in layouts}) == 1, "SQLite v9 shape")
+    r.metrics.update(uri_fuzz=8192, sqlite_rejections=dict(hashes), sqlite_layouts=dict(layouts))
     migrations = []
     incidents = []
     proofs = []
     for backend in ("sqlite", "postgres"):
         ignored = backend == "postgres"
         report = test(r, schema, backend + "_conformance", ignored=ignored)
-        for v in (6, 7, 8):
+        for v in ((6, 7, 8) if ignored else (9,)):
             found = re.search(rf"schema {v}->9 rows and SHA-256 preserved \[(.*?)\]", report)
             need(found and "incompatible Hub rejected" in report, "migration evidence")
             migrations.append(bytes(int(x, 16) for x in found[1].split(", ")).hex())
@@ -215,9 +224,10 @@ def storage(r):
     need("sealed CGH1 CGH2 CGH3 CGH4" in test(r, archive, "frozen_render_tapes"), "ghost compatibility")
     test(r, admission, "stored_local_and_lossy_udp_inputs_reproduce_subtick_finishes")
     need(len(incidents) == 4 and len(set(incidents)) == 1, "incident state mismatch")
-    need(len(migrations) == 6 and len(set(migrations)) == 1, "migration content mismatch")
+    need(len(migrations) == 4 and len(set(migrations)) == 1, "migration content mismatch")
     need(len(proofs) == 2 and proofs[0] == proofs[1] and proofs[0][1] == "1731091123", "stored LCL1 mismatch")
-    r.metrics.update(incidents=incidents, migrations=migrations, lcl1_sha256=proofs[0][0], lcl1_ns=proofs[0][1], first_join_denied=2,
+    r.metrics.update(incidents=incidents, migrations=migrations, lcl1_sha256=proofs[0][0],
+                     lcl1_ns=int(proofs[0][1]), first_join_denied=2,
                      rejected_lcl1_tampers=16, legacy=["VFY1", "VFY2", "CGH1", "CGH2", "CGH3", "CGH4"])
     r.measured("reopen", "evidence")
     r.witness.update(completeness=True, perturbation=True)
@@ -226,17 +236,25 @@ def storage(r):
 def protocol(r):
     net = r.compile("net", "lib")
     transport = r.compile("net", "test", "transport")
-    server = r.compile("server", "lib")
+    envelope = r.compile("net", "test", "crv19_envelope")
+    server = r.compile("server", "test", "runtime", "test-support")
     dedicated = r.compile("server", "test", "dedicated")
     client = r.compile("client", "lib")
     r.begin()
     capture = test(r, net, "echo_before_keys_mac_replay_and_reorder")
     match = re.search(r"wire capture packets=(\d+) clear_private_fields=0", capture)
     need(match and int(match[1]) >= 6, "missing private datagram capture")
-    report = test(r, transport, "", 16)
-    for check in ("discovery_and_frozen_crv16_crv17_refusal", "channel_navigation_and_signed_room_scope",
-                  "all_32_channels_and_full_personal_fit_without_dropping_destinations",
-                  "frozen_crv14_query", "third_widget_is_independent", "spaced_samples_survive",
+    report = test(r, transport, "", 24)
+    freeze = test(r, envelope, "", 6)
+    for check in ("all_23_packet_envelopes", "all_13_reliable_envelopes_and_directions",
+                  "reserved_tags_and_state_bits_cannot_alias_live_actions",
+                  "unassigned_keys_ack_only_the_fragment_received_without_assembly",
+                  "discovery_rejects_v18_preserves_future_bits_and_never_amplifies",
+                  "one_hundred_thousand_mutated_and_arbitrary_inputs_do_not_panic"):
+        need(check in freeze, "missing CRV19 test " + check)
+    for check in ("discovery_and_frozen_crv16_crv17_refusal", "channel_navigation_rejects_retired_scopes",
+                  "all_32_channels_fit_without_dropping_destinations",
+                  "frozen_crv14_headers_are_ignored", "third_widget_is_independent", "spaced_samples_survive",
                   "selective_retries_follow", "actual_udp_loss_jitter_bursts"):
         need(check in report, "missing protocol test " + check)
     complete = re.findall(r"ordered (\S+) delivered=1000 lost=(\d+)/(\d+) resent=(\d+) overflow=19/19", report)
@@ -250,25 +268,27 @@ def protocol(r):
                  "committed_ban_mid_transfer_refuses_target_before_slot",
                  "crash_rebind_and_persisted_key_rolling_restart"):
         test(r, server, case)
-    need("route_unchanged=true" in test(r, server, "signed_transfer_cross_world_spectate_and_party_follow"),
+    need("route_unchanged=true" in test(r, server, "signed_transfer_cross_world_spectate_preserves_route_and_identity"),
          "transfer opened new route")
     roster = test(r, server, "landing_500_hidden_last_page_and_300_votes")
     need("500/500 hidden=true page=16/16 RTV 299=false 300=true" in roster, "incomplete roster")
     sound = test(r, client, "commit_retargets_soundscape_without_reopening_the_device")
     need("soundscape_switches=150 device_opens=1" in sound, "audio handle lost")
     test(r, client, "transfer_silences_queued_old_map_music")
-    r.metrics.update(version=18, encrypted_capture=int(match[1]), plaintext_private=0, ordered=complete,
+    r.metrics.update(version=19, packet_kinds=23, reliable_keys=13, wire_fuzz=100000,
+                     encrypted_capture=int(match[1]), plaintext_private=0, ordered=complete,
                      hidden_roster=500, rtv=300, commits_reconnected=0, audio_null_device_opens=1)
     r.measured("packets", "recovery", "device")
     r.witness.update(completeness=True, perturbation=True)
 
 
 def wire(r):
-    server = r.compile("server", "lib")
+    endpoint = r.compile("server", "lib")
+    server = r.compile("server", "test", "runtime", "test-support")
     r.begin()
-    test(r, server, "count_all_expired_slots_once_even_during_catch_up")
+    test(r, endpoint, "count_all_expired_slots_once_even_during_catch_up")
     test(r, server, "planted_delay_counts_from_release")
-    negative = test(r, server, "readback_rejects_small_kernel_buffer")
+    negative = test(r, endpoint, "readback_rejects_small_kernel_buffer")
     need("tiny socket" in negative and "INVALID" in negative, "missing clamp rejection")
     report = test(r, server, "socket_limits_and_fair_scheduled_release", ignored=True)
     queues = re.findall(r"endpoint=(\w+) requested=(\d+) rcvbuf=(\d+) sndbuf=(\d+) qualified=true", report)
@@ -283,12 +303,15 @@ def wire(r):
 
 
 def authority(r):
-    """Fault injection and twelve independently exercised lifecycle transitions."""
+    """Fault injection and independently exercised lifecycle transitions."""
+    verification = r.compile("db", "test", "verification", "test-support")
     service = r.compile("db", "test", "service", "postgres,test-support")
     db = r.compile("db", "lib")
-    server = r.compile("server", "lib")
+    server = r.compile("server", "test", "runtime", "test-support")
     plugins = r.compile("plugins", "lib")
     r.begin()
+    test(r, verification, "", 8)
+    test(r, server, "listed_wr_survives_udp_disconnect_during_verification")
     test(r, db, "newly_eligible_after_staging_retries_without_losing_media")
     test(r, db, "one_transaction_orders_a_tie_and_rolls_back_every_record_on_failure")
     test(r, service, "offline_drain_observes_prior_jobs_and_releases_worker_on_error")
@@ -301,16 +324,17 @@ def authority(r):
         test(r, plugins, test_name)
     cases = (
         "rotate_back_to_occupied_overtime_promotes_existing_world_and_only_one_electorate",
-        "two_rallies_drop_to_fourteen_finish_without_eviction",
+        "two_static_channels_survive_a_drop_to_fourteen_and_drain_after_grace",
         "disconnect_mid_transfer_and_failed_prepare_leave_source_intact",
         "cancelled_enter_rolls_back_on_original_route",
         "afk_eviction_and_panic_quarantine_do_not_stop_another_world",
+        "signed_lazy_rotation_and_slow_map_evacuation_keep_the_route",
         "crash_rebind_and_persisted_key_rolling_restart",
         "world_identity_includes_bonus_edits_even_when_main_is_unchanged",
         "committed_ban_mid_transfer_refuses_target_before_slot",
         "resource_ceiling_defers_load_and_invalid_map_rolls_back",
         "persisted_rotation_and_preload_commit_are_live",
-        "signed_transfer_cross_world_spectate_and_party_follow",
+        "signed_transfer_cross_world_spectate_preserves_route_and_identity",
         "overtime_survives_zone_edit_afk_and_auto_transfer_and_verifies_original_proof",
     )
     reports = [test(r, server, name) for name in cases]
@@ -336,19 +360,20 @@ def capture(r):
     test(r, plugins, "rolling_window_spans_restarts_without_duplicate_inputs_or_tick_allocations")
     test(r, plugins, "lossless_compared_with_legacy_on_wide_deltas_and_random_seeks")
     report = test(r, plugins, "exact_evidence_after_every_tick_reset_and_proof_limit_eviction")
-    # Sealed after checking every decoded anchor and each applied command.
-    cases = {12000: (0, 635532, "f795bbb56a38abb62226455ef2e7b9c22814f577ceed89dacbc8aa92671d2398"),
-             500005: (37, 104977, "1ca4671df7133e45d3e4fff56329edefa35ebeb23b8c6a9d51af80cb6a847306")}
-    for ticks, (prefix, size, digest) in cases.items():
+    # Exercise live LCL1 capture up to the exact overflow boundary. Historical
+    # incident playback is checked independently in the storage case.
+    cases = {12000: (12000, 12000, "a43ea7e403cf7a2470abe84d39cbef43efefd255ca77316c85962a42e864c3ee"),
+             500005: (310193, 1212, "6844aad712c5376a05fc2b766f836d90871c7a30f5f1dea7227ebf916a031350")}
+    for ticks, (checked, anchors, digest) in cases.items():
         resets = "true" if ticks == 12000 else "false"
-        need(f"window ticks={ticks} resets={resets} prefix={prefix} visible=3840 alloc=0 bytes={size} sha={digest}"
+        need(f"stream ticks={ticks} resets={resets} alloc=0 checked={checked} checkpoints={anchors} sha={digest}"
              in report, f"capture {ticks}")
     observed = test(r, session, "live_and_ghost_spectators_hold_no_capture")
     need("spectator ticks=24000 live_bytes=0 ghost_bytes=0 resumed=true" in observed, "spectators")
     launch = test(r, session, "long_start_wait_keeps_a_verifiable_takeoff")
     need("idle=12270 prelaunch=kept verified=3305 jumps=1 elapsed_ns=2121687949" in launch, "takeoff")
     test(r, golden, "golden_cin_wr_regression")
-    r.metrics.update(rate=128, visible=3840, windows=cases, spectators=24000, captured_bytes=0,
+    r.metrics.update(rate=128, streams=cases, spectators=24000, captured_bytes=0,
                      push_allocations=0, proof_ns=2121687949)
-    r.measured("windows", "allocations", "live", "proof")
+    r.measured("streams", "allocations", "live", "proof")
     r.witness.update(completeness=True, perturbation=True)

@@ -60,7 +60,7 @@ def database_settings():
 
 
 def measure(r):
-    binary = r.compile("server", "lib", features="postgres")
+    binary = r.compile("server", "test", "runtime", "test-support,postgres")
     r.trace["parameters"].update(players=100000, runs=1000000, maps=10, hubs=2, rate=100,
                                  outage_s=60, burst=3000, actors=500, blob_delay_ms=50,
                                  postgres=database_settings())
@@ -79,7 +79,7 @@ def measure(r):
     for backend in ("sqlite", "pg"):
         is_pg = backend == "pg"
         need(f"seed backend={backend} players=100000 attempts=1000000 PB=100000 maps=10" in text, "seed")
-        need(f"silent backend={backend} epoch_delta=0 reloads=0 flags=1000 reports=1000 kicks=1000 "
+        need(f"silent backend={backend} epoch_delta=0 reloads=0 metadata_notes=2000 kicks=1000 "
              "unchanged_accounts=1000 remounts=1000" in text, "publication")
         data = [fields(line) for line in text.splitlines() if line.startswith(f"sample backend={backend} ")]
         need(len(data) == 9, "incomplete schedule")

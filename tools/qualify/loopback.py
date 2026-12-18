@@ -123,12 +123,13 @@ def measure(r):
     host = r.compile("server", "example", "replay_host", "postgres")
     lab = r.compile("lab")
     unit = r.compile("server", "lib")
+    runtime = r.compile("server", "test", "runtime", "test-support")
     r.begin()
     r.trace["parameters"].update(players=[150, 500], workers=[4, 6], rate=100, pairs=4,
                                  recorded=462, tail=32, resume_stride=32, profile="css_bhop_v2")
     from exact import test
     need("INVALID" in test(r, unit, "readback_rejects_small_kernel_buffer"), "no buffer perturbation")
-    need("overrun=4 late_resets=4" in test(r, unit, "socket_limits_and_fair_scheduled_release", ignored=True),
+    need("overrun=4 late_resets=4" in test(r, runtime, "socket_limits_and_fair_scheduled_release", ignored=True),
          "missing scheduling perturbation")
 
     def run(arm, _):

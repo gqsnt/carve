@@ -17,8 +17,6 @@ PROFILES = {
     "silent": ("client", ["--no-default-features"]),
     "sqlite": ("server", []),
     "postgres": ("server", ["--features", "postgres"]),
-    "sqlite+webhooks": ("server", ["--features", "webhooks"]),
-    "postgres+webhooks": ("server", ["--features", "postgres,webhooks"]),
     "lab": ("lab", []),
     "postgres-lab": ("lab", ["--features", "postgres"]),
     "abi": ("ext-abi", []),
@@ -68,15 +66,15 @@ def check(profile, graph):
     if profile in ("abi", "extensions"):
         allowed = {"arrayvec", "carve-ext-abi"}
         if profile == "extensions":
-            allowed.update(("libm", "carve-extensions"))
+            allowed.add("carve-extensions")
         require(allowed == names, f"{profile}: extension boundary {names ^ allowed}")
     else:
         require("bundled" in graph["libsqlite3-sys"], "system SQLite")
         require(not graph["zstd-sys"] & {"pkg-config", "bindgen"}, "system zstd")
         require("scalar-math" in graph["glam"], "non-scalar glam")
     if profile in ("client", "silent"):
-        require(graph["carve-server"].isdisjoint({"webhooks", "postgres"}), "server feature leak")
-    if profile.startswith(("sqlite", "postgres")) and "+webhooks" not in profile:
+        require(graph["carve-server"].isdisjoint({"test-support", "postgres"}), "server feature leak")
+    if profile.startswith(("sqlite", "postgres")):
         forbidden |= {"ureq", "rustls"}
     require(not names & forbidden, f"{profile}: forbidden packages {names & forbidden}")
     require(not any("sdk-fixtures" in v for v in graph.values()), f"{profile}: fixture physics")
