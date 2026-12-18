@@ -24,9 +24,6 @@ carve-extensions.workspace = true
 crc32fast.workspace = true
 sha2.workspace = true
 socket2.workspace = true
-ureq = { workspace = true, optional = true }
-rustls = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 stats_alloc = "0.1.10"
@@ -36,5 +33,4 @@ allocation-counter = "0.8"
 rusqlite = {version = "0.44", default-features = false,features=["bundled"]}
 
 [features]
-webhooks = ["dep:ureq", "dep:rustls", "dep:serde_json"]
 postgres = ["carve-db/postgres"]

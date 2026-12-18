@@ -328,7 +328,6 @@ impl Hub {
         next.ordered = prev.ordered.take();
         dst.server.by_session.remove(&temp);
         dst.server.by_session.insert(session, slot);
-        dst.server.event_resume(slot);
 
         let route = (source.invite.addr, source.invite.token);
         src.routes.remove(&route);

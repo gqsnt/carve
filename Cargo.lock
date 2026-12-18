@@ -442,14 +442,11 @@ dependencies = [
  "crc32fast",
  "ed25519-dalek",
  "rusqlite",
- "rustls",
  "serde",
- "serde_json",
  "sha2 0.10.9",
  "socket2",
  "stats_alloc",
  "toml",
- "ureq",
 ]
 
 [[package]]

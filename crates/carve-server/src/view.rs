@@ -154,13 +154,8 @@ impl MapWorld {
                 cut: bot.cut,
             })
         });
-        let notice = (!r.notice.text.is_empty()).then_some(Line {
-            id: r.notice.serial,
-            text: r.notice.text,
-        });
         let mut view = View {
             tick: s.last_tick,
-            group: s.event.membership(self.clock, s.session),
             focus: None,
             playback: r.playback().map(|p| ReplayTimeline {
                 tick: p.tick,
@@ -179,10 +174,8 @@ impl MapWorld {
             queued,
             player: r.player,
             hud: readout(r),
-            widgets: r.widget_values().into(),
+            widgets: r.widget_values(),
             ghosts,
-            span: notice.map_or_else(Default::default, |n| s.span(n.id)),
-            notice,
         };
         if s.target().is_some() {
             self.live_view(id, &mut view);
@@ -204,7 +197,7 @@ impl MapWorld {
             buttons: r.player.old_buttons & carve_sim::buttons::ALL,
         });
         v.hud = hud;
-        v.widgets = r.widget_values().into();
+        v.widgets = r.widget_values();
         v.ghosts = [Some(Avatar::player(&r.player, target.epoch)), None];
         v.timer_tone = r.timer_tone.and_then(|(clock, tone)| {
             let age = r.clock().wrapping_sub(clock);

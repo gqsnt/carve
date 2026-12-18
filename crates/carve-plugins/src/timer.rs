@@ -65,7 +65,7 @@ impl Timing {
                     let Some(rules) = r
                         .competition
                         .eligible(r.id, run.board.style)
-                        .filter(|_| !r.event_unranked && !r.repeat.is_some_and(|v| v.drill))
+                        .filter(|_| !r.repeat.is_some_and(|v| v.drill))
                     else {
                         if main {
                             events.emit(Event::Unranked(run))?;
@@ -106,8 +106,7 @@ impl Timing {
                             Some(&inputs),
                         )?;
                         if outcome.world_record {
-                            let mut record = WorldRecord::new(run, splits);
-                            record.committed = outcome.saved;
+                            let record = WorldRecord::new(run, splits);
                             events
                                 .worlds
                                 .try_push(record)

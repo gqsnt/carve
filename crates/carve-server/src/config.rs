@@ -1,6 +1,6 @@
 //! Configuration is resolved before binding the socket. Only the server core
 //! handles paths and creates arenas, database connections and plugin instances.
-use super::{Arena, Catalog, Rules, Server, events, hub::Target};
+use super::{Arena, Catalog, Rules, Server, hub::Target};
 mod arenas;
 use anyhow::{Context, Result, ensure};
 use arenas::ArenaCache;
@@ -35,7 +35,7 @@ pub struct ServerConfig {
     pub plugins: Vec<String>,
     pub database: PathBuf,
     pub postgres_env: Option<String>,
-    pub discord_wr: bool,
+    pub extensions: carve_plugins::Extensions,
     pub blob_dir: Option<PathBuf>,
     pub props_dir: Option<PathBuf>,
     pub cooked_dir: Option<PathBuf>,
@@ -61,23 +61,11 @@ impl Default for ServerConfig {
             mapcycle: vec![],
             mode: "auto".into(),
             tickrate: None,
-            plugins: [
-                "practice",
-                "zones",
-                "replays",
-                "mapvote",
-                "ssj",
-                "strafetrainer",
-                "admin",
-                "anticheat",
-                "race",
-                "knockout",
-                "wrpace",
-            ]
-            .map(str::to_owned)
-            .into(),
+            plugins: ["practice", "zones", "replays", "mapvote", "admin"]
+                .map(str::to_owned)
+                .into(),
             database: "carve-server.sqlite".into(),
-            discord_wr: false,
+            extensions: Default::default(),
             postgres_env: None,
             blob_dir: None,
             props_dir: None,
@@ -124,7 +112,7 @@ impl ServerConfig {
             .take(1024 * 1024 + 1)
             .read_to_string(&mut text)?;
         ensure!(text.len() <= 1024 * 1024, "server config exceeds 1 MiB");
-        let mut config: Self = toml::from_str(&text)?;
+        let mut config: Self = toml::from_str(&text).context("check server settings against config/server.toml and remove legacy webhook and rally options")?;
         let dir = path.parent().unwrap_or(Path::new("."));
         for field in [
             &mut config.database,
@@ -210,12 +198,13 @@ impl ServerConfig {
             self.plugins.iter().all(|s| seen.insert(s)),
             "duplicate plugin"
         );
+        self.extensions.validate()?;
         let features = Features::from_names(
             self.plugins
                 .iter()
                 .map(String::as_str)
-                .filter(|s| *s != "admin" && !events::known(s)),
-        )?;
+                .filter(|s| *s != "admin"),
+        ).with_context(|| format!("use only practice, zones, replays, mapvote and admin in plugins, remove legacy modules from {:?}",self.plugins))?;
         ensure!(
             competition == NetworkCompetition::Practice || features.zones,
             "ranked play requires zones"
@@ -378,6 +367,7 @@ impl Rotation {
         let setup = Setup {
             mode: c.physics.mode(name)?,
             features: self.features,
+            extensions: c.extensions.clone(),
             rotation: target.map_or(&self.cycle, |t| t.maps()).clone(),
         };
         let policy = c.network_competition()?;
@@ -426,12 +416,6 @@ impl Rotation {
             server.host.set_control(target.control);
         }
         server.auth = c.auth.clone();
-        for name in c.plugins.iter().filter(|p| events::known(p)) {
-            server.enable_event(name)?;
-        }
-        if c.discord_wr && !server.host.scratch() {
-            server.start_wr_webhook()?;
-        }
         server.set_chat_policy(c.chat)?;
         ensure!(
             c.owners

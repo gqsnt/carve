@@ -6,7 +6,7 @@ pub mod chat;
 mod config;
 pub use config::{Rotation, ServerConfig};
 mod dedicated;
-pub mod events;
+mod extensions;
 pub mod interest;
 mod local;
 mod menus;
@@ -43,7 +43,6 @@ pub const DEFAULT_CAPACITY: usize = 32;
 pub struct Session {
     pub principal: Option<carve_db::Principal>,
     chat: chat::Seat,
-    event: events::Seat,
     pub session: carve_net::SessionId,
     pub party: [carve_net::SessionId; 4],
     focus: Option<SpectateTarget>,
@@ -65,6 +64,10 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn protected_run(&self) -> bool {
+        self.runner.phase() == carve_sim::game::Phase::Running
+    }
+
     pub fn notice_after(&self, seen: Option<u32>) -> Option<Line> {
         let n = self.runner.notice_after(seen)?;
         Some(Line {
@@ -79,7 +82,7 @@ impl Session {
 pub struct MapWorld {
     pub channels: carve_net::chat::Channels,
     chat_policy: chat::Policy,
-    events: events::Host,
+    modes: Vec<extensions::Mode>,
     pub world_epoch: u32,
     room_maps: Option<Arc<[String]>>,
     hub_requests: Option<std::collections::VecDeque<hub::Request>>,
@@ -143,9 +146,9 @@ impl MapWorld {
         host.start_writer()?;
         Ok(Self {
             world_epoch: 1,
+            modes: extensions::load(&host.setup().extensions),
             channels: Default::default(),
             chat_policy: Default::default(),
-            events: Default::default(),
             room_maps: None,
             hub_requests: None,
             arena,
@@ -308,7 +311,6 @@ impl MapWorld {
             principal: None,
             reviewing: false,
             archive: None,
-            event: Default::default(),
             chat: chat::Seat::new(key, u8::from(account.0 > 0), self.chat_policy),
             session,
             party: Default::default(),
@@ -332,7 +334,7 @@ impl MapWorld {
     }
 
     pub fn leave(&mut self, id: usize) {
-        self.event_depart(id);
+        self.mode_depart(id);
         if let Some(slot) = self.slots.get_mut(id)
             && let Some(s) = slot.take()
         {
@@ -369,7 +371,7 @@ impl MapWorld {
             return Ok(());
         }
         {
-            if self.event_command(id, line.unwrap_or(text))?
+            if self.mode_command(id, line.unwrap_or(text))?
                 || self.hub_command(id, line.unwrap_or(text))?
                 || self.watch_command(id, line.unwrap_or(text))?
                 || self.admin_command(id, line.unwrap_or(text))?
@@ -438,9 +440,6 @@ impl MapWorld {
                 eprintln!("Record save failed for disconnected runner  {e}");
                 errors += 1;
             }
-            if let Some((id, run)) = receipt.durable_wr() {
-                self.record_event(id, run);
-            }
             if let Some(message) = self
                 .host
                 .take_announcement()
@@ -499,7 +498,6 @@ impl MapWorld {
             stats.publication_errors = publication_errors;
             stats.storage_ns = start.elapsed().as_nanos() as u64;
         }
-        self.event_tick();
         for (i, &packet) in batch.iter().enumerate() {
             let Some(input) = packet else {
                 continue;
@@ -529,12 +527,9 @@ impl MapWorld {
             s.last_tick = input.tick;
             stats.players += 1;
             stats.gaps += u32::from(input.missing);
-            if s.event.frozen(self.clock) || s.watch_only && !r.watching() {
+            if s.watch_only && !r.watching() {
                 s.last = Step::default();
                 continue;
-            }
-            if s.event.unranked() {
-                r.event_ranking(false);
             }
             let before = r.signals().map_or(0, |t| t.dropped);
             s.last = match self.host.step(&self.arena.map, r, cmd) {
@@ -562,12 +557,8 @@ impl MapWorld {
                         record.apply(&mut other.runner);
                     }
                 }
-                if let Some(id) = record.committed {
-                    self.record_event(id, record.run);
-                }
             }
             self.announce();
-            self.event_observe(i);
         }
         self.finish_watches();
         #[cfg(test)]

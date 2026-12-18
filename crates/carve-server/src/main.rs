@@ -18,8 +18,7 @@ const USAGE: &str = "carve-server [map.bsp|map.cvmap-sim] [options]
   --map NAME           start here instead of the first mapcycle entry
   --mapcycle A,B,C     ordered vote rotation, defaults to matching maps
   --mode NAME          auto, surf, surf_66, bhop, bhop_100 or sdk (SDK reference body)
-  --plugins LIST       comma-separated practice,zones,replays,mapvote,ssj,strafetrainer,admin,anticheat,
-                       race,knockout,wrpace
+  --plugins LIST       comma-separated practice,zones,replays,mapvote,admin
   --db FILE            SQLite WAL database, default carve-server.sqlite
   --cache DIR          decoded gameplay cache, default carve-cache
   --no-cache           decompress every requested lump

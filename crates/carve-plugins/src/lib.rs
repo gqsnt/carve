@@ -412,7 +412,6 @@ pub struct Runner {
     attempt: u64,
     pending_finish: Option<u64>,
     pending_replay: Option<Box<replays::Pending>>,
-    event_unranked: bool,
     timer: trial::TrialState,
     inputs: cin::Stream,
     practice: practice::Practice,
@@ -466,9 +465,6 @@ impl Runner {
 
     pub fn split_count(&self) -> u16 {
         self.timer.main.splits.len() as u16
-    }
-    pub fn event_ranking(&mut self, eligible: bool) {
-        self.event_unranked = !eligible;
     }
     pub fn clock(&self) -> u64 {
         self.clock
@@ -719,7 +715,6 @@ impl Runner {
             .reset(course, services.physics(), &player, stage)?;
         self.selection = None;
         self.inputs.restart();
-        self.event_unranked = false;
         self.repeat = None;
         self.player = player;
         self.io = io;
@@ -1068,7 +1063,6 @@ impl Host {
             view_epoch: 0,
             practice: practice::Practice::default(),
             inputs: cin::Stream::new(services.physics()),
-            event_unranked: false,
             timer: trial::TrialState::new(
                 services.physics(),
                 services.setup().features.zones && services.setup().features.replays,
@@ -1099,24 +1093,13 @@ impl Host {
             plugin.on_leave(&mut services, r);
         }
     }
-    /// One authoritative start for an entire group, independent of every
-    /// participant's previous track, saved position, style or replay state.
-    pub fn sync_spawn(&mut self, map: &Map, r: &mut Runner, eligible: bool) -> Result<()> {
+    /// Restart on the current track via the same reset as a runner command.
+    pub fn restart(&mut self, map: &Map, runner: &mut Runner) -> Result<()> {
         let services = Services {
             map,
             shared: &mut self.shared,
         };
-        let old = r.board;
-        r.player.style = carve_sim::Style::Normal;
-        r.start(&services, 0, 0, 0)?;
-        r.ghosts = [None, None];
-        r.pending_replay = None;
-        r.practice.clear();
-        r.event_ranking(eligible);
-        if r.board != old {
-            r.ranks(&services)?;
-        }
-        Ok(())
+        runner.restart(&services, runner.track)
     }
     pub fn layout_epoch(&self) -> u32 {
         self.shared.epoch

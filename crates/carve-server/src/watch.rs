@@ -7,7 +7,6 @@ use carve_plugins::ReplayLoad;
 pub(super) struct Pending {
     attempt: u64,
     review: bool,
-    race: bool,
     reply: ReplayLoad,
 }
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -70,10 +69,6 @@ impl Server {
     }
 
     pub fn watch(&mut self, viewer: usize, session: SessionId) -> Result<()> {
-        ensure!(
-            !self.session(viewer).is_some_and(Session::in_event),
-            "Leave the event before watching"
-        );
         ensure!(self.host.setup().features.replays, "Spectating disabled");
         let index = self.lookup(session).context("Session unavailable")?;
         ensure!(index != viewer, "Cannot spectate yourself");
@@ -106,9 +101,6 @@ impl Server {
             .moderate
     }
     pub(super) fn archive(&mut self, id: usize, media: MediaId) -> Result<()> {
-        self.load_record(id, media, false)
-    }
-    pub(super) fn load_record(&mut self, id: usize, media: MediaId, race: bool) -> Result<()> {
         ensure!(self.host.setup().features.replays, "Spectating disabled");
         let review = matches!(media, MediaId::Report(_));
         ensure!(
@@ -116,7 +108,6 @@ impl Server {
             "moderator permission required"
         );
         let s = self.session(id).context("not connected")?;
-        ensure!(!s.in_event(), "Leave the event before watching");
         ensure!(s.archive.is_none(), "Playback already loading");
         let attempt = s.runner.attempt();
         let board = s.runner.board();
@@ -124,7 +115,6 @@ impl Server {
         self.session_mut(id).context("not connected")?.archive = Some(Pending {
             attempt,
             review,
-            race,
             reply,
         });
         Ok(())
@@ -148,20 +138,14 @@ impl Server {
             return;
         };
         let Some(job) = s.archive.take() else { return };
-        if s.in_event() || job.attempt != s.runner.attempt() {
+        if job.attempt != s.runner.attempt() {
             return;
         }
         let result = job.reply.poll(&self.host);
-        let rate = self.host.physics().rate;
         let Some(s) = self.session_mut(id) else {
             return;
         };
         match result {
-            Ok(Some(bot)) if job.race => {
-                if let Err(e) = s.runner.race_archive(bot, rate) {
-                    s.notice(format_args!("{e}"))
-                }
-            }
             Ok(Some(bot)) => {
                 s.focus = None;
                 s.reviewing = job.review;

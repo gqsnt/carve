@@ -124,7 +124,6 @@ impl Writer {
         clock: u64,
     ) -> Result<u64> {
         let record = WorldRecord {
-            committed: None,
             run: submission.run,
             splits: (!submission.splits.is_empty()).then(|| submission.splits.clone()),
         };

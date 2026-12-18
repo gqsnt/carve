@@ -82,44 +82,6 @@ impl<const N: usize> Wire for ArrayString<N> {
         Self::from(s).ok()
     }
 }
-impl Wire for AvatarStyle {
-    fn put(self, out: &mut Frame) -> Option<()> {
-        match self {
-            Self::Solid => 0u8.put(out),
-            Self::Hidden => 1u8.put(out),
-            Self::Ghost {
-                alpha,
-                fade_near,
-                tint,
-            } => {
-                if !(1..=4096).contains(&fade_near) {
-                    return None;
-                }
-                2u8.put(out)?;
-                alpha.put(out)?;
-                fade_near.put(out)?;
-                tint.put(out)
-            }
-        }
-    }
-    fn take(input: &mut &[u8]) -> Option<Self> {
-        match u8::take(input)? {
-            0 => Some(Self::Solid),
-            1 => Some(Self::Hidden),
-            2 => {
-                let alpha = u8::take(input)?;
-                let fade_near = u16::take(input)?;
-                (1..=4096).contains(&fade_near).then_some(())?;
-                Some(Self::Ghost {
-                    alpha,
-                    fade_near,
-                    tint: Wire::take(input)?,
-                })
-            }
-            _ => None,
-        }
-    }
-}
 // The same field list defines the Rust value and both byte directions.
 // No enum discriminant, host pointer or platform-sized integer is copied.
 macro_rules! frames {
@@ -150,7 +112,6 @@ frames!(Signal,
     7=>Depart{user:SessionId,tick:u32},
 );
 frames!(Effect,
-    71=>Avatar{user:SessionId,style:AvatarStyle},
     77=>Notice{user:SessionId,text:Message},
     80=>Restart{user:SessionId},
 );
@@ -182,14 +143,6 @@ mod tests {
                 text: max,
             },
             Effect::Restart { user: SessionId(3) },
-            Effect::Avatar {
-                user: SessionId(4),
-                style: AvatarStyle::Ghost {
-                    alpha: 78,
-                    fade_near: 130,
-                    tint: [1, 2, 3],
-                },
-            },
         ] {
             let mut b = v.encode().unwrap();
             assert_eq!(Effect::decode(&b), Some(v));

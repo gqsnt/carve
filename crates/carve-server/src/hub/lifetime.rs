@@ -150,15 +150,6 @@ impl Hub {
             if !returning && s.protected_run() && !s.runner.watching() {
                 continue;
             }
-            // Let finishers read the same event table through the normal
-            // retirement grace. AFK/session expiry still runs first.
-            if !returning
-                && !w.evacuating
-                && matches!(w.state,Lifecycle::Overtime{since} if now.saturating_duration_since(since)<GRACE)
-                && w.game.server.standings(p).is_some()
-            {
-                continue;
-            }
             let first = if returning { landing } else { to };
             if let Some(j) = first
                 && i != j
@@ -256,7 +247,6 @@ impl Hub {
                         for s in w.game.server.slots.iter_mut().flatten() {
                             if s.protected_run() {
                                 s.runner.retire_attempt();
-                                s.event = Default::default();
                             }
                         }
                         // A broken peer that keeps sending movement but never

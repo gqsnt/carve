@@ -89,7 +89,6 @@ struct Peer {
     enter: Option<carve_net::world::Destination>,
     travel: Option<hub::Travel>,
     plugin_channels: usize,
-    table: Option<(u32, u32)>,
     holder: Option<carve_sim::Hash>,
     refresh: Instant,
     last_active: Instant,
@@ -124,7 +123,6 @@ impl Peer {
             enter: None,
             travel: None,
             plugin_channels: 0,
-            table: None,
             holder,
             refresh: now,
             last_active: now,
@@ -252,13 +250,20 @@ impl Dedicated {
             physics: server.host.physics(),
             players: 0,
             capacity: server.capacity() as u16,
-            practice: setup.features.practice,
-            zones: setup.features.zones,
-            replays: setup.features.replays,
-            mapvote: setup.features.mapvote,
-            ssj: setup.features.ssj,
-            strafetrainer: setup.features.strafetrainer,
-            fastdl: !server.downloads.is_empty(),
+            features: [
+                (setup.features.practice, ServerInfo::PRACTICE),
+                (setup.features.zones, ServerInfo::ZONES),
+                (setup.features.replays, ServerInfo::REPLAYS),
+                (setup.features.mapvote, ServerInfo::MAPVOTE),
+                (!server.downloads.is_empty(), ServerInfo::FASTDL),
+                (server.host.competition().ranked(), ServerInfo::RANKED),
+                (!setup.extensions.runner.is_empty(), ServerInfo::WIDGETS),
+            ]
+            .into_iter()
+            .fold(
+                0,
+                |bits, (enabled, bit)| if enabled { bits | bit } else { bits },
+            ),
         };
         ensure!(info.valid(), "invalid server or map name");
         Ok(info)
@@ -757,7 +762,6 @@ impl Dedicated {
                 let temp = std::mem::replace(&mut s.session, session);
                 self.server.by_session.remove(&temp);
                 self.server.by_session.insert(session, slot);
-                self.server.event_resume(slot);
             }
             Ok(Some(slot))
         })();
@@ -950,58 +954,7 @@ impl Dedicated {
                     if update.key == Key::Navigate {
                         use carve_net::world::Navigate;
                         let action = Navigate::decode(update.value.as_deref()?)?;
-                        if self.server.hub_requests.is_some()
-                            && !matches!(action, Navigate::Report(_) | Navigate::Record(_))
-                        {
-                            peer.navigation = Some(action);
-                            return Some(());
-                        }
-                        let action = if let Navigate::Invite(token) = action {
-                            let verified = self
-                                .signer
-                                .as_ref()
-                                .and_then(|key| token.verify(key.public(), auth::now()).ok());
-                            let Some(target) = verified else {
-                                self.server
-                                    .session_mut(id)?
-                                    .runner
-                                    .notice(format_args!("Invalid or expired invitation"));
-                                return Some(());
-                            };
-                            target
-                        } else {
-                            action
-                        };
-                        match action {
-                            Navigate::Record(n) | Navigate::Report(n) => {
-                                use carve_db::archive::MediaId;
-                                let media = if matches!(action, Navigate::Record(_)) {
-                                    MediaId::Record(carve_db::RecordId(n))
-                                } else {
-                                    MediaId::Report(n)
-                                };
-                                if let Err(e) = self.server.archive(id, media) {
-                                    self.server
-                                        .session_mut(id)?
-                                        .runner
-                                        .notice(format_args!("{e}"))
-                                }
-                            }
-                            Navigate::Watch(target) if self.server.lookup(target).is_some() => {
-                                if let Err(e) = self.server.watch(id, target) {
-                                    self.server
-                                        .session_mut(id)?
-                                        .runner
-                                        .notice(format_args!("{e}"))
-                                }
-                            }
-                            Navigate::Join(target) if self.server.lookup(target).is_some() => self
-                                .server
-                                .session_mut(id)?
-                                .runner
-                                .notice(format_args!("Joined runner #{target}")),
-                            _ => peer.navigation = Some(action),
-                        }
+                        peer.navigation = Some(action);
                         return Some(());
                     }
                     if update.key == Key::Ask
@@ -1048,7 +1001,6 @@ impl Dedicated {
                     peer.state.observe_rtt(us.div_ceil(period).min(257) as u32);
                     peer.ping_ms =
                         Some(peer.ping_ms.map_or(ms, |p| (u32::from(p) * 3 + ms + 2) / 4) as u16);
-                    self.server.session_mut(id)?.event.rtt_ms = peer.ping_ms.unwrap_or_default();
                     peer.probe = None;
                 }
             }
@@ -1210,15 +1162,6 @@ impl Dedicated {
             }
             peer.widgets = epoch;
         }
-        let tag = self.server.table_tag(id);
-        if peer.table != tag {
-            let bytes = self.server.table_bytes(id);
-            if peer.state.publish(Key::Group, bytes).is_err() {
-                self.traffic.send_errors += 1;
-                return;
-            }
-            peer.table = tag;
-        }
         let n = self.server.channels.plugin_count();
         if peer.plugin_channels != n {
             if peer
@@ -1250,9 +1193,6 @@ impl Dedicated {
         } else {
             peer.inbox.acknowledged()
         };
-        // A movement delta or a lost baseline cannot consume a message.
-        v.notice = None;
-        v.span = Default::default();
         let live = target.and_then(|t| {
             if t.feed.get().is_none() {
                 self.traffic.feed_encodes += 1;
