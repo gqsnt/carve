@@ -67,7 +67,7 @@ impl Table {
                 let sample = Sample {
                     speed: (event.after * 100.).round() as u32,
                     buttons: input.buttons,
-                    trainer: carve_extensions::StrafeTrainer::readout(event)[0] as i16,
+                    trainer: carve_extensions::StrafeTrainer::readout(event.into())[0] as i16,
                 };
                 // No prestart command. Tick zero has always displayed the
                 // first applied command in this case.

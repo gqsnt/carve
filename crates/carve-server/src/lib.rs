@@ -86,7 +86,6 @@ pub struct MapWorld {
     pub downloads: Vec<carve_net::Download>,
     pub auth: carve_net::auth::Policy,
     admin: admin::Admin,
-    anticheat: bool,
     zone_locked: bool,
     slots: Vec<Option<Box<Session>>>,
     generations: Vec<u8>,
@@ -126,7 +125,6 @@ impl MapWorld {
         );
         let id = arena.identity;
         let db = carve_db::serve(db, &arena.name, id.directory)?;
-        let anticheat = setup.features.anticheat;
         let mut host = Host::configured(
             &arena.map,
             physics,
@@ -150,7 +148,6 @@ impl MapWorld {
             downloads: vec![],
             auth: Default::default(),
             admin: Default::default(),
-            anticheat,
             zone_locked: false,
             slots: (0..capacity).map(|_| None).collect(),
             generations: vec![0; capacity],
@@ -195,12 +192,6 @@ impl MapWorld {
         Self::configured(arena, physics, Box::new(db), setup)
     }
 
-    pub fn set_anticheat(&mut self, enabled: bool) {
-        self.anticheat = enabled;
-        for s in self.slots.iter_mut().flatten() {
-            s.runner.enable_telemetry(enabled);
-        }
-    }
     pub fn capacity(&self) -> usize {
         self.capacity
     }
@@ -279,10 +270,9 @@ impl MapWorld {
             .iter()
             .position(Option::is_none)
             .context("server full")?;
-        let mut runner = self
+        let runner = self
             .host
             .join_as(&self.arena.map, account, provider, name, editor)?;
-        runner.enable_telemetry(self.anticheat);
         self.generations[id] = self.generations[id].wrapping_add(1);
         let session = watch::next_session();
         self.by_session.insert(session, id);

@@ -1,0 +1,321 @@
+//! Deterministic telemetry shared by live competition and proof replay.
+//! Review signals have no authority over movement or publication.
+use super::{Movement, Physics, Player, timer};
+
+pub const GROUND: u16 = 1;
+pub const JUMP: u16 = 2;
+pub const TELEPORT: u16 = 4;
+pub const WALK: u16 = 8;
+pub const PRESSED: u16 = 16;
+pub const AIR: u16 = 32;
+pub const TURN_KEY: u16 = 64;
+/// A direction change accepted by the host's style-specific run statistics.
+pub const STRAFE: u16 = 128;
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TelemetrySample {
+    pub tick: u32,
+    pub dt_ns: u32,
+    pub flags: u16,
+    pub yaw_delta: f32,
+    pub side: f32,
+    pub forward: f32,
+    pub speed: f32,
+    pub after: f32,
+    /// Full-input projection limit and available change in u/s on this
+    /// movement tick. Zero cap means no dry air movement was performed.
+    pub air_cap: f32,
+    pub air_step: f32,
+}
+impl TelemetrySample {
+    pub fn has(self, flag: u16) -> bool {
+        self.flags & flag != 0
+    }
+}
+pub fn observe(tick: u32, cfg: Physics, player: &Player, m: &Movement) -> TelemetrySample {
+    sample(tick, cfg, player, m, &mut [0.; 2])
+}
+
+pub fn sample(
+    tick: u32,
+    cfg: Physics,
+    player: &Player,
+    m: &Movement,
+    previous: &mut [f32; 2],
+) -> TelemetrySample {
+    let cmd = m.before.style_input(m.input);
+    let air = !player.grounded() && player.water_level == 0;
+    let walk = player.mode == carve_sim::MoveMode::Walk;
+    let cut = m.result.teleported || m.result.reset_view || m.result.block_reset;
+    let strafe = !cut && air && walk && timer::strafe_edge(player.style, *previous, cmd);
+    *previous = if cut {
+        [0.; 2]
+    } else {
+        [cmd.forward, cmd.side]
+    };
+    let mut flags = 0;
+    for (test, flag) in [
+        (player.grounded(), GROUND),
+        (m.result.movement.jumped, JUMP),
+        (cut, TELEPORT),
+        (walk, WALK),
+        (strafe, STRAFE),
+        (cmd.held(carve_sim::buttons::JUMP), PRESSED),
+        (
+            cmd.held(carve_sim::buttons::TURN_LEFT) ^ cmd.held(carve_sim::buttons::TURN_RIGHT),
+            TURN_KEY,
+        ),
+        (air, AIR),
+    ] {
+        if test {
+            flags |= flag;
+        }
+    }
+    TelemetrySample {
+        tick,
+        dt_ns: cfg.rate.interval().as_nanos() as u32,
+        flags,
+        yaw_delta: (cmd.yaw - m.before.yaw + 180.).rem_euclid(360.) - 180.,
+        side: cmd.side,
+        forward: cmd.forward,
+        speed: m.before.speed(),
+        after: player.speed(),
+        air_cap: m.result.movement.air_cap,
+        air_step: m.result.movement.air_step,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SignalKind {
+    Cadence,
+    Reversals,
+    YawSnap,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TelemetrySignal {
+    pub kind: SignalKind,
+    pub tick: u32,
+    pub value: i32,
+}
+pub trait Detector: Send {
+    fn reset(&mut self);
+    fn sample(&mut self, t: TelemetrySample, emit: &mut dyn FnMut(TelemetrySignal));
+}
+
+#[derive(Default)]
+struct Pattern {
+    tick: Option<u32>,
+    pressed: bool,
+    last_edge: Option<u32>,
+    spacing: u32,
+    intervals: u8,
+    side: i8,
+    first_flip: u32,
+    flips: u8,
+}
+#[derive(Default)]
+pub struct AnticheatDetector {
+    pattern: Pattern,
+    last: [Option<u32>; 3],
+}
+impl Detector for AnticheatDetector {
+    fn reset(&mut self) {
+        self.pattern = Pattern::default();
+    }
+    fn sample(&mut self, t: TelemetrySample, emit: &mut dyn FnMut(TelemetrySignal)) {
+        let p = &mut self.pattern;
+        if t.has(TELEPORT) || !t.has(WALK) || t.dt_ns == 0 {
+            self.pattern = Pattern::default();
+            return;
+        }
+        let adjacent = p.tick.is_some_and(|last| last.wrapping_add(1) == t.tick);
+        if !adjacent {
+            *p = Pattern::default();
+        }
+        p.tick = Some(t.tick);
+        let mut flag = |kind: SignalKind, value: i32| {
+            let last = &mut self.last[kind as usize];
+            if last.is_none_or(|last| {
+                u64::from(t.tick.wrapping_sub(last)) * u64::from(t.dt_ns) >= 5_000_000_000
+            }) {
+                *last = Some(t.tick);
+                emit(TelemetrySignal {
+                    kind,
+                    tick: t.tick,
+                    value,
+                });
+            }
+        };
+        // Repeated fresh edges, never an ordinary held autojump.
+        let press = t.has(PRESSED);
+        if press
+            && !p.pressed
+            && let Some(old) = p.last_edge.replace(t.tick)
+        {
+            let span = t.tick.wrapping_sub(old);
+            if span >= 2 && u64::from(span) * u64::from(t.dt_ns) <= 150_000_000 {
+                p.intervals = if span == p.spacing {
+                    p.intervals.saturating_add(1)
+                } else {
+                    1
+                };
+                p.spacing = span;
+                if p.intervals >= 7 {
+                    flag(SignalKind::Cadence, span as i32);
+                }
+            } else {
+                p.intervals = 0;
+            }
+        }
+        p.pressed = press;
+        // Count full-strength left/right transitions with zero neutral ticks.
+        let side = if !t.has(AIR) {
+            0
+        } else if t.side >= 100. {
+            1
+        } else if t.side <= -100. {
+            -1
+        } else {
+            0
+        };
+        if side == 0 {
+            p.flips = 0;
+        } else if side == -p.side {
+            if p.flips == 0
+                || u64::from(t.tick.wrapping_sub(p.first_flip)) * u64::from(t.dt_ns) > 400_000_000
+            {
+                p.first_flip = t.tick;
+                p.flips = 0;
+            }
+            p.flips = p.flips.saturating_add(1);
+            if p.flips >= 6 {
+                flag(SignalKind::Reversals, i32::from(p.flips));
+                p.flips = 0;
+            }
+        }
+        p.side = side;
+        if adjacent && !t.has(TURN_KEY) && t.yaw_delta.abs() >= 120. {
+            flag(SignalKind::YawSnap, libm::roundf(t.yaw_delta * 100.) as i32);
+        }
+    }
+}
+#[derive(Default, Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SignalCounts {
+    pub samples: u64,
+    pub flags: [u32; 3],
+    pub dropped: u32,
+}
+impl std::fmt::Display for SignalCounts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "samples={} cadence={} reversals={} yaw_snap={} dropped={}",
+            self.samples, self.flags[0], self.flags[1], self.flags[2], self.dropped
+        )
+    }
+}
+
+#[derive(Default)]
+pub struct Monitor {
+    detector: AnticheatDetector,
+    pub counts: SignalCounts,
+}
+impl Monitor {
+    pub fn reset(&mut self) {
+        self.detector.reset();
+    }
+
+    pub fn observe(&mut self, t: TelemetrySample) {
+        self.counts.samples += 1;
+        self.detector.sample(t, &mut |e| {
+            let count = &mut self.counts.flags[e.kind as usize];
+            *count = count.saturating_add(1);
+        });
+    }
+
+    /// Mark externally observed transit events independently of simulation.
+    pub fn record(&mut self, tick: u32, cfg: Physics, player: &Player, m: &Movement, cut: bool) {
+        let mut t = observe(tick, cfg, player, m);
+        if cut {
+            t.flags |= TELEPORT;
+        }
+        self.observe(t);
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn turn_keys_exempt_yaw_only() {
+        let mut detector = AnticheatDetector::default();
+        let mut signals = [(SignalKind::Cadence, 0); 2];
+        let mut len = 0;
+        for tick in 1..=12 {
+            let t = TelemetrySample {
+                tick,
+                flags: WALK | AIR | if tick < 12 { TURN_KEY } else { 0 },
+                dt_ns: 10_000_000,
+                yaw_delta: 140.,
+                side: if tick % 2 == 0 { 400. } else { -400. },
+                ..Default::default()
+            };
+            detector.sample(t, &mut |e| {
+                signals[len] = (e.kind, e.tick);
+                len += 1;
+            });
+        }
+        assert_eq!(
+            signals,
+            [(SignalKind::Reversals, 7), (SignalKind::YawSnap, 12)]
+        );
+    }
+    #[test]
+    fn signals_are_byte_identical_allocation_free_and_log_only() {
+        for dt_ns in [15_000_000, 10_000_000, 7_812_500] {
+            let mut a = AnticheatDetector::default();
+            let mut b = AnticheatDetector::default();
+            let mut flags = [0; 3];
+            let stats = allocation_counter::measure(|| {
+                for tick in 1..=200 {
+                    let event = TelemetrySample {
+                        tick,
+                        dt_ns,
+                        flags: WALK
+                            | AIR
+                            | if (20..=60).contains(&tick) && tick % 3 == 0 || tick > 120 {
+                                PRESSED
+                            } else {
+                                0
+                            }
+                            | if tick == 15 { TELEPORT } else { 0 },
+                        side: if (70..=81).contains(&tick) {
+                            if tick % 2 == 0 { 400. } else { -400. }
+                        } else {
+                            0.
+                        },
+                        yaw_delta: if matches!(tick, 1 | 15 | 16 | 111) {
+                            160.
+                        } else {
+                            0.
+                        },
+                        ..Default::default()
+                    };
+                    let mut native = None;
+                    a.sample(event, &mut |e| {
+                        assert!(!matches!(e.tick, 1 | 15 | 16));
+                        flags[e.kind as usize] += 1;
+                        native = Some(e);
+                    });
+                    let bytes = |e: TelemetrySignal| {
+                        (e.kind as u8, e.tick.to_le_bytes(), e.value.to_le_bytes())
+                    };
+                    let mut second = None;
+                    b.sample(event, &mut |e| second = Some(bytes(e)));
+                    assert_eq!(native.map(bytes), second);
+                }
+            });
+            assert_eq!(flags, [1, 1, 1]);
+            assert_eq!(stats.count_total, 0);
+        }
+    }
+}

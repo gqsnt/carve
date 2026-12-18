@@ -2,11 +2,12 @@
 //! All mutable runner state is slot-local, including map I/O and ghosts.
 pub mod cin;
 pub mod courses;
+pub mod detect;
 mod extensions;
 pub mod ghost;
 mod mapvote;
 mod modes;
-pub use extensions::{Monitor, SignalCounts, observe};
+pub use detect::{Monitor, SignalCounts, observe};
 mod pages;
 mod practice;
 mod setup;
@@ -401,6 +402,8 @@ pub struct Runner {
     administrator: bool,
     pub hidden: bool,
     pub timer_tone: Option<(u64, carve_sim::game::TimerTone)>,
+    monitor: Monitor,
+    previous: [f32; 2],
     ext: extensions::Runtime,
     lines: records::Lines,
     card: carve_net::CourseContext,
@@ -443,6 +446,9 @@ impl Runner {
     pub fn set_authority(&mut self, grants: carve_db::admin::Grants) {
         self.editor = grants.edit;
         self.administrator = grants.admin;
+    }
+    pub fn signals(&self) -> Option<SignalCounts> {
+        Some(self.monitor.counts)
     }
     pub fn stage(&self) -> u16 {
         self.timer.stage
@@ -754,6 +760,8 @@ impl Runner {
             self.stage_ranks(services)?;
         }
         self.ext.reset();
+        self.previous = [0.; 2];
+        self.monitor.reset();
         for bot in self.ghosts.iter_mut().flatten() {
             bot.started = self.clock;
         }
@@ -988,6 +996,8 @@ impl Host {
             administrator: editor,
             hidden: false,
             ext: Default::default(),
+            monitor: Monitor::default(),
+            previous: [0.; 2],
             lines: Default::default(),
             card: carve_net::CourseContext {
                 map: carve_net::Text::from(services.name()).unwrap_or_default(),
@@ -1333,7 +1343,17 @@ impl Host {
             input,
             result,
         };
-        runner.telemetry(&mut services, &movement);
+        if !runner.watching() {
+            let t = detect::sample(
+                runner.clock as u32,
+                services.physics(),
+                &runner.player,
+                &movement,
+                &mut runner.previous,
+            );
+            runner.monitor.observe(t);
+            runner.present_sample(t);
+        }
         for plugin in &mut self.plugins {
             let m = result.movement;
             if m.jumped {

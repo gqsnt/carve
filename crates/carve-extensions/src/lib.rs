@@ -1,7 +1,6 @@
 //! Native first-party effects, expressed exclusively in the versioned data
 //! contract. This crate has no access to the game, sockets or database.
 #![no_std]
-pub mod anticheat;
 pub mod world;
 use ExtEffect::*;
 use carve_ext_abi::*;
