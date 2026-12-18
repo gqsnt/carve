@@ -61,17 +61,20 @@ impl Canvas<'_> {
             self.text(Body, name, x + 40., cy, PAPER);
         }
     }
-    fn message(&mut self, ui: &Interface) {
+    fn message(&mut self, g: &Game, ui: &Interface) {
+        let running = g.view.hud.phase == Phase::Running
+            && g.view.hud.watching.is_none()
+            && !ui.studio.active;
         use carve_net::NoticeTone;
         let h = self.size[1];
         let x = self.anchor(ui, 0.025);
         let limit = (ui.options.safe_zone.width(self.size) * 0.31).min(510.);
         let top = h * 0.70;
         let mut bottom = h * 0.87;
-        if ui.studio.active && ui.recent().next().is_none() {
+        if ui.studio.active && ui.recent(running).next().is_none() {
             self.text(Body, "Chat", x, bottom - 12., SUB);
         }
-        for line in ui.recent() {
+        for line in ui.recent(running) {
             if bottom < top + 22. {
                 break;
             }
@@ -166,7 +169,22 @@ impl Canvas<'_> {
             return;
         }
         let preview = ui.studio.active;
+        let editing = matches!(ui.panel, Panel::Chat | Panel::Console);
         let peek = ui.flow.peek();
+        if ui.flow.surface() == crate::interface::ContextSurface::Peek
+            && !preview
+            && ui.panel == Panel::Play
+        {
+            // Fixed outer rails leave the aiming area clear independently
+            // of the saved HUD Studio positions and ultrawide safe zone.
+            if m.show_context {
+                self.card(g, ui);
+            }
+            if m.show_standings {
+                self.standings(g, ui);
+            }
+            return;
+        }
         if ui.hud || peek > 0. {
             if m.show_context {
                 self.group(ui, boxes, R::Card, |c| c.card(g, ui));
@@ -197,7 +215,7 @@ impl Canvas<'_> {
             if m.show_split {
                 self.group(ui, boxes, R::Split, |c| c.split(g, ui));
             }
-            if m.show_ssj {
+            if m.show_ssj && !editing {
                 self.group(ui, boxes, R::Ssj, |c| c.history(g, ui));
             }
             if m.show_keypresses || g.view.hud.watching.is_some() {
@@ -206,7 +224,7 @@ impl Canvas<'_> {
             if m.show_saves {
                 self.group(ui, boxes, R::Saves, |c| c.saves(g, ui));
             }
-            if (m.show_sync || m.show_jumps) && !m.show_ssj {
+            if (m.show_sync || m.show_jumps) && !m.show_ssj && !editing {
                 self.group(ui, boxes, R::Stats, |c| c.stats(g, ui));
             }
             self.group(ui, boxes, R::Trainer, |c| c.widgets(g, ui));
@@ -221,7 +239,7 @@ impl Canvas<'_> {
                     if let Some(t) = g.view.playback {
                         self.scrub(t);
                     } else if m.show_chat {
-                        self.group(ui, boxes, R::Chat, |c| c.message(ui));
+                        self.group(ui, boxes, R::Chat, |c| c.message(g, ui));
                     }
                 }
                 if ui.zones && w >= 890. {
@@ -263,21 +281,28 @@ impl Canvas<'_> {
     pub(super) fn console(&mut self, ui: &Interface) {
         let [w, h] = self.size;
         let full = ui.panel == Panel::Console;
-        let x = 22.;
-        let width = (w - 2. * x).min(682.);
-        let height = if full {
-            (h - 200.).clamp(156., 410.)
-        } else {
-            56.
-        };
-        let y = if full { (h - height) * 0.46 } else { h - 183. };
+        let [x, mut y, width, mut height] =
+            crate::chat::Geometry::console([w, h], ui.options.console_height).rect;
+        if !full {
+            height = 56.;
+            y = h - 183.;
+        }
         self.modal([x, y, width, height]);
         if full {
             self.text(Body, "Console", x + 18., y + 24., MINT);
             let tip = if ui.text.scroll > 0 {
-                label!("{} earlier    PgDn   Newer", ui.text.scroll)
+                label!(
+                    "{} earlier     PgDn   Newer     Ctrl+H   {:?}",
+                    ui.text.scroll,
+                    ui.options.console_height
+                )
+            } else if width > 530. {
+                label!(
+                    "Tab   Complete     ↑ ↓   History     Ctrl+H   {:?}",
+                    ui.options.console_height
+                )
             } else {
-                label!("Tab   Complete     ↑ ↓   History     Esc   Close")
+                label!("Ctrl+H   {:?}", ui.options.console_height)
             };
             self.right(Small, &tip, x + width - 18., y + 24., SUB);
             self.rect([x + 17., y + 47., width - 34., 1.], 0., LINE);
@@ -292,7 +317,9 @@ impl Canvas<'_> {
                     ty -= 23.;
                 }
             }
-            for line in ui.text.log.iter().rev().skip(ui.text.scroll) {
+            let start = self.data.len();
+            let offset = ui.text.scroll_offset();
+            for (index, line) in ui.text.log.iter().rev().skip(offset as usize).enumerate() {
                 let mut pieces = [""; 8];
                 let mut input = line.as_str();
                 let mut n = 0;
@@ -310,17 +337,21 @@ impl Canvas<'_> {
                     input = input[piece.len()..].trim_start();
                     n += 1;
                 }
+                if index == 0 {
+                    ty += offset.fract() * n as f32 * 23.;
+                }
                 for piece in pieces[..n].iter().rev() {
-                    if ty < y + 64. {
+                    if ty < y + 40. {
                         break;
                     }
                     self.text(Mono, piece, x + 18., ty, PAPER);
                     ty -= 23.;
                 }
-                if ty < y + 64. {
+                if ty < y + 40. {
                     break;
                 }
             }
+            self.crop_lines(start, y + 53., y + height - 60.);
         }
         self.text_entry(ui, [x, y + height - 27., width], ">");
     }

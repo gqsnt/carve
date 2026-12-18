@@ -124,6 +124,30 @@ impl Bindings {
             .map(|e| e.key)
     }
 
+    pub(crate) fn course_hints(&self) -> [String; 3] {
+        let find = |commands: &[&str]| {
+            self.entries
+                .iter()
+                .find_map(|e| {
+                    let Action::Command(cmd) = &e.action else {
+                        return None;
+                    };
+                    let cmd = cmd.trim().trim_start_matches(['!', '/']);
+                    let cmd = cmd.strip_prefix("sm_").unwrap_or(cmd);
+                    commands
+                        .iter()
+                        .any(|name| cmd.eq_ignore_ascii_case(name))
+                        .then(|| e.key.label())
+                })
+                .unwrap_or_else(|| format!("!{}", commands[0]))
+        };
+        [
+            find(&["r", "restart"]),
+            find(&["spec", "spectate", "spec wr", "replay", "bot"]),
+            find(&["p", "practice"]),
+        ]
+    }
+
     pub fn labels(&self) -> [String; 6] {
         [FORWARD, LEFT, BACK, RIGHT, JUMP, DUCK]
             .map(|button| self.primary(button).map_or_else(|| "-".into(), Key::label))

@@ -549,7 +549,9 @@ impl Session {
                 self.lobby.wake_after().map(|delay| now + delay)
             }
         };
-        let animate = matches!(self.screen, Screen::Game(_)) || self.lobby.options.frames != 0;
+        let animate = matches!(self.screen, Screen::Game(_))
+            || self.lobby.options.frames != 0
+            || self.lobby.console.text.scrolling();
         if let Some(error) = self.lobby.options.profile.save_error() {
             if let Screen::Game(p) = &mut self.screen {
                 p.ui.message(&error);

@@ -2,7 +2,10 @@ use super::*;
 use arrayvec::ArrayVec;
 use carve_db::{MAX_ZONES, Zone};
 use carve_sim::{Bounds, MoveMode, Style, Vec3, game::Pose};
-use carve_sim::{SimRevision, buttons, game::StartPolicy};
+use carve_sim::{
+    SimRevision, buttons,
+    game::{Comparison, Gate, StartPolicy},
+};
 use ghost::Recorder;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -566,6 +569,7 @@ impl Attempt {
 
     fn set(&mut self, phase: Phase) {
         self.invalid_prespeed &= phase == Phase::Invalid;
+        self.capture.pending = None;
         self.phase = phase;
         if let Some(data) = &mut self.capture.data {
             data.discard();
@@ -864,7 +868,32 @@ impl Timer {
     }
 
     fn advance(&mut self, t: Trial<'_>, db: &mut dyn Storage, events: &mut Events) -> Result<()> {
-        if self.main.phase == Phase::Practice || t.player.mode == MoveMode::Noclip {
+        if self.main.phase == Phase::Practice {
+            // Walking through a finish in practice is a quiet visual edge.
+            // There is no competitive clock, award, capture, or audio event.
+            // Never infer success from occupancy, a skip, or noclip.
+            if t.player.mode != MoveMode::Noclip && !t.movement.result.overflow {
+                let route = t.course.route(t.board.stage)?;
+                for edge in t.crossings()? {
+                    let z = t.course.zones[edge.index];
+                    if !edge.arrival
+                        && edge.entering
+                        && route.finish.map_or(z.kind == ZoneKind::Finish, |i| {
+                            i == edge.index - usize::from(z.branch)
+                        })
+                    {
+                        self.comparison = Some(Comparison {
+                            gate: Gate::Finish,
+                            speed: speed(t.player),
+                            personal: None,
+                            world: None,
+                        });
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if t.player.mode == MoveMode::Noclip {
             return Ok(());
         }
         if t.movement.result.overflow || (self.main.phase == Phase::Running && t.illegal_turn()) {
@@ -907,6 +936,11 @@ impl Timer {
                     self.main.invalid_prespeed = true;
                     self.set(Phase::Invalid);
                 }
+                continue;
+            }
+            // Some maps teleport directly from the finish to the start.
+            // Keep the terminal edge until an actual new approach or reset.
+            if edge.arrival && self.main.phase == Phase::Finished {
                 continue;
             }
             let change = self.main.crossing(&t, route, edge)?;
@@ -963,6 +997,8 @@ impl Timer {
         if t.player.mode == MoveMode::Walk
             && t.player.grounded()
             && inside_single(t.player)
+            && !(self.main.phase == Phase::Finished
+                && (t.movement.result.teleported || inside_single(&t.movement.before)))
             && (self.main.phase != Phase::Ready || !t.movement.before.grounded())
         {
             self.set(Phase::Ready);

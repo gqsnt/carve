@@ -17,6 +17,64 @@ impl Hud {
         self.data.iter().filter(|q| q.style[0] == -3.).count()
     }
 
+    #[cfg(feature = "audio")]
+    pub(crate) fn check_peek(&self) -> Result<()> {
+        let [w, h] = self.logical.map(|v| v * self.atlas.scale);
+        ensure!(self.data.len() > 20, "empty Peek");
+        for q in &self.data {
+            let [x, y, a, b] = q.rect;
+            ensure!(
+                x + a * 0.5 <= 0.3 * w
+                    || x - a * 0.5 >= 0.7 * w
+                    || y + b * 0.5 <= 0.2 * h
+                    || y - b * 0.5 >= 0.8 * h,
+                "Peek covers aim at {x},{y}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "audio")]
+    pub(crate) fn check_editor(&self, geometry: crate::chat::Geometry) -> Result<()> {
+        let scale = self.atlas.scale;
+        let [x, y, w, h] = geometry.rect;
+        let start = self
+            .data
+            .iter()
+            .position(|q| {
+                q.rect
+                    == [
+                        (x + w * 0.5) * scale,
+                        (y + h * 0.5) * scale,
+                        w * scale,
+                        h * scale,
+                    ]
+            })
+            .context("modal panel")?;
+        ensure!(
+            self.data[start..].iter().all(|q| q.style[0] != -3.),
+            "halo on modal chrome"
+        );
+        let center = self.logical[0] * 0.5;
+        let edge = x + w;
+        ensure!(
+            edge < center - 120. && y + h < self.logical[1] * 0.90,
+            "modal overlaps speed"
+        );
+        // Check the actual timer, speed and vz quads too, including atlas padding.
+        for q in &self.data[..start] {
+            let [u, v, a, b] = q.rect.map(|f| f / scale);
+            if (u - center).abs() < 130. && v > 0.48 * self.logical[1] {
+                ensure!(
+                    u - a * 0.5 >= edge || v - b * 0.5 >= y + h,
+                    "modal overlaps central telemetry"
+                );
+            }
+        }
+        println!("HANDS modal=[{x},{y},{w},{h}] modal_halos=0 center_clear=true");
+        Ok(())
+    }
+
     pub(crate) fn check_pause(&self, frame: &[u8]) -> Result<()> {
         let w = (self.logical[0] * self.atlas.scale).round() as usize;
         let source = Atlas::new(self.atlas.scale, false)?;

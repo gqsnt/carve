@@ -181,8 +181,7 @@ impl Chat {
     pub fn pages(&self) -> usize {
         (chat::CORE.len() + self.channels.plugin_count()).div_ceil(8)
     }
-    pub fn click(&mut self, size: [f32; 2], p: [f32; 2]) -> bool {
-        let g = Geometry::new(size);
+    pub fn click(&mut self, g: Geometry, p: [f32; 2]) -> bool {
         for i in 0..self.cfg.tabs.len() {
             if hit(g.tab(i, self.cfg.tabs.len()), p) {
                 self.cfg.active = i;
@@ -213,21 +212,43 @@ fn hit([x, y, w, h]: [f32; 4], p: [f32; 2]) -> bool {
 }
 /// Shared by the HUD and hit-testing. The full panel is anchored while
 /// typing. The studio controls the collapsed feed used while running.
+#[derive(Clone, Copy)]
 pub struct Geometry {
     pub rect: [f32; 4],
 }
 impl Geometry {
-    pub fn new([w, h]: [f32; 2]) -> Self {
-        let width = (w - 44.).min(562.);
-        let height = (h - 108.).clamp(184., 272.);
-        let y = (h - height - 117.).max(8.);
+    pub fn chat(size: [f32; 2], preset: crate::config::Height) -> Self {
+        Self::panel(size, preset, false)
+    }
+    pub fn console(size: [f32; 2], preset: crate::config::Height) -> Self {
+        Self::panel(size, preset, true)
+    }
+    fn panel([w, h]: [f32; 2], preset: crate::config::Height, console: bool) -> Self {
+        use crate::config::Height::*;
+        let rows: f32 = match (console, preset) {
+            (false, Compact) => 3.,
+            (false, Normal) => 6.,
+            (false, Expanded) => 13.,
+            (true, Compact) => 6.,
+            (true, Normal) => 12.,
+            (true, Expanded) => 21.,
+        };
+        // Leave the central speed and its adjacent VZ field outside the
+        // text rail. Height is measured in complete rows at the HUD scale.
+        let width = (0.5 * w - 162.)
+            .clamp(340., if console { 682. } else { 562. })
+            .min(w - 44.);
+        let chrome = if console { 119. } else { 151. };
+        let bottom = (h * 0.88).max(chrome + 38.);
+        let visible = rows.min(((bottom - 12. - chrome) / 23.).floor().max(1.));
+        let height = chrome + 23. * visible;
         Self {
-            rect: [22., y, width, height],
+            rect: [22., bottom - height, width, height],
         }
     }
     pub fn tab(&self, i: usize, count: usize) -> [f32; 4] {
         let [x, y, w, _] = self.rect;
-        let width = (w - 20.) / count as f32;
+        let width = (w - 144.) / count as f32;
         [x + 10. + i as f32 * width, y + 8., width - 2., 30.]
     }
     pub fn check(&self, i: usize) -> [f32; 4] {
@@ -256,14 +277,14 @@ mod tests {
         c.channels.lease("practice")?;
         c.channels.lease("group")?;
         let size = [1280., 720.];
-        let g = Geometry::new(size);
+        let g = Geometry::chat(size, Default::default());
         let point = |[x, y, _, _]: [f32; 4]| [x + 2., y + 2.];
-        assert!(c.click(size, point(g.tab(1, 4))));
-        assert!(!c.click(size, point(g.check(0))));
+        assert!(c.click(g, point(g.tab(1, 4))));
+        assert!(!c.click(g, point(g.check(0))));
         assert_eq!(c.active().send, SendTo::Party);
-        assert!(c.click(size, point(g.check(1))));
-        assert!(!c.click(size, point(g.more())));
-        assert!(c.click(size, point(g.check(1))));
+        assert!(c.click(g, point(g.check(1))));
+        assert!(!c.click(g, point(g.more())));
+        assert!(c.click(g, point(g.check(1))));
         assert_eq!(
             c.active().mask(&c.channels),
             1 | bit(1) | bit(3) | bit(7) | bit(17)

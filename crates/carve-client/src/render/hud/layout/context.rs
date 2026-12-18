@@ -1,112 +1,183 @@
 use super::telemetry::{clock, delta, delta_color};
 use super::*;
-use carve_sim::{Mode, game::TimerTone};
+use crate::interface::{ContextSurface as Surface, ResultKind};
+use carve_sim::{Mode, Style};
+
+fn rules(mode: Mode, style: Style, auto: bool, interval: u32, limit: f32) -> ArrayString<256> {
+    let rate = 1_000_000_000. / f64::from(interval.max(1));
+    let tick = if rate.fract() == 0. {
+        label!("{rate:.0}")
+    } else {
+        label!("{rate:.1}")
+    };
+    match mode {
+        Mode::Surf => label!("{tick}t  ·  {limit:.0} max"),
+        Mode::Bhop => label!(
+            "{tick}t  ·  {}",
+            if auto && style != Style::Scroll {
+                "Auto"
+            } else {
+                "Scroll"
+            }
+        ),
+    }
+}
 
 impl Canvas<'_> {
     pub(super) fn card(&mut self, g: &Game, ui: &Interface) {
-        let opacity = if ui.studio.active {
-            1.
-        } else {
-            ui.flow.context()
-        };
-        if opacity <= 0. {
+        let surface = ui.flow.surface();
+        let peek = surface == Surface::Peek;
+        if !ui.studio.active && matches!(surface, Surface::Hidden | Surface::Finish) {
             return;
         }
-        let Some(card) = g.context() else { return };
         let start = self.data.len();
-        let x = self.anchor(ui, 0.025);
+        let x = if peek {
+            self.size[0] * 0.025
+        } else {
+            self.anchor(ui, 0.025)
+        };
         let mut y = self.size[1] * 0.05;
-        let width = (ui.options.safe_zone.width(self.size) * 0.43).min(360.);
-        let stage = card.stage > 0 && (card.stage_wr_ns.is_some() || card.stage_pb_ns.is_some());
-        let optional = [
-            card.wr_ns.is_some(),
-            card.pb_ns.is_some(),
-            stage,
-            card.spectators > 0,
-        ];
-        let rows = 2 + optional.into_iter().filter(|b| *b).count();
-        self.scrim([x - 21., y - 24., width, 24. * (rows + 1) as f32]);
-
-        let tier = card.tier.map_or_else(|| label!(""), |t| label!("T{t}"));
-        let name = self.fit(Label, &card.map, width - 45. - self.width(Small, &tier));
-        self.text(Label, name, x, y, PAPER);
-        self.text(Small, &tier, x + self.width(Label, name) + 11., y, SUB);
-
-        let course = if g.view.hud.single_stage {
-            label!("STAGE {}", card.stage)
-        } else if card.track == 0 {
-            label!("MAIN")
+        let width = (if peek {
+            self.size[0] * 0.275 - 24.
         } else {
-            label!("BONUS {}", card.track)
-        };
-        let mut style = label!("{}", card.style.label());
-        style.make_ascii_uppercase();
-        let rate = 1_000_000_000. / f64::from(card.interval_ns);
-        let tick = if rate.fract() == 0. {
-            label!("{rate:.0}")
+            ui.options.safe_zone.width(self.size) * 0.45
+        })
+        .min(430.);
+        let h = g.view.hud;
+        if surface == Surface::EndSummary {
+            self.summary(g, ui, x, y, width);
+            return;
+        }
+        let card = g
+            .context()
+            .filter(|c| c.track == h.track && c.style == g.view.player.style);
+        let stage = peek && h.stages > 1;
+        let practicing = g.stance() == carve_sim::game::Stance::Practice;
+        let rows = if peek {
+            6 + usize::from(stage)
+        } else if practicing {
+            3
         } else {
-            label!("{rate:.1}")
+            4
         };
-        let rules = label!(
-            "{course}  ·  {style}  ·  {tick}t  ·  {:.0} max",
-            card.max_velocity
+        self.scrim([x - 18., y - 22., width + 34., rows as f32 * 25. + 19.]);
+        let mut detail = label!("");
+        if let Some(t) = card.and_then(|c| c.tier) {
+            let _ = write!(detail, "T{t}   ·   ");
+        }
+        if h.single_stage {
+            let _ = write!(detail, "Stage {}", h.stage);
+        } else if h.track == 0 {
+            detail.push_str("Main");
+        } else {
+            let _ = write!(detail, "Bonus {}", h.track);
+        }
+        if g.view.player.style != Style::Normal || peek {
+            let _ = write!(detail, "   ·   {}", g.view.player.style.label());
+        }
+        let name = card
+            .as_ref()
+            .map_or(g.arena.name.as_str(), |v| v.map.as_str());
+        let title = self.fit(
+            Label,
+            name,
+            (width - self.width(Small, &detail) - 18.).max(width * 0.4),
         );
-        y += 24.;
-        self.text(Small, self.fit(Small, &rules, width - 30.), x, y, SUB);
-        let at = x + 36. + self.width(Body, "00:00.000");
-        if let Some(wr) = card.wr_ns {
-            y += 24.;
+        self.text(Label, title, x, y, PAPER);
+        let dx = self.width(Label, title) + 14.;
+        self.text(Small, self.fit(Small, &detail, width - dx), x + dx, y, SUB);
+        y += 25.;
+        let text = rules(
+            g.mode(),
+            g.view.player.style,
+            g.physics.autobhop,
+            g.physics.rate.interval().subsec_nanos(),
+            g.physics.max_velocity,
+        );
+        self.text(Body, &text, x, y, SUB);
+        if practicing {
+            y += 25.;
+            self.text(Small, "PRACTICE  ·  UNRANKED", x, y, theme::AMBER);
+        }
+        if !practicing || peek {
+            let at = x + 40. + self.width(Body, "00:00.000");
+            y += 27.;
             self.text(Small, "WR", x, y, theme::GOLD);
-            self.right(Body, &clock(wr, None), at, y, PAPER);
-            if let Some(holder) = card.holder {
+            if let Some(ns) = h.wr_ns.or_else(|| card.and_then(|c| c.wr_ns)) {
+                self.right(Body, &clock(ns, None), at, y, theme::GOLD);
+                if let Some(holder) = card.filter(|c| c.wr_ns == Some(ns)).and_then(|c| c.holder) {
+                    self.text(
+                        Body,
+                        self.fit(Body, &holder, x + width - at - 18.),
+                        at + 16.,
+                        y,
+                        PAPER,
+                    );
+                }
+            } else {
+                self.text(Body, "No record yet", x + 40., y, SUB);
+            }
+            y += 25.;
+            self.text(Small, "PB", x, y, MINT);
+            if let Some(ns) = h.pr_ns.or_else(|| card.and_then(|c| c.pb_ns)) {
+                self.right(Body, &clock(ns, None), at, y, MINT);
+                if let Some((pos, total)) =
+                    card.filter(|c| c.pb_ns == Some(ns)).and_then(|c| c.rank)
+                {
+                    let rank = label!("#{pos} / {total}");
+                    if pos <= 10 {
+                        self.badge(&rank, at + 22., y, usize::from(pos > 1));
+                    } else {
+                        self.text(Small, &rank, at + 16., y, SUB);
+                    }
+                }
+            } else {
+                self.text(Body, "First completion", x + 40., y, SUB);
+            }
+        }
+        if peek {
+            if stage {
+                y += 31.;
+                self.text(Small, &label!("S{}", h.stage), x, y, SUB);
+                let mut u = x + 40.;
+                let c = card.filter(|c| c.stage == h.stage);
+                for (name, time, ink) in [
+                    ("WRCP", c.and_then(|c| c.stage_wr_ns), theme::GOLD),
+                    ("PB", c.and_then(|c| c.stage_pb_ns), MINT),
+                ] {
+                    let value = time.map_or_else(|| label!("—"), |ns| clock(ns, None));
+                    let row = label!("{name}  {value}");
+                    self.text(Small, &row, u, y, ink);
+                    u += self.width(Small, &row) + 18.;
+                }
+            }
+            // A zero count also represents a withheld count. It must not be
+            // reconstructed by counting public spectator rows.
+            if let Some(n) = card.map(|v| v.spectators).filter(|n| *n > 0) {
+                y += 26.;
+                self.text(Small, &label!("{n} watching"), x, y, SUB);
+            }
+            if h.phase == Phase::Running || h.phase == Phase::Finished {
+                y += 30.;
                 self.text(
-                    Body,
-                    self.fit(Body, &holder, (x + width - at - 45.).min(161.)),
-                    at + 16.,
+                    Label,
+                    &clock(h.elapsed_ns, Some(ui.options.timer_step_ms)),
+                    x,
                     y,
-                    theme::SKY,
+                    PAPER,
                 );
             }
         }
-        if let Some(pb) = card.pb_ns {
-            y += 24.;
-            self.text(Small, "PB", x, y, MINT);
-            self.right(Body, &clock(pb, None), at, y, PAPER);
-            if let Some((pos, total)) = card.rank {
-                let rank = label!("#{pos}/{total}");
-                if pos <= 10 {
-                    self.badge(&rank, at + 16., y, usize::from(pos > 1));
+        if !ui.studio.active {
+            self.opacity(
+                start,
+                if peek {
+                    ui.flow.peek()
                 } else {
-                    self.text(Small, &rank, at + 16., y, SUB);
-                }
-            }
-        }
-        if stage {
-            y += 24.;
-            self.text(Small, &label!("S{}", card.stage), x, y, SUB);
-            let mut u = x + 37.;
-            for (name, time, ink) in [
-                ("WRCP", card.stage_wr_ns, theme::GOLD),
-                ("PB", card.stage_pb_ns, MINT),
-            ] {
-                if let Some(ns) = time {
-                    self.text(Small, name, u, y, ink);
-                    u += self.width(Small, name) + 7. + self.width(Small, "00:00.000");
-                    self.right(Small, &clock(ns, None), u, y, PAPER);
-                    u += 14.;
-                }
-            }
-        }
-        if card.spectators > 0 {
-            self.text(
-                Small,
-                &label!("{} watching", card.spectators),
-                x,
-                y + 24.,
-                SUB,
+                    ui.flow.context()
+                },
             );
         }
-        self.opacity(start, opacity);
     }
 
     fn badge(&mut self, text: &str, x: f32, y: f32, ordinal: usize) {
@@ -121,104 +192,125 @@ impl Canvas<'_> {
         self.halo = halo;
     }
 
-    pub(super) fn finish(&mut self, g: &Game, ui: &Interface) {
+    fn summary(&mut self, g: &Game, ui: &Interface, x: f32, y: f32, width: f32) {
         let s = g.view.hud;
+        self.scrim([x - 18., y - 22., width + 34., 103.]);
+        let at = x + 52. + self.width(Body, "00:00.000");
+        self.text(Body, "Last", x, y, SUB);
+        self.right(Body, &clock(s.elapsed_ns, None), at, y, PAPER);
+        self.text(Body, "Best", x, y + 26., SUB);
+        let best = s.pr_ns.map_or_else(|| label!("—"), |t| clock(t, None));
+        self.right(Body, &best, at, y + 26., MINT);
+        let mut left = x;
+        for (hint, label) in ui.hints.iter().zip(["Restart", "Watch", "Practice"]) {
+            let label = label!("{hint}  {label}");
+            self.text(Small, &label, left, y + 58., PAPER);
+            left += self.width(Small, &label) + 21.;
+        }
+    }
+
+    pub(super) fn finish(&mut self, g: &Game, ui: &Interface) {
         let x = self.size[0] * 0.5;
-        let mut y = self.size[1] * 0.31;
-        if s.phase != Phase::Finished {
+        let mut y = self.size[1] * 0.254;
+        if ui.flow.surface() != Surface::Finish {
             if ui.studio.active {
                 self.center(Label, "Finish", x, y, SUB);
             }
             return;
         }
-        self.center(Time, &clock(s.elapsed_ns, None), x, y, PAPER);
-        let card = g.context().unwrap_or_default();
-        let comparison = s.comparison.filter(|c| c.gate == Gate::Finish);
-        let pb = matches!(
-            card.finish,
-            Some(TimerTone::PersonalBest | TimerTone::GroupUp | TimerTone::WorldRecord)
-        );
-        let wr = card.finish == Some(TimerTone::WorldRecord);
-        let mut rows = [None; 2];
-        for (i, (tag, new, base, fresh)) in [
-            (
-                "PB",
-                "NEW PB",
-                comparison.and_then(|c| c.personal),
-                pb && !wr,
-            ),
-            ("WR", "NEW WR", comparison.and_then(|c| c.world), wr),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if base.is_none() && !fresh {
-                continue;
+        let s = g.view.hud;
+        let (heading, ink) = match ui.flow.result() {
+            ResultKind::Practice => {
+                self.center(Body, "PRACTICE  ·  UNRANKED", x, y + 27., theme::AMBER);
+                return;
             }
-            let role = if fresh { new } else { tag };
-            let text = base.map_or_else(|| label!(""), |d| delta(d.millis, true));
-            let ink = if i == 1 { theme::GOLD } else { MINT };
-            let color = base.map_or(SUB, |d| delta_color(d.millis, false));
-            let width = self.width(Body, role)
-                + if text.is_empty() {
-                    0.
-                } else {
-                    7. + self.width(Body, &text)
-                };
-            rows[i] = Some((role, ink, text, color, width));
-        }
-        let gap = if rows.iter().all(Option::is_some) {
-            26.
-        } else {
-            0.
+            ResultKind::World => ("WORLD RECORD", theme::GOLD),
+            ResultKind::Group => ("GROUP UP", MINT),
+            ResultKind::Personal => ("PERSONAL BEST", MINT),
+            ResultKind::First => ("FIRST COMPLETION", MINT),
+            ResultKind::Finish => ("FINISH", PAPER),
         };
-        let width = rows.iter().flatten().map(|r| r.4).sum::<f32>() + gap;
-        if width > 0. {
-            y += 28.;
-            let mut u = x - width * 0.5;
-            for (i, (role, ink, text, color, w)) in rows.into_iter().flatten().enumerate() {
-                if i != 0 {
-                    self.center(Body, "·", u - gap * 0.5, y, SUB);
+        self.center(Label, heading, x, y, ink);
+        y += 39.;
+        self.center(Speed, &clock(s.elapsed_ns, None), x, y, PAPER);
+        let comparison = s.comparison.filter(|c| c.gate == Gate::Finish);
+        if let Some(c) = comparison {
+            let mut deltas = [None; 2];
+            for (i, (tag, base)) in [("PB", c.personal), ("WR", c.world)]
+                .into_iter()
+                .enumerate()
+            {
+                if let Some(d) = base {
+                    let text = label!("{tag}  {}", delta(d.millis, true));
+                    let width = self.width(Body, &text);
+                    deltas[i] = Some((text, delta_color(d.millis, i == 1), width));
                 }
-                self.text(Body, role, u, y, ink);
-                self.right(Body, &text, u + w, y, color);
-                u += w + gap;
             }
-        }
-        if let Some((pos, total)) = card.rank {
-            y += 24.;
-            let rank = label!("#{pos}/{total}");
-            let gain = card.rank_gain.unwrap_or_default();
-            let change = if gain > 0 {
-                label!("↑{gain}")
+            let gap = if deltas.iter().all(Option::is_some) {
+                26.
             } else {
-                label!("")
+                0.
             };
-            let left = x - (self.width(Body, &rank) + self.width(Body, &change)) / 2.;
-            self.text(Body, &rank, left, y, PAPER);
-            self.text(Body, &change, left + self.width(Body, &rank) + 8., y, MINT);
-        }
-        match g.mode() {
-            Mode::Bhop => {
-                let stats = label!(
-                    "{} jumps  ·  {:.1}% sync  ·  {} strafes",
-                    s.jumps,
-                    f32::from(s.sync) * 0.01,
-                    s.strafes
-                );
-                self.center(Small, &stats, x, y + 23., SUB);
-            }
-            Mode::Surf => {
-                if let Some(c) = comparison {
-                    self.center(
-                        Small,
-                        &label!("{:.0} at finish", f64::from(c.speed) * 0.01),
-                        x,
-                        y + 23.,
-                        SUB,
-                    );
+            let width = deltas.iter().flatten().map(|r| r.2).sum::<f32>() + gap;
+            if width > 0. {
+                y += 34.;
+                let mut u = x - width * 0.5;
+                for (text, ink, w) in deltas.into_iter().flatten() {
+                    self.text(Body, &text, u, y, ink);
+                    u += w + gap;
                 }
             }
+            if let Some(card) = g.context().filter(|c| {
+                c.track == s.track
+                    && c.style == g.view.player.style
+                    && c.finish.is_some()
+                    && c.pb_ns == s.pr_ns
+                    && c.wr_ns == s.wr_ns
+            }) && let Some((pos, total)) = card.rank
+            {
+                y += 26.;
+                let mut rank = label!("#{pos} / {total}");
+                if let Some(up) = card.rank_gain.filter(|n| *n > 0) {
+                    let _ = write!(rank, "    ↑{up}");
+                }
+                self.center(Body, &rank, x, y, MINT);
+            }
         }
+        let stats = match g.mode() {
+            Mode::Bhop => label!(
+                "{} jumps  ·  {:.1}% sync  ·  {} strafes",
+                s.jumps,
+                f32::from(s.sync) * 0.01,
+                s.strafes
+            ),
+            Mode::Surf => comparison.map_or_else(
+                || label!(""),
+                |c| label!("{:.0} u/s at finish", f64::from(c.speed) * 0.01),
+            ),
+        };
+        self.center(Small, &stats, x, y + 25., SUB);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rules_are_mode_and_style_specific() {
+        for style in Style::ALL {
+            let r = rules(Mode::Bhop, style, true, 10_000_000, 999999.);
+            assert_eq!(
+                r.as_str(),
+                if style == Style::Scroll {
+                    "100t  ·  Scroll"
+                } else {
+                    "100t  ·  Auto"
+                }
+            );
+        }
+        assert_eq!(
+            rules(Mode::Surf, Style::Normal, true, 15_000_000, 3500.).as_str(),
+            "66.7t  ·  3500 max"
+        );
     }
 }

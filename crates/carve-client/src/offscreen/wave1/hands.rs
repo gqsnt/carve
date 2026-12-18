@@ -77,6 +77,21 @@ fn hands_overlay() -> Result<()> {
     let (gpu, out) = setup()?;
     let o = outfit("hands", "bhop_lego2", true)?;
     let mut play = stage(o.clone(), &gpu, &Target::new(&gpu, 1920, 1080)?)?;
+    play.ui.update(&play.game, Duration::ZERO);
+    play.ui.text.log.clear();
+    for _ in 0..10 {
+        ensure!(play.game.enqueue("!r"), "queue full");
+        play.game.step(play.game.view.player.look())?;
+        play.ui
+            .update(&play.game, play.game.physics.rate.interval());
+    }
+    assert!(
+        play.ui.text.log.is_empty(),
+        "restart generated chat: {:?}",
+        play.ui.text.log
+    );
+    assert_eq!(play.ui.recent(true).count(), 0);
+    println!("HANDS bhop_lego2 100t restarts=10 calm_lines=0");
     directory(&mut play)?;
     super::super::fixtures::records(&mut play)?;
     let mut menu = Lobby::new(o);
@@ -222,5 +237,134 @@ fn hands_boot() -> Result<()> {
             gpu.check()?;
         }
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Local maps, rendered course surfaces and HUD telemetry"]
+fn hands_course() -> Result<()> {
+    let (gpu, out) = setup()?;
+    let initial = Target::new(&gpu, 1920, 1080)?;
+    for (map, mode) in [("bhop_lego2", "bhop"), ("surf_4am", "surf")] {
+        let o = outfit("hands", map, true)?;
+        let mut play = stage(o, &gpu, &initial)?;
+        directory(&mut play)?;
+        let base = play.game.view;
+        for size in sizes() {
+            let [w, h] = size;
+            play.resize(&gpu, size)?;
+            let frame = Frame {
+                gpu: &gpu,
+                target: Target::new(&gpu, w, h)?,
+                out: out.clone(),
+                size,
+            };
+            course_frames(&mut play, &frame, base, mode)?;
+            typing_frames(&mut play, &frame, mode)?;
+        }
+    }
+    Ok(())
+}
+
+fn course_frames(p: &mut Play, frame: &Frame, base: carve_net::View, mode: &str) -> Result<()> {
+    use crate::interface::ContextSurface::*;
+    for (tag, expected) in [
+        ("start", Start),
+        ("finish", Finish),
+        ("summary", EndSummary),
+        ("peek", Peek),
+        ("practice-end", Finish),
+        ("flow", Hidden),
+    ] {
+        p.game.view = base;
+        p.game.controls.scores = false;
+        feel::setup_card(p)?;
+        feel::frame(
+            p,
+            match tag {
+                "summary" | "practice-end" => "finish",
+                _ => tag,
+            },
+        )?;
+        if tag == "summary" {
+            p.game.view.view_epoch += 1;
+            p.game.motion.cut(&p.game.view, &p.game.physics);
+            p.ui.update(&p.game, Duration::from_secs(4));
+        }
+        if tag == "practice-end" {
+            p.game.view.hud.phase = Phase::Practice;
+            p.game.view.hud.elapsed_ns = 0;
+            p.ui.update(&p.game, Duration::ZERO);
+        }
+        assert_eq!(p.ui.flow.surface(), expected, "{tag}");
+        frame.check(p, &format!("{mode}-{tag}"), None)?;
+        if tag == "peek" {
+            p.hud.check_peek()?;
+        }
+    }
+    Ok(())
+}
+
+fn typing_frames(p: &mut Play, frame: &Frame, mode: &str) -> Result<()> {
+    use crate::{chat::Geometry, config::Height, interface::Panel};
+    use carve_net::{SessionId, chat};
+    for (i, (name, channel, body)) in [
+        ("Kai", chat::WORLD, "Anyone trying the bonus?"),
+        ("André", chat::PARTY, "Just finished a clean run."),
+        ("Rowan", chat::HUB, "Which channel are you on?"),
+        ("Nova", chat::WORLD, "I'm still learning the last jump."),
+        ("Marin", chat::PARTY, "Nice time!"),
+        ("Kai", chat::WORLD, "See you at the start."),
+        ("Sol", chat::HUB, "Anyone up for a race?"),
+        ("River", chat::WORLD, "I'm in."),
+        ("Ezra", chat::WORLD, "Waiting for one more."),
+        ("Nova", chat::PARTY, "Ready."),
+        ("Sol", chat::HUB, "Starting in a minute."),
+        ("Kai", chat::WORLD, "Good luck!"),
+        ("André", chat::PARTY, "Thanks!"),
+        ("River", chat::WORLD, "One more run."),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        p.ui.tagged(
+            &format!("{name}{}{body}", chat::SEPARATOR),
+            chat::Span {
+                author: SessionId(120 + i as u32),
+                name_len: name.len() as u8,
+                channel,
+            },
+        );
+    }
+    assert_eq!(p.ui.recent(true).count(), 0);
+    for panel in [Panel::Chat, Panel::Console] {
+        let chat = panel == Panel::Chat;
+        p.ui.open(&mut p.game, panel);
+        if chat {
+            p.ui.text.insert("Ready for another run?");
+        } else {
+            for i in 1..=12 {
+                p.ui.message(&format!("Saved location {i}"));
+            }
+            p.ui.text.insert("!saves");
+        }
+        let mut last = 0.;
+        for height in [Height::Compact, Height::Normal, Height::Expanded] {
+            let size = p.hud.logical;
+            let g = if chat {
+                p.ui.options.chat_height = height;
+                Geometry::chat(size, height)
+            } else {
+                p.ui.options.console_height = height;
+                Geometry::console(size, height)
+            };
+            let tag = format!("{mode}-{panel:?}-{height:?}").to_ascii_lowercase();
+            frame.check(p, &tag, None)?;
+            p.hud.check_editor(g)?;
+            assert!(g.rect[3] > last);
+            last = g.rect[3];
+        }
+    }
+    p.ui.open(&mut p.game, Panel::Play);
     Ok(())
 }

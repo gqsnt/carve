@@ -95,6 +95,11 @@ impl Plugin for Navigation {
                 if previous != r.board {
                     r.ranks(s)?;
                 }
+                // Restart is acknowledged by the authoritative reset, timer
+                // and start card. Repeating it should not fill the chat log.
+                if matches!(cmd.name, "r" | "restart") {
+                    return Ok(());
+                }
                 let style = r.player.style.label();
                 if r.board.stage != 0 {
                     let stage = r.board.stage;

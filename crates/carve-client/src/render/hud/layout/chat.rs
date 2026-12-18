@@ -68,8 +68,30 @@ impl Canvas<'_> {
         }
         height
     }
+    /// Clip translated glyphs in the instance stream. This keeps smooth
+    /// scrolling inside the panel without a scissor pass or another draw.
+    pub(super) fn crop_lines(&mut self, start: usize, top: f32, bottom: f32) {
+        let scale = self.a.scale;
+        for q in &mut self.data[start..] {
+            let h = q.rect[3];
+            let y = q.rect[1] - h * 0.5;
+            let a = y.max((top * scale).round());
+            let b = (y + h).min((bottom * scale).round());
+            if b <= a {
+                q.color[3] = 0;
+                continue;
+            }
+            if a > y || b < y + h {
+                q.uv[1] += q.uv[3] * ((a - y) / h);
+                q.uv[3] *= (b - a) / h;
+                q.rect[1] = (a + b) * 0.5;
+                q.rect[3] = b - a;
+            }
+        }
+    }
+
     pub(super) fn chat_panel(&mut self, ui: &Interface) {
-        let g = Geometry::new(self.size);
+        let g = Geometry::chat(self.size, ui.options.chat_height);
         let [x, y, w, h] = g.rect;
         let chat = &ui.chat;
         self.modal(g.rect);
@@ -89,6 +111,13 @@ impl Canvas<'_> {
                 if active { MINT } else { SUB },
             );
         }
+        self.right(
+            Small,
+            &label!("Ctrl+H   {:?}", ui.options.chat_height),
+            x + w - 15.,
+            y + 23.,
+            SUB,
+        );
         for (i, (id, name)) in chat.channels.all().skip(chat.page * 8).take(8).enumerate() {
             let [cx, cy, cw, ch] = g.check(i);
             let cy = cy + ch * 0.5;
@@ -127,16 +156,26 @@ impl Canvas<'_> {
         self.rect([x + 14., top - 4., w - 28., 1.], 0., LINE);
         self.rect([x + 14., y + h - 47., w - 28., 1.], 0., LINE);
         let mut bottom = y + h - 54.;
-        let skip = ui
+        let offset = ui
             .text
-            .scroll
-            .min(ui.visible_lines().count().saturating_sub(1));
-        for line in ui.visible_lines().skip(skip) {
-            if bottom - top < 23. {
+            .scroll_offset()
+            .min(ui.visible_lines().count().saturating_sub(1) as f32);
+        let start = self.data.len();
+        let mut shift = 0.;
+        for (i, line) in ui.visible_lines().skip(offset as usize).enumerate() {
+            if bottom + shift <= top {
                 break;
             }
-            bottom -= self.chat_line(ui, line, [x, bottom, w, top]);
+            let used = self.chat_line(ui, line, [x, bottom, w, top - shift - 23.]);
+            if i == 0 {
+                shift = (offset.fract() * used * self.a.scale).round() / self.a.scale;
+            }
+            bottom -= used;
         }
+        for q in &mut self.data[start..] {
+            q.rect[1] += shift * self.a.scale;
+        }
+        self.crop_lines(start, top, y + h - 54.);
         if ui.visible_lines().next().is_none() {
             self.text(
                 Body,

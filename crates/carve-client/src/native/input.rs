@@ -322,6 +322,16 @@ impl Session {
         }
         let game = &mut p.game;
         let ui = &mut p.ui;
+        if matches!(ui.panel, Panel::Console | Panel::Chat) && self.ctrl && k == KeyH {
+            if !e.repeat {
+                match self.lobby.cycle_height(ui.panel) {
+                    Ok(h) if ui.panel == Panel::Chat => ui.options.chat_height = h,
+                    Ok(h) => ui.options.console_height = h,
+                    Err(e) => ui.message(&e.to_string()),
+                }
+            }
+            return Intent::None;
+        }
         if ui.studio.active {
             if down && self.focused && !e.repeat {
                 match k {
@@ -551,8 +561,9 @@ impl Session {
                 p.y as f32 * size[1] / s.height.max(1) as f32,
             ];
             if ui.panel == Panel::Chat {
-                if ui.chat.click(size, point) {
-                    ui.text.scroll = 0;
+                let g = carve_client::chat::Geometry::chat(size, ui.options.chat_height);
+                if ui.chat.click(g, point) {
+                    ui.text.reset_scroll();
                     let profile = &mut self.lobby.options.profile;
                     if let Err(e) = profile.update(|c| {
                         c.chat = ui.chat.cfg.clone();
@@ -606,7 +617,10 @@ impl Session {
                 }
             }
             Screen::Game(p) if matches!(p.ui.panel, Panel::Console | Panel::Chat) && y != 0. => {
-                p.ui.text.scroll_lines(if y > 0. { 1 } else { -1 });
+                p.ui.text.wheel(match delta {
+                    MouseScrollDelta::LineDelta(_, lines) => f64::from(lines),
+                    MouseScrollDelta::PixelDelta(px) => px.y / 23.,
+                });
             }
             _ => (),
         }

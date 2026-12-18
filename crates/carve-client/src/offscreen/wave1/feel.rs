@@ -79,7 +79,7 @@ pub(super) fn setup_card(p: &mut Play) -> Result<()> {
         stage_wr_ns: (!bhop).then_some(8_120_000_000),
         stage_pb_ns: (!bhop).then_some(8_541_000_000),
         spectators: 3,
-        prespeed_limit: bhop.then_some(300.),
+        prespeed_limit: None,
         ..Default::default()
     });
     g.test_scores = Some(Box::new(scores()?));
@@ -101,6 +101,13 @@ pub(super) fn frame(p: &mut Play, tag: &str) -> Result<()> {
     if tag == "cvd" {
         ui.options.palette = Palette::Cvd;
     }
+    if tag == "peek" {
+        g.view.hud.phase = Phase::Ready;
+        ui.update(g, Duration::from_millis(250));
+        g.view.hud.phase = Phase::Running;
+        g.motion.vh = if bhop { 369 } else { 343 };
+        ui.update(g, g.physics.rate.interval());
+    }
     let v = &mut g.view;
     let phase = match tag {
         "start" => Phase::Ready,
@@ -110,7 +117,13 @@ pub(super) fn frame(p: &mut Play, tag: &str) -> Result<()> {
     v.hud = Readout {
         phase,
         stage: if bhop { 1 } else { 3 },
-        stages: if bhop { 1 } else { 8 },
+        stages: if bhop {
+            1
+        } else if g.arena.name == "surf_4am" {
+            7
+        } else {
+            8
+        },
         checkpoints: if bhop { 10 } else { 0 },
         checkpoint: if bhop { 4 } else { 0 },
         jumps: 142,
@@ -147,11 +160,14 @@ pub(super) fn frame(p: &mut Play, tag: &str) -> Result<()> {
         card.rank = Some((9, 902));
         card.wr_ns = Some(52_566_000_000);
         card.pb_ns = Some(v.hud.elapsed_ns);
+        v.hud.wr_ns = card.wr_ns;
+        v.hud.pr_ns = card.pb_ns;
+        v.timer_tone = Some((v.tick, TimerTone::PersonalBest));
     }
     v.widgets = Default::default();
     v.player.equipment.active = Weapon::Knife;
     let speed = if phase == Phase::Ready {
-        if bhop { 285. } else { 0. }
+        if bhop { 250. } else { 0. }
     } else if bhop && preset == Preset::Telemetry {
         532.
     } else if bhop {

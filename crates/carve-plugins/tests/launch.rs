@@ -426,3 +426,34 @@ fn free_strafe_finish_cooked_pair_and_turn_splice() -> Result<()> {
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+fn finish_teleport_keeps_result_until_new_approach() -> Result<()> {
+    let map = fixture(2000., 500.)?;
+    let layout = "0 start 0 -500 -500 -16 500 500 256 350 0 0 6 0 0
+0 end 0 609 -500 -16 640 500 256 0";
+    let mut h = host(&map, Mode::Bhop, Physics::BHOP, layout)?;
+    let mut r = h.join(&map, "Return", false)?;
+    land(&mut h, &map, &mut r, 260., 0)?;
+    r.player.position.x = 515.;
+    r.player.velocity.x = 260.;
+    h.step(&map, &mut r, keys(0))?;
+    assert_eq!(r.phase(), Phase::Running);
+    r.player.position = Vec3::new(589., 200., 10.);
+    r.player.ground = None;
+    r.player.velocity = Vec3::X * 1200.;
+    let crossing = h.step(&map, &mut r, keys(0))?;
+    assert!(crossing.teleported);
+    let at = r.readout();
+    assert_eq!(at.phase, Phase::Finished);
+    assert!(at.elapsed_ns > 0);
+    for _ in 0..410 {
+        h.step(&map, &mut r, keys(0))?;
+    }
+    assert_eq!(r.phase(), Phase::Finished);
+    assert_eq!(at.elapsed_ns, r.readout().elapsed_ns);
+    h.command(&map, &mut r, "!r")?;
+    assert_eq!(r.readout().elapsed_ns, 0);
+    assert!(r.context().finish.is_none());
+    Ok(())
+}

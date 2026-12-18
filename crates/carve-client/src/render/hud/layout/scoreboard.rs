@@ -8,8 +8,8 @@ impl Canvas<'_> {
         let server = g.server_info();
         let s = g.view.hud;
         let h = self.size[1];
-        let width = (ui.options.safe_zone.width(self.size) * 0.31).min(456.);
-        let right = self.anchor(ui, 0.975);
+        let width = (self.size[0] * 0.275 - 24.).min(456.);
+        let right = self.size[0] * 0.975;
         let x = right - width;
         let y = h * 0.05;
         let n = scores
@@ -18,9 +18,30 @@ impl Canvas<'_> {
         let row = ((h * 0.73 - 104.) / n as f32).clamp(14., 25.);
         let height = 97. + row * n as f32;
         self.scrim([x - 21., y - 24., width + 42., height + 36.]);
-        let title = server.map_or("Local session", |info| info.name.as_str());
+        let room = g
+            .hub()
+            .into_iter()
+            .flat_map(|h| h.worlds.iter())
+            .chain(
+                g.personal()
+                    .into_iter()
+                    .flat_map(|p| p.private_worlds.iter()),
+            )
+            .find(|row| row.epoch != 0 && row.epoch == g.view.world_epoch);
+        let title = room.map_or_else(
+            || server.map_or("Local session", |info| info.name.as_str()),
+            |w| w.label.as_str(),
+        );
         self.text(Label, self.fit(Label, title, width - 102.), x, y, PAPER);
-        if let Some(server) = server {
+        if let Some(room) = room {
+            self.right(
+                Body,
+                &label!("{} / {}", room.players, room.capacity),
+                right,
+                y,
+                SUB,
+            );
+        } else if let Some(server) = server {
             let count = scores.map_or(server.players, |b| b.total);
             self.right(
                 Body,
@@ -111,12 +132,22 @@ impl Canvas<'_> {
             self.text(Body, "Waiting for server…", x, top + row * 0.5, SUB);
         }
         let bottom = top + row * n as f32 + 19.;
-        let stats = label!(
-            "{} jumps   ·   {:.1}% sync   ·   {} strafes",
-            s.jumps,
-            f32::from(s.sync) * 0.01,
-            s.strafes
-        );
+        let stats = match g.mode() {
+            carve_sim::Mode::Bhop => label!(
+                "{} jumps   ·   {:.1}% sync   ·   {} strafes",
+                s.jumps,
+                f32::from(s.sync) * 0.01,
+                s.strafes
+            ),
+            carve_sim::Mode::Surf => {
+                let mut line = label!("Stage {}/{}", s.stage.max(1), s.stages.max(1));
+                if let Some(speed) = ui.flow.launch_speed() {
+                    let _ = write!(line, "   ·   Start {speed}");
+                }
+                let _ = write!(line, "   ·   {} u/s", g.motion.vh);
+                line
+            }
+        };
         self.right(Small, self.fit(Small, &stats, width), right, bottom, SUB);
         if let Some(b) = scores.filter(|b| b.pages() > 1) {
             self.right(

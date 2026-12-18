@@ -160,9 +160,7 @@ impl Lobby {
                 false,
             );
         } else if self.console.panel == Panel::Console {
-            self.console
-                .text
-                .scroll_lines(if delta > 0. { 1 } else { -1 });
+            self.console.text.wheel(delta);
         } else if self.capture.is_some() && self.conflict.is_none() {
             self.capture_key(Some(if delta > 0. {
                 Key::WHEEL_UP
@@ -313,6 +311,12 @@ impl Lobby {
             };
         }
         if self.console.panel == Panel::Console {
+            if ctrl && k == KeyH {
+                if let Err(e) = self.cycle_height(Panel::Console) {
+                    self.error(e);
+                }
+                return Intent::None;
+            }
             return self.console_key(k, text, ctrl);
         }
         if self.conflict.is_some() {

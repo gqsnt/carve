@@ -485,6 +485,24 @@ impl Lobby {
             output.preview(channel, at);
         }
     }
+    pub fn cycle_height(&mut self, panel: Panel) -> Result<crate::config::Height> {
+        self.options.profile.update(|c| {
+            let h = if panel == Panel::Chat {
+                &mut c.hud.options.chat_height
+            } else {
+                &mut c.hud.options.console_height
+            };
+            *h = h.next();
+            Ok(())
+        })?;
+        let options = self.options.profile.data.hud.options;
+        self.console.options = options;
+        Ok(if panel == Panel::Chat {
+            options.chat_height
+        } else {
+            options.console_height
+        })
+    }
     pub fn action(&mut self, action: Action) -> Intent {
         match self.act(action) {
             Ok(intent) => intent,
@@ -537,6 +555,7 @@ impl Lobby {
             Action::Quit => return Ok(Intent::Quit),
             Action::Console if self.in_game => return Ok(Intent::Console),
             Action::Console => {
+                self.console.options = self.options.profile.data.hud.options;
                 self.console.panel = Panel::Console;
                 self.console.text.clear_input();
             }
@@ -696,6 +715,25 @@ mod tests {
     use super::*;
     use std::{fs, path::Path};
     use winit::keyboard::KeyCode::*;
+
+    #[test]
+    fn quick_height_cycles_only_the_active_editor() -> Result<()> {
+        let mut lobby =
+            Lobby::new(Options::parse(vec!["--no-config".into(), "--no-cfg".into()])?.unwrap());
+        let before = lobby.options.profile.data.hud.options;
+        for (panel, original) in [
+            (Panel::Chat, before.chat_height),
+            (Panel::Console, before.console_height),
+        ] {
+            let second = lobby.cycle_height(panel)?;
+            let third = lobby.cycle_height(panel)?;
+            assert!(second != original && second != third && third != original);
+            assert_eq!(lobby.cycle_height(panel)?, original);
+            assert_eq!(lobby.console.options, before);
+            assert_eq!(lobby.options.profile.data.hud.options, before);
+        }
+        Ok(())
+    }
 
     #[test]
     fn only_a_known_favorite_can_skip_link_consent_in_lobby() -> Result<()> {

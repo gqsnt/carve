@@ -1,6 +1,8 @@
 //! Text entry never interprets map data or loads scripts. Server commands
 //! are forwarded over exactly the same ordered channel as bound actions.
 mod completion;
+mod context;
+pub(crate) use context::{ContextSurface, ResultKind};
 mod protect;
 pub use protect::Protection;
 pub mod studio;
@@ -96,6 +98,8 @@ pub struct TextPane {
     cycle: Option<completion::Cycle>,
     draft: Text,
     pub scroll: usize,
+    motion: Option<(std::time::Instant, f32)>,
+    wheel: f64,
     pub log: VecDeque<crate::chat::Line>,
     history: VecDeque<Text>,
     browsing: Option<usize>,
@@ -109,6 +113,8 @@ impl Default for TextPane {
             cycle: None,
             draft: Text::new(),
             scroll: 0,
+            motion: None,
+            wheel: 0.,
             log: VecDeque::with_capacity(64),
             history: VecDeque::with_capacity(32),
             browsing: None,
@@ -121,7 +127,7 @@ impl TextPane {
         self.caret = 0;
         self.all = false;
         self.cycle = None;
-        self.scroll = 0;
+        self.reset_scroll();
         self.browsing = None;
     }
     pub fn spans(&self) -> (&str, &str, bool) {
@@ -146,11 +152,43 @@ impl TextPane {
         let _ = self.input.try_push_str(suffix);
     }
 
+    pub fn reset_scroll(&mut self) {
+        self.motion = None;
+        self.scroll = 0;
+        self.wheel = 0.;
+    }
+    pub fn scrolling(&self) -> bool {
+        self.motion
+            .is_some_and(|(at, _)| at.elapsed() < Duration::from_millis(100))
+    }
+    pub fn scroll_offset(&self) -> f32 {
+        let target = self.scroll as f32;
+        let Some((at, from)) = self.motion else {
+            return target;
+        };
+        let decay = (1. - at.elapsed().as_secs_f32() * 10.).clamp(0., 1.);
+        target + (from - target) * decay * decay
+    }
+    pub fn wheel(&mut self, lines: f64) {
+        if !lines.is_finite() {
+            return;
+        }
+        self.wheel += lines;
+        let delta = self.wheel.trunc();
+        self.wheel -= delta;
+        if delta != 0. {
+            self.scroll_lines(delta as isize);
+        }
+    }
     pub fn scroll_lines(&mut self, delta: isize) {
-        self.scroll = self
+        let next = self
             .scroll
             .saturating_add_signed(delta)
             .min(self.log.len().saturating_sub(1));
+        if next != self.scroll {
+            self.motion = Some((std::time::Instant::now(), self.scroll_offset()));
+            self.scroll = next;
+        }
     }
 
     /// The caret is always on a UTF-8 scalar boundary, including after IME
@@ -237,6 +275,7 @@ pub struct Interface {
     pub split_time: Duration,
     pub options: crate::config::HudOptions,
     pub(crate) flow: telemetry::Flow,
+    pub(crate) hints: [String; 3],
     pub(crate) network: Option<(carve_net::NetworkStats, Duration)>,
     last_notice: Option<u32>,
     last_split: u64,
@@ -246,6 +285,7 @@ impl Default for Interface {
         Self {
             invite: None,
             protection: Default::default(),
+            hints: Default::default(),
             studio: Default::default(),
             panel: Panel::Play,
             hud: true,
@@ -287,6 +327,9 @@ impl Interface {
         {
             if self.text.scroll > 0 {
                 self.text.scroll = (self.text.scroll + 1).min(63);
+                if let Some((_, from)) = &mut self.text.motion {
+                    *from = (*from + 1.).min(63.);
+                }
             }
             push(
                 &mut self.text.log,
@@ -307,12 +350,19 @@ impl Interface {
             .rev()
             .filter(|line| self.chat.shows(line))
     }
-    pub fn recent(&self) -> impl Iterator<Item = &crate::chat::Line> {
+    /// Only filter the transient feed. The editor and scrollback retain
+    /// the complete subscribed history, including hidden replies.
+    pub fn recent(&self, running: bool) -> impl Iterator<Item = &crate::chat::Line> {
         self.visible_lines()
             .take_while(|line| !line.life.is_zero())
-            .filter(|line| {
+            .filter(move |line| {
                 use carve_net::NoticeTone::*;
-                !matches!(line.tone, Split | Finish | PB | WR | GroupUp)
+                match line.tone {
+                    Plain => !running || !self.options.calm_chat,
+                    Reply => !running || !self.options.calm_commands,
+                    Split | Finish | PB | WR | GroupUp => false,
+                    Critical | Error | MapChange | Vote => true,
+                }
             })
             .take(4)
     }
@@ -327,6 +377,7 @@ impl Interface {
         self.mode_hud = settings.mode(game.mode());
         game.motion.accel = self.options.accel;
         self.flow = Default::default();
+        self.hints = game.controls.bindings.course_hints();
         self.last_split = 0;
         self.split_time = Duration::ZERO;
         let ssj = self.options.ssj;
@@ -370,7 +421,6 @@ impl Interface {
         {
             line.life = line.life.saturating_sub(delta);
         }
-        self.split_time = self.split_time.saturating_sub(delta);
         let view = &game.view;
         self.network = if self.debug { game.network() } else { None };
         self.flow.update(
@@ -391,13 +441,17 @@ impl Interface {
             }
             self.notice(&event.line.text, event.span, event.tone);
         }
-        if view.hud.split_ns != self.last_split {
-            self.last_split = view.hud.split_ns;
-            let age = view.hud.elapsed_ns.saturating_sub(view.hud.split_ns);
+        self.split(view.hud.split_ns, view.hud.elapsed_ns, delta);
+    }
+    fn split(&mut self, split: u64, elapsed: u64, delta: Duration) {
+        self.split_time = self.split_time.saturating_sub(delta);
+        if split != self.last_split {
+            self.last_split = split;
+            let age = elapsed.saturating_sub(split);
             self.split_time = if self.last_split == 0 {
                 Duration::ZERO
             } else {
-                Duration::from_millis(3300).saturating_sub(Duration::from_nanos(age))
+                Duration::from_millis(1200).saturating_sub(Duration::from_nanos(age))
             };
         }
     }
@@ -496,7 +550,11 @@ impl Interface {
                         }
                         return Intent::None;
                     }
-                    self.message(command);
+                    if !self.options.calm_commands
+                        || !matches!(command, "r" | "!r" | "/r" | "!restart")
+                    {
+                        self.notice(command, Default::default(), carve_net::NoticeTone::Reply);
+                    }
                 }
                 return Intent::Command(line);
             }
@@ -526,6 +584,59 @@ mod tests {
         assert!(client_command("say connect 127.0.0.1:1")?.is_none());
         assert!(client_command("!r")?.is_none());
         Ok(())
+    }
+    #[test]
+    fn split_toast_accounts_for_late_packets_and_does_not_rearm_on_repeats() {
+        let mut ui = Interface::default();
+        let t = 21_500_000_000;
+        ui.split(t, t, Duration::ZERO);
+        assert_eq!(ui.split_time, Duration::from_millis(1200));
+        ui.split(t, t, Duration::from_millis(1199));
+        assert_eq!(ui.split_time, Duration::from_millis(1));
+        ui.split(t, t, Duration::from_millis(1));
+        assert!(ui.split_time.is_zero());
+        ui.split(2 * t, 2 * t + 450_000_000, Duration::ZERO);
+        assert_eq!(ui.split_time, Duration::from_millis(750));
+        ui.split(0, 0, Duration::ZERO);
+        assert!(ui.split_time.is_zero());
+        ui.split(t, t + 1_200_000_000, Duration::ZERO);
+        assert!(ui.split_time.is_zero());
+    }
+    #[test]
+    fn calm_does_not_destroy_history_or_hide_critical_events() {
+        use carve_net::NoticeTone::*;
+        let mut ui = Interface::default();
+        for _ in 0..10 {
+            ui.notice("Main", Default::default(), Reply);
+        }
+        ui.notice("Hello", Default::default(), Plain);
+        assert_eq!(ui.recent(true).count(), 0);
+        assert_eq!(ui.visible_lines().count(), 11);
+        assert_eq!(ui.recent(false).count(), 4);
+        ui.options.calm_chat = false;
+        assert_eq!(ui.recent(true).count(), 1);
+        ui.options.calm_commands = false;
+        assert_eq!(ui.recent(true).count(), 4);
+        ui.options.calm_chat = true;
+        ui.options.calm_commands = true;
+        for tone in [Split, Finish, PB, WR, GroupUp] {
+            ui.notice("result", Default::default(), tone);
+        }
+        assert_eq!(ui.recent(true).count(), 0);
+        for tone in [Error, Critical, Vote, MapChange] {
+            ui.notice("important", Default::default(), tone);
+        }
+        assert_eq!(ui.recent(true).count(), 4);
+        assert_eq!(ui.visible_lines().count(), 20);
+        for _ in 0..4 {
+            ui.text.wheel(0.25);
+        }
+        assert_eq!(ui.text.scroll, 1);
+        assert!((0.0..=1.0).contains(&ui.text.scroll_offset()));
+        ui.text.wheel(-1.);
+        assert_eq!(ui.text.scroll, 0);
+        ui.text.wheel(f64::NAN);
+        assert_eq!(ui.text.scroll, 0);
     }
     #[test]
     fn unicode_history_and_output_are_bounded() {

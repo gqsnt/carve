@@ -273,7 +273,15 @@ fn practice_restores_player_and_delayed_contacts_and_never_awards_records() -> R
     assert_eq!(r.readout().phase, Phase::Practice);
     step(&mut h, &map, &mut r, 250)?;
     assert!(h.storage().best(r.board(), None)?.is_none());
+    let end = r.readout();
+    assert_eq!((end.phase, end.elapsed_ns), (Phase::Practice, 0));
+    assert_eq!(
+        end.comparison.map(|c| c.gate),
+        Some(carve_sim::game::Gate::Finish)
+    );
+    assert!(r.context().finish.is_none());
     h.command(&map, &mut r, "!noclip")?;
+    assert!(r.readout().comparison.is_none());
     assert_eq!(r.player.mode, MoveMode::Noclip);
     h.command(&map, &mut r, "!noclip")?;
     assert_eq!(r.player.mode, MoveMode::Walk);
@@ -2288,5 +2296,53 @@ fn spectate_parks_one_body_and_cannot_recover_a_competitive_clock() -> Result<()
         r.back();
         assert_eq!(r.attempt(), generation);
     }
+    Ok(())
+}
+
+#[test]
+fn identical_attempts_only_promote_the_matching_receipt() -> Result<()> {
+    use carve_sim::game::{Gate, TimerTone};
+    let world = map()?;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/test-data")
+        .join(format!(
+            "same-attempt-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+    std::fs::create_dir_all(&path)?;
+    {
+        let mut db = Sqlite::open(path.join("trial.db"))?;
+        init(&mut db)?;
+        let projection = carve_db::serve(Box::new(db), "test", 42)?;
+        let mut host = Host::new(&world, Physics::BHOP, projection, "test", 42, 0)?;
+        host.start_writer()?;
+        let mut r = host.join(&world, "Lake", false)?;
+        step(&mut host, &world, &mut r, 275)?;
+        let elapsed = r.readout().elapsed_ns;
+        let attempt = r.attempt();
+        assert_eq!(r.phase(), Phase::Finished);
+        host.dispatch_records()?;
+        host.command(&world, &mut r, "!r")?;
+        step(&mut host, &world, &mut r, 275)?;
+        assert_eq!(r.phase(), Phase::Finished);
+        assert_ne!(r.attempt(), attempt);
+        assert_eq!(r.readout().elapsed_ns, elapsed);
+        host.dispatch_records()?;
+        let split = r.timer_tone;
+        for i in 0..6 {
+            let item = host.next_receipt(true).context("receipt")?;
+            host.confirm(&world, &mut r, &item)?;
+            item.publish(&mut r);
+            if i < 5 {
+                assert_eq!(r.timer_tone, split);
+                assert_eq!(r.context().finish, None);
+                assert_ne!(r.readout().comparison.map(|c| c.gate), Some(Gate::Finish));
+            }
+        }
+        assert_eq!(r.context().finish, Some(TimerTone::Finish));
+        assert_eq!(r.readout().comparison.map(|c| c.gate), Some(Gate::Finish));
+    }
+    std::fs::remove_dir_all(path)?;
     Ok(())
 }

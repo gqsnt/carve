@@ -317,6 +317,7 @@ impl Lobby {
         self.in_game = false;
         self.options.profile.flush();
         play.hud.set_labels(self.options.binds.labels());
+        play.ui.hints = self.options.binds.course_hints();
         play.fov = self.options.fov;
         play.world.exposure = self.options.exposure;
         #[cfg(feature = "audio")]

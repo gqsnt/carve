@@ -250,12 +250,22 @@ pub(crate) struct Flow {
     pub tint: f32,
     pub ssj: History,
     context: Fade,
+    course: super::context::Context,
     peek: Fade,
     vertical: Fade,
     active: Weapon,
     flash: Duration,
 }
 impl Flow {
+    pub fn surface(&self) -> super::ContextSurface {
+        self.course.surface
+    }
+    pub fn result(&self) -> super::ResultKind {
+        self.course.result
+    }
+    pub fn launch_speed(&self) -> Option<i32> {
+        self.course.launch_speed
+    }
     pub fn context(&self) -> f32 {
         self.context.value().max(self.peek())
     }
@@ -299,6 +309,13 @@ impl Flow {
             (motion.acceleration.target - self.tint) * (1. - (-dt.as_secs_f32() / 0.06).exp());
         self.context.update(dt, card, 160, 200);
         self.peek.update(dt, peek, 90, 120);
+        self.course.update(
+            v,
+            dt,
+            peek || self.peek() > 0.,
+            self.context.value() > 0.,
+            motion.vh,
+        );
         self.vertical.update(dt, motion.show_vz, 120, 120);
         self.flash = if self.active != active {
             self.active = active;

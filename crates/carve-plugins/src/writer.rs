@@ -207,11 +207,8 @@ impl Host {
         // finish panel, overwrite an active split, or invalidate live play.
         if pending.main {
             if r.board != run.board || !r.timer.just_finished(pending.id) {
-                r.notice(format_args!(
-                    "{}  •  {}",
-                    records::status(outcome),
-                    Time(run.elapsed_ns)
-                ));
+                // Publication still refreshes the board. A superseded
+                // capture must not produce a new finish or command echo.
                 return Ok(());
             }
         } else if r.board.stage != 0
