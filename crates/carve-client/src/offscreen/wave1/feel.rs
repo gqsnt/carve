@@ -244,7 +244,7 @@ fn feel_frames() -> Result<()> {
         ("bhop_monster_jam", &["flow", "three", "cvd"][..]),
     ] {
         let o = outfit("unused", map, true)?;
-        let mut p = stage(o, &gpu, &initial)?;
+        let mut p = stage(o.clone(), &gpu, &initial)?;
         assert_eq!(p.game.mode() == Mode::Bhop, map.starts_with("bhop"));
         if map == "bhop_monster_jam" {
             p.eye = Some([-992., 150., 8448., 12., -92.]);
@@ -260,7 +260,13 @@ fn feel_frames() -> Result<()> {
                 setup_card(&mut p)?;
                 frame(&mut p, tag)?;
                 let calls = p.hud.calls.get();
-                gpu.wait(p.frame(&gpu, &target.color, &target.depth)?)?;
+                if *tag == "paused" {
+                    let mut menu = Lobby::new(o.clone());
+                    menu.overlay(&mut p, crate::options::Page::Home);
+                    gpu.wait(p.draw(&gpu, &target.color, &target.depth, Some(&mut menu))?)?;
+                } else {
+                    gpu.wait(p.frame(&gpu, &target.color, &target.depth)?)?;
+                }
                 assert_eq!(p.hud.calls.get() - calls, 1);
                 if matches!(*tag, "flow" | "three" | "cvd") {
                     p.hud.check_flow(p.game.mode() == Mode::Bhop)?;

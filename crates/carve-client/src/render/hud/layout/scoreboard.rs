@@ -128,7 +128,7 @@ impl Canvas<'_> {
             );
         }
         if g.hub().is_some() {
-            self.text(Small, "F2   Worlds", x, bottom + 23., MINT);
+            self.text(Small, "Esc   Channels", x, bottom + 23., MINT);
         }
         self.opacity(start, ui.flow.peek());
     }

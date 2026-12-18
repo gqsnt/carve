@@ -5,7 +5,7 @@ use anyhow::Context;
 use carve_sim::{Vec3, buttons::*};
 use std::path::PathBuf;
 
-fn records(play: &mut Play) -> Result<()> {
+pub(super) fn records(play: &mut Play) -> Result<()> {
     let l = play.game.fixture_local()?;
     let id = l.id();
     let board = l.server.session(id).context("no player")?.runner.board();
@@ -42,11 +42,16 @@ fn records(play: &mut Play) -> Result<()> {
         )?;
     }
     l.server.command(id, "!wr")?;
-    let m = play.game.menu().context("missing records")?;
+    let m = play.game.sheet().context("missing records")?;
     assert_eq!((m.page, m.pages, m.rows.len()), (1, 2, 5));
-    play.game.select(8)?;
-    assert_eq!(play.game.menu().context("page two")?.page, 2);
-    play.game.select(7)?;
+    play.game.ask(m.ask(carve_net::menu::Choice::Next))?;
+    assert_eq!(play.game.sheet().context("page two")?.page, 2);
+    play.game.ask(
+        play.game
+            .sheet()
+            .context("second page")?
+            .ask(carve_net::menu::Choice::Previous),
+    )?;
     Ok(())
 }
 fn volumes(play: &mut Play) -> Result<()> {
@@ -158,7 +163,12 @@ fn four_hud_frames() -> Result<()> {
             "rules" => volumes(&mut play)?,
             _ => {}
         }
-        play.draw(&gpu, &target.color, &target.depth, None)?;
+        let mut menu = (tag == "records").then(|| {
+            let mut menu = Lobby::new(o.clone());
+            menu.overlay(&mut play, crate::options::Page::Ranks);
+            menu
+        });
+        play.draw(&gpu, &target.color, &target.depth, menu.as_mut())?;
         gpu.drain()?;
         gpu.check()?;
         assert!(play.hud.visible());

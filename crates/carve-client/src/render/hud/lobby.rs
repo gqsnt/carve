@@ -1,3 +1,11 @@
+macro_rules! caption {
+    ($($arg:tt)*) => {{
+        use std::fmt::Write as _;
+        let mut s = arrayvec::ArrayString::<320>::new();
+        let _ = write!(s,$($arg)*);
+        s
+    }};
+}
 mod pages;
 use super::*;
 use crate::{
@@ -30,14 +38,13 @@ impl Hud {
             field: None,
         };
         let [w, h] = self.logical;
-        c.rect([0., 0., w, h], 0., [4, 13, 24, 246]);
+        c.rect([0., 0., w, h], 0., theme::alpha(theme::BACKDROP, 239));
         menu.hits.clear();
         if !c.confirm_link(menu) {
             c.pages(menu);
         }
         ensure!(c.data.len() < LIMIT, "settings overlay is full");
-        gpu.queue
-            .write_buffer(&self.buffer, 0, cast_slice(&self.data));
+        gpu.write_buffer(&self.buffer, 0, cast_slice(&self.data));
         Ok(())
     }
 
@@ -63,13 +70,10 @@ impl Hud {
             rect: [0.5 * x, 0.5 * y, x, y],
             uv: [0., 0., 1., 1.],
             style: [-2., 0., 1., 0.],
-            color: if menu.page == Page::Home
-                || menu.page == Page::Connect
-                || menu.loading.is_some()
-            {
+            color: if menu.loading.is_some() {
                 [0, 0, 0, 0]
             } else {
-                [4, 13, 24, 235]
+                theme::alpha(theme::BACKDROP, 205)
             },
         });
         menu.hits.clear();
@@ -77,8 +81,7 @@ impl Hud {
             c.landing(menu);
         }
         ensure!(c.data.len() < LIMIT, "menu overlay is full");
-        gpu.queue
-            .write_buffer(&self.buffer, 0, cast_slice(&self.data));
+        gpu.write_buffer(&self.buffer, 0, cast_slice(&self.data));
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         {
             let mut pass = crate::render::begin(&mut enc, color, depth);
@@ -252,25 +255,7 @@ impl Canvas<'_> {
             self.text(Body, "Cancel", tx, h - 45., DULL);
             return;
         }
-        if m.page == Page::Home {
-            self.home(m);
-        } else {
-            self.pages(m);
-        }
-        if m.page == Page::Home
-            && let Some((text, err)) = &m.note
-        {
-            let text = self.fit(Body, text, w - 120.);
-            let len = self.width(Body, text) + 44.;
-            self.rect([0.5 * (w - len), h - 71., len, 45.], 9., PAPER);
-            self.center(
-                Body,
-                text,
-                w * 0.5,
-                h - 49.,
-                if *err { ALERT } else { MINT },
-            );
-        }
+        self.pages(m);
         if m.console.panel == crate::interface::Panel::Console {
             self.rect([0., 0., w, h], 0., [0, 6, 14, 177]);
             self.console(&m.console);
@@ -391,79 +376,5 @@ impl Canvas<'_> {
         self.shape([x, y - 12., width, 24.], 5., 1., 0., [191, 211, 219, 126]);
         self.center(Small, name, x + width * 0.5, y, WHITE);
         x + width + 9.
-    }
-
-    fn home(&mut self, m: &mut Lobby) {
-        let [w, h] = self.size;
-        let x = (w * 0.082).clamp(56., 210.);
-        let y = h * 0.47;
-        let width = (w * 0.283).clamp(330., 443.);
-        self.brand(x + 5., y - 194., true);
-        self.text(Small, "S U R F", x + 8., y - 131., MINT);
-        self.text(Small, "/", x + 70., y - 131., DULL);
-        self.text(Small, "B H O P", x + 93., y - 131., MINT);
-        for (i, (a, name)) in HOME.iter().enumerate() {
-            let cy = y - 52. + i as f32 * 64. + if i == 4 { 23. } else { 0. };
-            let bounds = [x, cy - 29., width, 58.];
-            let hot = m.home == i;
-            self.hit(m, bounds, *a);
-            if i == 4 {
-                self.rect([x + 21., cy - 44., width * 0.67, 1.], 0., LINE);
-            }
-            if hot {
-                self.rect([x, cy - 26., width, 59.], 9., [2, 14, 26, 63]);
-                self.rect(bounds, 9., MINT);
-            }
-            let color = if hot {
-                INK
-            } else if i == 4 {
-                DULL
-            } else {
-                WHITE
-            };
-            self.symbol(i, x + 34., cy, if hot { INK } else { DULL });
-            self.text(Link, name, x + 66., cy, color);
-            if hot {
-                if i == 0 && !m.maps.files().is_empty() {
-                    self.right(
-                        Body,
-                        &format!("{} maps", m.maps.files().len()),
-                        x + width - 59.,
-                        cy,
-                        [24, 101, 93, 255],
-                    );
-                }
-                self.arrow(x + width - 30., cy, 16., INK);
-            }
-        }
-        let label = self.fit(Body, &m.options.name, 188.).to_owned();
-        let len = self.width(Body, &label) + 70.;
-        let left = w - len - 42.;
-        let hot = self.hit(m, [left, 34., len, 44.], Action::Open(Page::Settings));
-        self.rect(
-            [left, 34., len, 44.],
-            22.,
-            if hot { INK } else { [4, 14, 29, 206] },
-        );
-        self.ring(left + 25., 51., 5., 1.9, MINT);
-        self.shape([left + 17., 58., 16., 7.], 4., 1.9, 0., MINT);
-        self.text(Body, &label, left + 45., 56., WHITE);
-        let cy = h - 45.;
-        if self.hit(m, [x, cy - 20., 108., 40.], Action::Console) {
-            self.rect([x - 8., cy - 19., 112., 38.], 6., [114, 182, 214, 44]);
-        }
-        let nx = self.cap(x, cy, "`");
-        self.text(Body, "Console", nx, cy, DULL);
-        let nx = self.cap(x + 131., cy, "↑ ↓");
-        self.text(Body, "Select", nx, cy, DULL);
-        let nx = self.cap(x + 250., cy, "ENTER");
-        self.text(Body, "Open", nx, cy, DULL);
-        self.right(
-            Small,
-            concat!("v", env!("CARGO_PKG_VERSION")),
-            w - 43.,
-            cy,
-            DULL,
-        );
     }
 }

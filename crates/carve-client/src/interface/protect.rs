@@ -10,6 +10,10 @@ impl Intent {
     fn word(&self) -> Text {
         let mut word = Text::new();
         if let Self::Command(line) = self {
+            let line = line.strip_prefix("say ").unwrap_or(line).trim();
+            if line.starts_with("/p ") {
+                return word;
+            }
             let cmd = line
                 .trim_start_matches(['!', '/'])
                 .split_ascii_whitespace()
@@ -23,16 +27,57 @@ impl Intent {
         }
         word
     }
+    fn argument(&self) -> Option<&str> {
+        let Self::Command(line) = self else {
+            return None;
+        };
+        line.strip_prefix("say ")
+            .unwrap_or(line)
+            .split_ascii_whitespace()
+            .nth(1)
+    }
+    pub fn back(&self, stance: Stance) -> bool {
+        match self.word().as_str() {
+            "r" | "restart" | "m" | "main" | "b" | "bonus" => true,
+            "spec" | "spectate" | "bot" | "replay" => match self.argument() {
+                Some("off" | "none" | "stop") => true,
+                None => {
+                    stance == Stance::Spectate
+                        && matches!(self.word().as_str(), "spec" | "spectate")
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
     pub fn watch(&self) -> bool {
         matches!(
             self,
+            Self::Ask(
+                carve_net::menu::Ask {
+                    choice: carve_net::menu::Choice::Watch(_),
+                    ..
+                },
+                _
+            )
+        ) || matches!(
+            self,
             Self::Navigate(Navigate::Watch(_) | Navigate::Record(_) | Navigate::Report(_))
         ) || matches!(self.word().as_str(), "bot" | "replay" | "spec" | "spectate")
-            && !matches!(self, Self::Command(s) if matches!(s.split_ascii_whitespace().nth(1), Some("off" | "none" | "stop")))
+            && !matches!(self.argument(), Some("off" | "none" | "stop"))
     }
     fn protected(&self) -> bool {
         let word = self.word();
-        self.watch()
+        matches!(
+            self,
+            Self::Ask(
+                carve_net::menu::Ask {
+                    choice: carve_net::menu::Choice::Pick(_),
+                    ..
+                },
+                carve_net::menu::Kind::Saves
+            )
+        ) || self.watch()
             || matches!(self, Self::Link(_))
             || matches!(
                 word.as_str(),

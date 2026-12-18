@@ -611,6 +611,7 @@ impl Play {
         if let Some(menu) = settings {
             #[cfg(feature = "audio")]
             menu.apply_audio(self.game.sound.as_deref_mut());
+            menu.sync(&mut self.game, &self.ui);
             self.hud.prepare_settings(gpu, menu)?;
         } else {
             #[cfg(all(test, feature = "audio"))]

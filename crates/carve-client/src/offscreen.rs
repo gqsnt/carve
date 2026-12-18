@@ -84,15 +84,13 @@ pub fn run(o: &Options) -> Result<()> {
             board.tick
         );
     }
-    let mut settings = matches!(
-        o.page,
-        crate::options::Page::Settings | crate::options::Page::Binds
-    )
-    .then(|| {
-        let mut menu = Lobby::new(o.clone());
-        menu.overlay(&mut play, o.page);
-        menu
-    });
+    let mut settings = (o.page != crate::options::Page::Home
+        || o.panel == crate::interface::Panel::Menu)
+        .then(|| {
+            let mut menu = Lobby::new(o.clone());
+            menu.overlay(&mut play, o.page);
+            menu
+        });
     reference::startup(o, &mut play, &gpu, &target, settings.as_mut(), start)?;
     memory("resident");
     if o.benchmark != 0 {

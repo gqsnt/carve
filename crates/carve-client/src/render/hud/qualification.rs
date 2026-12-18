@@ -12,6 +12,11 @@ impl Hud {
         self.data.len()
     }
 
+    #[cfg(feature = "audio")]
+    pub(crate) fn halos(&self) -> usize {
+        self.data.iter().filter(|q| q.style[0] == -3.).count()
+    }
+
     pub(crate) fn check_pause(&self, frame: &[u8]) -> Result<()> {
         let w = (self.logical[0] * self.atlas.scale).round() as usize;
         let source = Atlas::new(self.atlas.scale, false)?;

@@ -223,26 +223,29 @@ impl Game {
         }
     }
 
-    pub fn menu(&self) -> Option<&carve_net::menu::Menu> {
+    pub fn sheet(&self) -> Option<&carve_net::menu::Sheet> {
         match &self.link {
-            Link::Local(l) => l.server.session(l.id())?.menu(),
-            Link::Remote(r) => r.menu(),
+            Link::Local(l) => l.server.session(l.id())?.sheet(),
+            Link::Remote(r) => r.sheet(),
         }
     }
-    pub fn select(&mut self, digit: u8) -> Result<()> {
-        let menu = self.menu().ok_or_else(|| anyhow::anyhow!("menu closed"))?;
-        if !menu.allows(digit) {
-            return Ok(());
+
+    /// Reading a table must not advance a paused local simulation.
+    pub fn request_table(&mut self, line: &str) -> Result<()> {
+        if let Link::Local(l) = &mut self.link {
+            return l.server.command(l.id(), line);
         }
-        let choice = carve_net::menu::Selection {
-            generation: menu.generation,
-            digit,
-        };
+        ensure!(self.enqueue(line), "Command queue is full");
+        Ok(())
+    }
+
+    pub fn ask(&mut self, ask: carve_net::menu::Ask) -> Result<()> {
         match &mut self.link {
-            Link::Local(l) => l.server.select(l.id(), choice),
-            Link::Remote(r) => r.select(choice),
+            Link::Local(l) => l.server.ask(l.id(), ask),
+            Link::Remote(r) => r.ask(ask),
         }
     }
+
     pub fn context(&self) -> Option<carve_net::CourseContext> {
         #[cfg(test)]
         if let Some(c) = self.test_card {

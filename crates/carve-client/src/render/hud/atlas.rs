@@ -152,7 +152,11 @@ impl Atlas {
                 .chain('\u{400}'..='\u{4ff}')
                 .chain("…›•—↑↓→←Δ−◆◀◇".chars())
             {
-                if matches!(f, Face::Time | Face::Speed) && !"0123456789:.+-−↑↓".contains(c) {
+                // The same 25 px face serves clocks and overlay headings.
+                // Keep the large speed face numeric and names on the multilingual faces.
+                if (f == Face::Speed || f == Face::Time && !c.is_ascii())
+                    && !"0123456789:.+-−↑↓…".contains(c)
+                {
                     continue;
                 }
                 if f == Face::Brand && !"carve0123456789+−↑↓".contains(c) {
@@ -232,6 +236,11 @@ mod tests {
     fn extended_names_have_real_glyphs_at_menu_and_hud_scales() -> Result<()> {
         for (size, menu) in [(0.8, false), (1.2, true), (2.25, true)] {
             let atlas = Atlas::new(size, menu)?;
+            for c in "carveChannelsPlayRoomsRecordsPracticebhop_lego2…".chars() {
+                let g = atlas.glyph(Face::Time, c);
+                assert!(g.advance > 0. && g.size[0] > 0., "heading {c}");
+                assert_ne!(g.uv, atlas.glyph(Face::Time, '?').uv, "{c}");
+            }
             for c in "ČŁœŠŤŽБегунЯяЁёЇ".chars() {
                 for face in [Face::Body, Face::Mono] {
                     let g = atlas.glyph(face, c);

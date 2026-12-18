@@ -152,27 +152,3 @@ mod tests {
         assert_eq!(Scrub::hit(size, [374., 671.], t), None);
     }
 }
-#[cfg(test)]
-#[test]
-fn all_menu_rows_hit_native_coordinates() {
-    for size in [[1000., 560.], [660., 330.]] {
-        let height = (size[1] - 24_f32).min(355.);
-        let y = (size[1] - height) * 0.5;
-        for i in 0..6 {
-            assert_eq!(
-                plugin_item(
-                    size,
-                    [82., y + 73. + (i as f32 + 0.5) * (height - 122.) / 6.]
-                ),
-                Some(i + 1)
-            );
-        }
-        for i in 0..3 {
-            assert_eq!(
-                plugin_item(size, [40. + 104. * i as f32, y + height - 25.]),
-                Some(i + 7)
-            );
-        }
-        assert_eq!(plugin_item(size, [360., y + 128.]), None);
-    }
-}

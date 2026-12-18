@@ -63,7 +63,7 @@ pub const USAGE: &str = "carve-client [map.bsp] [options]   (no map opens the ma
   --render FILE.png  render one offscreen view, no window
   --camera 'X Y Z PITCH YAW'  override the offscreen eye
   --settle SECONDS   advance the local simulation before capture, default 0.75
-  --panel NAME       play, chat, menu, console, scores, home, maps, favorites, connect, settings or binds
+  --panel NAME       play, chat, menu, console, scores, home, maps, favorites, connect, ranks, practice, rooms, settings or binds
   --benchmark N      time N offscreen frames after a warmup
   --freeze-reference FILE   freeze fully textured pixels for a local benchmark
   --reference FILE   qualify the first matching textured frame in a benchmark
@@ -74,6 +74,13 @@ pub const USAGE: &str = "carve-client [map.bsp] [options]   (no map opens the ma
 pub enum Page {
     #[default]
     Home,
+    Ranks,
+    Practice,
+    Rooms,
+    RoomMaps,
+    HubMaps,
+    Unfinished,
+    Sheet(carve_net::menu::Kind),
     Maps,
     Favorites,
     Connect,
@@ -439,6 +446,9 @@ impl Options {
                                 name => {
                                     o.page = match name {
                                         "home" => Page::Home,
+                                        "ranks" => Page::Ranks,
+                                        "rooms" => Page::Rooms,
+                                        "practice" => Page::Practice,
                                         "maps" => Page::Maps,
                                         "favorites" => Page::Favorites,
                                         "connect" => Page::Connect,
@@ -519,7 +529,7 @@ impl Options {
             "camera, drive and panel require --render or --benchmark"
         );
         ensure!(
-            matches!(o.page, Page::Home | Page::Settings | Page::Binds) || o.in_lobby(),
+            o.page != Page::Connect || o.in_lobby(),
             "lobby panels cannot open a map"
         );
         if o.path

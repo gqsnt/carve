@@ -42,6 +42,8 @@ fn stage(o: Options, gpu: &Gpu, target: &Target) -> Result<Play> {
 }
 mod feel;
 #[cfg(feature = "audio")]
+mod hands;
+#[cfg(feature = "audio")]
 mod qualification;
 
 fn grid(play: &mut Play) -> Result<(f32, u32)> {
@@ -280,10 +282,7 @@ fn wave1_scrubber() -> Result<()> {
 #[test]
 #[ignore = "W1-M21. Real local maps, deterministic chat and directory data."]
 fn wave1_studio_and_worlds() -> Result<()> {
-    use carve_net::{
-        SessionId, chat,
-        world::{DirectoryRow, DirectoryState as State, HubSummary, Member, Personal, flags},
-    };
+    use carve_net::{SessionId, chat};
     let gpu = Gpu::new(&Instance::default(), None, true)?;
     let target = Target::new(&gpu, 1920, 1080)?;
     {
@@ -338,6 +337,22 @@ fn wave1_studio_and_worlds() -> Result<()> {
     }
     let o = outfit("05-hub", "surf_me", true)?;
     let mut play = stage(o.clone(), &gpu, &target)?;
+    directory(&mut play)?;
+    let mut menu = Lobby::new(o.clone());
+    menu.overlay(&mut play, crate::options::Page::Home);
+    gpu.wait(play.draw(&gpu, &target.color, &target.depth, Some(&mut menu))?)?;
+    assert!(play.hud.visible() && play.world.assets.errors == 0);
+    save(&o, &target, &gpu)?;
+    gpu.check()
+}
+fn directory(play: &mut Play) -> Result<()> {
+    use carve_net::{
+        SessionId,
+        world::{
+            CAN_CREATE_VIP, DirectoryRow, DirectoryState as State, HubSummary, Member, Personal,
+            flags,
+        },
+    };
     let mut listing = HubSummary {
         landing: 1,
         hidden_rooms: 2,
@@ -351,7 +366,7 @@ fn wave1_studio_and_worlds() -> Result<()> {
             1,
             "Beginner",
             State::Active,
-            "surf_me",
+            play.game.arena.name.as_str(),
             here,
             62,
             1,
@@ -400,12 +415,15 @@ fn wave1_studio_and_worlds() -> Result<()> {
             map: if map.is_empty() {
                 None
             } else {
-                Some(map.try_into()?)
+                Some(map.try_into().ok().context("directory map")?)
             },
             tier: Some(tier),
         });
     }
-    let mut personal = Personal::default();
+    let mut personal = Personal {
+        viewer_caps: CAN_CREATE_VIP,
+        ..Default::default()
+    };
     personal.private_worlds.push(DirectoryRow {
         channel_id: 10,
         label: "Friends".try_into()?,
@@ -436,7 +454,5 @@ fn wave1_studio_and_worlds() -> Result<()> {
     play.game.test_hub = Some(Box::new(
         HubSummary::decode(&raw).context("summary round trip")?,
     ));
-    play.game.controls.scores = true;
-    play.ui.worlds_open = true;
-    capture(&o, &mut play, &gpu, &target)
+    Ok(())
 }

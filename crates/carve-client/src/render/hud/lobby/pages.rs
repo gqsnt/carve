@@ -1,4 +1,7 @@
 use super::*;
+mod overlay;
+#[cfg(test)]
+mod tests;
 use crate::{interface::address, lobby::Setting};
 use carve_sim::{Body as Hull, Mode};
 
@@ -83,7 +86,7 @@ impl Canvas<'_> {
             0.,
             if hot || !value.is_empty() { MINT } else { LINE },
         );
-        let start = if m.page == Page::Maps {
+        let start = if m.page == Page::Maps || m.page.search_maps() {
             self.ring(x + 22., cy - 2., 8., 1.9, DULL);
             self.line([x + 27., cy + 3.], [x + 33., cy + 9.], 2.2, DULL);
             x + 48.
@@ -168,74 +171,6 @@ impl Canvas<'_> {
         }
     }
 
-    pub(super) fn pages(&mut self, m: &mut Lobby) {
-        let a = Area::new(self.size);
-        let y = 45.;
-        let [w, _] = self.size;
-        if m.page == Page::Connect {
-            self.rect([0., 0., w, 88.], 0., [4, 14, 24, 205]);
-        }
-        self.rect([0., 88., w, 1.], 0., LINE);
-        if m.in_game {
-            self.mark(a.x + 12., y);
-            self.text(
-                Label,
-                if m.options.connect.is_some() {
-                    "Connected"
-                } else {
-                    "Paused"
-                },
-                a.x + 34.,
-                y,
-                WHITE,
-            );
-        } else {
-            self.brand(a.x, y, false);
-            self.hit(m, [a.x - 8., y - 26., 154., 52.], Action::Open(Page::Home));
-        }
-        let mut x = a.x + 186.;
-        for (page, text) in [
-            (Page::Maps, "Play local"),
-            (Page::Favorites, "Server favorites"),
-            (Page::Connect, "Direct connect"),
-            (Page::Settings, "Settings"),
-            (Page::Binds, "Binds"),
-        ] {
-            if m.in_game && !matches!(page, Page::Settings | Page::Binds) {
-                continue;
-            }
-            let width = self.width(Body, text);
-            let hot = self.hit(m, [x - 12., y - 26., width + 24., 52.], Action::Open(page));
-            if m.page == page {
-                self.rect([x - 2., 86., width + 4., 3.], 1., MINT);
-            }
-            self.text(
-                Body,
-                text,
-                x,
-                y,
-                if m.page == page {
-                    MINT
-                } else if hot {
-                    WHITE
-                } else {
-                    DULL
-                },
-            );
-            x += width + 37.;
-        }
-        let hot = self.hit(m, [a.end() - 105., y - 22., 105., 44.], Action::Back);
-        let tx = self.cap(a.end() - 91., y, "ESC");
-        self.text(Body, "Back", tx, y, if hot { MINT } else { WHITE });
-
-        match m.page {
-            Page::Maps => self.maps(m, a),
-            Page::Favorites => self.servers(m, a),
-            Page::Connect => self.direct(m, a),
-            Page::Settings | Page::Binds => self.settings(m, a),
-            Page::Home => (),
-        }
-    }
     fn footer(&mut self, m: &mut Lobby, a: Area, tip: &str) {
         let label = if let Some((s, err)) = &m.note {
             (&**s, if *err { ALERT } else { MINT })
@@ -256,7 +191,7 @@ impl Canvas<'_> {
         let end = (m.offset + m.visible).min(m.count());
         if m.count() > m.visible {
             let right = a.end();
-            let text = format!("{}-{}  /  {}", m.offset + 1, end, m.count());
+            let text = caption!("{}-{}  /  {}", m.offset + 1, end, m.count());
             self.right(Mono, &text, right - 116., a.footer, DULL);
             for (n, key) in [(-1, "↑"), (1, "↓")] {
                 let l = if n < 0 { right - 94. } else { right - 44. };
@@ -272,8 +207,8 @@ impl Canvas<'_> {
     }
 
     fn maps(&mut self, m: &mut Lobby, a: Area) {
-        let y = 137.;
-        self.text(Title, "Local maps", a.x, y, WHITE);
+        let y = a.top - 46.;
+        self.text(Time, "Local maps", a.x, y, WHITE);
         self.segmented(
             m,
             a.x + 246.,
@@ -318,7 +253,7 @@ impl Canvas<'_> {
         self.panel([a.x, a.top, list.w, a.bottom - a.top], PAPER);
         self.text(
             Small,
-            &format!("MAP   /   {}", m.count()),
+            &caption!("MAP   /   {}", m.count()),
             a.x + 30.,
             a.top + 26.,
             SLATE,
@@ -348,7 +283,7 @@ impl Canvas<'_> {
             );
             self.right(
                 Mono,
-                &format!("{:.1} MB", file.bytes as f64 / 1e6),
+                &caption!("{:.1} MB", file.bytes as f64 / 1e6),
                 edge - 35.,
                 cy,
                 DULL,
@@ -374,7 +309,13 @@ impl Canvas<'_> {
             let end = a.end() - pad;
             let t = a.top + 32.;
             self.text(Small, "SELECTED MAP", left, t, MINT);
-            self.text(Link, self.fit(Link, name, end - left), left, t + 34., WHITE);
+            self.text(
+                Label,
+                self.fit(Label, name, end - left),
+                left,
+                t + 34.,
+                WHITE,
+            );
             self.rect([left, t + 65., end - left, 1.], 0., LINE);
             let profile = match (rules.body, mode) {
                 (Hull::Standard, _) => "SDK",
@@ -384,20 +325,22 @@ impl Canvas<'_> {
             let mid = r[3] > 448.;
             let step = ((r[3] - 196.) / if mid { 7. } else { 5. }).clamp(24., 41.);
             for (n, (key, value)) in [
-                ("Preset", profile.to_string()),
-                ("Tickrate", format!("{} Hz", rules.rate.label())),
-                ("Air acceleration", rules.air_accel.to_string()),
-                ("Autobhop", on(rules.autobhop).into()),
-                ("Ramp fix", on(rules.ramp_fix).into()),
-                ("Run speed", format!("{} u/s", rules.run_speed)),
+                ("Preset", caption!("{profile}")),
+                ("Tickrate", caption!("{} Hz", rules.rate.label())),
+                ("Air acceleration", caption!("{}", rules.air_accel)),
+                ("Autobhop", caption!("{}", on(rules.autobhop))),
+                ("Ramp fix", caption!("{}", on(rules.ramp_fix))),
+                ("Run speed", caption!("{} u/s", rules.run_speed)),
                 (
                     "Detail",
-                    if m.options.shaded {
-                        "Shaded"
-                    } else {
-                        "Textured"
-                    }
-                    .into(),
+                    caption!(
+                        "{}",
+                        if m.options.shaded {
+                            "Shaded"
+                        } else {
+                            "Textured"
+                        }
+                    ),
                 ),
             ]
             .into_iter()
@@ -417,10 +360,10 @@ impl Canvas<'_> {
             );
         } else {
             let cx = a.x + list.w * 0.5;
-            self.center(Link, "No matching maps", cx, a.top + 142., WHITE);
+            self.center(Label, "No matching maps", cx, a.top + 142., WHITE);
             self.center(
                 Body,
-                "Set maps_dir in client.toml or clear the search.",
+                "Clear the search or refresh your local BSP library.",
                 cx,
                 a.top + 183.,
                 DULL,
@@ -451,8 +394,8 @@ fn on(b: bool) -> &'static str {
 
 impl Canvas<'_> {
     fn servers(&mut self, m: &mut Lobby, a: Area) {
-        let y = 137.;
-        self.text(Title, "Servers", a.x, y, WHITE);
+        let y = a.top - 46.;
+        self.text(Time, "Servers", a.x, y, WHITE);
         self.segmented(
             m,
             a.x + 178.,
@@ -543,7 +486,7 @@ impl Canvas<'_> {
             );
             self.text(
                 Mono,
-                self.fit(Mono, &row.address.to_string(), map - name - 22.),
+                self.fit(Mono, &caption!("{}", row.address), map - name - 22.),
                 name,
                 cy + 13.,
                 DULL,
@@ -567,16 +510,16 @@ impl Canvas<'_> {
                 self.center(Mono, v.physics.rate.label(), tick, cy, WHITE);
                 self.center(
                     Mono,
-                    &format!("{} / {}", v.players, v.capacity),
+                    &caption!("{} / {}", v.players, v.capacity),
                     players,
                     cy,
                     WHITE,
                 );
                 let ms = reply.ping.as_secs_f64() * 1000.;
                 let value = if ms < 1. {
-                    "<1 ms".into()
+                    caption!("<1 ms")
                 } else {
-                    format!("{ms:.0} ms")
+                    caption!("{ms:.0} ms")
                 };
                 self.center(Body, &value, ping, cy, if ms < 80. { MINT } else { GOLD });
             } else {
@@ -602,14 +545,14 @@ impl Canvas<'_> {
             let v = m.reply(row.address);
             let desc = if let Some(r) = v {
                 let p = r.info.physics;
-                format!(
+                caption!(
                     "Air acceleration {}     •     Autobhop {}     •     Ramp fix {}",
                     p.air_accel,
                     on(p.autobhop),
                     on(p.ramp_fix)
                 )
             } else {
-                "Check the address or refresh to try again.".to_string()
+                caption!("Check the address or refresh to try again.")
             };
             let title = v.map_or(row.name.as_str(), |r| r.info.name.as_str());
             self.panel([a.x, y, a.w, 91.], [12, 32, 46, 246]);
@@ -666,7 +609,7 @@ impl Canvas<'_> {
         let left = x + 36.;
         let inside = width - 72.;
         self.panel([x, y - 158., width, 358.], PAPER);
-        self.text(Title, "Direct connect", left, y - 103., WHITE);
+        self.text(Time, "Direct connect", left, y - 103., WHITE);
         self.text(Body, "Server IP and port", left, y - 42., DULL);
         let value = m.direct;
         self.field(m, [left, y - 17., inside, 55.], &value, "127.0.0.1:27025");
@@ -703,7 +646,7 @@ impl Canvas<'_> {
 
     fn settings(&mut self, m: &mut Lobby, a: Area) {
         let binds = m.page == Page::Binds;
-        let y = 137.;
+        let y = a.top - 46.;
         use crate::lobby::Section;
         let outer = a;
         let mut a = a;

@@ -130,10 +130,13 @@ impl Server {
                 let courses = self.host.courses();
                 let course = courses.track(selected.track).context("unknown track")?;
                 course.stage_spawn(selected.stage, 0)?;
-                sheet.stages = if course.stages == 0 {
+                // The selector walks Main, its stages, then each bonus. A
+                // bonus can have a different stage count from the main route.
+                let stages = courses.track(0).map_or(0, |main| main.stages);
+                sheet.stages = if stages == 0 {
                     0
                 } else {
-                    course.stages.saturating_add(1)
+                    stages.saturating_add(1)
                 };
                 for t in courses
                     .tracks

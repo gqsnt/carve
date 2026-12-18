@@ -328,6 +328,19 @@ impl Lobby {
         play.ui.zones = self.options.zones;
         play.ui.crosshair = self.options.crosshair;
         let hud = self.options.profile.data.hud;
+        let ssj = hud.options.ssj;
+        if play.game.features().ssj && ssj.echo_chat != play.ui.options.ssj.echo_chat {
+            use crate::config::Cadence;
+            let cmd = match (ssj.echo_chat, ssj.cadence) {
+                (false, _) | (_, Cadence::Off) => "!ssj off",
+                (_, Cadence::Every) => "!ssj all",
+                _ => "!ssj 6",
+            };
+            if !play.game.enqueue(cmd) {
+                play.ui.message("SSJ command queue full");
+            }
+        }
+        play.game.motion.accel = hud.options.accel;
         play.ui.options = hud.options;
         play.ui.mode_hud = hud.mode(play.game.mode());
         self.open(Page::Home);

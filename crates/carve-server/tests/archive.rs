@@ -583,3 +583,69 @@ fn frozen_render_tapes() -> Result<()> {
     println!("sealed CGH1 CGH2 CGH3 CGH4");
     Ok(())
 }
+
+#[test]
+fn sheet_races_and_watches_the_selected_proof_but_drops_a_stale_load() -> Result<()> {
+    use carve_db::{
+        Principal,
+        authority::{Operation, Provision, manage},
+    };
+    use carve_net::menu::Choice;
+    use carve_sim::game::Stance;
+    let source = Fixture::sqlite()?;
+    let player = manage(
+        source.source(),
+        Operation::Account(Principal::new("root", "test", "42")?, Provision::Reserve),
+    )?
+    .context("player")?;
+    let mut store = source.store(42)?;
+    common::add_course(store.as_mut())?;
+    let mut server = Server::new(common::arena()?, Physics::BHOP, store)?;
+    let slot = server.join_as(player, "test", "Aster", false)?;
+    let result = finish(&mut server, slot, player, 400.)?;
+    let ask = |server: &mut Server, choice| -> Result<()> {
+        server.command(slot, "!wr")?;
+        let sheet = server
+            .session(slot)
+            .context("runner")?
+            .sheet()
+            .context("board")?;
+        assert_eq!(sheet.rows[0].label.as_str(), "Aster");
+        server.ask(slot, sheet.ask(choice))
+    };
+    let empty = vec![None; server.capacity()];
+    // The result cannot be applied until the authority drains the archive.
+    // Exercise the guard even if the worker has already finished.
+    ask(&mut server, Choice::Watch(0))?;
+    let attempt = server.session(slot).context("runner")?.runner.attempt();
+    server.command(slot, "!p")?;
+    server.command(slot, "!p")?;
+    assert_eq!(server.tick(&empty).errors, 0);
+    let runner = &server.session(slot).context("runner")?.runner;
+    assert_ne!(runner.attempt(), attempt);
+    assert_eq!(runner.stance(), Stance::Run);
+    assert!(runner.playback().is_none());
+    ask(&mut server, Choice::Race(0))?;
+    for _ in 0..500 {
+        assert_eq!(server.tick(&empty).errors, 0);
+        if server.view(slot, 0).context("viewer")?.ghosts[0].is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(server.view(slot, 0).context("racing")?.ghosts[0].is_some());
+    let runner = &server.session(slot).context("runner")?.runner;
+    assert_eq!(runner.stance(), Stance::Run);
+    let parked = runner.player.position;
+    ask(&mut server, Choice::Watch(0))?;
+    playback(&mut server, slot, result.run.ticks, true)?;
+    assert_eq!(
+        server.session(slot).context("viewer")?.runner.stance(),
+        Stance::Spectate
+    );
+    server.command(slot, "!spec off")?;
+    let runner = &server.session(slot).context("runner")?.runner;
+    assert_eq!(runner.stance(), Stance::Run);
+    assert_eq!(runner.player.position, parked);
+    Ok(())
+}

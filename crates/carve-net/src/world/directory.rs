@@ -18,6 +18,9 @@ pub mod flags {
     pub const UNLISTED: u16 = 16;
     pub const UNRANKED: u16 = 32;
     pub const WATCH_ONLY: u16 = 64;
+    // Recipient-only hints in the existing flags field. Authorization stays at the Hub.
+    pub const OWNER: u16 = 128;
+    pub const SOLO: u16 = 256;
 }
 
 #[repr(u8)]

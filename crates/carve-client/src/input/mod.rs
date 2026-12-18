@@ -204,11 +204,13 @@ impl Controls {
                 self.scores = entries
                     .iter()
                     .any(|e| e.down && matches!(e.action, Action::Scores));
-                self.owner = if self.scores {
-                    InputOwner::Peek
-                } else {
-                    InputOwner::Play
-                };
+                if matches!(self.owner, InputOwner::Play | InputOwner::Peek) {
+                    self.owner = if self.scores {
+                        InputOwner::Peek
+                    } else {
+                        InputOwner::Play
+                    };
+                }
             }
             _ if !down => return None,
             Action::Select(tool) => self.pressed = (self.pressed & !EQUIP) | tool.bits(),

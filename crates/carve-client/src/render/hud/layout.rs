@@ -21,32 +21,15 @@ macro_rules! label {
     }};
 }
 
-mod context;
-mod scoreboard;
-mod ssj;
-mod worlds;
-pub use worlds::{WorldPage, world_item};
 mod chat;
+mod context;
 mod group;
+mod scoreboard;
 mod scrub;
+mod ssj;
 mod studio;
 mod telemetry;
 pub use scrub::Scrub;
-
-pub fn plugin_item([w, h]: [f32; 2], [x, y]: [f32; 2]) -> Option<u8> {
-    if w < 630. || h < 315. || !(34. ..346.).contains(&x) {
-        return None;
-    }
-    let height = (h - 24.).min(355.);
-    let v = y - (h - height) * 0.5;
-    if (73. ..height - 49.).contains(&v) {
-        return Some((((v - 73.) * 6. / (height - 122.)) as u8).min(5) + 1);
-    }
-    if (height - 49. ..height).contains(&v) {
-        return Some(7 + ((x - 34.) / 104.) as u8);
-    }
-    None
-}
 
 impl Canvas<'_> {
     fn modal(&mut self, rect: [f32; 4]) {
@@ -76,100 +59,6 @@ impl Canvas<'_> {
             let cy = y + 25. + 29. * i as f32;
             self.rect([x + 18., cy - 5., 10., 10.], 3., color);
             self.text(Body, name, x + 40., cy, PAPER);
-        }
-    }
-    fn plugin_menu(&mut self, m: &carve_net::menu::Menu, g: &Game) {
-        use carve_net::menu::Kind;
-        let (title, shortcut) = match m.kind {
-            Kind::Records => ("World records", "Your personal best"),
-            Kind::Styles => ("Movement style", "Reset to Normal"),
-            Kind::Maps => ("Map rotation", "Current map info"),
-            Kind::Ssj => ("Speed per jump", "Reset SSJ"),
-            Kind::Extension => ("Event controls", "Close"),
-        };
-        let width = 334.;
-        let h = (self.size[1] - 24.).min(355.);
-        let y = (self.size[1] - h) * 0.5;
-        let x = 22.;
-        self.modal([x, y, width, h]);
-        self.text(Label, title, x + 19., y + 26., PAPER);
-        self.right(
-            Small,
-            &label!("{} / {}", m.page, m.pages),
-            x + width - 19.,
-            y + 26.,
-            MINT,
-        );
-        let hud = g.view.hud;
-        let track = if hud.single_stage {
-            label!("STAGE {}", hud.stage)
-        } else if hud.track == 0 {
-            label!("MAIN")
-        } else {
-            label!("BONUS {}", hud.track)
-        };
-        self.text(
-            Small,
-            &label!("{track}    /    {}", style(g)),
-            x + 19.,
-            y + 53.,
-            SUB,
-        );
-        self.rect([x + 17., y + 73., width - 34., 1.], 0., LINE);
-        let row = (h - 122.) / 6.;
-        if m.rows.is_empty() {
-            self.center(
-                Body,
-                "No times yet",
-                x + width * 0.5,
-                y + 73. + 2.5 * row,
-                SUB,
-            );
-        }
-        for k in 1..=6 {
-            let (name, detail) = if k == 6 {
-                (shortcut, "")
-            } else if let Some(r) = m.rows.get(k - 1) {
-                (r.label.as_str(), r.detail.as_str())
-            } else {
-                continue;
-            };
-            let cy = y + 73. + (k as f32 - 0.5) * row;
-            self.rect([x + 17., cy - 11., 22., 22.], 5., KEY);
-            self.center(Small, &label!("{k}"), x + 28., cy, PAPER);
-            let detail = self.fit(Mono, detail, 119.);
-            self.text(
-                Body,
-                self.fit(Body, name, width - 83. - self.width(Mono, detail)),
-                x + 51.,
-                cy,
-                if k == 6 { SUB } else { PAPER },
-            );
-            self.right(
-                Mono,
-                detail,
-                x + width - 18.,
-                cy,
-                if k == 1 && m.page == 1 { MINT } else { SUB },
-            );
-        }
-        self.rect([x + 17., y + h - 49., width - 34., 1.], 0., LINE);
-        for (i, word) in ["Back", "Next", "Close"].into_iter().enumerate() {
-            let k = i as u8 + 7;
-            let tx = x + 18. + i as f32 * 104.;
-            let color = if m.allows(k) {
-                MINT
-            } else {
-                [120, 136, 157, 255]
-            };
-            self.text(Small, &label!("{k}"), tx, y + h - 25., color);
-            self.text(
-                Body,
-                word,
-                tx + 18.,
-                y + h - 25.,
-                if m.allows(k) { PAPER } else { color },
-            );
         }
     }
     fn message(&mut self, ui: &Interface) {
@@ -274,18 +163,6 @@ impl Canvas<'_> {
             return;
         }
         if ui.panel == Panel::Menu {
-            self.menu(ui, g);
-            return;
-        }
-        if g.controls.scores
-            && ui.worlds_open
-            && ui.panel == Panel::Play
-            && let Some(page) = WorldPage::new(g, ui.world_page)
-        {
-            self.worlds(
-                page,
-                g.server_info().map_or("Carve Hub", |s| s.name.as_str()),
-            );
             return;
         }
         let preview = ui.studio.active;
@@ -337,7 +214,7 @@ impl Canvas<'_> {
                 self.performance(g, ui);
             }
             if ui.panel == Panel::Play {
-                if g.menu().is_none() {
+                {
                     if m.show_group && peek == 0. {
                         self.group(ui, boxes, R::Group, |c| c.group_bar(g, ui));
                     }
@@ -366,11 +243,7 @@ impl Canvas<'_> {
             Panel::Menu => {}
             Panel::Console => self.console(ui),
             Panel::Chat => self.chat_panel(ui),
-            Panel::Play => {
-                if let Some(menu) = g.menu() {
-                    self.plugin_menu(menu, g);
-                }
-            }
+            Panel::Play => {}
         }
         if let Some(progress) = ui.protection.progress(std::time::Instant::now()) {
             self.hold(progress);
@@ -386,87 +259,7 @@ impl Canvas<'_> {
         self.rect([x - 85., y + 11., 170. * progress, 2.], 1., theme::AMBER);
     }
 }
-fn style(g: &Game) -> &'static str {
-    use carve_sim::Style::*;
-    match g.view.player.style {
-        Normal => "NORMAL",
-        Scroll => "SCROLL",
-        Sideways => "SW",
-        HalfSideways => "HSW",
-        WOnly => "W-ONLY",
-        LowGravity => "LOW-GRAV",
-    }
-}
-
-const MENU_TOP: f32 = -96.;
-const ROW: f32 = 37.;
-pub fn menu_item([w, h]: [f32; 2], x: f32, y: f32) -> Option<usize> {
-    let dy = y - (0.5 * h + MENU_TOP);
-    ((x - 0.5 * w).abs() <= 150. && (0. ..7. * ROW).contains(&dy)).then_some((dy / ROW) as usize)
-}
-
 impl Canvas<'_> {
-    fn menu(&mut self, ui: &Interface, g: &Game) {
-        let [w, h] = self.size;
-        let x = 0.5 * w;
-        let y = 0.5 * h;
-        self.rect([0., 0., w, h], 0., [0, 6, 14, 145]);
-        self.modal([x - 172., y - 180., 344., 360.]);
-        let title = if ui.pointer_error {
-            "Pointer released"
-        } else if g.server_info().is_some() {
-            "Connected"
-        } else {
-            "Paused"
-        };
-        self.mark(x - 135., y - 144.);
-        self.text(Label, title, x - 109., y - 144., PAPER);
-        self.right(
-            Small,
-            if g.server_info().is_some() {
-                "UDP"
-            } else {
-                "LOCAL"
-            },
-            x + 144.,
-            y - 144.,
-            MINT,
-        );
-        self.rect([x - 146., y - 110., 292., 1.], 0., LINE);
-        let zones = if ui.zones { "Hide zones" } else { "Show zones" };
-        let resume = if ui.pointer_error {
-            "Retry capture"
-        } else {
-            "Resume"
-        };
-        for (i, (text, key)) in [
-            (resume, "ESC"),
-            ("Restart", "F1"),
-            (zones, "F8"),
-            ("Console", "`"),
-            ("Settings", "S"),
-            ("Disconnect", "D"),
-            ("Quit", "Q"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let cy = y + MENU_TOP + ROW * (i as f32 + 0.5);
-            let highlight = i == ui.menu;
-            if highlight {
-                self.rect([x - 150., cy - 17., 300., 34.], 6., MINT);
-            }
-            self.text(
-                Body,
-                text,
-                x - 135.,
-                cy,
-                if highlight { DARK } else { PAPER },
-            );
-            self.right(Small, key, x + 134., cy, if highlight { DARK } else { SUB });
-        }
-    }
-
     pub(super) fn console(&mut self, ui: &Interface) {
         let [w, h] = self.size;
         let full = ui.panel == Panel::Console;

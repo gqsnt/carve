@@ -30,6 +30,10 @@ pub enum Intent {
     Studio,
     Command(Text),
     Navigate(carve_net::world::Navigate),
+    Ask(carve_net::menu::Ask, carve_net::menu::Kind),
+    CopyInvite,
+    Zones,
+    Console,
     Settings,
     Pause,
     Quit,
@@ -216,9 +220,8 @@ impl TextPane {
     }
 }
 pub struct Interface {
+    pub invite: Option<(carve_net::auth::Invite, std::time::Instant)>,
     pub protection: Protection,
-    pub worlds_open: bool,
-    pub world_page: usize,
     pub studio: studio::Studio,
     pub panel: Panel,
     pub hud: bool,
@@ -229,7 +232,6 @@ pub struct Interface {
     pub fps: f32,
     pub draws: usize,
     pub text: TextPane,
-    pub menu: usize,
     pub pointer_error: bool,
     pub chat: crate::chat::Chat,
     pub split_time: Duration,
@@ -242,9 +244,8 @@ pub struct Interface {
 impl Default for Interface {
     fn default() -> Self {
         Self {
+            invite: None,
             protection: Default::default(),
-            worlds_open: false,
-            world_page: 0,
             studio: Default::default(),
             panel: Panel::Play,
             hud: true,
@@ -255,7 +256,6 @@ impl Default for Interface {
             fps: 0.,
             draws: 0,
             text: TextPane::default(),
-            menu: 0,
             pointer_error: false,
             chat: Default::default(),
             split_time: Duration::ZERO,
@@ -329,7 +329,6 @@ impl Interface {
         self.flow = Default::default();
         self.last_split = 0;
         self.split_time = Duration::ZERO;
-        self.worlds_open = false;
         let ssj = self.options.ssj;
         if ssj.echo_chat && game.features().ssj && ssj.cadence != Cadence::Off {
             ensure!(
@@ -373,9 +372,6 @@ impl Interface {
         }
         self.split_time = self.split_time.saturating_sub(delta);
         let view = &game.view;
-        if !game.controls.scores {
-            self.worlds_open = false;
-        }
         self.network = if self.debug { game.network() } else { None };
         self.flow.update(
             &game.motion,
@@ -386,6 +382,13 @@ impl Interface {
         );
         while let Some(event) = game.notice_after(self.last_notice) {
             self.last_notice = Some(event.line.id);
+            if let Some(raw) = event.line.text.strip_prefix("!room join ")
+                && let Ok(invite) = carve_net::auth::Invite::from_hex(raw)
+            {
+                self.invite = Some((invite, std::time::Instant::now()));
+                self.message("Invite ready in Play · Rooms");
+                continue;
+            }
             self.notice(&event.line.text, event.span, event.tone);
         }
         if view.hud.split_ns != self.last_split {
@@ -409,7 +412,6 @@ impl Interface {
         });
         self.panel = panel;
         self.text.clear_input();
-        self.menu = 0;
     }
     pub fn event(&mut self, game: &mut Game, event: Event) -> Intent {
         match event {

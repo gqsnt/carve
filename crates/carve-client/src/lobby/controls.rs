@@ -7,7 +7,10 @@ impl Lobby {
         self.loading.is_none()
             && self.question.is_none()
             && self.map_issue.is_none()
-            && (self.console.panel == Panel::Console
+            && (self.palette.is_some()
+                || self.page.search_maps()
+                || (self.page == Page::Rooms && self.live.room_owner && !self.live.solo)
+                || self.console.panel == Panel::Console
                 || self.edit.is_some()
                 || matches!(self.page, Page::Maps | Page::Connect))
     }
@@ -99,6 +102,13 @@ impl Lobby {
         if self.question.is_some() && button != MouseButton::Left {
             return Intent::None;
         }
+        if self.palette.is_some() {
+            return if let (MouseButton::Left, Some(Action::Quick(i))) = (button, self.hover) {
+                self.action(Action::Quick(i))
+            } else {
+                self.palette_key(KeyCode::Escape, None, false)
+            };
+        }
         if self.conflict.is_some() {
             return if let (MouseButton::Left, Some(action)) = (button, self.hover) {
                 if action == Action::Back {
@@ -139,7 +149,17 @@ impl Lobby {
         if !delta.is_finite() || delta == 0. || self.loading.is_some() || self.map_issue.is_some() {
             return;
         }
-        if self.console.panel == Panel::Console {
+        if self.palette.is_some() {
+            self.palette_key(
+                if delta > 0. {
+                    KeyCode::ArrowUp
+                } else {
+                    KeyCode::ArrowDown
+                },
+                None,
+                false,
+            );
+        } else if self.console.panel == Panel::Console {
             self.console
                 .text
                 .scroll_lines(if delta > 0. { 1 } else { -1 });
@@ -151,7 +171,7 @@ impl Lobby {
             }));
         } else if self.edit.is_none() {
             let n = if delta > 0. { -1 } else { 1 };
-            if self.page == Page::Home {
+            if self.page == Page::Home || self.count() < self.visible {
                 self.shift(n);
             } else {
                 self.offset = self
@@ -216,7 +236,13 @@ impl Lobby {
     }
 
     fn field(&mut self) -> Option<&mut Text> {
-        if self.edit.is_some() {
+        if let Some(p) = self.palette.as_mut() {
+            Some(&mut p.query)
+        } else if self.page.search_maps() {
+            Some(&mut self.live.query)
+        } else if self.page == Page::Rooms && self.live.room_owner {
+            Some(&mut self.live.recipient)
+        } else if self.edit.is_some() {
             Some(&mut self.value)
         } else if self.page == Page::Maps {
             Some(&mut self.search)
@@ -227,7 +253,7 @@ impl Lobby {
         }
     }
 
-    fn text_change(&mut self, s: &str, backspace: bool) {
+    pub(super) fn text_change(&mut self, s: &str, backspace: bool) {
         let replace = self.replace;
         self.replace = false;
         let Some(field) = self.field() else { return };
@@ -243,7 +269,11 @@ impl Lobby {
             }
         }
         self.note = None;
-        if self.page == Page::Maps {
+        if self.palette.is_some() {
+            self.search_palette();
+        } else if self.page.search_maps() {
+            self.request_table();
+        } else if self.page == Page::Maps {
             self.filter_maps();
         }
     }
@@ -305,13 +335,17 @@ impl Lobby {
                 _ => self.capture_key(Some(Key::code(k))),
             };
         }
+        if self.palette.is_some() {
+            return self.palette_key(k, text, ctrl);
+        }
+        if ctrl && k == KeyK {
+            self.palette(false);
+            return Intent::None;
+        }
         if k == Escape {
             return self.back();
         }
         if k == Backquote {
-            if self.in_game {
-                return Intent::None;
-            }
             return self.action(Action::Console);
         }
         if k == F11 && !self.editing() {
@@ -348,6 +382,12 @@ impl Lobby {
                 self.shift(1);
                 None
             }
+            PageUp if self.page.table().is_some() => Some(Action::Ask(Choice::Previous)),
+            PageDown if self.page.table().is_some() => Some(Action::Ask(Choice::Next)),
+            ArrowLeft | ArrowRight if self.page == Page::Ranks => Some(Action::Board {
+                style: ctrl,
+                forward: k == ArrowRight,
+            }),
             PageUp => Some(Action::Scroll(-1)),
             PageDown => Some(Action::Scroll(1)),
             Home => {
@@ -360,15 +400,8 @@ impl Lobby {
             }
             Enter | NumpadEnter => Some(Action::Go),
             Tab => {
-                let next = match self.page {
-                    Page::Home => Page::Maps,
-                    Page::Maps => Page::Favorites,
-                    Page::Favorites => Page::Connect,
-                    Page::Connect => Page::Settings,
-                    Page::Settings => Page::Binds,
-                    Page::Binds if self.in_game => Page::Settings,
-                    Page::Binds => Page::Home,
-                };
+                let tab = self.page.tab() as usize;
+                let next = super::Tab::ALL[(tab + 1) % super::Tab::ALL.len()].page();
                 Some(Action::Open(next))
             }
             KeyP if self.page == Page::Home => Some(Action::Open(Page::Maps)),

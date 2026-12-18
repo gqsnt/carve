@@ -104,6 +104,18 @@ mod tests {
     }
 
     #[test]
+    fn tab_does_not_recapture_the_watch_cursor() {
+        let mut c = Controls::new(Bindings::default(), 0., 0.);
+        c.route(InputOwner::Watch);
+        for down in [true, false] {
+            c.key(Key::code(Tab), down);
+            assert_eq!(c.scores, down);
+            assert_eq!(c.owner, InputOwner::Watch);
+            assert!(!c.owner.captures());
+        }
+    }
+
+    #[test]
     fn digits_belong_to_bindings_in_play_and_peek() -> anyhow::Result<()> {
         let mut b = Bindings::default();
         for digit in 1..=9 {

@@ -94,14 +94,36 @@ impl Session {
                 } else {
                     Page::Home
                 };
+                let resume = !self.lobby.in_game;
                 if let Screen::Game(p) = &mut self.screen {
                     if self.lobby.in_game {
                         self.lobby.open(page);
                     } else {
                         self.lobby.overlay(p, page);
                     }
+                    if intent == Intent::Palette {
+                        self.lobby.live.sync(&p.game, &p.ui);
+                        self.lobby.palette(resume);
+                    }
                 } else {
                     self.lobby.open(page);
+                }
+            }
+            Intent::CopyInvite => {
+                if let Err(e) = self.copy_invite() {
+                    self.lobby.error(e);
+                } else {
+                    self.lobby.message("Invite copied for this recipient");
+                }
+            }
+            Intent::Zones => {
+                self.lobby.options.zones ^= true;
+                self.intent(Intent::Resume)?;
+            }
+            Intent::Console => {
+                self.intent(Intent::Resume)?;
+                if let Screen::Game(p) = &mut self.screen {
+                    p.ui.open(&mut p.game, Panel::Console);
                 }
             }
             Intent::Pause | Intent::Resume | Intent::Studio => {
@@ -123,14 +145,43 @@ impl Session {
                     }
                 }
             }
-            Intent::Command(_) | Intent::Navigate(_) => {
+            Intent::Command(_) | Intent::Navigate(_) | Intent::Ask(..) => {
                 if let Screen::Game(p) = &mut self.screen {
                     let watching = intent.watch();
-                    let back = matches!(intent, Intent::Command(s) if matches!(s.as_str(), "!spec off" | "!r" | "!restart" | "!m" | "!b") || s.as_str() == "!spec" && p.game.stance() == carve_sim::game::Stance::Spectate);
+                    let back = intent.back(p.game.stance());
                     match intent {
                         Intent::Command(line) => {
+                            if let Some(page) = Page::from_command(&line) {
+                                if !self.lobby.in_game {
+                                    self.lobby.overlay(p, page);
+                                }
+                                self.lobby.table_command(page, line);
+                                self.grab();
+                                return Ok(false);
+                            }
+                            if line.starts_with("!room invite ") {
+                                p.ui.invite = None;
+                            }
                             if !p.game.enqueue(&line) {
                                 p.ui.message("Command queue is full");
+                                return Ok(false);
+                            }
+                        }
+                        Intent::Ask(ask, _) => {
+                            use carve_net::menu::Choice;
+                            if let Err(e) = p.game.ask(ask)
+                                && ask.choice != Choice::Close
+                            {
+                                self.lobby.error(e);
+                                return Ok(false);
+                            }
+                            if matches!(
+                                ask.choice,
+                                Choice::Board(_) | Choice::Next | Choice::Previous
+                            ) {
+                                self.lobby.live.previous = Some(ask.generation);
+                                self.lobby.live.sheet = None;
+                                self.lobby.note = None;
                                 return Ok(false);
                             }
                         }
@@ -141,6 +192,12 @@ impl Session {
                             }
                         }
                         _ => {}
+                    }
+                    if self.lobby.in_game
+                        && matches!(intent,Intent::Command(line) if line.starts_with("!room invite "))
+                    {
+                        self.lobby.message("Preparing recipient invite…");
+                        return Ok(false);
                     }
                     if self.lobby.in_game {
                         self.lobby.back_to_game(p);
@@ -166,6 +223,7 @@ impl Session {
             Intent::Map(name) => match self.lobby.options.select_local(&name) {
                 Ok(()) => self.load(name.to_string())?,
                 Err(err) => match &mut self.screen {
+                    Screen::Game(_) if self.lobby.in_game => self.lobby.error(err),
                     Screen::Game(p) => p.ui.message(&err.to_string()),
                     Screen::Menu(_) => self.lobby.error(err),
                 },
@@ -196,6 +254,31 @@ impl Session {
         self.display.sync(self.lobby.options.vsync);
         self.grab();
         Ok(false)
+    }
+
+    fn copy_invite(&mut self) -> Result<()> {
+        use anyhow::{Context, ensure};
+        use carve_client::link::{Endpoint, Link, Route};
+        let Screen::Game(p) = &self.screen else {
+            anyhow::bail!("Join a Hub first");
+        };
+        let (invite, when) = p.ui.invite.context("Choose a recipient first")?;
+        ensure!(
+            when.elapsed() < std::time::Duration::from_secs(118),
+            "Invite expired"
+        );
+        let link = Link {
+            address: Endpoint::Ip(p.address().context("missing Hub address")?),
+            route: Route::Invite(invite),
+        };
+        if self.clipboard.is_none() {
+            self.clipboard = Some(arboard::Clipboard::new()?);
+        }
+        self.clipboard
+            .as_mut()
+            .context("clipboard unavailable")?
+            .set_text(link.to_string())?;
+        Ok(())
     }
 
     pub fn key(&mut self, e: KeyEvent) -> Intent {

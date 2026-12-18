@@ -2,6 +2,11 @@
 //! out each frame. Physical input, keyboard navigation and clicks all arrive
 //! here, including when a server doesn't respond or a level fails to load.
 mod controls;
+mod overlay;
+mod palette;
+use carve_net::menu::Choice;
+pub use overlay::{Overlay, Scope, Tab};
+pub use palette::Palette;
 mod settings;
 use crate::{
     config::Endpoint,
@@ -44,6 +49,23 @@ pub enum Action {
     Mute(crate::volume::Channel),
     Bind(usize),
     Studio,
+    Resume,
+    Zones,
+    Disconnect,
+    Palette,
+    Quick(usize),
+    Preference(Section, usize),
+    Command(&'static str),
+    Style(carve_sim::Style),
+    Local(usize),
+    World(carve_net::world::Navigate),
+    Board { style: bool, forward: bool },
+    Ask(Choice),
+    Scope(Scope),
+    RoomMaps(bool),
+    Invite,
+    CopyInvite,
+    Choose(usize),
     Defaults,
     Scroll(isize),
 }
@@ -75,6 +97,8 @@ pub struct Lobby {
     pub map_issue: Option<crate::options::MapIssue>,
     pub options: Options,
     pub page: Page,
+    pub live: Overlay,
+    pub palette: Option<Box<Palette>>,
     pub in_game: bool,
     pub modifiers: u8,
     held_modifier: Option<Key>,
@@ -120,6 +144,8 @@ impl Lobby {
             audio_edit: None,
             options,
             page: Page::Home,
+            live: Overlay::default(),
+            palette: None,
             in_game: false,
             modifiers: 0,
             held_modifier: None,
@@ -196,6 +222,15 @@ impl Lobby {
             self.pending = false;
         }
         self.page = page;
+        self.palette = None;
+        self.live.sheet = None;
+        self.live.request = None;
+        self.live.previous = None;
+        self.live.query.clear();
+        if page == Page::Rooms {
+            self.live.recipient.clear();
+        }
+        self.request_table();
         self.selected = 0;
         self.offset = 0;
         self.hover = None;
@@ -237,7 +272,7 @@ impl Lobby {
     }
 
     fn filter_maps(&mut self) {
-        let query = self.search.trim().to_ascii_lowercase();
+        let query = self.search.trim();
         self.filtered.clear();
         self.filtered.extend(
             self.maps
@@ -246,10 +281,15 @@ impl Lobby {
                 .enumerate()
                 .filter(|(_, m)| {
                     self.filter.is_none_or(|f| Mode::for_map(&m.name) == f)
-                        && (query.is_empty() || m.name.to_ascii_lowercase().contains(&query))
+                        && carve_net::menu::fuzzy(query, &m.name).is_some()
                 })
                 .map(|(i, _)| i),
         );
+        if !query.is_empty() {
+            let files = self.maps.files();
+            self.filtered
+                .sort_unstable_by_key(|&i| (carve_net::menu::fuzzy(query, &files[i].name), i));
+        }
         self.selected = 0;
         self.offset = 0;
     }
@@ -357,9 +397,10 @@ impl Lobby {
         match self.page {
             Page::Maps => self.filtered.len(),
             Page::Favorites => self.endpoints().len(),
+            Page::Home | Page::Rooms => self.live.rows(self.page == Page::Rooms).count(),
             Page::Settings => self.section.fields().len(),
             Page::Binds => self.rows.len(),
-            _ => 0,
+            _ => self.live.sheet.as_ref().map_or(0, |s| s.rows.len()),
         }
     }
     pub fn bound(&mut self) {
@@ -372,7 +413,7 @@ impl Lobby {
             .max((self.selected + 1).saturating_sub(self.visible));
     }
     fn shift(&mut self, n: isize) {
-        if self.page == Page::Home {
+        if self.page == Page::Home && self.count() == 0 {
             self.home = (self.home as isize + n).rem_euclid(HOME.len() as isize) as usize;
         } else {
             self.selected = self.selected.saturating_add_signed(n);
@@ -382,7 +423,7 @@ impl Lobby {
     }
     fn go(&mut self) -> Result<Intent> {
         match self.page {
-            Page::Home => self.act(HOME[self.home].0),
+            Page::Home if self.count() == 0 => self.act(HOME[self.home].0),
             Page::Maps => {
                 let map = self.map(self.selected).context("Select a local map")?;
                 Ok(Intent::Map(
@@ -399,6 +440,8 @@ impl Lobby {
             Page::Connect => Ok(Intent::Connect(address(&self.direct)?)),
             Page::Settings => self.act(Action::Setting(self.selected)),
             Page::Binds => self.act(Action::Bind(self.selected)),
+            Page::Rooms if self.live.room_owner && !self.live.recipient.is_empty() => self.invite(),
+            _ => self.choose_row(self.selected),
         }
     }
 
@@ -477,8 +520,12 @@ impl Lobby {
                     Intent::None
                 });
             }
+            Action::Back if self.page == Page::RoomMaps => self.open(Page::Rooms),
             Action::Back if self.in_game && self.page != Page::Binds => {
-                return Ok(Intent::Pause);
+                if self.live.sheet.is_some() {
+                    return self.choose(Choice::Close);
+                }
+                return Ok(Intent::Resume);
             }
             Action::Open(page) => self.open(page),
             Action::Back => self.open(if self.page == Page::Binds {
@@ -488,6 +535,7 @@ impl Lobby {
             }),
             Action::Go => return self.go(),
             Action::Quit => return Ok(Intent::Quit),
+            Action::Console if self.in_game => return Ok(Intent::Console),
             Action::Console => {
                 self.console.panel = Panel::Console;
                 self.console.text.clear_input();
@@ -510,7 +558,12 @@ impl Lobby {
             Action::Refresh => self.refresh(),
             Action::Search => self.replace = true,
             Action::Clear => {
-                if self.page == Page::Maps {
+                if self.page.search_maps() {
+                    self.live.query.clear();
+                    self.request_table();
+                } else if self.page == Page::Rooms {
+                    self.live.recipient.clear();
+                } else if self.page == Page::Maps {
                     self.search.clear();
                     self.filter_maps();
                 } else {
@@ -584,6 +637,53 @@ impl Lobby {
                 self.capture = Some(i);
                 self.note = None;
             }
+            Action::Resume => return Ok(Intent::Resume),
+            Action::Disconnect => return Ok(Intent::Disconnect),
+            Action::Zones => return Ok(Intent::Zones),
+            Action::Palette => self.palette(false),
+            Action::Quick(i) => {
+                let entry = self
+                    .palette
+                    .as_ref()
+                    .and_then(|p| p.results.get(i))
+                    .copied()
+                    .context("No matching action")?;
+                self.palette = None;
+                self.hits.clear();
+                self.hover = None;
+                return self.act(entry.action);
+            }
+            Action::Preference(section, i) => {
+                self.open(Page::Settings);
+                self.section = section;
+                self.selected = i;
+                self.bound();
+                if let Some(&field) = section.fields().get(i)
+                    && !field.toggle()
+                {
+                    return self.setting(field);
+                }
+            }
+            Action::Local(i) => {
+                let m = self.maps.files().get(i).context("No local map")?;
+                return Ok(Intent::Map(
+                    Text::from(&m.name).ok().context("Map name too long")?,
+                ));
+            }
+            Action::World(to) => return Ok(Intent::Navigate(to)),
+            Action::Choose(i) => return self.choose_row(i),
+            Action::Board { style, forward } => return self.rotate_board(style, forward),
+            Action::Ask(choice) => return self.choose(choice),
+            Action::Scope(scope) => self.live.scope = scope,
+            Action::RoomMaps(switch) => {
+                ensure!(self.live.entitled, "VIP access required");
+                self.live.switch_map = switch;
+                self.open(Page::RoomMaps);
+            }
+            Action::Invite => return self.invite(),
+            Action::CopyInvite => return Ok(Intent::CopyInvite),
+            Action::Command(cmd) => return overlay::command(cmd),
+            Action::Style(style) => return overlay::command(&format!("!style {}", style.label())),
             Action::Studio => return Ok(Intent::Studio),
             Action::Defaults => self.reset_keys()?,
         }

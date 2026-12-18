@@ -112,6 +112,7 @@ struct Session {
     captured: bool,
     pointer: Pointer,
     link_attempt: Option<u64>,
+    clipboard: Option<arboard::Clipboard>,
     occluded: bool,
     last_tick: Instant,
     last_frame: Instant,
@@ -226,6 +227,7 @@ impl Session {
             editing: false,
             captured: false,
             link_attempt: None,
+            clipboard: None,
             occluded: false,
             last_tick: now,
             last_frame: now,
@@ -282,6 +284,7 @@ impl Session {
         self.lobby.options.commands.clear();
         self.link_attempt = None;
         self.lobby.in_game = false;
+        self.lobby.live = Default::default();
         self.dirty = true;
         self.grab();
         println!("Menu  {} local maps", self.lobby.maps.files().len());
@@ -302,6 +305,7 @@ impl Session {
         }
         if self.lobby.in_game {
             self.lobby.in_game = false;
+            self.lobby.live = Default::default();
             self.lobby.open(Page::Home);
         }
         let mut options = self.lobby.options.clone();
@@ -313,6 +317,7 @@ impl Session {
         self.lobby.note = None;
         self.link_attempt = None;
         self.lobby.in_game = false;
+        self.lobby.live = Default::default();
         self.dirty = true;
         self.grab();
         println!("Loading  {label}");
@@ -460,6 +465,9 @@ impl Session {
                 }
                 self.load(name)?;
             }
+        }
+        if self.lobby.in_game && self.lobby.pending {
+            self.lobby.poll();
         }
         if let Screen::Game(play) = &mut self.screen {
             let action = play.ui.protection.poll(play.game.attempt(), now);
