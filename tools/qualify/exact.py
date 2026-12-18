@@ -296,7 +296,9 @@ def protocol(r):
     test(r, net, "cet3_signed_time_bounds_and_exclusive_expiry")
     test(r, net, "lease_clamps_to_claim_and_retains_issuer_key_and_subject")
     test(r, handshake, "", 4)
-    test(r, endpoint, "runtime::wire::tests", 5)
+    admission = test(r, endpoint, "runtime::wire::tests", 6)
+    need("staged_join_retry_confirms_liveness_without_advancing_prediction" in admission,
+         "staged Join liveness")
     test(r, client, "config::trust::tests", 2)
     test(r, native, "rejoin_and_resume_ignore_display_text")
     test(r, client, "fastdl_and_resume_keep_the_original_signer_during_dual_pin_rotation")

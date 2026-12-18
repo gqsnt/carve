@@ -313,14 +313,19 @@ fn write_state(
     Some(())
 }
 
-fn read_state(map: &Map, bytes: &[u8], history: &History) -> Option<Authoritative> {
+fn read_state(
+    map: &Map,
+    bytes: &[u8],
+    history: &History,
+    full_only: bool,
+) -> Option<Authoritative> {
     let mut r = Reader(bytes);
     let tick = r.u32()?;
     let course_generation = r.u32()?;
     let distance = r.u8()?;
     let same_hud = distance & 128 != 0;
     let delta = u32::from(distance & 127);
-    if delta >= HISTORY as u32 {
+    if delta >= HISTORY as u32 || (full_only && delta != 0) {
         return None;
     }
     let base = if delta == 0 {
@@ -552,6 +557,8 @@ impl Parts {
         if self.arrived.count_ones() as usize != size.div_ceil(PART) {
             return None;
         }
+        // A subsequent Join retry must deliver all its fragments again.
+        self.arrived = 0;
         let data = &self.data[..size];
         if crc32fast::hash(data) != hash || !data.starts_with(&tick.to_le_bytes()) {
             return None;
@@ -580,12 +587,22 @@ impl Receiver {
         self.last
     }
     pub fn accept(&mut self, map: &Map, p: &PacketRef<'_>) -> Option<Authoritative> {
+        self.accept_or_confirm(map, p, false)
+    }
+
+    pub(super) fn accept_or_confirm(
+        &mut self,
+        map: &Map,
+        p: &PacketRef<'_>,
+        confirming_join: bool,
+    ) -> Option<Authoritative> {
         if p.token != self.token {
             return None;
         }
         let mut r = Reader(p.payload);
         let tick = r.u32()?;
-        if self.last.is_some_and(|last| !after(tick, last)) {
+        let repeat = confirming_join && self.last == Some(tick);
+        if !repeat && self.last.is_some_and(|last| !after(tick, last)) {
             return None;
         }
         let state = match p.kind {
@@ -593,10 +610,11 @@ impl Receiver {
             PacketKind::Fragment => self.parts[tick as usize % 4].add(tick, r)?,
             _ => return None,
         };
-        let value = read_state(map, state, &self.history)?;
-        self.history.save(Base::new(&value.view));
-        self.last = Some(value.view.tick);
-
+        let value = read_state(map, state, &self.history, repeat)?;
+        if !repeat {
+            self.history.save(Base::new(&value.view));
+            self.last = Some(value.view.tick);
+        }
         Some(value)
     }
 }
@@ -604,6 +622,28 @@ impl Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirming_the_same_snapshot_needs_every_fragment_again() {
+        let tick = 37_u32;
+        let mut data = [0; codec::PAYLOAD + 1];
+        data[..4].copy_from_slice(&tick.to_le_bytes());
+        let fragment = |index: u8, payload: &[u8]| {
+            let mut bytes = crc32fast::hash(&data).to_le_bytes().to_vec();
+            bytes.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            bytes.push(index);
+            bytes.extend_from_slice(payload);
+            bytes
+        };
+        let first = fragment(0, &data[..PART]);
+        let last = fragment(1, &data[PART..]);
+        let mut parts = Parts::new();
+        assert!(parts.add(tick, Reader(&first)).is_none());
+        assert_eq!(parts.add(tick, Reader(&last)), Some(data.as_slice()));
+        assert!(parts.add(tick, Reader(&last)).is_none());
+        assert_eq!(parts.add(tick, Reader(&first)), Some(data.as_slice()));
+    }
+
     #[test]
     fn split_and_observer_bits_round_trip_without_sentinels() {
         for gate in [Gate::Checkpoint(0), Gate::Stage(12), Gate::Finish] {

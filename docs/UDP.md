@@ -16,6 +16,8 @@ Every datagram fits 1,200 bytes. Integers are little-endian. Strings have a one-
 
 One Hub shares admission budgets across its worlds. There is one invite per socket address for five seconds, at most four per canonical IP, and at most `max(64, hub.capacity)` in total. IPv4-mapped IPv6 addresses share the IPv4 allowance. Public-key work requires a token from each of two buckets, including before Resume route verification. The IP bucket holds 12 and refills at 8/s. The Hub bucket holds 32 and refills at 125/s. The table holds at most 512 source buckets. Excess requests can receive `RateLimited`. An identical Prove reuses the exact cached Offer without spending tokens or extending its lifetime. A conflicting request cannot displace it. Once admitted, Join and matching Enter retries share a 100 ms full-snapshot cooldown. Reliable delivery and normal input-driven snapshots continue independently.
 
+Before the first gameplay input, a staged client may repeat its authenticated Join. A complete authenticated snapshot for the same tick, world and installed course can then refresh the ten-second receive deadline once. Sending the retry alone cannot refresh it. The client keeps its original prediction baseline and excludes this reply from gameplay snapshot counts. Once play starts, only advancing snapshots refresh that deadline.
+
 ### Hub identity and key rotation
 
 Each server prints its 32-byte Ed25519 public key as 64 hex digits at the end of its ready line. Distribute this value through an authenticated channel. The Hub signs Offers and Resume leases. The credential issuer signs player certificates and has its own key.

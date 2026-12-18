@@ -351,6 +351,46 @@ fn connect(
 }
 
 #[test]
+fn staged_join_retry_confirms_liveness_without_advancing_prediction() -> Result<()> {
+    let issuer = auth::Issuer::generate()?;
+    let mut server = common::server()?;
+    server.auth.issuer = issuer.public_key();
+    let arena = server.arena.clone();
+    let mut hub = ServerRuntime::single(server, "127.0.0.1:0".parse()?)?;
+    let ticket = issuer.mint(1, "example", "tester", "dev", "carve", auth::now() + 120)?;
+    let mut client = connect(&mut hub, &ticket, None)?;
+    let anchor = client.client.authority;
+    let now = Instant::now();
+    // Advance only the Hub's retry clock. A staged seat has no new input tick.
+    for i in 1..=3 {
+        if i == 3 {
+            client.step(&arena.map, Default::default(), None)?;
+        }
+        let age = client.age();
+        let sent = hub.traffic().snapshots;
+        client.retry_snapshot()?;
+        assert!(client.age() >= age, "sending cannot prove liveness");
+        let deadline = Instant::now() + seconds(2);
+        while hub.traffic().snapshots == sent {
+            ensure!(Instant::now() < deadline, "missing snapshot retry");
+            hub.drain_until(now + seconds(i), deadline)?;
+        }
+        assert_eq!(hub.traffic().snapshots, sent + 1);
+        let polling = Instant::now();
+        client.poll_observed(&arena.map, |_| panic!("counted an old tick"))?;
+        if i < 3 {
+            assert!(client.age() <= polling.elapsed(), "lost signed retry reply");
+        } else {
+            assert!(client.age() >= age, "a stalled game must still time out");
+        }
+        assert_eq!(client.client.authority, anchor);
+        assert_eq!(client.stats().snapshots, 0);
+    }
+    assert_eq!(hub.traffic().input_packets, 1);
+    Ok(())
+}
+
+#[test]
 fn cet3_active_expiry_closes_and_resume_cannot_extend_the_signed_claim() -> Result<()> {
     use carve_net::NetError;
     let issuer = auth::Issuer::generate()?;

@@ -40,6 +40,7 @@ pub struct Remote {
     last_board: Option<Instant>,
     last_roster: Option<Instant>,
     last_snapshot: Instant,
+    confirming_join: bool,
     handoff: Option<Box<Handoff>>,
 }
 
@@ -255,6 +256,7 @@ impl Remote {
             last_board: None,
             last_roster: None,
             last_snapshot: Instant::now(),
+            confirming_join: false,
             handoff: None,
         })
     }
@@ -611,6 +613,7 @@ impl Remote {
         self.last_roster = None;
         self.show = None;
         self.last_snapshot = Instant::now();
+        self.confirming_join = false;
         self.stats.snapshots += 1;
         Ok(true)
     }
@@ -724,6 +727,7 @@ impl Remote {
     pub fn retry_snapshot(&mut self) -> Result<(), NetError> {
         let join = codec::packet(PacketKind::Join, self.token, |_| Some(())).context("Join")?;
         send(&self.socket, &mut self.security, &join)?;
+        self.confirming_join = self.stats.inputs == 0;
         Ok(())
     }
 
@@ -812,8 +816,22 @@ impl Remote {
                     }
                 }
                 PacketKind::State | PacketKind::Fragment => {
-                    if let Some(state) = self.receiver.accept(map, &p) {
-                        self.waiting = Some(state);
+                    if let Some(state) =
+                        self.receiver
+                            .accept_or_confirm(map, &p, self.confirming_join)
+                    {
+                        self.confirming_join = false;
+                        if state.view.tick == self.client.authority.tick {
+                            // Before the first input, a fresh authenticated Join
+                            // reply confirms the anchor without advancing play.
+                            if state.view.world_epoch == self.client.authority.world_epoch
+                                && state.view.course_generation == self.sync.installed
+                            {
+                                self.last_snapshot = Instant::now();
+                            }
+                        } else {
+                            self.waiting = Some(state);
+                        }
                     }
                 }
                 PacketKind::Reject => return Err(p.rejection().context("bad rejection")?.into()),
@@ -876,6 +894,7 @@ impl Remote {
                 return Err(e.into());
             }
         }
+        self.confirming_join = false;
         let batch = self.client.predict(map, cmd);
         let packet = encode::inputs(self.token, &batch).context("invalid movement batch")?;
         match send(&self.socket, &mut self.security, &packet) {
