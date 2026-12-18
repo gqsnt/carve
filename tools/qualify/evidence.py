@@ -228,7 +228,11 @@ class Receipt:
         key = (package, kind, name, features, default)
         if key in self.compiled:
             return self.compiled[key]
-        testing = kind in ("lib", "test")
+        # Cargo's binary unit tests and the application share a target
+        # name and kind. Keep their executables distinct in the cache.
+        testing = kind in ("lib", "test", "bin-test")
+        if kind == "bin-test":
+            kind = "bin"
         args = ["cargo", "test" if testing else "build", "--release", "--locked",
                 "--message-format=json", "-p", "carve-" + package, "--" + kind]
         if kind != "lib":
@@ -247,6 +251,7 @@ class Receipt:
         self.trace["commands"][-1]["stdout"] = packed(obj).decode()
         profile = obj["profile"]
         path = Path(obj["executable"]).resolve()
+        need(profile["test"] == testing, "unexpected test harness")
         need(path.is_relative_to(TARGET / "release") and profile["opt_level"] == "3" and
              not profile["debug_assertions"], "release artifact required")
         if kind == "example":
