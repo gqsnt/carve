@@ -142,15 +142,16 @@ def main():
         (out / "server-summary.txt").write_text("\n".join(output) + "\n")
         return
 
-    cmd = [release / "carve-server", "--no-config", "--no-console", opts.maps / "surf_4am.bsp", "--bind", "127.0.0.1:0",
+    cmd = [release / "carve-server", "--no-config", "--no-console", opts.maps.resolve() / "surf_4am.bsp", "--bind", "127.0.0.1:0",
            "--db", db, "--cache", cache, "--seconds", str(opts.idle)]
-    with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as p:
+    # Keep the standalone runtime's signing seed beside its disposable DB.
+    with subprocess.Popen(cmd, cwd=out, stdout=subprocess.PIPE, text=True) as p:
         lines = []
         for line in p.stdout:
             lines.append(line)
-            if line.startswith("UDP "):
+            if line.startswith("carve-hub UDP "):
                 break
-        if not lines or not lines[-1].startswith("UDP "):
+        if not lines or not lines[-1].startswith("carve-hub UDP "):
             raise RuntimeError("idle server failed to start")
         proc = pathlib.Path(f"/proc/{p.pid}")
 
@@ -161,7 +162,7 @@ def main():
         clock = os.sysconf("SC_CLK_TCK")
         cpu_start = cpu_ticks()
         started = time.monotonic()
-        # The child blocks on the empty socket. Sample before its exit so
+        # The runtime parks an idle world. Sample before its exit so
         # only the ready interval is counted, with no startup/shutdown CPU.
         try:
             p.wait(timeout=opts.idle - 1)

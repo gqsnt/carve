@@ -132,7 +132,7 @@ impl Process {
             let text = fs::read_to_string(&this.log)?;
             if let Some(addr) = text
                 .lines()
-                .find_map(|s| s.strip_prefix("UDP ")?.split_once(" ready in "))
+                .find_map(|s| s.strip_prefix("carve-hub UDP ")?.split_once(" ready in "))
             {
                 this.addr = addr.0.parse()?;
                 println!("{tag} pid {} socket {}", this.child.id(), this.addr);
