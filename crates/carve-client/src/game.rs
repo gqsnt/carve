@@ -289,6 +289,11 @@ impl Game {
         }
     }
 
+    pub(crate) fn loading_local_replay(&self) -> bool {
+        matches!(&self.link, Link::Local(l)
+            if l.server.session(l.id()).is_some_and(|s| s.runner.replay_in_flight()))
+    }
+
     /// Offline capture can advance a whole course in a few milliseconds.
     /// Drain its final database job before reading the presentation state.
     pub(crate) fn flush_local(&mut self) -> Result<()> {

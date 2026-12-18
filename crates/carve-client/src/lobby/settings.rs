@@ -301,6 +301,9 @@ impl Lobby {
         self.options.binds = play.game.controls.bindings.clone();
         self.options.hud = play.ui.hud;
         self.options.stats = play.ui.debug;
+        if self.options.stats {
+            println!("Overlay opened  tick {}", play.game.ticks);
+        }
         self.options.zones = play.ui.zones;
         self.options.crosshair = play.ui.crosshair;
         self.in_game = true;
@@ -321,6 +324,9 @@ impl Lobby {
         }
         play.ui.hud = self.options.hud;
         play.ui.debug = self.options.stats;
+        if self.options.stats {
+            println!("Overlay closed  tick {}", play.game.ticks);
+        }
         play.ui.zones = self.options.zones;
         play.ui.crosshair = self.options.crosshair;
         let hud = self.options.profile.data.hud;

@@ -5,6 +5,8 @@ use std::sync::{
 };
 use wgpu::*;
 
+/// Clones share the same wgpu device, submission queue and validation counter.
+#[derive(Clone)]
 pub struct Gpu {
     pub adapter: Adapter,
     pub device: Device,

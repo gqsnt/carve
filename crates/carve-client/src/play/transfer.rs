@@ -1,14 +1,23 @@
-use super::*;
-use anyhow::Context;
-use carve_client::play::PreparedScene;
+//! One pending CRV19 destination, shared by interactive play and timed captures.
+use super::{Gpu, Options, Play, PreparedScene};
+use anyhow::{Context, Result};
 use carve_net::{
     WorldTransition,
     world::{Destination, Phase, Prepared},
 };
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
+    time::Instant,
+};
+use wgpu::TextureFormat;
 
 /// At most one other scene can own resources. Until Commit the current
 /// connection continues to predict, present, send commands and receive chat.
-pub(super) struct Warm {
+struct Warm {
     offer: WorldTransition,
     attempt: u64,
     worker: Option<JoinHandle<Result<Box<PreparedScene>>>>,
@@ -18,8 +27,20 @@ pub(super) struct Warm {
     cancel: Arc<AtomicBool>,
 }
 
-impl Session {
-    pub(super) fn cancel_transfer(&mut self) {
+#[derive(Default)]
+pub struct Transfer {
+    warm: Option<Warm>,
+    tried: Option<Destination>,
+}
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+impl Transfer {
+    pub fn cancel(&mut self) {
         if let Some(w) = self.warm.take() {
             w.cancel.store(true, Ordering::Release);
             if let Some(t) = w.worker {
@@ -28,23 +49,26 @@ impl Session {
         }
         self.tried = None;
     }
-    fn prewarm(&mut self, offer: WorldTransition) -> Result<()> {
-        let Screen::Game(play) = &self.screen else {
-            return Ok(());
-        };
+    fn prewarm(
+        &mut self,
+        offer: WorldTransition,
+        play: &Play,
+        options: &Options,
+        gpu: &Gpu,
+        format: TextureFormat,
+    ) -> Result<()> {
         let route = play
             .game
             .resume()
             .context("missing Hub grant")?
             .preflight(offer);
-        let mut options = self.lobby.options.clone();
+        let mut options = options.clone();
         // An explicit CLI BSP or cache pins the initial join only.
         // Retain the endpoint and map library across a world change.
         let address = options.connect.context("missing Hub address")?;
         options.select_remote(address);
-        let size = self.display.size();
-        let format = self.display.format();
-        let gpu = self.display.gpu.clone();
+        let size = play.size;
+        let gpu = gpu.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let aborted = cancel.clone();
         let started = Instant::now();
@@ -69,20 +93,22 @@ impl Session {
         Ok(())
     }
 
-    fn fail_transfer(&mut self, destination: Destination, e: anyhow::Error) {
-        if let Screen::Game(p) = &mut self.screen {
-            let _ = p.game.prepared(Prepared {
-                destination,
-                ready: false,
-            });
-            p.ui.message(&format!("Transfer cancelled  •  {e}"));
-        }
+    fn fail(p: &mut Play, destination: Destination, e: anyhow::Error) {
+        let _ = p.game.prepared(Prepared {
+            destination,
+            ready: false,
+        });
+        p.ui.message(&format!("Transfer cancelled  •  {e}"));
     }
 
-    pub(super) fn transfer(&mut self) -> Result<()> {
-        let Screen::Game(old) = &mut self.screen else {
-            return Ok(());
-        };
+    /// Returns true only after a Commit has activated its authenticated scene.
+    pub fn poll(
+        &mut self,
+        old: &mut Play,
+        options: &Options,
+        gpu: &Gpu,
+        format: TextureFormat,
+    ) -> Result<bool> {
         let incoming = old.game.transition();
         let Some(w) = self.warm.as_mut() else {
             if let Some(t) = incoming
@@ -90,11 +116,11 @@ impl Session {
                 && self.tried != Some(t.destination)
             {
                 self.tried = Some(t.destination);
-                if let Err(e) = self.prewarm(t) {
-                    self.fail_transfer(t.destination, e)
+                if let Err(e) = self.prewarm(t, old, options, gpu, format) {
+                    Self::fail(old, t.destination, e)
                 }
             }
-            return Ok(());
+            return Ok(false);
         };
         let destination = w.offer.destination;
         if incoming.is_none_or(|t| {
@@ -102,17 +128,17 @@ impl Session {
         }) {
             w.cancel.store(true, Ordering::Release);
             if w.worker.as_ref().is_none_or(|t| t.is_finished()) {
-                self.cancel_transfer();
+                self.cancel();
             }
-            return Ok(());
+            return Ok(false);
         }
         if w.attempt != old.game.attempt() && w.scene.is_none() {
             w.cancel.store(true, Ordering::Release);
             if w.worker.as_ref().is_none_or(|t| t.is_finished()) {
-                self.cancel_transfer();
-                self.fail_transfer(destination, anyhow::anyhow!("attempt changed"));
+                self.cancel();
+                Self::fail(old, destination, anyhow::anyhow!("attempt changed"));
             }
-            return Ok(());
+            return Ok(false);
         }
         if let Some(t) = w.worker.take_if(|t| t.is_finished()) {
             match t
@@ -122,8 +148,8 @@ impl Session {
                 Ok(scene) => w.scene = Some(scene),
                 Err(e) => {
                     self.warm = None;
-                    self.fail_transfer(destination, e);
-                    return Ok(());
+                    Self::fail(old, destination, e);
+                    return Ok(false);
                 }
             }
             old.game.prepared(Prepared {
@@ -137,31 +163,17 @@ impl Session {
             );
         }
         let Some(offer) = incoming.filter(|o| o.phase == Phase::Commit) else {
-            return Ok(());
+            return Ok(false);
         };
         let commit = *w.committing.get_or_insert_with(Instant::now);
         let scene = w.scene.as_ref().context("missing prepared scene")?;
         if !scene.poll_commit(&mut old.game, offer)? {
-            return Ok(());
+            return Ok(false);
         }
         let loaded = w.scene.take().context("missing destination")?;
-        loaded.activate(old, &self.lobby.options, commit)?;
+        loaded.activate(old, options, commit)?;
         self.warm = None;
-        if old.size != self.display.size() {
-            old.resize(&self.display.gpu, self.display.size())?;
-        }
-        self.display
-            .window
-            .set_title(&format!("Carve  ·  {}", old.game.arena.name));
-        if let Some(address) = self.lobby.options.connect {
-            self.lobby.options.select_remote(address);
-        }
         self.tried = None;
-
-        self.last_tick = Instant::now();
-        self.last_frame = self.last_tick;
-        self.next_frame = self.last_tick;
-        self.dirty = true;
-        Ok(())
+        Ok(true)
     }
 }

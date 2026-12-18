@@ -3,7 +3,7 @@ use crate::render::PassTimer;
 use crate::{
     lobby::Lobby,
     options::Options,
-    play::{InitialScene, Play},
+    play::{InitialScene, Play, Transfer},
     render::hud::Hud,
     render::{Gpu, Target},
 };
@@ -112,7 +112,7 @@ pub fn run(o: &Options) -> Result<()> {
             let elapsed = Duration::from_nanos(index as u64 * 1_000_000_000 / u64::from(hz));
             advance(&mut play, &mut wall, elapsed - last_delta)?;
             ensure!(
-                play.game.changing_to().is_none(),
+                play.game.changing_to().is_none() && play.game.transition().is_none(),
                 "level changed during benchmark"
             );
             last_delta = elapsed;
@@ -203,14 +203,19 @@ fn settle(
     mut o: Options,
     gpu: &Gpu,
     wall: &mut Option<Instant>,
-    mut start: Instant,
+    start: Instant,
     mut initial: Option<InitialScene>,
 ) -> Result<Play> {
     let mut remaining = Duration::from_secs_f32(o.settle);
-    'level: loop {
-        let mut play = Play::initial(&o, gpu, Target::FORMAT, o.size, initial.take())?;
+    let mut transfer = Transfer::default();
+    let mut load = |o: &Options, start: Instant| -> Result<Play> {
+        let play = Play::initial(o, gpu, Target::FORMAT, o.size, initial.take())?;
         gpu.drain()?;
         println!("ready {:.3} ms", start.elapsed().as_secs_f64() * 1000.);
+        Ok(play)
+    };
+    let mut play = load(&o, start)?;
+    'level: loop {
         if let Some(last) = wall {
             *last = Instant::now();
         }
@@ -234,10 +239,34 @@ fn settle(
                 }
             }
             advance(&mut play, wall, step)?;
+            // A local capture can run hundreds of ticks before its first media
+            // read returns. Wait between ticks without changing the replay clock.
+            if wall.is_none() && play.game.loading_local_replay() {
+                let started = Instant::now();
+                while play.game.loading_local_replay() {
+                    ensure!(
+                        started.elapsed() < Duration::from_secs(10),
+                        "replay load timed out"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
             if let Some(map) = play.game.changing_to() {
                 remaining = remaining.saturating_sub(i * step);
-                start = Instant::now();
+                let started = Instant::now();
                 o.follow(map)?;
+                drop(play);
+                play = load(&o, started)?;
+                continue 'level;
+            }
+            if wall.is_some() && transfer.poll(&mut play, &o, gpu, Target::FORMAT)? {
+                remaining = remaining.saturating_sub(i * step);
+                crate::play::report_level(&play.game, &o);
+                println!(
+                    "Activated  {}  {} Hz",
+                    play.game.arena.name,
+                    play.game.physics.rate.label()
+                );
                 continue 'level;
             }
             play.actors.sample(&play.game);

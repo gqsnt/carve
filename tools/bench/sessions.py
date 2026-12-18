@@ -86,15 +86,15 @@ def exercise(temp, maps, game):
     capture("surf", "surf_me", "--settle", "2.75", "--drive",
             expected=("dt 15ms  Css  air 150  auto false", "phase: Running"))
     capture("stage", surf_fixture(maps), "--settle", "2.27", "--drive", "--command", "sm_s2",
-            expected=("phase: Running", "stage: 2, stages: 8, single_stage: true"))
+            expected=("phase: Running", "stage: 2, stages: 8, checkpoint: 0, checkpoints: 0, single_stage: true"))
     capture("bonus", surf_fixture(maps), "--settle", "2.9", "--drive", "--command", "!b3",
             expected=("phase: Running, track: 3",))
-    capture("sj", "bhop_lego2", "--settle", "1.24", "--drive", "--command", "!ssj all",
-            expected=("dt 10ms  Css  air 1000  auto true", "phase: Running", ", jumps: 1,", "SSJ"))
+    capture("jump", "bhop_lego2", "--settle", "1.24", "--drive", "--command", "!mapinfo",
+            expected=("dt 10ms  Css  air 1000  auto true", "phase: Running", ", jumps: 1,", "  •  air 1000"))
     capture("sw", "bhop_octagon", "--settle", "1", "--drive", "--command", "sm_sw",
             expected=("Style SW",))
     vote = ["--command", "!nominate surf_me", "--command", "!rtv", "--drive"]
-    switched = ("dt 10ms  Css  air 1000  auto true", "Following changelevel  surf_me",
+    switched = ("dt 10ms  Css  air 1000  auto true", "Loading local map  surf_me",
                 "dt 15ms  Css  air 150  auto false", "phase: Running")
     capture("local-vote", "bhop_lego2", *vote, "--settle", "2.72",
             expected=(*switched, "180 ticks"))
@@ -130,8 +130,12 @@ def exercise(temp, maps, game):
         profile = temp / "client.toml"
         with profile.open("w") as cfg:
             for mode in ("surf", "bhop"):
+                # Keep the generated signing key alongside the disposable config.
+                settings = temp / (mode + ".toml")
+                settings.write_text((ROOT / "config" / settings.name).read_text()
+                                    + f'\n[hub]\nkey_file = "{mode}.key"\n')
                 service, log = spawn("server-" + mode, [
-                    BIN / "carve-server", "--config", ROOT / "config" / (mode + ".toml"),
+                    BIN / "carve-server", "--config", settings,
                     "--maps", maps, "--bind", "127.0.0.1:0", "--props-dir", temp,
                     "--cache", temp / "cache", "--db", temp / (mode + ".sqlite"),
                     "--console", "--seconds", "60"])
@@ -142,7 +146,7 @@ def exercise(temp, maps, game):
         connect = ["--connect", servers["bhop"][2]]
         pilot, pilot_log = spawn("pilot", [
             *command, "--no-config", *connect, "--name", "Taylor", "--drive",
-            "--settle", "9", "--command", "!ssj", "--render", OUT / "pilot.png"])
+            "--settle", "9", "--command", "!mapinfo", "--render", OUT / "pilot.png"])
         wait_for(pilot, pilot_log, r"ready [\d.]+ ms")
         capture("favorites", "--panel", "favorites", config=profile,
                 expected=("2 favorites  2 replies", "Carve • Surf  surf_me  surf 66.666 Hz  0/32",
@@ -173,19 +177,25 @@ def exercise(temp, maps, game):
                 raise RuntimeError(log.read_text()[-700:])
             text = require(log, "invalid: 0", "send_errors: 0", "io_overflows: 0",
                            "plugin_errors: 0", "joined: " + ("0" if mode == "surf" else "6"),
-                           "zone_pages: " + ("0" if mode == "surf" else "1"))
+                           "course_updates: " + ("0" if mode == "surf" else "6"))
             if mode == "surf":
                 require(log, "ticks: 0", "queries: 1")
             print(mode, text.splitlines()[-1], flush=True)
 
+        settings = temp / "mixed.toml"
+        settings.write_text('[hub]\ncountdown_seconds = 2\nkey_file = "mixed.key"\n')
         mixed, log = spawn("server-auto", [
-            BIN / "carve-server", "--no-config", "--maps", maps,
+            BIN / "carve-server", "--config", settings, "--maps", maps,
             "--map", "bhop_lego2", "--mapcycle", "bhop_lego2,surf_me",
             "--db", temp / "mixed.sqlite", "--bind", "127.0.0.1:0",
             "--cache", temp / "cache", "--console", "--seconds", "30"])
         address = wait_for(mixed, log, r"UDP (127\.0\.0\.1:\d+) ready")[1]
-        capture("online-vote", "--connect", address, *vote, "--settle", "3.92",
-                expected=(*switched, "NetworkStats { inputs:", "invalid: 0"))
+        # A timed attempt stays in Overtime. Enter practice on the outgoing
+        # map, then hold forward through the signed Commit into ordinary play.
+        capture("online-vote", "--connect", address, "--command", "!noclip",
+                *vote, "--settle", "4.92",
+                expected=(switched[0], "Activated  surf_me  66.666 Hz", *switched[2:],
+                          "NetworkStats { inputs:", "invalid: 0"))
         # Reconstruct a real sloping finish from the local collision world
         # on each side of the handshake. No course coordinates in this test
         # are imported into the server or written into the user's database.
@@ -200,8 +210,8 @@ def exercise(temp, maps, game):
         mixed.stdin.flush()
         if mixed.wait(10):
             raise RuntimeError(log.read_text()[-700:])
-        text = require(log, "switched to surf_me", "invalid: 0", "send_errors: 0",
-                       "io_overflows: 0", "plugin_errors: 0", "joined: 3", "levels: 1", "zone_pages: 1")
+        text = require(log, "surf_me  Preparing", "invalid: 0", "send_errors: 0",
+                       "io_overflows: 0", "plugin_errors: 0", "joined: 2", "transfers: 1", "course_updates: 3")
         print("auto", text.splitlines()[-1], flush=True)
 
 

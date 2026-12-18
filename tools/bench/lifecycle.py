@@ -25,6 +25,8 @@ vsync = true
 [mouse]
 sensitivity = 1.25  # desk
 """)
+    settings = root / "server.toml"
+    settings.write_text("[hub]\nenabled = true\ncountdown_seconds = 2\n")
     binary = Path("target/release").resolve()
     server = logs / "server.log"
     client = logs / "client.log"
@@ -32,7 +34,7 @@ sensitivity = 1.25  # desk
     with contextlib.ExitStack() as stack:
         env = stack.enter_context(desktop(root, logs))
         service = stack.enter_context(process(
-            [binary / "carve-server", "--no-config", "--maps-dir", maps,
+            [binary / "carve-server", "--config", settings, "--maps-dir", maps,
              "--bind", "127.0.0.1:0", "--name", "Carve test", "--console",
              "--mapcycle", "bhop_lego2,surf_me,bhop_octagon", "--seconds", "90"],
             env, stack.enter_context(server.open("w")), cwd=root, stdin=sp.PIPE, stderr=sp.STDOUT))
@@ -40,7 +42,7 @@ sensitivity = 1.25  # desk
         addr = re.search(r"UDP (127\.0\.0\.1:\d+) ready", server.read_text())[1]
         print("Service", addr, flush=True)
         app = stack.enter_context(process(
-            [binary / "carve-client"], env | {"WAYLAND_DEBUG": "client"},
+            [binary / "carve-client", "--stats"], env | {"WAYLAND_DEBUG": "client"},
             stack.enter_context(client.open("w")), cwd=root, stderr=stack.enter_context(protocol.open("w"))))
 
         def saved():
@@ -129,21 +131,20 @@ sensitivity = 1.25  # desk
         tap(28)
         wait_for(app, lambda: saved()["mouse"]["sensitivity"] == 2.25)
         tap(1)
-        expect("Applied settings")
-        tap(1)
+        expect("Overlay closed")
         tap(41)
-        type_text("sm_ss")
-        tap(15)  # Autocomplete to sm_ssj only on bhop
+        type_text("sm_mapin")
+        tap(15)  # Autocomplete to sm_mapinfo.
         tap(28)
         time.sleep(.16)
-        tap(41)  # Return to play. sm_ssj opens the speed-per-jump menu.
-        tap(3)  # Choose "first and every sixth jump" with the 2 key.
+        tap(41)  # Return to play.
         console("!nominate surf_me")
         console("!rtv", False)
-        loaded("surf_me", "66.666")
+        tap(41)  # Keep the same play focus through both channel transfers.
+        expect("Transferred  surf_me ")
         service.stdin.write(b"changelevel bhop_octagon\n")
         service.stdin.flush()
-        loaded("bhop_octagon", "100")
+        expect("Transferred  bhop_octagon ")
         console("disconnect")
         expect("Menu  ")
         tap(41)
@@ -164,6 +165,7 @@ sensitivity = 1.25  # desk
         wait_for(app, lambda: saved()["binds"].get("mouse3") == "+forward")
         tap(28)
         send("NotifyPointerAxisDiscrete", "(ui)", 0, 1)
+        tap(31)  # S confirms Swap with the existing +use binding.
         wait_for(app, lambda: saved()["binds"].get("mwheeldown") == "+forward")
         assert saved()["binds"]["mouse3"] == "+use"
         tap(28)
@@ -171,20 +173,23 @@ sensitivity = 1.25  # desk
         wait_for(app, lambda: saved()["binds"].get("w") == "+forward")
         tap(1)
         tap(1)
-        expect("Applied settings", 2)
-        tap(1)
+        expect("Overlay closed", 2)
         tap(41)
         type_text("connect ")
         tap(15)
         tap(28)
-        loaded("bhop_octagon", "100", 2)
+        loaded("bhop_octagon", "100")
         tap(1)
-        tap(32)  # D, Disconnect on pause panel
+        key(29, True)
+        tap(37)  # Ctrl + K, then Disconnect from the pause palette
+        key(29, False)
+        type_text("disconnect")
+        tap(28)
         expect("Menu  ", 2)
         tap(25)  # P, Play local
         type_text("surf_me")
         tap(28)
-        loaded("surf_me", "66.666", 2)
+        loaded("surf_me", "66.666")
         console("quit")
         assert app.wait(8) == 0
         service.stdin.write(b"quit\n")
@@ -194,17 +199,22 @@ sensitivity = 1.25  # desk
     stats = server.read_text()
     locks = protocol.read_text().count(".locked()")
     print(stats.splitlines()[-1])
-    print("locks", locks, "ready", data.count("ready  "), "level notices", data.count("Following changelevel"))
+    print("locks", locks, "ready", data.count("ready  "), "committed transfers", data.count("Transferred  "))
     assert locks >= 6
-    assert "joined: 4" in stats and "levels: 2" in stats and "invalid: 0" in stats
-    assert "RTV   changelevel surf_me" in stats and "io_overflows: 0" in stats
-    assert data.count("Following changelevel") == 2 and data.count("validation errors 0") == 6
-    assert data.count("0 stalls  0 I/O overflows") == 6 and "Saved location 1" in data
+    assert "joined: 2" in stats and "transfers: 2" in stats and "invalid: 0" in stats
+    assert "surf_me  Preparing" in stats and "io_overflows: 0" in stats
+    assert "RTV passed  1/1  •  Changing to surf_me" in data
+    # Four client sessions span six maps. Both transfers preserve their original
+    # stream of input, cumulative stalls, GPU errors and one audio device.
+    assert re.findall(r"^Transferred  (\w+) .*device_opens=1", data, re.M) == [
+        "surf_me", "bhop_octagon"]
+    assert data.count("Transferred  ") == 2 and data.count("validation errors 0") == 4
+    assert data.count("0 stalls  0 I/O overflows") == 4 and "Saved location 1" in data
     assert "1.5  yaw 0.022" in data and '["F", "A", "S", "D"' in data
-    assert "SSJ  •  first and every sixth jump" in data
-    before = [int(i) for i in re.findall(r"Settings opened  tick (\d+)", data)]
-    after = [int(i) for i in re.findall(r"Applied settings  tick (\d+)", data)]
-    assert len(before) == len(after) == 2
+    assert "  •  air 1000" in data
+    before = [int(i) for i in re.findall(r"Overlay opened  tick (\d+)", data)]
+    after = [int(i) for i in re.findall(r"Overlay closed  tick (\d+)", data)]
+    assert len(before) == 4 and len(after) == 2  # The last two disconnect and quit.
     print("ticks in settings  network", after[0] - before[0], "local", after[1] - before[1])
     assert after[0] > before[0] + 30 and after[1] == before[1]
     assert '["W", "A", "S", "D", "SPACE", "CTRL"]  sensitivity 2.25' in data

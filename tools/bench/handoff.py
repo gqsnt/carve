@@ -10,7 +10,7 @@ import subprocess as sp
 import sys
 import tempfile
 
-from window import desktop, process, wait_for
+from window import desktop, process, seat, wait_for
 
 
 def run(root, logs, maps):
@@ -50,6 +50,13 @@ def run(root, logs, maps):
              "--no-cache", "--sim", sim, "--vis", vis],
             env, out, stderr=sp.STDOUT))
         wait_for(client, lambda: "ready  " in client_log.read_text())
+        # Dismiss the initial overview on the private monitor. An unfocused
+        # window correctly throttles to 10 Hz regardless of the --fps value.
+        key, motion, _ = stack.enter_context(seat(root))
+        motion(4, 4)
+        key(1, True)
+        key(1, False)
+        motion(778, 438)
         for name in ("surf_me", "bhop_lego2"):
             hub.stdin.write(f"changelevel {name}\n")
             hub.stdin.flush()

@@ -18,6 +18,23 @@ use std::{
 };
 use wgpu::{SubmissionIndex, TextureFormat, TextureView};
 
+mod transfer;
+pub use transfer::Transfer;
+
+pub(crate) fn report_level(game: &Game, o: &Options) {
+    println!(
+        "{}  {:?}  dt {:?}  {:?}  air {}  auto {}  ramp {}  cap {}",
+        game.arena.name,
+        game.arena.identity,
+        game.physics.rate.interval(),
+        game.physics.body,
+        game.physics.air_accel,
+        game.physics.autobhop,
+        game.physics.ramp_fix,
+        o.fps
+    );
+}
+
 pub struct Play {
     pub game: Game,
     pub ui: Interface,
@@ -470,17 +487,7 @@ impl PreparedScene {
             let server = *practice.context("missing prepared practice server")?;
             Game::local(Local::new(server, &o.name)?, o.binds.clone())?
         };
-        println!(
-            "{}  {:?}  dt {:?}  {:?}  air {}  auto {}  ramp {}  cap {}",
-            game.arena.name,
-            game.arena.identity,
-            game.physics.rate.interval(),
-            game.physics.body,
-            game.physics.air_accel,
-            game.physics.autobhop,
-            game.physics.ramp_fix,
-            o.fps
-        );
+        report_level(&game, o);
         #[cfg(feature = "audio")]
         if let Some(scene) = soundscape {
             game.sound = crate::audio::Audio::start(scene, game.physics.rate, o.profile.data.audio)

@@ -3,14 +3,13 @@
 mod display;
 mod input;
 mod instance;
-mod transfer;
 
 use anyhow::Result;
 use carve_client::{
     interface::{Intent, Panel},
     lobby::Lobby,
     options::{Options, Page},
-    play::{InitialScene, Play},
+    play::{InitialScene, Play, Transfer},
     render::{Gpu, hud::Hud},
 };
 use display::Display;
@@ -102,8 +101,7 @@ struct Session {
     screen: Screen,
     lobby: Lobby,
     worker: Option<Loading>,
-    warm: Option<transfer::Warm>,
-    tried: Option<carve_net::world::Destination>,
+    transfer: Transfer,
     dirty: bool,
     ctrl: bool,
     cursor_pos: Option<winit::dpi::PhysicalPosition<f64>>,
@@ -178,6 +176,34 @@ fn prepare_cpu_renderer(play: &mut Play, gpu: &Gpu, format: wgpu::TextureFormat)
 }
 
 impl Session {
+    fn transfer(&mut self) -> Result<()> {
+        let Screen::Game(old) = &mut self.screen else {
+            return Ok(());
+        };
+        if !self.transfer.poll(
+            old,
+            &self.lobby.options,
+            &self.display.gpu,
+            self.display.format(),
+        )? {
+            return Ok(());
+        }
+        if old.size != self.display.size() {
+            old.resize(&self.display.gpu, self.display.size())?;
+        }
+        self.display
+            .window
+            .set_title(&format!("Carve  ·  {}", old.game.arena.name));
+        if let Some(address) = self.lobby.options.connect {
+            self.lobby.options.select_remote(address);
+        }
+        self.last_tick = Instant::now();
+        self.last_frame = self.last_tick;
+        self.next_frame = self.last_tick;
+        self.dirty = true;
+        Ok(())
+    }
+
     fn new(el: &ActiveEventLoop, o: &Options) -> Result<Self> {
         let start = Instant::now();
         let (display, initial) = InitialScene::alongside(o, || Display::new(el, o))?;
@@ -217,8 +243,7 @@ impl Session {
             screen,
             lobby,
             worker: None,
-            warm: None,
-            tried: None,
+            transfer: Transfer::default(),
             dirty: true,
             ctrl: false,
             cursor_pos: None,
@@ -264,7 +289,7 @@ impl Session {
         Ok(())
     }
     fn home(&mut self) -> Result<()> {
-        self.cancel_transfer();
+        self.transfer.cancel();
         self.lobby.question = None;
         if let Some(loading) = &self.worker {
             loading.cancel.store(true, Ordering::Relaxed);
@@ -295,7 +320,7 @@ impl Session {
         self.load_with(label, None)
     }
     fn load_with(&mut self, label: String, lease: Option<carve_net::auth::Resume>) -> Result<()> {
-        self.cancel_transfer();
+        self.transfer.cancel();
         if self.worker.is_some() {
             return Ok(());
         }
@@ -653,7 +678,7 @@ impl Session {
     }
     fn finish(&mut self) -> Result<()> {
         self.lobby.options.profile.flush();
-        self.cancel_transfer();
+        self.transfer.cancel();
         self.focus(false);
         if let Some(w) = self.worker.take() {
             w.cancel.store(true, Ordering::Relaxed);

@@ -51,6 +51,21 @@ pub(super) struct Ticket {
 #[derive(Clone)]
 pub struct ReplayLoad(pub(super) Arc<Ticket>);
 
+impl Runner {
+    /// An admitted media job can complete independently of the next simulation
+    /// tick. A request still waiting for a permit needs another tick to progress.
+    pub fn replay_in_flight(&self) -> bool {
+        let pending = |load: &ReplayLoad| {
+            load.0.sent.load(Ordering::Acquire) && load.0.prepared.get().is_none()
+        };
+        match self.pending_replay.as_deref() {
+            Some(Pending::Spectate { load, .. } | Pending::Rival { load, .. }) => pending(load),
+            Some(Pending::Follow(loads)) => loads.iter().flatten().any(pending),
+            None => false,
+        }
+    }
+}
+
 impl ReplayLoad {
     pub(super) fn new(id: MediaId, board: Board) -> Self {
         Self(Arc::new(Ticket {
