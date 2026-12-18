@@ -376,6 +376,13 @@ impl Recorder {
     /// Gather a multi-page recording once at the cold finish boundary.
     pub(super) fn take(&mut self) -> Option<Vec<u8>> {
         self.seal()?;
+        // A short section fits in a compact copy. Keep the hot capture
+        // page instead of refilling it and shrinking the old one at admission.
+        if self.data.len() < super::pages::PAGE / 2 {
+            let out = self.data.clone();
+            self.data.clear();
+            return Some(out);
+        }
         let next = super::pages::initial();
         Some(std::mem::replace(&mut self.data, next))
     }

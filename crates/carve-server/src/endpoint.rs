@@ -164,6 +164,44 @@ pub(crate) struct Network {
     pub key: auth::ServerKey,
 }
 
+/// One roster per viewer per 50 ms (rounded to ticks). Small worlds
+/// encode a single shared roster. With per-viewer interest selection,
+/// distribute that work evenly instead of bursting all 500 at once.
+#[derive(Clone, Copy)]
+struct RosterSchedule {
+    period: usize,
+    phase: usize,
+    frame: u32,
+}
+
+impl RosterSchedule {
+    fn new(rate: carve_sim::TickRate) -> Self {
+        Self {
+            period: rate.ticks(0.05) as usize,
+            phase: 0,
+            frame: 1,
+        }
+    }
+
+    fn viewers(self, capacity: usize) -> impl ExactSizeIterator<Item = usize> {
+        let split = capacity > VISIBLE_PEERS;
+        let end = if split || self.phase == 0 {
+            capacity
+        } else {
+            0
+        };
+        (self.phase..end).step_by(if split { self.period } else { 1 })
+    }
+
+    fn advance(&mut self) {
+        self.phase += 1;
+        if self.phase == self.period {
+            self.phase = 0;
+            self.frame = self.frame.wrapping_add(1);
+        }
+    }
+}
+
 pub(crate) struct Endpoint {
     pub server: Server,
     pub(crate) peers: Vec<Option<Box<Peer>>>,
@@ -177,10 +215,9 @@ pub(crate) struct Endpoint {
     pub(crate) planted_delay: Duration,
     #[cfg(feature = "test-support")]
     pub(crate) accepted: Option<AcceptedInputs>,
-    next_roster: u32,
+    roster: RosterSchedule,
     grid: interest::Interest,
     pub(crate) bps: u32,
-    frame: u32,
     load: u8,
 }
 
@@ -270,16 +307,15 @@ impl Endpoint {
             batch: vec![None; capacity],
             pending: Pending::default(),
             deadlines: Default::default(),
+            roster: RosterSchedule::new(info.physics.rate),
             info,
             traffic: Traffic::default(),
             #[cfg(feature = "test-support")]
             planted_delay: Duration::ZERO,
             #[cfg(feature = "test-support")]
             accepted: None,
-            next_roster: 0,
             grid: interest::Interest::new(capacity),
             bps: 64 * 1024,
-            frame: 0,
             load: 0,
         }
     }
@@ -855,7 +891,8 @@ impl Endpoint {
             peer.refresh = Instant::now() + Duration::from_secs(30 + u64::from(s.session.0 % 15));
         }
         let digest = course.digest();
-        if peer.active != Some(digest) {
+        let course_changed = peer.active != Some(digest);
+        if course_changed {
             let next = ActiveCourse::new(v.tick, self.info.physics, course.rules.clone());
             let manifest = Manifest {
                 content: self.server.arena.map.collision.content,
@@ -888,7 +925,22 @@ impl Endpoint {
         let target = self.server.focus(id);
         let source = target.unwrap_or(s);
         let context = source.context();
-        if peer.context.as_ref() != Some(&context) {
+        // A new record can change every board card at once. In large
+        // worlds coalesce those updates on the viewer's roster cadence.
+        // Changes of focus, rules and timer edges still publish immediately.
+        let refresh = force
+            || course_changed
+            || self.server.capacity() <= VISIBLE_PEERS
+            || id % self.roster.period == self.roster.phase
+            || peer.widgets.0 != source.session
+            || peer.context.as_ref().is_none_or(|old| {
+                old.track != context.track
+                    || old.style != context.style
+                    || old.stage != context.stage
+                    || old.invalid_prespeed != context.invalid_prespeed
+                    || old.finish != context.finish
+            });
+        if refresh && peer.context.as_ref() != Some(&context) {
             if context
                 .encode()
                 .and_then(|bytes| peer.state.publish(Key::Context, Some(bytes)).ok())
@@ -1099,9 +1151,8 @@ impl Endpoint {
         }
         self.batch = batch;
         let now = self.server.clock();
-        if stats.players > 1 && !carve_net::after(self.next_roster, now) {
-            self.next_roster = now.wrapping_add(self.server.host.physics().rate.ticks(0.05));
-            self.frame = self.frame.wrapping_add(1);
+        let viewers = self.roster.viewers(self.peers.len());
+        if stats.players > 1 && viewers.len() != 0 {
             let common = if self.server.capacity() <= VISIBLE_PEERS && self.load == 0 {
                 encode::Roster::new(&self.server.peers())
             } else {
@@ -1110,8 +1161,10 @@ impl Endpoint {
             if common.is_none() {
                 self.grid.rebuild(&self.server)
             }
-            for (i, p) in self.peers.iter_mut().enumerate() {
-                let Some(p) = p else { continue };
+            for i in viewers {
+                let Some(p) = &mut self.peers[i] else {
+                    continue;
+                };
                 if self.server.session(i).is_some_and(|s| s.runner.hidden) {
                     continue;
                 }
@@ -1119,9 +1172,9 @@ impl Endpoint {
                     roster.packet(p.invite.token, Some(i))
                 } else {
                     let shed = if !p.budget.admits(800) { 2 } else { self.load };
-                    let list = self
-                        .grid
-                        .select(&self.server, i, &mut p.slots, shed, self.frame);
+                    let list =
+                        self.grid
+                            .select(&self.server, i, &mut p.slots, shed, self.roster.frame);
                     self.traffic.avatar_held += u64::from(list.held.count_ones());
                     encode::peers(p.invite.token, &list)
                 };
@@ -1144,6 +1197,7 @@ impl Endpoint {
                 }
             }
         }
+        self.roster.advance();
         if start.elapsed().as_secs_f32() > dt * 0.8 {
             self.shed(self.load + 1)
         } else if now.is_multiple_of(32) {
@@ -1206,5 +1260,43 @@ impl Server {
             ));
         }
         Some(board)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roster_cadence_keeps_one_update_per_slot_across_frame_wrap() {
+        for rate in carve_sim::TickRate::ALL {
+            for capacity in [VISIBLE_PEERS, VISIBLE_PEERS + 1, 500] {
+                let mut schedule = RosterSchedule::new(rate);
+                schedule.frame = u32::MAX;
+                let period = rate.ticks(0.05) as usize;
+                let mut last = vec![None; capacity];
+                for frame in [u32::MAX, 0, 1] {
+                    let mut seen = vec![false; capacity];
+                    for phase in 0..period {
+                        assert_eq!(schedule.frame, frame);
+                        let group = schedule.viewers(capacity);
+                        if capacity > VISIBLE_PEERS {
+                            assert!(group.len() <= capacity.div_ceil(period));
+                        } else {
+                            assert_eq!(group.len(), if phase == 0 { capacity } else { 0 });
+                        }
+                        for slot in group {
+                            assert!(!seen[slot]);
+                            seen[slot] = true;
+                            if let Some(previous) = last[slot].replace(phase) {
+                                assert_eq!(previous, phase);
+                            }
+                        }
+                        schedule.advance();
+                    }
+                    assert!(seen.into_iter().all(|v| v));
+                }
+            }
+        }
     }
 }

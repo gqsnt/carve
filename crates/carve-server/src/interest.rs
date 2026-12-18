@@ -1,4 +1,4 @@
-//! Rebuild once per roster frame. Linked buckets are circular, so even
+//! Rebuild once per roster group. Linked buckets are circular, so even
 //! 500 identical positions cost at most K successors per viewer. A stage
 //! ring supplies distant avatars if no adjacent cell can fill the roster.
 use super::{Session, World};
@@ -123,11 +123,17 @@ impl Interest {
             self.entries[j].seen = mark
         }
         let mut chosen = ArrayVec::<usize, K>::new();
-        // Preserve the wire index independently of candidate order.
+        // Remember wire indices and apply exit hysteresis in the same
+        // session lookup. Reserve half the budget for close runners.
         for (k, key) in slots.tags.iter().enumerate().skip(1) {
             if let Some(&j) = world.by_session.get(key) {
                 self.entries[j].preferred = mark;
                 self.entries[j].slot = k as u8;
+                if here.near(&self.entries[j], 0)
+                    || chosen.len() < K / 2 && here.near(&self.entries[j], 2)
+                {
+                    self.pick(j, &mut chosen);
+                }
             }
         }
         let start = if self.entries[viewer].visible {
@@ -135,16 +141,6 @@ impl Interest {
         } else {
             self.cells.get(&(here.stage, here.cell)).copied()
         };
-        // One-cell exit hysteresis, except when the viewer's new cell
-        // is dense. Keep a minimum of half the budget for close runners.
-        for key in slots.tags.iter().skip(1) {
-            if let Some(&j) = world.by_session.get(key)
-                && (here.near(&self.entries[j], 0)
-                    || chosen.len() < K / 2 && here.near(&self.entries[j], 2))
-            {
-                self.pick(j, &mut chosen);
-            }
-        }
         if let Some(i) = start {
             self.ring(i, false, &mut chosen)
         }
