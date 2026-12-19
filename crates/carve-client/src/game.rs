@@ -584,8 +584,9 @@ impl Game {
     /// The client changes wall-clock spacing only. Each physics step always
     /// advances by the rate's exact integer number of nanoseconds.
     pub fn advance(&mut self, delta: Duration, paused: bool) -> Result<u32> {
+        let paused = paused && self.can_pause();
         self.motion.pause(&self.view, paused);
-        if (paused && self.can_pause()) || self.link.committing() {
+        if paused || self.link.committing() {
             return Ok(0);
         }
         self.poll()?;

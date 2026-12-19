@@ -157,6 +157,7 @@ impl RuntimeHarness {
     }
     pub fn plan(&mut self, channel: usize, map: &str, due: Instant) {
         self.0.channels[channel].planned = Some(RotationPlan {
+            cursor: 0,
             map: map.into(),
             due,
             ack: None,
@@ -276,6 +277,7 @@ impl RuntimeHarness {
     }
     pub fn plan_activation(&mut self, channel: usize, map: &str, due: Instant, seq: i64) {
         self.0.channels[channel].planned = Some(RotationPlan {
+            cursor: 0,
             map: map.into(),
             due,
             ack: Some(seq),

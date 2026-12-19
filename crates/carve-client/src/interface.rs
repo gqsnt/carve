@@ -551,7 +551,8 @@ impl Interface {
     }
     pub fn open(&mut self, game: &mut Game, modal: ClientModal) {
         let watching = game.stance() == carve_plugins::Stance::Spectate;
-        game.motion.pause(&game.view, modal == ClientModal::Lobby);
+        game.motion
+            .pause(&game.view, modal == ClientModal::Lobby && game.can_pause());
         self.reduce(&mut game.controls, modal, watching);
     }
 

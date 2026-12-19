@@ -59,6 +59,7 @@ struct Realm {
     tick_micros: u64,
     tick_peak: u64,
     overrun_streak: u32,
+    idle_cursor: Option<usize>,
     utilization: Utilization,
     timings: carve_net::latency::Histogram,
     idle: bool,
@@ -169,6 +170,7 @@ struct Retiring {
     task: JoinHandle<()>,
 }
 struct RotationPlan {
+    cursor: usize,
     map: String,
     due: Instant,
     ack: Option<i64>,
@@ -505,6 +507,7 @@ impl ServerRuntime {
             tick_micros: 0,
             tick_peak: 0,
             overrun_streak: 0,
+            idle_cursor: None,
             utilization: Default::default(),
             timings: Default::default(),
             idle: true,
@@ -961,6 +964,15 @@ impl ServerRuntime {
         self.close_sessions();
         let deadline = Instant::now() + seconds(25);
         let mut failures = 0;
+        for w in self.worlds.iter().filter(|w| w.quarantined) {
+            let pending = w.game.server.host.records_pending();
+            eprintln!(
+                "Hub shutdown quarantined world={} epoch={} unconfirmed={pending}",
+                w.name(),
+                w.epoch()
+            );
+            failures += usize::from(pending);
+        }
         loop {
             let mut pending = false;
             for w in &mut self.worlds {

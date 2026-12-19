@@ -126,16 +126,23 @@ impl Protection {
         now: Instant,
     ) -> Intent {
         let prior = self.pending.take();
-        if !action.protected()
-            || button.is_none()
-                && prior.is_some_and(|p| {
-                    p.button.is_none()
-                        && p.action == action
-                        && p.attempt == attempt
-                        && now.saturating_duration_since(p.started) <= REPEAT
-                })
-        {
+        if !action.protected() {
             return action;
+        }
+        if button.is_none()
+            && let Some(p) = prior
+            && p.button.is_none()
+            && p.action == action
+            && p.attempt == attempt
+        {
+            let elapsed = now.saturating_duration_since(p.started);
+            if elapsed < Duration::from_millis(250) {
+                self.pending = Some(p);
+                return Intent::None;
+            }
+            if elapsed <= REPEAT {
+                return action;
+            }
         }
         self.pending = Some(Pending {
             button,
@@ -323,7 +330,21 @@ mod tests {
             let expired = start + REPEAT + Duration::from_nanos(1);
             assert_eq!(guard.prompt(expired), None);
             assert_eq!(guard.confirm(action, None, 7, expired), Intent::None);
-            assert_eq!(guard.confirm(action, None, 7, expired), action);
+            for ms in [0, 1, 16, 80, 249] {
+                assert_eq!(
+                    guard.confirm(action, None, 7, expired + Duration::from_millis(ms)),
+                    Intent::None
+                );
+            }
+            assert_eq!(
+                guard.confirm(action, None, 7, expired + Duration::from_millis(250)),
+                action
+            );
+            assert_eq!(guard.confirm(action, None, 7, start), Intent::None);
+            assert_eq!(
+                guard.confirm(action, None, 7, start + Duration::from_millis(300)),
+                action
+            );
         }
         Ok(())
     }

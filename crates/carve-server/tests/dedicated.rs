@@ -1405,7 +1405,10 @@ fn external_identities(source: carve_db::hub::Source) -> Result<()> {
         .id;
     assert_ne!(a, b);
     assert!(a.0 != 42 && b.0 != 42);
-    manage(source, Operation::Account(subject, Provision::Unban))?;
+    manage(
+        source.clone(),
+        Operation::Account(subject, Provision::Unban),
+    )?;
     let _peer1 = connect_as(&mut d, "one", false, Some(&first))?;
     assert_eq!(
         d.landing()
@@ -1425,6 +1428,12 @@ fn external_identities(source: carve_db::hub::Source) -> Result<()> {
         .context("ACL")?;
     assert!(acl.muted(a, 0) && acl.grants(a, 0).edit && !acl.banned(a, None, 0));
     assert!(!acl.muted(b, 0) && !acl.grants(b, 0).edit && !acl.banned(b, None, 0));
+    manage(source, Operation::EraseLocal(b))?;
+    wait_until("erased session eviction", || {
+        d.step(Instant::now())?;
+        let world = d.landing().context("missing world")?;
+        Ok(world.session(0).is_none() && world.session(1).is_some())
+    })?;
     println!(
         "Steam subject denied on connection #1 before any slot, issuer isolation, unban + role + mute confirmed"
     );

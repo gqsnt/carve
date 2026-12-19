@@ -542,11 +542,13 @@ impl Rotation {
             {
                 let dsn = std::env::var(key)
                     .with_context(|| format!("missing PostgreSQL environment variable {key}"))?;
-                carve_db::StorageService::postgres_with_key(
+                carve_db::StorageService::postgres_configured(
                     &dsn,
                     carve_db::FileBlobStore::new(dir)?,
                     &self.cycle,
                     c.sanction_key()?,
+                    c.verifier,
+                    Some(carve_plugins::cin::verify_pending),
                 )?
                 .world_gameplay(
                     name,

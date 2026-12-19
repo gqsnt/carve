@@ -69,12 +69,25 @@ fn tab_survives_two_real_commits_until_release_or_blur() -> Result<()> {
     let mut game = Game::remote(first.clone(), remote, Default::default());
     let mut ui = Interface::default();
     let tab = Key::code(Tab);
+    assert!(!game.can_pause());
+    let revision = game.motion.cadence.revision;
+    ui.open(&mut game, crate::interface::ClientModal::Lobby);
+    game.advance(Duration::ZERO, true)?;
+    assert!(!game.motion.cadence.paused);
+    assert_eq!(game.motion.cadence.revision, revision);
+    ui.open(&mut game, crate::interface::ClientModal::Play);
+    let mut options =
+        crate::options::Options::parse(vec!["--no-config".into(), "--no-game".into()])?
+            .context("options")?;
+    options.maps_dir = dir.clone();
+    options.cache = Some(dir.join("cache"));
+    options.select_remote(addr);
     for (id, blur) in [(2, false), (1, true)] {
         let dest = &maps[id - 1];
         game.navigate(Navigate::Channel(id as u16))?;
         let initial = game.view.world_epoch;
         let start = Instant::now();
-        let mut ready = false;
+        let mut prepared = None;
         loop {
             ensure!(
                 start.elapsed() < Duration::from_secs(5),
@@ -83,18 +96,39 @@ fn tab_survives_two_real_commits_until_release_or_blur() -> Result<()> {
             hub.step(Instant::now())?;
             if let Some(offer) = game.transition() {
                 match offer.phase {
-                    Phase::Prepare if !ready => {
+                    Phase::Prepare if prepared.is_none() => {
                         assert_eq!(offer.info.identity, dest.identity);
+                        // No service pump here. A redundant catalog exchange
+                        // cannot succeed, even when FastDL is advertised.
+                        let mut hint = offer;
+                        hint.info.features |= carve_net::ServerInfo::FASTDL;
+                        let route = game.resume().context("grant")?.preflight(hint);
+                        let mut level = options.resolve_world(Some(&route), || {
+                            start.elapsed() < Duration::from_secs(2)
+                        })?;
+                        assert_eq!(level.expected, Some(dest.identity.content()));
+                        assert_eq!(level.hub_key, Some(hub.public_key()));
+                        let (_, arena, _) = crate::play::load(&options, &mut level)?;
+                        assert_eq!(arena.identity.content(), dest.identity.content());
                         game.controls.key(tab, true);
                         assert_eq!(game.controls.owner, InputOwner::Peek);
                         game.prepared(Prepared {
                             destination: offer.destination,
                             ready: true,
                         })?;
-                        ready = true;
+                        // A catalog can report a different live count from
+                        // the original offer retained by this Hub.
+                        let mut scene_info = offer.info;
+                        scene_info.players += 1;
+                        prepared = Some(scene_info);
                     }
                     Phase::Commit => {
-                        assert!(ready);
+                        let loaded = prepared.context("commit before ready")?;
+                        assert_ne!(loaded.players, offer.info.players);
+                        assert!(super::same_scene(&offer.info, &loaded));
+                        let mut mismatch = loaded;
+                        mismatch.identity.gameplay_sha256[0] ^= 1;
+                        assert!(!super::same_scene(&offer.info, &mismatch));
                         if game.poll_commit(dest, offer)? {
                             break;
                         }

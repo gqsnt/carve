@@ -717,7 +717,20 @@ fn listed_wr_survives_udp_disconnect_during_verification() -> Result<()> {
         revision: db.run_revision(record.id)?,
     };
     carve_plugins::cin::verify_pending(&retained, proof.manifest.course_sha256)?;
-    assert!(carve_plugins::cin::verify_pending(&retained, [0; 32]).is_err());
+    let mismatch = carve_plugins::cin::verify_pending(&retained, [0; 32]).unwrap_err();
+    assert!(!mismatch.is::<carve_db::UnsupportedProof>());
+    let mut future = retained;
+    for offset in [4, 7] {
+        let mut bytes = carve_db::blob::unpack_inputs(&future.data)?;
+        let saved = bytes[offset];
+        bytes[offset] = b'~';
+        future.data = carve_db::blob::pack_inputs(&bytes)?;
+        let err =
+            carve_plugins::cin::verify_pending(&future, proof.manifest.course_sha256).unwrap_err();
+        assert!(err.is::<carve_db::UnsupportedProof>(), "{err:#}");
+        bytes[offset] = saved;
+        future.data = carve_db::blob::pack_inputs(&bytes)?;
+    }
     assert_eq!(proof.signals.samples, u64::from(proof.applied));
     assert_eq!(hub.snapshot().verifications, 1);
     pump(&mut hub, &mut witness, 40, None)?;
@@ -1514,7 +1527,8 @@ fn shutdown_skips_quarantined_world_and_drains_healthy_sibling() -> Result<()> {
     run_to_edge(&mut hub, &mut fault, 400.)?;
     assert!(hub.world(0).host.records_pending());
     hub.inject_panic(0);
-    hub.serve(Some(Duration::ZERO), None)?;
+    let error = hub.serve(Some(Duration::ZERO), None).unwrap_err();
+    assert!(error.to_string().contains("record shutdown errors"));
     assert!(
         hub.world(0).host.records_pending(),
         "shutdown re-entered quarantined world"
@@ -1525,5 +1539,101 @@ fn shutdown_skips_quarantined_world_and_drains_healthy_sibling() -> Result<()> {
             .best(board, None)?
             .is_some()
     );
+    Ok(())
+}
+
+#[test]
+fn recook_refreshes_live_and_retained_origins() -> Result<()> {
+    use carve_bsp::collision::cooked;
+    for mib in [0, 1] {
+        let (f, mut c) = fleet()?;
+        c.hub.arena_cache_mb = mib;
+        let h = RuntimeHarness::bind(c.prepare(None, None)?)?;
+        let name = "bhop_aztec";
+        let server = h.load(2, name)?;
+        let file = f.0.join(format!("{name}.cvmap-sim"));
+        let original = std::fs::read(&file)?;
+        let (level, manifest) = cooked::decode(&original)?;
+        let recooked =
+            cooked::cook_with_level(&level, manifest.source, cooked::Provenance::LocalCache, 19)?;
+        assert_ne!(recooked, original);
+        std::fs::write(&file, &recooked)?;
+        let refreshed = h.load(2, name)?;
+        let id = server.arena.identity;
+        assert_eq!(id, refreshed.arena.identity);
+        assert!(!Arc::ptr_eq(&server.arena, &refreshed.arena));
+        assert!(Arc::ptr_eq(
+            &refreshed.arena,
+            &h.warm(name).context("cache")?
+        ));
+        assert_eq!(
+            refreshed
+                .arena
+                .map
+                .revision(id.directory, id.supplement)
+                .encode()?,
+            recooked
+        );
+        assert!(Arc::ptr_eq(&refreshed.arena, &h.load(2, name)?.arena));
+    }
+    Ok(())
+}
+
+#[test]
+fn automatic_prepares_share_a_bounded_wave_before_and_after_promotion() -> Result<()> {
+    for warm in [true, false] {
+        let (_f, c) = fleet()?;
+        let mut hub = RuntimeHarness::bind(c.prepare(None, None)?)?;
+        let mut peers = vec![];
+        for n in 0..9 {
+            peers.push(connect(&mut hub, 0, &format!("runner{n}"), None)?);
+        }
+        let now = Instant::now();
+        let name = "bhop_eazy_v2";
+        let epoch = hub.mount(0, hub.load(0, name)?, Lifecycle::Preparing, now)?;
+        let j = hub.find(epoch).context("destination")?;
+        if warm {
+            hub.plan(0, name, now + seconds(10));
+            hub.prewarm(0, epoch, now)?;
+        } else {
+            hub.promote(0, j, now)?;
+            hub.maintain_at(now);
+        }
+        for (ms, count) in [(0, 4), (1, 4), (8, 5), (24, 7), (40, 9)] {
+            let at = now + Duration::from_millis(ms);
+            hub.schedule(at)?;
+            assert_eq!(
+                peers
+                    .iter()
+                    .enumerate()
+                    .filter(|(p, _)| hub.travelling(0, *p))
+                    .count(),
+                count,
+                "prewarm={warm} at {ms}ms"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_lazy_head_discards_final_vote_before_wake() -> Result<()> {
+    let (_f, c) = fleet()?;
+    let mut hub = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut user = connect(&mut hub, 0, "runner", None)?;
+    let id = sid(&user)?;
+    let j = switch(&mut hub, &mut user, 2)?;
+    let (_, slot) = hub.locate(id).context("runner")?;
+    hub.world_mut(j).command(slot, "!rtv")?;
+    assert!(hub.world_mut(j).host.ballot().pending().is_some());
+    user.disconnect();
+    let start = Instant::now();
+    while hub.locate(id).is_some() {
+        hub.poll(Instant::now())?;
+        ensure!(start.elapsed() < seconds(2), "missing disconnect");
+    }
+    hub.schedule(Instant::now())?;
+    assert!(hub.world_mut(j).host.ballot().pending().is_none());
+    assert!(hub.channel(2).due.is_none());
     Ok(())
 }

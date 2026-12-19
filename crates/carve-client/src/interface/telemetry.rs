@@ -196,7 +196,11 @@ impl Motion {
         self.acceleration
             .append(Point { ns: self.ns, speed }, self.accel);
         self.prespeed.update(speed, limit);
-        self.sample(v, dt, step.movement.jumped);
+        self.sample(v, dt, false);
+        if step.movement.jumped {
+            self.vh = speed.round() as i32;
+            self.vz = vertical(v);
+        }
 
         let z = v.player.velocity.z.abs();
         let grounded = v.player.grounded() && !step.movement.ramp_touch;

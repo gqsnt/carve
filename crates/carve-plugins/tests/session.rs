@@ -2628,3 +2628,25 @@ fn over_limit_stage_preserves_later_zone_edge_on_same_tick() -> Result<()> {
     assert_eq!(r.phase(), Phase::Finished);
     Ok(())
 }
+
+#[test]
+fn practice_prefers_teleport_destination_to_generic_target() -> Result<()> {
+    use carve_plugins::courses::{Courses, SpawnTier};
+    let map = Map::compile(Level {
+        collision: CollisionBuilder::default().finish(),
+        entities: Entities::parse(
+            br#"
+            { "classname" "worldspawn" }
+            { "classname" "info_target" "targetname" "beam" "origin" "20 0 40" }
+            { "classname" "info_teleport_destination" "targetname" "arrival" "origin" "50 0 40" }
+        "#
+            .to_vec(),
+        )?,
+        models: vec![world_model()],
+    })?;
+    let courses = Courses::discover(&map, Physics::SURF, "test", 42, 0, vec![])?;
+    let main = courses.track(0).context("practice track")?;
+    assert_eq!(main.spawn_tier, SpawnTier::Practice);
+    assert_eq!(main.spawn.position, Vec3::new(50., 0., 40.));
+    Ok(())
+}

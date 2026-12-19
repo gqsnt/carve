@@ -1,5 +1,7 @@
 # Operating a ranked Hub
 
+**Wave 2.5 upgrade.** On maps without an explicit start pose, a teleport destination now takes precedence over a generic `info_target`, including destinations flush with the floor. If this changes the resolved pose, the course digest changes too. Review the spawn and board before reopening ranked play.
+
 Start with [Surf EU](../config/deploy/surf-eu.toml) or [Bhop EU](../config/deploy/bhop-eu.toml).
 Supply the trusted Ed25519 issuer, PostgreSQL 18 connection variable,
 shared blob store and private sanction key described in [Storage](STORAGE.md).

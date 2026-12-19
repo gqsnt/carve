@@ -30,10 +30,22 @@ impl Bucket {
 
 pub(super) struct Exchanges {
     global: Bucket,
+    offers: Bucket,
     sources: HashMap<IpAddr, Bucket>,
     sweep: Instant,
 }
 impl Exchanges {
+    // Pace automatic rotation separately. Allow room for other exchanges
+    // and cap catch-up after a stall, even across simultaneous channels.
+    const WAVE: Duration = Self::GLOBAL.saturating_mul(4);
+    pub(super) fn offer(&mut self, now: Instant) -> bool {
+        self.offers.refill(now, Self::WAVE);
+        if self.offers.credit < Self::GLOBAL {
+            return false;
+        }
+        self.offers.credit -= Self::GLOBAL;
+        true
+    }
     const GLOBAL: Duration = Duration::from_millis(8);
     const SOURCE: Duration = Duration::from_millis(125);
     const BURST: Duration = Self::GLOBAL.saturating_mul(32);
@@ -41,6 +53,7 @@ impl Exchanges {
     pub(super) fn new(now: Instant) -> Self {
         Self {
             global: Bucket::full(now, Self::BURST),
+            offers: Bucket::full(now, Self::WAVE),
             sources: HashMap::new(),
             sweep: now + seconds(1),
         }

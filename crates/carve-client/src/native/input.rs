@@ -240,6 +240,7 @@ impl Session {
                 },
             },
             Intent::Link(link) => {
+                self.lobby.question = None;
                 if let Screen::Game(p) = &self.screen
                     && self
                         .link_attempt

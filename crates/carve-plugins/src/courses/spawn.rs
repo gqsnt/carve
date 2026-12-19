@@ -253,11 +253,15 @@ pub(super) fn resolve(
         .filter_map(|(_, z)| z.spawn)
         .find(|p| clear(*p))
         .or_else(|| {
-            map.markers
-                .iter()
-                .filter(|m| m.kind.is_destination() && !map.referenced_destination(m.pose))
-                .map(|m| m.pose)
-                .find(|p| clear(*p))
+            [MarkerKind::Destination, MarkerKind::Target]
+                .into_iter()
+                .find_map(|kind| {
+                    map.markers
+                        .iter()
+                        .filter(|m| m.kind == kind && !map.referenced_destination(m.pose))
+                        .map(|m| m.pose)
+                        .find(|p| clear(*p))
+                })
         })
         .context("no clear practice spawn for this hull")?;
     Ok((p, SpawnTier::Practice))

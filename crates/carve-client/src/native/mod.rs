@@ -134,6 +134,7 @@ struct Session {
     screen: Screen,
     lobby: Lobby,
     worker: Option<Loading>,
+    queued_load: Option<Box<(Options, Option<carve_net::auth::Resume>)>>,
     transfer: Transfer,
     dirty: bool,
     ctrl: bool,
@@ -276,6 +277,7 @@ impl Session {
             lobby,
             worker: None,
             transfer: Transfer::default(),
+            queued_load: None,
             dirty: true,
             ctrl: false,
             cursor_pos: None,
@@ -317,6 +319,7 @@ impl Session {
         Ok(())
     }
     fn home(&mut self) -> Result<()> {
+        self.queued_load = None;
         self.transfer.cancel();
         self.lobby.question = None;
         if let Some(loading) = &self.worker {
@@ -347,8 +350,9 @@ impl Session {
         self.load_with(label, None)
     }
     fn load_with(&mut self, label: String, lease: Option<carve_net::auth::Resume>) -> Result<()> {
+        self.lobby.question = None;
         self.transfer.cancel();
-        if self.worker.is_some() {
+        if self.worker.is_some() || self.queued_load.is_some() {
             return Ok(());
         }
         if let Screen::Game(play) = &self.screen {
@@ -359,7 +363,7 @@ impl Session {
             self.lobby.live = Default::default();
             self.lobby.open(Page::Home);
         }
-        let mut options = self.lobby.options.clone();
+        let options = self.lobby.options.clone();
         self.lobby.options.link = None;
         self.lobby.options.commands.clear();
         self.lobby.loading = Some(label.clone());
@@ -371,6 +375,14 @@ impl Session {
         self.dirty = true;
         self.grab();
         println!("Loading  {label}");
+        self.queued_load = Some(Box::new((options, lease)));
+        self.start_queued()
+    }
+    fn start_queued(&mut self) -> Result<()> {
+        let Some(request) = self.transfer.take_when_idle(&mut self.queued_load) else {
+            return Ok(());
+        };
+        let (mut options, lease) = *request;
         let gpu = self.display.gpu.clone();
         let size = self.display.size();
         let format = self.display.format();
@@ -431,6 +443,7 @@ impl Session {
         Ok(())
     }
     fn check_worker(&mut self) -> Result<()> {
+        self.start_queued()?;
         let Some(load) = self.worker.take_if(|w| w.thread.is_finished()) else {
             return Ok(());
         };
@@ -482,19 +495,25 @@ impl Session {
         Ok(())
     }
 
+    fn recover(&mut self, e: anyhow::Error) -> Result<()> {
+        self.transfer.cancel();
+        if interrupted(&e)
+            && let Screen::Game(play) = &self.screen
+            && let Some(lease) = play.game.resume().cloned()
+        {
+            return self.load_with("Resuming Hub session".into(), Some(lease));
+        }
+        self.home()?;
+        self.lobby.error(format!("{e:#}"));
+        Ok(())
+    }
     fn advance(&mut self, now: Instant) -> Result<bool> {
         let delta = now.saturating_duration_since(self.last_tick);
         self.last_tick = now;
         if let Screen::Game(play) = &mut self.screen {
             if let Err(e) = play.advance(delta, !self.focused || play.paused()) {
-                if interrupted(&e)
-                    && let Some(lease) = play.game.resume().cloned()
-                {
-                    self.load_with("Resuming Hub session".into(), Some(lease))?;
-                    return Ok(false);
-                }
-                self.home()?;
-                self.lobby.error(format!("{e:#}"));
+                self.recover(e)?;
+                return Ok(false);
             } else if let Some(map) = play.game.changing_to() {
                 let name = map.to_owned();
                 if let Err(e) = self.lobby.options.follow(&name) {
@@ -572,7 +591,9 @@ impl Session {
             self.pointer = Pointer::Inside;
         }
         self.check_worker()?;
-        self.transfer()?;
+        if let Err(e) = self.transfer() {
+            self.recover(e)?;
+        }
         let now = Instant::now();
         if self.advance(now)? {
             el.exit();
@@ -589,7 +610,9 @@ impl Session {
                     },
                 )
             }
-            Screen::Menu(_) if self.worker.is_some() => Some(now + Duration::from_millis(8)),
+            Screen::Menu(_) if self.worker.is_some() || self.queued_load.is_some() => {
+                Some(now + Duration::from_millis(8))
+            }
             Screen::Menu(_) if self.occluded || !self.display.visible() => None,
             Screen::Menu(_) => {
                 self.dirty |= self.lobby.poll();
@@ -826,6 +849,23 @@ mod tests {
 mod recovery_tests {
     use super::*;
     use carve_net::{NetError, RejectReason};
+
+    #[test]
+    fn commit_failure_selects_resume_only_for_interrupted_links() {
+        assert!(interrupted(
+            &anyhow::Error::new(NetError::TimedOut).context("committing")
+        ));
+        for error in [
+            anyhow::Error::new(NetError::Rejected {
+                reason: RejectReason::AuthRevoked,
+                text: Default::default(),
+            }),
+            anyhow::anyhow!("Bye"),
+            anyhow::anyhow!("prepared scene changed"),
+        ] {
+            assert!(!interrupted(&error));
+        }
+    }
 
     #[test]
     fn rejoin_and_resume_ignore_display_text() -> Result<()> {

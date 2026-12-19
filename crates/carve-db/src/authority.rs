@@ -410,6 +410,17 @@ impl Tx<'_, '_> {
     /// One policy implementation for standalone worlds, operator requests
     /// and durable Hub commands. Callers authorize before entering SQL.
     pub(crate) fn sanction(&mut self, d: &Decision) -> Result<()> {
+        if let Action::Ban { target, .. } | Action::Mute { target, .. } = d.action {
+            ensure!(
+                id!(
+                    self,
+                    "SELECT account_id FROM erased_accounts WHERE account_id=$1",
+                    target.0
+                )
+                .is_none(),
+                "account erased"
+            );
+        }
         match d.action {
             Action::Ban {
                 target,
@@ -549,6 +560,11 @@ impl Tx<'_, '_> {
             .filter(|c| !c.is_control())
             .take(120)
             .collect();
+        if banned && id!(self, "SELECT r.id FROM runs r JOIN erased_accounts e ON e.account_id=r.player WHERE r.id=$1", id.0).is_some() {
+            // Only a never-published, erased candidate can release its own
+            // payload pins. Shared objects and incident pins remain live.
+            self.audit(AccountId(0), "release_erased_proof", &format!("run {}", id.0), None, "")?;
+        }
         self.review(
             id,
             AccountId(0),
@@ -575,6 +591,17 @@ impl Tx<'_, '_> {
             valid_text(reason, 512) && state != Eligibility::Legacy,
             "invalid review"
         );
+        if state != Eligibility::Invalidated {
+            ensure!(
+                id!(
+                    self,
+                    "SELECT id FROM audit_log WHERE action='release_erased_proof' AND detail=$1",
+                    format!("run {}", id.0)
+                )
+                .is_none(),
+                "erased proof released"
+            );
+        }
         let player = id!(
             self,
             "UPDATE runs SET status=$1 WHERE id=$2 RETURNING player",
@@ -657,6 +684,14 @@ impl Tx<'_, '_> {
             "INSERT INTO erased_accounts(account_id) VALUES($1)",
             id
         );
+        // Preserve the non-personal course digest of candidates admitted by
+        // earlier v11 writers, before redacting targeted audit details.
+        exec!(
+            self,
+            "UPDATE audit_detail SET target=NULL WHERE target=$1 AND event IN
+            (SELECT id FROM audit_log WHERE actor=0 AND action='verify_wr')",
+            id
+        );
         exec!(
             self,
             "DELETE FROM audit_detail WHERE target=$1 OR event IN
@@ -688,7 +723,8 @@ impl Tx<'_, '_> {
             "UPDATE players SET display_name='[erased]' WHERE id=$1",
             id
         );
-        self.publish(publication::RENAME, id)
+        self.publish(publication::RENAME, id)?;
+        self.publish(publication::POLICY, 0)
     }
     fn set_revocation(&mut self, issuer: &str, kid: &str, reason: Option<&str>) -> Result<()> {
         ensure!(

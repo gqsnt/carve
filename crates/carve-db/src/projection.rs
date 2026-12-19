@@ -474,6 +474,9 @@ impl AdminPort for Live {
     }
     fn moderate(&mut self, d: Decision) -> Result<()> {
         d.validate()?;
+        if let Action::Ban { target, .. } | Action::Mute { target, .. } = d.action {
+            ensure!(!self.data.access.erased(target), "account erased");
+        }
         if let Action::Edit { map, .. } | Action::Tier { map, .. } = &d.action {
             self.verify_map(*map)?;
         }

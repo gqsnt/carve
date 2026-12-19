@@ -114,6 +114,7 @@ pub(crate) struct Ban {
 }
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Access {
+    pub(crate) erased: BTreeSet<AccountId>,
     pub(crate) roles: BTreeMap<AccountId, Vec<(Role, Expiry)>>,
     pub(crate) mutes: BTreeMap<AccountId, Expiry>,
     pub(crate) bans: Vec<Ban>,
@@ -147,6 +148,9 @@ impl Access {
             }
         }
         g
+    }
+    pub fn erased(&self, id: AccountId) -> bool {
+        self.erased.contains(&id)
     }
     pub fn banned(&self, id: AccountId, ip: Option<IpAddr>, now: i64) -> bool {
         self.bans.iter().any(|b| {

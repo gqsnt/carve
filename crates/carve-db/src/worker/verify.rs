@@ -4,6 +4,17 @@ use super::*;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 pub const MAX_RANKED_TICKS: u32 = 4_000_000;
+/// A newer map or replay format requires another verifier. Never turn
+/// this compatibility boundary into a permanent proof rejection.
+#[derive(Debug)]
+pub struct UnsupportedProof(pub &'static str);
+impl std::fmt::Display for UnsupportedProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for UnsupportedProof {}
+
 pub type Recheck = fn(&archive::Recording, Hash) -> Result<()>;
 
 #[derive(Debug, Clone, Copy)]
@@ -149,6 +160,7 @@ impl Lane {
         limits.validate()?;
         let (tx, rx) = mpsc::sync_channel::<Job>(1);
         let (ready, boot) = mpsc::sync_channel(1);
+        #[cfg(feature = "test-support")]
         let counters = metrics.clone();
         let inbox = mail.clone();
         thread::Builder::new()
@@ -173,13 +185,10 @@ impl Lane {
                         Job::Live(j) => (j.verifier)(&j.submission),
                         Job::Backfill(_, course, r, check) => check(r, *course),
                     })) {
+                        Ok(Err(e)) if e.is::<UnsupportedProof>() => {
+                            Verdict::Infrastructure("unsupported proof or simulation")
+                        }
                         Ok(proof) => {
-                            let count = if proof.is_ok() {
-                                &counters.verified
-                            } else {
-                                &counters.rejected
-                            };
-                            count.fetch_add(1, Ordering::Relaxed);
                             Verdict::Proof(proof.context("world record verification failed"))
                         }
                         Err(_) => Verdict::Infrastructure("verifier panicked"),

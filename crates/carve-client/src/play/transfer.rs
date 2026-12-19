@@ -15,6 +15,16 @@ use std::{
 };
 use wgpu::TextureFormat;
 
+pub(super) fn same_scene(a: &carve_net::ServerInfo, b: &carve_net::ServerInfo) -> bool {
+    a.name == b.name
+        && a.map == b.map
+        && a.identity.content() == b.identity.content()
+        && a.physics == b.physics
+        && a.mode == b.mode
+        && a.capacity == b.capacity
+        && a.features == b.features
+}
+
 type Worker = JoinHandle<Result<Box<PreparedScene>>>;
 
 /// At most one other scene can own resources. Until Commit the current
@@ -51,6 +61,16 @@ impl Transfer {
             self.retired = w.worker;
         }
         self.tried = None;
+    }
+
+    /// Only transfer ownership of the queued request after dropping the
+    /// previous worker's return value, including any successful late scene.
+    pub fn take_when_idle<T>(&mut self, queued: &mut Option<T>) -> Option<T> {
+        if self.warm.is_none() && self.reap() {
+            queued.take()
+        } else {
+            None
+        }
     }
 
     fn reap(&mut self) -> bool {
@@ -151,10 +171,17 @@ impl Transfer {
             return Ok(false);
         };
         let destination = w.offer.destination;
-        if incoming.is_none_or(|t| {
-            t.destination != destination || t.info != w.offer.info || t.phase == Phase::Abort
-        }) {
+        if incoming.is_none_or(|t| t.destination != destination || t.phase == Phase::Abort) {
             self.cancel();
+            return Ok(false);
+        }
+        if let Some(t) = incoming
+            && !same_scene(&t.info, &w.offer.info)
+        {
+            self.cancel();
+            anyhow::ensure!(t.phase != Phase::Commit, "prepared scene changed");
+            self.tried = Some(destination);
+            Self::fail(old, destination, anyhow::anyhow!("preload scene changed"));
             return Ok(false);
         }
         if w.attempt != old.game.attempt() && w.scene.is_none() {
@@ -270,6 +297,9 @@ mod tests {
             assert!(cancel.load(Ordering::Acquire));
             assert!(transfer.warm.is_none() && transfer.tried.is_none());
             transfer.cancel();
+            let mut queued = Some("resume");
+            assert!(transfer.take_when_idle(&mut queued).is_none());
+            assert_eq!(queued, Some("resume"));
             assert!(!transfer.reap());
             assert!(!stopped.load(Ordering::Acquire));
             unblock.send(())?;
@@ -279,6 +309,8 @@ mod tests {
                     std::thread::yield_now();
                 }
                 assert!(transfer.retired.is_none());
+                assert_eq!(transfer.take_when_idle(&mut queued), Some("resume"));
+                assert!(transfer.take_when_idle(&mut queued).is_none());
             }
             drop(transfer);
             assert!(stopped.load(Ordering::Acquire));

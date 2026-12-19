@@ -82,7 +82,7 @@ impl<'a> RecordGate<'a> {
             AccountId(0),
             "verify_wr",
             &format!("run {}", id.0),
-            Some(row.run.player),
+            None,
             &blob::hex(row.expected_course),
         )
     }

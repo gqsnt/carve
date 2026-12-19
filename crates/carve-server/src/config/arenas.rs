@@ -70,12 +70,22 @@ impl Rotation {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("arena registry unavailable"))
         };
-        {
-            let mut r = lock()?;
-            if let Some(arena) = warm.or_else(|| r.get(name)) {
-                ensure!(arena.name == name, "warm arena mismatch");
-                r.retain(&arena, budget);
-                return Ok(arena);
+        // The scheduler may have pinned a stale origin. Check the registry
+        // again after earlier queued loads, then hash outside its lock.
+        let cached = lock()?.get(name).or(warm);
+        if let Some(arena) = &cached {
+            ensure!(arena.name == name, "warm arena mismatch");
+            let current = match arena.map.packed_source() {
+                Some(origin) => origin.is_current(),
+                None => !self
+                    .config
+                    .cooked_dir
+                    .as_ref()
+                    .is_some_and(|dir| dir.join(format!("{name}.cvmap-sim")).is_file()),
+            };
+            if current {
+                lock()?.retain(arena, budget);
+                return Ok(arena.clone());
             }
         }
         let arena = self.read_arena(name)?;
@@ -94,7 +104,13 @@ impl Rotation {
                 old.name == name && old.identity == arena.identity,
                 "ambiguous catalog identity"
             );
-            return Ok(old);
+            // Same content, different packed bytes. Existing sessions retain
+            // their original Arc. New mounts must point at the refreshed file.
+            if let Some(i) = r.recent.iter().position(|(a, _)| Arc::ptr_eq(a, &old))
+                && let Some((_, bytes)) = r.recent.remove(i)
+            {
+                r.bytes -= bytes;
+            }
         }
         r.names.insert(name.to_owned(), id);
         r.live.insert(id, Arc::downgrade(&arena));

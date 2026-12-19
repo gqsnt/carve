@@ -207,9 +207,31 @@ impl InitialScene {
         running: &impl Fn() -> bool,
     ) -> Result<Self> {
         let start = Instant::now();
-        let mut level = o.resolve_world(destination, running)?;
-        ensure!(running(), "Loading cancelled");
-        let (scene, arena, assets) = load_while(o, &mut level, running)?;
+        let decode = |mut level: Level| -> Result<_> {
+            ensure!(running(), "Loading cancelled");
+            let loaded = load_while(o, &mut level, running)?;
+            Ok((level, loaded))
+        };
+        let local = o.resolve_world(destination, running);
+        let retry = match &local {
+            Ok(level) => level.try_download,
+            Err(e) => {
+                e.downcast_ref::<crate::options::MapIssue>()
+                    .is_some_and(|m| m.mismatch)
+                    && o.cache.is_some()
+                    && o.profile.data.fastdl.enabled
+                    && destination
+                        .and_then(|r| r.scene())
+                        .is_some_and(|i| i.has(carve_net::ServerInfo::FASTDL))
+            }
+        };
+        let (level, (scene, arena, assets)) = match local.and_then(decode) {
+            Err(e) if retry && running() => {
+                eprintln!("Local destination rejected ({e:#}), checking FastDL");
+                decode(o.select_world(destination, running, true)?)?
+            }
+            other => other?,
+        };
         println!(
             "map reads  {:?}  archive  {:?}  gameplay  {:?}",
             level.decoded.reads, assets.stats, arena.reads
@@ -405,7 +427,9 @@ impl PreparedScene {
     /// The caller holds this scene until the Hub confirms activation.
     pub fn poll_commit(&self, game: &mut Game, offer: carve_net::WorldTransition) -> Result<bool> {
         ensure!(
-            self.level.info == Some(offer.info),
+            self.level
+                .info
+                .is_some_and(|info| transfer::same_scene(&info, &offer.info)),
             "prepared scene changed"
         );
         game.poll_commit(&self.arena, offer)

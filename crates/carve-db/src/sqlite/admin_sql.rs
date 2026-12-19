@@ -39,6 +39,11 @@ pub(super) fn read(tx: &Connection) -> Result<Access> {
             .or_default()
             .insert(r.get(1)?);
     }
+    let mut erased = tx.prepare("SELECT account_id FROM erased_accounts")?;
+    let mut rows = erased.query([])?;
+    while let Some(row) = rows.next()? {
+        access.erased.insert(AccountId(row.get(0)?));
+    }
     Ok(access)
 }
 pub(super) fn apply(db: &mut Sqlite, d: Decision) -> Result<()> {

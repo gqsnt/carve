@@ -115,6 +115,7 @@ impl Session {
             max_velocity: c.max_velocity,
             wr_ns: c.wr_ns,
             holder: c.holder,
+            historical: c.historical,
             pb_ns: c.pb_ns,
             rank: c.rank,
             stage: c.stage,

@@ -110,7 +110,7 @@ impl Server {
             !self
                 .host
                 .access()
-                .is_some_and(|a| a.banned(id, addr, now())),
+                .is_some_and(|a| a.erased(id) || a.banned(id, addr, now())),
             carve_net::RejectReason::Banned
         );
         Ok(())
@@ -120,10 +120,9 @@ impl Server {
         for i in 0..self.slots.len() {
             if let Some(s) = &self.slots[i]
                 && (self.check_claim(s.claim, t as u64).is_err()
-                    || self
-                        .host
-                        .access()
-                        .is_some_and(|a| a.banned(s.runner.id, s.address, t)))
+                    || self.host.access().is_some_and(|a| {
+                        a.erased(s.runner.id) || a.banned(s.runner.id, s.address, t)
+                    }))
             {
                 self.leave(i);
             }
@@ -353,6 +352,12 @@ impl Server {
             reason: reason.into(),
             action,
         };
+        if let Action::Ban { target, .. } | Action::Mute { target, .. } = decision.action {
+            ensure!(
+                !self.host.access().is_some_and(|a| a.erased(target)),
+                "account erased"
+            );
+        }
         if let Some(control) = control
             && matches!(decision.action, Action::Ban { .. } | Action::Mute { .. })
         {

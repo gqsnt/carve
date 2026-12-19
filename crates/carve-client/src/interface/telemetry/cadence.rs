@@ -79,6 +79,9 @@ impl HudCadence {
         self.playback = v.playback;
         self.position = v.player.position;
         if snap {
+            if v.hud.phase == Phase::Running {
+                self.remainder_ns = v.hud.elapsed_ns % PERIOD_NS;
+            }
             return Sample::Snap;
         }
         if !self.paused
@@ -161,11 +164,49 @@ mod tests {
         v.hud.split_ns = v.hud.elapsed_ns;
         assert!(c.observe(&v, 45_000_000, false) == Sample::Snap);
         v.hud.elapsed_ns += 10_000_000;
-        assert!(c.observe(&v, 10_000_000, false) == Sample::Periodic);
+        assert!(c.observe(&v, 10_000_000, false) == Sample::Wait);
         assert_eq!(c.hud.elapsed_ns, 117_000_000);
+        v.hud.elapsed_ns = 150_000_000;
+        assert!(c.observe(&v, 23_000_000, false) == Sample::Periodic);
+        assert_eq!(c.hud.elapsed_ns, 150_000_000);
         v.hud.elapsed_ns = 0;
         c.observe(&v, 0, false);
         assert_eq!(c.hud.elapsed_ns, 0);
+    }
+
+    #[test]
+    fn nonzero_run_phase_and_jumps_preserve_each_clock_step() {
+        for rate in TickRate::ALL {
+            let cfg = Physics {
+                rate,
+                ..Physics::SURF
+            };
+            let mut v = base(false, false);
+            v.hud.elapsed_ns = 37_000_000;
+            let mut m = Motion::new(&v, &cfg);
+            let mut last = 0;
+            for n in 1..=200 {
+                let (x, z) = set_digits(&mut v, n, rate);
+                let mut step = Step::default();
+                step.movement.jumped = true;
+                m.tick(&v, &step, &cfg, None);
+                assert_eq!((m.vh, m.vz), (x, z));
+                let next = v.hud.elapsed_ns / PERIOD_NS;
+                assert_eq!(
+                    m.cadence.hud.elapsed_ns,
+                    if next == 0 {
+                        37_000_000
+                    } else {
+                        next * PERIOD_NS
+                    }
+                );
+                if next != last {
+                    assert_eq!(next, last + 1);
+                    assert_eq!(m.cadence.hud.jumps, n);
+                    last = next;
+                }
+            }
+        }
     }
 
     #[test]

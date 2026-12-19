@@ -59,6 +59,9 @@ impl Runner {
         let wr = db.best(self.board, None)?;
         let ranking = db.rank(self.board, self.id)?;
         self.card.tier = db.tier(self.board.map)?.and_then(|t| t.tier);
+        self.card.historical = wr
+            .as_ref()
+            .is_some_and(|r| r.provenance == carve_db::Provenance::LegacyImported);
         self.card.holder = wr.as_ref().and_then(|r| ArrayString::from(&r.name).ok());
         self.card.rank = ranking.personal.as_ref().and_then(|(place, _)| {
             Some(((*place).try_into().ok()?, ranking.total.try_into().ok()?))

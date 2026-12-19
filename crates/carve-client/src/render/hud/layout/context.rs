@@ -105,7 +105,14 @@ impl Canvas<'_> {
             self.text(Small, "WR", x, y, theme::GOLD);
             if let Some(ns) = h.wr_ns.or_else(|| card.and_then(|c| c.wr_ns)) {
                 self.right(Body, &clock(ns, None), at, y, theme::GOLD);
-                if let Some(holder) = card.filter(|c| c.wr_ns == Some(ns)).and_then(|c| c.holder) {
+                if let Some(record) = card.filter(|c| c.wr_ns == Some(ns)) {
+                    let mut holder = label!("");
+                    if record.historical {
+                        holder.push_str("[historical] ");
+                    }
+                    if let Some(name) = record.holder {
+                        holder.push_str(&name);
+                    }
                     self.text(
                         Body,
                         self.fit(Body, &holder, x + width - at - 18.),

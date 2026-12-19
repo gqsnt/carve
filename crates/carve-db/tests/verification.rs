@@ -466,9 +466,18 @@ fn a_second_world_never_borrows_a_sibling_revision() -> Result<()> {
 fn panic_missing_ghost_and_optional_ghost_are_isolated() -> Result<()> {
     let f = Fixture::new()?;
     let panic = f.send(f.row(1, 100, Arc::new(|_| panic!("injected replay failure"))))?;
-    let error = f.next()?;
-    assert_eq!(error.ticket, panic);
-    assert!(error.result.unwrap_err().contains("verifier panicked"));
+    let deferred = f.next()?;
+    assert_eq!(deferred.ticket, panic);
+    let outcome = saved(deferred)?;
+    assert!(outcome.pending_review && !outcome.world_record && outcome.saved.is_none());
+    assert_eq!(f.count()?, 1);
+    assert_eq!(
+        f.service
+            .counters()
+            .errors
+            .load(std::sync::atomic::Ordering::Acquire),
+        1
+    );
     let mut missing = f.row(1, 100, pass());
     missing.replay = None;
     f.send(missing)?;
@@ -478,7 +487,7 @@ fn panic_missing_ghost_and_optional_ghost_are_isolated() -> Result<()> {
             .unwrap_err()
             .contains("missing certified proof")
     );
-    assert_eq!(f.count()?, 0);
+    assert_eq!(f.count()?, 1);
     let mut optional = f.row(1, 100, pass());
     optional.replay = None;
     optional.retention.require_cgh = false;
@@ -503,6 +512,16 @@ fn fresh_transaction_rechecks_ban_and_erasure() -> Result<()> {
                 hub::Source::Sqlite(f.dir.0.join("play.db")),
                 authority::Operation::EraseLocal(AccountId(1)),
             )?;
+            let result = f.db.moderate(Decision {
+                actor: AccountId(2),
+                reason: "late".into(),
+                action: Action::Ban {
+                    target: AccountId(1),
+                    network: None,
+                    until: None,
+                },
+            });
+            assert!(result.unwrap_err().to_string().contains("erased"));
         } else {
             f.db.moderate(Decision {
                 actor: AccountId(2),
@@ -732,7 +751,7 @@ fn exercise_deferred(pg: bool) -> Result<()> {
     assert!(saved(f.next()?)?.pending_review);
     release.send(true)?;
     assert!(saved(f.next()?)?.world_record);
-    let check_backoff = |service: &StorageService| -> Result<()> {
+    let check_backoff = |service: &StorageService, verified| -> Result<()> {
         let c = service.counters();
         let start = Instant::now();
         while c.errors.load(Acquire) == 0 {
@@ -744,10 +763,10 @@ fn exercise_deferred(pg: bool) -> Result<()> {
         assert_eq!(c.errors.load(Acquire), 1);
         assert_eq!(c.pending_backfill.load(Acquire), 1);
         assert_eq!(c.rejected.load(Acquire), 0);
-        assert_eq!(c.verified.load(Acquire), 1);
+        assert_eq!(c.verified.load(Acquire), verified);
         Ok(())
     };
-    check_backoff(&f.service)?;
+    check_backoff(&f.service, 1)?;
     drop((f.port, f.world, f.service));
     let check_pending = |install: bool| -> Result<()> {
         let query = "SELECT status FROM runs WHERE ticks=80";
@@ -785,7 +804,7 @@ fn exercise_deferred(pg: bool) -> Result<()> {
     check_pending(true)?;
     let start = Instant::now();
     let service = queue(&f.dir.0, pg, limits, Some(|_, _| Ok(())))?;
-    check_backoff(&service)?;
+    check_backoff(&service, 0)?;
     check_pending(false)?;
     let mut world = service.world("trial", 42)?;
     loop {
@@ -800,7 +819,7 @@ fn exercise_deferred(pg: bool) -> Result<()> {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(start.elapsed() >= Duration::from_secs(5));
-    assert_eq!(service.counters().verified.load(Acquire), 2);
+    assert_eq!(service.counters().verified.load(Acquire), 1);
     assert_eq!(service.counters().rejected.load(Acquire), 0);
     println!(
         "recheck panic and failed publication kept PendingReview, retry promoted after {:?}",
@@ -872,5 +891,113 @@ fn postgres_reconnect_before_eight_priority_lookups() -> Result<()> {
     println!(
         "dropped storage backend during commit, 8/8 queued admissions succeeded, 1 durable finish"
     );
+    Ok(())
+}
+
+#[test]
+fn sqlite_erased_pending_wr_releases_proof() -> Result<()> {
+    erased_pending(false)
+}
+#[cfg(feature = "postgres")]
+#[test]
+#[ignore = "requires disposable PostgreSQL 18 cluster"]
+fn postgres_erased_pending_wr_releases_proof() -> Result<()> {
+    erased_pending(true)
+}
+
+fn erased_pending(pg: bool) -> Result<()> {
+    use std::sync::atomic::Ordering::Acquire;
+    let mut f = Fixture::new()?;
+    let limits = VerifierLimits::default();
+    f.use_queue(
+        pg,
+        limits,
+        Some(|_, _| bail!(UnsupportedProof("future profile"))),
+    )?;
+    f.send(f.row(1, 100, Arc::new(|_| panic!("live verifier failure"))))?;
+    assert!(saved(f.next()?)?.pending_review);
+    let counters = f.service.counters();
+    let start = Instant::now();
+    while counters.errors.load(Acquire) < 2 {
+        ensure!(start.elapsed() < LIMIT, "incompatible proof never deferred");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(counters.rejected.load(Acquire), 0);
+    assert_eq!(counters.verified.load(Acquire), 0);
+    let path = f.dir.0.join("queue.db");
+    let source = hub::Source::Sqlite(path.clone());
+    #[cfg(feature = "postgres")]
+    let source = if pg {
+        hub::Source::Postgres(postgres_dsn()?)
+    } else {
+        source
+    };
+    let gc = || -> Result<usize> {
+        #[cfg(feature = "postgres")]
+        if pg {
+            return Ok(archive::preview_postgres(&postgres_dsn()?, &f.dir.0.join("pgblobs"))?.0);
+        }
+        Ok(archive::preview_sqlite(&path)?.0)
+    };
+    authority::manage(
+        source.clone(),
+        authority::Operation::EraseLocal(AccountId(1)),
+    )?;
+    assert_eq!(gc()?, 0);
+    let start = Instant::now();
+    while !f.world.access().is_some_and(|a| a.erased(AccountId(1))) {
+        f.world.poll()?;
+        ensure!(start.elapsed() < LIMIT, "missing erased policy");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let sanction = Decision {
+        actor: AccountId(2),
+        reason: "late sanction".into(),
+        action: Action::Ban {
+            target: AccountId(1),
+            network: None,
+            until: None,
+        },
+    };
+    assert!(
+        f.world
+            .moderate(sanction)
+            .unwrap_err()
+            .to_string()
+            .contains("erased")
+    );
+    drop((f.port, f.world, f.service));
+    let service = queue(
+        &f.dir.0,
+        pg,
+        limits,
+        Some(|_, course| {
+            assert_eq!(course, [7; 32]);
+            Ok(())
+        }),
+    )?;
+    let start = Instant::now();
+    while service.counters().verified.load(Acquire) != 1 {
+        ensure!(start.elapsed() < LIMIT, "erased proof was stranded");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let check =
+        "SELECT status,(SELECT count(*) FROM bans WHERE account_id=1) FROM runs WHERE player=1";
+    match source {
+        hub::Source::Sqlite(path) => {
+            let sql = rusqlite::Connection::open(path)?;
+            let result: (String, i64) = sql.query_row(check, [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            assert_eq!(result, ("invalidated".into(), 0));
+        }
+        #[cfg(feature = "postgres")]
+        hub::Source::Postgres(dsn) => {
+            let mut sql = postgres::Client::connect(&dsn, postgres::NoTls)?;
+            sql.batch_execute("SET search_path=carve,pg_catalog")?;
+            let row = sql.query_one(check, &[])?;
+            assert_eq!(row.try_get::<_, &str>(0)?, "invalidated");
+            assert_eq!(row.try_get::<_, i64>(1)?, 0);
+        }
+    }
+    assert_eq!(gc()?, 2, "the WR pins both ghost and input files");
     Ok(())
 }

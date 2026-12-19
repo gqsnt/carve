@@ -10,6 +10,42 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Retry only a catalog exchange. A Join may already own a slot.
+#[allow(
+    clippy::result_large_err,
+    reason = "The bounded display text stays inline in NetError"
+)]
+fn retry_catalog<T>(
+    running: &impl Fn() -> bool,
+    mut request: impl FnMut() -> Result<T, NetError>,
+) -> Result<T, NetError> {
+    let jitter = RandomState::new();
+    let start = Instant::now();
+    for attempt in 0..=7 {
+        if !running() {
+            return Err(anyhow::anyhow!("Connection cancelled").into());
+        }
+        match request() {
+            Err(NetError::Rejected {
+                reason: RejectReason::RateLimited,
+                ..
+            }) if attempt < 7 && start.elapsed() < Duration::from_secs(5) => {
+                let base = 64u64 << attempt.min(3);
+                let delay = Duration::from_millis(base + jitter.hash_one(attempt) % base);
+                let until = Instant::now() + delay;
+                while let Some(left) = until.checked_duration_since(Instant::now()) {
+                    if !running() {
+                        return Err(anyhow::anyhow!("Connection cancelled").into());
+                    }
+                    std::thread::sleep(left.min(Duration::from_millis(20)));
+                }
+            }
+            result => return result,
+        }
+    }
+    Err(NetError::TimedOut)
+}
+
 #[derive(Default, Debug, Clone, Copy)]
 pub struct NetworkStats {
     pub inputs: u64,
@@ -269,7 +305,9 @@ impl Remote {
         credentials: auth::Credentials<'_>,
         running: impl Fn() -> bool,
     ) -> Result<(ServerInfo, Manifest, carve_sim::Hash), NetError> {
-        let mut w = Self::handshake(address, name, identity, None, credentials, running)?;
+        let mut w = retry_catalog(&running, || {
+            Self::handshake(address, name, identity, None, credentials, &running)
+        })?;
         if let Some(p) = encode::bye(w.security.token()) {
             let _ = send(&w.socket, &mut w.security, &p);
         }
@@ -961,5 +999,51 @@ fn crv18_envelope_malformed_summaries_clear_and_recover_independently() -> Resul
     s.directory(None);
     assert!(s.hub.is_none());
     assert_eq!(s.summary_errors, 2);
+    Ok(())
+}
+
+#[test]
+#[allow(
+    clippy::result_large_err,
+    reason = "The bounded display text stays inline in NetError"
+)]
+fn catalog_only_retries_rate_limits_and_stops_on_cancel() -> Result<()> {
+    let mut calls = 0;
+    let reject = |reason| NetError::Rejected {
+        reason,
+        text: Default::default(),
+    };
+    retry_catalog(&|| true, || {
+        calls += 1;
+        if calls == 1 {
+            Err(reject(RejectReason::RateLimited))
+        } else {
+            Ok(())
+        }
+    })?;
+    assert_eq!(calls, 2);
+    let error = retry_catalog::<()>(&|| true, || {
+        calls += 1;
+        Err(reject(RejectReason::AuthRevoked))
+    })
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        NetError::Rejected {
+            reason: RejectReason::AuthRevoked,
+            ..
+        }
+    ));
+    assert_eq!(calls, 3);
+    let run = std::cell::Cell::new(true);
+    assert!(
+        retry_catalog::<()>(&|| run.get(), || {
+            run.set(false);
+            calls += 1;
+            Err(reject(RejectReason::RateLimited))
+        })
+        .is_err()
+    );
+    assert_eq!(calls, 4);
     Ok(())
 }

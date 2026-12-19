@@ -96,7 +96,7 @@ mod verify;
 pub use gate::{RecordGate, Verifier};
 use inbox::{Inbox, Mailbox, Next, ReceiverGuard};
 pub use service::StorageService;
-pub use verify::{Limits, MAX_RANKED_TICKS, Recheck};
+pub use verify::{Limits, MAX_RANKED_TICKS, Recheck, UnsupportedProof};
 type Delivery = Arc<Mutex<Updates>>;
 type Boot = Result<(MapId, Arc<Projection>)>;
 enum Message {

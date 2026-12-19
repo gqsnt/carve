@@ -23,6 +23,9 @@ pub(super) fn read(tx: &mut Transaction<'_>) -> Result<Access> {
             .or_default()
             .insert(r.try_get(1)?);
     }
+    for row in tx.query("SELECT account_id FROM erased_accounts", &[])? {
+        access.erased.insert(AccountId(row.try_get(0)?));
+    }
     Ok(access)
 }
 pub(super) fn apply(store: &mut PgStore, d: Decision) -> Result<()> {

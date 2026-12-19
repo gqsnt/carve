@@ -59,6 +59,7 @@ pub struct CourseSummary {
     pub interval_ns: u32,
     pub max_velocity: f32,
     pub wr_ns: Option<u64>,
+    pub historical: bool,
     pub holder: Option<ArrayString<48>>,
     pub pb_ns: Option<u64>,
     pub rank: Option<(u32, u32)>,

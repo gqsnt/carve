@@ -188,18 +188,34 @@ impl ServerRuntime {
             .as_mut()
             .context("missing rotation plan")?
             .ready = Some(epoch);
-        if let Some(from) = self.head(i)
-            && from != j
-        {
-            for p in 0..self.worlds[from].game.peers.len() {
-                if self.worlds[from].game.peers[p].is_some() {
-                    self.guard_world(from, |hub| {
-                        let _ = hub.prepare(from, p, j, true, None, now);
-                    });
-                }
-            }
-        }
+        self.prewarm_wave(i, j, now);
         Ok(())
+    }
+    fn prewarm_wave(&mut self, i: usize, j: usize, now: Instant) {
+        let Some(from) = self.head(i).filter(|&from| from != j) else {
+            return;
+        };
+        let Some(plan) = &self.channels[i].planned else {
+            return;
+        };
+        let mut cursor = plan.cursor;
+        while cursor < self.worlds[from].game.peers.len() {
+            if self.worlds[from].game.peers[cursor]
+                .as_ref()
+                .is_some_and(|p| p.travel.is_none())
+            {
+                if !self.exchanges.offer(now) {
+                    break;
+                }
+                self.guard_world(from, |hub| {
+                    let _ = hub.prepare(from, cursor, j, true, None, now);
+                });
+            }
+            cursor += 1;
+        }
+        if let Some(plan) = &mut self.channels[i].planned {
+            plan.cursor = cursor;
+        }
     }
     pub(super) fn promote(&mut self, i: usize, to: usize, now: Instant) -> Result<bool> {
         let config = &self.rotation.config.hub;
@@ -254,6 +270,7 @@ impl ServerRuntime {
             if let Some(n) = self.channels[i].target.index(&cmd.map) {
                 let map = self.channels[i].target.maps()[n].clone();
                 self.channels[i].planned = Some(RotationPlan {
+                    cursor: 0,
                     map,
                     due: now + countdown,
                     ack: Some(cmd.seq),
@@ -267,6 +284,13 @@ impl ServerRuntime {
         let Some(j) = self.head(i) else { return };
         let w = &mut self.worlds[j];
         if w.target.control != Control::Vote || !w.state.active() {
+            return;
+        }
+        // A final disconnect can arrive before lifecycle advances to drain.
+        if w.target.presence == Presence::Lazy && w.population() == 0 {
+            w.guard(|w| {
+                w.game.server.ballot();
+            });
             return;
         }
         let Some(request) = w.guarded(|w| w.game.server.ballot()) else {
@@ -293,6 +317,7 @@ impl ServerRuntime {
             return;
         };
         self.channels[i].planned = Some(RotationPlan {
+            cursor: 0,
             map,
             due,
             ack: None,
@@ -357,7 +382,11 @@ impl ServerRuntime {
                 }
                 return Ok(());
             }
-            if now >= plan.due {
+            if now < plan.due
+                && let Some(to) = self.find(epoch)
+            {
+                self.prewarm_wave(i, to, now);
+            } else if now >= plan.due {
                 let plan = self.channels[i].planned.take().context("missing plan")?;
                 if let Some(to) = self.find(epoch)
                     && self.promote(i, to, now)?

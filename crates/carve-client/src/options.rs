@@ -142,6 +142,7 @@ pub struct Level {
     pub(crate) hub_key: Option<carve_sim::Hash>,
     pub(crate) expected: Option<carve_sim::ContentIdentity>,
     pub(crate) checked: Vec<PathBuf>,
+    pub(crate) try_download: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -629,6 +630,15 @@ impl Options {
         route: Option<&carve_net::auth::Resume>,
         running: impl Fn() -> bool,
     ) -> Result<Level> {
+        self.select_world(route, running, false)
+    }
+
+    pub(crate) fn select_world(
+        &self,
+        route: Option<&carve_net::auth::Resume>,
+        running: impl Fn() -> bool,
+        download: bool,
+    ) -> Result<Level> {
         let destination = route.and_then(|r| r.scene());
         let info = if let Some(scene) = destination {
             Some(scene)
@@ -649,52 +659,7 @@ impl Options {
         } else {
             None
         };
-        // Discovery is an untrusted routing hint. Only the signed preflight
-        // selects the scene, download descriptors and signer for this Join.
-        let preflight = |address, identity, trust: &carve_net::HubTrust| -> Result<_> {
-            Ok(carve_net::Remote::manifest_for(
-                address,
-                &self.name,
-                identity,
-                carve_net::auth::Credentials {
-                    trust,
-                    ticket: self.ticket()?.as_ref(),
-                    resume: route,
-                },
-                &running,
-            )?)
-        };
-        let (info, manifest, hub_key) = if let Some(hint) = info {
-            let addr = self.connect.context("missing server address")?;
-            let (bound, manifest, key) =
-                preflight(addr, hint.identity, &self.profile.hub_trust(addr)?)?;
-            ensure!(
-                bound.identity.same_gameplay(hint.identity) && bound.map == hint.map,
-                "server rotated before preflight"
-            );
-            self.profile.remember_hub(addr, key)?;
-            (Some(bound), Some(manifest), Some(key))
-        } else {
-            (None, None, None)
-        };
-        let expected = manifest.as_ref().map(|m| m.content);
-        let mut checked = vec![];
-        let mut decoded = crate::cache::Decoded::default();
-        let mut cooked = self.simulation.clone();
-        let mut visual = self.visual.clone();
-        let path = if let Some(path) = &self.path {
-            if let Some(info) = &info {
-                ensure!(
-                    map_name(path)?.eq_ignore_ascii_case(&info.map),
-                    "Server is on {}. Omit the map argument to follow automatically.",
-                    info.map
-                );
-            }
-            checked.push(path.clone());
-            path.clone()
-        } else {
-            let info = info.context("no map selected")?;
-            let manifest = manifest.as_ref().context("missing map manifest")?;
+        let locate = |info: &ServerInfo, checked: &mut Vec<PathBuf>| -> Result<Option<PathBuf>> {
             let mut local = None;
             let fallback = self.game.iter().flat_map(|root| {
                 [
@@ -714,8 +679,99 @@ impl Options {
                     break;
                 }
             }
-            let prefs = &self.profile.data.fastdl;
+            if local.is_none() && destination.is_some() && !download {
+                for dir in checked.iter() {
+                    if dir.is_dir()
+                        && let Ok(entry) = Catalog::scan_server(dir)?.get(&info.map)
+                        && entry.path.with_extension("cvmap-vis").is_file()
+                    {
+                        return Ok(Some(entry.path.clone()));
+                    }
+                }
+            }
+            Ok(local)
+        };
+        // Transfer and resume scenes were authenticated in the existing
+        // session. Decode local sources once and check both hashes before
+        // upload. Only a cold or mismatched FastDL load needs file metadata.
+        let mut checked = vec![];
+        let local = if let Some(hint) = destination
+            && self.path.is_none()
+        {
+            locate(&hint, &mut checked)?
+        } else {
+            None
+        };
+        let prefs = &self.profile.data.fastdl;
+        let reuse = destination.is_some_and(|hint| {
+            !download
+                && (self.path.is_some()
+                    || local.is_some()
+                    || !hint.has(ServerInfo::FASTDL)
+                    || !prefs.enabled
+                    || self.cache.is_none())
+        });
+        // Discovery is an untrusted routing hint. Only the signed preflight
+        // selects the scene, download descriptors and signer for this Join.
+        let preflight = |address, identity, trust: &carve_net::HubTrust| -> Result<_> {
+            Ok(carve_net::Remote::manifest_for(
+                address,
+                &self.name,
+                identity,
+                carve_net::auth::Credentials {
+                    trust,
+                    ticket: self.ticket()?.as_ref(),
+                    resume: route,
+                },
+                &running,
+            )?)
+        };
+        let (info, manifest, hub_key) = if reuse {
+            (destination, None, route.map(|r| r.server()))
+        } else if let Some(hint) = info {
+            let addr = self.connect.context("missing server address")?;
+            let (bound, manifest, key) =
+                preflight(addr, hint.identity, &self.profile.hub_trust(addr)?)?;
+            ensure!(
+                bound.identity.same_gameplay(hint.identity) && bound.map == hint.map,
+                "server rotated before preflight"
+            );
+            self.profile.remember_hub(addr, key)?;
+            (Some(bound), Some(manifest), Some(key))
+        } else {
+            (None, None, None)
+        };
+        let expected = manifest
+            .as_ref()
+            .map(|m| m.content)
+            .or_else(|| destination.map(|i| i.identity.content()));
+        let mut decoded = crate::cache::Decoded::default();
+        let mut cooked = self.simulation.clone();
+        let mut visual = self.visual.clone();
+        let path = if let Some(path) = &self.path {
+            if let Some(info) = &info {
+                ensure!(
+                    map_name(path)?.eq_ignore_ascii_case(&info.map),
+                    "Server is on {}. Omit the map argument to follow automatically.",
+                    info.map
+                );
+            }
+            checked.push(path.clone());
+            path.clone()
+        } else if reuse {
+            let hint = destination.context("missing destination")?;
+            local.ok_or_else(|| MapIssue::new(hint, hint.identity.content(), &checked, false))?
+        } else {
+            let info = info.context("no map selected")?;
+            let manifest = manifest.as_ref().context("missing map manifest")?;
             let has = |kind| manifest.files.iter().any(|f| f.format == kind);
+            let local = if download && has(carve_net::Format::Bsp) {
+                None
+            } else if destination.is_some() {
+                local
+            } else {
+                locate(&info, &mut checked)?
+            };
             let standalone = has(carve_net::Format::Bsp)
                 || (has(carve_net::Format::CvmapSim) && has(carve_net::Format::CvmapVis));
             if info.has(carve_net::ServerInfo::FASTDL)
@@ -749,6 +805,14 @@ impl Options {
                 local.ok_or_else(|| MapIssue::new(info, manifest.content, &checked, false))?
             }
         };
+        if reuse
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("cvmap-sim"))
+        {
+            cooked = Some(path.clone());
+            visual = Some(path.with_extension("cvmap-vis"));
+        }
         let mut props = self.props.clone();
         let wants_props = cooked.is_none() && info.is_none_or(|i| i.identity.supplement != 0);
         if wants_props && self.auto_props && props.is_none() {
@@ -789,6 +853,11 @@ impl Options {
             decoded,
             hub_key,
             expected,
+            try_download: reuse
+                && self.path.is_none()
+                && prefs.enabled
+                && self.cache.is_some()
+                && info.is_some_and(|i| i.has(ServerInfo::FASTDL)),
             checked,
         })
     }

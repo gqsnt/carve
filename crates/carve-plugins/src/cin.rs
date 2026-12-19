@@ -356,8 +356,10 @@ pub fn applied_commands(map: &Map, bytes: &[u8]) -> Result<(Verification, Vec<Us
 /// Replay only a storage-marked, previously admitted candidate. The
 /// course hash, run and split line are pinned independently of the LCL1.
 pub fn verify_pending(recording: &carve_db::archive::Recording, course: Hash) -> Result<()> {
-    let (level, _) = carve_bsp::collision::cooked::decode(&recording.revision)?;
-    let map = Map::compile(level)?;
+    let (level, _) = carve_bsp::collision::cooked::decode(&recording.revision)
+        .context(carve_db::UnsupportedProof("unsupported map revision"))?;
+    let map =
+        Map::compile(level).context(carve_db::UnsupportedProof("cannot compile map revision"))?;
     let raw = carve_db::blob::unpack_inputs(&recording.data)?;
     ensure!(raw.starts_with(b"LCL1"), "expected LCL1");
     let mut reader = Reader(&raw);
@@ -407,16 +409,17 @@ fn header<'a>(map: &Map, r: &mut Reader<'a>) -> Result<Header<'a>> {
         "expected a local or archival capture"
     );
     let versioned = format != b"VFY1";
-    let revision = SimRevision::from_wire_id(r.u16()?).context("unsupported verifier version")?;
+    let revision = SimRevision::from_wire_id(r.u16()?)
+        .context(carve_db::UnsupportedProof("unsupported verifier version"))?;
     ensure!(
         revision == SimRevision::V1 || versioned,
-        "unsupported verifier version"
+        carve_db::UnsupportedProof("unsupported verifier version")
     );
     let version = if versioned {
         let n = usize::from(r.u8()?);
         Some(
             SimVersion::parse(std::str::from_utf8(r.bytes(n)?)?)
-                .context("unknown simulation profile")?,
+                .context(carve_db::UnsupportedProof("unknown simulation profile"))?,
         )
     } else {
         None

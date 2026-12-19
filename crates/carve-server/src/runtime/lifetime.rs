@@ -134,7 +134,8 @@ impl ServerRuntime {
     pub(super) fn move_idle(&mut self, i: usize, now: Instant) {
         let to = self.successor(i);
         let landing = self.head(self.landing);
-        for p in 0..self.worlds[i].game.peers.len() {
+        let start = self.worlds[i].idle_cursor.take().unwrap_or_default();
+        for p in start..self.worlds[i].game.peers.len() {
             let w = &self.worlds[i];
             let Some(peer) = &w.game.peers[p] else {
                 continue;
@@ -148,6 +149,10 @@ impl ServerRuntime {
             }
             if !returning && s.protected_run() && !s.runner.watching() {
                 continue;
+            }
+            if !self.exchanges.offer(now) {
+                self.worlds[i].idle_cursor = Some(p);
+                break;
             }
             let first = if returning { landing } else { to };
             if let Some(j) = first
@@ -200,7 +205,7 @@ impl ServerRuntime {
                 self.despawn(i, now)?;
                 continue;
             }
-            if w.population() != 0 && (maintain || old != w.state) {
+            if w.population() != 0 && (maintain || old != w.state || w.idle_cursor.is_some()) {
                 self.guard_world(i, |hub| hub.move_idle(i, now));
             }
             i += 1;
@@ -251,6 +256,9 @@ impl ServerRuntime {
                     .any(|c| c.target.id == id && c.planned.is_some())
             {
                 if w.state.active() {
+                    w.guard(|w| {
+                        w.game.server.ballot();
+                    });
                     w.state = Lifecycle::draining(now);
                 }
                 w.state.advance(now, false, false)?;

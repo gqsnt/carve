@@ -44,7 +44,9 @@ pub struct Ranked {
     pub revision: Vec<u8>,
 }
 
-pub(super) const PAYLOADS:&str="SELECT cgh_sha256,CASE WHEN cin_inline IS NULL THEN cin_sha256 END FROM runs WHERE cgh_sha256 IS NOT NULL OR cin_sha256 IS NOT NULL
+pub(super) const PAYLOADS:&str="SELECT cgh_sha256,CASE WHEN cin_inline IS NULL THEN cin_sha256 END FROM runs r WHERE (cgh_sha256 IS NOT NULL OR cin_sha256 IS NOT NULL)
+ AND NOT (r.status='invalidated' AND EXISTS (SELECT 1 FROM audit_log a
+ WHERE a.detail='run ' || CAST(r.id AS text) AND a.actor=0 AND a.action='release_erased_proof'))
  UNION ALL SELECT NULL,cin_sha256 FROM reports UNION ALL SELECT NULL,cin_sha256 FROM anticheat_flags";
 // The immutable ledger is itself a backup reference. An object without
 // a remaining PB is not a failed installation and must pass check later.

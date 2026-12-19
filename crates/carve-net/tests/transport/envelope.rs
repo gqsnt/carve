@@ -259,6 +259,7 @@ fn tlv_skip_column_fallback_and_notice_bytes() -> Result<()> {
         finish: Some(TimerTone::PersonalBest),
         rank_gain: Some(3),
         invalid_prespeed: false,
+        historical: false,
     };
     let raw = c.encode().context("card")?;
     assert_eq!(&raw[..9], b"\x01\x06\0bright");
@@ -292,6 +293,15 @@ fn tlv_skip_column_fallback_and_notice_bytes() -> Result<()> {
         missing.drain(range);
         assert!(CourseContext::decode(&missing).is_none());
     }
+    let legacy = CourseContext {
+        historical: true,
+        ..c
+    };
+    let tagged = legacy.encode().context("historical")?;
+    assert_eq!(&tagged[raw.len()..], &[19, 0, 0]);
+    assert_eq!(CourseContext::decode(&tagged), Some(legacy));
+    assert_eq!(CourseContext::decode(&tagged[..raw.len()]), Some(c));
+    assert!(CourseContext::decode(&[&tagged[..], &[19, 0, 0]].concat()).is_none());
     let mut newer = raw.to_vec();
     newer.splice(9..9, [252, 4, 0, 1, 2, 3, 4]);
     assert_eq!(CourseContext::decode(&newer), Some(c));

@@ -1,5 +1,7 @@
 # Carve v0.5.0-alpha.1 · Playtest and verification
 
+**Wave 2.5 upgrade.** On maps without an explicit start pose, a teleport destination now takes precedence over a generic `info_target`, including destinations flush with the floor. If this changes the resolved pose, the course digest changes too. Review the spawn and board before reopening ranked play.
+
 Upgrade both endpoints to [CRV20 + CRS2 and CET3](docs/UDP.md). Start with [server setup and upgrades](README.md#host-on-loopback). Both databases use [schema v11](docs/STORAGE.md). The [v3 decision record](docs/ADR_V3_FREEZE.md) sets the protocol and rollout boundaries.
 
 ## Wave 2.4 · client and recovery checks

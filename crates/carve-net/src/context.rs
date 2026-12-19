@@ -31,6 +31,7 @@ pub struct CourseContext {
     pub finish: Option<TimerTone>,
     pub rank_gain: Option<i32>,
     pub invalid_prespeed: bool,
+    pub historical: bool,
 }
 
 const LIMIT: usize = Key::Context.cap();
@@ -108,6 +109,9 @@ impl CourseContext {
         if self.invalid_prespeed {
             put(18, &[])?;
         }
+        if self.historical {
+            put(19, &[])?;
+        }
         Some(b.0.as_slice().into())
     }
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -119,7 +123,7 @@ impl CourseContext {
             let tag = r.u8()?;
             let len = usize::from(r.u16()?);
             let data = r.take(len)?;
-            if !(1..=18).contains(&tag) {
+            if !(1..=19).contains(&tag) {
                 continue;
             }
             let bit = 1 << tag;
@@ -148,6 +152,7 @@ impl CourseContext {
                 16 => x.finish = TimerTone::decode(field.u8()?),
                 17 => x.rank_gain = Some(field.u32()? as i32),
                 18 => x.invalid_prespeed = true,
+                19 => x.historical = true,
                 _ => return None,
             }
             field.0.is_empty().then_some(())?;

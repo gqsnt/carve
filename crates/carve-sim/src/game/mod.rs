@@ -342,6 +342,9 @@ impl Map {
         self.gameplay = gameplay;
         self
     }
+    pub fn packed_source(&self) -> Option<&cooked::Packed> {
+        self.packed.as_deref()
+    }
     pub fn with_packed_source(mut self, origin: Option<cooked::Packed>) -> Self {
         self.packed = origin.map(Arc::new);
         self

@@ -582,20 +582,10 @@ impl<D: Engine> Worker<D> {
                     };
                     if let Some(job) = self.lane.submit(job) {
                         let row = &job.submission;
-                        let result = self.commit(
-                            std::slice::from_ref(row),
-                            RecordGate::pending(row).mounted(mounted),
-                            mail,
-                        );
-                        if let Ok(rows) = &result {
-                            if rows.iter().any(|r| r.pending_review) {
-                                self.counters
-                                    .pending_backfill
-                                    .fetch_add(1, Ordering::Relaxed);
-                                self.lane.scan = true;
-                            }
-                            update |= rows.iter().any(|r| r.saved.is_some());
-                        }
+                        let result = self.pending(row, mounted, mail);
+                        update |= result
+                            .as_ref()
+                            .is_ok_and(|rows| rows.iter().any(|r| r.saved.is_some()));
                         deliver(results, vec![job.credit], result);
                     } else {
                         self.worlds
@@ -652,30 +642,55 @@ impl<D: Engine> Worker<D> {
         }
         result
     }
+    fn pending(
+        &mut self,
+        row: &Submission,
+        mounted: Option<(ContentIdentity, Hash)>,
+        mail: &Mailbox,
+    ) -> Result<Vec<Outcome>> {
+        let rows = self.commit(
+            std::slice::from_ref(row),
+            RecordGate::pending(row).mounted(mounted),
+            mail,
+        )?;
+        if rows.iter().any(|r| r.pending_review) {
+            self.counters
+                .pending_backfill
+                .fetch_add(1, Ordering::Relaxed);
+            self.lane.scan = true;
+        }
+        Ok(rows)
+    }
+    fn count_proof(&self, valid: bool) {
+        let counter = if valid {
+            &self.counters.verified
+        } else {
+            &self.counters.rejected
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
     fn complete(&mut self, done: verify::VerifyDone, mail: &Mailbox) {
         self.lane.completed(&done.job);
         let verdict = match done.verdict {
-            verify::Verdict::Proof(proof) if matches!(done.job, verify::Job::Live(_)) => {
-                proof.context(gate::Rejected(0))
-            }
-            verify::Verdict::Proof(proof) => proof,
+            verify::Verdict::Proof(proof) => Some(proof),
             verify::Verdict::Infrastructure(message) => {
                 self.counters.errors.fetch_add(1, Ordering::Relaxed);
-                if matches!(done.job, verify::Job::Backfill(..)) {
-                    self.lane.defer_scan();
-                    eprintln!("pending verification deferred: {message}");
-                    return;
-                }
-                Err(anyhow::anyhow!(message))
+                eprintln!("verification deferred: {message}");
+                None
             }
         };
         let job = match done.job {
             verify::Job::Live(job) => job,
             verify::Job::Backfill(id, ..) => {
-                let failure = verdict.err().map(|e| format!("{e:#}"));
+                let Some(proof) = verdict else {
+                    self.lane.defer_scan();
+                    return;
+                };
+                let failure = proof.err().map(|e| format!("{e:#}"));
                 if let Err(e) = self
                     .db
                     .finish_verification(id, failure.as_deref())
+                    .inspect(|_| self.count_proof(failure.is_none()))
                     .and_then(|_| self.reconcile(true))
                 {
                     self.lane.defer_scan();
@@ -701,13 +716,18 @@ impl<D: Engine> Worker<D> {
             .mounted
             .filter(|_| world.release && world.verifying == 0);
         let results = world.results.clone();
-        let result = verdict.and_then(|()| {
-            self.commit(
-                std::slice::from_ref(&submission),
-                RecordGate::verified(&submission).mounted(mounted),
-                mail,
-            )
-        });
+        let result = if let Some(proof) = verdict {
+            self.count_proof(proof.is_ok());
+            proof.context(gate::Rejected(0)).and_then(|()| {
+                self.commit(
+                    std::slice::from_ref(&submission),
+                    RecordGate::verified(&submission).mounted(mounted),
+                    mail,
+                )
+            })
+        } else {
+            self.pending(&submission, mounted, mail)
+        };
         if result
             .as_ref()
             .is_ok_and(|v| v.iter().any(|r| r.saved.is_some()))

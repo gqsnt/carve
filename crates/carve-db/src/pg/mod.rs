@@ -31,9 +31,11 @@ pub(super) fn connect(config: &Config, kind: &str) -> Result<Client> {
         .keepalives_interval(Duration::from_secs(5))
         .keepalives_retries(3);
     let mut sql = tls::connect(&mut c)?;
-    sql.batch_execute(
-        "SET search_path=carve,pg_catalog; SET statement_timeout='10s'; SET lock_timeout='5s'",
-    )?;
+    sql.batch_execute("SET search_path=carve,pg_catalog; SET lock_timeout='5s'")?;
+    sql.batch_execute(match kind {
+        "operator" | "archive" | "preview" => "SET statement_timeout='10min'",
+        _ => "SET statement_timeout='10s'",
+    })?;
     ensure!(
         sql.query_one(
             "SELECT current_setting('server_version_num')::integer >= 180000",
@@ -474,4 +476,23 @@ impl Engine for PgStore {
             })?
             .context("missing ghost blob")
     }
+}
+
+#[test]
+#[ignore = "requires disposable PostgreSQL 18 cluster"]
+fn postgres_live_and_maintenance_timeouts() -> Result<()> {
+    let config = std::env::var("CARVE_TEST_POSTGRES")?.parse()?;
+    for (kinds, expected) in [
+        (["storage", "listen", "hub"], "10s"),
+        (["archive", "operator", "preview"], "10min"),
+    ] {
+        for kind in kinds {
+            let mut client = connect(&config, kind)?;
+            let row = client.query_one("SHOW statement_timeout", &[])?;
+            let timeout: &str = row.try_get(0)?;
+            println!("{kind} {timeout}");
+            assert_eq!(timeout, expected);
+        }
+    }
+    Ok(())
 }

@@ -413,6 +413,11 @@ impl Packed {
     pub fn heap_bytes(&self) -> usize {
         self.path.capacity()
     }
+    /// Warm loader check. The mount still verifies the actual bytes it uses.
+    pub fn is_current(&self) -> bool {
+        read_file(&self.path)
+            .is_ok_and(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)) == self.sha256)
+    }
     pub fn bytes(&self, source: Source) -> Result<Vec<u8>> {
         ensure!(source == self.source, "different simulation source");
         let bytes = read_file(&self.path)?;
