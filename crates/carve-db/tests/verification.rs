@@ -1078,20 +1078,21 @@ fn backfill_noop_after_staff_review_increments_neither_counter() -> Result<()> {
     }
     drop((f.port, f.world, f.service));
     let service = queue(&f.dir.0, false, limits, Some(hold_backfill))?;
+    let counters = service.counters();
     ENTERED.get().unwrap().wait();
     authority::manage(
         source,
         authority::Operation::Review(id, authority::Eligibility::Active),
     )?;
     RELEASE.get().unwrap().wait();
-    // Fence the worker deterministically until the in-flight backfill finishes
-    // `complete()` and `finish_verification()`, then assert no counter moved.
-    service.observe_drained(|| Ok(()))?;
-    assert_eq!(service.counters().in_flight.load(Acquire), 0);
-    assert_eq!(service.counters().verifications.load(Acquire), 1);
-    assert_eq!(service.counters().verified.load(Acquire), 0);
-    assert_eq!(service.counters().rejected.load(Acquire), 0);
-    assert_eq!(service.counters().errors.load(Acquire), 0);
+    // Dropping StorageService closes the inbox, runs Worker::fence() until the
+    // in-flight backfill finishes complete()/finish_verification(), and joins.
     drop(service);
+    assert_eq!(counters.in_flight.load(Acquire), 0);
+    #[cfg(feature = "test-support")]
+    assert_eq!(counters.verifications.load(Acquire), 1);
+    assert_eq!(counters.verified.load(Acquire), 0);
+    assert_eq!(counters.rejected.load(Acquire), 0);
+    assert_eq!(counters.errors.load(Acquire), 0);
     Ok(())
 }

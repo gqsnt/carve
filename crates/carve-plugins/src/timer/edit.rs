@@ -221,6 +221,11 @@ pub(super) fn apply(s: &mut Services<'_>, r: &mut Runner, args: &str) -> Result<
             "Deleted {:?} {} on track {} • reverted to map default course. Use !r when finished.",
             z.kind, z.number, z.track
         ));
+    } else if !delete && !changed {
+        r.notice(format_args!(
+            "Unchanged {:?} {} on track {}. Use !r when finished.",
+            z.kind, z.number, z.track
+        ));
     } else {
         let verb = if delete { "Deleted" } else { "Saved" };
         r.notice(format_args!(

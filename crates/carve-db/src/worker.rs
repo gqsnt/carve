@@ -225,7 +225,6 @@ impl Client {
             Err(_) => bail!("storage publication failed"),
         };
         if let Some(error) = error {
-            *edited = None;
             bail!("storage failure  {error}")
         }
         Ok(refresh)
@@ -451,7 +450,11 @@ fn ack_edit(output: &Delivery, done_edit: u64) {
     u.done_edit = u.done_edit.max(done_edit);
 }
 fn failed(output: &Delivery, error: String) {
+    failed_ack(output, error, 0);
+}
+fn failed_ack(output: &Delivery, error: String, done_edit: u64) {
     let mut u = output.lock().unwrap_or_else(|e| e.into_inner());
+    u.done_edit = u.done_edit.max(done_edit);
     if u.errors.len() == DEPTH {
         u.errors.pop_front();
     }

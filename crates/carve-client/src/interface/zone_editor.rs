@@ -347,18 +347,26 @@ impl Editor {
             && let Some(d) = self.draft
         {
             let z = d.zone;
-            let mut prefix = Text::new();
+            let mut saved = Text::new();
             let _ = write!(
-                prefix,
+                saved,
                 "Saved {:?} {} on track {}.",
                 z.kind, z.number, z.track
             );
-            if line.starts_with(prefix.as_str()) {
+            let mut unchanged = Text::new();
+            let _ = write!(
+                unchanged,
+                "Unchanged {:?} {} on track {}.",
+                z.kind, z.number, z.track
+            );
+            if line.starts_with(saved.as_str()) {
                 if let Some((track, epoch)) = self.save_gen.take()
                     && current_gen == Some(epoch)
                 {
                     self.stale_zones = Some((track, epoch));
                 }
+                self.clear();
+            } else if line.starts_with(unchanged.as_str()) {
                 self.clear();
             }
         }
@@ -620,7 +628,18 @@ impl Interface {
             return;
         }
         if let Some(mut pending) = self.zone.pending_select {
-            if self.zone.zones_fresh(game, pending.track) {
+            let ready = if self.zone.zones_fresh(game, pending.track) {
+                true
+            } else {
+                pending.remaining = pending.remaining.saturating_sub(delta);
+                if pending.remaining.is_zero() {
+                    self.zone.stale_zones.take().is_some() && game.zones_ready(pending.track)
+                } else {
+                    self.zone.pending_select = Some(pending);
+                    false
+                }
+            };
+            if ready {
                 self.zone.pending_select = None;
                 if let Some(zone) = find_zone(
                     game.zones_for(pending.track),
@@ -639,14 +658,9 @@ impl Interface {
                 } else {
                     self.message("Zone not found. On a Hub, switch to its track first");
                 }
-            } else {
-                pending.remaining = pending.remaining.saturating_sub(delta);
-                if pending.remaining.is_zero() {
-                    self.zone.pending_select = None;
-                    self.message("Zone not found. On a Hub, switch to its track first");
-                } else {
-                    self.zone.pending_select = Some(pending);
-                }
+            } else if pending.remaining.is_zero() {
+                self.zone.pending_select = None;
+                self.message("Zone not found. On a Hub, switch to its track first");
             }
         }
         self.zone.aim(game, false);
@@ -654,6 +668,7 @@ impl Interface {
             *time = time.saturating_sub(delta);
             if time.is_zero() {
                 self.zone.waiting = None;
+                self.zone.save_gen = None;
                 self.message("No confirmation yet. Check the course before retrying.");
             }
         }
@@ -1182,6 +1197,51 @@ mod tests {
             ZoneKind::Finish
         );
         assert_eq!(ui.zone.stale_zones, None);
+        assert!(ui.edit_zone(&mut game, "!zone cancel"));
+
+        // 5. No-op save (e.g. `!zone limit 350.0004` rounding to `350` on a `350` Start zone
+        // with exact integer spawn) replies "Unchanged ..." without bumping generation and
+        // must NOT wedge subsequent `!zone select`.
+        assert!(ui.edit_zone(&mut game, "!zone select start"));
+        assert!(ui.zone.locked());
+        // First normalize the auto-spawn to quantized coordinates on the server.
+        assert!(ui.edit_zone(&mut game, "!zone save"));
+        wait_until(&mut hub, &mut game, &mut ui, &|_, ui| !ui.zone.active())?;
+        // Wait for any course update from normalization, then select and submit a no-op save.
+        assert!(ui.edit_zone(&mut game, "!zone select start"));
+        wait_until(&mut hub, &mut game, &mut ui, &|_, ui| ui.zone.locked())?;
+        let gen_noop = game.zones_generation().context("remote generation")?;
+        assert!(ui.edit_zone(&mut game, "!zone limit 350.0004/0"));
+        assert!(ui.edit_zone(&mut game, "!zone save"));
+        assert!(ui.zone.saving());
+        wait_until(&mut hub, &mut game, &mut ui, &|_, ui| !ui.zone.active())?;
+        assert!(
+            ui.text
+                .log
+                .iter()
+                .any(|line| line.text.as_str().contains("Unchanged Start 0 on track 0.")),
+            "expected Unchanged reply on no-op save"
+        );
+        assert_eq!(ui.zone.stale_zones, None);
+        assert_eq!(game.zones_generation(), Some(gen_noop));
+        assert!(ui.edit_zone(&mut game, "!zone select start"));
+        assert!(
+            ui.zone.locked(),
+            "no-op save must not wedge subsequent same-track !zone select"
+        );
+        assert!(ui.edit_zone(&mut game, "!zone cancel"));
+
+        // 6. Timeout fallback clears stale_zones and opens the active zone instead of wedging.
+        ui.zone.stale_zones = Some((0, gen_noop));
+        assert!(ui.edit_zone(&mut game, "!zone select start"));
+        assert!(ui.zone.pending_select.is_some() && !ui.zone.active());
+        ui.update(&game, Duration::from_secs(6));
+        assert_eq!(ui.zone.stale_zones, None);
+        assert!(ui.zone.pending_select.is_none());
+        assert!(
+            ui.zone.locked(),
+            "timeout fallback must recover from stale_zones"
+        );
         Ok(())
     }
 }

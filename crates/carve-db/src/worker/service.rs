@@ -910,11 +910,15 @@ impl<D: Engine> Worker<D> {
                     if !lag.is_zero() {
                         thread::sleep(lag)
                     }
+                    let edit_seq = match &job {
+                        Work::Zones(seq, _) | Work::Moderate(seq, _) => *seq,
+                        _ => 0,
+                    };
                     if let Err(e) = self.handle(mail, id, job).inspect_err(|_| {
                         self.counters.errors.fetch_add(1, Ordering::Relaxed);
                     }) && let Some(w) = self.worlds.get(&id)
                     {
-                        failed(&w.output, format!("{e:#}"));
+                        failed_ack(&w.output, format!("{e:#}"), edit_seq);
                     }
                 }
             }
@@ -1030,5 +1034,58 @@ fn superseded_zone_edit_converges_after_remote_overwrite() -> Result<()> {
 
     drop((world_a, world_b, hub_a, hub_b));
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn older_failed_edit_preserves_newer_optimistic_zone_edit() -> Result<()> {
+    let updates = Arc::new(Mutex::new(Updates::default()));
+    let queue = Arc::new(Queue {
+        mail: Mailbox::default(),
+        thread: None,
+        charged: Arc::new(AtomicUsize::new(0)),
+        counters: Arc::new(Counters::default()),
+    });
+    let mut client = Client {
+        endpoint: Arc::new(Endpoint {
+            id: 0,
+            scratch: false,
+            queue,
+        }),
+        updates: updates.clone(),
+        backend: Durability::Volatile,
+    };
+    let mut data = Arc::new(Projection::default());
+    let newer = vec![Zone {
+        kind: ZoneKind::Start,
+        number: 0,
+        branch: 0,
+        track: 0,
+        brush: 0,
+        meta: Default::default(),
+        spawn: None,
+        speed_limit: 350.,
+        bounds: carve_sim::Bounds::new(
+            carve_sim::Vec3::new(0., -64., 0.),
+            carve_sim::Vec3::new(128., 64., 128.),
+        ),
+    }];
+    let mut edited = Some((2, newer.clone()));
+
+    // Older edit seq=1 failed while seq=2 is still in flight -> surface error, keep seq=2.
+    failed_ack(&updates, "stale failure".into(), 1);
+    let err = client.poll(&mut data, &mut edited).unwrap_err();
+    assert!(err.to_string().contains("stale failure"));
+    assert_eq!(edited, Some((2, newer.clone())));
+
+    // Non-edit failure (seq=0) also must not clear seq=2.
+    failed_ack(&updates, "unrelated failure".into(), 0);
+    assert!(client.poll(&mut data, &mut edited).is_err());
+    assert_eq!(edited, Some((2, newer)));
+
+    // Once seq=2 fails or completes, done_edit >= 2 clears edited cleanly.
+    failed_ack(&updates, "edit 2 failed".into(), 2);
+    assert!(client.poll(&mut data, &mut edited).is_err());
+    assert_eq!(edited, None);
     Ok(())
 }
