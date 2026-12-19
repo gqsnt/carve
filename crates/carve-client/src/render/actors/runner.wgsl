@@ -52,6 +52,9 @@ fn rim(i:u32) -> vec2f {
         let facing=max(dot(normal,normalize(camera.eye.xyz-p)),0.0);
         let edge=pow(1.0-min(1.0,facing),3.0)*side;
         c=c*light + edge*(0.66*c+0.19);
+    } else if fade<0. {
+        // Signed distance across an emissive beam or active editor edge.
+        outward=vec3f(xy.x*side,0.,0.);
     } else {
         // Narrow dark rim keeps the timing lines legible on bright stone.
         c=mix(c,c*0.085,side*(1.-smoothstep(0.0,0.68,abs(xy.y))));
@@ -59,7 +62,15 @@ fn rim(i:u32) -> vec2f {
     let gaze=camera.eye.xyz-p;
     return Point(camera.clip*vec4f(p,1.0),vec4f(select(c,tint.rgb,fade>0.),tint.w),gaze,outward,fade);
 }
-@fragment fn fs(v:Point)->@location(0) vec4f { return v.color; }
+@fragment fn fs(v:Point)->@location(0) vec4f {
+    if v.fade<0. {
+        let d=abs(v.normal.x);
+        let core=1.-smoothstep(0.25,0.41,d);
+        let glow=0.36*(1.-smoothstep(0.2,1.,d));
+        return vec4f(v.color.rgb,v.color.a*mix(glow,1.,core));
+    }
+    return v.color;
+}
 
 // Reverse-Z comparison with the opaque world remains enabled. None of
 // these fragments write depth. Screen-space noise is stable across frames.

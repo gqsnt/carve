@@ -275,8 +275,12 @@ pub(super) fn emit(
         .cross(b - a)
         .try_normalize()
         .unwrap_or(cam.axes().1);
-    let r = |z: f32| radius[0].max(z.max(1.) * radius[1]);
-    parts.push(Part::new(a, b, [r(za), r(zb)], side, -1., color, alpha));
+    // Expand across the screen for a soft fringe, keeping depth close
+    // to the authored line. Negative fade selects the emissive profile.
+    let r = |z: f32| 3. * radius[0].max(z.max(1.) * radius[1]);
+    let mut part = Part::new(a, b, [r(za), r(zb)], side, -0.12, color, alpha);
+    part.fade_near = -1.;
+    parts.push(part);
 }
 
 pub(super) fn draft(parts: &mut Vec<Part>, cam: Camera, height: u32, zone: Zone, face: usize) {
@@ -319,20 +323,27 @@ pub(super) fn draft(parts: &mut Vec<Part>, cam: Camera, height: u32, zone: Zone,
         // edge spawns so even a small box keeps a legible facing marker.
         let p = spawn.position;
         let size = bounds.max - bounds.min;
-        let length = 40_f32.min(0.75 * size.x.min(size.y));
+        let mut marker = |a, b| {
+            emit(
+                parts,
+                cam,
+                a,
+                b,
+                [0.35, scale * 2.4],
+                Vec3::new(1., 0.26, 0.18),
+                1.,
+            );
+        };
+        let length = 52_f32.min(0.75 * size.x.min(size.y));
         let margin = Vec3::new(0.5 * length, 0.5 * length, 1.);
         let mid = (p + Vec3::Z * 6. + forward * (length * 0.5))
             .clamp(bounds.min + margin, bounds.max - margin);
         let end = mid + forward * (length * 0.5);
         let base = mid - forward * (length * 0.5);
-        edge(base, end, true);
+        marker(base, end);
         for sign in [-1., 1.] {
-            edge(
-                end,
-                mid + (forward * 0.18 + right * (sign * 0.23)) * length,
-                true,
-            );
+            marker(end, mid + (forward * 0.18 + right * (sign * 0.23)) * length);
         }
-        edge(p, p.with_z((mid.z + 12.).min(bounds.max.z)), true);
+        marker(p, p.with_z((mid.z + 12.).min(bounds.max.z)));
     }
 }

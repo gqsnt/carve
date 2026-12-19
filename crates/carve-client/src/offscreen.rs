@@ -307,6 +307,8 @@ pub(crate) fn capture_dir(fallback: &str) -> std::path::PathBuf {
 }
 
 #[cfg(test)]
+mod fidelity;
+#[cfg(test)]
 mod fixtures;
 #[cfg(test)]
 mod wave1;

@@ -149,21 +149,34 @@ impl Canvas<'_> {
         let (title, hint) = if let Some((draft, _)) = editor.preview() {
             let z = draft.zone;
             let size = z.bounds.max - z.bounds.min;
-            let title = label!(
-                "{:?} {}  ·  Track {}     {:.1} × {:.1} × {:.1}",
-                z.kind,
-                z.number,
-                z.track,
-                size.x,
-                size.y,
-                size.z
+            let mut title = label!("{:?}", z.kind);
+            if z.number != 0 || z.branch != 0 {
+                let _ = write!(title, " {}", z.number);
+                if z.branch != 0 {
+                    let _ = write!(title, ".{}", z.branch);
+                }
+            }
+            let _ = write!(
+                title,
+                "   ·   Track {}   ·   {} × {} × {} u",
+                z.track, size.x, size.y, size.z
             );
+            if z.speed_limit > 0. || z.meta.phys_clamp > 0. {
+                let _ = write!(title, "   ·   Limit {}", z.speed_limit);
+                if z.meta.phys_clamp > 0. {
+                    let _ = write!(title, "/{}", z.meta.phys_clamp);
+                }
+            }
             let hint = if editor.saving() {
                 "Saving…"
             } else {
                 match draft.stage {
                     Stage::First => "Click for corner 1   ·   !zone p1 feet",
                     Stage::Second(_) => "Click for corner 2   ·   !zone p2 feet",
+                    Stage::Locked if z.kind.movement() => "Wheel or +/− to resize   ·   !zone save",
+                    Stage::Locked if z.spawn.is_some() => {
+                        "Wheel or +/− to resize   ·   Spawn set   ·   !zone save"
+                    }
                     Stage::Locked => "Wheel or +/− to resize   ·   !zone spawn   ·   !zone save",
                 }
             };

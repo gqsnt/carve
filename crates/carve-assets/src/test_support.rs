@@ -52,7 +52,7 @@ pub fn rgba(pixels: &[[u8; 4]], width: u16) -> Vec<u8> {
     data[8] = 2;
     data[12] = 80;
     data[16..18].copy_from_slice(&width.to_le_bytes());
-    data[18..20].copy_from_slice(&(pixels.len() as u16 / width).to_le_bytes());
+    data[18..20].copy_from_slice(&((pixels.len() / usize::from(width)) as u16).to_le_bytes());
     data[24] = 1;
     data[56] = 1;
     data[57] = 13;
