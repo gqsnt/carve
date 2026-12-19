@@ -381,7 +381,8 @@ impl Scene {
                             v.flat,
                             v.position,
                             model.rotation * n.normalize_or(local_normal),
-                            v.alpha / 255.,
+                            // The BSP reader already normalizes displacement alpha.
+                            v.alpha,
                         );
                     }
                     counts.displacements += 1;

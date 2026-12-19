@@ -113,7 +113,7 @@ fn architecture(base_color:vec3f, semantic:u32, p:vec3f, n:vec3f, d:vec3f, g:vec
     }else if semantic==3u {
         c=c*vec3f(0.83,0.96,1.08)*(0.93-0.18*tile+0.03*grain)+vec3f(0.07,0.10,0.13)*fresnel;
     }else if semantic==5u{
-        c+=vec3f(0.09,0.13,0.17)*fresnel;
+        return base_color;
     }else if semantic==8u {
         let marking=smoothstep(0.36,0.45,abs(fract((course+abs(up)*0.4)/36.)-0.5));
         c=mix(c,vec3f(0.96,0.51,0.13),0.38+0.56*close*marking);
@@ -189,6 +189,11 @@ fn color(i:Varying, texel:vec4f,dx:vec4f,dy:vec4f,grad:vec3f)->vec4f {
     if !textured && (flags&64u)==0u {
         c=architecture(i.tint.rgb,(flags>>12u)&15u,i.world,n,v/max(eye_distance,0.01),grad)
             *ambient*(0.87+0.17*hemi);
+    }
+    if ((flags>>12u)&15u)==5u && (flags&512u)!=0u {
+        let sheen=pow(1.-clamp(abs(dot(n,v))/max(eye_distance,0.01),0.,1.),3.);
+        c+=vec3f(0.14,0.18,0.22)*sheen;
+        alpha+=0.12*sheen*(1.-alpha);
     }
     if (flags&64u)!=0u {
         let d=v/max(eye_distance,0.01);

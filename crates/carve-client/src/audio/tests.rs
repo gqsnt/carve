@@ -280,37 +280,7 @@ fn measure_wave_file() -> Result<()> {
 }
 
 pub(super) fn virtual_archive() -> Result<(Assets, std::path::PathBuf)> {
-    use std::{fs, path::Path};
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
-    fs::create_dir_all(&root)?;
-    let mut tag = 0u32;
-    let (path, mut file) = loop {
-        let path = root.join(format!("music-{}-{tag}_dir.vpk", std::process::id()));
-        match fs::File::create_new(&path) {
-            Ok(f) => break (path, f),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => tag += 1,
-            Err(e) => return Err(e.into()),
-        }
-    };
-    let wave = render_wav(false);
-    let mut index = b"wav\0sound\0example\0".to_vec();
-    index.extend(crc32fast::hash(&wave).to_le_bytes());
-    index.extend(0u16.to_le_bytes());
-    index.extend(0x7fffu16.to_le_bytes());
-    index.extend(0u32.to_le_bytes());
-    index.extend((wave.len() as u32).to_le_bytes());
-    index.extend([255, 255, 0, 0, 0]);
-    let mut vpk = vec![];
-    for v in [0x55aa1234, 1, index.len() as u32] {
-        vpk.extend(v.to_le_bytes());
-    }
-    vpk.extend(index);
-    vpk.extend(wave);
-    std::io::Write::write_all(&mut file, &vpk)?;
-    drop(file);
-    let mut assets = Assets::default();
-    assets.mount_vpk(&path)?;
-    Ok((assets, path))
+    carve_assets::test_support::archive(&[("sound/example.wav", &render_wav(false))])
 }
 
 #[test]

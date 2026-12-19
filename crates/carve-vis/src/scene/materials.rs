@@ -118,6 +118,15 @@ pub const BLEND_SHEETS: usize = 8;
 pub(super) const NO_CULL: u32 = 1 << 11;
 pub(super) const BENEATH: u32 = 1 << 18;
 
+// Single-pass approximation for refractive glass. Never sample its
+// distortion texture as diffuse color, even while streaming.
+fn glass_tint(mat: &Material) -> [f32; 4] {
+    let [r, g, b] = mat.refract_tint.unwrap_or([0.78, 0.86, 0.92]);
+    let amount = mat.refract_amount.unwrap_or(0.1);
+    let alpha = ((0.2 + 0.4 * amount) * mat.tint[3]).clamp(0.18, 0.32);
+    [r, g, b, alpha]
+}
+
 // A representative 448-unit path through water, since the single-pass
 // renderer has no refracted scene depth. Fog is in-scattered light.
 fn water_tint(mat: &Material) -> [f32; 4] {
@@ -424,10 +433,12 @@ impl Library {
                 }
             }
             if !mat.no_draw {
-                let base = mat
-                    .base
-                    .clone()
-                    .or_else(|| texture_path(name).filter(|k| assets.contains(k)));
+                let base = mat.base.clone().or_else(|| {
+                    if matches!(mat.shader, Shader::Glass | Shader::Water) {
+                        return None;
+                    }
+                    texture_path(name).filter(|k| assets.contains(k))
+                });
                 if let Some(key) = base {
                     a = self.request(assets, key, mat.frame);
                 }
@@ -450,16 +461,20 @@ impl Library {
             Alpha::Add => Pass::Add,
         };
         let unlit = matches!(mat.shader, Shader::Unlit | Shader::Sky);
-        let tint = if water { water_tint(&mat) } else { mat.tint };
+        let tint = if water {
+            water_tint(&mat)
+        } else if glass {
+            glass_tint(&mat)
+        } else {
+            mat.tint
+        };
         let mut fallback = tint;
         if !mat.no_draw {
             let base = reflectivity.clamp(Vec3::splat(0.004), Vec3::splat(1.));
             // Use authored reflectivity to keep route markings distinct
             // even without installed art. Give black materials a soft floor.
-            let c = if water {
+            let c = if water || glass {
                 Vec3::ONE
-            } else if glass {
-                Vec3::new(0.38, 0.66, 0.79)
             } else if name == "tools/toolsblack" {
                 Vec3::splat(0.006)
             } else {
@@ -468,9 +483,6 @@ impl Library {
             for i in 0..3 {
                 fallback[i] *= c[i];
             }
-        }
-        if glass && !water {
-            fallback[3] *= 0.34;
         }
         let semantic = Semantic::classify(name, water, glass);
         self.references.push(MaterialRef {
@@ -524,6 +536,67 @@ mod tests {
         plan::{Members, Piece},
     };
     use carve_bsp::Bsp;
+    #[test]
+    fn refract_skips_same_named_normal_texture_and_transition_keeps_both_uvs() -> Result<()> {
+        use carve_assets::test_support::{archive, rgba};
+        let pixels = rgba(&[[200, 36, 255, 255]; 16], 4);
+        let (mut assets, file) = archive(&[
+            (
+                "materials/check.vmt",
+                br#"Refract { "$normalmap" "check" "$dudvmap" "check" }"#,
+            ),
+            ("materials/check.vtf", &pixels),
+            (
+                "materials/glaze.vmt",
+                br#"Refract { "$refracttint" "[.4 .6 .8]" "$refractamount" ".3" "$alpha" ".8" }"#,
+            ),
+            ("materials/rock.vtf", &pixels),
+            ("materials/grass.vtf", &pixels),
+            (
+                "materials/path.vmt",
+                br#"WorldVertexTransition {
+                "$basetexture" "rock" "$basetexture2" "grass"
+                "$basetexturetransform" "center 0 0 scale 1 2"
+                "$basetexturetransform2" "center 0 0 scale 3 4 translate .25 .5" }"#,
+            ),
+        ])?;
+        let mut header = vec![0; 1036];
+        header[..4].copy_from_slice(b"VBSP");
+        header[4] = 20;
+        let mut plan = Plan::new(Bsp::new(std::io::Cursor::new(header))?.visibility(0, 0)?);
+        let mut library = Library::new(512);
+        for name in ["check", "glaze", "path"] {
+            library.resolve(Some(&mut assets), name, Vec3::ONE)?;
+        }
+        library.finish(Some(&mut assets), &mut plan)?;
+        drop(assets);
+        std::fs::remove_file(file)?;
+        let glass = library.entries[0];
+        assert_eq!(glass.batch.pass, Pass::Blend);
+        assert_eq!(glass.batch.primary, 0);
+        assert_eq!(glass.paint.params[2] & 1, 0);
+        assert_eq!(&glass.paint.tint[..3], &[0.78, 0.86, 0.92]);
+        assert!((0.18..=0.32).contains(&glass.paint.tint[3]));
+        let tint = library.entries[1].paint.tint;
+        assert_eq!(tint[..3], [0.4, 0.6, 0.8]);
+        assert!((tint[3] - 0.256).abs() < 1e-6);
+        assert_eq!(library.stats.textures, 2);
+        let p = library.entries[2].paint;
+        assert_eq!(p.params[2] & 3, 3);
+        assert_ne!(p.params[0], p.params[1]);
+        assert_eq!(p.u, [1., 0., 0., 0.]);
+        assert_eq!(p.v, [0., 2., 0., 0.]);
+        assert_eq!(p.u2, [3., 0., 0.25, 0.]);
+        assert_eq!(p.v2, [0., 4., 0.5, 0.]);
+        for (alpha, packed) in [(0., 0), (0.5, 64), (1., 127)] {
+            assert_eq!(
+                super::super::normal_bytes(Vec3::Z, alpha),
+                [0, 0, 127, packed]
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn water_path_tracks_clarity_and_tint() {
         let mut m = Material {

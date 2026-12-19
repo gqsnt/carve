@@ -322,6 +322,7 @@ pub struct Material {
     pub fog_color: Option<[f32; 3]>,
     pub fog_end: Option<f32>,
     pub refract_tint: Option<[f32; 3]>,
+    pub refract_amount: Option<f32>,
     pub above_water: bool,
     pub frame: u16,
 }
@@ -394,6 +395,10 @@ impl Material {
             no_fog: on("$nofog"),
             fog_color: rgb("srgb?$fogcolor", "$fogcolor"),
             refract_tint: rgb("srgb?$refracttint", "$refracttint"),
+            refract_amount: get("$refractamount")
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0., 1.)),
             above_water: unit("$abovewater", 1.) != 0.,
             fog_end: get("$fogend")
                 .and_then(|v| v.parse::<f32>().ok())

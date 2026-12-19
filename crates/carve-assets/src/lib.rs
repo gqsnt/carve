@@ -9,3 +9,6 @@ pub mod vmt;
 pub mod vtf;
 
 pub mod studio;
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
