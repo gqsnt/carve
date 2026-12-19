@@ -300,6 +300,7 @@ impl Game {
         if let Link::Local(l) = &mut self.link {
             l.server.flush_records()?;
             self.view = l.view()?;
+            self.motion.snap(&self.view);
         }
         Ok(())
     }
@@ -670,8 +671,8 @@ impl Game {
             if self.view.hud.watching.is_some() {
                 // A fresh authoritative pose can arrive between input ticks.
                 self.motion.watch(&self.view, &self.physics);
-            } else if previous.hud.phase != self.view.hud.phase {
-                self.motion.snap(&self.view);
+            } else {
+                self.motion.authority(&self.view);
             }
             if adjust.cut || changed_camera(&previous, &self.view) {
                 self.cut(true);
@@ -761,6 +762,7 @@ impl Game {
     /// The client changes wall-clock spacing only. Each physics step always
     /// advances by the rate's exact integer number of nanoseconds.
     pub fn advance(&mut self, delta: Duration, paused: bool) -> Result<u32> {
+        self.motion.pause(&self.view, paused);
         if paused && matches!(self.link, Link::Local(_))
             || matches!(&self.link,Link::Remote(r) if r.committing())
         {

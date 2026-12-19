@@ -118,6 +118,7 @@ pub(super) fn widget_bank(game: &mut crate::game::Game) -> Result<()> {
         let value = 3 * i32::from(i) + 1;
         game.view.widgets.set(slot, [value, value + 1, value + 2]);
     }
+    game.motion.snap(&game.view);
     let wire = defs.encode().context("encode widget bank")?;
     game.test_widgets = Some(Definitions::decode(&wire).context("decode widget bank")?);
     assert_eq!(defs, game.widgets());

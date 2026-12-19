@@ -663,13 +663,11 @@ impl Play {
         if let Some(menu) = settings {
             self.hud.publish_settings(menu);
         }
-        self.ui.draws =
-            self.world.plan.draws.len() + self.actors.draws() + usize::from(self.hud.visible());
         Ok(id)
     }
 
     pub(crate) fn submit_prepared(
-        &self,
+        &mut self,
         gpu: &Gpu,
         color: &TextureView,
         depth: &TextureView,
@@ -683,7 +681,10 @@ impl Play {
             self.actors.draw(&mut pass, &self.world);
             self.hud.draw(&mut pass);
         }
-        gpu.submit(encoder)
+        let id = gpu.submit(encoder)?;
+        self.ui.draws =
+            self.world.plan.draws.len() + self.actors.draws() + usize::from(self.hud.visible());
+        Ok(id)
     }
     pub fn presented(&mut self, dt: Duration) {
         if let Some(then) = self.committed.take() {

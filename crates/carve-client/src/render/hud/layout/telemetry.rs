@@ -24,6 +24,16 @@ pub(super) fn clock(ns: u64, step_ms: Option<u16>) -> ArrayString<256> {
     time
 }
 
+/// The sampler owns time quantization. This only chooses the number of
+/// decimal places, preserving exact finish and paused-replay milliseconds.
+pub(super) fn elapsed(g: &Game) -> ArrayString<256> {
+    let sample = &g.motion.cadence;
+    let live = sample.hud.phase == Phase::Running
+        && !sample.paused
+        && sample.playback.is_none_or(|t| t.quarters != 0);
+    clock(sample.hud.elapsed_ns, live.then_some(10))
+}
+
 pub(super) fn delta(ms: i32, exact: bool) -> ArrayString<256> {
     let sign = match ms.cmp(&0) {
         std::cmp::Ordering::Less => "−",
@@ -161,7 +171,7 @@ impl Canvas<'_> {
     }
 
     pub(super) fn timer(&mut self, g: &Game, ui: &Interface) {
-        let s = g.view.hud;
+        let s = g.motion.cadence.hud;
         let paused = g.view.playback.is_some_and(|p| p.quarters == 0);
         let preview =
             ui.in_studio() && s.watching.is_none() && s.phase != Phase::Running && !paused;
@@ -171,10 +181,11 @@ impl Canvas<'_> {
         if s.phase == Phase::Finished && ui.mode_hud.show_finish && !preview {
             return;
         }
-        let value = clock(
-            if preview { 0 } else { s.elapsed_ns },
-            (!paused).then_some(ui.options.timer_step_ms),
-        );
+        let value = if preview {
+            clock(0, Some(10))
+        } else {
+            elapsed(g)
+        };
         let bhop = g.mode() == Mode::Bhop;
         let field = self.width(Time, &value);
         let right = (self.size[0] + field) * 0.5;
@@ -191,7 +202,7 @@ impl Canvas<'_> {
     }
 
     pub(in crate::render::hud) fn split(&mut self, g: &Game, ui: &Interface) {
-        let s = g.view.hud;
+        let s = g.motion.cadence.hud;
         let preview = ui.in_studio();
         if s.phase != Phase::Running && g.view.playback.is_none() && !preview {
             return;
@@ -312,7 +323,7 @@ impl Canvas<'_> {
     }
 
     pub(super) fn state(&mut self, g: &Game, ui: &Interface) {
-        let s = g.view.hud;
+        let s = g.motion.cadence.hud;
         let tracking = 12. * 0.08;
         let (tag, color) = if let Some(id) = g.view.focus {
             let mut tag = label!("WATCHING · ");
@@ -411,7 +422,7 @@ impl Canvas<'_> {
     }
 
     pub(super) fn saves(&mut self, g: &Game, ui: &Interface) {
-        let s = g.view.hud;
+        let s = g.motion.cadence.hud;
         if s.saved > 0 || ui.in_studio() {
             let text = if s.saved > 0 {
                 label!("SAVE  {} / {}", s.selection, s.saved)
@@ -464,7 +475,7 @@ impl Canvas<'_> {
     }
 
     pub(super) fn stats(&mut self, g: &Game, ui: &Interface) {
-        let s = g.view.hud;
+        let s = g.motion.cadence.hud;
         let x = self.anchor(ui, 0.025);
         let y = self.size[1] * 0.66;
         if ui.mode_hud.show_jumps {
@@ -505,7 +516,8 @@ impl Canvas<'_> {
             let accent = [PAPER, MINT, theme::SKY, theme::SAND][usize::from(d.accent.min(3))];
             let mut x = right;
             for (value, bands) in g
-                .view
+                .motion
+                .cadence
                 .widgets
                 .get(d.slot)
                 .into_iter()

@@ -693,9 +693,51 @@ y = 120
             assert!(!serialized.contains(key));
         }
         if let Some(path) = std::env::var_os("CARVE_OWNER_PROFILE_COPY") {
+            use crate::input::Key;
+            use winit::keyboard::KeyCode::*;
             let profile = Profile::load(Some(path.into()), true)?;
             profile.data.validate()?;
-            println!("owner profile copy loaded");
+            let round: ClientConfig = toml::from_str(&toml::to_string(&profile.data)?)?;
+            assert_eq!(round, profile.data);
+            assert_eq!(round.hud.options.cadence_ms, 50);
+            assert!(round.hud.spectate_surf.show_vz);
+            let binds = round.bindings()?;
+            assert_eq!(binds.pairs(), profile.data.bindings()?.pairs());
+            for (key, action) in [
+                (KeyE, "+forward"),
+                (KeyS, "+moveleft"),
+                (KeyD, "+back"),
+                (KeyF, "+moveright"),
+                (Tab, "+showscores"),
+            ] {
+                assert_eq!(binds.action(Key::code(key)), Some(action));
+            }
+            println!(
+                "owner profile copy loaded and round-tripped, ESDF, Tab, Surf watch vz, cadence=50ms"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hud_cadence_defaults_and_legacy_timer_steps_are_compatible() -> Result<()> {
+        for line in [
+            "",
+            "cadence_ms = 50",
+            "timer_step_ms = 10",
+            "timer_step_ms = 50",
+            "timer_step_ms = 100",
+        ] {
+            let options: HudOptions = toml::from_str(line)?;
+            assert_eq!(options.cadence_ms, 50);
+            let raw = format!("[hud]\n{line}\n");
+            let cfg: ClientConfig = toml::from_str(&raw)?;
+            cfg.validate()?;
+            assert_eq!(cfg.hud.options, options);
+            let mut next = cfg.clone();
+            next.hud.bhop.show_vz = true;
+            let round: ClientConfig = toml::from_str(&encode(&cfg, &raw, &next)?)?;
+            assert_eq!(round, next);
         }
         Ok(())
     }

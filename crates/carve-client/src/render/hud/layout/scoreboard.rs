@@ -6,7 +6,7 @@ impl Canvas<'_> {
         let start = self.data.len();
         let scores = g.scores();
         let server = g.server_info();
-        let s = g.view.hud;
+        let s = g.motion.cadence.hud;
         let h = self.size[1];
         let width = (self.size[0] * 0.275 - 24.).min(456.);
         let right = self.size[0] * 0.975;
@@ -90,7 +90,10 @@ impl Canvas<'_> {
                     mid,
                     if me { MINT } else { PAPER },
                 );
-                let (status, color) = run_status(p);
+                let (mut status, color) = run_status(p);
+                if me && !p.spectating && p.phase == Phase::Running {
+                    status = telemetry::elapsed(g);
+                }
                 self.right(body, &status, run, mid, color);
                 if full {
                     self.text(
@@ -111,10 +114,7 @@ impl Canvas<'_> {
             if full {
                 self.text(Small, g.view.player.style.label(), style, mid, SUB);
             }
-            let time = telemetry::clock(
-                s.elapsed_ns,
-                (s.phase == Phase::Running).then_some(ui.options.timer_step_ms),
-            );
+            let time = telemetry::elapsed(g);
             let (text, ink) = match s.phase {
                 Phase::Running | Phase::Finished => (time.as_str(), PAPER),
                 Phase::Idle => ("Free run", SUB),
@@ -172,7 +172,7 @@ pub(super) fn run_status(row: &Standing) -> (ArrayString<256>, Color) {
         Phase::Running | Phase::Finished => (
             telemetry::clock(
                 u64::from(row.elapsed_ms) * 1_000_000,
-                (row.phase == Phase::Running).then_some(50),
+                (row.phase == Phase::Running).then_some(crate::config::HUD_CADENCE_MS),
             ),
             if row.phase == Phase::Finished {
                 MINT

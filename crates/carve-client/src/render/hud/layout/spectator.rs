@@ -8,7 +8,7 @@ pub(super) const SHELF: f32 = 128.;
 const RIM: Color = theme::HALO;
 
 pub(super) fn progress(g: &Game, ui: &Interface) -> bool {
-    let h = g.view.hud;
+    let h = g.motion.cadence.hud;
     ui.mode_hud.show_stage && (h.stages > 1 || h.checkpoints > 0)
 }
 
@@ -121,7 +121,7 @@ impl Canvas<'_> {
     }
 
     pub(super) fn sync(&mut self, g: &Game, with_stage: bool) {
-        let h = g.view.hud;
+        let h = g.motion.cadence.hud;
         let x = self.size[0] * 0.5 + WING + if with_stage { 108. } else { 0. };
         let y = self.size[1] - SHELF;
         let replay = g.view.focus.is_none();
@@ -152,7 +152,7 @@ impl Canvas<'_> {
     }
 
     pub(super) fn stage(&mut self, g: &Game) {
-        let h = g.view.hud;
+        let h = g.motion.cadence.hud;
         let x = self.size[0] * 0.5 + WING;
         let y = self.size[1] - SHELF;
         let (value, caption) = if h.stages > 1 {

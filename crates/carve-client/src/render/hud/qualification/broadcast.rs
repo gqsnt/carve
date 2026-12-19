@@ -325,6 +325,7 @@ impl Hud {
             g.view.hud.stage = stage;
             g.view.hud.checkpoints = if cp == 0 { 0 } else { 10 };
             g.view.hud.checkpoint = cp;
+            g.motion.snap(&g.view);
             self.prepare(gpu, g, ui);
             assert!(
                 self.data.iter().map(|q| q.uv).eq(value
@@ -345,6 +346,7 @@ impl Hud {
             h.sync = sync;
             h.jumps = jumps;
             h.strafes = 0;
+            g.motion.snap(&g.view);
             self.prepare(gpu, g, ui);
             let cap = if replay { "RUNSYNC" } else { "SYNC" };
             let values = expected
@@ -355,10 +357,12 @@ impl Hud {
         }
         if let Some(t) = g.view.playback.as_mut() {
             t.cin = false;
+            g.motion.snap(&g.view);
             self.prepare(gpu, g, ui);
             assert_eq!(self.data[0].uv, self.atlas.glyph(Face::Label, '—').uv);
         }
         g.view = original;
+        g.motion.snap(&g.view);
         ui.mode_hud = ModeHud::blank(mode);
         ui.mode_hud.show_vz = true;
         self.prepare(gpu, g, ui);

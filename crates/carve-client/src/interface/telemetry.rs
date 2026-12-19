@@ -1,6 +1,18 @@
 //! Tick-locked measurements belong to the game. Interpolated presentation
 //! belongs to the interface. A catch-up frame can contain several ticks.
+mod cadence;
+use cadence::{HudCadence, Sample};
 use carve_net::View;
+
+#[derive(Default)]
+pub(crate) struct Diagnostics {
+    pub revision: u64,
+    pub ticks: u64,
+    pub stalls: u64,
+    pub draws: usize,
+    pub fps: f32,
+    pub network: Option<(carve_net::NetworkStats, Duration)>,
+}
 use carve_sim::{
     Physics, Weapon,
     game::{Phase, Step},
@@ -84,9 +96,8 @@ pub(crate) struct Motion {
     pub prespeed: Prespeed,
     pub accel: [f32; 3],
     pub spectator: super::spectator::Spectator,
-    phase: Phase,
+    pub cadence: HudCadence,
     serial: u32,
-    gate: u32,
     acceleration: Acceleration,
     ns: u64,
     quiet: u64,
@@ -102,13 +113,18 @@ impl Motion {
         motion
     }
     pub fn cut(&mut self, v: &View, cfg: &Physics) {
+        let revision = self.cadence.revision;
+        let paused = self.cadence.paused;
         *self = Self {
             serial: self.serial.wrapping_add(1),
             accel: self.accel,
             ..Default::default()
         };
+        self.cadence.revision = revision;
+        self.cadence.paused = paused;
         if v.hud.watching.is_some() {
-            self.watch(v, cfg);
+            self.spectator.observe(v, cfg.rate);
+            self.snap(v);
             return;
         }
         self.snap(v);
@@ -123,19 +139,52 @@ impl Motion {
         );
     }
     pub fn watch(&mut self, v: &View, cfg: &Physics) {
+        // Repeated predictions and redraws of the same authoritative pose
+        // must never advance the spectator clock.
+        let ticks = self.cadence.ticks_since(v);
+        let dt = u64::from(ticks) * u64::from(cfg.rate.interval().subsec_nanos());
         self.spectator.observe(v, cfg.rate);
-        self.phase = v.hud.phase;
-        self.vh = vh(v).round() as i32;
-        self.show_vz = self.spectator.vertical.is_some();
-        self.vz = self.spectator.vertical.unwrap_or(0);
-        self.capped = false;
+        let discontinuity = self.show_vz != self.spectator.vertical.is_some();
+        self.sample(v, dt, discontinuity);
     }
+
     pub fn snap(&mut self, v: &View) {
-        self.phase = v.hud.phase;
-        self.vh = vh(v).round() as i32;
-        self.vz = vertical(v);
-        self.gate = 0;
+        self.sample(v, 0, true);
     }
+
+    pub fn authority(&mut self, v: &View) {
+        self.sample(v, 0, false);
+    }
+
+    pub fn pause(&mut self, v: &View, paused: bool) {
+        if paused != self.cadence.paused {
+            self.cadence.paused = paused;
+            self.snap(v);
+        }
+    }
+
+    fn sample(&mut self, v: &View, dt: u64, force: bool) {
+        let sample = self.cadence.observe(v, dt, force);
+        if sample == Sample::Wait {
+            return;
+        }
+        let speed = vh(v);
+        if v.hud.watching.is_some() {
+            self.vh = speed.round() as i32;
+            self.show_vz = self.spectator.vertical.is_some();
+            self.vz = self.spectator.vertical.unwrap_or(0);
+            self.capped = false;
+        } else {
+            // Suppress sub-digit jitter, but never filter a transition.
+            if sample == Sample::Snap || (speed - self.vh as f32).abs() >= 0.75 {
+                self.vh = speed.round() as i32;
+            }
+            if sample == Sample::Snap || (v.player.velocity.z - self.vz as f32).abs() >= 7.5 {
+                self.vz = vertical(v);
+            }
+        }
+    }
+
     pub fn tick(&mut self, v: &View, step: &Step, cfg: &Physics, limit: Option<f32>) {
         if v.hud.watching.is_some() {
             self.watch(v, cfg);
@@ -147,18 +196,7 @@ impl Motion {
         self.acceleration
             .append(Point { ns: self.ns, speed }, self.accel);
         self.prespeed.update(speed, limit);
-        self.gate += 1;
-        if self.phase != v.hud.phase || step.movement.jumped {
-            self.snap(v);
-        } else if self.gate >= cfg.rate.ticks(1. / 15.) {
-            self.gate = 0;
-            if (speed - self.vh as f32).abs() >= 0.75 {
-                self.vh = speed.round() as i32;
-            }
-            if (v.player.velocity.z - self.vz as f32).abs() >= 7.5 {
-                self.vz = vertical(v);
-            }
-        }
+        self.sample(v, dt, step.movement.jumped);
 
         let z = v.player.velocity.z.abs();
         let grounded = v.player.grounded() && !step.movement.ramp_touch;
@@ -169,7 +207,6 @@ impl Motion {
             self.show_vz = false;
         } else if !grounded && z >= 120. && !self.show_vz {
             self.show_vz = true;
-            self.vz = vertical(v);
         }
     }
 }
@@ -290,7 +327,7 @@ mod tests {
 
     #[test]
     fn digits_stay_tick_locked_between_snaps() {
-        for (rate, k) in TickRate::ALL.into_iter().zip([4, 7, 9]) {
+        for (rate, k) in TickRate::ALL.into_iter().zip([4, 5, 7]) {
             let cfg = Physics {
                 rate,
                 ..Physics::SURF
@@ -300,7 +337,7 @@ mod tests {
             v.player.velocity.z = -420.;
             let mut m = Motion::new(&v, &cfg);
             let mut step = Step::default();
-            for i in 0..(60 * k) {
+            for i in 0..(6_000_000_000_u64 / u64::from(rate.interval().subsec_nanos())) {
                 v.player.velocity.x = if i % 2 == 0 { 1600.4 } else { 1599.6 };
                 v.player.velocity.z = if i % 2 == 0 { -427.49 } else { -412.51 };
                 m.tick(&v, &step, &cfg, None);

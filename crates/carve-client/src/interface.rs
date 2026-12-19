@@ -329,7 +329,7 @@ pub struct Interface {
     pub options: crate::config::HudOptions,
     pub(crate) flow: telemetry::Flow,
     pub(crate) hints: [String; 3],
-    pub(crate) network: Option<(carve_net::NetworkStats, Duration)>,
+    pub(crate) diagnostics: telemetry::Diagnostics,
     last_notice: Option<u32>,
     last_split: u64,
 }
@@ -358,7 +358,7 @@ impl Default for Interface {
             split_time: Duration::ZERO,
             options: Default::default(),
             flow: Default::default(),
-            network: None,
+            diagnostics: Default::default(),
             last_notice: None,
             last_split: 0,
         }
@@ -515,7 +515,16 @@ impl Interface {
         }
         let view = &game.view;
         self.observe_stance(view.hud.watching.is_some());
-        self.network = if self.debug { game.network() } else { None };
+        if self.debug && self.diagnostics.revision != game.motion.cadence.revision {
+            self.diagnostics = telemetry::Diagnostics {
+                revision: game.motion.cadence.revision,
+                ticks: game.ticks,
+                stalls: game.stalls,
+                draws: self.draws,
+                fps: self.fps,
+                network: game.network(),
+            };
+        }
         self.flow.update(
             &game.motion,
             view,
@@ -542,6 +551,7 @@ impl Interface {
     }
     pub fn open(&mut self, game: &mut Game, modal: ClientModal) {
         let watching = game.stance() == carve_plugins::Stance::Spectate;
+        game.motion.pause(&game.view, modal == ClientModal::Lobby);
         self.reduce(&mut game.controls, modal, watching);
     }
 

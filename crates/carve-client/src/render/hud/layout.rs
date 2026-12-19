@@ -114,33 +114,29 @@ impl Canvas<'_> {
         }
     }
     fn performance(&mut self, g: &Game, ui: &Interface) {
-        let v = g.view.player;
+        let position = g.motion.cadence.position;
+        let stats = &ui.diagnostics;
         let x = self.size[0] - 22.;
-        let fps = if ui.fps > 0. {
-            label!("{:.0}", ui.fps)
+        let fps = if stats.fps > 0. {
+            label!("{:.0}", stats.fps)
         } else {
             label!("—")
         };
         let first = label!(
             "{} fps   {} draws   {:.2} Hz",
             fps,
-            ui.draws,
+            stats.draws,
             1. / g.physics.rate.dt()
         );
-        let pos = label!(
-            "{:.1}  {:.1}  {:.1}",
-            v.position.x,
-            v.position.y,
-            v.position.z
-        );
-        let net = if let Some((stats, age)) = ui.network {
+        let pos = label!("{:.1}  {:.1}  {:.1}", position.x, position.y, position.z);
+        let net = if let Some((stats, age)) = stats.network {
             label!(
                 "UDP   {} ms old   {} rewinds",
                 age.as_millis(),
                 stats.corrections
             )
         } else {
-            label!("LOCAL   tick {}   {} stalls", g.ticks, g.stalls)
+            label!("LOCAL   tick {}   {} stalls", stats.ticks, stats.stalls)
         };
         self.right(Mono, &first, x - 16., 43., PAPER);
         self.right(Mono, &pos, x - 16., 65., SUB);

@@ -4,6 +4,8 @@ use super::*;
 use carve_sim::Mode;
 use serde::{Deserializer, Serializer};
 
+pub(crate) const HUD_CADENCE_MS: u16 = 50;
+
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Preset {
@@ -51,10 +53,21 @@ pub struct HudOptions {
     pub preset: Preset,
     pub palette: Palette,
     pub safe_zone: SafeZone,
-    pub timer_step_ms: u16,
+    /// Fixed across all modes, including old profiles with a clock-only step.
+    #[serde(alias = "timer_step_ms", deserialize_with = "cadence_ms")]
+    pub cadence_ms: u16,
     pub accel: [f32; 3],
     pub vz_dir_color: bool,
 }
+fn cadence_ms<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
+    // Older profiles only quantized the timer. Read every supported
+    // value but keep its digits on the same clock as the other lanes.
+    match u16::deserialize(d)? {
+        10 | 50 | 100 => Ok(HUD_CADENCE_MS),
+        _ => Err(serde::de::Error::custom("invalid HUD cadence")),
+    }
+}
+
 impl Default for HudOptions {
     fn default() -> Self {
         Self {
@@ -70,7 +83,7 @@ impl Default for HudOptions {
             preset: Preset::Flow,
             palette: Palette::Default,
             safe_zone: SafeZone::Wide,
-            timer_step_ms: 50,
+            cadence_ms: HUD_CADENCE_MS,
             accel: [8., 3., 30.],
             vz_dir_color: false,
         }
@@ -244,8 +257,8 @@ impl HudSettings {
             "invalid acceleration bands"
         );
         ensure!(
-            matches!(options.timer_step_ms, 10 | 50 | 100),
-            "invalid timer step"
+            options.cadence_ms == HUD_CADENCE_MS,
+            "HUD cadence is fixed at 50 ms"
         );
         Ok(())
     }

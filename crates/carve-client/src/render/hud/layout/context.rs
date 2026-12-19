@@ -43,7 +43,7 @@ impl Canvas<'_> {
             ui.options.safe_zone.width(self.size) * 0.45
         })
         .min(430.);
-        let h = g.view.hud;
+        let h = g.motion.cadence.hud;
         if surface == Surface::EndSummary {
             self.summary(g, ui, x, y, width);
             return;
@@ -159,13 +159,7 @@ impl Canvas<'_> {
             }
             if h.phase == Phase::Running || h.phase == Phase::Finished {
                 y += 30.;
-                self.text(
-                    Label,
-                    &clock(h.elapsed_ns, Some(ui.options.timer_step_ms)),
-                    x,
-                    y,
-                    PAPER,
-                );
+                self.text(Label, &telemetry::elapsed(g), x, y, PAPER);
             }
         }
         if !ui.in_studio() {
@@ -193,7 +187,7 @@ impl Canvas<'_> {
     }
 
     fn summary(&mut self, g: &Game, ui: &Interface, x: f32, y: f32, width: f32) {
-        let s = g.view.hud;
+        let s = g.motion.cadence.hud;
         self.scrim([x - 18., y - 22., width + 34., 103.]);
         let at = x + 52. + self.width(Body, "00:00.000");
         self.text(Body, "Last", x, y, SUB);
@@ -218,7 +212,7 @@ impl Canvas<'_> {
             }
             return;
         }
-        let s = g.view.hud;
+        let s = g.motion.cadence.hud;
         let (heading, ink) = match ui.flow.result() {
             ResultKind::Practice => {
                 self.center(Body, "PRACTICE  ·  UNRANKED", x, y + 27., theme::AMBER);
