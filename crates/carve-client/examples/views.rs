@@ -73,6 +73,7 @@ fn main() -> Result<()> {
         world.assets,
         start.elapsed()
     );
+    let exposure = world.exposure;
     for (index, arg) in args.enumerate() {
         let s = arg.to_string_lossy();
         let data = s
@@ -80,7 +81,7 @@ fn main() -> Result<()> {
             .map(str::parse::<f32>)
             .collect::<Result<Vec<_>, _>>()?;
         ensure!((5..=7).contains(&data.len()) && data.iter().all(|v| v.is_finite()));
-        world.exposure = data.get(5).copied().unwrap_or(2.);
+        world.exposure = data.get(5).copied().unwrap_or(exposure);
         let camera = Camera {
             eye: Vec3::from_slice(&data),
             pitch: data[3],

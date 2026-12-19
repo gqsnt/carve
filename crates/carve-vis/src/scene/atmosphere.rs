@@ -119,7 +119,10 @@ fn exposure(entities: &Entities, hdr: bool) -> f32 {
         .filter(|e| e.class() == "logic_auto" && !e.disabled())
     {
         for (key, value) in e.pairs() {
-            if !key.eq_ignore_ascii_case("OnMapSpawn") && !key.eq_ignore_ascii_case("OnNewGame") {
+            if !["OnMapSpawn", "OnNewGame", "OnMultiNewRound"]
+                .iter()
+                .any(|k| key.eq_ignore_ascii_case(k))
+            {
                 continue;
             }
             let Some(out) = Output::parse(value) else {
@@ -250,7 +253,7 @@ mod tests {
             {{"classname" "logic_auto"
               "OnMapSpawn" "Grade,SetAutoExposureMin,0.5,0,-1"
               "OnMapSpawn" "grade,SetAutoExposureMax,1.0,0,-1"
-              "OnMapSpawn" "grade,SetTonemapScale,{scale},0,-1"
+              "OnMultiNewRound" "grade,SetTonemapScale,{scale},0,-1"
               "OnMapSpawn" "other,SetTonemapScale,3,0,-1"
               "OnMapSpawn" "grade,SetTonemapScale,NaN,0,-1"
               "OnTrigger" "grade,SetTonemapScale,0,0,-1"}}

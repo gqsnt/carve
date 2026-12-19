@@ -18,7 +18,7 @@ use anyhow::Result;
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
 use gpu::{binding, sampler};
 use pipeline::WorldPipelines;
-use std::time::Instant;
+use std::time::Duration;
 use wgpu::{
     util::{BufferInitDescriptor, DeviceExt},
     *,
@@ -64,7 +64,7 @@ pub struct World {
     pub exposure: f32,
     map_exposure: f32,
     correction: Option<Correction>,
-    first_frame: Option<Instant>,
+    pub(crate) age: Duration,
     pub assets: Stats,
     pub image_bytes: usize,
     pub geometry_bytes: usize,
@@ -90,6 +90,7 @@ impl World {
             carve_bsp::Vec3::ZERO,
         )?;
         // Synchronous path for callers requesting a resident static scene.
+        world.age = Duration::MAX;
         while world.pending() {
             world.stream.advance(gpu, &mut world.assets);
             gpu.queue.submit([]);
@@ -256,7 +257,7 @@ impl World {
             exposure: atmosphere.exposure,
             map_exposure: atmosphere.exposure,
             correction,
-            first_frame: None,
+            age: Duration::ZERO,
         })
     }
 
@@ -302,16 +303,18 @@ impl World {
         }
     }
 
+    pub(crate) fn correction_weight(&self, eye: carve_bsp::Vec3) -> f32 {
+        self.correction
+            .as_ref()
+            .map_or(0., |c| c.weight(eye, self.age.as_secs_f32()))
+    }
     pub fn prepare(&mut self, gpu: &Gpu, camera: Camera) {
         self.stream.advance(gpu, &mut self.assets);
         if self.plan.update(camera) {
             debug_assert!(4 * self.plan.indices.len() as u64 <= self.indices.size());
             gpu.write_buffer(&self.indices, 0, cast_slice(&self.plan.indices));
         }
-        let weight = self.correction.as_ref().map_or(0., |c| {
-            let start = self.first_frame.get_or_insert_with(Instant::now);
-            c.weight(camera.eye, start.elapsed().as_secs_f32())
-        });
+        let weight = self.correction_weight(camera.eye);
         gpu.write_buffer(
             &self.params,
             0,

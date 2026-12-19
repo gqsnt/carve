@@ -169,6 +169,15 @@ fn synthetic_visual_and_editor_views() -> Result<()> {
     let back = view(&mut play, "studio-back", 195., 2048.)?;
     let beam = view(&mut play, "dynamic-laser", -180., 4096.)?;
     let normal = view(&mut play, "lut-neutral", -180., 8192.)?;
+    let point = Vec3::new(-180., 6144., 80.);
+    play.advance(Duration::from_secs(1), true)?;
+    assert_eq!(play.world.correction_weight(point), 0.);
+    let start = view(&mut play, "lut-start", -180., 6144.)?;
+    play.advance(Duration::from_millis(250), false)?;
+    assert_eq!(play.world.correction_weight(point), 0.5);
+    let mid_grade = view(&mut play, "lut-midpoint", -180., 6144.)?;
+    play.advance(Duration::from_millis(250), false)?;
+    assert_eq!(play.world.correction_weight(point), 1.);
     let grade = view(&mut play, "lut-graded", -180., 6144.)?;
     let terrain = view(&mut play, "terrain", -180., -6144.)?;
     let eye = [-245., 155., 193., 22., -32.];
@@ -256,6 +265,14 @@ fn synthetic_visual_and_editor_views() -> Result<()> {
     );
     let [r, g, b] = pixel(&normal, 710, 345);
     let swapped = pixel(&grade, 710, 345);
+    let mid_grade = pixel(&mid_grade, 710, 345);
+    ensure!(
+        pixel(&start, 710, 345) == [r, g, b]
+            && mid_grade[0] > r
+            && mid_grade[0] < b
+            && mid_grade[0].abs_diff(mid_grade[2]) <= 3,
+        "LUT fade"
+    );
     ensure!(
         r.abs_diff(b) > 30
             && [b, g, r]

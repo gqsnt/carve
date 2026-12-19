@@ -258,7 +258,7 @@ pub(super) fn level() -> Vec<u8> {
         {"classname" "prop_dynamic" "origin" "0 4096 80" "model" "models/hoop.mdl" "modelscale" "1.25"}
         {"classname" "env_laser" "origin" "-12 3978 80" "LaserTarget" "pin" "spawnflags" "1" "rendercolor" "12 255 48" "width" "5" "renderamt" "220"}
         {"classname" "info_target" "targetname" "Pin" "origin" "-12 4214 80"}
-        {"classname" "color_correction" "origin" "-180 6144 80" "filename" "materials/grade.raw" "minfalloff" "5" "maxfalloff" "64" "maxweight" "1"}
+        {"classname" "color_correction" "origin" "-180 6144 80" "filename" "materials/grade.raw" "minfalloff" "5" "maxfalloff" "64" "maxweight" "1" "fadeInDuration" "0.5"}
         {"classname" "env_tonemap_controller" "targetname" "tone"}
         {"classname" "logic_auto" "OnMapSpawn" "tone,SetTonemapScale,0.75,0,-1"}
     "#);

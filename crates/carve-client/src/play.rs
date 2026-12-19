@@ -385,6 +385,14 @@ impl PreparedScene {
             .map_or(eye, |[x, y, z, ..]| Vec3::new(x, y, z));
         scene.plan.cull = o.cull;
         let beams = std::mem::take(&mut scene.atmosphere.beams);
+        #[cfg(any(test, feature = "qualification"))]
+        println!(
+            "lighting  {}  map exposure {:.3}  {} beams  correction {:?}",
+            if scene.counts.hdr { "HDR" } else { "LDR" },
+            scene.atmosphere.exposure,
+            beams.len(),
+            scene.atmosphere.correction.as_ref().map(|c| &c.path)
+        );
         let mut world = World::streaming(gpu, scene, format, assets, eye)?;
         world.set_exposure(o.exposure);
         println!(
@@ -620,6 +628,11 @@ impl Play {
     }
     pub fn advance(&mut self, delta: Duration, paused: bool) -> Result<u32> {
         let n = self.game.advance(delta, paused)?;
+        // A preloaded world has no age until activation. Drawing a frozen
+        // frame again while textures stream must not change its grading.
+        if !paused || !self.game.can_pause() {
+            self.world.age = self.world.age.saturating_add(delta);
+        }
         if self.ui.zones && self.game.view.hud.watching.is_none() {
             self.game.request_zones()?;
         }
@@ -744,6 +757,12 @@ impl Play {
         if self.game.view.hud.watching.is_some() {
             println!("spectator fraction  {:.8}", self.game.ghost_fraction());
         }
+        #[cfg(any(test, feature = "qualification"))]
+        println!(
+            "grading  exposure {:.3}  LUT weight {:.4}",
+            self.world.exposure,
+            self.world.correction_weight(self.camera().eye)
+        );
         for (entity, r) in self.world.rotated_brushes() {
             println!(
                 "hinge  {entity}  {:?} {:?} {:?}",
