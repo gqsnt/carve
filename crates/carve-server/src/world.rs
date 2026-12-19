@@ -469,11 +469,28 @@ impl World {
             _ => {}
         }
         let s = self.slots[id].as_deref_mut().context("not connected")?;
+        let layout = self.host.layout_epoch();
         let board = s.runner.board();
         self.host.execute(&self.arena.map, &mut s.runner, cmd)?;
         s.drain_notices();
         if s.runner.board() != board {
             s.dismiss();
+        }
+        if layout != self.host.layout_epoch() {
+            for peer in self.slots.iter_mut().flatten() {
+                let prior = peer.runner.view_epoch;
+                if let Err(e) = self.host.sync_course(&self.arena.map, &mut peer.runner) {
+                    peer.runner.notify(
+                        carve_plugins::Tone::Error,
+                        format_args!("Course update failed • {e}"),
+                    );
+                }
+                if prior != peer.runner.view_epoch {
+                    peer.epoch = peer.epoch.wrapping_add(1);
+                    peer.dismiss();
+                }
+                peer.drain_notices();
+            }
         }
         self.announce();
         Ok(())

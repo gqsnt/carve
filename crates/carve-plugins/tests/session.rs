@@ -2160,7 +2160,13 @@ fn private_wr_replays_before_receipt_scratch_survives_restarts() -> Result<()> {
     let mut staff = scratch.join_as(&map, AccountId(101), "suite", "Staff", true)?;
     for _ in 0..3 {
         scratch.command(&map, &mut staff, "!r")?;
-        assert!(scratch.command(&map, &mut staff, "!zone cp 1").is_err());
+        for line in [
+            "!zone cp 1",
+            "!zone box start 0 0 0 64 64 128",
+            "!zone delete end",
+        ] {
+            assert!(scratch.command(&map, &mut staff, line).is_err());
+        }
         step(&mut scratch, &map, &mut staff, 265)?;
         assert_eq!(staff.phase(), Phase::Finished);
         assert_eq!(scratch.eligible_finishes(), 0);
@@ -2648,5 +2654,95 @@ fn practice_prefers_teleport_destination_to_generic_target() -> Result<()> {
     let main = courses.track(0).context("practice track")?;
     assert_eq!(main.spawn_tier, SpawnTier::Practice);
     assert_eq!(main.spawn.position, Vec3::new(50., 0., 40.));
+    Ok(())
+}
+
+#[test]
+fn authoritative_box_edits_are_atomic_and_clear() -> Result<()> {
+    let m = map()?;
+    let mut h = host(&m)?;
+    let mut guest = h.join(&m, "guest", false)?;
+    let mut editor = h.join(&m, "editor", true)?;
+    let create = "!zone box start 64 64 144 -64 -64 0 spawn 0 0 1 90 limit 300/200 track 1";
+    for cmd in [create, "!zone delete end"] {
+        assert!(h.command(&m, &mut guest, cmd).is_err());
+    }
+    h.command(&m, &mut editor, create)?;
+    let select = |h: &Host, track, kind, number| {
+        h.courses()
+            .zones()
+            .into_iter()
+            .find(|z| z.key() == (track, kind, number))
+    };
+    let z = select(&h, 1, ZoneKind::Start, 0).context("missing edited start")?;
+    assert_eq!(
+        z.bounds,
+        Bounds::new(Vec3::new(-64., -64., 0.), Vec3::new(64., 64., 144.))
+    );
+    assert_eq!(
+        z.spawn,
+        Some(Pose {
+            position: Vec3::Z,
+            yaw: 90.,
+            pitch: 0.
+        })
+    );
+    assert_eq!((z.speed_limit, z.meta.phys_clamp), (300., 200.));
+    assert_eq!(editor.phase(), Phase::Practice);
+    h.command(&m, &mut editor, "!zone box start -96 -32 0 32 64 144")?;
+    let start = select(&h, 0, ZoneKind::Start, 0).context("main")?;
+    assert_eq!(start.speed_limit, 350.);
+    assert!(
+        start
+            .spawn
+            .is_some_and(|p| start.bounds.contains(p.position))
+    );
+    h.command(&m, &mut editor, "!zone box stage 2 300 0 0 364 64 96")?;
+    assert!(
+        select(&h, 0, ZoneKind::Stage, 2)
+            .context("stage")?
+            .spawn
+            .is_some()
+    );
+    h.command(
+        &m,
+        &mut editor,
+        "!zone box antiprespeed 1 0 0 0 16 16 16 limit 250/320",
+    )?;
+    h.command(&m, &mut editor, "!zone box cp 1 30 -1 0 46 15 16 track 1")?;
+    let cp = select(&h, 1, ZoneKind::Checkpoint, 1).context("bonus cp")?;
+    let id = editor.board().map;
+    assert!(h.storage().zones(id)?.contains(&cp));
+    let digest = h.courses().layout_digest();
+    let rows = h.storage().zones(id)?;
+    for bad in [
+        "!zone box end 0 0 0 0 128 128",
+        "!zone box end 0 0 0 128 15 128",
+        "!zone box end 0 0 0 128 16 32769",
+        "!zone box end 0 NaN 0 128 128 128",
+        "!zone box end 0 0 0 128 128 inf",
+        "!zone box start 0 0 -256 128 128 -32",
+        "!zone box start 0 0 -20 128 128 128 spawn 0 0 -8 90",
+        "!zone box start 0 0 0 128 128 128 spawn 129 8 8 90",
+        "!zone box start 0 0 0 128 128 128 spawn 0 0 1 NaN",
+        "!zone box start 0 0 0 128 128 128 limit 300/NaN",
+        "!zone box cp 1 0 0 0 128 128 128 limit 300",
+        "!zone box end 0 0 0 128 128 128 track 1 track 2",
+        "!zone delete stage 8",
+        "!zone delete end spawn 1 2 3 4",
+    ] {
+        assert!(h.command(&m, &mut editor, bad).is_err(), "{bad}");
+        assert_eq!(digest, h.courses().layout_digest());
+        assert_eq!(rows, h.storage().zones(id)?);
+    }
+    h.command(&m, &mut editor, "!zone delete cp 1 track 1")?;
+    assert!(!h.storage().zones(id)?.contains(&cp));
+    assert!(select(&h, 0, ZoneKind::Checkpoint, 1).is_some());
+    assert_eq!(
+        h.command(&m, &mut editor, "!zone delete cp 1 track 1")
+            .unwrap_err()
+            .to_string(),
+        "zone not found"
+    );
     Ok(())
 }

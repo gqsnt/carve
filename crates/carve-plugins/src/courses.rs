@@ -63,7 +63,7 @@ pub(crate) fn timing_gates(zones: &[Zone]) -> (Vec<usize>, u16) {
 
 /// New v2 starts carry the actual ceiling in the immutable course bytes.
 /// Never infer it while decoding a stored or networked course.
-pub(super) fn start_cap(cfg: Physics, mode: Mode, limit: f32) -> f32 {
+pub fn start_cap(cfg: Physics, mode: Mode, limit: f32) -> f32 {
     match (cfg.revision, mode) {
         (SimRevision::V1, _) => 0.,
         (_, Mode::Surf) => limit,
@@ -399,7 +399,7 @@ impl Courses {
 /// below it can hold a standing runner. A trigger center may be over a pit,
 /// on a boost or inside a pillar. Only inferred starts may move, and only
 /// within the original box. A genuine airborne gate keeps its original pose.
-fn stable_spawn(
+pub(super) fn stable_spawn(
     map: &Map,
     cfg: Physics,
     world: &impl TraceWorld,
@@ -533,6 +533,18 @@ fn preferred(map: &Map, track: u16, allowed: impl Fn(Pose) -> bool) -> Option<Po
         .map(|v| v.1)
 }
 
+/// Shared by the authoritative editor and the local draft. Zero clamp
+/// means a timer-only rule.
+pub fn limits(text: &str) -> Result<(f32, f32)> {
+    let (a, b) = text.split_once('/').unwrap_or((text, "0"));
+    let pair = (a.parse::<f32>()?, b.parse::<f32>()?);
+    ensure!(
+        (0.0..=1e6).contains(&pair.0) && (0.0..=1e6).contains(&pair.1),
+        "bad speed limit"
+    );
+    Ok(pair)
+}
+
 pub fn zone_kind(name: &str) -> Result<ZoneKind> {
     Ok(match name {
         "start" => ZoneKind::Start,
@@ -548,7 +560,7 @@ pub fn zone_kind(name: &str) -> Result<ZoneKind> {
 
 /// The common two-way Hammer labels are A and B. The explicit decimal
 /// suffix is a zero-based index for imported layouts with more paths.
-pub(super) fn gate_id(s: &str) -> Result<(u16, u16)> {
+pub fn gate_id(s: &str) -> Result<(u16, u16)> {
     if let Some((n, branch)) = s.split_once('.') {
         return Ok((n.parse()?, branch.parse()?));
     }

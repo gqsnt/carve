@@ -1214,12 +1214,10 @@ impl Host {
         plugin.on_command(&mut services, runner, cmd)
     }
 
-    /// The caller decides when a fixed tick occurs. A command has no
-    /// control over tick duration or the number of steps performed.
-    pub fn step(&mut self, map: &Map, runner: &mut Runner, input: UserCmd) -> Result<Step> {
-        self.events.pending.clear();
-        self.events.worlds.clear();
-        let mut services = Services {
+    /// Adopt an edit before the next snapshot, even for an earlier slot
+    /// in this tick. Detached attempts retain their pinned proof layout.
+    pub fn sync_course(&mut self, map: &Map, runner: &mut Runner) -> Result<()> {
+        let services = Services {
             map,
             shared: &mut self.shared,
         };
@@ -1243,6 +1241,19 @@ impl Host {
             runner.ranks(&services)?;
             runner.notice(format_args!("Course updated. Run reset."));
         }
+        Ok(())
+    }
+
+    /// The caller decides when a fixed tick occurs. A command has no
+    /// control over tick duration or the number of steps performed.
+    pub fn step(&mut self, map: &Map, runner: &mut Runner, input: UserCmd) -> Result<Step> {
+        self.events.pending.clear();
+        self.events.worlds.clear();
+        self.sync_course(map, runner)?;
+        let mut services = Services {
+            map,
+            shared: &mut self.shared,
+        };
         let input = if practice::retry(&services, runner)? {
             runner.player.look()
         } else {

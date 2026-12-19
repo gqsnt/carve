@@ -1,5 +1,6 @@
 //! Live adapter for the pure trial clock and its offline observer.
 use super::*;
+mod edit;
 use carve_db::Zone;
 use carve_sim::{Bounds, Vec3, game::Pose};
 use trial::{TrialEdge, TrialEvents, TrialFrame, TrialState};
@@ -172,7 +173,7 @@ impl Plugin for Timing {
                     "incomplete"
                 },
                 if r.editor {
-                    "  |  !zone start / end / cp N / stage N"
+                    "  |  !zone start / end / cp N / stage N / new / select"
                 } else {
                     ""
                 },
@@ -182,90 +183,7 @@ impl Plugin for Timing {
         ensure!(!r.watching(), "Leave replay with !spec or !r");
         ensure!(!s.shared.scratch, "Scratch storage is read-only");
         ensure!(r.editor, "only authorized course editors can place zones");
-        let mut words = cmd.args.split_ascii_whitespace();
-        let kind = courses::zone_kind(words.next().context("missing zone kind")?)?;
-        let (number, branch) =
-            if kind.movement() || matches!(kind, ZoneKind::Stage | ZoneKind::Checkpoint) {
-                courses::gate_id(words.next().context("missing zone number")?)?
-            } else {
-                (0, 0)
-            };
-        let (timer_limit, phys_clamp) = if kind == ZoneKind::AntiPrespeed {
-            let limits = words.next().context("expected timer_limit/phys_clamp")?;
-            let (timer, clamp) = limits.split_once('/').unwrap_or((limits, "0"));
-            (timer.parse()?, clamp.parse()?)
-        } else {
-            if kind == ZoneKind::Start {
-                (350., courses::start_cap(s.physics(), s.setup().mode, 350.))
-            } else {
-                (0., 0.)
-            }
-        };
-        let track = words
-            .next()
-            .map(|n| n.parse::<u16>())
-            .transpose()?
-            .unwrap_or(r.track);
-        ensure!(
-            words.next().is_none(),
-            "!zone start|end|cp N|stage N [track]"
-        );
-        let pose = Pose::from_player(&r.player);
-        let half = Vec3::new(64., 64., 64.);
-        let z = Zone {
-            meta: carve_sim::game::ZoneMeta {
-                phys_clamp,
-                ..Default::default()
-            },
-            brush: 0,
-            branch,
-            kind,
-            number,
-            track,
-            bounds: Bounds::point(pose.position + Vec3::Z * 48.).expand(half),
-            spawn: matches!(kind, ZoneKind::Start | ZoneKind::Stage).then_some(pose),
-            speed_limit: timer_limit,
-        };
-        if z.spawn.is_some() {
-            ensure!(
-                !s.map
-                    .collision
-                    .trace(
-                        pose.position,
-                        pose.position,
-                        s.physics().body.hull(false),
-                        carve_sim::PLAYER_SOLID
-                    )
-                    .hit(),
-                "choose a clear spawn"
-            );
-        }
-        let mut zones = s.courses().zones();
-        zones.retain(|v| v.volume() != z.volume());
-        zones.push(z);
-        s.change_zones(r.id, cmd.args.trim(), zones)?;
-        // Let the editor move directly to the next mark. Their run is
-        // invalid until an explicit restart, even if they are in a start.
-        r.active = s.shared.courses.clone();
-        r.competition = s.shared.competition.clone();
-        r.pinned = false;
-        r.layout = s.shared.epoch;
-        r.inputs.restart();
-        r.practice();
-        r.practice.clear();
-        r.ghosts = [None, None];
-        r.board.rules = s
-            .course(r.track)?
-            .board_rules(s.setup().mode, 0, r.board.style);
-        r.board.stage = 0;
-        r.branch = 0;
-        r.wr_ns = None;
-        r.pr_ns = None;
-        r.lines = Default::default();
-        r.notice(format_args!(
-            "Saved {kind:?} {number} on track {track}. Use !r when finished."
-        ));
-        Ok(())
+        edit::apply(s, r, cmd.args)
     }
 }
 

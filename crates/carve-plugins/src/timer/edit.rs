@@ -1,0 +1,201 @@
+//! Parse the entire edit before changing the layout or the editor's run.
+use super::*;
+use carve_sim::{TraceWorld, game::ZoneMeta};
+use std::str::SplitAsciiWhitespace;
+
+fn point(words: &mut SplitAsciiWhitespace<'_>) -> Result<Vec3> {
+    let mut next = || -> Result<f32> {
+        let v = words.next().context("missing coordinate")?.parse::<f32>()?;
+        ensure!(v.abs() < 1e6, "invalid coordinate");
+        Ok(v)
+    };
+    Ok(Vec3::new(next()?, next()?, next()?))
+}
+
+fn volume(s: &Services<'_>, r: &Runner, args: &str) -> Result<(Zone, bool)> {
+    let mut words = args.split_ascii_whitespace();
+    let action = words.next().context("missing zone kind")?;
+    let delete = action == "delete";
+    let boxed = action == "box";
+    let kind = courses::zone_kind(if delete || boxed {
+        words.next().context("missing zone kind")?
+    } else {
+        action
+    })?;
+    // Only the explicit grammar can name additional starts/finishes.
+    // Count positional arguments so a legacy track can never become an ID.
+    let numbered = kind.movement() || matches!(kind, ZoneKind::Stage | ZoneKind::Checkpoint);
+    let extra = (delete || boxed)
+        && words
+            .clone()
+            .take_while(|w| !matches!(*w, "spawn" | "limit" | "track"))
+            .count()
+            > if boxed { 6 } else { 0 };
+    let (number, branch) = if numbered || extra {
+        courses::gate_id(words.next().context("missing zone number")?)?
+    } else {
+        (0, 0)
+    };
+    ensure!(
+        !numbered || number > 0 || !(delete || boxed),
+        "zone numbers start at 1"
+    );
+    let pose = Pose::from_player(&r.player);
+    let mut z = Zone {
+        kind,
+        number,
+        branch,
+        track: r.track,
+        brush: 0,
+        meta: ZoneMeta::default(),
+        spawn: None,
+        speed_limit: 0.,
+        bounds: Bounds::point(pose.position + Vec3::Z * 48.).expand(Vec3::splat(64.)),
+    };
+    if kind == ZoneKind::Start {
+        z.speed_limit = 350.;
+        z.meta.phys_clamp = courses::start_cap(s.physics(), s.setup().mode, z.speed_limit);
+    }
+    let spawn = matches!(kind, ZoneKind::Start | ZoneKind::Stage);
+    if boxed || delete {
+        if boxed {
+            let a = point(&mut words)?;
+            let b = point(&mut words)?;
+            z.bounds = Bounds::new(a.min(b), a.max(b));
+            let size = z.bounds.max - z.bounds.min;
+            ensure!(
+                size.min_element() >= 16. && size.max_element() <= 32768.,
+                "each zone side must be 16 to 32768 units"
+            );
+        }
+        let mut track = false;
+        let mut limited = false;
+        while let Some(option) = words.next() {
+            match option {
+                "track" if !track => {
+                    z.track = words.next().context("missing track")?.parse()?;
+                    track = true;
+                }
+                "spawn" if boxed && z.spawn.is_none() && !kind.movement() => {
+                    z.spawn = Some(Pose {
+                        position: point(&mut words)?,
+                        yaw: words.next().context("missing spawn yaw")?.parse()?,
+                        pitch: 0.,
+                    });
+                }
+                "limit"
+                    if boxed
+                        && !limited
+                        && matches!(kind, ZoneKind::Start | ZoneKind::AntiPrespeed) =>
+                {
+                    (z.speed_limit, z.meta.phys_clamp) =
+                        courses::limits(words.next().context("missing speed limit")?)?;
+                    limited = true;
+                }
+                _ => bail!("unexpected or duplicate zone option {option}"),
+            }
+        }
+        if delete {
+            return Ok((z, true));
+        }
+        z.validate()?;
+        if spawn && z.spawn.is_none() {
+            let center = Pose {
+                position: z.bounds.center(),
+                pitch: 0.,
+                yaw: pose.yaw,
+            };
+            let world = s.map.world(r.view_io());
+            let mut found =
+                courses::stable_spawn(s.map, s.physics(), &world, z.bounds, None, center);
+            // A floor trace can end one collision epsilon above the base.
+            // Never install a fallback outside the box.
+            if !z.bounds.contains(found.position) {
+                found = center;
+            }
+            z.spawn = Some(found);
+        }
+    } else {
+        if kind == ZoneKind::AntiPrespeed {
+            (z.speed_limit, z.meta.phys_clamp) =
+                courses::limits(words.next().context("expected timer_limit/phys_clamp")?)?;
+        }
+        if let Some(t) = words.next() {
+            z.track = t.parse()?;
+        }
+        ensure!(
+            words.next().is_none(),
+            "!zone start|end|cp N|stage N [track]"
+        );
+        z.spawn = spawn.then_some(pose);
+    }
+    z.validate()?;
+    if let Some(p) = z.spawn {
+        let at = p.position;
+        ensure!(z.bounds.contains(at), "spawn must be inside the zone");
+        let hull = s.physics().body.hull(false);
+        let clear = if boxed {
+            !s.map
+                .world(r.view_io())
+                .trace(at, at, hull, carve_sim::PLAYER_SOLID)
+                .hit()
+                && !s
+                    .map
+                    .world(&MapState::default())
+                    .trace(at, at, hull, carve_sim::PLAYER_SOLID)
+                    .hit()
+        } else {
+            !s.map
+                .collision
+                .trace(at, at, hull, carve_sim::PLAYER_SOLID)
+                .hit()
+        };
+        ensure!(clear, "choose a clear spawn");
+    }
+    Ok((z, false))
+}
+
+pub(super) fn apply(s: &mut Services<'_>, r: &mut Runner, args: &str) -> Result<()> {
+    let (z, delete) = volume(s, r, args)?;
+    let mut zones = s.courses().zones();
+    let prior = zones.len();
+    zones.retain(|v| v.volume() != z.volume());
+    if delete {
+        ensure!(zones.len() < prior, "zone not found");
+    } else {
+        ensure!(zones.len() < carve_db::MAX_ZONES, "too many zones");
+        zones.push(z);
+    }
+    s.change_zones(r.id, args.trim(), zones)?;
+    // A deleted final bonus has no board. Main always exists.
+    if s.courses().track(r.track).is_none() {
+        r.track = 0;
+        r.board.track = 0;
+    }
+    // Let the editor move directly to the next mark. Their run is
+    // invalid until an explicit restart, even if they are in a start.
+    r.active = s.shared.courses.clone();
+    r.competition = s.shared.competition.clone();
+    r.pinned = false;
+    r.layout = s.shared.epoch;
+    r.inputs.restart();
+    r.practice();
+    r.practice.clear();
+    r.ghosts = [None, None];
+    r.board.rules = s
+        .course(r.track)?
+        .board_rules(s.setup().mode, 0, r.board.style);
+    r.board.stage = 0;
+    r.branch = 0;
+    r.wr_ns = None;
+    r.pr_ns = None;
+    r.lines = Default::default();
+    r.card.historical = false;
+    r.card.holder = None;
+    let verb = if delete { "Deleted" } else { "Saved" };
+    r.notice(format_args!(
+        "{verb} {:?} {} on track {}. Use !r when finished.",
+        z.kind, z.number, z.track
+    ));
+    Ok(())
+}
