@@ -20,16 +20,18 @@ fn resident_world_does_not_report_a_dead_external_worker() -> Result<()> {
 
 #[test]
 fn cold_wave_reserves_room_for_manifest_revalidation() {
-    // Pure token accounting at 64 Hz. Automatic offers consume at most
-    // 50% of the Hub-wide exchange rate so ordinary joins never starve.
+    // Pure token accounting over 16 s (2,000 steady-state GLOBAL exchanges).
+    // An uncapped automatic FastDL offer wave must consume at most 50% of
+    // Hub-wide GLOBAL steady-state capacity, leaving >= 50% headroom for
+    // concurrent ordinary joins.
     let start = Instant::now();
     let mut budget = Exchanges::new(start);
     let mut offered = 0u16;
     let mut joins = 0u16;
-    for tick in 0..=1024 {
-        let now = start + Duration::from_nanos(15_625_000 * tick);
+    for step in 0..1000u64 {
+        let now = start + Duration::from_millis(16 * step);
         let before = offered;
-        while offered < 500 && budget.offer(now, true) {
+        while budget.offer(now, true) {
             let [hi, lo] = offered.to_be_bytes();
             let ip = IpAddr::from([198, 18, hi, lo]);
             assert!(budget.take(ip, now));
@@ -37,16 +39,33 @@ fn cold_wave_reserves_room_for_manifest_revalidation() {
             offered += 1;
         }
         assert!(offered - before <= 2);
-        // Sustained ordinary joins at ~50% of steady-state global capacity.
-        if tick % 2 == 0 {
-            let [hi, lo] = joins.to_be_bytes();
-            let ip = IpAddr::from([198, 19, hi, lo]);
-            assert!(budget.take(ip, now));
-            joins += 1;
+        // Sustained ordinary joins at 50% of steady-state GLOBAL capacity (1 every 16 ms).
+        let [hi, lo] = joins.to_be_bytes();
+        let ip = IpAddr::from([198, 19, hi, lo]);
+        assert!(budget.take(ip, now), "ordinary join starved at step {step}");
+        joins += 1;
+    }
+    // 16 s / (2 * 8 ms * OFFER_SCALE=2) = 500 steady offers + initial WAVE of 2.
+    assert!(
+        (499..=502).contains(&offered),
+        "expected <= 50% GLOBAL steady-state offer cap (~501), got {offered}"
+    );
+    assert_eq!(joins, 1000);
+
+    // Non-FastDL automatic offers (1 exchange each) also stay capped at 50% of GLOBAL.
+    let mut plain = Exchanges::new(start);
+    let mut plain_offered = 0u16;
+    for step in 0..1000u64 {
+        let now = start + Duration::from_millis(16 * step);
+        while plain.offer(now, false) {
+            plain_offered += 1;
         }
     }
-    assert_eq!(offered, 500);
-    assert!(joins >= 512);
+    // 16 s / (8 ms * OFFER_SCALE=2) = 1000 steady offers + initial WAVE of 4.
+    assert!(
+        (999..=1004).contains(&plain_offered),
+        "expected <= 50% GLOBAL plain offer cap (~1003), got {plain_offered}"
+    );
 }
 
 #[test]

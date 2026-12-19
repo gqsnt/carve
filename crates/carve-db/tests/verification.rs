@@ -1084,12 +1084,11 @@ fn backfill_noop_after_staff_review_increments_neither_counter() -> Result<()> {
         authority::Operation::Review(id, authority::Eligibility::Active),
     )?;
     RELEASE.get().unwrap().wait();
-    // Wait briefly for the worker to publish the concurrent no-op, then verify
-    // neither verified nor rejected was incremented.
-    let deadline = Instant::now() + Duration::from_millis(200);
-    while Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    // Fence the worker deterministically until the in-flight backfill finishes
+    // `complete()` and `finish_verification()`, then assert no counter moved.
+    service.observe_drained(|| Ok(()))?;
+    assert_eq!(service.counters().in_flight.load(Acquire), 0);
+    assert_eq!(service.counters().verifications.load(Acquire), 1);
     assert_eq!(service.counters().verified.load(Acquire), 0);
     assert_eq!(service.counters().rejected.load(Acquire), 0);
     assert_eq!(service.counters().errors.load(Acquire), 0);
