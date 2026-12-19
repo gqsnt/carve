@@ -257,6 +257,46 @@ fn ranked_main_stage_bonus_styles_and_bots_across_wal_reopen() -> Result<()> {
 }
 
 #[test]
+fn checkpoints_require_explicit_deletion_at_capacity() -> Result<()> {
+    let m = map()?;
+    let mut h = host(&m)?;
+    let mut r = h.join(&m, "Solo", false)?;
+    assert!(h.command(&m, &mut r, "!delsave").is_err());
+    let mut saved = Vec::new();
+    for _ in 1..=15 {
+        step(&mut h, &m, &mut r, 2)?;
+        h.command(&m, &mut r, "!save")?;
+        saved.push((r.player, r.io.clone()));
+    }
+    let before = r.saves().collect::<Vec<_>>();
+    step(&mut h, &m, &mut r, 1)?;
+    let error = h.command(&m, &mut r, "!save").unwrap_err();
+    assert!(error.to_string().contains("Checkpoints full (15/15)"));
+    for cmd in ["!delsave 0", "!delloc 16", "!deletesave x"] {
+        assert!(h.command(&m, &mut r, cmd).is_err());
+    }
+    assert_eq!(r.hud_facts().selection, 15);
+    assert_eq!(r.saves().collect::<Vec<_>>(), before);
+    h.command(&m, &mut r, "!tele 1")?;
+    assert_eq!((r.player, &r.io), (saved[0].0, &saved[0].1));
+    h.command(&m, &mut r, "!delsave 7")?;
+    assert_eq!(r.notice.text.as_str(), "Deleted location 7 (14/15)");
+    h.command(&m, &mut r, "!tele 7")?;
+    assert_eq!(r.player, saved[7].0);
+    h.command(&m, &mut r, "!save")?;
+    assert_eq!(r.hud_facts().saved, 15);
+    h.command(&m, &mut r, "!tele 3")?;
+    h.command(&m, &mut r, "!delloc")?;
+    h.command(&m, &mut r, "!tele")?;
+    assert_eq!(r.player, saved[3].0);
+    h.command(&m, &mut r, "!clearsaves")?;
+    h.command(&m, &mut r, "!save")?;
+    h.command(&m, &mut r, "!deletesave 1")?;
+    assert_eq!((r.hud_facts().selection, r.hud_facts().saved), (0, 0));
+    Ok(())
+}
+
+#[test]
 fn practice_restores_player_and_delayed_contacts_and_never_awards_records() -> Result<()> {
     let map = map()?;
     let mut h = host(&map)?;
@@ -536,7 +576,7 @@ fn modules_control_commands_capture_and_mode_hooks() -> Result<()> {
     let mut a = h.join(&m, "Ben", false)?;
     assert_eq!(a.phase(), Phase::Idle);
     for cmd in [
-        "!save", "!tele", "!noclip", "!wr", "!ghost", "!zones", "!rtv", "!wrs",
+        "!save", "!delsave", "!tele", "!noclip", "!wr", "!ghost", "!zones", "!rtv", "!wrs",
     ] {
         assert!(h.command(&m, &mut a, cmd).is_err(), "{cmd}");
     }

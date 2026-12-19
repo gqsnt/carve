@@ -3,9 +3,8 @@ use carve_sim::{
     MoveMode, TraceWorld,
     game::{MarkerKind, Pose},
 };
-use std::collections::VecDeque;
 
-const SAVE_LIMIT: usize = 64;
+const SAVE_LIMIT: usize = 15;
 
 /// A location is a complete movement and trigger state. Pending delays
 /// are relative to the copied map clock and do not age in storage.
@@ -28,7 +27,7 @@ struct Save {
 
 #[derive(Default)]
 pub(super) struct Practice {
-    stack: VecDeque<Save>,
+    stack: Vec<Save>,
     selected: usize,
 }
 
@@ -45,11 +44,12 @@ impl Practice {
         self.selected = 0;
     }
 
-    fn push(&mut self, player: Player, io: &MapState, stage: u16, elapsed_ns: u64) {
-        if self.stack.len() == SAVE_LIMIT {
-            self.stack.pop_front();
-        }
-        self.stack.push_back(Save {
+    fn push(&mut self, player: Player, io: &MapState, stage: u16, elapsed_ns: u64) -> Result<()> {
+        ensure!(
+            self.stack.len() < SAVE_LIMIT,
+            "Checkpoints full ({SAVE_LIMIT}/{SAVE_LIMIT}) — delete a slot with !delsave [N] or !clearsaves"
+        );
+        self.stack.push(Save {
             info: SaveInfo {
                 stage,
                 speed: player.velocity.truncate().length().round() as u32,
@@ -59,6 +59,27 @@ impl Practice {
             io: io.clone(),
         });
         self.selected = self.stack.len() - 1;
+        Ok(())
+    }
+
+    fn delete(&mut self, args: &str) -> Result<usize> {
+        ensure!(!self.stack.is_empty(), "no saved locations");
+        let slot = if args.is_empty() {
+            self.selected + 1
+        } else {
+            args.parse::<usize>().context("!delsave [number]")?
+        };
+        ensure!(
+            (1..=self.stack.len()).contains(&slot),
+            "unknown save number"
+        );
+        self.stack.remove(slot - 1);
+        // Keep the selected save if it survived, otherwise select its successor or the new last.
+        if slot <= self.selected {
+            self.selected -= 1;
+        }
+        self.selected = self.selected.min(self.stack.len().saturating_sub(1));
+        Ok(slot)
     }
 
     fn transfer(&mut self, delta: i32, number: Option<usize>) -> Result<(Player, MapState)> {
@@ -141,9 +162,16 @@ impl Plugin for PracticeCommands {
                     p.velocity = carve_sim::Vec3::ZERO;
                 }
                 r.practice
-                    .push(p, &r.io, r.timer.stage, r.timer.main.elapsed);
+                    .push(p, &r.io, r.timer.stage, r.timer.main.elapsed)?;
                 let n = r.practice.counts().1;
                 r.notice(format_args!("Saved location {n}"));
+            }
+            Action::DeleteSave => {
+                let slot = r.practice.delete(cmd.args)?;
+                let remaining = r.practice.stack.len();
+                r.notice(format_args!(
+                    "Deleted location {slot} ({remaining}/{SAVE_LIMIT})"
+                ));
             }
             Action::ClearSaves => {
                 r.practice.clear();
