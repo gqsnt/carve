@@ -173,7 +173,7 @@ impl RuntimeHarness {
         ensure!(self.0.promote(channel, i, now)?, "world quarantined");
         Ok(())
     }
-    pub fn detach(&mut self, i: usize, now: Instant) {
+    pub fn detach(&mut self, i: usize, now: Instant) -> Result<()> {
         self.0.detach(i, None, now)
     }
     pub fn rotate(&mut self, channel: usize, now: Instant) -> Result<()> {

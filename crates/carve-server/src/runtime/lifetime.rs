@@ -1,16 +1,16 @@
 use super::*;
 
 impl ServerRuntime {
-    pub(super) fn detach(&mut self, i: usize, successor: Option<u32>, now: Instant) {
+    pub(super) fn detach(&mut self, i: usize, successor: Option<u32>, now: Instant) -> Result<()> {
         let w = &mut self.worlds[i];
-        w.state = Lifecycle::Overtime { since: now };
-        w.detached_at.get_or_insert(now);
+        w.state.enter_overtime(now)?;
         w.successor = successor;
         w.guard(|w| {
             w.game.server.host.set_control(Control::Locked);
             w.game.server.host.set_overtime(true);
         });
         self.dirty = true;
+        Ok(())
     }
     fn protected(&self, epoch: u32) -> bool {
         self.channels
@@ -20,7 +20,7 @@ impl ServerRuntime {
     pub(super) fn reclaim(&mut self, slot: Slot, now: Instant) -> Result<bool> {
         let cold = self.worlds.iter().position(|w| {
             w.reservation.slot == slot
-                && matches!(w.state, Lifecycle::Draining { .. })
+                && w.state.is_draining()
                 && w.population() == 0
                 && !self.protected(w.epoch())
                 && !self
@@ -143,8 +143,7 @@ impl ServerRuntime {
                 continue;
             };
             let returning = s.watch_only && !s.runner.watching();
-            if peer.travel.is_some() || !returning && !matches!(w.state, Lifecycle::Overtime { .. })
-            {
+            if peer.travel.is_some() || !returning && !w.state.is_overtime() {
                 continue;
             }
             if !returning && s.protected_run() && !s.runner.watching() {
@@ -232,7 +231,7 @@ impl ServerRuntime {
                 .game
                 .server
                 .broadcast(format_args!("World over budget • returning to landing"));
-            self.detach(i, None, now);
+            self.detach(i, None, now)?;
         }
         let w = &mut self.worlds[i];
         if let Slot::Head(id) = reserved
@@ -252,17 +251,17 @@ impl ServerRuntime {
                     .any(|c| c.target.id == id && c.planned.is_some())
             {
                 if w.state.active() {
-                    w.state = Lifecycle::Draining { since: now };
+                    w.state = Lifecycle::draining(now);
                 }
-                w.state.advance(now, false, false);
-            } else if matches!(old, Lifecycle::Draining { .. }) {
+                w.state.advance(now, false, false)?;
+            } else if old.is_draining() {
                 w.state.promote(now, &self.rotation.config.hub)?;
             }
         } else {
-            if let Lifecycle::Overtime { since } | Lifecycle::Draining { since } = w.state {
+            if let Some(since) = w.state.detached_since() {
                 // Resume may toggle Draining and Overtime. It cannot
                 // restart either the course grace or the safety clock.
-                let elapsed = now.saturating_duration_since(*w.detached_at.get_or_insert(since));
+                let elapsed = now.saturating_duration_since(since);
                 if elapsed >= GRACE || w.evacuating {
                     // Only an explicit promotion can reopen this course.
                     w.game.server.host.close_starts(true);
@@ -287,7 +286,7 @@ impl ServerRuntime {
                     }
                 }
             }
-            w.state.advance(now, w.population() != 0, protected);
+            w.state.advance(now, w.population() != 0, protected)?;
         }
         self.dirty |= old != w.state;
         Ok(())

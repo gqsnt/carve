@@ -41,8 +41,7 @@ impl ServerRuntime {
         let w = &self.worlds[j];
         self.authorize(v, w, Action::for_target(watch))
             && !w.evacuating
-            && (w.state.active()
-                || watch.is_some() && matches!(w.state, Lifecycle::Overtime { .. }))
+            && (w.state.active() || watch.is_some() && w.state.is_overtime())
             && watch.is_none_or(|id| {
                 w.game
                     .server

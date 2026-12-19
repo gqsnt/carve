@@ -234,7 +234,7 @@ fn signed_transfer_cross_world_spectate_preserves_route_and_identity() -> Result
         },
     )?;
     let mut runner = connect(&mut hub, 1, "athlete", None)?;
-    hub.detach(1, Instant::now());
+    hub.detach(1, Instant::now())?;
     let target = runner.resume().unwrap().session_id().unwrap();
     let mut watcher = connect(&mut hub, 0, "camera", None)?;
     let session = watcher.resume().unwrap().session_id().unwrap();
@@ -402,7 +402,7 @@ fn resource_ceiling_defers_load_and_invalid_map_rolls_back() -> Result<()> {
     c.hub.max_worlds = 2;
     let mut h = RuntimeHarness::bind(c.prepare(None, None)?)?;
     let now = Instant::now();
-    add(&mut h, 1, Lifecycle::Draining { since: now })?;
+    add(&mut h, 1, Lifecycle::draining(now))?;
     h.plan(0, MAPS[2], now);
     h.schedule(now)?;
     assert!(!h.snapshot().loading && h.channel(0).due.is_some());
@@ -1154,7 +1154,7 @@ fn delayed_preload_retirement_preserves_sibling_ticks() -> Result<()> {
     }
     let now = Instant::now();
     draining.set_capacity(h.config().capacity)?;
-    h.mount(0, draining, Lifecycle::Draining { since: now - GRACE }, now)?;
+    h.mount(0, draining, Lifecycle::draining(now - GRACE), now)?;
     h.finish_cancelled_load(0, abandoned)?;
     h.world_mut(0).join("sibling", false)?;
     let dt = h.status(0).info.physics.rate.interval();

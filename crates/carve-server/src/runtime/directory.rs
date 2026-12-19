@@ -83,10 +83,7 @@ impl ServerRuntime {
         for w in &self.worlds {
             if !w.quarantined
                 && w.reservation.slot == Slot::Tail
-                && matches!(
-                    w.state,
-                    Lifecycle::Overtime { .. } | Lifecycle::Draining { .. }
-                )
+                && w.state.detached_since().is_some()
                 && let Some(row) = describe(&w.target, Some(w), false, grants)
             {
                 summary.worlds.push(row);

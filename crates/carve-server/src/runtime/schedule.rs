@@ -42,7 +42,7 @@ impl ServerRuntime {
                 !self.worlds[j].evacuating,
                 "channel temporarily unavailable"
             );
-            if matches!(self.worlds[j].state, Lifecycle::Draining { .. }) {
+            if self.worlds[j].state.is_draining() {
                 self.promote(i, j, now)?;
             }
             return self.navigate(id, Navigate::World(self.worlds[j].epoch()), now);
@@ -168,7 +168,9 @@ impl ServerRuntime {
                 w.game
                     .server
                     .broadcast(format_args!("Could not load {name}. Current map retained."));
-                w.state = Lifecycle::Active { lease };
+                if let Lifecycle::Active { lease: current } = &mut w.state {
+                    *current = lease;
+                }
             });
         }
         if let Some(waiters) = self.channels[i].waiters.take() {
@@ -219,17 +221,16 @@ impl ServerRuntime {
         }) else {
             return Ok(false);
         };
-        self.worlds[to].state = state;
         if let Some(old) = from
             && old != to
         {
+            self.detach(old, Some(epoch), now)?;
             self.worlds[old].reservation.slot = Slot::Tail;
-            self.detach(old, Some(epoch), now);
         }
         let w = &mut self.worlds[to];
+        w.state = state;
         w.reservation.slot = Slot::Head(key);
         w.successor = None;
-        w.detached_at = None;
         w.evacuating = false;
         w.overrun_streak = 0;
         let ch = &mut self.channels[i];
@@ -308,10 +309,13 @@ impl ServerRuntime {
             return;
         }
         self.worlds[j].guard(|w| {
+            let Lifecycle::Active { lease } = &mut w.state else {
+                return;
+            };
             w.game.server.host.delay_rotation();
             if let Some(Upcall::Extend(extension)) = w.game.server.ballot() {
                 plan.due = now + extension;
-                w.state = Lifecycle::Active { lease: plan.due };
+                *lease = plan.due;
                 w.game
                     .server
                     .broadcast(format_args!("Rotation delayed — protecting active runs"));
@@ -421,7 +425,7 @@ impl ServerRuntime {
             };
             if hot && ch.planned.is_none() {
                 if let Some(j) = self.head(i) {
-                    if matches!(self.worlds[j].state, Lifecycle::Draining { .. }) {
+                    if self.worlds[j].state.is_draining() {
                         self.promote(i, j, now)?;
                     }
                 } else if ch.waiters.is_none() && now >= ch.retry && self.wake(i, now).is_err() {

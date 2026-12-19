@@ -53,7 +53,6 @@ struct Realm {
     reservation: WorldReservation,
     successor: Option<u32>,
     evacuating: bool,
-    detached_at: Option<Instant>,
     state: Lifecycle,
     game: Endpoint,
     next: Instant,
@@ -96,10 +95,7 @@ impl Realm {
         }
     }
     fn advance(&mut self, net: &Network, now: Instant, started: Option<Instant>) {
-        self.game
-            .server
-            .host
-            .set_overtime(matches!(self.state, Lifecycle::Overtime { .. }));
+        self.game.server.host.set_overtime(self.state.is_overtime());
         let dt = self.game.info.physics.rate.interval();
         if self.population() == 0 {
             self.idle = true;
@@ -503,7 +499,6 @@ impl ServerRuntime {
             reservation: load.reservation,
             successor: None,
             evacuating: false,
-            detached_at: None,
             state,
             game,
             next: now,
