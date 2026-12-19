@@ -310,6 +310,7 @@ impl Courses {
         }
         let io = MapState::default();
         let world = map.world(&io);
+        let initial_io = map.initial_spawn_io(cfg);
         let mut tracks = vec![];
         for (track, mut zones) in grouped {
             let mut models = vec![];
@@ -338,6 +339,7 @@ impl Courses {
                     zone.spawn = Some(stable_spawn(
                         map,
                         cfg,
+                        &initial_io,
                         &world,
                         zone.bounds,
                         model.as_ref(),
@@ -349,7 +351,8 @@ impl Courses {
                     models.push(model);
                 }
             }
-            let (spawn, spawn_tier) = spawn::resolve(map, cfg, source, track, &zones, &models)?;
+            let (spawn, spawn_tier) =
+                spawn::resolve(map, cfg, &initial_io, source, track, &zones, &models)?;
             let (gates, stages) = timing_gates(&zones);
             let complete = zones.iter().any(|z| z.kind == ZoneKind::Start)
                 && zones.iter().any(|z| z.kind == ZoneKind::Finish);
@@ -402,12 +405,13 @@ impl Courses {
 pub(super) fn stable_spawn(
     map: &Map,
     cfg: Physics,
+    initial_io: &MapState,
     world: &impl TraceWorld,
     bounds: Bounds,
     model: Option<&BrushModel>,
     pose: Pose,
 ) -> Pose {
-    resolve_spawn(map, cfg, world, bounds, model, pose, false)
+    resolve_spawn(map, cfg, initial_io, world, bounds, model, pose, false)
 }
 
 /// Place an auto-computed box spawn cleanly on the verified floor inside `bounds`
@@ -415,16 +419,19 @@ pub(super) fn stable_spawn(
 pub(super) fn floor_spawn(
     map: &Map,
     cfg: Physics,
+    initial_io: &MapState,
     world: &impl TraceWorld,
     bounds: Bounds,
     pose: Pose,
 ) -> Pose {
-    resolve_spawn(map, cfg, world, bounds, None, pose, true)
+    resolve_spawn(map, cfg, initial_io, world, bounds, None, pose, true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_spawn(
     map: &Map,
     cfg: Physics,
+    initial_io: &MapState,
     world: &impl TraceWorld,
     bounds: Bounds,
     model: Option<&BrushModel>,
@@ -452,7 +459,7 @@ fn resolve_spawn(
         }
         // Use the real per-runner I/O to distinguish a stable platform
         // from an enabled teleporter, push volume or invisible reset.
-        let mut io = map.initial_spawn_io(cfg);
+        let mut io = initial_io.clone();
         let mut player = Pose {
             position: floor.end,
             ..pose

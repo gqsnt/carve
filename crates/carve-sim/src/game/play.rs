@@ -117,26 +117,40 @@ impl Map {
             for _ in 0..96 {
                 let cmd = probe.look();
                 let step = self.step(&cfg, &mut probe, &mut probe_io, cmd);
-                if matches_negated_class(&probe_io) {
-                    return Some(probe_io.class);
-                }
                 if step.died || step.overflow {
                     break;
+                }
+                if matches_negated_class(&probe_io) {
+                    return Some(probe_io.class);
                 }
             }
             None
         };
-        let first = self.spawns[0];
-        let Some(class) = drop_class(first) else {
-            return io;
-        };
-        if let Some(&last) = self.spawns.last()
-            && last != first
-            && drop_class(last) != Some(class)
-        {
-            return io;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut class = None;
+        for &spawn in &self.spawns {
+            let key = (
+                spawn.position.to_array().map(f32::to_bits),
+                spawn.yaw.to_bits(),
+                spawn.pitch.to_bits(),
+            );
+            if !seen.insert(key) {
+                continue;
+            }
+            let Some(found) = drop_class(spawn) else {
+                return io;
+            };
+            if let Some(prev) = class {
+                if prev != found {
+                    return io;
+                }
+            } else {
+                class = Some(found);
+            }
         }
-        io.class = class;
+        if let Some(found) = class {
+            io.class = found;
+        }
         io
     }
 

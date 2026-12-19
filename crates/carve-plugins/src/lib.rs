@@ -228,6 +228,7 @@ struct Shared {
     directory: u32,
     supplement: u32,
     cfg: Physics,
+    initial_io: MapState,
     epoch: u32,
 }
 
@@ -256,6 +257,9 @@ impl Services<'_> {
     }
     pub fn physics(&self) -> Physics {
         self.shared.cfg
+    }
+    pub(crate) fn initial_io(&self) -> MapState {
+        self.shared.initial_io.clone()
     }
     pub fn map_id(&self) -> MapId {
         self.shared.map_id
@@ -669,7 +673,7 @@ impl Runner {
         let style = self.player.style;
         let mut player = course.stage_spawn(stage, branch)?.spawn();
         player.style = style;
-        let io = services.map.initial_spawn_io(services.physics());
+        let io = services.initial_io();
         if stage > 0 {
             use carve_sim::TraceWorld;
             ensure!(
@@ -833,6 +837,7 @@ impl Host {
                 directory,
                 supplement,
                 cfg,
+                initial_io: map.initial_spawn_io(cfg),
                 epoch: 1,
                 name: name.into(),
                 setup,

@@ -2908,8 +2908,8 @@ fn lobby_spawn_class_seeds_start_io_and_verifies_lcl1() -> Result<()> {
     assert_eq!(seeded, carve_sim::game::MapState::default());
     assert_eq!(seeded.classname(&m2), "player");
 
-    // Partial lobby where only spawns[0] hits the class trigger and spawns.last()
-    // does not must never seed a class.
+    // Partial lobby where spawns[0] and spawns[2] hit the class trigger while
+    // middle spawn spawns[1] does not must never seed a class.
     let mut b3 = CollisionBuilder::default();
     b3.cuboid(
         Bounds::new(Vec3::new(-4000., -4000., -64.), Vec3::new(4000., 4000., 0.)),
@@ -2928,6 +2928,7 @@ fn lobby_spawn_class_seeds_start_io_and_verifies_lcl1() -> Result<()> {
         { "classname" "filter_activator_class" "targetname" "pfilter" "filterclass" "partial" "Negated" "1" }
         { "classname" "info_player_counterterrorist" "origin" "-2000 0 80" }
         { "classname" "info_player_counterterrorist" "origin" "0 0 1" }
+        { "classname" "info_player_counterterrorist" "origin" "-1980 0 80" }
     "#;
     let m3 = Map::compile(Level {
         collision: b3.finish(),

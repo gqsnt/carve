@@ -14,6 +14,11 @@ pub enum SpawnTier {
 /// A candidate can be above the floor, but the fall must be clear
 /// and end on stable walkable ground in this runner's collision world.
 pub fn supported(map: &Map, cfg: Physics, pose: Pose) -> bool {
+    let initial_io = map.initial_spawn_io(cfg);
+    supported_with(map, cfg, &initial_io, pose)
+}
+
+fn supported_with(map: &Map, cfg: Physics, initial_io: &MapState, pose: Pose) -> bool {
     let hull = cfg.body.hull(false);
     let at = pose.position;
     let down = map
@@ -22,7 +27,7 @@ pub fn supported(map: &Map, cfg: Physics, pose: Pose) -> bool {
     if down.start_solid || down.all_solid || down.fraction >= 1. || down.normal.z < 0.7 {
         return false;
     }
-    let mut state = map.initial_spawn_io(cfg);
+    let mut state = initial_io.clone();
     let mut p = Pose {
         position: down.end,
         ..pose
@@ -125,6 +130,7 @@ fn failure_return(map: &Map, allowed: impl Fn(Pose) -> bool) -> Option<Pose> {
 pub(super) fn resolve(
     map: &Map,
     cfg: Physics,
+    initial_io: &MapState,
     source: Source,
     track: u16,
     zones: &[Zone],
@@ -153,7 +159,7 @@ pub(super) fn resolve(
     };
     let accept = |p: Pose| {
         (starts().next().is_none() || starts().any(|(i, z)| inside(i, z, p)))
-            && supported(map, cfg, p)
+            && supported_with(map, cfg, initial_io, p)
     };
     for (i, z) in starts() {
         if let Some(p) = z.spawn
@@ -179,7 +185,7 @@ pub(super) fn resolve(
         if let Some(marker) = destination_near(map, z.bounds.center(), |m| {
             z.bounds.contains(m.pose.position)
                 && inside(i, z, m.pose)
-                && supported(map, cfg, m.pose)
+                && supported_with(map, cfg, initial_io, m.pose)
         }) {
             return Ok((marker.pose, SpawnTier::Authored));
         }
@@ -195,12 +201,13 @@ pub(super) fn resolve(
         let p = stable_spawn(
             map,
             cfg,
+            initial_io,
             &world,
             z.bounds,
             models.get(i).and_then(Option::as_ref),
             p,
         );
-        if inside(i, z, p) && supported(map, cfg, p) {
+        if inside(i, z, p) && supported_with(map, cfg, initial_io, p) {
             return Ok((p, SpawnTier::Authored));
         }
     }
@@ -211,7 +218,7 @@ pub(super) fn resolve(
         for (_, z) in starts() {
             let bounds = z.bounds.expand(hull.max * Vec3::new(8., 8., 1.));
             if let Some(m) = destination_near(map, z.bounds.center(), |m| {
-                bounds.contains(m.pose.position) && supported(map, cfg, m.pose)
+                bounds.contains(m.pose.position) && supported_with(map, cfg, initial_io, m.pose)
             }) {
                 return Ok((m.pose, SpawnTier::Authored));
             }

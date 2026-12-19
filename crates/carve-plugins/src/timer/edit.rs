@@ -106,7 +106,9 @@ fn volume(s: &Services<'_>, r: &Runner, args: &str) -> Result<(Zone, bool, bool)
                 yaw: pose.yaw,
             };
             let world = s.map.world(r.view_io());
-            let mut found = courses::floor_spawn(s.map, s.physics(), &world, z.bounds, center);
+            let initial_io = s.initial_io();
+            let mut found =
+                courses::floor_spawn(s.map, s.physics(), &initial_io, &world, z.bounds, center);
             // A floor trace can end one collision epsilon above the base.
             // Never install a fallback outside the box.
             if !z.bounds.contains(found.position) {
