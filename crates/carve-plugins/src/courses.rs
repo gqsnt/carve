@@ -452,12 +452,12 @@ fn resolve_spawn(
         }
         // Use the real per-runner I/O to distinguish a stable platform
         // from an enabled teleporter, push volume or invisible reset.
-        let landed = Pose {
+        let mut io = map.initial_spawn_io(cfg);
+        let mut player = Pose {
             position: floor.end,
             ..pose
-        };
-        let mut io = map.initial_spawn_io(cfg, landed);
-        let mut player = landed.spawn();
+        }
+        .spawn();
         let cmd = player.look();
         for _ in 0..3 {
             let step = map.step(&cfg, &mut player, &mut io, cmd);

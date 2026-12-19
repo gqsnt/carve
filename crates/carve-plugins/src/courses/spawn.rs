@@ -22,12 +22,12 @@ pub fn supported(map: &Map, cfg: Physics, pose: Pose) -> bool {
     if down.start_solid || down.all_solid || down.fraction >= 1. || down.normal.z < 0.7 {
         return false;
     }
-    let landed = Pose {
+    let mut state = map.initial_spawn_io(cfg);
+    let mut p = Pose {
         position: down.end,
         ..pose
-    };
-    let mut state = map.initial_spawn_io(cfg, landed);
-    let mut p = landed.spawn();
+    }
+    .spawn();
     for _ in 0..4 {
         let cmd = p.look();
         let m = map.step(&cfg, &mut p, &mut state, cmd);

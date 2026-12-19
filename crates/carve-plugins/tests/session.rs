@@ -2783,6 +2783,7 @@ fn lobby_spawn_class_seeds_start_io_and_verifies_lcl1() -> Result<()> {
         { "classname" "info_teleport_destination" "targetname" "spawn" "origin" "0 0 8" "angles" "0 0 0" }
         { "classname" "info_teleport_destination" "targetname" "eject" "origin" "-1000 0 80" "angles" "0 0 0" }
         { "classname" "info_player_counterterrorist" "origin" "-2000 0 80" "angles" "0 0 0" }
+        { "classname" "info_player_counterterrorist" "origin" "-1940 32 80" "angles" "0 0 0" }
     "#;
     let m = Map::compile(Level {
         collision: b.finish(),
@@ -2846,6 +2847,29 @@ fn lobby_spawn_class_seeds_start_io_and_verifies_lcl1() -> Result<()> {
     let (_, _, proof_bytes) = Sqlite::open(&db_path)?.stored_inputs(best.id)?;
     let verified = carve_plugins::cin::verify(&m, &proof_bytes)?;
     assert_eq!(verified.run.elapsed_ns, best.run.elapsed_ns);
+    // Also verify seeding works when Start is placed 52u outside the gated
+    // teleport volume (matching bhop_japan's `spawn` offset) and across noclip toggles.
+    h.command(&m, &mut editor, "!zone box start -192 -64 0 -116 64 144")?;
+    h.command(&m, &mut editor, "!r")?;
+    assert_eq!(editor.io.classname(&m), "beginner");
+    for _ in 0..100 {
+        let cmd = UserCmd {
+            forward: 450.,
+            yaw: 0.,
+            ..UserCmd::default()
+        };
+        let step = h.step(&m, &mut editor, cmd)?;
+        assert!(
+            !step.teleported,
+            "runner walking into gated room was ejected"
+        );
+    }
+    assert!(editor.player.position.x > 0.);
+    h.command(&m, &mut editor, "!n")?;
+    assert_eq!(editor.io.classname(&m), "beginner");
+    h.command(&m, &mut editor, "!n")?;
+    assert_eq!(editor.io.classname(&m), "beginner");
+
     let _ = std::fs::remove_dir_all(&dir);
 
     // Mid-map AddOutput classname (unreachable by a zero-input drop from spawns[0])
@@ -2880,15 +2904,40 @@ fn lobby_spawn_class_seeds_start_io_and_verifies_lcl1() -> Result<()> {
         entities: Entities::parse(mid_source.to_vec())?,
         models: vec![world_model()],
     })?;
-    let seeded = m2.initial_spawn_io(
-        Physics::BHOP,
-        Pose {
-            position: Vec3::new(0., 0., EPSILON),
-            ..Pose::default()
-        },
-    );
+    let seeded = m2.initial_spawn_io(Physics::BHOP);
     assert_eq!(seeded, carve_sim::game::MapState::default());
     assert_eq!(seeded.classname(&m2), "player");
+
+    // Partial lobby where only spawns[0] hits the class trigger and spawns.last()
+    // does not must never seed a class.
+    let mut b3 = CollisionBuilder::default();
+    b3.cuboid(
+        Bounds::new(Vec3::new(-4000., -4000., -64.), Vec3::new(4000., 4000., 0.)),
+        SOLID,
+        0,
+    )?;
+    b3.cuboid(
+        Bounds::new(Vec3::new(-2128., -128., 16.), Vec3::new(-1872., 128., 32.)),
+        TRIGGER,
+        1,
+    )?;
+    let split_source = br#"
+        { "classname" "worldspawn" }
+        { "classname" "trigger_multiple" "spawnflags" "1" "wait" "0"
+          "OnStartTouch" "!activator,AddOutput,classname partial,0,-1" }
+        { "classname" "filter_activator_class" "targetname" "pfilter" "filterclass" "partial" "Negated" "1" }
+        { "classname" "info_player_counterterrorist" "origin" "-2000 0 80" }
+        { "classname" "info_player_counterterrorist" "origin" "0 0 1" }
+    "#;
+    let m3 = Map::compile(Level {
+        collision: b3.finish(),
+        entities: Entities::parse(split_source.to_vec())?,
+        models: vec![world_model()],
+    })?;
+    assert_eq!(
+        m3.initial_spawn_io(Physics::BHOP),
+        carve_sim::game::MapState::default()
+    );
     Ok(())
 }
 

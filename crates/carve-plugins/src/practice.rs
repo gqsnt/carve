@@ -185,7 +185,7 @@ impl Plugin for PracticeCommands {
                 r.player.base_velocity = carve_sim::Vec3::ZERO;
                 r.player.base_active = false;
                 r.player.ground = None;
-                r.io = MapState::default();
+                r.io = s.map.initial_spawn_io(s.physics());
                 r.inputs.restart();
                 r.practice();
                 r.notice(format_args!(
@@ -239,7 +239,7 @@ pub(super) fn stage(s: &Services<'_>, r: &mut Runner, stage: u16, branch: u16) -
 }
 
 fn transfer(s: &Services<'_>, r: &mut Runner, pose: Pose, label: &str) -> Result<()> {
-    let io = s.map.initial_spawn_io(s.physics(), pose);
+    let io = s.map.initial_spawn_io(s.physics());
     let mut player = pose.spawn();
     player.style = r.player.style;
     ensure!(safe(s, &player, &io), "Destination obstructed");

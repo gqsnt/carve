@@ -78,76 +78,65 @@ impl Map {
     }
 
     /// Some maps assign an initial player `classname` in an unavoidable spawn
-    /// lobby and guard the start room with a negated `filter_activator_class`
-    /// teleporter. Seed that class only when `pose` overlaps such a teleporter
-    /// and a zero-input drop from `spawns[0]` deterministically acquires it.
-    pub fn initial_spawn_io(&self, cfg: Physics, pose: Pose) -> MapState {
+    /// lobby and guard the course with a negated `filter_activator_class`
+    /// filter. Seed that class only when the map defines such a filter and a
+    /// zero-input drop from the player spawns unconditionally acquires it.
+    pub fn initial_spawn_io(&self, cfg: Physics) -> MapState {
         let mut io = MapState::default();
-        if self.spawns.is_empty() || self.stats.teleports == 0 || self.stats.filters == 0 {
+        if self.spawns.is_empty() || self.stats.filters == 0 {
             return io;
         }
-        let hull = cfg.body.hull(false);
-        let queries = self
-            .collision
-            .queries()
-            .with_brush_contacts(&self.brush_contacts);
-        let scan = |at: Vec3| {
-            let mut found = None;
-            queries.contacts(at, at, hull, |hit| {
-                if found.is_some() {
-                    return;
-                }
-                let id = self.node_id(hit.entity);
-                let Some(node) = self.nodes.get(id as usize) else {
-                    return;
-                };
-                if !matches!(node.kind, Kind::Teleport(_))
-                    || !node.clients
-                    || !node.enabled
-                    || !self.passes(node.filter, &io)
-                {
-                    return;
-                }
-                if let Some(Filter {
+        let has_negated_class = self.filters.iter().enumerate().any(|(i, f)| {
+            matches!(
+                f,
+                Filter {
                     predicate: Predicate::Class(class),
                     negated: true,
-                }) = self.filters.get(node.filter as usize)
-                    && *class != PLAYER
-                {
-                    found = Some((node.filter, *class));
-                }
-            });
-            found
-        };
-        let required = scan(pose.position).or_else(|| {
-            let down = self.world(&io).trace(
-                pose.position,
-                pose.position - Vec3::Z * 1024.,
-                hull,
-                PLAYER_SOLID,
-            );
-            (down.hit() && !down.start_solid && !down.all_solid && down.normal.z >= 0.7)
-                .then(|| scan(down.end))
-                .flatten()
+                } if *class != PLAYER
+            ) && self.passes(i as Id, &io)
         });
-        let Some((filter, class)) = required else {
+        if !has_negated_class {
+            return io;
+        }
+        let matches_negated_class = |state: &MapState| {
+            state.class != PLAYER
+                && self.filters.iter().enumerate().any(|(i, f)| {
+                    matches!(
+                        f,
+                        Filter {
+                            predicate: Predicate::Class(class),
+                            negated: true,
+                        } if *class != PLAYER
+                    ) && self.passes(i as Id, &io)
+                        && !self.passes(i as Id, state)
+                })
+        };
+        let drop_class = |spawn: Pose| -> Option<Id> {
+            let mut probe = spawn.spawn();
+            let mut probe_io = MapState::default();
+            for _ in 0..96 {
+                let cmd = probe.look();
+                let step = self.step(&cfg, &mut probe, &mut probe_io, cmd);
+                if matches_negated_class(&probe_io) {
+                    return Some(probe_io.class);
+                }
+                if step.died || step.overflow {
+                    break;
+                }
+            }
+            None
+        };
+        let first = self.spawns[0];
+        let Some(class) = drop_class(first) else {
             return io;
         };
-        let mut probe = self.spawns[0].spawn();
-        let mut probe_io = MapState::default();
-        for _ in 0..96 {
-            let cmd = probe.look();
-            let step = self.step(&cfg, &mut probe, &mut probe_io, cmd);
-            if probe_io.class == class
-                || (probe_io.class != PLAYER && !self.passes(filter, &probe_io))
-            {
-                io.class = probe_io.class;
-                return io;
-            }
-            if step.died || step.overflow {
-                break;
-            }
+        if let Some(&last) = self.spawns.last()
+            && last != first
+            && drop_class(last) != Some(class)
+        {
+            return io;
         }
+        io.class = class;
         io
     }
 

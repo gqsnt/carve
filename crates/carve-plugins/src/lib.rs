@@ -659,10 +659,9 @@ impl Runner {
     ) -> Result<()> {
         let course = services.course(track)?;
         let style = self.player.style;
-        let pose = course.stage_spawn(stage, branch)?;
-        let mut player = pose.spawn();
+        let mut player = course.stage_spawn(stage, branch)?.spawn();
         player.style = style;
-        let io = services.map.initial_spawn_io(services.physics(), pose);
+        let io = services.map.initial_spawn_io(services.physics());
         if stage > 0 {
             use carve_sim::TraceWorld;
             ensure!(
