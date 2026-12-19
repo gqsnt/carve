@@ -56,6 +56,22 @@ fn interrupted(error: &anyhow::Error) -> bool {
     })
 }
 
+// Both the live game and a destination Commit use these two non-exit
+// routes. A refusal is final even when the previous session has a lease.
+#[derive(Debug, PartialEq, Eq)]
+enum Recovery {
+    Resume,
+    Menu(String),
+}
+
+fn recovery(error: &anyhow::Error, has_lease: bool) -> Recovery {
+    if has_lease && interrupted(error) {
+        Recovery::Resume
+    } else {
+        Recovery::Menu(format!("{error:#}"))
+    }
+}
+
 pub fn run(options: Options) -> Result<()> {
     let instance = if let Some(path) = options.profile.path.as_deref() {
         let Some(primary) = instance::Instance::open(path, options.link)? else {
@@ -500,15 +516,18 @@ impl Session {
 
     fn recover(&mut self, e: anyhow::Error) -> Result<()> {
         self.transfer.cancel();
-        if interrupted(&e)
-            && let Screen::Game(play) = &self.screen
-            && let Some(lease) = play.game.resume().cloned()
-        {
-            return self.load_with("Resuming Hub session".into(), Some(lease));
+        let lease = match &self.screen {
+            Screen::Game(play) => play.game.resume(),
+            Screen::Menu(_) => None,
+        };
+        match recovery(&e, lease.is_some()) {
+            Recovery::Resume => self.load_with("Resuming Hub session".into(), lease.cloned()),
+            Recovery::Menu(message) => {
+                self.home()?;
+                self.lobby.error(message);
+                Ok(())
+            }
         }
-        self.home()?;
-        self.lobby.error(format!("{e:#}"));
-        Ok(())
     }
     fn advance(&mut self, now: Instant) -> Result<bool> {
         let delta = now.saturating_duration_since(self.last_tick);
@@ -853,18 +872,21 @@ mod recovery_tests {
 
     #[test]
     fn commit_failure_selects_resume_only_for_interrupted_links() {
-        assert!(interrupted(
-            &anyhow::Error::new(NetError::TimedOut).context("committing")
-        ));
+        let error = anyhow::Error::new(NetError::TimedOut).context("committing");
+        assert_eq!(recovery(&error, true), Recovery::Resume);
+        assert_eq!(
+            recovery(&error, false),
+            Recovery::Menu(format!("{error:#}"))
+        );
         for error in [
             anyhow::Error::new(NetError::Rejected {
                 reason: RejectReason::AuthRevoked,
                 text: Default::default(),
             }),
-            anyhow::anyhow!("Bye"),
+            NetError::Protocol(anyhow::anyhow!("server closed the connection")).into(),
             anyhow::anyhow!("prepared scene changed"),
         ] {
-            assert!(!interrupted(&error));
+            assert_eq!(recovery(&error, true), Recovery::Menu(format!("{error:#}")));
         }
     }
 
