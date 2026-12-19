@@ -10,7 +10,10 @@ pub(super) type Mailbox = Arc<(Mutex<Inbox>, Condvar)>;
 #[derive(Default)]
 pub(super) struct Inbox {
     tasks: VecDeque<Message>,
-    priority: VecDeque<Message>,
+    priority: VecDeque<(u64, Message)>,
+    dequeued: u64,
+    last_change: u64,
+    last_policy: u64,
     counters: Arc<Counters>,
     verified: VecDeque<VerifyDone>,
     closed: bool,
@@ -59,8 +62,27 @@ impl Inbox {
         ensure!(!inbox.closed, "storage worker stopped");
         inbox.counters.queue_depth.fetch_add(1, Ordering::Relaxed);
         if priority {
-            inbox.priority.push_back(msg);
+            // Opening a world fences earlier remounts and configuration
+            // changes. A lookup needs only the earlier policy decisions.
+            // Neither waits for later changes or a trailing batch backlog.
+            let after = if matches!(msg, Message::Resolve(..)) {
+                inbox.last_policy
+            } else {
+                inbox.last_change
+            };
+            inbox.priority.push_back((after, msg));
         } else {
+            if let Message::Job(_, work) = &msg {
+                match work {
+                    Work::Batch(_) | Work::Media(_) | Work::Ghost(_) => {}
+                    _ => {
+                        inbox.last_change = inbox.dequeued + inbox.tasks.len() as u64 + 1;
+                        if matches!(work, Work::Moderate(_)) {
+                            inbox.last_policy = inbox.last_change;
+                        }
+                    }
+                }
+            }
             inbox.tasks.push_back(msg);
         }
         drop(inbox);
@@ -77,13 +99,16 @@ impl Inbox {
     }
     pub fn admission(mail: &Mailbox, resolve_only: bool) -> Option<Message> {
         let mut i = mail.0.lock().unwrap_or_else(|e| e.into_inner());
-        let index = i
-            .priority
-            .iter()
-            .position(|m| !resolve_only || matches!(m, Message::Resolve(..)))?;
+        let task = i.take_priority(resolve_only)?;
         i.counters.queue_depth.fetch_sub(1, Ordering::Relaxed);
         i.room.notify_all();
-        i.priority.remove(index)
+        Some(task)
+    }
+    fn take_priority(&mut self, resolve_only: bool) -> Option<Message> {
+        let index = self.priority.iter().position(|(after, m)| {
+            *after <= self.dequeued && (!resolve_only || matches!(m, Message::Resolve(..)))
+        })?;
+        self.priority.remove(index).map(|(_, m)| m)
     }
     pub fn quiet(mail: &Mailbox) -> bool {
         let i = mail.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -115,11 +140,11 @@ impl Inbox {
                     .0;
                 continue;
             };
-            if let Some(task) = inbox
-                .priority
-                .pop_front()
-                .or_else(|| inbox.tasks.pop_front())
-            {
+            if let Some(task) = inbox.take_priority(false).or_else(|| {
+                let item = inbox.tasks.pop_front()?;
+                inbox.dequeued += 1;
+                Some(item)
+            }) {
                 inbox.counters.queue_depth.fetch_sub(1, Ordering::Relaxed);
                 inbox.room.notify_all();
                 return Next::Task(task);
@@ -195,6 +220,47 @@ fn blocked_push_times_out_without_consuming_an_admission_slot() -> Result<()> {
     assert!(matches!(
         Inbox::next(&mail, Some(Instant::now())),
         Next::Task(Message::Resolve(..))
+    ));
+    Ok(())
+}
+
+#[test]
+fn open_fences_prior_mount_changes_without_delaying_other_lookups() -> Result<()> {
+    let mail = Mailbox::default();
+    let push = |m| -> Result<()> {
+        assert!(Inbox::push(&mail, m, false)?.is_none());
+        Ok(())
+    };
+    push(Message::Job(1, Work::Unmount(ContentIdentity::default())))?;
+    push(Message::Job(1, Work::Ghost(RecordId(7))))?;
+    push(Message::Open {
+        id: 2,
+        scratch: false,
+        name: "trial".into(),
+        directory: 42,
+        gameplay: None,
+        results: mpsc::channel().0,
+        output: Delivery::default(),
+        ready: mpsc::sync_channel(1).0,
+    })?;
+    push(Message::Resolve(
+        Principal::new("root", "test", "1")?,
+        mpsc::sync_channel(1).0,
+    ))?;
+    assert!(matches!(
+        Inbox::admission(&mail, false),
+        Some(Message::Resolve(..))
+    ));
+    assert!(Inbox::admission(&mail, false).is_none());
+    let next = || Inbox::next(&mail, Some(Instant::now()));
+    assert!(matches!(
+        next(),
+        Next::Task(Message::Job(_, Work::Unmount(_)))
+    ));
+    assert!(matches!(next(), Next::Task(Message::Open { .. })));
+    assert!(matches!(
+        next(),
+        Next::Task(Message::Job(_, Work::Ghost(_)))
     ));
     Ok(())
 }
