@@ -1,6 +1,8 @@
 //! Build render data from a separate client reader. A shaded load never
 //! needs a pakfile, a material definition, or a mounted installation.
 mod atlas;
+mod atmosphere;
+pub use atmosphere::{Atmosphere, Beam, Correction, LUT_EDGE};
 mod camera;
 mod contact;
 pub use contact::Contacts;
@@ -33,6 +35,9 @@ pub use plan::{Draw, Plan};
 const SKY_BOX: u32 = 1 << 16;
 const SKY_WORLD: u32 = 1 << 17;
 const ONE_SIDED: u32 = 1 << 19;
+// Bits 20..28 encode aggregated translucent slabs. Studio front faces
+// are normalized separately, leaving BSP clockwise culling untouched.
+const SINGLE_SIDED: u32 = 1 << 28;
 const MAX_VERTICES: usize = 3_650_000;
 const MAX_INDICES: usize = 18_000_000;
 
@@ -158,6 +163,7 @@ pub struct Scene {
     pub atlas: Atlas,
     pub library: Library,
     pub sky: Sky,
+    pub atmosphere: Atmosphere,
     pub counts: Counts,
 }
 
@@ -241,6 +247,7 @@ impl Scene {
         };
         drop(light);
         let mut plan = Plan::new(vis);
+        let windows = plan::Windows::read(&entities);
         let mut vertices = Vec::with_capacity(mesh.corners.len().min(MAX_VERTICES));
         let mut library = Library::new(limit);
         let mut moving = Vec::<MovingBrush>::new();
@@ -254,6 +261,9 @@ impl Scene {
             if brush.is_some_and(|e| !renderable(e)) {
                 continue;
             }
+            let gate = brush
+                .and_then(|e| windows.closing(e))
+                .map_or(0, |distance| plan.gate(model.bounds, distance, true));
             let travel = brush
                 .and_then(|e| carve_sim::game::brush_travel(e, model.bounds).map(|d| (e.id, d)));
             let mut active: Option<usize> = None;
@@ -464,6 +474,7 @@ impl Scene {
                     (0, 0.)
                 };
                 plan.pieces.push(Piece {
+                    gate,
                     instance,
                     batch,
                     center: bounds.center(),
@@ -489,11 +500,12 @@ impl Scene {
             atlas,
             library,
             sky,
+            atmosphere: Atmosphere::read(&entities, counts.hdr, assets.as_deref_mut()),
             counts,
         };
         scene.background(assets.as_deref_mut())?;
         if let Some(assets) = assets.as_deref_mut() {
-            scene.props(assets, bsp.static_props()?)?;
+            scene.props(assets, bsp.static_props()?, &entities)?;
         }
         volume::integrate(&mut slices, &mut scene.plan.pieces, &mut scene.vertices);
         scene.library.finish(assets, &mut scene.plan)?;
@@ -555,6 +567,7 @@ impl Scene {
                 .source
                 .extend([base, base + 1, base + 2, base, base + 2, base + 3]);
             self.plan.pieces.push(Piece {
+                gate: 0,
                 instance: 0,
                 center: Vec3::ZERO,
                 radius: f32::MAX,

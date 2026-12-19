@@ -29,6 +29,7 @@ fn fixture() -> Result<(Scene, Identity)> {
             fog: Fog::new(None),
             world_fog: Fog::new(None),
         },
+        atmosphere: Atmosphere::read(&Entities::default(), false, None),
         library: Library::new(1024),
         counts: Counts::default(),
     };
@@ -162,8 +163,123 @@ fn mutations_bounded_and_semantic_rejections_survive_rehash() -> Result<()> {
 fn rejects_pre_water_and_volume_cache_before_decompression() -> Result<()> {
     let (scene, id) = fixture()?;
     let mut bytes = encode(&scene, &id)?;
-    assert_eq!(&bytes[8..10], &2u16.to_le_bytes());
+    assert_eq!(&bytes[8..10], &3u16.to_le_bytes());
     bytes[8..10].copy_from_slice(&1u16.to_le_bytes());
     assert!(matches!(decode(&bytes),Err(e) if e.to_string()=="bad CVMAPVIS header"));
+    Ok(())
+}
+
+#[test]
+fn dynamic_studio_visibility_scale_culling_and_cache_parity() -> Result<()> {
+    use carve_assets::test_support::{archive, studio};
+    let (m, v, x) = studio();
+    let entities = Entities::parse(br#"
+        { "classname" "prop_dynamic" "model" "models/test.mdl" "origin" "10 0 0"
+          "modelscale" "2" "fademindist" "8" "fademaxdist" "20" "fadescale" "1.5" }
+        { "classname" "prop_dynamic_override" "model" "MODELS/test.mdl" "angles" "0 90 0" "skin" "1" }
+        { "classname" "prop_dynamic_override" "model" "models/test.mdl" "StartDisabled" "1" }
+        { "classname" "prop_dynamic" "model" "models/test.mdl" "rendermode" "10" }
+        { "classname" "prop_dynamic" "model" "models/test.mdl" "rendermode" "1" "renderamt" "0" }
+        { "classname" "prop_dynamic" "model" "../outside.mdl" }
+    "#.to_vec())?;
+    for double in [false, true] {
+        let vmt = format!("VertexLitGeneric {{ $nocull {} }}", u8::from(double));
+        let (mut assets, file) = archive(&[
+            ("models/test.mdl", &m),
+            ("models/test.vvd", &v),
+            ("models/test.dx90.vtx", &x),
+            ("materials/test/brick.vmt", vmt.as_bytes()),
+        ])?;
+        let (mut scene, id) = fixture()?;
+        scene.props(&mut assets, Default::default(), &entities)?;
+        drop(assets);
+        std::fs::remove_file(file)?;
+        assert_eq!(scene.counts.props, 2);
+        assert_eq!(scene.placements.len(), 2);
+        assert_eq!(scene.placements[0].x, [2., 0., 0., 10.]);
+        assert!((scene.placements[1].y[0] - 1.).abs() < 1e-5);
+        assert_eq!(scene.plan.gates.len(), 1);
+        assert_eq!(scene.plan.gates[0].distance, 30.);
+        let bytes = encode(&scene, &id)?;
+        let (mut scene, _) = decode(&bytes)?;
+        assert_eq!(encode(&scene, &id)?, bytes);
+        let piece = &scene.plan.pieces[1];
+        assert!(matches!(&piece.members, Members::Prop(range) if range.len() == 1));
+        let base = scene.placements[0].info[0] as usize;
+        assert_eq!(scene.vertices[base].id & SINGLE_SIDED == 0, double);
+        let camera = |z| Camera {
+            eye: Vec3::new(10., 0., z),
+            pitch: if z > 0. { 90. } else { -90. },
+            yaw: 0.,
+            fov: 90.,
+            aspect: 1.6,
+        };
+        if !double {
+            for &tri in scene.plan.source[piece.indices.start as usize..piece.indices.end as usize]
+                .as_chunks::<3>()
+                .0
+            {
+                for z in [25., -25.] {
+                    let [a, b, c] = tri.map(|i| {
+                        let p = Vec3::from_array(scene.vertices[base + i as usize].position);
+                        camera(z)
+                            .matrix()
+                            .project_point3(p * 2. + Vec3::X * 10.)
+                            .truncate()
+                    });
+                    assert_eq!((b - a).perp_dot(c - a) > 0., z > 0.);
+                }
+            }
+        }
+        scene.plan.full = true;
+        assert!(scene.plan.update(camera(29.)));
+        let near = scene.plan.indices.len();
+        assert!(scene.plan.update(camera(31.)));
+        assert_eq!(scene.plan.indices.len() + 6, near);
+        scene.plan.pieces[1].gate = 2;
+        assert!(decode(&encode(&scene, &id)?).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn visual_v2_read_and_v3_atmosphere_validation() -> Result<()> {
+    let (mut scene, id) = fixture()?;
+    // One free proxy, no leaves, no distance gates. Reconstruct the v2
+    // metadata tail and draw record and hash under the original domain.
+    let mut previous = sections(&scene, &id)?;
+    let len = previous[0].len();
+    previous[0].truncate(len - 9);
+    let at = 8 + 4 * scene.plan.source.len();
+    previous[4].drain(at..at + 4);
+    let n = previous[4].len();
+    previous[4].drain(n - 5..n - 1);
+    let (v2, manifest) = decode(&pack_version(previous, 2)?)?;
+    assert_eq!(manifest.identity, id);
+    assert_eq!(v2.plan.source, scene.plan.source);
+    assert!(v2.plan.gates.is_empty() && v2.atmosphere.beams.is_empty());
+    let entities = Entities::parse(
+        br#"
+        { "classname" "env_laser" "origin" "1 0 0" "LaserTarget" "target" "spawnflags" "1" }
+        { "classname" "info_target" "origin" "1 1 1" "targetname" "target" }
+        { "classname" "color_correction" "filename" "maps/grade.raw" }
+    "#
+        .to_vec(),
+    )?;
+    scene.atmosphere = Atmosphere::read(&entities, false, None);
+    let b = encode(&scene, &id)?;
+    let (mut restored, _) = decode(&b)?;
+    assert_eq!(restored.atmosphere.beams, scene.atmosphere.beams);
+    assert_eq!(restored.atmosphere.correction, scene.atmosphere.correction);
+    assert_eq!(encode(&restored, &id)?, b);
+    restored.atmosphere.beams[0].width = -1.;
+    assert!(decode(&encode(&restored, &id)?).is_err());
+    scene
+        .atmosphere
+        .correction
+        .as_mut()
+        .context("correction")?
+        .path = "../outside.raw".into();
+    assert!(decode(&encode(&scene, &id)?).is_err());
     Ok(())
 }

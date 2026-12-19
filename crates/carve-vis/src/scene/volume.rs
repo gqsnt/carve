@@ -100,6 +100,7 @@ fn only_dense_matching_runs_are_integrated() {
             );
             slices.push(Slice::new(bounds, index, start, &vertices[start..]).unwrap());
             pieces.push(Piece {
+                gate: 0,
                 batch: Batch {
                     pass: Pass::Blend,
                     primary: 0,

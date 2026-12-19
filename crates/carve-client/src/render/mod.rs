@@ -13,11 +13,12 @@ mod timing;
 pub(crate) use timing::PassTimer;
 mod upload;
 
-use crate::scene::{Camera, Fog, Paint, Plan, Scene, Sky, Stats};
+use crate::scene::{Camera, Correction, Fog, Paint, Plan, Scene, Sky, Stats};
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
 use gpu::{binding, sampler};
 use pipeline::WorldPipelines;
+use std::time::Instant;
 use wgpu::{
     util::{BufferInitDescriptor, DeviceExt},
     *,
@@ -42,13 +43,13 @@ struct Frame {
     sky_distance: [f32; 4],
 }
 impl Frame {
-    fn new(camera: Camera, sky: &Sky, exposure: f32) -> Self {
+    fn new(camera: Camera, sky: &Sky, exposure: f32, weight: f32) -> Self {
         let color = |f: Fog| f.color.extend(f.density).to_array();
         let range = |f: Fog| [f.start, (f.end - f.start).recip(), 0., 0.];
         Self {
             clip: camera.matrix().to_cols_array_2d(),
             eye: camera.eye.extend(exposure).to_array(),
-            sun: sky.sun.extend(0.).to_array(),
+            sun: sky.sun.extend(weight).to_array(),
             fog: color(sky.world_fog),
             distance: range(sky.world_fog),
             sky_fog: color(sky.fog),
@@ -61,6 +62,9 @@ pub struct World {
     pub sky: Sky,
     pub plan: Plan,
     pub exposure: f32,
+    map_exposure: f32,
+    correction: Option<Correction>,
+    first_frame: Option<Instant>,
     pub assets: Stats,
     pub image_bytes: usize,
     pub geometry_bytes: usize,
@@ -104,7 +108,7 @@ impl World {
         gpu: &Gpu,
         mut scene: Scene,
         format: TextureFormat,
-        assets: carve_assets::Assets,
+        mut assets: carve_assets::Assets,
         spawn: carve_bsp::Vec3,
     ) -> Result<Self> {
         let distances = scene.spawn_distances(spawn);
@@ -116,6 +120,7 @@ impl World {
             atlas,
             library,
             sky,
+            atmosphere,
             ..
         } = scene;
         let d = &gpu.device;
@@ -184,6 +189,12 @@ impl World {
         let light = upload::lightmap(gpu, &atlas);
         let mut image_bytes = atlas.data.len();
         drop(atlas);
+        let pixels = atmosphere
+            .lut
+            .or_else(|| atmosphere.correction.as_ref()?.load(&mut assets));
+        let correction = atmosphere.correction.filter(|_| pixels.is_some());
+        let lut = upload::lut(gpu, pixels.as_deref(), &mut image_bytes);
+        drop(pixels);
         let frame = d.create_bind_group(&BindGroupDescriptor {
             label: Some("World uniforms"),
             layout: &pipeline.frame,
@@ -195,6 +206,7 @@ impl World {
                 binding(4, BindingResource::Sampler(&clamp)),
                 binding(5, vertex_buffer.as_entire_binding()),
                 binding(6, transforms.as_entire_binding()),
+                binding(7, BindingResource::TextureView(&lut)),
             ],
         });
         let mut views = Vec::with_capacity(library.groups.len());
@@ -245,8 +257,19 @@ impl World {
             frame,
             arrays,
             blend_sheets,
-            exposure: 2.0,
+            exposure: atmosphere.exposure,
+            map_exposure: atmosphere.exposure,
+            correction,
+            first_frame: None,
         })
+    }
+
+    pub(crate) fn set_exposure(&mut self, value: f32) {
+        self.exposure = if value == crate::config::Video::default().exposure {
+            self.map_exposure
+        } else {
+            value
+        };
     }
 
     pub(crate) fn moved_brushes(&self) -> impl Iterator<Item = (u32, carve_bsp::Vec3)> + '_ {
@@ -299,10 +322,14 @@ impl World {
             }
             gpu.write_buffer(&self.indices, 0, cast_slice(&self.plan.indices));
         }
+        let weight = self.correction.as_ref().map_or(0., |c| {
+            let start = self.first_frame.get_or_insert_with(Instant::now);
+            c.weight(camera.eye, start.elapsed().as_secs_f32())
+        });
         gpu.write_buffer(
             &self.params,
             0,
-            bytes_of(&Frame::new(camera, &self.sky, self.exposure)),
+            bytes_of(&Frame::new(camera, &self.sky, self.exposure, weight)),
         );
     }
     pub fn draw(&self, pass: &mut RenderPass<'_>) {

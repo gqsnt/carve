@@ -247,7 +247,7 @@ impl Lines {
 }
 
 /// Perspective-correct edge with a minimum screen width, clipped at near Z.
-fn emit(
+pub(super) fn emit(
     parts: &mut Vec<Part>,
     cam: Camera,
     mut a: Vec3,

@@ -12,6 +12,10 @@ pub struct StaticProp {
     pub position: Vec3,
     pub angles: Vec3,
     pub solid: u8,
+    pub flags: u8,
+    pub fade_min_dist: f32,
+    pub fade_max_dist: f32,
+    pub forced_fade_scale: f32,
     pub first_leaf: u16,
     pub leaf_count: u16,
     pub skin: i32,
@@ -101,11 +105,21 @@ impl StaticProps {
             .collect::<Vec<_>>();
         let mut props = Vec::with_capacity(records.len() / stride);
         for r in records.chunks_exact(stride).map(Row) {
+            // Optional visual fields cannot poison collision import. The
+            // v4 record ends after its lighting origin, with no fade scale.
+            let distance = |at| {
+                let v = r.float(at);
+                if v.is_finite() && v > 0. { v } else { 0. }
+            };
             let prop = StaticProp {
                 position: r.vec3(0),
                 angles: r.vec3(12),
                 model: r.u16(24),
                 solid: r.0[30],
+                flags: r.0[31],
+                fade_min_dist: distance(36),
+                fade_max_dist: distance(40),
+                forced_fade_scale: if version >= 5 { distance(56) } else { 1. },
                 first_leaf: r.u16(26),
                 leaf_count: r.u16(28),
                 skin: r.i32(32),
@@ -139,6 +153,37 @@ impl StaticProps {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn static_prop_fade_fields_match_each_record_stride() -> Result<()> {
+        for (version, stride) in [(4, 56), (5, 60), (6, 64), (10, 72)] {
+            let mut data = vec![0; 140 + 2 * stride];
+            data[0] = 1;
+            data[136] = 2;
+            let (first, second) = data[140..].split_at_mut(stride);
+            first[30] = 6;
+            first[31] = 0x85;
+            first[32] = 9;
+            first[36..40].copy_from_slice(&12.5f32.to_le_bytes());
+            first[40..44].copy_from_slice(&768f32.to_le_bytes());
+            second[36..40].copy_from_slice(&f32::NAN.to_le_bytes());
+            second[40..44].copy_from_slice(&(-1f32).to_le_bytes());
+            if version > 4 {
+                first[56..60].copy_from_slice(&1.5f32.to_le_bytes());
+                second[56..60].copy_from_slice(&f32::INFINITY.to_le_bytes());
+            }
+            let result = StaticProps::parse(&data, version)?;
+            let prop = result.props[0];
+            assert_eq!((prop.solid, prop.flags, prop.skin), (6, 0x85, 9));
+            assert_eq!((prop.fade_min_dist, prop.fade_max_dist), (12.5, 768.));
+            assert_eq!(prop.forced_fade_scale, if version == 4 { 1. } else { 1.5 });
+            let other = result.props[1];
+            assert_eq!((other.fade_min_dist, other.fade_max_dist), (0., 0.));
+            assert_eq!(other.forced_fade_scale, if version == 4 { 1. } else { 0. });
+            assert!(StaticProps::parse(&data[..data.len() - 1], version).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn short_records_and_unknown_versions_fail() {
         for n in 0..12 {

@@ -1,4 +1,4 @@
-//! CVMAPVIS v2. The canonical identity covers tagged uncompressed sections,
+//! CVMAPVIS v3. The canonical identity covers tagged uncompressed sections,
 //! independent of zstd output or native struct layout. Only baked *lighting*
 //! is pixel data. All material layers are virtual paths and frame numbers.
 mod geometry;
@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"CVMAPVIS";
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 const N: usize = 6;
 const HEADER: usize = 48 + N * 8;
 pub const MAX_FILE: usize = 256 << 20;
@@ -181,10 +181,10 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn signature() -> Sha256 {
+fn signature(version: u16) -> Sha256 {
     let mut h = Sha256::new();
     h.update(MAGIC);
-    h.update(VERSION.to_le_bytes());
+    h.update(version.to_le_bytes());
     h
 }
 fn hash(h: &mut Sha256, i: usize, section: &[u8]) {
@@ -193,7 +193,10 @@ fn hash(h: &mut Sha256, i: usize, section: &[u8]) {
     h.update(section);
 }
 fn pack(sections: [Vec<u8>; N]) -> Result<Vec<u8>> {
-    let mut digest = signature();
+    pack_version(sections, VERSION)
+}
+fn pack_version(sections: [Vec<u8>; N], version: u16) -> Result<Vec<u8>> {
+    let mut digest = signature(version);
     let mut header = Writer::default();
     let mut data = vec![0; HEADER];
     let mut decoded = 0;
@@ -212,7 +215,7 @@ fn pack(sections: [Vec<u8>; N]) -> Result<Vec<u8>> {
         data.extend(chunk);
     }
     data[..8].copy_from_slice(MAGIC);
-    data[8..10].copy_from_slice(&VERSION.to_le_bytes());
+    data[8..10].copy_from_slice(&version.to_le_bytes());
     data[10..12].copy_from_slice(&(N as u16).to_le_bytes());
     data[12..16].copy_from_slice(&(decoded as u32).to_le_bytes());
     data[16..48].copy_from_slice(&digest.finalize());
@@ -251,8 +254,12 @@ pub fn decode(bytes: &[u8]) -> Result<(Scene, Manifest)> {
         "visual file length"
     );
     let mut r = Reader(bytes);
+    let magic = r.take(8)?;
+    let version = r.short()?;
+    // A standalone v2 pair may be the only copy of a published map.
+    // Local pairs use a new source key and rebuild from the BSP.
     ensure!(
-        r.take(8)? == MAGIC && r.short()? == VERSION && usize::from(r.short()?) == N,
+        magic == MAGIC && matches!(version, 2 | VERSION) && usize::from(r.short()?) == N,
         "bad CVMAPVIS header"
     );
     let decoded = r.count(UNPACKED)?;
@@ -266,7 +273,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Scene, Manifest)> {
             && sizes.iter().map(|s| s.1).sum::<usize>() == r.0.len(),
         "inconsistent CVMAPVIS directory"
     );
-    let mut digest = signature();
+    let mut digest = signature(version);
     let mut decoder = zstd::bulk::Decompressor::new()?;
     decoder.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(27))?;
     let mut expand = |i: usize| -> Result<Vec<u8>> {
@@ -281,7 +288,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Scene, Manifest)> {
         hash(&mut digest, i, &data);
         Ok(data)
     };
-    let (meta, id) = geometry::read_metadata(&expand(0)?)?;
+    let (meta, id) = geometry::read_metadata(&expand(0)?, version)?;
     let (library, images) = library::read(&expand(1)?)?;
     let visibility = Visibility::from_cache(&expand(2)?)?;
     let vertices = geometry::read_vertices(&expand(3)?, library.entries.len())?;
@@ -291,6 +298,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Scene, Manifest)> {
         &vertices,
         &meta.placements,
         &library,
+        version,
     )?;
     let pixels = expand(5)?;
     ensure!(
@@ -299,6 +307,11 @@ pub fn decode(bytes: &[u8]) -> Result<(Scene, Manifest)> {
     );
     let vram = images
         + pixels.len() as u64
+        + if meta.atmosphere.correction.is_some() {
+            (LUT_EDGE.pow(3) * 4) as u64
+        } else {
+            32
+        }
         + vertices.len() as u64 * 36
         + plan
             .pieces
@@ -327,6 +340,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Scene, Manifest)> {
         library,
         atlas,
         sky: meta.sky,
+        atmosphere: meta.atmosphere,
         moving: meta.moving,
         placements: meta.placements,
         counts: meta.counts,

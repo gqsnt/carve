@@ -27,6 +27,7 @@ struct Placement {
 }
 @group(0) @binding(5) var<storage, read> geometry: array<Vertex>;
 @group(0) @binding(6) var<storage, read> placements: array<Placement>;
+@group(0) @binding(7) var correction: texture_3d<f32>;
 @group(1) @binding(0) var base: texture_2d_array<f32>;
 @group(2) @binding(0) var detail: texture_2d_array<f32>;
 
@@ -52,6 +53,7 @@ const BACKDROP = 65536u;
 const DISTANT = 131072u;
 const BENEATH = 262144u;
 const ONE_SIDED = 524288u;
+const SINGLE_SIDED = 268435456u;
 
 // Keep layout-decorated records out of SPIR-V Function storage (wgpu#7696).
 fn project_vertex(v:Vertex, position:vec3f, normal:vec4f, id:u32) -> Varying {
@@ -135,7 +137,17 @@ fn finish(rgb:vec3f)->vec3f{
     // Compress highlights past diffuse white without lifting dark channels.
     let x=max(rgb,vec3f(0.));
     let high=max(x-0.63,vec3f(0.));
-    return min(x,vec3f(0.63))+high/(1.+high*2.7);
+    let linear=min(x,vec3f(0.63))+high/(1.+high*2.7);
+    if view.sun.w>0. {
+        // Source RGB8 tables are display-referred. Sample between texel
+        // centers, then return to linear light before fog and blending.
+        let rgb=select(1.055*pow(linear,vec3f(1./2.4))-0.055,12.92*linear,linear<=vec3f(0.0031308));
+        let n=vec3f(textureDimensions(correction));
+        let out_rgb=textureSampleLevel(correction,edge,(rgb*(n-1.)+0.5)/n,0.).rgb;
+        let graded=select(pow((out_rgb+0.055)/1.055,vec3f(2.4)),out_rgb/12.92,out_rgb<=vec3f(0.04045));
+        return mix(linear,graded,view.sun.w);
+    }
+    return linear;
 }
 
 fn primary(sheet:texture_2d_array<f32>,i:Varying,dx:vec2f,dy:vec2f)->vec4f {
@@ -222,7 +234,8 @@ fn color(i:Varying, texel:vec4f,dx:vec4f,dy:vec4f,grad:vec3f)->vec4f {
 }
 
 @fragment
-fn fs(i: Varying) -> @location(0) vec4f {
+fn fs(i: Varying, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    if !front && (i.params.z&SINGLE_SIDED)!=0u { discard; }
     let dx=dpdx(i.uv);
     let dy=dpdy(i.uv);
     let grad=max(fwidth(i.world/96.),vec3f(0.00001));
@@ -238,6 +251,7 @@ fn translucent(i: Varying, @builtin(front_facing) front: bool) -> @location(0) v
     // Source BSP polygons wind clockwise. Paired water faces sometimes
     // share a plane normal, so the authored medium chooses the side.
     let flags=i.params.z;
+    if !front && (flags&SINGLE_SIDED)!=0u { discard; }
     if (flags&64u)!=0u {
         if (view.eye.z < i.world.z) != ((flags&BENEATH)!=0u) { discard; }
     } else if (flags&ONE_SIDED)!=0u && front { discard; }
@@ -262,7 +276,7 @@ fn translucent(i: Varying, @builtin(front_facing) front: bool) -> @location(0) v
     // depth order. For additive light leave destination weight at one.
     let c=color(i,image,dx,dy,grad);
     var a=clamp(c.a,0.,1.);
-    let layers=flags>>20u;
+    let layers=(flags>>20u)&255u;
     if layers>1u { a=1.-pow(1.-a,f32(layers)); }
     return vec4f(c.rgb*a,select(a,0.,(i.params.z&1024u)!=0u));
 }

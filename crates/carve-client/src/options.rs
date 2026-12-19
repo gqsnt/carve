@@ -55,7 +55,7 @@ pub const USAGE: &str = "carve-client [map.bsp] [options]   (no map opens the ma
   --frames N         exit after presenting N native window frames
   --fov DEGREES      horizontal at 4:3, default 90
   --sensitivity N    override cfg sensitivity
-  --exposure N       lightmap exposure, default 2
+  --exposure N       lightmap exposure, 2 uses map settings
   --stats            show frame and tick information
   --zones            show local timing zones
   --no-hud           hide the movement overlay (Ctrl+F7 opens HUD Studio)

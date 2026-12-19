@@ -86,6 +86,7 @@ pub(crate) fn references(
                 .groups
                 .iter()
                 .flat_map(|s| s.layers.iter().map(|l| l.path.as_str()))
+                .chain(scene.atmosphere.correction.iter().map(|c| c.path.as_str()))
                 .chain(music.iter().map(String::as_str)),
         )?;
     }
@@ -97,7 +98,8 @@ pub(crate) fn references(
 // Partition by cooker version and options. No network string becomes a path.
 fn source_key(o: &Options, level: &Selection, running: &impl Fn() -> bool) -> Result<Hash> {
     let mut sha = Sha256::new();
-    sha.update(b"carve/local-pair/2");
+    sha.update(b"carve/local-pair/");
+    sha.update(vis::VERSION.to_le_bytes());
     sha.update(o.texture_limit.to_le_bytes());
     sha.update([o.shaded as u8, o.no_game as u8, level.auto_props as u8]);
     let mut input = |path: Option<&Path>| -> Result<()> {

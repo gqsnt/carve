@@ -158,6 +158,7 @@ impl Scene {
             let end = self.plan.source.len() as u32;
             ensure!(first < end, "empty prop proxy");
             self.plan.pieces.push(Piece {
+                gate: 0,
                 center: bounds.center(),
                 radius: bounds.half_size().length() + 1.,
                 instance: 0,
@@ -174,6 +175,8 @@ impl Scene {
     /// Keep all routing and lighting with no mounted media. When an archive
     /// contains installed models, replace their placements from collision.
     pub fn without_game(&mut self, collision: &Collision) -> Result<()> {
+        self.atmosphere.correction = None;
+        self.atmosphere.lut = None;
         self.library.groups.truncate(1);
         self.library.blend_sheets.fill(0);
         self.library.stats.textures = 0;

@@ -82,7 +82,76 @@ pub(super) fn metadata(s: &Scene, id: &Identity) -> Result<Vec<u8>> {
         w.floats(m.rotation.to_cols_array());
         w.vector(m.origin);
     }
+    let atmosphere = &s.atmosphere;
+    w.float(atmosphere.exposure);
+    w.word(atmosphere.beams.len() as u32);
+    for beam in &atmosphere.beams {
+        w.vector(beam.start);
+        w.vector(beam.end);
+        w.vector(beam.color);
+        w.floats([beam.width, beam.alpha]);
+    }
+    w.byte(u8::from(atmosphere.correction.is_some()));
+    if let Some(c) = &atmosphere.correction {
+        w.string(&c.path)?;
+        w.vector(c.origin);
+        w.floats([c.max_weight, c.fade, c.min_falloff, c.max_falloff]);
+    }
     Ok(w.0)
+}
+
+fn read_atmosphere(r: &mut Reader<'_>) -> Result<Atmosphere> {
+    let exposure = r.float()?;
+    ensure!((0.8..=2.4).contains(&exposure), "invalid exposure");
+    let n = r.records(atmosphere::MAX_BEAMS, 44)?;
+    let mut beams = Vec::with_capacity(n);
+    for _ in 0..n {
+        let beam = Beam {
+            start: r.vector()?,
+            end: r.vector()?,
+            color: r.vector()?,
+            width: r.float()?,
+            alpha: r.float()?,
+        };
+        ensure!(
+            beam.start != beam.end
+                && beam.color.min_element() >= 0.
+                && beam.color.max_element() <= 1.
+                && (0.0..=1.).contains(&beam.alpha)
+                && beam.width > 0.
+                && beam.width <= 256.,
+            "invalid light beam"
+        );
+        beams.push(beam);
+    }
+    let correction = if r.flag()? {
+        let c = Correction {
+            path: r.string()?,
+            origin: r.vector()?,
+            max_weight: r.float()?,
+            fade: r.float()?,
+            min_falloff: r.float()?,
+            max_falloff: r.float()?,
+        };
+        ensure!(
+            carve_assets::normalize(&c.path).as_deref() == Some(c.path.as_str())
+                && c.path.ends_with(".raw")
+                && (0.0..=1.).contains(&c.max_weight)
+                && (0.0..=3600.).contains(&c.fade)
+                && (0.0..=1e7).contains(&c.max_falloff)
+                && (0.0..=c.max_falloff).contains(&c.min_falloff),
+            "invalid color correction"
+        );
+        Some(c)
+    } else {
+        None
+    };
+    Ok(Atmosphere {
+        exposure,
+        beams,
+        correction,
+        lut: None,
+    })
 }
 pub(super) struct Meta {
     pub width: u32,
@@ -90,10 +159,11 @@ pub(super) struct Meta {
     pub charts: usize,
     pub counts: Counts,
     pub sky: Sky,
+    pub atmosphere: Atmosphere,
     pub placements: Vec<Placement>,
     pub moving: Vec<MovingBrush>,
 }
-pub(super) fn read_metadata(data: &[u8]) -> Result<(Meta, Identity)> {
+pub(super) fn read_metadata(data: &[u8], version: u16) -> Result<(Meta, Identity)> {
     let mut r = Reader(data);
     let source = Source {
         directory: r.word()?,
@@ -191,9 +261,15 @@ pub(super) fn read_metadata(data: &[u8]) -> Result<(Meta, Identity)> {
         );
         moving.push(m);
     }
+    let atmosphere = if version >= 3 {
+        read_atmosphere(&mut r)?
+    } else {
+        Atmosphere::read(&Entities::default(), counts.hdr, None)
+    };
     r.finish()?;
     Ok((
         Meta {
+            atmosphere,
             width,
             height,
             charts,
@@ -238,7 +314,8 @@ pub(super) fn read_vertices(data: &[u8], materials: usize) -> Result<Vec<Vertex>
         };
         ensure!(
             (v.id & 65535) < materials as u32
-                && v.id & !(65535 | SKY_BOX | SKY_WORLD | ONE_SIDED | volume::MASK) == 0,
+                && v.id & !(65535 | SKY_BOX | SKY_WORLD | ONE_SIDED | SINGLE_SIDED | volume::MASK)
+                    == 0,
             "invalid vertex material"
         );
         vertices.push(v);
@@ -256,6 +333,13 @@ pub(super) fn plan(p: &Plan) -> Vec<u8> {
     for &id in &p.source {
         w.word(id);
     }
+    w.word(p.gates.len() as u32);
+    for gate in &p.gates {
+        w.vector(gate.bounds.min);
+        w.vector(gate.bounds.max);
+        w.float(gate.distance);
+        w.byte(u8::from(gate.beyond));
+    }
     w.word(p.pieces.len() as u32);
     for piece in &p.pieces {
         w.batch(piece.batch);
@@ -264,6 +348,7 @@ pub(super) fn plan(p: &Plan) -> Vec<u8> {
         w.word(piece.indices.start);
         w.word(piece.indices.end);
         w.word(piece.instance);
+        w.word(piece.gate);
         match &piece.members {
             Members::Free => w.byte(0),
             Members::Face(id) => {
@@ -297,6 +382,7 @@ pub(super) fn read_plan(
     vertices: &[Vertex],
     placements: &[Placement],
     l: &Library,
+    version: u16,
 ) -> Result<Plan> {
     let mut r = Reader(data);
     let mut p = Plan::new(v);
@@ -305,7 +391,19 @@ pub(super) fn read_plan(
     let n = r.records(MAX_INDICES, 4)?;
     ensure!(n > 0 && n.is_multiple_of(3), "bad index count");
     p.source = (0..n).map(|_| r.word()).collect::<Result<_>>()?;
-    let count = r.records(1_000_000, 34)?;
+    if version >= 3 {
+        let gates = r.records(32768, 29)?;
+        for _ in 0..gates {
+            let bounds = Bounds::new(r.vector()?, r.vector()?);
+            let distance = r.float()?;
+            ensure!(
+                bounds.valid() && distance > 0. && distance <= 1e9,
+                "bad distance gate"
+            );
+            p.gate(bounds, distance, r.flag()?);
+        }
+    }
+    let count = r.records(1_000_000, if version >= 3 { 38 } else { 34 })?;
     let mut work = 0;
     for _ in 0..count {
         let batch = r.batch(l.groups.len())?;
@@ -317,6 +415,11 @@ pub(super) fn read_plan(
         );
         let indices = r.word()?..r.word()?;
         let instance = r.word()?;
+        let gate = if version >= 3 {
+            r.count(p.gates.len())? as u32
+        } else {
+            0
+        };
         let members = match r.byte()? {
             0 => Members::Free,
             1 => {
@@ -366,6 +469,7 @@ pub(super) fn read_plan(
             "missing vertex"
         );
         p.pieces.push(Piece {
+            gate,
             batch,
             center,
             radius,

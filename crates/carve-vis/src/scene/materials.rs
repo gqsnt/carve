@@ -664,6 +664,7 @@ mod tests {
             let start = plan.source.len() as u32;
             plan.source.extend([u32::from(id); 3]);
             plan.pieces.push(Piece {
+                gate: 0,
                 batch,
                 center: Vec3::X * f32::from(id),
                 radius: 0.1,

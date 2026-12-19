@@ -30,6 +30,53 @@ pub(super) fn upload(
     );
 }
 
+pub(super) fn lut(gpu: &Gpu, data: Option<&[u8]>, total: &mut usize) -> TextureView {
+    // Red is X, green Y and blue Z. The identity cube is always bound so
+    // maps without grading use the same frame layout and pipelines.
+    const IDENTITY: [[u8; 4]; 8] = [
+        [0, 0, 0, 255],
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [255, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255, 0, 255, 255],
+        [0, 255, 255, 255],
+        [255, 255, 255, 255],
+    ];
+    let (n, bytes) = match data {
+        Some(bytes) => (crate::scene::LUT_EDGE as u32, bytes),
+        None => (2, IDENTITY.as_flattened()),
+    };
+    *total += bytes.len();
+    let size = Extent3d {
+        width: n,
+        height: n,
+        depth_or_array_layers: n,
+    };
+    let texture = gpu.device.create_texture(&TextureDescriptor {
+        label: Some("Map color correction"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D3,
+        format: TextureFormat::Rgba8Unorm,
+        usage: sampled(),
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    gpu.queue.write_texture(
+        texture.as_image_copy(),
+        bytes,
+        TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(n * 4),
+            rows_per_image: Some(n),
+        },
+        size,
+    );
+    texture.create_view(&Default::default())
+}
+
 pub(super) fn lightmap(gpu: &Gpu, a: &Atlas) -> TextureView {
     let size = extent(a.width, a.height);
     let tex = gpu.texture("Lightmap", size, 1, TextureFormat::Rgba8Unorm, sampled());

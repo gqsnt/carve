@@ -4,8 +4,8 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use carve_assets::{Assets, studio::Studio};
-use carve_bsp::{Bounds, StaticProp, StaticProps, Vec3, rotation};
-use std::ops::Range;
+use carve_bsp::{Bounds, Entities, StaticProp, StaticProps, Vec3, rotation};
+use std::{collections::HashMap, ops::Range};
 
 // The BSP uses low indices. A model index packs its placement and its
 // local VVD vertex. This permits sorting draws by texture across models
@@ -42,22 +42,124 @@ struct Section {
     indices: Range<u32>,
 }
 
+#[derive(Clone, Copy)]
+struct Instance {
+    prop: StaticProp,
+    // Dynamic models have no leaf span in the game lump.
+    dynamic_scale: Option<f32>,
+}
+
+fn instances(props: &mut StaticProps, entities: &Entities) -> Vec<Instance> {
+    let mut list: Vec<_> = props
+        .props
+        .drain(..)
+        .map(|prop| Instance {
+            prop,
+            dynamic_scale: None,
+        })
+        .collect();
+    let mut names = HashMap::new();
+    for p in &list {
+        if let Some(name) = props.names.get(usize::from(p.prop.model)) {
+            names.entry(name.clone()).or_insert(p.prop.model);
+        }
+    }
+    for e in entities.iter() {
+        if list.len() >= MAX_PROPS {
+            break;
+        }
+        if !matches!(e.class(), "prop_dynamic" | "prop_dynamic_override")
+            || e.disabled()
+            || !super::renderable(e)
+        {
+            continue;
+        }
+        let Some(name) = carve_assets::normalize(e.string("model")).filter(|s| s.ends_with(".mdl"))
+        else {
+            continue;
+        };
+        let model = if let Some(&id) = names.get(name.as_str()) {
+            id
+        } else {
+            let Ok(id) = u16::try_from(props.names.len()) else {
+                continue;
+            };
+            let name = name.into_boxed_str();
+            props.names.push(name.clone());
+            names.insert(name, id);
+            id
+        };
+        let scale = e.number("modelscale", 1.);
+        list.push(Instance {
+            dynamic_scale: Some(if scale > 0. {
+                scale.clamp(0.001, 256.)
+            } else {
+                1.
+            }),
+            prop: StaticProp {
+                model,
+                position: e.origin(),
+                angles: e.angles(),
+                skin: e.int("skin", 0),
+                solid: 0,
+                first_leaf: 0,
+                leaf_count: 0,
+                flags: 0,
+                fade_min_dist: e.number("fademindist", 0.).max(0.),
+                fade_max_dist: e.number("fademaxdist", 0.).max(0.),
+                forced_fade_scale: e.number("fadescale", 1.),
+            },
+        });
+    }
+    list
+}
+
+fn fade_distance(p: StaticProp, sky_scale: f32) -> Option<f32> {
+    // At default detail the positive per-model scale multiplies the
+    // authored range. No fade maximum means unlimited visibility.
+    let scale = if p.forced_fade_scale > 0. {
+        p.forced_fade_scale
+    } else {
+        1.
+    };
+    let end = p.fade_max_dist * scale * sky_scale;
+    (end > 0.).then_some(end.min(1e9))
+}
+
+// Studio exports can use different strip winding. The vertex normals
+// identify the authored outside. Reverse Z changes depth, never screen XY.
+fn oriented(tri: [u16; 3], model: &Studio) -> [u32; 3] {
+    let [a, b, c] = tri.map(|i| model.vertices[usize::from(i)]);
+    let cross = (b.position - a.position).cross(c.position - a.position);
+    let mut indices = tri.map(u32::from);
+    if cross.dot(a.normal + b.normal + c.normal) < 0. {
+        indices.swap(1, 2);
+    }
+    indices
+}
+
 impl Scene {
-    pub(super) fn props(&mut self, assets: &mut Assets, mut props: StaticProps) -> Result<()> {
-        self.counts.props = props.props.len();
-        if props.props.is_empty() {
+    pub(super) fn props(
+        &mut self,
+        assets: &mut Assets,
+        mut props: StaticProps,
+        entities: &Entities,
+    ) -> Result<()> {
+        ensure!(props.props.len() <= MAX_PROPS, "too many static props");
+        let mut list = instances(&mut props, entities);
+        self.counts.props = list.len();
+        if list.is_empty() {
             return Ok(());
         }
-        ensure!(props.props.len() <= MAX_PROPS, "too many static props");
         self.plan.prop_leaves = props.leaves;
-        props.props.sort_by_key(|p| (p.model, p.skin));
-        let groups: Vec<_> = props.props.chunk_by(|a, b| a.model == b.model).collect();
+        list.sort_by_key(|p| (p.prop.model, p.prop.skin));
+        let groups: Vec<_> = list.chunk_by(|a, b| a.prop.model == b.prop.model).collect();
         let names = groups
             .iter()
             .map(|g| {
                 props
                     .names
-                    .get(usize::from(g[0].model))
+                    .get(usize::from(g[0].prop.model))
                     .map(AsRef::as_ref)
                     .context("unknown model")
             })
@@ -86,8 +188,8 @@ impl Scene {
             };
             self.counts.adjusted_uv += model.adjusted_uv;
             while let Some(first) = group.first() {
-                let skin = first.skin;
-                let end = group.partition_point(|p| p.skin == skin);
+                let skin = first.prop.skin;
+                let end = group.partition_point(|p| p.prop.skin == skin);
                 let (copies, rest) = group.split_at(end);
                 group = rest;
                 let start = self.vertices.len() as u32;
@@ -134,17 +236,23 @@ impl Scene {
             if surface.skip {
                 continue;
             }
+            let single = surface.paint.params[2] & super::materials::NO_CULL == 0;
+            let flags = if single { super::SINGLE_SIDED } else { 0 };
             for v in &mut self.vertices[base + mesh.vertices.start..base + mesh.vertices.end] {
-                v.id = material;
+                v.id = material | flags;
             }
             let offset = self.plan.source.len();
             ensure!(
                 offset + mesh.indices.len() <= MAX_INDICES,
                 "model index budget"
             );
-            self.plan
-                .source
-                .extend(mesh.indices.iter().copied().map(u32::from));
+            for &tri in mesh.indices.as_chunks::<3>().0 {
+                self.plan.source.extend(if single {
+                    oriented(tri, model)
+                } else {
+                    tri.map(u32::from)
+                });
+            }
             sections.push(Section {
                 batch: surface.batch,
                 bounds: mesh.bounds,
@@ -154,10 +262,28 @@ impl Scene {
         Ok(sections)
     }
 
-    fn place(&mut self, p: StaticProp, start: u32, sections: &[Section]) -> Result<()> {
+    fn place(&mut self, copy: Instance, start: u32, sections: &[Section]) -> Result<()> {
+        let p = copy.prop;
         let origin = p.position;
-        let first = usize::from(p.first_leaf);
-        let last = first + usize::from(p.leaf_count);
+        let basis = rotation(p.angles) * copy.dynamic_scale.unwrap_or(1.);
+        let mut first = usize::from(p.first_leaf);
+        let mut last = first + usize::from(p.leaf_count);
+        if copy.dynamic_scale.is_some() && !sections.is_empty() {
+            let bounds = sections
+                .iter()
+                .fold(Bounds::EMPTY, |b, s| b.union(s.bounds))
+                .transformed(basis, origin);
+            first = self.plan.prop_leaves.len();
+            if !self
+                .plan
+                .visibility
+                .append_leaves(bounds, &mut self.plan.prop_leaves)
+                || self.plan.prop_leaves.len() > 1 << 22
+            {
+                self.plan.prop_leaves.truncate(first);
+            }
+            last = self.plan.prop_leaves.len();
+        }
         let leaves = &self.plan.prop_leaves[first..last];
         let distant = self.sky.area.is_some_and(|area| {
             if leaves.is_empty() {
@@ -177,7 +303,10 @@ impl Scene {
         } else {
             (origin, 1., 0)
         };
-        let transform = rotation(p.angles) * scale;
+        let gate = fade_distance(p, scale).map_or(0, |distance| {
+            self.plan.gate(Bounds::point(origin), distance, false)
+        });
+        let transform = basis * scale;
         let row = |i| transform.row(i).extend(origin[i]).to_array();
         let id = self.placements.len() as u32;
         self.placements.push(Placement {
@@ -201,6 +330,7 @@ impl Scene {
                 Members::Prop(first..last)
             };
             self.plan.pieces.push(Piece {
+                gate,
                 batch,
                 center: bounds.center(),
                 radius: bounds.half_size().length(),

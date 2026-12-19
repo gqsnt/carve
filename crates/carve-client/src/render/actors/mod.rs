@@ -79,6 +79,7 @@ pub struct Actors {
     pub runners: usize,
     pub zones: usize,
     lines: course::Lines,
+    beams: Vec<crate::scene::Beam>,
 }
 
 fn stream(d: &Device, count: usize) -> Buffer {
@@ -91,7 +92,13 @@ fn stream(d: &Device, count: usize) -> Buffer {
 }
 
 impl Actors {
-    pub fn new(gpu: &Gpu, world: &World, format: TextureFormat) -> Self {
+    pub fn new(
+        gpu: &Gpu,
+        world: &World,
+        format: TextureFormat,
+        beams: Vec<crate::scene::Beam>,
+    ) -> Self {
+        let capacity = 128 + beams.len() + 16;
         let d = &gpu.device;
         let shader = d.create_shader_module(include_wgsl!("runner.wgsl"));
         let layout = d.create_pipeline_layout(&PipelineLayoutDescriptor {
@@ -160,8 +167,9 @@ impl Actors {
             #[cfg(all(test, feature = "audio"))]
             ghost_calls: Default::default(),
             mesh,
-            buffer: stream(d, 128),
-            parts: Vec::with_capacity(128),
+            buffer: stream(d, capacity),
+            parts: Vec::with_capacity(capacity),
+            beams,
             motions: [Gait::default(); RUNNERS],
             runners: 0,
             zones: 0,
@@ -251,6 +259,17 @@ impl Actors {
                 hull.max.z,
                 tint,
                 (0.024 * (edge - 3.)).min(0.89),
+            );
+        }
+        for beam in &self.beams {
+            course::emit(
+                &mut self.parts,
+                cam,
+                beam.start,
+                beam.end,
+                [beam.width * 0.5, cam.slope() / height.max(1) as f32],
+                beam.color * 1.5,
+                beam.alpha,
             );
         }
         if ui.zones_visible() {

@@ -45,6 +45,7 @@ impl WorldPipelines {
                     Stage::VERTEX,
                     buffer(BufferBindingType::Storage { read_only: true }),
                 ),
+                layout_entry(7, Stage::FRAGMENT, filtered(TextureViewDimension::D3)),
             ],
         });
         let layer = device.create_bind_group_layout(&BindGroupLayoutDescriptor {

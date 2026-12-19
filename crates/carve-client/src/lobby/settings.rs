@@ -316,7 +316,7 @@ impl Lobby {
         play.hud.set_labels(self.options.binds.labels());
         play.ui.hints = self.options.binds.course_hints();
         play.fov = self.options.fov;
-        play.world.exposure = self.options.exposure;
+        play.world.set_exposure(self.options.exposure);
         #[cfg(feature = "audio")]
         if let Some(output) = &mut play.game.sound {
             output.levels(self.options.profile.data.audio);

@@ -384,8 +384,9 @@ impl PreparedScene {
             .camera
             .map_or(eye, |[x, y, z, ..]| Vec3::new(x, y, z));
         scene.plan.cull = o.cull;
+        let beams = std::mem::take(&mut scene.atmosphere.beams);
         let mut world = World::streaming(gpu, scene, format, assets, eye)?;
-        world.exposure = o.exposure;
+        world.set_exposure(o.exposure);
         println!(
             "textures  {:?}  images {} B  geometry {} B",
             world.assets, world.image_bytes, world.geometry_bytes
@@ -396,7 +397,7 @@ impl PreparedScene {
             o.binds.sensitivity, o.binds.yaw, o.binds.pitch
         );
 
-        let actors = Actors::new(gpu, &world, format);
+        let actors = Actors::new(gpu, &world, format, beams);
         gpu.check()?;
         ensure!(running(), "Loading cancelled");
 
