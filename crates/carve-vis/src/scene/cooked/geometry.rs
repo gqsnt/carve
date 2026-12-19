@@ -232,10 +232,13 @@ pub(super) fn read_metadata(data: &[u8], version: u16) -> Result<(Meta, Identity
             z: r.floats()?,
             info: [r.word()?, r.word()?, r.word()?, r.word()?],
         };
+        let near = f32::from_bits(p.info[2]);
+        let far = f32::from_bits(p.info[3]);
         ensure!(
             p.info[0] < MAX_VERTICES as u32
                 && matches!(p.info[1], 0 | SKY_WORLD)
-                && p.info[2..] == [0, 0],
+                && (p.info[2..] == [0, 0]
+                    || (version >= 3 && p.info[1] == 0 && near > 0. && near < far && far <= 1e9)),
             "bad placement"
         );
         placements.push(p);
@@ -253,6 +256,7 @@ pub(super) fn read_metadata(data: &[u8], version: u16) -> Result<(Meta, Identity
         };
         ensure!(
             m.base == p.info[0]
+                && p.info[2..] == [0, 0]
                 && m.entity <= 1_000_000
                 && (1.0..=256.).contains(&m.scale)
                 && m.previous == Vec3::ZERO
@@ -459,7 +463,25 @@ pub(super) fn read_plan(
                 "invalid instance encoding"
             );
             let slot = ((instance - props::PROP_START) >> 16) as usize;
-            placements.get(slot).context("invalid transform")?.info[0]
+            let transform = placements.get(slot).context("invalid transform")?;
+            if transform.info[3] != 0 {
+                // The gate was bounded by gates.len() above. Zero is
+                // reserved for pieces that never change with distance.
+                ensure!(gate != 0, "missing fade gate");
+                let cut = &mut p.gates[gate as usize - 1];
+                let origin = Vec3::new(transform.x[3], transform.y[3], transform.z[3]);
+                let start = f32::from_bits(transform.info[2]);
+                ensure!(
+                    !cut.beyond
+                        && cut.distance.to_bits() == transform.info[3]
+                        && cut.bounds.min == origin
+                        && cut.bounds.max == origin
+                        && (cut.fade_start == 0. || cut.fade_start == start),
+                    "invalid fade gate"
+                );
+                cut.fade_start = start;
+            }
+            transform.info[0]
         } else {
             0
         };

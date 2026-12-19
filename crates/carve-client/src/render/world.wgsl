@@ -77,7 +77,13 @@ fn vs(@builtin(vertex_index) key:u32) -> Varying {
         let packed=unpack4x8snorm(v.n);
         let n=packed.xyz;
         let normal=vec4f(normalize(vec3f(dot(inst.x.xyz,n),dot(inst.y.xyz,n),dot(inst.z.xyz,n))),packed.w);
-        return project_vertex(v,position,normal,v.id|inst.info.y);
+        var out=project_vertex(v,position,normal,v.id|inst.info.y);
+        if inst.info.w!=0u {
+            let limits=bitcast<vec2f>(inst.info.zw);
+            let d=distance(view.eye.xyz,vec3f(inst.x.w,inst.y.w,inst.z.w));
+            out.tint.a*=clamp((limits.y-d)/(limits.y-limits.x),0.,1.);
+        }
+        return out;
     }
     let v=geometry[key];
     return project_vertex(v,vec3f(v.x,v.y,v.z),unpack4x8snorm(v.n),v.id);

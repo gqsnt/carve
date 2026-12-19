@@ -163,9 +163,9 @@ impl World {
         if placements.is_empty() {
             placements.push(crate::scene::Placement::zeroed());
         }
-        let geometry_bytes = size_of_val(vertices.as_slice())
-            + size_of_val(placements.as_slice())
-            + 4 * plan.capacity();
+        let index_bytes = 4 * plan.capacity();
+        let geometry_bytes =
+            size_of_val(vertices.as_slice()) + size_of_val(placements.as_slice()) + index_bytes;
         let usage = if moving.is_empty() {
             BufferUsages::STORAGE
         } else {
@@ -179,11 +179,7 @@ impl World {
         );
         drop(vertices);
         drop(placements);
-        let indices = buffer(
-            "Visible indices",
-            BufferUsages::INDEX,
-            4 * plan.capacity() as u64,
-        );
+        let indices = buffer("Visible indices", BufferUsages::INDEX, index_bytes as u64);
         let wrap = sampler(d, AddressMode::Repeat, 4);
         let clamp = sampler(d, AddressMode::ClampToEdge, 1);
         let light = upload::lightmap(gpu, &atlas);
@@ -309,17 +305,7 @@ impl World {
     pub fn prepare(&mut self, gpu: &Gpu, camera: Camera) {
         self.stream.advance(gpu, &mut self.assets);
         if self.plan.update(camera) {
-            let bytes = 4 * self.plan.indices.len() as u64;
-            if bytes > self.indices.size() {
-                self.geometry_bytes -= self.indices.size() as usize;
-                self.indices = gpu.device.create_buffer(&BufferDescriptor {
-                    label: Some("Expanded visible indices"),
-                    size: bytes.next_multiple_of(1024 * 1024),
-                    usage: BufferUsages::INDEX | BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                self.geometry_bytes += self.indices.size() as usize;
-            }
+            debug_assert!(4 * self.plan.indices.len() as u64 <= self.indices.size());
             gpu.write_buffer(&self.indices, 0, cast_slice(&self.plan.indices));
         }
         let weight = self.correction.as_ref().map_or(0., |c| {

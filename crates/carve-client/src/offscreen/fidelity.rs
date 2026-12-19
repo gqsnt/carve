@@ -164,6 +164,7 @@ fn synthetic_visual_and_editor_views() -> Result<()> {
     let clear = view(&mut play, "portal-open", -164., -4096.)?;
     let closed = view(&mut play, "portal-closed", -192., -4096.)?;
     let front = view(&mut play, "studio-front", -195., 2048.)?;
+    let half = view(&mut play, "studio-midpoint", -225., 2048.)?;
     let far = view(&mut play, "studio-faded", -250., 2048.)?;
     let back = view(&mut play, "studio-back", 195., 2048.)?;
     let beam = view(&mut play, "dynamic-laser", -180., 4096.)?;
@@ -204,6 +205,9 @@ fn synthetic_visual_and_editor_views() -> Result<()> {
     );
     let editor = capture(&mut play, &gpu, &target, &out, "editor", eye)?;
     let orange = |p: &[u8]| count(p, |r, g, b| r > 210 && g < 170 && b < 80);
+    let mid = count(&half, |r, g, b| r > 140 && r < 200 && g < 140 && b < 110);
+    println!("mid-fade orange pixels={mid}");
+    ensure!(mid > 10000 && orange(&half) == 0, "prop fade interpolation");
     let bright = |p: &[u8]| count(p, |r, g, b| r > 220 && g > 140 && b < 120);
     let green = count(&beam, |r, g, b| r < 110 && g > 220 && b < 165);
     println!(
@@ -268,8 +272,16 @@ fn synthetic_visual_and_editor_views() -> Result<()> {
     #[cfg(feature = "audio")]
     {
         let mut owned = 0;
-        for i in 0..24 {
-            play.eye = Some([if i % 2 == 0 { -164. } else { -192. }, -4096., 80., 0., 0.]);
+        for i in 0..48 {
+            let (x, y) = [
+                (-164., -4096.),
+                (-192., -4096.),
+                (-195., 2048.),
+                (-225., 2048.),
+                (-250., 2048.),
+                (-225., 2048.),
+            ][i % 6];
+            play.eye = Some([x, y, 80., 0., 0.]);
             gpu.upload_counts();
             let counts = allocation_counter::measure(|| {
                 play.ui.update(&play.game, Duration::from_millis(5));
@@ -279,7 +291,7 @@ fn synthetic_visual_and_editor_views() -> Result<()> {
             owned += counts.count_total - staging;
             gpu.wait(play.submit_prepared(&gpu, &target.color, &target.depth, None)?)?;
         }
-        println!("editor+gate crossings frames=24 owned allocations={owned}");
+        println!("editor+gate crossings frames=48 owned allocations={owned}");
         assert_eq!(owned, 0);
     }
     println!("validation errors {}", gpu.errors());

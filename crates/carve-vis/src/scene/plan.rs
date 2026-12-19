@@ -7,7 +7,9 @@ pub(super) struct Gate {
     pub bounds: Bounds,
     pub distance: f32,
     pub beyond: bool,
+    pub fade_start: f32,
     visible: bool,
+    fading: bool,
 }
 
 #[derive(Default)]
@@ -154,7 +156,9 @@ impl Plan {
             bounds,
             distance,
             beyond,
+            fade_start: 0.,
             visible: false,
+            fading: false,
         });
         self.gates.len() as u32
     }
@@ -171,11 +175,16 @@ impl Plan {
         let mut margin = f32::INFINITY;
         let mut changed = false;
         for g in &mut self.gates {
-            let d = eye.distance(eye.clamp(g.bounds.min, g.bounds.max)) - g.distance;
-            let visible = (d > 0.) == g.beyond;
-            changed |= visible != g.visible;
+            let distance = eye.distance(eye.clamp(g.bounds.min, g.bounds.max));
+            let visible = (distance > g.distance) == g.beyond;
+            let fading = visible && g.fade_start > 0. && distance > g.fade_start;
+            changed |= visible != g.visible || fading != g.fading;
             g.visible = visible;
-            margin = margin.min(d.abs());
+            g.fading = fading;
+            margin = margin.min((distance - g.distance).abs());
+            if g.fade_start > 0. {
+                margin = margin.min((distance - g.fade_start).abs());
+            }
         }
         self.margin_sq = margin * margin;
         self.gate_eye = Some(eye);
@@ -218,7 +227,7 @@ impl Plan {
             self.blend.reserve_exact(
                 self.pieces
                     .iter()
-                    .filter(|p| p.batch.pass >= Pass::Blend)
+                    .filter(|p| p.batch.pass >= Pass::Blend || p.gate != 0)
                     .count(),
             );
             self.draws.reserve_exact(self.pieces.len());
@@ -233,7 +242,11 @@ impl Plan {
         self.blend.clear();
         let planes = camera.planes();
         let visible = |v: &[Leaf]| v.is_empty() || v.iter().any(|l| l.visible(&self.row));
-        let mut append = |piece: &Piece| {
+        let mut append = |piece: &Piece, pass: Pass| {
+            let batch = Batch {
+                pass,
+                ..piece.batch
+            };
             let offset = self.indices.len() as u32;
             let src = &self.source[piece.indices.start as usize..piece.indices.end as usize];
             if piece.instance == 0 {
@@ -243,19 +256,26 @@ impl Plan {
             }
             let end = self.indices.len() as u32;
             if let Some(draw) = self.draws.last_mut()
-                && draw.batch.join(piece.batch)
+                && draw.batch.join(batch)
             {
                 draw.indices.end = end;
             } else {
                 self.draws.push(Draw {
-                    batch: piece.batch,
+                    batch,
                     indices: offset..end,
                 });
             }
         };
         for (i, p) in self.pieces.iter().enumerate() {
-            if p.gate != 0 && !self.gates[p.gate as usize - 1].visible {
-                continue;
+            let mut blend = p.batch.pass >= Pass::Blend;
+            if p.gate != 0 {
+                let gate = &self.gates[p.gate as usize - 1];
+                if !gate.visible {
+                    continue;
+                }
+                // Opaque models keep their depth writes outside the fade
+                // band. Inside it, sort with the regular translucent draws.
+                blend |= gate.fading && p.batch.pass == Pass::Opaque;
             }
             let delta = p.center - camera.eye;
             if !self.full && planes.iter().any(|n| delta.dot(*n) < -p.radius - 48.) {
@@ -291,16 +311,16 @@ impl Plan {
             if let Some(&id) = self.painted.get(i) {
                 self.visible[usize::from(id)] = true;
             }
-            if p.batch.pass <= Pass::Opaque {
-                append(p);
-            } else {
+            if blend {
                 self.blend.push((i, delta.length_squared()));
+            } else {
+                append(p, p.batch.pass);
             }
         }
         self.blend
             .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         for &(i, _) in &self.blend {
-            append(&self.pieces[i]);
+            append(&self.pieces[i], Pass::Blend);
         }
         true
     }

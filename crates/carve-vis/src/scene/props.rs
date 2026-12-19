@@ -114,7 +114,7 @@ fn instances(props: &mut StaticProps, entities: &Entities) -> Vec<Instance> {
     list
 }
 
-fn fade_distance(p: StaticProp, sky_scale: f32) -> Option<f32> {
+fn fade_range(p: StaticProp, sky_scale: f32) -> Option<(f32, f32)> {
     // At default detail the positive per-model scale multiplies the
     // authored range. No fade maximum means unlimited visibility.
     let scale = if p.forced_fade_scale > 0. {
@@ -122,8 +122,10 @@ fn fade_distance(p: StaticProp, sky_scale: f32) -> Option<f32> {
     } else {
         1.
     };
-    let end = p.fade_max_dist * scale * sky_scale;
-    (end > 0.).then_some(end.min(1e9))
+    let end = (p.fade_max_dist * scale * sky_scale).min(1e9);
+    let start = p.fade_min_dist * scale * sky_scale;
+    let interval = start > 0. && start < end;
+    (end > 0.).then_some((if interval { start } else { 0. }, end))
 }
 
 // Studio exports can use different strip winding. The vertex normals
@@ -303,8 +305,17 @@ impl Scene {
         } else {
             (origin, 1., 0)
         };
-        let gate = fade_distance(p, scale).map_or(0, |distance| {
-            self.plan.gate(Bounds::point(origin), distance, false)
+        let mut info = [start, flags, 0, 0];
+        let gate = fade_range(p, scale).map_or(0, |(near, far)| {
+            let id = self.plan.gate(Bounds::point(origin), far, false);
+            if near > 0. && !distant {
+                // The spare placement words carry the fade range to the
+                // vertex shader without any per-frame transform uploads.
+                info[2] = near.to_bits();
+                info[3] = far.to_bits();
+                self.plan.gates[id as usize - 1].fade_start = near;
+            }
+            id
         });
         let transform = basis * scale;
         let row = |i| transform.row(i).extend(origin[i]).to_array();
@@ -313,7 +324,7 @@ impl Scene {
             x: row(0),
             y: row(1),
             z: row(2),
-            info: [start, flags, 0, 0],
+            info,
         });
         ensure!(
             self.plan.pieces.len() + sections.len() <= 1_000_000,

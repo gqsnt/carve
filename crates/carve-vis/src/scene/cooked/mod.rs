@@ -313,13 +313,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Scene, Manifest)> {
             32
         }
         + vertices.len() as u64 * 36
-        + plan
-            .pieces
-            .iter()
-            .map(|p| p.indices.len() as u64)
-            .sum::<u64>()
-            .max(plan.capacity() as u64)
-            * 4
+        + plan.capacity() as u64 * 4
         + meta.placements.len() as u64 * 64
         + library.entries.len() as u64 * 96;
     ensure!(vram <= 768 << 20, "estimated VRAM exceeds 768 MiB");

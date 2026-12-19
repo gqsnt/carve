@@ -200,6 +200,7 @@ fn dynamic_studio_visibility_scale_culling_and_cache_parity() -> Result<()> {
         assert!((scene.placements[1].y[0] - 1.).abs() < 1e-5);
         assert_eq!(scene.plan.gates.len(), 1);
         assert_eq!(scene.plan.gates[0].distance, 30.);
+        assert_eq!(scene.plan.gates[0].fade_start, 12.);
         let bytes = encode(&scene, &id)?;
         let (mut scene, _) = decode(&bytes)?;
         assert_eq!(encode(&scene, &id)?, bytes);
@@ -232,10 +233,30 @@ fn dynamic_studio_visibility_scale_culling_and_cache_parity() -> Result<()> {
             }
         }
         scene.plan.full = true;
-        assert!(scene.plan.update(camera(29.)));
+        let blending = |s: &Scene| {
+            s.plan
+                .draws
+                .iter()
+                .filter(|d| d.batch.pass == Pass::Blend)
+                .map(|d| d.indices.len())
+                .sum::<usize>()
+        };
+        assert!(scene.plan.update(camera(11.)));
+        assert_eq!(blending(&scene), 0);
+        assert!(scene.plan.update(camera(13.)));
+        assert_eq!(blending(&scene), 6);
+        assert!(!scene.plan.update(camera(29.)));
+        assert_eq!(blending(&scene), 6);
         let near = scene.plan.indices.len();
         assert!(scene.plan.update(camera(31.)));
         assert_eq!(scene.plan.indices.len() + 6, near);
+        assert!(scene.plan.update(camera(10.)));
+        assert_eq!(blending(&scene), 0);
+        scene.placements[0].info[2] = f32::NAN.to_bits();
+        assert!(decode(&encode(&scene, &id)?).is_err());
+        scene.placements[0].info[2] = 12_f32.to_bits();
+        scene.plan.pieces[1].gate = 0;
+        assert!(decode(&encode(&scene, &id)?).is_err());
         scene.plan.pieces[1].gate = 2;
         assert!(decode(&encode(&scene, &id)?).is_err());
     }
