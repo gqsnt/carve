@@ -61,9 +61,10 @@ blocked after 30 seconds. Set systemd `TimeoutStopSec` above that ceiling
 in-memory work may be unconfirmed. Check the log and durable rows before
 announcing results. A terminated storage worker closes the Hub with an
 error so the supervisor can restart it. A world panic quarantines that
-generation and leaves its siblings running. Shutdown skips quarantined
-worlds. A panic while draining one generation still lets healthy worlds
-flush their records. Check the log for unconfirmed work in that generation.
+generation and leaves its siblings running. Shutdown logs every quarantined
+generation and skips its callbacks. Unconfirmed work there causes a nonzero
+exit. A panic during drain also fails shutdown while healthy worlds finish
+flushing. Check the log and durable rows for the affected generation.
 
 A ban, invalid proof or over-limit attempt can reject a record after its
 player has disconnected. These are normal rejections. They leave healthy
@@ -72,12 +73,19 @@ or I/O failures during drain still cause a nonzero exit.
 
 ## Pending proof recovery
 
-Only a failed proof check changes `PendingReview` to `Invalidated`. A
-verifier panic or unavailable verifier leaves the proof pending. After
-an infrastructure error, failed scan or failed publication, the worker
+A live verifier panic or an unavailable worker puts the candidate into
+`PendingReview`. An unsupported proof version, simulation profile or map
+format stays pending for a compatible worker. A rejected proof, ban or
+erased account can invalidate the attempt at publication. After an
+infrastructure error, failed scan or failed publication, the worker
 waits five seconds before scanning again. Check the database, blob store
 and verifier log if the same error recurs. PostgreSQL reconnects before
-handling queued account lookups on a retry.
+handling queued account lookups on a retry. Backfill success and rejection
+counts advance only after the database accepts the decision.
+
+PostgreSQL uses a 10-second statement timeout for live storage, listeners
+and Hub connections. Archive, preview and operator statements get 10 minutes.
+Both paths retain a five-second lock timeout.
 
 The first writable open creates `audit_by_detail` on `audit_log(detail)`
 if missing, including on existing v11 databases. Allow time to build the

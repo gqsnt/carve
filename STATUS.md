@@ -4,6 +4,13 @@
 
 Upgrade both endpoints to [CRV20 + CRS2 and CET3](docs/UDP.md). Start with [server setup and upgrades](README.md#host-on-loopback). Both databases use [schema v11](docs/STORAGE.md). The [v3 decision record](docs/ADR_V3_FREEZE.md) sets the protocol and rollout boundaries.
 
+## Wave 2.5 · v0.5.5 milestone
+
+1. Transfer with a warm local map while another player joins the destination. Check that the scene opens. A refusal should leave the client in the menu with a reason.
+2. Follow the [zone editor guide](README.md#edit-a-course) on a writable practice course. Check both clicks, the highlighted face, spawn arrow, undo and Save. On a Hub, verify the second player's course after a change.
+3. Recook visual caches for the new distance gates, lighting and prop data. This client reads v2 and writes v3. The simulation format, CRV20 framing and schema v11 stay in place.
+4. See [pending proof recovery](docs/OPERATIONS.md#pending-proof-recovery) for mixed-version deployments and [erasure](docs/STORAGE.md#erasure-and-active-bans) for retention.
+
 ## Wave 2.4 · client and recovery checks
 
 Use the normal release client for Play, Pause and Settings. An existing ESDF profile and its binds should load unchanged. The HUD samples live numbers together at **20 Hz** in local play, live spectate and replays. Vertical speed remains opt-in. Starts, splits, finishes, teleports, pause changes and replay seeks or steps should show the new values immediately.

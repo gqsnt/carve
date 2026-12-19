@@ -80,6 +80,8 @@ The privileged Rust API is `carve_db::authority::manage(source, Operation::Impor
 
 Use `--manage erase ISSUER PROVIDER SUBJECT` with the authority configuration. An active ban requires the configured sanction key. Erasure removes plaintext identity links and identifying moderation detail while preserving the account tombstone and run IDs. Only an active ban produces a block for each linked principal. Permanent takes precedence, otherwise the latest active expiry wins. The token is HMAC-SHA256 over `carve/sanction-block/v1\0` (a final zero byte) followed by issuer, provider and subject in order. Each UTF-8 field starts with its byte length as a little-endian u32.
 
+Erasure publishes a policy change. Active sessions are disconnected and later bans or mutes against that account fail. The automatic review marker keeps its non-personal course digest, including when erasing accounts admitted by older v11 writers. After verification, an erased pending candidate is invalidated. Its `release_erased_proof` audit entry permanently prevents restoration and releases that attempt's external ghost and input pins. Other attempts, incidents and immutable simulation objects still retain their references. A digest already removed by a previous version cannot be reconstructed by this change.
+
 Resolution checks blocks before account allocation and purges expired entries. Use `--manage unban ISSUER PROVIDER SUBJECT` for each blocked principal being released. The operation works without the old identity link. Unkeyed admission fails closed while blocks remain. Backups and old recovery files may still contain prior identifying data. Restrict access and carry erasures forward when restoring a historical snapshot.
 
 ## Back up and verify
@@ -137,7 +139,7 @@ target/release/carve-lab gc-blobs practice.sqlite
 target/release/carve-lab gc-blobs --postgres-env CARVE_EU_DATABASE_URL deploy/shared/blobs
 ```
 
-Preview is read-only and can run alongside a live v11 server. Stop **all** processes using the realm, verify the database and blob path belong together, then repeat with `--delete` at the end. Destructive collection requires an exclusive file lock plus a PostgreSQL advisory lock on that backend. It retains all immutable simulation objects, including superseded cooks, and every database reference. It removes only correctly named unreferenced objects. A failed publication can leave such files. Budget space for every successful cook.
+Preview is read-only and can run alongside a live v11 server. Stop **all** processes using the realm, verify the database and blob path belong together, then repeat with `--delete` at the end. Destructive collection requires an exclusive file lock plus a PostgreSQL advisory lock on that backend. It retains all immutable simulation objects, including superseded cooks, and all live payload pins. It removes only correctly named unreferenced objects. A failed publication can leave such files. Budget space for every successful cook.
 
 ## Admission and verification under load
 
@@ -168,7 +170,7 @@ again under the database lock. Success activates the attempt, rebuilds
 the personal best and publishes a reset epoch. Failure invalidates the
 attempt with an audit reason. Another Hub's decision or an intervening
 operator review takes precedence. Manual review rows are never selected
-by the automatic queue. An unreadable object stays pending for retry.
+by the automatic queue. An unreadable object or unsupported proof format stays pending for retry.
 Check the storage log and use the backup repair procedure above.
 
 This uses the existing v11 audit and eligibility tables. Keep audit

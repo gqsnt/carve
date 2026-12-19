@@ -49,7 +49,7 @@ fullscreen = false
 vsync = false
 fps = 360
 fov = 90
-exposure = 2
+exposure = 2 # 2 follows the map's lighting and tonemap settings. Other values override them.
 shaded = false
 texture_limit = 1024
 
