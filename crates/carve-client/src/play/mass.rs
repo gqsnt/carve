@@ -16,7 +16,7 @@ use std::{
     net::{SocketAddr, UdpSocket},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread,
@@ -199,43 +199,40 @@ fn options(root: &Path, hub: SocketAddr, name: &str) -> Result<Options> {
     Ok(o)
 }
 
-// Keep all established peers polling while the bounded set of load
-// workers verifies private inputs and creates complete, independent scenes.
+// All clients share one loopback address. Space preflights and joins within
+// the Hub's 8/s admission budget, servicing earlier sessions meanwhile.
+// The measured Commit-to-present batch still starts with every scene ready.
 fn load<T: Send>(
     n: usize,
-    task: impl Fn(usize) -> Result<T> + Sync,
-    mut service: impl FnMut() -> Result<()>,
+    idle: Duration,
+    mut task: impl FnMut(usize) -> Result<T> + Send,
+    mut service: impl FnMut(&mut [T]) -> Result<()>,
 ) -> Result<Vec<T>> {
-    let next = AtomicUsize::new(0);
     let start = Instant::now();
     thread::scope(|scope| {
         let (tx, rx) = mpsc::channel();
-        for _ in 0..n.min(12) {
-            let tx = tx.clone();
-            let next = &next;
-            let task = &task;
-            scope.spawn(move || {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n || tx.send((i, task(i))).is_err() {
-                        break;
-                    }
+        scope.spawn(move || {
+            for i in 0..n {
+                let started = Instant::now();
+                if tx.send(task(i)).is_err() {
+                    break;
                 }
-            });
-        }
-        drop(tx);
+                if i + 1 < n {
+                    thread::sleep(Duration::from_millis(130).saturating_sub(started.elapsed()));
+                }
+            }
+        });
         let mut rows = Vec::with_capacity(n);
         while rows.len() < n {
-            match rx.recv_timeout(Duration::from_millis(1)) {
-                Ok((i, row)) => rows.push((i, row?)),
+            match rx.recv_timeout(idle) {
+                Ok(row) => rows.push(row?),
                 Err(mpsc::RecvTimeoutError::Disconnected) => bail!("load worker stopped"),
                 _ => (),
             }
-            service()?;
+            service(&mut rows)?;
             ensure!(start.elapsed() < TIMEOUT, "preload timed out");
         }
-        rows.sort_unstable_by_key(|r| r.0);
-        Ok(rows.into_iter().map(|(_, v)| v).collect())
+        Ok(rows)
     })
 }
 
@@ -254,6 +251,7 @@ fn rotate(
     source.capture.benchmark = 1; // redirect only audio output to the real null device
     let staged = load(
         n,
+        Duration::from_millis(1),
         |i| {
             let mut o = source.clone();
             o.name = format!("Pilot{i:03}");
@@ -261,22 +259,16 @@ fn rotate(
             let scene = PreparedScene::upload(&o, gpu, format, SIZE, initial, || true)?;
             Ok((o, scene, sound))
         },
-        || Ok(()),
+        |_| Ok(()),
     )?;
     gpu.drain()?;
     println!("source scenes={n}");
-    let jobs: Vec<_> = staged
-        .into_iter()
-        .map(|p| std::sync::Mutex::new(Some(p)))
-        .collect();
+    let mut jobs = staged.into_iter();
     let mut runners = load(
         n,
+        Duration::from_millis(1),
         |i| {
-            let (mut o, scene, sound) = jobs[i]
-                .lock()
-                .ok()
-                .and_then(|mut slot| slot.take())
-                .context("source claimed twice")?;
+            let (mut o, scene, sound) = jobs.next().context("missing source")?;
             o.connect = Some(links[i]);
             let mut play = Box::new(scene.join(&o, || true)?);
             play.game.sound = Some(Box::new(
@@ -304,7 +296,7 @@ fn rotate(
                 presented: None,
             })
         },
-        || Ok(()),
+        |connected| connected.iter_mut().try_for_each(Runner::poll),
     )?;
     ensure!(
         runners.iter().map(|r| r.id.0).collect::<HashSet<_>>().len() == n,
@@ -340,8 +332,10 @@ fn rotate(
         })
         .collect();
     let dest = options(root, hub, DST)?;
+    let mut during_prepare = 0;
     let scenes = load(
         n,
+        Duration::ZERO, // present waits for each GPU fence
         |i| {
             let mut o = dest.clone();
             o.name = format!("Pilot{i:03}");
@@ -354,13 +348,18 @@ fn rotate(
                 || true,
             )?))
         },
-        || {
-            for r in &mut runners {
-                r.poll()?;
-            }
+        |_| {
+            runners.iter_mut().try_for_each(Runner::poll)?;
+            // The window continues presenting the source while its loader
+            // works. Exercise each surface in turn on the shared device.
+            let i = during_prepare % n;
+            screens[i].present(gpu, &mut runners[i].play, None, Duration::ZERO)?;
+            during_prepare += 1;
             Ok(())
         },
     )?;
+    ensure!(during_prepare >= n, "source presentation stalled");
+    println!("source frames during Prepare={during_prepare}");
     gpu.drain()?;
     for (r, scene) in runners.iter_mut().zip(scenes) {
         ensure!(r.play.game.device_opens() == 1, "missing device");
@@ -501,26 +500,35 @@ fn trial(el: &ActiveEventLoop) -> Result<()> {
         .collect::<std::io::Result<Vec<_>>>()?;
     let (tx, rx) = mpsc::channel();
     let stop = AtomicBool::new(false);
-    thread::scope(|s| -> Result<()> {
+    let population = thread::scope(|s| -> Result<usize> {
         let server = &mut hub;
         let worker = s.spawn(move || server.serve(Some(Duration::from_secs(170)), Some(rx)));
         let bridge = s.spawn(|| relay(addr, &sockets, &stop));
-        let result = rotate(&gpu, &screens, &root, addr, &links, &tx, hold);
+        // Check the live Hub after presentation, while the sessions are
+        // still connected. Always stop both threads, even if the query fails.
+        let result = rotate(&gpu, &screens, &root, addr, &links, &tx, hold).and_then(|runners| {
+            let reply = carve_net::query(addr, Duration::from_secs(2))?;
+            Ok((runners, usize::from(reply.info.players)))
+        });
         stop.store(true, Ordering::Release);
         let _ = tx.send("quit".into());
         worker.join().map_err(|_| anyhow::anyhow!("Hub failed"))??;
         let stats = bridge.join().map_err(|_| anyhow::anyhow!("relay failed"))?;
-        let _active = result?;
+        let (_active, population) = result?;
         stats?;
-        Ok(())
+        Ok(population)
     })?;
     let t = hub.traffic();
-    println!("transfer traffic={t:?} population={}", hub.population());
+    println!(
+        "transfer traffic={t:?} population={population} after_quit={}",
+        hub.population()
+    );
     ensure!(
         t.joined == count as u64
             && t.transfers == t.joined
             && t.declined == 0
-            && hub.population() == count
+            && population == count
+            && hub.population() == 0
             && t.send_errors == 0
             && t.plugin_errors == 0
             && t.io_overflows == 0,

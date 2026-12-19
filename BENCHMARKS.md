@@ -4,6 +4,8 @@
 
 With Wave 2.4 and later, build `cargo build --release -p carve-client --features qualification` before using historical commands with `--render`, `--camera` or `--benchmark`. Use the same feature for the `views` example. The measurements below retain their original revision and build settings.
 
+The Wave 2.4 transfer fixture spaces preflights and joins within the [single-address admission budget](docs/UDP.md#discovery-and-admission) and continues presenting the source on each surface during Prepare. All clients have independent scenes ready before the timed batch. The fixture still includes each destination present and GPU fence in the Commit interval. It checks the live Hub population before quit and an empty Hub afterward. Compare absolute results within this setup. Earlier trials used a different loading schedule.
+
 [Targets](TARGETS.md) define nine rows. Use the local `artifacts/wave1_5/summary.md` for the results at the checked-out SHA. It lists every attempt and links to the hashed raw traces. The JSONL ledger and raw data stay outside Git. Only receipts generated after the source commit with a clean checkout qualify. The earlier checkpoints below document decisions, including failed attempts. The seal, local test data and private term list are required for an authoritative run. Reports for previous releases use different boundaries.
 
 All local release measurements use Linux x86-64 on a Core i5-13600K, 30 GiB RAM, Samsung 980 PRO 1 TB on ext4 and GeForce RTX 2060 SUPER. The system runs Ubuntu 26.04.1, Linux 7.0.0-48-generic, NVIDIA 595.112.07, Rust 1.100.1, release ThinLTO and PostgreSQL 18.7. Graphics tests name their adapter. A virtual Wayland output and Lavapipe test functionality. Neither measures physical scanout.

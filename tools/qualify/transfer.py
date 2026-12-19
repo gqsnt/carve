@@ -60,6 +60,7 @@ def check(out, n, delay):
     need("RTX 2060 SUPER Vulkan 720x405" in out and "Server full" not in out, "presentation or admission")
     links, up, down, tx, rx = fields(out, r"relay links=(\d+) up=(\d+) down=(\d+) min_up_us=(\d+) min_down_us=(\d+)")
     need(links == n and min(up, down) >= n and min(tx, rx) >= 25_000, "RTT or links")
+    need(fields(out, r"source frames during Prepare=(\d+)")[0] >= n, "source presentation stalled")
     event = fields(out, r"(hop prepared=.*)", str)[0]
     v = {k: int(x) for k, x in re.findall(r"(\w+)=(\d+)", event)}
     need(all(v[k] == n for k in ("prepared", "committed", "presented", "devices", "sessions")),
@@ -71,7 +72,8 @@ def check(out, n, delay):
     need(min(elapsed) >= 50_000 and all(t <= b for t, b in zip(elapsed, batch)), "impossible handoff")
     need(len(re.findall(r"Transferred +bhop_strvfe02 +[\d.]+ ms from Commit +device_opens=1", out)) == n,
          "device reopened or missing presentation")
-    need(fields(out, r"transfer traffic=.*population=(\d+)") == [n], "population")
+    need(fields(out, r"transfer traffic=.*population=(\d+) after_quit=(\d+)") == [n, 0],
+         "population before and after shutdown")
     need("declined: 0" in out and "invalid: 0" in out, "wire rejection")
     pss, = fields(out, r"preloaded Pss:\s+(\d+) kB")
     peak, = fields(out, r"preloaded VmHWM:\s+(\d+) kB")

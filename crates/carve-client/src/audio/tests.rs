@@ -266,8 +266,7 @@ fn measure_wave_file() -> Result<()> {
         output = data;
     }
     samples.sort_unstable();
-    let dir =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/wave1_5/audio");
+    let dir = crate::offscreen::capture_dir("wave1_5/audio");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("cues.wav"), &output)?;
     println!(
