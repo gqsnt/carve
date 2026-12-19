@@ -202,6 +202,9 @@ impl Transfer {
 }
 
 #[cfg(test)]
+mod loopback;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc;

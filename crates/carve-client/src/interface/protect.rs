@@ -59,6 +59,7 @@ impl Intent {
             }),
             Self::Ask(ask, kind) => {
                 matches!(ask.choice, Choice::Watch(_))
+                    || (ask.choice == Choice::Alternate && *kind == Kind::Styles)
                     || matches!(ask.choice, Choice::Pick(_))
                         && matches!(kind, Kind::Saves | Kind::Maps | Kind::Styles)
             }
@@ -278,6 +279,13 @@ mod tests {
                     choice: Choice::Pick(2),
                 },
                 Kind::Saves,
+            ),
+            Intent::Ask(
+                carve_net::menu::Ask {
+                    generation: 1,
+                    choice: Choice::Alternate,
+                },
+                Kind::Styles,
             ),
             Intent::Map(Text::from("surf_test")?),
         ] {

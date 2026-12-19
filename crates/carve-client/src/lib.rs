@@ -16,5 +16,7 @@ pub mod options;
 pub mod play;
 pub mod presence;
 pub mod render;
+#[cfg(test)]
+mod test_level;
 pub mod volume;
 pub use carve_vis::scene;

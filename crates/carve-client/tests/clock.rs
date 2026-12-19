@@ -166,3 +166,51 @@ fn practice_tables_bypass_the_paused_input_queue_and_chat_stays_literal() -> Res
     assert_eq!(game.stance(), Stance::Practice);
     Ok(())
 }
+
+#[test]
+fn editor_submission_confirms_a_deep_command_without_holding_enter() -> Result<()> {
+    use carve_client::interface::{ClientModal, Confirmation, Intent, Interface, ModalInput};
+    use carve_sim::game::Phase;
+    use std::time::Instant;
+
+    let mut game = session(TickRate::Hundred)?;
+    game.view.hud.phase = Phase::Running;
+    game.view.hud.elapsed_ns = 5_000_000_001;
+    let mut ui = Interface::default();
+    for modal in [ClientModal::Chat, ClientModal::Console] {
+        ui.open(&mut game, modal);
+        assert_eq!(
+            ui.modal().input(true, game.controls.owner, false),
+            ModalInput::Text
+        );
+        for cmd in ["!p", "!n", "!s2"] {
+            let time = Instant::now();
+            let submit = |ui: &mut Interface, game: &mut Game| {
+                ui.text.insert(cmd);
+                ui.editor_key(game, KeyCode::Enter, None, false)
+            };
+            let first = submit(&mut ui, &mut game);
+            assert!(matches!(first, Intent::Command(line) if line.as_str() == cmd));
+            assert_eq!(
+                ui.protection.request(&game, first, None, time),
+                Intent::None
+            );
+            assert_eq!(ui.protection.prompt(time), Some(Confirmation::Repeat));
+            assert_eq!(ui.modal(), modal);
+            let second = submit(&mut ui, &mut game);
+            let later = time + Duration::from_secs(2);
+            assert_eq!(ui.protection.request(&game, second, None, later), first);
+            assert_eq!(ui.protection.prompt(later), None);
+        }
+    }
+    for line in ["say !p", "say noclip", "say noclip is fun", "say /end"] {
+        ui.text.insert(line);
+        let action = ui.editor_key(&mut game, KeyCode::Enter, None, false);
+        assert!(matches!(action, Intent::Command(text) if text.as_str() == line));
+        assert_eq!(
+            ui.protection.request(&game, action, None, Instant::now()),
+            action
+        );
+    }
+    Ok(())
+}
