@@ -1434,6 +1434,18 @@ fn external_identities(source: carve_db::hub::Source) -> Result<()> {
         let world = d.landing().context("missing world")?;
         Ok(world.session(0).is_none() && world.session(1).is_some())
     })?;
+    let world = d.landing_mut().context("missing world")?;
+    world.set_owners(&[a.0])?;
+    world.command(1, &format!("!ban @{} 1h moderation", b.0))?;
+    d.release(Instant::now())?;
+    let owner = d.landing().and_then(|w| w.session(1)).context("owner")?;
+    assert!(
+        owner
+            .runner
+            .notices()
+            .any(|n| n.text.as_str() == "account erased")
+    );
+    println!("Active erased session evicted and routed !ban refused");
     println!(
         "Steam subject denied on connection #1 before any slot, issuer isolation, unban + role + mute confirmed"
     );

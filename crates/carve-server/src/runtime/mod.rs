@@ -661,7 +661,7 @@ impl ServerRuntime {
         let mut found = None;
         for (i, w) in self.worlds.iter().enumerate() {
             if self.visible(viewer, w)
-                && let Some((id, account)) = w.game.server.target(who)?
+                && let Some((id, account)) = w.game.server.moderation_target(&actor, cmd, who)?
             {
                 ensure!(found.is_none(), "ambiguous target, specify #session");
                 found = Some((i, id, account));

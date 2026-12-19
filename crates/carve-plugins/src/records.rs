@@ -14,13 +14,26 @@ impl Runner {
         Ok((!splits.is_empty()).then(|| Arc::from(splits)))
     }
 
+    fn record_identity(&mut self, wr: Option<&Record>) {
+        self.card.wr_ns = wr.map(|r| r.run.elapsed_ns);
+        self.card.historical =
+            wr.is_some_and(|r| r.provenance == carve_db::Provenance::LegacyImported);
+        self.card.holder = wr.and_then(|r| ArrayString::from(&r.name).ok());
+    }
+
     /// Read by both the local HUD and the change-only reliable publisher.
     /// No board queries are made by either presentation path.
     pub fn context(&self) -> CourseSummary {
         let mut card = self.card;
         card.track = self.board.track;
         card.style = self.board.style;
-        card.wr_ns = self.wr_ns;
+        // A live WR can arrive ahead of the board publication that
+        // identifies its holder. Never carry the old badge across that gap.
+        if card.wr_ns != self.wr_ns {
+            card.holder = None;
+            card.historical = false;
+            card.wr_ns = self.wr_ns;
+        }
         card.pb_ns = self.pr_ns;
         card.invalid_prespeed = self.timer.main.invalid_prespeed;
         if self.phase() != Phase::Finished {
@@ -59,10 +72,7 @@ impl Runner {
         let wr = db.best(self.board, None)?;
         let ranking = db.rank(self.board, self.id)?;
         self.card.tier = db.tier(self.board.map)?.and_then(|t| t.tier);
-        self.card.historical = wr
-            .as_ref()
-            .is_some_and(|r| r.provenance == carve_db::Provenance::LegacyImported);
-        self.card.holder = wr.as_ref().and_then(|r| ArrayString::from(&r.name).ok());
+        self.record_identity(wr.as_ref());
         self.card.rank = ranking.personal.as_ref().and_then(|(place, _)| {
             Some(((*place).try_into().ok()?, ranking.total.try_into().ok()?))
         });
@@ -289,6 +299,7 @@ impl Plugin for PersonalBests {
                 if board == r.board {
                     let time = record.as_ref().map(|b| b.run.elapsed_ns);
                     if world {
+                        r.record_identity(record.as_ref());
                         r.wr_ns = time;
                     } else {
                         r.pr_ns = time;

@@ -57,6 +57,13 @@ fn account(s: &str) -> Result<AccountId> {
     Ok(id)
 }
 
+fn explicit_account(s: &str) -> Result<Option<AccountId>> {
+    s.strip_prefix('@')
+        .or_else(|| s.strip_prefix("account:"))
+        .map(account)
+        .transpose()
+}
+
 pub(crate) struct Actor {
     id: AccountId,
     grants: Grants,
@@ -145,6 +152,26 @@ impl Server {
             grants: self.grants(id, local, now()),
         })
     }
+    pub(crate) fn moderation_target(
+        &self,
+        actor: &Actor,
+        cmd: Moderation,
+        who: &str,
+    ) -> Result<Option<(usize, AccountId)>> {
+        // Erasure also evicts the seat. A moderator using an explicit ID
+        // should still get the sanction error after that eviction.
+        if actor.grants.moderate
+            && matches!(cmd, Moderation::Ban | Moderation::Mute)
+            && let Some(id) = explicit_account(who)?
+        {
+            ensure!(
+                !self.host.access().is_some_and(|a| a.erased(id)),
+                "account erased"
+            );
+        }
+        self.target(who)
+    }
+
     pub(crate) fn target(&self, s: &str) -> Result<Option<(usize, AccountId)>> {
         ensure!(!s.is_empty(), "specify a player, #session or @account");
         if let Some(raw) = s.strip_prefix('#').or_else(|| s.strip_prefix("session:")) {
@@ -154,11 +181,7 @@ impl Server {
                 .lookup(id)
                 .and_then(|i| Some((i, self.session(i)?.runner.id))));
         }
-        let account = s
-            .strip_prefix('@')
-            .or_else(|| s.strip_prefix("account:"))
-            .map(account)
-            .transpose()?;
+        let account = explicit_account(s)?;
         let mut found = self.slots.iter().enumerate().filter_map(|(i, slot)| {
             let r = &slot.as_ref()?.runner;
             account
@@ -222,13 +245,16 @@ impl Server {
                 )
             }
             _ => {
-                let (slot, target) = self.target(who)?.context("player not found")?;
+                let moderator = Actor { id: actor, grants };
+                let (slot, target) = self
+                    .moderation_target(&moderator, cmd, who)?
+                    .context("player not found")?;
                 let context = if cmd == Moderation::Report {
                     self.session(id).context("reporter")?.report_context(target)
                 } else {
                     String::new()
                 };
-                self.apply_online(Actor { id: actor, grants }, slot, cmd, args, context, None)?;
+                self.apply_online(moderator, slot, cmd, args, context, None)?;
                 self.session_mut(id)
                     .context("not connected")?
                     .runner

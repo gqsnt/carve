@@ -264,7 +264,7 @@ fn lineage(source: &Fixture, record: &Record, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn imported(source: &Fixture, record: &Record) -> Result<()> {
+fn imported(source: &Fixture, record: &Record, dir: &Path) -> Result<()> {
     let mut run = record.run;
     run.elapsed_ns = 0;
     let import = |run| manage(source.source(), Operation::ImportLegacyRun(run));
@@ -277,6 +277,20 @@ fn imported(source: &Fixture, record: &Record) -> Result<()> {
     assert_eq!(best.run, run);
     assert_eq!(best.provenance, Provenance::LegacyImported);
     assert_eq!(best.provenance.badge(), " [historical]");
+    {
+        let (arena, _) = cook(dir, 2002, 9)?;
+        let mut game = world(&service, arena)?;
+        let id = game.join_as(run.player, "test", "Aster", false)?;
+        let session = game.session_mut(id).context("legacy WR viewer")?;
+        let card = session.context();
+        assert_eq!(card.wr_ns, Some(run.elapsed_ns));
+        assert!(card.historical && card.holder.is_some());
+        // A live broadcast moves the clock ahead of the rank projection.
+        session.runner.wr_ns = Some(run.elapsed_ns - 1);
+        let card = session.context();
+        assert!(!card.historical && card.holder.is_none());
+        assert_eq!(card.wr_ns, Some(run.elapsed_ns - 1));
+    }
     assert_eq!(source.scalar("SELECT count(*) FROM runs WHERE provenance='legacy_imported'
         AND cin_sha256 IS NULL AND cgh_sha256 IS NULL AND cin_inline IS NULL AND revision_sha256 IS NULL")?,1);
     let error = "legacy imported record has no Carve proof";
@@ -518,7 +532,7 @@ fn storage(source: Fixture) -> Result<()> {
     assert_eq!(replay(&source, &record, &a)?, data);
     restore(&source, &backup, &record, &a)?;
     lineage(&source, &record, &dir)?;
-    imported(&source, &record)?;
+    imported(&source, &record, &dir)?;
     operator_sanctions(&source, &dir)?;
     source.manage(&["check"], true)?;
     fs::remove_dir_all(dir)?;
