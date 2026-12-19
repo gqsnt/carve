@@ -14,20 +14,20 @@ pub enum SpawnTier {
 /// A candidate can be above the floor, but the fall must be clear
 /// and end on stable walkable ground in this runner's collision world.
 pub fn supported(map: &Map, cfg: Physics, pose: Pose) -> bool {
-    let mut state = MapState::default();
     let hull = cfg.body.hull(false);
     let at = pose.position;
     let down = map
-        .world(&state)
+        .world(&MapState::default())
         .trace(at, at - Vec3::Z * 1024., hull, PLAYER_SOLID);
     if down.start_solid || down.all_solid || down.fraction >= 1. || down.normal.z < 0.7 {
         return false;
     }
-    let mut p = Pose {
+    let landed = Pose {
         position: down.end,
         ..pose
-    }
-    .spawn();
+    };
+    let mut state = map.initial_spawn_io(cfg, landed);
+    let mut p = landed.spawn();
     for _ in 0..4 {
         let cmd = p.look();
         let m = map.step(&cfg, &mut p, &mut state, cmd);

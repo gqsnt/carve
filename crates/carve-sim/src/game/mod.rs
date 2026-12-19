@@ -503,6 +503,12 @@ impl MapState {
             .map(|name| name.as_ref())
             .unwrap_or_default()
     }
+    pub fn classname<'a>(&self, map: &'a Map) -> &'a str {
+        map.names
+            .get(self.class as usize)
+            .map(|name| name.as_ref())
+            .unwrap_or_default()
+    }
     fn overflow(&mut self) {
         self.overflows = self.overflows.saturating_add(1);
     }

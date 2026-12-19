@@ -407,6 +407,30 @@ pub(super) fn stable_spawn(
     model: Option<&BrushModel>,
     pose: Pose,
 ) -> Pose {
+    resolve_spawn(map, cfg, world, bounds, model, pose, false)
+}
+
+/// Place an auto-computed box spawn cleanly on the verified floor inside `bounds`
+/// rather than leaving it suspended at `bounds.center()`.
+pub(super) fn floor_spawn(
+    map: &Map,
+    cfg: Physics,
+    world: &impl TraceWorld,
+    bounds: Bounds,
+    pose: Pose,
+) -> Pose {
+    resolve_spawn(map, cfg, world, bounds, None, pose, true)
+}
+
+fn resolve_spawn(
+    map: &Map,
+    cfg: Physics,
+    world: &impl TraceWorld,
+    bounds: Bounds,
+    model: Option<&BrushModel>,
+    pose: Pose,
+    ground_inside: bool,
+) -> Pose {
     let hull = cfg.body.hull(false);
     let floor_at = |top: Vec3| {
         let floor = world.trace(
@@ -418,6 +442,7 @@ pub(super) fn stable_spawn(
         if floor.start_solid
             || floor.normal.z < 0.7
             || !bounds.overlaps(hull.translated(floor.end))
+            || (ground_inside && !bounds.contains(floor.end))
             || model.is_some_and(|m| !m.overlaps(floor.end, hull))
             || world
                 .trace(floor.end, floor.end, hull, carve_sim::PLAYER_SOLID)
@@ -427,12 +452,12 @@ pub(super) fn stable_spawn(
         }
         // Use the real per-runner I/O to distinguish a stable platform
         // from an enabled teleporter, push volume or invisible reset.
-        let mut io = MapState::default();
-        let mut player = Pose {
+        let landed = Pose {
             position: floor.end,
             ..pose
-        }
-        .spawn();
+        };
+        let mut io = map.initial_spawn_io(cfg, landed);
+        let mut player = landed.spawn();
         let cmd = player.look();
         for _ in 0..3 {
             let step = map.step(&cfg, &mut player, &mut io, cmd);
@@ -452,9 +477,13 @@ pub(super) fn stable_spawn(
         .trace(pose.position, pose.position, hull, carve_sim::PLAYER_SOLID)
         .hit()
         && model.is_none_or(|m| m.overlaps(pose.position, hull))
-        && floor_at(pose.position).is_some()
+        && let Some(position) = floor_at(pose.position)
     {
-        return pose;
+        return if ground_inside {
+            Pose { position, ..pose }
+        } else {
+            pose
+        };
     }
     let center = bounds.center();
     let extent = bounds.half_size();

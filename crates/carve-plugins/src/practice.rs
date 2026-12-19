@@ -239,7 +239,7 @@ pub(super) fn stage(s: &Services<'_>, r: &mut Runner, stage: u16, branch: u16) -
 }
 
 fn transfer(s: &Services<'_>, r: &mut Runner, pose: Pose, label: &str) -> Result<()> {
-    let io = MapState::default();
+    let io = s.map.initial_spawn_io(s.physics(), pose);
     let mut player = pose.spawn();
     player.style = r.player.style;
     ensure!(safe(s, &player, &io), "Destination obstructed");

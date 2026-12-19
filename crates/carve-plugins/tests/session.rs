@@ -2695,14 +2695,14 @@ fn authoritative_box_edits_are_atomic_and_clear() -> Result<()> {
     assert!(
         start
             .spawn
-            .is_some_and(|p| start.bounds.contains(p.position))
+            .is_some_and(|p| start.bounds.contains(p.position) && p.position.z < 1.)
     );
     h.command(&m, &mut editor, "!zone box stage 2 300 0 0 364 64 96")?;
     assert!(
         select(&h, 0, ZoneKind::Stage, 2)
             .context("stage")?
             .spawn
-            .is_some()
+            .is_some_and(|p| p.position.z < 1.)
     );
     h.command(
         &m,
@@ -2744,5 +2744,150 @@ fn authoritative_box_edits_are_atomic_and_clear() -> Result<()> {
             .to_string(),
         "zone not found"
     );
+    Ok(())
+}
+
+#[test]
+fn lobby_spawn_class_seeds_start_io_and_verifies_lcl1() -> Result<()> {
+    let mut b = CollisionBuilder::default();
+    b.cuboid(
+        Bounds::new(Vec3::new(-4000., -4000., -64.), Vec3::new(4000., 4000., 0.)),
+        SOLID,
+        0,
+    )?;
+    // Entity 1: lobby trigger_multiple setting classname=beginner
+    b.cuboid(
+        Bounds::new(Vec3::new(-2128., -128., 16.), Vec3::new(-1872., 128., 32.)),
+        TRIGGER,
+        1,
+    )?;
+    // Entity 2: lobby trigger_teleport to spawn
+    b.cuboid(
+        Bounds::new(Vec3::new(-2128., -128., 0.), Vec3::new(-1872., 128., 12.)),
+        TRIGGER,
+        2,
+    )?;
+    // Entity 3: start-room negated class-filtered trigger_teleport
+    b.cuboid(
+        Bounds::new(Vec3::new(-64., -128., 0.), Vec3::new(128., 128., 144.)),
+        TRIGGER,
+        3,
+    )?;
+    let source = br#"
+        { "classname" "worldspawn" }
+        { "classname" "trigger_multiple" "spawnflags" "1" "wait" "0"
+          "OnStartTouch" "!activator,AddOutput,classname beginner,0,-1" }
+        { "classname" "trigger_teleport" "spawnflags" "1" "target" "spawn" }
+        { "classname" "trigger_teleport" "spawnflags" "1" "target" "eject" "filtername" "bfilter" }
+        { "classname" "filter_activator_class" "targetname" "bfilter" "filterclass" "beginner" "Negated" "1" }
+        { "classname" "info_teleport_destination" "targetname" "spawn" "origin" "0 0 8" "angles" "0 0 0" }
+        { "classname" "info_teleport_destination" "targetname" "eject" "origin" "-1000 0 80" "angles" "0 0 0" }
+        { "classname" "info_player_counterterrorist" "origin" "-2000 0 80" "angles" "0 0 0" }
+    "#;
+    let m = Map::compile(Level {
+        collision: b.finish(),
+        entities: Entities::parse(source.to_vec())?,
+        models: vec![world_model()],
+    })?;
+
+    let dir = std::env::temp_dir().join(format!("carve-lobby-class-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let db_path = dir.join("realm.sqlite");
+    let db = Sqlite::open(&db_path)?;
+    let mut h = Host::new(&m, Physics::BHOP, Box::new(db), "bhop_lobby_test", 1, 0)?;
+    let mut editor = h.join(&m, "editor", true)?;
+
+    h.command(&m, &mut editor, "!zone box start -64 -64 0 64 64 144")?;
+    h.command(&m, &mut editor, "!zone box end 240 -64 0 368 64 144")?;
+    let start = h
+        .courses()
+        .zones()
+        .into_iter()
+        .find(|z| z.kind == ZoneKind::Start)
+        .context("missing start zone")?;
+    let spawn = start.spawn.context("missing auto start spawn")?;
+    assert!(start.bounds.contains(spawn.position));
+    assert!(
+        spawn.position.z < 1.,
+        "expected grounded auto spawn, got {:?}",
+        spawn.position
+    );
+
+    h.command(&m, &mut editor, "!r")?;
+    assert_eq!(editor.io.classname(&m), "beginner");
+    assert!(editor.player.position.z < 1.);
+    for _ in 0..10 {
+        let look = editor.player.look();
+        let step = h.step(&m, &mut editor, look)?;
+        assert!(!step.teleported, "runner was ejected from start room");
+        assert!(start.bounds.contains(editor.player.position));
+    }
+
+    let mut finished = false;
+    for _ in 0..400 {
+        let cmd = UserCmd {
+            forward: 450.,
+            yaw: 0.,
+            ..UserCmd::default()
+        };
+        let step = h.step(&m, &mut editor, cmd)?;
+        assert!(!step.teleported);
+        if editor.phase() == Phase::Finished {
+            finished = true;
+            break;
+        }
+    }
+    assert!(finished, "runner did not reach finish");
+    let best = h
+        .boards()
+        .best(editor.board(), None)?
+        .context("missing stored record")?;
+    let (_, _, proof_bytes) = Sqlite::open(&db_path)?.stored_inputs(best.id)?;
+    let verified = carve_plugins::cin::verify(&m, &proof_bytes)?;
+    assert_eq!(verified.run.elapsed_ns, best.run.elapsed_ns);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Mid-map AddOutput classname (unreachable by a zero-input drop from spawns[0])
+    // must never be seeded on !r.
+    let mut b2 = CollisionBuilder::default();
+    b2.cuboid(
+        Bounds::new(Vec3::new(-4000., -4000., -64.), Vec3::new(4000., 4000., 0.)),
+        SOLID,
+        0,
+    )?;
+    b2.cuboid(
+        Bounds::new(Vec3::new(500., -64., 0.), Vec3::new(600., 64., 144.)),
+        TRIGGER,
+        1,
+    )?;
+    b2.cuboid(
+        Bounds::new(Vec3::new(-64., -64., 0.), Vec3::new(64., 64., 144.)),
+        TRIGGER,
+        2,
+    )?;
+    let mid_source = br#"
+        { "classname" "worldspawn" }
+        { "classname" "trigger_multiple" "spawnflags" "1" "wait" "0"
+          "OnStartTouch" "!activator,AddOutput,classname midstage,0,-1" }
+        { "classname" "trigger_teleport" "spawnflags" "1" "target" "eject" "filtername" "mfilter" }
+        { "classname" "filter_activator_class" "targetname" "mfilter" "filterclass" "midstage" "Negated" "1" }
+        { "classname" "info_teleport_destination" "targetname" "eject" "origin" "-1000 0 80" }
+        { "classname" "info_player_counterterrorist" "origin" "0 0 1" }
+    "#;
+    let m2 = Map::compile(Level {
+        collision: b2.finish(),
+        entities: Entities::parse(mid_source.to_vec())?,
+        models: vec![world_model()],
+    })?;
+    let seeded = m2.initial_spawn_io(
+        Physics::BHOP,
+        Pose {
+            position: Vec3::new(0., 0., EPSILON),
+            ..Pose::default()
+        },
+    );
+    assert_eq!(seeded, carve_sim::game::MapState::default());
+    assert_eq!(seeded.classname(&m2), "player");
     Ok(())
 }
