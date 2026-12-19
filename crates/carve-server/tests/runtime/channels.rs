@@ -1612,6 +1612,17 @@ fn automatic_prepares_share_a_bounded_wave_before_and_after_promotion() -> Resul
                 "prewarm={warm} at {ms}ms"
             );
         }
+        if warm {
+            assert_eq!(hub.cancel_plan(0), Some(epoch));
+            hub.promote(0, j, Instant::now())?;
+        }
+        for r in &mut peers {
+            accept(&mut hub, r)?;
+            assert_eq!(r.info.map.as_str(), name);
+            assert_eq!(hub.locate(sid(r)?).map(|p| p.0), hub.find(epoch));
+        }
+        assert_eq!(hub.traffic().transfers, 9);
+        assert_eq!(hub.traffic().declined, 0);
     }
     Ok(())
 }

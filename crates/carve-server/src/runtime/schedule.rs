@@ -198,13 +198,14 @@ impl ServerRuntime {
         let Some(plan) = &self.channels[i].planned else {
             return;
         };
+        let fastdl = self.worlds[j].game.info.has(ServerInfo::FASTDL);
         let mut cursor = plan.cursor;
         while cursor < self.worlds[from].game.peers.len() {
             if self.worlds[from].game.peers[cursor]
                 .as_ref()
                 .is_some_and(|p| p.travel.is_none())
             {
-                if !self.exchanges.offer(now) {
+                if !self.exchanges.offer(now, fastdl) {
                     break;
                 }
                 self.guard_world(from, |hub| {

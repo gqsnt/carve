@@ -150,11 +150,15 @@ impl ServerRuntime {
             if !returning && s.protected_run() && !s.runner.watching() {
                 continue;
             }
-            if !self.exchanges.offer(now) {
+            let first = if returning { landing } else { to };
+            let fastdl = first
+                .into_iter()
+                .chain(landing)
+                .any(|j| self.worlds[j].game.info.has(ServerInfo::FASTDL));
+            if !self.exchanges.offer(now, fastdl) {
                 self.worlds[i].idle_cursor = Some(p);
                 break;
             }
-            let first = if returning { landing } else { to };
             if let Some(j) = first
                 && i != j
                 && self.prepare(i, p, j, true, None, now).is_ok()

@@ -38,12 +38,19 @@ impl Exchanges {
     // Pace automatic rotation separately. Allow room for other exchanges
     // and cap catch-up after a stall, even across simultaneous channels.
     const WAVE: Duration = Self::GLOBAL.saturating_mul(4);
-    pub(super) fn offer(&mut self, now: Instant) -> bool {
+    pub(super) fn offer(&mut self, now: Instant, fastdl: bool) -> bool {
+        // Cold clients authenticate the manifest twice, including the
+        // final identity check after staging. Budget for both exchanges.
+        let cost = if fastdl {
+            Self::GLOBAL * 2
+        } else {
+            Self::GLOBAL
+        };
         self.offers.refill(now, Self::WAVE);
-        if self.offers.credit < Self::GLOBAL {
+        if self.offers.credit < cost {
             return false;
         }
-        self.offers.credit -= Self::GLOBAL;
+        self.offers.credit -= cost;
         true
     }
     const GLOBAL: Duration = Duration::from_millis(8);

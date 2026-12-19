@@ -346,13 +346,16 @@ impl Session {
         Ok(())
     }
 
+    fn loading(&self) -> bool {
+        self.worker.is_some() || self.queued_load.is_some()
+    }
     fn load(&mut self, label: String) -> Result<()> {
         self.load_with(label, None)
     }
     fn load_with(&mut self, label: String, lease: Option<carve_net::auth::Resume>) -> Result<()> {
         self.lobby.question = None;
         self.transfer.cancel();
-        if self.worker.is_some() || self.queued_load.is_some() {
+        if self.loading() {
             return Ok(());
         }
         if let Screen::Game(play) = &self.screen {
@@ -553,7 +556,7 @@ impl Session {
         if self.display.draw(&mut self.screen, &mut self.lobby)? {
             self.dirty = false;
             let now = Instant::now();
-            if self.worker.is_none() {
+            if !self.loading() {
                 self.first_present.get_or_insert(now);
                 self.rendered += 1;
             }
@@ -577,7 +580,7 @@ impl Session {
             && Instant::now() >= self.poll_instance
         {
             self.poll_instance = Instant::now() + Duration::from_millis(180);
-            if self.worker.is_none()
+            if !self.loading()
                 && self.lobby.question.is_none()
                 && let Some(message) = ipc.receive()
             {
@@ -610,9 +613,7 @@ impl Session {
                     },
                 )
             }
-            Screen::Menu(_) if self.worker.is_some() || self.queued_load.is_some() => {
-                Some(now + Duration::from_millis(8))
-            }
+            Screen::Menu(_) if self.loading() => Some(now + Duration::from_millis(8)),
             Screen::Menu(_) if self.occluded || !self.display.visible() => None,
             Screen::Menu(_) => {
                 self.dirty |= self.lobby.poll();

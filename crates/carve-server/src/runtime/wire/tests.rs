@@ -18,6 +18,27 @@ fn resident_world_does_not_report_a_dead_external_worker() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn cold_wave_reserves_room_for_manifest_revalidation() {
+    // Pure token accounting at 64 Hz. No socket or storage worker.
+    let start = Instant::now();
+    let mut budget = Exchanges::new(start);
+    let mut offered = 0u16;
+    for tick in 0..=512 {
+        let now = start + Duration::from_nanos(15_625_000 * tick);
+        let before = offered;
+        while offered < 500 && budget.offer(now, true) {
+            let [hi, lo] = offered.to_be_bytes();
+            let ip = IpAddr::from([198, 18, hi, lo]);
+            assert!(budget.take(ip, now));
+            assert!(budget.take(ip, now));
+            offered += 1;
+        }
+        assert!(offered - before <= 2);
+    }
+    assert_eq!(offered, 500);
+}
+
 fn prove(hub: &ServerRuntime, addr: SocketAddr, nonce: u64) -> Result<(Initiator, Packet)> {
     let identity = hub.info().context("landing")?.identity;
     let init = Initiator::new(Hello::new(nonce, identity, "tester".try_into()?))?;
