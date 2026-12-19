@@ -915,7 +915,9 @@ fn erased_pending(pg: bool) -> Result<()> {
         Some(|_, _| bail!(UnsupportedProof("future profile"))),
     )?;
     f.send(f.row(1, 100, Arc::new(|_| panic!("live verifier failure"))))?;
-    assert!(saved(f.next()?)?.pending_review);
+    let pending = saved(f.next()?)?;
+    assert!(pending.pending_review);
+    assert!(pending.saved.is_none(), "pending WR escaped to the board");
     let counters = f.service.counters();
     let start = Instant::now();
     while counters.errors.load(Acquire) < 2 {
@@ -939,6 +941,24 @@ fn erased_pending(pg: bool) -> Result<()> {
         }
         Ok(archive::preview_sqlite(&path)?.0)
     };
+    // A new admission has no target. Reproduce the older v11 association
+    // and make sure erasure preserves that digest for the next verifier.
+    let old_marker = "UPDATE audit_detail SET target=1 WHERE target IS NULL AND event IN
+        (SELECT id FROM audit_log WHERE actor=0 AND action='verify_wr')";
+    match &source {
+        hub::Source::Sqlite(path) => {
+            assert_eq!(
+                rusqlite::Connection::open(path)?.execute(old_marker, [])?,
+                1
+            );
+        }
+        #[cfg(feature = "postgres")]
+        hub::Source::Postgres(dsn) => {
+            let mut sql = postgres::Client::connect(dsn, postgres::NoTls)?;
+            sql.batch_execute("SET search_path=carve,pg_catalog")?;
+            assert_eq!(sql.execute(old_marker, &[])?, 1);
+        }
+    }
     authority::manage(
         source.clone(),
         authority::Operation::EraseLocal(AccountId(1)),
@@ -982,22 +1002,39 @@ fn erased_pending(pg: bool) -> Result<()> {
         std::thread::sleep(Duration::from_millis(5));
     }
     let check =
-        "SELECT status,(SELECT count(*) FROM bans WHERE account_id=1) FROM runs WHERE player=1";
-    match source {
+        "SELECT status,(SELECT count(*) FROM bans WHERE account_id=1),id FROM runs WHERE player=1";
+    drop(service);
+    assert_eq!(gc()?, 2, "the WR pins both ghost and input files");
+    let (mut store, id) = match &source {
         hub::Source::Sqlite(path) => {
             let sql = rusqlite::Connection::open(path)?;
-            let result: (String, i64) = sql.query_row(check, [], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            assert_eq!(result, ("invalidated".into(), 0));
+            let (status, bans, id): (String, i64, i64) =
+                sql.query_row(check, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            assert_eq!((status, bans), ("invalidated".into(), 0));
+            (archive::Archive::sqlite(path)?, RecordId(id))
         }
         #[cfg(feature = "postgres")]
         hub::Source::Postgres(dsn) => {
-            let mut sql = postgres::Client::connect(&dsn, postgres::NoTls)?;
+            let mut sql = postgres::Client::connect(dsn, postgres::NoTls)?;
             sql.batch_execute("SET search_path=carve,pg_catalog")?;
             let row = sql.query_one(check, &[])?;
             assert_eq!(row.try_get::<_, &str>(0)?, "invalidated");
             assert_eq!(row.try_get::<_, i64>(1)?, 0);
+            (
+                archive::Archive::postgres(dsn, &f.dir.0.join("pgblobs"))?,
+                RecordId(row.try_get(2)?),
+            )
         }
-    }
-    assert_eq!(gc()?, 2, "the WR pins both ghost and input files");
+    };
+    assert_eq!(store.gc(true)?.0, 2);
+    assert_eq!(gc()?, 0);
+    store.check(None)?;
+    let restore = authority::Operation::Review(id, authority::Eligibility::Restored);
+    assert!(
+        authority::manage(source, restore)
+            .unwrap_err()
+            .to_string()
+            .contains("erased proof released")
+    );
     Ok(())
 }
