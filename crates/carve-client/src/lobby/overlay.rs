@@ -60,7 +60,7 @@ impl Page {
     }
     pub fn from_command(cmd: &str) -> Option<Self> {
         use carve_plugins::command::{Action, CommandTable};
-        let cmd = CommandTable::player(cmd).ok()?;
+        let cmd = CommandTable::parse(cmd).ok()?;
         Some(match cmd.action {
             Action::WorldRecord | Action::Top if cmd.args.is_empty() => Self::Ranks,
             Action::Style if cmd.args.is_empty() => Self::Sheet(Kind::Styles),
@@ -88,7 +88,7 @@ pub struct Overlay {
     pub tool: carve_sim::Weapon,
     pub hidden: bool,
     pub noclip: bool,
-    pub hold: Option<f32>,
+    pub confirmation: Option<crate::interface::Confirmation>,
     pub sheet: Option<Box<Sheet>>,
     pub query: Text,
     pub request: Option<Text>,
@@ -108,7 +108,7 @@ impl Overlay {
         self.tool = g.view.player.equipment.active;
         self.noclip = g.view.player.mode == carve_sim::MoveMode::Noclip;
         self.hidden = h.hidden;
-        self.hold = ui.protection.progress(Instant::now());
+        self.confirmation = ui.protection.prompt(Instant::now());
         self.directory(g.view.world_epoch, g.hub());
     }
     pub(crate) fn directory(&mut self, epoch: u32, hub: Option<&carve_net::world::HubSummary>) {

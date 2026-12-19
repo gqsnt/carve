@@ -32,6 +32,7 @@ impl Session {
             // Held keys cannot survive an app switch. Local practice pauses,
             // remote play keeps sending neutral input.
             if let Screen::Game(p) = &mut self.screen {
+                p.ui.protection.cancel();
                 p.game.controls.clear();
                 if pause_on_blur(self.lobby.options.no_blur_pause, p.game.stance()) {
                     self.lobby.overlay(p, Page::Home);

@@ -248,6 +248,7 @@ impl Flow {
         );
         if self.cut.is_none() {
             self.context.0 = if card { 1. } else { 0. };
+            self.peek.0 = if peek { 1. } else { 0. };
         }
         if self.cut != Some(motion.serial) {
             self.cut = Some(motion.serial);

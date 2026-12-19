@@ -5,7 +5,7 @@ mod context;
 pub(crate) use context::{ContextSurface, ResultKind};
 mod protect;
 mod spectator;
-pub use protect::Protection;
+pub use protect::{Confirmation, Protection};
 pub mod studio;
 pub(crate) mod telemetry;
 use crate::{game::Game, input::Event};
@@ -452,8 +452,13 @@ impl Interface {
         self.hints = game.controls.bindings.course_hints();
         self.last_split = 0;
         self.split_time = Duration::ZERO;
-        self.flow
-            .update(&game.motion, &game.view, false, Duration::ZERO);
+        self.protection.cancel();
+        self.flow.update(
+            &game.motion,
+            &game.view,
+            game.controls.scores && self.panel == Panel::Play,
+            Duration::ZERO,
+        );
         Ok(())
     }
     pub(crate) fn speed_tint(&self) -> f32 {

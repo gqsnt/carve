@@ -106,9 +106,6 @@ impl Canvas<'_> {
         if m.palette.is_some() {
             self.quick(m);
         }
-        if let Some(progress) = m.live.hold {
-            self.hold(progress);
-        }
     }
 
     fn play_nav(&mut self, m: &mut Lobby, a: Area) {

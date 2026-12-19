@@ -1,109 +1,89 @@
 use super::*;
 use crate::input::Button;
-use carve_net::Readout;
-use carve_net::world::Navigate;
-use carve_plugins::Stance;
+use carve_net::{
+    Readout,
+    menu::{Choice, Kind},
+    world::Navigate,
+};
+use carve_plugins::{
+    Stance,
+    command::{Action, Command, CommandTable},
+};
 use carve_sim::game::Phase;
 use std::time::Instant;
 
 const HOLD: Duration = Duration::from_millis(350);
+const REPEAT: Duration = Duration::from_secs(3);
 
 impl Intent {
-    fn word(&self) -> Text {
-        let mut word = Text::new();
-        if let Self::Command(line) = self {
-            let line = line.strip_prefix("say ").unwrap_or(line).trim();
-            if line.starts_with("/p ") {
-                return word;
-            }
-            let cmd = line
-                .trim_start_matches(['!', '/'])
-                .split_ascii_whitespace()
-                .next()
-                .unwrap_or("");
-            let _ = word.try_push_str(cmd);
-            word.make_ascii_lowercase();
-            if let Some(short) = word.strip_prefix("sm_") {
-                return Text::from(short).unwrap_or_default();
-            }
-        }
-        word
-    }
-    fn argument(&self) -> Option<&str> {
+    fn command(&self) -> Option<Command<'_>> {
         let Self::Command(line) = self else {
             return None;
         };
-        line.strip_prefix("say ")
-            .unwrap_or(line)
-            .split_ascii_whitespace()
-            .nth(1)
+        CommandTable::parse(line).ok()
     }
+
     pub fn back(&self, stance: Stance) -> bool {
-        match self.word().as_str() {
-            "r" | "restart" | "m" | "main" | "b" | "bonus" => true,
-            "spec" | "spectate" | "bot" | "replay" => match self.argument() {
-                Some("off" | "none" | "stop") => true,
-                None => {
-                    stance == Stance::Spectate
-                        && matches!(self.word().as_str(), "spec" | "spectate")
-                }
-                _ => false,
-            },
+        self.command().is_some_and(|c| match c.action {
+            Action::Restart | Action::Main | Action::Bonus => true,
+            Action::Spectate | Action::Replay => {
+                matches!(c.args, "off" | "none" | "stop")
+                    || c.action == Action::Spectate
+                        && c.args.is_empty()
+                        && stance == Stance::Spectate
+            }
             _ => false,
+        })
+    }
+
+    pub fn watch(&self) -> bool {
+        match self {
+            Self::Ask(ask, _) => matches!(ask.choice, Choice::Watch(_)),
+            Self::Navigate(Navigate::Watch(_)) => true,
+            _ => self.command().is_some_and(|c| {
+                matches!(c.action, Action::Spectate | Action::Replay)
+                    && !matches!(c.args, "off" | "none" | "stop")
+            }),
         }
     }
-    pub fn watch(&self) -> bool {
-        matches!(
-            self,
-            Self::Ask(
-                carve_net::menu::Ask {
-                    choice: carve_net::menu::Choice::Watch(_),
-                    ..
-                },
-                _
-            )
-        ) || matches!(self, Self::Navigate(Navigate::Watch(_)))
-            || matches!(self.word().as_str(), "bot" | "replay" | "spec" | "spectate")
-                && !matches!(self.argument(), Some("off" | "none" | "stop"))
-    }
+
     fn protected(&self) -> bool {
-        let word = self.word();
-        matches!(
-            self,
-            Self::Ask(
-                carve_net::menu::Ask {
-                    choice: carve_net::menu::Choice::Pick(_),
-                    ..
-                },
-                carve_net::menu::Kind::Saves
-            )
-        ) || self.watch()
-            || matches!(self, Self::Link(_))
-            || matches!(
-                word.as_str(),
-                "p" | "practice"
-                    | "n"
-                    | "noclip"
-                    | "end"
-                    | "tele"
-                    | "prev"
-                    | "next"
-                    | "teleprev"
-                    | "telenext"
-                    | "s"
-                    | "stage"
-            )
-            || word
-                .strip_prefix('s')
-                .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+        use Action::*;
+        match self {
+            Self::Command(_) => self.command().is_some_and(|c| match c.action {
+                Practice | Noclip | End | Teleport | TeleportTo(_) | Previous | Next | Stage
+                | Restart | Main | Bonus | SetStyle(_) | Shortcut(_) | Channel | World => true,
+                Style => !c.args.is_empty(),
+                Spectate | Replay => !matches!(c.args, "off" | "none" | "stop"),
+                _ => false,
+            }),
+            Self::Ask(ask, kind) => {
+                matches!(ask.choice, Choice::Watch(_))
+                    || matches!(ask.choice, Choice::Pick(_))
+                        && matches!(kind, Kind::Saves | Kind::Maps | Kind::Styles)
+            }
+            Self::Navigate(_)
+            | Self::Link(_)
+            | Self::Map(_)
+            | Self::Connect(_)
+            | Self::Disconnect
+            | Self::Quit => true,
+            _ => false,
+        }
     }
 }
 
 struct Pending {
-    button: Button,
+    button: Option<Button>,
     started: Instant,
     action: Intent,
     attempt: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Confirmation {
+    Hold(f32),
+    Repeat,
 }
 
 #[derive(Default)]
@@ -117,6 +97,7 @@ impl Protection {
             && hud.phase == Phase::Running
             && (hud.elapsed_ns > 5_000_000_000 || hud.stage > 1)
     }
+
     pub fn request(
         &mut self,
         game: &Game,
@@ -127,42 +108,69 @@ impl Protection {
         if action == Intent::None {
             return action;
         }
-        self.cancel();
-        if action.protected() && Self::deep(game.stance(), game.view.hud) {
-            if let Some(button) = button {
-                self.begin(button, action, game.attempt(), now);
-            }
-            return Intent::None;
+        if !Self::deep(game.stance(), game.view.hud) {
+            self.cancel();
+            return action;
         }
-        action
+        self.confirm(action, button, game.attempt(), now)
     }
 
-    fn begin(&mut self, button: Button, action: Intent, attempt: u64, started: Instant) {
+    fn confirm(
+        &mut self,
+        action: Intent,
+        button: Option<Button>,
+        attempt: u64,
+        now: Instant,
+    ) -> Intent {
+        let prior = self.pending.take();
+        if !action.protected()
+            || button.is_none()
+                && prior.is_some_and(|p| {
+                    p.button.is_none()
+                        && p.action == action
+                        && p.attempt == attempt
+                        && now.saturating_duration_since(p.started) <= REPEAT
+                })
+        {
+            return action;
+        }
         self.pending = Some(Pending {
             button,
-            started,
+            started: now,
             action,
             attempt,
         });
+        Intent::None
     }
+
     pub fn cancel(&mut self) {
         self.pending = None;
     }
     pub fn release(&mut self, button: Button) {
-        if self.pending.as_ref().is_some_and(|p| p.button == button) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.button == Some(button))
+        {
             self.cancel();
         }
     }
-    pub fn progress(&self, now: Instant) -> Option<f32> {
-        self.pending.as_ref().map(|p| {
-            (now.saturating_duration_since(p.started).as_secs_f32() / HOLD.as_secs_f32()).min(1.)
-        })
+    pub fn prompt(&self, now: Instant) -> Option<Confirmation> {
+        let p = self.pending.as_ref()?;
+        let elapsed = now.saturating_duration_since(p.started);
+        match p.button {
+            Some(_) => Some(Confirmation::Hold(
+                (elapsed.as_secs_f32() / HOLD.as_secs_f32()).min(1.),
+            )),
+            None => (elapsed <= REPEAT).then_some(Confirmation::Repeat),
+        }
     }
     pub fn poll(&mut self, attempt: u64, now: Instant) -> Intent {
         if let Some(p) = &self.pending {
-            if p.attempt != attempt {
+            let elapsed = now.saturating_duration_since(p.started);
+            if p.attempt != attempt || p.button.is_none() && elapsed > REPEAT {
                 self.cancel();
-            } else if now.saturating_duration_since(p.started) >= HOLD {
+            } else if p.button.is_some() && elapsed >= HOLD {
                 let action = p.action;
                 self.cancel();
                 return action;
@@ -204,7 +212,19 @@ mod tests {
             ("sm_spec wr", true),
             ("/replay", true),
             ("!bot", true),
-            ("!r", false),
+            ("!r", true),
+            ("!main", true),
+            ("!b1", true),
+            ("!channel 2", true),
+            ("!world 9", true),
+            ("!style scroll", true),
+            ("!style", false),
+            ("!spec off", false),
+            ("!s34oops", false),
+            ("/world !n", false),
+            ("say /end", false),
+            ("say noclip is fun", false),
+            ("say !p", false),
             ("!save", false),
             ("!ghost", false),
         ] {
@@ -214,15 +234,72 @@ mod tests {
             let mut guard = Protection::default();
             let start = Instant::now();
             let end = start + HOLD;
-            guard.begin(key, action, 5, start);
+            if !protected {
+                assert_eq!(guard.confirm(action, None, 5, start), action);
+                assert_eq!(guard.confirm(action, Some(key), 5, start), action);
+                assert_eq!(guard.prompt(start), None);
+                continue;
+            }
+            assert_eq!(guard.confirm(action, Some(key), 5, start), Intent::None);
+            assert_eq!(
+                guard.prompt(start + HOLD / 2),
+                Some(Confirmation::Hold(0.5))
+            );
             assert_eq!(guard.poll(5, end - Duration::from_millis(1)), Intent::None);
             guard.release(key);
             assert_eq!(guard.poll(5, end), Intent::None);
-            guard.begin(key, action, 5, start);
+            assert_eq!(guard.confirm(action, Some(key), 5, start), Intent::None);
             assert_eq!(guard.poll(6, end), Intent::None);
-            guard.begin(key, action, 6, start);
+            assert_eq!(guard.confirm(action, Some(key), 6, start), Intent::None);
             assert_eq!(guard.poll(6, end), action);
             assert_eq!(guard.poll(6, end), Intent::None);
         }
+    }
+    #[test]
+    fn typed_and_wheel_confirm_only_the_same_action_and_attempt_within_three_seconds() -> Result<()>
+    {
+        use crate::input::{Controls, Key};
+        let mut controls = Controls::default();
+        controls.bindings.rebind(None, Some(Key::WHEEL_UP), "!p")?;
+        let Some(Event::Command(line)) = controls.wheel(1.) else {
+            panic!("missing wheel bind")
+        };
+        let start = Instant::now();
+        let other = Intent::Command(Text::from("!n")?);
+        for action in [
+            Intent::Command(line),
+            Intent::Command(Text::from("!s2")?),
+            Intent::Command(Text::from("!tele 2")?),
+            Intent::Navigate(Navigate::Channel(2)),
+            Intent::Navigate(Navigate::World(3)),
+            Intent::Ask(
+                carve_net::menu::Ask {
+                    generation: 1,
+                    choice: Choice::Pick(2),
+                },
+                Kind::Saves,
+            ),
+            Intent::Map(Text::from("surf_test")?),
+        ] {
+            let mut guard = Protection::default();
+            assert_eq!(guard.confirm(action, None, 5, start), Intent::None);
+            assert_eq!(guard.prompt(start), Some(Confirmation::Repeat));
+            assert_eq!(guard.poll(5, start + HOLD), Intent::None);
+            guard.release(Button::Code(KeyCode::Enter));
+            assert_eq!(guard.confirm(action, None, 5, start + REPEAT), action);
+            assert_eq!(guard.prompt(start + REPEAT), None);
+            assert_eq!(guard.confirm(action, None, 5, start), Intent::None);
+            assert_eq!(guard.confirm(other, None, 5, start), Intent::None);
+            assert_eq!(guard.confirm(action, None, 5, start), Intent::None);
+            assert_eq!(guard.confirm(action, None, 6, start), Intent::None);
+            assert_eq!(guard.poll(7, start), Intent::None);
+            assert_eq!(guard.prompt(start), None);
+            assert_eq!(guard.confirm(action, None, 7, start), Intent::None);
+            let expired = start + REPEAT + Duration::from_nanos(1);
+            assert_eq!(guard.prompt(expired), None);
+            assert_eq!(guard.confirm(action, None, 7, expired), Intent::None);
+            assert_eq!(guard.confirm(action, None, 7, expired), action);
+        }
+        Ok(())
     }
 }

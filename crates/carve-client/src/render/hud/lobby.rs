@@ -43,6 +43,7 @@ impl Hud {
         if !c.confirm_link(menu) {
             c.pages(menu);
         }
+        c.confirmation(menu.live.confirmation);
         ensure!(c.data.len() < LIMIT, "settings overlay is full");
         self.upload_quads(gpu);
         Ok(())

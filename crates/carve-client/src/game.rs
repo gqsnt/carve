@@ -493,7 +493,7 @@ impl Game {
         {
             return false;
         }
-        if let Ok(s) = Text::from(line) {
+        if let Some(s) = outbound_text(line) {
             self.commands.push_back(s);
             true
         } else {
@@ -797,4 +797,34 @@ impl Game {
             _ => anyhow::bail!("this fixture requires local practice"),
         }
     }
+}
+
+// Legacy servers interpret "say !..." as a plugin command. Preserve literal
+// client chat with the existing explicit world channel. Imported Source binds
+// have already been translated to their actual plugin actions.
+fn outbound_text(line: &str) -> Option<Text> {
+    use carve_plugins::command::CommandTable;
+    if let Ok(c) = CommandTable::parse(line)
+        && c.name.as_str() == "say"
+        && c.args.starts_with(['!', '/'])
+    {
+        let mut text = Text::from("/world ").ok()?;
+        text.try_push_str(c.args).ok()?;
+        return Some(text);
+    }
+    Text::from(line).ok()
+}
+
+#[test]
+fn literal_say_never_reenters_the_server_command_parser_as_an_action() -> Result<()> {
+    use carve_plugins::command::{Action, Chat, CommandTable};
+    for payload in ["!p", "noclip", "noclip is fun", "/end", "!maps", "/hub !p"] {
+        let line = format!("say {payload}");
+        assert!(crate::options::Page::from_command(&line).is_none());
+        let outbound = outbound_text(&line).unwrap();
+        let parsed = CommandTable::player(&outbound)?;
+        assert_eq!(parsed.action, Action::Chat(Chat::World));
+        assert_eq!(parsed.args, payload);
+    }
+    Ok(())
 }

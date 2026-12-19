@@ -264,6 +264,7 @@ impl Hud {
         };
         self.boxes = Default::default();
         canvas.layout(game, ui, &self.labels, &mut self.boxes);
+        canvas.confirmation(ui.protection.prompt(std::time::Instant::now()));
         self.upload_quads(gpu);
     }
     fn upload_quads(&mut self, gpu: &Gpu) {

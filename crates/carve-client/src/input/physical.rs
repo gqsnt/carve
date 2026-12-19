@@ -57,11 +57,20 @@ impl Controls {
         let [pitch, yaw] = self.look();
         self.aim(pitch, yaw);
         self.owner = owner;
-        self.scores = owner == InputOwner::Peek;
+        self.scores = false;
         self.held = 0;
         self.pressed = 0;
         self.released = 0;
         for e in &mut self.bindings.entries {
+            // Commit resynchronizes the current owner. Retain the actual
+            // score presses so releases (including chords) still find them.
+            if e.down
+                && matches!(e.action, Action::Scores)
+                && matches!(owner, InputOwner::Peek | InputOwner::Watch)
+            {
+                self.scores = true;
+                continue;
+            }
             e.down = false;
             if matches!(
                 owner,
@@ -74,7 +83,9 @@ impl Controls {
                 e.down = true;
             }
         }
-        if owner == InputOwner::Watch {
+        if owner == InputOwner::Peek && !self.scores {
+            self.owner = InputOwner::Play;
+        } else if owner == InputOwner::Watch {
             self.physical.directions.clear();
         }
     }
@@ -85,6 +96,39 @@ mod tests {
     use super::*;
     use KeyCode::*;
     use std::time::Instant;
+    #[test]
+    fn tab_down_commit_then_release_or_focus_loss_clears_peek() {
+        for owner in [InputOwner::Play, InputOwner::Watch] {
+            for blur in [false, true] {
+                let mut c = Controls::default();
+                c.route(owner);
+                c.key(Key::code(Tab), true);
+                let held = if owner == InputOwner::Play {
+                    InputOwner::Peek
+                } else {
+                    owner
+                };
+                assert!(c.scores);
+                assert_eq!(c.owner, held);
+                c.route(c.owner);
+                assert!(c.scores);
+                assert_eq!(c.owner, held);
+                if blur {
+                    c.clear();
+                } else {
+                    c.key(Key::code(Tab), false);
+                }
+                assert!(!c.scores);
+                assert_eq!(c.owner, owner);
+                c.key(Key::code(Tab), true);
+                assert!(c.scores);
+                c.key(Key::code(Tab), false);
+                assert!(!c.scores);
+                assert_eq!(c.owner, owner);
+            }
+        }
+    }
+
     #[test]
     fn ten_thousand_input_transitions() {
         let mut c = Controls::new(Bindings::default(), 0., 0.);

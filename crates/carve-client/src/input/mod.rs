@@ -193,6 +193,9 @@ impl Controls {
         }
     }
     pub fn clear(&mut self) {
+        if self.owner == InputOwner::Peek {
+            self.owner = InputOwner::Play;
+        }
         for e in &mut self.bindings.entries {
             e.down = false;
         }

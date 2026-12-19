@@ -654,7 +654,10 @@ impl Session {
                 is_synthetic,
                 ..
             } if self.focused && !is_synthetic => {
-                if let winit::keyboard::PhysicalKey::Code(k) = event.physical_key {
+                // Submitting text is a discrete command. Enter isn't its bind.
+                if !self.editing
+                    && let winit::keyboard::PhysicalKey::Code(k) = event.physical_key
+                {
                     button_source = Some(carve_client::input::Button::Code(k));
                 }
                 intent = self.key(event);
@@ -694,7 +697,7 @@ impl Session {
     }
     fn finish(&mut self) -> Result<()> {
         self.lobby.options.profile.flush();
-        self.transfer.cancel();
+        self.transfer.finish();
         self.focus(false);
         if let Some(w) = self.worker.take() {
             w.cancel.store(true, Ordering::Relaxed);

@@ -309,18 +309,44 @@ impl Canvas<'_> {
             Panel::Chat => self.chat_panel(ui),
             Panel::Play => {}
         }
-        if let Some(progress) = ui.protection.progress(std::time::Instant::now()) {
-            self.hold(progress);
-        }
     }
-    pub(super) fn hold(&mut self, progress: f32) {
+    pub(super) fn confirmation(&mut self, prompt: Option<crate::interface::Confirmation>) {
+        use crate::interface::Confirmation;
+        let Some(prompt) = prompt else { return };
         let [w, h] = self.size;
         let x = w * 0.5;
         let y = h * 0.20;
-        self.rect([x - 99., y - 17., 198., 36.], 8., INK);
-        self.center(Small, "Hold to leave this run", x, y - 2., PAPER);
-        self.rect([x - 85., y + 11., 170., 2.], 1., LINE);
-        self.rect([x - 85., y + 11., 170. * progress, 2.], 1., theme::AMBER);
+        self.halo = false;
+        match prompt {
+            Confirmation::Repeat => {
+                self.rect([x - 150., y - 25., 300., 50.], 8., INK);
+                self.center(Small, "Deep run active", x, y - 10., theme::AMBER);
+                self.center(
+                    Small,
+                    "Repeat within 3s to leave this run",
+                    x,
+                    y + 9.,
+                    PAPER,
+                );
+            }
+            Confirmation::Hold(progress) => {
+                self.rect([x - 115., y - 18., 230., 36.], 8., INK);
+                self.center(Small, "Hold to leave this run", x + 12., y, PAPER);
+                let point = |t: f32| {
+                    let (s, c) = (t * std::f32::consts::TAU).sin_cos();
+                    [x - 94. + 9. * s, y - 9. * c]
+                };
+                self.shape([x - 104., y - 10., 20., 20.], 10., 2., 0., LINE);
+                for i in 0..(progress * 24.).ceil() as usize {
+                    self.line(
+                        point(i as f32 / 24.),
+                        point(((i + 1) as f32 / 24.).min(progress)),
+                        2.,
+                        theme::AMBER,
+                    );
+                }
+            }
+        }
     }
 }
 impl Canvas<'_> {
