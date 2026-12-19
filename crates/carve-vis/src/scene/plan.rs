@@ -34,7 +34,8 @@ impl Windows {
         windows
     }
     pub fn closing(&self, e: Entity<'_>) -> Option<f32> {
-        if e.class() != "func_brush" || self.0.is_empty() {
+        // Some authored windows close with a non-solid illusionary model.
+        if self.0.is_empty() || !matches!(e.class(), "func_brush" | "func_illusionary") {
             return None;
         }
         self.0
@@ -324,6 +325,8 @@ mod tests {
             { "classname" "func_areaportalwindow" "target" "WindOw" "FadeStartDist" "95" "FadeDist" "100" "TranslucencyLimit" "0" }
             { "classname" "func_brush" "targetname" "window" }
             { "classname" "func_brush" "targetname" "other" }
+            { "classname" "func_illusionary" "targetname" "WINDOW" }
+            { "classname" "func_door" "targetname" "window" }
         "#.to_vec())?;
         let windows = Windows::read(&entities);
         let threshold = windows
@@ -331,6 +334,11 @@ mod tests {
             .context("window")?;
         assert_eq!(threshold, 100.);
         assert_eq!(windows.closing(entities.get(2).context("other")?), None);
+        assert_eq!(
+            windows.closing(entities.get(3).context("non-solid")?),
+            Some(threshold)
+        );
+        assert_eq!(windows.closing(entities.get(4).context("unrelated")?), None);
         let visibility = Visibility::from_cache(
             &[-1i32, 0, 1, 1, 0, 0, 0]
                 .into_iter()
