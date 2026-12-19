@@ -30,7 +30,9 @@ The first raw load builds a private simulation and visual cache. Keep that cache
 
 Esc opens Play, Ranks, Practice and Settings. Ctrl+K searches maps, channels, styles, actions and settings. Select with the mouse or arrows and Enter. Esc backs out. In Settings → Controls, open Key bindings and choose an action, press a physical key, mouse button, wheel direction or chord, then resolve any conflict with Swap or Replace. F2 still works with a non-US keyboard. Settings → HUD previews your crosshair. Advanced sets the quiet chat options and panel heights. Ctrl+H cycles the open chat or console through three heights.
 
-Open Ranks or use `!wr` for boards by track, stage and style. Watch a replay from a record or use `!ghost wr` to show the world ghost. In Spectate, 1–4 select a focus target. Esc or Backspace returns to your parked body. After five seconds or Stage 1 of a run, hold the key or mouse button for 350 ms to enter practice or watch. Release early to cancel.
+Open Ranks or use `!wr` for boards by track, stage and style. Watch a replay from a record or use `!ghost wr` to show the world ghost. In Spectate, 1–4 select a focus target. Esc or Backspace returns to your parked body.
+
+After five seconds or beyond stage one, actions that interrupt your run need confirmation. Hold the key or mouse button for 350 ms, or release early to cancel. For a typed command or wheel bind, repeat the same action within three seconds. This covers restarting, entering practice, loading a save, watching and switching maps. Type `say !p` to send the literal text `!p` to world chat.
 
 **Spectate** opens in Normal with a clock and a floating shelf. Live views show the runner’s name. The shelf shows stage or checkpoint progress when available. Ctrl+F7 → Sync opts into live SYNC or recorded RUN SYNC in Normal. Press **V** for Full with live standings and chat or a replay seek bar, then V for Clean footage. **Shift+V** cycles backwards. Rebind Cycle spectator HUD in Settings → Controls. Space pauses or resumes a replay, arrows step, Page Up/Down change stage and Home/End seek even when the bar is hidden.
 
@@ -94,9 +96,12 @@ Use [Surf EU](config/deploy/surf-eu.toml) and [Bhop EU](config/deploy/bhop-eu.to
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --release --workspace
+cargo test --locked --release -p carve-client --features qualification
 cargo test --locked --release -p carve-server --features test-support --test runtime
 cargo check --locked -p carve-ext-abi -p carve-extensions --target wasm32-unknown-unknown
 python3 tools/qualify/hygiene.py
 ```
+
+To use offscreen options such as `--render` and `--benchmark`, build the capture client with `cargo build --release -p carve-client --features qualification`. Run `cargo build --release -p carve-client` to restore the normal binary.
 
 [Targets](TARGETS.md) and [measurements](BENCHMARKS.md) separate portable tests from local hardware and content checks. [Architecture notes](docs/ARCHITECTURE_NORTH_STAR.md) explain the original choices. The Rust workspace is dual licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

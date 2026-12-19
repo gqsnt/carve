@@ -1,5 +1,23 @@
 # Carve design
 
+## Wave 2.4 · Client and authority boundaries
+
+The [client link](crates/carve-client/src/game/session.rs) owns the command queue, authority and pose clock. Practice steps an in-process server. Online play predicts inputs, polls snapshots and follows signed map transfers. Both implement `SessionLink`, so the same `Game` drives input, interpolation and the HUD. One boxed link per session keeps transport-specific state outside the UI. The server and plugins own storage. The client uses simulation zones and digest formatting directly. Observer ABI types exist only with `experimental-extensions`. Production views carry empty network widget slots. The `qualification` feature adds offscreen capture and timing tools to the client binary.
+
+Play, Pause and Settings share one [modal reducer](crates/carve-client/src/interface.rs). `ClientModal` selects Play, Lobby (including Settings), Studio, Chat or Console. Focus and input ownership determine cursor capture and text input. A held scoreboard binding survives Commit, including the first destination frame. Key release or focus loss clears it. Cancellation signals the prewarm thread and reserves its single scene slot until polling can join the finished worker. Only final teardown waits, for up to five seconds.
+
+The UI advances before frame preparation. Settings apply audio and request live data there. Preparation reads the game, UI and menu and writes renderer buffers. A successful submission publishes hit targets and selection bounds. A discarded frame cannot change what the next click selects.
+
+[HudCadence](crates/carve-client/src/interface/telemetry/cadence.rs) samples live digits every 50 ms. It carries the nanosecond remainder across simulation ticks and uses the authoritative source tick for spectators. Redrawing the same pose consumes no time. Horizontal and optional vertical speed, clock, counters, replay state and all 24 widget lanes update together. Starts, splits, stage or checkpoint changes, finishes, cuts, pauses, replay steps and seeks take an immediate sample. A subsequent clock quantization cannot undo an exact split. Input, camera and fades still advance independently. Profiles with the old `timer_step_ms` key load at the same fixed 20 Hz.
+
+[Run protection](crates/carve-client/src/interface/protect.rs) uses `CommandTable::parse` and the live attempt. After five seconds or beyond stage one, an action that can end the run requires a 350 ms hold or, for typed commands and wheel binds, the same action repeated within three seconds. Release cancels a hold. A new attempt clears either confirmation. Literal `say !p` uses explicit world chat on the wire to preserve its text through the legacy server command parser.
+
+The verifier distinguishes proof rejection from loss of the verifier or a failed database operation. Only a deterministic rejection can invalidate a pending proof. A failed scan or publication delays the next scan by five seconds. PostgreSQL reconnects before serving priority lookups during a retry. The [operator guide](docs/OPERATIONS.md) covers how these failures affect shutdown and alerts.
+
+[Lifecycle](crates/carve-server/src/runtime/state.rs) owns the detach time. Rejoining a draining world preserves its original Overtime deadline. Promotion clears that deadline. Guard plugin callbacks at the world that owns them, including the destination during transfer. A quarantined world cannot accept a route or delay the remaining worlds' record flush.
+
+Course discovery prefers a real `info_teleport_destination` within the inclusive zone bounds over a generic `info_target`. Distance to the centre and entity order break ties within each class. A floor-level destination therefore wins over a nearby effect marker. When one trial exceeds the ranked tick limit, the timer still consumes later edges from that tick.
+
 ## Wave 2.2 · admissions, identity and wire compatibility
 
 The [v3 decision record](docs/ADR_V3_FREEZE.md) governs Waves 2.1 through 3.0. [CRV20](docs/UDP.md) separates the live Physics frame from the original proof bytes. Both stores use [schema v11](docs/STORAGE.md). Simulation and world-transition IDs have [explicit numeric codecs](crates/carve-net/tests/enum_wire_ids.rs). Replay reads the recorded revision before decoding the 51-byte physics block and 25-word player state. It restores the [saved collision tree](crates/carve-bsp/src/collision/tree.rs) in traversal order.

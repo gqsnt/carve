@@ -2,6 +2,15 @@
 
 Upgrade both endpoints to [CRV20 + CRS2 and CET3](docs/UDP.md). Start with [server setup and upgrades](README.md#host-on-loopback). Both databases use [schema v11](docs/STORAGE.md). The [v3 decision record](docs/ADR_V3_FREEZE.md) sets the protocol and rollout boundaries.
 
+## Wave 2.4 · client and recovery checks
+
+Use the normal release client for Play, Pause and Settings. An existing ESDF profile and its binds should load unchanged. The HUD samples live numbers together at **20 Hz** in local play, live spectate and replays. Vertical speed remains opt-in. Starts, splits, finishes, teleports, pause changes and replay seeks or steps should show the new values immediately.
+
+1. Run past five seconds or enter stage two. Type `say !p` and check world chat. Type `!p` once and look for the repeat prompt. Repeat within three seconds to enter practice. Try a wheel bind, then a held key. Restarting a new attempt should cancel any pending confirmation.
+2. Hold Tab through a channel transfer. Release it after Commit and repeat with focus loss. Check the scoreboard clears and the next Play, Studio or text input has the correct pointer state.
+3. Use `cargo test -p carve-client --release --features qualification` for the portable client suite. Local GPU checks also need the maps, game archives and a writable `CARVE_CAPTURE_DIR`. Run `steady_render_exact` and `feel_paced_360` separately with `--lib` and `-- --ignored --nocapture`. The latter measures input through the matching GPU fence.
+4. Follow [shutdown and recovery](docs/OPERATIONS.md#shutdown-and-recovery) for SIGTERM, delayed proof publication and metrics checks. Use disposable databases. Local Wave 2.4 evidence belongs in `artifacts/wave2_4/summary.md`.
+
 ## Wave 2.0 · verification
 
 Run `cargo test -p carve-sim --test shipped` in debug and with `--release` for the two production movement hashes. Run `cargo test -p carve-net --test enum_wire_ids --test crv19_envelope` for the frozen IDs and packet vectors. On the provisioned qualification host, `python3 tools/qualify/run.py exact` checks the movement and proof goldens. `python3 tools/qualify/run.py oracle` checks options-off SDK bit equality and requires the sub-tolerance negative control to fail in both builds. Verify human recordings separately [against their pinned maps](#verify-a-recording).

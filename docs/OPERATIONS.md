@@ -59,19 +59,46 @@ blocked after 30 seconds. Set systemd `TimeoutStopSec` above that ceiling
 in-memory work may be unconfirmed. Check the log and durable rows before
 announcing results. A terminated storage worker closes the Hub with an
 error so the supervisor can restart it. A world panic quarantines that
-generation and leaves its siblings running.
+generation and leaves its siblings running. Shutdown skips quarantined
+worlds. A panic while draining one generation still lets healthy worlds
+flush their records. Check the log for unconfirmed work in that generation.
+
+A ban, invalid proof or over-limit attempt can reject a record after its
+player has disconnected. These are normal rejections. They leave healthy
+records in the batch eligible to commit and permit exit status 0. Storage
+or I/O failures during drain still cause a nonzero exit.
+
+## Pending proof recovery
+
+Only a failed proof check changes `PendingReview` to `Invalidated`. A
+verifier panic or unavailable verifier leaves the proof pending. After
+an infrastructure error, failed scan or failed publication, the worker
+waits five seconds before scanning again. Check the database, blob store
+and verifier log if the same error recurs. PostgreSQL reconnects before
+handling queued account lookups on a retry.
+
+The first writable open creates `audit_by_detail` on `audit_log(detail)`
+if missing, including on existing v11 databases. Allow time to build the
+index on a large audit log. The schema version stays at 11.
 
 ## Monitoring
 
 Choose a dedicated output file in a writable directory. Relative paths
 resolve beside the configuration file. A background writer replaces the
-file by rename every 1 to 3600 seconds. A slow writer can skip samples.
+file by rename every 1 to 3600 seconds. Give each Hub its own file. The
+writer uses a unique sibling `.<name>.<pid>.<sequence>.tmp` for each
+sample and removes stale numbered and legacy temporary files for its PID
+at startup. Failed writes are logged and cleaned up. Shutdown closes the
+queue and joins the writer after its queued sample. A slow writer can
+skip samples.
 Alert on stale files even when the last sample reported a healthy worker.
 No console or test features are required.
 
 * Watch `carve_storage_alive`, queue depth, charged bytes, errors, retries
   and publications. Growing charged bytes with flat publications merits
-  checking database locks, connectivity and free space.
+  checking database locks, connectivity and free space. A resident
+  single-world server without a shared worker reports
+  `carve_storage_alive 1`. A zero indicates a stopped shared worker.
 * Watch `carve_verifier_in_flight`, `carve_verifier_queued` and
   `carve_verifier_pending_backfill` alongside verification and rejection
   totals. Pending depth is refreshed during backfill scans.
