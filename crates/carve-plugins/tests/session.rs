@@ -1899,6 +1899,44 @@ fn shared_replay_targets_resolve_the_same_board_and_errors() -> Result<()> {
 }
 
 #[test]
+fn next_skips_a_tie_and_a_missing_tape_within_three_places() -> Result<()> {
+    let m = map()?;
+    let mut h = host(&m)?;
+    let fast = h.join(&m, "Fast", false)?;
+    let missing = h.join(&m, "Missing", false)?;
+    let tied = h.join(&m, "Tied", false)?;
+    let mut runner = h.join(&m, "Runner", false)?;
+    seed_replay(&mut h, &fast, 80)?;
+    let run = h.storage().best(fast.board(), None)?.context("WR")?.run;
+    h.storage().submit(
+        carve_db::Run {
+            player: missing.id,
+            ticks: 90,
+            elapsed_ns: 900_000_000,
+            ..run
+        },
+        &[],
+        None,
+    )?;
+    seed_replay(&mut h, &tied, 100)?;
+    seed_replay(&mut h, &runner, 100)?;
+    for verb in ["ghost", "spec"] {
+        h.command(&m, &mut runner, &format!("!{verb} next"))?;
+        assert_eq!(
+            runner.ghosts[1]
+                .as_ref()
+                .context("fallback")?
+                .record
+                .run
+                .player,
+            fast.id
+        );
+        assert_eq!(runner.watching(), verb == "spec");
+    }
+    Ok(())
+}
+
+#[test]
 fn next_finds_a_faster_saved_ghost_well_below_top_ten() -> Result<()> {
     let m = map()?;
     let mut h = host(&m)?;

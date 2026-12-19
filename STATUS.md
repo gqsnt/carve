@@ -4,6 +4,12 @@
 
 Upgrade both endpoints to [CRV20 + CRS2 and CET3](docs/UDP.md). Start with [server setup and upgrades](README.md#host-on-loopback). Both databases use [schema v11](docs/STORAGE.md). The [v3 decision record](docs/ADR_V3_FREEZE.md) sets the protocol and rollout boundaries.
 
+## Wave 2.6a · v0.5.6 milestone
+
+1. Compare `!ghost #2` and `!spec #2` on a populated board. Check that the selected runner matches and the HUD names the rank. Use `!spec live 2` to select a live session by ID.
+2. Pause a replay, step forward and enter practice with `!p`. Use `!spec` to return to the same frame and `!spec pr` to watch your personal record from the beginning.
+3. Save 15 locations, then try a 16th. Check that `!tele 1` still restores the original position. Delete one with `!delsave` and save again.
+
 ## Wave 2.5 · v0.5.5 milestone
 
 1. Transfer with a warm local map while another player joins the destination. Check that the scene opens. A refusal should leave the client in the menu with a reason.
