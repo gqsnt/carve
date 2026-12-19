@@ -53,7 +53,9 @@ impl Intent {
             Self::Command(_) => self.command().is_some_and(|c| match c.action {
                 Practice | Noclip | End | Teleport | TeleportTo(_) | Previous | Next | Stage
                 | Restart | Main | Bonus | SetStyle(_) | Shortcut(_) | Channel | World => true,
-                Style => !c.args.is_empty(),
+                // A query only opens information. Placing a zone resets
+                // the editor's proof and moves that runner to practice.
+                Style | Zone => !c.args.is_empty(),
                 Spectate | Replay => !matches!(c.args, "off" | "none" | "stop"),
                 _ => false,
             }),
@@ -61,7 +63,7 @@ impl Intent {
                 matches!(ask.choice, Choice::Watch(_))
                     || (ask.choice == Choice::Alternate && *kind == Kind::Styles)
                     || matches!(ask.choice, Choice::Pick(_))
-                        && matches!(kind, Kind::Saves | Kind::Maps | Kind::Styles)
+                        && matches!(kind, Kind::Saves | Kind::Styles)
             }
             Self::Navigate(_)
             | Self::Link(_)
@@ -220,6 +222,10 @@ mod tests {
             ("!world 9", true),
             ("!style scroll", true),
             ("!style", false),
+            ("!zone start", true),
+            ("!zone", false),
+            ("!zones", false),
+            ("!nominate surf_test", false),
             ("!spec off", false),
             ("!s34oops", false),
             ("/world !n", false),
@@ -267,8 +273,19 @@ mod tests {
         };
         let start = Instant::now();
         let other = Intent::Command(Text::from("!n")?);
+        // A server-side map sheet pick only nominates. An actual local
+        // map change and Hub navigation are distinct protected intents.
+        let nomination = Intent::Ask(
+            carve_net::menu::Ask {
+                generation: 1,
+                choice: Choice::Pick(2),
+            },
+            Kind::Maps,
+        );
+        assert!(!nomination.protected());
         for action in [
             Intent::Command(line),
+            Intent::Command(Text::from("!zone end")?),
             Intent::Command(Text::from("!s2")?),
             Intent::Command(Text::from("!tele 2")?),
             Intent::Navigate(Navigate::Channel(2)),
