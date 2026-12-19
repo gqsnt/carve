@@ -2891,3 +2891,218 @@ fn lobby_spawn_class_seeds_start_io_and_verifies_lcl1() -> Result<()> {
     assert_eq!(seeded.classname(&m2), "player");
     Ok(())
 }
+
+#[test]
+fn zone_delete_down_to_zero_timing_zones_preserves_hub_and_reload_parity() -> Result<()> {
+    let trigger_model = |bounds: Bounds, entity: u32| carve_bsp::Model {
+        bounds,
+        entity: Some(entity),
+        origin: Vec3::ZERO,
+        rotation: carve_bsp::Mat3::IDENTITY,
+        head: 0,
+        faces: 0..0,
+    };
+
+    // Mode A: single BSP-inferred timing zone with no saved DB rows.
+    let start_bounds = Bounds::new(Vec3::new(0., -64., 0.), Vec3::new(64., 64., 128.));
+    let mut b_single = CollisionBuilder::default();
+    b_single.cuboid(
+        Bounds::new(Vec3::new(-4000., -4000., -64.), Vec3::new(4000., 4000., 0.)),
+        SOLID,
+        0,
+    )?;
+    b_single.cuboid(start_bounds, TRIGGER, 1)?;
+    let single_map = Map::compile(Level {
+        collision: b_single.finish(),
+        entities: Entities::parse(
+            br#"
+            { "classname" "worldspawn" }
+            { "classname" "trigger_multiple" "targetname" "map_start" "model" "*1" "spawnflags" "1" }
+            { "classname" "info_player_counterterrorist" "origin" "32 0 1" }
+            "#
+            .to_vec(),
+        )?,
+        models: vec![world_model(), trigger_model(start_bounds, 1)],
+    })?;
+    let mut h_single = Host::new(
+        &single_map,
+        Physics::BHOP,
+        Box::new(Sqlite::memory()?),
+        "bhop_inferred_single",
+        7,
+        0,
+    )?;
+    assert_eq!(
+        h_single.courses().source,
+        carve_plugins::courses::Source::Practice
+    );
+    assert_eq!(h_single.courses().zones().len(), 1);
+    let mut ed_single = h_single.join(&single_map, "editor", true)?;
+    let epoch_before = h_single.layout_epoch();
+    let err = h_single
+        .command(&single_map, &mut ed_single, "!zone delete start")
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Cannot delete an inferred map zone directly; replace it with !zone box"
+    );
+    assert_eq!(h_single.layout_epoch(), epoch_before);
+    assert_eq!(h_single.courses().zones().len(), 1);
+    assert!(h_single.storage().zones(ed_single.board().map)?.is_empty());
+    assert!(!ed_single.notice.text.starts_with("Deleted"));
+
+    // Mode B: map with BSP start+end triggers; multi-Hub refresh + reload parity
+    // after deleting saved timing zones down to zero (with and without movement zones).
+    let end_bounds = Bounds::new(Vec3::new(300., -64., 0.), Vec3::new(364., 64., 128.));
+    let mut b_pair = CollisionBuilder::default();
+    b_pair.cuboid(
+        Bounds::new(Vec3::new(-4000., -4000., -64.), Vec3::new(4000., 4000., 0.)),
+        SOLID,
+        0,
+    )?;
+    b_pair.cuboid(start_bounds, TRIGGER, 1)?;
+    b_pair.cuboid(end_bounds, TRIGGER, 2)?;
+    let pair_map = Map::compile(Level {
+        collision: b_pair.finish(),
+        entities: Entities::parse(
+            br#"
+            { "classname" "worldspawn" }
+            { "classname" "trigger_multiple" "targetname" "map_start" "model" "*1" "spawnflags" "1" }
+            { "classname" "trigger_multiple" "targetname" "map_end" "model" "*2" "spawnflags" "1" }
+            { "classname" "info_player_counterterrorist" "origin" "32 0 1" }
+            "#
+            .to_vec(),
+        )?,
+        models: vec![
+            world_model(),
+            trigger_model(start_bounds, 1),
+            trigger_model(end_bounds, 2),
+        ],
+    })?;
+
+    let dir = std::env::temp_dir().join(format!("carve-zone-delete-parity-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let db_path = dir.join("realm.sqlite");
+
+    let mut hub_a = Host::new(
+        &pair_map,
+        Physics::BHOP,
+        Box::new(Sqlite::open(&db_path)?),
+        "bhop_pair_test",
+        9,
+        0,
+    )?;
+    let mut hub_b = Host::new(
+        &pair_map,
+        Physics::BHOP,
+        Box::new(Sqlite::open(&db_path)?),
+        "bhop_pair_test",
+        9,
+        0,
+    )?;
+    assert_eq!(hub_a.courses().source, carve_plugins::courses::Source::Map);
+    assert_eq!(
+        hub_a.courses().layout_digest(),
+        hub_b.courses().layout_digest()
+    );
+    let mut ed = hub_a.join(&pair_map, "editor", true)?;
+
+    // Reject direct deletion of inferred map zones while source != Saved.
+    assert!(
+        hub_a
+            .command(&pair_map, &mut ed, "!zone delete end")
+            .is_err()
+    );
+
+    // Save a custom start box and a movement zone (now Source::Saved).
+    hub_a.command(&pair_map, &mut ed, "!zone box start -64 -64 0 64 64 144")?;
+    hub_a.command(
+        &pair_map,
+        &mut ed,
+        "!zone box autobhop 1 128 -64 0 192 64 128",
+    )?;
+    assert_eq!(
+        hub_a.courses().source,
+        carve_plugins::courses::Source::Saved
+    );
+    hub_b.refresh_courses(&pair_map, 9)?;
+    assert_eq!(
+        hub_a.courses().layout_digest(),
+        hub_b.courses().layout_digest()
+    );
+
+    // Delete finish (still 1 saved timing zone remaining -> still Source::Saved).
+    hub_a.command(&pair_map, &mut ed, "!zone delete end")?;
+    assert_eq!(
+        hub_a.courses().source,
+        carve_plugins::courses::Source::Saved
+    );
+    assert_eq!(
+        ed.notice.text.as_str(),
+        "Deleted Finish 0 on track 0. Use !r when finished."
+    );
+    hub_b.refresh_courses(&pair_map, 9)?;
+    assert_eq!(
+        hub_a.courses().layout_digest(),
+        hub_b.courses().layout_digest()
+    );
+
+    // Delete the last saved timing zone -> only the saved AutoBhop remains in DB,
+    // so Courses::for_mode reverts timing zones to the BSP default course.
+    let epoch_before_last = hub_a.layout_epoch();
+    hub_a.command(&pair_map, &mut ed, "!zone delete start")?;
+    assert_eq!(hub_a.layout_epoch(), epoch_before_last.wrapping_add(1));
+    assert_eq!(hub_a.courses().source, carve_plugins::courses::Source::Map);
+    assert!(
+        ed.notice
+            .text
+            .contains("Deleted Start 0 on track 0 • reverted to map default course"),
+        "unexpected notice: {}",
+        ed.notice.text
+    );
+    let persisted = hub_a.storage().zones(ed.board().map)?;
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].kind, ZoneKind::AutoBhop);
+
+    // Peer Hub refresh and fresh restart MUST match hub_a bit-for-bit.
+    hub_b.refresh_courses(&pair_map, 9)?;
+    let hub_c = Host::new(
+        &pair_map,
+        Physics::BHOP,
+        Box::new(Sqlite::open(&db_path)?),
+        "bhop_pair_test",
+        9,
+        0,
+    )?;
+    for peer in [&hub_b, &hub_c] {
+        assert_eq!(peer.courses().source, hub_a.courses().source);
+        assert_eq!(
+            peer.courses().layout_digest(),
+            hub_a.courses().layout_digest()
+        );
+        assert_eq!(peer.courses().zones(), hub_a.courses().zones());
+        assert_eq!(
+            peer.courses().track(0).context("t0")?.digest(),
+            hub_a.courses().track(0).context("t0")?.digest()
+        );
+    }
+
+    // Deleting the remaining saved movement zone while source == Map clears DB to []
+    // without freezing inferred timing zones.
+    hub_a.command(&pair_map, &mut ed, "!zone delete autobhop 1")?;
+    assert_eq!(hub_a.courses().source, carve_plugins::courses::Source::Map);
+    assert_eq!(
+        ed.notice.text.as_str(),
+        "Deleted AutoBhop 1 on track 0. Use !r when finished."
+    );
+    assert!(hub_a.storage().zones(ed.board().map)?.is_empty());
+    hub_b.refresh_courses(&pair_map, 9)?;
+    assert_eq!(
+        hub_a.courses().layout_digest(),
+        hub_b.courses().layout_digest()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

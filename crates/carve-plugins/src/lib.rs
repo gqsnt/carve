@@ -225,6 +225,7 @@ struct Shared {
     courses_compiled: u64,
     overtime: bool,
     map_id: MapId,
+    directory: u32,
     supplement: u32,
     cfg: Physics,
     epoch: u32,
@@ -265,17 +266,18 @@ impl Services<'_> {
         actor: PlayerId,
         reason: &str,
         mut zones: Vec<carve_db::Zone>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let digest = courses::CourseRules::saved_digest(&mut zones);
         if digest == self.shared.saved_digest {
-            return Ok(());
+            return Ok(false);
         }
-        let courses = Courses::compile(
+        let courses = Courses::for_mode(
             self.map,
             self.shared.cfg,
             self.setup().mode,
+            &self.shared.name,
+            self.shared.directory,
             self.shared.supplement,
-            courses::Source::Saved,
             zones.clone(),
         )?;
         self.shared.db.moderate(carve_db::Decision {
@@ -290,7 +292,7 @@ impl Services<'_> {
         self.shared.courses_compiled += 1;
         self.shared.replace_courses(courses);
         self.shared.epoch = self.shared.epoch.wrapping_add(1);
-        Ok(())
+        Ok(true)
     }
 
     fn course(&self, track: u16) -> Result<&Course> {
@@ -821,6 +823,7 @@ impl Host {
                 courses_compiled: 0,
                 overtime: false,
                 map_id: id,
+                directory,
                 supplement,
                 cfg,
                 epoch: 1,

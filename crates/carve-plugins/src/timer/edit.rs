@@ -156,16 +156,26 @@ fn volume(s: &Services<'_>, r: &Runner, args: &str) -> Result<(Zone, bool)> {
 
 pub(super) fn apply(s: &mut Services<'_>, r: &mut Runner, args: &str) -> Result<()> {
     let (z, delete) = volume(s, r, args)?;
+    let source = s.courses().source;
     let mut zones = s.courses().zones();
     let prior = zones.len();
     zones.retain(|v| v.volume() != z.volume());
     if delete {
         ensure!(zones.len() < prior, "zone not found");
+        if source != courses::Source::Saved && !z.kind.movement() {
+            bail!("Cannot delete an inferred map zone directly; replace it with !zone box");
+        }
+        if source != courses::Source::Saved {
+            zones.retain(|v| v.kind.movement());
+        }
     } else {
         ensure!(zones.len() < carve_db::MAX_ZONES, "too many zones");
         zones.push(z);
     }
-    s.change_zones(r.id, args.trim(), zones)?;
+    let changed = s.change_zones(r.id, args.trim(), zones)?;
+    if delete {
+        ensure!(changed, "zone not found");
+    }
     // A deleted final bonus has no board. Main always exists.
     if s.courses().track(r.track).is_none() {
         r.track = 0;
@@ -191,10 +201,21 @@ pub(super) fn apply(s: &mut Services<'_>, r: &mut Runner, args: &str) -> Result<
     r.lines = Default::default();
     r.card.historical = false;
     r.card.holder = None;
-    let verb = if delete { "Deleted" } else { "Saved" };
-    r.notice(format_args!(
-        "{verb} {:?} {} on track {}. Use !r when finished.",
-        z.kind, z.number, z.track
-    ));
+    let reverted = delete
+        && !z.kind.movement()
+        && s.courses().source != courses::Source::Saved
+        && s.courses().zones().iter().any(|v| !v.kind.movement());
+    if reverted {
+        r.notice(format_args!(
+            "Deleted {:?} {} on track {} • reverted to map default course. Use !r when finished.",
+            z.kind, z.number, z.track
+        ));
+    } else {
+        let verb = if delete { "Deleted" } else { "Saved" };
+        r.notice(format_args!(
+            "{verb} {:?} {} on track {}. Use !r when finished.",
+            z.kind, z.number, z.track
+        ));
+    }
     Ok(())
 }
