@@ -258,6 +258,7 @@ fn feel_frames() -> Result<()> {
                 if *tag == "paused" {
                     let mut menu = Lobby::new(o.clone());
                     menu.overlay(&mut p, crate::options::Page::Home);
+                    p.advance_menu(&mut menu);
                     gpu.wait(p.draw(&gpu, &target.color, &target.depth, Some(&mut menu))?)?;
                 } else {
                     gpu.wait(p.frame(&gpu, &target.color, &target.depth)?)?;

@@ -248,7 +248,17 @@ fn steady_flow_transitions(gpu: &Gpu, target: &Target) -> Result<()> {
         let bhop = p.game.mode() == carve_sim::Mode::Bhop;
         if bhop {
             assert!(p.game.widgets().0.iter().all(Option::is_some));
-            assert!(p.game.view.widgets.0.into_iter().flatten().eq(1..=24));
+            assert_eq!(p.game.motion.cadence.widgets, p.game.view.widgets);
+            assert!(
+                p.game
+                    .motion
+                    .cadence
+                    .widgets
+                    .0
+                    .into_iter()
+                    .flatten()
+                    .eq(1..=24)
+            );
         }
         let board = p.game.test_scores.as_mut().context("missing score page")?;
         board.total = board.slots.len() as u16;
@@ -278,9 +288,11 @@ fn steady_flow_transitions(gpu: &Gpu, target: &Target) -> Result<()> {
             };
             gpu.upload_counts();
             let alloc = allocation_counter::measure(|| {
+                p.game.motion.authority(&p.game.view);
                 p.ui.update(&p.game, Duration::from_secs_f64(1. / 360.));
                 p.prepare_frame(gpu, None).unwrap();
             });
+            assert_eq!(p.game.motion.cadence.hud.phase, p.game.view.hud.phase);
             let (n, bytes, driver) = gpu.upload_counts();
             ensure!(
                 n >= 2 && bytes > 0 && driver <= alloc.count_total,

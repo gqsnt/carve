@@ -344,6 +344,7 @@ fn course_frames(p: &mut Play, frame: &Frame, base: carve_net::View, mode: &str)
         if tag == "practice-end" {
             p.game.view.hud.phase = Phase::Practice;
             p.game.view.hud.elapsed_ns = 0;
+            p.game.motion.authority(&p.game.view);
             p.ui.update(&p.game, Duration::ZERO);
         }
         assert_eq!(p.ui.flow.surface(), expected, "{tag}");
@@ -553,6 +554,9 @@ fn cinema_gallery() -> Result<()> {
                 if let Some(t) = p.game.view.playback.as_mut() {
                     t.quarters = if surf { 0 } else { 2 };
                 }
+                p.game.motion.authority(&p.game.view);
+                assert_eq!(p.game.motion.cadence.hud, p.game.view.hud);
+                assert_eq!(p.game.motion.cadence.playback, p.game.view.playback);
                 let name = format!("{map}-{tag}");
                 if w > 192 {
                     frame.check(&mut p, &format!("{name}-normal"), None)?;

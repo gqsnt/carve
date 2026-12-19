@@ -86,6 +86,7 @@ fn volumes(play: &mut Play) -> Result<()> {
         .player
         .position = origin;
     play.game.view = l.view()?;
+    play.game.motion.snap(&play.game.view);
     assert!(
         play.game
             .zones()
@@ -144,7 +145,8 @@ pub(super) fn widgets(play: &mut Play) -> Result<()> {
     }
     widget_bank(game)?;
     assert!(game.widgets().0.iter().all(Option::is_some));
-    let values = game.view.widgets.0;
+    let values = game.motion.cadence.widgets.0;
+    assert_eq!(values, game.view.widgets.0);
     println!("movement widgets {values:?}");
     assert!(values[0][0] > 0 && values[1][1] > 0);
     Ok(())
@@ -306,6 +308,8 @@ fn movement_hud_views() -> Result<()> {
                 h.checkpoints = 5;
                 h.checkpoint = 2;
                 h.comparison.as_mut().unwrap().gate = Gate::Checkpoint(2);
+                play.game.motion.authority(&play.game.view);
+                assert_eq!(play.game.motion.cadence.hud.checkpoint, 2);
                 play.ui.split_time = Duration::from_secs(2);
             }
             for studio in [false, true] {
