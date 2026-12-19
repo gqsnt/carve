@@ -289,6 +289,9 @@ impl Game {
     pub fn zones(&self) -> &[Zone] {
         self.link.zones(self.view.hud.track)
     }
+    pub(crate) fn zones_for(&self, track: u16) -> &[Zone] {
+        self.link.zones(track)
+    }
     pub(crate) fn request_zones(&mut self) -> Result<()> {
         self.link.request_zones(self.view.hud.track)
     }

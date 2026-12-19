@@ -61,6 +61,34 @@ max_velocity = 10000.0
 
 Map overrides take effect after the preset and global settings. In multiplayer, the server supplies the rules. Update clients and servers together for [CRV20](docs/UDP.md), replace earlier tickets with CET3 and set `[hub] min_version = 20` if configured. Pin the [Hub public key](docs/UDP.md#hub-identity-and-key-rotation) for official addresses. Community servers use signed trust on first use. Earlier recordings keep their original simulation and leaderboard identity.
 
+## Edit a course
+
+Use `!zone` to inspect the course. The short commands `!zone start`, `!zone end`,
+`!zone cp 1` and `!zone stage 2` still drop a box at your feet. Saving or
+deleting requires editor access and a persistent course. It moves you to
+practice. Restart with `!r` when you finish.
+
+1. Enter `!zone new start` or `!zone select cp 1`. Append a track number to
+   override the current track. On a Hub, switch to a track before selecting
+   its zones. For a numbered start, specify both its ID and track.
+2. Click two surfaces to set corners, or use `!zone p1 feet` and `!zone p2 feet`.
+   Level corners give 144 units of height. Use `!zone snap 8` to change the grid
+   from 4 to 1, 4, 8 or 16 units.
+3. Aim to pick a face, or lock one with `!zone face +z`. Use `!zone face auto`
+   to unlock it. Scroll or press +/− to resize by 16 units. Choose 1, 4, 16 or
+   64 with `!zone step`, or specify a distance with `!zone shrink -x 24` or
+   `!zone grow +y 8`. Each side must be 16 to 32,768 units.
+4. Stand inside a timing box and face the launch direction for `!zone spawn`.
+   Use `!zone spawn clear` for automatic placement. Set a Start or AntiPrespeed
+   timer limit and optional physical clamp with `!zone limit 350/250`.
+5. Use `!zone undo` for the last local change. Esc or `!zone cancel` discards
+   the draft. `!zone save` sends the box to the server and closes the draft on
+   confirmation. Cancelling cannot recall an edit already sent.
+
+Direct commands accept `!zone box kind [N] x0 y0 z0 x1 y1 z1 [spawn x y z yaw] [limit timer[/clamp]] [track t]`
+and `!zone delete kind [N] [track t]`. For example, `!zone box cp 2 -64 -64 0 64 64 144 track 0`
+replaces checkpoint 2 on main. `!zone delete cp 2 track 0` removes it.
+
 ## Host on loopback
 
 Start one instance per terminal. The [Surf](config/surf.toml), [Bhop](config/bhop.toml) and [mixed](config/server.toml) profiles each run a single channel. The regional demos bind all interfaces by default, so these examples override their addresses for local testing. Use a private, writable copy of each configuration and keep its signing seed private. Paths in server TOML resolve beside that file.

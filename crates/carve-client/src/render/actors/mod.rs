@@ -188,7 +188,14 @@ impl Actors {
             }
         }
     }
-    pub fn prepare(&mut self, gpu: &Gpu, game: &Game, cam: Camera, height: u32, zones: bool) {
+    pub fn prepare(
+        &mut self,
+        gpu: &Gpu,
+        game: &Game,
+        cam: Camera,
+        height: u32,
+        ui: &crate::interface::Interface,
+    ) {
         self.parts.clear();
         self.zones = 0;
         self.runners = 0;
@@ -246,10 +253,13 @@ impl Actors {
                 (0.024 * (edge - 3.)).min(0.89),
             );
         }
-        if zones {
+        if ui.zones_visible() {
             self.zones =
                 self.lines
                     .draw(&game.arena.map, game.zones(), cam, height, &mut self.parts);
+        }
+        if let Some((draft, face)) = ui.zone.preview() {
+            course::draft(&mut self.parts, cam, height, draft.zone, face);
         }
         self.solid_end = self.parts.len() as u32;
         // A bounded far-to-near sort, stable for equal depth by slot.

@@ -1,0 +1,619 @@
+//! Drafts live entirely on the client. Only Save uses an ordered command.
+//! The received course remains the authority for prediction and F8.
+use super::*;
+use carve_net::NoticeTone;
+use carve_plugins::{CommandTable, command::Action, courses};
+use carve_sim::{
+    Bounds, TraceWorld, Vec3,
+    game::{Pose, Zone, ZoneKind},
+};
+use std::fmt::Write;
+
+const FACES: [&str; 6] = ["-x", "+x", "-y", "+y", "-z", "+z"];
+fn parse_face(arg: &str) -> Result<usize> {
+    FACES
+        .iter()
+        .position(|f| f.eq_ignore_ascii_case(arg))
+        .context("Choose +x -x +y -y +z or -z")
+}
+fn facing(direction: Vec3) -> usize {
+    let axis = direction.abs().max_position();
+    2 * axis + usize::from(direction[axis] < 0.)
+}
+fn snap(point: Vec3, grid: u16) -> Vec3 {
+    let grid = f32::from(grid);
+    (point / grid).round() * grid
+}
+fn corners(a: Vec3, b: Vec3) -> Bounds {
+    let min = a.min(b);
+    let dz = (a.z - b.z).abs();
+    let height = if dz < 1. { 144. } else { dz.clamp(32., 4096.) };
+    Bounds::new(min, a.max(b).with_z(min.z + height))
+}
+fn valid_box(b: Bounds) -> Result<()> {
+    let size = b.max - b.min;
+    ensure!(
+        b.valid()
+            && b.min.abs().max(b.max.abs()).max_element() < 1e6
+            && size.min_element() >= 16.
+            && size.max_element() <= 32768.,
+        "Each side must be 16 to 32768 units"
+    );
+    Ok(())
+}
+fn resize(b: Bounds, face: usize, units: f32) -> Result<Bounds> {
+    let mut next = b;
+    if face.is_multiple_of(2) {
+        next.min[face / 2] -= units;
+    } else {
+        next.max[face / 2] += units;
+    }
+    valid_box(next)?;
+    Ok(next)
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Stage {
+    First,
+    Second(Vec3),
+    Locked,
+}
+#[derive(Clone, Copy)]
+pub(crate) struct Draft {
+    pub zone: Zone,
+    pub stage: Stage,
+    fixed: Option<usize>,
+}
+impl Draft {
+    fn place(&mut self, point: Vec3, first: bool) -> Result<()> {
+        if first {
+            self.stage = Stage::Second(point);
+            self.zone.bounds = Bounds::point(point);
+        } else {
+            let Stage::Second(p1) = self.stage else {
+                anyhow::bail!("Place corner 1 first")
+            };
+            let bounds = corners(p1, point);
+            valid_box(bounds)?;
+            self.zone.bounds = bounds;
+            self.stage = Stage::Locked;
+        }
+        Ok(())
+    }
+    fn command(self) -> Result<Text> {
+        ensure!(self.stage == Stage::Locked, "Place both corners first");
+        let z = self.zone;
+        valid_box(z.bounds)?;
+        z.validate()?;
+        let name = match z.kind {
+            ZoneKind::Start => "start",
+            ZoneKind::Finish => "end",
+            ZoneKind::Checkpoint => "cp",
+            ZoneKind::Stage => "stage",
+            ZoneKind::AntiPrespeed => "antiprespeed",
+            ZoneKind::AutoBhop => "autobhop",
+            ZoneKind::NoBhop => "nobhop",
+        };
+        let mut line = Text::new();
+        let mut build = || -> std::fmt::Result {
+            write!(line, "!zone box {name}")?;
+            if z.number != 0
+                || z.branch != 0
+                || !matches!(z.kind, ZoneKind::Start | ZoneKind::Finish)
+            {
+                write!(line, " {}", z.number)?;
+                if z.branch != 0 {
+                    write!(line, ".{}", z.branch)?;
+                }
+            }
+            for p in [z.bounds.min, z.bounds.max] {
+                write!(line, " {} {} {}", p.x, p.y, p.z)?;
+            }
+            if let Some(pose) = z.spawn {
+                let p = pose.position;
+                write!(line, " spawn {} {} {} {}", p.x, p.y, p.z, pose.yaw)?;
+            }
+            if matches!(z.kind, ZoneKind::Start | ZoneKind::AntiPrespeed) {
+                write!(line, " limit {}/{}", z.speed_limit, z.meta.phys_clamp)?;
+            }
+            write!(line, " track {}", z.track)
+        };
+        if let Some(p) = z.spawn {
+            ensure!(
+                z.bounds.contains(p.position),
+                "Move the spawn inside the box"
+            );
+        }
+
+        build().context("Zone command exceeds the network text limit")?;
+        Ok(line)
+    }
+}
+
+pub struct Editor {
+    draft: Option<Draft>,
+    history: VecDeque<Draft>,
+    pub(crate) snap: u16,
+    pub(crate) step: u16,
+    waiting: Option<Duration>,
+    aim: Option<Vec3>,
+    face: usize,
+}
+impl Default for Editor {
+    fn default() -> Self {
+        Self {
+            draft: None,
+            history: VecDeque::new(),
+            snap: 4,
+            step: 16,
+            waiting: None,
+            aim: None,
+            face: 0,
+        }
+    }
+}
+
+pub(crate) fn local(word: &str) -> bool {
+    matches!(
+        word,
+        "new"
+            | "select"
+            | "p1"
+            | "p2"
+            | "snap"
+            | "step"
+            | "face"
+            | "grow"
+            | "shrink"
+            | "limit"
+            | "spawn"
+            | "undo"
+            | "cancel"
+            | "save"
+    )
+}
+
+impl Editor {
+    pub fn active(&self) -> bool {
+        self.draft.is_some()
+    }
+    pub(crate) fn saving(&self) -> bool {
+        self.waiting.is_some()
+    }
+    pub(crate) fn face_name(&self) -> &'static str {
+        FACES[self.face]
+    }
+    pub(crate) fn preview(&self) -> Option<(Draft, usize)> {
+        let mut d = self.draft?;
+        match d.stage {
+            Stage::First => d.zone.bounds = Bounds::point(self.aim?),
+            Stage::Second(p) => {
+                d.zone.bounds = self.aim.map_or(Bounds::point(p), |q| corners(p, q))
+            }
+            Stage::Locked => {}
+        }
+        Some((d, self.face))
+    }
+    fn clear(&mut self) {
+        self.history.clear();
+        self.draft = None;
+        self.waiting = None;
+        self.aim = None;
+    }
+    fn push(&mut self, d: Draft) {
+        if let Some(old) = self.draft.replace(d) {
+            if self.history.len() == 64 {
+                self.history.pop_front();
+            }
+            self.history.push_back(old);
+        }
+    }
+    fn aim(&mut self, g: &Game, replace_first: bool) {
+        let Some(d) = self.draft else { return };
+        let cam = g.camera(1., 90.);
+        let front = cam.axes().0;
+        self.face = d.fixed.unwrap_or_else(|| facing(front));
+        if d.stage != Stage::Locked || replace_first {
+            self.aim = g.map_state().and_then(|io| {
+                let tr = g.arena.map.world(io).trace(
+                    cam.eye,
+                    cam.eye + front * 32768.,
+                    Bounds::point(Vec3::ZERO),
+                    carve_sim::PLAYER_SOLID,
+                );
+                (tr.hit() && !tr.start_solid && tr.end.is_finite()).then(|| snap(tr.end, self.snap))
+            });
+        }
+    }
+    pub(super) fn notice(&mut self, line: &str, tone: NoticeTone) {
+        if self.waiting.is_none() {
+            return;
+        }
+        if matches!(tone, NoticeTone::Error | NoticeTone::Critical) {
+            self.waiting = None;
+        } else if tone == NoticeTone::Reply
+            && let Some(d) = self.draft
+        {
+            let z = d.zone;
+            let mut prefix = Text::new();
+            let _ = write!(
+                prefix,
+                "Saved {:?} {} on track {}.",
+                z.kind, z.number, z.track
+            );
+            if line.starts_with(prefix.as_str()) {
+                self.clear();
+            }
+        }
+    }
+    fn begin(
+        &mut self,
+        g: &mut Game,
+        select: bool,
+        mut args: std::str::SplitAsciiWhitespace<'_>,
+    ) -> Result<()> {
+        ensure!(
+            g.view.hud.watching.is_none() && g.features().zones,
+            "Leave replay or spectate before editing"
+        );
+        let kind = courses::zone_kind(args.next().context("Choose a zone kind")?)?;
+        let numbered = kind.movement() || matches!(kind, ZoneKind::Stage | ZoneKind::Checkpoint);
+        // Preserve the short form "start [track]". Additional starts and
+        // finishes are unambiguous when both ID and track are present.
+        let extra = args.clone().count() > 1 && args.clone().next() != Some("track");
+        let (number, branch) = if numbered || extra {
+            let pair = courses::gate_id(args.next().context("Choose a zone number")?)?;
+            ensure!(!numbered || pair.0 != 0, "Zone numbers start at 1");
+            pair
+        } else {
+            (0, 0)
+        };
+        let track = match args.next() {
+            Some("track") => args.next().context("Missing track")?.parse()?,
+            Some(t) => t.parse()?,
+            None => g.view.hud.track,
+        };
+        ensure!(
+            args.next().is_none(),
+            "Expected kind, number if needed, and optional track"
+        );
+        let (zone, stage) = if select {
+            g.request_zones()?;
+            let zones = g.zones_for(track);
+            let z = zones
+                .iter()
+                .find(|z| z.volume() == (track, kind, number, branch))
+                .or_else(|| {
+                    let mut same = zones
+                        .iter()
+                        .filter(|z| z.kind == kind && !numbered && !extra);
+                    let only = same.next()?;
+                    same.next().is_none().then_some(only)
+                })
+                .context("Zone not found. On a Hub, switch to its track first")?;
+            (Zone { brush: 0, ..*z }, Stage::Locked)
+        } else {
+            let speed_limit = if kind == ZoneKind::Start { 350. } else { 0. };
+            let mut zone = Zone {
+                track,
+                kind,
+                number,
+                branch,
+                brush: 0,
+                bounds: Bounds::point(Vec3::ZERO),
+                meta: Default::default(),
+                spawn: None,
+                speed_limit,
+            };
+            zone.meta.phys_clamp = courses::start_cap(g.physics, g.mode(), speed_limit);
+            (zone, Stage::First)
+        };
+        self.clear();
+        self.draft = Some(Draft {
+            zone,
+            stage,
+            fixed: None,
+        });
+        Ok(())
+    }
+    fn apply(&mut self, g: &mut Game, args: &str) -> Result<()> {
+        let mut words = args.split_ascii_whitespace();
+        let word = words.next().context("Missing edit")?;
+        if word == "cancel" {
+            self.clear();
+            return Ok(());
+        }
+        ensure!(!self.saving(), "Waiting for the server to confirm the edit");
+        if matches!(word, "new" | "select") {
+            return self.begin(g, word == "select", words);
+        }
+        let arg = words.next();
+        let units = words.next();
+        ensure!(
+            words.next().is_none() && (units.is_none() || matches!(word, "grow" | "shrink")),
+            "Unexpected edit argument"
+        );
+        if matches!(word, "snap" | "step") {
+            let n = arg.context("Choose a grid or step")?.parse()?;
+            if word == "snap" {
+                ensure!(matches!(n, 1 | 4 | 8 | 16), "Snap to 1, 4, 8 or 16");
+                self.snap = n;
+            } else {
+                ensure!(matches!(n, 1 | 4 | 16 | 64), "Step by 1, 4, 16 or 64");
+                self.step = n;
+            }
+            return Ok(());
+        }
+        self.aim(g, word == "p1");
+        let mut d = self.draft.context("Use !zone new or !zone select first")?;
+        match word {
+            "p1" | "p2" => {
+                let at = match arg {
+                    Some("feet") => snap(g.view.player.position, self.snap),
+                    None => self.aim.context("Aim at a surface or use feet")?,
+                    _ => anyhow::bail!("Use p1 or p2 with optional feet"),
+                };
+                d.place(at, word == "p1")?;
+            }
+            "face" => {
+                d.fixed = match arg {
+                    None | Some("auto") => None,
+                    Some(f) => Some(parse_face(f)?),
+                }
+            }
+            "grow" | "shrink" => {
+                ensure!(d.stage == Stage::Locked, "Place both corners first");
+                let face = arg.map(parse_face).transpose()?.unwrap_or(self.face);
+                let step = units
+                    .map(str::parse::<f32>)
+                    .transpose()?
+                    .unwrap_or(f32::from(self.step));
+                ensure!(
+                    step > 0. && step <= 32768.,
+                    "Choose a positive resize amount"
+                );
+                d.zone.bounds = resize(
+                    d.zone.bounds,
+                    face,
+                    if word == "grow" { step } else { -step },
+                )?;
+                if arg.is_some() {
+                    d.fixed = Some(face);
+                }
+            }
+            "limit" => {
+                ensure!(
+                    matches!(d.zone.kind, ZoneKind::Start | ZoneKind::AntiPrespeed),
+                    "Limits require Start or AntiPrespeed"
+                );
+                (d.zone.speed_limit, d.zone.meta.phys_clamp) =
+                    courses::limits(arg.context("Use !zone limit timer[/clamp]")?)?;
+            }
+            "spawn" if arg == Some("clear") => d.zone.spawn = None,
+            "spawn" if arg.is_none() => {
+                ensure!(
+                    d.stage == Stage::Locked && !d.zone.kind.movement(),
+                    "Finish a timing box first"
+                );
+                let position = g.view.player.position;
+                ensure!(d.zone.bounds.contains(position), "Stand inside the zone");
+                let world = g.arena.map.world(g.map_state().context("No active map")?);
+                ensure!(
+                    !world
+                        .trace(
+                            position,
+                            position,
+                            g.physics.body.hull(false),
+                            carve_sim::PLAYER_SOLID
+                        )
+                        .hit(),
+                    "Choose a clear spawn"
+                );
+                d.zone.spawn = Some(Pose {
+                    position,
+                    pitch: 0.,
+                    yaw: g.controls.look()[1],
+                });
+            }
+            "undo" if arg.is_none() => {
+                self.draft = Some(self.history.pop_back().context("Nothing to undo")?);
+                return Ok(());
+            }
+            "save" if arg.is_none() => {
+                let line = d.command()?;
+                ensure!(g.enqueue(&line), "Command queue is full");
+                self.waiting = Some(Duration::from_secs(10));
+                return Ok(());
+            }
+            _ => anyhow::bail!("Invalid zone edit"),
+        }
+        self.push(d);
+        Ok(())
+    }
+}
+impl Interface {
+    /// Called only after ranked command protection has accepted the intent.
+    pub fn edit_zone(&mut self, game: &mut Game, line: &str) -> bool {
+        let Ok(cmd) = CommandTable::parse(line) else {
+            return false;
+        };
+        if cmd.action != Action::Zone
+            || !cmd.args.split_ascii_whitespace().next().is_some_and(local)
+        {
+            return false;
+        }
+        if let Err(e) = self.zone.apply(game, cmd.args) {
+            self.message(&e.to_string());
+        }
+        self.zone.aim(game, false);
+        true
+    }
+    pub fn zone_key(&mut self, game: &mut Game, key: KeyCode) -> bool {
+        if self.modal() != ClientModal::Play || !self.zone.active() {
+            return false;
+        }
+        let cmd = match key {
+            KeyCode::Escape => "!zone cancel",
+            KeyCode::Equal | KeyCode::NumpadAdd => "!zone grow",
+            KeyCode::Minus | KeyCode::NumpadSubtract => "!zone shrink",
+            _ => return false,
+        };
+        self.edit_zone(game, cmd)
+    }
+    pub fn zone_click(&mut self, game: &mut Game) -> bool {
+        if self.modal() != ClientModal::Play {
+            return false;
+        }
+        let Some(d) = self.zone.draft else {
+            return false;
+        };
+        match d.stage {
+            Stage::First => self.edit_zone(game, "!zone p1"),
+            Stage::Second(_) => self.edit_zone(game, "!zone p2"),
+            Stage::Locked => true,
+        }
+    }
+    pub(super) fn update_zone(&mut self, game: &Game, delta: Duration) {
+        if game.view.hud.watching.is_some() {
+            self.zone.clear();
+            return;
+        }
+        self.zone.aim(game, false);
+        if let Some(time) = self.zone.waiting.as_mut() {
+            *time = time.saturating_sub(delta);
+            if time.is_zero() {
+                self.zone.waiting = None;
+                self.message("No confirmation yet. Check the course before retrying.");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use carve_server::{Arena, Local, Server};
+    use carve_sim::{Mode, Physics};
+
+    fn session() -> Result<Game> {
+        let dir = crate::test_level::directory()?;
+        let path = dir.join("bhop_zone.bsp");
+        std::fs::write(&path, crate::test_level::floor())?;
+        let arena = Arena::open(&path, None)?;
+        std::fs::remove_dir_all(dir)?;
+        let server = Server::practice(arena, Physics::BHOP, Mode::Bhop, None, None)?;
+        Game::local(Local::new(server, "Editor")?, Default::default())
+    }
+
+    #[test]
+    fn corner_grid_height_and_all_six_faces() -> Result<()> {
+        let a = snap(Vec3::new(61.7, -34.2, 0.2), 4);
+        let b = snap(Vec3::new(-29., 60.1, 1.), 4);
+        let bounds = corners(a, b);
+        assert_eq!(
+            bounds,
+            Bounds::new(Vec3::new(-28., -36., 0.), Vec3::new(60., 60., 144.))
+        );
+        assert_eq!(corners(a, b.with_z(8.)).max.z, 32.);
+        assert_eq!(corners(a, b.with_z(8192.)).max.z, 4096.);
+        for (face, name) in FACES.iter().enumerate() {
+            assert_eq!(parse_face(name)?, face);
+            let dir = Vec3::AXES[face / 2] * if face.is_multiple_of(2) { 1. } else { -1. };
+            assert_eq!(facing(dir), face);
+            let grown = resize(bounds, face, 16.)?;
+            assert_eq!(grown.center(), bounds.center() - dir * 8.);
+            assert_eq!(resize(grown, face, -16.)?, bounds);
+            assert!(resize(bounds, face, -144.).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn draft_retargeting_failed_save_and_bounded_undo() -> Result<()> {
+        let mut game = session()?;
+        let mut editor = Editor::default();
+        for cmd in ["new cp 3.2 1", "snap 1", "p1 feet"] {
+            editor.apply(&mut game, cmd)?;
+        }
+        assert!(editor.apply(&mut game, "p2 feet").is_err());
+        game.view.player.position = Vec3::new(65.5, 127.9, 1.);
+        editor.apply(&mut game, "p2 feet")?;
+        assert_eq!(
+            editor.draft.context("draft")?.command()?.as_str(),
+            "!zone box cp 3.2 0 0 1 66 128 145 track 1"
+        );
+        assert!(editor.apply(&mut game, "limit 450").is_err());
+        for _ in 0..76 {
+            editor.apply(&mut game, "grow +z 1")?;
+        }
+        assert_eq!(editor.history.len(), 64);
+        editor.apply(&mut game, "save")?;
+        editor.notice("Saved Start 0 on track 1.", NoticeTone::Reply);
+        assert!(editor.saving());
+        assert!(editor.apply(&mut game, "undo").is_err());
+        editor.notice("No permission", NoticeTone::Error);
+        assert!(editor.active() && !editor.saving());
+        editor.apply(&mut game, "undo")?;
+        assert_eq!(editor.draft.context("box")?.zone.bounds.max.z, 220.);
+        game.controls.aim(89., 0.);
+        editor.apply(&mut game, "p1")?;
+        assert!(matches!(
+            editor.draft.context("restart")?.stage,
+            Stage::Second(_)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn two_click_save_select_undo_cancel_and_server_ack() -> Result<()> {
+        let mut g = session()?;
+        let mut ui = Interface::default();
+        assert!(!ui.zone_key(&mut g, KeyCode::Equal));
+        assert!(!ui.zone_click(&mut g));
+        assert!(ui.edit_zone(&mut g, "!zone new start"));
+        g.controls.aim(45., -135.);
+        assert!(ui.zone_click(&mut g));
+        let Stage::Second(p1) = ui.zone.draft.context("draft")?.stage else {
+            anyhow::bail!("no first corner")
+        };
+        assert_eq!(p1, Vec3::new(-44., -44., 0.));
+        g.controls.aim(45., 45.);
+        ui.update(&g, Duration::ZERO);
+        let preview = ui.zone.preview().context("preview")?.0.zone;
+        assert_eq!(preview.bounds, corners(p1, -p1));
+        assert!(ui.zone_click(&mut g));
+        assert_eq!(ui.zone.draft.context("locked")?.zone.bounds, preview.bounds);
+        for cmd in [
+            "face -y",
+            "step 4",
+            "grow",
+            "undo",
+            "limit 320/250",
+            "spawn",
+        ] {
+            ui.zone.apply(&mut g, cmd)?;
+        }
+        let draft = ui.zone.draft.context("draft")?;
+        assert_eq!(
+            draft.command()?.as_str(),
+            "!zone box start -44 -44 0 44 44 144 spawn 0 0 1 45 limit 320/250 track 0"
+        );
+        ui.zone.apply(&mut g, "save")?;
+        assert!(ui.zone.saving() && g.zones().is_empty());
+        ui.zone
+            .notice("Saved Start 0 on track 0.", NoticeTone::Plain);
+        assert!(ui.zone.saving());
+        g.tick()?;
+        ui.update(&g, Duration::from_millis(10));
+        assert!(!ui.zone.active());
+        assert_eq!(g.zones(), &[draft.zone]);
+        ui.zone.apply(&mut g, "select start")?;
+        assert!(ui.zone_key(&mut g, KeyCode::NumpadAdd));
+        assert_ne!(ui.zone.draft.context("selected")?.zone, draft.zone);
+        assert!(ui.zone_key(&mut g, KeyCode::Escape));
+        assert!(!ui.zone.active());
+        assert_eq!(g.zones(), &[draft.zone]);
+        assert!(!ui.zone_key(&mut g, KeyCode::NumpadAdd));
+        Ok(())
+    }
+}

@@ -55,7 +55,12 @@ impl Intent {
                 | Restart | Main | Bonus | SetStyle(_) | Shortcut(_) | Channel | World => true,
                 // A query only opens information. Placing a zone resets
                 // the editor's proof and moves that runner to practice.
-                Style | Zone => !c.args.is_empty(),
+                Style => !c.args.is_empty(),
+                Zone => c
+                    .args
+                    .split_ascii_whitespace()
+                    .next()
+                    .is_some_and(|word| word == "save" || !super::zone_editor::local(word)),
                 Spectate | Replay => !matches!(c.args, "off" | "none" | "stop"),
                 _ => false,
             }),
@@ -230,6 +235,13 @@ mod tests {
             ("!style scroll", true),
             ("!style", false),
             ("!zone start", true),
+            ("!zone box start 0 0 0 64 64 64", true),
+            ("!zone delete cp 1", true),
+            ("!zone save", true),
+            ("!zone new start", false),
+            ("!zone grow +x", false),
+            ("!zone undo", false),
+            ("!zone cancel", false),
             ("!zone", false),
             ("!zones", false),
             ("!nominate surf_test", false),

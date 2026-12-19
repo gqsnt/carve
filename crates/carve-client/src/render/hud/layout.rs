@@ -143,6 +143,56 @@ impl Canvas<'_> {
         self.right(Mono, &net, x - 16., 87., MINT);
     }
 
+    fn zone_editor(&mut self, ui: &Interface) {
+        use crate::interface::zone_editor::Stage;
+        let editor = &ui.zone;
+        let (title, hint) = if let Some((draft, _)) = editor.preview() {
+            let z = draft.zone;
+            let size = z.bounds.max - z.bounds.min;
+            let title = label!(
+                "{:?} {}  ·  Track {}     {:.1} × {:.1} × {:.1}",
+                z.kind,
+                z.number,
+                z.track,
+                size.x,
+                size.y,
+                size.z
+            );
+            let hint = if editor.saving() {
+                "Saving…"
+            } else {
+                match draft.stage {
+                    Stage::First => "Click for corner 1   ·   !zone p1 feet",
+                    Stage::Second(_) => "Click for corner 2   ·   !zone p2 feet",
+                    Stage::Locked => "Wheel or +/− to resize   ·   !zone spawn   ·   !zone save",
+                }
+            };
+            (title, hint)
+        } else {
+            (
+                label!("Zone editor   ·   Aim at a surface"),
+                "Use !zone p1 feet or !zone p2 feet",
+            )
+        };
+        let line = label!(
+            "Face {}   ·   Snap {}   ·   Step {}   ·   !zone undo   ·   Esc cancels",
+            editor.face_name(),
+            editor.snap,
+            editor.step
+        );
+        let w = self
+            .width(Body, &title)
+            .max(self.width(Small, hint))
+            .max(self.width(Small, &line))
+            .min(self.size[0] - 56.);
+        let x = self.size[0] * 0.5;
+        let y = self.size[1] * 0.06;
+        self.scrim([x - w * 0.5 - 16., y - 17., w + 32., 78.]);
+        self.center(Body, self.fit(Body, &title, w), x, y, MINT);
+        self.center(Small, self.fit(Small, hint, w), x, y + 22., PAPER);
+        self.center(Small, self.fit(Small, &line, w), x, y + 43., SUB);
+    }
+
     fn anchor(&self, ui: &Interface, fraction: f32) -> f32 {
         self.size[0] * 0.5 + ui.options.safe_zone.width(self.size) * (fraction - 0.5)
     }
@@ -292,6 +342,9 @@ impl Canvas<'_> {
                     });
                 }
             }
+        }
+        if ui.zone.active() && ui.modal() == ClientModal::Play {
+            self.zone_editor(ui);
         }
         self.halo = false;
         if preview {

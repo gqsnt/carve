@@ -245,3 +245,94 @@ impl Lines {
         }
     }
 }
+
+/// Perspective-correct edge with a minimum screen width, clipped at near Z.
+fn emit(
+    parts: &mut Vec<Part>,
+    cam: Camera,
+    mut a: Vec3,
+    mut b: Vec3,
+    radius: [f32; 2],
+    color: Vec3,
+    alpha: f32,
+) {
+    let front = cam.axes().0;
+    let za = front.dot(a - cam.eye);
+    let zb = front.dot(b - cam.eye);
+    if za.max(zb) <= 1. {
+        return;
+    }
+    if za < 1. {
+        a = a.lerp(b, (1. - za) / (zb - za));
+    }
+    if zb < 1. {
+        b = b.lerp(a, (1. - zb) / (za - zb));
+    }
+    if a.distance_squared(b) < 0.00001 {
+        return;
+    }
+    let side = (a - cam.eye)
+        .cross(b - a)
+        .try_normalize()
+        .unwrap_or(cam.axes().1);
+    let r = |z: f32| radius[0].max(z.max(1.) * radius[1]);
+    parts.push(Part::new(a, b, [r(za), r(zb)], side, -1., color, alpha));
+}
+
+pub(super) fn draft(parts: &mut Vec<Part>, cam: Camera, height: u32, zone: Zone, face: usize) {
+    let bounds = zone.bounds;
+    let scale = 2. * cam.slope() / height.max(1) as f32;
+    let mut edge = |a, b, active| {
+        let color = if active { GOLD } else { MINT };
+        let pixels = if active { 2.1 } else { 1.25 };
+        emit(parts, cam, a, b, [0.25, scale * pixels], color, 1.);
+    };
+    if bounds.min == bounds.max {
+        for v in Vec3::AXES {
+            edge(bounds.min - v * 6., bounds.min + v * 6., false);
+        }
+        return;
+    }
+    for axis in 0..3 {
+        for mask in 0..4 {
+            let mut a = bounds.min;
+            let mut selected = false;
+            for n in 0..2 {
+                let i = (axis + n + 1) % 3;
+                let high = (mask >> n) & 1;
+                if high == 1 {
+                    a[i] = bounds.max[i];
+                }
+                selected |= face == 2 * i + high;
+            }
+            let mut b = a;
+            b[axis] = bounds.max[axis];
+            edge(a, b, selected);
+        }
+    }
+    if let Some(spawn) = zone.spawn
+        && bounds.contains(spawn.position)
+        && (bounds.max - bounds.min).min_element() >= 2.
+    {
+        let (forward, right) = carve_sim::UserCmd::look(0., spawn.yaw).axes();
+        // Keep the post at the authored point. Slide the shaft inward for
+        // edge spawns so even a small box keeps a legible facing marker.
+        let p = spawn.position;
+        let size = bounds.max - bounds.min;
+        let length = 40_f32.min(0.75 * size.x.min(size.y));
+        let margin = Vec3::new(0.5 * length, 0.5 * length, 1.);
+        let mid = (p + Vec3::Z * 6. + forward * (length * 0.5))
+            .clamp(bounds.min + margin, bounds.max - margin);
+        let end = mid + forward * (length * 0.5);
+        let base = mid - forward * (length * 0.5);
+        edge(base, end, true);
+        for sign in [-1., 1.] {
+            edge(
+                end,
+                mid + (forward * 0.18 + right * (sign * 0.23)) * length,
+                true,
+            );
+        }
+        edge(p, p.with_z((mid.z + 12.).min(bounds.max.z)), true);
+    }
+}

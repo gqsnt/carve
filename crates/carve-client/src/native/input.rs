@@ -171,6 +171,15 @@ impl Session {
                     let back = intent.back(p.game.stance());
                     match intent {
                         Intent::Command(line) => {
+                            if p.ui.edit_zone(&mut p.game, &line) {
+                                if p.paused() {
+                                    self.lobby.back_to_game(p);
+                                    self.frame_period = super::frame_period(self.lobby.options.fps);
+                                }
+                                p.ui.open(&mut p.game, ClientModal::Play);
+                                self.grab();
+                                return Ok(false);
+                            }
                             if let Some(page) = Page::from_command(&line) {
                                 if !p.paused() {
                                     self.lobby.overlay(p, page);
@@ -309,6 +318,9 @@ impl Session {
         }
         let game = &mut p.game;
         let ui = &mut p.ui;
+        if ui.zone_key(game, k) {
+            return Intent::None;
+        }
         if matches!(ui.modal(), ClientModal::Console | ClientModal::Chat) && self.ctrl && k == KeyH
         {
             if !e.repeat {
@@ -484,6 +496,13 @@ impl Session {
         };
         let game = &mut play.game;
         let ui = &mut play.ui;
+        if down
+            && button == MouseButton::Left
+            && self.input_mode == ModalInput::Captured
+            && ui.zone_click(game)
+        {
+            return Intent::None;
+        }
         if ui.in_studio() {
             if button == MouseButton::Left {
                 if down
@@ -575,6 +594,18 @@ impl Session {
             Screen::Game(p) if p.paused() => self.lobby.scroll(y),
             Screen::Menu(_) => self.lobby.scroll(y),
             Screen::Game(p) if p.ui.in_studio() => p.ui.studio.scale(&mut p.ui.mode_hud.layout, y),
+            Screen::Game(p)
+                if p.ui.zone.active() && self.input_mode == ModalInput::Captured && y != 0. =>
+            {
+                p.ui.zone_key(
+                    &mut p.game,
+                    if y > 0. {
+                        KeyCode::NumpadAdd
+                    } else {
+                        KeyCode::NumpadSubtract
+                    },
+                );
+            }
             Screen::Game(p) if p.game.controls.owner == InputOwner::Watch && y != 0. => {
                 let key = if y > 0. {
                     Key::WHEEL_UP

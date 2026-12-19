@@ -5,6 +5,7 @@ mod context;
 pub(crate) use context::{ContextSurface, ResultKind};
 mod protect;
 mod spectator;
+pub(crate) mod zone_editor;
 pub use protect::{Confirmation, Protection};
 pub mod studio;
 pub(crate) mod telemetry;
@@ -319,6 +320,7 @@ pub struct Interface {
     watch_hud: crate::config::ModeHud,
     pub crosshair: bool,
     pub zones: bool,
+    pub zone: zone_editor::Editor,
     pub debug: bool,
     pub fps: f32,
     pub draws: usize,
@@ -349,6 +351,7 @@ impl Default for Interface {
             watch_hud: crate::config::ModeHud::broadcast(carve_sim::Mode::Surf),
             crosshair: true,
             zones: false,
+            zone: Default::default(),
             debug: false,
             fps: 0.,
             draws: 0,
@@ -484,6 +487,7 @@ impl Interface {
         self.set_profiles(game, settings);
         game.motion.accel = self.options.accel;
         self.flow = Default::default();
+        self.zone = Default::default();
         self.hints = game.controls.bindings.course_hints();
         self.last_split = 0;
         self.split_time = Duration::ZERO;
@@ -513,6 +517,7 @@ impl Interface {
         {
             line.life = line.life.saturating_sub(delta);
         }
+        self.update_zone(game, delta);
         let view = &game.view;
         self.observe_stance(view.hud.watching.is_some());
         if self.debug && self.diagnostics.revision != game.motion.cadence.revision {
@@ -533,6 +538,7 @@ impl Interface {
         );
         while let Some(event) = game.notice_after(self.last_notice) {
             self.last_notice = Some(event.line.id);
+            self.zone.notice(&event.line.text, event.tone);
             self.notice(&event.line.text, event.span, event.tone);
         }
         self.split(view.hud.split_ns, view.hud.elapsed_ns, delta);

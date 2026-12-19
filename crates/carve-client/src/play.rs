@@ -662,13 +662,8 @@ impl Play {
         let camera = self.camera();
         self.world.sync_brushes(gpu, &self.game);
         self.world.prepare(gpu, camera);
-        self.actors.prepare(
-            gpu,
-            &self.game,
-            camera,
-            self.size[1],
-            self.ui.zones_visible(),
-        );
+        self.actors
+            .prepare(gpu, &self.game, camera, self.size[1], &self.ui);
         if !self.ui.cinema() || self.ui.modal() != ClientModal::Play || settings.is_some() {
             self.hud
                 .sync_viewport(gpu, self.size, self.ui.mode_hud.scale)?;
