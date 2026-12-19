@@ -62,7 +62,6 @@ pub enum Action {
     Replay,
     Spectate,
     Seek,
-    Rival,
     Widget,
     Mode,
     Invalidate,
@@ -98,7 +97,7 @@ impl Action {
             WorldRecord | PersonalBest | MapsLeft | Top | Rank => Handler::Records,
             Save | Teleport | TeleportTo(_) | Previous | Next | Noclip | Practice | End
             | ClearSaves | DeleteSave => Handler::Practice,
-            Ghost | Replay | Spectate | Seek | Rival => Handler::Replays,
+            Ghost | Replay | Spectate | Seek => Handler::Replays,
             Widget => Handler::Presentation,
             _ => return None,
         })
@@ -114,7 +113,7 @@ impl Action {
             WorldRecord | PersonalBest | MapsLeft | Top | Rank => f.zones,
             Saves | Save | Teleport | TeleportTo(_) | Previous | Next | Noclip | Practice | End
             | ClearSaves | DeleteSave => f.practice,
-            Ghost | Replay | Spectate | Seek | Rival => f.replays,
+            Ghost | Replay | Spectate | Seek => f.replays,
             RockTheVote | Nominate | Extend | NextMap => f.mapvote,
             _ => true,
         }
@@ -204,7 +203,6 @@ const ENTRIES: &[Entry] = &[
     hint("nominate", Action::Nominate),
     entry("normal", Action::Shortcut(Style::Normal)),
     entry("p", Action::Practice),
-    entry("pb", Action::PersonalBest),
     entry("pm", Action::Chat(Chat::Direct)),
     hint("pr", Action::PersonalBest),
     entry("practice", Action::Practice),
@@ -214,7 +212,6 @@ const ENTRIES: &[Entry] = &[
     entry("replay", Action::Replay),
     entry("report", Action::Admin(Moderation::Report)),
     entry("restart", Action::Restart),
-    hint("rival", Action::Rival),
     entry("rockthevote", Action::RockTheVote),
     hint("rtv", Action::RockTheVote),
     hint("s", Action::Stage),

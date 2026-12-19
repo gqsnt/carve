@@ -6,7 +6,7 @@ use carve_net::{
     world::Navigate,
 };
 use carve_plugins::{
-    Stance,
+    ReplayTarget, Stance,
     command::{Action, Command, CommandTable},
 };
 use carve_sim::game::Phase;
@@ -28,7 +28,7 @@ impl Intent {
         self.command().is_some_and(|c| match c.action {
             Action::Restart | Action::Main | Action::Bonus => true,
             Action::Spectate | Action::Replay => {
-                matches!(c.args, "off" | "none" | "stop")
+                ReplayTarget::parse(c.args) == Some(ReplayTarget::Off)
                     || c.action == Action::Spectate
                         && c.args.is_empty()
                         && stance == Stance::Spectate
@@ -43,7 +43,7 @@ impl Intent {
             Self::Navigate(Navigate::Watch(_)) => true,
             _ => self.command().is_some_and(|c| {
                 matches!(c.action, Action::Spectate | Action::Replay)
-                    && !matches!(c.args, "off" | "none" | "stop")
+                    && ReplayTarget::parse(c.args) != Some(ReplayTarget::Off)
             }),
         }
     }
@@ -62,7 +62,7 @@ impl Intent {
                     .split_ascii_whitespace()
                     .next()
                     .is_some_and(|word| word == "save" || !super::zone_editor::local(word)),
-                Spectate | Replay => !matches!(c.args, "off" | "none" | "stop"),
+                Spectate | Replay => ReplayTarget::parse(c.args) != Some(ReplayTarget::Off),
                 _ => false,
             }),
             Self::Ask(ask, kind) => {
@@ -250,6 +250,12 @@ mod tests {
             ("!zones", false),
             ("!nominate surf_test", false),
             ("!spec off", false),
+            ("!spec STOP", false),
+            ("!spec #5", true),
+            ("!spec next", true),
+            ("!spec G6", true),
+            ("!delsave 3", false),
+            ("!clearsaves", false),
             ("!s34oops", false),
             ("/world !n", false),
             ("say /end", false),

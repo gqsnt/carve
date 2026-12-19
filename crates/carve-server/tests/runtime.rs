@@ -245,7 +245,7 @@ fn signed_transfer_cross_world_spectate_preserves_route_and_identity() -> Result
         &mut hub,
         &mut watcher,
         12,
-        Some(&format!("!spec #{target}")),
+        Some(&format!("!spec live {target}")),
     )?;
     let plan = watcher.transition().context("no Prepare")?;
     assert_eq!(plan.phase, Phase::Prepare);

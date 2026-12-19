@@ -76,6 +76,21 @@ impl Cycle {
                         add(start, &m.name);
                     }
                 }
+            } else if plugin
+                && active.is_some_and(|(_, f)| f.replays)
+                && ["spec", "spectate", "ghost", "replay", "bot"]
+                    .iter()
+                    .any(|v| query.eq_ignore_ascii_case(v))
+            {
+                for target in [
+                    "wr", "pr", "next", "g1", "g2", "g3", "g4", "g5", "g6", "off", "both",
+                ] {
+                    if prefix(target, args)
+                        && (target != "both" || query.eq_ignore_ascii_case("ghost"))
+                    {
+                        add(start, target);
+                    }
+                }
             } else if local && query.eq_ignore_ascii_case("connect") {
                 let known = &config.favorites;
                 for target in known.iter().chain(
@@ -213,6 +228,20 @@ mod tests {
                 "conne",
             ),
             (ClientModal::Chat, Mode::Surf, Features::ALL, "!wrs", "!wrs"),
+            (
+                ClientModal::Chat,
+                Mode::Surf,
+                Features::ALL,
+                "!spec p",
+                "!spec pr",
+            ),
+            (
+                ClientModal::Chat,
+                Mode::Bhop,
+                Features::ALL,
+                "!ghost N",
+                "!ghost next",
+            ),
             (ClientModal::Chat, Mode::Surf, Features::ALL, "/wrb", "/wrb"),
             (ClientModal::Chat, Mode::Bhop, Features::ALL, "!wrs", "!wrs"),
             (

@@ -125,7 +125,7 @@ impl Canvas<'_> {
                 self.text(Body, "No record yet", x + 40., y, SUB);
             }
             y += 25.;
-            self.text(Small, "PB", x, y, MINT);
+            self.text(Small, "PR", x, y, MINT);
             if let Some(ns) = h.pr_ns.or_else(|| card.and_then(|c| c.pb_ns)) {
                 self.right(Body, &clock(ns, None), at, y, MINT);
                 if let Some((pos, total)) =
@@ -150,7 +150,7 @@ impl Canvas<'_> {
                 let c = card.filter(|c| c.stage == h.stage);
                 for (name, time, ink) in [
                     ("WRCP", c.and_then(|c| c.stage_wr_ns), theme::GOLD),
-                    ("PB", c.and_then(|c| c.stage_pb_ns), MINT),
+                    ("PR", c.and_then(|c| c.stage_pb_ns), MINT),
                 ] {
                     let value = time.map_or_else(|| label!("—"), |ns| clock(ns, None));
                     let row = label!("{name}  {value}");
@@ -236,7 +236,7 @@ impl Canvas<'_> {
         let comparison = s.comparison.filter(|c| c.gate == Gate::Finish);
         if let Some(c) = comparison {
             let mut deltas = [None; 2];
-            for (i, (tag, base)) in [("PB", c.personal), ("WR", c.world)]
+            for (i, (tag, base)) in [("PR", c.personal), ("WR", c.world)]
                 .into_iter()
                 .enumerate()
             {

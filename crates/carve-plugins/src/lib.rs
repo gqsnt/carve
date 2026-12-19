@@ -21,7 +21,7 @@ mod setup;
 pub use setup::{Announcement, Extensions, Features, NETWORK_STYLES, Setup, Topic};
 mod records;
 mod replays;
-pub use replays::ReplayLoad;
+pub use replays::{ReplayLoad, ReplayTarget};
 mod timer;
 pub mod trial;
 pub use timer::Observation;
@@ -329,7 +329,7 @@ pub struct GhostBot {
     replay: Ghost,
     preview: Option<Box<MapState>>,
     playback: Option<Box<replays::Playback>>,
-    rival: bool,
+    target: Option<ReplayTarget>,
     brush_key: u32,
     // Keep this replay's original split line even if a faster WR arrives.
     timeline: Arc<[(u16, Split)]>,
@@ -531,12 +531,9 @@ impl Runner {
 
     fn change_attempt(&mut self) {
         self.attempt = self.attempt.wrapping_add(1);
-        // Follow/rival jobs only add a ghost. A pending view change
+        // Follow jobs only add a ghost. A pending view change
         // belongs to the attempt that requested it.
-        if matches!(
-            self.pending_replay.as_deref(),
-            Some(replays::Pending::Spectate { .. })
-        ) {
+        if self.pending_replay.as_ref().is_some_and(|p| p.watching) {
             self.pending_replay = None;
         }
     }
@@ -1362,7 +1359,7 @@ impl Host {
             for plugin in &mut self.plugins {
                 plugin.on_event(&mut services, runner, event)?;
             }
-            // The comparison has now been computed against the old PB.
+            // The comparison has now been computed against the old PR.
             if let Some(cue) = event.cue(runner) {
                 if cue.timer().is_some() {
                     cue.prefer(&mut selected);

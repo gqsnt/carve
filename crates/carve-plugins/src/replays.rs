@@ -1,17 +1,24 @@
 use super::*;
 use carve_db::archive::MediaId;
 mod prepare;
+mod target;
 pub use prepare::ReplayLoad;
 pub(super) use prepare::SharedMap;
 use prepare::Ticket;
+pub use target::ReplayTarget;
 
 #[derive(Default)]
 pub(super) struct Replays(ghost::Pool<Ticket>);
 
-pub(super) enum Pending {
-    Spectate { world: bool, load: ReplayLoad },
-    Follow([Option<ReplayLoad>; 2]),
-    Rival { rows: Vec<Record>, load: ReplayLoad },
+pub(super) struct Pending {
+    pub(super) watching: bool,
+    jobs: [Option<Job>; 2],
+}
+
+struct Job {
+    target: ReplayTarget,
+    load: ReplayLoad,
+    alternatives: Vec<Record>,
 }
 
 #[derive(Clone)]
@@ -42,28 +49,19 @@ impl Replays {
             .map(ReplayLoad)
     }
 
-    fn load(&mut self, s: &mut Services<'_>, r: &Runner, world: bool) -> Result<ReplayLoad> {
-        let rec = s
-            .db()
-            .best(r.board, (!world).then_some(r.id))?
-            .with_context(|| {
-                if world {
-                    "no world record"
-                } else {
-                    "no personal record"
-                }
-            })?;
-        self.request(&rec)
+    fn load(&mut self, s: &Services<'_>, r: &Runner, target: ReplayTarget) -> Result<Job> {
+        let mut alternatives = target.resolve(s.db(), r)?;
+        let record = alternatives.pop().context("missing replay")?;
+        Ok(Job {
+            target,
+            load: self.request(&record)?,
+            alternatives,
+        })
     }
 
-    fn viewer(
-        s: &mut Services<'_>,
-        r: &Runner,
-        job: &ReplayLoad,
-        world: bool,
-        watching: bool,
-    ) -> Result<GhostBot> {
-        let mut bot = job.viewer()?;
+    fn viewer(s: &mut Services<'_>, r: &Runner, job: &Job, watching: bool) -> Result<GhostBot> {
+        let mut bot = job.load.viewer()?;
+        let world = job.target == ReplayTarget::Wr;
         ensure!(
             bot.record.run.board == r.board
                 && bot
@@ -80,6 +78,7 @@ impl Replays {
             "record changed during load"
         );
         bot.world = world;
+        bot.target = Some(job.target);
         if !watching {
             bot.playback = None;
             bot.preview = None;
@@ -98,71 +97,61 @@ impl Replays {
         let Some(mut pending) = r.pending_replay.take() else {
             return Ok(());
         };
-        match pending.as_mut() {
-            Pending::Rival { rows, load } => loop {
-                if !load.ready(s)? {
-                    break;
-                }
-                if let Ok(mut bot) = Self::viewer(s, r, load, false, false) {
-                    bot.rival = true;
-                    r.notice(format_args!(
-                        "Rival  •  {}  •  {}",
-                        bot.record.name,
-                        Time(bot.record.run.elapsed_ns)
-                    ));
-                    r.ghosts = [None, Some(bot)];
-                    return Ok(());
-                }
-                rows.pop();
-                let Some(next) = rows.last() else {
-                    r.notice(format_args!("No faster ghost within three ranks"));
-                    return Ok(());
-                };
-                *load = self.request(next)?;
-            },
-            Pending::Spectate { world, load } => {
-                if load.ready(s)? {
-                    let bot = Self::viewer(s, r, load, *world, true)?;
-                    let label = if *world { "WR" } else { "PR" };
-                    r.notice(format_args!(
-                        "Watching {label}  •  {}  •  {}   |   !spec to leave",
-                        bot.record.name,
-                        Time(bot.record.run.elapsed_ns)
-                    ));
-                    let index = usize::from(!*world);
-                    r.watch_live();
-                    r.ghosts[index] = Some(bot);
-                    r.watching = Some(index);
-                    return Ok(());
-                }
-            }
-            Pending::Follow(jobs) => {
-                let mut ready = true;
-                for job in jobs.iter().flatten() {
-                    ready &= job.ready(s)?;
-                }
-                if ready {
-                    let mut ghosts = [None, None];
-                    for (i, job) in jobs.iter().enumerate() {
-                        if let Some(job) = job {
-                            ghosts[i] = Some(Self::viewer(s, r, job, i == 0, false)?);
+        let mut ready = true;
+        for job in pending.jobs.iter().flatten() {
+            ready &= job.load.ready(s)?;
+        }
+        if !ready {
+            r.pending_replay = Some(pending);
+            return Ok(());
+        }
+        let mut ghosts = [None, None];
+        for (i, slot) in pending.jobs.iter_mut().enumerate() {
+            let Some(job) = slot else { continue };
+            loop {
+                match Self::viewer(s, r, job, pending.watching) {
+                    Ok(bot) => {
+                        ghosts[i] = Some(bot);
+                        break;
+                    }
+                    Err(e) => {
+                        let Some(next) = job.alternatives.pop() else {
+                            return Err(e);
+                        };
+                        job.load = self.request(&next)?;
+                        if !job.load.ready(s)? {
+                            r.pending_replay = Some(pending);
+                            return Ok(());
                         }
                     }
-                    if r.watching() {
-                        r.back()
-                    }
-                    let message = match jobs {
-                        [Some(_), Some(_)] => "WR and PR ghosts",
-                        [Some(_), _] => "WR ghost",
-                        _ => "PR ghost",
-                    };
-                    r.ghosts = ghosts;
-                    r.notice(format_args!("{message}"));
-                    return Ok(());
                 }
             }
         }
-        r.pending_replay = Some(pending);
+        let (index, job) = pending
+            .jobs
+            .iter()
+            .enumerate()
+            .find_map(|(i, job)| Some((i, job.as_ref()?)))
+            .context("no replay")?;
+        let bot = ghosts[index].as_ref().context("missing replay")?;
+        let label = job.target;
+        let name = &bot.record.name;
+        let time = Time(bot.record.run.elapsed_ns);
+        if pending.watching {
+            r.watch_live();
+            r.watching = Some(index);
+            r.notice(format_args!(
+                "Watching {label}  •  {name}  •  {time}   |   !spec to leave"
+            ));
+        } else {
+            r.back();
+            if ghosts.iter().all(Option::is_some) {
+                r.notice(format_args!("WR and PR ghosts"));
+            } else {
+                r.notice(format_args!("{label} ghost  •  {name}  •  {time}"));
+            }
+        }
+        r.ghosts = ghosts;
         Ok(())
     }
 }
@@ -209,7 +198,7 @@ impl GhostBot {
             replay,
             preview: None,
             playback: None,
-            rival: false,
+            target: None,
             brush_key: 0,
             timeline: timeline.into(),
             pose,
@@ -306,7 +295,7 @@ impl Runner {
         self.watch_live();
         self.watching = Some(1);
         self.notice(format_args!(
-            "Watching {}  •  !spec to leave",
+            "Watching replay  •  {}  •  !spec to leave",
             bot.record.name
         ));
         self.ghosts[1] = Some(bot);
@@ -472,32 +461,6 @@ impl GhostBot {
 
 impl Plugin for Replays {
     fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
-        if cmd.action == Action::Rival {
-            if cmd.args == "off" {
-                r.pending_replay = None;
-                if r.ghosts[1].as_ref().is_some_and(|b| b.rival) {
-                    r.ghosts[1] = None;
-                }
-                return Ok(());
-            }
-            ensure!(cmd.args.is_empty(), "!rival [off]");
-            let (rank, pb) = s
-                .db()
-                .rank(r.board, r.id)?
-                .personal
-                .context("Set a PB first")?;
-            ensure!(rank > 1, "Already first");
-            let count = (rank - 1).min(3);
-            let mut rows = s.db().top(r.board, rank - 1 - count, count)?;
-            rows.retain(|v| v.run.elapsed_ns < pb.run.elapsed_ns);
-            ensure!(!rows.is_empty(), "No faster PB within three ranks");
-            if r.watching() {
-                r.back()
-            }
-            let load = self.request(rows.last().context("missing rival")?)?;
-            r.pending_replay = Some(Box::new(Pending::Rival { rows, load }));
-            return self.poll(s, r);
-        }
         if cmd.action == Action::Seek {
             let bot = r
                 .watching
@@ -511,40 +474,31 @@ impl Plugin for Replays {
             r.notice(format_args!("Replay  •  {time}"));
             return Ok(());
         }
-        let pending = matches!(
-            r.pending_replay.take().as_deref(),
-            Some(Pending::Spectate { .. })
-        );
         let watching = cmd.action != Action::Ghost;
-        let toggle =
-            cmd.action == Action::Spectate && cmd.args.is_empty() && (r.watching() || pending);
-        if toggle || matches!(cmd.args, "off" | "none" | "stop") {
-            if r.watching() {
-                r.back();
-            }
+        let toggle = cmd.action == Action::Spectate
+            && cmd.args.is_empty()
+            && (r.watching() || r.pending_replay.as_ref().is_some_and(|p| p.watching));
+        let both = !watching && cmd.args.eq_ignore_ascii_case("both");
+        let target = if toggle {
+            ReplayTarget::Off
+        } else if cmd.args.is_empty() || both {
+            ReplayTarget::Wr
+        } else {
+            ReplayTarget::parse(cmd.args).context("Choose wr / pr / #N / g1–g6 / next / off")?
+        };
+        if target == ReplayTarget::Off {
+            r.pending_replay = None;
+            r.back();
             r.ghosts = [None, None];
             r.notice(format_args!("Ghosts off"));
             return Ok(());
         }
-        if watching {
-            let world = match cmd.args {
-                "" | "wr" | "1" => true,
-                "pr" | "pb" => false,
-                _ => bail!("!spec wr / pr / off"),
-            };
-            r.pending_replay = Some(Box::new(Pending::Spectate {
-                world,
-                load: self.load(s, r, world)?,
-            }));
-        } else {
-            let jobs = match cmd.args {
-                "" | "wr" => [Some(self.load(s, r, true)?), None],
-                "pr" | "pb" => [None, Some(self.load(s, r, false)?)],
-                "both" => [Some(self.load(s, r, true)?), Some(self.load(s, r, false)?)],
-                _ => bail!("!ghost wr / pr / both / off"),
-            };
-            r.pending_replay = Some(Box::new(Pending::Follow(jobs)));
+        let mut jobs = [None, None];
+        jobs[usize::from(target != ReplayTarget::Wr)] = Some(self.load(s, r, target)?);
+        if both {
+            jobs[1] = Some(self.load(s, r, ReplayTarget::Pr)?);
         }
+        r.pending_replay = Some(Box::new(Pending { watching, jobs }));
         self.poll(s, r)?;
         if r.pending_replay.is_some() {
             r.notice(format_args!("Loading replay…"));

@@ -188,7 +188,7 @@ fn ranked_main_stage_bonus_styles_and_bots_across_wal_reopen() -> Result<()> {
         )?;
         let mut r = h.join(&map, "sam", false)?;
         assert_eq!((r.pr_ns, r.wr_ns), (Some(time), Some(time)));
-        for cmd in ["!wr", "/PR", "sm_pb", "!wr 2"] {
+        for cmd in ["!wr", "/PR", "sm_pr", "!wr 2"] {
             h.command(&map, &mut r, cmd)?;
             assert!(r.notice.text.contains("sam"));
         }
@@ -1705,8 +1705,111 @@ fn stage_drill_rearms_without_leaking_a_ranked_time() -> Result<()> {
     Ok(())
 }
 
+fn seed_replay(h: &mut Host, r: &Runner, ticks: u32) -> Result<()> {
+    use carve_plugins::ghost::{Frame, Recorder};
+    let rate = carve_sim::TickRate::Hundred;
+    let mut tape = Recorder::new(rate);
+    for tick in 0..=ticks {
+        assert!(tape.push(Frame {
+            position: Vec3::new(tick as f32 * 2., 4., if tick == 2 { -10. } else { 12. }),
+            yaw: 80.,
+            pitch: 10.,
+            ducked: true,
+            teleport: tick == 3,
+            ..Default::default()
+        }));
+    }
+    let run = carve_db::Run {
+        player: r.id,
+        board: r.board(),
+        ticks,
+        rate,
+        elapsed_ns: u64::from(ticks) * 10_000_000,
+        jumps: 1,
+        strafes: 1,
+        sync: 9000,
+        finish_speed: None,
+    };
+    h.storage()
+        .submit(run, &[], Some(tape.seal().context("missing tape")?))?;
+    Ok(())
+}
+
 #[test]
-fn rival_finds_a_faster_saved_ghost_well_below_top_ten() -> Result<()> {
+fn shared_replay_targets_resolve_the_same_board_and_errors() -> Result<()> {
+    let m = map()?;
+    let mut h = host(&m)?;
+    let mut viewer = h.join(&m, "Viewer", false)?;
+    for line in ["!pb", "sm_pb", "!rival"] {
+        assert!(
+            h.command(&m, &mut viewer, line)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown command")
+        );
+    }
+    for verb in ["ghost", "spec"] {
+        for (arg, message) in [
+            ("pr", "Set a PR first"),
+            ("next", "Set a PR first"),
+            ("g6", "No runs on this board"),
+            ("#42", "No run at rank #42"),
+        ] {
+            assert_eq!(
+                h.command(&m, &mut viewer, &format!("!{verb} {arg}"))
+                    .unwrap_err()
+                    .to_string(),
+                message
+            );
+        }
+        assert!(h.command(&m, &mut viewer, &format!("!{verb} pb")).is_err());
+    }
+    for rank in 1..=100 {
+        let mut r = h.join(&m, &format!("Runner{rank}"), false)?;
+        seed_replay(&mut h, &r, 100 + rank)?;
+        let cutoffs = match rank {
+            1 => [1; 6],
+            5 => [1, 1, 1, 2, 3, 5],
+            20 => [1, 1, 3, 6, 10, 20],
+            100 => [1, 5, 15, 30, 50, 100],
+            _ => continue,
+        };
+        for verb in ["ghost", "spec"] {
+            let mut cases = vec![
+                ("WR".to_string(), 1),
+                ("1".into(), 1),
+                ("Pr".into(), rank),
+                (format!("#{rank}"), rank),
+            ];
+            cases.extend((1..=6).zip(cutoffs).map(|(g, n)| (format!("G{g}"), n)));
+            if rank > 1 {
+                cases.push(("NeXt".into(), rank - 1));
+            } else {
+                assert_eq!(
+                    h.command(&m, &mut r, &format!("!{verb} next"))
+                        .unwrap_err()
+                        .to_string(),
+                    "Already first"
+                );
+            }
+            for (arg, n) in cases {
+                h.command(&m, &mut r, &format!("!{verb} {arg}"))?;
+                let bot = r.ghosts.iter().flatten().next().context("replay")?;
+                assert_eq!(bot.record.name, format!("Runner{n}"), "{verb} {arg}");
+                assert!(r.notice.text.contains(&bot.record.name));
+                assert_eq!(r.watching(), verb == "spec");
+                for off in ["OFF", "none", "Stop"] {
+                    h.command(&m, &mut r, &format!("!{verb} {off}"))?;
+                    assert!(!r.watching() && r.ghosts.iter().all(Option::is_none));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn next_finds_a_faster_saved_ghost_well_below_top_ten() -> Result<()> {
     let m = map()?;
     let mut h = host(&m)?;
     for rank in 1..=15 {
@@ -1732,17 +1835,27 @@ fn rival_finds_a_faster_saved_ghost_well_below_top_ten() -> Result<()> {
             rank
         );
         if rank == 15 {
-            h.command(&m, &mut r, "!rival")?;
+            h.command(&m, &mut r, "!spec NEXT")?;
+            assert!(r.watching());
             assert_eq!(
-                r.ghosts[1].as_ref().context("missing rival")?.record.name,
+                r.ghosts[1].as_ref().context("next")?.record.name,
+                "Runner14"
+            );
+            h.command(&m, &mut r, "!ghost next")?;
+            assert_eq!(
+                r.ghosts[1]
+                    .as_ref()
+                    .context("missing faster ghost")?
+                    .record
+                    .name,
                 "Runner14"
             );
             h.refresh_ranks(&m, &mut r)?;
             assert!(!r.watching());
             h.command(&m, &mut r, "!r")?;
             step(&mut h, &m, &mut r, 75)?;
-            assert!(r.ghosts[1].as_ref().context("rival")?.pose.position.x > 60.);
-            h.command(&m, &mut r, "!rival off")?;
+            assert!(r.ghosts[1].as_ref().context("next")?.pose.position.x > 60.);
+            h.command(&m, &mut r, "!ghost off")?;
             assert!(r.ghosts.iter().all(Option::is_none));
         }
     }
@@ -2037,7 +2150,7 @@ fn linear_progress_counts_alternate_volumes_once_and_compares_previous_splits() 
     let row = r.hud_facts();
     assert_eq!((row.checkpoint, row.checkpoints), (1, 2));
     let split = row.comparison.context("no split")?;
-    assert_eq!(split.personal.context("PB")?.millis, 0);
+    assert_eq!(split.personal.context("PR")?.millis, 0);
     assert_eq!(split.world.context("WR")?.millis, 0);
     Ok(())
 }
@@ -2264,7 +2377,7 @@ fn private_wr_replays_before_receipt_scratch_survives_restarts() -> Result<()> {
     let second = vip.next_receipt(true).context("second")?;
     vip.confirm(&map, &mut other, &second)?;
     assert!(second.durable_wr().is_none() && other.pr_ns.is_some());
-    assert_eq!(db.rank(run.board, other.id)?.personal.context("PB")?.0, 2);
+    assert_eq!(db.rank(run.board, other.id)?.personal.context("PR")?.0, 2);
     assert_eq!(checked.load(Ordering::Relaxed), 1);
     vip.storage().poll()?;
     assert_eq!(vip.standing(runner.id), Some(1));

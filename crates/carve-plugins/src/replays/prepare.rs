@@ -58,11 +58,9 @@ impl Runner {
         let pending = |load: &ReplayLoad| {
             load.0.sent.load(Ordering::Acquire) && load.0.prepared.get().is_none()
         };
-        match self.pending_replay.as_deref() {
-            Some(Pending::Spectate { load, .. } | Pending::Rival { load, .. }) => pending(load),
-            Some(Pending::Follow(loads)) => loads.iter().flatten().any(pending),
-            None => false,
-        }
+        self.pending_replay
+            .as_ref()
+            .is_some_and(|p| p.jobs.iter().flatten().any(|j| pending(&j.load)))
     }
 }
 

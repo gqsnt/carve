@@ -180,7 +180,7 @@ impl Hud {
         }
         let source = Atlas::new(scale, false)?;
         for (name, ink) in [
-            ("PB", theme::INK_2),
+            ("PR", theme::INK_2),
             ("gain", theme::MINT),
             ("WR", theme::GOLD),
             ("loss", theme::CORAL),
@@ -279,7 +279,22 @@ impl Hud {
         ui.mode_hud = ModeHud::blank(mode);
         self.prepare(gpu, g, ui);
         assert!(!self.visible());
-        if !replay {
+        if replay {
+            ui.mode_hud.show_state = true;
+            let old = ui.replay_target;
+            g.view.playback.as_mut().unwrap().quarters = 4;
+            g.view.hud.watching.as_mut().unwrap().world = false;
+            g.motion.snap(&g.view);
+            for name in ["PR", "#1000000", "G3", "NEXT"] {
+                ui.replay_target = carve_plugins::ReplayTarget::parse(name);
+                self.prepare(gpu, g, ui);
+                glyphs(self, Face::Small, &format!("WATCHING · {name}"));
+            }
+            ui.replay_target = old;
+            g.view = original;
+            g.motion.snap(&g.view);
+            ui.mode_hud.show_state = false;
+        } else {
             ui.mode_hud.show_state = true;
             if mode == carve_sim::Mode::Bhop {
                 self.prepare(gpu, g, ui);

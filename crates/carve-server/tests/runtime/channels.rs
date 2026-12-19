@@ -613,7 +613,7 @@ fn duplicate_map_signed_routing_and_audience_isolation() -> Result<()> {
     let response = discovery(&mut h)?;
     assert_eq!((response.players, response.capacity), (2, 500));
     assert_eq!(response.map, h.status(public).info.map);
-    pump(&mut h, &mut judge, 10, Some(&format!("!spec #{x}")))?;
+    pump(&mut h, &mut judge, 10, Some(&format!("!spec live {x}")))?;
     accept(&mut h, &mut judge)?;
     pump(&mut h, &mut judge, 12, None)?;
     assert_eq!(judge.view().focus, Some(x));
@@ -1206,9 +1206,9 @@ fn tail_saturation_announces_extension_preserves_running_and_closes_new_starts()
     }
     let (_, slot) = h.locate(x).unwrap();
     assert!(h.world(0).session(slot).unwrap().protected_run());
-    pump(&mut h, &mut observer, 8, Some(&format!("!spec #{x}")))?;
+    pump(&mut h, &mut observer, 8, Some(&format!("!spec live {x}")))?;
     assert_eq!(observer.view().focus, Some(x));
-    pump(&mut h, &mut afk, 8, Some(&format!("!spec #{x}")))?;
+    pump(&mut h, &mut afk, 8, Some(&format!("!spec live {x}")))?;
     assert_eq!(afk.view().focus, Some(x));
     let now = Instant::now();
     h.plan(0, "bhop_eazy_v2", now);

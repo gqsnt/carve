@@ -302,7 +302,7 @@ impl Soak {
         let n = self.riders.len();
         let k = ((n - 4) / 2).min(200);
         let (grinder, stay, watcher, traveller) = (2 * k, n - 3, n - 2, n - 1);
-        let chase = format!("!spec #{}", self.riders[grinder].id);
+        let chase = format!("!spec live {}", self.riders[grinder].id);
         let first = self.hub.status(0).id.generation;
         let mut turns = 0;
         let mut request = None;

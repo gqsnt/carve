@@ -3,8 +3,8 @@
 use super::*;
 use carve_db::archive::MediaId;
 use carve_net::{LiveFeed, SessionId};
-use carve_plugins::ReplayLoad;
 use carve_plugins::command::Action;
+use carve_plugins::{ReplayLoad, ReplayTarget};
 pub(super) struct Pending {
     attempt: u64,
     review: bool,
@@ -197,7 +197,19 @@ impl Server {
             s.notice(format_args!("Playback cancelled"));
             return Ok(true);
         }
-        if spec && !matches!(args, "" | "stop" | "none" | "off" | "wr" | "pr") {
+        let replay = ReplayTarget::parse(args);
+        if spec
+            && !args.is_empty()
+            && replay.is_none()
+            && !args.starts_with('#')
+            && !args.eq_ignore_ascii_case("pb")
+        {
+            // #N and 1 belong to the leaderboard. Explicit live names and
+            // session numbers remain unambiguous even for reserved tokens.
+            let args = args
+                .split_once(' ')
+                .filter(|(k, _)| k.eq_ignore_ascii_case("live"))
+                .map_or(args, |(_, key)| key.trim());
             let key = args.strip_prefix('#').unwrap_or(args);
             let target = if key.bytes().all(|c| c.is_ascii_digit()) {
                 let serial = key.parse::<u32>().context("invalid session")?;
@@ -223,11 +235,11 @@ impl Server {
             return Ok(true);
         }
         let live = self.session(id).is_some_and(|s| s.runner.live());
-        if live && (spec || matches!(op, Action::Replay | Action::Ghost | Action::Rival)) {
+        if live && (spec || matches!(op, Action::Replay | Action::Ghost)) {
             let s = self.session_mut(id).context("Not connected")?;
             s.runner.back();
             s.focus = None;
-            if spec && matches!(args.trim(), "" | "off" | "none" | "stop") {
+            if spec && (args.is_empty() || replay == Some(ReplayTarget::Off)) {
                 return Ok(true);
             }
         }

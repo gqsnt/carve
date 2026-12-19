@@ -238,12 +238,12 @@ impl Canvas<'_> {
             && let Some(c) = s.comparison
             && c.gate != Gate::Finish
         {
-            let pb = c.personal.map(|v| v.millis);
+            let pr = c.personal.map(|v| v.millis);
             let wr = c.world.map(|v| v.millis);
             if let Some(v) = s.target_delta_ms {
                 targets[0] = Some(("Target", v));
             }
-            for (name, ms) in [("WR", wr), ("PB", pb)] {
+            for (name, ms) in [("WR", wr), ("PR", pr)] {
                 if let Some(n) = ms
                     && !targets.iter().flatten().any(|&(_, v)| v == n)
                     && let Some(cell) = targets.iter_mut().find(|c| c.is_none())
@@ -256,7 +256,7 @@ impl Canvas<'_> {
             }
         }
         if watch && preview && targets[0].is_none() {
-            targets = [Some(("PB", -374)), Some(("WR", 146))];
+            targets = [Some(("PR", -374)), Some(("WR", 146))];
         }
         let count = targets.iter().flatten().count();
         let gap = if count == 0 { 0. } else { 18. };
@@ -352,9 +352,11 @@ impl Canvas<'_> {
             (tag, theme::SKY)
         } else if let Some(playback) = g.view.playback {
             let name = if s.watching.is_some_and(|w| w.world) {
-                "WATCHING · WR"
+                label!("WATCHING · WR")
+            } else if let Some(target) = ui.replay_target {
+                label!("WATCHING · {target}")
             } else {
-                "REPLAY"
+                label!("REPLAY")
             };
             let cue = match playback.quarters {
                 0 => " · PAUSED",
@@ -366,7 +368,7 @@ impl Canvas<'_> {
             (label!("{name}{cue}"), theme::SKY)
         } else if let Some(w) = s.watching {
             (
-                label!("WATCHING · {}", if w.world { "WR" } else { "PB" }),
+                label!("WATCHING · {}", if w.world { "WR" } else { "PR" }),
                 theme::SKY,
             )
         } else if g.view.player.mode == MoveMode::Noclip {

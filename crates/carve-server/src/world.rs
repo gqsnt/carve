@@ -456,7 +456,6 @@ impl World {
             | Action::Restart
             | Action::Replay
             | Action::Ghost
-            | Action::Rival
             | Action::Main
             | Action::Bonus => {
                 if self.watch_command(id, cmd.action, arg)? {
