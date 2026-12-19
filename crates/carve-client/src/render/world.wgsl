@@ -56,7 +56,7 @@ const ONE_SIDED = 524288u;
 const SINGLE_SIDED = 268435456u;
 
 // Keep layout-decorated records out of SPIR-V Function storage (wgpu#7696).
-fn project_vertex(v:Vertex, position:vec3f, normal:vec4f, id:u32) -> Varying {
+fn project_vertex(v:Vertex, position:vec3f, normal:vec4f, id:u32, opacity:f32) -> Varying {
     let paint = paints[id & 65535u];
     let tc = vec3f(v.u,v.v,1.);
     let uv = vec4f(dot(tc,paint.u.xyz),dot(tc,paint.v.xyz),dot(tc,paint.u2.xyz),dot(tc,paint.v2.xyz));
@@ -64,7 +64,8 @@ fn project_vertex(v:Vertex, position:vec3f, normal:vec4f, id:u32) -> Varying {
     if (id & DISTANT)!=0u { clip.z *= 0.0001; }
     var params = paint.params;
     params.z |= id & 0xffff0000u;
-    return Varying(clip,position,uv,vec2f(v.s,v.t),normal,params,paint.tint);
+    let tint=vec4f(paint.tint.rgb,paint.tint.a*opacity);
+    return Varying(clip,position,uv,vec2f(v.s,v.t),normal,params,tint);
 }
 
 @vertex
@@ -77,16 +78,16 @@ fn vs(@builtin(vertex_index) key:u32) -> Varying {
         let packed=unpack4x8snorm(v.n);
         let n=packed.xyz;
         let normal=vec4f(normalize(vec3f(dot(inst.x.xyz,n),dot(inst.y.xyz,n),dot(inst.z.xyz,n))),packed.w);
-        var out=project_vertex(v,position,normal,v.id|inst.info.y);
+        var opacity=1.;
         if inst.info.w!=0u {
             let limits=bitcast<vec2f>(inst.info.zw);
             let d=distance(view.eye.xyz,vec3f(inst.x.w,inst.y.w,inst.z.w));
-            out.tint.a*=clamp((limits.y-d)/(limits.y-limits.x),0.,1.);
+            opacity=clamp((limits.y-d)/(limits.y-limits.x),0.,1.);
         }
-        return out;
+        return project_vertex(v,position,normal,v.id|inst.info.y,opacity);
     }
     let v=geometry[key];
-    return project_vertex(v,vec3f(v.x,v.y,v.z),unpack4x8snorm(v.n),v.id);
+    return project_vertex(v,vec3f(v.x,v.y,v.z),unpack4x8snorm(v.n),v.id,1.);
 }
 
 fn sky(d:vec3f)->vec3f {
