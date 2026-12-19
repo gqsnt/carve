@@ -378,12 +378,16 @@ fn unpack(bytes: &[u8]) -> Result<[Frame<'_>; N]> {
     Ok(result)
 }
 
-fn read_file(path: &std::path::Path) -> Result<Vec<u8>> {
+fn open_file(path: &std::path::Path) -> Result<(std::io::Take<std::fs::File>, usize)> {
     let file = std::fs::File::open(path)?;
     let n = usize::try_from(file.metadata()?.len())?;
     ensure!((BASE..=MAX_FILE).contains(&n), "invalid cvmap-sim length");
+    Ok((file.take(n as u64 + 1), n))
+}
+fn read_file(path: &std::path::Path) -> Result<Vec<u8>> {
+    let (mut file, n) = open_file(path)?;
     let mut bytes = Vec::with_capacity(n);
-    file.take(MAX_FILE as u64 + 1).read_to_end(&mut bytes)?;
+    file.read_to_end(&mut bytes)?;
     ensure!(bytes.len() == n, "simulation file changed during load");
     Ok(bytes)
 }
@@ -415,8 +419,12 @@ impl Packed {
     }
     /// Warm loader check. The mount still verifies the actual bytes it uses.
     pub fn is_current(&self) -> bool {
-        read_file(&self.path)
-            .is_ok_and(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)) == self.sha256)
+        // The origin can be large. Keep only a streaming digest on a hit.
+        open_file(&self.path).is_ok_and(|(mut file, n)| {
+            let mut sha = Sha256::new();
+            std::io::copy(&mut file, &mut sha).is_ok_and(|read| read == n as u64)
+                && <[u8; 32]>::from(sha.finalize()) == self.sha256
+        })
     }
     pub fn bytes(&self, source: Source) -> Result<Vec<u8>> {
         ensure!(source == self.source, "different simulation source");
