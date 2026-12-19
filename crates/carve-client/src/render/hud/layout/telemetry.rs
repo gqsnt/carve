@@ -305,10 +305,15 @@ impl Canvas<'_> {
             } else {
                 cell
             };
-            self.right(
+            // Snap the tag origin before advancing the letters. Otherwise
+            // centring a different pair of deltas can round W down a pixel
+            // and draw R over its halo at 1440p.
+            let left = x - self.width(face, &number) - 7. - self.width(tag, role);
+            let scale = self.a.scale;
+            self.text(
                 tag,
                 role,
-                x - self.width(face, &number) - 7.,
+                (left * scale).round() / scale,
                 y,
                 if role == "WR" { theme::GOLD } else { SUB },
             );
