@@ -55,6 +55,13 @@ fn action(value: &str) -> Option<Action> {
                 .unwrap_or(&s)
                 .trim_start_matches(['!', '/']);
             let plugin = plugin.strip_prefix("sm_").unwrap_or(plugin);
+            // Upgrade old profiles and CFG imports without reviving retired
+            // commands in chat. Only rewrite the complete, argument-free bind.
+            let plugin = match plugin {
+                "pb" => "pr",
+                "rival" => "ghost next",
+                other => other,
+            };
             let name = plugin.split_ascii_whitespace().next()?;
             if !carve_plugins::bindable(name) {
                 return None;

@@ -798,6 +798,40 @@ y = 120
     }
 
     #[test]
+    fn legacy_055_profile_upgrades_record_and_rival_binds() -> Result<()> {
+        use crate::input::Key;
+        use winit::keyboard::KeyCode::*;
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tests")
+            .join(format!("legacy-055-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let file = dir.join("client.toml");
+        let raw = "# v0.5.5\n[binds]\nf1='!pb'\nf2='sm_pb'\nf3='!rival'\nw='+forward'\n";
+        fs::write(&file, raw)?;
+        let mut profile = Profile::load(Some(file.clone()), true)?;
+        let binds = profile.data.bindings()?;
+        for (key, cmd) in [
+            (F1, "!pr"),
+            (F2, "!pr"),
+            (F3, "!ghost next"),
+            (KeyW, "+forward"),
+        ] {
+            assert_eq!(binds.action(Key::code(key)), Some(cmd));
+        }
+        assert_eq!(fs::read_to_string(&file)?, raw);
+        profile.update(|data| {
+            data.binds = Some(binds.pairs());
+            Ok(())
+        })?;
+        let saved = fs::read_to_string(&file)?;
+        assert!(saved.contains("!ghost next") && saved.contains("!pr"));
+        assert!(!saved.contains("!pb") && !saved.contains("sm_pb") && !saved.contains("!rival"));
+        fs::remove_file(file)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn legacy_046_profile_round_trips_without_losing_binds_or_audio() -> Result<()> {
         let raw = r#"# custom setup
 [mouse]
