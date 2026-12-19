@@ -1642,7 +1642,8 @@ fn automatic_prepares_share_a_bounded_wave_before_and_after_promotion() -> Resul
             hub.promote(0, j, now)?;
             hub.maintain_at(now);
         }
-        for (ms, count) in [(0, 4), (1, 4), (8, 5), (24, 7), (40, 9)] {
+        // Initial burst of 4, then 16 ms per warm offer (<= 50% of GLOBAL 8 ms rate).
+        for (ms, count) in [(0, 4), (8, 4), (16, 5), (48, 7), (80, 9)] {
             let at = now + Duration::from_millis(ms);
             hub.schedule(at)?;
             assert_eq!(
