@@ -14,6 +14,16 @@ impl std::fmt::Display for Replay {
 }
 impl std::error::Error for Replay {}
 
+/// A domain decision identifies the offending row in a rolled-back batch.
+/// SQL, blob I/O and worker errors deliberately carry no such marker.
+#[derive(Debug)]
+pub(super) struct Rejected(pub usize);
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("record rejected")
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 enum State {
     #[default]
@@ -41,9 +51,10 @@ pub struct RecordGate<'a> {
 
 impl<'a> RecordGate<'a> {
     pub(crate) fn candidates(rows: &'a [Submission], map: MapId) -> Result<Self> {
-        for row in rows {
-            Limits::default().check(row)?;
+        for (i, row) in rows.iter().enumerate() {
+            Limits::default().check(row).context(Rejected(i))?;
             ensure!(row.run.board.map == map, "wrong world");
+            validate_attempt(&row.run, &row.splits, row.replay.as_deref()).context(Rejected(i))?;
             if row.verifier.is_some() {
                 ensure!(
                     row.run.player.0 > 0
@@ -110,6 +121,12 @@ impl<'a> RecordGate<'a> {
     pub(crate) fn signed(self, i: usize) -> bool {
         self.rows.get(i).is_some_and(|r| r.verifier.is_some())
     }
+    pub(crate) fn eligible(i: usize, eligible: bool) -> Result<()> {
+        if !eligible {
+            return Err(anyhow::anyhow!("account banned or erased")).context(Rejected(i));
+        }
+        Ok(())
+    }
     pub(crate) fn retention(self, i: usize) -> Retention {
         self.rows.get(i).map(|r| r.retention).unwrap_or_default()
     }
@@ -120,16 +137,12 @@ impl<'a> RecordGate<'a> {
         media: &blob::Prepared,
     ) -> Result<Outcome> {
         let keep = self.retention(i);
-        ensure!(
-            !keep.require_revision || media.revision.is_some(),
-            "missing certified proof"
-        );
-        if result.saved.is_some() {
-            ensure!(
-                (!keep.require_cin || media.cin.is_some())
-                    && (!keep.require_cgh || media.cgh.is_some()),
-                "missing certified proof"
-            );
+        if keep.require_revision && media.revision.is_none()
+            || result.saved.is_some()
+                && (keep.require_cin && media.cin.is_none()
+                    || keep.require_cgh && media.cgh.is_none())
+        {
+            return Err(anyhow::anyhow!("missing certified proof")).context(Rejected(i));
         }
         if result.world_record && self.signed(i) && matches!(self.state, State::Candidate) {
             bail!(Replay(i));

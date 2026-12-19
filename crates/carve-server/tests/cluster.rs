@@ -665,6 +665,18 @@ issuer="{}"
 #[test]
 #[ignore = "requires disposable PostgreSQL 18 cluster"]
 fn sigterm_drains_blocked_finish_and_exports_metrics() -> Result<()> {
+    sigterm_drain(false)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires disposable PostgreSQL 18 cluster"]
+fn sigterm_after_account_rejection_exits_cleanly() -> Result<()> {
+    sigterm_drain(true)
+}
+
+#[cfg(target_os = "linux")]
+fn sigterm_drain(ban: bool) -> Result<()> {
     use std::io::{BufRead, BufReader};
     let root = private_cluster()?;
     let arena = test_arena(&root)?;
@@ -754,13 +766,33 @@ styles=["normal"]
         assert!(server.child.try_wait()?.is_none());
         Ok(())
     })();
-    writeln!(input, "ROLLBACK;")?;
+    if ban {
+        // The serialized eligibility check must see this ban after close_sessions.
+        writeln!(
+            input,
+            "INSERT INTO carve.bans(account_id,reason) SELECT id,'late ban' FROM carve.players WHERE display_name='Anna'; COMMIT;"
+        )?;
+    } else {
+        writeln!(input, "ROLLBACK;")?;
+    }
     drop(input);
     ensure!(blocker.wait()?.success(), "lock release failed");
     staged?;
     server.child.stdin.take();
     server.stop()?;
-    assert!(fs::read_to_string(&server.log)?.contains("record_errors=0"));
+    let log = fs::read_to_string(&server.log)?;
+    assert!(log.contains("record_errors=0"));
+    if ban {
+        assert!(
+            log.contains("disconnected runner") && log.contains("account banned or erased"),
+            "{log}"
+        );
+        assert_eq!(query("SELECT count(*) FROM carve.runs")?, "0");
+        println!(
+            "SIGTERM with rejected finish after disconnect: exit 0, zero rows, zero storage errors"
+        );
+        return Ok(());
+    }
     assert_eq!(
         query(
             "SELECT count(*),count(cin_sha256),count(cgh_sha256),count(revision_sha256) FROM carve.records"

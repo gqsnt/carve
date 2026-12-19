@@ -46,6 +46,7 @@ impl Timing {
             starts_closed: s.shared.starts_closed,
         };
         r.timer.step(frame, &mut self.0)?;
+        let mut over_limit = false;
         for i in 0..self.0.edges().len() {
             match self.0.edges()[i] {
                 TrialEdge::Zone {
@@ -73,11 +74,9 @@ impl Timing {
                         continue;
                     };
                     if run.ticks > rules.max_ticks || r.inputs.count > rules.max_ticks {
-                        r.notify(
-                            Tone::Error,
-                            format_args!("Ranked tick limit exceeded • time not saved"),
-                        );
-                        return Ok(());
+                        // A stage and the main course can finish in one sweep.
+                        over_limit = true;
+                        continue;
                     }
                     events.eligible += 1;
                     let manifest = cin::VerificationManifest::new(
@@ -118,6 +117,12 @@ impl Timing {
                     }
                 }
             }
+        }
+        if over_limit {
+            r.notify(
+                Tone::Error,
+                format_args!("Ranked tick limit exceeded • time not saved"),
+            );
         }
         Ok(())
     }

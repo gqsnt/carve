@@ -314,6 +314,9 @@ pub(super) fn postgres(admin: &mut postgres::Client, dsn: &str, root: &Path) -> 
         let shape = String::from_utf8(dump.stdout)?;
         assert!(shape.contains("CREATE TABLE carve.sim_revision_objects"));
         assert!(shape.contains("CREATE TABLE carve.revoked_keys"));
+        assert!(
+            shape.contains("CREATE INDEX audit_by_detail ON carve.audit_log USING btree (detail)")
+        );
         assert!(shape.contains("CREATE TRIGGER revoked_key_change"));
         let digest = hex(Sha256::digest(shape.as_bytes()).into());
         println!("PostgreSQL v{version} → v11 full pg_dump DDL SHA-256 {digest}");

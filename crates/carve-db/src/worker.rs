@@ -43,7 +43,39 @@ pub struct RecordReply {
     pub ticket: Ticket,
     pub result: Reply,
 }
-pub type Reply = Result<Outcome, Arc<str>>;
+pub type Reply = Result<Outcome, RecordFailure>;
+
+/// Rejected attempts are final decisions. Only infrastructure failures
+/// indicate that storage could not process a finish during shutdown.
+#[derive(Debug, Clone)]
+pub enum RecordFailure {
+    Rejected(Arc<str>),
+    Storage(Arc<str>),
+}
+impl std::ops::Deref for RecordFailure {
+    type Target = str;
+    fn deref(&self) -> &str {
+        match self {
+            Self::Rejected(reason) | Self::Storage(reason) => reason,
+        }
+    }
+}
+impl std::fmt::Display for RecordFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+impl std::error::Error for RecordFailure {}
+impl From<anyhow::Error> for RecordFailure {
+    fn from(error: anyhow::Error) -> Self {
+        let message = format!("{error:#}").into();
+        if error.is::<gate::Rejected>() {
+            Self::Rejected(message)
+        } else {
+            Self::Storage(message)
+        }
+    }
+}
 
 pub(super) enum Work {
     Media(archive::Request),
@@ -315,7 +347,7 @@ impl BatchPort {
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     return Some(RecordReply {
                         ticket: Ticket::default(),
-                        result: Err("storage receipt timeout".into()),
+                        result: Err(RecordFailure::Storage("storage receipt timeout".into())),
                     });
                 }
             }
@@ -329,7 +361,7 @@ impl BatchPort {
         Some(r.map_or_else(
             || RecordReply {
                 ticket: Ticket::default(),
-                result: Err("storage stopped".into()),
+                result: Err(RecordFailure::Storage("storage stopped".into())),
             },
             |(v, _)| v,
         ))
@@ -391,7 +423,7 @@ fn deliver(tx: &Replies, credits: Vec<Credit>, results: Result<Vec<Outcome>>) {
             }
         }
         Err(e) => {
-            let message: Arc<str> = format!("{e:#}").into();
+            let message = RecordFailure::from(e);
             for permit in credits {
                 reply(tx, permit, Err(message.clone()));
             }

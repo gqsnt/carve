@@ -26,7 +26,9 @@ impl ServerRuntime {
         );
         if i == j {
             if let Some(target) = watch {
-                self.worlds[i].game.server.watch(p, target)?;
+                self.worlds[i]
+                    .guarded(|w| w.game.server.watch(p, target))
+                    .context("runner unavailable")??;
                 self.remember(i, p);
             } else {
                 self.note(id, format_args!("Already in this world"));
@@ -58,6 +60,10 @@ impl ServerRuntime {
         watch: Option<SessionId>,
         now: Instant,
     ) -> Result<()> {
+        ensure!(
+            !self.worlds[i].quarantined && !self.worlds[j].quarantined,
+            "runner unavailable"
+        );
         let source = &self.worlds[i].game.server;
         let claim = source.session(p).context("runner unavailable")?.claim;
         source.check_claim(claim, auth::now())?;
@@ -283,7 +289,7 @@ impl ServerRuntime {
         let address = old.address;
         let claim = old.claim;
         let time = auth::now();
-        for w in &mut self.worlds {
+        for w in self.worlds.iter().filter(|w| !w.quarantined) {
             w.game.server.check_claim(claim, time)?;
             w.game.server.check_admission(account, address)?;
         }
@@ -293,13 +299,14 @@ impl ServerRuntime {
         } else {
             (&mut right[0], &mut left[j])
         };
+        ensure!(!dst.quarantined, "destination quarantined");
         let destination = dst;
-        let (src, dst) = (&mut src.game, &mut destination.game);
+        let src = &mut src.game;
         let source = src.peers[p].as_mut().context("peer")?;
         let prev = src.server.session_mut(p).context("runner")?;
         let session = prev.session;
         ensure!(
-            dst.server.lookup(session).is_none(),
+            destination.game.server.lookup(session).is_none(),
             "session in destination"
         );
         let provider = prev
@@ -308,16 +315,20 @@ impl ServerRuntime {
             .map_or("guest", |a| a.provider.as_str());
         // Join runs all fallible admission and spawn work while the original
         // route and runner are still intact. Nothing below needs another slot.
-        let slot = match catch_unwind(AssertUnwindSafe(|| {
-            dst.server
-                .join_as(prev.runner.id, provider, &prev.runner.name, false)
-        })) {
-            Ok(slot) => slot?,
-            Err(_) => {
-                destination.quarantined = true;
-                anyhow::bail!("destination quarantined during transfer")
-            }
-        };
+        let slot = destination
+            .guarded(|w| -> Result<_> {
+                let server = &mut w.game.server;
+                let slot = server.join_as(prev.runner.id, provider, &prev.runner.name, false)?;
+                if let Some(watch) = travel.watch
+                    && let Err(e) = server.start_watch(slot, watch)
+                    && let Some(s) = server.session_mut(slot)
+                {
+                    s.runner.notice(format_args!("{e}"))
+                }
+                Ok(slot)
+            })
+            .context("destination quarantined during transfer")??;
+        let dst = &mut destination.game;
         let next = dst.server.session_mut(slot).context("new slot")?;
         let temp = std::mem::replace(&mut next.session, session);
         next.principal = prev.principal.take();
@@ -328,6 +339,7 @@ impl ServerRuntime {
         next.chat.follow(&mut prev.chat);
         prev.drain_notices();
         next.ordered = prev.ordered.take();
+        next.drain_notices();
         dst.server.by_session.remove(&temp);
         dst.server.by_session.insert(session, slot);
 
@@ -343,15 +355,13 @@ impl ServerRuntime {
         dst.routes.insert(route, slot);
         self.routes.insert(route, j);
         src.server.leave(p);
-        if let Some(watch) = travel.watch
-            && let Err(e) = dst.server.watch(slot, watch)
-            && let Some(s) = dst.server.session_mut(slot)
-        {
-            s.notice(format_args!("{e}"))
-        }
         dst.traffic.transfers += 1;
-        dst.snapshot(&self.net, slot, true);
-        self.remember(j, slot);
+        if destination
+            .guarded(|w| w.game.snapshot(&self.net, slot, true))
+            .is_some()
+        {
+            self.remember(j, slot);
+        }
         self.dirty = true;
         Ok(())
     }

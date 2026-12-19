@@ -163,13 +163,13 @@ impl ServerRuntime {
             self.outcome(i, plan.ack, false);
         }
         if let Some(j) = self.head(i) {
-            self.worlds[j]
-                .game
-                .server
-                .broadcast(format_args!("Could not load {name}. Current map retained."));
-            self.worlds[j].state = Lifecycle::Active {
-                lease: now + seconds(self.config().rotation_seconds),
-            };
+            let lease = now + seconds(self.config().rotation_seconds);
+            self.worlds[j].guard(|w| {
+                w.game
+                    .server
+                    .broadcast(format_args!("Could not load {name}. Current map retained."));
+                w.state = Lifecycle::Active { lease };
+            });
         }
         if let Some(waiters) = self.channels[i].waiters.take() {
             for (id, _) in waiters {
@@ -191,19 +191,35 @@ impl ServerRuntime {
         {
             for p in 0..self.worlds[from].game.peers.len() {
                 if self.worlds[from].game.peers[p].is_some() {
-                    let _ = self.prepare(from, p, j, true, None, now);
+                    self.guard_world(from, |hub| {
+                        let _ = hub.prepare(from, p, j, true, None, now);
+                    });
                 }
             }
         }
         Ok(())
     }
-    pub(super) fn promote(&mut self, i: usize, to: usize, now: Instant) -> Result<()> {
+    pub(super) fn promote(&mut self, i: usize, to: usize, now: Instant) -> Result<bool> {
         let config = &self.rotation.config.hub;
         let key = self.channels[i].target.id;
         let epoch = self.worlds[to].epoch();
         ensure!(self.worlds[to].target.id == key, "cross-channel promotion");
         let from = self.head(i);
-        self.worlds[to].state.promote(now, config)?;
+        let cursor = self.channels[i]
+            .target
+            .index(self.worlds[to].name())
+            .context("promoted map outside channel")?;
+        // A fault preparing the new head leaves the old head in service.
+        let mut state = self.worlds[to].state;
+        state.promote(now, config)?;
+        let Some(()) = self.worlds[to].guarded(|w| {
+            w.game.server.host.set_control(w.target.control);
+            w.game.server.host.close_starts(false);
+            w.game.server.host.set_overtime(false);
+        }) else {
+            return Ok(false);
+        };
+        self.worlds[to].state = state;
         if let Some(old) = from
             && old != to
         {
@@ -216,15 +232,9 @@ impl ServerRuntime {
         w.detached_at = None;
         w.evacuating = false;
         w.overrun_streak = 0;
-        w.game.server.host.set_control(w.target.control);
-        w.game.server.host.close_starts(false);
-        w.game.server.host.set_overtime(false);
         let ch = &mut self.channels[i];
         ch.head = Some(epoch);
-        ch.cursor = ch
-            .target
-            .index(w.name())
-            .context("promoted map outside channel")?;
+        ch.cursor = cursor;
         println!(
             "Channel {}  {}  generation {}",
             ch.target.slug,
@@ -232,7 +242,7 @@ impl ServerRuntime {
             epoch
         );
         self.dirty = true;
-        Ok(())
+        Ok(true)
     }
     fn plan(&mut self, i: usize, now: Instant) {
         let countdown = self.config().countdown();
@@ -255,13 +265,15 @@ impl ServerRuntime {
         }
         let Some(j) = self.head(i) else { return };
         let w = &mut self.worlds[j];
-        if w.target.control != Control::Vote {
+        if w.target.control != Control::Vote || !w.state.active() {
             return;
         }
+        let Some(request) = w.guarded(|w| w.game.server.ballot()) else {
+            return;
+        };
         let Lifecycle::Active { lease } = &mut w.state else {
             return;
         };
-        let request = w.game.server.ballot();
         if let Some(Upcall::Extend(d)) = &request {
             *lease += *d;
         }
@@ -295,15 +307,16 @@ impl ServerRuntime {
         if plan.due > now + self.rotation.config.hub.countdown() {
             return;
         }
-        let w = &mut self.worlds[j];
-        w.game.server.host.delay_rotation();
-        if let Some(Upcall::Extend(extension)) = w.game.server.ballot() {
-            plan.due = now + extension;
-            w.state = Lifecycle::Active { lease: plan.due };
-            w.game
-                .server
-                .broadcast(format_args!("Rotation delayed — protecting active runs"));
-        }
+        self.worlds[j].guard(|w| {
+            w.game.server.host.delay_rotation();
+            if let Some(Upcall::Extend(extension)) = w.game.server.ballot() {
+                plan.due = now + extension;
+                w.state = Lifecycle::Active { lease: plan.due };
+                w.game
+                    .server
+                    .broadcast(format_args!("Rotation delayed — protecting active runs"));
+            }
+        });
     }
     pub(super) fn rotate(&mut self, i: usize, now: Instant) -> Result<()> {
         if self.channels[i].acknowledge.is_some() || self.loading(Purpose::Wake(i)) {
@@ -342,8 +355,9 @@ impl ServerRuntime {
             }
             if now >= plan.due {
                 let plan = self.channels[i].planned.take().context("missing plan")?;
-                if let Some(to) = self.find(epoch) {
-                    self.promote(i, to, now)?;
+                if let Some(to) = self.find(epoch)
+                    && self.promote(i, to, now)?
+                {
                     self.outcome(i, plan.ack, true);
                     for (id, attempt) in self.channels[i].waiters.take().unwrap_or_default() {
                         if self.attempt(id) != Some(attempt) {
@@ -364,8 +378,8 @@ impl ServerRuntime {
                 // Recovery of an already promoted head is idempotent.
                 let ack = plan.ack;
                 self.channels[i].planned = None;
-                self.promote(i, j, now)?;
-                self.outcome(i, ack, true);
+                let promoted = self.promote(i, j, now)?;
+                self.outcome(i, ack, promoted);
             } else {
                 self.prewarm(i, self.worlds[j].epoch(), now)?;
             }

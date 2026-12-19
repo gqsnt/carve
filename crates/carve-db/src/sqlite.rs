@@ -287,7 +287,7 @@ fn insert(
              AND (expires IS NULL OR expires>unixepoch()))",
             )?
             .query_row([run.player.0], |r| r.get(0))?;
-        ensure!(eligible, "account banned or erased");
+        RecordGate::eligible(index, eligible)?;
     }
     let old = best(tx, b, Some(run.player))?;
     let world = best(tx, b, None)?;
@@ -621,11 +621,11 @@ impl RecordSink for Sqlite {
         replay: Option<&[u8]>,
         inputs: Option<&[u8]>,
     ) -> Result<Outcome> {
+        validate_attempt(&run, splits, replay)?;
         blob::staged(|force| {
             let media = blob::Prepared::stage(
                 self.blobs.as_ref(),
                 run,
-                splits,
                 replay,
                 inputs,
                 Retention::default(),
@@ -657,7 +657,6 @@ impl RecordSink for Sqlite {
                     blob::Prepared::stage(
                         self.blobs.as_ref(),
                         v.run,
-                        &v.splits,
                         v.replay.as_deref(),
                         v.inputs.as_deref(),
                         v.retention,
@@ -1621,9 +1620,7 @@ mod tests {
             ..Default::default()
         };
         let stage = |raw: &[u8], top| {
-            blob::Prepared::stage(Some(&store), run, &[], None, Some(raw), keep, || {
-                Ok((true, top))
-            })
+            blob::Prepared::stage(Some(&store), run, None, Some(raw), keep, || Ok((true, top)))
         };
         let mut passes = 0;
         let promoted = blob::staged(|force| {
@@ -1676,7 +1673,6 @@ mod tests {
             let media = blob::Prepared::stage(
                 db.blobs.as_ref(),
                 run,
-                &[],
                 Some(b"ghost"),
                 Some(b"input"),
                 Retention::default(),

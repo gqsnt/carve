@@ -73,16 +73,9 @@ pub(super) fn brush_name(raw: &str) -> Option<(u16, ZoneKind, u16)> {
 }
 
 fn within_volume<'a>(map: &'a Map, m: &Marker) -> Option<&'a Marker> {
-    map.markers
-        .iter()
-        .filter(|d| d.kind == MarkerKind::Destination && m.bounds.contains(d.pose.position))
-        .min_by(|a, b| {
-            let at = m.bounds.center();
-            a.pose
-                .position
-                .distance_squared(at)
-                .total_cmp(&b.pose.position.distance_squared(at))
-        })
+    destination_near(map, m.bounds.center(), |d| {
+        m.bounds.contains(d.pose.position)
+    })
 }
 
 /// A destination outside the volume is an orientation hint only. Starting
@@ -114,21 +107,16 @@ fn orient(map: &Map, m: &Marker, track: u16, number: u16) -> Pose {
     } else {
         1536.
     };
-    let distance = |d: &Marker| d.pose.position.distance_squared(at.position);
-    let hint = map
-        .markers
-        .iter()
-        .filter(|d| d.kind == MarkerKind::Destination && distance(d) <= extent * extent)
-        .filter(|d| {
-            let name = d
-                .name
-                .strip_prefix("td_")
-                .or_else(|| d.name.strip_prefix("spawn_"))
-                .unwrap_or(&d.name);
-            let name = name.strip_suffix("_start").unwrap_or(name);
-            names.iter().any(|k| k == name)
-        })
-        .min_by(|a, b| distance(a).total_cmp(&distance(b)));
+    let hint = destination_near(map, at.position, |d| {
+        let name = d
+            .name
+            .strip_prefix("td_")
+            .or_else(|| d.name.strip_prefix("spawn_"))
+            .unwrap_or(&d.name);
+        let name = name.strip_suffix("_start").unwrap_or(name);
+        d.pose.position.distance_squared(at.position) <= extent * extent
+            && names.iter().any(|k| k == name)
+    });
     if let Some(d) = hint {
         at.yaw = d.pose.yaw;
         at.pitch = d.pose.pitch;

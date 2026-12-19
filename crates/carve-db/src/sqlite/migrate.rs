@@ -112,6 +112,7 @@ pub(super) fn schema(db: &mut Connection, path: Option<&Path>) -> Result<Option<
     if version < 11 {
         tx.execute_batch(include_str!("../baseline.sql"))?;
     }
+    tx.execute_batch(archive::AUDIT_INDEX)?;
     hub::check_sqlite(&tx)?;
     publication::check(&tx)?;
     tx.prepare("SELECT issuer,kid,revoked_at,reason FROM revoked_keys LIMIT 0")?;

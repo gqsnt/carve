@@ -127,7 +127,7 @@ impl Plan {
         let run = attempt.run;
         if gate.signed(index) {
             let eligible: bool = tx.query_one(&self.eligible, &[&run.player.0])?.try_get(0)?;
-            ensure!(eligible, "account banned or erased");
+            RecordGate::eligible(index, eligible)?;
         }
         let b = run.board;
         let elapsed = i64::try_from(run.elapsed_ns)?;

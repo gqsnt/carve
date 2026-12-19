@@ -515,13 +515,13 @@ impl World {
             {
                 if let Err(e) = self.host.confirm(&self.arena.map, &mut s.runner, &receipt) {
                     eprintln!("Record confirmation error  {e:#}");
-                    errors += 1;
+                    errors += u32::from(!receipt.rejected());
                 }
                 s.drain_notices();
                 receipt.publish(&mut s.runner);
             } else if let Some(e) = receipt.failure() {
                 eprintln!("Record save failed for disconnected runner  {e}");
-                errors += 1;
+                errors += u32::from(!receipt.rejected());
             }
             if let Some(message) = self
                 .host

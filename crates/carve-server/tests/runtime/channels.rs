@@ -1478,3 +1478,52 @@ fn last_runner_disconnect_maintain_delivers_idle_receipt() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn shutdown_skips_quarantined_world_and_drains_healthy_sibling() -> Result<()> {
+    let (f, mut c) = fleet()?;
+    let issuer = auth::Issuer::generate()?;
+    c.auth.issuer = issuer.public_key();
+    let mut hub = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let sibling = hub.load(0, "bhop_eazy_v2")?;
+    let now = Instant::now();
+    hub.mount(
+        0,
+        sibling,
+        Lifecycle::Active {
+            lease: now + seconds(60),
+        },
+        now,
+    )?;
+    let mut healthy = connect_with(
+        &mut hub,
+        1,
+        "ace",
+        None,
+        Some(&ticket(&issuer, 619, "ace")?),
+    )?;
+    let mut fault = connect_with(
+        &mut hub,
+        0,
+        "pilot",
+        None,
+        Some(&ticket(&issuer, 620, "pilot")?),
+    )?;
+    hub.inject_verifier_delay(Duration::from_millis(250));
+    let board = run_to_edge(&mut hub, &mut healthy, 400.)?;
+    run_to_edge(&mut hub, &mut fault, 400.)?;
+    assert!(hub.world(0).host.records_pending());
+    hub.inject_panic(0);
+    hub.serve(Some(Duration::ZERO), None)?;
+    assert!(
+        hub.world(0).host.records_pending(),
+        "shutdown re-entered quarantined world"
+    );
+    assert!(!hub.world(1).host.records_pending());
+    assert!(
+        Sqlite::open(f.0.join("hub.sqlite"))?
+            .best(board, None)?
+            .is_some()
+    );
+    Ok(())
+}

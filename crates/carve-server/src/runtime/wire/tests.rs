@@ -10,6 +10,14 @@ fn runtime() -> Result<ServerRuntime> {
     ServerRuntime::single(common::server()?, "127.0.0.1:0".parse()?)
 }
 
+#[test]
+fn resident_world_does_not_report_a_dead_external_worker() -> Result<()> {
+    let hub = runtime()?;
+    assert!(hub.rotation.storage.is_none());
+    assert!(hub.metrics().lines().any(|l| l == "carve_storage_alive 1"));
+    Ok(())
+}
+
 fn prove(hub: &ServerRuntime, addr: SocketAddr, nonce: u64) -> Result<(Initiator, Packet)> {
     let identity = hub.info().context("landing")?.identity;
     let init = Initiator::new(Hello::new(nonce, identity, "tester".try_into()?))?;

@@ -37,7 +37,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Result<Self> {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../scratch/w23")
+            .join("../../scratch/w24")
             .join(format!(
                 "wr-{}-{}",
                 std::process::id(),
@@ -228,6 +228,69 @@ fn scripted_recheck(r: &archive::Recording, course: Hash) -> Result<()> {
     ensure!(r.run.ticks != 70, "tampered course");
     Ok(())
 }
+#[cfg(feature = "postgres")]
+fn postgres_dsn() -> Result<String> {
+    let host = PathBuf::from(std::env::var("PGHOST")?).canonicalize()?;
+    let scratch = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scratch")
+        .canonicalize()?;
+    ensure!(
+        host.parent() == Some(scratch.as_path())
+            && host
+                .file_name()
+                .and_then(|v| v.to_str())
+                .is_some_and(|s| s.starts_with("pg-test-"))
+            && host.join("data/postmaster.pid").is_file(),
+        "disposable cluster required"
+    );
+    Ok(format!(
+        "host={} dbname=postgres user={}",
+        host.display(),
+        std::env::var("PGUSER")?
+    ))
+}
+
+fn queue(
+    dir: &std::path::Path,
+    pg: bool,
+    limits: VerifierLimits,
+    recheck: Option<Recheck>,
+) -> Result<StorageService> {
+    #[cfg(feature = "postgres")]
+    if pg {
+        return StorageService::postgres_configured(
+            &postgres_dsn()?,
+            FileBlobStore::new(dir.join("pgblobs"))?,
+            &[],
+            None,
+            limits,
+            recheck,
+        );
+    }
+    assert!(!pg);
+    StorageService::sqlite_configured(&dir.join("queue.db"), &[], None, limits, recheck)
+}
+
+impl Fixture {
+    fn use_queue(
+        &mut self,
+        pg: bool,
+        limits: VerifierLimits,
+        recheck: Option<Recheck>,
+    ) -> Result<()> {
+        self.service = queue(&self.dir.0, pg, limits, recheck)?;
+        self.world = self.service.world("trial", 42)?;
+        self.board.map = self.world.map("trial", 42)?;
+        for i in 1..=4 {
+            self.world
+                .account(AccountId(i), "test", &format!("Player{i}"))?;
+        }
+        self.world.mount(self.revision.clone())?;
+        self.port = self.world.writer().context("port")?;
+        Ok(())
+    }
+}
+
 fn exercise_pending(pg: bool, restart: bool) -> Result<()> {
     let mut f = Fixture::new()?;
     let limits = VerifierLimits {
@@ -235,52 +298,7 @@ fn exercise_pending(pg: bool, restart: bool) -> Result<()> {
         max_per_world: 3,
         ..Default::default()
     };
-    let service = |recheck: Option<Recheck>| -> Result<StorageService> {
-        if pg {
-            #[cfg(feature = "postgres")]
-            {
-                let host = PathBuf::from(std::env::var("PGHOST")?).canonicalize()?;
-                ensure!(
-                    host.parent()
-                        == Some(
-                            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                                .join("../../scratch")
-                                .canonicalize()?
-                                .as_path()
-                        )
-                        && host
-                            .file_name()
-                            .and_then(|v| v.to_str())
-                            .is_some_and(|s| s.starts_with("pg-test-"))
-                        && host.join("data/postmaster.pid").is_file(),
-                    "disposable cluster required"
-                );
-                let dsn = format!(
-                    "host={} dbname=postgres user={}",
-                    host.display(),
-                    std::env::var("PGUSER")?
-                );
-                return StorageService::postgres_configured(
-                    &dsn,
-                    FileBlobStore::new(f.dir.0.join("pgblobs"))?,
-                    &[],
-                    None,
-                    limits,
-                    recheck,
-                );
-            }
-        }
-        StorageService::sqlite_configured(&f.dir.0.join("queue.db"), &[], None, limits, recheck)
-    };
-    f.service = service((!restart).then_some(scripted_recheck))?;
-    f.world = f.service.world("trial", 42)?;
-    f.board.map = f.world.map("trial", 42)?;
-    for i in 1..=4 {
-        f.world
-            .account(AccountId(i), "test", &format!("Player{i}"))?;
-    }
-    f.world.mount(f.revision.clone())?;
-    f.port = f.world.writer().context("port")?;
+    f.use_queue(pg, limits, (!restart).then_some(scripted_recheck))?;
     let (a, entered, release) = paused();
     let first = f.send(f.row(1, 100, a))?;
     assert_eq!(entered.recv_timeout(LIMIT)?, first);
@@ -347,7 +365,7 @@ fn exercise_pending(pg: bool, restart: bool) -> Result<()> {
         assert_eq!(counters.rejected.load(Acquire), 1);
         drop((f.port, f.world, f.service));
         assert!(!counters.alive.load(Acquire));
-        f.service = service(Some(scripted_recheck))?;
+        f.service = queue(&f.dir.0, pg, limits, Some(scripted_recheck))?;
         f.world = f.service.world("trial", 42)?;
         f.port = f.world.writer().context("missing reopened port")?;
         f.service.counters()
@@ -658,5 +676,201 @@ fn volatile_review_restores_the_original_pb_and_split_line() -> Result<()> {
         }
         assert!(db.poll()?);
     }
+    Ok(())
+}
+
+#[test]
+fn rejected_row_does_not_discard_healthy_finishes_or_mask_storage_failures() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut staged = Staged::default();
+    let mut invalid = f.row(1, 120, pass());
+    invalid.run.elapsed_ns = 0;
+    let bad = f.port.admit(&mut staged, invalid)?;
+    let good = f.port.admit(&mut staged, f.row(2, 110, pass()))?;
+    assert!(f.port.flush(&mut staged, false)?);
+    let rejected = f.next()?;
+    assert_eq!(rejected.ticket, bad);
+    assert!(matches!(rejected.result, Err(RecordFailure::Rejected(_))));
+    let saved = f.next()?;
+    assert_eq!(saved.ticket, good);
+    assert!(saved.result?.world_record);
+    assert_eq!(f.count()?, 1);
+    // Identical error text from a failed SQL write must remain fatal.
+    rusqlite::Connection::open(f.dir.0.join("play.db"))?.execute_batch(
+        "CREATE TRIGGER broken BEFORE INSERT ON runs BEGIN SELECT RAISE(ABORT,'account banned or erased'); END;"
+    )?;
+    f.send(f.row(1, 140, pass()))?;
+    assert!(matches!(f.next()?.result, Err(RecordFailure::Storage(_))));
+    assert_eq!(f.count()?, 1);
+    Ok(())
+}
+
+#[test]
+fn sqlite_backfill_panic_and_failed_publication_defer_without_invalidating() -> Result<()> {
+    exercise_deferred(false)
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+#[ignore = "requires disposable PostgreSQL 18 cluster"]
+fn postgres_backfill_panic_and_failed_publication_defer_without_invalidating() -> Result<()> {
+    exercise_deferred(true)
+}
+
+fn exercise_deferred(pg: bool) -> Result<()> {
+    use std::sync::atomic::Ordering::Acquire;
+    let mut f = Fixture::new()?;
+    let limits = VerifierLimits {
+        max_depth: 1,
+        ..Default::default()
+    };
+    f.use_queue(pg, limits, Some(|_, _| panic!("injected recheck panic")))?;
+    let (verify, entered, release) = paused();
+    let first = f.send(f.row(1, 100, verify))?;
+    assert_eq!(entered.recv_timeout(LIMIT)?, first);
+    f.send(f.row(2, 80, pass()))?;
+    assert!(saved(f.next()?)?.pending_review);
+    release.send(true)?;
+    assert!(saved(f.next()?)?.world_record);
+    let check_backoff = |service: &StorageService| -> Result<()> {
+        let c = service.counters();
+        let start = Instant::now();
+        while c.errors.load(Acquire) == 0 {
+            ensure!(start.elapsed() < LIMIT, "missing injected failure");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Many more than one 25 ms (PG) or 100 ms (SQLite) scan period.
+        std::thread::sleep(Duration::from_millis(550));
+        assert_eq!(c.errors.load(Acquire), 1);
+        assert_eq!(c.pending_backfill.load(Acquire), 1);
+        assert_eq!(c.rejected.load(Acquire), 0);
+        assert_eq!(c.verified.load(Acquire), 1);
+        Ok(())
+    };
+    check_backoff(&f.service)?;
+    drop((f.port, f.world, f.service));
+    let check_pending = |install: bool| -> Result<()> {
+        let query = "SELECT status FROM runs WHERE ticks=80";
+        #[cfg(feature = "postgres")]
+        if pg {
+            let mut sql = postgres::Client::connect(&postgres_dsn()?, postgres::NoTls)?;
+            sql.batch_execute("SET search_path=carve,pg_catalog")?;
+            assert_eq!(
+                sql.query_one(query, &[])?.try_get::<_, &str>(0)?,
+                "pending_review"
+            );
+            sql.batch_execute(if install {
+                "CREATE FUNCTION fail_publication() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN RAISE EXCEPTION 'injected publication failure'; END $$;
+                 CREATE TRIGGER fail_publication BEFORE UPDATE OF status ON runs
+                 FOR EACH ROW EXECUTE FUNCTION fail_publication()"
+            } else {
+                "DROP TRIGGER fail_publication ON runs; DROP FUNCTION fail_publication()"
+            })?;
+            return Ok(());
+        }
+        let sql = rusqlite::Connection::open(f.dir.0.join("queue.db"))?;
+        assert_eq!(
+            sql.query_row(query, [], |r| r.get::<_, String>(0))?,
+            "pending_review"
+        );
+        sql.execute_batch(if install {
+            "CREATE TRIGGER fail_publication BEFORE UPDATE OF status ON runs
+             BEGIN SELECT RAISE(ABORT,'injected publication failure'); END;"
+        } else {
+            "DROP TRIGGER fail_publication"
+        })?;
+        Ok(())
+    };
+    check_pending(true)?;
+    let start = Instant::now();
+    let service = queue(&f.dir.0, pg, limits, Some(|_, _| Ok(())))?;
+    check_backoff(&service)?;
+    check_pending(false)?;
+    let mut world = service.world("trial", 42)?;
+    loop {
+        world.poll()?;
+        if world
+            .best(f.board, None)?
+            .is_some_and(|r| r.run.ticks == 80)
+        {
+            break;
+        }
+        ensure!(start.elapsed() < LIMIT, "pending WR not recovered");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(start.elapsed() >= Duration::from_secs(5));
+    assert_eq!(service.counters().verified.load(Acquire), 2);
+    assert_eq!(service.counters().rejected.load(Acquire), 0);
+    println!(
+        "recheck panic and failed publication kept PendingReview, retry promoted after {:?}",
+        start.elapsed()
+    );
+    Ok(())
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+#[ignore = "requires disposable PostgreSQL 18 cluster"]
+fn postgres_reconnect_before_eight_priority_lookups() -> Result<()> {
+    use postgres::{Client, NoTls};
+    let mut f = Fixture::new()?;
+    f.use_queue(true, VerifierLimits::default(), None)?;
+    // Fence the account and mount writes before locking the next transaction.
+    drop(f.service.world("trial", 42)?);
+    let dsn = postgres_dsn()?;
+    let mut sql = Client::connect(&dsn, NoTls)?;
+    sql.batch_execute("BEGIN; SELECT epoch FROM carve.meta FOR UPDATE")?;
+    let ticket = f.send(f.row(1, 100, pass()))?;
+    let start = Instant::now();
+    let pid: i32 = loop {
+        sql.batch_execute("SELECT pg_stat_clear_snapshot()")?;
+        if let Some(row) = sql.query_opt(
+            "SELECT pid FROM pg_stat_activity WHERE application_name=$1 AND wait_event_type='Lock' AND query LIKE '%pg_current_xact_id%'",
+            &[&format!("carve-storage-{}", std::process::id())],
+        )? {
+            break row.try_get(0)?;
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(4),
+            "commit did not block"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let logins = (0..8)
+        .map(|i| {
+            f.service
+                .lookup(Principal::new("root", "test", &format!("new-{i}"))?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert!(
+        sql.query_one("SELECT pg_terminate_backend($1, 1000)", &[&pid])?
+            .try_get::<_, bool>(0)?
+    );
+    sql.batch_execute("ROLLBACK")?;
+    for login in logins {
+        while login.poll()?.is_none() {
+            ensure!(start.elapsed() < LIMIT, "login lost during recovery");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let reply = f.next()?;
+    assert_eq!(reply.ticket, ticket);
+    assert!(saved(reply)?.world_record);
+    assert!(
+        f.service
+            .counters()
+            .retries
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+    );
+    assert_eq!(
+        sql.query_one("SELECT count(*) FROM carve.runs", &[])?
+            .try_get::<_, i64>(0)?,
+        1
+    );
+    println!(
+        "dropped storage backend during commit, 8/8 queued admissions succeeded, 1 durable finish"
+    );
     Ok(())
 }

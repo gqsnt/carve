@@ -492,11 +492,28 @@ fn wire_id(manifest: carve_sim::RulesManifest, supplement: u32) -> u64 {
     u64::from_le_bytes(std::array::from_fn(|i| digest[i])) ^ u64::from(supplement)
 }
 
+fn destination_near(map: &Map, at: Vec3, allowed: impl Fn(&Marker) -> bool) -> Option<&Marker> {
+    map.markers
+        .iter()
+        .filter(|m| m.kind.is_destination() && allowed(m))
+        .min_by(|a, b| {
+            (a.kind == MarkerKind::Target)
+                .cmp(&(b.kind == MarkerKind::Target))
+                .then_with(|| {
+                    a.pose
+                        .position
+                        .distance_squared(at)
+                        .total_cmp(&b.pose.position.distance_squared(at))
+                })
+                .then(a.entity.cmp(&b.entity))
+        })
+}
+
 fn preferred(map: &Map, track: u16, allowed: impl Fn(Pose) -> bool) -> Option<Pose> {
     let bonus = format!("bonus{track}");
     map.markers
         .iter()
-        .filter(|m| m.kind == MarkerKind::Destination)
+        .filter(|m| m.kind.is_destination())
         .filter_map(|m| {
             let rank = if track == 0 {
                 [
@@ -510,7 +527,7 @@ fn preferred(map: &Map, track: u16, allowed: impl Fn(Pose) -> bool) -> Option<Po
             } else {
                 return None;
             };
-            allowed(m.pose).then_some((rank, m.pose))
+            allowed(m.pose).then_some(((m.kind == MarkerKind::Target, rank), m.pose))
         })
         .min_by_key(|v| v.0)
         .map(|v| v.1)

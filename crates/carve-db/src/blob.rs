@@ -90,13 +90,13 @@ impl Prepared {
     pub fn stage(
         store: Option<&FileBlobStore>,
         run: Run,
-        splits: &[Split],
         frames: Option<&[u8]>,
         inputs: Option<&[u8]>,
         retention: Retention,
         hint: impl FnOnce() -> Result<(bool, bool)>,
     ) -> Result<Self> {
-        validate_attempt(&run, splits, frames)?;
+        // The record gate (or direct writer) validated the row once,
+        // before any publication attempts or restaging.
         let mut data = Self::default();
         let Some(store) = store else { return Ok(data) };
         data.revision = store.pin(run.board.content)?;

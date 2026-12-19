@@ -3,15 +3,16 @@
 use super::*;
 #[cfg(test)]
 use carve_db::BatchWriter;
-use carve_db::{BatchPort, Reply, Staged, Submission, Ticket};
+use carve_db::{BatchPort, RecordFailure, Reply, Staged, Submission, Ticket};
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::mpsc::{self, Receiver, SyncSender};
 
 struct Pending {
     clock: u64,
-    failed: Option<Arc<str>>,
+    failed: Option<RecordFailure>,
     id: u64,
     main: bool,
     record: WorldRecord,
@@ -52,7 +53,10 @@ impl Receipt {
         })
     }
     pub fn failure(&self) -> Option<&str> {
-        self.result.as_ref().err().map(AsRef::as_ref)
+        self.result.as_ref().err().map(|e| &**e)
+    }
+    pub fn rejected(&self) -> bool {
+        matches!(self.result, Err(RecordFailure::Rejected(_)))
     }
 
     pub fn player(&self) -> PlayerId {
@@ -149,7 +153,7 @@ impl Writer {
         if count > 0
             && let Err(e) = self.port.flush(&mut self.staged, wait)
         {
-            let msg: Arc<str> = format!("{e:#}").into();
+            let msg = RecordFailure::Storage(format!("{e:#}").into());
             for p in self.pending.values_mut().rev().take(count) {
                 p.failed = Some(msg.clone());
             }

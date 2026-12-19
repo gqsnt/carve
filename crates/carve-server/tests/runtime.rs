@@ -1320,3 +1320,63 @@ fn aggregate_shedding_does_not_charge_late_siblings() -> Result<()> {
     assert!(!hub.status(1).evacuating);
     Ok(())
 }
+
+#[test]
+fn quarantined_or_panicking_destination_never_steals_the_source_route() -> Result<()> {
+    struct Fault;
+    impl carve_plugins::Plugin for Fault {
+        fn on_join(&mut self, _: &mut carve_plugins::Services<'_>, _: &mut carve_plugins::Runner) {
+            panic!("injected destination join");
+        }
+    }
+    for already_quarantined in [false, true] {
+        let f = Fixture::new()?;
+        let mut h = f.hub()?;
+        add(
+            &mut h,
+            1,
+            Lifecycle::Active {
+                lease: Instant::now() + seconds(60),
+            },
+        )?;
+        let mut r = connect(&mut h, 0, "guest", None)?;
+        let session = r.resume().context("session")?.session_id().context("id")?;
+        h.navigate(
+            session,
+            Navigate::World(h.status(1).id.generation),
+            Instant::now(),
+        )?;
+        pump(&mut h, &mut r, 6, None)?;
+        let destination = r.transition().context("prepare")?.destination;
+        r.prepared(world::Prepared {
+            destination,
+            ready: true,
+        })?;
+        pump(&mut h, &mut r, 6, None)?;
+        let offer = r.transition().context("commit")?;
+        assert_eq!(offer.phase, Phase::Commit);
+        let arena = h.world(1).arena.clone();
+        if already_quarantined {
+            h.inject_panic(1);
+        } else {
+            h.world_mut(1).host.register(Fault)?;
+        }
+        let start = Instant::now();
+        while r.transition().is_some() {
+            assert!(!r.poll_commit(&arena.map, offer)?);
+            h.poll(Instant::now())?;
+            h.transfers(Instant::now());
+            ensure!(start.elapsed() < seconds(2), "cancel timed out");
+        }
+        assert!(h.status(1).quarantined);
+        assert!(h.promote(0, 1, Instant::now()).is_err());
+        assert_eq!(h.head(0), Some(0));
+        assert!(!h.status(0).quarantined);
+        assert_eq!(h.world(0).lookup(session), Some(0));
+        let before = r.stats().snapshots;
+        pump(&mut h, &mut r, 6, None)?;
+        assert!(r.stats().snapshots > before);
+        assert_eq!(h.traffic().transfers, 0);
+    }
+    Ok(())
+}

@@ -303,7 +303,7 @@ impl ServerRuntime {
                 let key = carve_net::chat::name_key(name)?;
                 let mut total = server.online();
                 let mut replacing = existing;
-                for other in left.iter().chain(right.iter()) {
+                for other in left.iter().chain(right.iter()).filter(|w| !w.quarantined) {
                     let s = &other.game.server;
                     total += other.population();
                     s.check_admission(account, Some(addr.ip()))?;
@@ -341,16 +341,24 @@ impl ServerRuntime {
             };
             accepted = action(&self.net, &mut w.game, &mut check);
         });
+        if target.quarantined {
+            return None;
+        }
         if target.game.traffic.joined != old {
             let p = target.game.peer(addr, token)?;
             let id = target.game.server.session(p)?.session;
-            for other in left.iter_mut().chain(right.iter_mut()) {
-                if let Some(slot) = other.game.server.lookup(id) {
-                    other.game.leave(slot);
-                }
-            }
+            // Finish destination setup before dropping the old session.
             if let Some(session) = watch {
-                let _ = target.game.server.watch(p, session);
+                target.guarded(|w| {
+                    let _ = w.game.server.watch(p, session);
+                })?;
+            }
+            for other in left.iter_mut().chain(right.iter_mut()) {
+                if !other.quarantined
+                    && let Some(slot) = other.game.server.lookup(id)
+                {
+                    other.guard(|w| w.game.leave(slot));
+                }
             }
             let can_play = self.authorize(self.viewer_at(i, p)?, &self.worlds[i], Action::Play);
             self.worlds[i].game.server.session_mut(p)?.watch_only = !can_play;

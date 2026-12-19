@@ -76,16 +76,23 @@ impl Realm {
         self.game.server.online()
     }
     fn guard(&mut self, action: impl FnOnce(&mut Self)) {
+        self.guarded(action);
+    }
+    fn guarded<T>(&mut self, action: impl FnOnce(&mut Self) -> T) -> Option<T> {
         if self.quarantined {
-            return;
+            return None;
         }
-        if catch_unwind(AssertUnwindSafe(|| action(self))).is_err() {
-            self.quarantined = true;
-            eprintln!(
-                "Hub quarantined {} generation {}",
-                self.name(),
-                self.epoch()
-            );
+        match catch_unwind(AssertUnwindSafe(|| action(self))) {
+            Ok(value) => Some(value),
+            Err(_) => {
+                self.quarantined = true;
+                eprintln!(
+                    "Hub quarantined {} generation {}",
+                    self.name(),
+                    self.epoch()
+                );
+                None
+            }
         }
     }
     fn advance(&mut self, net: &Network, now: Instant, started: Option<Instant>) {
@@ -571,6 +578,7 @@ impl ServerRuntime {
         self.worlds
             .iter()
             .enumerate()
+            .filter(|(_, w)| !w.quarantined)
             .find_map(|(i, w)| w.game.server.lookup(id).map(|p| (i, p)))
     }
     fn note(&mut self, id: SessionId, message: std::fmt::Arguments<'_>) {
@@ -866,8 +874,8 @@ impl ServerRuntime {
         }
         self.stopped = true;
         for w in &mut self.worlds {
-            let _ = catch_unwind(AssertUnwindSafe(|| w.game.close(&self.net)));
             w.guard(|w| {
+                w.game.close(&self.net);
                 for slot in 0..w.game.peers.len() {
                     if w.game.server.session(slot).is_some() {
                         w.game.leave(slot);
@@ -961,12 +969,11 @@ impl ServerRuntime {
         loop {
             let mut pending = false;
             for w in &mut self.worlds {
-                if w.game.server.host.records_pending() {
-                    let result = catch_unwind(AssertUnwindSafe(|| w.game.server.drain_idle()));
-                    if !matches!(result, Ok(Ok(()))) {
+                if !w.quarantined && w.game.server.host.records_pending() {
+                    if !matches!(w.guarded(|w| w.game.server.drain_idle()), Some(Ok(()))) {
                         failures += 1;
                     }
-                    pending |= w.game.server.host.records_pending();
+                    pending |= !w.quarantined && w.game.server.host.records_pending();
                 }
             }
             if !pending && self.retiring.iter().all(|r| r.task.is_finished()) {
@@ -976,10 +983,9 @@ impl ServerRuntime {
             thread::sleep(Duration::from_millis(2));
         }
         for w in &mut self.worlds {
-            if !matches!(
-                catch_unwind(AssertUnwindSafe(|| w.game.server.flush_records())),
-                Ok(Ok(()))
-            ) {
+            if !w.quarantined
+                && !matches!(w.guarded(|w| w.game.server.flush_records()), Some(Ok(())))
+            {
                 failures += 1;
             }
         }

@@ -1,7 +1,12 @@
 use super::*;
-use std::sync::{
-    atomic::Ordering::Relaxed,
-    mpsc::{self, SyncSender},
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        mpsc::{self, SyncSender},
+    },
 };
 
 /// Mean body cost per release, independent of scheduler and sibling delay.
@@ -26,9 +31,47 @@ impl Utilization {
 }
 
 pub(super) struct Exporter {
-    send: SyncSender<String>,
+    send: Option<SyncSender<String>>,
+    writer: Option<JoinHandle<()>>,
     due: Instant,
 }
+
+// Only remove our own PID's old single-file and numbered names. An
+// interrupted rename must never prevent a later sample from publishing.
+fn clean_stale(path: &Path, prefix: &str) {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let Ok(files) = fs::read_dir(parent) else {
+        return;
+    };
+    for file in files.flatten() {
+        let name = file.file_name();
+        if let Some(tail) = name.to_str().and_then(|n| n.strip_prefix(prefix))
+            && (tail == "tmp"
+                || tail
+                    .strip_suffix(".tmp")
+                    .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))
+        {
+            let _ = fs::remove_file(file.path());
+        }
+    }
+}
+
+fn emit(path: &Path, prefix: &str, snapshot: &str) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let temp = path.with_file_name(format!("{prefix}{}.tmp", NEXT.fetch_add(1, Relaxed)));
+    let mut file = fs::File::create_new(&temp)?;
+    let result = file.write_all(snapshot.as_bytes());
+    drop(file);
+    result
+        .and_then(|_| fs::rename(&temp, path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&temp);
+        })
+}
+
 impl Exporter {
     pub fn start(config: &Config, now: Instant) -> Result<Option<Self>> {
         let Some(path) = config.metrics_file.clone() else {
@@ -38,29 +81,36 @@ impl Exporter {
             .file_name()
             .context("missing metrics filename")?
             .to_string_lossy();
-        let temp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+        let prefix = format!(".{name}.{}.", std::process::id());
         let (send, recv) = mpsc::sync_channel::<String>(1);
-        thread::Builder::new()
+        let writer = thread::Builder::new()
             .name("carve-metrics".into())
             .spawn(move || {
+                clean_stale(&path, &prefix);
                 for snapshot in recv {
-                    let emit = || -> io::Result<()> {
-                        use std::io::Write;
-                        let mut file = std::fs::File::create_new(&temp)?;
-                        let result = file.write_all(snapshot.as_bytes());
-                        drop(file);
-                        result
-                            .and_then(|_| std::fs::rename(&temp, &path))
-                            .inspect_err(|_| {
-                                let _ = std::fs::remove_file(&temp);
-                            })
-                    };
-                    if let Err(e) = emit() {
+                    if let Err(e) = emit(&path, &prefix, &snapshot) {
                         eprintln!("metrics file {}: {e}", path.display());
                     }
                 }
             })?;
-        Ok(Some(Self { send, due: now }))
+        Ok(Some(Self {
+            send: Some(send),
+            writer: Some(writer),
+            due: now,
+        }))
+    }
+}
+
+impl Drop for Exporter {
+    fn drop(&mut self) {
+        drop(self.send.take());
+        if self
+            .writer
+            .take()
+            .is_some_and(|writer| writer.join().is_err())
+        {
+            eprintln!("metrics writer panicked");
+        }
     }
 }
 
@@ -82,9 +132,11 @@ impl ServerRuntime {
         if self.exporter.as_ref().is_some_and(|e| now >= e.due) {
             let next = now + seconds(self.config().metrics_interval_seconds);
             let metrics = self.metrics();
-            if let Some(e) = &mut self.exporter {
+            if let Some(e) = &mut self.exporter
+                && let Some(send) = &e.send
+            {
                 e.due = next;
-                let _ = e.send.try_send(metrics);
+                let _ = send.try_send(metrics);
             }
         }
     }
@@ -97,7 +149,7 @@ impl ServerRuntime {
         for (name, value) in [
             (
                 "storage_alive",
-                u64::from(service.is_some_and(|s| s.is_alive())),
+                u64::from(service.is_none_or(|s| s.is_alive())),
             ),
             ("storage_queue_depth", c.queue_depth.load(Relaxed)),
             (
@@ -125,4 +177,40 @@ impl ServerRuntime {
             let _ = writeln!(out, "carve_{name} {value}");
         }
     }
+}
+
+#[test]
+fn metrics_drop_publishes_last_sample_across_pid_reuse() -> Result<()> {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!(
+        "carve-metrics-{pid}-{}",
+        std::time::UNIX_EPOCH.elapsed()?.as_nanos()
+    ));
+    fs::create_dir(&dir)?;
+    let path = dir.join("hub.prom");
+    let config = Config {
+        metrics_file: Some(path.clone()),
+        ..Config::default()
+    };
+    let unrelated = dir.join(format!(".hub.prom.{pid}.operator.tmp"));
+    fs::write(&unrelated, "keep")?;
+    for value in ["first", "last"] {
+        let stale = ["tmp", "0.tmp", "17.tmp"].map(|s| dir.join(format!(".hub.prom.{pid}.{s}")));
+        for f in &stale {
+            fs::write(f, "partial")?;
+        }
+        let exporter = Exporter::start(&config, Instant::now())?.context("exporter")?;
+        exporter
+            .send
+            .as_ref()
+            .context("sender")?
+            .send(value.to_owned())?;
+        drop(exporter);
+        assert_eq!(fs::read_to_string(&path)?, value);
+        assert!(stale.iter().all(|f| !f.exists()));
+        assert_eq!(fs::read_to_string(&unrelated)?, "keep");
+        assert_eq!(fs::read_dir(&dir)?.count(), 2);
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
 }

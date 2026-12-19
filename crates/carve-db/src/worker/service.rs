@@ -542,11 +542,30 @@ impl<D: Engine> Worker<D> {
                 {
                     self.counters.rejected.fetch_add(1, Ordering::Relaxed);
                     chunk.remove(i);
-                    reply(results, permits.remove(i), Err(err.to_string().into()));
+                    reply(
+                        results,
+                        permits.remove(i),
+                        Err(RecordFailure::Rejected(err.to_string().into())),
+                    );
                     continue;
                 }
                 let answer = RecordGate::candidates(&chunk, map)
                     .and_then(|gate| self.commit(&chunk, gate.mounted(mounted), mail));
+                // A server tick batches independent finishes. A rejected
+                // row rolled back its neighbours too. Retry just those.
+                if !batch.atomic
+                    && let Err(e) = &answer
+                    && let Some(&gate::Rejected(i)) = e.downcast_ref()
+                    && i < chunk.len()
+                {
+                    chunk.remove(i);
+                    reply(
+                        results,
+                        permits.remove(i),
+                        Err(RecordFailure::Rejected(format!("{e:#}").into())),
+                    );
+                    continue;
+                }
                 if let Err(e) = &answer
                     && let Some(&gate::Replay(i)) = e.downcast_ref()
                     && let Some(verifier) = chunk.get(i).and_then(|r| r.verifier.clone())
@@ -627,6 +646,7 @@ impl<D: Engine> Worker<D> {
         });
         if let Err(e) = &result
             && !e.is::<gate::Replay>()
+            && !e.is::<gate::Rejected>()
         {
             self.counters.errors.fetch_add(1, Ordering::Relaxed);
         }
@@ -634,15 +654,31 @@ impl<D: Engine> Worker<D> {
     }
     fn complete(&mut self, done: verify::VerifyDone, mail: &Mailbox) {
         self.lane.completed(&done.job);
+        let verdict = match done.verdict {
+            verify::Verdict::Proof(proof) if matches!(done.job, verify::Job::Live(_)) => {
+                proof.context(gate::Rejected(0))
+            }
+            verify::Verdict::Proof(proof) => proof,
+            verify::Verdict::Infrastructure(message) => {
+                self.counters.errors.fetch_add(1, Ordering::Relaxed);
+                if matches!(done.job, verify::Job::Backfill(..)) {
+                    self.lane.defer_scan();
+                    eprintln!("pending verification deferred: {message}");
+                    return;
+                }
+                Err(anyhow::anyhow!(message))
+            }
+        };
         let job = match done.job {
             verify::Job::Live(job) => job,
             verify::Job::Backfill(id, ..) => {
-                let failure = done.verdict.err().map(|e| format!("{e:#}"));
+                let failure = verdict.err().map(|e| format!("{e:#}"));
                 if let Err(e) = self
                     .db
                     .finish_verification(id, failure.as_deref())
                     .and_then(|_| self.reconcile(true))
                 {
+                    self.lane.defer_scan();
                     self.counters.errors.fetch_add(1, Ordering::Relaxed);
                     eprintln!("pending verification publication {e:#}");
                 }
@@ -665,7 +701,7 @@ impl<D: Engine> Worker<D> {
             .mounted
             .filter(|_| world.release && world.verifying == 0);
         let results = world.results.clone();
-        let result = done.verdict.and_then(|()| {
+        let result = verdict.and_then(|()| {
             self.commit(
                 std::slice::from_ref(&submission),
                 RecordGate::verified(&submission).mounted(mounted),
@@ -766,7 +802,6 @@ impl<D: Engine> Worker<D> {
     fn run(&mut self, mail: &Mailbox, lag: Duration) {
         let mut due = Instant::now();
         let mut warn = due;
-        let mut rescan = due;
         let mut pending_cursor = 0;
         loop {
             if Instant::now() >= due {
@@ -774,7 +809,7 @@ impl<D: Engine> Worker<D> {
                     && self.lane.in_flight == 0
                     && self.lane.scan
                     && Inbox::quiet(mail)
-                    && Instant::now() >= rescan
+                    && Instant::now() >= self.lane.rescan
                 {
                     match self.db.pending_proof(&mut pending_cursor) {
                         Ok(Some((id, hash, count, r))) => {
@@ -789,7 +824,7 @@ impl<D: Engine> Worker<D> {
                         }
                         Err(e) => {
                             self.counters.errors.fetch_add(1, Ordering::Relaxed);
-                            rescan = Instant::now() + Duration::from_secs(5);
+                            self.lane.defer_scan();
                             eprintln!("pending verification read {e:#}");
                         }
                     }

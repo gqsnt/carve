@@ -6,8 +6,10 @@ impl ServerRuntime {
         w.state = Lifecycle::Overtime { since: now };
         w.detached_at.get_or_insert(now);
         w.successor = successor;
-        w.game.server.host.set_control(Control::Locked);
-        w.game.server.host.set_overtime(true);
+        w.guard(|w| {
+            w.game.server.host.set_control(Control::Locked);
+            w.game.server.host.set_overtime(true);
+        });
         self.dirty = true;
     }
     fn protected(&self, epoch: u32) -> bool {

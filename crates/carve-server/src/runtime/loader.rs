@@ -121,7 +121,10 @@ impl ServerRuntime {
                     Ok(epoch) if rotation => self.prewarm(i, epoch, now)?,
                     Ok(epoch) => {
                         let j = self.find(epoch).context("new head missing")?;
-                        self.promote(i, j, now)?;
+                        if !self.promote(i, j, now)? {
+                            self.failed(i, &name, now, anyhow::anyhow!("promotion quarantined"));
+                            return Ok(());
+                        }
                         let waiters = self.channels[i].waiters.take().unwrap_or_default();
                         for (id, attempt) in waiters {
                             if self.attempt(id) != Some(attempt) {

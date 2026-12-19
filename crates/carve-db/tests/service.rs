@@ -226,7 +226,7 @@ fn lookup_overtakes_queued_bulk_writes() -> Result<()> {
     use carve_sim::{Style, TickRate};
     use std::sync::mpsc;
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../scratch/w23")
+        .join("../../scratch/w24")
         .join(format!(
             "priority-{}-{}",
             std::process::id(),

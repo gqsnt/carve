@@ -57,9 +57,9 @@ impl Inbox {
                 .wait_timeout_while(inbox, timeout, |i| !i.closed && full(i))
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
-            ensure!(!full(&inbox), "storage queue timeout");
         }
         ensure!(!inbox.closed, "storage worker stopped");
+        ensure!(!full(&inbox), "storage queue timeout");
         inbox.counters.queue_depth.fetch_add(1, Ordering::Relaxed);
         if priority {
             // Opening a world fences earlier remounts and configuration
@@ -197,6 +197,25 @@ impl Drop for ReceiverGuard {
         drop(inbox);
         drop(tasks);
     }
+}
+
+#[test]
+fn closed_full_inbox_reports_worker_stop_to_waiting_loader() -> Result<()> {
+    let mail = Mailbox::default();
+    for _ in 0..DEPTH {
+        assert!(Inbox::push(&mail, Message::Close(1), false)?.is_none());
+    }
+    let other = mail.clone();
+    let loader = thread::spawn(move || Inbox::push(&other, Message::Close(2), true));
+    // wait_timeout_while holds a clone of room while the mutex is released.
+    let start = Instant::now();
+    while Arc::strong_count(&mail.0.lock().unwrap().room) == 1 {
+        ensure!(start.elapsed() < WAIT, "loader did not block");
+        thread::yield_now();
+    }
+    Inbox::close(&mail);
+    assert!(matches!(loader.join().unwrap(), Err(e) if e.to_string() == "storage worker stopped"));
+    Ok(())
 }
 
 #[test]

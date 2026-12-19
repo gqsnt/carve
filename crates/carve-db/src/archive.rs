@@ -399,6 +399,9 @@ fn pg_recording(
     })
 }
 
+pub(crate) const AUDIT_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS audit_by_detail ON audit_log(detail)";
+
 // A manual review has no automatic verification marker. Once a moderator
 // intervenes the original marker is spent, even if they later reopen review.
 pub(crate) const PENDING: &str = "SELECT r.id,d.body,COUNT(*) OVER () FROM audit_log a

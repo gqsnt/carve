@@ -94,7 +94,8 @@ fn autohop(name: &str) -> bool {
 fn marker(e: Entity<'_>, models: &[Model], index: &Index<'_>) -> Option<Marker> {
     let name = e.string("targetname");
     let kind = match e.class() {
-        "info_teleport_destination" | "info_target" if !name.is_empty() => MarkerKind::Destination,
+        "info_teleport_destination" if !name.is_empty() => MarkerKind::Destination,
+        "info_target" if !name.is_empty() => MarkerKind::Target,
         "trigger_momentum_timer_start" => MarkerKind::Start,
         "trigger_momentum_timer_stop" => MarkerKind::Finish,
         "trigger_momentum_timer_stage" => MarkerKind::Stage,

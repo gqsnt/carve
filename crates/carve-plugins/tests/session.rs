@@ -2517,3 +2517,109 @@ fn track_zero_destination_precedes_synthetic_center_and_lobby() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn floor_flush_teleport_destination_beats_centered_beam_target() -> Result<()> {
+    use carve_plugins::courses::{Courses, SpawnTier};
+    let mut b = CollisionBuilder::default();
+    b.cuboid(
+        Bounds::new(Vec3::splat(-1000.), Vec3::new(1000., 1000., 0.)),
+        SOLID,
+        0,
+    )?;
+    let mut map = Map::compile(Level {
+        collision: b.finish(),
+        entities: Entities::parse(br#"
+            { "classname" "worldspawn" }
+            { "classname" "info_player_terrorist" "origin" "-200 0 32" }
+            { "classname" "info_target" "targetname" "beam" "origin" "400 0 40" "angles" "0 180 0" }
+            { "classname" "info_teleport_destination" "targetname" "starttele" "origin" "430 0 0" "angles" "0 90 0" }
+        "#.to_vec())?,
+        models: vec![world_model()],
+    })?;
+    let mut start = zone(0, ZoneKind::Start, 0, 400.);
+    start.bounds = Bounds::new(Vec3::new(370., -50., 0.), Vec3::new(430., 50., 80.));
+    start.spawn = None;
+    let resolve = |map: &Map| -> Result<_> {
+        let courses = Courses::discover(
+            map,
+            Physics::SURF,
+            "test",
+            42,
+            0,
+            vec![start, zone(0, ZoneKind::Finish, 0, 800.)],
+        )?;
+        let main = courses.track(0).context("missing main")?;
+        assert_eq!(main.spawn_tier, SpawnTier::Authored);
+        Ok(main.spawn)
+    };
+    for _ in 0..2 {
+        let spawn = resolve(&map)?;
+        assert_eq!(spawn.position, Vec3::new(430., 0., start.bounds.min.z));
+        assert_eq!(spawn.yaw, 90.);
+        map.markers.reverse();
+    }
+    map.markers.retain(|m| m.name.as_ref() == "beam");
+    assert_eq!(resolve(&map)?.yaw, 180., "generic fallback");
+    Ok(())
+}
+
+#[test]
+fn over_limit_stage_preserves_later_zone_edge_on_same_tick() -> Result<()> {
+    use carve_plugins::{NetworkCompetition, ProofPolicy, WrVerification};
+    struct Observer(Arc<AtomicUsize>);
+    impl Plugin for Observer {
+        fn on_event(&mut self, _: &mut Services<'_>, r: &mut Runner, e: Event) -> Result<()> {
+            if matches!(
+                e,
+                Event::Zone {
+                    kind: ZoneKind::AutoBhop,
+                    entered: true,
+                    ..
+                }
+            ) {
+                assert!(
+                    r.notices().any(|n| n.text.contains("tick limit")),
+                    "{:?}",
+                    r.notice.text
+                );
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+    }
+    let map = map()?;
+    let mut db = Sqlite::memory()?;
+    let id = db.map("test", 42)?;
+    db.replace_zones(
+        id,
+        &[
+            zone(0, ZoneKind::Start, 0, 0.),
+            zone(0, ZoneKind::Stage, 2, 300.),
+            Zone {
+                speed_limit: 0.,
+                ..zone(0, ZoneKind::AutoBhop, 1, 300.)
+            },
+            zone(0, ZoneKind::Finish, 0, 550.),
+        ],
+    )?;
+    let mut h = Host::new(&map, Physics::BHOP, Box::new(db), "test", 42, 0)?;
+    h.network(NetworkCompetition::Ranked)?;
+    h.ranked_policy(
+        &[Style::Normal],
+        ProofPolicy {
+            require_cin: true,
+            require_ghost: false,
+            wr: WrVerification::Verify,
+        },
+        1,
+    )?;
+    let count = Arc::<AtomicUsize>::default();
+    h.register(Observer(count.clone()))?;
+    let mut r = h.join_as(&map, carve_db::AccountId(101), "suite", "Pilot", false)?;
+    step(&mut h, &map, &mut r, 250)?;
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    assert_eq!(h.eligible_finishes(), 0);
+    assert_eq!(r.phase(), Phase::Finished);
+    Ok(())
+}

@@ -112,11 +112,19 @@ impl Pose {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarkerKind {
     Destination,
+    Target,
     Trigger,
     Start,
     Finish,
     Stage,
     Checkpoint,
+}
+impl MarkerKind {
+    /// Both can be named destinations. A generic info_target may also
+    /// be the endpoint of a light or beam.
+    pub fn is_destination(self) -> bool {
+        matches!(self, Self::Destination | Self::Target)
+    }
 }
 
 /// Course discovery uses only small pieces of the entity lump.

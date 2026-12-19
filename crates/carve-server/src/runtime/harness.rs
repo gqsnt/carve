@@ -170,7 +170,8 @@ impl RuntimeHarness {
         self.0.prewarm(channel, epoch, now)
     }
     pub fn promote(&mut self, channel: usize, i: usize, now: Instant) -> Result<()> {
-        self.0.promote(channel, i, now)
+        ensure!(self.0.promote(channel, i, now)?, "world quarantined");
+        Ok(())
     }
     pub fn detach(&mut self, i: usize, now: Instant) {
         self.0.detach(i, None, now)

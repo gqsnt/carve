@@ -157,6 +157,7 @@ pub(super) fn migrate(sql: &mut Client, blobs: Option<&FileBlobStore>) -> Result
         if version < 11 {
             tx.batch_execute(include_str!("011.sql"))?;
         }
+        tx.batch_execute(archive::AUDIT_INDEX)?;
         tx.prepare("SELECT issuer,kid,revoked_at,reason FROM revoked_keys LIMIT 0")?;
         tx.prepare("SELECT r.provenance,r.revision_sha256,o.canonical_sha256,p.revision_sha256,
             m.map_sha256,t.token_hmac,a.map_id FROM records r,sim_revision_objects o,incident_pins p,

@@ -110,7 +110,8 @@ fn stage_pose(s: &Services<'_>, r: &Runner, n: u16) -> Result<Pose> {
     s.map
         .markers
         .iter()
-        .find(|m| m.kind == MarkerKind::Destination && names.iter().any(|name| name == &*m.name))
+        .filter(|m| m.kind.is_destination() && names.iter().any(|name| name == &*m.name))
+        .min_by_key(|m| m.kind == MarkerKind::Target)
         .map(|m| m.pose)
         .context("no stage destination")
 }

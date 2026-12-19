@@ -18,8 +18,9 @@ pub use projection::Projection;
 #[cfg(feature = "test-support")]
 pub use worker::delayed;
 pub use worker::{
-    BatchPort, Counters, Limits as VerifierLimits, MAX_RANKED_TICKS, Recheck, RecordGate,
-    RecordReply, Reply, Staged, StorageService, Ticket, Verifier, serve, serve_gameplay,
+    BatchPort, Counters, Limits as VerifierLimits, MAX_RANKED_TICKS, Recheck, RecordFailure,
+    RecordGate, RecordReply, Reply, Staged, StorageService, Ticket, Verifier, serve,
+    serve_gameplay,
 };
 
 use anyhow::{Result, ensure};

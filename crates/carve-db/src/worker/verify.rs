@@ -61,7 +61,13 @@ pub(super) enum Job {
 }
 pub(super) struct VerifyDone {
     pub job: Job,
-    pub verdict: Result<()>,
+    pub verdict: Verdict,
+}
+
+/// Only a completed replay has authority to reject a stored proof.
+pub(super) enum Verdict {
+    Proof(Result<()>),
+    Infrastructure(&'static str),
 }
 
 #[derive(Default)]
@@ -131,6 +137,7 @@ pub(super) struct Lane {
     keys: Vec<(u64, AccountId)>,
     metrics: Arc<Counters>,
     pub scan: bool,
+    pub rescan: std::time::Instant,
 }
 impl Lane {
     pub fn start(
@@ -162,18 +169,21 @@ impl Lane {
                         }
                     }
 
-                    let verdict = catch_unwind(AssertUnwindSafe(|| match &job {
+                    let verdict = match catch_unwind(AssertUnwindSafe(|| match &job {
                         Job::Live(j) => (j.verifier)(&j.submission),
                         Job::Backfill(_, course, r, check) => check(r, *course),
-                    }))
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("verifier panicked")))
-                    .context("world record verification failed");
-                    if verdict.is_ok() {
-                        &counters.verified
-                    } else {
-                        &counters.rejected
-                    }
-                    .fetch_add(1, Ordering::Relaxed);
+                    })) {
+                        Ok(proof) => {
+                            let count = if proof.is_ok() {
+                                &counters.verified
+                            } else {
+                                &counters.rejected
+                            };
+                            count.fetch_add(1, Ordering::Relaxed);
+                            Verdict::Proof(proof.context("world record verification failed"))
+                        }
+                        Err(_) => Verdict::Infrastructure("verifier panicked"),
+                    };
                     Inbox::verified(&inbox, VerifyDone { job, verdict });
                 }
             })?;
@@ -190,7 +200,11 @@ impl Lane {
             keys: vec![],
             metrics,
             scan: true,
+            rescan: std::time::Instant::now(),
         })
+    }
+    pub fn defer_scan(&mut self) {
+        self.rescan = std::time::Instant::now() + Duration::from_secs(5);
     }
     pub fn submit(&mut self, job: VerifyJob) -> Option<Box<VerifyJob>> {
         let key = (job.world_id, job.submission.run.player);
@@ -225,7 +239,7 @@ impl Lane {
                 &self.mail,
                 VerifyDone {
                     job,
-                    verdict: Err(anyhow::anyhow!("verifier unavailable")),
+                    verdict: Verdict::Infrastructure("verifier unavailable"),
                 },
             );
         }

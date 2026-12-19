@@ -70,6 +70,17 @@ impl Server {
     }
 
     pub fn watch(&mut self, viewer: usize, session: SessionId) -> Result<()> {
+        self.start_watch(viewer, session)?.drain_notices();
+        Ok(())
+    }
+
+    // A transfer installs the original ordered outbox after staging the
+    // viewer. Defer delivery until that handoff succeeds.
+    pub(super) fn start_watch(
+        &mut self,
+        viewer: usize,
+        session: SessionId,
+    ) -> Result<&mut Session> {
         ensure!(self.host.setup().features.replays, "Spectating disabled");
         let index = self.lookup(session).context("Session unavailable")?;
         ensure!(index != viewer, "Cannot spectate yourself");
@@ -88,10 +99,10 @@ impl Server {
         s.archive = None;
         s.reviewing = false;
         s.runner.watch_live();
-        s.notice(format_args!(
+        s.runner.notice(format_args!(
             "Live  •  #{session}  {name}  •  !spec to return"
         ));
-        Ok(())
+        Ok(s)
     }
 
     fn can_review(&mut self, id: usize) -> bool {

@@ -102,7 +102,7 @@ fn failure_return(map: &Map, allowed: impl Fn(Pose) -> bool) -> Option<Pose> {
     }
     let mut scores = Vec::new();
     for m in &map.markers {
-        if m.kind != MarkerKind::Destination {
+        if !m.kind.is_destination() {
             continue;
         }
         let Some(&(votes, pose)) = candidates.get(&key(m.pose)) else {
@@ -176,23 +176,11 @@ pub(super) fn resolve(
         }
     }
     for (i, z) in starts().filter(|(_, z)| z.spawn.is_none()) {
-        if let Some(marker) = map
-            .markers
-            .iter()
-            .filter(|m| {
-                m.kind == MarkerKind::Destination
-                    && m.pose.position.cmpgt(z.bounds.min).all()
-                    && m.pose.position.cmplt(z.bounds.max).all()
-                    && inside(i, z, m.pose)
-                    && supported(map, cfg, m.pose)
-            })
-            .min_by(|a, b| {
-                a.pose
-                    .position
-                    .distance_squared(z.bounds.center())
-                    .total_cmp(&b.pose.position.distance_squared(z.bounds.center()))
-            })
-        {
+        if let Some(marker) = destination_near(map, z.bounds.center(), |m| {
+            z.bounds.contains(m.pose.position)
+                && inside(i, z, m.pose)
+                && supported(map, cfg, m.pose)
+        }) {
             return Ok((marker.pose, SpawnTier::Authored));
         }
     }
@@ -221,23 +209,10 @@ pub(super) fn resolve(
     // the global player lobby. Never synthesize a pose inside the beam.
     if track != 0 {
         for (_, z) in starts() {
-            if let Some(m) = map
-                .markers
-                .iter()
-                .filter(|m| m.kind == MarkerKind::Destination)
-                .filter(|m| {
-                    z.bounds
-                        .expand(hull.max * Vec3::new(8., 8., 1.))
-                        .contains(m.pose.position)
-                })
-                .filter(|m| supported(map, cfg, m.pose))
-                .min_by(|a, b| {
-                    a.pose
-                        .position
-                        .distance_squared(z.bounds.center())
-                        .total_cmp(&b.pose.position.distance_squared(z.bounds.center()))
-                })
-            {
+            let bounds = z.bounds.expand(hull.max * Vec3::new(8., 8., 1.));
+            if let Some(m) = destination_near(map, z.bounds.center(), |m| {
+                bounds.contains(m.pose.position) && supported(map, cfg, m.pose)
+            }) {
                 return Ok((m.pose, SpawnTier::Authored));
             }
         }
@@ -280,9 +255,7 @@ pub(super) fn resolve(
         .or_else(|| {
             map.markers
                 .iter()
-                .filter(|m| {
-                    m.kind == MarkerKind::Destination && !map.referenced_destination(m.pose)
-                })
+                .filter(|m| m.kind.is_destination() && !map.referenced_destination(m.pose))
                 .map(|m| m.pose)
                 .find(|p| clear(*p))
         })

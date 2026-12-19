@@ -49,12 +49,13 @@ impl PgStore {
             if let Some(probe) = &self.blobs.probe {
                 probe.retries.fetch_add(1, Ordering::Relaxed);
             }
-            retry(self);
+            // Leave queued admissions in the inbox while the connection
+            // (including its prepared statements) cannot be restored.
+            if !self.sql.is_closed() || self.reconnect().is_ok() {
+                retry(self);
+            }
             std::thread::sleep(delay);
             delay = (delay * 2).min(Duration::from_millis(500));
-            if self.sql.is_closed() {
-                let _ = self.reconnect();
-            }
         }
     }
 
@@ -91,7 +92,6 @@ impl PgStore {
                     blob::Prepared::stage(
                         Some(&self.blobs),
                         v.run,
-                        &v.splits,
                         v.replay.as_deref(),
                         v.inputs.as_deref(),
                         v.retention,
@@ -125,7 +125,9 @@ impl PgStore {
                             && Instant::now() < deadline =>
                     {
                         drop(tx);
-                        retry(self);
+                        if !self.sql.is_closed() {
+                            retry(self);
+                        }
                         continue;
                     }
                     Err(e) => return Err(e.into()),

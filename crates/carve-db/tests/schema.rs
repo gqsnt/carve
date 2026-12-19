@@ -547,7 +547,7 @@ fn postgres_conformance() -> Result<()> {
 mod migrations;
 
 fn fresh(label: &str) -> Result<PathBuf> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scratch/w22");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scratch/w24");
     fs::create_dir_all(&dir)?;
     Ok(dir.join(format!(
         "{}-{}-{}.sqlite",
@@ -621,7 +621,7 @@ fn structure(c: &Connection, version: u32) -> Result<Vec<String>> {
     let (tables, indexes, triggers) = match version {
         9 => (25, 11, 18),
         10 => (28, 16, 25),
-        11 => (29, 16, 28),
+        11 => (29, 17, 28),
         _ => anyhow::bail!("unexpected version"),
     };
     assert_eq!(objects.len(), tables + indexes + triggers + 1);
@@ -742,10 +742,22 @@ fn sqlite_baseline_matches_installed_legacy_and_owner_copy() -> Result<()> {
         ten
     );
     assert_eq!(structure(&Connection::open(&path)?, 11)?, installed);
+    // The audit lookup is the sole addition to an already installed v11.
+    let mut previous = installed.clone();
+    previous.retain(|line| {
+        !line.starts_with("index audit_by_detail ") && !line.starts_with("audit_by_detail/")
+    });
     assert_eq!(
-        digest(&installed),
+        digest(&previous),
         "bb5490d8ddd4cda942c86fab3a61b7b4d74796a28183c709811d152ce1bb542d"
     );
+    assert_eq!(
+        digest(&installed),
+        "5609f581998b3d28b5ac60ab56ba7b53c2863cb9cf0b588120db889c3b05359d"
+    );
+    Connection::open(&path)?.execute_batch("DROP INDEX audit_by_detail")?;
+    drop(carve_db::Sqlite::open(&path)?);
+    assert_eq!(structure(&Connection::open(&path)?, 11)?, installed);
     println!("fresh v11 shape {}", digest(&installed));
     println!(
         "installed v10 {} → v11 {}",
@@ -762,13 +774,7 @@ fn sqlite_baseline_matches_installed_legacy_and_owner_copy() -> Result<()> {
                 continue;
             };
             let reference = Path::new(&reference);
-            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scratch/w22");
-            fs::create_dir_all(&dir)?;
-            let path = dir.join(
-                fresh("reference")?
-                    .file_name()
-                    .context("missing filename")?,
-            );
+            let path = fresh("reference")?;
             fs::copy(reference, &path)?;
             let root = reference.with_extension("sqlite.blobs");
             if root.is_dir() {
