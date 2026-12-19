@@ -615,6 +615,7 @@ fn shared_catalog_changes_once_per_publication_and_read_only_roles_agree() -> Re
         ensure!(start.elapsed() < LIMIT, "missing tier");
         std::thread::sleep(Duration::from_millis(1));
     }
+    let pinned = f.world.best(f.board, None)?.context("missing WR")?;
     let updated = f.world.catalog_index()?;
     assert_eq!(initial[0].tier, None);
     assert_eq!(updated[0].tier, Some(4));
@@ -635,6 +636,8 @@ fn shared_catalog_changes_once_per_publication_and_read_only_roles_agree() -> Re
         }
         assert_eq!(f.db.completed(map, AccountId(1), Style::Normal)?, published);
         assert_eq!(f.world.standing(AccountId(1)), published.then_some(1));
+        assert_eq!(f.world.retains_replay(&pinned)?, published);
+        assert_eq!(f.db.retains_replay(&pinned)?, published);
         assert!(Arc::ptr_eq(&updated, &f.world.catalog_index()?));
     }
     Ok(())

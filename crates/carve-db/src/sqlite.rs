@@ -398,6 +398,15 @@ fn write_zones(tx: &Connection, map: MapId, zones: &[Zone]) -> Result<()> {
 mod admin_sql;
 
 impl BoardReader for Sqlite {
+    fn retains_replay(&self, record: &Record) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT 1 FROM runs WHERE id=? AND map=? AND status IN ('active','restored')",
+            )?
+            .exists([record.id.0, record.run.board.map.0])?)
+    }
+
     fn best(&self, b: Board, player: Option<PlayerId>) -> Result<Option<Record>> {
         best(&self.db, b, player)
     }
@@ -830,14 +839,13 @@ impl MediaReader for Sqlite {
                 })?
                 .context("missing ghost blob");
         }
-        self.db
-            .query_row(
-                "SELECT frames FROM ghosts JOIN records ON record=records.id WHERE record=? AND length(frames) BETWEEN 1 AND ?",
-                params![record.0, MAX_REPLAY as u32],
-                |r| r.get(0),
-            )
-            .optional()?
-            .context("missing or oversized replay")
+        ensure!(
+            self.db
+                .prepare_cached("SELECT 1 FROM records WHERE id=?")?
+                .exists([record.0])?,
+            "record unavailable"
+        );
+        self.inline_replay(record)
     }
 
     fn request_media(&self, job: archive::Request) -> Result<()> {
@@ -928,6 +936,13 @@ impl Backend for Sqlite {
                 }
             }
             Refresh::Scores(map, after) => {
+                if after == 0 {
+                    let mut query = tx.prepare(publication::UNAVAILABLE)?;
+                    let ids = query
+                        .query_map([map.0], |row| Ok(RecordId(row.get(0)?)))?
+                        .collect::<rusqlite::Result<_>>()?;
+                    p.unavailable.insert(map, Arc::new(ids));
+                }
                 let mut query=tx.prepare("SELECT r.id, r.player, p.display_name, r.tick_ns, r.ticks, r.elapsed_ns,
            r.jumps, r.strafes, r.sync, r.finish_speed, r.map_sha256,r.supplement_sha256,r.rules_sha256,r.track,r.stage,r.style,r.sim_version,r.provenance
             FROM records r JOIN players p ON p.id=r.player WHERE r.map=? AND r.id>? AND r.status<>'legacy' ORDER BY r.elapsed_ns,r.id")?;
@@ -999,6 +1014,19 @@ impl Sqlite {
                 })?;
         Provenance::parse(&label)
     }
+    // Archive reads already checked run eligibility. Inline tapes, like
+    // external blobs, survive replacement of the player's leaderboard row.
+    pub(super) fn inline_replay(&self, record: RecordId) -> Result<Vec<u8>> {
+        self.db
+            .query_row(
+                "SELECT frames FROM ghosts WHERE record=? AND length(frames) BETWEEN 1 AND ?",
+                params![record.0, MAX_REPLAY as u32],
+                |r| r.get(0),
+            )
+            .optional()?
+            .context("missing or oversized replay")
+    }
+
     pub(super) fn archived(
         &self,
         id: RecordId,

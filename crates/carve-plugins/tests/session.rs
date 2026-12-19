@@ -1816,6 +1816,69 @@ fn practice_from_replay_is_transactional_and_resumes_the_exact_frame() -> Result
 }
 
 #[test]
+fn refresh_keeps_superseded_wr_and_pr_bookmarks_until_invalidated() -> Result<()> {
+    for selector in ["wr", "pr"] {
+        let m = map()?;
+        let mut h = host(&m)?;
+        let mut r = h.join(&m, "Runner", true)?;
+        seed_replay(&mut h, &r, 100)?;
+        h.command(&m, &mut r, &format!("!spec {selector}"))?;
+        let old = r
+            .ghosts
+            .iter()
+            .flatten()
+            .next()
+            .context("record")?
+            .record
+            .id;
+        h.command(&m, &mut r, "!seek tick 47")?;
+        h.command(&m, &mut r, "!spec")?;
+        let other = h.join(&m, "Faster", false)?;
+        seed_replay(&mut h, if selector == "wr" { &other } else { &r }, 85)?;
+        h.command(&m, &mut r, "!spec")?;
+        assert!(!r.notice.text.contains("Watching WR"));
+        for _ in 0..2 {
+            h.refresh_ranks(&m, &mut r)?;
+            assert_eq!(r.playback().context("resumed")?.tick, 47);
+            assert!(!r.hud_facts().watching.context("watching")?.world);
+            assert_eq!(r.ghosts[1].as_ref().context("archive slot")?.record.id, old);
+        }
+        h.admin().invalidate(old, r.id, "review")?;
+        h.refresh_ranks(&m, &mut r)?;
+        assert!(!r.watching());
+        h.command(&m, &mut r, "!spec")?;
+        assert_eq!(r.playback().context("WR fallback")?.tick, 0);
+        assert!(r.hud_facts().watching.context("WR")?.world);
+    }
+    Ok(())
+}
+
+#[test]
+fn beaten_wr_moves_to_archive_slot_without_interrupting_a_pinned_view() -> Result<()> {
+    let m = map()?;
+    let mut h = host(&m)?;
+    let mut r = h.join(&m, "Runner", true)?;
+    seed_replay(&mut h, &r, 100)?;
+    h.command(&m, &mut r, "!spec wr")?;
+    h.command(&m, &mut r, "!seek tick 47")?;
+    h.command(&m, &mut r, "!seek pause")?;
+    let playback = r.playback();
+    let old = r.ghosts[0].as_ref().context("WR")?.record.id;
+    let mut other = h.join(&m, "Faster", false)?;
+    h.command(&m, &mut other, "!ghost wr")?;
+    seed_replay(&mut h, &other, 85)?;
+    h.refresh_ranks(&m, &mut r)?;
+    assert_eq!(r.playback(), playback);
+    assert!(!r.hud_facts().watching.context("watching")?.world);
+    assert_eq!(r.ghosts[1].as_ref().context("replay")?.record.id, old);
+    assert!(r.ghosts[0].is_none());
+    assert!(r.notice.text.starts_with("Watching replay  •  "));
+    h.refresh_ranks(&m, &mut other)?;
+    assert!(other.ghosts[0].is_none());
+    Ok(())
+}
+
+#[test]
 fn bookmark_follows_record_identity_and_falls_back_after_invalidation() -> Result<()> {
     let m = map()?;
     let mut h = host(&m)?;

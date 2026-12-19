@@ -1,7 +1,17 @@
 use super::super::Face;
 use super::*;
 use crate::{config::Preset, interface::telemetry::Prespeed};
+use carve_plugins::ReplayTarget;
 use carve_sim::{Mode, Weapon};
+
+fn replay_heading(world: bool, target: Option<ReplayTarget>) -> ArrayString<256> {
+    // An ordered reply may lag the slot change when a WR is beaten.
+    match (world, target) {
+        (true, _) => label!("WATCHING · WR"),
+        (false, None | Some(ReplayTarget::Wr)) => label!("REPLAY"),
+        (false, Some(target)) => label!("WATCHING · {target}"),
+    }
+}
 
 pub(super) fn clock(ns: u64, step_ms: Option<u16>) -> ArrayString<256> {
     let ms = ns / 1_000_000;
@@ -356,13 +366,10 @@ impl Canvas<'_> {
             }
             (tag, theme::SKY)
         } else if let Some(playback) = g.view.playback {
-            let name = if s.watching.is_some_and(|w| w.world) {
-                label!("WATCHING · WR")
-            } else if let Some(target) = ui.replay_target {
-                label!("WATCHING · {target}")
-            } else {
-                label!("REPLAY")
-            };
+            let name = replay_heading(
+                g.view.hud.watching.is_some_and(|w| w.world),
+                ui.replay_target,
+            );
             let cue = match playback.quarters {
                 0 => " · PAUSED",
                 1 => " · 0.25×",
@@ -549,6 +556,19 @@ impl Canvas<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replay_heading_requires_the_live_wr_slot_for_wr() {
+        assert_eq!(replay_heading(true, None).as_str(), "WATCHING · WR");
+        assert_eq!(
+            replay_heading(false, Some(ReplayTarget::Wr)).as_str(),
+            "REPLAY"
+        );
+        assert_eq!(
+            replay_heading(false, Some(ReplayTarget::Pr)).as_str(),
+            "WATCHING · PR"
+        );
+    }
+
     #[test]
     fn quantized_clock_exact_finish_and_signed_splits() {
         let ns = 52_712_330_000;

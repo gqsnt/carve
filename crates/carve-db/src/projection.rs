@@ -40,6 +40,10 @@ pub struct Projection {
     pub(crate) boards: HashMap<Board, Arc<Scores>>,
     pub(crate) splits: Arc<BTreeMap<RecordId, Arc<[Split]>>>,
 
+    // Runs are append-only. A review publishes a full score reset, so only
+    // exceptions to eligibility need to be retained for pinned viewers.
+    pub(crate) unavailable: HashMap<MapId, Arc<BTreeSet<RecordId>>>,
+
     // Sparse: only current imported PBs need the immediate no-proof response.
     imported: Arc<BTreeSet<RecordId>>,
     pub(crate) ghosts: VecDeque<(RecordId, Arc<[u8]>)>,
@@ -84,6 +88,7 @@ impl Projection {
             false
         });
         self.through.remove(&map);
+        self.unavailable.remove(&map);
     }
     pub(crate) fn indexed(&mut self) {
         if self.standings_dirty {
@@ -216,6 +221,20 @@ pub(crate) struct Live {
     pub(crate) history: Vec<Record>,
 }
 impl Live {
+    fn volatile_record(&self, id: RecordId) -> Result<&Record> {
+        use authority::Eligibility::{Invalidated, PendingReview};
+        ensure!(
+            !matches!(self.reviews.get(&id), Some(PendingReview | Invalidated)),
+            "record unavailable"
+        );
+        let at = self
+            .history
+            .binary_search_by_key(&id.0, |row| row.id.0)
+            .ok()
+            .context("no volatile run")?;
+        Ok(&self.history[at])
+    }
+
     fn volatile_id(&self, p: Principal) -> Result<AccountId> {
         let mut directory = self
             .directory
@@ -244,6 +263,18 @@ impl Live {
     }
 }
 impl BoardReader for Live {
+    fn retains_replay(&self, record: &Record) -> Result<bool> {
+        let map = record.run.board.map;
+        if self.worker.is_some() {
+            return Ok(self
+                .data
+                .unavailable
+                .get(&map)
+                .is_some_and(|ids| !ids.contains(&record.id)));
+        }
+        Ok(self.map == map && self.volatile_record(record.id).is_ok())
+    }
+
     fn best(&self, b: Board, p: Option<AccountId>) -> Result<Option<Record>> {
         Ok(match p {
             Some(id) => self.data.at(b, id).map(|(_, r)| r),
@@ -649,16 +680,7 @@ impl MediaReader for Live {
         let archive::MediaId::Record(id) = media else {
             bail!("no incident archive")
         };
-        use authority::Eligibility::{Invalidated, PendingReview};
-        ensure!(
-            !matches!(self.reviews.get(&id), Some(PendingReview | Invalidated)),
-            "record unavailable"
-        );
-        let at = self
-            .history
-            .binary_search_by_key(&id.0, |row| row.id.0)
-            .ok()
-            .context("no volatile run")?;
+        let record = self.volatile_record(id)?;
         let (_, frames) = self
             .data
             .ghosts
@@ -666,7 +688,7 @@ impl MediaReader for Live {
             .find(|(k, _)| *k == id)
             .context("no volatile ghost")?;
         let media = archive::Media::Record {
-            record: self.history[at].clone(),
+            record: record.clone(),
             splits: self
                 .saved_splits
                 .get(&id)

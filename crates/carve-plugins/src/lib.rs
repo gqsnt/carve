@@ -1131,19 +1131,7 @@ impl Host {
             map,
             shared: &mut self.shared,
         };
-        for i in 0..2 {
-            if let Some(bot) = r.ghosts[i].as_ref() {
-                let record = services
-                    .db()
-                    .best(r.board, (!bot.world).then_some(bot.record.run.player))?;
-                if record.as_ref().map(|v| v.id) != Some(bot.record.id) {
-                    if r.watching == Some(i) {
-                        r.back();
-                    }
-                    r.ghosts[i] = None;
-                }
-            }
-        }
+        r.refresh_replays(services.db())?;
         r.ranks(&services)
     }
     pub fn tick(&mut self, map: &Map, clock: u32) {

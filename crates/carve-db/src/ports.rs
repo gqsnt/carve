@@ -50,6 +50,8 @@ impl MapRow {
 /// All operations on a live projection are SQL-free. Lookup returns a
 /// ticket so the caller can poll for a resolved identity on another tick.
 pub trait BoardReader: Send {
+    /// Is an already loaded run still eligible, independently of its rank?
+    fn retains_replay(&self, record: &Record) -> Result<bool>;
     fn best(&self, board: Board, player: Option<PlayerId>) -> Result<Option<Record>>;
     fn top(&self, board: Board, offset: usize, count: usize) -> Result<Vec<Record>>;
     fn rank(&self, board: Board, player: PlayerId) -> Result<Ranking>;

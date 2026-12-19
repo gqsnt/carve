@@ -435,6 +435,53 @@ fn finish(
     Ok(result)
 }
 
+#[test]
+fn volatile_archive_pin_survives_a_new_pr_and_invalid_bookmark_falls_back_to_wr() -> Result<()> {
+    let mut db = Sqlite::memory()?;
+    common::add_course(&mut db)?;
+    let mut server = Server::new(common::arena()?, Physics::BHOP, Box::new(db))?;
+    let runner = server.join("Runner", false)?;
+    let viewer = server.join("Viewer", false)?;
+    let player = server.session(runner).context("runner")?.runner.id;
+    let old = finish(&mut server, runner, player, 160.)?;
+    server.command(viewer, &format!("!spec record {}", old.id.0))?;
+    playback(&mut server, viewer, old.run.ticks, false)?;
+    server.command(runner, "!r")?;
+    let wr = finish(&mut server, runner, player, 400.)?;
+    assert!(wr.run.elapsed_ns < old.run.elapsed_ns);
+    let watch = &server.session(viewer).context("viewer")?.runner;
+    assert_eq!(
+        watch.ghosts[1].as_ref().context("pinned")?.record.id,
+        old.id
+    );
+    assert_eq!(watch.playback().context("paused")?.tick, 1);
+    server.command(viewer, "!spec")?;
+    server.host.admin().invalidate(old.id, player, "review")?;
+    server.command(viewer, "!spec")?;
+    let mut batch = vec![None; server.capacity()];
+    for tick in 1..=500 {
+        let view_epoch = server.session(viewer).context("viewer")?.runner.view_epoch;
+        batch[viewer] = Some(TickInput {
+            tick,
+            input: Input {
+                view_epoch,
+                cmd: UserCmd::default(),
+            },
+            line: None,
+            missing: false,
+        });
+        assert_eq!(server.tick(&batch).errors, 0);
+        let watch = &server.session(viewer).context("viewer")?.runner;
+        if let Some(view) = watch.playback() {
+            assert_eq!(view.tick, 0);
+            assert_eq!(watch.ghosts[0].as_ref().context("WR")?.record.id, wr.id);
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    anyhow::bail!("WR fallback not delivered")
+}
+
 fn compact(source: Fixture) -> Result<()> {
     use carve_db::{
         Blob, Principal, StorageService,

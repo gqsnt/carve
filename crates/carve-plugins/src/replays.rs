@@ -51,6 +51,34 @@ impl Runner {
         }
     }
 
+    pub(super) fn refresh_replays(&mut self, db: &dyn BoardReader) -> Result<()> {
+        if let Some(slot) = self.watching {
+            let bot = self.ghosts[slot]
+                .as_mut()
+                .context("missing watched replay")?;
+            // Incident reviews have no leaderboard record.
+            if bot.record.id.0 > 0 && !db.retains_replay(&bot.record)? {
+                self.back();
+            } else if bot.archive_if_beaten(db)? {
+                // CRV20 selects the pose by the WR bit. Move the viewer and
+                // its private cursor together, keeping the replay running.
+                self.ghosts.swap(slot, 1);
+                self.watching = Some(1);
+                self.notice(format_args!("Watching replay  •  Record superseded"));
+            }
+        } else {
+            // Racing ghosts still follow the current board.
+            for slot in &mut self.ghosts {
+                if let Some(bot) = slot
+                    && !bot.is_current(db)?
+                {
+                    *slot = None;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn playback(&self) -> Option<PlaybackStatus> {
         let bot = self.ghosts.get(self.watching?)?.as_ref()?;
         let p = bot.playback.as_ref()?;
@@ -85,7 +113,8 @@ impl Replays {
 
     fn viewer(s: &mut Services<'_>, r: &Runner, job: &Job, watching: bool) -> Result<GhostBot> {
         let mut bot = job.load.viewer()?;
-        let world = job.target == ReplayTarget::Wr;
+        bot.world = job.target == ReplayTarget::Wr;
+        bot.target = job.target;
         if job.target != ReplayTarget::Archive {
             ensure!(
                 bot.record.run.board == r.board
@@ -98,19 +127,13 @@ impl Replays {
         }
         if let Some(tick) = job.resume {
             // Resume the exact archived run even if a faster record has since arrived.
+            ensure!(s.db().retains_replay(&bot.record)?, "record unavailable");
+            bot.archive_if_beaten(s.db())?;
             bot.seek_tick(tick.min(bot.record.run.ticks))?;
             bot.sync_view(s.map)?;
         } else {
-            let player = (!world).then_some(bot.record.run.player);
-            ensure!(
-                s.db()
-                    .best(r.board, player)?
-                    .is_some_and(|v| v.id == bot.record.id),
-                "record changed during load"
-            );
+            ensure!(bot.is_current(s.db())?, "record changed during load");
         }
-        bot.world = world;
-        bot.target = job.target;
         if !watching {
             bot.playback = None;
             bot.preview = None;
@@ -175,12 +198,13 @@ impl Replays {
             .find_map(|(i, job)| Some((i, job.as_ref()?)))
             .context("no replay")?;
         let bot = ghosts[index].as_ref().context("missing replay")?;
-        let label = job.target;
+        let label = bot.target;
         let name = &bot.record.name;
         let time = Time(bot.record.run.elapsed_ns);
         if pending.watching {
             r.watch_live();
-            r.watching = Some(index);
+            let slot = usize::from(!bot.world);
+            r.watching = Some(slot);
             if job.resume.is_some() {
                 let elapsed = Time(bot.elapsed());
                 r.notice(format_args!(
@@ -191,6 +215,7 @@ impl Replays {
                     "Watching {label}  •  {name}  •  {time}   |   !spec to leave"
                 ));
             }
+            ghosts.swap(index, slot);
         } else {
             r.back();
             if ghosts.iter().all(Option::is_some) {
@@ -204,6 +229,22 @@ impl Replays {
     }
 }
 impl GhostBot {
+    fn is_current(&self, db: &dyn BoardReader) -> Result<bool> {
+        let run = self.record.run;
+        Ok(db
+            .best(run.board, (!self.world).then_some(run.player))?
+            .is_some_and(|best| best.id == self.record.id))
+    }
+
+    fn archive_if_beaten(&mut self, db: &dyn BoardReader) -> Result<bool> {
+        if matches!(self.target, ReplayTarget::Wr | ReplayTarget::Pr) && !self.is_current(db)? {
+            self.world = false;
+            self.target = ReplayTarget::Archive;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn prepare(
         record: Record,
         mut replay: Ghost,

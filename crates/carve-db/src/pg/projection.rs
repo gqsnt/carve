@@ -105,6 +105,13 @@ pub(super) fn load(
             }
         }
         Refresh::Scores(map,after)=>{
+    if after == 0 {
+        let mut ids = std::collections::BTreeSet::new();
+        for row in tx.query(publication::UNAVAILABLE, &[&map.0])? {
+            ids.insert(RecordId(row.try_get(0)?));
+        }
+        p.unavailable.insert(map, Arc::new(ids));
+    }
     let mut splits = BTreeMap::<RecordId, Vec<Split>>::new();
     for r in tx.query("SELECT s.* FROM splits s JOIN records r ON r.id=s.record WHERE r.map=$1 AND r.id>$2 ORDER BY record,ordinal",&[&map.0,&after])?{
         let key=RecordId(r.try_get("record")?);

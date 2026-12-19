@@ -261,7 +261,7 @@ impl Reader<'_> {
                 );
                 let ghost = match cgh {
                     Some(hash) => read(db.blobs()?, Kind::Ghost, hash)?,
-                    None => db.replay(id)?,
+                    None => db.inline_replay(id)?,
                 };
                 let bytes = cin.and_then(|hash| db.input_bytes(id, hash).ok());
                 (record, db.splits(id)?, ghost, bytes)

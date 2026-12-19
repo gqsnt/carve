@@ -8,6 +8,8 @@ pub(crate) const RESET: i32 = 2;
 pub(crate) const RULES: i32 = 3;
 pub(crate) const RENAME: i32 = 4;
 pub(crate) const CATALOG: i32 = 5;
+pub(super) const UNAVAILABLE: &str =
+    "SELECT id FROM runs WHERE map=$1 AND status IN ('pending_review','invalidated')";
 pub(super) const CHANGES: &str =
     "SELECT scope,subject,epoch FROM publication WHERE epoch>$1 ORDER BY epoch";
 pub(super) const MARK: &str = "INSERT INTO publication(scope,subject,epoch)
