@@ -865,6 +865,23 @@ fn kernel_signals_are_allocation_free_and_never_write_incident_rows() -> Result<
 }
 
 #[test]
+fn live_watch_notice_uses_the_session_command() -> Result<()> {
+    let mut server = server()?;
+    let target = server.join("Ace", false)?;
+    let viewer = server.join("Bee", false)?;
+    let session = server.session(target).context("runner")?.session;
+    let command = format!("!spec live {session}");
+    server.command(viewer, &command)?;
+    let viewer = server.session(viewer).context("viewer")?;
+    assert_eq!(viewer.target().context("live")?.session, session);
+    assert_eq!(
+        viewer.runner.notice.text.as_str(),
+        format!("Live  •  {command}  Ace  •  !spec to return")
+    );
+    Ok(())
+}
+
+#[test]
 fn context_tracks_live_watchers_without_polling() -> Result<()> {
     let mut server = server()?;
     let target = server.join("Ace", false)?;

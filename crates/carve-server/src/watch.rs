@@ -100,7 +100,7 @@ impl Server {
         s.reviewing = false;
         s.runner.watch_live();
         s.runner.notice(format_args!(
-            "Live  •  #{session}  {name}  •  !spec to return"
+            "Live  •  !spec live {session}  {name}  •  !spec to return"
         ));
         Ok(s)
     }
