@@ -140,26 +140,11 @@ fn architecture(base_color:vec3f, semantic:u32, p:vec3f, n:vec3f, d:vec3f, g:vec
     return c;
 }
 
-fn grade(linear:vec3f)->vec3f{
-    if view.sun.w>0. {
-        // Source RGB8 tables are display-referred. Sample between texel
-        // centers, then return to linear light before fog and blending.
-        let clamped=clamp(linear,vec3f(0.),vec3f(1.));
-        let rgb=select(1.055*pow(clamped,vec3f(1./2.4))-0.055,12.92*clamped,clamped<=vec3f(0.0031308));
-        let n=vec3f(textureDimensions(correction));
-        let out_rgb=textureSampleLevel(correction,edge,(rgb*(n-1.)+0.5)/n,0.).rgb;
-        let graded=select(pow((out_rgb+0.055)/1.055,vec3f(2.4)),out_rgb/12.92,out_rgb<=vec3f(0.04045));
-        return mix(linear,graded,view.sun.w);
-    }
-    return linear;
-}
-
 fn finish(rgb:vec3f)->vec3f{
     // Compress highlights past diffuse white without lifting dark channels.
     let x=max(rgb,vec3f(0.));
     let high=max(x-0.63,vec3f(0.));
-    let linear=min(x,vec3f(0.63))+high/(1.+high*2.7);
-    return grade(linear);
+    return min(x,vec3f(0.63))+high/(1.+high*2.7);
 }
 
 fn primary(sheet:texture_2d_array<f32>,i:Varying,dx:vec2f,dy:vec2f)->vec4f {
@@ -180,74 +165,89 @@ fn color(i:Varying, texel:vec4f,dx:vec4f,dy:vec4f,grad:vec3f)->vec4f {
     let is_sky=(flags&DISTANT)!=0u;
     let textured=(flags&1u)!=0u;
     var image=texel;
+    var linear=vec3f(0.);
+    var fog_rgb=vec3f(0.);
+    var mix_fog=0.;
+    var alpha=1.;
     if is_box {
-        var backdrop:vec3f;
         if textured {
-            backdrop=image.rgb*i.tint.rgb;
+            linear=image.rgb*i.tint.rgb;
         } else {
-            backdrop=sky(normalize(i.world));
+            linear=sky(normalize(i.world));
         }
-        return vec4f(grade(backdrop),1.);
+    } else {
+        if (flags&2u)!=0u{
+            let second=textureSampleGrad(detail,wrap,i.uv.zw,i32(i.params.y),dx.zw,dy.zw);
+            image=mix(image,second,clamp(i.normal.w,0.,1.));
+        }
+        if (flags&16u)!=0u && image.a < bitcast<f32>(i.params.w){ discard; }
+        let n=i.normal.xyz;
+        let v=view.eye.xyz-i.world;
+        let eye_distance=length(v);
+        let diffuse=max(dot(n,view.sun.xyz),0.);
+        let hemi=0.52+0.12*n.z+0.46*diffuse;
+        var ambient=vec3f(hemi);
+        if i.light.x>=0.{
+            let light=textureSampleLevel(charts,edge,i.light,0.).rgb;
+            // The UNORM atlas holds sqrt(linear)/2. Four undoes that
+            // packing. Exposure is applied once, in linear light. Roll off
+            // strong baked illumination before it flattens albedo contrast.
+            let irradiance=light*light*(4.*view.eye.w);
+            let y=dot(irradiance,vec3f(0.2126,0.7152,0.0722));
+            let high=max(y-0.45,0.);
+            let scale=(0.45+high/(1.+high*0.82))/max(y,0.45);
+            ambient=vec3f(0.075)+irradiance*scale;
+        }
+        if (flags&32u)!=0u{ambient=vec3f(1.);}
+        if (flags&128u)!=0u{ambient=mix(ambient,vec3f(1.),image.a);}
+        var c=image.rgb*i.tint.rgb*ambient;
+        alpha=i.tint.a*select(1.,image.a,(flags&512u)!=0u);
+        if !textured && (flags&64u)==0u {
+            c=architecture(i.tint.rgb,(flags>>12u)&15u,i.world,n,v/max(eye_distance,0.01),grad)
+                *ambient*(0.87+0.17*hemi);
+        }
+        if ((flags>>12u)&15u)==5u && (flags&512u)!=0u {
+            let sheen=pow(1.-clamp(abs(dot(n,v))/max(eye_distance,0.01),0.,1.),3.);
+            c+=vec3f(0.14,0.18,0.22)*sheen;
+            alpha+=0.12*sheen*(1.-alpha);
+        }
+        if (flags&64u)!=0u {
+            let d=v/max(eye_distance,0.01);
+            // World-space slopes remain continuous across BSP cuts. Fade
+            // small waves as the projected footprint grows at the horizon.
+            let q=i.world.xy;
+            let p=q+vec2f(9.*sin(q.y*0.037+sin(q.x*0.043)),7.*sin(q.x*0.041+sin(q.y*0.062)));
+            let waves=vec2f(sin(dot(p,vec2f(0.028,0.071)))+sin(dot(p,vec2f(-0.15,0.12))),
+                            sin(dot(p,vec2f(0.064,-0.037)))+sin(dot(p,vec2f(0.21,0.10))));
+            let ripple=0.035*(1.-smoothstep(0.04,0.23,max(grad.x,grad.y)));
+            let surface=normalize(vec3f(waves*ripple,1.));
+            let cosine=clamp(abs(dot(d,surface)),0.,1.);
+            let reflection=0.022+0.70*pow(1.-cosine,4.);
+            // Below the interface Snell's law limits the path multiplier.
+            let path=inverseSqrt(1.-0.5625*(1.-cosine*cosine));
+            let body=(1.-pow(1.-alpha,path))*(1.-reflection);
+            alpha=body+reflection;
+            // Diffuse sky light scattered along the submerged part of the ray.
+            let scatter=mix(i.tint.rgb,sky(vec3f(0.,0.,1.)),0.32*body);
+            c=(scatter*body+sky(reflect(-d,surface))*reflection)/alpha;
+        }
+        let fog=select(view.fog,view.sky_fog,is_sky);
+        let range=select(view.distance,view.sky_distance,is_sky);
+        fog_rgb=fog.rgb;
+        mix_fog=select(clamp((eye_distance-range.x)*range.y,0.,fog.w),0.,(flags&256u)!=0u);
+        linear=finish(c);
     }
-    if (flags&2u)!=0u{
-        let second=textureSampleGrad(detail,wrap,i.uv.zw,i32(i.params.y),dx.zw,dy.zw);
-        image=mix(image,second,clamp(i.normal.w,0.,1.));
+    if view.sun.w>0. {
+        // Source RGB8 tables are display-referred. Sample between texel
+        // centers, then return to linear light before fog and blending.
+        let clamped=clamp(linear,vec3f(0.),vec3f(1.));
+        let rgb=select(1.055*pow(clamped,vec3f(1./2.4))-0.055,12.92*clamped,clamped<=vec3f(0.0031308));
+        let n=vec3f(textureDimensions(correction));
+        let out_rgb=textureSampleLevel(correction,edge,(rgb*(n-1.)+0.5)/n,0.).rgb;
+        let graded=select(pow((out_rgb+0.055)/1.055,vec3f(2.4)),out_rgb/12.92,out_rgb<=vec3f(0.04045));
+        linear=mix(linear,graded,view.sun.w);
     }
-    if (flags&16u)!=0u && image.a < bitcast<f32>(i.params.w){ discard; }
-    let n=i.normal.xyz;
-    let v=view.eye.xyz-i.world;
-    let eye_distance=length(v);
-    let diffuse=max(dot(n,view.sun.xyz),0.);
-    let hemi=0.52+0.12*n.z+0.46*diffuse;
-    var ambient=vec3f(hemi);
-    if i.light.x>=0.{
-        let light=textureSampleLevel(charts,edge,i.light,0.).rgb;
-        // The UNORM atlas holds sqrt(linear)/2. Four undoes that
-        // packing. Exposure is applied once, in linear light. Roll off
-        // strong baked illumination before it flattens albedo contrast.
-        let irradiance=light*light*(4.*view.eye.w);
-        let y=dot(irradiance,vec3f(0.2126,0.7152,0.0722));
-        let high=max(y-0.45,0.);
-        let scale=(0.45+high/(1.+high*0.82))/max(y,0.45);
-        ambient=vec3f(0.075)+irradiance*scale;
-    }
-    if (flags&32u)!=0u{ambient=vec3f(1.);}
-    if (flags&128u)!=0u{ambient=mix(ambient,vec3f(1.),image.a);}
-    var c=image.rgb*i.tint.rgb*ambient;
-    var alpha=i.tint.a*select(1.,image.a,(flags&512u)!=0u);
-    if !textured && (flags&64u)==0u {
-        c=architecture(i.tint.rgb,(flags>>12u)&15u,i.world,n,v/max(eye_distance,0.01),grad)
-            *ambient*(0.87+0.17*hemi);
-    }
-    if ((flags>>12u)&15u)==5u && (flags&512u)!=0u {
-        let sheen=pow(1.-clamp(abs(dot(n,v))/max(eye_distance,0.01),0.,1.),3.);
-        c+=vec3f(0.14,0.18,0.22)*sheen;
-        alpha+=0.12*sheen*(1.-alpha);
-    }
-    if (flags&64u)!=0u {
-        let d=v/max(eye_distance,0.01);
-        // World-space slopes remain continuous across BSP cuts. Fade
-        // small waves as the projected footprint grows at the horizon.
-        let q=i.world.xy;
-        let p=q+vec2f(9.*sin(q.y*0.037+sin(q.x*0.043)),7.*sin(q.x*0.041+sin(q.y*0.062)));
-        let waves=vec2f(sin(dot(p,vec2f(0.028,0.071)))+sin(dot(p,vec2f(-0.15,0.12))),
-                        sin(dot(p,vec2f(0.064,-0.037)))+sin(dot(p,vec2f(0.21,0.10))));
-        let ripple=0.035*(1.-smoothstep(0.04,0.23,max(grad.x,grad.y)));
-        let surface=normalize(vec3f(waves*ripple,1.));
-        let cosine=clamp(abs(dot(d,surface)),0.,1.);
-        let reflection=0.022+0.70*pow(1.-cosine,4.);
-        // Below the interface Snell's law limits the path multiplier.
-        let path=inverseSqrt(1.-0.5625*(1.-cosine*cosine));
-        let body=(1.-pow(1.-alpha,path))*(1.-reflection);
-        alpha=body+reflection;
-        // Diffuse sky light scattered along the submerged part of the ray.
-        let scatter=mix(i.tint.rgb,sky(vec3f(0.,0.,1.)),0.32*body);
-        c=(scatter*body+sky(reflect(-d,surface))*reflection)/alpha;
-    }
-    let fog=select(view.fog,view.sky_fog,is_sky);
-    let range=select(view.distance,view.sky_distance,is_sky);
-    let mix_fog=select(clamp((eye_distance-range.x)*range.y,0.,fog.w),0.,(flags&256u)!=0u);
-    return vec4f(mix(finish(c),fog.rgb,mix_fog),alpha);
+    return vec4f(mix(linear,fog_rgb,mix_fog),alpha);
 }
 
 @fragment
