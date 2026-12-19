@@ -52,6 +52,33 @@ fn resize(b: Bounds, face: usize, units: f32) -> Result<Bounds> {
     Ok(next)
 }
 
+fn write_compact(w: &mut impl Write, v: f32) -> std::fmt::Result {
+    let v = if v.abs() < 1e-4 {
+        0.0_f64
+    } else {
+        f64::from(v)
+    };
+    let scaled = (v * 1000.0).round() as i64;
+    if scaled == 0 {
+        return w.write_str("0");
+    }
+    if scaled < 0 {
+        w.write_char('-')?;
+    }
+    let abs = scaled.unsigned_abs();
+    let whole = abs / 1000;
+    let mut frac = (abs % 1000) as u16;
+    if frac == 0 {
+        return write!(w, "{whole}");
+    }
+    let mut width = 3usize;
+    while frac.is_multiple_of(10) {
+        frac /= 10;
+        width -= 1;
+    }
+    write!(w, "{whole}.{frac:0width$}")
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Stage {
     First,
@@ -107,14 +134,24 @@ impl Draft {
                 }
             }
             for p in [z.bounds.min, z.bounds.max] {
-                write!(line, " {} {} {}", p.x, p.y, p.z)?;
+                for c in [p.x, p.y, p.z] {
+                    line.write_char(' ')?;
+                    write_compact(&mut line, c)?;
+                }
             }
             if let Some(pose) = z.spawn {
                 let p = pose.position;
-                write!(line, " spawn {} {} {} {}", p.x, p.y, p.z, pose.yaw)?;
+                line.write_str(" spawn")?;
+                for c in [p.x, p.y, p.z, pose.yaw] {
+                    line.write_char(' ')?;
+                    write_compact(&mut line, c)?;
+                }
             }
             if matches!(z.kind, ZoneKind::Start | ZoneKind::AntiPrespeed) {
-                write!(line, " limit {}/{}", z.speed_limit, z.meta.phys_clamp)?;
+                line.write_str(" limit ")?;
+                write_compact(&mut line, z.speed_limit)?;
+                line.write_char('/')?;
+                write_compact(&mut line, z.meta.phys_clamp)?;
             }
             write!(line, " track {}", z.track)
         };
@@ -130,8 +167,42 @@ impl Draft {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingSelect {
+    track: u16,
+    kind: ZoneKind,
+    number: u16,
+    branch: u16,
+    numbered: bool,
+    extra: bool,
+    remaining: Duration,
+}
+
+fn find_zone(
+    zones: &[Zone],
+    track: u16,
+    kind: ZoneKind,
+    number: u16,
+    branch: u16,
+    numbered: bool,
+    extra: bool,
+) -> Option<Zone> {
+    zones
+        .iter()
+        .find(|z| z.volume() == (track, kind, number, branch))
+        .or_else(|| {
+            let mut same = zones
+                .iter()
+                .filter(|z| z.kind == kind && !numbered && !extra);
+            let only = same.next()?;
+            same.next().is_none().then_some(only)
+        })
+        .map(|z| Zone { brush: 0, ..*z })
+}
+
 pub struct Editor {
     draft: Option<Draft>,
+    pending_select: Option<PendingSelect>,
     history: VecDeque<Draft>,
     pub(crate) snap: u16,
     pub(crate) step: u16,
@@ -143,6 +214,7 @@ impl Default for Editor {
     fn default() -> Self {
         Self {
             draft: None,
+            pending_select: None,
             history: VecDeque::new(),
             snap: 4,
             step: 16,
@@ -177,6 +249,9 @@ impl Editor {
     pub fn active(&self) -> bool {
         self.draft.is_some()
     }
+    pub fn locked(&self) -> bool {
+        self.draft.is_some_and(|d| d.stage == Stage::Locked)
+    }
     pub(crate) fn saving(&self) -> bool {
         self.waiting.is_some()
     }
@@ -197,6 +272,7 @@ impl Editor {
     fn clear(&mut self) {
         self.history.clear();
         self.draft = None;
+        self.pending_select = None;
         self.waiting = None;
         self.aim = None;
     }
@@ -278,20 +354,31 @@ impl Editor {
             "Expected kind, number if needed, and optional track"
         );
         let (zone, stage) = if select {
-            g.request_zones()?;
-            let zones = g.zones_for(track);
-            let z = zones
-                .iter()
-                .find(|z| z.volume() == (track, kind, number, branch))
-                .or_else(|| {
-                    let mut same = zones
-                        .iter()
-                        .filter(|z| z.kind == kind && !numbered && !extra);
-                    let only = same.next()?;
-                    same.next().is_none().then_some(only)
-                })
-                .context("Zone not found. On a Hub, switch to its track first")?;
-            (Zone { brush: 0, ..*z }, Stage::Locked)
+            g.request_zones_for(track)?;
+            if !g.zones_ready(track) {
+                self.clear();
+                self.pending_select = Some(PendingSelect {
+                    track,
+                    kind,
+                    number,
+                    branch,
+                    numbered,
+                    extra,
+                    remaining: Duration::from_secs(5),
+                });
+                return Ok(());
+            }
+            let z = find_zone(
+                g.zones_for(track),
+                track,
+                kind,
+                number,
+                branch,
+                numbered,
+                extra,
+            )
+            .context("Zone not found. On a Hub, switch to its track first")?;
+            (z, Stage::Locked)
         } else {
             let speed_limit = if kind == ZoneKind::Start { 350. } else { 0. };
             let mut zone = Zone {
@@ -454,8 +541,8 @@ impl Interface {
         }
         let cmd = match key {
             KeyCode::Escape => "!zone cancel",
-            KeyCode::Equal | KeyCode::NumpadAdd => "!zone grow",
-            KeyCode::Minus | KeyCode::NumpadSubtract => "!zone shrink",
+            KeyCode::Equal | KeyCode::NumpadAdd if self.zone.locked() => "!zone grow",
+            KeyCode::Minus | KeyCode::NumpadSubtract if self.zone.locked() => "!zone shrink",
             _ => return false,
         };
         self.edit_zone(game, cmd)
@@ -477,6 +564,36 @@ impl Interface {
         if game.view.hud.watching.is_some() {
             self.zone.clear();
             return;
+        }
+        if let Some(mut pending) = self.zone.pending_select {
+            if game.zones_ready(pending.track) {
+                self.zone.pending_select = None;
+                if let Some(zone) = find_zone(
+                    game.zones_for(pending.track),
+                    pending.track,
+                    pending.kind,
+                    pending.number,
+                    pending.branch,
+                    pending.numbered,
+                    pending.extra,
+                ) {
+                    self.zone.draft = Some(Draft {
+                        zone,
+                        stage: Stage::Locked,
+                        fixed: None,
+                    });
+                } else {
+                    self.message("Zone not found. On a Hub, switch to its track first");
+                }
+            } else {
+                pending.remaining = pending.remaining.saturating_sub(delta);
+                if pending.remaining.is_zero() {
+                    self.zone.pending_select = None;
+                    self.message("Zone not found. On a Hub, switch to its track first");
+                } else {
+                    self.zone.pending_select = Some(pending);
+                }
+            }
         }
         self.zone.aim(game, false);
         if let Some(time) = self.zone.waiting.as_mut() {
@@ -710,6 +827,215 @@ mod tests {
         assert!(editor.enqueue("!zone delete start track 0"));
         sync(&mut ui, &mut editor, &[])?;
         assert_eq!(hub.traffic().plugin_errors, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_command_snaps_near_zero_and_trims_trailing_zeros() -> Result<()> {
+        let z = Zone {
+            track: 0,
+            kind: ZoneKind::Start,
+            number: 0,
+            branch: 0,
+            brush: 0,
+            bounds: Bounds::new(
+                Vec3::new(-1e-20, -f32::MIN_POSITIVE, -0.0),
+                Vec3::new(128.5, 64.125, 144.00001),
+            ),
+            meta: carve_sim::game::ZoneMeta {
+                phys_clamp: 250.5,
+                ..Default::default()
+            },
+            spawn: Some(Pose {
+                position: Vec3::new(1e-20, f32::MIN_POSITIVE, 0.03125),
+                pitch: 0.,
+                yaw: -1e-20,
+            }),
+            speed_limit: 350.0,
+        };
+        let draft = Draft {
+            zone: z,
+            stage: Stage::Locked,
+            fixed: None,
+        };
+        let cmd = draft.command()?;
+        assert_eq!(
+            cmd.as_str(),
+            "!zone box start 0 0 0 128.5 64.125 144 spawn 0 0 0.031 0 limit 350/250.5 track 0"
+        );
+        assert!(cmd.len() < 128);
+        Ok(())
+    }
+
+    #[test]
+    fn zone_key_intercepts_resize_only_when_locked() -> Result<()> {
+        let mut g = session()?;
+        let mut ui = Interface::default();
+        assert!(ui.edit_zone(&mut g, "!zone new start"));
+        assert!(ui.zone.active() && !ui.zone.locked());
+        for key in [
+            KeyCode::Equal,
+            KeyCode::NumpadAdd,
+            KeyCode::Minus,
+            KeyCode::NumpadSubtract,
+        ] {
+            assert!(
+                !ui.zone_key(&mut g, key),
+                "Stage::First must not intercept {key:?}"
+            );
+        }
+        g.controls.aim(45., -135.);
+        assert!(ui.zone_click(&mut g));
+        assert!(ui.zone.active() && !ui.zone.locked());
+        for key in [
+            KeyCode::Equal,
+            KeyCode::NumpadAdd,
+            KeyCode::Minus,
+            KeyCode::NumpadSubtract,
+        ] {
+            assert!(
+                !ui.zone_key(&mut g, key),
+                "Stage::Second must not intercept {key:?}"
+            );
+        }
+        g.controls.aim(45., 45.);
+        ui.update(&g, Duration::ZERO);
+        assert!(ui.zone_click(&mut g));
+        assert!(ui.zone.locked());
+        assert!(ui.zone_key(&mut g, KeyCode::Equal));
+        assert!(ui.zone_key(&mut g, KeyCode::Minus));
+        assert!(ui.zone_key(&mut g, KeyCode::Escape));
+        assert!(!ui.zone.active());
+        Ok(())
+    }
+
+    #[test]
+    fn online_select_before_f8_and_async_track_arrival() -> Result<()> {
+        use carve_net::{HubTrust, Remote, auth};
+        use carve_server::ServerRuntime;
+        use std::{thread, time::Instant};
+
+        let level = arena()?;
+        let mut server = Server::practice(level.clone(), Physics::BHOP, Mode::Bhop, None, None)?;
+        let issuer = auth::Issuer::generate()?;
+        server.auth.issuer = issuer.public_key();
+        let mut hub = ServerRuntime::single(server, "127.0.0.1:0".parse()?)?;
+        let addr = hub.local_addr()?;
+        let trust = HubTrust::Pinned(vec![hub.public_key()]);
+        let ticket = issuer.mint(1, "test", "Mapper", "dev", "carve", auth::now() + 60)?;
+        let start = Instant::now();
+        let remote = thread::scope(|s| -> Result<_> {
+            let worker = s.spawn(|| {
+                Remote::connect_as(
+                    addr,
+                    "Mapper",
+                    level.identity,
+                    &level.map,
+                    Some(&ticket),
+                    &trust,
+                    || start.elapsed() < Duration::from_secs(5),
+                )
+                .context("signed join")
+            });
+            while !worker.is_finished() {
+                hub.poll()?;
+                thread::yield_now();
+            }
+            worker.join().ok().context("join thread")?
+        })?;
+        // Deliberately do NOT call request_zones() (simulating F8 never pressed).
+        let mut game = Game::remote(level.clone(), remote, Default::default());
+        let world = hub.landing_mut().context("landing")?;
+        let id = world.session(0).context("mapper")?.runner.id;
+        world.set_owners(&[id.0])?;
+        assert!(game.zones().is_empty());
+
+        // Create a start zone on track 0 and a start zone on track 1 via server commands.
+        assert!(game.enqueue("!zone box start -64 -64 0 64 64 144 track 0"));
+        assert!(game.enqueue("!zone box start -64 -64 0 64 64 144 track 1"));
+        let wait_until = |hub: &mut ServerRuntime,
+                          game: &mut Game,
+                          ui: &mut Interface,
+                          cond: &dyn Fn(&Game, &Interface) -> bool|
+         -> Result<()> {
+            let t0 = Instant::now();
+            while !cond(game, ui) {
+                game.tick()?;
+                hub.poll()?;
+                hub.release(Instant::now())?;
+                game.advance(Duration::ZERO, false)?;
+                ui.update(game, Duration::from_millis(10));
+                ensure!(t0.elapsed() < Duration::from_secs(3), "timed out waiting");
+                thread::sleep(Duration::from_millis(2));
+            }
+            Ok(())
+        };
+        let mut ui = Interface::default();
+        // Pump until both zones are persisted on the Hub.
+        let t0 = Instant::now();
+        while hub
+            .landing_mut()
+            .context("landing")?
+            .host
+            .courses()
+            .zones()
+            .len()
+            < 2
+        {
+            game.tick()?;
+            hub.poll()?;
+            hub.release(Instant::now())?;
+            game.advance(Duration::ZERO, false)?;
+            ensure!(t0.elapsed() < Duration::from_secs(3), "zones not saved");
+            thread::sleep(Duration::from_millis(2));
+        }
+        // Pump one more cycle so track 0's updated course arrives on the client.
+        wait_until(&mut hub, &mut game, &mut ui, &|_, _| true)?;
+        // 1. Pre-F8 `!zone select start` on active track 0 populates and opens immediately.
+        assert!(game.zones().is_empty());
+        assert!(ui.edit_zone(&mut game, "!zone select start"));
+        assert!(ui.zone.locked());
+        assert_eq!(ui.zone.draft.context("t0 start")?.zone.track, 0);
+        assert!(ui.edit_zone(&mut game, "!zone cancel"));
+
+        // 2. Async track arrival: switch to bonus 1 and immediately issue `!zone select start 1`
+        // before track 1's course reply arrives. It must defer cleanly and auto-open once
+        // track 1's zones arrive.
+        assert!(game.enqueue("!b1"));
+        assert!(ui.edit_zone(&mut game, "!zone select start 1"));
+        assert!(!ui.zone.active(), "must wait for track 1 zones reply");
+        assert!(ui.zone.pending_select.is_some());
+        wait_until(&mut hub, &mut game, &mut ui, &|_, ui| ui.zone.locked())?;
+        assert_eq!(ui.zone.draft.context("t1 start")?.zone.track, 1);
+        assert_eq!(
+            ui.zone.draft.context("t1 start")?.zone.kind,
+            ZoneKind::Start
+        );
+        assert!(ui.edit_zone(&mut game, "!zone cancel"));
+
+        // 3. Missing zone on async arrival: switch back to track 0 and immediately request
+        // a non-existent `cp 9 0`. Must report "Zone not found" only after track 0 arrives.
+        let saw_missing = |ui: &Interface| {
+            ui.text
+                .log
+                .iter()
+                .any(|line| line.text.as_str().contains("Zone not found"))
+        };
+        assert!(game.enqueue("!main"));
+        assert!(ui.edit_zone(&mut game, "!zone select cp 9 0"));
+        assert!(ui.zone.pending_select.is_some());
+        assert!(
+            !saw_missing(&ui),
+            "must not report missing before reply arrives"
+        );
+        wait_until(&mut hub, &mut game, &mut ui, &|_, ui| {
+            ui.zone.pending_select.is_none()
+        })?;
+        assert!(!ui.zone.active());
+        assert!(
+            saw_missing(&ui),
+            "must report Zone not found after reply arrives"
+        );
         Ok(())
     }
 }

@@ -12,7 +12,7 @@ fn point(words: &mut SplitAsciiWhitespace<'_>) -> Result<Vec3> {
     Ok(Vec3::new(next()?, next()?, next()?))
 }
 
-fn volume(s: &Services<'_>, r: &Runner, args: &str) -> Result<(Zone, bool)> {
+fn volume(s: &Services<'_>, r: &Runner, args: &str) -> Result<(Zone, bool, bool)> {
     let mut words = args.split_ascii_whitespace();
     let action = words.next().context("missing zone kind")?;
     let delete = action == "delete";
@@ -96,7 +96,7 @@ fn volume(s: &Services<'_>, r: &Runner, args: &str) -> Result<(Zone, bool)> {
             }
         }
         if delete {
-            return Ok((z, true));
+            return Ok((z, true, false));
         }
         z.validate()?;
         if spawn && z.spawn.is_none() {
@@ -151,16 +151,16 @@ fn volume(s: &Services<'_>, r: &Runner, args: &str) -> Result<(Zone, bool)> {
         };
         ensure!(clear, "choose a clear spawn");
     }
-    Ok((z, false))
+    Ok((z, false, boxed))
 }
 
 pub(super) fn apply(s: &mut Services<'_>, r: &mut Runner, args: &str) -> Result<()> {
-    let (z, delete) = volume(s, r, args)?;
+    let (mut z, delete, boxed) = volume(s, r, args)?;
     let source = s.courses().source;
     let mut zones = s.courses().zones();
     let prior = zones.len();
-    zones.retain(|v| v.volume() != z.volume());
     if delete {
+        zones.retain(|v| v.volume() != z.volume());
         ensure!(zones.len() < prior, "zone not found");
         if source != courses::Source::Saved && !z.kind.movement() {
             bail!("Cannot delete an inferred map zone directly; replace it with !zone box");
@@ -169,6 +169,11 @@ pub(super) fn apply(s: &mut Services<'_>, r: &mut Runner, args: &str) -> Result<
             zones.retain(|v| v.kind.movement());
         }
     } else {
+        if boxed && let Some(existing) = zones.iter().find(|v| v.volume() == z.volume()) {
+            z.meta.source_id = existing.meta.source_id;
+            z.meta.target = existing.meta.target;
+        }
+        zones.retain(|v| v.volume() != z.volume());
         ensure!(zones.len() < carve_db::MAX_ZONES, "too many zones");
         zones.push(z);
     }

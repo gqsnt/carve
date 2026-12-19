@@ -760,6 +760,11 @@ impl Remote {
             .filter(|c| self.show == Some(track) && c.rules.track == track)
             .map_or(&[], |c| &c.rules.zones)
     }
+    pub fn zones_ready(&self, track: u16) -> bool {
+        self.show == Some(track)
+            && self.sync.installed == self.sync.generation
+            && self.client.course().is_some_and(|c| c.rules.track == track)
+    }
     /// Re-request the initial full snapshot on an admitted session. The
     /// Hub shares its retry cooldown with Enter. This sends no game input.
     pub fn retry_snapshot(&mut self) -> Result<(), NetError> {

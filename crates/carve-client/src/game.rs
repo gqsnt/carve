@@ -292,8 +292,14 @@ impl Game {
     pub(crate) fn zones_for(&self, track: u16) -> &[Zone] {
         self.link.zones(track)
     }
+    pub(crate) fn zones_ready(&self, track: u16) -> bool {
+        self.link.zones_ready(track)
+    }
     pub(crate) fn request_zones(&mut self) -> Result<()> {
         self.link.request_zones(self.view.hud.track)
+    }
+    pub(crate) fn request_zones_for(&mut self, track: u16) -> Result<()> {
+        self.link.request_zones(track)
     }
     pub fn peers(&self) -> [Option<Avatar>; VISIBLE_PEERS] {
         if self.view.hud.hidden {

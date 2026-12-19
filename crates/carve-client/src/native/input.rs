@@ -17,6 +17,14 @@ fn pause_on_blur(no_blur_pause: bool, stance: carve_plugins::Stance) -> bool {
     !no_blur_pause || stance != carve_plugins::Stance::Spectate
 }
 
+fn zone_scroll_intercept(locked: bool, mode: ModalInput, y: f64) -> bool {
+    locked && mode == ModalInput::Captured && y != 0.
+}
+
+fn zone_resume_resets_tick(paused: bool, modal: ClientModal) -> bool {
+    paused || modal != ClientModal::Play
+}
+
 #[test]
 fn blur_only_opts_out_during_spectate() {
     use carve_plugins::Stance::*;
@@ -24,6 +32,18 @@ fn blur_only_opts_out_during_spectate() {
         assert!(pause_on_blur(false, stance));
         assert_eq!(pause_on_blur(true, stance), stance != Spectate);
     }
+}
+
+#[test]
+fn zone_scroll_and_pause_resume_guards() {
+    assert!(!zone_scroll_intercept(false, ModalInput::Captured, 1.));
+    assert!(!zone_scroll_intercept(true, ModalInput::Pointer, 1.));
+    assert!(!zone_scroll_intercept(true, ModalInput::Captured, 0.));
+    assert!(zone_scroll_intercept(true, ModalInput::Captured, 1.));
+    assert!(zone_scroll_intercept(true, ModalInput::Captured, -1.));
+    assert!(zone_resume_resets_tick(true, ClientModal::Lobby));
+    assert!(zone_resume_resets_tick(false, ClientModal::Console));
+    assert!(!zone_resume_resets_tick(false, ClientModal::Play));
 }
 
 impl Session {
@@ -172,9 +192,14 @@ impl Session {
                     match intent {
                         Intent::Command(line) => {
                             if p.ui.edit_zone(&mut p.game, &line) {
-                                if p.paused() {
+                                let was_paused = p.paused();
+                                if zone_resume_resets_tick(was_paused, p.ui.modal()) {
+                                    self.last_tick = std::time::Instant::now();
+                                }
+                                if was_paused {
                                     self.lobby.back_to_game(p);
                                     self.frame_period = super::frame_period(self.lobby.options.fps);
+                                    self.display.window.set_cursor(CursorIcon::Default);
                                 }
                                 p.ui.open(&mut p.game, ClientModal::Play);
                                 self.grab();
@@ -594,9 +619,7 @@ impl Session {
             Screen::Game(p) if p.paused() => self.lobby.scroll(y),
             Screen::Menu(_) => self.lobby.scroll(y),
             Screen::Game(p) if p.ui.in_studio() => p.ui.studio.scale(&mut p.ui.mode_hud.layout, y),
-            Screen::Game(p)
-                if p.ui.zone.active() && self.input_mode == ModalInput::Captured && y != 0. =>
-            {
+            Screen::Game(p) if zone_scroll_intercept(p.ui.zone.locked(), self.input_mode, y) => {
                 p.ui.zone_key(
                     &mut p.game,
                     if y > 0. {

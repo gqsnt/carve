@@ -3106,3 +3106,61 @@ fn zone_delete_down_to_zero_timing_zones_preserves_hub_and_reload_parity() -> Re
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn box_edit_preserves_existing_zone_meta_source_id_and_target() -> Result<()> {
+    let m = map()?;
+    let mut db = Sqlite::memory()?;
+    let id = db.map("surf_meta_test", 42)?;
+    db.replace_zones(
+        id,
+        &[
+            zone(0, ZoneKind::Start, 0, 0.),
+            zone(0, ZoneKind::Finish, 0, 550.),
+        ],
+    )?;
+    let mut zones = db.zones(id)?;
+    let start = zones
+        .iter_mut()
+        .find(|z| z.volume() == (0, ZoneKind::Start, 0, 0))
+        .context("missing start")?;
+    start.meta.source_id = 4242;
+    start.meta.target = "stage1_target".try_into()?;
+    start.meta.phys_clamp = 260.;
+    db.replace_zones(id, &zones)?;
+
+    let mut h = Host::new(&m, Physics::SURF, Box::new(db), "surf_meta_test", 42, 0)?;
+    let mut editor = h.join(&m, "editor", true)?;
+
+    // Explicit limit replaces phys_clamp while preserving source_id and target.
+    h.command(
+        &m,
+        &mut editor,
+        "!zone box start -64 -64 0 64 64 144 limit 320/250",
+    )?;
+    let edited = h
+        .courses()
+        .zones()
+        .into_iter()
+        .find(|z| z.volume() == (0, ZoneKind::Start, 0, 0))
+        .context("missing edited start")?;
+    assert_eq!(edited.meta.source_id, 4242);
+    assert_eq!(edited.meta.target.as_str(), "stage1_target");
+    assert_eq!((edited.speed_limit, edited.meta.phys_clamp), (320., 250.));
+
+    // Default limit updates phys_clamp from start_cap while still preserving source_id and target.
+    h.command(&m, &mut editor, "!zone box start -64 -64 0 64 64 144")?;
+    let default_edited = h
+        .courses()
+        .zones()
+        .into_iter()
+        .find(|z| z.volume() == (0, ZoneKind::Start, 0, 0))
+        .context("missing default edited start")?;
+    assert_eq!(default_edited.meta.source_id, 4242);
+    assert_eq!(default_edited.meta.target.as_str(), "stage1_target");
+    assert_eq!(
+        (default_edited.speed_limit, default_edited.meta.phys_clamp),
+        (350., 350.)
+    );
+    Ok(())
+}
