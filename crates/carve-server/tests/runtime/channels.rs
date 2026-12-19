@@ -1375,7 +1375,7 @@ fn pg_private_wr_and_crash_with_two_activated_heads() -> Result<()> {
     let w = h.world(staff);
     let rules = w.host.competition().rules().context("signed rules")?;
     let expected = rules.expected(record.run.board)?;
-    let attempt = carve_db::Submission {
+    let mut attempt = carve_db::Submission {
         ticket: Default::default(),
         expected_course: expected.course_sha256,
         verifier: None,
@@ -1386,6 +1386,10 @@ fn pg_private_wr_and_crash_with_two_activated_heads() -> Result<()> {
         replay: Some(ghost.to_vec()),
     };
     carve_plugins::cin::verify_submission(&w.arena.map, rules, expected, &attempt)?;
+    let revision = w
+        .arena
+        .map
+        .revision(w.arena.identity.directory, w.arena.identity.supplement);
     assert!(!ghost.is_empty());
     let now = Instant::now();
     h.request_rotation("beginner", "bhop_eazy_v2")?;
@@ -1409,7 +1413,7 @@ fn pg_private_wr_and_crash_with_two_activated_heads() -> Result<()> {
     })?;
     assert_eq!(h.snapshot().arena_loads, 2);
     authority::manage(
-        source,
+        source.clone(),
         Operation::Account(principal(511)?, Provision::Role(Role::Player)),
     )?;
     let start = Instant::now();
@@ -1429,6 +1433,45 @@ fn pg_private_wr_and_crash_with_two_activated_heads() -> Result<()> {
     println!(
         "PostgreSQL verified private WR and replay across services • activation before crash • 2 recovered heads • role revoked"
     );
+    // Neither the plain service above nor the original Hub can recheck
+    // this candidate. Only a direct Rotation::load starts a new verifier.
+    drop(h);
+    authority::manage(
+        source,
+        Operation::Review(record.id, authority::Eligibility::Invalidated),
+    )?;
+    first.mount(revision)?;
+    let port = first.writer().context("test writer")?;
+    attempt.verifier = Some(Arc::new(|_| {
+        anyhow::bail!(carve_db::UnsupportedProof("older verifier"))
+    }));
+    port.dispatch(vec![attempt])?;
+    assert!(
+        port.next(true)
+            .context("pending receipt")?
+            .result
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .pending_review
+    );
+    let (_, mut direct) = fleet()?;
+    configure(&mut direct);
+    let name = direct.mapcycle[0].clone();
+    let mut world = direct.prepare(None, None)?.load(&name)?;
+    let start = Instant::now();
+    loop {
+        world.host.storage().poll()?;
+        if let Some(verified) = world.host.storage().best(board, None)? {
+            assert_ne!(verified.id, record.id);
+            assert_eq!(verified.run, record.run);
+            break;
+        }
+        ensure!(
+            start.elapsed() < seconds(5),
+            "direct rotation failed to recheck pending proof"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    println!("PostgreSQL direct Rotation::load rechecked a pending proof");
     Ok(())
 }
 

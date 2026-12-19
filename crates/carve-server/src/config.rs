@@ -416,8 +416,13 @@ impl Rotation {
     }
 
     pub(crate) fn share_storage(&mut self) -> Result<()> {
+        self.storage = Some(self.open_storage()?);
+        Ok(())
+    }
+
+    fn open_storage(&self) -> Result<carve_db::StorageService> {
         let c = &self.config;
-        self.storage = Some(match (&c.postgres_env, &c.blob_dir) {
+        match (&c.postgres_env, &c.blob_dir) {
             #[cfg(feature = "postgres")]
             (Some(key), Some(dir)) => {
                 let dsn = std::env::var(key)
@@ -436,7 +441,7 @@ impl Rotation {
                     c.sanction_key()?,
                     c.verifier,
                     Some(carve_plugins::cin::verify_pending),
-                )?
+                )
             }
             (None, None) => carve_db::StorageService::sqlite_configured(
                 &c.database,
@@ -444,12 +449,11 @@ impl Rotation {
                 c.sanction_key()?,
                 c.verifier,
                 Some(carve_plugins::cin::verify_pending),
-            )?,
+            ),
             _ => anyhow::bail!(
                 "enable carve-server/postgres and configure postgres_env with blob_dir"
             ),
-        });
-        Ok(())
+        }
     }
     pub fn resolve(&self, name: &str) -> Result<&str> {
         Ok(&self.library.get(name)?.name)
@@ -537,30 +541,12 @@ impl Rotation {
                 arena.identity.directory,
                 arena.map.collision.content.map_sha256,
             )?
-        } else if let (Some(key), Some(dir)) = (&c.postgres_env, &c.blob_dir) {
-            #[cfg(feature = "postgres")]
-            {
-                let dsn = std::env::var(key)
-                    .with_context(|| format!("missing PostgreSQL environment variable {key}"))?;
-                carve_db::StorageService::postgres_configured(
-                    &dsn,
-                    carve_db::FileBlobStore::new(dir)?,
-                    &self.cycle,
-                    c.sanction_key()?,
-                    c.verifier,
-                    Some(carve_plugins::cin::verify_pending),
-                )?
-                .world_gameplay(
-                    name,
-                    arena.identity.directory,
-                    arena.map.collision.content.map_sha256,
-                )?
-            }
-            #[cfg(not(feature = "postgres"))]
-            {
-                let _ = (key, dir);
-                anyhow::bail!("enable carve-server/postgres")
-            }
+        } else if c.postgres_env.is_some() {
+            self.open_storage()?.world_gameplay(
+                name,
+                arena.identity.directory,
+                arena.map.collision.content.map_sha256,
+            )?
         } else {
             let mut db = Sqlite::open(&c.database)
                 .context("open SQLite")?
