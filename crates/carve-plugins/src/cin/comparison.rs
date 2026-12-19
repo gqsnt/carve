@@ -1,7 +1,13 @@
 //! Optional, read-only differential experiment. Verification runs first on
 //! the declared profile, including all anchors, splits and the finish. The
 //! second simulation has no timer, writer, or path back into verification.
-use super::*;
+use super::{Reader, applied_commands, digest, header};
+use crate::{Monitor, Movement, SignalCounts};
+use anyhow::{Context, Result, ensure};
+use carve_sim::{
+    Physics, SimRevision,
+    game::{CourseRules, Map},
+};
 
 #[test]
 #[ignore = "requires a closed legacy database with retained maps and an explicit list of run IDs"]

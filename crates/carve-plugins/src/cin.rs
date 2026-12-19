@@ -1,7 +1,17 @@
 //! One bounded LCL1 input stream per attempt, keyed every 256 commands.
-use super::*;
-use carve_db::{AccountId, ContentIdentity, Split};
-use carve_sim::{Hash, RulesManifest, SimRevision, SimVersion, Style, buttons, game::CourseRules};
+//! Only verified results and replay inspection are public. The writer,
+//! encoded stream, anchors and replay tables stay inside the plugin host.
+use crate::{
+    CertifiedRules, ExpectedCourse, Monitor, Movement, SignalCounts,
+    courses::{self, Course},
+    pages, timer,
+};
+use anyhow::{Context, Result, ensure};
+use carve_db::{AccountId, Board, ContentIdentity, MapId, Run, Split};
+use carve_sim::{
+    Hash, Mode, Physics, Player, RulesManifest, SimRevision, SimVersion, Style, UserCmd, buttons,
+    game::{CourseRules, Map, MapState, ZoneKind},
+};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
@@ -97,7 +107,7 @@ pub(crate) struct Stream {
     anchor: Vec<u8>,
     last: [u32; 6],
     window: u64,
-    pub(super) count: u32,
+    count: u32,
     truncated: bool,
 }
 impl Drop for Stream {
@@ -106,7 +116,7 @@ impl Drop for Stream {
     }
 }
 impl Stream {
-    pub fn new(cfg: Physics) -> Self {
+    pub(super) fn new(cfg: Physics) -> Self {
         Self {
             pages: pages::Pages::new(LIMIT, ANCHOR_SPACE),
             bytes: pages::initial(),
@@ -117,15 +127,18 @@ impl Stream {
             truncated: false,
         }
     }
-    pub fn restart(&mut self) {
+    pub(super) fn restart(&mut self) {
         self.pages.clear();
         self.bytes.clear();
         self.anchor.clear();
         self.count = 0;
         self.truncated = false;
     }
-    pub fn len(&self) -> usize {
-        self.pages.used + self.bytes.len()
+    pub(super) fn count(&self) -> u32 {
+        self.count
+    }
+    pub(super) fn len(&self) -> usize {
+        self.pages.used() + self.bytes.len()
     }
     pub(super) fn clear(&mut self) {
         self.restart();
@@ -139,7 +152,7 @@ impl Stream {
             self.restart();
         }
     }
-    pub fn push(&mut self, p: &Player, io: &MapState, cmd: UserCmd) -> Result<()> {
+    pub(super) fn push(&mut self, p: &Player, io: &MapState, cmd: UserCmd) -> Result<()> {
         if self.truncated {
             return Ok(());
         }
@@ -229,7 +242,7 @@ impl Stream {
         }
         out.extend_from_slice(&self.count.to_le_bytes());
         out.extend_from_slice(&m.finish_sha256);
-        for block in &self.pages.blocks {
+        for block in self.pages.blocks() {
             out.extend_from_slice(block);
         }
         out.extend_from_slice(&self.bytes);
@@ -674,7 +687,13 @@ fn replay_stream(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ANCHOR, INTERVAL, Reader, Stream, decode, encode, words};
+    use anyhow::Result;
+    use carve_sim::{
+        Physics, Player, SimRevision, UserCmd, buttons,
+        game::{Map, MapState},
+    };
+    use sha2::{Digest, Sha256};
     #[test]
     fn exact_float_deltas_even_across_sign_and_wrap() -> Result<()> {
         let mut data = vec![];
@@ -819,7 +838,7 @@ mod tests {
                         assert_eq!(s.len(), 0);
                         continue;
                     }
-                    let encoded = &s.bytes[offset - s.pages.used..];
+                    let encoded = &s.bytes[offset - s.pages.used()..];
                     hash.update(encoded);
                     let mut r = Reader(encoded);
                     if index.is_multiple_of(INTERVAL) {
@@ -845,7 +864,7 @@ mod tests {
                 assert_eq!(checkpoints, checked.div_ceil(INTERVAL));
             }
             assert_eq!(s.truncated, !resets);
-            assert!(s.pages.blocks.is_empty() && s.len() < 1024);
+            assert!(s.pages.blocks().is_empty() && s.len() < 1024);
             // Once an overlong proof is discarded, the next attempt
             // must still start with an independently decodable checkpoint.
             if !resets {

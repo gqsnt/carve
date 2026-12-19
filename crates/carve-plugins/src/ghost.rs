@@ -252,7 +252,7 @@ impl Recorder {
         if self.count == 0 {
             0
         } else {
-            self.pages.used + self.data.len()
+            self.pages.used() + self.data.len()
         }
     }
     pub(super) fn discard(&mut self) {
@@ -358,13 +358,13 @@ impl Recorder {
                 self.failed = true;
                 return false;
             };
-            if self.pages.used + self.data.len() + encoded.len() + 4 > self.limit {
+            if self.pages.used() + self.data.len() + encoded.len() + 4 > self.limit {
                 self.failed = true;
                 return false;
             }
             self.data.extend_from_slice(&encoded);
         }
-        if self.pages.used + self.data.len() + tail.len() + 4 > self.limit {
+        if self.pages.used() + self.data.len() + tail.len() + 4 > self.limit {
             self.failed = true;
             return false;
         }

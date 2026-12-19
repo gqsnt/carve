@@ -3,7 +3,7 @@
 //! returned buffers first: a FIFO dirties its entire reserve on churn.
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
-pub const PAGE: usize = 16 * 1024;
+pub(super) const PAGE: usize = 16 * 1024;
 // Main, section and input can all reach page boundaries together
 // at maximum population. Refill in batches, outside the bank lock.
 const FILL: usize = 3 * 500;
@@ -84,11 +84,17 @@ pub(super) fn release(bytes: &mut Vec<u8>) {
 /// A tail stays writable by the existing byte/bit packers. Completed
 /// pages are immutable until the next reset.
 pub(super) struct Pages {
-    pub blocks: Vec<Vec<u8>>,
-    pub used: usize,
+    blocks: Vec<Vec<u8>>,
+    used: usize,
 }
 impl Pages {
-    pub fn new(max: usize, margin: usize) -> Self {
+    pub(super) fn blocks(&self) -> &[Vec<u8>] {
+        &self.blocks
+    }
+    pub(super) fn used(&self) -> usize {
+        self.used
+    }
+    pub(super) fn new(max: usize, margin: usize) -> Self {
         warmup();
         Self {
             blocks: Vec::with_capacity(max / (PAGE - margin) + 2),
@@ -97,7 +103,7 @@ impl Pages {
     }
     // A CGH page repeats its small header and keeps the last byte
     // writable, since a bit-packed frame may end in the middle of a byte.
-    pub fn room(&mut self, tail: &mut Vec<u8>, needed: usize, header: usize) -> bool {
+    pub(super) fn room(&mut self, tail: &mut Vec<u8>, needed: usize, header: usize) -> bool {
         if tail.capacity() - tail.len() >= needed {
             return true;
         }
@@ -118,13 +124,13 @@ impl Pages {
         self.blocks.push(block);
         true
     }
-    pub fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.used = 0;
         while let Some(page) = self.blocks.pop() {
             BANK.put(page)
         }
     }
-    pub fn flatten(&mut self, tail: &mut Vec<u8>, header: usize) {
+    pub(super) fn flatten(&mut self, tail: &mut Vec<u8>, header: usize) {
         if self.blocks.is_empty() {
             return;
         }

@@ -73,7 +73,7 @@ impl Timing {
                         }
                         continue;
                     };
-                    if run.ticks > rules.max_ticks || r.inputs.count > rules.max_ticks {
+                    if run.ticks > rules.max_ticks || r.inputs.count() > rules.max_ticks {
                         // A stage and the main course can finish in one sweep.
                         over_limit = true;
                         continue;

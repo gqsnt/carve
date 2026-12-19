@@ -1,17 +1,21 @@
 //! Prepare exact telemetry once for all viewers. Display poses still come
 //! from CGH including the sub-tick endpoints. No authoritative step, even
 //! for a random seek to the end of a checkpoint interval.
-use super::*;
+use super::{Header, INTERVAL, Reader, decode, header};
+use anyhow::{Result, ensure};
+use carve_db::Run;
+use carve_sim::game::Map;
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Sample {
-    pub speed: u32,
-    pub buttons: u32,
+    pub(crate) speed: u32,
+    pub(crate) buttons: u32,
 }
 
 pub(crate) struct Table(Box<[Sample]>);
 impl Table {
-    pub fn build(map: &Map, raw: &[u8], expected: Run) -> Result<Arc<Self>> {
+    pub(crate) fn build(map: &Map, raw: &[u8], expected: Run) -> Result<Arc<Self>> {
         let mut r = Reader(raw);
         let Header {
             program,
@@ -71,7 +75,7 @@ impl Table {
         Ok(Arc::new(Self(samples.into_boxed_slice())))
     }
 
-    pub fn sample(&self, tick: u32) -> Option<Sample> {
+    pub(crate) fn sample(&self, tick: u32) -> Option<Sample> {
         self.0.get(tick as usize).copied()
     }
 }
