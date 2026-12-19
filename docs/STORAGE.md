@@ -74,7 +74,7 @@ A directory revision names a package. A new package with the same case-insensiti
 | `legacy_imported` | Historical operator import. It may win a board. It has no Carve input, ghost or revision. |
 | `unknown_legacy` | Unresolved history, including v9 `legacy` rows without an input digest. |
 
-The privileged Rust API is `carve_db::authority::manage(source, Operation::ImportLegacyRun(run))`. Supply a validated `Run` for a known simulation, existing player and matching gameplay map. It updates the PB and audit in the same transaction. The historical badge survives readback. Proof requests fail with `legacy imported record has no Carve proof`. Use the existing review operation to invalidate an erroneous import.
+The privileged Rust API is `carve_db::authority::manage(source, Operation::ImportLegacyRun(run))`. Supply a validated `Run` for a known simulation, existing player and matching gameplay map. It updates the PR and audit in the same transaction. The historical badge survives readback. Proof requests fail with `legacy imported record has no Carve proof`. Use the existing review operation to invalidate an erroneous import.
 
 ### Erasure and active bans
 

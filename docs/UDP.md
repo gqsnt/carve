@@ -72,7 +72,7 @@ The packet tags in order are Hello (1), Offer, Join, Reject, Input, State, Fragm
 
 ### Snapshots
 
-State flag bit 2 and queue bit 7 are reserved and must be clear. The queue is bounded at 64. Ordered events carry notices and chat. Notice tone 7 and chat channel 3 are reserved. Timer tones 1–7 indicate start, split, finish, PB, WR, faster split and slower split. Tone 8 is reserved.
+State flag bit 2 and queue bit 7 are reserved and must be clear. The queue is bounded at 64. Ordered events carry notices and chat. Notice tone 7 and chat channel 3 are reserved. Timer tones 1–7 indicate start, split, finish, PR, WR, faster split and slower split. Tone 8 is reserved.
 
 The HUD uses 28 little-endian words and a four-byte change mask. On an unchanged delta, bit 7 of the baseline distance omits the HUD mask. Words 23 and 24 carry signed target differences in ms and u/s. Word 25 packs back and available time in deciseconds, low half first. Word 26 packs the stage and flags. The flag bits in order are rewinding, frozen, exact, approximate, slot, crossed teleport, before restart, target present and target speed present. Word 27 is zero.
 

@@ -30,7 +30,11 @@ The first raw load builds a private simulation and visual cache. Keep that cache
 
 Esc opens Play, Ranks, Practice and Settings. Ctrl+K searches maps, channels, styles, actions and settings. Select with the mouse or arrows and Enter. Esc backs out. In Settings → Controls, open Key bindings and choose an action, press a physical key, mouse button, wheel direction or chord, then resolve any conflict with Swap or Replace. F2 still works with a non-US keyboard. Settings → HUD previews your crosshair. Advanced sets the quiet chat options and panel heights. Ctrl+H cycles the open chat or console through three heights.
 
-Open Ranks or use `!wr` for boards by track, stage and style. Watch a replay from a record or use `!ghost wr` to show the world ghost. In Spectate, 1–4 select a focus target. Esc or Backspace returns to your parked body.
+Open Ranks or use `!wr` for boards by track, stage and style. Use `!pr` for your personal record. Both `!ghost` and `!spec` accept `wr` or `1`, `pr`, a rank like `#5`, or `next` for the nearest faster replay within three places. Groups `g1` through `g6` select the last run in the top 1%, 5%, 15%, 30%, 50% or 100% of the board. Try `!ghost both` to race WR and PR together, then `!ghost off` to hide them.
+
+Use `!spec` to watch WR, leave a replay or resume it where you left off. An explicit target always starts at the beginning. Esc opens Pause. Choose Exit on the replay bar or use `!spec off` to return to your parked body. Keys 1–4 select a live focus target.
+
+Type `!p` during playback to practice from that frame. If the position is blocked, step one tick and try again. Use `!save` for up to 15 checkpoints and `!saves` to browse them. Delete the selected checkpoint with `!delsave`, a numbered one with `!delsave 3`, or all with `!clearsaves`.
 
 After five seconds or beyond stage one, actions that interrupt your run need confirmation. Hold the key or mouse button for 350 ms, or release early to cancel. For a typed command or wheel bind, repeat the same action within three seconds. This covers restarting, entering practice, loading a save, watching and switching maps. Type `say !p` to send the literal text `!p` to world chat.
 
@@ -105,14 +109,14 @@ target/release/carve-server --config config/bhop-eu.toml --maps-dir "$MAPS" --bi
 
 Install every map in the selected cycle, or edit the list and the channel pools together. [Surf EU](config/surf-eu.toml) runs Beginner, Intermediate and Expert at 66⅔ Hz. [Bhop EU](config/bhop-eu.toml) runs Beginner and Intermediate at 100 Hz. The first leases are staggered by ten minutes on Surf and fifteen on Bhop.
 
-- Select **Play → Channels** or use `!channel 2`. Use `!spec #123` to watch a runner by session ID.
+- Select **Play → Channels** or use `!channel 2`. Use `!spec live 123` to watch a runner by session ID.
 - Use `!nominate surf_me` on Surf Beginner and `!rtv` to vote. Each channel accepts nominations from its own pool. From the Surf console, use `changelevel expert surf_4am` or `changelevel surf_me` for the landing channel.
 - Continue playing during preload. Overtime protects a timed attempt in the departing world while new players enter the successor. Standalone servers use the same handoff.
 - When upgrading, start from a current [template](config/server.toml). Remove retired module names, webhook settings and Rally options. Both optional extension lists default to empty. Their runtime hosts require the off-by-default `experimental-extensions` feature.
 
 ### Records and upgrades
 
-A network server without a trusted issuer runs in **Practice**. To rank signed accounts, set the top-level `competition = "ranked"` and configure a trusted Ed25519 public key in `auth.issuer` or `auth.keys`. Ranked servers also require the shared PostgreSQL authority, blob directory and sanction key described in the [storage guide](docs/STORAGE.md). With a trusted issuer, ranked play is the default unless you set `competition = "practice"`. Guests can time runs but never publish records. Signed competition accepts Normal and Scroll. Every saved ranked PB retains an input proof. A network world record must also pass independent replay before publication.
+A network server without a trusted issuer runs in **Practice**. To rank signed accounts, set the top-level `competition = "ranked"` and configure a trusted Ed25519 public key in `auth.issuer` or `auth.keys`. Ranked servers also require the shared PostgreSQL authority, blob directory and sanction key described in the [storage guide](docs/STORAGE.md). With a trusted issuer, ranked play is the default unless you set `competition = "practice"`. Guests can time runs but never publish records. Signed competition accepts Normal and Scroll. Every saved ranked PR retains an input proof. A network world record must also pass independent replay before publication.
 
 Local play saves records under the offline account. SQLite creates v11 databases and upgrades v9 or v10 on the first writable open, saving a `.v9.bak` or `.v10.bak` first. Keep the adjacent `.blobs` tree together with the database. For writable files older than v9, upgrade a copy to v9 with Carve 0.4.11 first. Sealed v8 through v11 recordings remain readable with `carve-lab verify-run --immutable`.
 
