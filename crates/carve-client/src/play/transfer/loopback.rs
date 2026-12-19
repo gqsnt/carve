@@ -18,8 +18,14 @@ use std::{
 };
 use winit::keyboard::KeyCode::Tab;
 
-#[test]
-fn tab_survives_two_real_commits_until_release_or_blur() -> Result<()> {
+struct Connected {
+    dir: std::path::PathBuf,
+    hub: ServerRuntime,
+    maps: Vec<std::sync::Arc<Arena>>,
+    game: Game,
+}
+
+fn connect() -> Result<Connected> {
     let dir = directory()?;
     let mut config: ServerConfig =
         toml::from_str(include_str!("../../../../../config/bhop-eu.toml"))?;
@@ -66,7 +72,24 @@ fn tab_survives_two_real_commits_until_release_or_blur() -> Result<()> {
         }
         join.join().ok().context("client panicked")?
     })?;
-    let mut game = Game::remote(first.clone(), remote, Default::default());
+    let game = Game::remote(first.clone(), remote, Default::default());
+    Ok(Connected {
+        dir,
+        hub,
+        maps,
+        game,
+    })
+}
+
+#[test]
+fn tab_survives_two_real_commits_until_release_or_blur() -> Result<()> {
+    let Connected {
+        dir,
+        mut hub,
+        maps,
+        mut game,
+    } = connect()?;
+    let addr = hub.local_addr()?;
     let mut ui = Interface::default();
     let tab = Key::code(Tab);
     assert!(!game.can_pause());
@@ -166,4 +189,90 @@ fn tab_survives_two_real_commits_until_release_or_blur() -> Result<()> {
     drop(hub);
     fs::remove_dir_all(dir)?;
     Ok(())
+}
+
+#[test]
+#[ignore = "headless adapter, signed loopback"]
+fn prewarmed_gpu_scene_commits_after_player_count_change() -> Result<()> {
+    use super::{Gpu, Options, Play, Transfer};
+    use crate::render::Target;
+    let gpu = Gpu::new(&wgpu::Instance::default(), None, true)?;
+    let target = Target::new(&gpu, 640, 360)?;
+    let Connected {
+        dir,
+        mut hub,
+        maps,
+        game,
+    } = connect()?;
+    let mut options = Options::parse(vec![
+        "--no-config".into(),
+        "--no-cfg".into(),
+        "--no-game".into(),
+        "--no-cache".into(),
+        "--render".into(),
+        dir.join("frame.png").into(),
+        dir.join("bhop_first.bsp").into(),
+    ])?
+    .context("options")?;
+    options.maps_dir = dir.clone();
+    let mut play = Play::new(&options, &gpu, Target::FORMAT, [640, 360])?;
+    play.game = game;
+    options.select_remote(hub.local_addr()?);
+    let mut transfer = Transfer::default();
+    for channel in [2, 1] {
+        play.game.navigate(Navigate::Channel(channel))?;
+        let start = Instant::now();
+        let mut changed = false;
+        loop {
+            ensure!(start.elapsed() < Duration::from_secs(8), "prewarm stalled");
+            hub.step(Instant::now())?;
+            play.advance(Duration::from_millis(5), false)?;
+            // Change only the two cached observations. The actual Commit
+            // and its encrypted baseline must still come from the Hub.
+            if let Some(w) = &mut transfer.warm {
+                w.offer.info.players = 1;
+                if !changed && let Some(scene) = w.scene.as_mut() {
+                    let info = scene.level.info.as_mut().context("missing preload")?;
+                    assert_eq!(info.players, 0);
+                    info.players = 2;
+                    changed = true;
+                    if channel == 1 {
+                        info.identity.gameplay_sha256[0] ^= 1;
+                    }
+                }
+            }
+            if let Some(offer) = play.game.transition().filter(|o| o.phase == Phase::Commit) {
+                ensure!(
+                    changed && offer.info.players == 0,
+                    "missing count divergence"
+                );
+            }
+            let poll = transfer.poll(&mut play, &options, &gpu, Target::FORMAT);
+            if channel == 1
+                && let Err(error) = &poll
+            {
+                assert_eq!(error.to_string(), "prepared scene changed");
+                println!("new content cancelled at Commit, previous scene retained");
+                transfer.cancel();
+                assert!(transfer.take_when_idle(&mut Some(())).is_some());
+                break;
+            }
+            if poll? {
+                ensure!(changed && channel == 2, "unexpected scene activation");
+                gpu.wait(play.frame(&gpu, &target.color, &target.depth)?)?;
+                println!("prepared players 1, cached scene 2, signed Commit 0, first frame ready");
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            play.game.arena.identity.content(),
+            maps[1].identity.content()
+        );
+    }
+    assert_eq!(hub.traffic().transfers, 1);
+    play.game.disconnect();
+    drop((play, hub));
+    fs::remove_dir_all(dir)?;
+    gpu.check()
 }
