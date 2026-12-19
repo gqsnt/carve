@@ -21,6 +21,12 @@ pub struct StaticProp {
     pub skin: i32,
 }
 
+impl StaticProp {
+    /// `STATIC_PROP_SCREEN_SPACE_FADE` from Source `bspflags.h`: fade distances
+    /// are projected screen sizes rather than Hammer world units.
+    pub const SCREEN_SPACE_FADE: u8 = 0x20;
+}
+
 #[derive(Default, Debug)]
 pub struct StaticProps {
     pub names: Vec<Box<str>>,

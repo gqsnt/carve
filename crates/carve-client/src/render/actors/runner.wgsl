@@ -67,7 +67,9 @@ fn rim(i:u32) -> vec2f {
         let d=abs(v.normal.x);
         let core=1.-smoothstep(0.25,0.41,d);
         let glow=0.36*(1.-smoothstep(0.2,1.,d));
-        return vec4f(v.color.rgb,v.color.a*mix(glow,1.,core));
+        let alpha=v.color.a*mix(glow,1.,core);
+        if alpha<=0.004 { discard; }
+        return vec4f(v.color.rgb,alpha);
     }
     return v.color;
 }

@@ -104,7 +104,11 @@ fn instances(props: &mut StaticProps, entities: &Entities) -> Vec<Instance> {
                 solid: 0,
                 first_leaf: 0,
                 leaf_count: 0,
-                flags: 0,
+                flags: if e.int("screenspacefade", 0) == 1 {
+                    StaticProp::SCREEN_SPACE_FADE
+                } else {
+                    0
+                },
                 fade_min_dist: e.number("fademindist", 0.).max(0.),
                 fade_max_dist: e.number("fademaxdist", 0.).max(0.),
                 forced_fade_scale: e.number("fadescale", 1.),
@@ -115,6 +119,11 @@ fn instances(props: &mut StaticProps, entities: &Entities) -> Vec<Instance> {
 }
 
 fn fade_range(p: StaticProp, sky_scale: f32) -> Option<(f32, f32)> {
+    // Screen-space fade expresses projected screen size rather than world
+    // Hammer units; skip world-unit fade culling when that flag is set.
+    if p.flags & StaticProp::SCREEN_SPACE_FADE != 0 {
+        return None;
+    }
     // At default detail the positive per-model scale multiplies the
     // authored range. No fade maximum means unlimited visibility.
     let scale = if p.forced_fade_scale > 0. {
@@ -350,6 +359,55 @@ impl Scene {
                 instance: PROP_START + (id << 16),
             });
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screen_space_fade_props_are_not_world_distance_culled() -> Result<()> {
+        let base = StaticProp {
+            model: 0,
+            position: Vec3::ZERO,
+            angles: Vec3::ZERO,
+            solid: 0,
+            flags: 0x01,
+            fade_min_dist: 864.,
+            fade_max_dist: 1024.,
+            forced_fade_scale: 1.,
+            first_leaf: 0,
+            leaf_count: 0,
+            skin: 0,
+        };
+        assert_eq!(fade_range(base, 1.), Some((864., 1024.)));
+
+        let screen_space = StaticProp {
+            flags: StaticProp::SCREEN_SPACE_FADE,
+            fade_min_dist: 10.,
+            fade_max_dist: 20.,
+            ..base
+        };
+        assert_eq!(fade_range(screen_space, 1.), None);
+
+        let mut props = StaticProps::default();
+        let entities = Entities::parse(
+            br#"
+            { "classname" "prop_dynamic" "model" "models/test.mdl"
+              "screenspacefade" "1" "fademindist" "10" "fademaxdist" "20" }
+            { "classname" "prop_dynamic" "model" "models/test.mdl"
+              "screenspacefade" "0" "fademindist" "100" "fademaxdist" "200" }
+            "#
+            .to_vec(),
+        )?;
+        let list = instances(&mut props, &entities);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].prop.flags & StaticProp::SCREEN_SPACE_FADE, 0x20);
+        assert_eq!(fade_range(list[0].prop, 1.), None);
+        assert_eq!(list[1].prop.flags & StaticProp::SCREEN_SPACE_FADE, 0);
+        assert_eq!(fade_range(list[1].prop, 1.), Some((100., 200.)));
         Ok(())
     }
 }

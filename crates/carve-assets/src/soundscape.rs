@@ -5,12 +5,28 @@ use anyhow::{Result, ensure};
 use std::collections::HashMap;
 
 pub const MAX_SCRIPT: usize = 512 * 1024;
+const MAX_LOOPS: usize = 8;
+const MAX_INCLUDES: usize = 8;
+const MAX_NESTING: u8 = 4;
+const MAX_ENTRIES: usize = 2048;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Loop {
     pub path: String,
     pub volume: f32,
     pub radius: Option<f32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Include {
+    pub name: String,
+    pub volume: f32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Definition {
+    pub loops: Vec<Loop>,
+    pub includes: Vec<Include>,
 }
 
 pub fn wave_path(raw: &str) -> Option<String> {
@@ -76,6 +92,19 @@ pub fn manifest(bytes: &[u8]) -> Result<Vec<String>> {
     Ok(files)
 }
 
+fn parse_volume(v: &str) -> f32 {
+    let value = |x: &str| {
+        x.trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .unwrap_or(0.)
+            .clamp(0., 1.)
+    };
+    v.split_once(',')
+        .map_or_else(|| value(v), |(a, b)| (value(a) + value(b)) * 0.5)
+}
+
 fn looping(t: &mut Tokens<'_>) -> Result<Option<Loop>> {
     let (mut path, mut volume, mut radius) = (None, 1., None);
     loop {
@@ -87,17 +116,7 @@ fn looping(t: &mut Tokens<'_>) -> Result<Option<Loop>> {
         if k.eq_ignore_ascii_case("wave") {
             path = wave_path(v);
         } else if k.eq_ignore_ascii_case("volume") {
-            let value = |x: &str| {
-                x.trim()
-                    .parse::<f32>()
-                    .ok()
-                    .filter(|f| f.is_finite())
-                    .unwrap_or(0.)
-                    .clamp(0., 1.)
-            };
-            volume = v
-                .split_once(',')
-                .map_or_else(|| value(v), |(a, b)| (value(a) + value(b)) * 0.5);
+            volume = parse_volume(v);
         } else if k.eq_ignore_ascii_case("radius") {
             radius = v
                 .trim()
@@ -115,7 +134,30 @@ fn looping(t: &mut Tokens<'_>) -> Result<Option<Loop>> {
     }))
 }
 
-pub fn definitions(bytes: &[u8]) -> Result<HashMap<String, Vec<Loop>>> {
+fn reference(t: &mut Tokens<'_>) -> Result<Option<Include>> {
+    let (mut name, mut volume) = (None, 1.);
+    loop {
+        let k = t.value()?;
+        if k == "}" {
+            break;
+        }
+        let v = t.value()?;
+        if k.eq_ignore_ascii_case("name") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 256 {
+                name = Some(trimmed.to_ascii_lowercase());
+            }
+        } else if k.eq_ignore_ascii_case("volume") {
+            volume = parse_volume(v);
+        }
+        skip(t, v)?;
+    }
+    Ok(name
+        .filter(|_| volume > 0.)
+        .map(|name| Include { name, volume }))
+}
+
+pub fn parse_definitions(bytes: &[u8]) -> Result<HashMap<String, Definition>> {
     ensure!(bytes.len() <= MAX_SCRIPT, "oversize soundscape");
     let text = String::from_utf8_lossy(bytes);
     let mut t = Tokens::new(text.trim_end_matches('\0'));
@@ -127,22 +169,95 @@ pub fn definitions(bytes: &[u8]) -> Result<HashMap<String, Vec<Loop>>> {
             continue;
         }
         let mut loops = vec![];
+        let mut includes = vec![];
         loop {
             let k = t.value()?;
             if k == "}" {
                 break;
             }
             let v = t.value()?;
-            if k.eq_ignore_ascii_case("playlooping") && v == "{" && loops.len() < 8 {
+            if k.eq_ignore_ascii_case("playlooping") && v == "{" && loops.len() < MAX_LOOPS {
                 if let Some(bed) = looping(&mut t)? {
                     loops.push(bed);
+                }
+            } else if k.eq_ignore_ascii_case("playsoundscape")
+                && v == "{"
+                && includes.len() < MAX_INCLUDES
+            {
+                if let Some(inc) = reference(&mut t)? {
+                    includes.push(inc);
                 }
             } else {
                 skip(&mut t, v)?;
             }
         }
-        if !loops.is_empty() && !name.is_empty() && name.len() <= 256 {
-            result.entry(name.to_ascii_lowercase()).or_insert(loops);
+        if (!loops.is_empty() || !includes.is_empty())
+            && !name.is_empty()
+            && name.len() <= 256
+            && result.len() < MAX_ENTRIES
+        {
+            result
+                .entry(name.to_ascii_lowercase())
+                .or_insert(Definition { loops, includes });
+        }
+    }
+    Ok(result)
+}
+
+/// Expand `playsoundscape` references with bounded depth (`<= 4`) and a cycle
+/// guard, preserving loop caps and multiplicative volume scaling.
+pub fn resolve(table: &HashMap<String, Definition>, name: &str) -> Vec<Loop> {
+    fn expand<'a>(
+        table: &'a HashMap<String, Definition>,
+        name: &'a str,
+        gain: f32,
+        depth: u8,
+        stack: &mut Vec<&'a str>,
+        out: &mut Vec<Loop>,
+    ) {
+        if out.len() >= MAX_LOOPS || stack.contains(&name) {
+            return;
+        }
+        let Some(def) = table.get(name) else {
+            return;
+        };
+        stack.push(name);
+        for bed in &def.loops {
+            if out.len() >= MAX_LOOPS {
+                break;
+            }
+            let volume = (bed.volume * gain).clamp(0., 1.);
+            if volume > 0. {
+                out.push(Loop {
+                    path: bed.path.clone(),
+                    volume,
+                    radius: bed.radius,
+                });
+            }
+        }
+        if depth < MAX_NESTING {
+            for inc in &def.includes {
+                if out.len() >= MAX_LOOPS {
+                    break;
+                }
+                expand(table, &inc.name, gain * inc.volume, depth + 1, stack, out);
+            }
+        }
+        stack.pop();
+    }
+    let mut out = vec![];
+    let mut stack = vec![];
+    expand(table, name, 1., 0, &mut stack, &mut out);
+    out
+}
+
+pub fn definitions(bytes: &[u8]) -> Result<HashMap<String, Vec<Loop>>> {
+    let table = parse_definitions(bytes)?;
+    let mut result = HashMap::new();
+    for name in table.keys() {
+        let loops = resolve(&table, name);
+        if !loops.is_empty() {
+            result.insert(name.clone(), loops);
         }
     }
     Ok(result)
@@ -181,6 +296,46 @@ mod tests {
         assert!(definitions(b"room { playlooping { wave file.wav }").is_err());
         assert!(manifest(&vec![0; MAX_SCRIPT + 1]).is_err());
         assert!(definitions(format!("room {{ other {}", "{".repeat(17)).as_bytes()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn playsoundscape_follows_bounded_nesting_and_breaks_cycles() -> Result<()> {
+        let map = definitions(
+            br#"
+            "d0" { playsoundscape { name "d1" volume "0.5" } }
+            "d1" {
+                playlooping { wave "a.wav" volume "0.8" }
+                playsoundscape { name "d2" }
+            }
+            "d2" { playsoundscape { name "d3" } }
+            "d3" { playsoundscape { name "d4" } }
+            "d4" {
+                playlooping { wave "at4.wav" volume "0.4" }
+                playsoundscape { name "d5" }
+            }
+            "d5" { playlooping { wave "too_deep.wav" volume "1.0" } }
+            "cyc_a" {
+                playlooping { wave "ca.wav" volume "0.5" }
+                playsoundscape { name "cyc_b" }
+            }
+            "cyc_b" {
+                playlooping { wave "cb.wav" volume "0.5" }
+                playsoundscape { name "cyc_a" }
+            }
+            "#,
+        )?;
+        let d0 = &map["d0"];
+        assert_eq!(d0.len(), 2);
+        assert_eq!(d0[0].path, "sound/a.wav");
+        assert!((d0[0].volume - 0.4).abs() < 1e-6);
+        assert_eq!(d0[1].path, "sound/at4.wav");
+        assert!((d0[1].volume - 0.2).abs() < 1e-6);
+
+        let cyc = &map["cyc_a"];
+        assert_eq!(cyc.len(), 2);
+        assert_eq!(cyc[0].path, "sound/ca.wav");
+        assert_eq!(cyc[1].path, "sound/cb.wav");
         Ok(())
     }
 }

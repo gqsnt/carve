@@ -102,7 +102,10 @@ impl Atmosphere {
 }
 
 fn exposure(entities: &Entities, hdr: bool) -> f32 {
-    let base = if hdr { 1.6 } else { 2. };
+    if !hdr {
+        return 2.;
+    }
+    let base = 1.6;
     let controllers: HashSet<_> = entities
         .iter()
         .filter(|e| e.class() == "env_tonemap_controller" && !e.disabled())
@@ -264,10 +267,12 @@ mod tests {
         };
         assert_eq!(exposure(&Entities::default(), true), 1.6);
         assert_eq!(exposure(&Entities::default(), false), 2.);
-        assert_eq!(exposure(&entities(1.)?, false), 1.5);
+        assert_eq!(exposure(&entities(1.)?, false), 2.);
+        assert_eq!(exposure(&entities(0.)?, false), 2.);
+        assert_eq!(exposure(&entities(100.)?, false), 2.);
         assert_eq!(exposure(&entities(1.)?, true), 1.2);
-        assert_eq!(exposure(&entities(0.)?, false), 0.8);
-        assert_eq!(exposure(&entities(100.)?, false), 2.4);
+        assert_eq!(exposure(&entities(0.)?, true), 0.8);
+        assert_eq!(exposure(&entities(100.)?, true), 2.4);
         Ok(())
     }
 

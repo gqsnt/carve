@@ -140,21 +140,26 @@ fn architecture(base_color:vec3f, semantic:u32, p:vec3f, n:vec3f, d:vec3f, g:vec
     return c;
 }
 
-fn finish(rgb:vec3f)->vec3f{
-    // Compress highlights past diffuse white without lifting dark channels.
-    let x=max(rgb,vec3f(0.));
-    let high=max(x-0.63,vec3f(0.));
-    let linear=min(x,vec3f(0.63))+high/(1.+high*2.7);
+fn grade(linear:vec3f)->vec3f{
     if view.sun.w>0. {
         // Source RGB8 tables are display-referred. Sample between texel
         // centers, then return to linear light before fog and blending.
-        let rgb=select(1.055*pow(linear,vec3f(1./2.4))-0.055,12.92*linear,linear<=vec3f(0.0031308));
+        let clamped=clamp(linear,vec3f(0.),vec3f(1.));
+        let rgb=select(1.055*pow(clamped,vec3f(1./2.4))-0.055,12.92*clamped,clamped<=vec3f(0.0031308));
         let n=vec3f(textureDimensions(correction));
         let out_rgb=textureSampleLevel(correction,edge,(rgb*(n-1.)+0.5)/n,0.).rgb;
         let graded=select(pow((out_rgb+0.055)/1.055,vec3f(2.4)),out_rgb/12.92,out_rgb<=vec3f(0.04045));
         return mix(linear,graded,view.sun.w);
     }
     return linear;
+}
+
+fn finish(rgb:vec3f)->vec3f{
+    // Compress highlights past diffuse white without lifting dark channels.
+    let x=max(rgb,vec3f(0.));
+    let high=max(x-0.63,vec3f(0.));
+    let linear=min(x,vec3f(0.63))+high/(1.+high*2.7);
+    return grade(linear);
 }
 
 fn primary(sheet:texture_2d_array<f32>,i:Varying,dx:vec2f,dy:vec2f)->vec4f {
@@ -176,8 +181,8 @@ fn color(i:Varying, texel:vec4f,dx:vec4f,dy:vec4f,grad:vec3f)->vec4f {
     let textured=(flags&1u)!=0u;
     var image=texel;
     if is_box {
-        if textured {return vec4f(image.rgb*i.tint.rgb,1.);}
-        return vec4f(sky(normalize(i.world)),1.);
+        let backdrop=select(sky(normalize(i.world)),image.rgb*i.tint.rgb,textured);
+        return vec4f(grade(backdrop),1.);
     }
     if (flags&2u)!=0u{
         let second=textureSampleGrad(detail,wrap,i.uv.zw,i32(i.params.y),dx.zw,dy.zw);

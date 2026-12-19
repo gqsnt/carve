@@ -358,6 +358,7 @@ fn commit_retargets_soundscape_without_reopening_the_device() -> Result<()> {
         contacts: Contacts::default(),
         tracks: Default::default(),
         assets: None,
+        game: None,
     };
     let mut audio = Audio::with_sink(empty(), TickRate::Source, Volume::default(), true)
         .context("null device supervisor")?;
@@ -398,6 +399,7 @@ fn transfer_silences_queued_old_map_music() -> Result<()> {
         Soundscape {
             contacts: Contacts::default(),
             assets: None,
+            game: None,
             tracks: Default::default(),
         },
         TickRate::Hundred,

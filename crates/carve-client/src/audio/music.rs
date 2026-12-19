@@ -210,7 +210,9 @@ impl Room {
         self.at = frame.at.is_finite().then_some(frame.at);
         // Overlapping copies of the same ambient bed must not stack.
         // Prefer the nearest audible room, then a map-wide fallback.
-        self.soundscape = self.at.and_then(|at| {
+        // Keep the last active soundscape playing after leaving every radius
+        // until another soundscape takes over (Source Engine persistence).
+        if let Some(next) = self.at.and_then(|at| {
             self.sources
                 .iter()
                 .filter(|s| s.track.soundscape && s.track.playing)
@@ -228,7 +230,9 @@ impl Room {
                 })
                 .min_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(id, _)| id)
-        });
+        }) {
+            self.soundscape = Some(next);
+        }
         for cue in frame.sounds.into_iter().flatten() {
             if let Some(s) = self.sources.iter_mut().find(|s| s.track.id == cue.entity) {
                 s.set(cue.action);
@@ -255,8 +259,12 @@ impl Room {
             if !s.track.playing {
                 continue;
             }
-            let gain = if s.track.soundscape && Some(s.track.id) != self.soundscape {
-                0.
+            let gain = if s.track.soundscape {
+                if Some(s.track.id) == self.soundscape {
+                    s.track.gain
+                } else {
+                    0.
+                }
             } else {
                 s.track.volume(self.at)
             };

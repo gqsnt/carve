@@ -84,6 +84,7 @@ impl History {
 pub(crate) struct Soundscape {
     contacts: Contacts,
     assets: Option<Assets>,
+    game: Option<std::path::PathBuf>,
     tracks: music::Playlist,
 }
 impl Soundscape {
@@ -94,18 +95,13 @@ impl Soundscape {
         game: Option<&std::path::Path>,
     ) -> Self {
         let tracks = music::Playlist::new(&arena.map.entities, &arena.name, game);
-        let mut assets = assets.fork();
-        if let Some(game) = game {
-            let sound = game.join("hl2/hl2_sound_misc_dir.vpk");
-            if sound.is_file()
-                && let Err(e) = assets.mount_vpk(&sound)
-            {
-                eprintln!("Base audio archive unavailable ({e})");
-            }
-        }
+        // Defer appending hl2_sound_misc_dir.vpk until after cstrike references
+        // are mounted on each worker so CS:S waves always override HL2 waves on
+        // both raw and cooked loads.
         Self {
             contacts: Contacts::new(scene),
-            assets: (game.is_some() || !tracks.is_empty()).then_some(assets),
+            assets: (game.is_some() || !tracks.is_empty()).then(|| assets.fork()),
+            game: game.map(std::path::Path::to_owned),
             tracks,
         }
     }
@@ -215,7 +211,19 @@ impl Audio {
             .assets
             .as_ref()
             .filter(|_| levels.archive_cues)
-            .map(Assets::installed);
+            .map(|a| {
+                let mut files = a.installed();
+                if let Some(game) = scene.game.as_deref() {
+                    let _ = files.mount_references(game, effects::FILES.iter().map(|v| v.1));
+                    let sound = game.join("hl2/hl2_sound_misc_dir.vpk");
+                    if sound.is_file()
+                        && let Err(e) = files.mount_vpk(&sound)
+                    {
+                        eprintln!("Base audio archive unavailable ({e})");
+                    }
+                }
+                files
+            });
         let shared = audio.control.clone();
         let worker = thread::Builder::new()
             .name("carve-audio".into())
@@ -321,6 +329,7 @@ impl Audio {
             Soundscape {
                 contacts: Contacts::default(),
                 assets: None,
+                game: None,
                 tracks: Default::default(),
             },
             TickRate::Hundred,
