@@ -2,6 +2,8 @@
 //! lookups, never commands or untrusted filesystem paths.
 mod archive;
 mod bytes;
+mod keyvalues;
+pub mod soundscape;
 pub use archive::{AssetStats, Assets, normalize};
 mod physics;
 pub use physics::{ImportStats, import_props};

@@ -1,76 +1,11 @@
 //! Static material parameters, including recursively patched materials.
 //! A material can only reference a normalized path inside an archive.
-use crate::{Assets, normalize};
+use crate::{Assets, keyvalues::Tokens, normalize};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
 
 const MAX_TEXT: usize = 256 * 1024;
 type Fields = BTreeMap<String, String>;
-
-struct Tokens<'a> {
-    s: &'a str,
-    left: usize,
-    repaired: bool,
-}
-impl<'a> Tokens<'a> {
-    fn next(&mut self) -> Result<Option<&'a str>> {
-        loop {
-            self.s = self
-                .s
-                .trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\u{feff}');
-            if let Some(t) = self.s.strip_prefix("//") {
-                self.s = t.split_once(['\r', '\n']).map_or("", |(_, rest)| rest);
-            } else if let Some(t) = self.s.strip_prefix("/*") {
-                self.s = t.split_once("*/").context("unfinished material comment")?.1;
-            } else {
-                break;
-            }
-        }
-        let Some(&first) = self.s.as_bytes().first() else {
-            return Ok(None);
-        };
-        self.left = self.left.checked_sub(1).context("material token budget")?;
-        let token = match first {
-            b'"' => {
-                let (v, rest) = self.s[1..]
-                    .split_once('"')
-                    .context("unclosed material string")?;
-                self.s = rest;
-                v
-            }
-            b'{' | b'}' => {
-                let (v, rest) = self.s.split_at(1);
-                self.s = rest;
-                v
-            }
-            _ => {
-                let len = self
-                    .s
-                    .find(|c: char| c.is_ascii_whitespace() || matches!(c, '{' | '}' | '"'))
-                    .unwrap_or(self.s.len());
-                ensure!(len > 0, "invalid material token");
-                let (v, mut rest) = self.s.split_at(len);
-                // Old exports occasionally leave the trailing quote on a
-                // bare token. Only accept one at an unambiguous line end.
-                if let Some(after) = rest.strip_prefix('"')
-                    && after
-                        .trim_start_matches([' ', '\t'])
-                        .starts_with(['\r', '\n'])
-                {
-                    rest = after;
-                    self.repaired = true;
-                }
-                self.s = rest;
-                v
-            }
-        };
-        ensure!(token.len() <= 4096, "material token too long");
-        Ok(Some(token))
-    }
-    fn value(&mut self) -> Result<&'a str> {
-        self.next()?.context("unexpected end of material")
-    }
-}
 
 #[derive(Default, Debug)]
 struct Definition {
@@ -151,11 +86,7 @@ fn block(tokens: &mut Tokens<'_>, d: &mut Definition, group: Group, depth: u8) -
 fn parse(data: &[u8]) -> Result<Definition> {
     ensure!(data.len() <= MAX_TEXT, "oversized material");
     let text = String::from_utf8_lossy(data.split(|&v| v == 0).next().unwrap_or_default());
-    let mut tokens = Tokens {
-        s: &text,
-        left: 16384,
-        repaired: false,
-    };
+    let mut tokens = Tokens::new(&text);
     let shader = tokens.value()?.trim().to_ascii_lowercase();
     ensure!(
         !shader.is_empty() && shader.len() <= 128 && tokens.value()? == "{",

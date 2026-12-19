@@ -84,11 +84,16 @@ impl History {
 pub(crate) struct Soundscape {
     contacts: Contacts,
     assets: Option<Assets>,
-    tracks: Vec<music::Track>,
+    tracks: music::Playlist,
 }
 impl Soundscape {
-    pub fn new(scene: &Scene, map: &Map, assets: &Assets, game: Option<&std::path::Path>) -> Self {
-        let tracks = music::sources(&map.entities);
+    pub fn new(
+        scene: &Scene,
+        arena: &carve_server::Arena,
+        assets: &Assets,
+        game: Option<&std::path::Path>,
+    ) -> Self {
+        let tracks = music::Playlist::new(&arena.map.entities, &arena.name, game);
         let mut assets = assets.fork();
         if let Some(game) = game {
             let sound = game.join("hl2/hl2_sound_misc_dir.vpk");
@@ -225,7 +230,7 @@ impl Audio {
         audio.play(scene.assets, scene.tracks, 0);
         Some(audio)
     }
-    fn play(&mut self, assets: Option<Assets>, tracks: Vec<music::Track>, generation: u32) {
+    fn play(&mut self, assets: Option<Assets>, tracks: music::Playlist, generation: u32) {
         self.listener = None;
         if !tracks.is_empty()
             && let Some(assets) = assets
@@ -316,7 +321,7 @@ impl Audio {
             Soundscape {
                 contacts: Contacts::default(),
                 assets: None,
-                tracks: Vec::new(),
+                tracks: Default::default(),
             },
             TickRate::Hundred,
             levels,

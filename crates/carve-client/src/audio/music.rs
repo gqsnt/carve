@@ -1,5 +1,6 @@
 //! The decoder owns the map soundscape. Only listener poses, typed inputs
 //! and a small bounded FIFO of mixed stereo blocks cross thread boundaries.
+mod playlist;
 use super::driver::Song;
 use super::mixer::{BLOCK, Control, Music};
 use carve_assets::Assets;
@@ -8,6 +9,7 @@ use carve_sim::{
     Vec3,
     game::{MapSound, SoundAction},
 };
+pub(super) use playlist::Playlist;
 use std::{
     sync::{Arc, atomic::Ordering, mpsc::Receiver},
     thread,
@@ -33,6 +35,7 @@ pub(super) struct Track {
     area: Option<(Vec3, f32)>,
     repeat: bool,
     playing: bool,
+    soundscape: bool,
     startup: Vec<(Duration, SoundAction)>,
 }
 
@@ -41,16 +44,7 @@ fn global(e: Entity<'_>) -> bool {
 }
 
 fn track(e: Entity<'_>) -> Option<Track> {
-    let raw = e
-        .string("message")
-        .trim_start_matches(['*', '#', '@', '^', '>', '<', '~', ')', '(', '!']);
-    let mut path = carve_assets::normalize(raw)?;
-    if !path.ends_with(".mp3") && !path.ends_with(".wav") {
-        return None;
-    }
-    if !path.starts_with("sound/") {
-        path.insert_str(0, "sound/");
-    }
+    let path = carve_assets::soundscape::wave_path(e.string("message"))?;
     let repeat = e.flags() & ONCE == 0;
     let area = (e.flags() & EVERYWHERE == 0)
         .then(|| (e.origin(), e.number("radius", 1250.).clamp(1., 65536.)));
@@ -59,6 +53,7 @@ fn track(e: Entity<'_>) -> Option<Track> {
         path,
         area,
         repeat,
+        soundscape: false,
         gain: (e.number("health", 10.) / 10.).clamp(0., 1.),
         playing: global(e) || (area.is_some() && repeat && e.flags() & SILENT == 0),
         startup: Vec::new(),
@@ -156,13 +151,24 @@ impl Stream {
             return false;
         };
         let mut part = [0.; BLOCK];
-        if song.read(&mut part) == 0
-            && (!self.started || !self.track.repeat || !song.rewind() || song.read(&mut part) == 0)
-        {
-            self.set(SoundAction::Stop);
+        // The end of a loop can be anywhere in a device block. Fill the
+        // tail from the beginning without inserting a block of silence.
+        let mut filled = 0;
+        while filled < BLOCK {
+            let frames = song.read(&mut part[filled..]);
+            if frames != 0 {
+                self.started = true;
+                filled += 2 * frames;
+            } else if self.started && self.track.repeat && song.rewind() {
+                self.started = false;
+            } else {
+                self.set(SoundAction::Stop);
+                break;
+            }
+        }
+        if filled == 0 {
             return false;
         }
-        self.started = true;
         for (s, x) in block.iter_mut().zip(part) {
             if x.is_finite() {
                 *s += x.clamp(-1., 1.) * gain;
@@ -176,6 +182,7 @@ struct Room {
     assets: Assets,
     sources: Vec<Stream>,
     at: Option<Vec3>,
+    soundscape: Option<u16>,
 }
 impl Room {
     fn new(assets: Assets, tracks: Vec<Track>) -> Self {
@@ -195,11 +202,33 @@ impl Room {
             assets,
             sources,
             at: None,
+            soundscape: None,
         }
     }
 
     fn listen(&mut self, frame: Listener) {
         self.at = frame.at.is_finite().then_some(frame.at);
+        // Overlapping copies of the same ambient bed must not stack.
+        // Prefer the nearest audible room, then a map-wide fallback.
+        self.soundscape = self.at.and_then(|at| {
+            self.sources
+                .iter()
+                .filter(|s| s.track.soundscape && s.track.playing)
+                .filter_map(|s| {
+                    let d = if let Some((origin, radius)) = s.track.area {
+                        let d = at.distance_squared(origin);
+                        if d >= radius * radius {
+                            return None;
+                        }
+                        d
+                    } else {
+                        f32::INFINITY
+                    };
+                    Some((s.track.id, d))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(id, _)| id)
+        });
         for cue in frame.sounds.into_iter().flatten() {
             if let Some(s) = self.sources.iter_mut().find(|s| s.track.id == cue.entity) {
                 s.set(cue.action);
@@ -226,7 +255,11 @@ impl Room {
             if !s.track.playing {
                 continue;
             }
-            let gain = s.track.volume(self.at);
+            let gain = if s.track.soundscape && Some(s.track.id) != self.soundscape {
+                0.
+            } else {
+                s.track.volume(self.at)
+            };
             if gain == 0. || voices == VOICES || bytes + s.bytes > MAX_BYTES {
                 // Inactive rooms never retain decoders. One-shot events
                 // outside earshot must not start later on entering the room.
@@ -252,13 +285,14 @@ impl Room {
 // scene to drop it. The device owns the independent, wait-free consumer.
 pub(super) type Feed = Arc<std::sync::Mutex<rtrb::Producer<Music>>>;
 pub(super) fn run(
-    assets: Assets,
-    tracks: Vec<Track>,
+    mut assets: Assets,
+    playlist: Playlist,
     listener: Receiver<Listener>,
     output: Feed,
     control: Arc<Control>,
     scene: u32,
 ) {
+    let tracks = playlist.resolve(&mut assets);
     let mut room = Room::new(assets, tracks);
     if room.sources.is_empty() {
         return;

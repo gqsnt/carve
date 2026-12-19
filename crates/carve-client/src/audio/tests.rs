@@ -295,8 +295,16 @@ fn ambient_from_virtual_archive_decodes_into_music_bus() -> Result<()> {
     let tx = Arc::new(std::sync::Mutex::new(tx));
     let shared = control.clone();
     let (_sender, events) = mpsc::sync_channel(4);
-    let worker =
-        thread::spawn(move || music::run(assets, music::tracks(&entities), events, tx, shared, 0));
+    let worker = thread::spawn(move || {
+        music::run(
+            assets,
+            music::Playlist::new(&entities, "test", None),
+            events,
+            tx,
+            shared,
+            0,
+        )
+    });
     let mut audible = 0;
     for _ in 0..110 {
         let limit = Instant::now() + std::time::Duration::from_secs(2);
@@ -348,7 +356,7 @@ fn movement_and_mix_no_steady_allocations() {
 fn commit_retargets_soundscape_without_reopening_the_device() -> Result<()> {
     let empty = || Soundscape {
         contacts: Contacts::default(),
-        tracks: Vec::new(),
+        tracks: Default::default(),
         assets: None,
     };
     let mut audio = Audio::with_sink(empty(), TickRate::Source, Volume::default(), true)
@@ -390,7 +398,7 @@ fn transfer_silences_queued_old_map_music() -> Result<()> {
         Soundscape {
             contacts: Contacts::default(),
             assets: None,
-            tracks: Vec::new(),
+            tracks: Default::default(),
         },
         TickRate::Hundred,
     );
