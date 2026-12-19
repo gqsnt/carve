@@ -265,6 +265,7 @@ impl GhostBot {
         rate: carve_sim::TickRate,
         board: Board,
         media: carve_db::archive::Media,
+        initial_io: Box<MapState>,
     ) -> Result<Self> {
         use carve_db::archive::Media;
         let (record, splits, data, inputs) = match media {
@@ -326,7 +327,7 @@ impl GhostBot {
             .map(|v| cin::Table::build(map, &v, record.run))
             .transpose()?;
         let mut bot = Self::prepare(record, replay, splits, false, rate, u16::MAX, 0)?;
-        bot.preview = Some(Box::default());
+        bot.preview = Some(initial_io);
         bot.playback = Some(Box::new(Playback {
             rate: 4,
             paused: false,

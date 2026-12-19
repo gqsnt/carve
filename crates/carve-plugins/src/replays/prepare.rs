@@ -86,6 +86,7 @@ impl ReplayLoad {
             .map_err(|e| anyhow::anyhow!("replay worker: {e}"))?;
         let arena = shared.playback_map.clone().context("missing replay map")?;
         let rate = shared.cfg.rate;
+        let initial_io = Box::new(shared.initial_io.clone());
         let signal = Arc::downgrade(task);
         let prepared = shared.prepared.clone();
         let reply = signal.clone();
@@ -96,7 +97,13 @@ impl ReplayLoad {
                     let _permit = permit;
                     if let Some(task) = signal.upgrade() {
                         let bot = media.and_then(|m| {
-                            GhostBot::from_archive(arena.as_ref().as_ref(), rate, task.board, m)
+                            GhostBot::from_archive(
+                                arena.as_ref().as_ref(),
+                                rate,
+                                task.board,
+                                m,
+                                initial_io,
+                            )
                         });
                         prepared.fetch_add(1, Ordering::Relaxed);
                         let _ = task.prepared.set(bot);
@@ -121,7 +128,13 @@ impl ReplayLoad {
             // thread or shared map. Use the same decoder synchronously.
             self.0.prepared.get_or_init(|| {
                 let media = s.shared.db.read_media(self.0.id)?;
-                GhostBot::from_archive(s.map, s.physics().rate, self.0.board, media)
+                GhostBot::from_archive(
+                    s.map,
+                    s.physics().rate,
+                    self.0.board,
+                    media,
+                    Box::new(s.initial_io()),
+                )
             });
         } else {
             self.start(s.shared)?;

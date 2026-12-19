@@ -3044,8 +3044,7 @@ fn authoritative_box_edits_are_atomic_and_clear() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn lobby_spawn_class_seeds_start_io_and_verifies_lcl1() -> Result<()> {
+fn lobby_class_map() -> Result<Map> {
     let mut b = CollisionBuilder::default();
     b.cuboid(
         Bounds::new(Vec3::new(-4000., -4000., -64.), Vec3::new(4000., 4000., 0.)),
@@ -3082,12 +3081,30 @@ fn lobby_spawn_class_seeds_start_io_and_verifies_lcl1() -> Result<()> {
         { "classname" "info_player_counterterrorist" "origin" "-2000 0 80" "angles" "0 0 0" }
         { "classname" "info_player_counterterrorist" "origin" "-1940 32 80" "angles" "0 0 0" }
     "#;
-    let m = Map::compile(Level {
+    Map::compile(Level {
         collision: b.finish(),
         entities: Entities::parse(source.to_vec())?,
         models: vec![world_model()],
-    })?;
+    })
+}
 
+#[test]
+fn practice_from_replay_keeps_lobby_class_at_the_negated_filter() -> Result<()> {
+    let m = lobby_class_map()?;
+    let mut h = host(&m)?;
+    let mut r = h.join(&m, "Runner", false)?;
+    seed_replay(&mut h, &r, 100)?;
+    h.command(&m, &mut r, "!spec wr")?;
+    assert_eq!(r.view_io().classname(&m), "beginner");
+    h.command(&m, &mut r, "!p")?;
+    assert_eq!(r.io.classname(&m), "beginner");
+    assert!(!h.step(&m, &mut r, UserCmd::default())?.teleported);
+    Ok(())
+}
+
+#[test]
+fn lobby_spawn_class_seeds_start_io_and_verifies_lcl1() -> Result<()> {
+    let m = lobby_class_map()?;
     let dir = std::env::temp_dir().join(format!("carve-lobby-class-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
