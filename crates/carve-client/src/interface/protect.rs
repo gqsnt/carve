@@ -1,5 +1,5 @@
 use super::*;
-use crate::input::Button;
+use crate::input::{Button, InputOwner};
 use carve_net::{
     Readout,
     menu::{Choice, Kind},
@@ -27,7 +27,6 @@ impl Intent {
     pub fn back(&self, stance: Stance) -> bool {
         self.command().is_some_and(|c| match c.action {
             Action::Restart | Action::Main | Action::Bonus => true,
-            Action::Practice => stance == Stance::Spectate && c.args.is_empty(),
             Action::Spectate | Action::Replay => {
                 ReplayTarget::parse(c.args) == Some(ReplayTarget::Off)
                     || c.action == Action::Spectate
@@ -36,6 +35,23 @@ impl Intent {
             }
             _ => false,
         })
+    }
+
+    pub fn command_owner(&self, stance: Stance) -> Option<InputOwner> {
+        if self.back(stance) {
+            Some(InputOwner::Play)
+        } else if self.watch()
+            || stance == Stance::Spectate
+                && self
+                    .command()
+                    .is_some_and(|c| c.action == Action::Practice && c.args.is_empty())
+        {
+            // Practice can fail. The next local play press can reclaim capture
+            // once the server has actually taken us out of spectate.
+            Some(InputOwner::Watch)
+        } else {
+            None
+        }
     }
 
     pub fn watch(&self) -> bool {
@@ -205,11 +221,47 @@ mod tests {
     use super::*;
     #[test]
     fn intentional_spectate_exits_return_input_to_play() {
-        for line in ["!p", "!practice", "!spec", "!spec NONE", "!r"] {
+        for line in ["!spec", "!spec NONE", "!r"] {
             assert!(Intent::Command(Text::from(line).unwrap()).back(Stance::Spectate));
         }
         for line in ["!spec #1", "!spec next", "!seek back", "!p extra"] {
             assert!(!Intent::Command(Text::from(line).unwrap()).back(Stance::Spectate));
+        }
+    }
+
+    #[test]
+    fn rejected_practice_keeps_the_watch_pointer_and_scrubber() {
+        use crate::input::{Controls, Key};
+        use crate::render::hud::Scrub;
+        let mut ui = Interface::default();
+        ui.mode_hud.show_scrub = true;
+        let timeline = carve_net::ReplayTimeline {
+            tick: 20,
+            last: 100,
+            quarters: 4,
+            cin: false,
+        };
+        let mut controls = Controls::default();
+        let key = Key::code(KeyCode::KeyW);
+        for line in ["!p", "!practice"] {
+            controls.route(InputOwner::Watch);
+            let request = Intent::Command(Text::from(line).unwrap());
+            assert!(!request.back(Stance::Spectate));
+            controls.route(request.command_owner(Stance::Spectate).unwrap());
+            controls.play_press(key, Stance::Spectate);
+            assert_eq!(controls.owner, InputOwner::Watch);
+            assert_eq!(
+                ui.modal().input(true, controls.owner, false),
+                ModalInput::Pointer
+            );
+            assert_eq!(
+                Scrub::hit(&ui, [1600., 900.], [800., 832.], timeline),
+                Some(Scrub::Tick(50))
+            );
+            controls.key(key, false);
+            controls.play_press(key, Stance::Practice);
+            assert_eq!(controls.owner, InputOwner::Play);
+            controls.key(key, false);
         }
     }
 

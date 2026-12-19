@@ -220,8 +220,7 @@ impl Session {
             }
             Intent::Command(_) | Intent::Navigate(_) | Intent::Ask(..) => {
                 if let Screen::Game(p) = &mut self.screen {
-                    let watching = intent.watch();
-                    let back = intent.back(p.game.stance());
+                    let owner = intent.command_owner(p.game.stance());
                     match intent {
                         Intent::Command(line) => {
                             if p.ui.edit_zone(&mut p.game, &line) {
@@ -281,14 +280,14 @@ impl Session {
                         self.lobby.back_to_game(p);
                         self.frame_period = super::frame_period(self.lobby.options.fps);
                     }
-                    if p.ui.modal() != ClientModal::Console || watching || back {
+                    if p.ui.modal() != ClientModal::Console || owner.is_some() {
                         if p.ui.modal() != ClientModal::Play {
                             self.last_tick = std::time::Instant::now();
                             p.ui.open(&mut p.game, ClientModal::Play);
                         }
-                        if back {
-                            p.game.controls.route(InputOwner::Play);
-                        } else if watching || p.game.stance() == carve_plugins::Stance::Spectate {
+                        if let Some(owner) = owner {
+                            p.game.controls.route(owner);
+                        } else if p.game.stance() == carve_plugins::Stance::Spectate {
                             p.game.controls.route(InputOwner::Watch);
                         }
                     }

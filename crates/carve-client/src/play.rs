@@ -1,6 +1,5 @@
 use crate::{
     game::Game,
-    input::InputOwner,
     interface::{ClientModal, Intent, Interface},
     options::{Level, Options},
     render::{Gpu, World, actors::Actors, hud::Hud, view_pass},
@@ -529,10 +528,8 @@ impl PreparedScene {
             // A local --command !bot owns the pointer just like a typed
             // request. Never change capture on an incoming camera update.
             let request = Intent::Command(*line);
-            if request.back(game.stance()) {
-                game.controls.route(InputOwner::Play);
-            } else if request.watch() {
-                game.controls.route(InputOwner::Watch);
+            if let Some(owner) = request.command_owner(game.stance()) {
+                game.controls.route(owner);
             }
         }
 
