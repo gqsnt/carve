@@ -186,7 +186,7 @@ impl Canvas<'_> {
             );
         }
         let prompt = chat.active().send.label();
-        if ui.studio.active {
+        if ui.in_studio() {
             self.text(Body, prompt, x + 18., y + h - 24., MINT);
             self.text(Body, "Press Y to write", x + 102., y + h - 24., SUB);
         } else {

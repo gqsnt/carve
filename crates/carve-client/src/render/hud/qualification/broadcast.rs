@@ -221,7 +221,7 @@ impl Hud {
         use crate::input::{InputOwner, Key};
         use crate::{
             config::ModeHud,
-            interface::{Panel, studio::Region},
+            interface::{ClientModal, studio::Region},
         };
         use winit::keyboard::KeyCode;
         let mode = g.mode();
@@ -261,11 +261,11 @@ impl Hud {
         }
         ui.update(g, std::time::Duration::ZERO);
         assert!(ui.cinema());
-        for panel in [Panel::Chat, Panel::Console] {
+        for panel in [ClientModal::Chat, ClientModal::Console] {
             ui.open(g, panel);
             self.prepare(gpu, g, ui);
             assert!(self.visible());
-            ui.open(g, Panel::Play);
+            ui.open(g, ClientModal::Play);
             g.controls.route(InputOwner::Watch);
             self.prepare(gpu, g, ui);
             assert!(ui.cinema() && !self.visible());

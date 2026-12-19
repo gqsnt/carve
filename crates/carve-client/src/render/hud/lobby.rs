@@ -20,15 +20,58 @@ const INK: Color = [7, 28, 40, 255];
 
 const LINE: Color = [159, 195, 217, 52];
 
+/// Only the submitted layout may replace the click targets. Preparing a
+/// second frame (including a discarded frame) never edits the live menu.
+#[derive(Default)]
+pub(super) struct MenuOutput {
+    hits: Vec<Hit>,
+    selected: usize,
+    offset: usize,
+    visible: usize,
+}
+
+struct Menu<'a> {
+    source: &'a Lobby,
+    out: &'a mut MenuOutput,
+}
+
+impl std::ops::Deref for Menu<'_> {
+    type Target = Lobby;
+    fn deref(&self) -> &Lobby {
+        self.source
+    }
+}
+
+impl MenuOutput {
+    fn begin<'a>(&'a mut self, source: &'a Lobby) -> Menu<'a> {
+        self.hits.clear();
+        self.selected = source.selected;
+        self.offset = source.offset;
+        self.visible = source.visible;
+        Menu { source, out: self }
+    }
+
+    fn publish(&mut self, menu: &mut Lobby) {
+        std::mem::swap(&mut self.hits, &mut menu.hits);
+        menu.selected = self.selected;
+        menu.offset = self.offset;
+        menu.visible = self.visible;
+    }
+}
+
 impl Hud {
+    pub(crate) fn publish_settings(&mut self, menu: &mut Lobby) {
+        self.menu.publish(menu);
+    }
+
     pub fn set_labels(&mut self, labels: [String; 6]) {
         self.labels = labels;
     }
 
     /// Blend settings over the current level with the play atlas. No second
     /// scene, render target, font upload or GPU pipeline is needed.
-    pub fn prepare_settings(&mut self, gpu: &Gpu, menu: &mut Lobby) -> Result<()> {
-        ensure!(menu.in_game, "expected in-game settings");
+    pub fn prepare_settings(&mut self, gpu: &Gpu, menu: &Lobby) -> Result<()> {
+        ensure!(menu.has_session(), "expected in-game settings");
         self.data.clear();
         let mut c = Canvas {
             data: &mut self.data,
@@ -39,9 +82,9 @@ impl Hud {
         };
         let [w, h] = self.logical;
         c.rect([0., 0., w, h], 0., theme::alpha(theme::BACKDROP, 239));
-        menu.hits.clear();
-        if !c.confirm_link(menu) {
-            c.pages(menu);
+        let mut layout = self.menu.begin(menu);
+        if !c.confirm_link(&mut layout) {
+            c.pages(&mut layout);
         }
         c.confirmation(menu.live.confirmation);
         ensure!(c.data.len() < LIMIT, "settings overlay is full");
@@ -57,10 +100,12 @@ impl Hud {
         depth: &TextureView,
     ) -> Result<SubmissionIndex> {
         self.prepare_menu(gpu, menu)?;
-        self.submit_menu(gpu, color, depth)
+        let id = self.submit_menu(gpu, color, depth)?;
+        self.publish_settings(menu);
+        Ok(id)
     }
 
-    pub(crate) fn prepare_menu(&mut self, gpu: &Gpu, menu: &mut Lobby) -> Result<()> {
+    pub(crate) fn prepare_menu(&mut self, gpu: &Gpu, menu: &Lobby) -> Result<()> {
         ensure!(self.aspect.is_some(), "menu atlas not loaded");
         self.data.clear();
         let mut c = Canvas {
@@ -82,9 +127,9 @@ impl Hud {
                 theme::alpha(theme::BACKDROP, 205)
             },
         });
-        menu.hits.clear();
-        if !c.confirm_link(menu) {
-            c.landing(menu);
+        let mut layout = self.menu.begin(menu);
+        if !c.confirm_link(&mut layout) {
+            c.landing(&mut layout);
         }
         ensure!(c.data.len() < LIMIT, "menu overlay is full");
         self.upload_quads(gpu);
@@ -110,7 +155,7 @@ const ALERT: Color = [255, 151, 131, 255];
 const PAPER: Color = [11, 24, 39, 243];
 
 impl Canvas<'_> {
-    fn confirm_link(&mut self, m: &mut Lobby) -> bool {
+    fn confirm_link(&mut self, m: &mut Menu<'_>) -> bool {
         let Some(link) = m.question else { return false };
         let [w, h] = self.size;
         self.rect([0., 0., w, h], 0., [4, 11, 21, 155]);
@@ -134,7 +179,7 @@ impl Canvas<'_> {
             );
         }
         let y = y + extra;
-        let msg = if m.in_game {
+        let msg = if m.has_session() {
             "Connecting will leave your current session."
         } else {
             "This address is outside your favorites. Do you trust it?"
@@ -159,12 +204,12 @@ impl Canvas<'_> {
                 y + 172.,
                 if fill == LINE { WHITE } else { INK },
             );
-            m.hits.push(Hit { bounds, action });
+            m.out.hits.push(Hit { bounds, action });
         }
         true
     }
 
-    fn map_help(&mut self, m: &mut Lobby) {
+    fn map_help(&mut self, m: &mut Menu<'_>) {
         let Some(problem) = &m.map_issue else { return };
         let [w, h] = self.size;
         let width = (w - 32.).min(796.);
@@ -245,10 +290,10 @@ impl Canvas<'_> {
             if m.hover == Some(action) { WHITE } else { MINT },
         );
         self.center(Body, "Esc    Back", bounds[0] + 81., bounds[1] + 23., INK);
-        m.hits.push(Hit { bounds, action });
+        m.out.hits.push(Hit { bounds, action });
     }
 
-    fn landing(&mut self, m: &mut Lobby) {
+    fn landing(&mut self, m: &mut Menu<'_>) {
         if m.map_issue.is_some() {
             self.map_help(m);
             return;
@@ -271,7 +316,7 @@ impl Canvas<'_> {
             return;
         }
         self.pages(m);
-        if m.console.panel == crate::interface::Panel::Console {
+        if m.console.modal == crate::interface::ClientModal::Console {
             self.rect([0., 0., w, h], 0., [0, 6, 14, 177]);
             self.console(&m.console);
         }
@@ -355,8 +400,8 @@ impl Canvas<'_> {
             _ => (),
         }
     }
-    fn hit(&mut self, m: &mut Lobby, bounds: [f32; 4], action: Action) -> bool {
-        m.hits.push(Hit { bounds, action });
+    fn hit(&mut self, m: &mut Menu<'_>, bounds: [f32; 4], action: Action) -> bool {
+        m.out.hits.push(Hit { bounds, action });
         m.hover == Some(action)
     }
 

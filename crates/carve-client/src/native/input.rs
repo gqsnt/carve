@@ -2,7 +2,7 @@ use super::{Screen, Session};
 use anyhow::Result;
 use carve_client::{
     input::{Event, InputOwner, Key},
-    interface::{Intent, Panel},
+    interface::{ClientModal, Intent, ModalInput},
     options::Page,
     render::hud::Scrub,
 };
@@ -46,10 +46,16 @@ impl Session {
     }
     pub fn grab(&mut self) {
         let w = &self.display.window;
-        let capture = self.focused
-            && matches!(&self.screen,Screen::Game(p) if p.game.controls.owner.captures());
-        if self.captured != capture {
-            if capture {
+        let owner = match &self.screen {
+            Screen::Game(p) => p.game.controls.owner,
+            Screen::Menu(_) => InputOwner::Overlay,
+        };
+        let mut next = self
+            .screen
+            .modal()
+            .input(self.focused, owner, self.lobby.editing());
+        if (self.input_mode == ModalInput::Captured) != (next == ModalInput::Captured) {
+            if next == ModalInput::Captured {
                 // Locked gives unbounded device deltas. X11 only supports
                 // confinement, with motion supplied separately by XI2.
                 if let Screen::Game(p) = &mut self.screen {
@@ -59,10 +65,10 @@ impl Session {
                     {
                         Ok(()) => {
                             p.ui.pointer_error = false;
-                            self.captured = true;
                         }
                         Err(e) => {
                             eprintln!("mouse capture unavailable  {e}");
+                            next = ModalInput::Pointer;
                             p.ui.pointer_error = true;
                             p.game.controls.clear();
                             self.lobby.overlay(p, Page::Home);
@@ -73,7 +79,7 @@ impl Session {
                 if let Err(e) = w.set_cursor_grab(CursorGrabMode::None) {
                     eprintln!("mouse release  {e}");
                 }
-                self.captured = false;
+
                 w.set_cursor(CursorIcon::Default);
             }
             self.cursor_pos = None;
@@ -87,22 +93,15 @@ impl Session {
             }
             _ => false,
         };
-        let hidden = self.captured || (self.focused && watching);
+        let hidden = next == ModalInput::Captured || (self.focused && watching);
         if hidden != self.cursor_hidden {
             w.set_cursor_visible(!hidden);
             self.cursor_hidden = hidden;
         }
-        let editing = self.focused
-            && match &self.screen {
-                Screen::Game(p) if !self.lobby.in_game => {
-                    matches!(p.ui.panel, Panel::Console | Panel::Chat)
-                }
-                _ => self.lobby.editing(),
-            };
-        if self.editing != editing {
-            w.set_ime_allowed(editing);
-            self.editing = editing;
+        if (self.input_mode == ModalInput::Text) != (next == ModalInput::Text) {
+            w.set_ime_allowed(next == ModalInput::Text);
         }
+        self.input_mode = next;
     }
 
     pub fn fullscreen(&self) {
@@ -123,9 +122,9 @@ impl Session {
                 } else {
                     Page::Home
                 };
-                let resume = !self.lobby.in_game;
+                let resume = self.screen.modal() != ClientModal::Lobby;
                 if let Screen::Game(p) = &mut self.screen {
-                    if self.lobby.in_game {
+                    if p.paused() {
                         self.lobby.open(page);
                     } else {
                         self.lobby.overlay(p, page);
@@ -145,7 +144,7 @@ impl Session {
             Intent::Console => {
                 self.intent(Intent::Resume)?;
                 if let Screen::Game(p) = &mut self.screen {
-                    p.ui.open(&mut p.game, Panel::Console);
+                    p.ui.open(&mut p.game, ClientModal::Console);
                 }
             }
             Intent::Pause | Intent::Resume | Intent::Studio => {
@@ -153,18 +152,17 @@ impl Session {
                     if p.paused() && p.game.network().is_none() {
                         self.last_tick = std::time::Instant::now();
                     }
-                    if self.lobby.in_game {
+                    if p.paused() {
                         self.lobby.back_to_game(p);
                         self.frame_period = super::frame_period(self.lobby.options.fps);
                         self.display.window.set_cursor(CursorIcon::Default);
                     }
-                    p.ui.open(&mut p.game, Panel::Play);
-                    if intent == Intent::Studio {
-                        p.game.controls.route(InputOwner::Overlay);
-                        p.ui.edit_hud();
-                    } else if p.game.stance() == carve_plugins::Stance::Spectate {
-                        p.game.controls.route(InputOwner::Watch);
-                    }
+                    let modal = if intent == Intent::Studio {
+                        ClientModal::Studio
+                    } else {
+                        ClientModal::Play
+                    };
+                    p.ui.open(&mut p.game, modal);
                 }
             }
             Intent::Command(_) | Intent::Navigate(_) | Intent::Ask(..) => {
@@ -174,7 +172,7 @@ impl Session {
                     match intent {
                         Intent::Command(line) => {
                             if let Some(page) = Page::from_command(&line) {
-                                if !self.lobby.in_game {
+                                if !p.paused() {
                                     self.lobby.overlay(p, page);
                                 }
                                 self.lobby.table_command(page, line);
@@ -212,14 +210,14 @@ impl Session {
                         }
                         _ => {}
                     }
-                    if self.lobby.in_game {
+                    if p.paused() {
                         self.lobby.back_to_game(p);
                         self.frame_period = super::frame_period(self.lobby.options.fps);
                     }
-                    if p.ui.panel != Panel::Console || watching || back {
-                        if p.ui.panel != Panel::Play {
+                    if p.ui.modal() != ClientModal::Console || watching || back {
+                        if p.ui.modal() != ClientModal::Play {
                             self.last_tick = std::time::Instant::now();
-                            p.ui.open(&mut p.game, Panel::Play);
+                            p.ui.open(&mut p.game, ClientModal::Play);
                         }
                         if back {
                             p.game.controls.route(InputOwner::Play);
@@ -236,7 +234,7 @@ impl Session {
             Intent::Map(name) => match self.lobby.options.select_local(&name) {
                 Ok(()) => self.load(name.to_string())?,
                 Err(err) => match &mut self.screen {
-                    Screen::Game(_) if self.lobby.in_game => self.lobby.error(err),
+                    Screen::Game(p) if p.paused() => self.lobby.error(err),
                     Screen::Game(p) => p.ui.message(&err.to_string()),
                     Screen::Menu(_) => self.lobby.error(err),
                 },
@@ -274,7 +272,7 @@ impl Session {
         let down = e.state.is_pressed();
         let PhysicalKey::Code(k) = e.physical_key else {
             if down
-                && self.editing
+                && self.input_mode == ModalInput::Text
                 && let Some(s) = e.text
             {
                 self.insert(&s);
@@ -287,7 +285,7 @@ impl Session {
             p.ui.protection.release(key.button);
             p.game.controls.key(key, false);
         }
-        if self.lobby.in_game || matches!(self.screen, Screen::Menu(_)) {
+        if self.screen.modal() == ClientModal::Lobby {
             if !down {
                 self.lobby.release_modifier(key);
                 return Intent::None;
@@ -310,10 +308,11 @@ impl Session {
         }
         let game = &mut p.game;
         let ui = &mut p.ui;
-        if matches!(ui.panel, Panel::Console | Panel::Chat) && self.ctrl && k == KeyH {
+        if matches!(ui.modal(), ClientModal::Console | ClientModal::Chat) && self.ctrl && k == KeyH
+        {
             if !e.repeat {
-                match self.lobby.cycle_height(ui.panel) {
-                    Ok(h) if ui.panel == Panel::Chat => ui.options.chat_height = h,
+                match self.lobby.cycle_height(ui.modal()) {
+                    Ok(h) if ui.modal() == ClientModal::Chat => ui.options.chat_height = h,
                     Ok(h) => ui.options.console_height = h,
                     Err(e) => ui.message(&e.to_string()),
                 }
@@ -324,7 +323,7 @@ impl Session {
         {
             return intent;
         }
-        if ui.panel == Panel::Play {
+        if ui.modal() == ClientModal::Play {
             if self.ctrl && !e.repeat && k == KeyK {
                 return Intent::Palette;
             }
@@ -369,7 +368,7 @@ impl Session {
         }
         let unbound = game.controls.bindings.action(chord).is_none()
             && game.controls.bindings.action(key).is_none();
-        if ui.panel == Panel::Play && !e.repeat && unbound {
+        if ui.modal() == ClientModal::Play && !e.repeat && unbound {
             match k {
                 F8 => {
                     ui.zones = !ui.zones;
@@ -383,8 +382,8 @@ impl Session {
                 _ => {}
             }
         }
-        match ui.panel {
-            Panel::Play if !e.repeat => {
+        match ui.modal() {
+            ClientModal::Play if !e.repeat => {
                 let event = match k {
                     Escape if down => Some(Event::Pause),
                     Enter | NumpadEnter if unbound => Some(Event::Chat),
@@ -395,8 +394,8 @@ impl Session {
                     return ui.event(game, event);
                 }
             }
-            Panel::Menu if k == Escape => return Intent::Resume,
-            Panel::Chat | Panel::Console if down && k == Tab => {
+            ClientModal::Lobby if k == Escape => return Intent::Resume,
+            ClientModal::Chat | ClientModal::Console if down && k == Tab => {
                 if !e.repeat {
                     ui.complete(
                         self.lobby.maps.files(),
@@ -405,7 +404,7 @@ impl Session {
                     );
                 }
             }
-            Panel::Chat | Panel::Console
+            ClientModal::Chat | ClientModal::Console
                 if down
                     && (!e.repeat || !matches!(k, Escape | Backquote | NumpadEnter | Enter)) =>
             {
@@ -418,18 +417,18 @@ impl Session {
 
     pub fn insert(&mut self, text: &str) {
         match &mut self.screen {
-            Screen::Game(p) if !self.lobby.in_game => p.ui.text.insert(text),
+            Screen::Game(p) if !p.paused() => p.ui.text.insert(text),
             _ => self.lobby.insert(text),
         }
     }
 
     pub fn cursor(&mut self, p: PhysicalPosition<f64>) {
-        if self.captured {
+        if self.input_mode == ModalInput::Captured {
             return;
         }
         self.cursor_pos = Some(p);
         let [w, h] = match &self.screen {
-            Screen::Game(play) if play.ui.panel == Panel::Menu || play.ui.studio.active => {
+            Screen::Game(play) if play.ui.modal() == ClientModal::Lobby || play.ui.in_studio() => {
                 play.hud.logical
             }
             Screen::Game(_) => return,
@@ -439,10 +438,10 @@ impl Session {
         let x = p.x as f32 * w / s.width.max(1) as f32;
         let y = p.y as f32 * h / s.height.max(1) as f32;
         match &mut self.screen {
-            Screen::Game(play) if play.ui.studio.active => {
+            Screen::Game(play) if play.ui.in_studio() => {
                 play.ui.studio_drag([w, h], [x, y]);
             }
-            Screen::Game(_) if !self.lobby.in_game => {}
+            Screen::Game(p) if !p.paused() => {}
             _ => {
                 if self.lobby.pointer(x, y) {
                     self.dirty = true;
@@ -466,13 +465,13 @@ impl Session {
             p.ui.protection.release(key.button);
             p.game.controls.key(key, false);
         }
-        if !self.captured
+        if self.input_mode != ModalInput::Captured
             && down
             && let Some(p) = self.cursor_pos
         {
             self.cursor(p);
         }
-        if self.lobby.in_game || matches!(self.screen, Screen::Menu(_)) {
+        if self.screen.modal() == ClientModal::Lobby {
             return if down {
                 self.lobby.click(button)
             } else {
@@ -484,7 +483,7 @@ impl Session {
         };
         let game = &mut play.game;
         let ui = &mut play.ui;
-        if ui.studio.active {
+        if ui.in_studio() {
             if button == MouseButton::Left {
                 if down
                     && self.focused
@@ -503,12 +502,12 @@ impl Session {
             }
             return Intent::None;
         }
-        if !self.captured
+        if self.input_mode != ModalInput::Captured
             && self.focused
             && down
             && button == MouseButton::Left
-            && matches!(ui.panel, Panel::Play | Panel::Chat)
-            && (ui.panel == Panel::Chat || ui.hud || game.controls.scores)
+            && matches!(ui.modal(), ClientModal::Play | ClientModal::Chat)
+            && (ui.modal() == ClientModal::Chat || ui.hud || game.controls.scores)
             && let Some(p) = self.cursor_pos
         {
             let size = play.hud.logical;
@@ -517,7 +516,7 @@ impl Session {
                 p.x as f32 * size[0] / s.width.max(1) as f32,
                 p.y as f32 * size[1] / s.height.max(1) as f32,
             ];
-            if ui.panel == Panel::Chat {
+            if ui.modal() == ClientModal::Chat {
                 let g = carve_client::chat::Geometry::chat(size, ui.options.chat_height);
                 if ui.chat.click(g, point) {
                     ui.text.reset_scroll();
@@ -546,7 +545,7 @@ impl Session {
                 return Intent::None;
             }
         }
-        if self.captured
+        if self.input_mode == ModalInput::Captured
             && down
             && let Some(event) = game
                 .controls
@@ -572,11 +571,9 @@ impl Session {
             MouseScrollDelta::PixelDelta(p) => p.y,
         };
         match &mut self.screen {
-            _ if self.lobby.in_game => self.lobby.scroll(y),
+            Screen::Game(p) if p.paused() => self.lobby.scroll(y),
             Screen::Menu(_) => self.lobby.scroll(y),
-            Screen::Game(p) if p.ui.studio.active => {
-                p.ui.studio.scale(&mut p.ui.mode_hud.layout, y)
-            }
+            Screen::Game(p) if p.ui.in_studio() => p.ui.studio.scale(&mut p.ui.mode_hud.layout, y),
             Screen::Game(p) if p.game.controls.owner == InputOwner::Watch && y != 0. => {
                 let key = if y > 0. {
                     Key::WHEEL_UP
@@ -591,12 +588,14 @@ impl Session {
                     return p.ui.event(&mut p.game, e);
                 }
             }
-            Screen::Game(p) if self.captured => {
+            Screen::Game(p) if self.input_mode == ModalInput::Captured => {
                 if let Some(e) = p.game.controls.wheel_chord(y, self.lobby.modifiers) {
                     return p.ui.event(&mut p.game, e);
                 }
             }
-            Screen::Game(p) if matches!(p.ui.panel, Panel::Console | Panel::Chat) && y != 0. => {
+            Screen::Game(p)
+                if matches!(p.ui.modal(), ClientModal::Console | ClientModal::Chat) && y != 0. =>
+            {
                 p.ui.text.wheel(match delta {
                     MouseScrollDelta::LineDelta(_, lines) => f64::from(lines),
                     MouseScrollDelta::PixelDelta(px) => px.y / 23.,

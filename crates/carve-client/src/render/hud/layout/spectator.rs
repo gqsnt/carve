@@ -211,7 +211,7 @@ impl Canvas<'_> {
                 rows += 1;
             }
         }
-        if rows == 0 && ui.studio.active {
+        if rows == 0 && ui.in_studio() {
             self.right(Small, "Standings", right, top, SUB);
         }
     }

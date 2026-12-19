@@ -81,7 +81,7 @@ pub struct Destination {
 #[derive(Default)]
 pub struct Overlay {
     pub worlds: Vec<Destination>,
-    pub map: Text,
+    pub map: Option<Text>,
     pub current_hub: bool,
     pub stance: Stance,
     pub style: Style,
@@ -103,7 +103,7 @@ impl Overlay {
     pub fn sync(&mut self, g: &Game, ui: &Interface) {
         let h = g.view.hud;
         self.stance = g.stance();
-        self.map = Text::from(&g.arena.name).unwrap_or_default();
+        self.map = Some(Text::from(&g.arena.name).unwrap_or_default());
         self.style = g.view.player.style;
         self.tool = g.view.player.equipment.active;
         self.noclip = g.view.player.mode == carve_sim::MoveMode::Noclip;
@@ -174,7 +174,7 @@ impl Lobby {
             _ => return,
         };
         let mut line = Text::new();
-        if self.in_game
+        if self.has_session()
             && write!(
                 line,
                 "{op} {}",

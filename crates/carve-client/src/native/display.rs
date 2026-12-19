@@ -151,7 +151,7 @@ impl Display {
                 &self.gpu,
                 &view,
                 &self.depth,
-                lobby.in_game.then_some(lobby),
+                play.paused().then_some(lobby),
             )?,
             Screen::Menu(hud) => hud.menu_frame(&self.gpu, lobby, &view, &self.depth)?,
         };

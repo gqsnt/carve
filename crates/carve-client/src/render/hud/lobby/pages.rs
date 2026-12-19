@@ -32,11 +32,11 @@ impl Area {
             footer: h - 56.,
         }
     }
-    fn rows(&self, m: &mut Lobby, min_height: f32, header: f32) -> f32 {
+    fn rows(&self, m: &mut Menu<'_>, min_height: f32, header: f32) -> f32 {
         let height = self.bottom - self.top - header - 12.;
-        m.visible = (height / min_height).floor().clamp(1., 18.) as usize;
-        m.bound();
-        (height / m.visible as f32).min(min_height + 8.)
+        m.out.visible = (height / min_height).floor().clamp(1., 18.) as usize;
+        (m.out.selected, m.out.offset) = m.bounded(m.out.visible);
+        (height / m.out.visible as f32).min(min_height + 8.)
     }
 }
 
@@ -45,7 +45,14 @@ impl Canvas<'_> {
         self.rect(r, 12., color);
         self.shape(r, 12., 1., 0., LINE);
     }
-    fn button(&mut self, m: &mut Lobby, r: [f32; 4], action: Action, label: &str, primary: bool) {
+    fn button(
+        &mut self,
+        m: &mut Menu<'_>,
+        r: [f32; 4],
+        action: Action,
+        label: &str,
+        primary: bool,
+    ) {
         let hot = self.hit(m, r, action);
         let [x, y, w, h] = r;
         self.rect(
@@ -74,7 +81,7 @@ impl Canvas<'_> {
             self.arrow(x + w - 25., mid, 14., INK);
         }
     }
-    fn field(&mut self, m: &mut Lobby, r: [f32; 4], value: &str, placeholder: &str) {
+    fn field(&mut self, m: &mut Menu<'_>, r: [f32; 4], value: &str, placeholder: &str) {
         let [x, y, w, h] = r;
         let cy = y + h * 0.5;
         let hot = self.hit(m, r, Action::Search);
@@ -128,7 +135,7 @@ impl Canvas<'_> {
         }
     }
 
-    fn segmented(&mut self, m: &mut Lobby, x: f32, y: f32, choices: &[(&str, Action, bool)]) {
+    fn segmented(&mut self, m: &mut Menu<'_>, x: f32, y: f32, choices: &[(&str, Action, bool)]) {
         self.rect(
             [x, y - 22., choices.len() as f32 * 94. + 8., 44.],
             9.,
@@ -145,10 +152,10 @@ impl Canvas<'_> {
         }
     }
 
-    fn row_highlight(&mut self, m: &mut Lobby, r: [f32; 4], action: Action, i: usize) -> Color {
+    fn row_highlight(&mut self, m: &mut Menu<'_>, r: [f32; 4], action: Action, i: usize) -> Color {
         let hot = self.hit(m, r, action);
         let [x, y, _, h] = r;
-        if i == m.selected {
+        if i == m.out.selected {
             self.rect(r, 7., if hot { [28, 87, 87, 255] } else { ACTIVE });
             self.rect([x + 1., y + 7., 3., h - 14.], 2., MINT);
             MINT
@@ -160,18 +167,18 @@ impl Canvas<'_> {
         }
     }
 
-    fn scrollbar(&mut self, m: &Lobby, a: Area, top: f32) {
+    fn scrollbar(&mut self, m: &Menu<'_>, a: Area, top: f32) {
         let n = m.count();
-        if n > m.visible {
+        if n > m.out.visible {
             let h = a.bottom - top - 14.;
             self.rect([a.end() - 10., top, 3., h], 1.5, LINE);
-            let thumb = (h * m.visible as f32 / n as f32).max(15.);
-            let start = (h - thumb) * m.offset as f32 / (n - m.visible) as f32;
+            let thumb = (h * m.out.visible as f32 / n as f32).max(15.);
+            let start = (h - thumb) * m.out.offset as f32 / (n - m.out.visible) as f32;
             self.rect([a.end() - 10., top + start, 3., thumb], 1.5, SLATE);
         }
     }
 
-    fn footer(&mut self, m: &mut Lobby, a: Area, tip: &str) {
+    fn footer(&mut self, m: &mut Menu<'_>, a: Area, tip: &str) {
         let label = if let Some((s, err)) = &m.note {
             (&**s, if *err { ALERT } else { MINT })
         } else {
@@ -182,16 +189,16 @@ impl Canvas<'_> {
             self.fit(
                 Body,
                 label.0,
-                a.w - if m.count() > m.visible { 258. } else { 16. },
+                a.w - if m.count() > m.out.visible { 258. } else { 16. },
             ),
             a.x,
             a.footer,
             label.1,
         );
-        let end = (m.offset + m.visible).min(m.count());
-        if m.count() > m.visible {
+        let end = (m.out.offset + m.out.visible).min(m.count());
+        if m.count() > m.out.visible {
             let right = a.end();
-            let text = caption!("{}-{}  /  {}", m.offset + 1, end, m.count());
+            let text = caption!("{}-{}  /  {}", m.out.offset + 1, end, m.count());
             self.right(Mono, &text, right - 116., a.footer, DULL);
             for (n, key) in [(-1, "↑"), (1, "↓")] {
                 let l = if n < 0 { right - 94. } else { right - 44. };
@@ -206,7 +213,7 @@ impl Canvas<'_> {
         }
     }
 
-    fn maps(&mut self, m: &mut Lobby, a: Area) {
+    fn maps(&mut self, m: &mut Menu<'_>, a: Area) {
         let y = a.top - 46.;
         self.text(Time, "Local maps", a.x, y, WHITE);
         self.segmented(
@@ -260,8 +267,8 @@ impl Canvas<'_> {
         );
         self.text(Small, "MODE", edge - 223., a.top + 26., SLATE);
         self.right(Small, "FILE SIZE", edge - 35., a.top + 26., SLATE);
-        for i in m.offset..(m.offset + m.visible).min(m.count()) {
-            let y = a.top + 50. + rh * (i - m.offset) as f32;
+        for i in m.out.offset..(m.out.offset + m.out.visible).min(m.count()) {
+            let y = a.top + 50. + rh * (i - m.out.offset) as f32;
             let col =
                 self.row_highlight(m, [a.x + 10., y, list.w - 27., rh - 3.], Action::Row(i), i);
             let Some(file) = m.map(i) else { continue };
@@ -293,7 +300,7 @@ impl Canvas<'_> {
         let left = a.end() - side;
         let r = [left, a.top, side, a.bottom - a.top];
         self.panel(r, [13, 31, 46, 242]);
-        if let Some(file) = m.map(m.selected) {
+        if let Some(file) = m.map(m.out.selected) {
             let pad = 26.;
             let name = &file.name;
             let mode = m
@@ -393,7 +400,7 @@ fn on(b: bool) -> &'static str {
 }
 
 impl Canvas<'_> {
-    fn servers(&mut self, m: &mut Lobby, a: Area) {
+    fn servers(&mut self, m: &mut Menu<'_>, a: Area) {
         let y = a.top - 46.;
         self.text(Time, "Servers", a.x, y, WHITE);
         self.segmented(
@@ -431,7 +438,7 @@ impl Canvas<'_> {
         let tick = name + width * 73.;
         let players = name + width * 86.;
         let ping = a.end() - 64.;
-        let height = (m.visible.min(m.count()) as f32 * rh + 62.).max(156.);
+        let height = (m.out.visible.min(m.count()) as f32 * rh + 62.).max(156.);
         self.panel([a.x, a.top, a.w, height], PAPER);
         for (text, tx) in [("SERVER", name), ("MAP", map), ("MODE", mode)] {
             self.text(Small, text, tx, a.top + 26., SLATE);
@@ -453,8 +460,8 @@ impl Canvas<'_> {
                 DULL,
             );
         }
-        for i in m.offset..(m.offset + m.visible).min(rows) {
-            let y = a.top + 50. + rh * (i - m.offset) as f32;
+        for i in m.out.offset..(m.out.offset + m.out.visible).min(rows) {
+            let y = a.top + 50. + rh * (i - m.out.offset) as f32;
             let col = self.row_highlight(m, [a.x + 10., y, a.w - 27., rh - 3.], Action::Row(i), i);
             let cy = y + (rh - 3.) * 0.5;
             let hot = self.hit(m, [a.x + 13., cy - 21., 50., 42.], Action::Favorite(i));
@@ -541,7 +548,7 @@ impl Canvas<'_> {
         }
         self.scrollbar(m, card, a.top + 51.);
         let y = (a.top + height + 17.).min(a.bottom - 91.);
-        if let Some(row) = m.endpoints().get(m.selected) {
+        if let Some(row) = m.endpoints().get(m.out.selected) {
             let v = m.reply(row.address);
             let desc = if let Some(r) = v {
                 let p = r.info.physics;
@@ -601,7 +608,7 @@ impl Canvas<'_> {
         );
     }
 
-    fn direct(&mut self, m: &mut Lobby, a: Area) {
+    fn direct(&mut self, m: &mut Menu<'_>, a: Area) {
         let [w, h] = self.size;
         let x = (w * 0.082).clamp(a.x, a.x + 96.);
         let y = h * 0.495;
@@ -644,7 +651,7 @@ impl Canvas<'_> {
         self.text(Body, "Toggle favorite", at, h - 45., DULL);
     }
 
-    fn settings(&mut self, m: &mut Lobby, a: Area) {
+    fn settings(&mut self, m: &mut Menu<'_>, a: Area) {
         let binds = m.page == Page::Binds;
         let y = a.top - 46.;
         use crate::lobby::Section;
@@ -702,7 +709,7 @@ impl Canvas<'_> {
                     self.center(Body, "Off", x, cy, SLATE);
                 }
                 self.center(Small, "2× preview", x, a.top + 224., DULL);
-                if m.in_game {
+                if m.has_session() {
                     self.button(
                         m,
                         [left, a.top + 258., 240., 42.],
@@ -741,8 +748,8 @@ impl Canvas<'_> {
             a.top + 25.,
             SLATE,
         );
-        for i in m.offset..(m.offset + m.visible).min(m.count()) {
-            let y = a.top + 48. + rh * (i - m.offset) as f32;
+        for i in m.out.offset..(m.out.offset + m.out.visible).min(m.count()) {
+            let y = a.top + 48. + rh * (i - m.out.offset) as f32;
             let cy = y + (rh - 3.) * 0.5;
             let action = if binds {
                 Action::Bind(i)
@@ -781,8 +788,8 @@ impl Canvas<'_> {
                 let s = m.section.fields()[i];
                 self.text(Body, s.label(), tx, cy, col);
                 let hint = match s {
-                    Setting::Name if m.in_game => "Takes effect on the next join",
-                    Setting::Textures | Setting::Limit if m.in_game => {
+                    Setting::Name if m.has_session() => "Takes effect on the next join",
+                    Setting::Textures | Setting::Limit if m.has_session() => {
                         "Takes effect on the next map"
                     }
                     _ => s.hint(),

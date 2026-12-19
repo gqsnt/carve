@@ -61,11 +61,11 @@ impl Scrub {
         g.enqueue(&label!("!seek {arg}"));
     }
     pub fn interactive(ui: &Interface, size: [f32; 2], t: Option<ReplayTimeline>) -> bool {
-        t.is_some() && !ui.studio.active && bar(ui, size).is_some()
+        t.is_some() && !ui.in_studio() && bar(ui, size).is_some()
     }
 
     pub fn hit(ui: &Interface, size: [f32; 2], p: [f32; 2], t: ReplayTimeline) -> Option<Self> {
-        if ui.studio.active {
+        if ui.in_studio() {
             return None;
         }
         let bounds = bar(ui, size)?;
@@ -93,7 +93,7 @@ impl Scrub {
 fn bar(ui: &Interface, [w, h]: [f32; 2]) -> Option<[f32; 4]> {
     let l = (w - 44.).min(760.);
     (ui.hud
-        && ui.panel == Panel::Play
+        && matches!(ui.modal(), ClientModal::Play | ClientModal::Studio)
         && !ui.cinema()
         && ui.mode_hud.show_scrub
         && h >= 400.

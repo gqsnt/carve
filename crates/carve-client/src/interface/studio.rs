@@ -2,7 +2,7 @@
 //! One transform per HUD group keeps lettering proportional when resized.
 use serde::{Deserialize, Serialize};
 
-use super::{Intent, Panel, WatchView};
+use super::{ClientModal, Intent, WatchView};
 use crate::config::{ModeHud, Profile};
 use carve_sim::Mode;
 use winit::keyboard::KeyCode;
@@ -129,7 +129,6 @@ struct Drag {
 }
 #[derive(Default)]
 pub struct Studio {
-    pub active: bool,
     pub selected: usize,
     drag: Option<Drag>,
     target: Option<(Mode, bool)>,
@@ -297,8 +296,8 @@ impl super::Interface {
         profile: &mut Profile,
     ) -> Option<Intent> {
         use KeyCode::*;
-        if !self.studio.active {
-            return (self.panel == Panel::Play && ctrl && !repeat && key == F7)
+        if !self.in_studio() {
+            return (self.modal == ClientModal::Play && ctrl && !repeat && key == F7)
                 .then_some(Intent::Studio);
         }
         if !repeat {
@@ -312,7 +311,7 @@ impl super::Interface {
                 _ => {}
             }
         }
-        Some(if self.studio.active {
+        Some(if self.in_studio() {
             Intent::None
         } else {
             profile.flush();
@@ -320,12 +319,12 @@ impl super::Interface {
         })
     }
 
-    pub fn edit_hud(&mut self) {
-        if self.studio.active {
+    pub(crate) fn edit_hud(&mut self) {
+        if self.in_studio() {
             return;
         }
+        self.modal = ClientModal::Studio;
         self.studio = Studio {
-            active: true,
             target: Some((self.mode, self.watching)),
             previous: self.watch_view,
             selected: Region::Speed as usize,
@@ -340,7 +339,7 @@ impl super::Interface {
     }
 
     pub fn studio_press(&mut self, size: [f32; 2], boxes: &Regions, at: [f32; 2]) {
-        if !self.studio.active {
+        if !self.in_studio() {
             return;
         }
         let contains =
@@ -370,7 +369,7 @@ impl super::Interface {
     }
 
     pub fn studio_toggle(&mut self, toggle: Toggle) {
-        if self.studio.active {
+        if self.in_studio() {
             let option = toggle.setting(&mut self.mode_hud);
             *option = !*option;
         }
@@ -394,7 +393,7 @@ impl super::Interface {
         Ok(())
     }
 
-    pub fn close_studio(&mut self, save: bool) {
+    pub(crate) fn close_studio(&mut self, save: bool) {
         if let Some((_, watching)) = self.studio.target {
             if save {
                 if watching {
@@ -407,6 +406,7 @@ impl super::Interface {
             }
             self.hud = self.studio.hud_was_on;
             self.studio = Default::default();
+            self.modal = ClientModal::Play;
             self.resolve_hud();
         }
     }

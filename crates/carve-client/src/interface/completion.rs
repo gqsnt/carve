@@ -1,6 +1,6 @@
 //! Complete a line on explicit Tab. Walk the local catalog without retaining
 //! a copy, and never dispatch a suggestion until the user submits it.
-use super::{Interface, Panel};
+use super::{ClientModal, Interface};
 use crate::config::ClientConfig;
 use carve_net::Text;
 use carve_plugins::{Features, runner_commands};
@@ -152,7 +152,7 @@ impl Interface {
             original: self.text.input,
             ..Cycle::default()
         });
-        self.text.input = c.next(self.panel == Panel::Chat, maps, config, active);
+        self.text.input = c.next(self.modal == ClientModal::Chat, maps, config, active);
         self.text.caret = self.text.input.len();
         self.text.all = false;
     }
@@ -205,33 +205,81 @@ mod tests {
     #[test]
     fn commands_respect_the_session_and_chat_context() {
         for (panel, mode, f, input, result) in [
-            (Panel::Chat, Mode::Surf, Features::ALL, "conne", "conne"),
-            (Panel::Chat, Mode::Surf, Features::ALL, "!wrs", "!wrs"),
-            (Panel::Chat, Mode::Surf, Features::ALL, "/wrb", "/wrb"),
-            (Panel::Chat, Mode::Bhop, Features::ALL, "!wrs", "!wrs"),
-            (Panel::Chat, Mode::Surf, Features::NONE, "!gho", "!gho"),
-            (Panel::Chat, Mode::Surf, Features::ALL, "!gho", "!ghost"),
-            (Panel::Chat, Mode::Bhop, Features::NONE, "!gho", "!gho"),
-            (Panel::Chat, Mode::Bhop, Features::ALL, "!gho", "!ghost"),
             (
-                Panel::Console,
+                ClientModal::Chat,
+                Mode::Surf,
+                Features::ALL,
+                "conne",
+                "conne",
+            ),
+            (ClientModal::Chat, Mode::Surf, Features::ALL, "!wrs", "!wrs"),
+            (ClientModal::Chat, Mode::Surf, Features::ALL, "/wrb", "/wrb"),
+            (ClientModal::Chat, Mode::Bhop, Features::ALL, "!wrs", "!wrs"),
+            (
+                ClientModal::Chat,
+                Mode::Surf,
+                Features::NONE,
+                "!gho",
+                "!gho",
+            ),
+            (
+                ClientModal::Chat,
+                Mode::Surf,
+                Features::ALL,
+                "!gho",
+                "!ghost",
+            ),
+            (
+                ClientModal::Chat,
+                Mode::Bhop,
+                Features::NONE,
+                "!gho",
+                "!gho",
+            ),
+            (
+                ClientModal::Chat,
+                Mode::Bhop,
+                Features::ALL,
+                "!gho",
+                "!ghost",
+            ),
+            (
+                ClientModal::Console,
                 Mode::Surf,
                 Features::ALL,
                 "sm_gho",
                 "sm_ghost",
             ),
             (
-                Panel::Console,
+                ClientModal::Console,
                 Mode::Surf,
                 Features::NONE,
                 "sm_gho",
                 "sm_gho",
             ),
-            (Panel::Chat, Mode::Surf, Features::NONE, "!sav", "!sav"),
-            (Panel::Chat, Mode::Surf, Features::NONE, "!nomi", "!nomi"),
-            (Panel::Console, Mode::Bhop, Features::NONE, "!pr", "!pr"),
             (
-                Panel::Console,
+                ClientModal::Chat,
+                Mode::Surf,
+                Features::NONE,
+                "!sav",
+                "!sav",
+            ),
+            (
+                ClientModal::Chat,
+                Mode::Surf,
+                Features::NONE,
+                "!nomi",
+                "!nomi",
+            ),
+            (
+                ClientModal::Console,
+                Mode::Bhop,
+                Features::NONE,
+                "!pr",
+                "!pr",
+            ),
+            (
+                ClientModal::Console,
                 Mode::Bhop,
                 Features::ALL,
                 "!style low",
@@ -239,7 +287,7 @@ mod tests {
             ),
         ] {
             let mut ui = Interface {
-                panel,
+                modal: panel,
                 ..Default::default()
             };
             ui.text.insert(input);

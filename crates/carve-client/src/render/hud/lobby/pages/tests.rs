@@ -4,6 +4,40 @@ use carve_net::world::{DirectoryRow, DirectoryState as State, HubSummary, Naviga
 use winit::event::MouseButton;
 
 #[test]
+fn discarded_frame_keeps_live_selection_and_click_targets() -> Result<()> {
+    let mut m = Lobby::new(Options::parse(vec!["--no-config".into(), "--no-cfg".into()])?.unwrap());
+    m.live.map = Some(carve_net::Text::from("surf_test")?);
+    m.open(Page::Settings);
+    m.selected = 100;
+    m.offset = 99;
+    m.hits.push(Hit {
+        action: Action::Resume,
+        bounds: [1.; 4],
+    });
+    let atlas = Atlas::new(1., false)?;
+    let mut data = Vec::new();
+    let mut out = MenuOutput::default();
+    for size in [[1280., 720.], [1920., 1080.]] {
+        data.clear();
+        Canvas {
+            data: &mut data,
+            a: &atlas,
+            size,
+            halo: false,
+            field: None,
+        }
+        .pages(&mut out.begin(&m));
+        assert!(!data.is_empty() && out.hits.len() > 1);
+        assert_eq!((m.selected, m.offset), (100, 99));
+        assert_eq!(m.hits.len(), 1);
+        assert_eq!(m.hits[0].action, Action::Resume);
+    }
+    out.publish(&mut m);
+    assert!(m.selected < m.count() && m.offset <= m.selected && m.hits.len() > 1);
+    Ok(())
+}
+
+#[test]
 fn hit_targets_match_visible_channels_and_follow_directory_updates() -> Result<()> {
     let mut h = HubSummary::default();
     for (i, state) in [State::Active, State::Active, State::Draining]
@@ -28,14 +62,14 @@ fn hit_targets_match_visible_channels_and_follow_directory_updates() -> Result<(
     }
     let mut menu =
         Lobby::new(Options::parse(vec!["--no-config".into(), "--no-cfg".into()])?.unwrap());
-    menu.in_game = true;
+    menu.live.map = Some(carve_net::Text::from("surf_test")?);
     menu.live.epoch = 1;
     menu.live.directory(1, Some(&h));
     let atlas = Atlas::new(1., false)?;
     let mut data = Vec::new();
     let mut draw = |m: &mut Lobby| {
         data.clear();
-        m.hits.clear();
+        let mut layout = MenuOutput::default();
         Canvas {
             data: &mut data,
             a: &atlas,
@@ -43,7 +77,8 @@ fn hit_targets_match_visible_channels_and_follow_directory_updates() -> Result<(
             halo: false,
             field: None,
         }
-        .pages(m);
+        .pages(&mut layout.begin(m));
+        layout.publish(m);
     };
     let click = |m: &mut Lobby, action| {
         let [x, y, w, h] = m.hits.iter().find(|r| r.action == action).unwrap().bounds;
@@ -139,7 +174,7 @@ fn keyboard_mouse_and_palette_use_the_visible_sheet() -> Result<()> {
     };
     use winit::keyboard::KeyCode::*;
     let mut m = Lobby::new(Options::parse(vec!["--no-config".into(), "--no-cfg".into()])?.unwrap());
-    m.in_game = true;
+    m.live.map = Some(carve_net::Text::from("surf_test")?);
     for (alias, page) in [
         ("!wr", Page::Ranks),
         ("!top", Page::Ranks),
@@ -169,7 +204,7 @@ fn keyboard_mouse_and_palette_use_the_visible_sheet() -> Result<()> {
     let mut data = Vec::new();
     let mut draw = |m: &mut Lobby| {
         data.clear();
-        m.hits.clear();
+        let mut layout = MenuOutput::default();
         Canvas {
             data: &mut data,
             a: &atlas,
@@ -177,7 +212,8 @@ fn keyboard_mouse_and_palette_use_the_visible_sheet() -> Result<()> {
             halo: false,
             field: None,
         }
-        .pages(m);
+        .pages(&mut layout.begin(m));
+        layout.publish(m);
     };
     let click = |m: &mut Lobby, action| {
         let [x, y, w, h] = m.hits.iter().find(|r| r.action == action).unwrap().bounds;

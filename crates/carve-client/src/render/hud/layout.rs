@@ -1,7 +1,7 @@
 use super::{Canvas, Color, Face::*};
 use crate::{
     game::Game,
-    interface::{Interface, Panel},
+    interface::{ClientModal, Interface},
 };
 use arrayvec::ArrayString;
 use carve_plugins::Phase;
@@ -63,9 +63,8 @@ impl Canvas<'_> {
         }
     }
     fn message(&mut self, g: &Game, ui: &Interface) {
-        let running = g.view.hud.phase == Phase::Running
-            && g.view.hud.watching.is_none()
-            && !ui.studio.active;
+        let running =
+            g.view.hud.phase == Phase::Running && g.view.hud.watching.is_none() && !ui.in_studio();
         use carve_net::NoticeTone;
         let h = self.size[1];
         let x = self.anchor(ui, 0.025);
@@ -73,7 +72,7 @@ impl Canvas<'_> {
         let limit = (ui.options.safe_zone.width(self.size) * 0.31).min(510.);
         let top = if watch { h * 0.035 + 16. } else { h * 0.70 };
         let mut bottom = if watch { top + 50. } else { h * 0.87 };
-        if ui.studio.active && ui.recent(running).next().is_none() {
+        if ui.in_studio() && ui.recent(running).next().is_none() {
             self.text(Body, "Chat", x, bottom - 12., SUB);
         }
         for line in ui.recent(running) {
@@ -164,10 +163,10 @@ impl Canvas<'_> {
         let watching = g.view.hud.watching.is_some();
         if ui.cinema() {
             self.halo = false;
-            match ui.panel {
-                Panel::Chat => self.chat_panel(ui),
-                Panel::Console => self.console(ui),
-                Panel::Play | Panel::Menu => {}
+            match ui.modal() {
+                ClientModal::Chat => self.chat_panel(ui),
+                ClientModal::Console => self.console(ui),
+                ClientModal::Play | ClientModal::Studio | ClientModal::Lobby => {}
             }
             return;
         }
@@ -177,16 +176,16 @@ impl Canvas<'_> {
             }
             return;
         }
-        if ui.panel == Panel::Menu {
+        if ui.modal() == ClientModal::Lobby {
             return;
         }
-        let preview = ui.studio.active;
-        let editing = matches!(ui.panel, Panel::Chat | Panel::Console);
+        let preview = ui.in_studio();
+        let editing = matches!(ui.modal(), ClientModal::Chat | ClientModal::Console);
         let peek = ui.flow.peek();
         if !watching
             && ui.flow.surface() == crate::interface::ContextSurface::Peek
             && !preview
-            && ui.panel == Panel::Play
+            && ui.modal() == ClientModal::Play
         {
             // Fixed outer rails leave the aiming area clear independently
             // of the saved HUD Studio positions and ultrawide safe zone.
@@ -212,7 +211,7 @@ impl Canvas<'_> {
             && ui.flow.surface() == crate::interface::ContextSurface::EndSummary
             && !preview
             && m.show_context;
-        if ui.hud && settled && ui.panel == Panel::Play && m.show_chat {
+        if ui.hud && settled && ui.modal() == ClientModal::Play && m.show_chat {
             self.group(ui, boxes, R::Chat, |c| c.message(g, ui));
         }
         if ui.hud && !settled {
@@ -277,7 +276,7 @@ impl Canvas<'_> {
             if ui.debug && w >= 940. && (watching || peek == 0.) {
                 self.performance(g, ui);
             }
-            if ui.panel == Panel::Play {
+            if ui.modal() == ClientModal::Play || preview {
                 if watching && m.show_scrub {
                     if let Some(t) = g.view.playback {
                         self.group(ui, boxes, R::Scrub, |c| c.scrub(ui, t));
@@ -303,11 +302,11 @@ impl Canvas<'_> {
             self.studio(ui, boxes);
             return;
         }
-        match ui.panel {
-            Panel::Menu => {}
-            Panel::Console => self.console(ui),
-            Panel::Chat => self.chat_panel(ui),
-            Panel::Play => {}
+        match ui.modal() {
+            ClientModal::Lobby | ClientModal::Studio => {}
+            ClientModal::Console => self.console(ui),
+            ClientModal::Chat => self.chat_panel(ui),
+            ClientModal::Play => {}
         }
     }
     pub(super) fn confirmation(&mut self, prompt: Option<crate::interface::Confirmation>) {
@@ -352,7 +351,7 @@ impl Canvas<'_> {
 impl Canvas<'_> {
     pub(super) fn console(&mut self, ui: &Interface) {
         let [w, h] = self.size;
-        let full = ui.panel == Panel::Console;
+        let full = ui.modal() == ClientModal::Console;
         let [x, mut y, width, mut height] =
             crate::chat::Geometry::console([w, h], ui.options.console_height).rect;
         if !full {

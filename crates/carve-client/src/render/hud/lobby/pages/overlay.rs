@@ -8,7 +8,7 @@ use carve_plugins::Stance;
 use carve_sim::Style;
 
 impl Canvas<'_> {
-    pub(in crate::render::hud::lobby) fn pages(&mut self, m: &mut Lobby) {
+    pub(in crate::render::hud::lobby) fn pages(&mut self, m: &mut Menu<'_>) {
         self.halo = false;
         let mut a = Area::new(self.size);
         let y = 45.;
@@ -60,7 +60,7 @@ impl Canvas<'_> {
             if hot { WHITE } else { DULL },
         );
         self.cap(a.end() - 231., y, "CTRL + K");
-        let action = if m.in_game {
+        let action = if m.has_session() {
             Action::Resume
         } else if m.page == Page::Home {
             Action::Quit
@@ -68,12 +68,12 @@ impl Canvas<'_> {
             Action::Back
         };
         let hot = self.hit(m, [a.end() - 132., y - 20., 132., 40.], action);
-        if m.in_game || m.page != Page::Home {
+        if m.has_session() || m.page != Page::Home {
             self.cap(a.end() - 118., y, "ESC");
         }
         self.right(
             Body,
-            if m.in_game {
+            if m.has_session() {
                 "Resume"
             } else if m.page == Page::Home {
                 "Quit"
@@ -99,7 +99,7 @@ impl Canvas<'_> {
             Page::Favorites => self.servers(m, a),
             Page::Connect => self.direct(m, a),
             Page::Settings | Page::Binds => self.settings(m, a),
-            Page::Ranks | Page::Practice if !m.in_game => self.no_course(m, a),
+            Page::Ranks | Page::Practice if !m.has_session() => self.no_course(m, a),
             Page::Practice => self.practice(m, a),
             _ => self.table_page(m, a),
         }
@@ -108,7 +108,7 @@ impl Canvas<'_> {
         }
     }
 
-    fn play_nav(&mut self, m: &mut Lobby, a: Area) {
+    fn play_nav(&mut self, m: &mut Menu<'_>, a: Area) {
         let mut x = a.x;
         for (page, label) in [
             (Page::Home, "Channels"),
@@ -123,7 +123,7 @@ impl Canvas<'_> {
             let hot = self.hit(
                 m,
                 r,
-                Action::Open(if page == Page::HubMaps && !m.in_game {
+                Action::Open(if page == Page::HubMaps && !m.has_session() {
                     Page::Maps
                 } else {
                     page
@@ -135,9 +135,9 @@ impl Canvas<'_> {
             self.center(Body, label, x + w * 0.5, 137., if on { MINT } else { DULL });
             x += w + 4.;
         }
-        let tag = if m.live.current_hub && m.in_game {
+        let tag = if m.live.current_hub && m.has_session() {
             "HUB"
-        } else if m.in_game {
+        } else if m.has_session() {
             "SESSION"
         } else {
             "PLAYER"
@@ -151,7 +151,7 @@ impl Canvas<'_> {
             DULL,
         );
     }
-    fn destinations(&mut self, m: &mut Lobby, a: Area) {
+    fn destinations(&mut self, m: &mut Menu<'_>, a: Area) {
         let side = (a.w * 0.295).max(340.);
         let width = a.w - side - 20.;
         let y = a.top;
@@ -211,8 +211,8 @@ impl Canvas<'_> {
                 DULL,
             );
         }
-        for i in m.offset..(m.offset + m.visible).min(count) {
-            let t = y + 74. + (i - m.offset) as f32 * rh;
+        for i in m.out.offset..(m.out.offset + m.out.visible).min(count) {
+            let t = y + 74. + (i - m.out.offset) as f32 * rh;
             let cy = t + rh * 0.5 - 3.;
             let bounds = [left + 14., t, width - 32., rh - 6.];
             let Some((_, d)) = m.live.rows().nth(i) else {
@@ -291,7 +291,7 @@ impl Canvas<'_> {
         let b = side - 48.;
         self.text(
             Small,
-            if m.in_game {
+            if m.has_session() {
                 "CURRENT SESSION"
             } else {
                 "LOCAL LIBRARY"
@@ -300,19 +300,19 @@ impl Canvas<'_> {
             y + 34.,
             MINT,
         );
-        let title = if m.in_game {
-            caption!("{}", m.live.map)
+        let title = if m.has_session() {
+            caption!("{}", m.live.map.as_deref().unwrap_or_default())
         } else {
             caption!("{} maps", m.maps.files().len())
         };
         self.text(Time, self.fit(Time, &title, b), x, y + 77., WHITE);
-        let detail = if m.in_game {
+        let detail = if m.has_session() {
             caption!("{:?}   ·   {}", m.live.stance, m.live.style.label())
         } else {
             caption!("{} saved servers", m.options.profile.data.favorites.len())
         };
         self.text(Body, &detail, x, y + 110., DULL);
-        if m.in_game {
+        if m.has_session() {
             let r = [x, y + 146., b, 46.];
             let hot = self.hit(m, r, Action::Resume);
             self.rect(r, 7., if hot { [157, 255, 225, 255] } else { MINT });
@@ -361,7 +361,7 @@ impl Canvas<'_> {
             "↑ ↓   Select     Enter   Open     Tab   Cycle tabs     `   Console",
         );
     }
-    fn no_course(&mut self, m: &mut Lobby, a: Area) {
+    fn no_course(&mut self, m: &mut Menu<'_>, a: Area) {
         let x = a.x + a.w * 0.5;
         let y = 0.46 * self.size[1];
         self.panel([x - 295., y - 112., 590., 248.], PAPER);
@@ -399,14 +399,14 @@ impl Canvas<'_> {
         );
     }
 
-    fn table_page(&mut self, m: &mut Lobby, mut a: Area) {
+    fn table_page(&mut self, m: &mut Menu<'_>, mut a: Area) {
         let kind = m.page.table().unwrap_or(Kind::Records);
         let y = a.top - 46.;
         if kind == Kind::Records {
             self.text(Time, "Records", a.x, y, WHITE);
             self.text(
                 Body,
-                self.fit(Body, &m.live.map, a.w - 836.),
+                self.fit(Body, m.live.map.as_deref().unwrap_or_default(), a.w - 836.),
                 a.x + 141.,
                 y,
                 DULL,
@@ -486,7 +486,7 @@ impl Canvas<'_> {
         });
     }
 
-    fn sheet_rows(&mut self, m: &mut Lobby, a: Area, kind: Kind) {
+    fn sheet_rows(&mut self, m: &mut Menu<'_>, a: Area, kind: Kind) {
         let [x, y, w, h] = [a.x, a.top, a.w, a.bottom - a.top];
         self.panel([x, y, w, h], PAPER);
         let Some(sheet) = m.live.sheet.as_ref() else {
@@ -541,7 +541,7 @@ impl Canvas<'_> {
         }
         let (page, pages, n) = (sheet.page, sheet.pages, sheet.rows.len());
         let rh = ((h - 127.) / 5.).clamp(34., 85.);
-        m.visible = 5;
+        m.out.visible = 5;
         for i in 0..n {
             let Ok(index) = u8::try_from(i) else {
                 break;
@@ -618,12 +618,12 @@ impl Canvas<'_> {
             );
         }
     }
-    fn practice(&mut self, m: &mut Lobby, a: Area) {
+    fn practice(&mut self, m: &mut Menu<'_>, a: Area) {
         let y = 137.;
         self.text(Time, "Practice", a.x, y, WHITE);
         self.text(
             Body,
-            self.fit(Body, &m.live.map, a.w - 570.),
+            self.fit(Body, m.live.map.as_deref().unwrap_or_default(), a.w - 570.),
             a.x + 149.,
             y,
             DULL,
@@ -767,7 +767,7 @@ impl Canvas<'_> {
         );
     }
 
-    fn quick(&mut self, m: &mut Lobby) {
+    fn quick(&mut self, m: &mut Menu<'_>) {
         let Some(p) = m.palette.as_deref() else {
             return;
         };
@@ -801,7 +801,7 @@ impl Canvas<'_> {
         );
         self.cap(x + width - 73., y + 42., "ESC");
         self.rect([x + 18., y + 82., width - 36., 1.], 0., LINE);
-        m.hits.clear();
+        m.out.hits.clear();
         if rows == 0 {
             self.center(Body, "No matching actions", w * 0.5, y + 115., DULL);
         }

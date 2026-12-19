@@ -1,7 +1,7 @@
 use crate::{
     config::{Endpoint, Mouse, Profile},
     input::Bindings,
-    interface::Panel,
+    interface::ClientModal,
 };
 use anyhow::{Context, Result, bail, ensure};
 use carve_net::ServerInfo;
@@ -194,7 +194,7 @@ pub struct Options {
     pub render: Option<PathBuf>,
     pub camera: Option<[f32; 5]>,
     pub settle: f32,
-    pub panel: Panel,
+    pub panel: ClientModal,
     pub scores: bool,
     pub benchmark: usize,
     pub(crate) reference: Option<(PathBuf, bool)>,
@@ -324,7 +324,7 @@ impl Options {
             render: None,
             camera: None,
             settle: 0.75,
-            panel: Panel::Play,
+            panel: ClientModal::Play,
             scores: false,
             page: Page::Home,
             benchmark: 0,
@@ -444,11 +444,11 @@ impl Options {
                             let name = text()?;
                             o.scores = name == "scores";
                             o.panel = match name {
-                                "scores" => Panel::Play,
-                                "play" => Panel::Play,
-                                "menu" => Panel::Menu,
-                                "chat" => Panel::Chat,
-                                "console" => Panel::Console,
+                                "scores" => ClientModal::Play,
+                                "play" => ClientModal::Play,
+                                "menu" => ClientModal::Lobby,
+                                "chat" => ClientModal::Chat,
+                                "console" => ClientModal::Console,
                                 name => {
                                     o.page = match name {
                                         "home" => Page::Home,
@@ -461,7 +461,7 @@ impl Options {
                                         "binds" => Page::Binds,
                                         _ => bail!("unknown panel {name}"),
                                     };
-                                    Panel::Play
+                                    ClientModal::Play
                                 }
                             }
                         }
@@ -514,7 +514,7 @@ impl Options {
                     && !o.shaded
                     && !o.no_game
                     && o.page == Page::Home
-                    && o.panel == Panel::Play,
+                    && o.panel == ClientModal::Play,
                 "texture verification requires a local textured --benchmark in play view"
             );
             ensure!(
@@ -530,7 +530,7 @@ impl Options {
         );
         ensure!(
             o.offscreen()
-                || (!o.drive && !o.scores && o.camera.is_none() && o.panel == Panel::Play),
+                || (!o.drive && !o.scores && o.camera.is_none() && o.panel == ClientModal::Play),
             "camera, drive and panel require --render or --benchmark"
         );
         ensure!(

@@ -6,7 +6,7 @@ mod instance;
 
 use anyhow::Result;
 use carve_client::{
-    interface::{Intent, Panel},
+    interface::{ClientModal, Intent, ModalInput},
     lobby::Lobby,
     options::{Options, Page},
     play::{InitialScene, Play, Transfer},
@@ -102,6 +102,12 @@ enum Screen {
     Game(Box<Play>),
 }
 impl Screen {
+    fn modal(&self) -> ClientModal {
+        match self {
+            Self::Menu(_) => ClientModal::Lobby,
+            Self::Game(play) => play.ui.modal(),
+        }
+    }
     fn resize(&mut self, gpu: &Gpu, size: [u32; 2]) -> Result<()> {
         match self {
             Self::Menu(hud) => hud.resize(gpu, size),
@@ -133,8 +139,7 @@ struct Session {
     ctrl: bool,
     cursor_pos: Option<winit::dpi::PhysicalPosition<f64>>,
     focused: bool,
-    editing: bool,
-    captured: bool,
+    input_mode: ModalInput,
     cursor_hidden: bool,
     pointer: Pointer,
     link_attempt: Option<u64>,
@@ -276,8 +281,7 @@ impl Session {
             cursor_pos: None,
             pointer,
             focused: false,
-            editing: false,
-            captured: false,
+            input_mode: ModalInput::Pointer,
             cursor_hidden: false,
             link_attempt: None,
             occluded: false,
@@ -301,16 +305,13 @@ impl Session {
     }
 
     fn invitation(&mut self, link: carve_client::link::Link) -> Result<()> {
-        let playing = if let Screen::Game(p) = &mut self.screen {
+        if let Screen::Game(p) = &mut self.screen {
             self.link_attempt = Some(p.game.attempt());
-            if !self.lobby.in_game {
+            if !p.paused() {
                 self.lobby.overlay(p, Page::Home);
             }
-            true
-        } else {
-            false
-        };
-        let intent = self.lobby.invitation(link, playing);
+        }
+        let intent = self.lobby.invitation(link);
         self.dirty = true;
         self.intent(intent)?;
         Ok(())
@@ -335,7 +336,6 @@ impl Session {
         self.lobby.options.props = None;
         self.lobby.options.commands.clear();
         self.link_attempt = None;
-        self.lobby.in_game = false;
         self.lobby.live = Default::default();
         self.dirty = true;
         self.grab();
@@ -355,8 +355,7 @@ impl Session {
             play.report(&self.display.gpu);
             self.screen = Screen::menu(&self.display)?;
         }
-        if self.lobby.in_game {
-            self.lobby.in_game = false;
+        if self.lobby.has_session() {
             self.lobby.live = Default::default();
             self.lobby.open(Page::Home);
         }
@@ -364,11 +363,10 @@ impl Session {
         self.lobby.options.link = None;
         self.lobby.options.commands.clear();
         self.lobby.loading = Some(label.clone());
-        self.lobby.console.panel = Panel::Play;
+        self.lobby.open_console(false);
         self.lobby.hover = None;
         self.lobby.note = None;
         self.link_attempt = None;
-        self.lobby.in_game = false;
         self.lobby.live = Default::default();
         self.dirty = true;
         self.grab();
@@ -484,7 +482,7 @@ impl Session {
         Ok(())
     }
 
-    fn advance(&mut self, now: Instant) -> Result<()> {
+    fn advance(&mut self, now: Instant) -> Result<bool> {
         let delta = now.saturating_duration_since(self.last_tick);
         self.last_tick = now;
         if let Screen::Game(play) = &mut self.screen {
@@ -493,7 +491,7 @@ impl Session {
                     && let Some(lease) = play.game.resume().cloned()
                 {
                     self.load_with("Resuming Hub session".into(), Some(lease))?;
-                    return Ok(());
+                    return Ok(false);
                 }
                 self.home()?;
                 self.lobby.error(format!("{e:#}"));
@@ -502,27 +500,32 @@ impl Session {
                 if let Err(e) = self.lobby.options.follow(&name) {
                     self.home()?;
                     self.lobby.error(e);
-                    return Ok(());
+                    return Ok(false);
                 }
                 self.load(name)?;
             }
         }
-        if self.lobby.in_game && self.lobby.pending {
+        if matches!(&self.screen, Screen::Game(p) if p.paused()) && self.lobby.pending {
             self.lobby.poll();
         }
         if let Screen::Game(play) = &mut self.screen {
+            if play.paused() {
+                play.advance_menu(&mut self.lobby);
+            }
             let action = play.ui.protection.poll(play.game.attempt(), now);
             if action != Intent::None {
-                self.intent(action)?;
+                return self.intent(action);
             }
         }
         self.grab();
-        Ok(())
+        Ok(false)
     }
-    fn draw(&mut self) -> Result<()> {
+    fn draw(&mut self) -> Result<bool> {
         self.requested = false;
         let start = Instant::now();
-        self.advance(start)?;
+        if self.advance(start)? {
+            return Ok(true);
+        }
         let period = match &self.screen {
             _ if !self.focused => self.frame_period.max(Duration::from_millis(100)),
             _ => self.frame_period,
@@ -543,7 +546,7 @@ impl Session {
             self.next_frame = Instant::now() + Duration::from_millis(50);
             self.dirty = true;
         }
-        Ok(())
+        Ok(false)
     }
 
     fn schedule(
@@ -571,7 +574,10 @@ impl Session {
         self.check_worker()?;
         self.transfer()?;
         let now = Instant::now();
-        self.advance(now)?;
+        if self.advance(now)? {
+            el.exit();
+            return Ok(());
+        }
         let mut deadline = match &self.screen {
             Screen::Game(p) => {
                 let paused = (!self.focused || p.paused()) && p.game.network().is_none();
@@ -632,13 +638,17 @@ impl Session {
                 self.requested = false;
             }
             Focused(focused) => {
-                self.advance(Instant::now())?;
+                if !focused && let Screen::Game(p) = &mut self.screen {
+                    p.ui.protection.cancel();
+                }
+                if self.advance(Instant::now())? {
+                    return Ok(true);
+                }
                 self.focus(focused);
                 self.next_frame = Instant::now();
             }
             RedrawRequested => {
-                self.draw()?;
-                return Ok(limit != 0 && self.rendered >= limit);
+                return Ok(self.draw()? || limit != 0 && self.rendered >= limit);
             }
             ModifiersChanged(keys) => {
                 let m = keys.state();
@@ -655,7 +665,7 @@ impl Session {
                 ..
             } if self.focused && !is_synthetic => {
                 // Submitting text is a discrete command. Enter isn't its bind.
-                if !self.editing
+                if self.input_mode != ModalInput::Text
                     && let winit::keyboard::PhysicalKey::Code(k) = event.physical_key
                 {
                     button_source = Some(carve_client::input::Button::Code(k));
@@ -681,7 +691,9 @@ impl Session {
                 self.cursor(position);
                 return Ok(false);
             }
-            Ime(winit::event::Ime::Commit(s)) if self.editing => self.insert(&s),
+            Ime(winit::event::Ime::Commit(s)) if self.input_mode == ModalInput::Text => {
+                self.insert(&s)
+            }
             _ => return Ok(false),
         }
         self.dirty = true;
@@ -689,9 +701,16 @@ impl Session {
             self.fullscreen();
         }
         if let Screen::Game(p) = &mut self.screen {
+            let requested = intent;
             intent =
                 p.ui.protection
                     .request(&p.game, intent, button_source, Instant::now());
+            if intent == Intent::None
+                && let Intent::Link(link) = requested
+            {
+                // A short tap must leave the invitation available to confirm.
+                self.lobby.question = Some(link);
+            }
         }
         self.intent(intent)
     }
@@ -747,7 +766,7 @@ impl ApplicationHandler for App {
     }
     fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
         if let Some(s) = &mut self.session
-            && s.captured
+            && s.input_mode == ModalInput::Captured
             && matches!(s.pointer, Pointer::Native | Pointer::Inside)
             && let DeviceEvent::MouseMotion { delta } = event
             && let Screen::Game(p) = &mut s.screen

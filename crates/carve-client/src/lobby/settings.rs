@@ -297,7 +297,7 @@ impl Lobby {
     /// Settings share one profile and one set of controls across the lobby
     /// and the pause screen. Preserve any changes made by live console input.
     pub fn overlay(&mut self, play: &mut crate::play::Play, page: Page) {
-        play.ui.open(&mut play.game, Panel::Menu);
+        play.ui.open(&mut play.game, ClientModal::Lobby);
         self.options.binds = play.game.controls.bindings.clone();
         self.options.hud = play.ui.hud;
         self.options.stats = play.ui.debug;
@@ -306,13 +306,12 @@ impl Lobby {
         }
         self.options.zones = play.ui.zones;
         self.options.crosshair = play.ui.crosshair;
-        self.in_game = true;
+        self.live.sync(&play.game, &play.ui);
         self.open(page);
     }
 
     pub fn back_to_game(&mut self, play: &mut crate::play::Play) {
         play.game.controls.bindings = self.options.binds.clone();
-        self.in_game = false;
         self.options.profile.flush();
         play.hud.set_labels(self.options.binds.labels());
         play.ui.hints = self.options.binds.course_hints();

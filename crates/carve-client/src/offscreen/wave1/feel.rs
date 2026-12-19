@@ -193,7 +193,7 @@ pub(super) fn frame(p: &mut Play, tag: &str) -> Result<()> {
         ui.message("Ready for the next run");
     }
     if tag == "paused" {
-        ui.open(g, crate::interface::Panel::Menu);
+        ui.open(g, crate::interface::ClientModal::Lobby);
     }
     if let Some(speed) = tag.strip_prefix("speed-") {
         ui.mode_hud.show_vz = true; // Explicit opt-in alignment specimen.

@@ -11,7 +11,7 @@ mod settings;
 use crate::{
     config::Endpoint,
     input::Key,
-    interface::{Intent, Interface, Panel, address},
+    interface::{ClientModal, Intent, Interface, address},
     options::{Options, Page},
 };
 use anyhow::{Context, Result, ensure};
@@ -95,7 +95,6 @@ pub struct Lobby {
     pub page: Page,
     pub live: Overlay,
     pub palette: Option<Box<Palette>>,
-    pub in_game: bool,
     pub modifiers: u8,
     held_modifier: Option<Key>,
     pub home: usize,
@@ -131,6 +130,21 @@ pub struct Lobby {
 }
 
 impl Lobby {
+    /// Session data for pause pages. Only the active interface decides
+    /// which surface is visible and receives input.
+    pub fn has_session(&self) -> bool {
+        self.live.map.is_some()
+    }
+
+    pub fn open_console(&mut self, enabled: bool) {
+        self.console.modal = if enabled {
+            ClientModal::Console
+        } else {
+            ClientModal::Play
+        };
+        self.console.text.clear_input();
+    }
+
     pub fn new(options: Options) -> Self {
         let page = options.page;
         let mut menu = Self {
@@ -142,7 +156,6 @@ impl Lobby {
             page: Page::Home,
             live: Overlay::default(),
             palette: None,
-            in_game: false,
             modifiers: 0,
             held_modifier: None,
             question: None,
@@ -190,7 +203,7 @@ impl Lobby {
             self.hits.clear();
             self.hover = None;
             self.note = None;
-            self.console.panel = Panel::Play;
+            self.console.modal = ClientModal::Play;
             self.map_issue = Some(issue.clone());
         } else {
             self.error(format!("{error:#}"));
@@ -236,7 +249,7 @@ impl Lobby {
         self.last_click = None;
         self.note = None;
         self.replace = false;
-        self.console.panel = Panel::Play;
+        self.console.modal = ClientModal::Play;
         self.console.text.clear_input();
         if let Some(i) = HOME.iter().position(|(a, _)| *a == Action::Open(page)) {
             self.home = i;
@@ -397,13 +410,17 @@ impl Lobby {
         }
     }
     pub fn bound(&mut self) {
+        (self.selected, self.offset) = self.bounded(self.visible);
+    }
+    pub(crate) fn bounded(&self, visible: usize) -> (usize, usize) {
         let count = self.count();
-        self.selected = self.selected.min(count.saturating_sub(1));
-        self.offset = self.offset.min(count.saturating_sub(self.visible));
-        self.offset = self
+        let selected = self.selected.min(count.saturating_sub(1));
+        let offset = self
             .offset
-            .min(self.selected)
-            .max((self.selected + 1).saturating_sub(self.visible));
+            .min(count.saturating_sub(visible))
+            .min(selected)
+            .max((selected + 1).saturating_sub(visible));
+        (selected, offset)
     }
     fn shift(&mut self, n: isize) {
         if self.page == Page::Home && self.count() == 0 {
@@ -437,12 +454,11 @@ impl Lobby {
         }
     }
 
-    pub fn invitation(&mut self, link: crate::link::Link, in_game: bool) -> Intent {
-        if !in_game && link.address.literal().is_some_and(|ip| self.favorite(ip)) {
+    pub fn invitation(&mut self, link: crate::link::Link) -> Intent {
+        if !self.has_session() && link.address.literal().is_some_and(|ip| self.favorite(ip)) {
             return Intent::Link(link);
         }
         self.open(Page::Home);
-        self.in_game = in_game;
         self.question = Some(link);
         Intent::None
     }
@@ -454,7 +470,7 @@ impl Lobby {
         {
             let at = Instant::now();
             let v = self.options.profile.data.audio;
-            if self.in_game {
+            if self.has_session() {
                 // Use the active device on the next settings frame.
                 self.audio_edit = Some((channel, at));
             } else if !self.options.offscreen() {
@@ -477,9 +493,9 @@ impl Lobby {
             output.preview(channel, at);
         }
     }
-    pub fn cycle_height(&mut self, panel: Panel) -> Result<crate::config::Height> {
+    pub fn cycle_height(&mut self, panel: ClientModal) -> Result<crate::config::Height> {
         self.options.profile.update(|c| {
-            let h = if panel == Panel::Chat {
+            let h = if panel == ClientModal::Chat {
                 &mut c.hud.options.chat_height
             } else {
                 &mut c.hud.options.console_height
@@ -489,7 +505,7 @@ impl Lobby {
         })?;
         let options = self.options.profile.data.hud.options;
         self.console.options = options;
-        Ok(if panel == Panel::Chat {
+        Ok(if panel == ClientModal::Chat {
             options.chat_height
         } else {
             options.console_height
@@ -520,7 +536,7 @@ impl Lobby {
         match a {
             Action::Confirm(yes) => {
                 let link = self.question.take().context("no pending invitation")?;
-                let playing = self.in_game;
+                let playing = self.has_session();
                 self.open(Page::Home);
                 return Ok(if yes {
                     Intent::Link(link)
@@ -530,7 +546,7 @@ impl Lobby {
                     Intent::None
                 });
             }
-            Action::Back if self.in_game && self.page != Page::Binds => {
+            Action::Back if self.has_session() && self.page != Page::Binds => {
                 if self.live.sheet.is_some() {
                     return self.choose(Choice::Close);
                 }
@@ -544,10 +560,10 @@ impl Lobby {
             }),
             Action::Go => return self.go(),
             Action::Quit => return Ok(Intent::Quit),
-            Action::Console if self.in_game => return Ok(Intent::Console),
+            Action::Console if self.has_session() => return Ok(Intent::Console),
             Action::Console => {
                 self.console.options = self.options.profile.data.hud.options;
-                self.console.panel = Panel::Console;
+                self.console.modal = ClientModal::Console;
                 self.console.text.clear_input();
             }
             Action::Volume(channel, percent) => {
@@ -703,8 +719,8 @@ mod tests {
             Lobby::new(Options::parse(vec!["--no-config".into(), "--no-cfg".into()])?.unwrap());
         let before = lobby.options.profile.data.hud.options;
         for (panel, original) in [
-            (Panel::Chat, before.chat_height),
-            (Panel::Console, before.console_height),
+            (ClientModal::Chat, before.chat_height),
+            (ClientModal::Console, before.console_height),
         ] {
             let second = lobby.cycle_height(panel)?;
             let third = lobby.cycle_height(panel)?;
@@ -728,22 +744,24 @@ mod tests {
             ])?
             .unwrap(),
         );
-        assert_eq!(lobby.invitation(link, false), Intent::None);
+        assert_eq!(lobby.invitation(link), Intent::None);
         assert!(lobby.options.connect.is_none());
         assert_eq!(lobby.key(Backquote, None, false), Intent::None);
         assert_eq!(lobby.key(Escape, None, false), Intent::None);
         assert!(lobby.question.is_none());
-        assert_eq!(lobby.invitation(link, false), Intent::None);
+        assert_eq!(lobby.invitation(link), Intent::None);
         assert_eq!(lobby.key(Enter, None, false), Intent::Link(link));
         lobby.options.profile.data.favorites.push(Endpoint {
             name: "Example".into(),
             address: link.address.literal().unwrap(),
         });
-        assert_eq!(lobby.invitation(link, false), Intent::Link(link));
-        assert_eq!(lobby.invitation(link, true), Intent::None);
+        assert_eq!(lobby.invitation(link), Intent::Link(link));
+        lobby.live.map = Some(Text::from("surf_test")?);
+        assert_eq!(lobby.invitation(link), Intent::None);
         assert_eq!(lobby.key(Escape, None, false), Intent::Resume);
         let remote = Link::parse("carve://v1/channel/club.example:27025/900")?;
-        assert_eq!(lobby.invitation(remote, false), Intent::None);
+        lobby.live.map = None;
+        assert_eq!(lobby.invitation(remote), Intent::None);
         assert_eq!(lobby.question, Some(remote));
         assert_eq!(lobby.key(Escape, None, false), Intent::None);
         assert!(

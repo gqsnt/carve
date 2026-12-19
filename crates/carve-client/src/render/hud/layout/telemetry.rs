@@ -103,11 +103,11 @@ impl Canvas<'_> {
 
     pub(super) fn vertical(&mut self, g: &Game, ui: &Interface) {
         let opacity = if g.view.hud.watching.is_some() {
-            if !g.motion.show_vz && !ui.studio.active {
+            if !g.motion.show_vz && !ui.in_studio() {
                 return;
             }
             1.
-        } else if ui.studio.active || ui.options.preset == Preset::Telemetry {
+        } else if ui.in_studio() || ui.options.preset == Preset::Telemetry {
             1.
         } else {
             ui.flow.vertical()
@@ -164,7 +164,7 @@ impl Canvas<'_> {
         let s = g.view.hud;
         let paused = g.view.playback.is_some_and(|p| p.quarters == 0);
         let preview =
-            ui.studio.active && s.watching.is_none() && s.phase != Phase::Running && !paused;
+            ui.in_studio() && s.watching.is_none() && s.phase != Phase::Running && !paused;
         if s.watching.is_none() && !preview && s.phase != Phase::Running {
             return;
         }
@@ -192,7 +192,7 @@ impl Canvas<'_> {
 
     pub(in crate::render::hud) fn split(&mut self, g: &Game, ui: &Interface) {
         let s = g.view.hud;
-        let preview = ui.studio.active;
+        let preview = ui.in_studio();
         if s.phase != Phase::Running && g.view.playback.is_none() && !preview {
             return;
         }
@@ -370,7 +370,7 @@ impl Canvas<'_> {
             }
         } else if s.phase == Phase::Practice {
             (label!("◆ PRACTICE"), SAND)
-        } else if ui.studio.active {
+        } else if ui.in_studio() {
             (label!("STATE"), SUB)
         } else {
             return;
@@ -392,16 +392,12 @@ impl Canvas<'_> {
             .hud
             .watching
             .map_or(g.view.player.equipment.active, |w| w.weapon);
-        let opacity = if ui.studio.active {
-            1.
-        } else {
-            ui.flow.weapon()
-        };
+        let opacity = if ui.in_studio() { 1. } else { ui.flow.weapon() };
         if opacity == 0. {
             return;
         }
         let name = match active {
-            Weapon::Empty if ui.studio.active => "WEAPON",
+            Weapon::Empty if ui.in_studio() => "WEAPON",
             Weapon::Empty => return,
             w => w.label(),
         };
@@ -416,7 +412,7 @@ impl Canvas<'_> {
 
     pub(super) fn saves(&mut self, g: &Game, ui: &Interface) {
         let s = g.view.hud;
-        if s.saved > 0 || ui.studio.active {
+        if s.saved > 0 || ui.in_studio() {
             let text = if s.saved > 0 {
                 label!("SAVE  {} / {}", s.selection, s.saved)
             } else {

@@ -9,7 +9,7 @@ impl Lobby {
             && self.map_issue.is_none()
             && (self.palette.is_some()
                 || self.page.search_maps()
-                || self.console.panel == Panel::Console
+                || self.console.modal == ClientModal::Console
                 || self.edit.is_some()
                 || matches!(self.page, Page::Maps | Page::Connect))
     }
@@ -61,7 +61,7 @@ impl Lobby {
             }
             return true;
         }
-        let next = if self.console.panel == Panel::Console
+        let next = if self.console.modal == ClientModal::Console
             || self.capture.is_some() && self.conflict.is_none()
             || self.loading.is_some()
         {
@@ -122,9 +122,9 @@ impl Lobby {
         if self.capture.is_some() {
             return self.capture_key(Some(Key::mouse(button)));
         }
-        if self.console.panel == Panel::Console {
+        if self.console.modal == ClientModal::Console {
             if button == MouseButton::Left {
-                self.console.panel = Panel::Play;
+                self.console.modal = ClientModal::Play;
             }
             return Intent::None;
         }
@@ -158,7 +158,7 @@ impl Lobby {
                 None,
                 false,
             );
-        } else if self.console.panel == Panel::Console {
+        } else if self.console.modal == ClientModal::Console {
             self.console.text.wheel(delta);
         } else if self.capture.is_some() && self.conflict.is_none() {
             self.capture_key(Some(if delta > 0. {
@@ -202,7 +202,7 @@ impl Lobby {
         use KeyCode::*;
         match k {
             Escape | Backquote => {
-                self.console.panel = Panel::Play;
+                self.console.modal = ClientModal::Play;
                 self.console.text.clear_input();
             }
             Tab => self
@@ -211,12 +211,12 @@ impl Lobby {
             Enter | NumpadEnter => {
                 let raw = self.console.text.input;
                 if raw.is_empty() {
-                    self.console.panel = Panel::Play;
+                    self.console.modal = ClientModal::Play;
                 } else {
                     self.console.text.remember(raw);
                     match client_command(&raw) {
                         Ok(Some(cmd)) => {
-                            self.console.panel = Panel::Play;
+                            self.console.modal = ClientModal::Play;
                             return cmd;
                         }
                         Ok(None) if raw.trim() == "clear" => self.console.text.log.clear(),
@@ -277,7 +277,7 @@ impl Lobby {
         if self.loading.is_some() || self.map_issue.is_some() {
             return;
         }
-        if self.console.panel == Panel::Console {
+        if self.console.modal == ClientModal::Console {
             self.console.text.insert(s);
         } else {
             self.text_change(s, false);
@@ -307,9 +307,9 @@ impl Lobby {
                 Intent::None
             };
         }
-        if self.console.panel == Panel::Console {
+        if self.console.modal == ClientModal::Console {
             if ctrl && k == KeyH {
-                if let Err(e) = self.cycle_height(Panel::Console) {
+                if let Err(e) = self.cycle_height(ClientModal::Console) {
                     self.error(e);
                 }
                 return Intent::None;

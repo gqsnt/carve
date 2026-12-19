@@ -42,6 +42,7 @@ pub struct Hud {
     buffer: Buffer,
     atlas: Atlas,
     labels: [String; 6],
+    menu: lobby::MenuOutput,
     data: Vec<Quad>,
     viewport: [u32; 2],
     pub logical: [f32; 2],
@@ -201,6 +202,7 @@ impl Hud {
             viewport: size,
             logical: [0.; 2],
             boxes: Default::default(),
+            menu: Default::default(),
             aspect,
             multiplier,
         };

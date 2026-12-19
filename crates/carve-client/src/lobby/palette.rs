@@ -61,7 +61,7 @@ impl Lobby {
         };
         p.results.clear();
         p.selected = 0;
-        if self.in_game {
+        if self.live.map.is_some() {
             p.add("Run", "Restart", Action::Command("!r"));
             p.add("Replay", "Watch WR", Action::Command("!spec wr"));
             p.add("Ranks", "World records", Action::Open(Page::Ranks));

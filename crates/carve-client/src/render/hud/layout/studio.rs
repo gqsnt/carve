@@ -14,7 +14,7 @@ impl Canvas<'_> {
         self.field = None;
         draw(self);
         let placement = ui.mode_hud.layout.all()[i];
-        if self.data.len() == start || (!ui.studio.active && placement == Default::default()) {
+        if self.data.len() == start || (!ui.in_studio() && placement == Default::default()) {
             return;
         }
         let scale = self.a.scale;

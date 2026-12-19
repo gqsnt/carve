@@ -1,7 +1,7 @@
 use crate::{
     game::Game,
     input::InputOwner,
-    interface::{Intent, Interface, Panel},
+    interface::{ClientModal, Intent, Interface},
     options::{Level, Options},
     render::{Gpu, PassTimer, World, actors::Actors, hud::Hud, view_pass},
     scene::{Camera, Scene},
@@ -505,7 +505,9 @@ impl PreparedScene {
         ui.crosshair = o.crosshair;
         ui.debug = o.stats;
         ui.zones = o.zones;
-        ui.panel = o.panel;
+        if o.panel != ClientModal::Play {
+            ui.open(&mut game, o.panel);
+        }
         Ok(Play {
             game,
             ui,
@@ -589,6 +591,13 @@ impl Play {
         self.presence.update(&self.game, self.address);
         Ok(n)
     }
+    /// Poll menu requests and deliver audio previews on the update path,
+    /// even if the surface is occluded or a presentation is skipped.
+    pub fn advance_menu(&mut self, menu: &mut crate::lobby::Lobby) {
+        #[cfg(feature = "audio")]
+        menu.apply_audio(self.game.sound.as_deref_mut());
+        menu.sync(&mut self.game, &self.ui);
+    }
     pub fn frame(
         &mut self,
         gpu: &Gpu,
@@ -612,7 +621,7 @@ impl Play {
     pub(crate) fn prepare_frame(
         &mut self,
         gpu: &Gpu,
-        settings: Option<&mut crate::lobby::Lobby>,
+        settings: Option<&crate::lobby::Lobby>,
     ) -> Result<()> {
         let camera = self.camera();
         self.world.sync_brushes(gpu, &self.game);
@@ -624,15 +633,11 @@ impl Play {
             self.size[1],
             self.ui.zones_visible(),
         );
-        self.ui.draws = self.world.plan.draws.len() + 1 + self.actors.draws();
-        if !self.ui.cinema() || self.ui.panel != Panel::Play || settings.is_some() {
+        if !self.ui.cinema() || self.ui.modal() != ClientModal::Play || settings.is_some() {
             self.hud
                 .sync_viewport(gpu, self.size, self.ui.mode_hud.scale)?;
         }
         if let Some(menu) = settings {
-            #[cfg(feature = "audio")]
-            menu.apply_audio(self.game.sound.as_deref_mut());
-            menu.sync(&mut self.game, &self.ui);
             self.hud.prepare_settings(gpu, menu)?;
         } else {
             #[cfg(all(test, feature = "audio"))]
@@ -643,7 +648,6 @@ impl Play {
                 self.hud.prepare_ns = start.elapsed().as_nanos();
             }
         }
-        self.ui.draws -= usize::from(!self.hud.visible());
         Ok(())
     }
     pub(crate) fn draw_with_timer(
@@ -654,8 +658,14 @@ impl Play {
         settings: Option<&mut crate::lobby::Lobby>,
         timer: Option<&mut PassTimer>,
     ) -> Result<SubmissionIndex> {
-        self.prepare_frame(gpu, settings)?;
-        self.submit_prepared(gpu, color, depth, timer)
+        self.prepare_frame(gpu, settings.as_deref())?;
+        let id = self.submit_prepared(gpu, color, depth, timer)?;
+        if let Some(menu) = settings {
+            self.hud.publish_settings(menu);
+        }
+        self.ui.draws =
+            self.world.plan.draws.len() + self.actors.draws() + usize::from(self.hud.visible());
+        Ok(id)
     }
 
     pub(crate) fn submit_prepared(
@@ -693,7 +703,7 @@ impl Play {
         }
     }
     pub fn paused(&self) -> bool {
-        self.ui.panel == Panel::Menu
+        self.ui.modal() == ClientModal::Lobby
     }
     pub fn report(&self, gpu: &Gpu) {
         if self.game.view.hud.watching.is_some() {

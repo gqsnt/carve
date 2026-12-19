@@ -16,13 +16,42 @@ use std::{collections::VecDeque, time::Duration};
 use winit::keyboard::KeyCode;
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Panel {
+pub enum ClientModal {
     #[default]
     Play,
-    Menu,
+    Lobby,
+    Studio,
     Console,
     Chat,
 }
+/// One OS input mode at a time. Focus loss always disables both IME and grab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModalInput {
+    #[default]
+    Pointer,
+    Captured,
+    Text,
+}
+
+impl ClientModal {
+    pub fn input(
+        self,
+        focused: bool,
+        owner: crate::input::InputOwner,
+        lobby_text: bool,
+    ) -> ModalInput {
+        if !focused {
+            return ModalInput::Pointer;
+        }
+        match self {
+            Self::Play if owner.captures() => ModalInput::Captured,
+            Self::Chat | Self::Console => ModalInput::Text,
+            Self::Lobby if lobby_text => ModalInput::Text,
+            Self::Studio | Self::Lobby | Self::Play => ModalInput::Pointer,
+        }
+    }
+}
+
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Intent {
     #[default]
@@ -279,7 +308,7 @@ impl WatchView {
 pub struct Interface {
     pub protection: Protection,
     pub studio: studio::Studio,
-    pub panel: Panel,
+    pub(crate) modal: ClientModal,
     pub hud: bool,
     /// Effective layout (or Studio draft). Resolve on transitions, never per quad.
     pub mode_hud: crate::config::ModeHud,
@@ -310,7 +339,7 @@ impl Default for Interface {
             protection: Default::default(),
             hints: Default::default(),
             studio: Default::default(),
-            panel: Panel::Play,
+            modal: ClientModal::Play,
             hud: true,
             mode_hud: Default::default(),
             mode: carve_sim::Mode::Surf,
@@ -343,6 +372,12 @@ fn push<T>(queue: &mut VecDeque<T>, line: T, limit: usize) {
     queue.push_back(line);
 }
 impl Interface {
+    pub fn modal(&self) -> ClientModal {
+        self.modal
+    }
+    pub fn in_studio(&self) -> bool {
+        self.modal == ClientModal::Studio
+    }
     pub fn message(&mut self, line: &str) {
         self.tagged(line, Default::default())
     }
@@ -410,7 +445,7 @@ impl Interface {
             self.watch_view = WatchView::Normal;
             self.last_split = 0;
             self.split_time = Duration::ZERO;
-            if !self.studio.active {
+            if !self.in_studio() {
                 self.resolve_hud();
             }
         }
@@ -427,14 +462,14 @@ impl Interface {
     }
 
     pub fn cycle_watch(&mut self, reverse: bool) {
-        if self.watching && self.panel == Panel::Play && !self.studio.active {
+        if self.watching && self.modal == ClientModal::Play {
             self.watch_view = self.watch_view.cycle(reverse);
             self.resolve_hud();
         }
     }
 
     pub fn cinema(&self) -> bool {
-        self.watching && self.watch_view == WatchView::Clean && !self.studio.active
+        self.watching && self.watch_view == WatchView::Clean && !self.in_studio()
     }
 
     pub fn zones_visible(&self) -> bool {
@@ -456,7 +491,7 @@ impl Interface {
         self.flow.update(
             &game.motion,
             &game.view,
-            game.controls.scores && self.panel == Panel::Play,
+            game.controls.scores && self.modal == ClientModal::Play,
             Duration::ZERO,
         );
         Ok(())
@@ -484,7 +519,7 @@ impl Interface {
         self.flow.update(
             &game.motion,
             view,
-            game.controls.scores && self.panel == Panel::Play,
+            game.controls.scores && self.modal == ClientModal::Play,
             delta,
         );
         while let Some(event) = game.notice_after(self.last_notice) {
@@ -505,23 +540,39 @@ impl Interface {
             };
         }
     }
-    pub fn open(&mut self, game: &mut Game, panel: Panel) {
-        self.close_studio(false);
-        use crate::input::InputOwner;
-        self.protection.cancel();
-        game.controls.route(match panel {
-            Panel::Play => InputOwner::Play,
-            Panel::Menu => InputOwner::Overlay,
-            Panel::Console | Panel::Chat => InputOwner::Typing,
-        });
-        self.panel = panel;
-        self.text.clear_input();
+    pub fn open(&mut self, game: &mut Game, modal: ClientModal) {
+        let watching = game.stance() == carve_plugins::Stance::Spectate;
+        self.reduce(&mut game.controls, modal, watching);
     }
+
+    fn reduce(
+        &mut self,
+        controls: &mut crate::input::Controls,
+        modal: ClientModal,
+        watching: bool,
+    ) {
+        use crate::input::InputOwner;
+        self.close_studio(false);
+        self.protection.cancel();
+        self.text.clear_input();
+        controls.route(match modal {
+            ClientModal::Play if watching => InputOwner::Watch,
+            ClientModal::Play => InputOwner::Play,
+            ClientModal::Lobby | ClientModal::Studio => InputOwner::Overlay,
+            ClientModal::Console | ClientModal::Chat => InputOwner::Typing,
+        });
+        if modal == ClientModal::Studio {
+            self.edit_hud();
+        } else {
+            self.modal = modal;
+        }
+    }
+
     pub fn event(&mut self, game: &mut Game, event: Event) -> Intent {
         match event {
             Event::Command(text) => return Intent::Command(text),
-            Event::Console => self.open(game, Panel::Console),
-            Event::Chat => self.open(game, Panel::Chat),
+            Event::Console => self.open(game, ClientModal::Console),
+            Event::Chat => self.open(game, ClientModal::Chat),
             Event::Pause => return Intent::Overlay,
             Event::WatchView { reverse } => self.cycle_watch(reverse),
         }
@@ -543,7 +594,7 @@ impl Interface {
                 }
                 let raw = self.text.input;
                 let command = raw.trim();
-                let chat = self.panel == Panel::Chat;
+                let chat = self.modal == ClientModal::Chat;
                 let mut line = Text::new();
                 if chat && !command.starts_with(['!', '/']) {
                     let Some(prefix) = self.chat.active().send.prefix() else {
@@ -699,5 +750,39 @@ mod tests {
         assert_eq!(ui.text.input.len(), 188);
         assert_eq!(ui.text.log.len(), 64);
         assert!(!ui.text.input.contains('\n'));
+    }
+
+    #[test]
+    fn client_modal_is_exclusive_and_reduces_capture_ime_and_focus_together() {
+        use crate::input::{Controls, InputOwner};
+        use ClientModal::*;
+        let all = [Play, Lobby, Studio, Console, Chat];
+        let mut controls = Controls::default();
+        let mut ui = Interface::default();
+        for watching in [true, false] {
+            for from in all {
+                for to in all {
+                    ui.reduce(&mut controls, from, watching);
+                    ui.text.insert("draft");
+                    ui.reduce(&mut controls, to, watching);
+                    assert_eq!(ui.modal(), to);
+                    assert_eq!(ui.in_studio(), to == Studio);
+                    assert!(ui.text.input.is_empty());
+                    let (owner, input) = match to {
+                        Play if watching => (InputOwner::Watch, ModalInput::Pointer),
+                        Play => (InputOwner::Play, ModalInput::Captured),
+                        Chat | Console => (InputOwner::Typing, ModalInput::Text),
+                        Studio | Lobby => (InputOwner::Overlay, ModalInput::Pointer),
+                    };
+                    assert_eq!(controls.owner, owner);
+                    assert_eq!(to.input(true, owner, false), input);
+                    assert_eq!(
+                        to.input(true, owner, true),
+                        if to == Lobby { ModalInput::Text } else { input }
+                    );
+                    assert_eq!(to.input(false, owner, true), ModalInput::Pointer);
+                }
+            }
+        }
     }
 }

@@ -897,7 +897,7 @@ fn settings_apply_preview_to_the_live_device_before_leaving_menu() -> Result<()>
     let options =
         Options::parse(vec!["--no-config".into(), "--no-cfg".into()])?.context("settings")?;
     let mut lobby = Lobby::new(options);
-    lobby.in_game = true;
+    lobby.live.map = Some(carve_net::Text::from("surf_test")?);
     lobby.open(Page::Settings);
     let (mut output, mut mixer, _) =
         Audio::channel(TickRate::Hundred, Volume::default(), Contacts::default());

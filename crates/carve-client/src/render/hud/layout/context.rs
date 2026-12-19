@@ -27,7 +27,7 @@ impl Canvas<'_> {
     pub(super) fn card(&mut self, g: &Game, ui: &Interface) {
         let surface = ui.flow.surface();
         let peek = surface == Surface::Peek;
-        if !ui.studio.active && matches!(surface, Surface::Hidden | Surface::Finish) {
+        if !ui.in_studio() && matches!(surface, Surface::Hidden | Surface::Finish) {
             return;
         }
         let start = self.data.len();
@@ -168,7 +168,7 @@ impl Canvas<'_> {
                 );
             }
         }
-        if !ui.studio.active {
+        if !ui.in_studio() {
             self.opacity(
                 start,
                 if peek {
@@ -213,7 +213,7 @@ impl Canvas<'_> {
         let x = self.size[0] * 0.5;
         let mut y = self.size[1] * 0.254;
         if ui.flow.surface() != Surface::Finish {
-            if ui.studio.active {
+            if ui.in_studio() {
                 self.center(Label, "Finish", x, y, SUB);
             }
             return;

@@ -29,8 +29,8 @@ pub fn run(o: &Options) -> Result<()> {
     if o.in_lobby() {
         let mut menu = Lobby::new(o.clone());
         let mut hud = Hud::menu(&gpu, Target::FORMAT, o.size)?;
-        if o.panel == crate::interface::Panel::Console {
-            menu.console.panel = o.panel;
+        if o.panel == crate::interface::ClientModal::Console {
+            menu.console.modal = o.panel;
         }
         while menu.pending {
             menu.poll();
@@ -85,10 +85,11 @@ pub fn run(o: &Options) -> Result<()> {
         );
     }
     let mut settings = (o.page != crate::options::Page::Home
-        || o.panel == crate::interface::Panel::Menu)
+        || o.panel == crate::interface::ClientModal::Lobby)
         .then(|| {
             let mut menu = Lobby::new(o.clone());
             menu.overlay(&mut play, o.page);
+            play.advance_menu(&mut menu);
             menu
         });
     reference::startup(o, &mut play, &gpu, &target, settings.as_mut(), start)?;
@@ -111,6 +112,9 @@ pub fn run(o: &Options) -> Result<()> {
             let before = Instant::now();
             let elapsed = Duration::from_nanos(index as u64 * 1_000_000_000 / u64::from(hz));
             advance(&mut play, &mut wall, elapsed - last_delta)?;
+            if let Some(menu) = settings.as_mut() {
+                play.advance_menu(menu);
+            }
             ensure!(
                 play.game.changing_to().is_none() && play.game.transition().is_none(),
                 "level changed during benchmark"

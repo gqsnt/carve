@@ -15,14 +15,39 @@ impl Frame<'_> {
         let gpu = self.gpu;
         let t = &self.target;
         let [w, h] = self.size;
+        if let Some(lobby) = menu.as_deref_mut() {
+            play.advance_menu(lobby);
+        }
         gpu.wait(play.draw(gpu, &t.color, &t.depth, menu.as_deref_mut())?)?;
         let calls = play.hud.calls.get();
         let uploads = play.hud.uploads;
+        let state = |p: &Play| {
+            (
+                p.game.ticks,
+                p.game.attempt(),
+                p.game.view.tick,
+                p.game.device_opens(),
+                p.ui.modal(),
+                p.ui.draws,
+                p.ui.text.log.len(),
+                menu.as_deref().map(|m| {
+                    (
+                        m.live.request,
+                        m.selected,
+                        m.offset,
+                        m.visible,
+                        m.hits.len(),
+                    )
+                }),
+            )
+        };
+        let before = state(play);
         gpu.upload_counts();
         let mut prepared = Ok(());
         let alloc =
-            allocation_counter::measure(|| prepared = play.prepare_frame(gpu, menu.as_deref_mut()));
+            allocation_counter::measure(|| prepared = play.prepare_frame(gpu, menu.as_deref()));
         prepared?;
+        assert_eq!(before, state(play), "prepare_frame mutated {tag}");
         let (writes, bytes, driver) = gpu.upload_counts();
         let owned = alloc.count_total - driver;
         gpu.wait(play.submit_prepared(gpu, &t.color, &t.depth, None)?)?;
@@ -172,7 +197,7 @@ fn hands_overlay() -> Result<()> {
 fn overlay_transitions(play: &mut Play, menu: &mut Lobby) -> Result<()> {
     use crate::{
         input::{InputOwner, Key},
-        interface::{Intent, Panel},
+        interface::{ClientModal, Intent},
     };
     use winit::keyboard::KeyCode::*;
     let w = Key::code(KeyW);
@@ -191,7 +216,7 @@ fn overlay_transitions(play: &mut Play, menu: &mut Lobby) -> Result<()> {
         }
         assert_eq!(menu.key(Escape, None, false), Intent::Resume);
         menu.back_to_game(play);
-        play.ui.open(&mut play.game, Panel::Play);
+        play.ui.open(&mut play.game, ClientModal::Play);
         samples.push(start.elapsed());
         let c = &mut play.game.controls;
         assert_eq!(c.owner, InputOwner::Play);
@@ -243,9 +268,8 @@ fn hands_boot() -> Result<()> {
             let before = hud.calls.get();
             gpu.upload_counts();
             let mut prepared = Ok(());
-            let allocs =
-                allocation_counter::measure(|| prepared = hud.prepare_menu(&gpu, &mut menu))
-                    .count_total;
+            let allocs = allocation_counter::measure(|| prepared = hud.prepare_menu(&gpu, &menu))
+                .count_total;
             prepared?;
             let (writes, bytes, driver) = gpu.upload_counts();
             let owned = allocs - driver;
@@ -332,7 +356,7 @@ fn course_frames(p: &mut Play, frame: &Frame, base: carve_net::View, mode: &str)
 }
 
 fn typing_frames(p: &mut Play, frame: &Frame, mode: &str) -> Result<()> {
-    use crate::{chat::Geometry, config::Height, interface::Panel};
+    use crate::{chat::Geometry, config::Height, interface::ClientModal};
     use carve_net::{SessionId, chat};
     for (i, (name, channel, body)) in [
         ("Kai", chat::WORLD, "Anyone trying the bonus?"),
@@ -363,8 +387,8 @@ fn typing_frames(p: &mut Play, frame: &Frame, mode: &str) -> Result<()> {
         );
     }
     assert_eq!(p.ui.recent(true).count(), 0);
-    for panel in [Panel::Chat, Panel::Console] {
-        let chat = panel == Panel::Chat;
+    for panel in [ClientModal::Chat, ClientModal::Console] {
+        let chat = panel == ClientModal::Chat;
         p.ui.open(&mut p.game, panel);
         if chat {
             p.ui.text.insert("Ready for another run?");
@@ -391,7 +415,7 @@ fn typing_frames(p: &mut Play, frame: &Frame, mode: &str) -> Result<()> {
             last = g.rect[3];
         }
     }
-    p.ui.open(&mut p.game, Panel::Play);
+    p.ui.open(&mut p.game, ClientModal::Play);
     Ok(())
 }
 
