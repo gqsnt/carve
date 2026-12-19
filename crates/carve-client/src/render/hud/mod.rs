@@ -16,6 +16,22 @@ use wgpu::*;
 
 type Color = [u8; 4];
 
+const PR_HEADING: &str = "PERSONAL RECORD";
+const PR_BUTTON: &str = "Personal record";
+
+#[test]
+fn personal_record_labels_agree_and_fit_the_board_button() -> Result<()> {
+    assert_eq!(PR_HEADING, "PERSONAL RECORD");
+    assert_eq!(PR_BUTTON, "Personal record");
+    let atlas = Atlas::new(1., true)?;
+    let width: f32 = PR_BUTTON
+        .chars()
+        .map(|c| atlas.glyph(Face::Body, c).advance)
+        .sum();
+    assert!(width < 163.);
+    Ok(())
+}
+
 #[derive(Pod, Zeroable, Clone, Copy)]
 #[repr(C)]
 struct Quad {

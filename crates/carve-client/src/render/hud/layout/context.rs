@@ -226,7 +226,7 @@ impl Canvas<'_> {
                 return;
             }
             ResultKind::World => ("WORLD RECORD", theme::GOLD),
-            ResultKind::Personal => ("PERSONAL BEST", MINT),
+            ResultKind::Personal => (crate::render::hud::PR_HEADING, MINT),
             ResultKind::First => ("FIRST COMPLETION", MINT),
             ResultKind::Finish => ("FINISH", PAPER),
         };

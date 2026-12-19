@@ -594,7 +594,7 @@ impl Canvas<'_> {
                 m,
                 [x + 22., foot - 17., 163., 34.],
                 Action::Ask(Choice::Alternate),
-                "Personal best",
+                PR_BUTTON,
                 false,
             );
         }
