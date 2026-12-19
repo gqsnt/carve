@@ -53,7 +53,8 @@ fn raw_and_cached_fidelity_room() -> Result<()> {
         assert_eq!(s.counts.displacements, 1);
         assert_eq!(s.counts.props, 2);
         assert_eq!(s.placements.len(), 2);
-        assert_eq!(s.atmosphere.exposure, 1.5);
+        assert!(s.counts.hdr);
+        assert_eq!(s.atmosphere.exposure, 1.2);
         assert_eq!(s.atmosphere.beams.len(), 1);
         assert_eq!(
             s.atmosphere
@@ -145,11 +146,11 @@ fn synthetic_visual_and_editor_views() -> Result<()> {
             "stream took too long"
         );
     }
-    assert_eq!(play.world.exposure, 1.5);
+    assert_eq!(play.world.exposure, 1.2);
     play.world.set_exposure(1.35);
     assert_eq!(play.world.exposure, 1.35);
     play.world.set_exposure(2.);
-    assert_eq!(play.world.exposure, 1.5);
+    assert_eq!(play.world.exposure, 1.2);
     let view = |play: &mut Play, name, x, y| {
         capture(
             play,

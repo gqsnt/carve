@@ -240,7 +240,9 @@ impl Geometry {
             (VERTICES, self.points),
             (EDGES, self.edges),
             (SURFEDGES, self.indices),
+            (FACES_HDR, self.faces.clone()),
             (FACES, self.faces),
+            (LIGHTING_HDR, vec![0; 4]),
         ] {
             lump(dst, id, &data);
         }
