@@ -77,7 +77,7 @@ impl Inbox {
                     Work::Batch(_) | Work::Media(_) | Work::Ghost(_) => {}
                     _ => {
                         inbox.last_change = inbox.dequeued + inbox.tasks.len() as u64 + 1;
-                        if matches!(work, Work::Moderate(_)) {
+                        if matches!(work, Work::Moderate(..)) {
                             inbox.last_policy = inbox.last_change;
                         }
                     }

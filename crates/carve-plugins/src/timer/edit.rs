@@ -157,15 +157,16 @@ fn volume(s: &Services<'_>, r: &Runner, args: &str) -> Result<(Zone, bool, bool)
 pub(super) fn apply(s: &mut Services<'_>, r: &mut Runner, args: &str) -> Result<()> {
     let (mut z, delete, boxed) = volume(s, r, args)?;
     let source = s.courses().source;
+    let saved_course = matches!(source, courses::Source::Saved | courses::Source::Recovered);
     let mut zones = s.courses().zones();
     let prior = zones.len();
     if delete {
         zones.retain(|v| v.volume() != z.volume());
         ensure!(zones.len() < prior, "zone not found");
-        if source != courses::Source::Saved && !z.kind.movement() {
+        if !saved_course && !z.kind.movement() {
             bail!("Cannot delete an inferred map zone directly; replace it with !zone box");
         }
-        if source != courses::Source::Saved {
+        if !saved_course {
             zones.retain(|v| v.kind.movement());
         }
     } else {
@@ -208,7 +209,10 @@ pub(super) fn apply(s: &mut Services<'_>, r: &mut Runner, args: &str) -> Result<
     r.card.holder = None;
     let reverted = delete
         && !z.kind.movement()
-        && s.courses().source != courses::Source::Saved
+        && !matches!(
+            s.courses().source,
+            courses::Source::Saved | courses::Source::Recovered
+        )
         && s.courses().zones().iter().any(|v| !v.kind.movement());
     if reverted {
         r.notice(format_args!(

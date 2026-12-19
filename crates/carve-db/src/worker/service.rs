@@ -239,7 +239,6 @@ impl StorageService {
         let mut world = live(map, view, name, directory);
         world.worker = Some(Client {
             backend: self.backend,
-            map,
             updates: output,
             endpoint: endpoint.clone(),
         });
@@ -369,9 +368,17 @@ impl<D: Engine> Worker<D> {
     }
 
     fn reconcile(&mut self, force: bool) -> Result<()> {
+        self.reconcile_ack(force, None)
+    }
+    fn reconcile_ack(&mut self, force: bool, ack: Option<(u64, u64)>) -> Result<()> {
         use publication::*;
         let changes = self.db.changes(self.cursor, force)?;
         if changes.is_empty() {
+            if let Some((world_id, seq)) = ack
+                && let Some(w) = self.worlds.get(&world_id)
+            {
+                ack_edit(&w.output, seq);
+            }
             return Ok(());
         }
         let mut high = self.cursor;
@@ -416,8 +423,16 @@ impl<D: Engine> Worker<D> {
         next.epoch = high;
         next.indexed();
         self.view = Arc::new(next);
-        for w in self.worlds.values() {
-            publish(&w.output, &self.view, policy || dirty.contains(&w.map));
+        for (&wid, w) in &self.worlds {
+            let done = ack
+                .filter(|&(target, _)| target == wid)
+                .map_or(0, |(_, s)| s);
+            publish_ack(
+                &w.output,
+                &self.view,
+                policy || dirty.contains(&w.map),
+                done,
+            );
         }
         // Advance only after every subscription has a usable snapshot.
         self.cursor = high;
@@ -429,6 +444,7 @@ impl<D: Engine> Worker<D> {
     fn handle(&mut self, mail: &Mailbox, id: u64, job: Work) -> Result<()> {
         let world = self.worlds.get_mut(&id).context("inactive map instance")?;
         let map = world.map;
+        let mut edit_seq = 0;
         match job {
             Work::Media(r) => {
                 (r.done)(self.db.media(r.id));
@@ -467,17 +483,21 @@ impl<D: Engine> Worker<D> {
                 return Ok(());
             }
             Work::Account(id, provider, name) => return self.db.account(id, &provider, &name),
-            Work::Zones(zones) => self.db.replace_zones(map, &zones)?,
+            Work::Zones(seq, zones) => {
+                self.db.replace_zones(map, &zones)?;
+                edit_seq = seq;
+            }
             Work::Tier(tier) => self.db.set_tier(map, tier)?,
             Work::Review(id, actor, status, reason) => {
                 self.db.review(id, actor, status, &reason)?
             }
-            Work::Moderate(d) => {
+            Work::Moderate(seq, d) => {
                 let affects = !matches!(d.action, Action::Kick { .. } | Action::Report { .. });
                 self.db.moderate(d)?;
                 if !affects {
                     return Ok(());
                 }
+                edit_seq = seq;
             }
             Work::Batch(batch) => {
                 let results = world.results.clone();
@@ -494,7 +514,7 @@ impl<D: Engine> Worker<D> {
                 return Ok(());
             }
         }
-        self.reconcile(true)
+        self.reconcile_ack(true, (edit_seq != 0).then_some((id, edit_seq)))
     }
     fn batch(
         &mut self,
@@ -915,4 +935,100 @@ fn stalled_boot_and_open_are_bounded() {
         let error = wait_ready(rx, Duration::from_millis(2), op).unwrap_err();
         assert!(error.to_string().contains(op) && error.to_string().contains("timeout"));
     }
+}
+
+#[test]
+fn superseded_zone_edit_converges_after_remote_overwrite() -> Result<()> {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tests")
+        .join(format!(
+            "zone-seq-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed()?.as_nanos()
+        ));
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("zones.db");
+
+    let hub_a = StorageService::sqlite(&path, &[])?;
+    let hub_b = StorageService::sqlite(&path, &[])?;
+    let mut world_a = hub_a.world("bhop_seq", 7)?;
+    let mut world_b = hub_b.world("bhop_seq", 7)?;
+    let map = AdminPort::map(world_a.as_mut(), "bhop_seq", 7)?;
+    world_a.account(AccountId(1), "test", "editor_a")?;
+    world_b.account(AccountId(2), "test", "editor_b")?;
+
+    let make_zone = |x: f32| Zone {
+        kind: ZoneKind::Start,
+        number: 0,
+        branch: 0,
+        track: 0,
+        brush: 0,
+        meta: Default::default(),
+        spawn: None,
+        speed_limit: 350.,
+        bounds: carve_sim::Bounds::new(
+            carve_sim::Vec3::new(x, -64., 0.),
+            carve_sim::Vec3::new(x + 128., 64., 128.),
+        ),
+    };
+    let layout_a = vec![make_zone(0.)];
+    let layout_b = vec![make_zone(512.)];
+
+    // Hub A commits edit A optimistically, without polling yet.
+    world_a.moderate(Decision {
+        actor: AccountId(1),
+        reason: "edit a".into(),
+        action: Action::Edit {
+            map,
+            zones: layout_a.clone(),
+        },
+    })?;
+    assert_eq!(world_a.zones(map)?, layout_a);
+
+    // Wait for Hub A's edit A to hit disk before Hub B overwrites it.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if Sqlite::open(&path)?.zones(map)? == layout_a {
+            break;
+        }
+        ensure!(Instant::now() < deadline, "edit A did not reach disk");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Hub B supersedes Hub A's edit with layout B before Hub A ever polls.
+    world_b.moderate(Decision {
+        actor: AccountId(2),
+        reason: "edit b".into(),
+        action: Action::Edit {
+            map,
+            zones: layout_b.clone(),
+        },
+    })?;
+    loop {
+        if Sqlite::open(&path)?.zones(map)? == layout_b {
+            break;
+        }
+        ensure!(Instant::now() < deadline, "edit B did not reach disk");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Hub A must drop its superseded optimistic zone_edit and converge to layout B.
+    let mut converged = false;
+    while Instant::now() < deadline {
+        let _ = world_a.poll()?;
+        if world_a.zones(map)? == layout_b {
+            converged = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        converged,
+        "Hub A remained stuck on superseded layout: {:?}",
+        world_a.zones(map)?
+    );
+
+    drop((world_a, world_b, hub_a, hub_b));
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
 }

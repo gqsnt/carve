@@ -271,6 +271,14 @@ impl Services<'_> {
         if digest == self.shared.saved_digest {
             return Ok(false);
         }
+        if self.shared.cfg.revision == carve_sim::SimRevision::V2
+            && zones.iter().any(|z| !z.kind.movement())
+        {
+            ensure!(
+                courses::coincident_gate(&zones).is_none(),
+                "place checkpoint and stage gates in separate volumes"
+            );
+        }
         let courses = Courses::for_mode(
             self.map,
             self.shared.cfg,

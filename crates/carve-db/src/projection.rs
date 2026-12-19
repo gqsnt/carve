@@ -205,7 +205,8 @@ pub(crate) struct Live {
     pub(crate) map: MapId,
     pub(crate) port: Option<BatchPort>,
     pub(crate) names: BTreeMap<AccountId, (String, String)>,
-    pub(crate) zone_edit: Option<Vec<Zone>>,
+    pub(crate) zone_edit: Option<(u64, Vec<Zone>)>,
+    pub(crate) next_edit: u64,
     pub(crate) dirty: bool,
     pub(crate) directory: std::cell::RefCell<BTreeMap<Principal, AccountId>>,
     pub(crate) name: String,
@@ -309,6 +310,7 @@ impl BoardReader for Live {
         Ok(self
             .zone_edit
             .as_ref()
+            .map(|(_, zones)| zones)
             .or_else(|| self.data.zones.get(&map).map(Arc::as_ref))
             .cloned()
             .unwrap_or_default())
@@ -486,9 +488,15 @@ impl AdminPort for Live {
             } else {
                 None
             };
-            w.send(worker::Work::Moderate(d))?;
+            let seq = if zones.is_some() {
+                self.next_edit + 1
+            } else {
+                0
+            };
+            w.send(worker::Work::Moderate(seq, d))?;
             if let Some(zones) = zones {
-                self.zone_edit = Some(zones);
+                self.next_edit = seq;
+                self.zone_edit = Some((seq, zones));
             }
         } else {
             let view = Arc::make_mut(&mut self.data);
@@ -593,8 +601,10 @@ impl AdminPort for Live {
         self.verify_map(map)?;
         validate_zones(zones)?;
         if let Some(w) = &self.worker {
-            w.send(worker::Work::Zones(zones.to_vec()))?;
-            self.zone_edit = Some(zones.to_vec());
+            let seq = self.next_edit + 1;
+            w.send(worker::Work::Zones(seq, zones.to_vec()))?;
+            self.next_edit = seq;
+            self.zone_edit = Some((seq, zones.to_vec()));
         } else {
             Arc::make_mut(&mut self.data)
                 .zones

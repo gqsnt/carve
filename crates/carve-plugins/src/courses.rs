@@ -74,7 +74,7 @@ pub fn start_cap(cfg: Physics, mode: Mode, limit: f32) -> f32 {
 /// A checkpoint and the following stage cannot share the same swept
 /// volume. Sorting the edges in the opposite order would grant a stage
 /// without reaching its real entry, and miss it on the alternate path.
-fn coincident_gate(zones: &[Zone]) -> Option<&Zone> {
+pub(crate) fn coincident_gate(zones: &[Zone]) -> Option<&Zone> {
     zones.iter().find(|z| {
         z.kind == ZoneKind::Stage
             && z.brush == 0

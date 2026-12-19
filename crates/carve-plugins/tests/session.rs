@@ -3213,3 +3213,203 @@ fn box_edit_preserves_existing_zone_meta_source_id_and_target() -> Result<()> {
     );
     Ok(())
 }
+
+fn staged_bsp_map() -> Result<Map> {
+    let mut b = CollisionBuilder::default();
+    b.cuboid(
+        Bounds::new(Vec3::new(-512., -512., -64.), Vec3::new(3072., 512., 0.)),
+        SOLID,
+        0,
+    )?;
+    let model = |x0: f32, x1: f32| carve_bsp::Model {
+        bounds: Bounds::new(Vec3::new(x0, -64., 0.), Vec3::new(x1, 64., 128.)),
+        origin: Vec3::ZERO,
+        rotation: carve_bsp::Mat3::IDENTITY,
+        entity: None,
+        head: 0,
+        faces: 0..0,
+    };
+    let models = vec![
+        model(-512., 3072.),
+        model(-64., 64.),
+        model(436., 564.),
+        model(936., 1064.),
+        model(1436., 1564.),
+    ];
+    let entities = Entities::parse(
+        br#"{ "classname" "worldspawn" }
+        { "classname" "info_player_terrorist" "origin" "0 0 16" }
+        { "classname" "trigger_multiple" "targetname" "stage1" "model" "*1" }
+        { "classname" "trigger_multiple" "targetname" "stage2" "model" "*2" }
+        { "classname" "trigger_multiple" "targetname" "stage3" "model" "*3" }
+        { "classname" "trigger_multiple" "targetname" "end" "model" "*4" }"#
+            .to_vec(),
+    )?;
+    Map::compile(Level {
+        collision: b.finish(),
+        entities,
+        models,
+    })
+}
+
+#[test]
+fn recovered_course_delete_preserves_saved_timing_zones() -> Result<()> {
+    let m = staged_bsp_map()?;
+    let native = carve_plugins::courses::Courses::discover(
+        &m,
+        Physics::SURF,
+        "surf_rec_test",
+        11,
+        0,
+        vec![],
+    )?;
+    assert_eq!(native.source, carve_plugins::courses::Source::Map);
+    let mut saved = native.zones();
+    // Build a legacy qualifying Source::Recovered track 0 (cp 2 coincides with stage 3,
+    // which overlaps stage 2), PLUS a movement zone on track 0 AND a saved bonus track 1.
+    let s2 = saved
+        .iter()
+        .find(|z| z.kind == ZoneKind::Stage && z.number == 2)
+        .copied()
+        .context("missing stage 2")?;
+    let s3 = saved
+        .iter_mut()
+        .find(|z| z.kind == ZoneKind::Stage && z.number == 3)
+        .context("missing stage 3")?;
+    s3.brush = 0;
+    s3.bounds = Bounds::new(
+        Vec3::new(s2.bounds.min.x + 16., -64., 0.),
+        Vec3::new(s2.bounds.max.x + 16., 64., 128.),
+    );
+    s3.spawn = Some(Pose {
+        position: Vec3::new(s3.bounds.center().x, 0., 16.),
+        pitch: 0.,
+        yaw: 0.,
+    });
+    let mut cp = *s3;
+    cp.kind = ZoneKind::Checkpoint;
+    cp.number = 2;
+    cp.spawn = None;
+    saved.push(cp);
+    saved.push(Zone {
+        kind: ZoneKind::AntiPrespeed,
+        number: 1,
+        branch: 0,
+        track: 0,
+        brush: 0,
+        meta: Default::default(),
+        spawn: None,
+        speed_limit: 300.,
+        bounds: Bounds::new(Vec3::new(200., -64., 0.), Vec3::new(328., 64., 128.)),
+    });
+    // Saved bonus track 1 timing zones that MUST survive movement-zone deletion.
+    saved.push(Zone {
+        kind: ZoneKind::Start,
+        number: 0,
+        branch: 0,
+        track: 1,
+        brush: 0,
+        meta: Default::default(),
+        spawn: Some(Pose {
+            position: Vec3::new(2000., 0., 16.),
+            pitch: 0.,
+            yaw: 0.,
+        }),
+        speed_limit: 350.,
+        bounds: Bounds::new(Vec3::new(1936., -64., 0.), Vec3::new(2064., 64., 128.)),
+    });
+    saved.push(Zone {
+        kind: ZoneKind::Finish,
+        number: 0,
+        branch: 0,
+        track: 1,
+        brush: 0,
+        meta: Default::default(),
+        spawn: None,
+        speed_limit: 0.,
+        bounds: Bounds::new(Vec3::new(2436., -64., 0.), Vec3::new(2564., 64., 128.)),
+    });
+
+    let mut db = Sqlite::memory()?;
+    let map_id = db.map("surf_rec_test", 11)?;
+    db.replace_zones(map_id, &saved)?;
+
+    let mut h = Host::new(&m, Physics::SURF, Box::new(db), "surf_rec_test", 11, 0)?;
+    assert_eq!(
+        h.courses().source,
+        carve_plugins::courses::Source::Recovered
+    );
+    assert!(
+        h.courses().track(1).is_some(),
+        "saved bonus track must load"
+    );
+
+    let mut ed = h.join(&m, "editor", true)?;
+    // Deleting the movement zone on a Recovered layout MUST NOT strip saved timing zones.
+    h.command(&m, &mut ed, "!zone delete antiprespeed 1")?;
+    assert_eq!(h.courses().source, carve_plugins::courses::Source::Saved);
+    assert!(
+        !ed.notice.text.contains("reverted to map default course"),
+        "unexpected revert notice: {}",
+        ed.notice.text
+    );
+    assert!(
+        h.courses().track(1).is_some_and(|t| t.complete),
+        "bonus track 1 saved timing zones must survive deleting a movement zone"
+    );
+    assert!(
+        h.storage()
+            .zones(map_id)?
+            .iter()
+            .any(|z| z.track == 1 && z.kind == ZoneKind::Finish),
+        "bonus finish must remain persisted in DB"
+    );
+
+    // Deleting a saved timing zone directly from a Recovered layout must also succeed (not reject as inferred).
+    let mut db2 = Sqlite::memory()?;
+    let map_id2 = db2.map("surf_rec_test", 11)?;
+    db2.replace_zones(map_id2, &saved)?;
+    let mut h2 = Host::new(&m, Physics::SURF, Box::new(db2), "surf_rec_test", 11, 0)?;
+    assert_eq!(
+        h2.courses().source,
+        carve_plugins::courses::Source::Recovered
+    );
+    let mut ed2 = h2.join(&m, "editor", true)?;
+    h2.command(&m, &mut ed2, "!zone delete end track 1")?;
+    assert_eq!(h2.courses().source, carve_plugins::courses::Source::Saved);
+    assert!(!ed2.notice.text.contains("reverted to map default course"));
+    assert!(
+        !h2.storage()
+            .zones(map_id2)?
+            .iter()
+            .any(|z| z.track == 1 && z.kind == ZoneKind::Finish)
+    );
+    Ok(())
+}
+
+#[test]
+fn new_coincident_checkpoint_and_stage_edit_is_rejected_without_db_write() -> Result<()> {
+    let m = staged_bsp_map()?;
+    let mut db = Sqlite::memory()?;
+    let map_id = db.map("surf_coinc_test", 12)?;
+    let mut h = Host::new(&m, Physics::SURF, Box::new(db), "surf_coinc_test", 12, 0)?;
+    let mut ed = h.join(&m, "editor", true)?;
+
+    // Place checkpoint 2 overlapping stage 2, then try to place stage 3 at the exact same bounds
+    // (which matches the legacy Source::Recovered pattern). New edits MUST reject it and not persist.
+    ed.player.position = Vec3::new(516., 0., 16.);
+    h.command(&m, &mut ed, "!zone cp 2")?;
+    let before_digest = h.courses().layout_digest();
+    let before_db = h.storage().zones(map_id)?;
+    let err = h
+        .command(&m, &mut ed, "!zone stage 3")
+        .expect_err("new coincident checkpoint/stage edit must be rejected");
+    assert!(
+        err.to_string()
+            .contains("place checkpoint and stage gates in separate volumes"),
+        "unexpected error: {err:#}"
+    );
+    assert_eq!(h.courses().layout_digest(), before_digest);
+    assert_eq!(h.storage().zones(map_id)?, before_db);
+    Ok(())
+}

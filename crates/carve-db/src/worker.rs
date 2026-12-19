@@ -83,8 +83,8 @@ pub(super) enum Work {
     Unmount(ContentIdentity),
     Account(AccountId, String, String),
     Tier(MapTier),
-    Zones(Vec<Zone>),
-    Moderate(Decision),
+    Zones(u64, Vec<Zone>),
+    Moderate(u64, Decision),
     Batch(Staged),
     Review(RecordId, AccountId, authority::Eligibility, String),
     Ghost(RecordId),
@@ -172,12 +172,12 @@ impl Drop for Queue {
 struct Updates {
     retired: Option<Arc<Projection>>,
     refresh: bool,
+    done_edit: u64,
     next: Option<Arc<Projection>>,
     errors: VecDeque<String>,
 }
 pub(super) struct Client {
     endpoint: Arc<Endpoint>,
-    map: MapId,
     updates: Arc<Mutex<Updates>>,
     pub backend: Durability,
 }
@@ -199,19 +199,22 @@ impl Client {
     pub fn poll(
         &mut self,
         data: &mut Arc<Projection>,
-        edited: &mut Option<Vec<Zone>>,
+        edited: &mut Option<(u64, Vec<Zone>)>,
     ) -> Result<bool> {
         // Never block a tick, even during publication of a new snapshot.
         let (error, refresh) = match self.updates.try_lock() {
             Ok(mut updates) => {
                 if let Some(view) = updates.next.take() {
-                    if edited.as_ref() == view.zones.get(&self.map).map(Arc::as_ref) {
-                        *edited = None
-                    }
                     // The last strong reference to an old board is released
                     // by the worker, even if this was the last user of it.
                     debug_assert!(updates.retired.is_none());
                     updates.retired = Some(std::mem::replace(data, view));
+                }
+                if edited
+                    .as_ref()
+                    .is_some_and(|(seq, _)| updates.done_edit >= *seq)
+                {
+                    *edited = None;
                 }
                 (
                     updates.errors.pop_front(),
@@ -432,12 +435,20 @@ fn deliver(tx: &Replies, credits: Vec<Credit>, results: Result<Vec<Outcome>>) {
 }
 
 fn publish(output: &Delivery, view: &Arc<Projection>, refresh: bool) {
+    publish_ack(output, view, refresh, 0);
+}
+fn publish_ack(output: &Delivery, view: &Arc<Projection>, refresh: bool, done_edit: u64) {
     let (old, retired) = {
         let mut u = output.lock().unwrap_or_else(|e| e.into_inner());
         u.refresh |= refresh;
+        u.done_edit = u.done_edit.max(done_edit);
         (u.next.replace(view.clone()), u.retired.take())
     };
     drop((old, retired));
+}
+fn ack_edit(output: &Delivery, done_edit: u64) {
+    let mut u = output.lock().unwrap_or_else(|e| e.into_inner());
+    u.done_edit = u.done_edit.max(done_edit);
 }
 fn failed(output: &Delivery, error: String) {
     let mut u = output.lock().unwrap_or_else(|e| e.into_inner());
@@ -599,6 +610,7 @@ fn live(map: MapId, data: Arc<Projection>, name: &str, revision: u32) -> Live {
         port: None,
         names: Default::default(),
         zone_edit: None,
+        next_edit: 0,
         directory: Default::default(),
         history: vec![],
         dirty: false,
