@@ -495,13 +495,17 @@ mod tests {
     use carve_server::{Arena, Local, Server};
     use carve_sim::{Mode, Physics};
 
-    fn session() -> Result<Game> {
+    fn arena() -> Result<std::sync::Arc<Arena>> {
         let dir = crate::test_level::directory()?;
         let path = dir.join("bhop_zone.bsp");
         std::fs::write(&path, crate::test_level::floor())?;
         let arena = Arena::open(&path, None)?;
         std::fs::remove_dir_all(dir)?;
-        let server = Server::practice(arena, Physics::BHOP, Mode::Bhop, None, None)?;
+        Ok(arena)
+    }
+
+    fn session() -> Result<Game> {
+        let server = Server::practice(arena()?, Physics::BHOP, Mode::Bhop, None, None)?;
         Game::local(Local::new(server, "Editor")?, Default::default())
     }
 
@@ -614,6 +618,98 @@ mod tests {
         assert!(!ui.zone.active());
         assert_eq!(g.zones(), &[draft.zone]);
         assert!(!ui.zone_key(&mut g, KeyCode::NumpadAdd));
+        Ok(())
+    }
+
+    #[test]
+    fn signed_box_save_resize_and_delete_reach_the_other_slot() -> Result<()> {
+        use carve_net::{HubTrust, Remote, auth};
+        use carve_server::ServerRuntime;
+        use std::{thread, time::Instant};
+
+        let level = arena()?;
+        let mut server = Server::practice(level.clone(), Physics::BHOP, Mode::Bhop, None, None)?;
+        let issuer = auth::Issuer::generate()?;
+        server.auth.issuer = issuer.public_key();
+        let mut hub = ServerRuntime::single(server, "127.0.0.1:0".parse()?)?;
+        let addr = hub.local_addr()?;
+        let trust = HubTrust::Pinned(vec![hub.public_key()]);
+        let mut join = |id, name: &str| -> Result<Game> {
+            let ticket = issuer.mint(id, "test", name, "dev", "carve", auth::now() + 60)?;
+            let start = Instant::now();
+            let remote = thread::scope(|s| -> Result<_> {
+                let worker = s.spawn(|| {
+                    Remote::connect_as(
+                        addr,
+                        name,
+                        level.identity,
+                        &level.map,
+                        Some(&ticket),
+                        &trust,
+                        || start.elapsed() < Duration::from_secs(5),
+                    )
+                    .context("signed join")
+                });
+                while !worker.is_finished() {
+                    hub.poll()?;
+                    thread::yield_now();
+                }
+                worker.join().ok().context("join thread")?
+            })?;
+            let mut game = Game::remote(level.clone(), remote, Default::default());
+            game.request_zones()?;
+            Ok(game)
+        };
+        // The observer's slot is processed before the editor on a fixed tick.
+        let mut other = join(1, "Viewer")?;
+        let mut editor = join(2, "Mapper")?;
+        let world = hub.landing_mut().context("landing")?;
+        let id = world.session(1).context("mapper")?.runner.id;
+        world.set_owners(&[id.0])?;
+        let mut ui = Interface::default();
+        let mut sync = |ui: &mut Interface, editor: &mut Game, expected: &[Zone]| -> Result<()> {
+            let start = Instant::now();
+            loop {
+                other.tick()?;
+                editor.tick()?;
+                hub.poll()?;
+                hub.release(Instant::now())?;
+                other.advance(Duration::ZERO, false)?;
+                editor.advance(Duration::ZERO, false)?;
+                ui.update(editor, Duration::from_millis(10));
+                if !ui.zone.active() && editor.zones() == expected && other.zones() == expected {
+                    return Ok(());
+                }
+                ensure!(
+                    start.elapsed() < Duration::from_secs(3),
+                    "course did not converge: {:?} / {:?}, last reply {:?}",
+                    editor.zones(),
+                    other.zones(),
+                    editor.notice_after(None)
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        ui.zone.apply(&mut editor, "new start")?;
+        editor.controls.aim(45., -135.);
+        assert!(ui.zone_click(&mut editor));
+        editor.controls.aim(45., 45.);
+        assert!(ui.zone_click(&mut editor));
+        ui.zone.apply(&mut editor, "spawn")?;
+        ui.zone.apply(&mut editor, "limit 300/275")?;
+        let original = ui.zone.draft.context("draft")?.zone;
+        ui.zone.apply(&mut editor, "save")?;
+        assert!(ui.zone.saving());
+        sync(&mut ui, &mut editor, &[original])?;
+        ui.zone.apply(&mut editor, "select start")?;
+        ui.zone.apply(&mut editor, "grow +x 4")?;
+        let revised = ui.zone.draft.context("resize")?.zone;
+        assert_eq!(revised.bounds.max.x, original.bounds.max.x + 4.);
+        ui.zone.apply(&mut editor, "save")?;
+        sync(&mut ui, &mut editor, &[revised])?;
+        assert!(editor.enqueue("!zone delete start track 0"));
+        sync(&mut ui, &mut editor, &[])?;
+        assert_eq!(hub.traffic().plugin_errors, 0);
         Ok(())
     }
 }
