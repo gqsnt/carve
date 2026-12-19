@@ -149,7 +149,7 @@ impl Session {
             }
             Intent::Pause | Intent::Resume | Intent::Studio => {
                 if let Screen::Game(p) = &mut self.screen {
-                    if p.paused() && p.game.network().is_none() {
+                    if p.paused() && p.game.can_pause() {
                         self.last_tick = std::time::Instant::now();
                     }
                     if p.paused() {

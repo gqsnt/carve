@@ -580,7 +580,7 @@ impl Session {
         }
         let mut deadline = match &self.screen {
             Screen::Game(p) => {
-                let paused = (!self.focused || p.paused()) && p.game.network().is_none();
+                let paused = (!self.focused || p.paused()) && p.game.can_pause();
                 Some(
                     now + if paused {
                         Duration::from_millis(250)
@@ -715,6 +715,9 @@ impl Session {
         self.intent(intent)
     }
     fn finish(&mut self) -> Result<()> {
+        if let Screen::Game(p) = &mut self.screen {
+            p.game.disconnect();
+        }
         self.lobby.options.profile.flush();
         self.transfer.finish();
         self.focus(false);

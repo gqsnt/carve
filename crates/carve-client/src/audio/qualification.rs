@@ -982,6 +982,7 @@ fn loopback_restart_and_position_only_cut_silence_a_real_floor_drop() -> Result<
             client.join().ok().context("join thread")?
         })?;
         let mut game = Game::remote(arena.clone(), remote, Default::default());
+        assert!(!game.can_pause());
         let (output, mut mix, _) = Audio::channel(rate, Volume::default(), Contacts::default());
         let control = output.control.clone();
         game.sound = Some(Box::new(output));
@@ -1024,7 +1025,8 @@ fn loopback_restart_and_position_only_cut_silence_a_real_floor_drop() -> Result<
                 let seen = game.network().context("remote")?.0.snapshots;
                 assert_eq!(service.release(Instant::now())?.errors, 0);
                 loop {
-                    assert_eq!(game.advance(Duration::ZERO, false)?, 0);
+                    // Even with Pause open we must poll authority on a remote link.
+                    assert_eq!(game.advance(Duration::ZERO, case == "spawn")?, 0);
                     if service.traffic().snapshots == sent
                         || game.network().context("remote")?.0.snapshots > seen
                     {

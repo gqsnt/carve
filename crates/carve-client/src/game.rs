@@ -1,22 +1,19 @@
 //! Tick and camera bridge shared by windowed and offscreen play.
 mod names;
+mod session;
 use crate::{
     input::{Bindings, Controls},
     scene::Camera,
 };
 use anyhow::{Result, ensure};
-use carve_net::{Avatar, NetworkStats, Remote, Text, VISIBLE_PEERS, View};
+use carve_net::{Avatar, NetworkStats, Remote, VISIBLE_PEERS, View};
 use carve_server::{Arena, Local};
 use carve_sim::game::Zone;
 use carve_sim::{MoveMode, Physics, UserCmd, Vec3, game::Step};
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use session::{PoseClock, SessionLink};
+use std::{sync::Arc, time::Duration};
 
 type Offsets = arrayvec::ArrayVec<(u32, f32), { carve_sim::game::MAX_MOVING }>;
-
-enum Link {
-    Local(Box<Local>),
-    Remote(Box<Remote>),
-}
 
 /// Source of the render camera. A live target always has a logical
 /// session, even when it is outside this client's visible peer slots.
@@ -35,8 +32,7 @@ pub struct Game {
     pub(crate) test_widgets: Option<carve_net::Definitions>,
     #[cfg(test)]
     pub(crate) test_hub: Option<Box<carve_net::world::HubSummary>>,
-    link: Link,
-    names: names::Names,
+    link: Box<dyn SessionLink>,
     pub arena: Arc<Arena>,
     pub physics: Physics,
     pub controls: Controls,
@@ -50,7 +46,6 @@ pub struct Game {
     pub overflows: u64,
     pub stalls: u64,
     generation: u64,
-    commands: VecDeque<Text>,
     elapsed: Duration,
     interval: Duration,
     from_eye: Vec3,
@@ -58,7 +53,6 @@ pub struct Game {
     ghosts: [Option<Avatar>; 2],
     from_height: u16,
     from_offsets: Offsets,
-    remote_fraction: f32,
 }
 
 pub(crate) fn changed_camera(a: &View, b: &View) -> bool {
@@ -78,20 +72,20 @@ impl Game {
         let view = link.view()?;
         let cfg = link.server.host.physics();
         let arena = link.server.arena.clone();
-        Ok(Self::new(
-            arena,
-            Link::Local(Box::new(link)),
-            cfg,
-            view,
-            binds,
-        ))
+        Ok(Self::new(arena, session::practice(link), cfg, view, binds))
     }
     pub fn remote(arena: Arc<Arena>, remote: Remote, binds: Bindings) -> Self {
         let view = remote.view();
         let cfg = remote.physics;
-        Self::new(arena, Link::Remote(Box::new(remote)), cfg, view, binds)
+        Self::new(arena, session::online(remote), cfg, view, binds)
     }
-    fn new(arena: Arc<Arena>, link: Link, physics: Physics, view: View, binds: Bindings) -> Self {
+    fn new(
+        arena: Arc<Arena>,
+        link: Box<dyn SessionLink>,
+        physics: Physics,
+        view: View,
+        binds: Bindings,
+    ) -> Self {
         Self {
             #[cfg(test)]
             test_card: None,
@@ -102,11 +96,6 @@ impl Game {
             #[cfg(test)]
             test_hub: None,
             arena,
-            names: if matches!(link, Link::Remote(_)) {
-                names::Names::new()
-            } else {
-                Default::default()
-            },
             link,
             physics,
             controls: Controls::new(binds, view.player.pitch, view.player.yaw),
@@ -120,7 +109,6 @@ impl Game {
             stalls: 0,
             overflows: 0,
             generation: 1,
-            commands: VecDeque::with_capacity(16),
             elapsed: Duration::ZERO,
             interval: physics.rate.interval(),
             from_eye: view.player.eye(),
@@ -128,7 +116,6 @@ impl Game {
             ghosts: view.ghosts,
             from_height: view.hud.watching.map_or(0, |w| w.eye),
             from_offsets: Offsets::new(),
-            remote_fraction: 1.,
         }
     }
 
@@ -137,100 +124,51 @@ impl Game {
         if let Some(h) = self.test_hub.as_deref() {
             return Some(h);
         }
-        match &self.link {
-            Link::Remote(r) => r.hub(),
-            _ => None,
-        }
+        self.link.hub()
     }
     pub fn navigate(&mut self, to: carve_net::world::Navigate) -> Result<()> {
-        if let Link::Remote(r) = &mut self.link {
-            r.navigate(to)?
-        }
-        Ok(())
+        self.link.navigate(to)
     }
     pub fn resume(&self) -> Option<&carve_net::auth::Resume> {
-        match &self.link {
-            Link::Remote(r) => r.resume(),
-            _ => None,
-        }
+        self.link.resume()
     }
     pub fn transition(&self) -> Option<carve_net::WorldTransition> {
-        match &self.link {
-            Link::Remote(r) => r.transition(),
-            _ => None,
-        }
+        self.link.transition()
     }
     pub fn prepared(&mut self, reply: carve_net::world::Prepared) -> Result<()> {
-        if let Link::Remote(r) = &mut self.link {
-            r.prepared(reply)?;
-        }
-        Ok(())
+        self.link.prepared(reply)
     }
     #[cfg(feature = "audio")]
     pub(crate) fn bind_audio(&mut self) {
         if let Some(audio) = self.sound.as_mut() {
-            let session = match &self.link {
-                Link::Remote(r) => r.audio_session(),
-                Link::Local(l) => l
-                    .server
-                    .session(l.id())
-                    .map_or(0, |s| u64::from(s.session.0)),
-            };
-            audio.bind(session, self.view.world_epoch)
+            audio.bind(self.link.audio_session(), self.view.world_epoch)
         }
     }
     pub fn server_info(&self) -> Option<&carve_net::ServerInfo> {
-        match &self.link {
-            Link::Local(_) => None,
-            Link::Remote(r) => Some(&r.info),
-        }
+        self.link.server_info()
     }
 
     pub fn channels(&self) -> &carve_net::chat::Channels {
-        match &self.link {
-            Link::Local(l) => &l.server.channels,
-            Link::Remote(r) => r.channels(),
-        }
+        self.link.channels()
     }
     pub fn subscribe(&mut self, mask: u64) -> Result<()> {
-        match &mut self.link {
-            Link::Local(l) => {
-                if let Some(s) = l.server.session_mut(l.id()) {
-                    s.subscribe(mask)
-                }
-                Ok(())
-            }
-            Link::Remote(r) => r.subscribe(mask),
-        }
+        self.link.subscribe(mask)
     }
     pub fn notice_after(&self, seen: Option<u32>) -> Option<carve_net::ordered::Event> {
-        match &self.link {
-            Link::Local(l) => l.server.session(l.id())?.event_after(seen),
-            Link::Remote(r) => r.events().after(seen).copied(),
-        }
+        self.link.notice_after(seen)
     }
 
     pub fn sheet(&self) -> Option<&carve_net::menu::Sheet> {
-        match &self.link {
-            Link::Local(l) => l.server.session(l.id())?.sheet(),
-            Link::Remote(r) => r.sheet(),
-        }
+        self.link.sheet()
     }
 
     /// Reading a table must not advance a paused local simulation.
     pub fn request_table(&mut self, line: &str) -> Result<()> {
-        if let Link::Local(l) = &mut self.link {
-            return l.server.command(l.id(), line);
-        }
-        ensure!(self.enqueue(line), "Command queue is full");
-        Ok(())
+        self.link.request_table(line)
     }
 
     pub fn ask(&mut self, ask: carve_net::menu::Ask) -> Result<()> {
-        match &mut self.link {
-            Link::Local(l) => l.server.ask(l.id(), ask),
-            Link::Remote(r) => r.ask(ask),
-        }
+        self.link.ask(ask)
     }
 
     pub fn context(&self) -> Option<carve_net::CourseContext> {
@@ -238,70 +176,38 @@ impl Game {
         if let Some(c) = self.test_card {
             return Some(c);
         }
-        match &self.link {
-            Link::Local(l) => Some(
-                l.server
-                    .focus(l.id())
-                    .or_else(|| l.server.session(l.id()))?
-                    .context(),
-            ),
-            Link::Remote(r) => r.context().copied(),
-        }
+        self.link.context()
     }
     pub fn widgets(&self) -> carve_net::Definitions {
         #[cfg(test)]
         if let Some(defs) = &self.test_widgets {
             return defs.clone();
         }
-        match &self.link {
-            Link::Local(l) => l
-                .server
-                .focus(l.id())
-                .or_else(|| l.server.session(l.id()))
-                .map_or_else(Default::default, |s| s.widget_definitions()),
-            Link::Remote(r) => r.widgets().clone(),
-        }
+        self.link.widgets()
     }
     pub fn mode(&self) -> carve_sim::Mode {
-        match &self.link {
-            Link::Local(l) => l.server.host.setup().mode,
-            Link::Remote(r) => r.info.mode,
-        }
+        self.link.mode()
     }
 
     pub fn features(&self) -> carve_plugins::Features {
-        use carve_net::ServerInfo;
-        match &self.link {
-            Link::Local(l) => l.server.host.setup().features,
-            Link::Remote(r) => carve_plugins::Features {
-                zones: r.info.has(ServerInfo::ZONES),
-                practice: r.info.has(ServerInfo::PRACTICE),
-                replays: r.info.has(ServerInfo::REPLAYS),
-                mapvote: r.info.has(ServerInfo::MAPVOTE),
-            },
-        }
+        self.link.features()
     }
 
     pub fn changing_to(&self) -> Option<&str> {
-        match &self.link {
-            Link::Local(l) => l.server.host.requested_change(),
-            Link::Remote(_) => None,
-        }
+        self.link.changing_to()
     }
 
     #[cfg(any(test, feature = "qualification"))]
     pub(crate) fn loading_local_replay(&self) -> bool {
-        matches!(&self.link, Link::Local(l)
-            if l.server.session(l.id()).is_some_and(|s| s.runner.replay_in_flight()))
+        self.link.loading_replay()
     }
 
     /// Offline capture can advance a whole course in a few milliseconds.
     /// Drain its final database job before reading the presentation state.
     #[cfg(any(test, feature = "qualification"))]
     pub(crate) fn flush_local(&mut self) -> Result<()> {
-        if let Link::Local(l) = &mut self.link {
-            l.server.flush_records()?;
-            self.view = l.view()?;
+        if let Some(view) = self.link.flush()? {
+            self.view = view;
             self.motion.snap(&self.view);
         }
         Ok(())
@@ -312,23 +218,18 @@ impl Game {
         arena: &Arc<Arena>,
         offer: carve_net::WorldTransition,
     ) -> Result<bool> {
-        let Link::Remote(r) = &mut self.link else {
-            anyhow::bail!("no Hub connection")
-        };
         ensure!(
             offer.info.identity.same_gameplay(arena.identity),
             "destination changed"
         );
-        if !r.poll_commit(&arena.map, offer)? {
+        let Some((physics, view)) = self.link.poll_commit(&arena.map, offer)? else {
             return Ok(false);
-        }
+        };
         self.arena = arena.clone();
-        self.physics = r.physics;
-        self.view = r.view();
+        self.physics = physics;
+        self.view = view;
         self.interval = self.physics.rate.interval();
         self.elapsed = Duration::ZERO;
-        self.commands.clear();
-        self.remote_fraction = 1.;
         self.last_input = self.view.player.look();
         self.last_step = Step::default();
         self.generation = self.generation.wrapping_add(1);
@@ -343,24 +244,12 @@ impl Game {
         }
         0
     }
-    #[cfg(any(test, feature = "qualification"))]
-    pub(crate) fn disconnect(&mut self) {
-        if let Link::Remote(r) = &mut self.link {
-            r.disconnect();
-        }
+    pub fn disconnect(&mut self) {
+        self.link.disconnect()
     }
 
     pub(crate) fn map_state(&self) -> Option<&carve_sim::game::MapState> {
-        match &self.link {
-            Link::Local(l) => Some(
-                l.server
-                    .focus(l.id())
-                    .or_else(|| l.server.session(l.id()))?
-                    .runner
-                    .view_io(),
-            ),
-            Link::Remote(r) => Some(&r.client.current.io),
-        }
+        self.link.map_state()
     }
 
     fn offsets(&self) -> Offsets {
@@ -398,44 +287,19 @@ impl Game {
     }
 
     pub fn zones(&self) -> &[Zone] {
-        match &self.link {
-            Link::Local(l) => l
-                .server
-                .host
-                .courses()
-                .track(self.view.hud.track)
-                .map_or(&[], |c| &c.zones),
-            Link::Remote(r) => r.zones(self.view.hud.track),
-        }
+        self.link.zones(self.view.hud.track)
     }
     pub(crate) fn request_zones(&mut self) -> Result<()> {
-        if let Link::Remote(r) = &mut self.link {
-            r.request_zones(self.view.hud.track)?;
-        }
-        Ok(())
+        self.link.request_zones(self.view.hud.track)
     }
     pub fn peers(&self) -> [Option<Avatar>; VISIBLE_PEERS] {
         if self.view.hud.hidden {
             return [None; VISIBLE_PEERS];
         }
-        match &self.link {
-            Link::Remote(r) => r.peers(),
-            Link::Local(l) if l.server.online() > 1 => {
-                let mut people = l.server.peers().poses;
-                if let Some(me) = people.get_mut(l.id()) {
-                    *me = None;
-                }
-                people
-            }
-            Link::Local(_) => [None; VISIBLE_PEERS],
-        }
+        self.link.peers()
     }
     pub fn peer_ids(&self) -> [carve_net::SessionId; VISIBLE_PEERS] {
-        match &self.link {
-            Link::Remote(r) => r.peer_ids(),
-            Link::Local(l) if l.server.online() > 1 => l.server.peers().occupants,
-            Link::Local(_) => Default::default(),
-        }
+        self.link.peer_ids()
     }
     pub fn focus_target(&self, index: usize) -> Option<carve_net::SessionId> {
         if let Some(scores) = self.scores() {
@@ -455,9 +319,7 @@ impl Game {
             .nth(index)
     }
     pub fn turn_scores(&mut self, forward: bool) {
-        if let Link::Remote(r) = &mut self.link {
-            r.turn_scores(forward)
-        }
+        self.link.turn_scores(forward)
     }
     pub(crate) fn session_name(&self, id: carve_net::SessionId) -> Option<&str> {
         if let Some(row) = self
@@ -466,43 +328,29 @@ impl Game {
         {
             return Some(row.name.as_str());
         }
-        match &self.link {
-            Link::Local(l) => Some(&l.server.session(l.server.lookup(id)?)?.runner.name),
-            Link::Remote(_) => self.names.get(id),
-        }
+        self.link.session_name(id)
     }
     pub fn scores(&self) -> Option<&carve_net::Scoreboard> {
         #[cfg(test)]
         if let Some(s) = self.test_scores.as_deref() {
             return Some(s);
         }
-        match &self.link {
-            Link::Local(_) => None,
-            Link::Remote(r) => r.scores(),
-        }
+        self.link.scores()
     }
 
     pub fn network(&self) -> Option<(NetworkStats, Duration)> {
-        match &self.link {
-            Link::Local(_) => None,
-            Link::Remote(r) => Some((r.stats(), r.age())),
-        }
+        self.link.network()
     }
     pub fn enqueue(&mut self, line: &str) -> bool {
         #[cfg(feature = "audio")]
         if self.sound.as_ref().is_some_and(|s| s.command(line)) {
             return true;
         }
-        if line.trim().is_empty() || line.chars().any(char::is_control) || self.commands.len() >= 16
-        {
-            return false;
-        }
-        if let Some(s) = outbound_text(line) {
-            self.commands.push_back(s);
-            true
-        } else {
-            false
-        }
+        self.link.send_command(line)
+    }
+    /// Whether a menu can stop this simulation's clock.
+    pub fn can_pause(&self) -> bool {
+        self.link.can_pause()
     }
     pub fn until_tick(&self) -> Duration {
         self.interval.saturating_sub(self.elapsed)
@@ -609,9 +457,9 @@ impl Game {
         }
         // The predicting client's next input can occur before the next
         // remote pose arrives. Do not rewind a ghost on that boundary.
-        match &self.link {
-            Link::Local(_) => self.fraction(),
-            Link::Remote(_) => self.remote_fraction,
+        match self.link.pose_clock() {
+            PoseClock::Input => self.fraction(),
+            PoseClock::Snapshot(t) => t,
         }
     }
 
@@ -637,23 +485,10 @@ impl Game {
     fn poll(&mut self) -> Result<()> {
         let watching = self.arena.map.has_movers() && self.view.hud.watching.is_some();
         let offsets = watching.then(|| self.offsets());
-        if let Link::Remote(r) = &mut self.link {
-            let adjust = r.poll(&self.arena.map)?;
-            // Use one sample for the bot camera, head clearance, platforms,
-            // runner poses and report. GPU submission can span several ticks.
-            self.remote_fraction = (r.age().as_secs_f32() / self.physics.rate.dt()).min(1.);
+        if let Some(update) = self.link.poll_view(&self.arena.map, self.controls.scores)? {
             let previous = self.view;
-            self.view = r.view();
-            if r.transition().is_none() {
-                if let Some(page) =
-                    self.names
-                        .observe(r.scores(), self.view.focus, self.controls.scores)
-                {
-                    r.score_page(page)?;
-                } else if self.controls.scores || self.view.hud.watching.is_some() {
-                    r.request_scores()?;
-                }
-            }
+            self.view = update.view;
+            let adjust = update.adjust;
             #[cfg(feature = "audio")]
             if let Some(output) = &mut self.sound {
                 output.authority(
@@ -662,7 +497,7 @@ impl Game {
                     adjust.cut || changed_camera(&previous, &self.view),
                 );
             }
-            self.interval = self.physics.rate.interval().mul_f64(r.client.pacing());
+            self.interval = self.physics.rate.interval().mul_f64(update.pacing);
             if previous.tick != self.view.tick {
                 if let Some(old) = offsets {
                     self.from_offsets = old;
@@ -701,42 +536,26 @@ impl Game {
         let previous = self.view;
         self.from_eye = previous.player.eye();
         self.last_input = cmd;
-        if self.arena.map.has_movers()
-            && (previous.hud.watching.is_none() || matches!(self.link, Link::Local(_)))
-        {
+        let synchronous = matches!(self.link.pose_clock(), PoseClock::Input);
+        if self.arena.map.has_movers() && (previous.hud.watching.is_none() || synchronous) {
             self.from_offsets = self.offsets();
         }
-        match &mut self.link {
-            Link::Local(local) => {
-                self.ghosts = previous.ghosts;
-                self.from_height = previous.hud.watching.map_or(0, |w| w.eye);
-                let frame = local.step(cmd, self.commands.pop_front())?;
-                self.view = frame.view;
-                self.last_step = frame.result;
-            }
-            Link::Remote(remote) => {
-                let line = if remote.client.waiting_lines() < 8 {
-                    self.commands.pop_front()
-                } else {
-                    None
-                };
-                self.last_step = remote.step(&self.arena.map, cmd, line)?;
-                self.view = remote.view();
-            }
+        if synchronous {
+            self.ghosts = previous.ghosts;
+            self.from_height = previous.hud.watching.map_or(0, |w| w.eye);
         }
+        let frame = self.link.send_input(&self.arena.map, cmd)?;
+        self.view = frame.view;
+        self.last_step = frame.result;
         #[cfg(feature = "audio")]
         if self.sound.is_some() {
-            let tick = match &self.link {
-                Link::Remote(r) => r.client.current.tick,
-                Link::Local(_) => self.view.tick,
-            };
             let peers = self
                 .sound
                 .as_ref()
                 .is_some_and(|s| s.peers())
                 .then(|| self.peers());
             if let Some(output) = &mut self.sound {
-                output.step(tick, previous, self.view, self.last_step, peers);
+                output.step(frame.input_tick, previous, self.view, self.last_step, peers);
             }
         }
         self.observe_attempt(&previous);
@@ -766,9 +585,7 @@ impl Game {
     /// advances by the rate's exact integer number of nanoseconds.
     pub fn advance(&mut self, delta: Duration, paused: bool) -> Result<u32> {
         self.motion.pause(&self.view, paused);
-        if paused && matches!(self.link, Link::Local(_))
-            || matches!(&self.link,Link::Remote(r) if r.committing())
-        {
+        if (paused && self.can_pause()) || self.link.committing() {
             return Ok(0);
         }
         self.poll()?;
@@ -797,39 +614,6 @@ impl Game {
 #[cfg(test)]
 impl Game {
     pub(crate) fn fixture_local(&mut self) -> Result<&mut Local> {
-        match &mut self.link {
-            Link::Local(l) => Ok(l),
-            _ => anyhow::bail!("this fixture requires local practice"),
-        }
+        self.link.fixture_local()
     }
-}
-
-// Legacy servers interpret "say !..." as a plugin command. Preserve literal
-// client chat with the existing explicit world channel. Imported Source binds
-// have already been translated to their actual plugin actions.
-fn outbound_text(line: &str) -> Option<Text> {
-    use carve_plugins::command::CommandTable;
-    if let Ok(c) = CommandTable::parse(line)
-        && c.name.as_str() == "say"
-        && c.args.starts_with(['!', '/'])
-    {
-        let mut text = Text::from("/world ").ok()?;
-        text.try_push_str(c.args).ok()?;
-        return Some(text);
-    }
-    Text::from(line).ok()
-}
-
-#[test]
-fn literal_say_never_reenters_the_server_command_parser_as_an_action() -> Result<()> {
-    use carve_plugins::command::{Action, Chat, CommandTable};
-    for payload in ["!p", "noclip", "noclip is fun", "/end", "!maps", "/hub !p"] {
-        let line = format!("say {payload}");
-        assert!(crate::options::Page::from_command(&line).is_none());
-        let outbound = outbound_text(&line).unwrap();
-        let parsed = CommandTable::player(&outbound)?;
-        assert_eq!(parsed.action, Action::Chat(Chat::World));
-        assert_eq!(parsed.args, payload);
-    }
-    Ok(())
 }

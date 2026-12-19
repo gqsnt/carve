@@ -140,3 +140,29 @@ fn live_camera_interpolates_at_360_hz_across_yaw_wrap_and_stops_at_cuts() -> Res
     }
     Ok(())
 }
+
+#[test]
+fn practice_tables_bypass_the_paused_input_queue_and_chat_stays_literal() -> Result<()> {
+    use carve_plugins::Stance;
+    let mut game = session(TickRate::ALL[0])?;
+    assert!(game.can_pause());
+    assert!(game.network().is_none());
+    assert!(game.enqueue("say !p"));
+    assert!(game.enqueue("!p"));
+    for _ in 2..16 {
+        assert!(game.enqueue("say hello"));
+    }
+    assert!(!game.enqueue("!r"));
+    let tick = game.view.tick;
+    game.request_table("!wr")?;
+    assert!(game.sheet().is_some());
+    assert_eq!(game.advance(Duration::from_secs(2), true)?, 0);
+    assert_eq!(game.view.tick, tick);
+    assert_eq!(game.stance(), Stance::Run);
+    game.tick()?;
+    assert_eq!(game.stance(), Stance::Run);
+    assert!(game.enqueue("!r"));
+    game.tick()?;
+    assert_eq!(game.stance(), Stance::Practice);
+    Ok(())
+}
