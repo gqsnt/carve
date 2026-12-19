@@ -1,9 +1,8 @@
 use crate::{
     config::{Endpoint, Mouse, Profile},
     input::Bindings,
-    interface::ClientModal,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use carve_net::ServerInfo;
 use carve_server::Rules;
 use carve_server::{Catalog, map_name};
@@ -48,7 +47,7 @@ pub const USAGE: &str = "carve-client [map.bsp] [options]   (no map opens the ma
   --texture-limit N  prefer a mip no larger than N, default 1024
   --rgba             decode block textures on the CPU
   --no-pvs           disable cluster visibility culling
-  --size WxH         initial window or offscreen image, default 1600x900
+  --size WxH         initial window size, default 1600x900
   --no-blur-pause    keep Spectate visible on focus loss (testing only)
   --fullscreen       borderless on the current monitor
   --fps RATE         frame cap, default 360, 0 uncapped
@@ -60,16 +59,7 @@ pub const USAGE: &str = "carve-client [map.bsp] [options]   (no map opens the ma
   --stats            show frame and tick information
   --zones            show local timing zones
   --no-hud           hide the movement overlay (Ctrl+F7 opens HUD Studio)
-  --command LINE     enqueue a console command at join, repeatable
-  --render FILE.png  render one offscreen view, no window
-  --camera 'X Y Z PITCH YAW'  override the offscreen eye
-  --settle SECONDS   advance the local simulation before capture, default 0.75
-  --panel NAME       play, chat, menu, console, scores, home, maps, favorites, connect, ranks, practice, settings or binds
-  --benchmark N      time N offscreen frames after a warmup
-  --freeze-reference FILE   freeze fully textured pixels for a local benchmark
-  --reference FILE   qualify the first matching textured frame in a benchmark
-  --drive            hold forward and jump during an offscreen run
-  --jump-after SEC   jump after this much ground time in --drive, default 0.32";
+  --command LINE     enqueue a console command at join, repeatable";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
@@ -105,9 +95,9 @@ impl MapIssue {
     ) -> Self {
         Self {
             map: info.map.to_string(),
-            expected: carve_db::blob::hex(id.map_sha256),
+            expected: carve_sim::manifest::hex(id.map_sha256),
             supplement: (info.identity.supplement != 0)
-                .then(|| carve_db::blob::hex(id.supplement_sha256)),
+                .then(|| carve_sim::manifest::hex(id.supplement_sha256)),
             searched: checked.iter().map(|p| p.display().to_string()).collect(),
             mismatch,
         }
@@ -191,15 +181,8 @@ pub struct Options {
     pub hud: bool,
     pub crosshair: bool,
     pub commands: Vec<carve_net::Text>,
-    pub render: Option<PathBuf>,
-    pub camera: Option<[f32; 5]>,
-    pub settle: f32,
-    pub panel: ClientModal,
-    pub scores: bool,
-    pub benchmark: usize,
-    pub(crate) reference: Option<(PathBuf, bool)>,
-    pub drive: bool,
-    pub jump_after: f32,
+    #[cfg(any(test, feature = "qualification"))]
+    pub(crate) capture: crate::offscreen::Capture,
 }
 
 fn install(path: &Path) -> Option<PathBuf> {
@@ -245,7 +228,14 @@ impl Options {
     }
 
     pub fn offscreen(&self) -> bool {
-        self.render.is_some() || self.benchmark > 0
+        #[cfg(any(test, feature = "qualification"))]
+        {
+            self.capture.render.is_some() || self.capture.benchmark > 0
+        }
+        #[cfg(not(any(test, feature = "qualification")))]
+        {
+            false
+        }
     }
     pub fn in_lobby(&self) -> bool {
         self.path.is_none() && self.connect.is_none()
@@ -254,6 +244,8 @@ impl Options {
     pub(crate) fn parse(mut args: Vec<OsString>) -> Result<Option<Self>> {
         if args.iter().any(|a| a == "--help" || a == "-h") {
             println!("{USAGE}");
+            #[cfg(any(test, feature = "qualification"))]
+            println!("{}", crate::offscreen::USAGE);
             return Ok(None);
         }
         let mut required = false;
@@ -321,16 +313,9 @@ impl Options {
             hud: c.hud.options.enabled,
             crosshair: c.hud.options.crosshair,
             commands: vec![],
-            render: None,
-            camera: None,
-            settle: 0.75,
-            panel: ClientModal::Play,
-            scores: false,
+            #[cfg(any(test, feature = "qualification"))]
+            capture: Default::default(),
             page: Page::Home,
-            benchmark: 0,
-            reference: None,
-            drive: false,
-            jump_after: 0.32,
             profile,
         };
         let o = &mut options;
@@ -364,7 +349,8 @@ impl Options {
                 "--stats" => o.stats = true,
                 "--zones" => o.zones = true,
                 "--no-hud" => o.hud = false,
-                "--drive" => o.drive = true,
+                #[cfg(any(test, feature = "qualification"))]
+                "--drive" => o.capture.drive = true,
                 _ => {
                     let value = args
                         .next()
@@ -419,65 +405,8 @@ impl Options {
                                     .context("startup command too long")?,
                             );
                         }
-                        "--render" => o.render = Some(value.into()),
-                        "--settle" => o.settle = text()?.parse()?,
-                        "--jump-after" => {
-                            o.drive = true;
-                            o.jump_after = text()?.parse()?;
-                            ensure!(
-                                (0. ..=120.).contains(&o.jump_after),
-                                "jump delay outside range"
-                            );
-                        }
-                        "--freeze-reference" | "--reference" => {
-                            ensure!(
-                                o.reference.is_none(),
-                                "one benchmark reference per invocation"
-                            );
-                            o.reference = Some((value.into(), flag == "--freeze-reference"));
-                        }
-                        "--benchmark" => {
-                            o.benchmark = text()?.parse()?;
-                            ensure!((1..=1_000_000).contains(&o.benchmark), "frame count");
-                        }
-                        "--panel" => {
-                            let name = text()?;
-                            o.scores = name == "scores";
-                            o.panel = match name {
-                                "scores" => ClientModal::Play,
-                                "play" => ClientModal::Play,
-                                "menu" => ClientModal::Lobby,
-                                "chat" => ClientModal::Chat,
-                                "console" => ClientModal::Console,
-                                name => {
-                                    o.page = match name {
-                                        "home" => Page::Home,
-                                        "ranks" => Page::Ranks,
-                                        "practice" => Page::Practice,
-                                        "maps" => Page::Maps,
-                                        "favorites" => Page::Favorites,
-                                        "connect" => Page::Connect,
-                                        "settings" => Page::Settings,
-                                        "binds" => Page::Binds,
-                                        _ => bail!("unknown panel {name}"),
-                                    };
-                                    ClientModal::Play
-                                }
-                            }
-                        }
-                        "--camera" => {
-                            let v = text()?
-                                .split_ascii_whitespace()
-                                .map(str::parse)
-                                .collect::<Result<Vec<f32>, _>>()?;
-                            ensure!(
-                                v.len() == 5
-                                    && v.iter().all(|v| v.abs() <= 1e7)
-                                    && v[3].abs() <= 90.,
-                                "camera is 'x y z pitch yaw'"
-                            );
-                            o.camera = Some([v[0], v[1], v[2], v[3], v[4]]);
-                        }
+                        #[cfg(any(test, feature = "qualification"))]
+                        _ if o.capture.parse(flag, &value, &mut o.page)? => (),
                         _ => o.rules.set(flag, text()?)?,
                     }
                 }
@@ -500,42 +429,8 @@ impl Options {
             "invalid FOV or exposure"
         );
         ensure!(
-            (64..=4096).contains(&o.texture_limit)
-                && o.fps <= 4000
-                && o.frames <= 1_000_000
-                && (o.frames == 0 || !o.offscreen())
-                && (0. ..=120.).contains(&o.settle),
+            (64..=4096).contains(&o.texture_limit) && o.fps <= 4000 && o.frames <= 1_000_000,
             "render settings outside range"
-        );
-        if let Some((file, freeze)) = &o.reference {
-            ensure!(
-                o.benchmark > 0
-                    && o.connect.is_none()
-                    && !o.shaded
-                    && !o.no_game
-                    && o.page == Page::Home
-                    && o.panel == ClientModal::Play,
-                "texture verification requires a local textured --benchmark in play view"
-            );
-            ensure!(
-                *freeze != file.try_exists()?,
-                "require a new freeze file or an existing --reference"
-            );
-        }
-        ensure!(
-            o.render
-                .as_ref()
-                .is_none_or(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("png"))),
-            "use a .png output file"
-        );
-        ensure!(
-            o.offscreen()
-                || (!o.drive && !o.scores && o.camera.is_none() && o.panel == ClientModal::Play),
-            "camera, drive and panel require --render or --benchmark"
-        );
-        ensure!(
-            o.page != Page::Connect || o.in_lobby(),
-            "lobby panels cannot open a map"
         );
         if o.path
             .as_ref()
@@ -575,10 +470,8 @@ impl Options {
             auto_cfg = false;
             o.shaded = true;
         }
-        ensure!(
-            !o.in_lobby() || (o.camera.is_none() && !o.drive && !o.scores && o.benchmark == 0),
-            "a gameplay capture needs a map or server"
-        );
+        #[cfg(any(test, feature = "qualification"))]
+        o.capture.validate(o)?;
         if let Some(address) = o.connect {
             Endpoint {
                 address,

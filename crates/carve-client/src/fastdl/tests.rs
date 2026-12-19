@@ -131,7 +131,7 @@ fn empty_catalog_uses_verified_http_before_session() -> Result<()> {
                 map: map.into(),
                 format,
                 bytes: data.len() as u64,
-                sha256: carve_db::blob::hex(Sha256::digest(data).into()),
+                sha256: carve_sim::manifest::hex(Sha256::digest(data).into()),
                 url: format!("http://{http}/{}", format.extension()),
                 rights: rights.into(),
             });
@@ -370,7 +370,7 @@ fn visual_pair_with_no_bsp_checks_rights_before_activation() -> Result<()> {
         fs::write(
             cache.join(format!(
                 "{}.{}",
-                carve_db::blob::hex(sha256),
+                carve_sim::manifest::hex(sha256),
                 format.extension()
             )),
             b,
@@ -624,7 +624,7 @@ fn private_pair_first_play_rejoin_and_changed_sources() -> Result<()> {
             assert_eq!(issue.map, "surf_test");
             assert_eq!(
                 issue.expected,
-                carve_db::blob::hex(original_hash.map_sha256)
+                carve_sim::manifest::hex(original_hash.map_sha256)
             );
             assert_eq!(issue.searched, [maps.display().to_string()]);
             let mut lobby = Lobby::new(opts.clone());
@@ -670,8 +670,8 @@ fn map_help_render() -> Result<()> {
         let mut hud = Hud::menu(&gpu, Target::FORMAT, [w, h])?;
         lobby.map_issue = Some(MapIssue {
             map: "surf_example".into(),
-            expected: carve_db::blob::hex(Sha256::digest(b"map").into()),
-            supplement: mismatch.then(|| carve_db::blob::hex(Sha256::digest(b"props").into())),
+            expected: carve_sim::manifest::hex(Sha256::digest(b"map").into()),
+            supplement: mismatch.then(|| carve_sim::manifest::hex(Sha256::digest(b"props").into())),
             searched: vec![
                 "maps".into(),
                 "Steam/steamapps/common/Counter-Strike Source/cstrike/download/maps".into(),
@@ -919,8 +919,8 @@ fn fastdl_and_resume_keep_the_original_signer_during_dual_pin_rotation() -> Resu
                 &cfg,
                 format!(
                     "{prefs}[pinned_hubs]\n'{addr}' = ['{}', '{}']\n",
-                    carve_db::blob::hex(a),
-                    carve_db::blob::hex(b)
+                    carve_sim::manifest::hex(a),
+                    carve_sim::manifest::hex(b)
                 ),
             )?;
             let dual = options()?;

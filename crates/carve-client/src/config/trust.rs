@@ -97,7 +97,7 @@ impl Profile {
             fs::create_dir_all(path.parent().context("missing Hub key directory")?)?;
             match File::create_new(&path) {
                 Ok(mut file) => {
-                    file.write_all(carve_db::blob::hex(key).as_bytes())?;
+                    file.write_all(carve_sim::manifest::hex(key).as_bytes())?;
                     file.sync_data()?;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -130,7 +130,8 @@ mod tests {
         let b = ServerKey::generate()?.public();
         let addr = "127.0.0.1:2312".parse()?;
         let mapped = "[::ffff:127.0.0.1]:2312".parse()?;
-        let root = std::env::temp_dir().join(format!("carve-trust-{}", carve_db::blob::hex(a)));
+        let root =
+            std::env::temp_dir().join(format!("carve-trust-{}", carve_sim::manifest::hex(a)));
         fs::create_dir(&root)?;
         let path = root.join("client.toml");
         fs::write(&path, "# original\n")?;
@@ -161,7 +162,7 @@ mod tests {
         let addr = "[::1]:2400".parse()?;
         let a = ServerKey::generate()?.public();
         let b = ServerKey::generate()?.public();
-        let k = carve_db::blob::hex(a);
+        let k = carve_sim::manifest::hex(a);
         let mut p = Profile::load(None, false)?;
         for keys in [
             vec![],
@@ -176,7 +177,7 @@ mod tests {
         for keys in [vec![a], vec![a, b]] {
             p.data.pinned_hubs.insert(
                 addr,
-                keys.iter().copied().map(carve_db::blob::hex).collect(),
+                keys.iter().copied().map(carve_sim::manifest::hex).collect(),
             );
             p.data.validate()?;
             p.data = toml::from_str(&toml::to_string(&p.data)?)?;

@@ -5,8 +5,11 @@ mod gpu;
 pub mod hud;
 mod pipeline;
 mod stream;
+#[cfg(any(test, feature = "qualification"))]
 mod target;
+#[cfg(any(test, feature = "qualification"))]
 mod timing;
+#[cfg(any(test, feature = "qualification"))]
 pub(crate) use timing::PassTimer;
 mod upload;
 
@@ -21,7 +24,9 @@ use wgpu::{
 };
 
 pub use gpu::Gpu;
+#[cfg(any(test, feature = "qualification"))]
 pub use target::Target;
+#[cfg(any(test, feature = "qualification"))]
 pub(crate) use target::opaque_scene;
 const DEPTH: TextureFormat = TextureFormat::Depth32Float;
 
@@ -91,18 +96,6 @@ impl World {
     }
     pub fn pending(&self) -> bool {
         self.stream.pending()
-    }
-    pub(crate) fn published(&self) -> usize {
-        self.stream.published
-    }
-    pub(crate) fn fallback(&self, gpu: &Gpu, on: bool) {
-        self.stream.fallback(gpu, on)
-    }
-    pub(crate) fn materials(&self) -> usize {
-        self.stream.materials()
-    }
-    pub(crate) fn swap(&self, gpu: &Gpu, i: usize, on: bool) -> bool {
-        self.plan.material_in_view(i) && self.stream.swap(gpu, i, on)
     }
     pub fn resident(&self) -> usize {
         self.stream.resident
@@ -375,4 +368,20 @@ pub(crate) fn view_pass<'a>(
         }),
         ..Default::default()
     })
+}
+
+#[cfg(any(test, feature = "qualification"))]
+impl World {
+    pub(crate) fn published(&self) -> usize {
+        self.stream.published
+    }
+    pub(crate) fn fallback(&self, gpu: &Gpu, on: bool) {
+        self.stream.fallback(gpu, on)
+    }
+    pub(crate) fn materials(&self) -> usize {
+        self.stream.materials()
+    }
+    pub(crate) fn swap(&self, gpu: &Gpu, i: usize, on: bool) -> bool {
+        self.plan.material_in_view(i) && self.stream.swap(gpu, i, on)
+    }
 }

@@ -2,6 +2,7 @@
 //! signed grants, two preloaded maps, mixer devices and Wayland swapchains.
 //! Share a Vulkan device, never a renderer, scene, cursor or connection.
 use super::*;
+use crate::render::PassTimer;
 use crate::{audio::Audio, volume::Volume};
 use anyhow::bail;
 use carve_net::{
@@ -142,7 +143,8 @@ impl Screen {
             _ => bail!("no presentable surface"),
         };
         let view = frame.texture.create_view(&Default::default());
-        let id = p.draw_with_timer(gpu, &view, &self.depth, None, timer)?;
+        let id =
+            p.draw_with_timestamps(gpu, &view, &self.depth, None, timer.map(|t| t.stamp(gpu)))?;
         let fence = Instant::now();
         if !hold.is_zero() {
             thread::sleep(hold);
@@ -249,7 +251,7 @@ fn rotate(
     let n = links.len();
     let format = TextureFormat::Bgra8UnormSrgb;
     let mut source = options(root, hub, SRC)?;
-    source.benchmark = 1; // redirect only audio output to the real null device
+    source.capture.benchmark = 1; // redirect only audio output to the real null device
     let staged = load(
         n,
         |i| {

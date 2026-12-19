@@ -113,8 +113,11 @@ pub(super) struct Stream {
     textures: Vec<Texture>,
     table: Buffer,
     paints: Vec<Paint>,
+    #[cfg(any(test, feature = "qualification"))]
     fallback: Vec<[f32; 4]>,
+    #[cfg(any(test, feature = "qualification"))]
     primary: Vec<u16>,
+    #[cfg(any(test, feature = "qualification"))]
     pub published: usize,
     dependencies: Vec<Vec<Vec<usize>>>,
     incomplete: Vec<u8>,
@@ -159,6 +162,7 @@ impl Stream {
             }
             incomplete.push(n);
         }
+        #[cfg(any(test, feature = "qualification"))]
         let primary = library.entries.iter().map(|m| m.batch.primary).collect();
         let mut jobs = vec![];
         for (bank, sheet) in library.groups.into_iter().enumerate() {
@@ -230,8 +234,11 @@ impl Stream {
                 textures,
                 table,
                 paints,
+                #[cfg(any(test, feature = "qualification"))]
                 primary,
+                #[cfg(any(test, feature = "qualification"))]
                 fallback: library.fallback,
+                #[cfg(any(test, feature = "qualification"))]
                 published: 0,
                 dependencies,
                 incomplete,
@@ -241,6 +248,75 @@ impl Stream {
             library.stats,
         ))
     }
+    pub fn pending(&self) -> bool {
+        self.input.is_some()
+    }
+    pub fn advance(&mut self, gpu: &Gpu, stats: &mut Stats) {
+        let Some(input) = &self.input else { return };
+        let mut budget = PER_FRAME;
+        for _ in 0..MAX_CALLS {
+            if budget < CHUNK {
+                break;
+            }
+            if let Some(i) = self.ready.pop() {
+                gpu.queue.write_buffer(
+                    &self.table,
+                    (i * size_of::<Paint>()) as u64,
+                    bytemuck::bytes_of(&self.paints[i]),
+                );
+                self.incomplete[i] = 0;
+                #[cfg(any(test, feature = "qualification"))]
+                {
+                    self.published += 1;
+                }
+                budget -= size_of::<Paint>();
+                continue;
+            }
+            let r = match input.try_recv() {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    stats.errors += 1;
+                    stats.note(format!("surface fallback • {e:#}"));
+                    continue;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.input = None;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+            };
+            let mut dst = self.textures[r.bank].as_image_copy();
+            dst.mip_level = r.mip;
+            dst.origin.y = r.y;
+            dst.origin.z = r.layer;
+            gpu.queue.write_texture(
+                dst,
+                &r.pixels,
+                TexelCopyBufferLayout {
+                    bytes_per_row: Some(r.stride),
+                    ..Default::default()
+                },
+                extent(r.w, r.h),
+            );
+            budget -= r.pixels.len();
+            if r.last {
+                self.resident += 1;
+                for &i in &self.dependencies[r.bank][r.layer as usize] {
+                    self.incomplete[i] -= 1;
+                    if self.incomplete[i] == 0 {
+                        // One slot may serve thousands of paints. Their
+                        // publication shares the same per-frame call budget.
+                        self.incomplete[i] = u8::MAX;
+                        self.ready.push(i);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(any(test, feature = "qualification"))]
+impl Stream {
     /// Reproduce the actual start-of-stream table, hold all other inputs
     /// constant, and isolate only the pixels changed by texture publication.
     pub fn fallback(&self, gpu: &Gpu, enable: bool) {
@@ -292,68 +368,6 @@ impl Stream {
     }
     pub fn materials(&self) -> usize {
         self.paints.len()
-    }
-    pub fn pending(&self) -> bool {
-        self.input.is_some()
-    }
-    pub fn advance(&mut self, gpu: &Gpu, stats: &mut Stats) {
-        let Some(input) = &self.input else { return };
-        let mut budget = PER_FRAME;
-        for _ in 0..MAX_CALLS {
-            if budget < CHUNK {
-                break;
-            }
-            if let Some(i) = self.ready.pop() {
-                gpu.queue.write_buffer(
-                    &self.table,
-                    (i * size_of::<Paint>()) as u64,
-                    bytemuck::bytes_of(&self.paints[i]),
-                );
-                self.incomplete[i] = 0;
-                self.published += 1;
-                budget -= size_of::<Paint>();
-                continue;
-            }
-            let r = match input.try_recv() {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => {
-                    stats.errors += 1;
-                    stats.note(format!("surface fallback • {e:#}"));
-                    continue;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    self.input = None;
-                    break;
-                }
-                Err(TryRecvError::Empty) => break,
-            };
-            let mut dst = self.textures[r.bank].as_image_copy();
-            dst.mip_level = r.mip;
-            dst.origin.y = r.y;
-            dst.origin.z = r.layer;
-            gpu.queue.write_texture(
-                dst,
-                &r.pixels,
-                TexelCopyBufferLayout {
-                    bytes_per_row: Some(r.stride),
-                    ..Default::default()
-                },
-                extent(r.w, r.h),
-            );
-            budget -= r.pixels.len();
-            if r.last {
-                self.resident += 1;
-                for &i in &self.dependencies[r.bank][r.layer as usize] {
-                    self.incomplete[i] -= 1;
-                    if self.incomplete[i] == 0 {
-                        // One slot may serve thousands of paints. Their
-                        // publication shares the same per-frame call budget.
-                        self.incomplete[i] = u8::MAX;
-                        self.ready.push(i);
-                    }
-                }
-            }
-        }
     }
 }
 

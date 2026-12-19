@@ -316,7 +316,7 @@ fn movement_hud_views() -> Result<()> {
                 if studio {
                     play.ui.edit_hud();
                 }
-                o.render = Some(dir.join(format!("{tag}-{height}.png")));
+                o.capture.render = Some(dir.join(format!("{tag}-{height}.png")));
                 play.draw(&gpu, &target.color, &target.depth, None)?;
                 gpu.drain()?;
                 gpu.check()?;

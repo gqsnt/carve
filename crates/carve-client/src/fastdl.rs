@@ -207,7 +207,7 @@ impl FastDl {
     fn stage(&self, dir: &Path, file: &Download, running: &impl Fn() -> bool) -> Result<Staged> {
         file.validate()?;
         ensure!(running(), "download cancelled");
-        let digest = carve_db::blob::hex(file.sha256);
+        let digest = carve_sim::manifest::hex(file.sha256);
         let path = dir.join(format!("{}.{}", digest, file.format.extension()));
         let quota = u64::from(self.quota_mib) << 20;
         ensure!(file.bytes <= quota, "FastDL cache quota exceeded");

@@ -13,6 +13,8 @@ workspace = true
 # Replay capture test only. The client exposes no fixture physics preset.
 sdk-fixtures = ["carve-sim/sdk-fixtures"]
 default = ["audio"]
+# Headless captures, reference controls and GPU timing are opt-in.
+qualification = ["dep:png"]
 audio = ["dep:maudio", "dep:miniaudio", "dep:libm", "dep:rtrb"]
 
 [target.'cfg(not(all(windows,target_env="gnu")))'.dependencies]
@@ -32,7 +34,7 @@ toml = { workspace = true, features = ["display"] }
 toml_edit = "0.25"
 bytemuck.workspace = true
 glam = { workspace = true, features = ["f64"] }
-png.workspace = true
+png = { workspace = true, optional = true }
 pollster.workspace = true
 wgpu.workspace = true
 winit.workspace = true
@@ -41,7 +43,6 @@ carve-vis.workspace = true
 carve-bsp.workspace = true
 carve-server.workspace = true
 carve-sim.workspace = true
-carve-db.workspace = true
 carve-plugins.workspace = true
 carve-net.workspace = true
 arrayvec.workspace = true
@@ -51,5 +52,11 @@ ureq.workspace = true
 rustls.workspace = true
 sha2.workspace = true
 
+[[example]]
+name = "views"
+required-features = ["qualification"]
+
 [dev-dependencies]
+png.workspace = true
+carve-db.workspace = true
 allocation-counter = "0.8"

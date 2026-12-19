@@ -1,3 +1,4 @@
+mod args;
 mod reference;
 use crate::render::PassTimer;
 use crate::{
@@ -8,6 +9,7 @@ use crate::{
     render::{Gpu, Target},
 };
 use anyhow::{Result, ensure};
+pub(crate) use args::{Capture, USAGE};
 use std::time::{Duration, Instant};
 use wgpu::Instance;
 
@@ -29,8 +31,8 @@ pub fn run(o: &Options) -> Result<()> {
     if o.in_lobby() {
         let mut menu = Lobby::new(o.clone());
         let mut hud = Hud::menu(&gpu, Target::FORMAT, o.size)?;
-        if o.panel == crate::interface::ClientModal::Console {
-            menu.console.modal = o.panel;
+        if o.capture.panel == crate::interface::ClientModal::Console {
+            menu.console.modal = o.capture.panel;
         }
         while menu.pending {
             menu.poll();
@@ -66,10 +68,10 @@ pub fn run(o: &Options) -> Result<()> {
     }
     let mut wall = o.connect.map(|_| Instant::now());
     let mut play = settle(o.clone(), &gpu, &mut wall, start, initial)?;
-    if o.benchmark == 0 {
+    if o.capture.benchmark == 0 {
         play.game.disconnect();
     }
-    if o.scores
+    if o.capture.scores
         && let Some(board) = play.game.scores()
     {
         let n = board.slots.iter().flatten().count();
@@ -85,7 +87,7 @@ pub fn run(o: &Options) -> Result<()> {
         );
     }
     let mut settings = (o.page != crate::options::Page::Home
-        || o.panel == crate::interface::ClientModal::Lobby)
+        || o.capture.panel == crate::interface::ClientModal::Lobby)
         .then(|| {
             let mut menu = Lobby::new(o.clone());
             menu.overlay(&mut play, o.page);
@@ -94,7 +96,7 @@ pub fn run(o: &Options) -> Result<()> {
         });
     reference::startup(o, &mut play, &gpu, &target, settings.as_mut(), start)?;
     memory("resident");
-    if o.benchmark != 0 {
+    if o.capture.benchmark != 0 {
         // Acquire the exact frame fence on every draw, including warmup.
         let mut timer = PassTimer::new(&gpu).ok();
         for _ in 0..48 {
@@ -102,13 +104,13 @@ pub fn run(o: &Options) -> Result<()> {
             gpu.wait(id)?;
         }
         gpu.drain()?;
-        let mut times = Vec::with_capacity(o.benchmark);
+        let mut times = Vec::with_capacity(o.capture.benchmark);
         let mut draws = (usize::MAX, 0);
         let mut tris = (usize::MAX, 0);
         let mut last_delta = Duration::ZERO;
         let hz = if o.fps == 0 { 360 } else { o.fps };
         let now = Instant::now();
-        for index in 1..=o.benchmark {
+        for index in 1..=o.capture.benchmark {
             let before = Instant::now();
             let elapsed = Duration::from_nanos(index as u64 * 1_000_000_000 / u64::from(hz));
             advance(&mut play, &mut wall, elapsed - last_delta)?;
@@ -120,12 +122,12 @@ pub fn run(o: &Options) -> Result<()> {
                 "level changed during benchmark"
             );
             last_delta = elapsed;
-            let id = play.draw_with_timer(
+            let id = play.draw_with_timestamps(
                 &gpu,
                 &target.color,
                 &target.depth,
                 settings.as_mut(),
-                timer.as_mut(),
+                timer.as_mut().map(|t| t.stamp(&gpu)),
             )?;
             gpu.wait(id)?;
             let n = play.ui.draws;
@@ -210,7 +212,7 @@ fn settle(
     start: Instant,
     mut initial: Option<InitialScene>,
 ) -> Result<Play> {
-    let mut remaining = Duration::from_secs_f32(o.settle);
+    let mut remaining = Duration::from_secs_f32(o.capture.settle);
     let mut transfer = Transfer::default();
     let mut load = |o: &Options, start: Instant| -> Result<Play> {
         let play = Play::initial(o, gpu, Target::FORMAT, o.size, initial.take())?;
@@ -223,7 +225,7 @@ fn settle(
         if let Some(last) = wall {
             *last = Instant::now();
         }
-        play.game.controls.scores = o.scores;
+        play.game.controls.scores = o.capture.scores;
         let rate = play.game.physics.rate;
         let step = rate.interval();
         let press = |p: &mut Play, button: u32| {
@@ -231,14 +233,14 @@ fn settle(
                 p.game.controls.key(key, true);
             }
         };
-        if o.drive {
+        if o.capture.drive {
             press(&mut play, carve_sim::buttons::FORWARD);
         }
         let mut running = 0;
         for i in 1..=rate.ticks(remaining.as_secs_f32()) {
-            if o.drive && play.game.view.player.grounded() {
+            if o.capture.drive && play.game.view.player.grounded() {
                 running += 1;
-                if running == rate.ticks(o.jump_after).max(1) {
+                if running == rate.ticks(o.capture.jump_after).max(1) {
                     press(&mut play, carve_sim::buttons::JUMP);
                 }
             }
@@ -282,7 +284,7 @@ fn settle(
 }
 
 fn save(o: &Options, target: &Target, gpu: &Gpu) -> Result<()> {
-    if let Some(file) = &o.render {
+    if let Some(file) = &o.capture.render {
         if let Some(dir) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }

@@ -3,7 +3,7 @@ use crate::{
     input::InputOwner,
     interface::{ClientModal, Intent, Interface},
     options::{Level, Options},
-    render::{Gpu, PassTimer, World, actors::Actors, hud::Hud, view_pass},
+    render::{Gpu, World, actors::Actors, hud::Hud, view_pass},
     scene::{Camera, Scene},
 };
 use anyhow::{Context, Result, ensure};
@@ -43,6 +43,7 @@ pub struct Play {
     pub(crate) actors: Actors,
     pub size: [u32; 2],
     pub fov: f32,
+    #[cfg(any(test, feature = "qualification"))]
     pub eye: Option<[f32; 5]>,
     presence: crate::presence::Publisher,
     address: Option<std::net::SocketAddr>,
@@ -354,7 +355,12 @@ impl PreparedScene {
                 arena.map.spawns.first().map_or(Vec3::ZERO, |p| p.position),
             )
         };
-        let eye = o.camera.map_or(origin, |[x, y, z, ..]| Vec3::new(x, y, z));
+        let eye = origin;
+        #[cfg(any(test, feature = "qualification"))]
+        let eye = o
+            .capture
+            .camera
+            .map_or(eye, |[x, y, z, ..]| Vec3::new(x, y, z));
         scene.plan.cull = o.cull;
         let mut world = World::streaming(gpu, scene, format, assets, eye)?;
         world.exposure = o.exposure;
@@ -505,8 +511,9 @@ impl PreparedScene {
         ui.crosshair = o.crosshair;
         ui.debug = o.stats;
         ui.zones = o.zones;
-        if o.panel != ClientModal::Play {
-            ui.open(&mut game, o.panel);
+        #[cfg(any(test, feature = "qualification"))]
+        if o.capture.panel != ClientModal::Play {
+            ui.open(&mut game, o.capture.panel);
         }
         Ok(Play {
             game,
@@ -516,7 +523,8 @@ impl PreparedScene {
             actors,
             size,
             fov: o.fov,
-            eye: o.camera,
+            #[cfg(any(test, feature = "qualification"))]
+            eye: o.capture.camera,
             presence: Default::default(),
             address: o.connect,
             frames: 0,
@@ -571,13 +579,17 @@ impl Play {
         self.hud.resize(gpu, size)
     }
     pub fn camera(&self) -> Camera {
-        let mut cam = self
+        let cam = self
             .game
             .camera(self.size[0] as f32 / self.size[1] as f32, self.fov);
+        #[cfg(any(test, feature = "qualification"))]
         if let Some([x, y, z, pitch, yaw]) = self.eye {
-            cam.eye = Vec3::new(x, y, z);
-            cam.pitch = pitch;
-            cam.yaw = yaw;
+            return Camera {
+                eye: Vec3::new(x, y, z),
+                pitch,
+                yaw,
+                ..cam
+            };
         }
         cam
     }
@@ -614,7 +626,7 @@ impl Play {
         depth: &TextureView,
         settings: Option<&mut crate::lobby::Lobby>,
     ) -> Result<SubmissionIndex> {
-        self.draw_with_timer(gpu, color, depth, settings, None)
+        self.draw_with_timestamps(gpu, color, depth, settings, None)
     }
 
     /// Carve-owned steady frame work, up to command encoder creation.
@@ -650,16 +662,16 @@ impl Play {
         }
         Ok(())
     }
-    pub(crate) fn draw_with_timer(
+    pub(crate) fn draw_with_timestamps(
         &mut self,
         gpu: &Gpu,
         color: &TextureView,
         depth: &TextureView,
         settings: Option<&mut crate::lobby::Lobby>,
-        timer: Option<&mut PassTimer>,
+        writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) -> Result<SubmissionIndex> {
         self.prepare_frame(gpu, settings.as_deref())?;
-        let id = self.submit_prepared(gpu, color, depth, timer)?;
+        let id = self.submit_prepared(gpu, color, depth, writes)?;
         if let Some(menu) = settings {
             self.hud.publish_settings(menu);
         }
@@ -671,9 +683,8 @@ impl Play {
         gpu: &Gpu,
         color: &TextureView,
         depth: &TextureView,
-        timer: Option<&mut PassTimer>,
+        writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) -> Result<SubmissionIndex> {
-        let writes = timer.map(|t| t.stamp(gpu));
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
             let mut pass = view_pass(&mut encoder, color, depth, writes);

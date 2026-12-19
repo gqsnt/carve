@@ -49,7 +49,10 @@ impl Gpu {
             ..Default::default()
         }))
         .context("no compatible GPU")?;
-        let mut requested = Features::TIMESTAMP_QUERY;
+        let mut requested = Features::empty();
+        if cfg!(any(test, feature = "qualification")) {
+            requested |= Features::TIMESTAMP_QUERY;
+        }
         if native_bc {
             requested |= Features::TEXTURE_COMPRESSION_BC;
         }

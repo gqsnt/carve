@@ -5,9 +5,9 @@ use crate::{
     scene::Camera,
 };
 use anyhow::{Result, ensure};
-use carve_db::Zone;
 use carve_net::{Avatar, NetworkStats, Remote, Text, VISIBLE_PEERS, View};
 use carve_server::{Arena, Local};
+use carve_sim::game::Zone;
 use carve_sim::{MoveMode, Physics, UserCmd, Vec3, game::Step};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
@@ -289,6 +289,7 @@ impl Game {
         }
     }
 
+    #[cfg(any(test, feature = "qualification"))]
     pub(crate) fn loading_local_replay(&self) -> bool {
         matches!(&self.link, Link::Local(l)
             if l.server.session(l.id()).is_some_and(|s| s.runner.replay_in_flight()))
@@ -296,6 +297,7 @@ impl Game {
 
     /// Offline capture can advance a whole course in a few milliseconds.
     /// Drain its final database job before reading the presentation state.
+    #[cfg(any(test, feature = "qualification"))]
     pub(crate) fn flush_local(&mut self) -> Result<()> {
         if let Link::Local(l) = &mut self.link {
             l.server.flush_records()?;
@@ -341,6 +343,7 @@ impl Game {
         }
         0
     }
+    #[cfg(any(test, feature = "qualification"))]
     pub(crate) fn disconnect(&mut self) {
         if let Link::Remote(r) = &mut self.link {
             r.disconnect();

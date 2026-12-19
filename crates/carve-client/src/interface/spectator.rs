@@ -229,8 +229,9 @@ fn live_focus_and_keyboard_playback_without_a_transport() -> anyhow::Result<()> 
         Entities,
         collision::{CollisionBuilder, EPSILON, Level, SOLID},
     };
-    use carve_db::{Sqlite, Storage, Zone, ZoneKind};
+    use carve_db::{Sqlite, Storage};
     use carve_server::{Arena, Local, Server};
+    use carve_sim::game::{Zone, ZoneKind};
     use carve_sim::{
         Bounds, Physics, UserCmd, Vec3,
         game::{Map, Pose},

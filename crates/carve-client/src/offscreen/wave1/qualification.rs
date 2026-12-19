@@ -71,7 +71,12 @@ impl Crowd {
             "incomplete frame uploads"
         );
         self.owned += alloc.count_total - driver;
-        let id = p.submit_prepared(gpu, &target.color, &target.depth, timer)?;
+        let id = p.submit_prepared(
+            gpu,
+            &target.color,
+            &target.depth,
+            timer.map(|t| t.stamp(gpu)),
+        )?;
         gpu.wait(id)?;
         ensure!(p.hud.calls.get() == hud + 1, "expected one HUD draw");
         ensure!(
@@ -138,9 +143,13 @@ impl Crowd {
         let mut timer = PassTimer::new(gpu)?;
         let t = Instant::now();
         std::thread::sleep(Duration::from_millis(4));
-        let id =
-            self.play
-                .draw_with_timer(gpu, &target.color, &target.depth, None, Some(&mut timer))?;
+        let id = self.play.draw_with_timestamps(
+            gpu,
+            &target.color,
+            &target.depth,
+            None,
+            Some(timer.stamp(gpu)),
+        )?;
         gpu.wait(id)?;
         let delay = t.elapsed();
         let changed = target.pixels(gpu)?;
@@ -291,7 +300,12 @@ fn steady_flow_transitions(gpu: &Gpu, target: &Target) -> Result<()> {
             let opacity = p.ui.flow.context();
             transitions += u32::from(opacity > 0. && opacity < 1.);
             peak = peak.max(p.hud.quads());
-            gpu.wait(p.submit_prepared(gpu, &target.color, &target.depth, Some(&mut timer))?)?;
+            gpu.wait(p.submit_prepared(
+                gpu,
+                &target.color,
+                &target.depth,
+                Some(timer.stamp(gpu)),
+            )?)?;
         }
         let passes = timer.nanoseconds(gpu)?;
         let calls = p.hud.calls.get() - calls;
@@ -457,7 +471,7 @@ fn fixed_camera_overdraw() -> Result<()> {
                 &gpu,
                 &target.color,
                 &target.depth,
-                Some(&mut timer),
+                Some(timer.stamp(&gpu)),
             )?)?;
             elapsed.push(frame.elapsed().as_nanos());
         }

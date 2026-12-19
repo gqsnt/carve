@@ -10,6 +10,7 @@ pub mod input;
 pub mod interface;
 pub mod link;
 pub mod lobby;
+#[cfg(any(test, feature = "qualification"))]
 pub mod offscreen;
 pub mod options;
 pub mod play;

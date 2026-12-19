@@ -4,6 +4,17 @@ use crate::{Arithmetic, Body, MoveMode, Physics, Player, Style, TickRate, Vec3, 
 use sha2::{Digest, Sha256};
 
 pub type Hash = [u8; 32];
+
+/// Lowercase, zero-padded representation used for content identifiers.
+pub fn hex(hash: Hash) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(64);
+    for b in hash {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
 /// Revision one is the frozen, pre-equipment ruleset. An unset
 /// revision bit in a serialized physics block always means revision one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -47,14 +47,7 @@ pub trait BlobStore: Send + Sync {
     fn get(&self, blob: Blob) -> Result<Option<Vec<u8>>>;
 }
 
-pub fn hex(hash: Hash) -> String {
-    use std::fmt::Write;
-    let mut s = String::with_capacity(64);
-    for b in hash {
-        let _ = write!(s, "{b:02x}");
-    }
-    s
-}
+pub use carve_sim::manifest::hex;
 pub fn parse_hash(s: &str) -> Result<Hash> {
     ensure!(s.len() == 64 && s.is_ascii(), "invalid SHA-256");
     let mut hash = [0; 32];

@@ -87,7 +87,7 @@ def startup(r, args):
 
 
 def cold(r):
-    client = r.compile("client")
+    client = r.compile("client", features="qualification")
     r.trace["before"] = network()
     r.begin()
     with tempfile.TemporaryDirectory(dir=SCRATCH) as path:
@@ -131,8 +131,8 @@ def controls(out, n):
 def exact(r):
     from exact import test
     vis = r.compile("vis", "lib")
-    bin_test = r.compile("client", "lib")
-    client = r.compile("client")
+    bin_test = r.compile("client", "lib", features="qualification")
+    client = r.compile("client", features="qualification")
     r.begin()
     local = test(r, bin_test, "private_pair_first_play_rejoin_and_changed_sources")
     need("LocalCache cooks=1 rejoin_bsp=0 repair=1 checked_sha=2 missing=1 mismatched=2 public=0"
@@ -200,7 +200,7 @@ def movement(out, rate):
 
 
 def render(r):
-    bin_test = r.compile("client", "lib")
+    bin_test = r.compile("client", "lib", features="qualification")
     r.trace["parameters"].update(map="surf_me", hz="66 2/3", size="1920x1080", ghosts=31,
                                  seconds=3, audio="48 kHz stereo null output", A=360, B=540)
     r.trace["before"] = network()

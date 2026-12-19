@@ -189,9 +189,10 @@ fn surf_4am_relative_stages() -> Result<()> {
     // Install temporary gates in memory only. A thin gate just below
     // head height registers arrival at the authored destination, then
     // arms the next section as the hull drops out of it.
-    use carve_db::{Sqlite, Storage, Zone, ZoneKind};
+    use carve_db::{Sqlite, Storage};
     use carve_server::{Local, Server};
     use carve_sim::game::{Gate, Phase, Pose};
+    use carve_sim::game::{Zone, ZoneKind};
     let zone = |kind, number, position| Zone {
         kind,
         number,

@@ -36,8 +36,8 @@ use carve_bsp::{
     collision::{ContentIdentity, read_hulls},
     lump,
 };
-use carve_db::blob::hex;
 use carve_server::Arena;
+use carve_sim::manifest::hex;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},

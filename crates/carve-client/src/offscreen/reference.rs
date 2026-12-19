@@ -208,11 +208,12 @@ pub(super) fn startup(
     mut settings: Option<&mut Lobby>,
     start: Instant,
 ) -> Result<()> {
-    let reference = match &o.reference {
+    let reference = match &o.capture.reference {
         Some((path, false)) => Some(Reference::open(play, path)?),
         _ => None,
     };
     let mut timer = o
+        .capture
         .reference
         .as_ref()
         .map(|_| PassTimer::new(gpu))
@@ -226,12 +227,12 @@ pub(super) fn startup(
     let mut worst = Duration::ZERO;
     loop {
         let t = Instant::now();
-        let id = play.draw_with_timer(
+        let id = play.draw_with_timestamps(
             gpu,
             &target.color,
             &target.depth,
             settings.as_deref_mut(),
-            timer.as_mut(),
+            timer.as_mut().map(|t| t.stamp(gpu)),
         )?;
         gpu.wait(id)?;
         let elapsed = start.elapsed();
@@ -303,7 +304,7 @@ pub(super) fn startup(
                 readback_time.as_micros()
             );
             probe.verify(play, gpu, target)?;
-        } else if let Some((file, true)) = &o.reference {
+        } else if let Some((file, true)) = &o.capture.reference {
             Reference::freeze(play, gpu, target, file)?;
         }
     }

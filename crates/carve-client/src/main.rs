@@ -1,15 +1,16 @@
 use anyhow::Result;
 mod diagnostics;
 mod native;
-use carve_client::{offscreen, options::Options};
+use carve_client::options::Options;
 fn main() -> Result<()> {
     carve_sim::check_environment()?;
     let Some(o) = Options::from_env()? else {
         return Ok(());
     };
     diagnostics::install(&o.profile);
+    #[cfg(feature = "qualification")]
     if o.offscreen() {
-        return offscreen::run(&o);
+        return carve_client::offscreen::run(&o);
     }
     native::run(o)
 }

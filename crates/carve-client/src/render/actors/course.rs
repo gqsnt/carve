@@ -6,8 +6,8 @@ use carve_bsp::{
     Bounds, Vec3,
     collision::{Collision, PLAYER_SOLID, TRIGGER},
 };
-use carve_db::{Zone, ZoneKind};
 use carve_sim::game::Map;
+use carve_sim::game::{Zone, ZoneKind};
 
 #[derive(Default)]
 pub(super) struct Lines {

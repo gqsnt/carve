@@ -86,7 +86,7 @@ def check(out, n, delay):
 def measure(r):
     sys.path.insert(0, str(ROOT / "tools/bench"))
     from window import desktop
-    binary = r.compile("client", "lib")
+    binary = r.compile("client", "lib", features="qualification")
     lab = r.compile("lab")
     logs = BASE / "monitor" / r.trace["sha"]
     logs.mkdir(parents=True, exist_ok=True)
