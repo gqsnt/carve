@@ -71,6 +71,7 @@ pub struct Remote {
     score_request: Option<Instant>,
     security: Session,
     sync: Sync,
+    observed_generation: u32,
     show: Option<u16>,
     waiting: Option<Authoritative>,
     last_board: Option<Instant>,
@@ -273,6 +274,7 @@ impl Remote {
         let mut client = Client::new(info.physics, &auth);
         client.activate(map, sync.course.clone().context("missing initial course")?);
         sync.installed = sync.generation;
+        let observed_generation = sync.installed;
         Ok(Self {
             socket,
             token: security.token(),
@@ -287,6 +289,7 @@ impl Remote {
             score_request: None,
             security,
             sync,
+            observed_generation,
             show: None,
             waiting: None,
             last_board: None,
@@ -634,6 +637,7 @@ impl Remote {
                 .context("missing destination rules")?,
         );
         done.sync.installed = done.sync.generation;
+        self.observed_generation = done.sync.installed;
         done.sync.summary_errors = done
             .sync
             .summary_errors
@@ -763,7 +767,15 @@ impl Remote {
     pub fn zones_ready(&self, track: u16) -> bool {
         self.show == Some(track)
             && self.sync.installed == self.sync.generation
+            && self.sync.installed == self.observed_generation
+            && self
+                .waiting
+                .as_ref()
+                .is_none_or(|s| s.view.course_generation == self.sync.installed)
             && self.client.course().is_some_and(|c| c.rules.track == track)
+    }
+    pub fn zones_generation(&self) -> u32 {
+        self.sync.installed
     }
     /// Re-request the initial full snapshot on an admitted session. The
     /// Hub shares its retry cooldown with Enter. This sends no game input.
@@ -864,6 +876,10 @@ impl Remote {
                             .accept_or_confirm(map, &p, self.confirming_join)
                     {
                         self.confirming_join = false;
+                        if state.view.world_epoch == self.client.authority.world_epoch {
+                            self.observed_generation =
+                                self.observed_generation.max(state.view.course_generation);
+                        }
                         if state.view.tick == self.client.authority.tick {
                             // Before the first input, a fresh authenticated Join
                             // reply confirms the anchor without advancing play.
@@ -888,6 +904,7 @@ impl Remote {
                 self.client
                     .activate(map, self.sync.course.clone().context("course missing")?);
                 self.sync.installed = self.sync.generation;
+                self.observed_generation = self.observed_generation.max(self.sync.installed);
             }
             if let Some(state) = self
                 .waiting

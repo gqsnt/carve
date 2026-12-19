@@ -295,6 +295,9 @@ impl Game {
     pub(crate) fn zones_ready(&self, track: u16) -> bool {
         self.link.zones_ready(track)
     }
+    pub(crate) fn zones_generation(&self) -> Option<u32> {
+        self.link.zones_generation()
+    }
     pub(crate) fn request_zones(&mut self) -> Result<()> {
         self.link.request_zones(self.view.hud.track)
     }

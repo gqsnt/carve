@@ -57,6 +57,7 @@ pub(crate) trait SessionLink: Send {
     fn map_state(&self) -> Option<&MapState>;
     fn zones(&self, track: u16) -> &[Zone];
     fn zones_ready(&self, track: u16) -> bool;
+    fn zones_generation(&self) -> Option<u32>;
     fn request_zones(&mut self, track: u16) -> Result<()>;
     fn sheet(&self) -> Option<&Sheet>;
     fn request_table(&mut self, line: &str) -> Result<()>;
@@ -206,6 +207,9 @@ impl SessionLink for Practice {
     }
     fn zones_ready(&self, _track: u16) -> bool {
         true
+    }
+    fn zones_generation(&self) -> Option<u32> {
+        None
     }
     fn request_zones(&mut self, _track: u16) -> Result<()> {
         Ok(())
@@ -374,6 +378,9 @@ impl SessionLink for Online {
     }
     fn zones_ready(&self, track: u16) -> bool {
         self.remote.zones_ready(track)
+    }
+    fn zones_generation(&self) -> Option<u32> {
+        Some(self.remote.zones_generation())
     }
     fn request_zones(&mut self, track: u16) -> Result<()> {
         self.remote.request_zones(track)

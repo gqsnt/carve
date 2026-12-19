@@ -538,7 +538,8 @@ impl Interface {
         );
         while let Some(event) = game.notice_after(self.last_notice) {
             self.last_notice = Some(event.line.id);
-            self.zone.notice(&event.line.text, event.tone);
+            self.zone
+                .notice(&event.line.text, event.tone, game.zones_generation());
             self.notice(&event.line.text, event.span, event.tone);
         }
         self.split(view.hud.split_ns, view.hud.elapsed_ns, delta);

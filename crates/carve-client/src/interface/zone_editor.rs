@@ -79,6 +79,27 @@ fn write_compact(w: &mut impl Write, v: f32) -> std::fmt::Result {
     write!(w, "{whole}.{frac:0width$}")
 }
 
+/// Format positive speed limits / physical clamps without ever rounding a
+/// positive `> 0` value down to `"0"` (which would disable the clamp).
+fn write_limit(w: &mut impl Write, v: f32) -> std::fmt::Result {
+    if !v.is_finite() || v <= 0.0 {
+        return w.write_str("0");
+    }
+    if v >= 0.0005 {
+        return write_compact(w, v);
+    }
+    if v >= 1e-6 {
+        let mut frac = ((f64::from(v) * 1_000_000.0).round() as u64).max(1);
+        let mut width = 6usize;
+        while frac.is_multiple_of(10) {
+            frac /= 10;
+            width -= 1;
+        }
+        return write!(w, "0.{frac:0width$}");
+    }
+    write!(w, "{v:.3e}")
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Stage {
     First,
@@ -149,9 +170,9 @@ impl Draft {
             }
             if matches!(z.kind, ZoneKind::Start | ZoneKind::AntiPrespeed) {
                 line.write_str(" limit ")?;
-                write_compact(&mut line, z.speed_limit)?;
+                write_limit(&mut line, z.speed_limit)?;
                 line.write_char('/')?;
-                write_compact(&mut line, z.meta.phys_clamp)?;
+                write_limit(&mut line, z.meta.phys_clamp)?;
             }
             write!(line, " track {}", z.track)
         };
@@ -207,6 +228,8 @@ pub struct Editor {
     pub(crate) snap: u16,
     pub(crate) step: u16,
     waiting: Option<Duration>,
+    save_gen: Option<(u16, u32)>,
+    stale_zones: Option<(u16, u32)>,
     aim: Option<Vec3>,
     face: usize,
 }
@@ -219,6 +242,8 @@ impl Default for Editor {
             snap: 4,
             step: 16,
             waiting: None,
+            save_gen: None,
+            stale_zones: None,
             aim: None,
             face: 0,
         }
@@ -274,7 +299,17 @@ impl Editor {
         self.draft = None;
         self.pending_select = None;
         self.waiting = None;
+        self.save_gen = None;
         self.aim = None;
+    }
+    fn zones_fresh(&mut self, g: &Game, track: u16) -> bool {
+        let current = g.zones_generation();
+        if let Some((_, epoch)) = self.stale_zones
+            && current != Some(epoch)
+        {
+            self.stale_zones = None;
+        }
+        g.zones_ready(track) && current.is_none_or(|epoch| self.stale_zones != Some((track, epoch)))
     }
     fn push(&mut self, d: Draft) {
         if let Some(old) = self.draft.replace(d) {
@@ -301,12 +336,13 @@ impl Editor {
             });
         }
     }
-    pub(super) fn notice(&mut self, line: &str, tone: NoticeTone) {
+    pub(super) fn notice(&mut self, line: &str, tone: NoticeTone, current_gen: Option<u32>) {
         if self.waiting.is_none() {
             return;
         }
         if matches!(tone, NoticeTone::Error | NoticeTone::Critical) {
             self.waiting = None;
+            self.save_gen = None;
         } else if tone == NoticeTone::Reply
             && let Some(d) = self.draft
         {
@@ -318,6 +354,11 @@ impl Editor {
                 z.kind, z.number, z.track
             );
             if line.starts_with(prefix.as_str()) {
+                if let Some((track, epoch)) = self.save_gen.take()
+                    && current_gen == Some(epoch)
+                {
+                    self.stale_zones = Some((track, epoch));
+                }
                 self.clear();
             }
         }
@@ -355,7 +396,7 @@ impl Editor {
         );
         let (zone, stage) = if select {
             g.request_zones_for(track)?;
-            if !g.zones_ready(track) {
+            if !self.zones_fresh(g, track) {
                 self.clear();
                 self.pending_select = Some(PendingSelect {
                     track,
@@ -509,6 +550,19 @@ impl Editor {
             "save" if arg.is_none() => {
                 let line = d.command()?;
                 ensure!(g.enqueue(&line), "Command queue is full");
+                let changed = g
+                    .zones_for(d.zone.track)
+                    .iter()
+                    .find(|z| z.volume() == d.zone.volume())
+                    .is_none_or(|old| {
+                        old.bounds != d.zone.bounds
+                            || old.spawn != d.zone.spawn
+                            || old.speed_limit != d.zone.speed_limit
+                            || old.meta.phys_clamp != d.zone.meta.phys_clamp
+                    });
+                self.save_gen = changed
+                    .then(|| g.zones_generation().map(|epoch| (d.zone.track, epoch)))
+                    .flatten();
                 self.waiting = Some(Duration::from_secs(10));
                 return Ok(());
             }
@@ -566,7 +620,7 @@ impl Interface {
             return;
         }
         if let Some(mut pending) = self.zone.pending_select {
-            if game.zones_ready(pending.track) {
+            if self.zone.zones_fresh(game, pending.track) {
                 self.zone.pending_select = None;
                 if let Some(zone) = find_zone(
                     game.zones_for(pending.track),
@@ -669,10 +723,10 @@ mod tests {
         }
         assert_eq!(editor.history.len(), 64);
         editor.apply(&mut game, "save")?;
-        editor.notice("Saved Start 0 on track 1.", NoticeTone::Reply);
+        editor.notice("Saved Start 0 on track 1.", NoticeTone::Reply, None);
         assert!(editor.saving());
         assert!(editor.apply(&mut game, "undo").is_err());
-        editor.notice("No permission", NoticeTone::Error);
+        editor.notice("No permission", NoticeTone::Error, None);
         assert!(editor.active() && !editor.saving());
         editor.apply(&mut game, "undo")?;
         assert_eq!(editor.draft.context("box")?.zone.bounds.max.z, 220.);
@@ -722,7 +776,7 @@ mod tests {
         ui.zone.apply(&mut g, "save")?;
         assert!(ui.zone.saving() && g.zones().is_empty());
         ui.zone
-            .notice("Saved Start 0 on track 0.", NoticeTone::Plain);
+            .notice("Saved Start 0 on track 0.", NoticeTone::Plain, None);
         assert!(ui.zone.saving());
         g.tick()?;
         ui.update(&g, Duration::from_millis(10));
@@ -864,6 +918,54 @@ mod tests {
             "!zone box start 0 0 0 128.5 64.125 144 spawn 0 0 0.031 0 limit 350/250.5 track 0"
         );
         assert!(cmd.len() < 128);
+        Ok(())
+    }
+
+    #[test]
+    fn positive_speed_limits_and_clamps_never_round_down_to_zero() -> Result<()> {
+        let mut g = session()?;
+        let mut ui = Interface::default();
+        assert!(ui.edit_zone(&mut g, "!zone new start"));
+        g.controls.aim(45., -135.);
+        assert!(ui.zone_click(&mut g));
+        g.controls.aim(45., 45.);
+        ui.update(&g, Duration::ZERO);
+        assert!(ui.zone_click(&mut g));
+        assert!(ui.zone.locked());
+
+        for (arg, expected_limit, expected_clamp) in [
+            ("350/0.0004", 350.0_f32, 0.0004_f32),
+            ("0.0001/1e-20", 0.0001_f32, 1e-20_f32),
+            ("0/0", 0.0_f32, 0.0_f32),
+        ] {
+            assert!(ui.edit_zone(&mut g, &format!("!zone limit {arg}")));
+            let cmd = ui.zone.draft.context("draft")?.command()?;
+            assert!(cmd.len() < 192, "overflowed command: {cmd}");
+            let limit_token = cmd
+                .split_ascii_whitespace()
+                .skip_while(|&w| w != "limit")
+                .nth(1)
+                .context("missing limit token")?;
+            let (parsed_limit, parsed_clamp) = courses::limits(limit_token)?;
+            if expected_limit > 0.0 {
+                assert!(
+                    parsed_limit > 0.0
+                        && (parsed_limit - expected_limit).abs() <= expected_limit * 1e-3,
+                    "limit rounded away for {arg}: {cmd} -> {parsed_limit}"
+                );
+            } else {
+                assert_eq!(parsed_limit, 0.0);
+            }
+            if expected_clamp > 0.0 {
+                assert!(
+                    parsed_clamp > 0.0
+                        && (parsed_clamp - expected_clamp).abs() <= expected_clamp * 1e-3,
+                    "clamp rounded away for {arg}: {cmd} -> {parsed_clamp}"
+                );
+            } else {
+                assert_eq!(parsed_clamp, 0.0);
+            }
+        }
         Ok(())
     }
 
@@ -1036,6 +1138,50 @@ mod tests {
             saw_missing(&ui),
             "must report Zone not found after reply arrives"
         );
+
+        // 4. Same-track stale generation guard: save a new Finish on active track 0,
+        // simulate the "Saved Finish 0 on track 0." reply arriving while course_generation
+        // is still stale, immediately issue `!zone select end`, and confirm it defers
+        // until the fresh course_generation arrives instead of failing with "Zone not found".
+        let gen_before = game.zones_generation().context("remote generation")?;
+        let finish_zone = Zone {
+            track: 0,
+            kind: ZoneKind::Finish,
+            number: 0,
+            branch: 0,
+            brush: 0,
+            bounds: Bounds::new(Vec3::new(256., -64., 0.), Vec3::new(384., 64., 144.)),
+            meta: Default::default(),
+            spawn: None,
+            speed_limit: 0.,
+        };
+        ui.zone.draft = Some(Draft {
+            zone: finish_zone,
+            stage: Stage::Locked,
+            fixed: None,
+        });
+        assert!(ui.edit_zone(&mut game, "!zone save"));
+        // Simulate Events reply beating Reliable Key::Course (same track, stale generation).
+        ui.zone.notice(
+            "Saved Finish 0 on track 0. Use !r when finished.",
+            NoticeTone::Reply,
+            Some(gen_before),
+        );
+        assert_eq!(ui.zone.stale_zones, Some((0, gen_before)));
+        assert!(ui.edit_zone(&mut game, "!zone select end"));
+        assert!(
+            !ui.zone.active(),
+            "must defer same-track select while saved generation is stale"
+        );
+        assert!(ui.zone.pending_select.is_some());
+        wait_until(&mut hub, &mut game, &mut ui, &|g, ui| {
+            g.zones_generation().is_some_and(|epoch| epoch > gen_before) && ui.zone.locked()
+        })?;
+        assert_eq!(
+            ui.zone.draft.context("fresh finish")?.zone.kind,
+            ZoneKind::Finish
+        );
+        assert_eq!(ui.zone.stale_zones, None);
         Ok(())
     }
 }
