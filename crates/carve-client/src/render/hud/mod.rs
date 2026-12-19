@@ -46,6 +46,9 @@ pub struct Hud {
     data: Vec<Quad>,
     viewport: [u32; 2],
     pub logical: [f32; 2],
+    prepared_boxes: crate::interface::studio::Regions,
+    /// Studio input must follow the submitted frame, even when a newer
+    /// layout was prepared and discarded.
     pub boxes: crate::interface::studio::Regions,
     aspect: Option<f32>,
     multiplier: f32,
@@ -201,6 +204,7 @@ impl Hud {
             data: Vec::with_capacity(LIMIT),
             viewport: size,
             logical: [0.; 2],
+            prepared_boxes: Default::default(),
             boxes: Default::default(),
             menu: Default::default(),
             aspect,
@@ -264,10 +268,13 @@ impl Hud {
             halo: true,
             field: None,
         };
-        self.boxes = Default::default();
-        canvas.layout(game, ui, &self.labels, &mut self.boxes);
+        self.prepared_boxes = Default::default();
+        canvas.layout(game, ui, &self.labels, &mut self.prepared_boxes);
         canvas.confirmation(ui.protection.prompt(std::time::Instant::now()));
         self.upload_quads(gpu);
+    }
+    pub(crate) fn publish_studio(&mut self) {
+        self.boxes = self.prepared_boxes;
     }
     fn upload_quads(&mut self, gpu: &Gpu) {
         if self.data.is_empty() {

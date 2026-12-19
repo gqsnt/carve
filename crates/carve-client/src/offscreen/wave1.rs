@@ -330,6 +330,7 @@ fn wave1_studio_and_worlds() -> Result<()> {
     directory(&mut play)?;
     let mut menu = Lobby::new(o.clone());
     menu.overlay(&mut play, crate::options::Page::Home);
+    play.advance_menu(&mut menu);
     gpu.wait(play.draw(&gpu, &target.color, &target.depth, Some(&mut menu))?)?;
     assert!(play.hud.visible() && play.world.assets.errors == 0);
     save(&o, &target, &gpu)?;

@@ -195,6 +195,8 @@ fn four_hud_frames() -> Result<()> {
         let mut menu = (tag == "records").then(|| {
             let mut menu = Lobby::new(o.clone());
             menu.overlay(&mut play, crate::options::Page::Ranks);
+            play.advance_menu(&mut menu);
+            assert!(menu.live.sheet.as_ref().is_some_and(|s| s.rows.len() == 5));
             menu
         });
         play.draw(&gpu, &target.color, &target.depth, menu.as_mut())?;

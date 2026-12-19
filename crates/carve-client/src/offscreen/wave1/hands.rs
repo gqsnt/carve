@@ -30,6 +30,7 @@ impl Frame<'_> {
                 p.ui.modal(),
                 p.ui.draws,
                 p.ui.text.log.len(),
+                p.hud.boxes,
                 menu.as_deref().map(|m| {
                     (
                         m.live.request,

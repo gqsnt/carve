@@ -693,6 +693,9 @@ impl Play {
             self.hud.draw(&mut pass);
         }
         let id = gpu.submit(encoder)?;
+        if self.ui.in_studio() {
+            self.hud.publish_studio();
+        }
         self.ui.draws =
             self.world.plan.draws.len() + self.actors.draws() + usize::from(self.hud.visible());
         Ok(id)

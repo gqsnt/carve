@@ -378,6 +378,7 @@ impl Hud {
         ui.edit_hud();
         ui.mode_hud = ModeHud::watch_full(mode);
         self.prepare(gpu, g, ui);
+        self.publish_studio();
         for r in [
             Region::Timer,
             Region::State,
@@ -403,7 +404,14 @@ impl Hud {
         ui.studio_press(size, &self.boxes, at);
         ui.studio_drag(size, [at[0] - size[1] * 0.08, at[1] - size[1] * 0.1]);
         ui.studio.release();
+        let visible = self.boxes;
+        // Discard the first layout after the drag. Only a submitted frame
+        // may move the hit regions used by pointer events.
         self.prepare(gpu, g, ui);
+        assert_eq!(self.boxes, visible);
+        assert_ne!(self.prepared_boxes, visible);
+        self.prepare(gpu, g, ui);
+        self.publish_studio();
         let [u, v, ..] = self.boxes[Region::Speed as usize];
         assert!((x - u - size[1] * 0.08).abs() < 1. && (y - v - size[1] * 0.1).abs() < 1.);
         ui.close_studio(false);
