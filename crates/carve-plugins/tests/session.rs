@@ -1736,6 +1736,22 @@ fn seed_replay(h: &mut Host, r: &Runner, ticks: u32) -> Result<()> {
 }
 
 #[test]
+fn live_spectators_get_valid_exit_commands_for_practice() -> Result<()> {
+    let m = map()?;
+    let mut h = host(&m)?;
+    let mut r = h.join(&m, "Runner", true)?;
+    r.watch_live();
+    for cmd in ["!p", "!save", "!stage 1 practice"] {
+        assert_eq!(
+            h.command(&m, &mut r, cmd).unwrap_err().to_string(),
+            "Leave spectate with !spec or !r"
+        );
+        assert!(r.live());
+    }
+    Ok(())
+}
+
+#[test]
 fn practice_from_replay_is_transactional_and_resumes_the_exact_frame() -> Result<()> {
     use carve_plugins::Stance;
     let m = map()?;

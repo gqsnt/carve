@@ -210,6 +210,7 @@ fn from_replay(s: &Services<'_>, r: &mut Runner) -> Result<()> {
 pub(super) struct PracticeCommands;
 impl Plugin for PracticeCommands {
     fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
+        ensure!(!r.live(), "Leave spectate with !spec or !r");
         if r.watching() {
             ensure!(
                 cmd.action == Action::Practice
@@ -320,6 +321,7 @@ pub(super) fn stage(s: &Services<'_>, r: &mut Runner, stage: u16, branch: u16) -
         s.setup().features.practice,
         "No timed stage or practice disabled"
     );
+    ensure!(!r.live(), "Leave spectate with !spec or !r");
     ensure!(!r.watching(), "Leave replay with !spec or !p");
     let course = s.course(r.track)?;
     let pose = if branch != 0 || (course.stages > 0 && stage <= course.stages + 1) {
