@@ -19,6 +19,15 @@ struct Job {
     target: ReplayTarget,
     load: ReplayLoad,
     alternatives: Vec<Record>,
+    resume: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ReplayBookmark {
+    board: Board,
+    record: carve_db::RecordId,
+    target: ReplayTarget,
+    tick: u32,
 }
 
 #[derive(Clone)]
@@ -28,6 +37,20 @@ pub(super) struct Playback {
     inputs: Option<Arc<cin::Table>>,
 }
 impl Runner {
+    pub(super) fn leave_replay(&mut self) {
+        if let Some(slot) = self.watching.take()
+            && let Some(bot) = &self.ghosts[slot]
+            && bot.record.id.0 > 0
+        {
+            self.replay_bookmark = Some(ReplayBookmark {
+                board: self.board,
+                record: bot.record.id,
+                target: bot.target,
+                tick: bot.cursor,
+            });
+        }
+    }
+
     pub fn playback(&self) -> Option<PlaybackStatus> {
         let bot = self.ghosts.get(self.watching?)?.as_ref()?;
         let p = bot.playback.as_ref()?;
@@ -56,29 +79,38 @@ impl Replays {
             target,
             load: self.request(&record)?,
             alternatives,
+            resume: None,
         })
     }
 
     fn viewer(s: &mut Services<'_>, r: &Runner, job: &Job, watching: bool) -> Result<GhostBot> {
         let mut bot = job.load.viewer()?;
         let world = job.target == ReplayTarget::Wr;
-        ensure!(
-            bot.record.run.board == r.board
-                && bot
-                    .timeline
-                    .last()
-                    .is_none_or(|(stage, _)| *stage <= r.timer.stages),
-            "wrong course"
-        );
-        let player = (!world).then_some(bot.record.run.player);
-        ensure!(
-            s.db()
-                .best(r.board, player)?
-                .is_some_and(|v| v.id == bot.record.id),
-            "record changed during load"
-        );
+        if job.target != ReplayTarget::Archive {
+            ensure!(
+                bot.record.run.board == r.board
+                    && bot
+                        .timeline
+                        .last()
+                        .is_none_or(|(stage, _)| *stage <= r.timer.stages),
+                "wrong course"
+            );
+        }
+        if let Some(tick) = job.resume {
+            // Resume the exact archived run even if a faster record has since arrived.
+            bot.seek_tick(tick.min(bot.record.run.ticks))?;
+            bot.sync_view(s.map)?;
+        } else {
+            let player = (!world).then_some(bot.record.run.player);
+            ensure!(
+                s.db()
+                    .best(r.board, player)?
+                    .is_some_and(|v| v.id == bot.record.id),
+                "record changed during load"
+            );
+        }
         bot.world = world;
-        bot.target = Some(job.target);
+        bot.target = job.target;
         if !watching {
             bot.playback = None;
             bot.preview = None;
@@ -114,6 +146,15 @@ impl Replays {
                         ghosts[i] = Some(bot);
                         break;
                     }
+                    Err(_) if job.resume.is_some() => {
+                        r.replay_bookmark = None;
+                        let wr = self.load(s, r, ReplayTarget::Wr)?;
+                        r.pending_replay = Some(Box::new(Pending {
+                            watching: true,
+                            jobs: [Some(wr), None],
+                        }));
+                        return self.poll(s, r);
+                    }
                     Err(e) => {
                         let Some(next) = job.alternatives.pop() else {
                             return Err(e);
@@ -140,9 +181,16 @@ impl Replays {
         if pending.watching {
             r.watch_live();
             r.watching = Some(index);
-            r.notice(format_args!(
-                "Watching {label}  •  {name}  •  {time}   |   !spec to leave"
-            ));
+            if job.resume.is_some() {
+                let elapsed = Time(bot.elapsed());
+                r.notice(format_args!(
+                    "Resumed replay • {elapsed}  •  Watching {label}  •  {name}"
+                ));
+            } else {
+                r.notice(format_args!(
+                    "Watching {label}  •  {name}  •  {time}   |   !spec to leave"
+                ));
+            }
         } else {
             r.back();
             if ghosts.iter().all(Option::is_some) {
@@ -198,7 +246,7 @@ impl GhostBot {
             replay,
             preview: None,
             playback: None,
-            target: None,
+            target: ReplayTarget::Archive,
             brush_key: 0,
             timeline: timeline.into(),
             pose,
@@ -412,6 +460,10 @@ impl GhostBot {
                 (origin + offset).clamp(0, i64::from(last)) as u32
             }
         };
+        self.seek_tick(next)
+    }
+
+    fn seek_tick(&mut self, next: u32) -> Result<()> {
         self.started = u64::from(next) * 4;
         self.sample(next, true)
     }
@@ -494,7 +546,23 @@ impl Plugin for Replays {
             return Ok(());
         }
         let mut jobs = [None, None];
-        jobs[usize::from(target != ReplayTarget::Wr)] = Some(self.load(s, r, target)?);
+        let job = if cmd.action == Action::Spectate
+            && cmd.args.is_empty()
+            && let Some(mark) = r.replay_bookmark.filter(|b| b.board == r.board)
+        {
+            // A cached viewer may outlive invalidation. Recheck availability
+            // through the normal archive worker before restoring a bookmark.
+            Job {
+                target: mark.target,
+                load: ReplayLoad::new(MediaId::Record(mark.record), mark.board),
+                alternatives: Vec::new(),
+                resume: Some(mark.tick),
+            }
+        } else {
+            self.load(s, r, target)?
+        };
+        let slot = usize::from(job.target != ReplayTarget::Wr);
+        jobs[slot] = Some(job);
         if both {
             jobs[1] = Some(self.load(s, r, ReplayTarget::Pr)?);
         }
@@ -512,12 +580,13 @@ impl Plugin for Replays {
         _: &Movement,
         _: &mut Events,
     ) -> Result<()> {
-        if let Err(e) = self.poll(s, r) {
-            r.notice(format_args!("Replay unavailable  •  {e}"))
-        }
         for bot in r.ghosts.iter_mut().flatten() {
             bot.advance(r.clock, r.timer.main.phase)?;
             bot.sync_view(s.map)?;
+        }
+        // Publish the requested frame for one tick before advancing a new viewer.
+        if let Err(e) = self.poll(s, r) {
+            r.notice(format_args!("Replay unavailable  •  {e}"))
         }
         Ok(())
     }

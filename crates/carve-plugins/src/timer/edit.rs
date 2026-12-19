@@ -198,6 +198,8 @@ pub(super) fn apply(s: &mut Services<'_>, r: &mut Runner, args: &str) -> Result<
     r.inputs.restart();
     r.practice();
     r.practice.clear();
+    r.replay_bookmark = None;
+    r.pending_replay = None;
     r.ghosts = [None, None];
     r.board.rules = s
         .course(r.track)?

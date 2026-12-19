@@ -546,7 +546,14 @@ impl Interface {
             // CRV20 carries only the ghost slot. Use the ordered server reply
             // for the selector, never a player's chat or an optimistic command.
             if event.tone == carve_net::NoticeTone::Reply
-                && let Some(label) = event.line.text.strip_prefix("Watching ")
+                && let Some(label) = event.line.text.strip_prefix("Watching ").or_else(|| {
+                    event
+                        .line
+                        .text
+                        .strip_prefix("Resumed replay • ")?
+                        .split_once("  •  Watching ")
+                        .map(|(_, label)| label)
+                })
                 && let Some((token, _)) = label.split_once("  •  ")
             {
                 self.replay_target = carve_plugins::ReplayTarget::parse(token);

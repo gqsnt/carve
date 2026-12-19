@@ -149,10 +149,76 @@ fn safe(s: &Services<'_>, p: &Player, io: &MapState) -> bool {
         .hit()
 }
 
+fn from_replay(s: &Services<'_>, r: &mut Runner) -> Result<()> {
+    use carve_sim::Vec3;
+    let bot = r
+        .watching
+        .and_then(|slot| r.ghosts[slot].as_ref())
+        .filter(|bot| bot.playback.is_some())
+        .context("Watch a replay first")?;
+    let pose = bot.pose;
+    let cfg = s.physics();
+    let mut player = Player {
+        position: pose.position,
+        pitch: pose.pitch,
+        yaw: pose.yaw,
+        ducked: pose.ducked,
+        style: r.player.style,
+        mode: MoveMode::Walk,
+        ..Default::default()
+    };
+    if bot.cursor > 0 && !pose.teleport {
+        // A private cursor keeps the spectator eye and brush keys intact on failure.
+        let prev = bot
+            .replay
+            .clone()
+            .frame(bot.cursor - 1)
+            .context("missing previous frame")?;
+        let velocity = (pose.position - prev.position) / bot.replay.rate().dt();
+        if velocity.is_finite() {
+            let limit = Vec3::splat(cfg.max_velocity);
+            player.velocity = velocity.clamp(-limit, limit);
+        }
+    }
+    let io = bot
+        .preview
+        .as_deref()
+        .cloned()
+        .unwrap_or_else(|| s.initial_io());
+    ensure!(
+        safe(s, &player, &io),
+        "Replay position obstructed. Step one tick and retry"
+    );
+    player.eye_height = cfg.body.view_limit(
+        &s.map.world(&io),
+        player.position,
+        player.ducked,
+        player.eye_height,
+    );
+    let elapsed = Time(bot.elapsed());
+    let stage = r.hud_facts().stage;
+    // back() saves the bookmark, resets input and advances the camera epoch.
+    r.back();
+    r.player = player;
+    r.io = io;
+    r.practice();
+    r.timer.stage = stage;
+    r.notice(format_args!("Practice from replay • {elapsed}"));
+    Ok(())
+}
+
 pub(super) struct PracticeCommands;
 impl Plugin for PracticeCommands {
     fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
-        ensure!(!r.watching(), "Leave replay with !spec or !r");
+        if r.watching() {
+            ensure!(
+                cmd.action == Action::Practice
+                    && cmd.args.is_empty()
+                    && s.setup().features.practice,
+                "Leave replay with !spec or !p"
+            );
+            return from_replay(s, r);
+        }
         match cmd.action {
             Action::Save => {
                 let mut p = r.player;
@@ -254,7 +320,7 @@ pub(super) fn stage(s: &Services<'_>, r: &mut Runner, stage: u16, branch: u16) -
         s.setup().features.practice,
         "No timed stage or practice disabled"
     );
-    ensure!(!r.watching(), "Leave replay with !spec or !r");
+    ensure!(!r.watching(), "Leave replay with !spec or !p");
     let course = s.course(r.track)?;
     let pose = if branch != 0 || (course.stages > 0 && stage <= course.stages + 1) {
         course.stage_spawn(stage, branch)?

@@ -329,7 +329,7 @@ pub struct GhostBot {
     replay: Ghost,
     preview: Option<Box<MapState>>,
     playback: Option<Box<replays::Playback>>,
-    target: Option<ReplayTarget>,
+    target: ReplayTarget,
     brush_key: u32,
     // Keep this replay's original split line even if a faster WR arrives.
     timeline: Arc<[(u16, Split)]>,
@@ -394,6 +394,7 @@ pub struct Runner {
     attempt: u64,
     pending_finish: Option<u64>,
     pending_replay: Option<Box<replays::Pending>>,
+    replay_bookmark: Option<replays::ReplayBookmark>,
     timer: trial::TrialState,
     inputs: cin::Stream,
     practice: practice::Practice,
@@ -553,7 +554,7 @@ impl Runner {
         self.change_attempt();
         self.stance = Stance::Spectate;
         self.inputs.clear();
-        self.watching = None;
+        self.leave_replay();
         self.ghosts = [None, None];
         self.pending_replay = None;
         self.repeat = None;
@@ -568,7 +569,7 @@ impl Runner {
             return;
         }
         self.change_attempt();
-        self.watching = None;
+        self.leave_replay();
         self.ghosts = [None, None];
         self.stance = if self.phase() == Phase::Practice {
             Stance::Practice
@@ -707,10 +708,12 @@ impl Runner {
             track,
             stage,
         };
-        if self.watching.take().is_some() {
+        if self.watching.is_some() {
+            self.leave_replay();
             self.ghosts = [None, None];
         }
         if self.board != board || self.layout != services.shared.epoch {
+            self.replay_bookmark = None;
             self.ghosts = [None, None];
             self.pending_replay = None;
             self.wr_ns = None;
@@ -1054,6 +1057,7 @@ impl Host {
             attempt: 0,
             pending_finish: None,
             pending_replay: None,
+            replay_bookmark: None,
             repeat: None,
             wr_ns: None,
             pr_ns: None,

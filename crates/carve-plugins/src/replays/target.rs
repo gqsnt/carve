@@ -9,6 +9,8 @@ pub enum ReplayTarget {
     Group(u8),
     Next,
     Off,
+    /// A record opened directly through the archive, outside board selection.
+    Archive,
 }
 
 impl ReplayTarget {
@@ -62,7 +64,7 @@ impl ReplayTarget {
                 ensure!(!rows.is_empty(), "No faster PR within three ranks");
                 return Ok(rows);
             }
-            Self::Off => bail!("no replay selected"),
+            Self::Archive | Self::Off => bail!("no replay selected"),
         };
         let rows = db.top(r.board, rank - 1, 1)?;
         ensure!(!rows.is_empty(), "No run at rank #{rank}");
@@ -78,6 +80,7 @@ impl fmt::Display for ReplayTarget {
             Self::Rank(n) => write!(f, "#{n}"),
             Self::Group(g) => write!(f, "G{g}"),
             Self::Next => f.write_str("NEXT"),
+            Self::Archive => f.write_str("replay"),
             Self::Off => f.write_str("OFF"),
         }
     }

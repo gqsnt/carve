@@ -1736,6 +1736,96 @@ fn seed_replay(h: &mut Host, r: &Runner, ticks: u32) -> Result<()> {
 }
 
 #[test]
+fn practice_from_replay_is_transactional_and_resumes_the_exact_frame() -> Result<()> {
+    use carve_plugins::Stance;
+    let m = map()?;
+    let mut h = host(&m)?;
+    let mut r = h.join(&m, "Runner", true)?;
+    seed_replay(&mut h, &r, 100)?;
+    h.command(&m, &mut r, "!spec pr")?;
+    h.command(&m, &mut r, "!seek tick 2")?;
+    let blocked = r.playback();
+    let epoch = r.view_epoch;
+    for cmd in [
+        "!p", "!save", "!tele", "!end", "!noclip", "!p extra", "!delsave",
+    ] {
+        assert!(h.command(&m, &mut r, cmd).is_err());
+        assert_eq!(r.playback(), blocked);
+        assert_eq!(r.view_epoch, epoch);
+    }
+    h.command(&m, &mut r, "!seek step")?;
+    h.command(&m, &mut r, "!p")?;
+    assert_eq!(r.player.velocity, Vec3::ZERO, "teleport");
+    h.command(&m, &mut r, "!spec")?;
+    assert_eq!(r.playback().context("resume")?.tick, 3);
+    h.command(&m, &mut r, "!seek tick 51")?;
+    let prev = r.ghosts[1].as_ref().context("PR")?.pose;
+    h.command(&m, &mut r, "!seek step")?;
+    let frame = r.ghosts[1].as_ref().context("PR")?.pose;
+    let io = r.view_io().clone();
+    let epoch = r.view_epoch;
+    h.command(&m, &mut r, "!practice")?;
+    assert_eq!((r.stance(), r.phase()), (Stance::Practice, Phase::Practice));
+    assert_ne!(r.view_epoch, epoch);
+    assert!(r.ghosts.iter().all(Option::is_none));
+    assert_eq!(r.player.position, frame.position);
+    assert_eq!(
+        (r.player.pitch, r.player.yaw, r.player.ducked),
+        (frame.pitch, frame.yaw, frame.ducked)
+    );
+    assert_eq!(r.player.mode, MoveMode::Walk);
+    assert_eq!(
+        r.player.velocity,
+        (frame.position - prev.position) / Physics::BHOP.rate.dt()
+    );
+    assert_eq!(r.io, io);
+    assert!(r.notice.text.starts_with("Practice from replay"));
+    for exit in ["!spec", "!spec off", "!r"] {
+        h.command(&m, &mut r, "!spec")?;
+        assert_eq!(r.playback().context("resumed")?.tick, 52);
+        assert_eq!(r.ghosts[1].as_ref().context("PR")?.pose, frame);
+        assert!(r.notice.text.starts_with("Resumed replay"));
+        h.command(&m, &mut r, exit)?;
+        assert!(!r.watching());
+    }
+    h.command(&m, &mut r, "!spec pr")?;
+    assert_eq!(r.playback().context("fresh")?.tick, 0);
+    h.command(&m, &mut r, "!p")?;
+    assert_eq!(r.player.velocity, Vec3::ZERO);
+    h.command(&m, &mut r, "!b")?;
+    h.command(&m, &mut r, "!m")?;
+    h.command(&m, &mut r, "!spec")?;
+    assert!(r.hud_facts().watching.context("fallback")?.world);
+    Ok(())
+}
+
+#[test]
+fn bookmark_follows_record_identity_and_falls_back_after_invalidation() -> Result<()> {
+    let m = map()?;
+    let mut h = host(&m)?;
+    let mut r = h.join(&m, "Runner", true)?;
+    seed_replay(&mut h, &r, 100)?;
+    h.command(&m, &mut r, "!spec #1")?;
+    let old = r.ghosts[1].as_ref().context("old")?.record.id;
+    h.command(&m, &mut r, "!seek tick 47")?;
+    h.command(&m, &mut r, "!r")?;
+    let second = h.join(&m, "Faster", false)?;
+    seed_replay(&mut h, &second, 85)?;
+    h.command(&m, &mut r, "!spec")?;
+    assert_eq!(r.playback().context("resumed")?.tick, 47);
+    assert_eq!(r.ghosts[1].as_ref().context("old")?.record.id, old);
+    h.command(&m, &mut r, "!spec off")?;
+    h.command(&m, &mut r, &format!("!invalidate {} test", old.0))?;
+    h.command(&m, &mut r, "!spec")?;
+    assert_eq!(r.playback().context("new")?.tick, 0);
+    assert_eq!(
+        r.ghosts[0].as_ref().context("new WR")?.record.run.player,
+        second.id
+    );
+    Ok(())
+}
+
+#[test]
 fn shared_replay_targets_resolve_the_same_board_and_errors() -> Result<()> {
     let m = map()?;
     let mut h = host(&m)?;
