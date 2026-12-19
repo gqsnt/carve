@@ -690,7 +690,11 @@ impl<D: Engine> Worker<D> {
                 if let Err(e) = self
                     .db
                     .finish_verification(id, failure.as_deref())
-                    .inspect(|_| self.count_proof(failure.is_none()))
+                    .inspect(|outcome| match outcome {
+                        authority::VerificationOutcome::Verified => self.count_proof(true),
+                        authority::VerificationOutcome::Invalidated => self.count_proof(false),
+                        authority::VerificationOutcome::Unchanged => {}
+                    })
                     .and_then(|_| self.reconcile(true))
                 {
                     self.lane.defer_scan();

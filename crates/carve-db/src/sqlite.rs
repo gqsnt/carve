@@ -850,13 +850,17 @@ impl Backend for Sqlite {
     fn pending_proof(&mut self, cursor: &mut i64) -> Result<Option<archive::PendingProof>> {
         archive::Reader::Sqlite(self).pending(cursor)
     }
-    fn finish_verification(&mut self, id: RecordId, failure: Option<&str>) -> Result<()> {
+    fn finish_verification(
+        &mut self,
+        id: RecordId,
+        failure: Option<&str>,
+    ) -> Result<authority::VerificationOutcome> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        authority::Tx::Sqlite(&tx).finish_verification(id, failure)?;
+        let outcome = authority::Tx::Sqlite(&tx).finish_verification(id, failure)?;
         tx.commit()?;
-        Ok(())
+        Ok(outcome)
     }
     fn durability(&self) -> Durability {
         if self.blobs.is_some() {

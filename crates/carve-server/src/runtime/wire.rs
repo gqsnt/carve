@@ -35,17 +35,27 @@ pub(super) struct Exchanges {
     sweep: Instant,
 }
 impl Exchanges {
-    // Pace automatic rotation separately. Allow room for other exchanges
-    // and cap catch-up after a stall, even across simultaneous channels.
-    const WAVE: Duration = Self::GLOBAL.saturating_mul(4);
-    pub(super) fn offer(&mut self, now: Instant, fastdl: bool) -> bool {
+    // Pace automatic rotation separately at most at 50% of the Hub-wide
+    // steady-state rate so ordinary player joins keep guaranteed headroom
+    // during cold FastDL waves, while capping catch-up bursts after a stall.
+    const OFFER_SCALE: u32 = 2;
+    const WAVE: Duration = Self::GLOBAL.saturating_mul(4 * Self::OFFER_SCALE);
+    fn offer_cost(fastdl: bool) -> Duration {
         // Cold clients authenticate the manifest twice, including the
         // final identity check after staging. Budget for both exchanges.
-        let cost = if fastdl {
+        let base = if fastdl {
             Self::GLOBAL * 2
         } else {
             Self::GLOBAL
         };
+        base * Self::OFFER_SCALE
+    }
+    pub(super) fn has_offer(&mut self, now: Instant, fastdl: bool) -> bool {
+        self.offers.refill(now, Self::WAVE);
+        self.offers.credit >= Self::offer_cost(fastdl)
+    }
+    pub(super) fn offer(&mut self, now: Instant, fastdl: bool) -> bool {
+        let cost = Self::offer_cost(fastdl);
         self.offers.refill(now, Self::WAVE);
         if self.offers.credit < cost {
             return false;

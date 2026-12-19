@@ -6,6 +6,13 @@ use anyhow::{Context, bail};
 use rusqlite::OptionalExtension;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerificationOutcome {
+    Verified,
+    Invalidated,
+    Unchanged,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct Principal {
     pub issuer: String,
@@ -528,7 +535,7 @@ impl Tx<'_, '_> {
         &mut self,
         id: RecordId,
         failure: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<VerificationOutcome> {
         // Serialized with other publishers. Another Hub or a staff review
         // may already have decided this exact pending row.
         let current = id!(
@@ -541,7 +548,7 @@ impl Tx<'_, '_> {
             id.0
         );
         if current.is_none() {
-            return Ok(());
+            return Ok(VerificationOutcome::Unchanged);
         }
         let banned = id!(
             self,
@@ -565,6 +572,11 @@ impl Tx<'_, '_> {
             // payload pins. Shared objects and incident pins remain live.
             self.audit(AccountId(0), "release_erased_proof", &format!("run {}", id.0), None, "")?;
         }
+        let outcome = if failure.is_some() {
+            VerificationOutcome::Invalidated
+        } else {
+            VerificationOutcome::Verified
+        };
         self.review(
             id,
             AccountId(0),
@@ -578,7 +590,8 @@ impl Tx<'_, '_> {
             } else {
                 reason.trim()
             },
-        )
+        )?;
+        Ok(outcome)
     }
     pub(crate) fn review(
         &mut self,

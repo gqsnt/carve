@@ -132,9 +132,12 @@ impl ServerRuntime {
             .or_else(|| self.head(self.landing))
     }
     pub(super) fn move_idle(&mut self, i: usize, now: Instant) {
-        let to = self.successor(i);
-        let landing = self.head(self.landing);
+        let to = self.successor(i).filter(|&j| j != i);
+        let landing = self.head(self.landing).filter(|&j| j != i);
         let start = self.worlds[i].idle_cursor.take().unwrap_or_default();
+        if to.is_none() && landing.is_none() {
+            return;
+        }
         for p in start..self.worlds[i].game.peers.len() {
             let w = &self.worlds[i];
             let Some(peer) = &w.game.peers[p] else {
@@ -151,25 +154,32 @@ impl ServerRuntime {
                 continue;
             }
             let first = if returning { landing } else { to };
-            let fastdl = first
-                .into_iter()
-                .chain(landing)
-                .any(|j| self.worlds[j].game.info.has(ServerInfo::FASTDL));
-            if !self.exchanges.offer(now, fastdl) {
+            let second = landing.filter(|&j| Some(j) != first);
+            let mut candidates = [first, second].into_iter().flatten();
+            let Some(primary) = candidates.next() else {
+                continue;
+            };
+            let mut deferred = false;
+            for j in std::iter::once(primary).chain(candidates) {
+                let fastdl = self.worlds[j].game.info.has(ServerInfo::FASTDL);
+                if !self.exchanges.has_offer(now, fastdl) {
+                    deferred = true;
+                    break;
+                }
+                if self.prepare(i, p, j, true, None, now).is_ok() {
+                    if self.worlds[i].game.peers[p]
+                        .as_ref()
+                        .is_some_and(|peer| peer.travel.is_some())
+                    {
+                        let _ = self.exchanges.offer(now, fastdl);
+                    }
+                    deferred = false;
+                    break;
+                }
+            }
+            if deferred {
                 self.worlds[i].idle_cursor = Some(p);
                 break;
-            }
-            if let Some(j) = first
-                && i != j
-                && self.prepare(i, p, j, true, None, now).is_ok()
-            {
-                continue;
-            }
-            if let Some(j) = landing
-                && i != j
-                && Some(j) != first
-            {
-                let _ = self.prepare(i, p, j, true, None, now);
             }
         }
     }

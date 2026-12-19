@@ -69,8 +69,18 @@ pub(super) fn hash(data: &[u8]) -> Result<Hash> {
     data.try_into().context("corrupt SHA-256")
 }
 pub(super) fn migrate(sql: &mut Client, blobs: Option<&FileBlobStore>) -> Result<()> {
+    migrate_with(sql, blobs, |_| Ok(()))
+}
+
+fn migrate_with(
+    sql: &mut Client,
+    blobs: Option<&FileBlobStore>,
+    inspect: impl FnOnce(&mut Transaction<'_>) -> Result<()>,
+) -> Result<()> {
     {
         let mut tx = sql.transaction()?;
+        tx.batch_execute("SET LOCAL statement_timeout='10min'")?;
+        inspect(&mut tx)?;
         tx.execute("SELECT pg_advisory_xact_lock(48355911303211)", &[])?;
         tx.batch_execute("CREATE SCHEMA IF NOT EXISTS carve")?;
         if !tx
@@ -271,11 +281,15 @@ impl Engine for PgStore {
     fn pending_proof(&mut self, cursor: &mut i64) -> Result<Option<archive::PendingProof>> {
         archive::Reader::Postgres(&mut self.sql, &self.blobs).pending(cursor)
     }
-    fn finish_verification(&mut self, id: RecordId, failure: Option<&str>) -> Result<()> {
+    fn finish_verification(
+        &mut self,
+        id: RecordId,
+        failure: Option<&str>,
+    ) -> Result<authority::VerificationOutcome> {
         let mut tx = transaction(&mut self.sql)?;
-        authority::Tx::Pg(&mut tx).finish_verification(id, failure)?;
+        let outcome = authority::Tx::Pg(&mut tx).finish_verification(id, failure)?;
         tx.commit()?;
-        Ok(())
+        Ok(outcome)
     }
     // Keep serialized work short. Four-row groups increased both concurrent
     // lock wait and the time from lock request through durable acknowledgement.
@@ -492,6 +506,17 @@ fn postgres_live_and_maintenance_timeouts() -> Result<()> {
             let timeout: &str = row.try_get(0)?;
             println!("{kind} {timeout}");
             assert_eq!(timeout, expected);
+            if matches!(kind, "storage" | "hub") {
+                migrate_with(&mut client, None, |tx| {
+                    let row = tx.query_one("SHOW statement_timeout", &[])?;
+                    let local: &str = row.try_get(0)?;
+                    assert_eq!(local, "10min");
+                    Ok(())
+                })?;
+                let row = client.query_one("SHOW statement_timeout", &[])?;
+                let after: &str = row.try_get(0)?;
+                assert_eq!(after, "10s");
+            }
         }
     }
     Ok(())

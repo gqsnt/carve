@@ -997,10 +997,11 @@ fn erased_pending(pg: bool) -> Result<()> {
         }),
     )?;
     let start = Instant::now();
-    while service.counters().verified.load(Acquire) != 1 {
+    while service.counters().rejected.load(Acquire) != 1 {
         ensure!(start.elapsed() < LIMIT, "erased proof was stranded");
         std::thread::sleep(Duration::from_millis(5));
     }
+    assert_eq!(service.counters().verified.load(Acquire), 0);
     let check =
         "SELECT status,(SELECT count(*) FROM bans WHERE account_id=1),id FROM runs WHERE player=1";
     drop(service);
@@ -1036,5 +1037,62 @@ fn erased_pending(pg: bool) -> Result<()> {
             .to_string()
             .contains("erased proof released")
     );
+    Ok(())
+}
+
+#[test]
+fn backfill_noop_after_staff_review_increments_neither_counter() -> Result<()> {
+    use std::sync::atomic::Ordering::Acquire;
+    let mut f = Fixture::new()?;
+    let limits = VerifierLimits::default();
+    f.use_queue(
+        false,
+        limits,
+        Some(|_, _| bail!(UnsupportedProof("future profile"))),
+    )?;
+    f.send(f.row(1, 100, Arc::new(|_| panic!("live verifier failure"))))?;
+    let pending = saved(f.next()?)?;
+    assert!(pending.pending_review);
+    let counters = f.service.counters();
+    let start = Instant::now();
+    while counters.errors.load(Acquire) < 2 {
+        ensure!(start.elapsed() < LIMIT, "incompatible proof never deferred");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let path = f.dir.0.join("queue.db");
+    let source = hub::Source::Sqlite(path.clone());
+    let id = RecordId(rusqlite::Connection::open(&path)?.query_row(
+        "SELECT id FROM runs LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?);
+    // Decide the pending run via staff review while the backfill verifier is in flight.
+    static ENTERED: std::sync::OnceLock<std::sync::Barrier> = std::sync::OnceLock::new();
+    static RELEASE: std::sync::OnceLock<std::sync::Barrier> = std::sync::OnceLock::new();
+    ENTERED.get_or_init(|| std::sync::Barrier::new(2));
+    RELEASE.get_or_init(|| std::sync::Barrier::new(2));
+    fn hold_backfill(_: &archive::Recording, _: Hash) -> Result<()> {
+        ENTERED.get().unwrap().wait();
+        RELEASE.get().unwrap().wait();
+        Ok(())
+    }
+    drop((f.port, f.world, f.service));
+    let service = queue(&f.dir.0, false, limits, Some(hold_backfill))?;
+    ENTERED.get().unwrap().wait();
+    authority::manage(
+        source,
+        authority::Operation::Review(id, authority::Eligibility::Active),
+    )?;
+    RELEASE.get().unwrap().wait();
+    // Wait briefly for the worker to publish the concurrent no-op, then verify
+    // neither verified nor rejected was incremented.
+    let deadline = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(service.counters().verified.load(Acquire), 0);
+    assert_eq!(service.counters().rejected.load(Acquire), 0);
+    assert_eq!(service.counters().errors.load(Acquire), 0);
+    drop(service);
     Ok(())
 }

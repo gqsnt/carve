@@ -20,11 +20,13 @@ fn resident_world_does_not_report_a_dead_external_worker() -> Result<()> {
 
 #[test]
 fn cold_wave_reserves_room_for_manifest_revalidation() {
-    // Pure token accounting at 64 Hz. No socket or storage worker.
+    // Pure token accounting at 64 Hz. Automatic offers consume at most
+    // 50% of the Hub-wide exchange rate so ordinary joins never starve.
     let start = Instant::now();
     let mut budget = Exchanges::new(start);
     let mut offered = 0u16;
-    for tick in 0..=512 {
+    let mut joins = 0u16;
+    for tick in 0..=1024 {
         let now = start + Duration::from_nanos(15_625_000 * tick);
         let before = offered;
         while offered < 500 && budget.offer(now, true) {
@@ -35,8 +37,38 @@ fn cold_wave_reserves_room_for_manifest_revalidation() {
             offered += 1;
         }
         assert!(offered - before <= 2);
+        // Sustained ordinary joins at ~50% of steady-state global capacity.
+        if tick % 2 == 0 {
+            let [hi, lo] = joins.to_be_bytes();
+            let ip = IpAddr::from([198, 19, hi, lo]);
+            assert!(budget.take(ip, now));
+            joins += 1;
+        }
     }
     assert_eq!(offered, 500);
+    assert!(joins >= 512);
+}
+
+#[test]
+fn move_idle_skips_budget_and_cursor_when_no_distinct_target_exists() -> Result<()> {
+    let issuer = auth::Issuer::generate()?;
+    let mut server = common::server()?;
+    server.auth.issuer = issuer.public_key();
+    let mut hub = ServerRuntime::single(server, "127.0.0.1:0".parse()?)?;
+    let ticket = issuer.mint(1, "example", "tester", "dev", "carve", auth::now() + 120)?;
+    let _client = connect(&mut hub, &ticket, None)?;
+    let now = Instant::now();
+    hub.detach(0, None, now)?;
+    let before = hub.exchanges.offers.credit;
+    hub.move_idle(0, now);
+    assert_eq!(hub.exchanges.offers.credit, before);
+    assert_eq!(hub.worlds[0].idle_cursor, None);
+    // Even if offer credit is exhausted, having no distinct destination must not
+    // leave idle_cursor pinned for every-tick spinning.
+    hub.exchanges.offers.credit = Duration::ZERO;
+    hub.move_idle(0, now);
+    assert_eq!(hub.worlds[0].idle_cursor, None);
+    Ok(())
 }
 
 fn prove(hub: &ServerRuntime, addr: SocketAddr, nonce: u64) -> Result<(Initiator, Packet)> {

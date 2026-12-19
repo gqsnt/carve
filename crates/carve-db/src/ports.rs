@@ -181,7 +181,11 @@ pub trait Backend: Send {
         Ok(None)
     }
     #[doc(hidden)]
-    fn finish_verification(&mut self, _id: RecordId, _failure: Option<&str>) -> Result<()> {
+    fn finish_verification(
+        &mut self,
+        _id: RecordId,
+        _failure: Option<&str>,
+    ) -> Result<authority::VerificationOutcome> {
         anyhow::bail!("no verification backend")
     }
     fn live(&self) -> bool;

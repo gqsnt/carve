@@ -14,6 +14,7 @@ use std::time::Instant;
 
 const HOLD: Duration = Duration::from_millis(350);
 const REPEAT: Duration = Duration::from_secs(3);
+const WHEEL_GAP: Duration = Duration::from_millis(250);
 
 impl Intent {
     fn command(&self) -> Option<Command<'_>> {
@@ -84,6 +85,7 @@ impl Intent {
 struct Pending {
     button: Option<Button>,
     started: Instant,
+    last_event: Instant,
     action: Intent,
     attempt: u64,
 }
@@ -135,23 +137,25 @@ impl Protection {
             return action;
         }
         if button.is_none()
-            && let Some(p) = prior
+            && let Some(mut p) = prior
             && p.button.is_none()
             && p.action == action
             && p.attempt == attempt
         {
             let elapsed = now.saturating_duration_since(p.started);
-            if elapsed < Duration::from_millis(250) {
-                self.pending = Some(p);
-                return Intent::None;
-            }
             if elapsed <= REPEAT {
+                if now.saturating_duration_since(p.last_event) < WHEEL_GAP {
+                    p.last_event = now;
+                    self.pending = Some(p);
+                    return Intent::None;
+                }
                 return action;
             }
         }
         self.pending = Some(Pending {
             button,
             started: now,
+            last_event: now,
             action,
             attempt,
         });
@@ -342,15 +346,44 @@ mod tests {
             let expired = start + REPEAT + Duration::from_nanos(1);
             assert_eq!(guard.prompt(expired), None);
             assert_eq!(guard.confirm(action, None, 7, expired), Intent::None);
-            for ms in [0, 1, 16, 80, 249] {
+            // Continuous scroll / momentum (events every 80 ms for 400 ms) must never
+            // self-confirm without a >= 250 ms quiet gap between gestures.
+            for step in 1..=5 {
                 assert_eq!(
-                    guard.confirm(action, None, 7, expired + Duration::from_millis(ms)),
+                    guard.confirm(action, None, 7, expired + Duration::from_millis(step * 80)),
                     Intent::None
                 );
             }
             assert_eq!(
-                guard.confirm(action, None, 7, expired + Duration::from_millis(250)),
+                guard.confirm(action, None, 7, expired + Duration::from_millis(400 + 249)),
+                Intent::None
+            );
+            // Pausing >= 250 ms after the last event confirms within REPEAT.
+            assert_eq!(
+                guard.confirm(
+                    action,
+                    None,
+                    7,
+                    expired + Duration::from_millis(400 + 249 + 260)
+                ),
                 action
+            );
+            // Continuous events must not reset `started` past REPEAT (3 s).
+            assert_eq!(guard.confirm(action, None, 7, start), Intent::None);
+            for step in 1..=36 {
+                assert_eq!(
+                    guard.confirm(action, None, 7, start + Duration::from_millis(step * 80)),
+                    Intent::None
+                );
+            }
+            assert_eq!(
+                guard.confirm(
+                    action,
+                    None,
+                    7,
+                    start + Duration::from_millis(36 * 80 + 260)
+                ),
+                Intent::None
             );
             assert_eq!(guard.confirm(action, None, 7, start), Intent::None);
             assert_eq!(

@@ -477,7 +477,11 @@ pub(crate) trait Engine: Send + 'static {
     // transactions have a separate lock hold budget.
     const TRANSACTION_ROWS: usize = 32;
     fn pending_proof(&mut self, cursor: &mut i64) -> Result<Option<archive::PendingProof>>;
-    fn finish_verification(&mut self, id: RecordId, failure: Option<&str>) -> Result<()>;
+    fn finish_verification(
+        &mut self,
+        id: RecordId,
+        failure: Option<&str>,
+    ) -> Result<authority::VerificationOutcome>;
     fn media(&mut self, id: archive::MediaId) -> Result<archive::Media>;
     fn mount(&mut self, revision: Revision) -> Result<Option<Hash>>;
     fn moderate(&mut self, d: Decision) -> Result<()>;
@@ -513,7 +517,11 @@ impl Engine for Box<dyn Store> {
     fn pending_proof(&mut self, cursor: &mut i64) -> Result<Option<archive::PendingProof>> {
         self.as_mut().pending_proof(cursor)
     }
-    fn finish_verification(&mut self, id: RecordId, failure: Option<&str>) -> Result<()> {
+    fn finish_verification(
+        &mut self,
+        id: RecordId,
+        failure: Option<&str>,
+    ) -> Result<authority::VerificationOutcome> {
         self.as_mut().finish_verification(id, failure)
     }
     fn media(&mut self, id: archive::MediaId) -> Result<archive::Media> {
