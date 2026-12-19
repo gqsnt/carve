@@ -35,7 +35,6 @@ impl Scrub {
             PageDown => Self::Stage(1),
             Home => Self::Tick(0),
             End => Self::Tick(u32::MAX),
-            Escape | Backspace => Self::Exit,
             _ => return None,
         })
     }
@@ -184,8 +183,6 @@ mod tests {
             (KeyCode::PageDown, Scrub::Stage(1)),
             (KeyCode::Home, Scrub::Tick(0)),
             (KeyCode::End, Scrub::Tick(u32::MAX)),
-            (KeyCode::Escape, Scrub::Exit),
-            (KeyCode::Backspace, Scrub::Exit),
         ] {
             assert_eq!(Scrub::key(k), Some(a));
         }
@@ -273,6 +270,8 @@ mod tests {
             Some(Scrub::Speed(2))
         );
         for key in [
+            KeyCode::Escape,
+            KeyCode::Backspace,
             KeyCode::Digit1,
             KeyCode::Digit2,
             KeyCode::Digit3,

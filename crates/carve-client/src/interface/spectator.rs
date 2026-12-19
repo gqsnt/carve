@@ -371,6 +371,39 @@ fn live_focus_and_keyboard_playback_without_a_transport() -> anyhow::Result<()> 
     assert_eq!(key(Home, &mut ui)?.tick, 0);
     assert_eq!(key(Space, &mut ui)?.quarters, 4);
     assert!(ui.cinema());
+    use carve_plugins::ReplayTarget;
+    assert_eq!(ui.replay_target, Some(ReplayTarget::Wr));
+    for (line, target) in [
+        ("!spec #1", ReplayTarget::Rank(1)),
+        ("!spec G5", ReplayTarget::Group(5)),
+        ("!spec PR", ReplayTarget::Pr),
+        ("!spec 1", ReplayTarget::Wr),
+    ] {
+        assert!(g.enqueue(line));
+        let start = Instant::now();
+        loop {
+            g.step(UserCmd::default())?;
+            ui.update(&g, Duration::ZERO);
+            if ui.replay_target == Some(target) {
+                break;
+            }
+            anyhow::ensure!(
+                start.elapsed() < Duration::from_secs(5),
+                "missing label for {line}"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            g.view.hud.watching.unwrap().world,
+            target == ReplayTarget::Wr
+        );
+        assert!(g.view.focus.is_none());
+    }
+    assert_eq!(
+        ui.event(&mut g, crate::input::Event::Pause),
+        crate::interface::Intent::Overlay
+    );
+    assert!(g.view.playback.is_some());
     println!(
         "live_sync={} replay_sync={} jumps={} strafes={} frames={}",
         live.hud.sync, record.sync, record.jumps, record.strafes, t.last

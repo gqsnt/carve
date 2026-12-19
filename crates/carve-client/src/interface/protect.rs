@@ -27,6 +27,7 @@ impl Intent {
     pub fn back(&self, stance: Stance) -> bool {
         self.command().is_some_and(|c| match c.action {
             Action::Restart | Action::Main | Action::Bonus => true,
+            Action::Practice => stance == Stance::Spectate && c.args.is_empty(),
             Action::Spectate | Action::Replay => {
                 ReplayTarget::parse(c.args) == Some(ReplayTarget::Off)
                     || c.action == Action::Spectate
@@ -202,6 +203,16 @@ impl Protection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn intentional_spectate_exits_return_input_to_play() {
+        for line in ["!p", "!practice", "!spec", "!spec NONE", "!r"] {
+            assert!(Intent::Command(Text::from(line).unwrap()).back(Stance::Spectate));
+        }
+        for line in ["!spec #1", "!spec next", "!seek back", "!p extra"] {
+            assert!(!Intent::Command(Text::from(line).unwrap()).back(Stance::Spectate));
+        }
+    }
+
     #[test]
     fn deep_run_guards_only_transitions_and_never_acts_on_a_new_attempt() {
         let mut hud = Readout {

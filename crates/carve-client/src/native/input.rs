@@ -1,7 +1,7 @@
 use super::{Screen, Session};
 use anyhow::Result;
 use carve_client::{
-    input::{Event, InputOwner, Key},
+    input::{Controls, Event, InputOwner, Key},
     interface::{ClientModal, Intent, ModalInput},
     options::Page,
     render::hud::Scrub,
@@ -12,6 +12,39 @@ use winit::{
     keyboard::{KeyCode, PhysicalKey},
     window::{CursorGrabMode, CursorIcon, Fullscreen},
 };
+
+fn play_key(
+    controls: &mut Controls,
+    stance: carve_plugins::Stance,
+    chord: Key,
+    k: KeyCode,
+    unbound: bool,
+) -> Option<Event> {
+    use KeyCode::*;
+    match k {
+        Escape => Some(Event::Pause),
+        Enter | NumpadEnter if unbound => Some(Event::Chat),
+        Backquote if unbound => Some(Event::Console),
+        _ => controls.play_press(chord, stance),
+    }
+}
+
+#[test]
+fn watch_navigation_does_not_exit_spectate() {
+    use KeyCode::{Backspace, Escape};
+    use carve_plugins::Stance;
+    let mut controls = Controls::default();
+    controls.route(InputOwner::Watch);
+    for (code, expected) in [(Escape, Some(Event::Pause)), (Backspace, None)] {
+        assert_eq!(Scrub::key(code), None);
+        assert_eq!(
+            play_key(&mut controls, Stance::Spectate, Key::code(code), code, true),
+            expected
+        );
+    }
+    assert_eq!(controls.watch_binding(Key::mouse(MouseButton::Back)), None);
+    assert_eq!(controls.owner, InputOwner::Watch);
+}
 
 fn pause_on_blur(no_blur_pause: bool, stance: carve_plugins::Stance) -> bool {
     !no_blur_pause || stance != carve_plugins::Stance::Spectate
@@ -343,7 +376,7 @@ impl Session {
         }
         let game = &mut p.game;
         let ui = &mut p.ui;
-        if ui.zone_key(game, k) {
+        if game.stance() != carve_plugins::Stance::Spectate && ui.zone_key(game, k) {
             return Intent::None;
         }
         if matches!(ui.modal(), ClientModal::Console | ClientModal::Chat) && self.ctrl && k == KeyH
@@ -373,12 +406,6 @@ impl Session {
                 game.turn_scores(k == PageDown);
                 return Intent::None;
             }
-            if matches!(k, Escape | Backspace)
-                && (game.controls.owner == InputOwner::Watch
-                    || game.stance() == carve_plugins::Stance::Spectate)
-            {
-                return command("!spec off");
-            }
             if game.stance() == carve_plugins::Stance::Spectate {
                 if let Some(slot) = [Digit1, Digit2, Digit3, Digit4]
                     .iter()
@@ -395,9 +422,6 @@ impl Session {
                     && let Some(action) = Scrub::key(k)
                 {
                     if !e.repeat || matches!(action, Scrub::Step | Scrub::Back) {
-                        if action == Scrub::Exit {
-                            return command("!spec off");
-                        }
                         action.apply(game)
                     }
                     return Intent::None;
@@ -422,12 +446,8 @@ impl Session {
         }
         match ui.modal() {
             ClientModal::Play if !e.repeat => {
-                let event = match k {
-                    Escape if down => Some(Event::Pause),
-                    Enter | NumpadEnter if unbound => Some(Event::Chat),
-                    Backquote if unbound => Some(Event::Console),
-                    _ => game.controls.play_press(chord, game.stance()),
-                };
+                let stance = game.stance();
+                let event = play_key(&mut game.controls, stance, chord, k, unbound);
                 if let Some(event) = event {
                     return ui.event(game, event);
                 }
@@ -604,8 +624,6 @@ impl Session {
                 .watch_binding(Key::mouse(button).chord(self.lobby.modifiers))
         {
             return ui.event(game, event);
-        } else if down && button == MouseButton::Back && game.controls.owner == InputOwner::Watch {
-            return command("!spec off");
         }
         Intent::None
     }
