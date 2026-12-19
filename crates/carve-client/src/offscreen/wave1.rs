@@ -27,7 +27,8 @@ fn outfit(tag: &str, map: &str, game: bool) -> Result<Options> {
     }
     Options::parse(args)?.context("missing options")
 }
-fn stage(o: Options, gpu: &Gpu, target: &Target) -> Result<Play> {
+/// Advancing the simulation alone does not finish asynchronous texture uploads.
+pub(super) fn stage(o: Options, gpu: &Gpu, target: &Target) -> Result<Play> {
     let mut play = settle(o, gpu, &mut None, Instant::now(), None)?;
     let t = Instant::now();
     while play.world.pending() {

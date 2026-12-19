@@ -8,7 +8,7 @@ Use the normal release client for Play, Pause and Settings. An existing ESDF pro
 
 1. Run past five seconds or enter stage two. Type `say !p` and check world chat. Type `!p` once and look for the repeat prompt. Repeat within three seconds to enter practice. Try a wheel bind, then a held key. Restarting a new attempt should cancel any pending confirmation.
 2. Hold Tab through a channel transfer. Release it after Commit and repeat with focus loss. Check the scoreboard clears and the next Play, Studio or text input has the correct pointer state.
-3. Use `cargo test -p carve-client --release --features qualification` for the portable client suite. Local GPU checks also need the maps, game archives and a writable `CARVE_CAPTURE_DIR`. Run `steady_render_exact` and `feel_paced_360` separately with `--lib` and `-- --ignored --nocapture`. The latter measures input through the matching GPU fence.
+3. Use `cargo test -p carve-client --release --features qualification` for the portable client suite. Local GPU checks also need the maps, game archives and a writable `CARVE_CAPTURE_DIR`. Run `steady_render_exact` and `feel_paced_360` separately with `--lib` and `-- --ignored --nocapture`. The latter measures input through the matching GPU fence. For Vulkan, enable `VK_LAYER_KHRONOS_validation` and check its raw output too. [wgpu issue 7696](https://github.com/gfx-rs/wgpu/issues/7696) explains why the application counter alone can miss shader layout errors.
 4. Follow [shutdown and recovery](docs/OPERATIONS.md#shutdown-and-recovery) for SIGTERM, delayed proof publication and metrics checks. Use disposable databases. Local Wave 2.4 evidence belongs in `artifacts/wave2_4/summary.md`.
 
 ## Wave 2.0 · verification

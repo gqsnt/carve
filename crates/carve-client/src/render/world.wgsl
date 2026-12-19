@@ -53,42 +53,32 @@ const DISTANT = 131072u;
 const BENEATH = 262144u;
 const ONE_SIDED = 524288u;
 
+// Keep layout-decorated records out of SPIR-V Function storage (wgpu#7696).
+fn project_vertex(v:Vertex, position:vec3f, normal:vec4f, id:u32) -> Varying {
+    let paint = paints[id & 65535u];
+    let tc = vec3f(v.u,v.v,1.);
+    let uv = vec4f(dot(tc,paint.u.xyz),dot(tc,paint.v.xyz),dot(tc,paint.u2.xyz),dot(tc,paint.v2.xyz));
+    var clip = view.clip * vec4f(position,select(1.,0.,(id & BACKDROP)!=0u));
+    if (id & DISTANT)!=0u { clip.z *= 0.0001; }
+    var params = paint.params;
+    params.z |= id & 0xffff0000u;
+    return Varying(clip,position,uv,vec2f(v.s,v.t),normal,params,paint.tint);
+}
+
 @vertex
 fn vs(@builtin(vertex_index) key:u32) -> Varying {
-    var position:vec3f;
-    var normal:vec4f;
-    var v:Vertex;
-    var id:u32;
     if key>=0x01000000u {
         let inst=placements[(key-0x01000000u)>>16u];
-        v=geometry[inst.info.x+(key&65535u)];
+        let v=geometry[inst.info.x+(key&65535u)];
         let pt=vec4f(v.x,v.y,v.z,1.);
-        position=vec3f(dot(inst.x,pt),dot(inst.y,pt),dot(inst.z,pt));
+        let position=vec3f(dot(inst.x,pt),dot(inst.y,pt),dot(inst.z,pt));
         let packed=unpack4x8snorm(v.n);
         let n=packed.xyz;
-        normal=vec4f(normalize(vec3f(dot(inst.x.xyz,n),dot(inst.y.xyz,n),dot(inst.z.xyz,n))),packed.w);
-        id=v.id|inst.info.y;
-    }else{
-        v=geometry[key];
-        position=vec3f(v.x,v.y,v.z);
-        normal=unpack4x8snorm(v.n);
-        id=v.id;
+        let normal=vec4f(normalize(vec3f(dot(inst.x.xyz,n),dot(inst.y.xyz,n),dot(inst.z.xyz,n))),packed.w);
+        return project_vertex(v,position,normal,v.id|inst.info.y);
     }
-    let tex=vec2f(v.u,v.v);
-    let light=vec2f(v.s,v.t);
-    let paint = paints[id & 65535u];
-    let tc = vec3f(tex,1.);
-    var o: Varying;
-    o.clip = view.clip * vec4f(position,select(1.,0.,(id & BACKDROP)!=0u));
-    if (id & DISTANT)!=0u { o.clip.z *= 0.0001; }
-    o.normal = normal;
-    o.world = position;
-    o.light = light;
-    o.uv = vec4f(dot(tc,paint.u.xyz),dot(tc,paint.v.xyz),dot(tc,paint.u2.xyz),dot(tc,paint.v2.xyz));
-    o.params = paint.params;
-    o.params.z |= id & 0xffff0000u;
-    o.tint = paint.tint;
-    return o;
+    let v=geometry[key];
+    return project_vertex(v,vec3f(v.x,v.y,v.z),unpack4x8snorm(v.n),v.id);
 }
 
 fn sky(d:vec3f)->vec3f {

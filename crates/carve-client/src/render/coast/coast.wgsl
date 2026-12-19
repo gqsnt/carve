@@ -10,15 +10,10 @@ struct Out {
 }
 @vertex
 fn vs(@location(0) p:vec3f,@location(1) uv:vec2f,@location(2) rgb:vec4f,@location(3) k:f32)->Out {
-    var o:Out;
     let aspect=frame.x/frame.y;
-    o.clip=vec4f(p.xy*vec2f(1.8/aspect,1.8)+p.z*vec2f(0.315,0.06),0.1,p.z);
-    if k==0. {o.clip=vec4f(p.xy,0.,1.);}
-    o.uv=uv;
-    o.albedo=rgb.rgb;
-    o.world=p;
-    o.kind=k;
-    return o;
+    var clip=vec4f(p.xy*vec2f(1.8/aspect,1.8)+p.z*vec2f(0.315,0.06),0.1,p.z);
+    if k==0. {clip=vec4f(p.xy,0.,1.);}
+    return Out(clip,uv,rgb.rgb,p,k);
 }
 
 fn hash(p:vec2f)->f32 {

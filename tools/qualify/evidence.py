@@ -222,6 +222,10 @@ class Receipt:
         err = proc.stderr.decode(errors="replace")
         self.trace["commands"].append(dict(args=args, code=proc.returncode, stdout=out, stderr=err))
         need(proc.returncode in ok, f"{args[:6]} returned {proc.returncode}\n{out[-900:]}\n{err[-900:]}")
+        if self.case in ("visual", "render", "cold", "transfer"):
+            # The Vulkan layer can report errors that wgpu filters (wgpu#7696).
+            for log in (out, err):
+                need("Validation Error:" not in log, "Vulkan validation error in raw trace")
         return out
 
     def compile(self, package, kind="bin", name=None, features=None, default=True):

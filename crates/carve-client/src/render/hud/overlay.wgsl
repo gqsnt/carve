@@ -18,27 +18,26 @@ fn linear(c:vec3f)->vec3f {
 @vertex
 fn vs(@builtin(vertex_index) vertex:u32,@location(0) rect:vec4f,@location(1) uv:vec4f,
     @location(2) style:vec4f,@location(3) rgba:vec4f)->Varying{
-    let corners=array<vec2f,6>(vec2f(0,0),vec2f(1,0),vec2f(1,1),vec2f(0,0),vec2f(1,1),vec2f(0,1));
-    let corner=corners[vertex];
+    // Two triangles, without a dynamically indexed local array (wgpu#7696).
+    let right=vertex==1u || vertex==2u || vertex==4u;
+    let bottom=vertex==2u || vertex>=4u;
+    let corner=vec2f(f32(right),f32(bottom));
     let border=select(1.,0.,style.x<0.);
     let local=(2.*corner-1.)*(0.5*rect.zw+border);
     let slant=select(0.,style.y,style.x < 0.);
     let xy=rect.xy+vec2f(local.x*style.z-local.y*(style.w+slant),local.x*style.w+local.y*style.z);
-    var o: Varying;
-    o.clip=vec4f(xy*screen.xy+vec2f(-1,1),0.,1.);
-    o.uv=uv.xy+uv.zw*corner;
-    o.local=local;
-    o.shape=vec4f(0.5*rect.zw,style.xy);
-    o.color=vec4f(linear(rgba.rgb),rgba.a);
+    let clip=vec4f(xy*screen.xy+vec2f(-1,1),0.,1.);
+    var shape=vec4f(0.5*rect.zw,style.xy);
+    let color=vec4f(linear(rgba.rgb),rgba.a);
     // Mode -3 uses the spare slant lane for a small contrast correction.
     // The 0.94 baked core alone gives coral only 4.28:1 on white.
     if style.x == -3. {
-        let y=dot(o.color.rgb,vec3f(0.2126,0.7152,0.0722));
+        let y=dot(color.rgb,vec3f(0.2126,0.7152,0.0722));
         let y_bg=dot(linear(vec3f(5.,8.,13.)/255.),vec3f(0.2126,0.7152,0.0722));
         let required=(1.05-(y+0.05)/4.6)/(1.-y_bg);
-        o.shape.w=max(1.,required*(255./240.));
+        shape.w=max(1.,required*(255./240.));
     }
-    return o;
+    return Varying(clip,uv.xy+uv.zw*corner,local,shape,color);
 }
 
 @fragment

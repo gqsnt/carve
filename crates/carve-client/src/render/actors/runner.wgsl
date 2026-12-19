@@ -14,10 +14,20 @@ struct Point {
 }
 
 // Same ring used for the calves, shoes, visor and every course edge.
-const rim = array<vec2f,8>(
-    vec2f(1,0),vec2f(0.707107,0.707107),vec2f(0,1),vec2f(-0.707107,0.707107),
-    vec2f(-1,0),vec2f(-0.707107,-0.707107),vec2f(0,-1),vec2f(0.707107,-0.707107)
-);
+// Dynamic array indexing would spill an ArrayStride into Function storage (wgpu#7696).
+fn rim(i:u32) -> vec2f {
+    const d=0.707107;
+    switch i%8u {
+        case 0u: { return vec2f(1,0); }
+        case 1u: { return vec2f(d,d); }
+        case 2u: { return vec2f(0,1); }
+        case 3u: { return vec2f(-d,d); }
+        case 4u: { return vec2f(-1,0); }
+        case 5u: { return vec2f(-d,-d); }
+        case 6u: { return vec2f(0,-1); }
+        default: { return vec2f(d,-d); }
+    }
+}
 
 @vertex fn vs(@location(0) a:vec4f, @location(1) b:vec4f,
               @location(2) width:vec4f, @location(3) tint:vec4f,
@@ -28,7 +38,7 @@ const rim = array<vec2f,8>(
     if abs(n.z)>0.8 { up=vec3f(1,0,0); }
     let y=normalize(select(cross(n,up),tangent,dot(tangent,tangent)>0.00001));
     let x=cross(y,n);
-    let xy=rim[i%8u];
+    let xy=rim(i);
     let last=select(i>=8u,i==17u,i>=16u);
     let side=select(0.0,1.0,i<16u);
     let anchor=select(a,b,last);

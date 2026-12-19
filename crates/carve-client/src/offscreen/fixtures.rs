@@ -185,7 +185,7 @@ fn four_hud_frames() -> Result<()> {
         ])?
         .context("no options")?;
         assert!(o.offscreen() && o.db.is_none());
-        let mut play = settle(o.clone(), &gpu, &mut None, Instant::now(), None)?;
+        let mut play = wave1::stage(o.clone(), &gpu, &target)?;
         match tag {
             "bhop" => widgets(&mut play)?,
             "records" => records(&mut play)?,
@@ -249,7 +249,7 @@ fn movement_hud_views() -> Result<()> {
         ])?
         .context("no options")?;
         assert!(o.offscreen() && o.db.is_none());
-        let mut play = settle(o.clone(), &gpu, &mut None, Instant::now(), None)?;
+        let mut play = wave1::stage(o.clone(), &gpu, &Target::new(&gpu, 1920, 1080)?)?;
         let game = &mut play.game;
         if name == "widgets" {
             let mut cmd = game.view.player.look();
