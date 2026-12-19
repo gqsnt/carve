@@ -181,7 +181,12 @@ fn color(i:Varying, texel:vec4f,dx:vec4f,dy:vec4f,grad:vec3f)->vec4f {
     let textured=(flags&1u)!=0u;
     var image=texel;
     if is_box {
-        let backdrop=select(sky(normalize(i.world)),image.rgb*i.tint.rgb,textured);
+        var backdrop:vec3f;
+        if textured {
+            backdrop=image.rgb*i.tint.rgb;
+        } else {
+            backdrop=sky(normalize(i.world));
+        }
         return vec4f(grade(backdrop),1.);
     }
     if (flags&2u)!=0u{
