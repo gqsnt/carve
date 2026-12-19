@@ -156,7 +156,7 @@ mod tests {
         assert_eq!(
             manifest(
                 br#"soundscapes_manifest {
-            file "scripts\wind.txt" file "scripts/../unsafe.txt"
+            file "scripts\wind.txt" file "scripts/../outside.txt"
             file "scripts/map.txt" file scripts/wind.txt }"#
             )?,
             ["scripts/wind.txt", "scripts/map.txt"]
