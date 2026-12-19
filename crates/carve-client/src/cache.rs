@@ -95,10 +95,14 @@ pub(crate) fn references(
 
 // The source key includes the whole BSP (also the embedded archive), the
 // optional CVP and the VPK directories, which list CRCs of their split entries.
-// Partition by cooker version and options. No network string becomes a path.
+// Partition by cooker version, local visual salt, and options. No network string
+// becomes a path.
 fn source_key(o: &Options, level: &Selection, running: &impl Fn() -> bool) -> Result<Hash> {
     let mut sha = Sha256::new();
-    sha.update(b"carve/local-pair/");
+    // Local cache salt 2 invalidates pre-2.5.1 local visual caches so screen-space
+    // prop fade and HDR-only tonemap exposure recook automatically while published
+    // v2/v3 cooks remain readable unchanged.
+    sha.update(b"carve/local-pair/2/");
     sha.update(vis::VERSION.to_le_bytes());
     sha.update(o.texture_limit.to_le_bytes());
     sha.update([o.shaded as u8, o.no_game as u8, level.auto_props as u8]);

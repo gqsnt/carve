@@ -2,7 +2,7 @@
 //! Unknown blocks (including random waves and DSP) are skipped as a unit.
 use crate::{keyvalues::Tokens, normalize};
 use anyhow::{Result, ensure};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub const MAX_SCRIPT: usize = 512 * 1024;
 const MAX_LOOPS: usize = 8;
@@ -157,11 +157,11 @@ fn reference(t: &mut Tokens<'_>) -> Result<Option<Include>> {
         .map(|name| Include { name, volume }))
 }
 
-pub fn parse_definitions(bytes: &[u8]) -> Result<HashMap<String, Definition>> {
+pub fn parse_definitions(bytes: &[u8]) -> Result<BTreeMap<String, Definition>> {
     ensure!(bytes.len() <= MAX_SCRIPT, "oversize soundscape");
     let text = String::from_utf8_lossy(bytes);
     let mut t = Tokens::new(text.trim_end_matches('\0'));
-    let mut result = HashMap::new();
+    let mut result = BTreeMap::new();
     while let Some(name) = t.next()? {
         let value = t.value()?;
         if value != "{" {
@@ -206,9 +206,9 @@ pub fn parse_definitions(bytes: &[u8]) -> Result<HashMap<String, Definition>> {
 
 /// Expand `playsoundscape` references with bounded depth (`<= 4`) and a cycle
 /// guard, preserving loop caps and multiplicative volume scaling.
-pub fn resolve(table: &HashMap<String, Definition>, name: &str) -> Vec<Loop> {
+pub fn resolve(table: &BTreeMap<String, Definition>, name: &str) -> Vec<Loop> {
     fn expand<'a>(
-        table: &'a HashMap<String, Definition>,
+        table: &'a BTreeMap<String, Definition>,
         name: &'a str,
         gain: f32,
         depth: u8,

@@ -4,7 +4,7 @@ use super::{MAX_EMITTERS, Track, sources};
 use carve_assets::{Assets, normalize, soundscape};
 use carve_bsp::{Entities, Vec3};
 use std::{
-    collections::HashMap,
+    collections::BTreeMap,
     path::{Path, PathBuf},
 };
 
@@ -115,7 +115,7 @@ impl Playlist {
             mount(assets, &files);
             scripts.extend(files);
         }
-        let mut table: HashMap<String, soundscape::Definition> = HashMap::new();
+        let mut table: BTreeMap<String, soundscape::Definition> = BTreeMap::new();
         for path in scripts {
             let Some(data) = read(assets, &path, &mut budget) else {
                 continue;
