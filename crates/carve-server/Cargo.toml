@@ -24,6 +24,7 @@ carve-extensions = { workspace = true, optional = true }
 crc32fast.workspace = true
 sha2.workspace = true
 socket2.workspace = true
+signal-hook = { version = "0.3.18", default-features = false }
 
 [dev-dependencies]
 stats_alloc = "0.1.10"

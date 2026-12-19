@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 const LIMIT: usize = 8 * 1024 * 1024;
 const INTERVAL: u32 = 256;
-const MAX_TICKS: u32 = 4_000_000;
+const MAX_TICKS: u32 = carve_db::MAX_RANKED_TICKS;
 const ANCHOR: u8 = 0x80;
 
 fn words(cmd: UserCmd) -> [u32; 6] {
@@ -97,7 +97,7 @@ pub(crate) struct Stream {
     anchor: Vec<u8>,
     last: [u32; 6],
     window: u64,
-    count: u32,
+    pub(super) count: u32,
     truncated: bool,
 }
 impl Drop for Stream {
@@ -340,6 +340,25 @@ pub fn applied_commands(map: &Map, bytes: &[u8]) -> Result<(Verification, Vec<Us
     Ok((verified, commands))
 }
 
+/// Replay only a storage-marked, previously admitted candidate. The
+/// course hash, run and split line are pinned independently of the LCL1.
+pub fn verify_pending(recording: &carve_db::archive::Recording, course: Hash) -> Result<()> {
+    let (level, _) = carve_bsp::collision::cooked::decode(&recording.revision)?;
+    let map = Map::compile(level)?;
+    let raw = carve_db::blob::unpack_inputs(&recording.data)?;
+    ensure!(raw.starts_with(b"LCL1"), "expected LCL1");
+    let mut reader = Reader(&raw);
+    let fields = header(&map, &mut reader)?;
+    ensure!(
+        fields.run == recording.run
+            && fields.run.player.0 > 0
+            && fields.splits == recording.splits
+            && fields.manifest.course_sha256 == course,
+        "pending attempt and proof disagree"
+    );
+    replay_stream(&map, None, &mut reader, fields)?;
+    Ok(())
+}
 pub fn verify(map: &Map, bytes: &[u8]) -> Result<Verification> {
     replay(map, None, bytes)
 }

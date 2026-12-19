@@ -10,6 +10,8 @@ pub(super) type Mailbox = Arc<(Mutex<Inbox>, Condvar)>;
 #[derive(Default)]
 pub(super) struct Inbox {
     tasks: VecDeque<Message>,
+    priority: VecDeque<Message>,
+    counters: Arc<Counters>,
     verified: VecDeque<VerifyDone>,
     closed: bool,
     room: Arc<Condvar>,
@@ -24,20 +26,43 @@ pub(super) enum Next {
 
 impl Inbox {
     pub fn push(mail: &Mailbox, msg: Message, wait: bool) -> Result<Option<Message>> {
+        Self::push_for(mail, msg, wait, WAIT)
+    }
+    fn push_for(
+        mail: &Mailbox,
+        msg: Message,
+        wait: bool,
+        timeout: Duration,
+    ) -> Result<Option<Message>> {
         let (lock, wake) = mail.as_ref();
+        let priority = matches!(msg, Message::Resolve(..) | Message::Open { .. });
+        let full = |i: &Self| {
+            if priority {
+                i.priority.len() >= DEPTH
+            } else {
+                i.tasks.len() >= DEPTH
+            }
+        };
         let mut inbox = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while !inbox.closed && inbox.tasks.len() == DEPTH {
+        if full(&inbox) && !inbox.closed {
             if !wait {
                 return Ok(Some(msg));
             }
             inbox = inbox
                 .room
                 .clone()
-                .wait(inbox)
-                .unwrap_or_else(|e| e.into_inner());
+                .wait_timeout_while(inbox, timeout, |i| !i.closed && full(i))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+            ensure!(!full(&inbox), "storage queue timeout");
         }
         ensure!(!inbox.closed, "storage worker stopped");
-        inbox.tasks.push_back(msg);
+        inbox.counters.queue_depth.fetch_add(1, Ordering::Relaxed);
+        if priority {
+            inbox.priority.push_back(msg);
+        } else {
+            inbox.tasks.push_back(msg);
+        }
         drop(inbox);
         wake.notify_one();
         Ok(None)
@@ -50,6 +75,20 @@ impl Inbox {
             .push_back(result);
         wake.notify_one();
     }
+    pub fn admission(mail: &Mailbox, resolve_only: bool) -> Option<Message> {
+        let mut i = mail.0.lock().unwrap_or_else(|e| e.into_inner());
+        let index = i
+            .priority
+            .iter()
+            .position(|m| !resolve_only || matches!(m, Message::Resolve(..)))?;
+        i.counters.queue_depth.fetch_sub(1, Ordering::Relaxed);
+        i.room.notify_all();
+        i.priority.remove(index)
+    }
+    pub fn quiet(mail: &Mailbox) -> bool {
+        let i = mail.0.lock().unwrap_or_else(|e| e.into_inner());
+        !i.closed && i.tasks.is_empty() && i.priority.is_empty()
+    }
     pub fn completed(mail: &Mailbox) -> Option<VerifyDone> {
         mail.0
             .lock()
@@ -60,17 +99,29 @@ impl Inbox {
     pub fn next(mail: &Mailbox, due: Option<Instant>) -> Next {
         let (lock, wake) = mail.as_ref();
         let mut inbox = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let fence_deadline = Instant::now() + WAIT;
         loop {
             if let Some(done) = inbox.verified.pop_front() {
                 return Next::Verified(done);
             }
             // A fence or shutdown drains only the already submitted replays.
             let Some(due) = due else {
-                inbox = wake.wait(inbox).unwrap_or_else(|e| e.into_inner());
+                let Some(left) = fence_deadline.checked_duration_since(Instant::now()) else {
+                    return Next::Timeout;
+                };
+                inbox = wake
+                    .wait_timeout(inbox, left)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
                 continue;
             };
-            if let Some(task) = inbox.tasks.pop_front() {
-                inbox.room.notify_one();
+            if let Some(task) = inbox
+                .priority
+                .pop_front()
+                .or_else(|| inbox.tasks.pop_front())
+            {
+                inbox.counters.queue_depth.fetch_sub(1, Ordering::Relaxed);
+                inbox.room.notify_all();
                 return Next::Task(task);
             }
             if inbox.closed {
@@ -95,13 +146,55 @@ impl Inbox {
 }
 
 /// A worker unwind must also release waiting loaders, receipts and credits.
-pub(super) struct ReceiverGuard(pub Mailbox);
+pub(super) struct ReceiverGuard(pub Mailbox, pub Arc<Counters>);
+impl ReceiverGuard {
+    pub fn new(mail: Mailbox) -> Self {
+        let counters = mail
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .counters
+            .clone();
+        counters.alive.store(true, Ordering::Release);
+        Self(mail, counters)
+    }
+}
 impl Drop for ReceiverGuard {
     fn drop(&mut self) {
+        self.1.alive.store(false, Ordering::Release);
         Inbox::close(&self.0);
         let mut inbox = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
-        let tasks = std::mem::take(&mut inbox.tasks);
+        self.1.queue_depth.store(0, Ordering::Relaxed);
+        let tasks = (
+            std::mem::take(&mut inbox.tasks),
+            std::mem::take(&mut inbox.priority),
+        );
         drop(inbox);
         drop(tasks);
     }
+}
+
+#[test]
+fn blocked_push_times_out_without_consuming_an_admission_slot() -> Result<()> {
+    let mail = Mailbox::default();
+    for _ in 0..DEPTH {
+        assert!(Inbox::push(&mail, Message::Close(1), false)?.is_none());
+    }
+    assert!(
+        matches!(Inbox::push_for(&mail,Message::Close(2),true,Duration::from_millis(1)),Err(e) if e.to_string().contains("timeout"))
+    );
+    let (tx, _) = mpsc::sync_channel(1);
+    assert!(
+        Inbox::push(
+            &mail,
+            Message::Resolve(Principal::new("root", "test", "1")?, tx),
+            false
+        )?
+        .is_none()
+    );
+    assert!(matches!(
+        Inbox::next(&mail, Some(Instant::now())),
+        Next::Task(Message::Resolve(..))
+    ));
+    Ok(())
 }

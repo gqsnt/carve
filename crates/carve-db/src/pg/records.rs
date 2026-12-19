@@ -195,6 +195,9 @@ impl Plan {
             )?
             .try_get(0)?,
         );
+        if result.pending_review {
+            gate.mark(&mut authority::Tx::Pg(tx), id)?;
+        }
         for (i, s) in attempt.splits.iter().enumerate() {
             tx.execute(
                 &self.split,

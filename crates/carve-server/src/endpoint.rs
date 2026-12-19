@@ -221,7 +221,7 @@ pub(crate) struct Endpoint {
     roster: RosterSchedule,
     grid: interest::Interest,
     pub(crate) bps: u32,
-    load: u8,
+    pub(crate) load: u8,
 }
 
 pub(crate) fn transmit(sock: &UdpSocket, stats: &mut Traffic, addr: SocketAddr, packet: &[u8]) {

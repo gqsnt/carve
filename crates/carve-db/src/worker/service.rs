@@ -1,4 +1,4 @@
-//! One FIFO and one mutable backend per Hub. Map loaders subscribe off
+//! Priority admissions, ordered writes and one mutable backend per Hub. Map loaders subscribe off
 //! tick. Readers exchange only strong references to immutable views.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,13 +44,28 @@ impl StorageService {
         catalog: &[String],
         key: Option<authority::SanctionKey>,
     ) -> Result<Self> {
+        Self::sqlite_configured(path, catalog, key, Limits::default(), None)
+    }
+    pub fn sqlite_configured(
+        path: &std::path::Path,
+        catalog: &[String],
+        key: Option<authority::SanctionKey>,
+        limits: Limits,
+        recheck: Option<Recheck>,
+    ) -> Result<Self> {
         let path = path.to_owned();
         let names = catalog.to_vec();
-        Self::launch(Durability::SqliteWal, Duration::ZERO, move || {
-            let mut store = Sqlite::open(path)?.with_sanction_key(key);
-            store.install_catalog(&names)?;
-            Ok(Box::new(store) as Box<dyn Store>)
-        })
+        Self::launch(
+            Durability::SqliteWal,
+            Duration::ZERO,
+            limits,
+            recheck,
+            move || {
+                let mut store = Sqlite::open(path)?.with_sanction_key(key);
+                store.install_catalog(&names)?;
+                Ok(Box::new(store) as Box<dyn Store>)
+            },
+        )
     }
     #[cfg(feature = "postgres")]
     pub fn postgres(dsn: &str, blobs: FileBlobStore, catalog: &[String]) -> Result<Self> {
@@ -63,10 +78,25 @@ impl StorageService {
         catalog: &[String],
         key: Option<authority::SanctionKey>,
     ) -> Result<Self> {
+        Self::postgres_configured(dsn, blobs, catalog, key, Limits::default(), None)
+    }
+    #[cfg(feature = "postgres")]
+    pub fn postgres_configured(
+        dsn: &str,
+        blobs: FileBlobStore,
+        catalog: &[String],
+        key: Option<authority::SanctionKey>,
+        limits: Limits,
+        recheck: Option<Recheck>,
+    ) -> Result<Self> {
         let (dsn, catalog) = (dsn.to_owned(), catalog.to_vec());
-        Self::launch(Durability::Postgres, Duration::ZERO, move || {
-            pg::PgStore::open(dsn, blobs, catalog, key)
-        })
+        Self::launch(
+            Durability::Postgres,
+            Duration::ZERO,
+            limits,
+            recheck,
+            move || pg::PgStore::open(dsn, blobs, catalog, key),
+        )
     }
     /// Offline observation only. Record receipts can precede unrelated
     /// moderation and account writes. Observe after the entire FIFO, before any
@@ -83,21 +113,30 @@ impl StorageService {
         result
     }
 
+    pub fn is_alive(&self) -> bool {
+        self.queue.counters.alive.load(Ordering::Acquire)
+    }
+    pub fn bytes_charged(&self) -> usize {
+        self.queue.charged.load(Ordering::Relaxed)
+    }
     #[cfg(feature = "test-support")]
+    pub fn stop_worker(&self) {
+        Inbox::close(&self.queue.mail);
+    }
     pub fn counters(&self) -> Arc<Counters> {
         self.queue.counters.clone()
     }
     pub(super) fn launch<D: Engine>(
         backend: Durability,
         lag: Duration,
+        limits: Limits,
+        recheck: Option<Recheck>,
         init: impl FnOnce() -> Result<D> + Send + 'static,
     ) -> Result<Self> {
         let (ready, boot) = mpsc::sync_channel(1);
         let mail = Mailbox::default();
-        let tasks = ReceiverGuard(mail.clone());
-        #[cfg(feature = "test-support")]
-        let counters = Arc::<Counters>::default();
-        #[cfg(feature = "test-support")]
+        let tasks = ReceiverGuard::new(mail.clone());
+        let counters = tasks.1.clone();
         let metrics = counters.clone();
         let thread = thread::Builder::new()
             .name("carve-storage".into())
@@ -117,14 +156,14 @@ impl StorageService {
                     Ok(Worker {
                         lane: verify::Lane::start(
                             tasks.0.clone(),
-                            #[cfg(feature = "test-support")]
                             metrics.clone(),
+                            limits,
+                            recheck,
                         )?,
                         db,
                         cursor,
                         view: Arc::new(view),
                         worlds: BTreeMap::new(),
-                        #[cfg(feature = "test-support")]
                         counters: metrics,
                     })
                 });
@@ -139,7 +178,7 @@ impl StorageService {
                     }
                 }
             })?;
-        let catalog = boot.recv().context("storage failed to initialize")??;
+        let catalog = wait_ready(boot, WAIT, "initialization")?;
         Ok(Self {
             catalog,
             backend,
@@ -147,7 +186,6 @@ impl StorageService {
                 mail,
                 thread: Some(thread),
                 charged: Arc::default(),
-                #[cfg(feature = "test-support")]
                 counters,
             }),
         })
@@ -192,7 +230,7 @@ impl StorageService {
             ready,
             output: output.clone(),
         })?;
-        let (map, view) = boot.recv().context("storage worker stopped")??;
+        let (map, view) = wait_ready(boot, WAIT, "open")?;
         let endpoint = Arc::new(Endpoint {
             id,
             scratch,
@@ -232,7 +270,6 @@ struct Worker<D> {
     cursor: i64,
     view: Arc<Projection>,
     worlds: BTreeMap<u64, World>,
-    #[cfg(feature = "test-support")]
     counters: Arc<Counters>,
 }
 
@@ -314,6 +351,7 @@ impl<D: Engine> Worker<D> {
         let Some(world) = self.worlds.remove(&id) else {
             return;
         };
+        self.lane.forget(id);
         if let Some(content) = world.mounted
             && !self.worlds.values().any(|w| w.mounted == Some(content))
         {
@@ -383,6 +421,7 @@ impl<D: Engine> Worker<D> {
         }
         // Advance only after every subscription has a usable snapshot.
         self.cursor = high;
+        self.counters.publications.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "test-support")]
         self.counters.published.store(high, Ordering::Release);
         Ok(())
@@ -488,10 +527,26 @@ impl<D: Engine> Worker<D> {
                 while self.lane.in_flight != 0
                     && let Some(done) = Inbox::completed(mail)
                 {
-                    self.complete(done);
+                    self.complete(done, mail);
+                }
+                for _ in 0..8 {
+                    let Some(msg) = Inbox::admission(mail, false) else {
+                        break;
+                    };
+                    self.admit(msg, Duration::ZERO);
+                }
+                if let Some((i, err)) = chunk
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, r)| self.lane.limits.check(r).err().map(|e| (i, e)))
+                {
+                    self.counters.rejected.fetch_add(1, Ordering::Relaxed);
+                    chunk.remove(i);
+                    reply(results, permits.remove(i), Err(err.to_string().into()));
+                    continue;
                 }
                 let answer = RecordGate::candidates(&chunk, map)
-                    .and_then(|gate| self.db.commit(&chunk, gate.mounted(mounted)));
+                    .and_then(|gate| self.commit(&chunk, gate.mounted(mounted), mail));
                 if let Err(e) = &answer
                     && let Some(&gate::Replay(i)) = e.downcast_ref()
                     && let Some(verifier) = chunk.get(i).and_then(|r| r.verifier.clone())
@@ -506,9 +561,28 @@ impl<D: Engine> Worker<D> {
                         credit: permits.remove(i),
                         verifier,
                     };
-                    let world = self.worlds.get_mut(&id).context("inactive map instance")?;
-                    if self.lane.submit(job, results) {
-                        world.verifying += 1;
+                    if let Some(job) = self.lane.submit(job) {
+                        let row = &job.submission;
+                        let result = self.commit(
+                            std::slice::from_ref(row),
+                            RecordGate::pending(row).mounted(mounted),
+                            mail,
+                        );
+                        if let Ok(rows) = &result {
+                            if rows.iter().any(|r| r.pending_review) {
+                                self.counters
+                                    .pending_backfill
+                                    .fetch_add(1, Ordering::Relaxed);
+                                self.lane.scan = true;
+                            }
+                            update |= rows.iter().any(|r| r.saved.is_some());
+                        }
+                        deliver(results, vec![job.credit], result);
+                    } else {
+                        self.worlds
+                            .get_mut(&id)
+                            .context("inactive map instance")?
+                            .verifying += 1;
                     }
                     continue;
                 }
@@ -536,15 +610,52 @@ impl<D: Engine> Worker<D> {
         }
         publication
     }
-    fn complete(&mut self, done: verify::VerifyDone) {
+    fn commit(
+        &mut self,
+        rows: &[Submission],
+        gate: RecordGate<'_>,
+        mail: &Mailbox,
+    ) -> Result<Vec<Outcome>> {
+        let result = self.db.commit(rows, gate, &mut |db| {
+            self.counters.retries.fetch_add(1, Ordering::Relaxed);
+            for _ in 0..8 {
+                let Some(Message::Resolve(p, tx)) = Inbox::admission(mail, true) else {
+                    break;
+                };
+                Self::resolve(db, &mut self.view, &self.worlds, p, tx);
+            }
+        });
+        if let Err(e) = &result
+            && !e.is::<gate::Replay>()
+        {
+            self.counters.errors.fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+    fn complete(&mut self, done: verify::VerifyDone, mail: &Mailbox) {
+        self.lane.completed(&done.job);
+        let job = match done.job {
+            verify::Job::Live(job) => job,
+            verify::Job::Backfill(id, ..) => {
+                let failure = done.verdict.err().map(|e| format!("{e:#}"));
+                if let Err(e) = self
+                    .db
+                    .finish_verification(id, failure.as_deref())
+                    .and_then(|_| self.reconcile(true))
+                {
+                    self.counters.errors.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("pending verification publication {e:#}");
+                }
+                return;
+            }
+        };
         let verify::VerifyJob {
             world_id: id,
             mounted,
             submission,
             credit,
             ..
-        } = *done.job;
-        self.lane.completed(&credit);
+        } = *job;
         let Some(world) = self.worlds.get_mut(&id) else {
             return;
         };
@@ -555,9 +666,10 @@ impl<D: Engine> Worker<D> {
             .filter(|_| world.release && world.verifying == 0);
         let results = world.results.clone();
         let result = done.verdict.and_then(|()| {
-            self.db.commit(
+            self.commit(
                 std::slice::from_ref(&submission),
                 RecordGate::verified(&submission).mounted(mounted),
+                mail,
             )
         });
         if result
@@ -577,18 +689,114 @@ impl<D: Engine> Worker<D> {
     }
     fn fence(&mut self, mail: &Mailbox) {
         while self.lane.in_flight != 0 {
-            if let Next::Verified(done) = Inbox::next(mail, None) {
-                self.complete(done);
+            let Next::Verified(done) = Inbox::next(mail, None) else {
+                eprintln!("verification fence timeout");
+                break;
+            };
+            self.complete(done, mail);
+        }
+    }
+    fn resolve(
+        db: &mut D,
+        view: &mut Arc<Projection>,
+        worlds: &BTreeMap<u64, World>,
+        p: Principal,
+        tx: SyncSender<Result<Admission>>,
+    ) {
+        let answer = db.resolve(&p).map(|(id, access)| {
+            // Admission checks the freshly resolved access snapshot
+            // and the live view. Publish both before signaling readiness.
+            if *view.access != access {
+                Arc::make_mut(view).access = Arc::new(access);
+                for w in worlds.values() {
+                    publish(&w.output, view, true);
+                }
             }
+            Admission {
+                id,
+                access: view.access.clone(),
+            }
+        });
+        let _ = tx.try_send(answer);
+    }
+    fn admit(&mut self, job: Message, lag: Duration) {
+        match job {
+            Message::Open {
+                id,
+                scratch,
+                name,
+                directory,
+                gameplay,
+                results,
+                ready,
+                output,
+            } => {
+                let answer = self.open(&name, directory, gameplay, scratch);
+                if let Ok((map, _)) = &answer {
+                    self.worlds.insert(
+                        id,
+                        World {
+                            map: *map,
+                            name,
+                            directory,
+                            gameplay,
+                            closing: false,
+                            verifying: 0,
+                            results,
+                            output,
+                            mounted: None,
+                            packed: None,
+                            release: false,
+                        },
+                    );
+                }
+                if ready.send(answer).is_err() {
+                    self.close(id)
+                }
+            }
+            Message::Resolve(p, tx) => {
+                if !lag.is_zero() {
+                    thread::sleep(lag)
+                }
+                Self::resolve(&mut self.db, &mut self.view, &self.worlds, p, tx);
+            }
+            _ => {}
         }
     }
     fn run(&mut self, mail: &Mailbox, lag: Duration) {
         let mut due = Instant::now();
         let mut warn = due;
+        let mut rescan = due;
+        let mut pending_cursor = 0;
         loop {
             if Instant::now() >= due {
-                if let Err(e) = self.reconcile(false)
-                    && Instant::now() >= warn
+                if let Some(check) = self.lane.recheck
+                    && self.lane.in_flight == 0
+                    && self.lane.scan
+                    && Inbox::quiet(mail)
+                    && Instant::now() >= rescan
+                {
+                    match self.db.pending_proof(&mut pending_cursor) {
+                        Ok(Some((id, hash, count, r))) => {
+                            self.counters
+                                .pending_backfill
+                                .store(count, Ordering::Relaxed);
+                            self.lane.backfill(id, hash, r, check);
+                        }
+                        Ok(None) => {
+                            self.lane.scan = false;
+                            self.counters.pending_backfill.store(0, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            self.counters.errors.fetch_add(1, Ordering::Relaxed);
+                            rescan = Instant::now() + Duration::from_secs(5);
+                            eprintln!("pending verification read {e:#}");
+                        }
+                    }
+                }
+                if let Err(e) = self.reconcile(false).inspect_err(|_| {
+                    self.counters.errors.fetch_add(1, Ordering::Relaxed);
+                }) && Instant::now() >= warn
                 {
                     for w in self.worlds.values() {
                         failed(&w.output, format!("{e:#}"));
@@ -599,13 +807,12 @@ impl<D: Engine> Worker<D> {
             }
             let job = match Inbox::next(mail, Some(due)) {
                 Next::Closed => {
-                    self.lane.close();
                     self.fence(mail);
                     break;
                 }
                 Next::Timeout => continue,
                 Next::Verified(done) => {
-                    self.complete(done);
+                    self.complete(done, mail);
                     continue;
                 }
                 Next::Task(job) => job,
@@ -615,69 +822,18 @@ impl<D: Engine> Worker<D> {
                 Message::Drain { ready, release } => {
                     self.fence(mail);
                     if ready.send(()).is_ok() {
-                        let _ = release.recv();
+                        let _ = release.recv_timeout(WAIT);
                     }
                 }
-                Message::Open {
-                    id,
-                    scratch,
-                    name,
-                    directory,
-                    gameplay,
-                    results,
-                    ready,
-                    output,
-                } => {
-                    let answer = self.open(&name, directory, gameplay, scratch);
-                    if let Ok((map, _)) = &answer {
-                        self.worlds.insert(
-                            id,
-                            World {
-                                map: *map,
-                                name,
-                                directory,
-                                gameplay,
-                                closing: false,
-                                verifying: 0,
-                                results,
-                                output,
-                                mounted: None,
-                                packed: None,
-                                release: false,
-                            },
-                        );
-                    }
-                    if ready.send(answer).is_err() {
-                        self.close(id)
-                    }
-                }
-                Message::Resolve(p, tx) => {
-                    if !lag.is_zero() {
-                        thread::sleep(lag)
-                    }
-                    let answer = self.db.resolve(&p).map(|(id, access)| {
-                        // Admission checks the freshly resolved access snapshot
-                        // and the live view. Publish both before signaling readiness.
-                        if *self.view.access != access {
-                            Arc::make_mut(&mut self.view).access = Arc::new(access);
-                            for w in self.worlds.values() {
-                                publish(&w.output, &self.view, true);
-                            }
-                        }
-                        Admission {
-                            id,
-                            access: self.view.access.clone(),
-                        }
-                    });
-                    let _ = tx.try_send(answer);
-                }
+                m @ (Message::Open { .. } | Message::Resolve(..)) => self.admit(m, lag),
                 Message::Close(id) => self.close(id),
                 Message::Job(id, job) => {
                     if !lag.is_zero() {
                         thread::sleep(lag)
                     }
-                    if let Err(e) = self.handle(mail, id, job)
-                        && let Some(w) = self.worlds.get(&id)
+                    if let Err(e) = self.handle(mail, id, job).inspect_err(|_| {
+                        self.counters.errors.fetch_add(1, Ordering::Relaxed);
+                    }) && let Some(w) = self.worlds.get(&id)
                     {
                         failed(&w.output, format!("{e:#}"));
                     }
@@ -687,3 +843,17 @@ impl<D: Engine> Worker<D> {
     }
 }
 type BootView = (MapId, Arc<Projection>);
+
+fn wait_ready<T>(rx: Receiver<Result<T>>, timeout: Duration, operation: &str) -> Result<T> {
+    rx.recv_timeout(timeout)
+        .with_context(|| format!("storage {operation} timeout or worker stopped"))?
+}
+
+#[test]
+fn stalled_boot_and_open_are_bounded() {
+    for op in ["initialization", "open"] {
+        let (_tx, rx) = mpsc::sync_channel::<Result<()>>(1);
+        let error = wait_ready(rx, Duration::from_millis(2), op).unwrap_err();
+        assert!(error.to_string().contains(op) && error.to_string().contains("timeout"));
+    }
+}

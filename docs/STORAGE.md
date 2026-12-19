@@ -138,3 +138,38 @@ target/release/carve-lab gc-blobs --postgres-env CARVE_EU_DATABASE_URL deploy/sh
 ```
 
 Preview is read-only and can run alongside a live v11 server. Stop **all** processes using the realm, verify the database and blob path belong together, then repeat with `--delete` at the end. Destructive collection requires an exclusive file lock plus a PostgreSQL advisory lock on that backend. It retains all immutable simulation objects, including superseded cooks, and every database reference. It removes only correctly named unreferenced objects. A failed publication can leave such files. Budget space for every successful cook.
+
+## Admission and verification under load
+
+The storage worker prioritizes lookups and map opens ahead of queued
+writes. It also checks for lookups between PostgreSQL retries. An
+individual in-progress SQL operation still has to return. Loader boot,
+subscription, blocking queue admission and receipt waits have 30-second
+limits. The live tick retries a full write queue without waiting.
+Idle worlds keep dispatching and consuming receipts during maintenance.
+
+[Verifier limits](OPERATIONS.md) include queued and executing live work.
+Depth and per-account and per-world limits accept 1 through 1024, with
+the global limit taking precedence. The live byte allowance is 1 through
+256 MiB. The input limit can be lowered from 4,000,000 ticks. Selection
+rotates across worlds, then across accounts within each world.
+
+When a live slot is unavailable, the publisher rechecks standings under
+the write lock. A still-winning attempt commits as `pending_review` with
+`verified_carve` provenance, input and ghost references, split rows and
+the original packed revision. The same transaction records a system
+`verify_wr` audit event with the pinned course digest. The runner receives
+a saved notice only after commit. Pending rows have no leaderboard entry.
+
+The Hub checks for backlog at startup and after overflow. It reads one
+marked recording at a time when the live lane and inbox are idle. Replay
+uses the retained simulation and proof. Publication checks eligibility
+again under the database lock. Success activates the attempt, rebuilds
+the personal best and publishes a reset epoch. Failure invalidates the
+attempt with an audit reason. Another Hub's decision or an intervening
+operator review takes precedence. Manual review rows are never selected
+by the automatic queue. An unreadable object stays pending for retry.
+Check the storage log and use the backup repair procedure above.
+
+This uses the existing v11 audit and eligibility tables. Keep audit
+details with the database and retain the whole blob store in backups.

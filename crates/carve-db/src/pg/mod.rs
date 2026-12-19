@@ -265,6 +265,15 @@ fn write_zones(tx: &mut Transaction<'_>, map: MapId, zones: &[Zone]) -> Result<(
 }
 mod admin_sql;
 impl Engine for PgStore {
+    fn pending_proof(&mut self, cursor: &mut i64) -> Result<Option<archive::PendingProof>> {
+        archive::Reader::Postgres(&mut self.sql, &self.blobs).pending(cursor)
+    }
+    fn finish_verification(&mut self, id: RecordId, failure: Option<&str>) -> Result<()> {
+        let mut tx = transaction(&mut self.sql)?;
+        authority::Tx::Pg(&mut tx).finish_verification(id, failure)?;
+        tx.commit()?;
+        Ok(())
+    }
     // Keep serialized work short. Four-row groups increased both concurrent
     // lock wait and the time from lock request through durable acknowledgement.
     const TRANSACTION_ROWS: usize = 2;
@@ -424,9 +433,14 @@ impl Engine for PgStore {
         tx.commit()?;
         Ok(())
     }
-    fn commit(&mut self, batch: &[Submission], gate: RecordGate<'_>) -> Result<Vec<Outcome>> {
+    fn commit(
+        &mut self,
+        batch: &[Submission],
+        gate: RecordGate<'_>,
+        retry: &mut dyn FnMut(&mut Self),
+    ) -> Result<Vec<Outcome>> {
         gate.check_batch(batch)?;
-        self.persist(batch, gate)
+        self.persist(batch, gate, retry)
     }
     fn review(
         &mut self,

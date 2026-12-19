@@ -72,6 +72,13 @@ impl Timing {
                         }
                         continue;
                     };
+                    if run.ticks > rules.max_ticks || r.inputs.count > rules.max_ticks {
+                        r.notify(
+                            Tone::Error,
+                            format_args!("Ranked tick limit exceeded • time not saved"),
+                        );
+                        return Ok(());
+                    }
                     events.eligible += 1;
                     let manifest = cin::VerificationManifest::new(
                         frame.cfg,

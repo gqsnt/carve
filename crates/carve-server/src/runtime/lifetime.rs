@@ -61,13 +61,14 @@ impl ServerRuntime {
                 self.promote(ch, j, now)?;
             }
         }
-        dead.game.close(&self.net);
+        if dead.quarantined {
+            self.quarantined_total += 1;
+        }
+        let _ = catch_unwind(AssertUnwindSafe(|| dead.game.close(&self.net)));
         self.traffic.include_world(dead.game.traffic);
         println!("Despawned  {} generation {epoch}", dead.name());
         self.retire(dead.reservation, move || {
-            if !dead.quarantined
-                && let Err(e) = dead.game.server.flush_records()
-            {
+            if let Err(e) = dead.game.server.flush_records() {
                 eprintln!("retirement  {e}");
             }
             drop(dead.game);
@@ -80,37 +81,36 @@ impl ServerRuntime {
         let away = seconds(self.config().afk_seconds);
         let wall = auth::now();
         for w in &mut self.worlds {
-            if w.quarantined {
-                continue;
-            }
-            w.game.pending.expire(now);
-            if w.population() == 0 {
-                // Inactive destinations never simulate. Keep policy snapshots
-                // current even when the last player left the landing channel.
-                if let Err(e) = w.game.server.poll_storage() {
-                    eprintln!("idle policy refresh  {e}");
+            w.guard(|w| {
+                w.game.pending.expire(now);
+                if w.population() == 0 {
+                    // Inactive destinations never simulate. Keep policy snapshots
+                    // current even when the last player left the landing channel.
+                    if let Err(e) = w.game.server.drain_idle() {
+                        eprintln!("idle storage  {e}");
+                    }
+                    return;
                 }
-                continue;
-            }
-            for (p, peer) in w.game.peers.iter().enumerate() {
-                let Some(peer) = peer else { continue };
-                let Some(s) = w.game.server.session(p) else {
-                    continue;
-                };
-                if let Some(g) = self.grants.get_mut(&s.session) {
-                    g.expires = Grant::deadline(peer.last, g.claim, now, wall);
-                    g.watch = s.target().map(|t| t.session);
+                for (p, peer) in w.game.peers.iter().enumerate() {
+                    let Some(peer) = peer else { continue };
+                    let Some(s) = w.game.server.session(p) else {
+                        continue;
+                    };
+                    if let Some(g) = self.grants.get_mut(&s.session) {
+                        g.expires = Grant::deadline(peer.last, g.claim, now, wall);
+                        g.watch = s.target().map(|t| t.session);
+                    }
+                    if now.saturating_duration_since(peer.last_active) > away
+                        && now.saturating_duration_since(peer.last) < EXPIRY
+                        && (s.runner.watching() || !s.protected_run())
+                    {
+                        self.grants.remove(&s.session);
+                        w.game.server.leave(p);
+                        self.dirty = true;
+                    }
                 }
-                if now.saturating_duration_since(peer.last_active) > away
-                    && now.saturating_duration_since(peer.last) < EXPIRY
-                    && (s.runner.watching() || !s.protected_run())
-                {
-                    self.grants.remove(&s.session);
-                    w.game.server.leave(p);
-                    self.dirty = true;
-                }
-            }
-            w.game.disconnect_removed(&self.net);
+                w.game.disconnect_removed(&self.net);
+            });
         }
         self.routes.retain(|&(addr, token), j| {
             self.worlds.get(*j).is_some_and(|w| {
@@ -188,90 +188,106 @@ impl ServerRuntime {
                 self.despawn(i, now)?;
                 continue;
             }
+            let old = self.worlds[i].state;
+            let mut result = Ok(());
+            self.guard_world(i, |hub| {
+                result = hub.advance_lifecycle(i, now, &incoming, population, ceiling)
+            });
+            result?;
             let w = &self.worlds[i];
-            let epoch = w.epoch();
-            let protected = self.protected(epoch) || incoming.contains(&epoch);
-            let old = w.state;
-            let reserved = w.reservation.slot;
-            // Keep the lazy head's own reservation until teardown. Neither
-            // this fallback nor its protected runs borrow a rotation slot.
-            if old.active()
-                && w.target.presence == Presence::Lazy
-                && w.overrun_streak >= self.config().overrun_limit
-            {
-                self.worlds[i].evacuating = true;
-                self.worlds[i]
-                    .game
-                    .server
-                    .broadcast(format_args!("World over budget • returning to landing"));
-                self.detach(i, None, now);
-            }
-            let w = &mut self.worlds[i];
-            if let Slot::Head(id) = reserved
-                && !w.evacuating
-            {
-                let hot = match w.target.presence {
-                    Presence::Lazy => false,
-                    Presence::Above(n) => population >= usize::from(n),
-                    _ => true,
-                };
-                if !hot
-                    && w.population() == 0
-                    && !protected
-                    && !self
-                        .channels
-                        .iter()
-                        .any(|c| c.target.id == id && c.planned.is_some())
-                {
-                    if w.state.active() {
-                        w.state = Lifecycle::Draining { since: now };
-                    }
-                    w.state.advance(now, false, false);
-                } else if matches!(old, Lifecycle::Draining { .. }) {
-                    w.state.promote(now, &self.rotation.config.hub)?;
-                }
-            } else {
-                if let Lifecycle::Overtime { since } | Lifecycle::Draining { since } = w.state {
-                    // Resume may toggle Draining and Overtime. It cannot
-                    // restart either the course grace or the safety clock.
-                    let elapsed =
-                        now.saturating_duration_since(*w.detached_at.get_or_insert(since));
-                    if elapsed >= GRACE || w.evacuating {
-                        // Only an explicit promotion can reopen this course.
-                        w.game.server.host.close_starts(true);
-                    }
-                    if elapsed >= ceiling {
-                        w.evacuating = true;
-                        for s in w.game.server.slots.iter_mut().flatten() {
-                            if s.protected_run() {
-                                s.runner.retire_attempt();
-                            }
-                        }
-                        // A broken peer that keeps sending movement but never
-                        // completes a handoff gets a full additional grace
-                        // (longer than Prepare + Commit) to return to landing.
-                        if elapsed >= ceiling + GRACE {
-                            for p in 0..w.game.peers.len() {
-                                if let Some(s) = w.game.server.session(p) {
-                                    self.grants.remove(&s.session);
-                                    w.game.leave(p);
-                                }
-                            }
-                        }
-                    }
-                }
-                w.state.advance(now, w.population() != 0, protected);
-            }
-            self.dirty |= old != w.state;
-            if w.state == Lifecycle::Despawned {
+            if w.quarantined || w.state == Lifecycle::Despawned {
                 self.despawn(i, now)?;
                 continue;
             }
             if w.population() != 0 && (maintain || old != w.state) {
-                self.move_idle(i, now);
+                self.guard_world(i, |hub| hub.move_idle(i, now));
             }
             i += 1;
         }
+        Ok(())
+    }
+    fn advance_lifecycle(
+        &mut self,
+        i: usize,
+        now: Instant,
+        incoming: &[u32],
+        population: usize,
+        ceiling: Duration,
+    ) -> Result<()> {
+        let w = &self.worlds[i];
+        let epoch = w.epoch();
+        let protected = self.protected(epoch) || incoming.contains(&epoch);
+        let old = w.state;
+        let reserved = w.reservation.slot;
+        // Keep the lazy head's own reservation until teardown. Neither
+        // this fallback nor its protected runs borrow a rotation slot.
+        if old.active()
+            && w.target.presence == Presence::Lazy
+            && w.overrun_streak >= self.config().overrun_limit
+        {
+            self.worlds[i].evacuating = true;
+            self.worlds[i]
+                .game
+                .server
+                .broadcast(format_args!("World over budget • returning to landing"));
+            self.detach(i, None, now);
+        }
+        let w = &mut self.worlds[i];
+        if let Slot::Head(id) = reserved
+            && !w.evacuating
+        {
+            let hot = match w.target.presence {
+                Presence::Lazy => false,
+                Presence::Above(n) => population >= usize::from(n),
+                _ => true,
+            };
+            if !hot
+                && w.population() == 0
+                && !protected
+                && !self
+                    .channels
+                    .iter()
+                    .any(|c| c.target.id == id && c.planned.is_some())
+            {
+                if w.state.active() {
+                    w.state = Lifecycle::Draining { since: now };
+                }
+                w.state.advance(now, false, false);
+            } else if matches!(old, Lifecycle::Draining { .. }) {
+                w.state.promote(now, &self.rotation.config.hub)?;
+            }
+        } else {
+            if let Lifecycle::Overtime { since } | Lifecycle::Draining { since } = w.state {
+                // Resume may toggle Draining and Overtime. It cannot
+                // restart either the course grace or the safety clock.
+                let elapsed = now.saturating_duration_since(*w.detached_at.get_or_insert(since));
+                if elapsed >= GRACE || w.evacuating {
+                    // Only an explicit promotion can reopen this course.
+                    w.game.server.host.close_starts(true);
+                }
+                if elapsed >= ceiling {
+                    w.evacuating = true;
+                    for s in w.game.server.slots.iter_mut().flatten() {
+                        if s.protected_run() {
+                            s.runner.retire_attempt();
+                        }
+                    }
+                    // A broken peer that keeps sending movement but never
+                    // completes a handoff gets a full additional grace
+                    // (longer than Prepare + Commit) to return to landing.
+                    if elapsed >= ceiling + GRACE {
+                        for p in 0..w.game.peers.len() {
+                            if let Some(s) = w.game.server.session(p) {
+                                self.grants.remove(&s.session);
+                                w.game.leave(p);
+                            }
+                        }
+                    }
+                }
+            }
+            w.state.advance(now, w.population() != 0, protected);
+        }
+        self.dirty |= old != w.state;
         Ok(())
     }
 }

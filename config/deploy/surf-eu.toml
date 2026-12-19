@@ -33,6 +33,8 @@ overtime_seconds = 300
 min_version = 20
 
 [hub.ruleset]
+styles = ["normal", "scroll"]
+proof = { require_cin = true, require_ghost = true, verify_wr = true }
 mode = "surf"
 tickrate = 66.666
 

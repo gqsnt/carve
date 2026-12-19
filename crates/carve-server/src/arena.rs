@@ -205,7 +205,12 @@ impl MapRules {
     }
 
     pub fn resolve(&self, name: &str, base: &Rules) -> Result<Physics> {
-        let physics = base.resolve(name)?;
+        self.resolve_map(name, base, None)
+    }
+    pub fn resolve_map(&self, name: &str, base: &Rules, bsp: Option<f32>) -> Result<Physics> {
+        let mut defaults = base.clone();
+        defaults.max_velocity = base.max_velocity.or(bsp);
+        let physics = defaults.resolve(name)?;
         let map = self.0.get(name).or_else(|| {
             self.0
                 .iter()
@@ -336,4 +341,56 @@ impl AsRef<Map> for Arena {
     fn as_ref(&self) -> &Map {
         &self.map
     }
+}
+
+#[test]
+fn bsp_velocity_defaults_are_shared_with_local_play() -> Result<()> {
+    use carve_bsp::{
+        Entities,
+        collision::{CollisionBuilder, Level},
+    };
+    for event in ["OnMapSpawn", "OnNewGame", "OnMultiNewRound"] {
+        for (command, expected) in [
+            ("sv_maxvelocity 5000", Some(5000.)),
+            ("sv_maxvelocity 0", None),
+            ("sv_maxvelocity inf", None),
+            ("sv_maxvelocity 5000; exec foo", None),
+            ("sv_maxvelocity 5000 extra", None),
+            ("sv_gravity 200", None),
+            ("exec foo", None),
+        ] {
+            let source = format!(
+                r#"{{ "classname" "worldspawn" }}
+            {{ "classname" "logic_auto" "{event}" "cmd,Command,{command},0,-1" "OnMapSpawn" "other,Command,sv_maxvelocity 9999,0,-1" }}
+            {{ "classname" "point_servercommand" "targetname" "cmd" }}"#
+            );
+            let map = carve_sim::game::Map::compile(Level {
+                collision: CollisionBuilder::default().finish(),
+                entities: Entities::parse(source.into_bytes())?,
+                models: vec![],
+            })?;
+            assert_eq!(map.max_velocity, expected);
+            let rules = Rules::default();
+            let resolve =
+                |maps: &MapRules, r: &Rules| maps.resolve_map("surf_trial", r, map.max_velocity);
+            assert_eq!(
+                resolve(&MapRules::default(), &rules)?.max_velocity,
+                expected.unwrap_or(3500.)
+            );
+            let maps: MapRules = toml::from_str("[surf_trial]\nmax_velocity=8000")?;
+            assert_eq!(resolve(&maps, &rules)?.max_velocity, 8000.);
+            assert_eq!(
+                resolve(
+                    &MapRules::default(),
+                    &Rules {
+                        max_velocity: Some(7000.),
+                        ..rules
+                    }
+                )?
+                .max_velocity,
+                7000.
+            );
+        }
+    }
+    Ok(())
 }

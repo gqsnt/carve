@@ -175,6 +175,27 @@ pub(super) fn resolve(
             ));
         }
     }
+    for (i, z) in starts().filter(|(_, z)| z.spawn.is_none()) {
+        if let Some(marker) = map
+            .markers
+            .iter()
+            .filter(|m| {
+                m.kind == MarkerKind::Destination
+                    && m.pose.position.cmpgt(z.bounds.min).all()
+                    && m.pose.position.cmplt(z.bounds.max).all()
+                    && inside(i, z, m.pose)
+                    && supported(map, cfg, m.pose)
+            })
+            .min_by(|a, b| {
+                a.pose
+                    .position
+                    .distance_squared(z.bounds.center())
+                    .total_cmp(&b.pose.position.distance_squared(z.bounds.center()))
+            })
+        {
+            return Ok((marker.pose, SpawnTier::Authored));
+        }
+    }
     for (i, z) in starts() {
         if z.spawn.is_some() {
             continue;

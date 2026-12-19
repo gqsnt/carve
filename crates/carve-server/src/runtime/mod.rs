@@ -38,6 +38,8 @@ mod directory;
 #[cfg(feature = "test-support")]
 mod harness;
 mod lifetime;
+mod telemetry;
+use telemetry::{Exporter, Utilization};
 mod loader;
 mod schedule;
 mod spec;
@@ -58,6 +60,7 @@ struct Realm {
     tick_micros: u64,
     tick_peak: u64,
     overrun_streak: u32,
+    utilization: Utilization,
     timings: carve_net::latency::Histogram,
     idle: bool,
     quarantined: bool,
@@ -94,6 +97,7 @@ impl Realm {
         if self.population() == 0 {
             self.idle = true;
             self.overrun_streak = 0;
+            self.utilization = Default::default();
             self.next = now;
             self.game.deadlines = Default::default();
             return;
@@ -110,10 +114,13 @@ impl Realm {
             if behind >= dt {
                 self.game.shed(2);
             }
+            let body_start = Instant::now();
             let duration = self.game.released_tick(net, now, self.next);
+            let body = body_start.elapsed();
+            self.utilization.record(body, dt);
             // The deadline sensor includes earlier siblings. Charge only
             // this world's own tick body to its evacuation threshold.
-            self.overrun_streak = if duration.saturating_sub(behind) > dt {
+            self.overrun_streak = if body > dt {
                 self.overrun_streak.saturating_add(1)
             } else {
                 0
@@ -209,6 +216,11 @@ pub struct ServerRuntime {
     retiring: Vec<Retiring>,
     commands: VecDeque<Upcall>,
     traffic: Traffic,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    stopped: bool,
+    exporter: Option<Exporter>,
+    utilization: u64,
+    quarantined_total: u64,
 }
 impl Traffic {
     fn include_world(&mut self, world: Self) {
@@ -295,6 +307,7 @@ impl ServerRuntime {
         control: Option<HubControl>,
         mut resident: Option<World>,
     ) -> Result<Self> {
+        carve_sim::check_environment()?;
         let c = &rotation.config;
         c.hub.validate()?;
         watch::reserve(auth::session_base()?);
@@ -343,7 +356,13 @@ impl ServerRuntime {
                 ch.cursor = n;
             }
         }
+        let exporter = Exporter::start(&c.hub, now)?;
         let mut h = Self {
+            exporter,
+            shutdown: Arc::default(),
+            stopped: false,
+            utilization: 0,
+            quarantined_total: 0,
             rotation: Arc::new(rotation),
             net,
             gate: auth::Gate::new()?,
@@ -484,6 +503,7 @@ impl ServerRuntime {
             tick_micros: 0,
             tick_peak: 0,
             overrun_streak: 0,
+            utilization: Default::default(),
             timings: Default::default(),
             idle: true,
             quarantined: false,
@@ -652,38 +672,62 @@ impl ServerRuntime {
         } else {
             String::new()
         };
-        self.worlds[world].game.server.apply_online(
-            actor,
-            id,
-            cmd,
-            args,
-            context,
-            self.control.as_ref(),
-        )?;
-        self.worlds[world].game.disconnect_removed(&self.net);
+        let mut result = Ok(());
+        self.guard_world(world, |hub| {
+            result = hub.worlds[world].game.server.apply_online(
+                actor,
+                id,
+                cmd,
+                args,
+                context,
+                hub.control.as_ref(),
+            );
+            hub.worlds[world].game.disconnect_removed(&hub.net);
+        });
+        ensure!(
+            !self.worlds[world].quarantined,
+            "moderation world quarantined"
+        );
+        result?;
         self.note(from, format_args!("{cmd} submitted for {who}"));
         Ok(())
     }
+    fn guard_world(&mut self, i: usize, action: impl FnOnce(&mut Self)) {
+        if !self.worlds[i].quarantined && catch_unwind(AssertUnwindSafe(|| action(self))).is_err() {
+            let w = &mut self.worlds[i];
+            w.quarantined = true;
+            eprintln!("Hub quarantined {} generation {}", w.name(), w.epoch());
+        }
+    }
     fn drain_commands(&mut self, now: Instant) {
         for w in &mut self.worlds {
-            self.commands.append(&mut w.game.server.upcalls);
+            w.guard(|w| self.commands.append(&mut w.game.server.upcalls));
         }
         while let Some(action) = self.commands.pop_front() {
-            let (from, result) = match action {
-                Upcall::Travel(from, TravelTarget::Route(nav)) => {
-                    (from, self.navigate(from, nav, now))
-                }
-                Upcall::Travel(from, TravelTarget::WatchName(name)) => {
-                    (from, self.watch_name(from, &name, now))
-                }
-                Upcall::Moderate(from, op, text) => (from, self.moderate(from, op, &text)),
-                Upcall::Chat(from, intent) => (from, self.send_chat(from, intent, now)),
-                // Rotation requests are consumed synchronously by the scheduler.
-                Upcall::Rotate(_) | Upcall::Extend(_) => continue,
+            let source = match &action {
+                Upcall::Travel(id, _) | Upcall::Chat(id, _) | Upcall::Moderate(id, ..) => *id,
+                _ => continue,
             };
-            if let Err(e) = result {
-                self.note(from, format_args!("{e}"))
-            }
+            let Some((i, _)) = self.locate(source) else {
+                continue;
+            };
+            self.guard_world(i, |hub| {
+                let (from, result) = match action {
+                    Upcall::Travel(from, TravelTarget::Route(nav)) => {
+                        (from, hub.navigate(from, nav, now))
+                    }
+                    Upcall::Travel(from, TravelTarget::WatchName(name)) => {
+                        (from, hub.watch_name(from, &name, now))
+                    }
+                    Upcall::Moderate(from, op, text) => (from, hub.moderate(from, op, &text)),
+                    Upcall::Chat(from, intent) => (from, hub.send_chat(from, intent, now)),
+                    // Rotation requests are consumed synchronously by the scheduler.
+                    Upcall::Rotate(_) | Upcall::Extend(_) => return,
+                };
+                if let Err(e) = result {
+                    hub.note(from, format_args!("{e}"))
+                }
+            });
         }
     }
     pub fn timings(&self) -> impl Iterator<Item = (u32, &carve_net::latency::Histogram)> {
@@ -696,6 +740,7 @@ impl ServerRuntime {
     pub fn metrics(&self) -> String {
         use std::fmt::Write;
         let mut out = String::new();
+        self.operational_metrics(&mut out);
         let b = self.buffers;
         for (sensor, value) in [
             ("requested_bytes", b.requested),
@@ -750,6 +795,7 @@ impl ServerRuntime {
         self.run_due(now, Some(Instant::now()))
     }
     fn run_due(&mut self, now: Instant, started: Option<Instant>) -> Result<()> {
+        self.check_storage()?;
         for round in 0..4 {
             let available = now + started.map_or(Duration::ZERO, |t| t.elapsed());
             let next = self
@@ -799,13 +845,53 @@ impl ServerRuntime {
     }
 
     fn finish_step(&mut self, now: Instant) -> Result<()> {
+        self.check_storage()?;
         self.drain_commands(now);
         self.schedule(now)?;
         self.transfers(now);
+        self.sample(now);
         if self.dirty || now >= self.summary_at {
             self.publish();
             self.summary_at = now + seconds(1);
             self.dirty = false;
+        }
+        Ok(())
+    }
+    pub fn shutdown_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.shutdown.clone()
+    }
+    fn close_sessions(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+        for w in &mut self.worlds {
+            let _ = catch_unwind(AssertUnwindSafe(|| w.game.close(&self.net)));
+            w.guard(|w| {
+                for slot in 0..w.game.peers.len() {
+                    if w.game.server.session(slot).is_some() {
+                        w.game.leave(slot);
+                    }
+                }
+            });
+        }
+        self.routes.clear();
+        self.grants.clear();
+    }
+    fn check_storage(&mut self) -> Result<()> {
+        ensure!(!self.stopped, "Hub stopped");
+        if self
+            .rotation
+            .storage
+            .as_ref()
+            .is_some_and(|s| !s.is_alive())
+            || self
+                .worlds
+                .iter_mut()
+                .any(|w| !w.quarantined && !w.game.server.host.backend().is_alive())
+        {
+            self.close_sessions();
+            anyhow::bail!("carve-storage worker stopped unexpectedly; Hub closed")
         }
         Ok(())
     }
@@ -815,7 +901,9 @@ impl ServerRuntime {
         console: Option<Receiver<String>>,
     ) -> Result<()> {
         let start = Instant::now();
-        while limit.is_none_or(|d| start.elapsed() < d) {
+        while !self.shutdown.load(std::sync::atomic::Ordering::Acquire)
+            && limit.is_none_or(|d| start.elapsed() < d)
+        {
             if let Some(line) = console.as_ref().and_then(|c| c.try_recv().ok()) {
                 let line = line.trim();
                 let (op, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
@@ -833,9 +921,11 @@ impl ServerRuntime {
                     }
                     "say" => {
                         for w in &mut self.worlds {
-                            w.game
-                                .server
-                                .broadcast(format_args!("Server  •  {}", args.trim()))
+                            w.guard(|w| {
+                                w.game
+                                    .server
+                                    .broadcast(format_args!("Server  •  {}", args.trim()))
+                            })
                         }
                     }
                     "" => {}
@@ -863,25 +953,68 @@ impl ServerRuntime {
                 thread::sleep(sleep)
             }
         }
-        for w in &mut self.worlds {
-            w.game.server.flush_records()?
+        self.shutdown
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.close_sessions();
+        let deadline = Instant::now() + seconds(25);
+        let mut failures = 0;
+        loop {
+            let mut pending = false;
+            for w in &mut self.worlds {
+                if w.game.server.host.records_pending() {
+                    let result = catch_unwind(AssertUnwindSafe(|| w.game.server.drain_idle()));
+                    if !matches!(result, Ok(Ok(()))) {
+                        failures += 1;
+                    }
+                    pending |= w.game.server.host.records_pending();
+                }
+            }
+            if !pending && self.retiring.iter().all(|r| r.task.is_finished()) {
+                break;
+            }
+            ensure!(Instant::now() < deadline, "Hub record drain timed out");
+            thread::sleep(Duration::from_millis(2));
         }
+        for w in &mut self.worlds {
+            if !matches!(
+                catch_unwind(AssertUnwindSafe(|| w.game.server.flush_records())),
+                Ok(Ok(()))
+            ) {
+                failures += 1;
+            }
+        }
+        eprintln!(
+            "Hub shutdown  worlds={} retired={} record_errors={failures}",
+            self.worlds.len(),
+            self.retiring.len()
+        );
+        ensure!(failures == 0, "record shutdown errors");
         Ok(())
     }
 }
 impl Drop for ServerRuntime {
     fn drop(&mut self) {
-        for w in &mut self.worlds {
-            w.game.close(&self.net);
+        self.close_sessions();
+        let until = Instant::now() + seconds(25);
+        while Instant::now() < until
+            && (self
+                .loader
+                .job
+                .as_ref()
+                .is_some_and(|j| !j.worker.is_finished())
+                || self.retiring.iter().any(|r| !r.task.is_finished()))
+        {
+            thread::sleep(Duration::from_millis(2));
         }
         if let Some(job) = self.loader.job.take()
-            && let Ok(Ok(unused)) = job.worker.join()
-            && let Err(e) = self.discard(unused, job.load.reservation)
+            && job.worker.is_finished()
         {
-            eprintln!("shutdown  {e:#}");
+            let _ = catch_unwind(AssertUnwindSafe(|| drop(job.worker.join())));
         }
         for task in self.retiring.drain(..) {
-            let _ = task.task.join();
+            if task.task.is_finished() {
+                let _ = task.task.join();
+            }
         }
     }
 }

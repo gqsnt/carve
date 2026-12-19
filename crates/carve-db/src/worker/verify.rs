@@ -1,11 +1,51 @@
-//! Bounded replay lane. The original storage credit follows each submission
-//! through both queues and its receipt, including abandoned sessions.
+//! Only the storage owner schedules work. A one-place handoff makes
+//! live admission independent of replay time. Pending rows stay on disk.
 use super::*;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-const VERIFIER_DEPTH: usize = 32;
-const VERIFIER_BYTES: usize = 64 * 1024 * 1024;
-const BUSY: &str = "WR verifier busy • time not published";
+pub const MAX_RANKED_TICKS: u32 = 4_000_000;
+pub type Recheck = fn(&archive::Recording, Hash) -> Result<()>;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub max_depth: usize,
+    pub max_bytes_mb: usize,
+    pub max_per_principal: usize,
+    pub max_per_world: usize,
+    pub max_ranked_ticks: u32,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_depth: 32,
+            max_bytes_mb: 64,
+            max_per_principal: 2,
+            max_per_world: 16,
+            max_ranked_ticks: MAX_RANKED_TICKS,
+        }
+    }
+}
+impl Limits {
+    pub fn validate(self) -> Result<()> {
+        ensure!(
+            (1..=1024).contains(&self.max_depth)
+                && (1..=256).contains(&self.max_bytes_mb)
+                && (1..=1024).contains(&self.max_per_principal)
+                && (1..=1024).contains(&self.max_per_world)
+                && (1..=MAX_RANKED_TICKS).contains(&self.max_ranked_ticks),
+            "invalid verifier limits"
+        );
+        Ok(())
+    }
+    pub fn check(self, row: &Submission) -> Result<()> {
+        ensure!(
+            row.verifier.is_none() || row.run.ticks <= self.max_ranked_ticks.min(MAX_RANKED_TICKS),
+            "ranked tick limit exceeded ({})",
+            self.max_ranked_ticks
+        );
+        Ok(())
+    }
+}
 
 pub(super) struct VerifyJob {
     pub world_id: u64,
@@ -15,88 +55,210 @@ pub(super) struct VerifyJob {
     pub verifier: Verifier,
 }
 
+pub(super) enum Job {
+    Live(Box<VerifyJob>),
+    Backfill(RecordId, Hash, Box<archive::Recording>, Recheck),
+}
 pub(super) struct VerifyDone {
-    pub job: Box<VerifyJob>,
+    pub job: Job,
     pub verdict: Result<()>,
 }
 
+#[derive(Default)]
+struct Round {
+    world: u64,
+    runners: VecDeque<(AccountId, VecDeque<Box<VerifyJob>>)>,
+}
+#[derive(Default)]
+struct Schedule {
+    worlds: VecDeque<Round>,
+    last_world: Option<u64>,
+    last_player: std::collections::BTreeMap<u64, AccountId>,
+}
+impl Schedule {
+    fn push(&mut self, job: Box<VerifyJob>) {
+        let id = job.world_id;
+        let player = job.submission.run.player;
+        let worlds = &mut self.worlds;
+        let i = worlds
+            .iter()
+            .position(|w| w.world == id)
+            .unwrap_or_else(|| {
+                worlds.push_back(Round {
+                    world: id,
+                    ..Default::default()
+                });
+                worlds.len() - 1
+            });
+        let players = &mut worlds[i].runners;
+        if let Some((_, q)) = players.iter_mut().find(|(p, _)| *p == player) {
+            q.push_back(job);
+        } else {
+            players.push_back((player, VecDeque::from([job])));
+        }
+    }
+    fn pop(&mut self) -> Option<Box<VerifyJob>> {
+        if self.worlds.len() > 1 && self.worlds.front().map(|w| w.world) == self.last_world {
+            self.worlds.rotate_left(1);
+        }
+        let mut world = self.worlds.pop_front()?;
+        self.last_world = Some(world.world);
+        if world.runners.len() > 1
+            && world.runners.front().map(|(p, _)| p) == self.last_player.get(&world.world)
+        {
+            world.runners.rotate_left(1);
+        }
+        let (p, mut jobs) = world.runners.pop_front()?;
+        let job = jobs.pop_front()?;
+        self.last_player.insert(world.world, p);
+        if !jobs.is_empty() {
+            world.runners.push_back((p, jobs));
+        }
+        if !world.runners.is_empty() {
+            self.worlds.push_back(world);
+        }
+        Some(job)
+    }
+}
 pub(super) struct Lane {
-    tx: Option<SyncSender<VerifyJob>>,
-    thread: Option<JoinHandle<()>>,
+    tx: SyncSender<Job>,
+    mail: Mailbox,
+    schedule: Schedule,
+    pub limits: Limits,
+    pub recheck: Option<Recheck>,
     pub in_flight: usize,
     bytes: usize,
+    keys: Vec<(u64, AccountId)>,
+    metrics: Arc<Counters>,
+    pub scan: bool,
 }
-
 impl Lane {
     pub fn start(
         mail: Mailbox,
-        #[cfg(feature = "test-support")] metrics: Arc<Counters>,
+        metrics: Arc<Counters>,
+        limits: Limits,
+        recheck: Option<Recheck>,
     ) -> Result<Self> {
-        let (tx, rx) = mpsc::sync_channel::<VerifyJob>(VERIFIER_DEPTH);
-        let thread = thread::Builder::new()
+        limits.validate()?;
+        let (tx, rx) = mpsc::sync_channel::<Job>(1);
+        let (ready, boot) = mpsc::sync_channel(1);
+        let counters = metrics.clone();
+        let inbox = mail.clone();
+        thread::Builder::new()
             .name("carve-verifier".into())
             .spawn(move || {
+                let checked = carve_sim::check_environment();
+                let ok = checked.is_ok();
+                if ready.send(checked).is_err() || !ok {
+                    return;
+                }
                 for job in rx {
                     #[cfg(feature = "test-support")]
                     {
-                        metrics.verifications.fetch_add(1, Ordering::Release);
-                        let ns = metrics.verifier_delay_ns.load(Ordering::Acquire);
+                        counters.verifications.fetch_add(1, Ordering::Release);
+                        let ns = counters.verifier_delay_ns.load(Ordering::Acquire);
                         if ns != 0 {
-                            thread::sleep(std::time::Duration::from_nanos(ns));
+                            thread::sleep(Duration::from_nanos(ns));
                         }
                     }
-                    let verdict =
-                        catch_unwind(AssertUnwindSafe(|| (job.verifier)(&job.submission)))
-                            .unwrap_or_else(|_| Err(anyhow::anyhow!("verifier panicked")))
-                            .context("world record verification failed");
-                    Inbox::verified(
-                        &mail,
-                        VerifyDone {
-                            job: Box::new(job),
-                            verdict,
-                        },
-                    );
+
+                    let verdict = catch_unwind(AssertUnwindSafe(|| match &job {
+                        Job::Live(j) => (j.verifier)(&j.submission),
+                        Job::Backfill(_, course, r, check) => check(r, *course),
+                    }))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("verifier panicked")))
+                    .context("world record verification failed");
+                    if verdict.is_ok() {
+                        &counters.verified
+                    } else {
+                        &counters.rejected
+                    }
+                    .fetch_add(1, Ordering::Relaxed);
+                    Inbox::verified(&inbox, VerifyDone { job, verdict });
                 }
             })?;
+        boot.recv_timeout(WAIT)
+            .context("verifier startup timeout")??;
         Ok(Self {
-            tx: Some(tx),
-            thread: Some(thread),
+            tx,
+            mail,
+            schedule: Default::default(),
+            limits,
+            recheck,
             in_flight: 0,
             bytes: 0,
+            keys: vec![],
+            metrics,
+            scan: true,
         })
     }
-    pub fn submit(&mut self, job: VerifyJob, replies: &Replies) -> bool {
-        let bytes = job.credit.bytes;
-        let rejected = if let Some(tx) = &self.tx
-            && bytes <= VERIFIER_BYTES - self.bytes
+    pub fn submit(&mut self, job: VerifyJob) -> Option<Box<VerifyJob>> {
+        let key = (job.world_id, job.submission.run.player);
+        let l = self.limits;
+        let job = Box::new(job);
+        if self.in_flight >= l.max_depth
+            || self.bytes + job.credit.bytes > l.max_bytes_mb * 1024 * 1024
+            || self.keys.iter().filter(|(w, _)| *w == key.0).count() >= l.max_per_world
+            || self.keys.iter().filter(|(_, p)| *p == key.1).count() >= l.max_per_principal
         {
-            match tx.try_send(job) {
-                Ok(()) => {
-                    self.in_flight += 1;
-                    self.bytes += bytes;
-                    return true;
-                }
-                Err(mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job)) => job,
-            }
-        } else {
-            job
-        };
-        reply(replies, rejected.credit, Err(BUSY.into()));
-        false
-    }
-    pub fn completed(&mut self, credit: &Credit) {
-        self.in_flight -= 1;
-        self.bytes -= credit.bytes;
-    }
-    pub fn close(&mut self) {
-        self.tx.take();
-    }
-}
-impl Drop for Lane {
-    fn drop(&mut self) {
-        self.close();
-        if self.thread.take().is_some_and(|t| t.join().is_err()) {
-            eprintln!("verification worker stopped unexpectedly");
+            return Some(job);
         }
+        self.bytes += job.credit.bytes;
+        self.keys.push(key);
+        self.schedule.push(job);
+        self.in_flight += 1;
+        if self.in_flight == 1 {
+            self.dispatch();
+        }
+        self.sample();
+        None
+    }
+    fn dispatch(&mut self) {
+        if let Some(job) = self.schedule.pop() {
+            self.send(Job::Live(job));
+        }
+    }
+    fn send(&self, job: Job) {
+        if let Err(e) = self.tx.try_send(job) {
+            let (mpsc::TrySendError::Disconnected(job) | mpsc::TrySendError::Full(job)) = e;
+            Inbox::verified(
+                &self.mail,
+                VerifyDone {
+                    job,
+                    verdict: Err(anyhow::anyhow!("verifier unavailable")),
+                },
+            );
+        }
+    }
+    pub fn backfill(&mut self, id: RecordId, course: Hash, r: archive::Recording, check: Recheck) {
+        self.in_flight = 1;
+        self.send(Job::Backfill(id, course, Box::new(r), check));
+        self.sample();
+    }
+    fn sample(&self) {
+        self.metrics
+            .in_flight
+            .store(u64::from(self.in_flight != 0), Ordering::Relaxed);
+        self.metrics
+            .queued
+            .store(self.in_flight.saturating_sub(1) as u64, Ordering::Relaxed);
+    }
+    pub fn completed(&mut self, job: &Job) {
+        self.in_flight -= 1;
+        if let Job::Live(job) = job {
+            self.bytes -= job.credit.bytes;
+            if let Some(i) = self
+                .keys
+                .iter()
+                .position(|k| *k == (job.world_id, job.submission.run.player))
+            {
+                self.keys.swap_remove(i);
+            }
+        }
+        self.dispatch();
+        self.sample();
+    }
+    pub fn forget(&mut self, id: u64) {
+        self.schedule.last_player.remove(&id);
     }
 }

@@ -513,6 +513,57 @@ impl Tx<'_, '_> {
         };
         self.audit(d.actor, action, &reference, target, &body)
     }
+    pub(crate) fn finish_verification(
+        &mut self,
+        id: RecordId,
+        failure: Option<&str>,
+    ) -> Result<()> {
+        // Serialized with other publishers. Another Hub or a staff review
+        // may already have decided this exact pending row.
+        let current = id!(
+            self,
+            "SELECT a.id FROM runs r JOIN audit_log a ON a.detail=$1
+            WHERE r.id=$2 AND r.status='pending_review' AND a.action='verify_wr'
+            AND NOT EXISTS(SELECT 1 FROM audit_log m WHERE m.id>a.id AND m.detail=a.detail
+            AND m.action IN ('pending_review','active','invalidate','restored'))",
+            format!("run {}", id.0),
+            id.0
+        );
+        if current.is_none() {
+            return Ok(());
+        }
+        let banned = id!(
+            self,
+            "SELECT r.id FROM runs r WHERE r.id=$1 AND (
+            EXISTS(SELECT 1 FROM erased_accounts e WHERE e.account_id=r.player) OR
+            EXISTS(SELECT 1 FROM bans b WHERE b.account_id=r.player AND revoked IS NULL
+            AND (expires IS NULL OR expires>$2)))",
+            id.0,
+            i64::try_from(std::time::UNIX_EPOCH.elapsed()?.as_secs())?
+        )
+        .is_some();
+        let failure = failure.or(banned.then_some("account banned or erased"));
+        let reason: String = failure
+            .unwrap_or("WR replay verified")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(120)
+            .collect();
+        self.review(
+            id,
+            AccountId(0),
+            if failure.is_some() {
+                Eligibility::Invalidated
+            } else {
+                Eligibility::Active
+            },
+            if reason.trim().is_empty() {
+                "invalid proof"
+            } else {
+                reason.trim()
+            },
+        )
+    }
     pub(crate) fn review(
         &mut self,
         id: RecordId,

@@ -357,6 +357,7 @@ pub struct Map {
     revision: crate::SimRevision,
     level: Arc<Level>,
     gameplay: u32,
+    pub max_velocity: Option<f32>,
     pub spawns: Vec<Pose>,
     pub markers: Vec<Marker>,
     pub stats: MapStats,

@@ -137,3 +137,20 @@ impl Services<'_> {
         });
     }
 }
+
+/// Default for network sessions without a Hub override.
+pub const NETWORK_STYLES: [carve_sim::Style; 2] =
+    [carve_sim::Style::Normal, carve_sim::Style::Scroll];
+impl crate::ProofPolicy {
+    pub fn standard(signed: bool, ghost: bool) -> Self {
+        Self {
+            require_cin: true,
+            require_ghost: ghost,
+            wr: if signed {
+                crate::WrVerification::Verify
+            } else {
+                crate::WrVerification::Local
+            },
+        }
+    }
+}

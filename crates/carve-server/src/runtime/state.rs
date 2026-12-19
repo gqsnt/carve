@@ -12,6 +12,9 @@ pub struct Config {
     #[serde(alias = "featured_seconds")]
     pub rotation_seconds: u32,
     pub ruleset: Option<Ruleset>,
+    pub allow_dynamic_channels: bool,
+    pub metrics_file: Option<std::path::PathBuf>,
+    pub metrics_interval_seconds: u32,
     pub landing: Option<String>,
     pub gravity: Gravity,
     pub channels: Vec<Spec>,
@@ -34,6 +37,9 @@ impl Default for Config {
             max_worlds: 6,
             rotation_seconds: 1800,
             ruleset: None,
+            allow_dynamic_channels: false,
+            metrics_file: None,
+            metrics_interval_seconds: 5,
             landing: None,
             gravity: Gravity::Landing,
             channels: vec![],
@@ -51,6 +57,10 @@ impl Default for Config {
 }
 impl Config {
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=3600).contains(&self.metrics_interval_seconds),
+            "invalid metrics interval"
+        );
         ensure!(
             (1..=carve_net::MAX_RUNNERS).contains(&self.capacity),
             "Hub capacity must be 1..512"

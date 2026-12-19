@@ -432,6 +432,8 @@ fn two_static_channels_survive_a_drop_to_fourteen_and_drain_after_grace() -> Res
     let mut c = f.config();
     c.mode = "bhop".into();
     c.hub.ruleset = Some(Ruleset {
+        styles: carve_plugins::NETWORK_STYLES.into(),
+        proof: carve_plugins::ProofPolicy::standard(true, true),
         mode: carve_sim::Mode::Bhop,
         tickrate: carve_sim::TickRate::Hundred,
     });
@@ -1267,5 +1269,54 @@ fn unchanged_saved_zones_skip_compile_and_deletion_compiles_once() -> Result<()>
         carve_plugins::courses::Source::Saved
     );
     println!("ticks=10000 finishes=50 courses_compiled=0 deletion=1");
+    Ok(())
+}
+
+#[test]
+fn dead_storage_fails_closed_before_next_release() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut h = f.hub()?;
+    let _runner = connect(&mut h, 0, "runner", None)?;
+    h.service().stop_worker();
+    let t = Instant::now();
+    while h.service().is_alive() {
+        ensure!(t.elapsed() < seconds(3), "worker still active");
+        thread::yield_now();
+    }
+    let error = h.step(Instant::now()).unwrap_err();
+    assert!(error.to_string().contains("carve-storage"));
+    assert_eq!(h.population(), 0);
+    assert!(h.poll(Instant::now()).is_err());
+    Ok(())
+}
+
+#[test]
+fn aggregate_shedding_does_not_charge_late_siblings() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut hub = f.hub()?;
+    add(
+        &mut hub,
+        1,
+        Lifecycle::Overtime {
+            since: Instant::now(),
+        },
+    )?;
+    for i in 0..2 {
+        hub.world_mut(i).join("active", false)?;
+        hub.inject_tick_delay(i, Duration::from_millis(5));
+    }
+    let now = Instant::now();
+    hub.release_all(now);
+    hub.advance_to(now)?;
+    assert_eq!(hub.tick_load(0).1, 2);
+    assert_eq!(hub.tick_load(1).1, 2);
+    hub.inject_tick_delay(0, Duration::from_millis(14));
+    hub.inject_tick_delay(1, Duration::ZERO);
+    let at = Instant::now();
+    hub.release_all(at);
+    hub.advance_to(at)?;
+    assert!(hub.tick_load(0).0 > 0);
+    assert_eq!(hub.tick_load(1).0, 0);
+    assert!(!hub.status(1).evacuating);
     Ok(())
 }

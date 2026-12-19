@@ -144,7 +144,11 @@ impl ServerRuntime {
     ) -> Result<()> {
         let task = thread::Builder::new()
             .name("carve-retire".into())
-            .spawn(work)?;
+            .spawn(move || {
+                if catch_unwind(AssertUnwindSafe(work)).is_err() {
+                    eprintln!("world retirement panicked");
+                }
+            })?;
         self.retiring.push(Retiring { reservation, task });
         Ok(())
     }

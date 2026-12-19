@@ -2,25 +2,71 @@
 //! navigation nor the rotation scheduler needs filesystem or database access.
 use super::*;
 use carve_db::admin::{Role, valid_tag};
-use carve_sim::{Mode, TickRate};
+use carve_sim::{Mode, Style, TickRate};
 use serde::Deserialize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "Rules")]
 pub struct Ruleset {
     pub mode: Mode,
     pub tickrate: TickRate,
+    pub styles: Vec<Style>,
+    pub proof: carve_plugins::ProofPolicy,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Rules {
     mode: String,
     tickrate: f64,
+    #[serde(default)]
+    styles: Option<Vec<String>>,
+    #[serde(default)]
+    proof: Proof,
+}
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Proof {
+    require_cin: bool,
+    require_ghost: bool,
+    verify_wr: bool,
+}
+impl Default for Proof {
+    fn default() -> Self {
+        Self {
+            require_cin: true,
+            require_ghost: true,
+            verify_wr: true,
+        }
+    }
 }
 impl TryFrom<Rules> for Ruleset {
     type Error = anyhow::Error;
     fn try_from(raw: Rules) -> Result<Self> {
+        let mut styles = vec![];
+        if let Some(names) = raw.styles {
+            for name in names {
+                let style = Style::parse(&name).context("unknown ranked style")?;
+                ensure!(
+                    carve_plugins::NETWORK_STYLES.contains(&style) && !styles.contains(&style),
+                    "unsupported or duplicate ranked style"
+                );
+                styles.push(style);
+            }
+        } else {
+            styles.extend(carve_plugins::NETWORK_STYLES);
+        }
+        ensure!(!styles.is_empty(), "empty ranked styles");
         Ok(Self {
+            styles,
+            proof: carve_plugins::ProofPolicy {
+                require_cin: raw.proof.require_cin,
+                require_ghost: raw.proof.require_ghost,
+                wr: if raw.proof.verify_wr {
+                    carve_plugins::WrVerification::Verify
+                } else {
+                    carve_plugins::WrVerification::Local
+                },
+            },
             mode: match raw.mode.as_str() {
                 "surf" => Mode::Surf,
                 "bhop" => Mode::Bhop,
@@ -268,7 +314,7 @@ impl Target {
                 seen.insert(name) && allowed.contains(name),
                 "duplicate or uncertified map {name}"
             );
-            if let Some(rule) = c.hub.ruleset
+            if let Some(rule) = &c.hub.ruleset
                 && c.network_competition()? == carve_plugins::NetworkCompetition::Ranked
             {
                 ensure!(

@@ -314,6 +314,9 @@ fn insert(
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![b.map.0,b.content.map_sha256,b.content.supplement_sha256,b.rules,b.track,b.stage,b.style.wire_id(),
             run.player.0,run.rate.interval().as_nanos() as i64, run.ticks, i64::try_from(run.elapsed_ns)?,run.jumps,run.strafes,run.sync,run.finish_speed,cgh,cin,b.sim_version.name(),if result.pending_review {"pending_review"} else {"active"},cin_inline,revision,Provenance::for_attempt(revision).as_str()])?;
     let id = tx.last_insert_rowid();
+    if result.pending_review {
+        gate.mark(&mut authority::Tx::Sqlite(tx), RecordId(id))?;
+    }
     if let Some(frames) = inline {
         tx.execute(
             "INSERT INTO ghosts(record,frames) VALUES (?,?)",
@@ -845,6 +848,17 @@ impl MediaReader for Sqlite {
 }
 
 impl Backend for Sqlite {
+    fn pending_proof(&mut self, cursor: &mut i64) -> Result<Option<archive::PendingProof>> {
+        archive::Reader::Sqlite(self).pending(cursor)
+    }
+    fn finish_verification(&mut self, id: RecordId, failure: Option<&str>) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        authority::Tx::Sqlite(&tx).finish_verification(id, failure)?;
+        tx.commit()?;
+        Ok(())
+    }
     fn durability(&self) -> Durability {
         if self.blobs.is_some() {
             Durability::SqliteWal

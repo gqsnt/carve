@@ -363,6 +363,9 @@ impl ServerRuntime {
         self.drain_until(Instant::now(), Instant::now() + Duration::from_millis(2))
     }
     pub(super) fn drain_until(&mut self, now: Instant, until: Instant) -> io::Result<()> {
+        if self.stopped {
+            return Err(io::Error::other("Hub stopped"));
+        }
         let start = Instant::now();
         let admissions = start + until.saturating_duration_since(start) / 2;
         // Visit worlds round-robin. One world with slow sign-ins must not

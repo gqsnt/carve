@@ -690,6 +690,9 @@ impl Backend for Live {
     fn scratch(&self) -> bool {
         self.worker.as_ref().is_some_and(worker::Client::scratch)
     }
+    fn is_alive(&self) -> bool {
+        self.worker.as_ref().is_none_or(worker::Client::is_alive)
+    }
     fn live(&self) -> bool {
         true
     }

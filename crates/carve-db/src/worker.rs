@@ -3,7 +3,8 @@
 use super::*;
 use anyhow::{Context, bail};
 use projection::Live;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 use std::{
     collections::VecDeque,
     sync::{
@@ -12,6 +13,26 @@ use std::{
     },
     thread::{self, JoinHandle},
 };
+
+const WAIT: Duration = Duration::from_secs(30);
+
+pub(super) fn bounded_join(handle: JoinHandle<()>) {
+    let end = std::time::Instant::now() + WAIT;
+    while !handle.is_finished() {
+        if std::time::Instant::now() >= end {
+            eprintln!(
+                "{} teardown timeout",
+                handle.thread().name().unwrap_or("worker")
+            );
+            return;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    if handle.join().is_err() {
+        eprintln!("worker stopped unexpectedly");
+    }
+}
+
 // A full 512-runner world can enqueue every account before the first
 // worker turn, or finish a stage and the main course on one tick.
 const DEPTH: usize = 1024;
@@ -43,6 +64,7 @@ mod verify;
 pub use gate::{RecordGate, Verifier};
 use inbox::{Inbox, Mailbox, Next, ReceiverGuard};
 pub use service::StorageService;
+pub use verify::{Limits, MAX_RANKED_TICKS, Recheck};
 type Delivery = Arc<Mutex<Updates>>;
 type Boot = Result<(MapId, Arc<Projection>)>;
 enum Message {
@@ -69,7 +91,6 @@ struct Queue {
     mail: Mailbox,
     thread: Option<JoinHandle<()>>,
     charged: Arc<AtomicUsize>,
-    #[cfg(feature = "test-support")]
     counters: Arc<Counters>,
 }
 struct Endpoint {
@@ -109,8 +130,8 @@ impl Drop for Endpoint {
 impl Drop for Queue {
     fn drop(&mut self) {
         Inbox::close(&self.mail);
-        if self.thread.take().is_some_and(|t| t.join().is_err()) {
-            eprintln!("storage worker stopped unexpectedly")
+        if let Some(t) = self.thread.take() {
+            bounded_join(t);
         }
     }
 }
@@ -133,6 +154,9 @@ impl Client {
     pub fn resolve(&self, p: Principal, tx: SyncSender<Result<Admission>>) -> Result<()> {
         ensure!(!self.scratch(), "Scratch storage is read-only");
         self.endpoint.queue.send(Message::Resolve(p, tx))
+    }
+    pub fn is_alive(&self) -> bool {
+        self.endpoint.queue.counters.alive.load(Ordering::Acquire)
     }
     pub fn scratch(&self) -> bool {
         self.endpoint.scratch
@@ -285,7 +309,16 @@ impl BatchPort {
     }
     pub fn next(&self, wait: bool) -> Option<RecordReply> {
         let r = if wait {
-            self.rx.recv().ok()
+            match self.rx.recv_timeout(WAIT) {
+                Ok(v) => Some(v),
+                Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Some(RecordReply {
+                        ticket: Ticket::default(),
+                        result: Err("storage receipt timeout".into()),
+                    });
+                }
+            }
         } else {
             match self.rx.try_recv() {
                 Ok(v) => Some(v),
@@ -304,7 +337,8 @@ impl BatchPort {
     /// For an independently injected writer with no read backend.
     pub fn isolated(mut backend: Box<dyn BatchWriter>) -> Result<Self> {
         let mail = Mailbox::default();
-        let work = ReceiverGuard(mail.clone());
+        let work = ReceiverGuard::new(mail.clone());
+        let counters = work.1.clone();
         let (results, rx) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("carve-test-store".into())
@@ -330,8 +364,7 @@ impl BatchPort {
                     mail,
                     thread: Some(thread),
                     charged: Arc::default(),
-                    #[cfg(feature = "test-support")]
-                    counters: Arc::default(),
+                    counters,
                 }),
             }),
             rx,
@@ -411,6 +444,8 @@ pub(crate) trait Engine: Send + 'static {
     // Amortize SQLite WAL FULL sync over one small group. Networked
     // transactions have a separate lock hold budget.
     const TRANSACTION_ROWS: usize = 32;
+    fn pending_proof(&mut self, cursor: &mut i64) -> Result<Option<archive::PendingProof>>;
+    fn finish_verification(&mut self, id: RecordId, failure: Option<&str>) -> Result<()>;
     fn media(&mut self, id: archive::MediaId) -> Result<archive::Media>;
     fn mount(&mut self, revision: Revision) -> Result<Option<Hash>>;
     fn moderate(&mut self, d: Decision) -> Result<()>;
@@ -432,12 +467,23 @@ pub(crate) trait Engine: Send + 'static {
         reason: &str,
     ) -> Result<()>;
     fn replay(&mut self, id: RecordId) -> Result<Vec<u8>>;
-    fn commit(&mut self, batch: &[Submission], gate: RecordGate<'_>) -> Result<Vec<Outcome>>;
+    fn commit(
+        &mut self,
+        batch: &[Submission],
+        gate: RecordGate<'_>,
+        retry: &mut dyn FnMut(&mut Self),
+    ) -> Result<Vec<Outcome>>;
     fn interval(&self) -> std::time::Duration {
         std::time::Duration::from_millis(100)
     }
 }
 impl Engine for Box<dyn Store> {
+    fn pending_proof(&mut self, cursor: &mut i64) -> Result<Option<archive::PendingProof>> {
+        self.as_mut().pending_proof(cursor)
+    }
+    fn finish_verification(&mut self, id: RecordId, failure: Option<&str>) -> Result<()> {
+        self.as_mut().finish_verification(id, failure)
+    }
     fn media(&mut self, id: archive::MediaId) -> Result<archive::Media> {
         self.as_ref().read_media(id)
     }
@@ -492,7 +538,12 @@ impl Engine for Box<dyn Store> {
     fn replay(&mut self, id: RecordId) -> Result<Vec<u8>> {
         self.as_ref().replay(id)
     }
-    fn commit(&mut self, batch: &[Submission], gate: RecordGate<'_>) -> Result<Vec<Outcome>> {
+    fn commit(
+        &mut self,
+        batch: &[Submission],
+        gate: RecordGate<'_>,
+        _retry: &mut dyn FnMut(&mut Self),
+    ) -> Result<Vec<Outcome>> {
         self.as_mut().commit_checked(batch, gate)
     }
 }
@@ -534,7 +585,7 @@ fn start(
         live.history.sort_unstable_by_key(|r| r.id);
         return Ok(Box::new(live));
     }
-    StorageService::launch(backend, lag, move || Ok(db))?
+    StorageService::launch(backend, lag, Limits::default(), None, move || Ok(db))?
         .subscribe(name, directory, gameplay, false)
 }
 
@@ -548,15 +599,32 @@ pub fn delayed(
     start(db, name, directory, None, latency)
 }
 
-#[cfg(feature = "test-support")]
 #[derive(Default)]
 pub struct Counters {
+    pub alive: AtomicBool,
+    pub queue_depth: AtomicU64,
+    pub errors: AtomicU64,
+    pub retries: AtomicU64,
+    pub publications: AtomicU64,
+    pub in_flight: AtomicU64,
+    pub queued: AtomicU64,
+    pub pending_backfill: AtomicU64,
+    pub verified: AtomicU64,
+    pub rejected: AtomicU64,
+    #[cfg(feature = "test-support")]
     pub verifier_delay_ns: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "test-support")]
     pub verifications: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "test-support")]
     pub score_queries: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "test-support")]
     pub full_loads: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "test-support")]
     pub policy_reads: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "test-support")]
     pub published: std::sync::atomic::AtomicI64,
+    #[cfg(feature = "test-support")]
     pub fail_next_policy_read: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "test-support")]
     pub injected: std::sync::atomic::AtomicU64,
 }

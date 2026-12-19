@@ -44,6 +44,8 @@ impl std::ops::DerefMut for ServerAuth {
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
     pub competition: Option<NetworkCompetition>,
+    #[serde(deserialize_with = "limits")]
+    pub verifier: carve_db::VerifierLimits,
     pub chat: crate::chat::Policy,
     pub hub: crate::runtime::Config,
     pub name: String,
@@ -69,10 +71,33 @@ pub struct ServerConfig {
     pub fastdl: Vec<Asset>,
 }
 
+fn limits<'de, D: serde::Deserializer<'de>>(d: D) -> Result<carve_db::VerifierLimits, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Raw {
+        max_depth: Option<usize>,
+        max_bytes_mb: Option<usize>,
+        max_per_principal: Option<usize>,
+        max_per_world: Option<usize>,
+        max_ranked_ticks: Option<u32>,
+    }
+    let raw = Raw::deserialize(d)?;
+    let v = carve_db::VerifierLimits::default();
+    let v = carve_db::VerifierLimits {
+        max_depth: raw.max_depth.unwrap_or(v.max_depth),
+        max_bytes_mb: raw.max_bytes_mb.unwrap_or(v.max_bytes_mb),
+        max_per_principal: raw.max_per_principal.unwrap_or(v.max_per_principal),
+        max_per_world: raw.max_per_world.unwrap_or(v.max_per_world),
+        max_ranked_ticks: raw.max_ranked_ticks.unwrap_or(v.max_ranked_ticks),
+    };
+    v.validate().map_err(serde::de::Error::custom)?;
+    Ok(v)
+}
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             competition: None,
+            verifier: Default::default(),
             name: "Carve".into(),
             chat: Default::default(),
             hub: Default::default(),
@@ -143,6 +168,7 @@ impl ServerConfig {
         ]
         .into_iter()
         .chain(config.auth.sanction_hmac_key_file.iter_mut())
+        .chain(config.hub.metrics_file.iter_mut())
         .chain(config.blob_dir.iter_mut())
         .chain(config.props_dir.iter_mut())
         .chain(config.cooked_dir.iter_mut())
@@ -164,6 +190,22 @@ impl ServerConfig {
     /// loopback fixtures can still exercise the local WAL implementation.
     pub fn require_ranked_authority(&self) -> Result<()> {
         if self.network_competition()? == NetworkCompetition::Ranked {
+            if !self.bind.ip().is_loopback() {
+                ensure!(
+                    self.competition == Some(NetworkCompetition::Ranked)
+                        && self.hub.ruleset.is_some(),
+                    "public ranked servers require explicit competition and hub.ruleset"
+                );
+                ensure!(
+                    self.hub.allow_dynamic_channels
+                        || self
+                            .hub
+                            .channels
+                            .iter()
+                            .all(|s| s.presence == crate::runtime::Presence::AlwaysHot),
+                    "ranked dynamic channels require allow_dynamic_channels"
+                );
+            }
             ensure!(
                 self.postgres_env.is_some() && self.blob_dir.is_some(),
                 "ranked multiplayer requires PostgreSQL and a shared blob_dir"
@@ -192,6 +234,15 @@ impl ServerConfig {
 
     fn validate(&mut self) -> Result<Features> {
         let competition = self.network_competition()?;
+        self.verifier.validate()?;
+        if competition == NetworkCompetition::Ranked
+            && let Some(r) = &self.hub.ruleset
+        {
+            ensure!(
+                r.proof.require_cin && r.proof.wr == carve_plugins::WrVerification::Verify,
+                "ranked proof requires CIN and WR verification"
+            );
+        }
         self.chat.validate()?;
         ensure!(
             self.postgres_env.is_some() == self.blob_dir.is_some(),
@@ -253,6 +304,16 @@ impl ServerConfig {
         ensure!(
             competition == NetworkCompetition::Practice || features.zones,
             "ranked play requires zones"
+        );
+        ensure!(
+            competition != NetworkCompetition::Ranked
+                || features.replays
+                || !self
+                    .hub
+                    .ruleset
+                    .as_ref()
+                    .is_some_and(|r| r.proof.require_ghost),
+            "ranked ghost policy requires replays"
         );
         Ok(features)
     }
@@ -368,17 +429,21 @@ impl Rotation {
                     store.probe = self.probe.clone();
                     store
                 };
-                carve_db::StorageService::postgres_with_key(
+                carve_db::StorageService::postgres_configured(
                     &dsn,
                     blobs,
                     &self.cycle,
                     c.sanction_key()?,
+                    c.verifier,
+                    Some(carve_plugins::cin::verify_pending),
                 )?
             }
-            (None, None) => carve_db::StorageService::sqlite_with_key(
+            (None, None) => carve_db::StorageService::sqlite_configured(
                 &c.database,
                 &self.cycle,
                 c.sanction_key()?,
+                c.verifier,
+                Some(carve_plugins::cin::verify_pending),
             )?,
             _ => anyhow::bail!(
                 "enable carve-server/postgres and configure postgres_env with blob_dir"
@@ -447,7 +512,9 @@ impl Rotation {
         let name = &arena.name;
         let c = &self.config;
         let capacity = target.map_or(c.max_players, |t| usize::from(t.capacity));
-        let physics = c.maps.resolve(name, &c.physics)?;
+        let physics = c
+            .maps
+            .resolve_map(name, &c.physics, arena.map.max_velocity)?;
         let setup = Setup {
             mode: c.physics.mode(name)?,
             features: self.features,
@@ -459,6 +526,7 @@ impl Rotation {
             ensure!(
                 c.hub
                     .ruleset
+                    .as_ref()
                     .is_none_or(|r| r.mode == setup.mode && r.tickrate == physics.rate),
                 "ranked Hub ruleset mismatch"
             );
@@ -510,6 +578,17 @@ impl Rotation {
         );
         let mut server =
             Server::configured_capacity(arena.clone(), physics, db, setup, capacity, Some(policy))?;
+        if policy == NetworkCompetition::Ranked {
+            let rule = c.hub.ruleset.as_ref();
+            server.host.ranked_policy(
+                rule.map_or(&carve_plugins::NETWORK_STYLES[..], |r| r.styles.as_slice()),
+                rule.map_or(
+                    carve_plugins::ProofPolicy::standard(true, self.features.replays),
+                    |r| r.proof,
+                ),
+                c.verifier.max_ranked_ticks,
+            )?;
+        }
         if let Some(target) = target {
             ensure!(
                 target.pool.permits(server.host.map_tier()),
@@ -611,6 +690,52 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn public_ranked_requires_authority_and_explicit_safe_rules() -> Result<()> {
+        let text = include_str!("../../../config/deploy/surf-eu.toml");
+        let mut c: ServerConfig = toml::from_str(text)?;
+        c.auth.issuer = carve_net::auth::Issuer::generate()?.public_key();
+        c.require_ranked_authority()?;
+        c.competition = None;
+        assert!(c.require_ranked_authority().is_err());
+        c.competition = Some(NetworkCompetition::Ranked);
+        let rule = c.hub.ruleset.take().unwrap();
+        assert_eq!(rule.styles, carve_plugins::NETWORK_STYLES);
+        assert!(c.require_ranked_authority().is_err());
+        c.hub.ruleset = Some(rule);
+        c.hub.channels[1].presence = crate::runtime::Presence::Lazy;
+        assert!(c.require_ranked_authority().is_err());
+        c.hub.allow_dynamic_channels = true;
+        c.require_ranked_authority()?;
+        for field in ["require_cin", "verify_wr"] {
+            let weak = text.replace(&format!("{field} = true"), &format!("{field} = false"));
+            let mut cfg: ServerConfig = toml::from_str(&weak)?;
+            cfg.auth.issuer = c.auth.issuer.clone();
+            assert!(cfg.validate().is_err());
+        }
+        for styles in ["[]", "['normal','normal']", "['sideways']"] {
+            assert!(
+                toml::from_str::<ServerConfig>(&format!(
+                    "[hub.ruleset]\nmode='surf'\ntickrate=100\nstyles={styles}"
+                ))
+                .is_err()
+            );
+        }
+        for value in [
+            "max_depth=0",
+            "max_bytes_mb=257",
+            "max_per_world=0",
+            "max_per_principal=0",
+            "max_ranked_ticks=4000001",
+        ] {
+            assert!(toml::from_str::<ServerConfig>(&format!("[verifier]\n{value}")).is_err());
+        }
+        for seconds in [0, 3601] {
+            c.hub.metrics_interval_seconds = seconds;
+            assert!(c.hub.validate().is_err());
+        }
+        Ok(())
+    }
+    #[test]
     fn shipped_ranked_templates_resolve_to_the_guarded_presets() -> Result<()> {
         // The plugin board guard covers these two byte-exact profiles. Check
         // all five templates after applying each map's overrides and enabling ranking.
@@ -632,7 +757,7 @@ mod tests {
                 assert_eq!(mode, Mode::for_map(name));
                 let physics = cfg.maps.resolve(name, &cfg.physics)?;
                 assert_eq!(physics.bytes(), mode.physics().bytes(), "{name}");
-                if let Some(hub) = cfg.hub.ruleset {
+                if let Some(hub) = &cfg.hub.ruleset {
                     assert_eq!((hub.mode, hub.tickrate), (mode, physics.rate));
                 }
             }

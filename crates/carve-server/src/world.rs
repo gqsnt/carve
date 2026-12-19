@@ -552,6 +552,14 @@ impl World {
     }
 
     /// Synchronous barrier for lifecycle boundaries and offline verification.
+    pub fn drain_idle(&mut self) -> Result<()> {
+        let submitted = self.host.dispatch_records();
+        let failures = self.receipts(false);
+        self.poll_storage()?;
+        submitted?;
+        ensure!(failures == 0, "idle record confirmation failed");
+        Ok(())
+    }
     pub fn flush_records(&mut self) -> Result<()> {
         self.host.dispatch_records()?;
         ensure!(self.receipts(true) == 0, "record save failed");

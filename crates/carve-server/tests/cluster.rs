@@ -660,3 +660,115 @@ issuer="{}"
     a.stop()?;
     b.stop()
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires disposable PostgreSQL 18 cluster"]
+fn sigterm_drains_blocked_finish_and_exports_metrics() -> Result<()> {
+    use std::io::{BufRead, BufReader};
+    let root = private_cluster()?;
+    let arena = test_arena(&root)?;
+    let issuer = Issuer::generate()?;
+    fs::write(root.join("sanction.key"), [42; 32])?;
+    fs::write(
+        root.join("server.toml"),
+        format!(
+            r#"
+competition="ranked"
+bind="127.0.0.1:0"
+maps_dir="."
+mode="bhop"
+cache_enabled=false
+postgres_env="CARVE_TEST_POSTGRES"
+blob_dir="shared"
+[auth]
+sanction_hmac_key_file="sanction.key"
+allow_guest=false
+issuer="{}"
+[hub]
+metrics_file="hub.prom"
+metrics_interval_seconds=1
+[hub.ruleset]
+mode="bhop"
+tickrate=100
+styles=["normal"]
+"#,
+            issuer.public_key()
+        ),
+    )?;
+    let mut server = Process::new(&root, "sigterm")?;
+    let trust = auth::HubTrust::Pinned(vec![
+        auth::ServerKey::load(&root.join("carve-hub.seed"))?.public(),
+    ]);
+    let ticket = issuer.mint(71, "test", "Anna", "dev", "carve", auth::now() + 180)?;
+    let mut runner = Remote::connect_as(
+        server.addr,
+        "Anna",
+        arena.identity,
+        &arena.map,
+        Some(&ticket),
+        &trust,
+        || true,
+    )?;
+    play(&arena, &mut [&mut runner], 30, 0., None)?;
+    let mut blocker = Command::new("psql")
+        .args(["-XAtq", "-v", "ON_ERROR_STOP=1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut input = blocker.stdin.take().context("lock stdin")?;
+    writeln!(input, "BEGIN; SELECT epoch FROM carve.meta FOR UPDATE;")?;
+    let mut ready = String::new();
+    BufReader::new(blocker.stdout.take().context("lock stdout")?).read_line(&mut ready)?;
+    ensure!(!ready.is_empty(), "publication lock missing");
+    let staged = (|| -> Result<()> {
+        play(&arena, &mut [&mut runner], 200, 400., None)?;
+        assert_eq!(query("SELECT count(*) FROM carve.runs")?, "0");
+        let metrics = fs::read_to_string(root.join("hub.prom"))?;
+        for key in [
+            "storage_alive",
+            "storage_queue_depth",
+            "storage_bytes_charged",
+            "storage_errors_total",
+            "storage_retries_total",
+            "storage_publications_total",
+            "verifier_in_flight",
+            "verifier_queued",
+            "verifier_pending_backfill",
+            "verifier_verified_total",
+            "verifier_rejected_total",
+            "hub_utilization_permille",
+            "hub_worlds_quarantined_total",
+        ] {
+            ensure!(metrics.contains(&format!("carve_{key} ")), "missing {key}");
+        }
+        ensure!(query("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%pg_current_xact_id%'")?.parse::<u32>()?>0,"no staged commit");
+        ensure!(
+            Command::new("kill")
+                .args(["-TERM", &server.child.id().to_string()])
+                .status()?
+                .success(),
+            "kill failed"
+        );
+        sleep(Duration::from_millis(100));
+        assert!(server.child.try_wait()?.is_none());
+        Ok(())
+    })();
+    writeln!(input, "ROLLBACK;")?;
+    drop(input);
+    ensure!(blocker.wait()?.success(), "lock release failed");
+    staged?;
+    server.child.stdin.take();
+    server.stop()?;
+    assert!(fs::read_to_string(&server.log)?.contains("record_errors=0"));
+    assert_eq!(
+        query(
+            "SELECT count(*),count(cin_sha256),count(cgh_sha256),count(revision_sha256) FROM carve.records"
+        )?,
+        "1|1|1|1"
+    );
+    println!(
+        "SIGTERM during blocked commit: exit 0, one durable WR with input, ghost and revision"
+    );
+    Ok(())
+}

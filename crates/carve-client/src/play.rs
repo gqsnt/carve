@@ -320,7 +320,11 @@ impl PreparedScene {
         // actual local course once, including any saved spawn overrides.
         // Hub preloads never open a practice server.
         let (practice, origin) = if o.connect.is_none() && level.info.is_none() {
-            let physics = o.local_physics(&arena.name)?;
+            let physics =
+                o.profile
+                    .data
+                    .maps
+                    .resolve_map(&arena.name, &o.rules, arena.map.max_velocity)?;
             let mode = o.rules.mode(&arena.name)?;
             let dir = level
                 .path

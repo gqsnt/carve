@@ -141,6 +141,43 @@ fn marker(e: Entity<'_>, models: &[Model], index: &Index<'_>) -> Option<Marker> 
     })
 }
 
+// Cooked levels preserve entity pairs. Recompute this default on every load.
+// Only interpret a single numeric assignment, never execute a command buffer.
+fn velocity(index: &Index<'_>) -> Option<f32> {
+    let mut limit = None;
+    for entity in index.entities.iter().filter(|e| e.class() == "logic_auto") {
+        for (event, text) in entity.pairs() {
+            if !["OnMapSpawn", "OnNewGame", "OnMultiNewRound"]
+                .iter()
+                .any(|k| event.eq_ignore_ascii_case(k))
+            {
+                continue;
+            }
+            let Some(output) = RawOutput::parse(text) else {
+                continue;
+            };
+            let mut args = output.parameter.split_ascii_whitespace();
+            if output.input.eq_ignore_ascii_case("Command")
+                && args
+                    .next()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("sv_maxvelocity"))
+                && let Some(n) = args.next().and_then(|s| s.parse::<f32>().ok())
+                && (1.0..=1e6).contains(&n)
+                && args.next().is_none()
+                && index.lookup(output.target).iter().any(|id| {
+                    index
+                        .entities
+                        .get(*id)
+                        .is_some_and(|e| e.class() == "point_servercommand")
+                })
+            {
+                limit = Some(n);
+            }
+        }
+    }
+    limit
+}
+
 pub(super) fn compile(level: Arc<Level>, revision: crate::SimRevision) -> Result<Map> {
     let v2 = revision == crate::SimRevision::V2;
     let entities = &level.entities;
@@ -161,6 +198,7 @@ pub(super) fn compile(level: Arc<Level>, revision: crate::SimRevision) -> Result
             entities: entities.len(),
             ..MapStats::default()
         },
+        max_velocity: None,
         spawns: vec![],
         markers: vec![],
         level: level.clone(),
@@ -237,6 +275,7 @@ pub(super) fn compile(level: Arc<Level>, revision: crate::SimRevision) -> Result
             });
         }
     }
+    map.max_velocity = velocity(&index);
     for e in filters {
         let predicate = match e.class() {
             "filter_activator_name" => Predicate::Name(names.intern(e.string("filtername"))?),

@@ -220,3 +220,85 @@ fn committed_receipt_and_policy_epoch_are_exactly_once() -> Result<()> {
     println!("PG lost commit ACK recovered=1 rows=1 epoch_delta=1 NOTIFY=1");
     Ok(())
 }
+
+#[test]
+fn lookup_overtakes_queued_bulk_writes() -> Result<()> {
+    use carve_sim::{Style, TickRate};
+    use std::sync::mpsc;
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scratch/w23")
+        .join(format!(
+            "priority-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed()?.as_nanos()
+        ));
+    std::fs::create_dir_all(&root)?;
+    let service = StorageService::sqlite(&root.join("runs.sqlite"), &[])?;
+    let mut world = service.world("queue", 1)?;
+    let map = world.map("queue", 1)?;
+    let port = world.writer().ok_or_else(|| anyhow::anyhow!("no port"))?;
+    world.account(AccountId(1), "test", "runner")?;
+    // A worker-side barrier makes the backlog deterministic. A second
+    // barrier between batches proves lookup cannot have traversed the FIFO.
+    let barrier = |db: &dyn Store| -> Result<_> {
+        let (entered, wait) = mpsc::channel();
+        let (release, rx) = mpsc::channel();
+        db.request_media(archive::Request {
+            id: archive::MediaId::Record(RecordId(0)),
+            done: Box::new(move |_| {
+                let _ = entered.send(());
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }),
+        })?;
+        Ok((wait, release))
+    };
+    let (blocked, resume) = barrier(&*world)?;
+    blocked.recv_timeout(Duration::from_secs(3))?;
+    let batch = || {
+        port.dispatch(vec![Submission {
+            ticket: Ticket::default(),
+            expected_course: [0; 32],
+            retention: Retention::default(),
+            verifier: None,
+            run: Run {
+                player: AccountId(1),
+                board: Board {
+                    sim_version: SimVersion::BhopV1,
+                    map,
+                    content: ContentIdentity::default(),
+                    rules: [9; 32],
+                    track: 0,
+                    stage: 0,
+                    style: Style::Normal,
+                },
+                rate: TickRate::Hundred,
+                ticks: 100,
+                elapsed_ns: 1_000_000_000,
+                jumps: 1,
+                strafes: 1,
+                sync: 9900,
+                finish_speed: Some(1024),
+            },
+            replay: None,
+            inputs: None,
+            splits: [].into(),
+        }])
+    };
+    batch()?;
+    let (second, finish) = barrier(&*world)?;
+    for _ in 0..128 {
+        batch()?;
+    }
+    let lookup = service.lookup(Principal::new("root", "test", "17")?)?;
+    resume.send(())?;
+    second.recv_timeout(Duration::from_secs(3))?;
+    assert!(lookup.poll()?.is_some());
+    assert_eq!(service.counters().queue_depth.load(Ordering::Acquire), 128);
+    finish.send(())?;
+    for _ in 0..129 {
+        assert!(port.next(true).is_some_and(|r| r.result.is_ok()));
+    }
+    drop((port, world, service));
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}

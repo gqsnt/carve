@@ -375,7 +375,9 @@ impl Control {
                     }
                 }
             })?;
-        let recovery = init.recv().context("Hub storage stopped")??;
+        let recovery = init
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .context("Hub storage timeout or stopped")??;
         Ok(Self {
             tx: Some(tx),
             stopping,
@@ -455,7 +457,7 @@ impl Drop for Control {
         self.tx.take();
         if let Some(h) = self.handle.take() {
             h.thread().unpark();
-            let _ = h.join();
+            crate::worker::bounded_join(h);
         }
     }
 }

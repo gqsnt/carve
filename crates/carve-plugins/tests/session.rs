@@ -2473,3 +2473,47 @@ fn replay_readout_preserves_whole_run_statistics_across_seeks() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn track_zero_destination_precedes_synthetic_center_and_lobby() -> Result<()> {
+    use carve_plugins::courses::{Courses, SpawnTier};
+    for (name, floor) in [
+        ("starttele", 500.),
+        ("tele_start", 200.),
+        ("s1_start", 500.),
+    ] {
+        let mut b = CollisionBuilder::default();
+        b.cuboid(
+            Bounds::new(Vec3::new(floor, -200., -128.), Vec3::new(900., 200., 0.)),
+            SOLID,
+            0,
+        )?;
+        let source = format!(
+            r#"{{ "classname" "worldspawn" }}
+            {{ "classname" "info_player_terrorist" "origin" "0 0 128" }}
+            {{ "classname" "trigger_teleport" "target" "{name}" "origin" "0 0 64" }}
+            {{ "classname" "info_teleport_destination" "targetname" "{name}" "origin" "600 0 16" "angles" "0 90 0" }}"#
+        );
+        let map = Map::compile(Level {
+            collision: b.finish(),
+            entities: Entities::parse(source.into_bytes())?,
+            models: vec![world_model()],
+        })?;
+        let mut start = zone(0, ZoneKind::Start, 0, 400.);
+        start.bounds = start.bounds.expand(Vec3::X * 200.);
+        start.spawn = None;
+        let courses = Courses::discover(
+            &map,
+            Physics::SURF,
+            "test",
+            42,
+            0,
+            vec![start, zone(0, ZoneKind::Finish, 0, 800.)],
+        )?;
+        let main = courses.track(0).context("missing main")?;
+        assert_eq!(main.spawn_tier, SpawnTier::Authored);
+        assert_eq!(main.spawn.position, Vec3::new(600., 0., 16.));
+        assert_eq!(main.spawn.yaw, 90.);
+    }
+    Ok(())
+}

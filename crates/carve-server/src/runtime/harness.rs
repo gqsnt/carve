@@ -26,6 +26,10 @@ impl RuntimeHarness {
             Ordering::Release,
         );
     }
+    pub fn tick_load(&self, i: usize) -> (u32, u8) {
+        let w = &self.0.worlds[i];
+        (w.overrun_streak, w.game.load)
+    }
     pub fn inject_tick_delay(&mut self, i: usize, delay: Duration) {
         self.0.worlds[i].game.planted_delay = delay;
     }

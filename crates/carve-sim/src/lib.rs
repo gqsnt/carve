@@ -13,8 +13,7 @@ pub use carve_bsp::{
     collision::{ContentIdentity, PLAYER_SOLID, cooked::MAX_RIGHTS},
 };
 pub use movement::{
-    Impact, MoveResult, SlideRule, TraceWorld, check_environment, clip_velocity, move_player,
-    move_with_slide_rule,
+    Impact, MoveResult, SlideRule, TraceWorld, clip_velocity, move_player, move_with_slide_rule,
 };
 use std::time::Duration;
 
@@ -555,4 +554,10 @@ impl Player {
         }
         cmd
     }
+}
+
+mod environment;
+pub fn check_environment() -> anyhow::Result<()> {
+    movement::check_environment()?;
+    environment::check_traces()
 }

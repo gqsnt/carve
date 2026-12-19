@@ -138,8 +138,33 @@ mod tests {
     fn cross_session_restart_cannot_interrupt_a_protected_run() -> Result<()> {
         let mut db = Sqlite::memory()?;
         common::add_course(&mut db)?;
+        let world = Server::new(common::arena()?, Physics::BHOP, Box::new(db))?;
+        exercise_restart(world)
+    }
+
+    #[test]
+    fn signed_ranked_attempt_resists_foreign_mode_restart() -> Result<()> {
+        let mut db = Sqlite::memory()?;
+        common::add_course(&mut db)?;
         let mut world = Server::new(common::arena()?, Physics::BHOP, Box::new(db))?;
-        let target = world.join("runner", false)?;
+        world
+            .host
+            .network(carve_plugins::NetworkCompetition::Ranked)?;
+        assert!(world.host.competition().ranked());
+        exercise_restart(world)
+    }
+
+    fn exercise_restart(mut world: Server) -> Result<()> {
+        let target = if world
+            .host
+            .competition()
+            .rules()
+            .is_some_and(|r| r.identity() == carve_plugins::IdentityScope::Signed)
+        {
+            world.join_as(carve_db::AccountId(101), "test", "runner", false)?
+        } else {
+            world.join("runner", false)?
+        };
         let caller = world.join("caller", false)?;
         let id = world.session(target).context("target")?.session;
         assert!(world.modes.is_empty());

@@ -176,7 +176,18 @@ pub trait MediaReader: Send {
 pub trait Backend: Send {
     fn durability(&self) -> Durability;
     fn scratch(&self) -> bool;
+    #[doc(hidden)]
+    fn pending_proof(&mut self, _cursor: &mut i64) -> Result<Option<archive::PendingProof>> {
+        Ok(None)
+    }
+    #[doc(hidden)]
+    fn finish_verification(&mut self, _id: RecordId, _failure: Option<&str>) -> Result<()> {
+        anyhow::bail!("no verification backend")
+    }
     fn live(&self) -> bool;
+    fn is_alive(&self) -> bool {
+        true
+    }
     fn poll(&mut self) -> Result<bool>;
     fn project(&mut self, map: MapId) -> Result<Projection> {
         let mut p = Projection::default();

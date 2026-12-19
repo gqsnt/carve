@@ -18,7 +18,7 @@ pub use detect::{Monitor, SignalCounts, observe};
 mod pages;
 mod practice;
 mod setup;
-pub use setup::{Announcement, Extensions, Features, Setup, Topic};
+pub use setup::{Announcement, Extensions, Features, NETWORK_STYLES, Setup, Topic};
 mod records;
 mod replays;
 pub use replays::ReplayLoad;

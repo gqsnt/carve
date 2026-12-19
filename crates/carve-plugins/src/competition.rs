@@ -70,7 +70,8 @@ pub struct CertifiedRules {
     course_sha256: Hash,
     pub(crate) identity: IdentityScope,
     pub(crate) proof: ProofPolicy,
-    allowed_styles: &'static [Style],
+    allowed_styles: Arc<[Style]>,
+    pub(crate) max_ticks: u32,
 }
 
 impl CertifiedRules {
@@ -101,20 +102,13 @@ impl CertifiedRules {
             course_sha256: courses.layout_digest(),
             courses,
             identity,
-            proof: ProofPolicy {
-                require_cin: true,
-                require_ghost: replays,
-                wr: if local {
-                    WrVerification::Local
-                } else {
-                    WrVerification::Verify
-                },
-            },
+            proof: ProofPolicy::standard(!local, replays),
             allowed_styles: if local {
-                &Style::ALL
+                Style::ALL.into()
             } else {
-                &[Style::Normal, Style::Scroll]
+                NETWORK_STYLES.into()
             },
+            max_ticks: carve_db::MAX_RANKED_TICKS,
         }
     }
     fn local(world: &Shared) -> Self {
@@ -165,6 +159,10 @@ impl CertifiedRules {
         replay: Option<Vec<u8>>,
         inputs: Vec<u8>,
     ) -> Result<Submission> {
+        ensure!(
+            run.ticks <= self.max_ticks.min(carve_db::MAX_RANKED_TICKS),
+            "ranked tick limit exceeded"
+        );
         let expected = self.expected(run.board)?;
         ensure!(
             run.board.rules == expected.rules_sha256 && self.identity.allows(run.player),
@@ -230,13 +228,44 @@ impl Shared {
     pub(super) fn replace_courses(&mut self, courses: Courses) {
         self.courses = Arc::new(courses);
         if let Competition::Ranked(old) = &self.competition {
-            self.competition =
-                Competition::Ranked(Arc::new(CertifiedRules::new(self, old.identity)));
+            let mut rules = CertifiedRules::new(self, old.identity);
+            rules.allowed_styles = old.allowed_styles.clone();
+            rules.proof = old.proof;
+            rules.max_ticks = old.max_ticks;
+            self.competition = Competition::Ranked(Arc::new(rules));
         }
     }
 }
 
 impl Host {
+    pub fn ranked_policy(
+        &mut self,
+        styles: &[Style],
+        proof: ProofPolicy,
+        max_ticks: u32,
+    ) -> Result<()> {
+        ensure!(
+            proof.require_cin
+                && proof.wr == WrVerification::Verify
+                && (!proof.require_ghost || self.shared.setup.features.replays)
+                && !styles.is_empty()
+                && styles.iter().all(|s| NETWORK_STYLES.contains(s))
+                && (1..=carve_db::MAX_RANKED_TICKS).contains(&max_ticks),
+            "invalid ranked policy"
+        );
+        let Competition::Ranked(rules) = &mut self.shared.competition else {
+            anyhow::bail!("practice world")
+        };
+        let rules = Arc::get_mut(rules).context("ranked policy already pinned")?;
+        ensure!(
+            rules.identity == IdentityScope::Signed,
+            "not a network world"
+        );
+        rules.allowed_styles = Arc::from(styles);
+        rules.proof = proof;
+        rules.max_ticks = max_ticks;
+        Ok(())
+    }
     pub fn competition(&self) -> &Competition {
         &self.shared.competition
     }

@@ -276,6 +276,32 @@ fn main() -> Result<()> {
         .prepare(map.as_deref(), props)
         .context("preparing server, see --help")?;
     let mut service = ServerRuntime::bind(rotation)?;
+    let shutdown = service.shutdown_flag();
+    signal_hook::flag::register(signal_hook::consts::SIGINT, shutdown.clone())?;
+    #[cfg(unix)]
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, shutdown.clone())?;
+    // Last line of defense for a wedged OS or backend destructor. Normal
+    // shutdown finishes the in-process drain and joins its workers first.
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    std::thread::Builder::new()
+        .name("carve-stop".into())
+        .spawn(move || {
+            while !shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                if !matches!(
+                    wait.recv_timeout(Duration::from_millis(100)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    return;
+                }
+            }
+            if matches!(
+                wait.recv_timeout(Duration::from_secs(30)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                eprintln!("Hub shutdown timed out");
+                std::process::exit(1);
+            }
+        })?;
     println!(
         "carve-hub UDP {} ready in {:.3} ms  {}",
         service.local_addr()?,
@@ -283,7 +309,12 @@ fn main() -> Result<()> {
         carve_db::blob::hex(service.public_key())
     );
     let rx = if interactive { Some(console()?) } else { None };
-    service.serve(limit, rx)?;
+    let result = service.serve(limit, rx);
+    service
+        .shutdown_flag()
+        .store(true, std::sync::atomic::Ordering::Release);
     println!("{:?}", service.traffic());
-    Ok(())
+    drop(service);
+    drop(done);
+    result
 }

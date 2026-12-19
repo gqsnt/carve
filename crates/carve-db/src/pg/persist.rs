@@ -28,12 +28,13 @@ impl PgStore {
         &mut self,
         rows: &[Submission],
         gate: RecordGate<'_>,
+        retry: &mut dyn FnMut(&mut Self),
     ) -> Result<Vec<Outcome>> {
         let deadline = Instant::now() + Duration::from_secs(90);
         let mut uncertain = None;
         let mut delay = Duration::from_millis(25);
         loop {
-            let result = self.attempt(rows, &mut uncertain, gate, deadline);
+            let result = self.attempt(rows, &mut uncertain, gate, deadline, retry);
             match result {
                 Ok(v) => return Ok(v),
                 Err(e)
@@ -48,6 +49,7 @@ impl PgStore {
             if let Some(probe) = &self.blobs.probe {
                 probe.retries.fetch_add(1, Ordering::Relaxed);
             }
+            retry(self);
             std::thread::sleep(delay);
             delay = (delay * 2).min(Duration::from_millis(500));
             if self.sql.is_closed() {
@@ -62,6 +64,7 @@ impl PgStore {
         uncertain: &mut Option<Attempt>,
         gate: RecordGate<'_>,
         deadline: Instant,
+        retry: &mut dyn FnMut(&mut Self),
     ) -> Result<Vec<Outcome>> {
         if let Some(previous) = uncertain {
             let status: Option<String> = self
@@ -121,6 +124,8 @@ impl PgStore {
                             == Some(&postgres::error::SqlState::T_R_SERIALIZATION_FAILURE)
                             && Instant::now() < deadline =>
                     {
+                        drop(tx);
+                        retry(self);
                         continue;
                     }
                     Err(e) => return Err(e.into()),

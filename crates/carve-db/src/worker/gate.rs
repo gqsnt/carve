@@ -19,6 +19,7 @@ enum State {
     #[default]
     Candidate,
     RankedVerified,
+    Pending,
 }
 
 /// Only direct single-world writers can inherit the store's local mount.
@@ -41,6 +42,7 @@ pub struct RecordGate<'a> {
 impl<'a> RecordGate<'a> {
     pub(crate) fn candidates(rows: &'a [Submission], map: MapId) -> Result<Self> {
         for row in rows {
+            Limits::default().check(row)?;
             ensure!(row.run.board.map == map, "wrong world");
             if row.verifier.is_some() {
                 ensure!(
@@ -56,6 +58,22 @@ impl<'a> RecordGate<'a> {
             state: State::Candidate,
             binding: Binding::Direct,
         })
+    }
+    pub(super) fn pending(row: &'a Submission) -> Self {
+        Self {
+            state: State::Pending,
+            ..Self::verified(row)
+        }
+    }
+    pub(crate) fn mark(self, tx: &mut authority::Tx<'_, '_>, id: RecordId) -> Result<()> {
+        let row = self.rows.first().context("missing pending attempt")?;
+        tx.audit(
+            AccountId(0),
+            "verify_wr",
+            &format!("run {}", id.0),
+            Some(row.run.player),
+            &blob::hex(row.expected_course),
+        )
     }
     pub(super) fn verified(row: &'a Submission) -> Self {
         Self {
@@ -98,7 +116,7 @@ impl<'a> RecordGate<'a> {
     pub(crate) fn result(
         self,
         i: usize,
-        result: Outcome,
+        mut result: Outcome,
         media: &blob::Prepared,
     ) -> Result<Outcome> {
         let keep = self.retention(i);
@@ -115,6 +133,11 @@ impl<'a> RecordGate<'a> {
         }
         if result.world_record && self.signed(i) && matches!(self.state, State::Candidate) {
             bail!(Replay(i));
+        }
+        if result.world_record && matches!(self.state, State::Pending) {
+            result.pending_review = true;
+            result.saved = None;
+            result.world_record = false;
         }
         Ok(result)
     }

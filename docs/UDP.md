@@ -125,3 +125,10 @@ Each standalone server or Hub requests `8192 × next_power_of_two(max(32, capaci
 The endpoint yields at its receive deadline or packet budget. Queued datagrams remain on the socket. Inspect `carve_udp_deadline_yields` and `carve_udp_drain_yields` together with Linux `Udp:RcvbufErrors`, packet reconciliation and the per-world release-to-completion histograms. `late_resets_total` counts every expired wall-clock slot once. Catch-up steps keep the original simulation clock. `late_ticks_total` counts completions exceeding a full interval.
 
 Run `tools/bench/pg-cluster.sh python3 tools/qualify/run.py wire load` on a clean revision. The local fixture runs a real signing Hub and a separate open-loop UDP process, checks PostgreSQL independently and captures the generator's userspace polling resolution alongside the snapshot inter-arrival jitter. The two arms alternate the order of the 150 and 500 runner workloads. These are local functional results only. VPS CPU, link bandwidth and service deadlines require two external hosts.
+
+### Unknown presentation tags
+
+Readers keep the surrounding message when a newer peer uses an unknown
+presentation tag. An unknown `TimerTone` falls back to `Split` in snapshots
+and leaves the optional finish tone unset in context updates. Unknown
+`NoticeTone` and `Column` values decode as `Plain` and `Text` respectively.

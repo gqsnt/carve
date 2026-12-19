@@ -15,12 +15,12 @@ pub use publication::Refresh;
 mod sqlite;
 mod worker;
 pub use projection::Projection;
-pub use worker::{
-    BatchPort, RecordGate, RecordReply, Reply, Staged, StorageService, Ticket, Verifier, serve,
-    serve_gameplay,
-};
 #[cfg(feature = "test-support")]
-pub use worker::{Counters, delayed};
+pub use worker::delayed;
+pub use worker::{
+    BatchPort, Counters, Limits as VerifierLimits, MAX_RANKED_TICKS, Recheck, RecordGate,
+    RecordReply, Reply, Staged, StorageService, Ticket, Verifier, serve, serve_gameplay,
+};
 
 use anyhow::{Result, ensure};
 pub use carve_sim::game::{MAX_ZONES, Zone, ZoneKind};

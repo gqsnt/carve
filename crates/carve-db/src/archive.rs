@@ -176,29 +176,12 @@ impl Archive {
                     .query_one(AUTHORIZED, &[&id.0])
                     .context("eligible retained run with unique verified subject required")?;
                 let subject = Principal::new(user.try_get(0)?, user.try_get(1)?, user.try_get(2)?)?;
-                let row=tx.query_one("SELECT r.*,p.display_name FROM runs r
-                    JOIN players p ON p.id=r.player JOIN sim_revision_objects o
-                    ON o.packed_sha256=r.revision_sha256 AND o.map_sha256=r.map_sha256 AND o.supplement_sha256=r.supplement_sha256
-                    WHERE r.id=$1",&[&id.0])?;
-                let run = pg::records::read(&row)?.run;
-                let data = blob::retained(
-                    store,
-                    pg::hash(row.try_get("cin_sha256")?)?,
-                    row.try_get("cin_inline")?,
-                )?;
-                let revision = read(
-                    store,
-                    Kind::Simulation,
-                    pg::hash(row.try_get("revision_sha256")?)?,
-                )?;
-                let mut splits = vec![];
-                for row in tx.query(
-                    "SELECT * FROM splits WHERE record=$1 ORDER BY ordinal LIMIT $2",
-                    &[&id.0, &(MAX_ZONES as i64 + 1)],
-                )? {
-                    splits.push(pg::projection::split(&row)?);
-                }
-                validate_attempt(&run, &splits, None)?;
+                let Recording {
+                    run,
+                    splits,
+                    data,
+                    revision,
+                } = pg_recording(&mut tx, store, id)?;
                 tx.commit()?;
                 Ok(Ranked {
                     subject,
@@ -375,5 +358,109 @@ impl Reader<'_> {
                 Vec::new()
             },
         })
+    }
+}
+
+#[cfg(feature = "postgres")]
+fn pg_recording(
+    tx: &mut impl postgres::GenericClient,
+    store: &FileBlobStore,
+    id: RecordId,
+) -> Result<Recording> {
+    let row=tx.query_one("SELECT r.*,p.display_name FROM runs r
+                    JOIN players p ON p.id=r.player JOIN sim_revision_objects o
+                    ON o.packed_sha256=r.revision_sha256 AND o.map_sha256=r.map_sha256 AND o.supplement_sha256=r.supplement_sha256
+                    WHERE r.id=$1",&[&id.0])?;
+    let run = pg::records::read(&row)?.run;
+    let data = blob::retained(
+        store,
+        pg::hash(row.try_get("cin_sha256")?)?,
+        row.try_get("cin_inline")?,
+    )?;
+    let revision = read(
+        store,
+        Kind::Simulation,
+        pg::hash(row.try_get("revision_sha256")?)?,
+    )?;
+    let mut splits = vec![];
+    for row in tx.query(
+        "SELECT * FROM splits WHERE record=$1 ORDER BY ordinal LIMIT $2",
+        &[&id.0, &(MAX_ZONES as i64 + 1)],
+    )? {
+        splits.push(pg::projection::split(&row)?);
+    }
+    validate_attempt(&run, &splits, None)?;
+
+    Ok(Recording {
+        run,
+        splits,
+        data,
+        revision,
+    })
+}
+
+// A manual review has no automatic verification marker. Once a moderator
+// intervenes the original marker is spent, even if they later reopen review.
+pub(crate) const PENDING: &str = "SELECT r.id,d.body,COUNT(*) OVER () FROM audit_log a
+ JOIN audit_detail d ON d.event=a.id
+ JOIN runs r ON r.id=CAST(CASE WHEN a.action='verify_wr' THEN substr(a.detail,5) END AS BIGINT)
+ WHERE a.action='verify_wr' AND r.status='pending_review' AND r.provenance='verified_carve'
+ AND NOT EXISTS(SELECT 1 FROM audit_log m WHERE m.id>a.id AND m.detail=a.detail
+ AND m.action IN ('pending_review','active','invalidate','restored'))
+ ORDER BY CASE WHEN r.id>$1 THEN 0 ELSE 1 END,r.id LIMIT 1";
+pub type PendingProof = (RecordId, Hash, u64, Recording);
+impl Reader<'_> {
+    pub(super) fn pending(&mut self, cursor: &mut i64) -> Result<Option<PendingProof>> {
+        let (id, hash, count, recording) = match self {
+            Self::Sqlite(db) => {
+                let Some((id, hash, count)) = db
+                    .db
+                    .query_row(PENDING, [*cursor], |r| {
+                        Ok((
+                            RecordId(r.get(0)?),
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    })
+                    .optional()?
+                else {
+                    return Ok(None);
+                };
+                *cursor = id.0;
+                let (run, splits, data) = db.stored_inputs(id)?;
+                let revision = db.run_revision(id)?;
+                (
+                    id,
+                    hash,
+                    count,
+                    Recording {
+                        run,
+                        splits,
+                        data,
+                        revision,
+                    },
+                )
+            }
+            #[cfg(feature = "postgres")]
+            Self::Postgres(sql, store) => {
+                let Some(row) = sql.query_opt(PENDING, &[&*cursor])? else {
+                    return Ok(None);
+                };
+                let id = RecordId(row.try_get(0)?);
+                *cursor = id.0;
+                (
+                    id,
+                    row.try_get::<_, String>(1)?,
+                    row.try_get::<_, i64>(2)?,
+                    pg_recording(*sql, store, id)?,
+                )
+            }
+        };
+        Ok(Some((
+            id,
+            blob::parse_hash(&hash)?,
+            count.try_into()?,
+            recording,
+        )))
     }
 }

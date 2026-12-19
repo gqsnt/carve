@@ -707,9 +707,17 @@ fn listed_wr_survives_udp_disconnect_during_verification() -> Result<()> {
     hub.flush()?;
     let record = db.best(board, None)?.context("missing durable record")?;
     assert_eq!(record.run.player, who);
-    let (_, _, raw) = db.stored_inputs(record.id)?;
+    let (run, splits, raw) = db.stored_inputs(record.id)?;
     let proof = carve_plugins::cin::verify(&hub.world(0).arena.map, &raw)?;
     assert_eq!(proof.run, record.run);
+    let retained = carve_db::archive::Recording {
+        run,
+        splits,
+        data: raw,
+        revision: db.run_revision(record.id)?,
+    };
+    carve_plugins::cin::verify_pending(&retained, proof.manifest.course_sha256)?;
+    assert!(carve_plugins::cin::verify_pending(&retained, [0; 32]).is_err());
     assert_eq!(proof.signals.samples, u64::from(proof.applied));
     assert_eq!(hub.snapshot().verifications, 1);
     pump(&mut hub, &mut witness, 40, None)?;
@@ -1428,6 +1436,45 @@ fn overlay_fuzzy_search_is_limited_to_the_channel_pool() -> Result<()> {
             .maps
             .iter()
             .all(|m| h.pool(1).iter().any(|n| n == m.as_str()))
+    );
+    Ok(())
+}
+
+#[test]
+fn last_runner_disconnect_maintain_delivers_idle_receipt() -> Result<()> {
+    let (f, mut c) = fleet()?;
+    let issuer = auth::Issuer::generate()?;
+    c.auth.issuer = issuer.public_key();
+    let mut hub = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut runner = connect_with(
+        &mut hub,
+        0,
+        "ace",
+        None,
+        Some(&ticket(&issuer, 619, "ace")?),
+    )?;
+    hub.inject_verifier_delay(Duration::from_millis(150));
+    let board = run_to_edge(&mut hub, &mut runner, 400.)?;
+    runner.disconnect();
+    let start = Instant::now();
+    while hub.population() > 0 {
+        hub.poll(Instant::now())?;
+        ensure!(start.elapsed() < seconds(4), "still connected");
+    }
+    assert!(hub.world(0).host.records_pending());
+    while hub.world(0).host.records_pending() {
+        let now = Instant::now();
+        hub.maintain_at(now);
+        hub.schedule(now)?;
+        ensure!(start.elapsed() < seconds(5), "idle receipt stalled");
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(hub.service().bytes_charged(), 0);
+    assert!(hub.world_mut(0).host.storage().best(board, None)?.is_some());
+    assert!(
+        Sqlite::open(f.0.join("hub.sqlite"))?
+            .best(board, None)?
+            .is_some()
     );
     Ok(())
 }

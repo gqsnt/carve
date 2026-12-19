@@ -208,37 +208,42 @@ impl ServerRuntime {
             if w.population() == 0 || w.quarantined {
                 continue;
             }
-            for (p, peer) in w.game.peers.iter_mut().enumerate() {
-                let Some(peer) = peer else {
-                    continue;
-                };
-                if let Some(nav) = peer.navigation.take()
-                    && let Some(s) = w.game.server.session(p)
-                {
-                    self.commands
-                        .push_back(Upcall::Travel(s.session, TravelTarget::Route(nav)));
+            w.guard(|w| {
+                for (p, peer) in w.game.peers.iter_mut().enumerate() {
+                    let Some(peer) = peer else {
+                        continue;
+                    };
+                    if let Some(nav) = peer.navigation.take()
+                        && let Some(s) = w.game.server.session(p)
+                    {
+                        self.commands
+                            .push_back(Upcall::Travel(s.session, TravelTarget::Route(nav)));
+                    }
+                    if peer.enter.is_some() || peer.travel.is_some() {
+                        let _ = pending.try_push((i, p, peer.enter.take()));
+                    }
                 }
-                if peer.enter.is_some() || peer.travel.is_some() {
-                    let _ = pending.try_push((i, p, peer.enter.take()));
-                }
-            }
+            });
         }
         for (i, p, enter) in pending {
-            self.commit(i, p, now);
-            if let Some(dest) = enter
-                && let Err(e) = self.enter(i, p, dest, now)
-            {
-                if let Some(&reason) = e.downcast_ref::<carve_net::RejectReason>()
-                    && matches!(
-                        reason,
-                        carve_net::RejectReason::AuthExpired | carve_net::RejectReason::AuthRevoked
-                    )
+            self.guard_world(i, |hub| {
+                hub.commit(i, p, now);
+                if let Some(dest) = enter
+                    && let Err(e) = hub.enter(i, p, dest, now)
                 {
-                    self.worlds[i].game.close_session(&self.net, p, reason);
-                } else {
-                    self.worlds[i].game.stay(&self.net, p, dest, e);
+                    if let Some(&reason) = e.downcast_ref::<carve_net::RejectReason>()
+                        && matches!(
+                            reason,
+                            carve_net::RejectReason::AuthExpired
+                                | carve_net::RejectReason::AuthRevoked
+                        )
+                    {
+                        hub.worlds[i].game.close_session(&hub.net, p, reason);
+                    } else {
+                        hub.worlds[i].game.stay(&hub.net, p, dest, e);
+                    }
                 }
-            }
+            });
         }
     }
     pub(super) fn enter(
@@ -288,7 +293,8 @@ impl ServerRuntime {
         } else {
             (&mut right[0], &mut left[j])
         };
-        let (src, dst) = (&mut src.game, &mut dst.game);
+        let destination = dst;
+        let (src, dst) = (&mut src.game, &mut destination.game);
         let source = src.peers[p].as_mut().context("peer")?;
         let prev = src.server.session_mut(p).context("runner")?;
         let session = prev.session;
@@ -302,9 +308,16 @@ impl ServerRuntime {
             .map_or("guest", |a| a.provider.as_str());
         // Join runs all fallible admission and spawn work while the original
         // route and runner are still intact. Nothing below needs another slot.
-        let slot = dst
-            .server
-            .join_as(prev.runner.id, provider, &prev.runner.name, false)?;
+        let slot = match catch_unwind(AssertUnwindSafe(|| {
+            dst.server
+                .join_as(prev.runner.id, provider, &prev.runner.name, false)
+        })) {
+            Ok(slot) => slot?,
+            Err(_) => {
+                destination.quarantined = true;
+                anyhow::bail!("destination quarantined during transfer")
+            }
+        };
         let next = dst.server.session_mut(slot).context("new slot")?;
         let temp = std::mem::replace(&mut next.session, session);
         next.principal = prev.principal.take();

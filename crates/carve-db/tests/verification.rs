@@ -32,11 +32,12 @@ struct Fixture {
     db: Sqlite,
     board: Board,
     dir: Directory,
+    revision: carve_sim::game::Revision,
 }
 impl Fixture {
     fn new() -> Result<Self> {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tests")
+            .join("../../scratch/w23")
             .join(format!(
                 "wr-{}-{}",
                 std::process::id(),
@@ -88,6 +89,7 @@ impl Fixture {
             db,
             board,
             dir,
+            revision: map.revision(42, 0),
         })
     }
     fn row(&self, player: i64, ticks: u32, verifier: Verifier) -> Submission {
@@ -204,29 +206,175 @@ fn slow_wr_allows_same_chunk_pb_login_and_out_of_order_tickets() -> Result<()> {
 }
 
 #[test]
-fn saturation_rejects_without_publishing_or_leaking_credit() -> Result<()> {
-    let f = Fixture::new()?;
-    let (verify, entered, release) = paused();
-    let first = f.send(f.row(1, 100, verify))?;
-    assert_eq!(entered.recv_timeout(LIMIT)?, first);
-    let reject: Verifier = Arc::new(|_| bail!("invalid"));
-    for _ in 0..32 {
-        f.send(f.row(1, 100, reject.clone()))?;
-    }
-    let busy = f.send(f.row(1, 100, pass()))?;
-    let answer = f.next()?;
-    assert_eq!(answer.ticket, busy);
-    assert_eq!(
-        answer.result.unwrap_err().as_ref(),
-        "WR verifier busy • time not published"
+fn saturation_persists_without_publishing_or_leaking_credit() -> Result<()> {
+    exercise_pending(false, false)?;
+    exercise_pending(false, true)
+}
+#[cfg(feature = "postgres")]
+#[test]
+#[ignore = "requires disposable PostgreSQL 18 cluster"]
+fn postgres_pending_backfill() -> Result<()> {
+    exercise_pending(true, false)
+}
+
+fn scripted_recheck(r: &archive::Recording, course: Hash) -> Result<()> {
+    ensure!(
+        course == [7; 32]
+            && !r.revision.is_empty()
+            && blob::unpack_inputs(&r.data)? == b"LCL1 fixture"
+            && r.splits.len() == 1,
+        "incorrect retained proof"
     );
-    assert_eq!(f.count()?, 0);
-    release.send(false)?;
-    for _ in 0..33 {
-        assert!(f.next()?.result.is_err());
+    ensure!(r.run.ticks != 70, "tampered course");
+    Ok(())
+}
+fn exercise_pending(pg: bool, restart: bool) -> Result<()> {
+    let mut f = Fixture::new()?;
+    let limits = VerifierLimits {
+        max_ranked_ticks: 200,
+        max_per_world: 3,
+        ..Default::default()
+    };
+    let service = |recheck: Option<Recheck>| -> Result<StorageService> {
+        if pg {
+            #[cfg(feature = "postgres")]
+            {
+                let host = PathBuf::from(std::env::var("PGHOST")?).canonicalize()?;
+                ensure!(
+                    host.parent()
+                        == Some(
+                            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                                .join("../../scratch")
+                                .canonicalize()?
+                                .as_path()
+                        )
+                        && host
+                            .file_name()
+                            .and_then(|v| v.to_str())
+                            .is_some_and(|s| s.starts_with("pg-test-"))
+                        && host.join("data/postmaster.pid").is_file(),
+                    "disposable cluster required"
+                );
+                let dsn = format!(
+                    "host={} dbname=postgres user={}",
+                    host.display(),
+                    std::env::var("PGUSER")?
+                );
+                return StorageService::postgres_configured(
+                    &dsn,
+                    FileBlobStore::new(f.dir.0.join("pgblobs"))?,
+                    &[],
+                    None,
+                    limits,
+                    recheck,
+                );
+            }
+        }
+        StorageService::sqlite_configured(&f.dir.0.join("queue.db"), &[], None, limits, recheck)
+    };
+    f.service = service((!restart).then_some(scripted_recheck))?;
+    f.world = f.service.world("trial", 42)?;
+    f.board.map = f.world.map("trial", 42)?;
+    for i in 1..=4 {
+        f.world
+            .account(AccountId(i), "test", &format!("Player{i}"))?;
+    }
+    f.world.mount(f.revision.clone())?;
+    f.port = f.world.writer().context("port")?;
+    let (a, entered, release) = paused();
+    let first = f.send(f.row(1, 100, a))?;
+    assert_eq!(entered.recv_timeout(LIMIT)?, first);
+    let queued = f.send(f.row(1, 90, pass()))?;
+    let (b, b_entered, b_release) = paused();
+    let overflow = |player, ticks| -> Result<_> {
+        let mut row = f.row(player, ticks, pass());
+        row.splits = Arc::from([Split {
+            kind: ZoneKind::Checkpoint,
+            number: 1,
+            tick: 20,
+            elapsed_ns: 199_999_999,
+            speed: None,
+        }]);
+        f.send(row)
+    };
+    let principal_full = overflow(1, 80)?;
+    let other = f.send(f.row(2, 95, b))?;
+    let world_full = overflow(4, 70)?;
+    let tickets = [principal_full, world_full];
+    let mut sibling = f.service.world("trial", 42)?;
+    sibling.mount(f.revision.clone())?;
+    let port = sibling.writer().context("sibling port")?;
+    let (c, c_entered, c_release) = paused();
+    let mut row = f.row(3, 110, c);
+    row.run.board.stage = 1;
+    port.dispatch(vec![row])?;
+    for ticket in tickets {
+        let answer = f.next()?;
+        assert_eq!(answer.ticket, ticket);
+        let pending = saved(answer)?;
+        assert!(pending.pending_review && pending.saved.is_none() && !pending.world_record);
+    }
+    f.send(f.row(3, 201, pass()))?;
+    assert!(f.next()?.result.unwrap_err().contains("tick limit"));
+    let counters = f.service.counters();
+    use std::sync::atomic::Ordering::Acquire;
+    assert_eq!(counters.pending_backfill.load(Acquire), 2);
+    f.world.poll()?;
+    assert!(f.world.best(f.board, None)?.is_none());
+    let ready = Instant::now();
+    while counters.queued.load(Acquire) != 3 {
+        ensure!(ready.elapsed() < LIMIT, "sibling was not admitted");
+        std::thread::yield_now();
+    }
+    release.send(true)?;
+    c_entered.recv_timeout(LIMIT)?;
+    assert!(b_entered.try_recv().is_err());
+    c_release.send(true)?;
+    assert!(saved(port.next(true).context("missing sibling receipt")?)?.world_record);
+    drop((port, sibling));
+    assert_eq!(b_entered.recv_timeout(LIMIT)?, other);
+    assert_eq!(f.next()?.ticket, first);
+    assert!(f.port.next(false).is_none());
+    b_release.send(true)?;
+    for t in [other, queued] {
+        let reply = f.next()?;
+        assert_eq!(reply.ticket, t);
+        assert!(saved(reply)?.world_record);
+    }
+    let counters = if restart {
+        assert_eq!(f.port.charged(), 0);
+        assert_eq!(counters.verified.load(Acquire), 4);
+        assert_eq!(counters.rejected.load(Acquire), 1);
+        drop((f.port, f.world, f.service));
+        assert!(!counters.alive.load(Acquire));
+        f.service = service(Some(scripted_recheck))?;
+        f.world = f.service.world("trial", 42)?;
+        f.port = f.world.writer().context("missing reopened port")?;
+        f.service.counters()
+    } else {
+        counters
+    };
+    let start = Instant::now();
+    loop {
+        f.world.poll()?;
+        if counters.pending_backfill.load(Acquire) == 0
+            && f.world
+                .best(f.board, None)?
+                .is_some_and(|r| r.run.ticks == 80)
+        {
+            break;
+        }
+        ensure!(start.elapsed() < LIMIT, "missing pending promotion");
+        std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(f.port.charged(), 0);
-    assert_eq!(f.count()?, 0);
+    assert_eq!(counters.verified.load(Acquire), if restart { 1 } else { 5 });
+    assert_eq!(counters.rejected.load(Acquire), if restart { 1 } else { 2 });
+    if !pg {
+        let sql = rusqlite::Connection::open(f.dir.0.join("queue.db"))?;
+        let (total,active,bad):(u32,u32,u32)=sql.query_row("SELECT COUNT(*),SUM(status='active'),SUM(status='invalidated') FROM runs WHERE revision_sha256 IS NOT NULL AND cin_sha256 IS NOT NULL AND cgh_sha256 IS NOT NULL",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        assert_eq!((total, active, bad), (6, 5, 1));
+    }
     Ok(())
 }
 

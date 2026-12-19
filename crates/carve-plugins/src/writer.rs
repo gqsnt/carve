@@ -176,6 +176,13 @@ impl Writer {
             // A disconnected port can no longer identify individual
             // outstanding requests. Fail all remaining tickets closed.
             let ticket = if reply.ticket == Ticket::default() {
+                // A failed barrier has no per-ticket answer. Bound the
+                // entire teardown even when thousands of receipts remain.
+                if let Err(message) = &reply.result {
+                    for pending in self.pending.values_mut() {
+                        pending.failed = Some(message.clone());
+                    }
+                }
                 first
             } else {
                 reply.ticket
@@ -215,6 +222,12 @@ impl Host {
         Ok(())
     }
 
+    pub fn records_pending(&self) -> bool {
+        self.events
+            .writer
+            .as_ref()
+            .is_some_and(|w| !w.pending.is_empty())
+    }
     pub fn dispatch_records(&mut self) -> Result<()> {
         if let Some(writer) = &mut self.events.writer {
             writer.dispatch()?;
@@ -242,7 +255,10 @@ impl Host {
             }
         };
         if outcome.pending_review {
-            r.notice(format_args!("Pending review  •  {}", Time(run.elapsed_ns)));
+            r.notice(format_args!(
+                "WR saved • queued for verification  •  {}",
+                Time(run.elapsed_ns)
+            ));
             return Ok(());
         }
         // A restart, board change or reconnect must never restore the old
