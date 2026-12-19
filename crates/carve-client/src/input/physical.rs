@@ -35,25 +35,96 @@ impl PhysicalInput {
     }
 }
 
+const PRACTICE_RECLAIM_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl Controls {
+    /// Arm one-shot recapture after an explicit local `!p` from Spectate.
+    /// Rejected requests leave stance in Spectate so Watch keeps ownership;
+    /// unsolicited lost-target disconnects never arm this window.
+    pub fn arm_practice_reclaim(&mut self, now: std::time::Instant) {
+        self.practice_reclaim = Some(now + PRACTICE_RECLAIM_WINDOW);
+    }
+
+    pub fn cancel_practice_reclaim(&mut self) {
+        self.practice_reclaim = None;
+    }
+
+    pub fn confirm_practice_reclaim(
+        &mut self,
+        stance: carve_plugins::Stance,
+        in_play_modal: bool,
+        now: std::time::Instant,
+    ) -> bool {
+        let Some(deadline) = self.practice_reclaim else {
+            return false;
+        };
+        if self.owner != InputOwner::Watch || !in_play_modal || now > deadline {
+            self.practice_reclaim = None;
+            return false;
+        }
+        if stance == carve_plugins::Stance::Practice {
+            self.practice_reclaim = None;
+            self.route(InputOwner::Play);
+            return true;
+        }
+        if stance == carve_plugins::Stance::Run {
+            self.practice_reclaim = None;
+        }
+        false
+    }
+
+    fn reclaims_play(&self, key: Key) -> bool {
+        let bound = self.bound_key(key);
+        self.bindings.entries.iter().any(|e| {
+            e.key == bound
+                && match &e.action {
+                    Action::Hold(_) | Action::Select(_) => true,
+                    Action::Command(cmd) => carve_net::Text::from(cmd)
+                        .ok()
+                        .is_none_or(|line| !crate::interface::Intent::Command(line).watch()),
+                    _ => false,
+                }
+        })
+    }
+
     /// A target can disappear or decline a request. Only the next local
-    /// movement/weapon press may reclaim Play, never the received snapshot.
+    /// movement, weapon, or non-watch play input may reclaim Play, never an
+    /// unsolicited snapshot.
     pub fn play_press(&mut self, key: Key, stance: carve_plugins::Stance) -> Option<Event> {
-        if self.owner == InputOwner::Watch && stance != carve_plugins::Stance::Spectate {
-            let bound = self.bound_key(key);
-            if self
-                .bindings
-                .entries
-                .iter()
-                .any(|e| e.key == bound && matches!(e.action, Action::Hold(_) | Action::Select(_)))
-            {
-                self.route(InputOwner::Play);
-            }
+        if self.owner == InputOwner::Watch
+            && stance != carve_plugins::Stance::Spectate
+            && self.reclaims_play(key)
+        {
+            self.route(InputOwner::Play);
         }
         self.key(key, true)
     }
 
+    pub fn play_wheel(
+        &mut self,
+        delta: f64,
+        mods: u8,
+        stance: carve_plugins::Stance,
+    ) -> Option<Event> {
+        if !delta.is_finite() || delta == 0. {
+            return None;
+        }
+        let key = if delta > 0. {
+            Key::WHEEL_UP
+        } else {
+            Key::WHEEL_DOWN
+        };
+        if self.owner == InputOwner::Watch
+            && stance != carve_plugins::Stance::Spectate
+            && self.reclaims_play(key.chord(mods))
+        {
+            self.route(InputOwner::Play);
+        }
+        self.wheel_chord(delta, mods)
+    }
+
     pub fn route(&mut self, owner: InputOwner) {
+        self.practice_reclaim = None;
         let [pitch, yaw] = self.look();
         self.aim(pitch, yaw);
         self.owner = owner;

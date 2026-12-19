@@ -37,17 +37,19 @@ impl Intent {
         })
     }
 
+    pub fn enters_practice_from_spectate(&self, stance: Stance) -> bool {
+        stance == Stance::Spectate
+            && self
+                .command()
+                .is_some_and(|c| c.action == Action::Practice && c.args.is_empty())
+    }
+
     pub fn command_owner(&self, stance: Stance) -> Option<InputOwner> {
         if self.back(stance) {
             Some(InputOwner::Play)
-        } else if self.watch()
-            || stance == Stance::Spectate
-                && self
-                    .command()
-                    .is_some_and(|c| c.action == Action::Practice && c.args.is_empty())
-        {
-            // Practice can fail. The next local play press can reclaim capture
-            // once the server has actually taken us out of spectate.
+        } else if self.watch() || self.enters_practice_from_spectate(stance) {
+            // Practice can fail. Keep Watch until the server confirms Practice
+            // or a local play input reclaims capture.
             Some(InputOwner::Watch)
         } else {
             None
@@ -243,11 +245,16 @@ mod tests {
         };
         let mut controls = Controls::default();
         let key = Key::code(KeyCode::KeyW);
+        let now = Instant::now();
         for line in ["!p", "!practice"] {
             controls.route(InputOwner::Watch);
             let request = Intent::Command(Text::from(line).unwrap());
             assert!(!request.back(Stance::Spectate));
+            assert!(request.enters_practice_from_spectate(Stance::Spectate));
             controls.route(request.command_owner(Stance::Spectate).unwrap());
+            controls.arm_practice_reclaim(now);
+            // Rejected !p keeps Stance::Spectate: Watch, pointer and scrubber stay intact.
+            assert!(!controls.confirm_practice_reclaim(Stance::Spectate, true, now));
             controls.play_press(key, Stance::Spectate);
             assert_eq!(controls.owner, InputOwner::Watch);
             assert_eq!(
@@ -259,10 +266,26 @@ mod tests {
                 Some(Scrub::Tick(50))
             );
             controls.key(key, false);
-            controls.play_press(key, Stance::Practice);
+            // Confirmed !p transitions to Stance::Practice: immediate recapture for mouse-look.
+            assert!(controls.confirm_practice_reclaim(Stance::Practice, true, now));
             assert_eq!(controls.owner, InputOwner::Play);
-            controls.key(key, false);
+            assert_eq!(
+                ui.modal().input(true, controls.owner, false),
+                ModalInput::Captured
+            );
         }
+        // Unsolicited lost-target drop to Run never steals capture, while mouse wheel/click reclaim Play.
+        controls.route(InputOwner::Watch);
+        assert!(!controls.confirm_practice_reclaim(Stance::Run, true, now));
+        assert_eq!(controls.owner, InputOwner::Watch);
+        controls.play_wheel(1.0, 0, Stance::Run);
+        assert_eq!(controls.owner, InputOwner::Play);
+        controls.route(InputOwner::Watch);
+        controls.play_press(
+            Key::mouse(winit::event::MouseButton::Left),
+            Stance::Practice,
+        );
+        assert_eq!(controls.owner, InputOwner::Play);
     }
 
     #[test]

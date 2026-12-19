@@ -48,25 +48,34 @@ impl ReplayTarget {
 
     /// The last row is tried first. Only Next has alternate candidates.
     pub(super) fn resolve(self, db: &dyn BoardReader, r: &Runner) -> Result<Vec<Record>> {
+        self.resolve_for(db, r.board, r.id)
+    }
+
+    pub(super) fn resolve_for(
+        self,
+        db: &dyn BoardReader,
+        board: Board,
+        viewer: carve_db::AccountId,
+    ) -> Result<Vec<Record>> {
         let rank = match self {
             Self::Wr => 1,
             Self::Rank(n) => n as usize,
-            Self::Group(g) => Self::cutoff(g, db.rank(r.board, r.id)?.total)?,
+            Self::Group(g) => Self::cutoff(g, db.rank(board, viewer)?.total)?,
             Self::Pr | Self::Next => {
-                let (rank, pr) = db.rank(r.board, r.id)?.personal.context("Set a PR first")?;
+                let (rank, pr) = db.rank(board, viewer)?.personal.context("Set a PR first")?;
                 if self == Self::Pr {
                     return Ok(vec![pr]);
                 }
                 ensure!(rank > 1, "Already first");
                 let count = (rank - 1).min(3);
-                let mut rows = db.top(r.board, rank - 1 - count, count)?;
+                let mut rows = db.top(board, rank - 1 - count, count)?;
                 rows.retain(|v| v.run.elapsed_ns < pr.run.elapsed_ns);
                 ensure!(!rows.is_empty(), "No faster PR within three ranks");
                 return Ok(rows);
             }
             Self::Archive | Self::Off => bail!("no replay selected"),
         };
-        let rows = db.top(r.board, rank - 1, 1)?;
+        let rows = db.top(board, rank - 1, 1)?;
         ensure!(!rows.is_empty(), "No run at rank #{rank}");
         Ok(rows)
     }

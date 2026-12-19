@@ -176,6 +176,7 @@ pub struct Controls {
     pub bindings: Bindings,
     pub scores: bool,
     pub owner: InputOwner,
+    practice_reclaim: Option<std::time::Instant>,
     physical: PhysicalInput,
     held: u32,
     pressed: u32,
@@ -196,6 +197,7 @@ impl Controls {
         if self.owner == InputOwner::Peek {
             self.owner = InputOwner::Play;
         }
+        self.practice_reclaim = None;
         for e in &mut self.bindings.entries {
             e.down = false;
         }

@@ -220,7 +220,9 @@ impl Session {
             }
             Intent::Command(_) | Intent::Navigate(_) | Intent::Ask(..) => {
                 if let Screen::Game(p) = &mut self.screen {
-                    let owner = intent.command_owner(p.game.stance());
+                    let stance = p.game.stance();
+                    let owner = intent.command_owner(stance);
+                    let arm_practice = intent.enters_practice_from_spectate(stance);
                     match intent {
                         Intent::Command(line) => {
                             if p.ui.edit_zone(&mut p.game, &line) {
@@ -287,6 +289,11 @@ impl Session {
                         }
                         if let Some(owner) = owner {
                             p.game.controls.route(owner);
+                            if arm_practice {
+                                p.game
+                                    .controls
+                                    .arm_practice_reclaim(std::time::Instant::now());
+                            }
                         } else if p.game.stance() == carve_plugins::Stance::Spectate {
                             p.game.controls.route(InputOwner::Watch);
                         }
@@ -602,6 +609,7 @@ impl Session {
                 && let Some(t) = game.view.playback
                 && let Some(action) = Scrub::hit(ui, size, point, t)
             {
+                game.controls.cancel_practice_reclaim();
                 if action == Scrub::Exit {
                     return command("!spec off");
                 }
@@ -616,13 +624,19 @@ impl Session {
                 .key(Key::mouse(button).chord(self.lobby.modifiers), true)
         {
             return ui.event(game, event);
-        } else if down
-            && game.controls.owner == InputOwner::Watch
-            && let Some(event) = game
-                .controls
-                .watch_binding(Key::mouse(button).chord(self.lobby.modifiers))
-        {
-            return ui.event(game, event);
+        } else if down && game.controls.owner == InputOwner::Watch {
+            let chord = Key::mouse(button).chord(self.lobby.modifiers);
+            if game.stance() != carve_plugins::Stance::Spectate {
+                let event = game.controls.play_press(chord, game.stance());
+                if game.controls.owner == InputOwner::Watch && button == MouseButton::Left {
+                    game.controls.route(InputOwner::Play);
+                }
+                if let Some(event) = event {
+                    return ui.event(game, event);
+                }
+            } else if let Some(event) = game.controls.watch_binding(chord) {
+                return ui.event(game, event);
+            }
         }
         Intent::None
     }
@@ -647,17 +661,27 @@ impl Session {
                 );
             }
             Screen::Game(p) if p.game.controls.owner == InputOwner::Watch && y != 0. => {
-                let key = if y > 0. {
-                    Key::WHEEL_UP
+                if p.game.stance() != carve_plugins::Stance::Spectate {
+                    if let Some(e) =
+                        p.game
+                            .controls
+                            .play_wheel(y, self.lobby.modifiers, p.game.stance())
+                    {
+                        return p.ui.event(&mut p.game, e);
+                    }
                 } else {
-                    Key::WHEEL_DOWN
-                };
-                if let Some(e) = p
-                    .game
-                    .controls
-                    .watch_binding(key.chord(self.lobby.modifiers))
-                {
-                    return p.ui.event(&mut p.game, e);
+                    let key = if y > 0. {
+                        Key::WHEEL_UP
+                    } else {
+                        Key::WHEEL_DOWN
+                    };
+                    if let Some(e) = p
+                        .game
+                        .controls
+                        .watch_binding(key.chord(self.lobby.modifiers))
+                    {
+                        return p.ui.event(&mut p.game, e);
+                    }
                 }
             }
             Screen::Game(p) if self.input_mode == ModalInput::Captured => {

@@ -53,13 +53,14 @@ impl Runner {
 
     pub(super) fn refresh_replays(&mut self, db: &dyn BoardReader) -> Result<()> {
         if let Some(slot) = self.watching {
+            let viewer = self.id;
             let bot = self.ghosts[slot]
                 .as_mut()
                 .context("missing watched replay")?;
             // Incident reviews have no leaderboard record.
             if bot.record.id.0 > 0 && !db.retains_replay(&bot.record)? {
                 self.back();
-            } else if bot.archive_if_beaten(db)? {
+            } else if bot.archive_if_beaten(db, viewer)? {
                 // CRV20 selects the pose by the WR bit. Move the viewer and
                 // its private cursor together, keeping the replay running.
                 self.ghosts.swap(slot, 1);
@@ -128,7 +129,7 @@ impl Replays {
         if let Some(tick) = job.resume {
             // Resume the exact archived run even if a faster record has since arrived.
             ensure!(s.db().retains_replay(&bot.record)?, "record unavailable");
-            bot.archive_if_beaten(s.db())?;
+            bot.archive_if_beaten(s.db(), r.id)?;
             bot.seek_tick(tick.min(bot.record.run.ticks))?;
             bot.sync_view(s.map)?;
         } else {
@@ -236,8 +237,22 @@ impl GhostBot {
             .is_some_and(|best| best.id == self.record.id))
     }
 
-    fn archive_if_beaten(&mut self, db: &dyn BoardReader) -> Result<bool> {
-        if matches!(self.target, ReplayTarget::Wr | ReplayTarget::Pr) && !self.is_current(db)? {
+    fn archive_if_beaten(
+        &mut self,
+        db: &dyn BoardReader,
+        viewer: carve_db::AccountId,
+    ) -> Result<bool> {
+        let superseded = match self.target {
+            ReplayTarget::Wr | ReplayTarget::Pr => !self.is_current(db)?,
+            ReplayTarget::Rank(_) | ReplayTarget::Group(_) | ReplayTarget::Next => {
+                match self.target.resolve_for(db, self.record.run.board, viewer) {
+                    Ok(rows) => !rows.iter().any(|r| r.id == self.record.id),
+                    Err(_) => true,
+                }
+            }
+            ReplayTarget::Archive | ReplayTarget::Off => false,
+        };
+        if superseded {
             self.world = false;
             self.target = ReplayTarget::Archive;
             return Ok(true);

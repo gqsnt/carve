@@ -553,6 +553,11 @@ impl Session {
             if play.paused() {
                 play.advance_menu(&mut self.lobby);
             }
+            play.game.controls.confirm_practice_reclaim(
+                play.game.stance(),
+                play.ui.modal() == ClientModal::Play,
+                now,
+            );
             let action = play.ui.protection.poll(play.game.attempt(), now);
             if action != Intent::None {
                 return self.intent(action);
