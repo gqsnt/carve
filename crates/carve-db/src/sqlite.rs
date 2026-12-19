@@ -1229,6 +1229,30 @@ mod tests {
     }
 
     #[test]
+    fn volatile_media_follows_review_status_even_while_cached() -> Result<()> {
+        use authority::Eligibility::{Active, Invalidated, PendingReview, Restored};
+        let mut db = serve(Box::new(Sqlite::memory()?), "trial", 42)?;
+        let b = board(db.map("trial", 42)?);
+        let player = db.player("runner")?;
+        let id = db
+            .submit(test_run(b, player, 100), &[], Some(b"tape"))?
+            .saved
+            .context("record")?;
+        let media = archive::MediaId::Record(id);
+        db.read_media(media)?;
+        for (status, available) in [
+            (PendingReview, false),
+            (Active, true),
+            (Invalidated, false),
+            (Restored, true),
+        ] {
+            db.review(id, player, status, "review")?;
+            assert_eq!(db.read_media(media).is_ok(), available);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn file_reopen_record_order_splits_and_style_separation() -> Result<()> {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
         fs::create_dir_all(&dir)?;

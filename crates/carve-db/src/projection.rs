@@ -649,6 +649,11 @@ impl MediaReader for Live {
         let archive::MediaId::Record(id) = media else {
             bail!("no incident archive")
         };
+        use authority::Eligibility::{Invalidated, PendingReview};
+        ensure!(
+            !matches!(self.reviews.get(&id), Some(PendingReview | Invalidated)),
+            "record unavailable"
+        );
         let at = self
             .history
             .binary_search_by_key(&id.0, |row| row.id.0)
