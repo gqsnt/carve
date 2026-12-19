@@ -65,16 +65,8 @@ impl Runner {
     pub fn extension_dispatch_count(&self) -> u64 {
         0
     }
-    pub fn widgets(&self) -> &carve_ext_abi::Definitions {
-        static EMPTY: carve_ext_abi::Definitions =
-            carve_ext_abi::Definitions([None; carve_ext_abi::MAX_SLOTS]);
-        &EMPTY
-    }
     pub fn widget_epoch(&self) -> u32 {
         0
-    }
-    pub fn widget_values(&self) -> carve_ext_abi::Values {
-        Default::default()
     }
 }
 

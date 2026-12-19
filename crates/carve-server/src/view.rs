@@ -70,6 +70,15 @@ impl Session {
         carve_net::Definitions::default()
     }
 
+    fn widget_values(&self) -> carve_net::Values {
+        #[cfg(feature = "experimental-extensions")]
+        {
+            carve_net::Values(self.runner.widget_values().0)
+        }
+        #[cfg(not(feature = "experimental-extensions"))]
+        carve_net::Values::default()
+    }
+
     pub fn event_after(&self, seen: Option<u32>) -> Option<ordered::Event> {
         self.runner.notice_after(seen).map(event)
     }
@@ -195,7 +204,7 @@ impl World {
             queued,
             player: r.player,
             hud: readout(r),
-            widgets: carve_net::Values(r.widget_values().0),
+            widgets: s.widget_values(),
             ghosts,
         };
         if s.target().is_some() {
@@ -218,7 +227,7 @@ impl World {
             buttons: r.player.old_buttons & carve_sim::buttons::ALL,
         });
         v.hud = hud;
-        v.widgets = carve_net::Values(r.widget_values().0);
+        v.widgets = target.widget_values();
         v.ghosts = [Some(Avatar::player(&r.player, target.epoch)), None];
         v.timer_tone = r.timer_tone.and_then(|(clock, tone)| {
             let age = r.clock().wrapping_sub(clock);

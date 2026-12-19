@@ -561,8 +561,13 @@ fn modules_control_commands_capture_and_mode_hooks() -> Result<()> {
     step(&mut h, &m, &mut a, 10_000)?;
     assert_eq!(a.extension_dispatch_count(), 0);
     assert_eq!(a.widget_epoch(), 0);
-    assert_eq!(a.widget_values(), Default::default());
-    assert!(a.widgets().0.iter().all(Option::is_none));
+    // Only the optional host has a private widget bank. Both builds
+    // assert the empty public view for play and watch in server/events.
+    #[cfg(feature = "experimental-extensions")]
+    {
+        assert_eq!(a.widget_values(), Default::default());
+        assert!(a.widgets().0.iter().all(Option::is_none));
+    }
     let signals = a.signals().context("missing detector")?;
     assert_eq!(signals.samples, 10_000);
     println!(

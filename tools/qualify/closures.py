@@ -78,6 +78,8 @@ def check(profile, graph):
         require("scalar-math" in graph["glam"], "non-scalar glam")
     if profile in ("client", "silent"):
         require(graph["carve-server"].isdisjoint({"test-support", "postgres"}), "server feature leak")
+        require("qualification" not in graph["carve-client"], "capture tools in shipped client")
+        forbidden.add("carve-ext-abi")
     if profile in ("sqlite", "lab"):
         forbidden |= {"rustls"}
     if profile in ("sqlite", "lab") or profile.startswith("postgres"):
@@ -108,6 +110,9 @@ def snapshot(profiles, target):
     workspace()
     net = run("cargo", "tree", "--locked", "-p", "carve-net", "--target", target)
     require("carve-ext-abi" not in net, "carve-net must own its wire presentation types")
+    client = run("cargo", "tree", "--locked", "-p", "carve-client", "--target", target,
+                 "--edges", "normal", "--depth", "1")
+    require("carve-db" not in client, "the practice server owns storage")
     return {p: resolve(p, target) for p in profiles}
 
 

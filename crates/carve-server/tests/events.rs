@@ -79,6 +79,7 @@ fn zero_default_dispatch_and_allocation_free_views() -> Result<()> {
             for id in 0..=1 {
                 let v = std::hint::black_box(s.view(id, 0).unwrap());
                 assert_eq!(v.focus.is_some(), id == 1);
+                assert_eq!(v.widgets, Default::default());
                 std::hint::black_box(s.session(id).unwrap().context());
             }
         })
@@ -86,9 +87,12 @@ fn zero_default_dispatch_and_allocation_free_views() -> Result<()> {
     }
     assert_eq!(allocations, 0);
     for id in 0..=1 {
-        let r = &s.session(id).unwrap().runner;
-        assert_eq!(r.extension_dispatch_count(), 0);
-        assert!(r.widgets().0.iter().all(Option::is_none));
+        let session = s.session(id).unwrap();
+        assert_eq!(session.runner.extension_dispatch_count(), 0);
+        assert_eq!(session.runner.widget_epoch(), 0);
+        assert!(session.widget_definitions().0.iter().all(Option::is_none));
+        #[cfg(feature = "experimental-extensions")]
+        assert!(session.runner.widgets().0.iter().all(Option::is_none));
     }
     assert_eq!(
         s.session(0).unwrap().runner.signals().unwrap().samples,
