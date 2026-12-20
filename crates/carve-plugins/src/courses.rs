@@ -132,7 +132,7 @@ impl Courses {
         )
     }
 
-    pub(super) fn for_mode(
+    pub fn for_mode(
         map: &Map,
         cfg: Physics,
         mode: Mode,

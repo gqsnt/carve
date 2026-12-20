@@ -1,6 +1,7 @@
 //! Authoritative simulation shared by the dedicated binary and local client.
 mod admin;
 mod arena;
+mod browse;
 mod catalog;
 pub mod chat;
 mod config;

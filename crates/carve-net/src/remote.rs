@@ -102,6 +102,7 @@ struct Sync {
     lane: Channel,
     widgets: Definitions,
     sheet: Option<Box<menu::Sheet>>,
+    browse: Option<browse::Response>,
     manifest: Option<Manifest>,
     course: Option<ActiveCourse>,
     generation: u32,
@@ -126,6 +127,9 @@ impl Sync {
         let response = self.lane.receive_at(p, false, tick)?;
         if let Some(ack) = response.ack {
             send(socket, security, &ack)?;
+        }
+        if let Some((reliable::Extension::Browse, bytes)) = response.extension {
+            self.browse = browse::Response::decode(&bytes);
         }
         if let Some(u) = response.update {
             match u.key {
@@ -676,6 +680,16 @@ impl Remote {
             .lane
             .publish(Key::Navigate, Some(action.encode()))?;
         Ok(())
+    }
+    pub fn browse(&mut self, request: browse::Request) -> Result<()> {
+        self.sync.lane.publish_extension(
+            reliable::Extension::BrowseAsk,
+            request.encode().context("Invalid browse request")?,
+        )?;
+        Ok(())
+    }
+    pub fn take_browse(&mut self) -> Option<browse::Response> {
+        self.sync.browse.take()
     }
     pub fn sheet(&self) -> Option<&menu::Sheet> {
         self.sync.sheet.as_deref()

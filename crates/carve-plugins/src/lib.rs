@@ -963,6 +963,9 @@ impl Host {
     pub fn physics(&self) -> Physics {
         self.shared.cfg
     }
+    pub fn map_id(&self) -> MapId {
+        self.shared.map_id
+    }
     pub fn map_tier(&self) -> Option<u8> {
         self.shared.db.tier(self.shared.map_id).ok().flatten()?.tier
     }

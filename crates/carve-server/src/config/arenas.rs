@@ -60,9 +60,9 @@ impl Rotation {
     pub(crate) fn warm(&self, name: &str) -> Option<Arc<Arena>> {
         self.arenas.registry.try_lock().ok()?.get(name)
     }
-    // The Hub has exactly one loader. All potentially blocking work and
-    // destruction of the LRU's last strong references stays on this path.
-    pub(super) fn acquire_arena(&self, name: &str, warm: Option<Arc<Arena>>) -> Result<Arc<Arena>> {
+    // Only the world loader and the browse worker acquire arenas. Both
+    // verify the bound digest after a cold read outside the registry lock.
+    pub(crate) fn acquire_arena(&self, name: &str, warm: Option<Arc<Arena>>) -> Result<Arc<Arena>> {
         let budget = (self.config.hub.arena_cache_mb as u64) << 20;
         let lock = || {
             self.arenas

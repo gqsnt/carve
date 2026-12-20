@@ -1,5 +1,6 @@
 //! Exercise the demo pool with additional lazy and role-restricted channels.
 use super::*;
+mod browse;
 use carve_db::{
     MediaReader,
     admin::Role,

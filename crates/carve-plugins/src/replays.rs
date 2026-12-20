@@ -396,7 +396,35 @@ impl GhostBot {
 }
 
 impl Runner {
+    pub fn remove_comparison(&mut self, id: carve_db::RecordId) -> bool {
+        for (i, slot) in self.ghosts.iter_mut().enumerate() {
+            if self.watching != Some(i) && slot.as_ref().is_some_and(|bot| bot.record.id == id) {
+                *slot = None;
+                return true;
+            }
+        }
+        false
+    }
+    pub fn race_archive(&mut self, mut bot: GhostBot) -> Result<()> {
+        bot.preview = None;
+        bot.playback = None;
+        bot.started = self.clock.saturating_sub(
+            self.timer.main.elapsed / bot.record.run.rate.interval().as_nanos() as u64,
+        );
+        *self
+            .ghosts
+            .iter_mut()
+            .find(|s| s.is_none())
+            .context("Remove a ghost before adding another")? = Some(bot);
+        Ok(())
+    }
     pub fn watch_archive(&mut self, bot: GhostBot) {
+        self.watch_archive_at(bot, false)
+    }
+    pub fn watch_archive_at(&mut self, mut bot: GhostBot, paused: bool) {
+        if let Some(p) = bot.playback.as_mut() {
+            p.paused = paused;
+        }
         self.watch_live();
         self.watching = Some(1);
         self.notice(format_args!(

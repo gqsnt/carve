@@ -1,0 +1,129 @@
+use super::*;
+use carve_net::{
+    Name,
+    browse::{Ask, Jump, Page, Request},
+    menu::Selector,
+};
+
+fn ask(h: &mut RuntimeHarness, r: &mut Remote, serial: u32, ask: Ask) -> Result<Page> {
+    r.browse(Request { serial, ask })?;
+    let start = Instant::now();
+    loop {
+        pump(h, r, 2, None)?;
+        if let Some(reply) = r.take_browse() {
+            assert_eq!(reply.serial, serial);
+            return Ok(reply.page);
+        }
+        ensure!(start.elapsed() < seconds(4), "No response to {serial}");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+fn records(map: Text) -> Ask {
+    Ask::Records {
+        map,
+        board: Selector::default(),
+        jump: Jump::Wr,
+    }
+}
+#[test]
+fn scoped_catalog_and_inactive_empty_board_never_start_a_world() -> Result<()> {
+    let (_f, c) = fleet()?;
+    let mut hub = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut r = connect(&mut hub, 0, "reader", None)?;
+    let catalog = |id, query| Ask::Catalog {
+        channel: Some(id),
+        tiers: 1,
+        query,
+        page: 1,
+    };
+    let before = hub.snapshot();
+    let Page::Catalog(a) = ask(&mut hub, &mut r, 1, catalog(1, Name::new()))? else {
+        anyhow::bail!("missing catalog")
+    };
+    assert_eq!(a.rows.len(), 2);
+    assert!(a.rows.iter().all(|m| m.eligible_in_current_channel));
+    assert!(a.rows.iter().any(|m| m.running_channel == Some(1)));
+    assert_eq!(hub.snapshot().arena_loads, before.arena_loads);
+    let Page::Catalog(b) = ask(&mut hub, &mut r, 2, catalog(2, Name::from("LG2")?))? else {
+        anyhow::bail!("missing channel filter")
+    };
+    assert_eq!(b.rows.len(), 1);
+    assert!(!b.rows[0].eligible_in_current_channel);
+    assert_eq!(b.rows[0].map.as_str(), "bhop_lego2");
+    let page = ask(&mut hub, &mut r, 3, records(b.rows[0].map))?;
+    let Page::Records(board) = page else {
+        anyhow::bail!("inactive board: {page:?}")
+    };
+    assert_eq!(board.total, 0);
+    assert!(!board.can_nominate);
+    let other = a
+        .rows
+        .iter()
+        .find(|m| m.running_channel.is_none())
+        .context("other map")?;
+    let Page::Records(eligible) = ask(&mut hub, &mut r, 4, records(other.map))? else {
+        anyhow::bail!("eligible")
+    };
+    assert!(eligible.can_nominate);
+    assert_eq!(hub.snapshot().worlds, before.worlds);
+    assert_eq!(hub.snapshot().reservations, before.reservations);
+    assert!(matches!(
+        ask(&mut hub, &mut r, 5, catalog(4, Name::new()))?,
+        Page::Notice(_)
+    ));
+    Ok(())
+}
+
+#[test]
+fn pinned_record_rejects_stale_pages_and_opens_paused_at_zero() -> Result<()> {
+    let (_f, mut c) = fleet()?;
+    let issuer = auth::Issuer::generate()?;
+    c.auth.issuer = issuer.public_key();
+    let mut hub = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut r = connect_with(
+        &mut hub,
+        0,
+        "tester",
+        None,
+        Some(&ticket(&issuer, 619, "tester")?),
+    )?;
+    run_to_finish(&mut hub, &mut r, 400.)?;
+    pump(&mut hub, &mut r, 12, None)?;
+    let current = r.info.map;
+    let before = hub.snapshot().arena_loads;
+    let Page::Records(first) = ask(&mut hub, &mut r, 1, records(current))? else {
+        anyhow::bail!("first page")
+    };
+    assert_eq!(first.pr_rank, Some(1));
+    assert_eq!(first.total, 1);
+    assert_eq!(first.rows[0].diff_ns, 0);
+    let Page::Records(second) = ask(&mut hub, &mut r, 2, records(current))? else {
+        anyhow::bail!("second page")
+    };
+    assert_eq!(before, hub.snapshot().arena_loads);
+    assert_ne!(first.generation, second.generation);
+    let spec = |generation| Ask::SpecRecord {
+        generation,
+        row_index: 0,
+        paused: true,
+    };
+    assert!(matches!(
+        ask(&mut hub, &mut r, 3, spec(first.generation))?,
+        Page::Notice(_)
+    ));
+    assert!(r.view().playback.is_none());
+    r.browse(Request {
+        serial: 4,
+        ask: spec(second.generation),
+    })?;
+    let start = Instant::now();
+    while r.view().playback.is_none() {
+        pump(&mut hub, &mut r, 1, None)?;
+        ensure!(start.elapsed() < seconds(4), "no playback");
+        thread::sleep(Duration::from_millis(1));
+    }
+    pump(&mut hub, &mut r, 32, None)?;
+    let status = r.view().playback.context("missing playback")?;
+    assert_eq!((status.tick, status.quarters), (0, 0));
+    Ok(())
+}

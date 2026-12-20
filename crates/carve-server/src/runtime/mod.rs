@@ -34,6 +34,7 @@ use std::{
     time::{Duration, Instant},
 };
 mod access;
+mod browsing;
 mod directory;
 #[cfg(feature = "test-support")]
 mod harness;
@@ -211,6 +212,7 @@ pub struct ServerRuntime {
     next_generation: u32,
     serial: u32,
     loader: WorldLoader,
+    browser: browsing::Worker,
     blocked_request: Option<(usize, String)>,
     routes: HashMap<(SocketAddr, u64), usize>,
     grants: HashMap<SessionId, Grant>,
@@ -362,13 +364,15 @@ impl ServerRuntime {
             }
         }
         let exporter = Exporter::start(&c.hub, now)?;
+        let rotation = Arc::new(rotation);
         let mut h = Self {
+            browser: browsing::Worker::new(rotation.clone())?,
             exporter,
             shutdown: Arc::default(),
             stopped: false,
             utilization: 0,
             quarantined_total: 0,
-            rotation: Arc::new(rotation),
+            rotation,
             net,
             gate: auth::Gate::new()?,
             exchanges: wire::Exchanges::new(now),
@@ -854,6 +858,7 @@ impl ServerRuntime {
         self.check_storage()?;
         self.drain_commands(now);
         self.schedule(now)?;
+        self.finish_reads();
         self.transfers(now);
         self.sample(now);
         if self.dirty || now >= self.summary_at {

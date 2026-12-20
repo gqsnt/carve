@@ -8,7 +8,14 @@ use carve_plugins::{ReplayLoad, ReplayTarget};
 pub(super) struct Pending {
     attempt: u64,
     review: bool,
+    mode: Playback,
     reply: ReplayLoad,
+}
+#[derive(Clone, Copy)]
+pub(super) enum Playback {
+    Play,
+    Paused,
+    Race,
 }
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -113,6 +120,14 @@ impl Server {
             .moderate
     }
     pub(super) fn archive(&mut self, id: usize, media: MediaId) -> Result<()> {
+        self.prepare_playback(id, media, Playback::Play)
+    }
+    pub(super) fn prepare_playback(
+        &mut self,
+        id: usize,
+        media: MediaId,
+        mode: Playback,
+    ) -> Result<()> {
         ensure!(self.host.setup().features.replays, "Spectating disabled");
         let review = matches!(media, MediaId::Report(_));
         ensure!(
@@ -127,11 +142,12 @@ impl Server {
         self.session_mut(id).context("not connected")?.archive = Some(Pending {
             attempt,
             review,
+            mode,
             reply,
         });
         Ok(())
     }
-    fn finish_archive(&mut self, id: usize) {
+    pub(crate) fn finish_archive(&mut self, id: usize) {
         let Some(s) = self.session(id) else { return };
         let active = s.reviewing && s.runner.watching();
         let review = active || s.archive.as_ref().is_some_and(|job| job.review);
@@ -158,11 +174,19 @@ impl Server {
             return;
         };
         match result {
-            Ok(Some(bot)) => {
-                s.focus = None;
-                s.reviewing = job.review;
-                s.runner.watch_archive(bot)
-            }
+            Ok(Some(bot)) => match job.mode {
+                Playback::Race => {
+                    if let Err(e) = s.runner.race_archive(bot) {
+                        s.notice(format_args!("{e}"));
+                    }
+                }
+                Playback::Paused | Playback::Play => {
+                    s.focus = None;
+                    s.reviewing = job.review;
+                    s.runner
+                        .watch_archive_at(bot, matches!(job.mode, Playback::Paused));
+                }
+            },
             Ok(None) => s.archive = Some(job),
             _ => s.notice(format_args!(
                 "Playback unavailable for this map revision and rate"

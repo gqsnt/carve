@@ -92,6 +92,8 @@ pub(crate) struct Peer {
     budget: interest::Budget,
     pub(crate) offer: Option<carve_net::WorldTransition>,
     pub(crate) ready: Option<carve_net::world::Prepared>,
+    pub(crate) browse: Option<carve_net::browse::Request>,
+    pub(crate) browse_at: Instant,
     pub(crate) navigation: Option<carve_net::world::Navigate>,
     pub(crate) invite: Invite,
     pub(crate) last: Instant,
@@ -133,6 +135,8 @@ impl Peer {
             offer: None,
             ready: None,
             navigation: None,
+            browse: None,
+            browse_at: now,
             invite,
             last: now,
             inbox: Inbox::default(),
@@ -832,6 +836,10 @@ impl Endpoint {
                         &mut peer.invite.security,
                         &ack,
                     );
+                }
+                if let Some((carve_net::reliable::Extension::BrowseAsk, data)) = reply.extension {
+                    peer.browse = Some(carve_net::browse::Request::decode(&data)?);
+                    return Some(());
                 }
                 if let Some(update) = reply.update {
                     if update.key == Key::Subscribe {

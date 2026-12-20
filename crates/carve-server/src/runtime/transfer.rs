@@ -208,6 +208,7 @@ impl ServerRuntime {
         }
     }
     pub(super) fn transfers(&mut self, now: Instant) {
+        let mut reads = ArrayVec::<_, 8>::new();
         let mut pending = ArrayVec::<_, { carve_net::MAX_RUNNERS }>::new();
         for (i, w) in self.worlds.iter_mut().enumerate() {
             if w.population() == 0 || w.quarantined {
@@ -218,6 +219,15 @@ impl ServerRuntime {
                     let Some(peer) = peer else {
                         continue;
                     };
+                    if peer.browse.is_some()
+                        && now >= peer.browse_at
+                        && !reads.is_full()
+                        && w.game.server.session(p).is_some_and(|s| !s.browse.waiting)
+                        && let Some(request) = peer.browse.take()
+                    {
+                        peer.browse_at = now + Duration::from_millis(80);
+                        reads.push((i, p, request));
+                    }
                     if let Some(nav) = peer.navigation.take()
                         && let Some(s) = w.game.server.session(p)
                     {
@@ -229,6 +239,9 @@ impl ServerRuntime {
                     }
                 }
             });
+        }
+        for (i, p, request) in reads {
+            self.guard_world(i, |hub| hub.browse_request(i, p, request, now));
         }
         for (i, p, enter) in pending {
             self.guard_world(i, |hub| {
