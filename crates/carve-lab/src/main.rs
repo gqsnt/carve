@@ -6,6 +6,9 @@ fn main() -> Result<()> {
     carve_sim::check_environment()?;
     let mut args = std::env::args_os().skip(1);
     let command = args.next().context("usage: carve-lab demo-info <path>")?;
+    if command == "seed-pool" {
+        return carve_lab::zones::seed_pool(args);
+    }
     if command == "replay-load" {
         return carve_lab::load::replay(args);
     }

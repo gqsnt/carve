@@ -25,6 +25,7 @@ sha2.workspace = true
 carve-plugins.workspace = true
 
 [dev-dependencies]
+carve-assets = { workspace = true, features = ["test-support"] }
 zstd.workspace = true
 socket2.workspace = true
 carve-server.workspace = true

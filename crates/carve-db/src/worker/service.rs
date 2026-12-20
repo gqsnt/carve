@@ -95,9 +95,23 @@ impl StorageService {
             Duration::ZERO,
             limits,
             recheck,
-            move || pg::PgStore::open(dsn, blobs, catalog, key),
+            move || pg::PgStore::open(dsn, Some(blobs), catalog, key),
         )
     }
+    /// Metadata-only operator access. Open the same administrative port
+    /// without a replay directory. Migrations requiring media fail closed.
+    #[cfg(feature = "postgres")]
+    pub fn postgres_catalog(dsn: &str) -> Result<Self> {
+        let dsn = dsn.to_owned();
+        Self::launch(
+            Durability::Postgres,
+            Duration::ZERO,
+            Limits::default(),
+            None,
+            move || pg::PgStore::open(dsn, None, Vec::new(), None),
+        )
+    }
+
     /// Offline observation only. Record receipts can precede unrelated
     /// moderation and account writes. Observe after the entire FIFO, before any
     /// periodic refresh. Dropping the release sender also covers errors.

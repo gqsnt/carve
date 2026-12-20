@@ -13,7 +13,7 @@ use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
 mod community;
 #[cfg(test)]
 mod udp;
-pub use community::bulk;
+pub use community::{bulk, seed_pool};
 
 struct Row<'a> {
     keys: &'a csv::StringRecord,

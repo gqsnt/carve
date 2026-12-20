@@ -52,7 +52,7 @@ pub(super) fn load(
     p: &mut Projection,
     scope: Refresh,
     catalog: &[String],
-    blobs: &FileBlobStore,
+    blobs: Option<&FileBlobStore>,
 ) -> Result<()> {
     use std::sync::Arc;
     match scope{
@@ -126,6 +126,7 @@ pub(super) fn load(
         validate_attempt(&record.run,&marks,None)?;
         if size<4*1024*1024 && p.ghosts.len()<32 && p.board(record.run.board).first().is_none_or(|old|record.run.elapsed_ns<old.run.elapsed_ns)
             && let Some(data)=r.try_get::<_,Option<&[u8]>>("cgh_sha256")?
+            && let Some(blobs)=blobs
             && let Ok(Some(frames))=blobs.get(Blob{kind:Kind::Ghost,sha256:hash(data)?}) {
             size+=frames.len();
             p.remember(record.id,frames);

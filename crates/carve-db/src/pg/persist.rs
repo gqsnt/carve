@@ -46,7 +46,7 @@ impl PgStore {
                 Err(_) => {}
             }
             #[cfg(feature = "test-support")]
-            if let Some(probe) = &self.blobs.probe {
+            if let Some(probe) = self.blobs.as_ref().and_then(|b| b.probe.as_ref()) {
                 probe.retries.fetch_add(1, Ordering::Relaxed);
             }
             // Leave queued admissions in the inbox while the connection
@@ -75,7 +75,7 @@ impl PgStore {
             match status.as_deref() {
                 Some("committed") => {
                     #[cfg(feature = "test-support")]
-                    if let Some(probe) = &self.blobs.probe {
+                    if let Some(probe) = self.blobs.as_ref().and_then(|b| b.probe.as_ref()) {
                         probe.ambiguous_recovered.fetch_add(1, Ordering::Release);
                     }
                     return Ok(std::mem::take(&mut previous.outcomes));
@@ -90,7 +90,7 @@ impl PgStore {
                 .iter()
                 .map(|v| {
                     blob::Prepared::stage(
-                        Some(&self.blobs),
+                        self.blobs.as_ref(),
                         v.run,
                         v.replay.as_deref(),
                         v.inputs.as_deref(),
@@ -156,7 +156,7 @@ impl PgStore {
                 return Err(e.into());
             }
             #[cfg(feature = "test-support")]
-            if let Some(probe) = &self.blobs.probe {
+            if let Some(probe) = self.blobs.as_ref().and_then(|b| b.probe.as_ref()) {
                 let upper = start.elapsed().as_nanos() as u64;
                 probe
                     .locks

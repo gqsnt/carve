@@ -15,7 +15,7 @@ pub(super) struct PgStore {
     plan: records::Plan,
     config: Config,
     listener: Option<Client>,
-    blobs: FileBlobStore,
+    blobs: Option<FileBlobStore>,
     sanction_key: Option<authority::SanctionKey>,
     catalog: Vec<String>,
     reconcile: Instant,
@@ -197,7 +197,7 @@ fn migrate_with(
 impl PgStore {
     pub(super) fn open(
         dsn: String,
-        blobs: FileBlobStore,
+        blobs: Option<FileBlobStore>,
         mut catalog: Vec<String>,
         sanction_key: Option<authority::SanctionKey>,
     ) -> Result<Self> {
@@ -209,7 +209,7 @@ impl PgStore {
             .parse()
             .context("invalid PostgreSQL connection configuration")?;
         let mut sql = connect(&config, "storage")?;
-        migrate(&mut sql, Some(&blobs))?;
+        migrate(&mut sql, blobs.as_ref())?;
         catalog.sort_unstable();
         catalog.dedup();
         let listener = Some(listen(&config)?);
@@ -277,9 +277,11 @@ fn write_zones(tx: &mut Transaction<'_>, map: MapId, zones: &[Zone]) -> Result<(
     Ok(())
 }
 mod admin_sql;
+const NO_ARCHIVE: &str = "catalog connection has no media archive";
 impl Engine for PgStore {
     fn pending_proof(&mut self, cursor: &mut i64) -> Result<Option<archive::PendingProof>> {
-        archive::Reader::Postgres(&mut self.sql, &self.blobs).pending(cursor)
+        archive::Reader::Postgres(&mut self.sql, self.blobs.as_ref().context(NO_ARCHIVE)?)
+            .pending(cursor)
     }
     fn finish_verification(
         &mut self,
@@ -295,14 +297,15 @@ impl Engine for PgStore {
     // lock wait and the time from lock request through durable acknowledgement.
     const TRANSACTION_ROWS: usize = 2;
     fn media(&mut self, id: archive::MediaId) -> Result<archive::Media> {
-        archive::Reader::Postgres(&mut self.sql, &self.blobs).media(id)
+        archive::Reader::Postgres(&mut self.sql, self.blobs.as_ref().context(NO_ARCHIVE)?).media(id)
     }
     fn mount(&mut self, revision: Revision) -> Result<Option<Hash>> {
-        let object = self.blobs.install(&revision)?;
+        let blobs = self.blobs.as_mut().context(NO_ARCHIVE)?;
+        let object = blobs.install(&revision)?;
         let mut tx = self.sql.transaction()?;
         authority::Tx::Pg(&mut tx).revision(object)?;
         tx.commit()?;
-        self.blobs.mounted(object);
+        blobs.mounted(object);
         Ok(Some(object.packed))
     }
     fn moderate(&mut self, d: Decision) -> Result<()> {
@@ -318,7 +321,9 @@ impl Engine for PgStore {
             .try_get(0)?)
     }
     fn unmount(&mut self, c: ContentIdentity) {
-        self.blobs.unmount(c);
+        if let Some(blobs) = &mut self.blobs {
+            blobs.unmount(c);
+        }
     }
     fn existing_map(&mut self, name: &str, directory: u32) -> Result<Option<MapId>> {
         self.sql
@@ -392,7 +397,7 @@ impl Engine for PgStore {
             .isolation_level(postgres::IsolationLevel::RepeatableRead)
             .read_only(true)
             .start()?;
-        projection::load(&mut tx, view, scope, &self.catalog, &self.blobs)?;
+        projection::load(&mut tx, view, scope, &self.catalog, self.blobs.as_ref())?;
         tx.commit()?;
         Ok(())
     }
@@ -456,6 +461,7 @@ impl Engine for PgStore {
         gate: RecordGate<'_>,
         retry: &mut dyn FnMut(&mut Self),
     ) -> Result<Vec<Outcome>> {
+        ensure!(self.blobs.is_some(), NO_ARCHIVE);
         gate.check_batch(batch)?;
         self.persist(batch, gate, retry)
     }
@@ -484,6 +490,8 @@ impl Engine for PgStore {
             bail!("missing replay")
         };
         self.blobs
+            .as_ref()
+            .context(NO_ARCHIVE)?
             .get(Blob {
                 kind: Kind::Ghost,
                 sha256: hash(data)?,

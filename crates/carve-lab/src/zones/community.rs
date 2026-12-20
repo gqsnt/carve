@@ -5,6 +5,8 @@ use carve_sim::game::ZoneMeta;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+mod pool;
+pub use pool::seed_pool;
 
 const PINS: [(&str, &str, &str); 2] = [
     (
@@ -157,16 +159,21 @@ pub(super) struct World {
 }
 impl World {
     pub(super) fn read(path: &Path, name: &str) -> Result<Self> {
-        let mut file = Bsp::open(path)?;
-        let directory = file.header().directory_id();
         let p = std::env::var_os("CARVE_PROPS")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| "props".into())
             .join(format!("{name}.cvp"));
-        let hulls = if p.try_exists()? {
-            carve_bsp::collision::read_hulls(file.header(), File::open(p)?)?
-        } else {
-            vec![]
+        Self::read_with_props(path, Some(&p))
+    }
+
+    fn read_with_props(path: &Path, props: Option<&Path>) -> Result<Self> {
+        let mut file = Bsp::open(path)?;
+        let directory = file.header().directory_id();
+        let hulls = match props {
+            Some(p) if p.try_exists()? => {
+                carve_bsp::collision::read_hulls(file.header(), File::open(p)?)?
+            }
+            _ => vec![],
         };
         let props = hulls.len();
         let level = file.level_with_props(hulls)?;
@@ -187,8 +194,8 @@ impl World {
 
     /// Reject bad spawn poses without requiring ground under airborne
     /// checkpoints, movement volumes or finish beams.
-    fn validate(&self, name: &str, zones: Vec<Zone>) -> Result<Courses> {
-        let cfg = Physics::for_map(name);
+    fn validate(&self, mode: carve_sim::Mode, zones: Vec<Zone>) -> Result<Courses> {
+        let cfg = mode.physics();
         for z in &zones {
             ensure!(self.extent.overlaps(z.bounds), "outside world bounds");
             if let Some(p) = z.spawn {
@@ -199,14 +206,7 @@ impl World {
                 );
             }
         }
-        let courses = Courses::compile(
-            &self.map,
-            cfg,
-            carve_sim::Mode::for_map(name),
-            0,
-            Source::Saved,
-            zones,
-        )?;
+        let courses = Courses::compile(&self.map, cfg, mode, 0, Source::Saved, zones)?;
         for c in &courses.tracks {
             if c.zones.iter().any(|z| z.kind == ZoneKind::Start) {
                 ensure!(
@@ -237,7 +237,7 @@ impl World {
             existing = db.zones(key)?;
             output = Some((db, key));
         }
-        let validated = self.validate(name, zones.clone())?;
+        let validated = self.validate(carve_sim::Mode::for_map(name), zones.clone())?;
         let mut retained = BTreeSet::new();
         if zones.iter().any(|z| z.kind.movement()) {
             let old = Courses::discover(
@@ -271,7 +271,7 @@ impl World {
                 }
             }
         }
-        let courses = self.validate(name, zones)?;
+        let courses = self.validate(carve_sim::Mode::for_map(name), zones)?;
         if let Some((db, key)) = output {
             let list = courses.zones();
             db.replace_zones(key, &list)?;
