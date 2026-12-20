@@ -8,7 +8,39 @@ use std::sync::Arc;
 const PART: usize = 1024;
 const BURST: usize = 6;
 pub const KEYS: usize = 13;
-const _: () = assert!(KEYS <= u32::BITS as usize);
+// Key is the closed CRV20 base enum. Its exhaustive downstream matches
+// and even the unassigned tags through 20 are compatibility witnesses.
+// Extensions share the same bounded reassembly and retry machinery.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Extension {
+    BrowseAsk = 21,
+    Browse = 22,
+    Tools = 23,
+}
+impl Extension {
+    const ALL: [Self; 3] = [Self::BrowseAsk, Self::Browse, Self::Tools];
+    const fn index(self) -> usize {
+        KEYS + (self as usize - 21)
+    }
+    pub const fn cap(self) -> usize {
+        match self {
+            Self::BrowseAsk => 512,
+            Self::Browse => 8192,
+            Self::Tools => 4096,
+        }
+    }
+}
+const LANES: usize = KEYS + Extension::ALL.len();
+const _: () = assert!(LANES <= u32::BITS as usize);
+fn index(tag: u8) -> Option<usize> {
+    Key::read(tag).map(Key::index).or_else(|| {
+        Extension::ALL
+            .get(usize::from(tag.checked_sub(21)?))
+            .map(|k| k.index())
+    })
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Key {
@@ -177,8 +209,8 @@ impl Rto {
 pub struct Channel {
     rto: Rto,
     clock: u32,
-    out: [Out; KEYS],
-    incoming: [In; KEYS],
+    out: [Out; LANES],
+    incoming: [In; LANES],
     cursor: usize,
     pending: u32,
 }
@@ -192,6 +224,7 @@ pub struct Update {
 pub struct Response {
     pub ack: Option<Packet>,
     pub update: Option<Update>,
+    pub extension: Option<(Extension, Vec<u8>)>,
 }
 impl Channel {
     /// Reserve one reusable sheet buffer at admission. All retransmissions
@@ -228,16 +261,20 @@ impl Channel {
         self.publish(key, Some(value.clone()))
     }
     pub fn publish(&mut self, key: Key, value: Option<Arc<[u8]>>) -> Result<u32> {
+        self.publish_lane(key.index(), key.cap(), value)
+    }
+    pub fn publish_extension(&mut self, extension: Extension, value: Arc<[u8]>) -> Result<u32> {
+        self.publish_lane(extension.index(), extension.cap(), Some(value))
+    }
+    fn publish_lane(&mut self, index: usize, cap: usize, value: Option<Arc<[u8]>>) -> Result<u32> {
         ensure!(
-            value
-                .as_ref()
-                .is_none_or(|v| (1..=key.cap()).contains(&v.len())),
+            value.as_ref().is_none_or(|v| (1..=cap).contains(&v.len())),
             "reliable state size"
         );
-        let s = &mut self.out[key.index()];
+        let s = &mut self.out[index];
         s.data = value.map(Payload::Shared);
         s.reset();
-        self.pending |= 1 << key.index();
+        self.pending |= 1 << index;
         Ok(s.generation)
     }
     pub fn generation(&self, key: Key) -> u32 {
@@ -276,9 +313,9 @@ impl Channel {
         }
         let mut idle = 0;
         let mut remaining = BURST;
-        while remaining > 0 && idle < KEYS {
+        while remaining > 0 && idle < LANES {
             let i = self.cursor;
-            self.cursor = (i + 1) % KEYS;
+            self.cursor = (i + 1) % LANES;
             idle += 1;
             let s = &mut self.out[i];
             if s.missing == 0 {
@@ -295,7 +332,11 @@ impl Channel {
             let start = part * PART;
             let end = data.len().min(start + PART);
             let p = codec::packet(PacketKind::Reliable, token, |b| {
-                b.u8(Key::ALL[i].tag())?;
+                b.u8(if i < KEYS {
+                    Key::ALL[i].tag()
+                } else {
+                    Extension::ALL[i - KEYS] as u8
+                })?;
                 b.u32(s.generation)?;
                 b.u32(data.len() as u32)?;
                 b.u8(part as u8)?;
@@ -336,29 +377,37 @@ impl Channel {
                         ))
                     })
                     .context("invalid ack")?;
-                let Some(key) = Key::read(key) else {
+                let Some(index) = index(key) else {
                     return Ok(response);
                 };
-                let s = &mut self.out[key.index()];
+                let s = &mut self.out[index];
                 if s.generation == generation && s.missing & got != 0 {
                     self.rto.sample(tick.wrapping_sub(sent));
                     s.missing &= !got;
                     if s.missing == 0 {
-                        self.pending &= !(1 << key.index());
+                        self.pending &= !(1 << index);
                     }
                 }
             }
             PacketKind::Reliable => {
                 let mut r = codec::Reader(p.payload);
                 let tag = r.u8().context("missing key")?;
+                let lane = index(tag);
                 let key = Key::read(tag);
+                let extension = lane
+                    .and_then(|i| i.checked_sub(KEYS))
+                    .map(|i| Extension::ALL[i]);
                 let generation = r.u32().context("missing generation")?;
                 let len = r.u32().context("missing size")? as usize;
                 let start = usize::from(r.u8().context("missing fragment")?) * PART;
                 let sent = r.u32().context("missing sent clock")?;
                 ensure!(
                     generation != 0
-                        && len <= key.map_or(128 * PART, Key::cap)
+                        && len
+                            <= key
+                                .map(Key::cap)
+                                .or_else(|| extension.map(Extension::cap))
+                                .unwrap_or(128 * PART)
                         && start < len.max(1)
                         && r.0.len() == PART.min(len - start),
                     "fragment bounds"
@@ -372,14 +421,18 @@ impl Channel {
                     })
                 };
                 let bit = 1u128 << (start / PART);
-                let Some(key) = key else {
+                let Some(i) = lane else {
                     // Unknown lanes require neither assembly nor retained state.
                     // Selectively ACK only the fragment actually received.
                     response.ack = ack(bit);
                     return Ok(response);
                 };
-                ensure!(server == key.from_client(), "wrong channel direction");
-                let s = &mut self.incoming[key.index()];
+                ensure!(
+                    server == key.map_or(extension == Some(Extension::BrowseAsk), Key::from_client),
+                    "wrong channel direction"
+                );
+                ensure!(extension.is_none() || len > 0, "empty extension");
+                let s = &mut self.incoming[i];
                 if generation != s.generation {
                     if s.generation != 0 && !after(generation, s.generation) {
                         return Ok(response);
@@ -393,7 +446,13 @@ impl Channel {
                 if s.got & bit == 0 {
                     s.data[start..start + r.0.len()].copy_from_slice(r.0);
                     s.got |= bit;
-                    if s.got == mask(len) {
+                    if s.got == mask(len)
+                        && let Some(ext) = extension
+                    {
+                        response.extension = Some((ext, std::mem::take(&mut s.data)));
+                    } else if s.got == mask(len)
+                        && let Some(key) = key
+                    {
                         response.update = Some(Update {
                             key,
                             generation,

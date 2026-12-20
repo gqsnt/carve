@@ -12,6 +12,7 @@ pub mod reliable;
 pub use browser::{Browser, Reply, query, query_while};
 pub mod hud;
 pub use hud::{Definitions, Readout, ReplayTimeline, Rewind, SlotId, TimerTone, Values, Watching};
+pub mod browse;
 mod codec;
 pub mod latency;
 pub mod menu;

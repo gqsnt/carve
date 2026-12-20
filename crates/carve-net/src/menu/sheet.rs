@@ -11,12 +11,12 @@ pub struct Selector {
     pub style: Style,
 }
 impl Selector {
-    fn write<const N: usize>(self, b: &mut Buffer<N>) -> Option<()> {
+    pub(crate) fn write<const N: usize>(self, b: &mut Buffer<N>) -> Option<()> {
         b.u16(self.track)?;
         b.u16(self.stage)?;
         b.u8(self.style.wire_id())
     }
-    fn read(r: &mut Reader<'_>) -> Option<Self> {
+    pub(crate) fn read(r: &mut Reader<'_>) -> Option<Self> {
         Some(Self {
             track: r.u16()?,
             stage: r.u16()?,

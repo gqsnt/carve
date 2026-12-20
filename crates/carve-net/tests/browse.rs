@@ -1,0 +1,206 @@
+use anyhow::{Context, Result};
+use carve_net::{
+    Name, Text,
+    browse::*,
+    decode,
+    menu::Selector,
+    reliable::{Channel, Extension},
+};
+
+fn records(jump: Jump) -> Ask {
+    Ask::Records {
+        map: Text::from("surf_test").unwrap(),
+        board: Selector::default(),
+        jump,
+    }
+}
+
+#[test]
+fn requests_are_bounded_versioned_and_directional() -> Result<()> {
+    for ask in [
+        Ask::Catalog {
+            channel: Some(1),
+            tiers: 0x101,
+            query: Name::from("srf").unwrap(),
+            page: 2,
+        },
+        records(Jump::Wr),
+        records(Jump::Pr),
+        records(Jump::Next),
+        records(Jump::Page(700)),
+        records(Jump::Search(Name::from("λ").unwrap())),
+        records(Jump::Group(6)),
+        records(Jump::Rank(5001)),
+        Ask::Leave,
+        Ask::Solo(Text::from("bhop_test").unwrap()),
+        Ask::SpecRecord {
+            generation: 3,
+            row_index: 9,
+            paused: true,
+        },
+        Ask::ToggleGhostRecord {
+            generation: 20,
+            row_index: 0,
+        },
+    ] {
+        let q = Request { serial: 42, ask };
+        let bytes = q.encode().context("valid request")?;
+        assert_eq!(Request::decode(&bytes), Some(q));
+        for i in 0..bytes.len() {
+            assert!(Request::decode(&bytes[..i]).is_none());
+        }
+        let mut junk = bytes.to_vec();
+        junk.push(1);
+        assert!(Request::decode(&junk).is_none());
+        junk.pop();
+        junk[0] += 1;
+        assert!(Request::decode(&junk).is_none());
+        let mut tx = Channel::default();
+        tx.publish_extension(Extension::BrowseAsk, bytes.clone())?;
+        let mut rx = Channel::server();
+        tx.emit(42, 1, false, |p| {
+            let frame = decode(p).unwrap();
+            assert!(rx.receive(&frame, false).is_err());
+            assert_eq!(
+                rx.receive(&frame, true).unwrap().extension,
+                Some((Extension::BrowseAsk, bytes.to_vec()))
+            );
+            assert!(rx.receive(&frame, true).unwrap().extension.is_none());
+        })
+        .context("request packet")?;
+    }
+    for ask in [
+        records(Jump::Group(7)),
+        records(Jump::Rank(0)),
+        records(Jump::Search(Name::new())),
+        Ask::Catalog {
+            channel: None,
+            tiers: 0x200,
+            query: Name::new(),
+            page: 1,
+        },
+        Ask::SpecRecord {
+            generation: 1,
+            row_index: 9,
+            paused: false,
+        },
+        Ask::SpecRecord {
+            generation: 0,
+            row_index: 1,
+            paused: true,
+        },
+        Ask::ToggleGhostRecord {
+            generation: 1,
+            row_index: 10,
+        },
+        Ask::Solo(Text::from("../bad").unwrap()),
+    ] {
+        assert!(Request { serial: 1, ask }.encode().is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn maximum_catalog_reassembles_once_after_replacement_and_reordering() -> Result<()> {
+    let p = Response {
+        serial: 2,
+        page: Page::Catalog(Box::new(Catalog {
+            total: MAPS as u32,
+            page: 1,
+            board_label: Name::from("Main · Normal").unwrap(),
+            rows: (0..MAPS)
+                .map(|i| Map {
+                    map: Text::from(&format!("{i:0192}")).unwrap(),
+                    ..Default::default()
+                })
+                .collect(),
+        })),
+    };
+    let bytes = p.encode().context("catalog")?;
+    assert_eq!(Response::decode(&bytes), Some(p));
+    assert!(Response::decode(&[0; 8193]).is_none());
+    let lane = Extension::Browse;
+    let mut tx = Channel::server();
+    for size in [0, lane.cap() + 1] {
+        assert!(tx.publish_extension(lane, vec![0; size].into()).is_err());
+    }
+    let mut packets = vec![];
+    for value in [vec![0x80; 4096].into(), bytes.clone()] {
+        tx.publish_extension(lane, value)?;
+        tx.emit(7, 3, false, |p| packets.push(p.clone()))
+            .context("fragments")?;
+    }
+    let mut rx = Channel::default();
+    let mut complete = 0;
+    for frame in packets.iter().rev().chain(packets.iter()) {
+        let p = decode(frame).context("valid packet")?;
+        assert!(rx.receive(&p, true).is_err());
+        let reply = rx.receive(&p, false)?;
+        if let Some((ext, data)) = reply.extension {
+            assert_eq!(ext, lane);
+            assert_eq!(&data[..], &*bytes);
+            complete += 1;
+        }
+        if let Some(ack) = reply.ack {
+            tx.receive(&decode(&ack).context("ack")?, true)?;
+        }
+    }
+    assert!(tx.settled());
+    assert_eq!(complete, 1);
+    Ok(())
+}
+
+#[test]
+fn tied_rows_and_empty_boards_reject_inconsistent_snapshots() {
+    assert_eq!(cutoffs(5001), [51, 251, 751, 1501, 2501, 5001]);
+    let mut p = Records {
+        generation: 5,
+        map: Map {
+            map: Text::from("bhop_test").unwrap(),
+            ..Default::default()
+        },
+        page: 1,
+        pages: 1,
+        available_styles: RANKED,
+        ..Default::default()
+    };
+    let response = |p: &Records| Response {
+        serial: 1,
+        page: Page::Records(Box::new(p.clone())),
+    };
+    let check = |p: &Records| {
+        let v = response(p);
+        let b = v.encode().unwrap();
+        assert_eq!(Response::decode(&b), Some(v));
+        for i in 0..b.len() {
+            assert!(Response::decode(&b[..i]).is_none());
+            let mut corrupted = b.to_vec();
+            corrupted[i] = 0xff;
+            let _ = Response::decode(&corrupted);
+        }
+    };
+    check(&p);
+    p.total = 2;
+    p.map.wr_ns = Some(100);
+    p.map.pr_ns = Some(100);
+    p.pr_rank = Some(2);
+    p.highlight_rank = Some(2);
+    p.group_cutoffs = cutoffs(2);
+    for rank in [1, 2] {
+        p.rows.push(Row {
+            rank,
+            group: group(p.group_cutoffs, rank),
+            player: Name::from("tie").unwrap(),
+            elapsed_ns: 100,
+            is_pr: rank == 2,
+            record_token: u64::from(rank),
+            ..Default::default()
+        });
+    }
+    check(&p);
+    p.rows[1].record_token = 1;
+    assert!(response(&p).encode().is_none());
+    p.rows[1].record_token = 2;
+    p.rows[0].diff_ns = 3;
+    assert!(response(&p).encode().is_none());
+}
