@@ -4047,6 +4047,33 @@ fn practice_swept_clock_rearms_without_rank_capture_or_tone_and_repeats() -> Res
 }
 
 #[test]
+fn flying_through_finish_is_a_single_unclocked_practice_crossing() -> Result<()> {
+    let m = map()?;
+    let mut h = host(&m)?;
+    let mut r = h.join(&m, "Flying", false)?;
+    h.command(&m, &mut r, "!noclip")?;
+    for _ in 0..250 {
+        step(&mut h, &m, &mut r, 1)?;
+        assert_eq!(r.practice_elapsed(), None);
+        if r.in_end() {
+            break;
+        }
+    }
+    assert!(r.in_end() && r.player.mode == MoveMode::Noclip);
+    let finish = r.completion().context("missing unclocked finish")?;
+    assert!(finish.practice && finish.elapsed_ns.is_none());
+    assert!(finish.wr_ns.is_none() && finish.pr_ns.is_none());
+    step(&mut h, &m, &mut r, 30)?;
+    assert!(!r.in_end());
+    assert_eq!(r.completion(), Some(finish));
+    assert_eq!(r.practice_crossings(), 1);
+    assert_eq!(r.capture_bytes(), 0);
+    assert!(r.timer_tone.is_none() && r.hud_facts().comparison.is_none());
+    assert!(h.storage().best(r.board(), None)?.is_none());
+    Ok(())
+}
+
+#[test]
 fn shared_input_timeline_preserves_real_stages_and_the_airborne_launch_before_tick_zero()
 -> Result<()> {
     use carve_plugins::detect;

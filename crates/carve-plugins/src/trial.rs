@@ -895,10 +895,15 @@ impl TrialState {
         mut inside: bool,
         events: &mut TrialEvents,
     ) -> Result<()> {
-        if t.player.mode == MoveMode::Noclip || t.movement.result.overflow {
+        // Flying through End is still a crossing. It can never compare
+        // a time, arm the clock at Start or manufacture a split.
+        let flying = t.player.mode == MoveMode::Noclip;
+        if flying || t.movement.result.overflow {
             self.restore_practice(None);
             self.comparison = None;
-            return Ok(());
+            if t.movement.result.overflow {
+                return Ok(());
+            }
         }
         let mut counted = 0;
         for edge in t.crossings()? {
@@ -914,7 +919,7 @@ impl TrialState {
             if route.start.map_or(z.kind == ZoneKind::Start, |i| i == gate) {
                 if edge.entering {
                     inside = true;
-                    self.restore_practice(Some(0));
+                    self.restore_practice((!flying).then_some(0));
                     self.stage = t.board.stage.max(1);
                     self.main.stats = Stats::default();
                     self.comparison = None;
@@ -928,7 +933,7 @@ impl TrialState {
                     .map_or(z.kind == ZoneKind::Finish, |i| i == gate)
                 {
                     self.practice_crossings = self.practice_crossings.wrapping_add(1);
-                    self.comparison = Some(Comparison {
+                    self.comparison = self.practice_clocked.then_some(Comparison {
                         gate: Gate::Finish,
                         speed: speed(t.player),
                         personal: None,
