@@ -104,6 +104,11 @@ impl ServerRuntime {
                 let Some(Viewer { grants, .. }) = self.viewer_at(i, p) else {
                     continue;
                 };
+                // Private membership must never partition a shared Hub payload.
+                let grants = Grants {
+                    vip: false,
+                    ..grants
+                };
                 let index = self
                     .directory
                     .audiences

@@ -3,6 +3,12 @@ use crate::admin::Ban;
 
 pub(super) fn read(tx: &mut Transaction<'_>) -> Result<Access> {
     let mut access = Access::default();
+    for r in tx.query(
+        "SELECT account_id,expires_at FROM account_entitlements WHERE tag='vip'",
+        &[],
+    )? {
+        access.vip.insert(AccountId(r.try_get(0)?), r.try_get(1)?);
+    }
     for r in tx.query("SELECT account_id,role,expires FROM roles", &[])? {
         access
             .roles

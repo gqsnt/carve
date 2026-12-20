@@ -2,6 +2,12 @@ use super::*;
 use crate::admin::Ban;
 pub(super) fn read(tx: &Connection) -> Result<Access> {
     let mut access = Access::default();
+    let mut vip =
+        tx.prepare("SELECT account_id,expires_at FROM account_entitlements WHERE tag='vip'")?;
+    let mut rows = vip.query([])?;
+    while let Some(r) = rows.next()? {
+        access.vip.insert(AccountId(r.get(0)?), r.get(1)?);
+    }
     let mut roles = tx.prepare("SELECT account_id,role,expires FROM roles")?;
     let mut rows = roles.query([])?;
     while let Some(r) = rows.next()? {

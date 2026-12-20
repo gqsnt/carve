@@ -71,6 +71,7 @@ impl FromStr for Role {
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Grants {
     pub owner: bool,
+    pub vip: bool,
     pub admin: bool,
     pub moderate: bool,
     pub edit: bool,
@@ -78,6 +79,7 @@ pub struct Grants {
 impl Grants {
     pub const OWNER: Self = Self {
         owner: true,
+        vip: true,
         admin: true,
         moderate: true,
         edit: true,
@@ -115,6 +117,7 @@ pub(crate) struct Ban {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Access {
     pub(crate) erased: BTreeSet<AccountId>,
+    pub(crate) vip: BTreeMap<AccountId, Expiry>,
     pub(crate) roles: BTreeMap<AccountId, Vec<(Role, Expiry)>>,
     pub(crate) mutes: BTreeMap<AccountId, Expiry>,
     pub(crate) bans: Vec<Ban>,
@@ -147,6 +150,7 @@ impl Access {
                 }
             }
         }
+        g.vip = g.owner || id.0 > 0 && self.vip.get(&id).is_some_and(|&until| active(until, now));
         g
     }
     pub fn erased(&self, id: AccountId) -> bool {
