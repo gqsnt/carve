@@ -74,7 +74,7 @@ fn edge(q: &Quad) -> f32 {
     q.rect[0] + 0.5 * q.rect[2]
 }
 
-fn anchors(c: &mut Canvas<'_>, g: &Game, ui: &Interface) -> [i32; 7] {
+fn anchors(c: &mut Canvas<'_>, g: &Game, ui: &Interface) -> [i32; 9] {
     let r = telemetry::Readings::new(g, ui);
     let mut b = Regions::default();
     let at = |q: &Quad| {
@@ -133,7 +133,23 @@ fn anchors(c: &mut Canvas<'_>, g: &Game, ui: &Interface) -> [i32; 7] {
         0
     };
     let sync = glyph(c.data, Label, '%');
-    [speed.round() as i32, vz, arrow, time, split, stage, sync]
+    let left_caption = at(&c.data[0]);
+    let right_caption = if r.watch {
+        glyph(c.data, Small, 'R')
+    } else {
+        left_caption
+    };
+    [
+        speed.round() as i32,
+        vz,
+        arrow,
+        time,
+        split,
+        stage,
+        sync,
+        left_caption,
+        right_caption,
+    ]
 }
 
 #[test]

@@ -141,39 +141,51 @@ impl Canvas<'_> {
             } else {
                 0.762
             };
-        let sw = if stage { 130. } else { 0. };
+        // Reserve digits for the entire course. Center the two cells as
+        // a unit without moving their captions at S9 → S10 or 99 → 100%.
+        let progress = stage.then(|| {
+            if s.stages > 1 {
+                (
+                    "STAGE",
+                    label!("S{}/{}", s.stage.max(1), s.stages),
+                    label!("S{0}/{0}", s.stages),
+                )
+            } else if s.checkpoints > 0 {
+                (
+                    "CP",
+                    label!("{}/{}", s.checkpoint, s.checkpoints),
+                    label!("{0}/{0}", s.checkpoints),
+                )
+            } else {
+                ("STAGE", label!("S1/1"), label!("S1/1"))
+            }
+        });
+        let cap = if r.replay { "RUN SYNC" } else { "SYNC" };
+        let sw = progress.as_ref().map_or(0., |(name, _, max)| {
+            self.width(Small, name) + 8. + self.width(Label, max)
+        });
         let tw = if sync {
-            if r.replay { 152. } else { 116. }
+            self.width(Small, cap) + 6. + self.width(Label, "100.0%")
         } else {
             0.
         };
-        let gap = if stage && sync { 16. } else { 0. };
+        let gap = if stage && sync { 26. } else { 0. };
         let width = sw + gap + tw;
         let x = cx - width * 0.5;
-        self.field = Some([x, y - 13., width, 26.]);
-        if stage {
-            let (cap, value) = if s.stages > 1 {
-                ("STAGE", label!("S{}/{}", s.stage.max(1), s.stages))
-            } else if s.checkpoints > 0 {
-                ("CP", label!("{}/{}", s.checkpoint, s.checkpoints))
-            } else {
-                ("STAGE", label!("S1/1"))
-            };
-            let edge = x + sw - 5.;
-            self.right(Small, cap, edge - self.width(Label, &value) - 8., y, SUB);
-            self.right(Label, &value, edge, y, PAPER);
+        self.field = Some([x - 5., y - 13., width + 10., 26.]);
+        if let Some((name, value, _)) = progress {
+            self.text(Small, name, x, y, SUB);
+            self.right(Label, &value, x + sw, y, PAPER);
         }
         if stage && sync {
             self.center(Body, "·", x + sw + gap * 0.5, y, SUB);
         }
         if sync {
-            let cap = if r.replay { "RUN SYNC" } else { "SYNC" };
             let value = r
                 .sync
                 .map_or_else(|| label!("—"), |v| label!("{:.1}%", f32::from(v) / 100.));
-            let edge = x + width - 5.;
-            self.right(Small, cap, edge - self.width(Label, "100.0%") - 6., y, SUB);
-            self.right(Label, &value, edge, y, PAPER);
+            self.text(Small, cap, x + sw + gap, y, SUB);
+            self.right(Label, &value, x + width, y, PAPER);
         }
     }
 
