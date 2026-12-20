@@ -60,11 +60,20 @@ impl Timing {
                     number,
                     entered,
                 })?,
-                TrialEdge::Start => events.emit(Event::Start)?,
+                TrialEdge::PracticeStart => r.clear_result(),
+                TrialEdge::PracticeFinish(elapsed) => r.practice_finish(elapsed),
+                TrialEdge::Start => {
+                    r.clear_result();
+                    r.launch_rank = r.card.rank;
+                    events.emit(Event::Start)?;
+                }
                 TrialEdge::Split(split) => events.emit(Event::Split(split))?,
                 TrialEdge::Finish(index) => {
                     let (run, splits, replay) = self.0.take(index);
-                    let main = run.board == frame.board;
+                    let main = run.board == r.board;
+                    if main {
+                        r.complete(run);
+                    }
                     // Stage edges inside a main attempt must never replace its finish.
                     if main && let Some(data) = replay.as_deref() {
                         completed = Some(ReplayLoad::personal(run, &r.name, splits, data));
@@ -85,15 +94,16 @@ impl Timing {
                         continue;
                     }
                     events.eligible += 1;
+                    let course = r.active.track(r.track).context("missing active track")?;
                     let manifest = cin::VerificationManifest::new(
-                        frame.cfg,
-                        frame.mode,
-                        frame.board.stage,
-                        frame.course,
-                        frame.player,
-                        frame.io,
+                        s.physics(),
+                        s.setup().mode,
+                        r.board.stage,
+                        course,
+                        &r.player,
+                        &r.io,
                     )?;
-                    let inputs = r.inputs.seal(&manifest, frame.course, run, splits)?;
+                    let inputs = r.inputs.seal(&manifest, course, run, splits)?;
                     let attempt = rules.submission(
                         s.shared.playback_map.as_ref(),
                         run,
@@ -159,8 +169,11 @@ impl Plugin for Timing {
         {
             r.change_attempt();
         }
-        if r.phase() == Phase::Practice {
+        if r.phase() == Phase::Practice && prior != Phase::Practice {
             r.stance = Stance::Practice;
+            r.clear_result();
+            r.timer_tone = None;
+            r.inputs.clear();
         }
         Ok(())
     }

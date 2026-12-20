@@ -78,11 +78,14 @@ impl Runner {
         });
         if self.phase() == Phase::Finished {
             self.card.rank_gain = self
-                .launch_rank
-                .zip(self.card.rank)
-                .and_then(|(old, (new, _))| (i64::from(old) - i64::from(new)).try_into().ok());
+                .card
+                .rank
+                .and_then(|rank| completion::gain(self.launch_rank, rank));
         }
         let pr = ranking.personal.map(|(_, r)| r);
+        if let (Some(record), Some(rank)) = (&pr, self.card.rank) {
+            self.results.rank(record.id, rank);
+        }
         let world = if let Some(record) = &wr {
             Self::line(db, record.id)?
         } else {
@@ -363,7 +366,6 @@ impl Plugin for PersonalBests {
     fn on_event(&mut self, s: &mut Services<'_>, r: &mut Runner, event: Event) -> Result<()> {
         match event {
             Event::Start => {
-                r.launch_rank = r.card.rank.map(|(place, _)| place);
                 r.card.finish = None;
                 r.card.rank_gain = None;
             }
@@ -394,6 +396,7 @@ impl Plugin for PersonalBests {
             Event::Complete(run, result) => {
                 let status = status(result);
                 if run.board == r.board {
+                    r.results.confirm(result);
                     finish(r, run, result);
                     if !s.shared.db.live()
                         || s.shared.db.durability() == carve_db::Durability::Volatile

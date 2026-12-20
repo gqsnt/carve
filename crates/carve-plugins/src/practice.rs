@@ -13,8 +13,31 @@ pub struct SaveInfo {
     pub stage: u16,
     pub speed: u32,
     pub elapsed_ns: u64,
+    pub clocked: bool,
 }
 impl Runner {
+    pub fn practice_elapsed(&self) -> Option<u64> {
+        (self.phase() == Phase::Practice && self.timer.practice_clocked)
+            .then_some(self.timer.practice_elapsed_ns)
+    }
+
+    fn clock_for_save(&self) -> Option<u64> {
+        match self.phase() {
+            Phase::Running | Phase::Ready => Some(self.timer.main.elapsed),
+            Phase::Practice => self.practice_elapsed(),
+            _ => None,
+        }
+    }
+
+    fn relocate(&mut self, s: &Services<'_>) -> Result<()> {
+        self.timer.relocate(
+            s.course(self.track)?,
+            s.physics(),
+            &self.player,
+            self.board.stage,
+        )
+    }
+
     pub fn saves(&self) -> impl ExactSizeIterator<Item = SaveInfo> + '_ {
         self.practice.stack.iter().map(|s| s.info)
     }
@@ -44,7 +67,13 @@ impl Practice {
         self.selected = 0;
     }
 
-    fn push(&mut self, player: Player, io: &MapState, stage: u16, elapsed_ns: u64) -> Result<()> {
+    fn push(
+        &mut self,
+        player: Player,
+        io: &MapState,
+        stage: u16,
+        elapsed: Option<u64>,
+    ) -> Result<()> {
         ensure!(
             self.stack.len() < SAVE_LIMIT,
             "Checkpoints full ({SAVE_LIMIT}/{SAVE_LIMIT}) — delete a slot with !delsave [N] or !clearsaves"
@@ -53,7 +82,8 @@ impl Practice {
             info: SaveInfo {
                 stage,
                 speed: player.velocity.truncate().length().round() as u32,
-                elapsed_ns,
+                elapsed_ns: elapsed.unwrap_or(0),
+                clocked: elapsed.is_some(),
             },
             player,
             io: io.clone(),
@@ -82,7 +112,11 @@ impl Practice {
         Ok(slot)
     }
 
-    fn transfer(&mut self, delta: i32, number: Option<usize>) -> Result<(Player, MapState)> {
+    fn transfer(
+        &mut self,
+        delta: i32,
+        number: Option<usize>,
+    ) -> Result<(Player, MapState, SaveInfo)> {
         ensure!(!self.stack.is_empty(), "no saved locations");
         let index = if let Some(n) = number {
             ensure!((1..=self.stack.len()).contains(&n), "unknown save number");
@@ -92,7 +126,7 @@ impl Practice {
         };
         let save = self.stack.get(index).context("missing save")?;
         self.selected = index;
-        Ok((save.player, save.io.clone()))
+        Ok((save.player, save.io.clone(), save.info))
     }
 }
 
@@ -203,6 +237,8 @@ fn from_replay(s: &Services<'_>, r: &mut Runner) -> Result<()> {
     r.io = io;
     r.practice();
     r.timer.stage = stage;
+    r.timer.restore_practice(Some(elapsed.0));
+    r.relocate(s)?;
     r.notice(format_args!("Practice from replay • {elapsed}"));
     Ok(())
 }
@@ -238,8 +274,8 @@ impl Plugin for PracticeCommands {
                     p.mode = MoveMode::Walk;
                     p.velocity = carve_sim::Vec3::ZERO;
                 }
-                r.practice
-                    .push(p, &r.io, r.timer.stage, r.timer.main.elapsed)?;
+                let elapsed = r.clock_for_save();
+                r.practice.push(p, &r.io, r.timer.stage, elapsed)?;
                 let n = r.practice.counts().1;
                 r.notice(format_args!("Saved location {n}"));
             }
@@ -267,7 +303,7 @@ impl Plugin for PracticeCommands {
                 } else {
                     Some(cmd.args.parse::<usize>().context("!tele [number]")?)
                 };
-                let (player, io) = r.practice.transfer(delta, n)?;
+                let (player, io, saved) = r.practice.transfer(delta, n)?;
                 // Invalid selections leave the spectator and their camera alone.
                 r.back();
                 r.player = player;
@@ -275,6 +311,10 @@ impl Plugin for PracticeCommands {
                 r.inputs.restart();
                 r.view_epoch = r.view_epoch.wrapping_add(1);
                 r.practice();
+                r.timer.stage = saved.stage;
+                r.timer
+                    .restore_practice(saved.clocked.then_some(saved.elapsed_ns));
+                r.relocate(s)?;
                 let (i, len) = r.practice.counts();
                 r.notice(format_args!("Practice • location {i}/{len}"));
             }
@@ -295,6 +335,7 @@ impl Plugin for PracticeCommands {
                 r.io = s.initial_io();
                 r.inputs.restart();
                 r.practice();
+                r.relocate(s)?;
                 r.notice(format_args!(
                     "Noclip {} • practice",
                     if active { "on" } else { "off" }
@@ -305,7 +346,16 @@ impl Plugin for PracticeCommands {
                     r.restart(s, r.track)?;
                     r.notice(format_args!("Practice off • run reset"));
                 } else {
+                    let elapsed = r.clock_for_save();
+                    let stats = r.timer.main.stats;
                     r.practice();
+                    r.relocate(s)?;
+                    if r.timer.in_start && r.player.mode != MoveMode::Noclip {
+                        r.timer.restore_practice(Some(0));
+                    } else {
+                        r.timer.restore_practice(elapsed);
+                        r.timer.main.stats = stats;
+                    }
                     r.notice(format_args!("Practice on"));
                 }
             }
@@ -356,6 +406,7 @@ fn transfer(s: &Services<'_>, r: &mut Runner, pose: Pose, label: &str) -> Result
     r.inputs.restart();
     r.view_epoch = r.view_epoch.wrapping_add(1);
     r.practice();
+    r.relocate(s)?;
     r.notice(format_args!("Practice • {label} teleport"));
     Ok(())
 }

@@ -182,6 +182,12 @@ impl Capture {
 
 pub struct TrialState {
     pub(super) main: Attempt,
+    /// Separate from the competitive attempt, recorder and input proof.
+    pub practice_clocked: bool,
+    pub practice_elapsed_ns: u64,
+    pub in_start: bool,
+    pub in_end: bool,
+    pub practice_crossings: u64,
     pub stage: u16,
     pub stages: u16,
     pub checkpoints: u16,
@@ -220,6 +226,8 @@ pub(super) enum TrialEdge {
     Start,
     Split(Split),
     Finish(usize),
+    PracticeStart,
+    PracticeFinish(Option<u64>),
 }
 
 pub struct FinishFact {
@@ -574,6 +582,15 @@ impl Course {
 }
 
 impl Route<'_> {
+    fn ending(&self, c: &Course, p: &Player, cfg: Physics) -> bool {
+        let hull = cfg.body.hull(p.ducked);
+        c.zones.iter().enumerate().any(|(i, z)| {
+            self.finish.map_or(z.kind == ZoneKind::Finish, |id| {
+                id == i - usize::from(z.branch)
+            }) && c.contains(i, p.position, hull)
+        })
+    }
+
     fn starting(&self, c: &Course, p: &Player, cfg: Physics) -> bool {
         let hull = cfg.body.hull(p.ducked);
         if let Some(i) = self.start {
@@ -815,6 +832,11 @@ impl TrialState {
     pub fn new(cfg: Physics, record: bool) -> Self {
         Self {
             main: Attempt::new(cfg, record),
+            practice_clocked: false,
+            practice_elapsed_ns: 0,
+            practice_crossings: 0,
+            in_start: false,
+            in_end: false,
             section: None,
             stage: 1,
             stages: 1,
@@ -825,6 +847,8 @@ impl TrialState {
 
     fn set(&mut self, phase: Phase) {
         self.main.set(phase);
+        self.practice_clocked = false;
+        self.practice_elapsed_ns = 0;
         if let Some(section) = &mut self.section {
             section.set(Phase::Idle);
         }
@@ -844,9 +868,100 @@ impl TrialState {
         self.set(Phase::Practice);
     }
 
+    pub(super) fn restore_practice(&mut self, elapsed: Option<u64>) {
+        self.practice_clocked = elapsed.is_some();
+        self.practice_elapsed_ns = elapsed.unwrap_or(0);
+    }
+
+    pub(super) fn relocate(
+        &mut self,
+        c: &Course,
+        cfg: Physics,
+        p: &Player,
+        stage: u16,
+    ) -> Result<()> {
+        let route = c.route(stage)?;
+        self.in_start = route.starting(c, p, cfg);
+        self.in_end = route.ending(c, p, cfg);
+        Ok(())
+    }
+
+    /// The same swept fractions as a timed run, without opening a
+    /// capture. A teleport arrival can arm a start but never awards a finish.
+    fn step_practice(
+        &mut self,
+        t: &TrialFrame<'_>,
+        route: Route<'_>,
+        mut inside: bool,
+        events: &mut TrialEvents,
+    ) -> Result<()> {
+        if t.player.mode == MoveMode::Noclip || t.movement.result.overflow {
+            self.restore_practice(None);
+            self.comparison = None;
+            return Ok(());
+        }
+        let mut counted = 0;
+        for edge in t.crossings()? {
+            let at = (f64::from(edge.fraction) * t.dt() as f64).round() as u64;
+            if self.practice_clocked && !inside {
+                self.practice_elapsed_ns = self
+                    .practice_elapsed_ns
+                    .saturating_add(at.saturating_sub(counted));
+            }
+            counted = at;
+            let z = t.course.zones[edge.index];
+            let gate = edge.index - usize::from(z.branch);
+            if route.start.map_or(z.kind == ZoneKind::Start, |i| i == gate) {
+                if edge.entering {
+                    inside = true;
+                    self.restore_practice(Some(0));
+                    self.stage = t.board.stage.max(1);
+                    self.main.stats = Stats::default();
+                    self.comparison = None;
+                } else if inside && !self.in_start {
+                    inside = false;
+                    events.emit(TrialEdge::PracticeStart)?;
+                }
+            } else if edge.entering && !edge.arrival {
+                if route
+                    .finish
+                    .map_or(z.kind == ZoneKind::Finish, |i| i == gate)
+                {
+                    self.practice_crossings = self.practice_crossings.wrapping_add(1);
+                    self.comparison = Some(Comparison {
+                        gate: Gate::Finish,
+                        speed: speed(t.player),
+                        personal: None,
+                        world: None,
+                    });
+                    events.emit(TrialEdge::PracticeFinish(
+                        self.practice_clocked.then_some(self.practice_elapsed_ns),
+                    ))?;
+                } else if z.kind == ZoneKind::Stage && t.board.stage == 0 {
+                    self.stage = (2 + t
+                        .course
+                        .gates
+                        .iter()
+                        .take_while(|&&id| id != gate)
+                        .filter(|&&id| t.course.zones[id].kind == ZoneKind::Stage)
+                        .count() as u16)
+                        .min(self.stages);
+                }
+            }
+        }
+        if self.practice_clocked && !self.in_start && !inside {
+            self.practice_elapsed_ns = self
+                .practice_elapsed_ns
+                .saturating_add(t.dt().saturating_sub(counted));
+        }
+        Ok(())
+    }
+
     pub fn reset(&mut self, course: &Course, cfg: Physics, p: &Player, stage: u16) -> Result<()> {
         let route = course.route(stage)?;
         let inside = route.starting(course, p, cfg);
+        self.in_start = inside;
+        self.in_end = route.ending(course, p, cfg);
         ensure!(
             inside || stage == 0,
             "Stage spawn is outside the start zone"
@@ -900,30 +1015,12 @@ impl TrialState {
     pub fn step(&mut self, t: TrialFrame<'_>, events: &mut TrialEvents) -> Result<()> {
         events.clear();
         self.observe_untimed(t.mode, t.player, t.movement);
+        let route = t.course.route(t.board.stage)?;
+        let was_in_start = self.in_start;
+        self.in_start = route.starting(t.course, t.player, t.cfg);
+        self.in_end = route.ending(t.course, t.player, t.cfg);
         if self.main.phase == Phase::Practice {
-            // Walking through a finish in practice is a quiet visual edge.
-            // There is no competitive clock, award, capture, or audio event.
-            // Never infer success from occupancy, a skip, or noclip.
-            if t.player.mode != MoveMode::Noclip && !t.movement.result.overflow {
-                let route = t.course.route(t.board.stage)?;
-                for edge in t.crossings()? {
-                    let z = t.course.zones[edge.index];
-                    if !edge.arrival
-                        && edge.entering
-                        && route.finish.map_or(z.kind == ZoneKind::Finish, |i| {
-                            i == edge.index - usize::from(z.branch)
-                        })
-                    {
-                        self.comparison = Some(Comparison {
-                            gate: Gate::Finish,
-                            speed: speed(t.player),
-                            personal: None,
-                            world: None,
-                        });
-                    }
-                }
-            }
-            return Ok(());
+            return self.step_practice(&t, route, was_in_start, events);
         }
         if t.player.mode == MoveMode::Noclip {
             return Ok(());
@@ -935,7 +1032,6 @@ impl TrialState {
         if t.course.zones.is_empty() {
             return Ok(());
         }
-        let route = t.course.route(t.board.stage)?;
         let full_staged = t.board.stage == 0 && self.stages > 1;
         let inside_single = |p: &Player| {
             route.start.is_none() && t.course.single_start(p.position, t.cfg.body.hull(p.ducked))

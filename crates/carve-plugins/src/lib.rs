@@ -4,6 +4,8 @@ pub mod cin;
 pub mod command;
 use command::{Action, Handler};
 pub use command::{Command, CommandTable, bindable, runner_commands};
+mod completion;
+pub use completion::Completion;
 mod competition;
 pub use competition::*;
 pub mod courses;
@@ -386,7 +388,8 @@ pub struct Runner {
     ext: Option<Box<extensions::Runtime>>,
     lines: records::Lines,
     card: CourseSummary,
-    launch_rank: Option<u32>,
+    launch_rank: Option<(u32, u32)>,
+    results: completion::Results,
     /// Changed by explicit view/position resets. Clients discard stale look deltas.
     pub view_epoch: u32,
     /// The first two physical poses keep their CRV20 indices. A replay
@@ -548,6 +551,9 @@ impl Runner {
     fn practice(&mut self) {
         self.change_attempt();
         self.stance = Stance::Practice;
+        self.inputs.clear();
+        self.clear_result();
+        self.timer_tone = None;
         self.timer.practice();
     }
     pub fn watching(&self) -> bool {
@@ -559,6 +565,7 @@ impl Runner {
     pub fn watch_live(&mut self) {
         self.change_attempt();
         self.stance = Stance::Spectate;
+        self.clear_result();
         self.inputs.clear();
         self.leave_replay();
         self.pending_replay = None;
@@ -732,6 +739,7 @@ impl Runner {
         self.track = track;
         self.branch = branch;
         self.timer_tone = None;
+        self.clear_result();
         self.launch_rank = None;
         self.card.finish = None;
         self.card.rank_gain = None;
@@ -1026,6 +1034,7 @@ impl Host {
                 ..Default::default()
             },
             launch_rank: None,
+            results: completion::Results::default(),
             player: Player::default(),
             selection: None,
             io: MapState::default(),
@@ -1288,12 +1297,14 @@ impl Host {
         let result = if runner.watching() {
             Step::default()
         } else {
-            if runner.phase() != Phase::Running
-                && (runner.phase() != Phase::Ready || before.grounded())
-            {
-                runner.inputs.idle();
+            if runner.phase() != Phase::Practice {
+                if runner.phase() != Phase::Running
+                    && (runner.phase() != Phase::Ready || before.grounded())
+                {
+                    runner.inputs.idle();
+                }
+                runner.inputs.push(&before, &runner.io, input)?;
             }
-            runner.inputs.push(&before, &runner.io, input)?;
             map.step_course(
                 &services.physics(),
                 Some(

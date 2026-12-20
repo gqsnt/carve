@@ -148,6 +148,14 @@ fn ranked_main_stage_bonus_styles_and_bots_across_wal_reopen() -> Result<()> {
         );
         assert_eq!((fin.stage, fin.stages), (2, 2));
         assert!(r.notice.text.contains("New WR"));
+        let card = r.completion().context("main completion")?;
+        assert_eq!(
+            card.serial, 1,
+            "section finishes do not advance the main serial"
+        );
+        assert_eq!(card.outcome, Some(carve_plugins::TimerEdge::WorldRecord));
+        assert_eq!(card.elapsed_ns, Some(fin.elapsed_ns));
+        assert_eq!(card.rank, Some((1, 1)));
         let board = r.board();
         let db = h.storage();
         let rec = db.best(board, None)?.context("missing WR")?;
@@ -1778,6 +1786,7 @@ fn practice_from_replay_is_transactional_and_resumes_the_exact_frame() -> Result
     let prev = r.ghosts[1].as_ref().context("PR")?.pose;
     h.command(&m, &mut r, "!seek step")?;
     let frame = r.ghosts[1].as_ref().context("PR")?.pose;
+    let replay_elapsed = r.hud_facts().elapsed_ns;
     let io = r.view_io().clone();
     let epoch = r.view_epoch;
     h.command(&m, &mut r, "!practice")?;
@@ -1796,6 +1805,7 @@ fn practice_from_replay_is_transactional_and_resumes_the_exact_frame() -> Result
     );
     assert_eq!(r.io, io);
     assert!(r.notice.text.starts_with("Practice from replay"));
+    assert_eq!(r.practice_elapsed(), Some(replay_elapsed));
     for exit in ["!spec", "!spec off", "!r"] {
         h.command(&m, &mut r, "!spec")?;
         assert_eq!(r.playback().context("resumed")?.tick, 52);
@@ -3928,5 +3938,110 @@ fn personal_tapes_are_quiet_bounded_and_never_adopted_by_a_new_runner() -> Resul
     let mut fresh = h.join(&m, "viewer", false)?;
     assert_eq!(fresh.saved_ghosts(), [None; 3]);
     assert!(h.command(&m, &mut fresh, "!spec s2").is_err());
+    Ok(())
+}
+
+#[test]
+fn practice_clock_carries_mid_run_and_restores_both_kinds_of_checkpoint() -> Result<()> {
+    let m = map()?;
+    let mut h = host(&m)?;
+    let mut r = h.join(&m, "Clock", false)?;
+    step(&mut h, &m, &mut r, 132)?;
+    assert_eq!(r.phase(), Phase::Running);
+    let elapsed = r.hud_facts().elapsed_ns;
+    assert!(elapsed > 0 && r.stage() == 2);
+    h.command(&m, &mut r, "!p")?;
+    assert_eq!(r.practice_elapsed(), Some(elapsed));
+    assert_eq!(r.hud_facts().elapsed_ns, 0, "competitive time");
+    assert_eq!(r.capture_bytes(), 0);
+    h.command(&m, &mut r, "!save")?;
+    let saved = r.player;
+    step(&mut h, &m, &mut r, 3)?;
+    assert_eq!(r.practice_elapsed(), Some(elapsed + 30_000_000));
+    h.command(&m, &mut r, "!noclip")?;
+    assert_eq!(r.practice_elapsed(), None);
+    h.command(&m, &mut r, "!save")?;
+    h.command(&m, &mut r, "!noclip")?;
+    step(&mut h, &m, &mut r, 3)?;
+    assert_eq!(r.practice_elapsed(), None);
+    h.command(&m, &mut r, "!teleprev")?;
+    assert_eq!(r.player, saved);
+    assert_eq!((r.stage(), r.practice_elapsed()), (2, Some(elapsed)));
+    h.command(&m, &mut r, "!telenext")?;
+    assert_eq!(r.practice_elapsed(), None);
+    h.command(&m, &mut r, "!tele 1")?;
+    assert_eq!(r.practice_elapsed(), Some(elapsed));
+    h.command(&m, &mut r, "!s2")?;
+    assert_eq!(r.practice_elapsed(), None);
+    assert_eq!(r.phase(), Phase::Practice);
+    h.command(&m, &mut r, "!tele 1")?;
+    assert_eq!(r.practice_elapsed(), Some(elapsed));
+    h.command(&m, &mut r, "!end")?;
+    assert_eq!(r.practice_elapsed(), None);
+    assert!(r.completion().is_none() && r.hud_facts().comparison.is_none());
+    assert_eq!(r.practice_crossings(), 0);
+    assert!(h.storage().best(r.board(), None)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn practice_swept_clock_rearms_without_rank_capture_or_tone_and_repeats() -> Result<()> {
+    let m = map()?;
+    let mut h = host(&m)?;
+    let mut r = h.join(&m, "Practice", false)?;
+    h.command(&m, &mut r, "!p")?;
+    assert_eq!(r.practice_elapsed(), Some(0));
+    step(&mut h, &m, &mut r, 10)?;
+    assert!(r.in_start());
+    assert_eq!(r.practice_elapsed(), Some(0));
+    step(&mut h, &m, &mut r, 50)?;
+    assert!(!r.in_start() && r.practice_elapsed().is_some_and(|ns| ns > 0));
+    h.command(&m, &mut r, "!save")?;
+    for _ in 0..200 {
+        step(&mut h, &m, &mut r, 1)?;
+        if r.in_end() {
+            break;
+        }
+    }
+    let first = r.completion().context("clocked practice crossing")?;
+    assert!(r.in_end() && first.practice);
+    let clock = first.elapsed_ns.context("clocked")?;
+    assert!((1_800_000_000..2_000_000_000).contains(&clock));
+    assert_eq!(r.practice_crossings(), 1);
+    assert!(r.timer_tone.is_none() && r.context().finish.is_none());
+    assert_eq!(r.capture_bytes(), 0);
+    step(&mut h, &m, &mut r, 30)?;
+    assert!(!r.in_end());
+    assert_eq!(r.completion(), Some(first));
+    h.command(&m, &mut r, "!tele")?;
+    assert!(r.completion().is_none() && r.hud_facts().comparison.is_none());
+    step(&mut h, &m, &mut r, 166)?;
+    let second = r.completion().context("repeated crossing")?;
+    assert_eq!(second.elapsed_ns, first.elapsed_ns);
+    assert!(second.serial > first.serial);
+    h.command(&m, &mut r, "!tele")?;
+    h.command(&m, &mut r, "!noclip")?;
+    h.command(&m, &mut r, "!noclip")?;
+    step(&mut h, &m, &mut r, 210)?;
+    let third = r.completion().context("unclocked crossing")?;
+    assert!(third.serial > second.serial && third.practice);
+    assert_eq!(
+        (third.elapsed_ns, third.pr_ns, third.wr_ns),
+        (None, None, None)
+    );
+    assert_eq!(r.practice_crossings(), 3);
+    assert!(r.timer_tone.is_none());
+    assert!(h.storage().best(r.board(), None)?.is_none());
+    // Walk back through a real start edge after invalidation.
+    r.player.position.x = 50.;
+    r.player.velocity.x = -300.;
+    for _ in 0..5 {
+        h.step(&m, &mut r, UserCmd::default())?;
+    }
+    assert!(r.in_start() && r.hud_facts().comparison.is_none());
+    assert_eq!(r.practice_elapsed(), Some(0));
+    assert_eq!(r.completion(), Some(third));
+    step(&mut h, &m, &mut r, 40)?;
+    assert!(r.completion().is_none());
     Ok(())
 }

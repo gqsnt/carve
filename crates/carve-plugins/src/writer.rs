@@ -250,6 +250,9 @@ impl Host {
         let outcome = match &receipt.result {
             Ok(outcome) => *outcome,
             Err(e) => {
+                if r.pending_finish == Some(pending.id) {
+                    r.results.clear();
+                }
                 if r.just_finished(pending.id) {
                     r.timer.main.phase = Phase::Invalid;
                     r.timer.comparison = None;
@@ -268,6 +271,11 @@ impl Host {
         // A restart, board change or reconnect must never restore the old
         // finish panel, overwrite an active split, or invalidate live play.
         if pending.main {
+            if r.board == run.board && r.pending_finish == Some(pending.id) {
+                // A finish teleport may have already rearmed the timer.
+                // Only enrich the retained result, never the active run.
+                r.results.confirm(outcome);
+            }
             if r.board != run.board || !r.just_finished(pending.id) {
                 // Publication still refreshes the board. A superseded
                 // capture must not produce a new finish or command echo.
