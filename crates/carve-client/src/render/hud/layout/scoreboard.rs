@@ -1,3 +1,4 @@
+use super::super::{course_name, plural};
 use super::*;
 use carve_net::Standing;
 
@@ -12,7 +13,11 @@ pub(crate) struct Scores {
     targets: [Option<carve_net::SessionId>; carve_net::SCORE_PAGE],
 }
 impl Scores {
-    pub(crate) fn new(size: [f32; 2], board: Option<&carve_net::Scoreboard>) -> Self {
+    pub(crate) fn new(
+        size: [f32; 2],
+        board: Option<&carve_net::Scoreboard>,
+        focus: Option<carve_net::SessionId>,
+    ) -> Self {
         let n = board.map_or(1, |b| b.slots.iter().flatten().count()).max(1) as f32;
         let row = ((size[1] * 0.83 - 162.) / n).clamp(14., 39.);
         let width = (size[0] * 0.68).clamp(655., 800.).min(size[0] - 18.);
@@ -31,7 +36,8 @@ impl Scores {
                 .filter_map(|(i, r)| Some((i, r.as_ref()?)))
                 .enumerate()
             {
-                if index != b.viewer as usize && !runner.spectating {
+                if index != b.viewer as usize && !runner.spectating && Some(runner.session) != focus
+                {
                     layout.targets[j] = Some(runner.session);
                 }
             }
@@ -56,7 +62,7 @@ impl Canvas<'_> {
     pub(super) fn standings(&mut self, g: &Game, ui: &Interface) {
         self.halo = false;
         let b = g.scores();
-        let layout = Scores::new(self.size, b);
+        let layout = Scores::new(self.size, b, g.view.focus);
         let Scores { top, row, end, .. } = layout;
         let x = self.size[0] - end;
         let w = end - x;
@@ -122,7 +128,7 @@ impl Canvas<'_> {
         ] {
             self.text(Small, t, tx, y + 91., SUB);
         }
-        self.right(Small, "PING", ping, y + 91., SUB);
+        self.right(Small, "PING (ms)", ping, y + 91., SUB);
         let face = if row >= 22. { Body } else { Small };
         if let Some(board) = b {
             for (j, (i, r)) in board
@@ -136,8 +142,16 @@ impl Canvas<'_> {
                 let me = board.viewer as usize == i;
                 let current;
                 let p = if me {
-                    current =
-                        Standing::from_hud(r.session, r.name, g.view.player.style, s, r.ping_ms);
+                    current = if g.view.focus.is_some() {
+                        // The live camera shows the target's HUD. Keep the
+                        // viewer's own track and style on their row.
+                        Standing {
+                            spectating: true,
+                            ..*r
+                        }
+                    } else {
+                        Standing::from_hud(r.session, r.name, g.view.player.style, s, r.ping_ms)
+                    };
                     self.rect(
                         [x - 9., mid - row / 2., w + 17., row],
                         4.,
@@ -154,7 +168,7 @@ impl Canvas<'_> {
                     mid,
                     if me { MINT } else { PAPER },
                 );
-                self.text(face, &course(p.track, p.stage), stage, mid, SUB);
+                self.text(face, &course_name(p.track, p.stage), stage, mid, SUB);
                 self.text(
                     face,
                     self.fit(face, p.style.label(), run - style - 6.),
@@ -176,7 +190,9 @@ impl Canvas<'_> {
                 if let Some(ms) = p.ping_ms {
                     self.right(Small, &label!("{ms}"), ping, mid, SUB);
                 }
-                if layout.targets[j].is_some() {
+                if !me && !p.spectating && g.view.focus == Some(p.session) {
+                    self.right(Small, "Watching", end, mid, MINT);
+                } else if layout.targets[j].is_some() {
                     self.rect(
                         [
                             end - 58.,
@@ -199,7 +215,13 @@ impl Canvas<'_> {
         } else if g.server_info().is_none() {
             let mid = top + row / 2.;
             self.text(Body, "You", x, mid, MINT);
-            self.text(Body, &course(s.track, s.stage), stage, mid, SUB);
+            self.text(
+                Body,
+                &course_name(s.track, s.display_stage(s.stage)),
+                stage,
+                mid,
+                SUB,
+            );
             self.text(Body, g.view.player.style.label(), style, mid, SUB);
             let p = Standing::from_hud(
                 carve_net::SessionId(1),
@@ -216,10 +238,12 @@ impl Canvas<'_> {
         self.rect([x, bottom + 1., w, 1.], 0., LINE);
         let stats = match g.mode() {
             carve_sim::Mode::Bhop => label!(
-                "{} jumps   ·   {:.1}% sync   ·   {} strafes",
+                "{} jump{}   ·   {:.1}% sync   ·   {} strafe{}",
                 s.jumps,
+                plural(s.jumps),
                 f32::from(s.sync) * 0.01,
-                s.strafes
+                s.strafes,
+                plural(s.strafes)
             ),
             carve_sim::Mode::Surf => {
                 let mut line = label!("Stage {}/{}", s.stage.max(1), s.stages.max(1));
@@ -247,15 +271,6 @@ impl Canvas<'_> {
                 SUB,
             );
         }
-    }
-}
-fn course(track: u16, stage: u16) -> ArrayString<256> {
-    if track > 0 {
-        label!("B{track}")
-    } else if stage > 0 {
-        label!("S{stage}")
-    } else {
-        label!("Main")
     }
 }
 
@@ -306,11 +321,13 @@ fn spec_uses_submitted_session_and_excludes_viewer_and_watchers() {
             )
         });
     }
-    let board = Scores::new([1500., 900.], Some(&b));
+    let board = Scores::new([1500., 900.], Some(&b), None);
+    let watching = Scores::new([1500., 900.], Some(&b), Some(SessionId(11)));
     b.slots.swap(1, 2);
     let point = |i: f32| [board.end - 25., board.top + board.row * (i + 0.5)];
     assert_eq!(board.hit(point(0.), 4), None);
     assert_eq!(board.hit(point(1.), 4), Some(SessionId(11)));
+    assert_eq!(watching.hit(point(1.), 4), None);
     assert_eq!(board.hit(point(2.), 4), None);
     assert_eq!(board.hit(point(1.), 5), None);
     let mut controls = Controls::default();

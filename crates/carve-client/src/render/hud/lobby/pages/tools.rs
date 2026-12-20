@@ -493,11 +493,7 @@ impl Canvas<'_> {
                 mid,
                 if on { MINT } else { DULL },
             );
-            let track = if cp.stage > 0 {
-                caption!("S{}", cp.stage)
-            } else {
-                caption!("Main")
-            };
+            let track = course_name(m.live.tools.checkpoint_track, cp.stage);
             self.text(Body, &track, stage, mid, WHITE);
             if on {
                 self.text(Small, "Active", stage + 64., mid, MINT);

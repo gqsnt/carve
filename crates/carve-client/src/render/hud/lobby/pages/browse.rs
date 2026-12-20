@@ -176,8 +176,9 @@ impl Canvas<'_> {
             m,
             a,
             &caption!(
-                "{} maps   ·   {}   ·   Select a map to view records",
+                "{} map{}   ·   {}   ·   Select a map to view records",
                 c.total,
+                plural(c.total),
                 c.board_label
             ),
         );
@@ -256,9 +257,10 @@ impl Canvas<'_> {
             .tier
             .map_or_else(|| caption!("Untiered"), |n| caption!("T{n}"));
         let info = caption!(
-            "{tier}   ·   {}   ·   {} completions",
+            "{tier}   ·   {}   ·   {} completion{}",
             format_name(Some(r.map.stages), r.map.bonuses),
-            r.total
+            r.total,
+            plural(r.total)
         );
         self.text(
             Small,

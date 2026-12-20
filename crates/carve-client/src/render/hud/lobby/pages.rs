@@ -640,7 +640,7 @@ fn tier_name(tier: Option<u8>) -> arrayvec::ArrayString<320> {
 fn format_name(stages: Option<u16>, bonuses: u16) -> arrayvec::ArrayString<320> {
     let mut label = match stages {
         Some(0) => caption!("Linear"),
-        Some(n) => caption!("{n} stages"),
+        Some(n) => caption!("{n} stage{}", plural(n.into())),
         None => caption!("—"),
     };
     if bonuses > 0 {

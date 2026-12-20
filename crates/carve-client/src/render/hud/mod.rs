@@ -16,6 +16,44 @@ use wgpu::*;
 
 type Color = [u8; 4];
 
+fn plural(n: u32) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
+fn course_name(track: u16, stage: u16) -> arrayvec::ArrayString<16> {
+    use std::fmt::Write as _;
+    let mut name = arrayvec::ArrayString::new();
+    if track > 0 {
+        let _ = write!(name, "B{track}");
+    } else if stage > 0 {
+        let _ = write!(name, "S{stage}");
+    } else {
+        name.push_str("Main");
+    }
+    name
+}
+
+#[test]
+fn shell_labels_distinguish_one_result_linear_staged_and_bonus_courses() {
+    assert_eq!([0, 1, 2, 5001].map(plural), ["s", "", "s", "s"]);
+    for (track, stage, stages, single_stage, name) in [
+        (0, 0, 0, false, "Main"),
+        (0, 1, 1, false, "Main"),
+        (0, 1, 1, true, "S1"),
+        (0, 1, 3, false, "S1"),
+        (0, 3, 3, false, "S3"),
+        (1, 1, 1, false, "B1"),
+        (u16::MAX, 1, 3, false, "B65535"),
+    ] {
+        let h = carve_net::Readout {
+            stages,
+            single_stage,
+            ..Default::default()
+        };
+        assert_eq!(course_name(track, h.display_stage(stage)).as_str(), name);
+    }
+}
+
 const PR_HEADING: &str = "PERSONAL RECORD";
 const PR_BUTTON: &str = "Personal record";
 
@@ -289,7 +327,7 @@ impl Hud {
             field: None,
         };
         self.prepared_scores = if game.controls.scores {
-            layout::scoreboard::Scores::new(self.logical, game.scores())
+            layout::scoreboard::Scores::new(self.logical, game.scores(), game.view.focus)
         } else {
             Default::default()
         };

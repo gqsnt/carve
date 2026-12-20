@@ -32,6 +32,8 @@ Esc opens **Hubs**, **Local** and **Settings**. Ctrl+K searches maps, channels, 
 
 Connecting from Hubs opens a lobby without loading a map. Select a channel to play. Leave Channel returns to the lobby and Disconnect ends the session. Direct startup with `--connect` still joins a world. Owners and accounts with an active `vip` entitlement can use **Solo Room** from the records page on a ranked Hub with private capacity. The room uses the same rules and board. Switching its map, joining a channel or disconnecting retires the old room and clears private saves.
 
+**Local** shows the best saved Main time in Normal for each map’s current database entry. Scanning the library does not open BSPs. Once a map loads, `!wr` matches the exact course and rules. Changing the spawn or timing zones can start a fresh board while the library still shows an earlier best.
+
 Use `!maps` for the current channel’s pool or **Hubs → Maps** for the whole catalog. Select a map for its records, or type `!wr` for the current map. Jump to your PR, the next faster time, a group boundary, a player or a rank. On the active map, **Spec** loads the chosen replay paused. Add comparisons with **Ghost**, press Esc to view and Space to play.
 
 Open `!ghost` for six comparison slots. Both `!ghost` and `!spec` accept `wr` or `1`, `pr`, a rank like `#5`, or `next` for the nearest faster replay within three places. Groups `g1` through `g6` select the last run in the top 1%, 5%, 15%, 30%, 50% or 100% of the board. Toggle the same comparison again to remove it, or use `!ghost off` to clear comparisons.
