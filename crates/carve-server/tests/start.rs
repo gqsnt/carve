@@ -265,9 +265,7 @@ fn surf_4am_recorded_commands() -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "read-only bhop_lego2 BSP, set MAPS"]
-fn bhop_lego2_first_strafe_from_spawn() -> Result<()> {
+fn lego2_runup() -> Result<(Arc<Arena>, Host, carve_plugins::Runner)> {
     use carve_sim::game::StartPolicy;
     let path = PathBuf::from(std::env::var_os("MAPS").context("MAPS")?).join("bhop_lego2.bsp");
     let arena = Arena::open(&path, None)?;
@@ -298,8 +296,8 @@ fn bhop_lego2_first_strafe_from_spawn() -> Result<()> {
         }
     }
     assert!(r.io.start_land_lock && r.player.grounded());
-    // Turn toward the long side of the Start slab. Run up to jump speed,
-    // take off once, then alternate perpendicular air strafes until exit.
+    // Build straight-line speed along the long side of the Start slab.
+    let cap = r.player.style.ground_start_cap(cfg.run_speed);
     let origin = r.player.position;
     for _ in 0..50 {
         assert_eq!(r.phase(), Phase::Ready);
@@ -313,8 +311,66 @@ fn bhop_lego2_first_strafe_from_spawn() -> Result<()> {
             ..r.player.look()
         };
         host.step(map, &mut r, cmd)?;
+        assert!(r.player.grounded() && r.player.speed() <= cap);
     }
-    assert!(r.player.grounded() && r.player.speed() <= cfg.run_speed);
+    // With no turn the run-up still stops just short of full run speed.
+    assert!((cfg.run_speed - 1.0..=cfg.run_speed).contains(&r.player.speed()));
+    Ok((arena, host, r))
+}
+
+#[test]
+#[ignore = "read-only bhop_lego2 BSP, set MAPS"]
+fn bhop_lego2_circle_prestrafe_before_first_jump() -> Result<()> {
+    let (arena, mut host, mut r) = lego2_runup()?;
+    let map = &arena.map;
+    let cfg = Physics::BHOP;
+    let cap = r.player.style.ground_start_cap(cfg.run_speed);
+    // Curve right with W+D, keeping the wish direction 28 degrees
+    // inside the turn. No spawn or velocity overrides.
+    for _ in 0..48 {
+        let v = r.player.velocity;
+        let cmd = UserCmd {
+            yaw: v.y.atan2(v.x).to_degrees() + 17.,
+            forward: 400.,
+            side: 400.,
+            buttons: buttons::FORWARD | buttons::RIGHT,
+            ..r.player.look()
+        };
+        assert!(!host.step(map, &mut r, cmd)?.movement.jumped);
+        assert!(r.player.grounded() && r.player.speed() <= cap);
+        assert_eq!((r.phase(), r.hud_facts().jumps), (Phase::Ready, 0));
+    }
+    let ground = r.player.speed();
+    assert!(ground > 280.);
+    for tick in 0..cfg.rate.ticks(1.) {
+        let cmd = UserCmd {
+            buttons: buttons::JUMP,
+            ..r.player.look()
+        };
+        assert_eq!(host.step(map, &mut r, cmd)?.movement.jumped, tick == 0);
+        assert!(!r.player.grounded() && r.player.speed() > 280.);
+        assert_eq!(r.hud_facts().jumps, 1);
+        if r.phase() == Phase::Running {
+            println!(
+                "bhop_lego2 {} Hz ground={ground:.3} exit={:.3} J1 ticks={}",
+                cfg.rate.label(),
+                r.player.speed(),
+                tick + 1
+            );
+            assert!(!r.context().invalid_prespeed);
+            return Ok(());
+        }
+        assert_eq!(r.phase(), Phase::Ready);
+    }
+    anyhow::bail!("no Start exit on the circle jump")
+}
+
+#[test]
+#[ignore = "read-only bhop_lego2 BSP, set MAPS"]
+fn bhop_lego2_first_strafe_from_spawn() -> Result<()> {
+    let (arena, mut host, mut r) = lego2_runup()?;
+    let map = &arena.map;
+    let cfg = Physics::BHOP;
     let (mut reference, mut io) = (r.player, r.io.clone());
     let runup = r.player.speed();
     let mut first = None;

@@ -381,6 +381,11 @@ impl Courses {
         Ok(Self::assemble(source, tracks))
     }
 
+    #[cfg(test)]
+    pub(super) fn recorded(main: Course) -> Self {
+        Self::assemble(Source::Saved, vec![main])
+    }
+
     fn assemble(source: Source, tracks: Vec<Course>) -> Self {
         // The BTreeMap above supplies canonical ascending track order.
         use sha2::{Digest, Sha256};

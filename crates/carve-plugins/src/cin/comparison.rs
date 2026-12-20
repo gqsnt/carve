@@ -1,6 +1,5 @@
-//! Optional, read-only differential experiment. Verification runs first on
-//! the declared profile, including all anchors, splits and the finish. The
-//! second simulation has no timer, writer, or path back into verification.
+//! Optional read-only checks. Verify the recording before using its
+//! commands for a live host or a differential movement experiment.
 use super::{Reader, applied_commands, digest, header};
 use crate::{Monitor, Movement, SignalCounts};
 use anyhow::{Context, Result, ensure};
@@ -12,6 +11,7 @@ use carve_sim::{
 #[test]
 #[ignore = "requires a closed legacy database with retained maps and an explicit list of run IDs"]
 fn compare_legacy_movement() -> Result<()> {
+    // The second simulation has no timer, writer or path back into verification.
     let path = std::env::var_os("CARVE_LEGACY_DB").context("CARVE_LEGACY_DB")?;
     for token in std::env::var("CARVE_LEGACY_RUNS")?.split(',') {
         let id = token.trim().parse()?;
@@ -132,5 +132,57 @@ fn compare_legacy_movement() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "read-only surf_4am revision and full-run input, set CARVE_SURF_LEVEL and CARVE_SURF_RUN"]
+fn surf_4am_recorded_anchor_through_host() -> Result<()> {
+    use crate::{Host, Phase};
+    use std::{env::var_os, path::PathBuf};
+
+    let level = PathBuf::from(var_os("CARVE_SURF_LEVEL").context("CARVE_SURF_LEVEL")?);
+    let bytes = std::fs::read(var_os("CARVE_SURF_RUN").context("CARVE_SURF_RUN")?)?;
+    let (bsp, manifest) = carve_bsp::collision::cooked::open(&level)?;
+    let map = Map::compile(bsp)?;
+    let (proof, commands) = applied_commands(&map, &bytes)?;
+    assert_eq!((proof.run.board.stage, proof.run.board.track), (0, 0));
+    let raw = carve_db::blob::unpack_inputs(&bytes)?;
+    let mut input = Reader(&raw);
+    let parsed = header(&map, &mut input)?;
+    assert!(parsed.program.is_none());
+    let mut host = Host::new(
+        &map,
+        proof.manifest.physics,
+        Box::new(carve_db::Sqlite::memory()?),
+        "surf_4am",
+        manifest.source.directory,
+        manifest.source.supplement,
+    )?;
+    let fresh = host.courses().track(0).context("track")?.spawn.position;
+    // The historical Start volume and spawn may both differ from today's.
+    // Install the verified course and just its initial checkpoint. The host
+    // must reach the finish without any intermediate corrections.
+    host.shared
+        .replace_courses(crate::Courses::recorded(parsed.course));
+    let mut runner = host.join(&map, "Runner", false)?;
+    (runner.player, runner.io) = input.anchor(&map, true)?;
+    let initial = runner.player.position;
+    for cmd in commands {
+        let step = host.step(&map, &mut runner, cmd)?;
+        assert!(!step.overflow && runner.phase() != Phase::Invalid);
+    }
+    let elapsed = runner.hud_facts().elapsed_ns;
+    println!(
+        "surf_4am {} Hz fresh={fresh:?} initial={initial:?} elapsed={elapsed} original={}",
+        proof.manifest.physics.rate.label(),
+        proof.run.elapsed_ns
+    );
+    assert_eq!(runner.phase(), Phase::Finished);
+    assert_eq!(elapsed, proof.run.elapsed_ns);
+    assert_eq!(
+        digest(&runner.player, &runner.io)?,
+        proof.manifest.finish_sha256
+    );
     Ok(())
 }
