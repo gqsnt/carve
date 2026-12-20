@@ -143,6 +143,7 @@ pub(super) fn catalog(m: &mut Lobby) -> Result<()> {
             wr_ns: (i % 4 != 3).then_some(wr),
             running_channel: (i == 0).then_some(1),
             eligible_in_current_channel: true,
+            unavailable: false,
         });
     }
     m.browse.catalog = Some(Box::new(catalog));

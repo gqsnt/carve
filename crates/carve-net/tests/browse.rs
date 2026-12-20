@@ -112,6 +112,7 @@ fn maximum_catalog_reassembles_once_after_replacement_and_reordering() -> Result
             rows: (0..MAPS)
                 .map(|i| Map {
                     map: Text::from(&format!("{i:0192}")).unwrap(),
+                    unavailable: i == MAPS - 1,
                     ..Default::default()
                 })
                 .collect(),
@@ -119,6 +120,9 @@ fn maximum_catalog_reassembles_once_after_replacement_and_reordering() -> Result
     };
     let bytes = p.encode().context("catalog")?;
     assert_eq!(Response::decode(&bytes), Some(p));
+    let mut invalid = bytes.to_vec();
+    *invalid.last_mut().context("missing availability bit")? = 2;
+    assert!(Response::decode(&invalid).is_none());
     assert!(Response::decode(&[0; 8193]).is_none());
     let lane = Extension::Browse;
     let mut tx = Channel::server();
@@ -181,6 +185,9 @@ fn tied_rows_and_empty_boards_reject_inconsistent_snapshots() {
         }
     };
     check(&p);
+    p.map.unavailable = true;
+    assert!(response(&p).encode().is_none());
+    p.map.unavailable = false;
     p.total = 2;
     p.map.wr_ns = Some(100);
     p.map.pr_ns = Some(100);

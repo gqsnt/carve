@@ -13,6 +13,7 @@ pub(super) struct Task {
     pub generation: u32,
     pub request: Request,
     pub catalog: Arc<[MapRow]>,
+    pub projected: Vec<wire::Map>,
     pub pool: Arc<[String]>,
     pub current: Option<Target>,
     pub styles: u8,
@@ -60,6 +61,7 @@ impl Worker {
             .name("carve-browse".into())
             .spawn(move || {
                 let mut reader = None;
+                let mut layouts = HashMap::new();
                 for task in inbox {
                     if stop.load(std::sync::atomic::Ordering::Acquire) {
                         break;
@@ -68,7 +70,7 @@ impl Worker {
                         if reader.is_none() && rotation.storage.is_some() {
                             reader = Some(connect(&rotation)?);
                         }
-                        task.execute(&rotation, reader.as_mut())
+                        task.execute(&rotation, reader.as_mut(), &mut layouts, &stop)
                     })();
                     if page.is_err() {
                         reader = None;
@@ -115,7 +117,115 @@ impl Worker {
     }
 }
 
+// The Hub pins each certified spelling to one content identity. Keep just
+// the board key and counts on the read thread, never the level or a time.
+// A different map id or saved zone digest forces a fresh resolution.
+#[derive(Clone, Copy)]
+struct Layout {
+    saved: carve_sim::Hash,
+    board: carve_db::Board,
+    stages: u16,
+    bonuses: u16,
+}
+
 impl Task {
+    fn resolve<T>(
+        &self,
+        r: &Rotation,
+        name: &str,
+        saved: Vec<carve_db::Zone>,
+        f: impl FnOnce(crate::browse::Course<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let entry = self.entry(name);
+        let arena = r.acquire_arena(name, None)?;
+        let cfg = &r.config;
+        let physics = cfg
+            .maps
+            .resolve_map(name, &cfg.physics, arena.map.max_velocity)?;
+        let mode = cfg.physics.mode(name)?;
+        let courses = Courses::for_mode(
+            &arena.map,
+            physics,
+            mode,
+            name,
+            arena.identity.directory,
+            arena.identity.supplement,
+            saved,
+        )?;
+        f(crate::browse::Course {
+            name,
+            courses: &courses,
+            map: entry.and_then(|e| e.id).unwrap_or(MapId(0)),
+            tier: entry.and_then(|e| e.tier),
+            content: arena.map.collision.content,
+            physics,
+            mode,
+        })
+    }
+
+    fn card(
+        &self,
+        r: &Rotation,
+        db: Option<&mut Reader>,
+        layouts: &mut HashMap<String, Layout>,
+        name: &str,
+    ) -> Result<wire::Map> {
+        if let Some(&row) = self.projected.iter().find(|row| row.map.as_str() == name) {
+            return Ok(row);
+        }
+        let entry = self.entry(name);
+        let id = entry.and_then(|e| e.id);
+        let mut row = wire::Map {
+            map: Text::from(name).ok().context("Map name too long")?,
+            tier: entry.and_then(|e| e.tier),
+            ..Default::default()
+        };
+        let db = db.context("Offline board unavailable")?;
+        if let Some(id) = id
+            && !layouts.contains_key(name)
+            && let Some((stages, bonuses)) = db.unplayed_layout(id)?
+        {
+            row.stages = stages;
+            row.bonuses = bonuses;
+            return Ok(row);
+        }
+        let mut zones = id.map(|id| db.zones(id)).transpose()?.unwrap_or_default();
+        let saved = carve_plugins::courses::CourseRules::saved_digest(&mut zones);
+        let layout = match layouts.get(name) {
+            Some(m) if m.saved == saved && m.board.map == id.unwrap_or(MapId(0)) => *m,
+            _ => {
+                let found = self.resolve(r, name, zones, |course| {
+                    let header = course.header()?;
+                    Ok(Layout {
+                        saved,
+                        board: course.board(Default::default())?,
+                        stages: header.stages,
+                        bonuses: header.bonuses,
+                    })
+                });
+                let layout = match found {
+                    Ok(m) => m,
+                    Err(e) => {
+                        // A damaged or missing file must not hide its neighbors.
+                        eprintln!("Hub catalog unavailable for {name}: {e:#}");
+                        row.unavailable = true;
+                        return Ok(row);
+                    }
+                };
+                layouts.insert(name.to_owned(), layout);
+                layout
+            }
+        };
+        row.stages = layout.stages;
+        row.bonuses = layout.bonuses;
+        if id.is_some() {
+            let times = db.overview(layout.board, self.viewer)?;
+            row.wr_ns = times.wr_ns;
+            row.pr_ns = times.pr_ns;
+        }
+        Ok(row)
+    }
+
     fn entry(&self, name: &str) -> Option<&MapRow> {
         let folded = name.to_ascii_lowercase();
         let i = self
@@ -124,10 +234,16 @@ impl Task {
             .ok()?;
         self.catalog.get(i)
     }
-    fn execute(&self, r: &Rotation, mut db: Option<&mut Reader>) -> Result<Page> {
+    fn execute(
+        &self,
+        r: &Rotation,
+        mut db: Option<&mut Reader>,
+        layouts: &mut HashMap<String, Layout>,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<Page> {
         use carve_net::{
             Name,
-            browse::{Catalog, MAPS, Map},
+            browse::{Catalog, MAPS},
             menu::fuzzy,
         };
         match self.request.ask {
@@ -141,10 +257,10 @@ impl Task {
                     if (tiers == 0 || tiers & (1 << tier.unwrap_or(0)) != 0)
                         && let Some(score) = fuzzy(&query, name)
                     {
-                        hits.push((score, name, entry.and_then(|m| m.id), tier));
+                        hits.push((score, name));
                     }
                 }
-                hits.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+                hits.sort_unstable();
                 let total = u32::try_from(hits.len())?;
                 let page = page.clamp(1, total.div_ceil(MAPS as u32).max(1));
                 let mut answer = Box::new(Catalog {
@@ -153,26 +269,17 @@ impl Task {
                     board_label: Name::from("Main · Normal")?,
                     ..Default::default()
                 });
-                for (_, name, id, tier) in
-                    hits.into_iter().skip((page - 1) as usize * MAPS).take(MAPS)
-                {
-                    let overview = match (db.as_deref_mut(), id) {
-                        (Some(db), Some(id)) => db.overview(id, self.viewer)?,
-                        _ => Default::default(),
-                    };
-                    answer.rows.push(Map {
-                        map: Text::from(name).ok().context("Map name too long")?,
-                        tier,
-                        stages: overview.stages,
-                        bonuses: overview.bonuses,
-                        pr_ns: overview.pr_ns,
-                        wr_ns: overview.wr_ns,
-                        running_channel: None,
-                        eligible_in_current_channel: self
-                            .current
-                            .as_ref()
-                            .is_some_and(|t| t.index(name).is_some()),
-                    });
+                for (_, name) in hits.into_iter().skip((page - 1) as usize * MAPS).take(MAPS) {
+                    ensure!(
+                        !stop.load(std::sync::atomic::Ordering::Acquire),
+                        "Browse stopped"
+                    );
+                    let mut row = self.card(r, db.as_deref_mut(), layouts, name)?;
+                    row.eligible_in_current_channel = self
+                        .current
+                        .as_ref()
+                        .is_some_and(|t| t.index(name).is_some());
+                    answer.rows.push(row);
                 }
                 Ok(Page::Catalog(answer))
             }
@@ -183,46 +290,20 @@ impl Task {
                     .find(|n| n.as_str() == map.as_str())
                     .context("Map outside the certified pool")?;
                 let db = db.context("Offline board unavailable")?;
-                let entry = self.entry(name);
-                let id = entry.and_then(|e| e.id);
-                // Only opening an inactive detail page needs course discovery.
-                // Reuse the same revision checks, physics resolution and arena
-                // budget as the loader. No world or write port is created.
-                let arena = r.acquire_arena(name, None)?;
-                let cfg = &r.config;
-                let physics = cfg
-                    .maps
-                    .resolve_map(name, &cfg.physics, arena.map.max_velocity)?;
-                let mode = cfg.physics.mode(name)?;
+                let id = self.entry(name).and_then(|e| e.id);
                 let saved = id.map(|m| db.zones(m)).transpose()?.unwrap_or_default();
-                let courses = Courses::for_mode(
-                    &arena.map,
-                    physics,
-                    mode,
-                    name,
-                    arena.identity.directory,
-                    arena.identity.supplement,
-                    saved,
-                )?;
-                let course = crate::browse::Course {
-                    name,
-                    courses: &courses,
-                    map: id.unwrap_or(MapId(0)),
-                    tier: entry.and_then(|e| e.tier),
-                    content: arena.map.collision.content,
-                    physics,
-                    mode,
-                };
-                let mut records = course.inactive(
-                    db,
-                    Selection {
-                        selector: board,
-                        jump,
-                        viewer: self.viewer,
-                        generation: self.generation,
-                        styles: self.styles,
-                    },
-                )?;
+                let mut records = self.resolve(r, name, saved, |course| {
+                    course.inactive(
+                        db,
+                        Selection {
+                            selector: board,
+                            jump,
+                            viewer: self.viewer,
+                            generation: self.generation,
+                            styles: self.styles,
+                        },
+                    )
+                })?;
                 records.map.eligible_in_current_channel = self
                     .current
                     .as_ref()

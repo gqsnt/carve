@@ -106,6 +106,8 @@ impl Queue {
 pub struct Map {
     pub map: Text,
     pub tier: Option<u8>,
+    /// An unreadable course must not masquerade as a linear map.
+    pub unavailable: bool,
     pub stages: u16,
     pub bonuses: u16,
     pub pr_ns: Option<u64>,
@@ -345,6 +347,8 @@ impl Map {
         valid_stem(&self.map)
             && self.tier.is_none_or(|t| (1..=8).contains(&t))
             && self.running_channel != Some(0)
+            && (!self.unavailable
+                || (self.stages == 0 && self.bonuses == 0 && self.wr_ns.is_none()))
             && self.pr_ns != Some(0)
             && self.wr_ns != Some(0)
             && self
@@ -359,7 +363,8 @@ impl Map {
         b.u64(self.pr_ns.unwrap_or_default())?;
         b.u64(self.wr_ns.unwrap_or_default())?;
         b.u16(self.running_channel.unwrap_or_default())?;
-        b.u8(self.eligible_in_current_channel as u8)
+        b.u8(self.eligible_in_current_channel as u8)?;
+        b.u8(self.unavailable as u8)
     }
     fn get(r: &mut Reader<'_>) -> Option<Self> {
         Some(Self {
@@ -371,6 +376,7 @@ impl Map {
             wr_ns: nonzero(r.u64()?),
             running_channel: nonzero(r.u16()?),
             eligible_in_current_channel: r.flag()?,
+            unavailable: r.flag()?,
         })
     }
 }
@@ -382,6 +388,7 @@ impl Records {
     fn valid(&self) -> bool {
         if self.generation == 0
             || !self.map.valid()
+            || self.map.unavailable
             || !valid_selector(self.board)
             || self.board.stage > self.map.stages
             || self.board.track != 0 && !self.bonus_tracks.contains(&self.board.track)

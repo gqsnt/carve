@@ -89,6 +89,96 @@ fn scoped_catalog_and_inactive_empty_board_never_start_a_world() -> Result<()> {
 }
 
 #[test]
+fn cold_catalog_matches_native_wr_and_invalidates_changed_zones() -> Result<()> {
+    use carve_bsp::collision::cooked;
+    let (f, mut c) = fleet()?;
+    c.hub.arena_cache_mb = 0;
+    let name = &c.mapcycle[1];
+    assert_eq!(name, "bhop_eazy_v2");
+    // Match the built-in profile on the disposable flat map, without
+    // installing a saved course or ever joining the second map.
+    let path = f.0.join(format!("{name}.cvmap-sim"));
+    let (level, mut manifest) = cooked::decode(&fs::read(&path)?)?;
+    manifest.source.directory = 0xec36e9ce;
+    fs::write(
+        &path,
+        cooked::cook(&level, manifest.source, cooked::Provenance::LocalCache)?,
+    )?;
+    let mut db = Sqlite::open(&c.database)?;
+    let id = db.map(name, manifest.source.directory)?;
+    db.replace_zones(id, &[])?;
+    let source = db.map(&c.mapcycle[0], 42)?;
+    let saved = db.zones(source)?;
+    let mut hub = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut r = connect(&mut hub, 0, "reader", None)?;
+    let before = hub.snapshot();
+    let catalog = Ask::Catalog {
+        channel: Some(1),
+        tiers: 0,
+        query: Name::from("eazy")?,
+        page: 1,
+    };
+    let Page::Catalog(a) = ask(&mut hub, &mut r, 1, catalog)? else {
+        anyhow::bail!("missing cold catalog")
+    };
+    assert_eq!(a.rows.len(), 1);
+    let row = a.rows[0];
+    assert_eq!((row.stages, row.bonuses, row.wr_ns), (5, 1, None));
+    assert!(!row.unavailable);
+    assert_eq!(hub.snapshot().arena_loads, before.arena_loads + 1);
+    assert_eq!(ask(&mut hub, &mut r, 2, catalog)?, Page::Catalog(a));
+    assert_eq!(hub.snapshot().arena_loads, before.arena_loads + 1);
+    let Page::Records(b) = ask(&mut hub, &mut r, 3, records(row.map))? else {
+        anyhow::bail!("missing native board")
+    };
+    assert_eq!(b.map, row);
+
+    db.replace_zones(id, &saved)?;
+    let Page::Catalog(c) = ask(&mut hub, &mut r, 4, catalog)? else {
+        anyhow::bail!("missing updated catalog")
+    };
+    assert_eq!((c.rows[0].stages, c.rows[0].bonuses), (0, 0));
+    assert!(!c.rows[0].unavailable);
+    assert_eq!(hub.snapshot().worlds, before.worlds);
+    assert_eq!(hub.snapshot().reservations, before.reservations);
+    Ok(())
+}
+
+#[test]
+fn unavailable_course_keeps_its_catalog_neighbors() -> Result<()> {
+    let (f, c) = fleet()?;
+    let name = &c.mapcycle[1];
+    let path = f.0.join(format!("{name}.cvmap-sim"));
+    let mut db = Sqlite::open(&c.database)?;
+    let id = db.map(name, 43)?;
+    db.replace_zones(id, &[])?;
+    let mut hub = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut r = connect(&mut hub, 0, "reader", None)?;
+    fs::remove_file(path)?;
+    let catalog = Ask::Catalog {
+        channel: Some(1),
+        tiers: 0,
+        query: Name::new(),
+        page: 1,
+    };
+    let Page::Catalog(a) = ask(&mut hub, &mut r, 1, catalog)? else {
+        anyhow::bail!("missing channel")
+    };
+    assert_eq!(a.rows.len(), 2);
+    assert!(
+        a.rows
+            .iter()
+            .any(|m| m.unavailable && m.map.as_str() == "bhop_eazy_v2")
+    );
+    assert!(
+        a.rows
+            .iter()
+            .any(|m| !m.unavailable && m.running_channel == Some(1))
+    );
+    Ok(())
+}
+
+#[test]
 fn pinned_record_rejects_stale_pages_and_opens_paused_at_zero() -> Result<()> {
     let (_f, mut c) = fleet()?;
     let issuer = auth::Issuer::generate()?;

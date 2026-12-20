@@ -49,8 +49,10 @@ fn exercise(
     };
     assert_eq!(load(&mut reader)?, (Summary::default(), vec![]));
     assert!(reader.zones(b.map)?.is_empty());
-    assert_eq!(reader.overview(b.map, me)?, Overview::default());
+    assert_eq!(reader.unplayed_layout(b.map)?, None);
+    assert_eq!(reader.overview(b, me)?, Overview::default());
     seed(1, 2)?;
+    assert_eq!(reader.unplayed_layout(b.map)?, None);
     let (tiny, tied) = load(&mut reader)?;
     assert_eq!(tiny.total, 2);
     assert_eq!(tiny.pr_rank, None);
@@ -65,7 +67,7 @@ fn exercise(
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].player, "Player_5001%");
     assert_eq!(info.pr_ns, Some(rows[0].elapsed_ns));
-    let overview = reader.overview(b.map, me)?;
+    let overview = reader.overview(b, me)?;
     assert_eq!(overview.pr_ns, info.pr_ns);
     assert_eq!(overview.wr_ns, Some(1_000_000_000));
     let (info, rows) = reader.records(b, me, Some("%' OR 1=1 --"), 10, |_| 2499)?;
@@ -84,6 +86,7 @@ fn exercise(
         Board { stage: 1, ..b },
         Board { map: MapId(0), ..b },
     ] {
+        assert_eq!(reader.overview(other, me)?, Overview::default());
         assert_eq!(
             reader.records(other, me, None, 10, |_| 0)?,
             (Summary::default(), vec![])

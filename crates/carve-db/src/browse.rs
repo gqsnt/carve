@@ -3,7 +3,7 @@
 //! pins a single snapshot across rank resolution and the page that follows.
 use super::*;
 use anyhow::Context;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension};
 use std::path::Path;
 
 pub struct Reader(Backend);
@@ -15,8 +15,6 @@ enum Backend {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Overview {
-    pub stages: u16,
-    pub bonuses: u16,
     pub wr_ns: Option<u64>,
     pub pr_ns: Option<u64>,
 }
@@ -78,19 +76,15 @@ impl Summary {
     }
 }
 
-// Catalog cards use the latest recorded Main / Normal rules for the current
-// package only. Never combine times from two incompatible boards. The detail
-// page always selects the complete, recompiled board identity.
-const OVERVIEW:&str="WITH latest AS (
- SELECT sim_version,map_sha256,supplement_sha256,rules_sha256 FROM records
- WHERE map=$1 AND track=0 AND stage=0 AND style=0 AND status<>'legacy' ORDER BY id DESC LIMIT 1
-), scores AS (
- SELECT r.elapsed_ns,r.player FROM records r JOIN latest USING(sim_version,map_sha256,supplement_sha256,rules_sha256)
- WHERE r.map=$1 AND r.track=0 AND r.stage=0 AND r.style=0 AND r.status<>'legacy'
-)
-SELECT (SELECT count(DISTINCT number) FROM zones WHERE map=$1 AND track=0 AND kind=2),
- (SELECT count(DISTINCT track) FROM zones WHERE map=$1 AND track>0 AND kind=0),
- min(elapsed_ns),min(elapsed_ns) FILTER (WHERE player=$2) FROM scores";
+// Only skip course resolution for a complete saved layout that has no
+// Main / Normal records at all. Missing zone rows can mean a native course.
+const UNPLAYED: &str = "SELECT
+ count(DISTINCT CASE WHEN track=0 AND kind=2 AND branch=0 THEN number END),
+ count(DISTINCT CASE WHEN track>0 THEN track END)
+ FROM zones WHERE map=$1
+ HAVING count(DISTINCT CASE WHEN track=0 AND kind IN (0,1) THEN kind END)=2
+ AND NOT EXISTS (SELECT 1 FROM records WHERE map=$1
+   AND track=0 AND stage=0 AND style=0 AND status<>'legacy')";
 
 macro_rules! standings {
     ($prefix:literal,$suffix:literal) => {concat!($prefix,"
@@ -98,6 +92,10 @@ macro_rules! standings {
         WHERE r.map=$1 AND r.map_sha256=$2 AND r.supplement_sha256=$3 AND r.rules_sha256=$4
         AND r.track=$5 AND r.stage=$6 AND r.style=$7 AND r.sim_version=$8 AND r.status<>'legacy' ",$suffix)};
 }
+const OVERVIEW: &str = standings!(
+    "WITH scores AS (SELECT r.player,r.elapsed_ns",
+    ") SELECT min(elapsed_ns),min(elapsed_ns) FILTER (WHERE player=$9) FROM scores"
+);
 const SUMMARY:&str=standings!(
  "WITH board AS (SELECT r.player,r.elapsed_ns,p.display_name,row_number() OVER (ORDER BY r.elapsed_ns,r.id) AS position",
  ") SELECT count(*),min(elapsed_ns),min(elapsed_ns) FILTER (WHERE player=$9),
@@ -120,7 +118,7 @@ fn pattern(query: Option<&str>) -> Result<Option<String>> {
 }
 
 macro_rules! bind {
-    ($b:ident,$arg:expr,$end:expr) => {
+    ($b:ident, $($arg:expr),+) => {
         &[
             &$b.map.0,
             &$b.content.map_sha256.as_slice(),
@@ -130,8 +128,7 @@ macro_rules! bind {
             &i32::from($b.stage),
             &i32::from($b.style.wire_id()),
             &$b.sim_version.name(),
-            &$arg,
-            &$end,
+            $(&$arg),+,
         ]
     };
 }
@@ -177,28 +174,50 @@ impl Reader {
         validate_zones(&zones)?;
         Ok(zones)
     }
-    pub fn overview(&mut self, map: MapId, viewer: AccountId) -> Result<Overview> {
-        type Values = (i64, i64, Option<i64>, Option<i64>);
-        let (gates, bonuses, wr, pr): Values = match &mut self.0 {
+    /// A fast path for maps with an explicit course and no times to resolve.
+    pub fn unplayed_layout(&mut self, map: MapId) -> Result<Option<(u16, u16)>> {
+        let counts: Option<(i64, i64)> = match &mut self.0 {
             Backend::Sqlite(db) => db
                 .db
-                .prepare_cached(OVERVIEW)?
-                .query_row(params![map.0, viewer.0], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })?,
+                .prepare_cached(UNPLAYED)?
+                .query_row([map.0], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?,
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(db) => db
+                .query_opt(UNPLAYED, &[&map.0])?
+                .map(|r| Ok::<_, postgres::Error>((r.try_get(0)?, r.try_get(1)?)))
+                .transpose()?,
+        };
+        let Some((gates, bonuses)) = counts else {
+            return Ok(None);
+        };
+        ensure!(
+            (0..=MAX_ZONES as i64).contains(&gates) && (0..=MAX_ZONES as i64).contains(&bonuses),
+            "invalid course layout"
+        );
+        Ok(Some((
+            if gates == 0 { 0 } else { gates as u16 + 1 },
+            bonuses as u16,
+        )))
+    }
+
+    /// Use the same board key as the detail page. The newest run for a
+    /// filename might belong to another ruleset, revision or map package.
+    pub fn overview(&mut self, b: Board, viewer: AccountId) -> Result<Overview> {
+        let (wr, pr): (Option<i64>, Option<i64>) = match &mut self.0 {
+            Backend::Sqlite(db) => {
+                let args: &[&dyn rusqlite::ToSql] = bind!(b, viewer.0);
+                db.db
+                    .prepare_cached(OVERVIEW)?
+                    .query_row(args, |r| Ok((r.get(0)?, r.get(1)?)))?
+            }
             #[cfg(feature = "postgres")]
             Backend::Postgres(db) => {
-                let r = db.query_one(OVERVIEW, &[&map.0, &viewer.0])?;
-                (r.try_get(0)?, r.try_get(1)?, r.try_get(2)?, r.try_get(3)?)
+                let r = db.query_one(OVERVIEW, bind!(b, viewer.0))?;
+                (r.try_get(0)?, r.try_get(1)?)
             }
         };
         Ok(Overview {
-            stages: if gates > 0 {
-                u16::try_from(gates)?.saturating_add(1)
-            } else {
-                0
-            },
-            bonuses: bonuses.try_into()?,
             wr_ns: wr.map(u64::try_from).transpose()?,
             pr_ns: pr.map(u64::try_from).transpose()?,
         })

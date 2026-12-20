@@ -112,7 +112,7 @@ pub(crate) struct Window {
 }
 
 impl Course<'_> {
-    fn board(&self, s: Selector) -> Result<Board> {
+    pub(crate) fn board(&self, s: Selector) -> Result<Board> {
         let Selector {
             track,
             stage,
@@ -138,7 +138,7 @@ impl Course<'_> {
         })
     }
 
-    fn header(&self) -> Result<wire::Map> {
+    pub(crate) fn header(&self) -> Result<wire::Map> {
         let stages = self.courses.track(0).context("Missing main course")?.stages;
         Ok(wire::Map {
             map: Text::from(self.name).ok().context("Invalid map name")?,

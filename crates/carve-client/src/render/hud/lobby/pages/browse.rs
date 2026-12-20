@@ -140,7 +140,7 @@ impl Canvas<'_> {
                 Body,
                 self.fit(
                     Body,
-                    &format_name(Some(row.stages), row.bonuses),
+                    &format_name((!row.unavailable).then_some(row.stages), row.bonuses),
                     pr - format - 7.,
                 ),
                 format,

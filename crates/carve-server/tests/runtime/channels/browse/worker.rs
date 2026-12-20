@@ -107,6 +107,21 @@ fn exercise(mut c: ServerConfig, seed: impl FnOnce(Board, AccountId) -> Result<(
         )?,
         Page::Notice(_)
     ));
+    let catalog = Ask::Catalog {
+        channel: Some(1),
+        tiers: 0,
+        query: Name::from("eazy")?,
+        page: 1,
+    };
+    let Page::Catalog(page) = ask(&mut hub, &mut r, 21, catalog)? else {
+        anyhow::bail!("missing catalog")
+    };
+    assert_eq!(page.rows.len(), 1);
+    let row = page.rows[0];
+    assert_eq!(row.map, map);
+    assert_eq!(row.running_channel, None);
+    assert_eq!(row.wr_ns, Some(1_000_000_000));
+    assert_eq!(row.pr_ns, Some(14_340_000_000));
     assert_eq!(hub.snapshot().worlds, before.worlds);
     assert_eq!(hub.snapshot().reservations, before.reservations);
     assert!(hub.world(w).clock() > clock);

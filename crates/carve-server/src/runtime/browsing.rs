@@ -47,7 +47,22 @@ impl ServerRuntime {
             .then_some(&w.target)
     }
 
-    fn decorate(&self, index: Option<usize>, viewer: AccountId, page: &mut Page) -> Result<()> {
+    // Prefer the viewer's own world (including a private room or overtime)
+    // before public heads. Other private worlds are never browse sources.
+    fn browse_worlds(&self, own: Option<usize>) -> impl Iterator<Item = usize> + '_ {
+        own.into_iter()
+            .chain(self.worlds.iter().enumerate().filter_map(move |(i, w)| {
+                (Some(i) != own
+                    && w.target.public()
+                    && w.state.active()
+                    && !w.evacuating
+                    && !w.quarantined
+                    && matches!(w.reservation.slot, Slot::Head(_)))
+                .then_some(i)
+            }))
+    }
+
+    fn decorate(&self, index: Option<usize>, page: &mut Page) {
         match page {
             Page::Records(records) => {
                 let map = &mut records.map;
@@ -62,29 +77,17 @@ impl ServerRuntime {
             }
             Page::Catalog(catalog) => {
                 for row in &mut catalog.rows {
-                    if let Some(key) = self.running_channel(&row.map)
-                        && let Some(w) = self.worlds.iter().find(|w| {
-                            w.reservation.slot == Slot::Head(key) && w.name() == row.map.as_str()
-                        })
-                    {
-                        *row = wire::Map {
-                            running_channel: Some(key),
-                            eligible_in_current_channel: row.eligible_in_current_channel,
-                            ..w.game.server.overview(viewer)?
-                        };
-                    }
+                    row.running_channel = self.running_channel(&row.map);
                 }
             }
             Page::Notice(_) => {}
         }
-        Ok(())
     }
 
     fn respond(&mut self, id: SessionId, serial: u32, page: Result<Page>) {
-        let Ok(viewer) = self.viewer(id) else { return };
         let pos = self.locate(id);
         let result = page.and_then(|mut page| {
-            self.decorate(pos.map(|v| v.0), viewer.account, &mut page)?;
+            self.decorate(pos.map(|v| v.0), &mut page);
             let reply = Response { serial, page };
             let data = reply.encode().context("Invalid record data")?;
             self.authority(id)
@@ -195,18 +198,9 @@ impl ServerRuntime {
                 styles & (1 << board.style.wire_id()) != 0,
                 "Style unavailable on this Hub"
             );
-            let active =
-                if let Some((i, _)) = pos.filter(|(i, _)| self.worlds[*i].name() == map.as_str()) {
-                    Some(i)
-                } else {
-                    self.worlds.iter().position(|w| {
-                        w.target.public()
-                            && w.state.active()
-                            && !w.quarantined
-                            && matches!(w.reservation.slot, Slot::Head(_))
-                            && w.name() == map.as_str()
-                    })
-                };
+            let active = self
+                .browse_worlds(pos.map(|p| p.0))
+                .find(|&i| self.worlds[i].name() == map.as_str());
             if let Some(j) = active {
                 let mut window = self.worlds[j].game.server.active_records(Selection {
                     selector: board,
@@ -230,6 +224,12 @@ impl ServerRuntime {
                 return Ok(Some(Page::Records(records)));
             }
         }
+        let mut projected = Vec::new();
+        if matches!(request.ask, Ask::Catalog { .. }) {
+            for i in self.browse_worlds(pos.map(|p| p.0)) {
+                projected.push(self.worlds[i].game.server.overview(viewer.account)?);
+            }
+        }
         let catalog = self
             .landing()
             .context("Hub unavailable")?
@@ -242,6 +242,7 @@ impl ServerRuntime {
             generation,
             request,
             catalog,
+            projected,
             pool,
             current: current.cloned(),
             styles,
