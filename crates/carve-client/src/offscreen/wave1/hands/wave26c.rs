@@ -376,9 +376,26 @@ fn modes(f: &Frame<'_>, p: &mut Play, o: &Options, base: View, mode: &str) -> Re
             result(p, "practice")?;
         }
         p.game.controls.scores = true;
-        f.check(p, &format!("{mode}-{kind}-tab"), None)?;
-        p.hud
-            .check_scoreboard(if practice { 3 } else { 1 }, watch)?;
+        let mut board = None;
+        for (view, tag) in [
+            (HudView::Clean, "clean-tab"),
+            (HudView::Full, "full-tab"),
+            (HudView::Normal, "tab"),
+        ] {
+            p.ui.set_view(view);
+            f.check(p, &format!("{mode}-{kind}-{tag}"), None)?;
+            p.hud
+                .check_scoreboard(if practice { 3 } else { 1 }, watch)?;
+            let bytes = p.hud.tab_layers(
+                board.as_deref(),
+                mode == "surf",
+                watch,
+                view == HudView::Full,
+            )?;
+            if view == HudView::Clean {
+                board = Some(bytes.to_vec());
+            }
+        }
         p.game.controls.scores = false;
         if kind == "run" && mode == "bhop" {
             p.ui.open(&mut p.game, ClientModal::Chat);

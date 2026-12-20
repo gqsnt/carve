@@ -246,6 +246,54 @@ impl Hud {
         Ok(())
     }
 
+    /// Clean TAB has no underlay. The exact same panel and dock quads
+    /// must follow the center telemetry in Normal and Full.
+    #[cfg(feature = "audio")]
+    pub(crate) fn tab_layers(
+        &self,
+        board: Option<&[u8]>,
+        surf: bool,
+        watch: bool,
+        full: bool,
+    ) -> Result<&[u8]> {
+        let bytes: &[u8] = cast_slice(&self.data);
+        let Some(board) = board else {
+            ensure!(self.halos() == 0, "Clean TAB retained passive text");
+            return Ok(bytes);
+        };
+        ensure!(
+            bytes.ends_with(board),
+            "TAB foreground changed with HUD view"
+        );
+        let underlay = &self.data[..self.data.len() - board.len() / size_of::<Quad>()];
+        let [w, h] = self.logical.map(|v| v * self.atlas.scale);
+        let ink = |y: f32| {
+            underlay.iter().any(|q| {
+                q.style[0] == -3.
+                    && (q.rect[1] - y * h).abs() < 0.016 * h
+                    && (q.rect[0] - w * 0.5).abs() < 0.165 * w
+            })
+        };
+        let (speed, timer) = match (watch, surf) {
+            (true, _) => (0.695, 0.082),
+            (_, true) => (0.605, 0.668),
+            _ => (0.805, 0.745),
+        };
+        ensure!(ink(speed) && ink(timer), "TAB obscured center readings");
+        ensure!(
+            underlay
+                .iter()
+                .all(|q| (q.rect[0] - w * 0.5).abs() < w * 0.20),
+            "TAB did not hide peripheral instruments"
+        );
+        if watch {
+            ensure!(ink(0.765), "TAB lost Watch stage");
+        } else if !surf {
+            ensure!(ink(0.908) == full, "Bhop TAB Sync");
+        }
+        Ok(bytes)
+    }
+
     #[cfg(feature = "audio")]
     pub(crate) fn check_scoreboard(&self, left_cards: usize, dock: bool) -> Result<()> {
         let [w, h] = self.logical.map(|v| v * self.atlas.scale);

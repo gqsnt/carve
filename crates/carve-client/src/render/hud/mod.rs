@@ -353,7 +353,7 @@ impl Hud {
     }
     fn upload_quads(&mut self, gpu: &Gpu) {
         #[cfg(test)]
-        assert_eq!(self.dropped, 0, "HUD quad budget exceeded");
+        assert_eq!(self.dropped(), 0, "HUD quad budget exceeded");
         if self.data.is_empty() {
             return;
         }
