@@ -185,8 +185,18 @@ fn tab_survives_two_real_commits_until_release_or_blur() -> Result<()> {
         assert_eq!(ui.flow.peek(), 0.);
     }
     assert_eq!(hub.traffic().transfers, 2);
+    assert_eq!(hub.population(), 1);
+    // The old scene still owns its socket while the offline menu is built.
+    // The authenticated Bye must free the seat without a tick or Drop.
     game.disconnect();
-    drop(hub);
+    let start = Instant::now();
+    while hub.population() != 0 {
+        hub.poll()?;
+        ensure!(start.elapsed() < Duration::from_secs(2), "seat still held");
+        thread::yield_now();
+    }
+    assert_eq!(game.arena.name, maps[0].name);
+    drop((game, hub));
     fs::remove_dir_all(dir)?;
     Ok(())
 }

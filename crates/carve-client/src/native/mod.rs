@@ -379,6 +379,17 @@ impl Session {
         self.grab();
         Ok(())
     }
+    fn leave_world(&mut self) -> Result<()> {
+        if let Screen::Game(play) = &mut self.screen {
+            // Release the Hub seat before building the offline atlas. Waiting
+            // for Drop here can leave the old runner active for several ticks.
+            play.game.disconnect();
+            play.report(&self.display.gpu);
+            self.screen = Screen::menu(&self.display)?;
+        }
+        Ok(())
+    }
+
     fn home(&mut self) -> Result<()> {
         self.visitor = None;
         self.lobby.browse = Default::default();
@@ -391,10 +402,7 @@ impl Session {
         } else {
             self.lobby.loading = None;
         }
-        if let Screen::Game(play) = &self.screen {
-            play.report(&self.display.gpu);
-            self.screen = Screen::menu(&self.display)?;
-        }
+        self.leave_world()?;
         self.display.window.set_title("Carve");
         self.lobby.live = Default::default();
         self.lobby.open(Page::Home);
@@ -421,10 +429,7 @@ impl Session {
         if self.loading() {
             return Ok(());
         }
-        if let Screen::Game(play) = &self.screen {
-            play.report(&self.display.gpu);
-            self.screen = Screen::menu(&self.display)?;
-        }
+        self.leave_world()?;
         self.visitor = None;
         self.lobby.browse = Default::default();
         if self.lobby.has_session() || self.lobby.live.current_hub {
