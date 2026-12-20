@@ -17,7 +17,7 @@ const REPEAT: Duration = Duration::from_secs(3);
 const WHEEL_GAP: Duration = Duration::from_millis(250);
 
 impl Intent {
-    fn command(&self) -> Option<Command<'_>> {
+    pub(super) fn command(&self) -> Option<Command<'_>> {
         let (Self::Command(line) | Self::Panel(line)) = self else {
             return None;
         };

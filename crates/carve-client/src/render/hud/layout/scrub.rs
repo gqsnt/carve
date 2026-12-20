@@ -223,6 +223,7 @@ impl Scrub {
             && Self::visible(g, ui)
         {
             ui.seek = Some(SeekDrag {
+                view: g.view.view_epoch,
                 world: g.view.world_epoch,
                 focus: g.watch_meta().map(|m| m.focus_epoch),
                 last: p.last,
@@ -264,11 +265,16 @@ impl Scrub {
         if !Self::visible(g, ui)
             || g.controls.owner != InputOwner::Watch
             || d.world != g.view.world_epoch
+            || d.focus.is_none() && d.view != g.view.view_epoch
             || g.view.playback.is_none_or(|t| t.last != d.last)
             || g.watch_meta()
                 .is_some_and(|m| d.focus.is_some_and(|f| f != m.focus_epoch))
         {
             ui.seek = None;
+        } else if let Some(d) = &mut ui.seek
+            && d.focus.is_none()
+        {
+            d.focus = g.watch_meta().map(|m| m.focus_epoch);
         }
     }
 
@@ -280,7 +286,7 @@ impl Scrub {
         }
         // Metadata and the cursor travel on different lanes. Wait for a
         // matching focus before addressing another seek to a new view epoch.
-        if d.focus.is_some() && g.watch_meta().is_none() {
+        if d.focus.is_none() || g.watch_meta().is_none() {
             return;
         }
         if g.enqueue(&label!("!seek tick {}", d.tick)) {

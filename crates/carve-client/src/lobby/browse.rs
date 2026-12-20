@@ -207,9 +207,13 @@ impl Lobby {
         self.browse.wr(map, Selector::default(), Jump::Wr);
     }
 
-    pub fn resume(&self, ui: &mut crate::interface::Interface, game: &mut crate::game::Game) {
+    pub fn resume(&mut self, ui: &mut crate::interface::Interface, game: &mut crate::game::Game) {
         ui.open(game, crate::interface::ClientModal::Play);
-        if self.watch_pending() {
+        if let Some((epoch, since)) = self.browse.watch.take()
+            && epoch == game.view.view_epoch
+            && since.elapsed() < Duration::from_secs(8)
+        {
+            ui.wait_for_camera(game, since, true, None);
             game.controls.route(crate::input::InputOwner::Watch);
         }
     }
@@ -227,9 +231,13 @@ impl Lobby {
 
     pub(super) fn sync_browse(&mut self, g: &mut crate::game::Game) {
         if let Some((epoch, since)) = self.browse.watch {
-            if g.view.view_epoch != epoch && g.view.playback.is_some_and(|p| p.quarters == 0) {
+            if g.view.view_epoch != epoch {
                 self.browse.watch = None;
-                self.message("Replay paused  ·  Esc to view  ·  Space to play");
+                if g.view.playback.is_some_and(|p| p.quarters == 0) {
+                    self.message("Replay paused  ·  Esc to view  ·  Space to play");
+                } else {
+                    self.note = None;
+                }
             } else if since.elapsed() >= Duration::from_secs(8) {
                 self.browse.watch = None;
                 self.error("Replay still unavailable. Check chat for details.");

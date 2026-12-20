@@ -785,6 +785,10 @@ fn deep_run_pointer_repeat_palette_and_board_lifecycle() -> Result<()> {
     m.resume(&mut ui, &mut game);
     assert_eq!(game.controls.owner, InputOwner::Watch);
     assert_eq!(ui.modal(), ClientModal::Play);
+    assert!(!m.watch_pending());
+    ui.open(&mut game, ClientModal::Lobby);
+    m.resume(&mut ui, &mut game);
+    assert_eq!(game.controls.owner, InputOwner::Play);
     drop((game, hub));
     fs::remove_dir_all(dir)?;
     Ok(())
@@ -882,7 +886,12 @@ fn live_escape_and_editor_dismissals_are_synchronous_while_tab_retains_the_cross
         assert!(ui.finish.last.is_some());
         ui.dispatched(&Intent::Command(carve_net::Text::from(line)?));
         ui.update(&game, Duration::ZERO);
-        assert!(ui.finish.last.is_none(), "{line}");
+        assert!(ui.finish.centered(false).is_none(), "{line}");
+        assert!(ui.finish.last.is_some(), "unconfirmed {line}");
+        game.view.hud.phase = carve_sim::game::Phase::Running;
+        ui.update(&game, Duration::ZERO);
+        assert!(ui.finish.last.is_none(), "confirmed {line}");
+        game.view.hud.phase = carve_sim::game::Phase::Finished;
     }
     drop((game, hub));
     fs::remove_dir_all(dir)?;

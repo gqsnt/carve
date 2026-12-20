@@ -228,3 +228,19 @@ fn live_switcher_keys_share_the_same_eligibility_as_the_buttons() -> Result<()> 
     }
     Ok(())
 }
+
+#[test]
+fn metadata_lag_cannot_redirect_a_drag_to_an_equal_length_replacement() -> Result<()> {
+    let mut g = replay()?;
+    let mut ui = Interface::default();
+    g.controls.scores = true;
+    let meta = g.test_meta.take();
+    Scrub::Tick(90).press(&mut g, &mut ui);
+    Scrub::flush(&mut g, &mut ui);
+    assert!(g.seek_ready());
+    g.view.view_epoch += 1;
+    g.test_meta = meta;
+    Scrub::flush(&mut g, &mut ui);
+    assert!(ui.seek.is_none() && g.seek_ready());
+    Ok(())
+}

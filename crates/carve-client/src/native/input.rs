@@ -369,6 +369,7 @@ impl Session {
                         _ => {}
                     }
                     p.ui.dispatched(&intent);
+                    p.ui.request_camera(&p.game, intent);
                     if p.paused() {
                         self.lobby.back_to_game(p);
                         self.frame_period = super::frame_period(self.lobby.options.fps);

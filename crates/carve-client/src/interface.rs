@@ -322,6 +322,7 @@ impl HudView {
 
 #[derive(Clone, Copy)]
 pub(crate) struct SeekDrag {
+    pub view: u32,
     pub world: u32,
     pub focus: Option<u64>,
     pub last: u32,
@@ -330,7 +331,17 @@ pub(crate) struct SeekDrag {
     pub held: bool,
 }
 
+struct WatchRequest {
+    world: u32,
+    epoch: u32,
+    started: std::time::Instant,
+    replay: bool,
+    target: Option<carve_net::SessionId>,
+    denied: bool,
+}
+
 pub struct Interface {
+    watch_request: Option<WatchRequest>,
     pub(crate) seek: Option<SeekDrag>,
     pub protection: Protection,
     pub studio: studio::Studio,
@@ -375,6 +386,7 @@ impl Default for Interface {
             mode_hud: Default::default(),
             mode: carve_sim::Mode::Surf,
             watching: false,
+            watch_request: None,
             hud_view: HudView::Normal,
             play_hud: Default::default(),
             watch_hud: crate::config::ModeHud::normal(carve_sim::Mode::Surf, true),
@@ -603,6 +615,14 @@ impl Interface {
         );
         while let Some(event) = game.notice_after(self.last_notice) {
             self.last_notice = Some(event.line.id);
+            if let Some(request) = &mut self.watch_request
+                && (event.tone == carve_net::NoticeTone::Error
+                    || event.line.text.starts_with("Replay unavailable")
+                    || event.line.text.starts_with("Playback cancelled")
+                    || event.line.text.starts_with("Playback unavailable"))
+            {
+                request.denied = true;
+            }
             self.zone
                 .notice(&event.line.text, event.tone, game.zones_generation());
             self.notice(&event.line.text, event.span, event.tone);
@@ -635,11 +655,75 @@ impl Interface {
             self.seek = None;
         }
         if intent.resets_finish() {
-            self.finish.clear();
+            self.finish.dismiss();
+        }
+    }
+
+    /// Only a local intent can reclaim the pointer after a delayed camera
+    /// update. Moving or editing chat in the meantime is not a cancellation.
+    pub fn request_camera(&mut self, game: &Game, intent: Intent) {
+        if intent.back(game.stance()) || intent.protected() {
+            self.watch_request = None;
+        }
+        if intent.watch() && !intent.back(game.stance()) {
+            let target = match intent {
+                Intent::Navigate(carve_net::world::Navigate::Watch(id)) => Some(id),
+                _ => None,
+            };
+            let replay = intent.command().is_some_and(|c| {
+                use carve_plugins::command::Action;
+                matches!(c.action, Action::Replay | Action::Ghost)
+                    || carve_plugins::ReplayTarget::parse(c.args).is_some()
+            }) || matches!(intent, Intent::Browse(_) | Intent::Ask(..));
+            self.wait_for_camera(game, std::time::Instant::now(), replay, target);
+        }
+    }
+
+    pub(crate) fn wait_for_camera(
+        &mut self,
+        game: &Game,
+        started: std::time::Instant,
+        replay: bool,
+        target: Option<carve_net::SessionId>,
+    ) {
+        self.watch_request = Some(WatchRequest {
+            world: game.view.world_epoch,
+            epoch: game.view.view_epoch,
+            started,
+            replay,
+            target,
+            denied: false,
+        });
+    }
+
+    pub(crate) fn reconcile_camera(&mut self, game: &mut Game) {
+        use crate::input::InputOwner;
+        let Some(request) = &self.watch_request else {
+            return;
+        };
+        let v = &game.view;
+        let expired = request.denied
+            || request.world != v.world_epoch
+            || request.started.elapsed() >= Duration::from_secs(8);
+        if !expired && v.view_epoch == request.epoch {
+            return;
+        }
+        let matched = !expired
+            && v.hud.watching.is_some()
+            && request.target.is_none_or(|id| v.focus == Some(id))
+            && request.replay == v.playback.is_some();
+        self.watch_request = None;
+        if self.modal == ClientModal::Play {
+            if matched && game.controls.owner != InputOwner::Watch {
+                game.controls.route(InputOwner::Watch);
+            } else if v.hud.watching.is_none() && game.controls.owner == InputOwner::Watch {
+                game.controls.route(InputOwner::Play);
+            }
         }
     }
 
     pub fn arrive(&mut self, game: &mut Game) {
+        self.watch_request = None;
         self.chat.invalidate();
         self.open(game, ClientModal::Play);
         game.controls

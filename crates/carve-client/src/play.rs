@@ -654,6 +654,7 @@ impl Play {
         }
         self.ui.chat.sync(&mut self.game)?;
         self.ui.update(&self.game, delta);
+        self.ui.reconcile_camera(&mut self.game);
         self.presence.update(&self.game, self.address);
         Ok(n)
     }

@@ -435,3 +435,51 @@ fn overlap_recovery_gaps_rewind_unknown_ordinal_and_live_switch() {
     assert_eq!(t.emitted[5].as_str(), "[Kuro] J1 · 211 u/s");
     assert!(t.emitted[6].as_str().starts_with("[Kuro] J2 · "));
 }
+
+#[test]
+fn delayed_local_replay_reclaims_play_after_chat_only_while_requested() -> Result<()> {
+    use crate::{
+        input::InputOwner,
+        interface::{ClientModal, Intent},
+    };
+    let mut g = Game::local(
+        crate::test_level::cinema(carve_db::Sqlite::memory()?)?,
+        Default::default(),
+    )?;
+    let mut ui = Interface::default();
+    for cancelled in [false, true] {
+        g.view.hud.watching = None;
+        g.view.playback = None;
+        ui.request_camera(&g, Intent::typed("!spec wr".try_into()?));
+        ui.open(&mut g, ClientModal::Chat);
+        ui.open(&mut g, ClientModal::Play);
+        if cancelled {
+            ui.request_camera(&g, Intent::typed("!spec off".try_into()?));
+        }
+        assert_eq!(g.controls.owner, InputOwner::Play);
+        g.view.view_epoch += 1;
+        g.view.hud.watching = Some(carve_net::Watching {
+            world: true,
+            weapon: carve_sim::Weapon::Empty,
+            speed: 0,
+            buttons: 0,
+            eye: 4096,
+        });
+        g.view.playback = Some(carve_net::ReplayTimeline {
+            tick: 0,
+            last: 100,
+            quarters: 4,
+            cin: true,
+        });
+        ui.reconcile_camera(&mut g);
+        assert_eq!(
+            g.controls.owner,
+            if cancelled {
+                InputOwner::Play
+            } else {
+                InputOwner::Watch
+            }
+        );
+    }
+    Ok(())
+}
