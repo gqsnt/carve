@@ -352,7 +352,7 @@ fn feel_paced_360() -> Result<()> {
 }
 
 #[test]
-#[ignore = "Wave 2.6b, surf_me, 31 live avatars and six decoded comparison tapes"]
+#[ignore = "Wave 2.6c, surf_me, 31 live avatars and six decoded comparison tapes"]
 fn comparison_pacing_360() -> Result<()> {
     paced(360, 9, true)
 }
@@ -458,7 +458,7 @@ fn paced(rate: u64, seconds: u64, comparisons: bool) -> Result<()> {
         }
         target.save(
             &gpu,
-            &capture_dir("wave2_6b/frames").join("comparisons-37.png"),
+            &capture_dir("wave2_6c/frames").join("comparisons-37.png"),
         )?;
     }
     let start_position = crowd.play.game.view.player.position;
@@ -515,7 +515,10 @@ fn paced(rate: u64, seconds: u64, comparisons: bool) -> Result<()> {
             && sounding > 0,
         "missing draws or audio"
     );
+    let dropped = crowd.play.hud.dropped();
+    ensure!(dropped == 0, "dropped {dropped} primitives");
     crowd.control(&gpu, &target)?;
+    println!("hud_dropped_quads={dropped}");
     println!(
         "motion rate={rate} frames={count} steps={ticks} calls={calls} instances={} world={} total={} samples={samples} sounding={sounding} opens={} moved={moved} validation={}",
         crowd.ghosts,

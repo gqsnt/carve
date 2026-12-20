@@ -56,6 +56,7 @@ fn dock_visibility_dynamic_hit_targets_stages_and_cinematic_tab() -> Result<()> 
                     visible.then_some(Scrub::Tick(100))
                 );
                 let mut c = Canvas {
+                    dropped: &mut 0,
                     halo: true,
                     field: None,
                     data: &mut data,

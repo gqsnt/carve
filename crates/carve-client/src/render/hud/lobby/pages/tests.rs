@@ -21,6 +21,7 @@ fn discarded_frame_keeps_live_selection_and_click_targets() -> Result<()> {
     for size in [[1280., 720.], [1920., 1080.]] {
         data.clear();
         Canvas {
+            dropped: &mut 0,
             data: &mut data,
             a: &atlas,
             size,
@@ -72,6 +73,7 @@ fn hit_targets_match_visible_channels_and_follow_directory_updates() -> Result<(
         data.clear();
         let mut layout = MenuOutput::default();
         Canvas {
+            dropped: &mut 0,
             data: &mut data,
             a: &atlas,
             size: [1440., 918.],
@@ -207,6 +209,7 @@ fn keyboard_mouse_and_palette_use_the_visible_sheet() -> Result<()> {
         data.clear();
         let mut layout = MenuOutput::default();
         Canvas {
+            dropped: &mut 0,
             data: &mut data,
             a: &atlas,
             size: [1440., 918.],
@@ -390,6 +393,7 @@ fn unified_browse_preserves_filters_and_distinguishes_back_from_escape() -> Resu
             data.clear();
             m.page = page;
             Canvas {
+                dropped: &mut 0,
                 data: &mut data,
                 a: &atlas,
                 size,
@@ -477,6 +481,7 @@ fn workspace_exposes_room_actions_only_to_members_and_keeps_public_actions() -> 
     let mut draw = |m: &mut Lobby| {
         data.clear();
         Canvas {
+            dropped: &mut 0,
             data: &mut data,
             a: &atlas,
             size: [945., 583.],
@@ -612,6 +617,7 @@ fn compact_tools_are_standalone_virtualized_and_use_only_visible_hits() -> Resul
             let paint = |m: &mut Lobby, data: &mut Vec<_>, layout: &mut MenuOutput| {
                 data.clear();
                 Canvas {
+                    dropped: &mut 0,
                     data,
                     a: &atlas,
                     size,

@@ -18,7 +18,9 @@ impl Canvas<'_> {
         if region == Region::Vertical {
             placement.percent = (100. * layout.vertical_scale()).round() as u16;
         }
-        if self.data.len() == start || (!ui.in_studio() && placement == Default::default()) {
+        if self.data.len() == start
+            || (region != Region::Speed && !ui.in_studio() && placement == Default::default())
+        {
             return;
         }
         let scale = self.a.scale;
@@ -49,6 +51,26 @@ impl Canvas<'_> {
                     let half = q.rect[axis + 2] * 0.5;
                     q.rect[axis] = (q.rect[axis] - half).round() + half;
                 }
+            }
+        }
+        if region == Region::Speed {
+            // Centre the two ink edges after pixel snapping. Equal advances
+            // alone do not compensate for the side bearings of a leading 1.
+            let center = (rect[0] + rect[2] * 0.5) * scale;
+            match &mut self.data[start..] {
+                [only] => {
+                    let half = only.rect[2] * 0.5;
+                    only.rect[0] = (center - half).round() + half;
+                }
+                [first, .., last] => {
+                    let left = first.rect[0] - first.rect[2] * 0.5;
+                    let right = last.rect[0] + last.rect[2] * 0.5;
+                    let radius = (right - left) * 0.5;
+                    let end = (center + radius).round();
+                    first.rect[0] = (2. * center).round() - end + first.rect[2] * 0.5;
+                    last.rect[0] = end - last.rect[2] * 0.5;
+                }
+                _ => {}
             }
         }
         boxes[i] = rect;
@@ -163,6 +185,7 @@ fn suffixes_do_not_jitter_across_digit_counts_and_studio_transforms() -> anyhow:
         for zone in [SafeZone::Wide, SafeZone::Full] {
             ui.options.safe_zone = zone;
             let mut canvas = Canvas {
+                dropped: &mut 0,
                 halo: true,
                 field: None,
                 a: &a,
@@ -193,7 +216,7 @@ fn suffixes_do_not_jitter_across_digit_counts_and_studio_transforms() -> anyhow:
                 };
                 let y = canvas.size[1] * 0.61;
                 for percent in [60, 100, 115, 137, 200] {
-                    ui.mode_hud.layout.movement = Placement {
+                    ui.mode_hud.layout.timer = Placement {
                         x: if percent == 100 { 0 } else { -32 },
                         y: 0,
                         percent,
@@ -208,7 +231,7 @@ fn suffixes_do_not_jitter_across_digit_counts_and_studio_transforms() -> anyhow:
                                 continue;
                             }
                             canvas.data.clear();
-                            canvas.group(&ui, &mut bounds, Region::Speed, |c| {
+                            canvas.group(&ui, &mut bounds, Region::Timer, |c| {
                                 c.field = Some([right - width, y - 20., width, 40.]);
                                 c.right(face, &s, right, y, PAPER);
                             });

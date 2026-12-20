@@ -97,6 +97,7 @@ impl Hud {
         self.data.clear();
         let [w, h] = self.logical;
         let mut c = Canvas {
+            dropped: &mut self.dropped,
             halo: true,
             field: None,
             a: &self.atlas,

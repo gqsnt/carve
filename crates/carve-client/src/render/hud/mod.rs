@@ -97,6 +97,9 @@ pub struct Hud {
     atlas: Atlas,
     menu: lobby::MenuOutput,
     data: Vec<Quad>,
+    /// Sticky across frames and atlas changes. The buffer length cannot
+    /// distinguish an exactly full frame from one that lost primitives.
+    dropped: usize,
     viewport: [u32; 2],
     pub logical: [f32; 2],
     prepared_scores: layout::scoreboard::Scores,
@@ -249,6 +252,7 @@ impl Hud {
             atlas,
             group,
             data: Vec::with_capacity(LIMIT),
+            dropped: 0,
             viewport: size,
             logical: [0.; 2],
             prepared_scores: Default::default(),
@@ -311,6 +315,7 @@ impl Hud {
     pub fn prepare(&mut self, gpu: &Gpu, game: &Game, ui: &Interface) {
         self.data.clear();
         let mut canvas = Canvas {
+            dropped: &mut self.dropped,
             data: &mut self.data,
             a: &self.atlas,
             size: self.logical,
@@ -347,6 +352,8 @@ impl Hud {
         self.boxes = self.prepared_boxes;
     }
     fn upload_quads(&mut self, gpu: &Gpu) {
+        #[cfg(test)]
+        assert_eq!(self.dropped, 0, "HUD quad budget exceeded");
         if self.data.is_empty() {
             return;
         }
@@ -373,6 +380,7 @@ impl Hud {
 }
 
 struct Canvas<'a> {
+    dropped: &'a mut usize,
     halo: bool,
     /// Optional fixed layout bounds for dynamic numeric content.
     field: Option<[f32; 4]>,
@@ -385,6 +393,8 @@ impl Canvas<'_> {
     fn add(&mut self, q: Quad) {
         if self.data.len() < LIMIT {
             self.data.push(q);
+        } else {
+            *self.dropped = self.dropped.saturating_add(1);
         }
     }
     fn opacity(&mut self, start: usize, opacity: f32) {

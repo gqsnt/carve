@@ -91,6 +91,7 @@ impl Hud {
         ensure!(menu.has_session(), "expected in-game settings");
         self.data.clear();
         let mut c = Canvas {
+            dropped: &mut self.dropped,
             data: &mut self.data,
             a: &self.atlas,
             size: self.logical,
@@ -130,6 +131,7 @@ impl Hud {
         ensure!(self.aspect.is_some(), "menu atlas not loaded");
         self.data.clear();
         let mut c = Canvas {
+            dropped: &mut self.dropped,
             data: &mut self.data,
             a: &self.atlas,
             size: self.logical,

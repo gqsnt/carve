@@ -62,7 +62,14 @@ pub(crate) fn directory() -> Result<PathBuf> {
     Ok(path)
 }
 
-pub(crate) fn cinema(mut db: carve_db::Sqlite) -> Result<carve_server::Local> {
+pub(crate) fn cinema(db: carve_db::Sqlite) -> Result<carve_server::Local> {
+    instrumented_level(db, carve_sim::Mode::Bhop)
+}
+
+pub(crate) fn instrumented_level(
+    mut db: carve_db::Sqlite,
+    mode: carve_sim::Mode,
+) -> Result<carve_server::Local> {
     use carve_bsp::{
         Entities,
         collision::{CollisionBuilder, EPSILON, Level, SOLID},
@@ -87,8 +94,12 @@ pub(crate) fn cinema(mut db: carve_db::Sqlite) -> Result<carve_server::Local> {
             { "classname" "info_player_terrorist" "origin" "0 0 1" }"#
             .to_vec(),
     )?;
+    let (name, physics) = match mode {
+        carve_sim::Mode::Surf => ("surf_cinema", Physics::SURF),
+        carve_sim::Mode::Bhop => ("bhop_cinema", Physics::BHOP),
+    };
     let arena = Arc::new(Arena {
-        name: "bhop_cinema".into(),
+        name: name.into(),
         identity: carve_net::Identity {
             directory: 42,
             gameplay: 91,
@@ -132,6 +143,6 @@ pub(crate) fn cinema(mut db: carve_db::Sqlite) -> Result<carve_server::Local> {
         map,
         &[zone(ZoneKind::Start, 0.), zone(ZoneKind::Finish, 550.)],
     )?;
-    let server = Server::new(arena, Physics::BHOP, Box::new(db))?;
+    let server = Server::new(arena, physics, Box::new(db))?;
     Local::new(server, "Runner")
 }

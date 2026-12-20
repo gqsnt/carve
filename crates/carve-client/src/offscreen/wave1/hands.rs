@@ -29,9 +29,10 @@ impl Frame<'_> {
         assert_eq!(hud.calls.get() - before, 1);
         assert_eq!(owned, 0, "steady boot {tag}");
         assert_eq!(hud.halos(), 0);
+        assert_eq!(hud.dropped(), 0);
         target.save(gpu, &out.join(format!("{tag}-{w}x{h}.png")))?;
         println!(
-            "HANDS {w}x{h} boot {tag} hud=1 quads={} halos=0 writes={writes} bytes={bytes} allocs={allocs} driver={driver} owned={owned} errors={}",
+            "HANDS {w}x{h} boot {tag} hud=1 quads={} dropped=0 halos=0 writes={writes} bytes={bytes} allocs={allocs} driver={driver} owned={owned} errors={}",
             hud.quads(),
             gpu.errors()
         );
@@ -89,8 +90,10 @@ impl Frame<'_> {
         let hud_writes = play.hud.uploads - uploads;
         let halos = play.hud.halos();
         let quads = play.hud.quads();
+        let dropped = play.hud.dropped();
+        assert_eq!(dropped, 0, "{tag}");
         println!(
-            "HANDS {w}x{h} {} {}t {tag} hud={draws} quads={quads} halos={halos} writes={writes} bytes={bytes} allocs={} driver={driver} owned={owned} hud_writes={hud_writes} zones={} errors={}",
+            "HANDS {w}x{h} {} {}t {tag} hud={draws} quads={quads} dropped={dropped} halos={halos} writes={writes} bytes={bytes} allocs={} driver={driver} owned={owned} hud_writes={hud_writes} zones={} errors={}",
             play.game.arena.name,
             play.game.physics.rate.label(),
             alloc.count_total,
@@ -106,7 +109,9 @@ impl Frame<'_> {
                 && !play.world.plan.draws.is_empty(),
             "scene error {tag}"
         );
-        if menu.is_some() {
+        if let Some(menu) = menu
+            && (menu.tool() != Some(crate::lobby::Tool::Ssj) || menu.dialog.is_some())
+        {
             ensure!(halos == 0, "modal halos");
         }
         t.save(gpu, &self.out.join(format!("{tag}-{w}x{h}.png")))?;

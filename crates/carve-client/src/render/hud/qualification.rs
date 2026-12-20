@@ -9,6 +9,10 @@ use anyhow::{Context, ensure};
 use std::path::PathBuf;
 
 impl Hud {
+    pub(crate) fn dropped(&self) -> usize {
+        self.dropped
+    }
+
     #[cfg(feature = "audio")]
     pub(crate) fn quads(&self) -> usize {
         self.data.len()
@@ -500,6 +504,7 @@ fn flow_contrast() -> Result<()> {
             let [width, height] = hud.logical;
             hud.data.clear();
             let mut canvas = Canvas {
+                dropped: &mut hud.dropped,
                 halo: true,
                 field: None,
                 a: &hud.atlas,

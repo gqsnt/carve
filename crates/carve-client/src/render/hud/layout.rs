@@ -23,6 +23,8 @@ macro_rules! label {
 
 mod chat;
 mod context;
+#[cfg(test)]
+mod geometry;
 pub(super) mod scoreboard;
 mod scrub;
 mod spectator;

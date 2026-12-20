@@ -159,7 +159,7 @@ impl Canvas<'_> {
             theme::tint(ui.speed_tint())
         };
         self.field = Some([x, y, w, h]);
-        self.right(face, &label!("{}", r.speed), x + w, y + h * 0.5, ink);
+        self.center(face, &label!("{}", r.speed), x + w * 0.5, y + h * 0.5, ink);
     }
 
     pub(super) fn vertical(&mut self, r: &Readings, g: &Game, ui: &Interface) {
