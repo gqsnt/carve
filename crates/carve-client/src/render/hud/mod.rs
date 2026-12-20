@@ -226,7 +226,7 @@ impl Hud {
             scores: Default::default(),
             prepared_boxes: Default::default(),
             boxes: Default::default(),
-            menu: Default::default(),
+            menu: lobby::MenuOutput::new(),
             aspect,
             multiplier,
         };
@@ -392,6 +392,13 @@ impl Canvas<'_> {
         let mut pen = x * scale;
         for c in s.chars() {
             let g = self.a.glyph(f, c);
+            #[cfg(test)]
+            if c != '?'
+                && !c.is_whitespace()
+                && (g.advance == 0. || g.uv == self.a.glyph(f, '?').uv)
+            {
+                self.a.missing.set(Some(c));
+            }
             let [w, h] = g.size;
             if w * h > 0. {
                 let px = (pen + g.offset[0]).round();

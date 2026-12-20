@@ -62,11 +62,7 @@ impl Canvas<'_> {
         let top = y - 35.;
         self.panel(
             [left, top, width, a.footer + 32. - top],
-            if m.has_session() {
-                [8, 23, 40, 218]
-            } else {
-                PAPER
-            },
+            if m.has_session() { GLASS } else { PAPER },
         );
         self.rect(
             [left + 1., top + 1., width - 2., 69.],

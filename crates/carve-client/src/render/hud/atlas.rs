@@ -29,6 +29,8 @@ pub struct Atlas {
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<u8>,
+    #[cfg(test)]
+    pub(super) missing: std::cell::Cell<Option<char>>,
     glyphs: Vec<[Glyph; GLYPHS]>,
 }
 fn index(c: char) -> usize {
@@ -222,6 +224,8 @@ impl Atlas {
             width,
             height,
             pixels: data,
+            #[cfg(test)]
+            missing: Default::default(),
             glyphs,
         })
     }

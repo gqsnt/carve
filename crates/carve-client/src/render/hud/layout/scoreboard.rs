@@ -70,10 +70,17 @@ impl Canvas<'_> {
             .into_iter()
             .flat_map(|h| h.worlds.iter())
             .find(|r| r.epoch != 0 && r.epoch == g.view.world_epoch);
-        let channel = dest.map_or_else(
-            || g.server_info().map_or("Local", |s| s.name.as_str()),
-            |d| d.label.as_str(),
-        );
+        let channel = if g
+            .status()
+            .is_some_and(|s| s.place == carve_net::browse::Place::Solo)
+        {
+            "Solo Room"
+        } else {
+            dest.map_or_else(
+                || g.server_info().map_or("Local", |s| s.name.as_str()),
+                |d| d.label.as_str(),
+            )
+        };
         let title = label!("{channel}   ·   {}", g.arena.name);
         self.text(Label, self.fit(Label, &title, w - 140.), x, y + 25., PAPER);
         let count = b.map_or_else(|| g.server_info().map_or(1, |s| s.players), |b| b.total);

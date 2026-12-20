@@ -105,6 +105,9 @@ struct Route {
     directory: Directory,
 }
 
+// Both sides of the submitted-frame swap must fit a full page of controls.
+pub(crate) const MENU_HITS: usize = 224;
+
 pub struct Lobby {
     #[cfg(feature = "audio")]
     preview: Option<Box<crate::audio::Audio>>,
@@ -212,7 +215,7 @@ impl Lobby {
             search: Text::new(),
 
             direct: Text::new(),
-            hits: Vec::with_capacity(224),
+            hits: Vec::with_capacity(MENU_HITS),
             hover: None,
             rows: vec![],
             bind_query: Text::new(),

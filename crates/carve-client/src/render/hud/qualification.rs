@@ -144,6 +144,34 @@ impl Hud {
     }
 
     #[cfg(feature = "audio")]
+    pub(crate) fn check_scoreboard(&self) -> Result<()> {
+        let [w, h] = self.logical.map(|v| v * self.atlas.scale);
+        let [x, y, a, b] = self
+            .data
+            .iter()
+            .find(|q| q.color == theme::alpha(theme::SURFACE, 242))
+            .context("scoreboard panel")?
+            .rect;
+        ensure!(
+            (x - w / 2.).abs() < 1. && (y - h / 2.).abs() < 1. && a < w && b < h,
+            "centered scoreboard"
+        );
+        let text = self.data.iter().filter(|q| q.style[0] == -1.);
+        ensure!(
+            text.clone().count() > 100
+                && text.clone().any(|q| q.color == theme::MINT)
+                && self.halos() == 0,
+            "scoreboard ink"
+        );
+        ensure!(
+            text.map(|q| q.rect)
+                .all(|[cx, cy, _, _]| (cx - x).abs() <= a / 2. && (cy - y).abs() <= b / 2.),
+            "scoreboard overflow"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "audio")]
     pub(crate) fn check_clear_center(&self) -> Result<()> {
         let [w, h] = self.logical.map(|v| v * self.atlas.scale);
         ensure!(self.data.len() > 20, "empty corner UI");
@@ -181,78 +209,148 @@ impl Hud {
             self.data[start..].iter().all(|q| q.style[0] != -3.),
             "halo on modal chrome"
         );
-        let center = self.logical[0] * 0.5;
+        let [width, height] = self.logical;
+        let center = width * 0.5;
         let edge = x + w;
-        ensure!(
-            edge < center - 120. && y + h < self.logical[1] * 0.90,
-            "modal overlaps speed"
-        );
-        // Check the actual timer, speed and vz quads too, including atlas padding.
-        for q in &self.data[..start] {
-            let [u, v, a, b] = q.rect.map(|f| f / scale);
-            if (u - center).abs() < 130. && v > 0.48 * self.logical[1] {
-                ensure!(
-                    u - a * 0.5 >= edge || v - b * 0.5 >= y + h,
-                    "modal overlaps central telemetry"
-                );
+        let console = y < height * 0.05;
+        if console {
+            ensure!(
+                ((x + w / 2.) - center).abs() < 0.5
+                    && (y - 0.024 * height).abs() < 0.5
+                    && x >= 0.
+                    && edge <= width
+                    && y + h < height,
+                "console must stay centered at the top"
+            );
+        } else {
+            ensure!(
+                edge < center && (y + h - 0.968 * height).abs() < 0.5,
+                "chat must stay bottom left"
+            );
+            for q in &self.data[..start] {
+                let [u, v, a, b] = q.rect.map(|f| f / scale);
+                if (u - center).abs() < 130. && v > 0.48 * height {
+                    ensure!(
+                        u - a * 0.5 >= edge || v - b * 0.5 >= y + h,
+                        "chat overlaps central telemetry"
+                    );
+                }
             }
         }
-        println!("HANDS modal=[{x},{y},{w},{h}] modal_halos=0 center_clear=true");
+        println!("HANDS modal=[{x},{y},{w},{h}] modal_halos=0 top_console={console}");
         Ok(())
     }
 
     pub(crate) fn check_pause(&self, frame: &[u8]) -> Result<()> {
-        let w = (self.logical[0] * self.atlas.scale).round() as usize;
-        let source = Atlas::new(self.atlas.scale, false)?;
-        let mut glyphs = 0;
-        let mut ink = 0;
-        let mut mint = 0;
-        assert!(self.data.iter().all(|q| q.style[0] != -3.));
-        let button = self
+        let [w, h] = self.viewport.map(|v| v as usize);
+        let s = self.atlas.scale;
+        let [x, y, width, height] = self
             .data
             .iter()
-            .find(|q| q.color == theme::MINT && q.rect[2] > 250. * self.atlas.scale)
-            .context("selected button")?;
-        for q in self.data.iter().filter(|q| q.color == theme::BADGE_INK) {
-            assert_eq!(q.style[0], -1.);
-            assert!((q.rect[1] - button.rect[1]).abs() < button.rect[3] * 0.5);
-            glyphs += 1;
-            let [x, y, a, b] = q.rect;
-            let u = (q.uv[0] * source.width as f32).round() as usize;
-            let v = (q.uv[1] * source.height as f32).round() as usize;
-            for dy in 0..b as usize {
-                for dx in 0..a as usize {
-                    let j = 2 * ((v + dy) * source.width + u + dx);
-                    let px = (x - a * 0.5) as usize + dx;
-                    let py = (y - b * 0.5) as usize + dy;
-                    let off = 4 * (py * w + px);
-                    let matches = |c: Color| {
-                        frame[off..off + 4]
-                            .iter()
-                            .zip(c)
-                            .all(|(&x, y)| x.abs_diff(y) <= 1)
-                    };
-                    match source.pixels[j..j + 2] {
-                        [255, _] => {
-                            assert!(matches(theme::BADGE_INK));
-                            ink += 1;
-                        }
-                        // Probe just above/below each glyph, away from the adjacent letter.
-                        [0, 240] if dx >= 5 && dx + 5 < a as usize => {
-                            assert!(matches(theme::MINT), "dark halo at {px},{py}");
-                            mint += 1;
-                        }
-                        _ => {}
-                    }
-                }
+            .find(|q| q.color == lobby::GLASS)
+            .context("translucent floating shell")?
+            .rect;
+        ensure!(
+            (x - w as f32 / 2.).abs() < 1. && (y - h as f32 / 2.).abs() < 1.,
+            "centered shell"
+        );
+        ensure!(
+            width < w as f32
+                && height < h as f32
+                && width <= 1100. * s + 1.
+                && height <= 720. * s + 1.,
+            "shell covers play"
+        );
+        ensure!(
+            self.data.iter().all(|q| q.style[0] != -3.) && frame.len() == w * h * 4,
+            "overlay geometry"
+        );
+        let glyphs = self
+            .data
+            .iter()
+            .filter(|q| q.style[0] == -1. && q.color == theme::MINT)
+            .count();
+        let pixels = frame
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px.iter().zip(theme::MINT).all(|(&x, y)| x.abs_diff(y) <= 1))
+            .count();
+        ensure!(glyphs > 2 && pixels > 40, "missing active tab ink");
+        println!("HANDS shell={width}x{height} mint_ink={pixels} glyphs={glyphs} halos=0");
+        Ok(())
+    }
+
+    /// The diagnostic frame keeps the exact 3D view and all panel fills,
+    /// suppressing only non-halo text. Submitted independently of timing.
+    #[cfg(feature = "audio")]
+    pub(crate) fn plate(&self, gpu: &Gpu) {
+        let mut quads = self.data.clone();
+        for q in &mut quads {
+            if q.style[0] == -1. {
+                q.color[3] = 0;
             }
         }
-        assert_eq!(glyphs, "ResumeESC".len());
-        assert!(ink > 30 && mint > 20);
-        println!(
-            "paused glyphs={glyphs} dark_ink_pixels={ink} pristine_mint_halo_samples={mint} halo_quads=0"
+        gpu.write_buffer(&self.buffer, 0, cast_slice(&quads));
+    }
+
+    #[cfg(feature = "audio")]
+    pub(crate) fn check_ink(&self, tag: &str, frame: &[u8], plate: &[u8]) -> Result<f64> {
+        let [w, h] = self.viewport.map(|v| v as usize);
+        ensure!(
+            frame.len() == w * h * 4 && plate.len() == frame.len(),
+            "invalid readback"
         );
-        Ok(())
+        ensure!(
+            self.data.len() < LIMIT && !self.data.is_empty(),
+            "HUD instance count"
+        );
+        ensure!(
+            self.atlas.missing.get().is_none(),
+            "missing glyph {tag} {:?}",
+            self.atlas.missing.take()
+        );
+        let mut minimum = 21.0_f64;
+        let mut worst = (0, 0, [0; 4]);
+        let mut checked = 0usize;
+        let mut glyphs = 0usize;
+        for q in self
+            .data
+            .iter()
+            .filter(|q| q.style[0] == -1. && q.color[3] == 255)
+        {
+            let [x, y, a, b] = q.rect;
+            let mut ink = false;
+            for row in ((y - b / 2.) as usize)..((y + b / 2.) as usize).min(h) {
+                for col in ((x - a / 2.) as usize)..((x + a / 2.) as usize).min(w) {
+                    let i = 4 * (row * w + col);
+                    let pixel = &frame[i..i + 3];
+                    if !pixel.iter().zip(q.color).all(|(&c, v)| c.abs_diff(v) <= 1)
+                        || pixel == &plate[i..i + 3]
+                    {
+                        continue;
+                    }
+                    let a = luminance(pixel);
+                    let b = luminance(&plate[i..i + 3]);
+                    let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                    if contrast < minimum {
+                        minimum = contrast;
+                        worst = (col, row, q.color);
+                    }
+                    ink = true;
+                    checked += 1;
+                }
+            }
+            glyphs += usize::from(ink);
+        }
+        println!(
+            "INK {tag} min={minimum:.4} samples={checked} glyphs={glyphs} missing=0 worst={worst:?}"
+        );
+        ensure!(
+            checked > 100 && glyphs > 10,
+            "insufficient contrast samples"
+        );
+        Ok(minimum)
     }
 
     pub(crate) fn check_speed(&self, frame: &[u8], speed: i32, bhop: bool) -> Result<()> {

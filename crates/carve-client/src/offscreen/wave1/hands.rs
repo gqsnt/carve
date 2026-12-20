@@ -3,6 +3,8 @@
 use super::*;
 use crate::{lobby::Section, options::Page};
 
+mod shell;
+
 struct Frame<'a> {
     gpu: &'a Gpu,
     target: Target,
@@ -11,13 +13,43 @@ struct Frame<'a> {
 }
 
 impl Frame<'_> {
-    fn check(&self, play: &mut Play, tag: &str, mut menu: Option<&mut Lobby>) -> Result<()> {
-        let gpu = self.gpu;
-        let t = &self.target;
+    fn boot(&self, hud: &mut Hud, menu: &mut Lobby, tag: &str) -> Result<()> {
         let [w, h] = self.size;
+        let (gpu, target, out) = (self.gpu, &self.target, &self.out);
+        gpu.wait(hud.menu_frame(gpu, menu, &target.color, &target.depth)?)?;
+        let before = hud.calls.get();
+        gpu.upload_counts();
+        let mut prepared = Ok(());
+        let allocs =
+            allocation_counter::measure(|| prepared = hud.prepare_menu(gpu, menu)).count_total;
+        prepared?;
+        let (writes, bytes, driver) = gpu.upload_counts();
+        let owned = allocs - driver;
+        gpu.wait(hud.submit_menu(gpu, &target.color, &target.depth)?)?;
+        assert_eq!(hud.calls.get() - before, 1);
+        assert_eq!(owned, 0, "steady boot {tag}");
+        assert_eq!(hud.halos(), 0);
+        target.save(gpu, &out.join(format!("{tag}-{w}x{h}.png")))?;
+        println!(
+            "HANDS {w}x{h} boot {tag} hud=1 quads={} halos=0 writes={writes} bytes={bytes} allocs={allocs} driver={driver} owned={owned} errors={}",
+            hud.quads(),
+            gpu.errors()
+        );
+        gpu.check()?;
+        Ok(())
+    }
+
+    fn check(&self, play: &mut Play, tag: &str, mut menu: Option<&mut Lobby>) -> Result<()> {
         if let Some(lobby) = menu.as_deref_mut() {
             play.advance_menu(lobby);
         }
+        self.capture(play, tag, menu)
+    }
+
+    fn capture(&self, play: &mut Play, tag: &str, mut menu: Option<&mut Lobby>) -> Result<()> {
+        let gpu = self.gpu;
+        let t = &self.target;
+        let [w, h] = self.size;
         gpu.wait(play.draw(gpu, &t.color, &t.depth, menu.as_deref_mut())?)?;
         let calls = play.hud.calls.get();
         let uploads = play.hud.uploads;
@@ -166,6 +198,12 @@ fn hands_overlay() -> Result<()> {
         ] {
             menu.open(page);
             menu.section = section;
+            if page == Page::HubMaps {
+                // A fixture Hub directory is attached to a local game. Local
+                // worlds serve WR but have no Hub catalog or browse worker.
+                shell::catalog(&mut menu)?;
+                menu.live.request = None;
+            }
             if tag == "palette" {
                 menu.palette(false);
             } else if tag == "conflict" {
@@ -255,7 +293,12 @@ fn hands_boot() -> Result<()> {
     o.maps_dir = PathBuf::from(std::env::var("MAPS")?);
     let mut menu = Lobby::new(o);
     for [w, h] in sizes() {
-        let target = Target::new(&gpu, w, h)?;
+        let frame = Frame {
+            gpu: &gpu,
+            target: Target::new(&gpu, w, h)?,
+            size: [w, h],
+            out: out.clone(),
+        };
         let mut hud = Hud::menu(&gpu, Target::FORMAT, [w, h])?;
         for (page, tag) in [
             (Page::Home, "boot"),
@@ -265,26 +308,7 @@ fn hands_boot() -> Result<()> {
             (Page::Settings, "boot-settings"),
         ] {
             menu.open(page);
-            gpu.wait(hud.menu_frame(&gpu, &mut menu, &target.color, &target.depth)?)?;
-            let before = hud.calls.get();
-            gpu.upload_counts();
-            let mut prepared = Ok(());
-            let allocs = allocation_counter::measure(|| prepared = hud.prepare_menu(&gpu, &menu))
-                .count_total;
-            prepared?;
-            let (writes, bytes, driver) = gpu.upload_counts();
-            let owned = allocs - driver;
-            gpu.wait(hud.submit_menu(&gpu, &target.color, &target.depth)?)?;
-            assert_eq!(hud.calls.get() - before, 1);
-            assert_eq!(owned, 0, "steady boot {tag}");
-            assert_eq!(hud.halos(), 0);
-            target.save(&gpu, &out.join(format!("{tag}-{w}x{h}.png")))?;
-            println!(
-                "HANDS {w}x{h} boot {tag} hud=1 quads={} halos=0 writes={writes} bytes={bytes} allocs={allocs} driver={driver} owned={owned} errors={}",
-                hud.quads(),
-                gpu.errors()
-            );
-            gpu.check()?;
+            frame.boot(&mut hud, &mut menu, tag)?;
         }
     }
     Ok(())
@@ -350,7 +374,9 @@ fn course_frames(p: &mut Play, frame: &Frame, base: carve_net::View, mode: &str)
         }
         assert_eq!(p.ui.flow.surface(), expected, "{tag}");
         frame.check(p, &format!("{mode}-{tag}"), None)?;
-        if matches!(expected, Peek | EndSummary) {
+        if expected == Peek {
+            p.hud.check_scoreboard()?;
+        } else if expected == EndSummary {
             p.hud.check_clear_center()?;
         }
     }
@@ -578,6 +604,14 @@ fn cinema_gallery() -> Result<()> {
                 p.ui.crosshair = true;
                 p.game.controls.scores = true;
                 p.ui.update(&p.game, Duration::from_millis(100));
+                assert!(p.ui.cinema());
+                // Holding TAB is an explicit overlay even in Clean. Release
+                // must restore the zero-draw view on the very next frame.
+                frame.check(&mut p, &format!("{name}-tab"), None)?;
+                if w > 192 {
+                    p.hud.check_scoreboard()?;
+                }
+                p.game.controls.scores = false;
                 assert!(p.ui.cinema());
                 let uploads = p.hud.uploads;
                 gpu.upload_counts();

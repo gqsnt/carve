@@ -18,6 +18,7 @@ use anyhow::ensure;
 use theme::{GOLD, INK as WHITE, INK_2 as DULL, MINT};
 const INK: Color = [7, 28, 40, 255];
 
+pub(super) const GLASS: Color = [8, 23, 40, 237];
 const LINE: Color = [159, 195, 217, 52];
 
 /// Only the submitted layout may replace the click targets. Preparing a
@@ -43,6 +44,13 @@ impl std::ops::Deref for Menu<'_> {
 }
 
 impl MenuOutput {
+    pub(super) fn new() -> Self {
+        Self {
+            hits: Vec::with_capacity(crate::lobby::MENU_HITS),
+            ..Default::default()
+        }
+    }
+
     fn begin<'a>(&'a mut self, source: &'a Lobby) -> Menu<'a> {
         self.hits.clear();
         self.selected = source.selected;

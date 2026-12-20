@@ -38,7 +38,7 @@ impl Canvas<'_> {
             top: y + 74.,
             bottom: y + height - 51.,
         };
-        self.panel([x, y, width, height], [8, 23, 40, 233]);
+        self.panel([x, y, width, height], GLASS);
         self.rect([x + 1., y + 1., width - 2., 59.], 11., [6, 17, 29, 181]);
         self.rect([x, y + 60., width, 1.], 0., LINE);
         self.rect([x, f.bottom + 10., width, 1.], 0., LINE);
@@ -109,7 +109,7 @@ impl Canvas<'_> {
 
     fn tool_tag(&mut self, x: f32, y: f32, label: &str, color: Color) {
         let w = self.width(Body, label) + 22.;
-        self.rect([x, y - 13., w, 26.], 6., theme::alpha(color, 28));
+        self.rect([x, y - 13., w, 26.], 6., theme::alpha(color, 20));
         self.center(Body, label, x + w / 2., y, color);
     }
 
@@ -281,7 +281,7 @@ impl Canvas<'_> {
         if let Some((s, ns)) = m.live.tools.finish {
             let full = m.live.tools.saved.iter().all(Option::is_some);
             let tint = if full { GOLD } else { MINT };
-            self.rect([saved, start, col, 67.], 8., theme::alpha(tint, 21));
+            self.rect([saved, start, col, 67.], 8., theme::alpha(tint, 14));
             self.text(
                 Body,
                 &caption!("Temp ghost   ·   {}", stamp(Some(ns))),
