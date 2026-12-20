@@ -502,6 +502,12 @@ fn private_room_trailer_never_changes_the_signed_resume_ticket() -> Result<()> {
                 validate(&signer.public(), ticket, &key, 1000)?,
                 (SessionId(23), 17, claim)
             );
+            let mut overlong = bytes.to_vec();
+            overlong[lease.len() + 3] = 5;
+            overlong.push(0);
+            assert!(Status::split(&overlong).is_none());
+            overlong[lease.len() + 2] = 2;
+            assert_eq!(Status::split(&overlong), Some((&lease[..], None)));
             for n in 0..bytes.len() {
                 if n != lease.len() {
                     assert!(Status::split(&bytes[..n]).is_none());

@@ -522,3 +522,49 @@ fn pg_solo_proofs_survive_close_and_disconnect() -> Result<()> {
     let dsn = std::env::var("CARVE_TEST_POSTGRES")?;
     certified_solo(c, ledger::Source::Postgres(dsn), &mut *db)
 }
+
+#[test]
+fn high_tick_leave_ack_loss_retries_and_keeps_lobby_alive() -> Result<()> {
+    let (_f, c) = fleet()?;
+    let mut hub = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut r = join(&mut hub, "traveller", None)?;
+    enter(&mut hub, &mut r, Navigate::Channel(1), None)?;
+    pump(&mut hub, &mut r, 6000, None)?;
+    assert!(r.client.current.tick >= 6000);
+    let id = sid(&r)?;
+    hub.lose_leave_ack(id)?;
+    r.browse(Request {
+        serial: 1,
+        ask: Ask::Leave,
+    })?;
+    until(&mut hub, &mut r, Remote::in_lobby)?;
+    // Session and its ACK arrive normally. The only loss was the initial
+    // client-bound Leave ACK. A subsequent read requires a free ask lane.
+    let start = Instant::now();
+    let catalog = Ask::Catalog {
+        channel: None,
+        tiers: 0,
+        query: Name::new(),
+        page: 1,
+    };
+    assert!(matches!(
+        read(&mut hub, &mut r, 2, catalog)?,
+        Page::Catalog(_)
+    ));
+    assert!(hub.lobby_confirmed(id));
+    assert!(start.elapsed() < seconds(1));
+    while start.elapsed() < seconds(11) {
+        r.poll_lobby()?;
+        hub.step(Instant::now())?;
+        assert_eq!(hub.population(), 1);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(matches!(
+        read(&mut hub, &mut r, 3, catalog)?,
+        Page::Catalog(_)
+    ));
+    enter(&mut hub, &mut r, Navigate::Channel(2), None)?;
+    assert_eq!(sid(&r)?, id);
+    assert_eq!(hub.traffic().invalid, 0);
+    Ok(())
+}

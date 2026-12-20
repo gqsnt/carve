@@ -250,3 +250,38 @@ fn fresh_searches_coalesce_without_overwriting_clicks_or_waiting_for_a_heartbeat
     assert!(q.push(pick(0)).is_err());
     Ok(())
 }
+
+#[test]
+fn clock_rebase_retries_only_missing_fragments_and_preserves_receipt() -> Result<()> {
+    let mut tx = Channel::server();
+    let mut rx = Channel::default();
+    tx.publish_extension(Extension::Browse, vec![7; 2050].into())?;
+    let mut packets = vec![];
+    tx.emit(10, 360_000, false, |p| packets.push(p.clone()))
+        .context("emit")?;
+    assert_eq!(packets.len(), 3);
+    for (i, p) in packets.iter().enumerate() {
+        let response = rx.receive(&decode(p).context("fragment")?, false)?;
+        assert_eq!(response.extension.is_some(), i == 2);
+        if i != 2 {
+            tx.receive(
+                &decode(&response.ack.context("ack")?).context("packet")?,
+                true,
+            )?;
+        }
+    }
+    tx.rebase(5);
+    rx.rebase(0);
+    packets.clear();
+    tx.emit(10, 5, false, |p| packets.push(p.clone()))
+        .context("retry")?;
+    assert_eq!(packets.len(), 1);
+    let response = rx.receive(&decode(&packets[0]).context("fragment")?, false)?;
+    assert!(response.extension.is_none());
+    tx.receive(
+        &decode(&response.ack.context("ack")?).context("packet")?,
+        true,
+    )?;
+    assert!(tx.settled());
+    Ok(())
+}

@@ -293,6 +293,19 @@ impl Channel {
     pub fn recover(token: u64) -> Option<Packet> {
         codec::packet(PacketKind::Recover, token, |_| Some(()))
     }
+    /// Move an existing authenticated link onto a different tick clock.
+    /// Keep selective ACKs and inbound generations, including the Leave
+    /// already delivered by the old world. Only retry deadlines are local.
+    pub fn rebase(&mut self, tick: u32) {
+        self.clock = tick;
+        for lane in &mut self.out {
+            if lane.missing != 0 {
+                lane.sent = 0;
+                lane.retry = tick;
+            }
+        }
+    }
+
     pub fn rto(&self) -> u32 {
         self.rto.ticks()
     }

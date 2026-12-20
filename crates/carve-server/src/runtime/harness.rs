@@ -17,6 +17,22 @@ impl RuntimeHarness {
         }
         Ok(())
     }
+    pub fn lose_leave_ack(&mut self, session: SessionId) -> Result<()> {
+        let (i, p) = self.locate(session).context("not in a channel")?;
+        self.0.worlds[i].game.peers[p]
+            .as_mut()
+            .context("missing peer")?
+            .link
+            .lose_leave_ack = true;
+        Ok(())
+    }
+    pub fn lobby_confirmed(&self, session: SessionId) -> bool {
+        self.0
+            .lobby
+            .sessions
+            .get(&session)
+            .is_some_and(|v| !v.draining_inputs && !v.link.lose_leave_ack)
+    }
     pub fn inject_loader_delay(&mut self, delay: Duration) {
         self.0.loader.delay = delay;
     }

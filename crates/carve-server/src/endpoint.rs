@@ -99,6 +99,8 @@ pub(crate) struct Link {
     pub(crate) state: Channel,
     pub(crate) status: Option<carve_net::browse::Status>,
     extended: bool,
+    #[cfg(feature = "test-support")]
+    pub(crate) lose_leave_ack: bool,
 }
 impl Link {
     pub(crate) fn new(invite: Invite, holder: Option<carve_sim::Hash>, now: Instant) -> Self {
@@ -117,6 +119,8 @@ impl Link {
             state: Channel::server(),
             status: None,
             extended: false,
+            #[cfg(feature = "test-support")]
+            lose_leave_ack: false,
         }
     }
 }
@@ -152,6 +156,18 @@ impl Link {
         tick: u32,
     ) -> Option<Option<carve_net::reliable::Update>> {
         let reply = self.state.receive_at(p, true, tick).ok()?;
+        #[cfg(feature = "test-support")]
+        let reply = {
+            let mut reply = reply;
+            if self.lose_leave_ack
+                && let Some((carve_net::reliable::Extension::BrowseAsk, bytes)) = &reply.extension
+                && carve_net::browse::Request::decode(bytes)?.ask == carve_net::browse::Ask::Leave
+            {
+                self.lose_leave_ack = false;
+                reply.ack = None;
+            }
+            reply
+        };
         if let Some(ack) = reply.ack {
             protected(
                 &net.socket,

@@ -132,6 +132,7 @@ impl ServerRuntime {
             },
             now,
         );
+        v.link.state.rebase(self.lobby.clock(now));
         v.link.last = now;
         let route = v.link.route();
         self.routes.remove(&route);

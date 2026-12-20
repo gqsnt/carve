@@ -1003,6 +1003,7 @@ impl Remote {
                             self.events = Default::default();
                             self.lobby_clock = Instant::now();
                             self.heartbeat = self.lobby_clock;
+                            self.sync.lane.rebase(0);
                             self.waiting = None;
                             break;
                         }

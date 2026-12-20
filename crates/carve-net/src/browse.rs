@@ -633,6 +633,9 @@ impl Status {
         if version != VERSION {
             return Some((base, None));
         }
+        if n != 4 {
+            return None;
+        }
         let is_vip = r.flag()?;
         let place = match (r.u8()?, r.u16()?) {
             (0, 0) => Place::Lobby,
