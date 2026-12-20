@@ -23,7 +23,7 @@ fn percent(n: f64, d: f64) -> i32 {
     }
 }
 
-pub(super) fn report(
+pub(crate) fn report(
     cfg: Ssj,
     meta: Option<&WatchMeta>,
     index: Option<u32>,

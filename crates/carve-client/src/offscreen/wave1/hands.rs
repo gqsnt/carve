@@ -4,6 +4,7 @@ use super::*;
 use crate::{lobby::Section, options::Page};
 
 mod shell;
+mod wave26c;
 
 struct Frame<'a> {
     gpu: &'a Gpu,
@@ -30,6 +31,7 @@ impl Frame<'_> {
         assert_eq!(owned, 0, "steady boot {tag}");
         assert_eq!(hud.halos(), 0);
         assert_eq!(hud.dropped(), 0);
+        hud.verify_surface(self.size, tag);
         target.save(gpu, &out.join(format!("{tag}-{w}x{h}.png")))?;
         println!(
             "HANDS {w}x{h} boot {tag} hud=1 quads={} dropped=0 halos=0 writes={writes} bytes={bytes} allocs={allocs} driver={driver} owned={owned} errors={}",
@@ -90,6 +92,7 @@ impl Frame<'_> {
         let hud_writes = play.hud.uploads - uploads;
         let halos = play.hud.halos();
         let quads = play.hud.quads();
+        play.hud.verify_surface(self.size, tag);
         let dropped = play.hud.dropped();
         assert_eq!(dropped, 0, "{tag}");
         println!(
@@ -121,13 +124,13 @@ impl Frame<'_> {
 }
 
 fn sizes() -> impl Iterator<Item = [u32; 2]> {
-    [[1920, 1080], [2560, 1440], [3440, 1440]].into_iter().take(
-        if std::env::var_os("CARVE_HANDS_QUICK").is_some() {
-            1
+    [[1920, 1080], [1280, 720], [2560, 1440], [3440, 1440]]
+        .into_iter()
+        .take(if std::env::var_os("CARVE_HANDS_QUICK").is_some() {
+            2
         } else {
-            3
-        },
-    )
+            4
+        })
 }
 
 fn setup() -> Result<(Gpu, PathBuf)> {
@@ -359,6 +362,10 @@ fn course_frames(p: &mut Play, frame: &Frame, base: carve_net::View, mode: &str)
             },
         )?;
         if tag == "expired" {
+            // Start the elapsed-time assertion at the first receipt. The
+            // standard capture fixture has already advanced by 120 ms.
+            p.ui.finish = Default::default();
+            p.ui.update(&p.game, Duration::ZERO);
             p.game.test_status.as_mut().unwrap().in_end = false;
             p.game.view.hud.phase = Phase::Ready;
             p.game.view.view_epoch += 1;
@@ -393,7 +400,7 @@ fn course_frames(p: &mut Play, frame: &Frame, base: carve_net::View, mode: &str)
         );
         frame.check(p, &format!("{mode}-{tag}"), None)?;
         if tag == "peek" {
-            p.hud.check_scoreboard()?;
+            p.hud.check_scoreboard(1, false)?;
         } else if tag == "expired" {
             p.hud.check_clear_center()?;
         }
@@ -605,15 +612,16 @@ fn cinema_gallery() -> Result<()> {
                 let name = format!("{map}-{tag}");
                 if w > 192 {
                     frame.check(&mut p, &format!("{name}-normal"), None)?;
-                    p.hud.check_strip(surf, live, !surf)?;
-                    let shelf = p.hud.broadcast(false)?;
+                    p.hud.check_strip(surf, live, false)?;
+                    let paused = !live && surf;
+                    let stack = p.hud.broadcast(paused, false)?;
                     assert_eq!(p.actors.zones, 0);
                     p.ui.cycle_watch(true);
                     frame.check(&mut p, &format!("{name}-full"), None)?;
                     assert_eq!(p.actors.zones, 0);
-                    p.hud.check_strip(surf, live, !surf)?;
-                    assert_eq!(shelf, p.hud.broadcast(!live)?);
-                    println!("BAND {name} {w}x{h} shelf_shift_px=0");
+                    p.hud.check_strip(surf, live, true)?;
+                    assert_eq!(stack, p.hud.broadcast(paused, true)?);
+                    println!("STACK {name} {w}x{h} stack_shift_px=0");
                     p.ui.cycle_watch(true);
                 } else {
                     p.ui.cycle_watch(false);
@@ -627,7 +635,7 @@ fn cinema_gallery() -> Result<()> {
                 // must restore the zero-draw view on the very next frame.
                 frame.check(&mut p, &format!("{name}-tab"), None)?;
                 if w > 192 {
-                    p.hud.check_scoreboard()?;
+                    p.hud.check_scoreboard(1, true)?;
                 }
                 p.game.controls.scores = false;
                 assert!(p.ui.cinema());

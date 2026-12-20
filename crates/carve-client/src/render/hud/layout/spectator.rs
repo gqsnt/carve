@@ -109,8 +109,12 @@ impl Canvas<'_> {
     pub(in crate::render::hud) fn turn(&mut self, surf: bool, turn: Option<f32>, [x, y]: [f32; 2]) {
         let r = if surf { 67. } else { 55. };
         self.field = Some([x - r - 9., y - 6., 2. * r + 18., 12.]);
-        for (stroke, ink) in [(4.75, RIM), (1.75, SUB)] {
-            self.line([x - r, y], [x + r, y], stroke, ink);
+        // An odd-width stroke astride a pixel edge can have no fully
+        // covered foreground at 720p. Snap the line to a pixel center
+        // and leave a solid halo row on each side.
+        let line_y = ((y * self.a.scale).floor() + 0.5) / self.a.scale;
+        for (stroke, ink) in [(4.75_f32.max(5.2 / self.a.scale), RIM), (1.75, SUB)] {
+            self.line([x - r, line_y], [x + r, line_y], stroke, ink);
             self.line([x, y - 3.], [x, y + 3.], stroke, ink);
             for d in [-1., 1.] {
                 self.chevron([x + d * (r + 3.), y], [d, 0.], stroke, ink);

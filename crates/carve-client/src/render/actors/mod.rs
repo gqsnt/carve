@@ -100,6 +100,11 @@ fn stream(d: &Device, count: usize) -> Buffer {
 }
 
 impl Actors {
+    #[cfg(all(test, feature = "audio"))]
+    pub(crate) fn solid_parts(&self) -> u32 {
+        self.solid_end
+    }
+
     pub fn new(
         gpu: &Gpu,
         world: &World,

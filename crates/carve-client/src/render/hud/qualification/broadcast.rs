@@ -24,7 +24,9 @@ impl Contrast {
     }
 
     fn check(&self, name: &str, bg: &str, w: usize, h: usize) -> Result<()> {
-        let fg = self.bright.context("missing solid foreground")?;
+        let fg = self
+            .bright
+            .with_context(|| format!("missing solid foreground on {name} at {w}x{h} {bg}"))?;
         let ratio = (fg + 0.05) / (self.dark + 0.05);
         println!(
             "MARK {w}x{h} {bg} {name} ink={} halo={} fg={fg:.6} dark={:.6} ratio={ratio:.5}",
@@ -115,6 +117,18 @@ impl Hud {
         c.pad(true, FORWARD | LEFT | RIGHT | DUCK | TURN_LEFT, pad);
         c.turn(true, r.turn, rail);
         c.split(&r, ui);
+        c.state(&r, g, ui);
+        let mut practice = r;
+        practice.hud.phase = carve_sim::game::Phase::Practice;
+        practice.hud.saved = 4;
+        practice.hud.selection = 3;
+        practice.preview = Some(crate::interface::studio::StudioPreview::Practice);
+        practice.watch = false;
+        let start = c.data.len();
+        c.state(&practice, g, ui);
+        for q in &mut c.data[start..] {
+            q.rect[1] += (39. * c.a.scale).round();
+        }
         self.upload_quads(gpu);
     }
 
@@ -138,24 +152,26 @@ impl Hud {
             .iter()
             .find(|q| q.rect[2] == 8. * scale && q.rect[3] == 8. * scale)
             .context("dot")?;
-        let offset = (dot.rect[0] - w as f32 / 2.) / scale;
+        let safe_w = (w as f32).min(h as f32 * 16. / 9.);
+        let lane = w as f32 * 0.5 + 0.385 * safe_w;
+        let offset = (dot.rect[0] - lane) / scale;
         for (name, dx, dy, a, b, ink, pressed) in [
-            ("released", -16., 125., 7., 7., theme::INK, false),
-            ("keyline", -16., 125., 12.5, 11., theme::INK_2, false),
-            ("pressed", -16., 148., 12.5, 11., theme::MINT, true),
-            ("conflict-left", -42., 125., 12.5, 11., theme::CORAL, true),
-            ("conflict-right", 10., 125., 12.5, 11., theme::CORAL, true),
-            ("jump", 42., 148., 7., 7., theme::INK, false),
-            ("duck", 42., 125., 12.5, 11., theme::MINT, true),
-            ("turn-active", -68., 125., 9., 8., theme::MINT, false),
-            ("turn-idle", 68., 125., 9., 8., theme::INK_2, false),
-            ("dot", offset, 106., 5., 5., theme::MINT, false),
-            ("rail", 0., 106., 20., 5., theme::INK_2, false),
+            ("released", -16., 11.5, 7., 7., theme::INK, false),
+            ("keyline", -16., 11.5, 12.5, 11., theme::INK_2, false),
+            ("pressed", -16., -11.5, 12.5, 11., theme::MINT, true),
+            ("conflict-left", -42., 11.5, 12.5, 11., theme::CORAL, true),
+            ("conflict-right", 10., 11.5, 12.5, 11., theme::CORAL, true),
+            ("jump", 42., -11.5, 7., 7., theme::INK, false),
+            ("duck", 42., 11.5, 12.5, 11., theme::MINT, true),
+            ("turn-active", -68., 11.5, 9., 8., theme::MINT, false),
+            ("turn-idle", 68., 11.5, 9., 8., theme::INK_2, false),
+            ("dot", offset, 0., 5., 5., theme::MINT, false),
+            ("rail", 0., 0., 20., 5., theme::INK_2, false),
         ] {
             let mut rim = Contrast::default();
             let mut symbol = Contrast::default();
-            let cx = w as f32 * 0.5 + dx * scale;
-            let cy = h as f32 - dy * scale;
+            let cx = lane + dx * scale;
+            let cy = h as f32 * if dy == 0. { 0.825 } else { 0.768 } + dy * scale;
             for x in (cx - a * scale).ceil() as usize..(cx + a * scale) as usize {
                 for y in (cy - b * scale).ceil() as usize..(cy + b * scale) as usize {
                     for q in shapes.iter().rev() {
@@ -182,6 +198,49 @@ impl Hud {
             }
         }
         let source = Atlas::new(scale, false)?;
+        let pills: Vec<_> = shapes
+            .iter()
+            .filter(|q| q.color == theme::alpha(theme::BADGE_INK, 252))
+            .collect();
+        ensure!(pills.len() == 2, "missing Watch or Practice plate");
+        for (pill, name) in pills.into_iter().zip(["Watch-state", "Practice-state"]) {
+            let mut result = Contrast::default();
+            let [x, y, a, b] = pill.rect;
+            let left = x - a * 0.5;
+            // Flat side padding on the actual composited plate, excluding
+            // the 1px contour, the corner radius and any text.
+            for d in -2..=2 {
+                result.sample(
+                    false,
+                    at((left + 6. * scale) as usize, (y + d as f32) as usize),
+                );
+            }
+            for q in self
+                .data
+                .iter()
+                .filter(|q| q.style[0] < 0. && (q.rect[1] - y).abs() < b * 0.5)
+            {
+                ensure!(
+                    q.style[0] == -1. && q.color[3] == 255,
+                    "state glyphs require direct opaque ink"
+                );
+                let [cx, cy, w, h] = q.rect;
+                let origin = [
+                    (cx - w * 0.5).round() as usize,
+                    (cy - h * 0.5).round() as usize,
+                ];
+                let u = (q.uv[0] * source.width as f32).round() as usize;
+                let v = (q.uv[1] * source.height as f32).round() as usize;
+                for i in 0..w as usize {
+                    for j in 0..h as usize {
+                        if source.pixels[2 * ((v + j) * source.width + u + i)] == 255 {
+                            result.sample(true, at(origin[0] + i, origin[1] + j));
+                        }
+                    }
+                }
+            }
+            result.check(name, bg, w, h)?;
+        }
         for (name, ink) in [
             ("PR", theme::INK_2),
             ("gain", theme::MINT),
@@ -233,10 +292,14 @@ impl Hud {
         let original = g.view;
         let glyphs = |h: &Hud, face: Face, text: &str| {
             assert!(
-                h.data.iter().map(|q| q.uv).eq(text
-                    .chars()
-                    .filter(|&c| c != ' ')
-                    .map(|ch| h.atlas.glyph(face, ch).uv)),
+                h.data
+                    .iter()
+                    .filter(|q| q.style[0] < 0.)
+                    .map(|q| q.uv)
+                    .eq(text
+                        .chars()
+                        .filter(|&c| c != ' ')
+                        .map(|ch| h.atlas.glyph(face, ch).uv)),
                 "{text}"
             );
         };
@@ -298,6 +361,13 @@ impl Hud {
             ..ModeHud::normal(mode, true)
         };
         self.prepare(gpu, g, ui);
+        assert_eq!(self.visible(), Scrub::visible(g, ui));
+        if let Some(t) = g.view.playback.as_mut() {
+            t.quarters = 4;
+        }
+        let playing = g.view;
+        g.motion.snap(&g.view);
+        self.prepare(gpu, g, ui);
         assert!(!self.visible());
         if replay {
             ui.mode_hud.show_state = true;
@@ -322,7 +392,7 @@ impl Hud {
                 glyphs(self, Face::Small, &format!("REPLAY · {selector} · kuro"));
             }
             g.test_meta = old;
-            g.view = original;
+            g.view = playing;
             g.motion.snap(&g.view);
             ui.mode_hud.show_state = false;
         } else {
@@ -357,13 +427,13 @@ impl Hud {
             g.view.focus = Some(carve_net::SessionId(312785164));
             self.prepare(gpu, g, ui);
             glyphs(self, Face::Small, "WATCHING · #312785164");
-            g.view = original;
+            g.view = playing;
             ui.mode_hud.show_state = false;
         }
         ui.mode_hud.show_stage = true;
         for (stage, cp, value, caption) in [
-            (1, 4, "4/10", "CHECKPOINT"),
-            (1, 5, "5/10", "CHECKPOINT"),
+            (1, 4, "4/10", "CP"),
+            (1, 5, "5/10", "CP"),
             (3, 0, "S3/7", "STAGE"),
             (4, 0, "S4/7", "STAGE"),
         ] {
@@ -374,13 +444,13 @@ impl Hud {
             g.motion.snap(&g.view);
             self.prepare(gpu, g, ui);
             assert!(
-                self.data.iter().map(|q| q.uv).eq(value
+                self.data.iter().map(|q| q.uv).eq(caption
                     .chars()
-                    .map(|c| self.atlas.glyph(Face::Time, c).uv)
-                    .chain(caption.chars().map(|c| self.atlas.glyph(Face::Small, c).uv)))
+                    .map(|c| self.atlas.glyph(Face::Small, c).uv)
+                    .chain(value.chars().map(|c| self.atlas.glyph(Face::Label, c).uv)))
             );
         }
-        g.view = original;
+        g.view = playing;
         println!(
             "WATCH mode={mode:?} replay={replay} progress=CP4/10,CP5/10,S3/7,S4/7 names={}",
             !replay
@@ -397,17 +467,29 @@ impl Hud {
             let cap = if replay { "RUNSYNC" } else { "SYNC" };
             let values = expected
                 .chars()
-                .map(|ch| self.atlas.glyph(Face::Time, ch).uv);
+                .map(|ch| self.atlas.glyph(Face::Label, ch).uv);
             let caption = cap.chars().map(|ch| self.atlas.glyph(Face::Small, ch).uv);
-            assert!(self.data.iter().map(|q| q.uv).eq(values.chain(caption)));
+            assert!(self.data.iter().map(|q| q.uv).eq(caption.chain(values)));
         }
         if let Some(t) = g.view.playback.as_mut() {
             t.cin = false;
+            g.view.hud.jumps = 90;
+            g.view.hud.strafes = 300;
+            g.view.hud.sync = 9600;
             g.motion.snap(&g.view);
             self.prepare(gpu, g, ui);
-            assert_eq!(self.data[0].uv, self.atlas.glyph(Face::Label, '—').uv);
+            assert_eq!(
+                self.data.last().unwrap().uv,
+                self.atlas.glyph(Face::Label, '—').uv
+            );
+            assert!(
+                !self
+                    .data
+                    .iter()
+                    .any(|q| q.uv == self.atlas.glyph(Face::Label, '%').uv)
+            );
         }
-        g.view = original;
+        g.view = playing;
         g.motion.snap(&g.view);
         ui.mode_hud = ModeHud {
             show_timer: false,
@@ -472,6 +554,8 @@ impl Hud {
         let [u, v, ..] = self.boxes[Region::Speed as usize];
         assert!((x - u - size[1] * 0.08).abs() < 1. && (y - v - size[1] * 0.1).abs() < 1.);
         ui.close_studio(false);
+        g.view = original;
+        g.motion.snap(&g.view);
         println!(
             "INTERACTION mode={mode:?} replay={replay} sync=ok clean_modals=ok studio=ok vertical=ok"
         );

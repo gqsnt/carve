@@ -13,7 +13,7 @@ use carve_net::{
 };
 
 impl Frame<'_> {
-    fn ink_menu(&self, hud: &mut Hud, menu: &mut Lobby, tag: &str) -> Result<f64> {
+    pub(super) fn ink_menu(&self, hud: &mut Hud, menu: &mut Lobby, tag: &str) -> Result<f64> {
         self.boot(hud, menu, tag)?;
         let t = &self.target;
         let normal = t.pixels(self.gpu)?;
@@ -23,7 +23,7 @@ impl Frame<'_> {
         hud.check_ink(tag, &normal, &t.pixels(self.gpu)?)
     }
 
-    fn ink(&self, play: &mut Play, tag: &str, menu: Option<&mut Lobby>) -> Result<f64> {
+    pub(super) fn ink(&self, play: &mut Play, tag: &str, menu: Option<&mut Lobby>) -> Result<f64> {
         self.capture(play, tag, menu)?;
         let t = &self.target;
         let normal = t.pixels(self.gpu)?;

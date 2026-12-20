@@ -12,6 +12,8 @@ use carve_server::{Arena, Local};
 use carve_sim::game::Zone;
 use carve_sim::{MoveMode, Physics, UserCmd, Vec3, game::Step};
 use session::{PoseClock, SessionLink};
+#[cfg(all(test, feature = "audio"))]
+pub(crate) use ssj::line::report as sample_ssj;
 use std::{sync::Arc, time::Duration};
 
 type Offsets = arrayvec::ArrayVec<(u32, f32), { carve_sim::game::MAX_MOVING }>;

@@ -287,6 +287,9 @@ impl Canvas<'_> {
             };
         let face = if r.watch { Label } else { Body };
         let tag = if r.watch { Body } else { Small };
+        // At small scales adjacent halo cells can paint over one another's
+        // ink. Allow two extra device pixels of tracking on the split row.
+        let tracking = if self.a.scale < 1. { 2. } else { 1. };
         let cell = self.width(face, "−00.000")
             + self.width(
                 tag,
@@ -296,7 +299,8 @@ impl Canvas<'_> {
                     "WR"
                 },
             )
-            + 16.;
+            + 16.
+            + tracking * 7. / self.a.scale;
         let prefix = if progress {
             self.width(
                 Small,
@@ -340,26 +344,29 @@ impl Canvas<'_> {
             let number = delta(ms, false);
             x += cell;
             let right = x - 5.;
-            let left = right - self.width(face, &number) - 7. - self.width(tag, role);
-            let scale = self.a.scale;
-            self.text(
-                tag,
-                role,
-                (left * scale).round() / scale,
-                y,
-                theme::fade(if role == "WR" { theme::GOLD } else { SUB }, opacity),
-            );
-            self.right(
-                face,
-                &number,
-                right,
-                y,
-                theme::fade(delta_color(ms, role == "WR"), opacity),
-            );
+            let label_edge = right
+                - self.width(face, &number)
+                - 7.
+                - tracking * number.chars().count().saturating_sub(1) as f32 / self.a.scale;
+            for (f, word, edge, tone) in [
+                (
+                    tag,
+                    role,
+                    label_edge,
+                    if role == "WR" { theme::GOLD } else { SUB },
+                ),
+                (face, number.as_str(), right, delta_color(ms, role == "WR")),
+            ] {
+                let start = self.data.len();
+                self.right(f, word, edge, y, theme::fade(tone, opacity));
+                for (i, q) in self.data[start..].iter_mut().rev().enumerate() {
+                    q.rect[0] -= i as f32 * tracking;
+                }
+            }
         }
     }
 
-    pub(super) fn state(&mut self, r: &Readings, g: &Game, ui: &Interface) {
+    pub(in crate::render::hud) fn state(&mut self, r: &Readings, g: &Game, ui: &Interface) {
         use crate::interface::studio::StudioPreview::*;
         let mut suffix = label!("");
         let (mut text, color) = match r.preview {

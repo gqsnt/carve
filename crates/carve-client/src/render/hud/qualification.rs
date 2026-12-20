@@ -14,6 +14,14 @@ impl Hud {
     }
 
     #[cfg(feature = "audio")]
+    pub(crate) fn verify_surface(&self, size: [u32; 2], tag: &str) {
+        assert_eq!(self.atlas.missing.get(), None, "{tag} glyph");
+        if !self.data.is_empty() {
+            assert_eq!(self.viewport, size, "{tag} viewport");
+        }
+    }
+
+    #[cfg(feature = "audio")]
     pub(crate) fn quads(&self) -> usize {
         self.data.len()
     }
@@ -24,24 +32,47 @@ impl Hud {
     }
 
     #[cfg(feature = "audio")]
-    pub(crate) fn check_strip(&self, surf: bool, left: bool, linear: bool) -> Result<()> {
+    pub(crate) fn check_strip(&self, surf: bool, left: bool, visible: bool) -> Result<()> {
         let scale = self.atlas.scale;
-        let cx = self.logical[0] * 0.5 + if linear { 78. } else { 0. };
-        let bottom = self.logical[1];
+        let [w, h] = self.logical;
+        let cx = w * 0.5 + w.min(h * 16. / 9.) * 0.385;
+        let pad = h * 0.768;
+        let rail = h * 0.825;
         let mut keys = 0;
         let mut dot = false;
+        let mut strokes = [0; 2];
         let mut turns = 0;
         let mut lit = 0;
         let mut rims = 0;
         for q in &self.data {
             let [u, v, w, h] = q.rect.map(|f| f / scale);
-            if (u - cx).abs() > 84. || !(bottom - 160. ..=bottom - 96.).contains(&v) {
+            if (u - cx).abs() > 84. || !(pad - 23. ..=rail + 6.).contains(&v) {
                 continue;
             }
             ensure!(q.style[0] >= 0. && q.uv == [0.; 4], "text in strip");
-            ensure!(w < 30. || h < 6., "card behind actions");
+            if w >= 30. {
+                let halo = q.color == theme::HALO;
+                let stroke = if halo {
+                    4.75_f32.max(5.2 / scale)
+                } else {
+                    1.75
+                };
+                let width = if surf { 134. } else { 110. };
+                ensure!(
+                    (halo || q.color == theme::INK_2)
+                        && (h - stroke).abs() < 0.01
+                        && (w - stroke - width).abs() < 0.01
+                        && (u - cx).abs() < 0.01
+                        && ((v - rail) * scale).abs() < 0.51,
+                    "unexpected plate or stroke {u}x{v} {w}x{h}"
+                );
+                strokes[usize::from(halo)] += 1;
+            }
             if w == 25. && h == 22. {
-                ensure!(q.color == theme::HALO, "key rim");
+                ensure!(
+                    q.color == theme::HALO && ((v - pad).abs() - 11.5).abs() < 0.01,
+                    "key rim"
+                );
                 rims += 1;
             }
             if w == 22. && h == 19. {
@@ -53,13 +84,13 @@ impl Hud {
             }
             if w == 8. && h == 8. && q.color == theme::MINT {
                 ensure!(
-                    (u < cx) == left && (u - cx).abs() >= 12.,
+                    (u < cx) == left && (u - cx).abs() >= 12. && (v - rail).abs() < 0.01,
                     "turn dot direction"
                 );
                 dot = true;
             }
             if (u - cx).abs() > 60.
-                && (v - bottom + 125.).abs() < 5.
+                && (v - pad - 11.5).abs() < 5.
                 && q.style[3].abs() > 0.1
                 && q.color != theme::HALO
             {
@@ -70,8 +101,15 @@ impl Hud {
                 }
             }
         }
+        if !visible {
+            ensure!(
+                !dot && strokes == [0, 0] && keys == 0 && rims == 0 && turns == 0 && lit == 0,
+                "unexpected auxiliary lane"
+            );
+            return Ok(());
+        }
         ensure!(
-            dot && keys == 6 && rims == 6,
+            dot && strokes == [1, 1] && keys == 6 && rims == 6,
             "keys={keys} rims={rims} dot={dot}"
         );
         ensure!(
@@ -86,91 +124,200 @@ impl Hud {
         Ok(())
     }
 
-    /// Bound the complete vertex coverage, including the shader's 1px AA
-    /// expansion, rotations and padded halo cells, even on ultrawide.
+    /// The top trio and the lower column stay put across the Normal/Full
+    /// cycle. Only explicit transport or chat may occupy the bottom lane.
     #[cfg(feature = "audio")]
-    pub(crate) fn broadcast(&self, scrub: bool) -> Result<Vec<[f32; 4]>> {
+    pub(crate) fn broadcast(&self, scrub: bool, full: bool) -> Result<Vec<[f32; 4]>> {
         let scale = self.atlas.scale;
-        let h = self.logical[1];
-        let mut shelf = Vec::new();
-        let mut low = 0f32;
-        let mut lane = h;
+        let [w, h] = self.logical;
+        let mut stack = Vec::new();
         let mut deltas = [false; 2];
+        let mut timer = 0;
+        let mut state = 0;
+        let mut speed = 0;
+        let mut stage = 0;
+        let mut arrows = 0;
+        let mut dock = 0;
+        let mut map = 0;
+        let anchor = w * 0.5 - w.min(h * 16. / 9.) * 0.475;
         for q in &self.data {
-            let [_, y, w, b] = q.rect;
-            let [radius, _, cos, sin] = q.style;
-            let pad = if radius >= 0. { 1. } else { 0. };
-            let half = (b * 0.5 + pad) * cos.abs() + (w * 0.5 + pad) * sin.abs();
-            let top = (y - half) / scale;
-            let end = (y + half) / scale;
-            ensure!(
-                end <= 0.14 * h || top >= 0.81 * h,
-                "middle {top}..{end} / {h}"
-            );
-            if end <= 0.14 * h {
+            let [x, y, a, b] = q.rect.map(|v| v / scale);
+            let ink = q.style[0] == -3.;
+            let centered = (x - w * 0.5).abs() < w * 0.20;
+            if q.color == theme::alpha(theme::BADGE_INK, 252) {
+                ensure!(
+                    (y - h * 0.036).abs() < 0.01 && (x - w * 0.5).abs() < 0.01,
+                    "watch pill"
+                );
+                state += 1;
+            }
+            if q.color == theme::alpha(theme::SURFACE, 242) && (y - b * 0.5 - h + 96.).abs() < 0.01
+            {
+                dock += 1;
+            }
+            if ink && (y - h * 0.038).abs() < 8. && (x - anchor).abs() < 16. {
+                map += 1;
+            }
+            if !centered {
+                continue;
+            }
+            if ink && (y - h * 0.082).abs() < 11. {
+                timer += 1;
+            }
+            if ink && (y - h * 0.126).abs() < 12. {
                 for (i, color) in [theme::MINT, theme::CORAL].into_iter().enumerate() {
-                    if q.color == color && q.style[0] == -3. && y / scale > h * 0.035 + 48. {
+                    if q.color == color {
                         deltas[i] = true;
                     }
                 }
-            } else if top < h - 90. {
-                ensure!(
-                    top >= h - 160. && end <= h - 96.,
-                    "shelf bounds {top}..{end} / {h}"
-                );
-                ensure!(
-                    q.style[0] < 0. || w < 30. * scale || b < 6. * scale,
-                    "shelf panel"
-                );
-                ensure!(
-                    !['↑', '↓']
-                        .iter()
-                        .any(|&c| q.uv == self.atlas.glyph(Face::Label, c).uv),
-                    "stock vertical"
-                );
-                low = low.max(end);
-                shelf.push(q.rect);
-            } else {
-                lane = lane.min(top);
+            }
+            let top = y - b * 0.5;
+            let end = y + b * 0.5;
+            ensure!(
+                end <= 0.17 * h || top >= 0.64 * h,
+                "center obstruction {top}..{end} / {h}"
+            );
+            if !ink || top < 0.64 * h || end > 0.81 * h {
+                continue;
+            }
+            if (y - h * 0.695).abs() < 15. {
+                if q.uv == self.atlas.glyph(Face::Label, '↓').uv {
+                    arrows += 1;
+                    ensure!(x - a * 0.5 > w * 0.5 + 40., "vertical placement");
+                }
+                if ('0'..='9').any(|c| q.uv == self.atlas.glyph(Face::Speed, c).uv) {
+                    stack.push(q.rect);
+                    speed += 1;
+                }
+            } else if (y - h * 0.765).abs() < 11. {
+                stack.push(q.rect);
+                stage += 1;
             }
         }
-        ensure!(deltas == [true, true], "missing opaque comparison");
         ensure!(
-            shelf.len() > 30 && (lane < h) == scrub && lane - low >= 12.,
-            "lane={lane} low={low} scrub={scrub}"
+            state == 1 && timer >= 5 && deltas == [true, true] && map > 0,
+            "state={state} timer={timer} deltas={deltas:?} map={map}"
+        );
+        ensure!(
+            speed >= 3 && stage >= 5 && arrows == usize::from(full) && dock == usize::from(scrub),
+            "speed={speed} stage={stage} arrows={arrows} dock={dock}"
         );
         println!(
-            "BAND middle=0 shelf={} clearance={:.3} scrub={scrub} card=0 deltas=2",
-            shelf.len(),
-            lane - low
+            "STACK state={state} timer={timer} deltas=2 speed={speed} stage={stage} vz={arrows} dock={dock}"
         );
-        Ok(shelf)
+        Ok(stack)
     }
 
     #[cfg(feature = "audio")]
-    pub(crate) fn check_scoreboard(&self) -> Result<()> {
+    pub(crate) fn check_finish(&self, kind: &str) -> Result<()> {
         let [w, h] = self.logical.map(|v| v * self.atlas.scale);
         let [x, y, a, b] = self
             .data
             .iter()
-            .find(|q| q.color == theme::alpha(theme::SURFACE, 242))
-            .context("scoreboard panel")?
+            .find(|q| q.color == theme::alpha(theme::SURFACE, 242) && q.style[0] >= 0.)
+            .context("centered finish panel")?
             .rect;
+        let top = y - b * 0.5;
         ensure!(
-            (x - w / 2.).abs() < 1. && (y - h / 2.).abs() < 1. && a < w && b < h,
-            "centered scoreboard"
-        );
-        let text = self.data.iter().filter(|q| q.style[0] == -1.);
-        ensure!(
-            text.clone().count() > 100
-                && text.clone().any(|q| q.color == theme::MINT)
-                && self.halos() == 0,
-            "scoreboard ink"
+            (x - w * 0.5).abs() < 0.01 && top > 0. && y + b * 0.5 <= h * 0.5 - 24.,
+            "finish crossed the reticle"
         );
         ensure!(
-            text.map(|q| q.rect)
-                .all(|[cx, cy, _, _]| (cx - x).abs() <= a / 2. && (cy - y).abs() <= b / 2.),
-            "scoreboard overflow"
+            (top - h * 0.18).abs() < 0.1 || (h * 0.5 - y - b * 0.5 - 26.).abs() < 0.1,
+            "finish height clamp"
+        );
+        ensure!(
+            (a / self.atlas.scale - if kind == "regular" { 380. } else { 450. }).abs() < 0.1,
+            "wrong finish width"
+        );
+        let text = self
+            .data
+            .iter()
+            .filter(|q| q.style[0] == -1. && q.rect[1] > top && q.rect[1] < top + b);
+        let time = text.clone().any(|q| {
+            q.uv == self.atlas.glyph(Face::Time, ':').uv
+                || q.uv == self.atlas.glyph(Face::Speed, ':').uv
+        });
+        ensure!(time == (kind != "noclip"), "unexpected time on {kind}");
+        ensure!(
+            text.into_iter().all(|q| (q.rect[0] - x).abs() < a * 0.5),
+            "finish text overflow"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "audio")]
+    pub(crate) fn check_scoreboard(&self, left_cards: usize, dock: bool) -> Result<()> {
+        let [w, h] = self.logical.map(|v| v * self.atlas.scale);
+        let mut panels = Vec::<[f32; 4]>::new();
+        let mut left = 0;
+        let mut right = 0;
+        let mut transport = 0;
+        let mut glyphs = 0;
+        let mut accent = false;
+        for q in &self.data {
+            let [x, y, a, b] = q.rect;
+            if q.color == theme::alpha(theme::SURFACE, 242)
+                && q.style[0] >= 0.
+                && q.style[1] == 0.
+                && a > 240. * self.atlas.scale
+            {
+                let (l, r, t, d) = (x - a * 0.5, x + a * 0.5, y - b * 0.5, y + b * 0.5);
+                ensure!(l >= 0. && r <= w && t >= 0. && d <= h, "TAB overflow");
+                if x < w * 0.4 {
+                    ensure!(
+                        (l - w * 0.021).abs() < 1. && r < w * 0.4 && d <= h * 0.971,
+                        "left stack bounds {l}..{r} top={t} bottom={d}"
+                    );
+                    if left == 0 {
+                        ensure!((t - h * 0.03).abs() < 1., "left stack top");
+                    } else {
+                        ensure!(
+                            panels.last().is_some_and(|&[_, _, _, prev]| prev < t),
+                            "stack overlap"
+                        );
+                    }
+                    left += 1;
+                } else if x > w * 0.6 {
+                    ensure!(
+                        (r - w * 0.979).abs() < 1.
+                            && l > w * 0.6
+                            && (t - h * 0.03).abs() < 1.
+                            && d <= 0.771 * h,
+                        "right board bounds"
+                    );
+                    right += 1;
+                } else {
+                    ensure!(
+                        (x - w * 0.5).abs() < 1. && t >= h - 97. * self.atlas.scale,
+                        "unexpected center panel"
+                    );
+                    transport += 1;
+                }
+                panels.push([l, r, t, d]);
+            }
+            if !panels.is_empty() && q.style[0] == -1. {
+                ensure!(
+                    panels
+                        .iter()
+                        .any(|&[l, r, t, d]| x >= l && x <= r && y >= t && y <= d),
+                    "TAB glyph outside panel at {x},{y}"
+                );
+                glyphs += 1;
+                accent |= q.color == theme::MINT;
+            }
+        }
+        ensure!(
+            left == left_cards
+                && right == 1
+                && transport == usize::from(dock)
+                && glyphs > 100
+                && accent,
+            "left={left} right={right} dock={transport} glyphs={glyphs} accent={accent}"
+        );
+        println!(
+            "TAB cards={left} right={right} dock={transport} text={glyphs} dropped={}",
+            self.dropped
         );
         Ok(())
     }
@@ -178,15 +325,22 @@ impl Hud {
     #[cfg(feature = "audio")]
     pub(crate) fn check_clear_center(&self) -> Result<()> {
         let [w, h] = self.logical.map(|v| v * self.atlas.scale);
-        ensure!(self.data.len() > 20, "empty corner UI");
+        ensure!(self.data.len() >= 3, "missing live telemetry");
         for q in &self.data {
             let [x, y, a, b] = q.rect;
             ensure!(
-                x + a * 0.5 <= 0.3 * w
-                    || x - a * 0.5 >= 0.7 * w
-                    || y + b * 0.5 <= 0.2 * h
-                    || y - b * 0.5 >= 0.8 * h,
-                "corner UI covers aim at {x},{y}"
+                q.color != theme::alpha(theme::SURFACE, 242),
+                "expired result still visible"
+            );
+            let reticle =
+                (x - w * 0.5).abs() < 10. && (y - h * 0.5).abs() < 10. && a < 20. && b < 20.;
+            ensure!(
+                reticle
+                    || x + a * 0.5 < 0.35 * w
+                    || x - a * 0.5 > 0.65 * w
+                    || y + b * 0.5 < 0.18 * h
+                    || y - b * 0.5 > 0.56 * h,
+                "expired result covers aim at {x},{y}"
             );
         }
         Ok(())
@@ -361,9 +515,9 @@ impl Hud {
         let [w, h] = self
             .logical
             .map(|v| (v * self.atlas.scale).round() as usize);
-        let face = if bhop { Face::Label } else { Face::Speed };
+        let face = if bhop { Face::Time } else { Face::Speed };
         let glyph = |q: &Quad| ('0'..='9').any(|d| q.uv == self.atlas.glyph(face, d).uv);
-        let y = if bhop { 0.914 } else { 0.61 };
+        let y = if bhop { 0.805 } else { 0.605 };
         let speed_quads = self
             .data
             .iter()
@@ -398,7 +552,7 @@ impl Hud {
         println!("speed={speed} {w}x{h} ink=[{left},{right}) offset_px={offset} bhop={bhop}");
         assert!(left < right && offset.abs() <= 1.);
         if bhop {
-            for y in [0.88, 0.944] {
+            for y in [0.745, 0.86] {
                 assert!(
                     self.data
                         .iter()
@@ -434,7 +588,8 @@ impl Hud {
             if x + 0.5 * a > 0.35 * w
                 && x - 0.5 * a < 0.65 * w
                 && y + 0.5 * b > 0.45 * h
-                && y - 0.5 * b < 0.85 * h
+                && y - 0.5 * b < if bhop { 0.7 * h } else { 0.56 * h }
+                && (a > 18. || b > 18. || (x - w * 0.5).abs() > 12. || (y - h * 0.5).abs() > 12.)
             {
                 intrusion += 1;
             }
@@ -449,7 +604,22 @@ impl Hud {
             "flow quads={} plates={plates} center={intrusion} bhop={bhop}",
             self.data.len()
         );
-        ensure!(plates == 0 && (!bhop || intrusion == 0), "flow obstruction");
+        ensure!(
+            plates == 0 && intrusion == 0 && self.dropped == 0,
+            "flow obstruction"
+        );
+        for f in if bhop { [0.745, 0.805] } else { [0.605, 0.668] } {
+            ensure!(
+                self.data
+                    .iter()
+                    .filter(|q| q.style[0] == -3.
+                        && (q.rect[1] - h * f).abs() < h * 0.014
+                        && (q.rect[0] - w * 0.5).abs() < w * 0.08)
+                    .count()
+                    >= 3,
+                "missing clock or speed at {f}"
+            );
+        }
         Ok(())
     }
 }
@@ -496,7 +666,7 @@ fn flow_contrast() -> Result<()> {
         "contrast {} {:?} {}",
         info.name, info.backend, info.driver_info
     );
-    for [w, h] in [[1920, 1080], [2560, 1440], [3440, 1440]] {
+    for [w, h] in [[1280, 720], [1920, 1080], [2560, 1440], [3440, 1440]] {
         let target = Target::new(&gpu, w, h)?;
         let mut hud = Hud::new(&gpu, Target::FORMAT, [w, h], 1.)?;
         let source = Atlas::new(hud.atlas.scale, false)?;
@@ -533,6 +703,7 @@ fn flow_contrast() -> Result<()> {
                 }
                 canvas.center(Face::Mono, "+42   −16   ↑860", x, y + 54., color);
             }
+            assert_eq!(hud.dropped, 0);
             gpu.write_buffer(&hud.buffer, 0, cast_slice(&hud.data));
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             let calls = hud.calls.get();

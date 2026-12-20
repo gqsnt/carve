@@ -1,7 +1,7 @@
 //! One accumulator per viewer. Only accepted inputs or ordered, previously
 //! unseen source ticks advance a flight. Rendering and reconciliation are
 //! deliberately outside that clock.
-mod line;
+pub(super) mod line;
 #[cfg(test)]
 mod tests;
 
