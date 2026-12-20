@@ -78,7 +78,8 @@ fn rim(i:u32) -> vec2f {
 // these fragments write depth. Screen-space noise is stable across frames.
 @fragment fn fs_ghost(v: Point) -> @location(0) vec4f {
     let d=length(v.gaze);
-    let coverage=smoothstep(5.,max(v.fade,6.),d);
+    let inner=select(5.,v.fade*0.5,v.fade>=100.);
+    let coverage=smoothstep(inner,max(v.fade,6.),d);
     let noise=fract(52.982 * fract(dot(floor(v.clip.xy),vec2f(0.06711056,0.00583715))));
     if coverage<=noise { discard; }
     let n=normalize(v.normal);

@@ -241,7 +241,7 @@ impl Actors {
             let style = if let Some(&tint) = TINTS.get(i) {
                 AvatarStyle::Ghost {
                     alpha: 165,
-                    fade_near: 52,
+                    fade_near: 300,
                     tint,
                 }
             } else {
