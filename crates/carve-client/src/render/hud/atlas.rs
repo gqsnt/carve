@@ -46,6 +46,7 @@ fn index(c: char) -> usize {
         '◆' => 10,
         '◀' => 11,
         '◇' => 12,
+        '–' => 13,
         ' '..='~' | '\u{a0}'..='\u{17f}' => c as usize,
         '\u{400}'..='\u{4ff}' => 384 + c as usize - 0x400,
         _ => b'?' as usize,
@@ -150,12 +151,12 @@ impl Atlas {
             for c in (' '..='~')
                 .chain('\u{a0}'..='\u{17f}')
                 .chain('\u{400}'..='\u{4ff}')
-                .chain("…›•—↑↓→←Δ−◆◀◇".chars())
+                .chain("…›•—↑↓→←Δ−◆◀◇–".chars())
             {
                 // The same 25 px face serves clocks and overlay headings.
                 // Keep the large speed face numeric and names on the multilingual faces.
                 if (f == Face::Speed || f == Face::Time && !c.is_ascii())
-                    && !"0123456789:.+-−↑↓…".contains(c)
+                    && !"0123456789:.+-−↑↓…·–—".contains(c)
                 {
                     continue;
                 }

@@ -158,10 +158,10 @@ fn hands_overlay() -> Result<()> {
             (Page::Settings, Section::Controls, "settings"),
             (Page::Binds, Section::Controls, "binds"),
             (Page::Binds, Section::Controls, "conflict"),
-            (Page::Settings, Section::Hud, "crosshair"),
+            (Page::Settings, Section::Crosshair, "crosshair"),
             (Page::Settings, Section::Audio, "audio"),
             (Page::Settings, Section::Video, "video"),
-            (Page::Settings, Section::Advanced, "advanced"),
+            (Page::Settings, Section::Game, "game"),
             (Page::Home, Section::Controls, "palette"),
         ] {
             menu.open(page);

@@ -20,7 +20,9 @@ pub enum Setting {
     Hud,
     Crosshair,
     TurnSpeed,
-    HudPreset,
+    Invert,
+    Palette,
+    Safe,
     Size,
     Gap,
     Thickness,
@@ -40,53 +42,97 @@ pub enum Setting {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Section {
     #[default]
+    Game,
     Controls,
-    Hud,
-    Audio,
+    Binds,
     Video,
-    Advanced,
+    Audio,
+    Hud,
+    Crosshair,
 }
-
 impl Section {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
+        Self::Game,
         Self::Controls,
-        Self::Hud,
-        Self::Audio,
+        Self::Binds,
         Self::Video,
-        Self::Advanced,
+        Self::Audio,
+        Self::Hud,
+        Self::Crosshair,
     ];
     pub fn label(self) -> &'static str {
         match self {
-            Self::Controls => "Controls & mouse",
-            Self::Hud => "HUD & crosshair",
-            Self::Audio => "Audio",
+            Self::Game => "Game",
+            Self::Controls => "Controls",
+            Self::Binds => "Binds",
             Self::Video => "Video",
-            Self::Advanced => "Advanced",
+            Self::Audio => "Audio",
+            Self::Hud => "HUD",
+            Self::Crosshair => "Crosshair",
         }
     }
-    pub fn fields(self) -> &'static [Setting] {
+    pub fn fields(self, o: &Options) -> &'static [Setting] {
         use Setting::*;
         match self {
-            Self::Controls => &[Name, Sensitivity, Yaw, Pitch, TurnSpeed, Fov],
-            Self::Hud => &[
-                HudPreset, Hud, Crosshair, Size, Gap, Thickness, Opacity, Color, Outline, Zones,
-            ],
+            Self::Game => &[Name, CalmChat, CalmCommands, ChatHeight, ConsoleHeight],
+            Self::Controls => &[Sensitivity, Yaw, Pitch, Invert, TurnSpeed],
+            Self::Binds => &[],
+            Self::Video => &[Fullscreen, Fps, Vsync, Fov, Textures, Exposure, Limit],
             Self::Audio => &[
                 Volume(Channel::Master),
+                Preset,
                 Volume(Channel::Movement),
                 Volume(Channel::Timer),
                 Volume(Channel::Weapons),
                 Volume(Channel::Ambient),
                 Volume(Channel::Ui),
-                Preset,
-                Teleport,
                 Volume(Channel::Wind),
                 Volume(Channel::Peers),
+                Teleport,
             ],
-            Self::Video => &[
-                Fps, Fov, Fullscreen, Vsync, Textures, Exposure, Limit, Stats,
-            ],
-            Self::Advanced => &[ChatHeight, ConsoleHeight, CalmChat, CalmCommands],
+            Self::Hud => &[Hud, Palette, Safe, Stats, Zones],
+            Self::Crosshair => match o.profile.data.hud.options.reticle.style {
+                Sight::Off => &[Crosshair, Color, Opacity, Outline],
+                _ if !o.crosshair => &[Crosshair, Color, Opacity, Outline],
+                Sight::Dot => &[Crosshair, Size, Color, Opacity, Outline],
+                _ => &[Crosshair, Size, Gap, Thickness, Color, Opacity, Outline],
+            },
+        }
+    }
+}
+impl Setting {
+    pub fn group(self) -> &'static str {
+        use Setting::*;
+        match self {
+            Name => "PROFILE",
+            CalmChat | CalmCommands | ChatHeight | ConsoleHeight => "CHAT & FOCUS",
+            Sensitivity | Yaw | Pitch | Invert => "MOUSE",
+            TurnSpeed => "TURNBINDS",
+            Fullscreen | Fps | Vsync | Palette | Safe => "DISPLAY",
+            Fov => "CAMERA",
+            Textures | Exposure | Limit => "RENDERING",
+            Volume(Channel::Master) | Preset => "MASTER",
+            Volume(_) => "MIXER",
+            Teleport => "EXTRA",
+            Hud => "VIEW",
+            Stats | Zones => "OVERLAYS",
+            Crosshair => "STYLE",
+            Size | Gap | Thickness => "GEOMETRY",
+            Color | Opacity | Outline => "APPEARANCE",
+        }
+    }
+    pub fn choices(self) -> &'static [&'static str] {
+        use Setting::*;
+        match self {
+            Hud => &["Full", "Normal", "Clean"],
+            Palette => &["Default", "Colorblind"],
+            Safe => &["16:9", "Full"],
+            ChatHeight | ConsoleHeight => &["Compact", "Normal", "Expanded"],
+            Textures => &["Textured", "Shaded"],
+            Preset => &["Subtle", "Classic", "Minimal"],
+            Crosshair => &["Dot", "Cross", "Both", "Off"],
+            Color => &["Mint", "White", "Sky", "Gold", "Coral"],
+            _ => &[],
         }
     }
 }
@@ -100,7 +146,9 @@ impl Setting {
             Self::Sensitivity => "Mouse sensitivity",
             Self::TurnSpeed => "Turn speed (cl_yawspeed)",
             Self::Yaw => "Horizontal (m_yaw)",
-            Self::HudPreset => "HUD preset",
+            Self::Invert => "Invert Y",
+            Self::Palette => "Color palette",
+            Self::Safe => "Safe zone",
             Self::Size => "Size",
             Self::Gap => "Gap",
             Self::Thickness => "Thickness",
@@ -111,15 +159,15 @@ impl Setting {
             Self::ConsoleHeight => "Console height",
             Self::CalmChat => "Calm chat",
             Self::CalmCommands => "Quiet commands",
-            Self::Pitch => "Pitch",
-            Self::Fov => "Field of view",
+            Self::Pitch => "Vertical (m_pitch)",
+            Self::Fov => "Field of view (FOV)",
             Self::Fps => "Frame limit",
             Self::Fullscreen => "Fullscreen",
             Self::Vsync => "Vertical sync",
             Self::Textures => "Map detail",
             Self::Exposure => "Exposure",
             Self::Limit => "Texture size",
-            Self::Hud => "Movement HUD",
+            Self::Hud => "HUD view",
             Self::Crosshair => "Crosshair",
             Self::Stats => "Performance stats",
             Self::Zones => "Show zones",
@@ -131,21 +179,23 @@ impl Setting {
             Self::Volume(_) => "0 to 100 percent",
             Self::Preset => "Subtle, Classic or Minimal",
             Self::Teleport => "Soft whoosh on map teleports",
-            Self::Name => "Record and server name",
+            Self::Name => "Local & LAN · Signed hubs use your account identity",
             Self::Sensitivity => "Multiplier for raw mouse input",
             Self::Yaw => "Degrees per horizontal count",
-            Self::Pitch => "Use a negative value to invert",
+            Self::Pitch => "Degrees per vertical count",
             Self::Fov => "Horizontal at 4:3, 30 to 150 degrees",
             Self::Fps => "Use 0 for uncapped",
             Self::Fullscreen => "Borderless on this display",
             Self::Vsync => "Match display refresh",
-            Self::Textures => "Shaded needs only a BSP file",
+            Self::Textures => "Next map",
             Self::Exposure => "Lightmap brightness, 0.1 to 16",
-            Self::Limit => "Longest side in pixels, 64 to 4096",
-            Self::Hud => "Speed, timer and movement keys",
+            Self::Limit => "Next map · longest side in pixels",
+            Self::Hud => "Full / Normal / Clean",
             Self::Crosshair => "Dot, Cross, Both or Off",
             Self::TurnSpeed => "Surf only · disabled in Bhop",
-            Self::HudPreset => "Flow, Standard or Telemetry",
+            Self::Invert => "Reverse vertical look",
+            Self::Palette => "HUD colors",
+            Self::Safe => "Ultrawide placement",
             Self::Size => "Dot diameter or arm length",
             Self::Gap => "Distance from center",
             Self::Thickness => "Arm width",
@@ -155,8 +205,8 @@ impl Setting {
             Self::ChatHeight | Self::ConsoleHeight => "Ctrl+H to cycle while typing",
             Self::CalmChat => "Hide conversation during runs",
             Self::CalmCommands => "Hide command feedback during runs",
-            Self::Stats => "Frame and tick data in play",
-            Self::Zones => "Start and finish volumes in local play",
+            Self::Stats => "F12",
+            Self::Zones => "F8",
         }
     }
     pub fn value(self, o: &Options) -> Text {
@@ -171,7 +221,7 @@ impl Setting {
             Self::Name => write!(text, "{}", o.name),
             Self::Sensitivity => write!(text, "{}", o.binds.sensitivity),
             Self::Yaw => write!(text, "{}", o.binds.yaw),
-            Self::Pitch => write!(text, "{}", o.binds.pitch),
+            Self::Pitch => write!(text, "{}", o.binds.pitch.abs()),
             Self::TurnSpeed => write!(text, "{}", o.binds.cl_yawspeed),
             Self::Fov => write!(text, "{}", o.fov),
             Self::Fps => write!(text, "{}", o.fps),
@@ -180,9 +230,27 @@ impl Setting {
             Self::Textures => write!(text, "{}", if o.shaded { "Shaded" } else { "Textured" }),
             Self::Exposure => write!(text, "{}", o.exposure),
             Self::Limit => write!(text, "{}", o.texture_limit),
-            Self::Hud => write!(text, "{}", on(o.hud)),
+            Self::Hud => write!(text, "{:?}", o.hud_view),
             Self::Crosshair => write!(text, "{:?}", if o.crosshair { r.style } else { Sight::Off }),
-            Self::HudPreset => write!(text, "{:?}", h.preset),
+            Self::Invert => write!(text, "{}", on(o.binds.pitch.is_sign_negative())),
+            Self::Palette => write!(
+                text,
+                "{}",
+                if h.palette == crate::config::Palette::Default {
+                    "Default"
+                } else {
+                    "Colorblind"
+                }
+            ),
+            Self::Safe => write!(
+                text,
+                "{}",
+                if h.safe_zone == crate::config::SafeZone::Wide {
+                    "16:9"
+                } else {
+                    "Full"
+                }
+            ),
             Self::Size => write!(text, "{}", r.size),
             Self::Gap => write!(text, "{}", r.gap),
             Self::Thickness => write!(text, "{}", r.thickness),
@@ -202,15 +270,16 @@ impl Setting {
     pub fn range(self) -> Option<(f32, f32, f32)> {
         Some(match self {
             Self::Sensitivity => (0.01, 10., 100.),
-            Self::Yaw => (0.001, 0.06, 1000.),
+            Self::Yaw | Self::Pitch => (0.001, 0.06, 1000.),
             Self::TurnSpeed => (0., 720., 1.),
             Self::Fov => (30., 150., 1.),
             Self::Size => (1., 24., 1.),
             Self::Gap => (0., 24., 1.),
             Self::Thickness => (1., 8., 1.),
             Self::Opacity | Self::Volume(_) => (0., 100., 1.),
-            Self::Fps => (0., 720., 1.),
-            Self::Exposure => (0.1, 4., 100.),
+            Self::Fps => (0., 4000., 1.),
+            Self::Limit => (64., 4096., 1.),
+            Self::Exposure => (0.1, 16., 100.),
             _ => return None,
         })
     }
@@ -224,7 +293,9 @@ impl Setting {
                 | Self::Crosshair
                 | Self::Outline
                 | Self::Color
-                | Self::HudPreset
+                | Self::Invert
+                | Self::Palette
+                | Self::Safe
                 | Self::ChatHeight
                 | Self::ConsoleHeight
                 | Self::CalmChat
@@ -237,48 +308,42 @@ impl Setting {
     }
 }
 pub struct BindRow {
+    pub group: &'static str,
+    pub first: bool,
     pub label: String,
     pub key_name: String,
     pub key: Option<Key>,
     pub cmd: String,
 }
-const ACTIONS: &[(&str, &str)] = &[
-    ("+forward", "Move forward"),
-    ("+moveleft", "Strafe left"),
-    ("+back", "Move back"),
-    ("+moveright", "Strafe right"),
-    ("+jump", "Jump"),
-    ("+duck", "Duck"),
-    ("+speed", "Walk"),
-    ("+use", "Use"),
-    ("+left", "Turn left (+left)"),
-    ("+right", "Turn right (+right)"),
-    ("!p", "Toggle practice"),
-    ("+attack", "Fire / slash"),
-    ("slot1", "Scout"),
-    ("slot2", "Pistol"),
-    ("slot3", "Knife"),
-    ("lastinv", "Last weapon"),
-    ("drop", "Empty hands"),
-    ("!r", "Restart"),
-    ("!m", "Main course"),
-    ("!b", "Bonus course"),
-    ("!noclip", "Noclip"),
-    ("!saveloc", "Save location"),
-    ("!tele", "Teleport"),
-    ("!prev", "Previous save"),
-    ("!next", "Next save"),
-    ("!mapsleft", "Maps left"),
-    ("!wr", "World record"),
-    ("!pr", "Personal record"),
-    ("!bot", "Watch replay"),
-    ("hudview", "Cycle HUD"),
-    ("hudstudio", "HUD Studio"),
-    ("!hide", "Hide runners"),
-    ("+showscores", "Show records"),
-    ("messagemode", "Chat"),
-    ("toggleconsole", "Console"),
-    ("pause", "Pause menu"),
+const ACTIONS: &[(&str, &str, &str)] = &[
+    ("Movement", "+forward", "Move forward"),
+    ("Movement", "+moveleft", "Strafe left"),
+    ("Movement", "+back", "Move back"),
+    ("Movement", "+moveright", "Strafe right"),
+    ("Movement", "+jump", "Jump"),
+    ("Movement", "+duck", "Duck"),
+    ("Movement", "+speed", "Walk"),
+    ("Movement", "+use", "Use"),
+    ("Movement", "+left", "Turn left"),
+    ("Movement", "+right", "Turn right"),
+    ("Timer & Run", "!r", "Restart"),
+    ("Timer & Run", "!m", "Main"),
+    ("Timer & Run", "!b", "Bonus"),
+    ("Timer & Run", "!saveloc", "Save location"),
+    ("Timer & Run", "!hide", "Hide runners"),
+    ("Practice", "!p", "Toggle practice"),
+    ("Practice", "!noclip", "Noclip"),
+    ("Practice", "!tele", "Teleport to save"),
+    ("Practice", "!prev", "Previous save"),
+    ("Practice", "!next", "Next save"),
+    ("Weapons", "+attack", "Fire"),
+    ("Weapons", "drop", "Drop weapon"),
+    ("Interface", "hudview", "Cycle HUD"),
+    ("Interface", "hudstudio", "HUD Studio"),
+    ("Interface", "+showscores", "Scoreboard"),
+    ("Interface", "messagemode", "Chat"),
+    ("Interface", "toggleconsole", "Console"),
+    ("Interface", "pause", "Pause"),
 ];
 fn primary(cmd: &str) -> &str {
     match cmd {
@@ -338,6 +403,9 @@ impl Lobby {
     }
 
     pub(super) fn setting(&mut self, field: Setting) -> Result<Intent> {
+        if field == Setting::TurnSpeed && self.live.bhop {
+            return Ok(Intent::None);
+        }
         self.note = None;
         self.value = field.value(&self.options);
         self.edit = Some(field);
@@ -350,8 +418,34 @@ impl Lobby {
     }
 
     pub(super) fn apply_setting(&mut self, field: Setting) -> Result<()> {
+        let choices = field.choices();
+        let index = if choices.is_empty() {
+            0
+        } else {
+            let value = field.value(&self.options);
+            (choices
+                .iter()
+                .position(|v| *v == value.as_str())
+                .unwrap_or_default()
+                + 1)
+                % choices.len()
+        };
+        self.set_value(field, index)
+    }
+
+    pub(super) fn set_value(&mut self, field: Setting, index: usize) -> Result<()> {
+        use crate::config::{Height, SafeZone};
+        use crate::interface::HudView;
         let o = &mut self.options;
         let s = self.value.trim();
+        ensure!(index < field.choices().len().max(1), "Invalid choice");
+        if field == Setting::Hud {
+            o.hud_view = [HudView::Full, HudView::Normal, HudView::Clean][index];
+            self.edit = None;
+            self.replace = false;
+            return Ok(());
+        }
+        let height = || [Height::Compact, Height::Normal, Height::Expanded][index];
         use Setting::*;
         o.profile.update(|c| {
             match field {
@@ -359,23 +453,22 @@ impl Lobby {
                 Sensitivity => c.mouse.sensitivity = s.parse()?,
                 Yaw => c.mouse.yaw = s.parse()?,
                 TurnSpeed => c.mouse.cl_yawspeed = s.parse()?,
-                Pitch => c.mouse.pitch = s.parse()?,
+                Pitch => {
+                    let value = s.parse::<f32>()?;
+                    ensure!(value > 0., "Use Invert Y for negative pitch");
+                    c.mouse.pitch = value.copysign(o.binds.pitch);
+                }
                 Fov => c.video.fov = s.parse()?,
                 Fps => c.video.fps = s.parse()?,
                 Fullscreen => c.video.fullscreen = !o.fullscreen,
                 Vsync => c.video.vsync = !o.vsync,
-                Textures => c.video.shaded = !o.shaded,
+                Textures => c.video.shaded = index == 1,
                 Exposure => c.video.exposure = s.parse()?,
                 Limit => c.video.texture_limit = s.parse()?,
-                Hud => c.hud.options.enabled = !o.hud,
+                Hud => {}
                 Crosshair => {
                     let r = &mut c.hud.options.reticle;
-                    r.style = match if o.crosshair { r.style } else { Sight::Off } {
-                        Sight::Dot => Sight::Cross,
-                        Sight::Cross => Sight::Both,
-                        Sight::Both => Sight::Off,
-                        Sight::Off => Sight::Dot,
-                    };
+                    r.style = [Sight::Dot, Sight::Cross, Sight::Both, Sight::Off][index];
                     c.hud.options.crosshair = r.style != Sight::Off;
                     c.hud.bhop.show_crosshair = true;
                     c.hud.surf.show_crosshair = true;
@@ -385,47 +478,30 @@ impl Lobby {
                 Thickness => c.hud.options.reticle.thickness = s.parse()?,
                 Opacity => c.hud.options.reticle.opacity = s.parse()?,
                 Color => {
-                    c.hud.options.reticle.color = match c.hud.options.reticle.color {
-                        Tint::Mint => Tint::White,
-                        Tint::White => Tint::Sky,
-                        Tint::Sky => Tint::Gold,
-                        Tint::Gold => Tint::Coral,
-                        Tint::Coral => Tint::Mint,
-                    }
+                    c.hud.options.reticle.color =
+                        [Tint::Mint, Tint::White, Tint::Sky, Tint::Gold, Tint::Coral][index]
                 }
                 Outline => c.hud.options.reticle.outline ^= true,
-                ChatHeight => c.hud.options.chat_height = c.hud.options.chat_height.next(),
-                ConsoleHeight => c.hud.options.console_height = c.hud.options.console_height.next(),
+                ChatHeight => c.hud.options.chat_height = height(),
+                ConsoleHeight => c.hud.options.console_height = height(),
                 CalmChat => c.hud.options.calm_chat ^= true,
                 CalmCommands => c.hud.options.calm_commands ^= true,
-                HudPreset => {
-                    use crate::config::Preset::*;
-                    let next = match c.hud.options.preset {
-                        Flow => Standard,
-                        Standard => Telemetry,
-                        Telemetry => Flow,
-                    };
-                    let mut preset = crate::config::HudSettings::preset(next);
-                    preset.surf.layout = c.hud.surf.layout;
-                    preset.bhop.layout = c.hud.bhop.layout;
-                    preset.surf.show_crosshair = c.hud.surf.show_crosshair;
-                    preset.bhop.show_crosshair = c.hud.bhop.show_crosshair;
-                    preset.spectate_surf = c.hud.spectate_surf;
-                    preset.spectate_bhop = c.hud.spectate_bhop;
-                    preset.options = c.hud.options;
-                    preset.options.preset = next;
-                    c.hud = preset;
+                Palette => {
+                    c.hud.options.palette =
+                        [crate::config::Palette::Default, crate::config::Palette::Cvd][index]
                 }
+                Safe => c.hud.options.safe_zone = [SafeZone::Wide, SafeZone::Full][index],
+                Invert => c.mouse.pitch = -o.binds.pitch,
                 Stats => c.hud.options.stats = !o.stats,
                 Zones => c.hud.options.zones = !o.zones,
                 Volume(ch) => *ch.slider(&mut c.audio) = s.parse()?,
                 Teleport => c.audio.teleport_sound = !c.audio.teleport_sound,
                 Preset => {
-                    c.audio.movement_preset = match c.audio.movement_preset {
-                        MovementPreset::Subtle => MovementPreset::Classic,
-                        MovementPreset::Classic => MovementPreset::Minimal,
-                        MovementPreset::Minimal => MovementPreset::Subtle,
-                    }
+                    c.audio.movement_preset = [
+                        MovementPreset::Subtle,
+                        MovementPreset::Classic,
+                        MovementPreset::Minimal,
+                    ][index]
                 }
             }
             Ok(())
@@ -436,7 +512,7 @@ impl Lobby {
             Sensitivity => o.binds.sensitivity = c.mouse.sensitivity,
             Yaw => o.binds.yaw = c.mouse.yaw,
             TurnSpeed => o.binds.cl_yawspeed = c.mouse.cl_yawspeed,
-            Pitch => o.binds.pitch = c.mouse.pitch,
+            Pitch | Invert => o.binds.pitch = c.mouse.pitch,
             Fov => o.fov = c.video.fov,
             Fps => o.fps = c.video.fps,
             Fullscreen => o.fullscreen = c.video.fullscreen,
@@ -444,13 +520,13 @@ impl Lobby {
             Textures => o.shaded = c.video.shaded,
             Exposure => o.exposure = c.video.exposure,
             Limit => o.texture_limit = c.video.texture_limit,
-            Hud => o.hud = c.hud.options.enabled,
+            Hud => {}
             Crosshair => o.crosshair = c.hud.options.crosshair,
             Stats => o.stats = c.hud.options.stats,
             Zones => o.zones = c.hud.options.zones,
             Volume(channel) => self.changed_audio(channel),
             Preset => self.changed_audio(Channel::Movement),
-            Teleport | Size | Gap | Thickness | Opacity | Outline | Color | HudPreset
+            Teleport | Size | Gap | Thickness | Opacity | Outline | Color | Palette | Safe
             | ChatHeight | ConsoleHeight | CalmChat | CalmCommands => {}
         }
         self.edit = None;
@@ -462,11 +538,13 @@ impl Lobby {
     pub(super) fn rebuild_binds(&mut self) {
         self.rows.clear();
         let pairs = self.options.binds.pairs();
-        for &(cmd, label) in ACTIONS {
+        for &(group, cmd, label) in ACTIONS {
             let from = self.rows.len();
             for (key, value) in &pairs {
                 if primary(value) == cmd {
                     self.rows.push(BindRow {
+                        group,
+                        first: false,
                         label: label.into(),
                         key_name: Key::parse(key).map_or_else(String::new, Key::label),
                         key: Key::parse(key),
@@ -476,6 +554,8 @@ impl Lobby {
             }
             if self.rows.len() == from {
                 self.rows.push(BindRow {
+                    group,
+                    first: false,
                     label: label.into(),
                     key_name: "Unbound".into(),
                     key: None,
@@ -486,20 +566,22 @@ impl Lobby {
                 !matches!(r.key.map(|k| k.button), Some(crate::input::Button::Code(_)))
             });
         }
-        for (key, cmd) in pairs {
-            if !ACTIONS.iter().any(|(name, _)| *name == primary(&cmd)) {
-                self.rows.push(BindRow {
-                    label: "Custom command".into(),
-                    key_name: Key::parse(&key).map_or_else(String::new, Key::label),
-                    key: Key::parse(&key),
-                    cmd,
-                });
-            }
+        // Non-default commands (including imported equipment keys) are
+        // still in Bindings. They are never discarded when editing this list.
+        let query = self.bind_query.trim().to_ascii_lowercase();
+        self.rows.retain(|r| {
+            [r.group, &r.label, &r.cmd, &r.key_name]
+                .iter()
+                .any(|s| s.to_ascii_lowercase().contains(&query))
+        });
+        let mut last = "";
+        for row in &mut self.rows {
+            row.first = primary(&row.cmd) != last;
+            last = primary(&row.cmd);
         }
         self.bound();
     }
-    fn save_keys(&mut self, mut b: Bindings) -> Result<()> {
-        b.default_hud_keys();
+    fn save_keys(&mut self, b: Bindings) -> Result<()> {
         self.options.profile.update(|c| {
             c.binds = Some(b.pairs());
             Ok(())
@@ -507,15 +589,18 @@ impl Lobby {
         self.options.binds = b;
         self.conflict = None;
         self.capture = None;
+        self.adding = false;
         self.rebuild_binds();
         Ok(())
     }
     pub(super) fn reset_keys(&mut self) -> Result<()> {
-        const CONFIRM: &str = "Select Reset again to replace all bindings with defaults";
-        if self.note.as_ref().is_none_or(|(s, _)| s != CONFIRM) {
-            self.message(CONFIRM);
+        if !self.reset_confirm {
+            self.reset_confirm = true;
+            self.hover = None;
+            self.hits.clear();
             return Ok(());
         }
+        self.reset_confirm = false;
         let mut b = self.options.binds.clone();
         b.set_pairs(&Bindings::default().pairs())?;
         self.save_keys(b)?;
@@ -538,11 +623,12 @@ impl Lobby {
     pub(super) fn commit_bind(&mut self, key: Option<Key>, swap: bool) -> Result<()> {
         let i = self.capture.context("Select a bind")?;
         let row = self.rows.get(i).context("Unknown bind")?;
-        ensure!(!swap || row.key.is_some(), "No previous key to swap");
+        let old_key = if self.adding { None } else { row.key };
+        ensure!(!swap || old_key.is_some(), "No previous key to swap");
         let mut b = self.options.binds.clone();
         let other = key.and_then(|k| b.action(k)).map(str::to_owned);
-        b.rebind(row.key, key, &row.cmd)?;
-        if let (Some(other), Some(old)) = (other, row.key)
+        b.rebind(old_key, key, &row.cmd)?;
+        if let (Some(other), Some(old)) = (other, old_key)
             && swap
             && Some(old) != key
         {
@@ -558,6 +644,64 @@ impl Lobby {
 mod tests {
     use super::*;
     use winit::{event::MouseButton, keyboard::KeyCode::*};
+
+    #[test]
+    fn precise_fields_and_additional_keys_preserve_profiles() -> Result<()> {
+        let options =
+            Options::parse(vec!["--no-config".into(), "--no-cfg".into()])?.context("options")?;
+        let mut m = Lobby::new(options);
+        use Setting::*;
+        for (field, raw) in [
+            (Fov, "30"),
+            (Fov, "150"),
+            (Fps, "0"),
+            (Fps, "4000"),
+            (Exposure, "0.1"),
+            (Exposure, "16"),
+            (Limit, "64"),
+            (Limit, "4096"),
+            (Sensitivity, "1.23769"),
+            (Pitch, "0.00001"),
+            (Yaw, "-0.12345"),
+        ] {
+            m.setting(field)?;
+            m.insert(raw);
+            m.key(Enter, None, false);
+            assert_eq!(field.value(&m.options).as_str(), raw);
+        }
+        m.setting(Invert)?;
+        assert!(m.options.binds.pitch < 0.);
+        m.value = "0.000".try_into()?;
+        assert!(m.apply_setting(Pitch).is_err());
+        assert_eq!(m.options.profile.data.mouse.pitch, -0.00001);
+        m.options.binds.rebind(None, Some(Key::code(KeyZ)), "!r")?;
+        m.open(Page::Binds);
+        m.action(Action::Search);
+        m.insert("+jump");
+        assert_eq!(m.rows.len(), 2);
+        m.action(Action::AddBind(0));
+        m.key(ControlLeft, None, true);
+        m.release_modifier(Key::code(ControlLeft));
+        assert_eq!(m.capture, Some(0));
+        m.modifiers = 1;
+        m.key(KeyJ, None, true);
+        assert_eq!(m.rows.len(), 3);
+        assert_eq!(
+            m.options.binds.action(Key::code(KeyJ).chord(1)),
+            Some("+jump")
+        );
+        m.modifiers = 0;
+        m.action(Action::Bind(0));
+        m.key(Backspace, None, false);
+        assert_eq!(m.rows.len(), 2);
+        assert_eq!(m.options.binds.action(Key::code(Digit1)), Some("slot1"));
+        assert_eq!(m.options.binds.action(Key::code(KeyZ)), Some("!r"));
+        let before = m.options.binds.pairs();
+        m.action(Action::Defaults);
+        m.key(Escape, None, false);
+        assert_eq!(m.options.binds.pairs(), before);
+        Ok(())
+    }
 
     #[test]
     fn watch_binding_and_play_presets_stay_independent() -> Result<()> {
@@ -593,7 +737,8 @@ mod tests {
         hud.spectate_bhop.layout.turn.x = -82;
         let before = *hud;
         for _ in 0..3 {
-            m.setting(Setting::HudPreset)?;
+            m.setting(Setting::Hud)?;
+            assert_eq!(m.options.profile.data.hud, before);
             let hud = m.options.profile.data.hud;
             assert_eq!(hud.spectate_surf, before.spectate_surf);
             assert_eq!(hud.spectate_bhop, before.spectate_bhop);

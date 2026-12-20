@@ -8,6 +8,7 @@ impl Lobby {
             && self.question.is_none()
             && self.map_issue.is_none()
             && (self.palette.is_some()
+                || self.bind_focus
                 || self.page.search_maps()
                 || self.console.modal == ClientModal::Console
                 || self.edit.is_some()
@@ -30,7 +31,7 @@ impl Lobby {
     }
     pub fn release_modifier(&mut self, key: Key) {
         if self.held_modifier == Some(key) && self.capture.is_some() {
-            self.capture_key(Some(key));
+            self.held_modifier = None;
         }
     }
     pub fn release(&mut self) {
@@ -100,6 +101,13 @@ impl Lobby {
         }
         if self.question.is_some() && button != MouseButton::Left {
             return Intent::None;
+        }
+        if self.reset_confirm && button == MouseButton::Left {
+            return if self.hover == Some(Action::Defaults) {
+                self.action(Action::Defaults)
+            } else {
+                self.back()
+            };
         }
         if self.palette.is_some() {
             return if let (MouseButton::Left, Some(Action::Quick(i))) = (button, self.hover) {
@@ -186,6 +194,14 @@ impl Lobby {
 
     fn back(&mut self) -> Intent {
         self.note = None;
+        if self.reset_confirm {
+            self.reset_confirm = false;
+            return Intent::None;
+        }
+        if self.bind_focus {
+            self.bind_focus = false;
+            return Intent::None;
+        }
         self.conflict = None;
         self.held_modifier = None;
         if self.edit.take().is_some() || self.capture.take().is_some() {
@@ -235,6 +251,8 @@ impl Lobby {
     fn field(&mut self) -> Option<&mut Text> {
         if let Some(p) = self.palette.as_mut() {
             Some(&mut p.query)
+        } else if self.bind_focus {
+            Some(&mut self.bind_query)
         } else if self.page.search_maps() {
             Some(&mut self.live.query)
         } else if self.edit.is_some() {
@@ -266,6 +284,10 @@ impl Lobby {
         self.note = None;
         if self.palette.is_some() {
             self.search_palette();
+        } else if self.bind_focus {
+            self.selected = 0;
+            self.offset = 0;
+            self.rebuild_binds();
         } else if self.page.search_maps() {
             self.request_table();
         } else if self.page == Page::Maps {
@@ -316,6 +338,13 @@ impl Lobby {
             }
             return self.console_key(k, text, ctrl);
         }
+        if self.reset_confirm {
+            return match k {
+                Escape => self.back(),
+                Enter | NumpadEnter => self.action(Action::Defaults),
+                _ => Intent::None,
+            };
+        }
         if self.conflict.is_some() {
             return match k {
                 Escape => self.back(),
@@ -332,7 +361,7 @@ impl Lobby {
             }
             return match k {
                 Escape => self.back(),
-                Delete if self.modifiers == 0 => self.capture_key(None),
+                Delete | Backspace if self.modifiers == 0 => self.capture_key(None),
                 _ => self.capture_key(Some(Key::code(k))),
             };
         }
@@ -372,6 +401,30 @@ impl Lobby {
                     self.insert(s);
                 }
                 return Intent::None;
+            }
+        }
+        if self.page == Page::Binds {
+            if self.bind_focus
+                && matches!(
+                    k,
+                    ArrowUp | ArrowDown | PageUp | PageDown | Enter | NumpadEnter | Tab
+                )
+            {
+                self.bind_focus = false;
+                if matches!(k, Enter | NumpadEnter | Tab) {
+                    return Intent::None;
+                }
+            } else if !self.bind_focus
+                && matches!(k, Delete | Backspace)
+                && self.selected < self.count()
+            {
+                self.action(Action::Bind(self.selected));
+                return self.capture_key(None);
+            } else if !self.bind_focus
+                && !ctrl
+                && text.is_some_and(|s| s.chars().any(|v| !v.is_control()))
+            {
+                self.bind_focus = true;
             }
         }
         let a = match k {

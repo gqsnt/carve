@@ -86,6 +86,7 @@ pub struct Overlay {
     pub stance: Stance,
     pub style: Style,
     pub tool: carve_sim::Weapon,
+    pub bhop: bool,
     pub hidden: bool,
     pub noclip: bool,
     pub confirmation: Option<crate::interface::Confirmation>,
@@ -103,6 +104,7 @@ impl Overlay {
     pub fn sync(&mut self, g: &Game, ui: &Interface) {
         let h = g.view.hud;
         self.stance = g.stance();
+        self.bhop = g.mode() == Mode::Bhop;
         self.map = Some(Text::from(&g.arena.name).unwrap_or_default());
         self.style = g.view.player.style;
         self.tool = g.view.player.equipment.active;

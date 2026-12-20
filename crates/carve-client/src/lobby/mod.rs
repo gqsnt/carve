@@ -48,6 +48,8 @@ pub enum Action {
     Volume(crate::volume::Channel, u8),
     Mute(crate::volume::Channel),
     Bind(usize),
+    AddBind(usize),
+    Choice(Setting, usize),
     Studio,
     Resume,
     Zones,
@@ -110,6 +112,10 @@ pub struct Lobby {
     pub hits: Vec<Hit>,
     pub hover: Option<Action>,
     pub rows: Vec<BindRow>,
+    pub bind_query: Text,
+    pub bind_focus: bool,
+    pub adding: bool,
+    pub reset_confirm: bool,
     pub section: Section,
     pub conflict: Option<Key>,
     pub capture: Option<usize>,
@@ -173,7 +179,11 @@ impl Lobby {
             hits: Vec::with_capacity(224),
             hover: None,
             rows: vec![],
-            section: Section::Controls,
+            bind_query: Text::new(),
+            bind_focus: false,
+            adding: false,
+            reset_confirm: false,
+            section: Section::Game,
             conflict: None,
             capture: None,
             pointer_x: 0.,
@@ -231,6 +241,9 @@ impl Lobby {
             self.pending = false;
         }
         self.page = page;
+        self.bind_focus = false;
+        self.adding = false;
+        self.reset_confirm = false;
         self.palette = None;
         self.live.sheet = None;
         self.live.request = None;
@@ -404,7 +417,7 @@ impl Lobby {
             Page::Maps => self.filtered.len(),
             Page::Favorites => self.endpoints().len(),
             Page::Home => self.live.rows().count(),
-            Page::Settings => self.section.fields().len(),
+            Page::Settings => self.section.fields(&self.options).len(),
             Page::Binds => self.rows.len(),
             _ => self.live.sheet.as_ref().map_or(0, |s| s.rows.len()),
         }
@@ -582,9 +595,15 @@ impl Lobby {
                 self.changed_audio(channel);
             }
             Action::Refresh => self.refresh(),
-            Action::Search => self.replace = true,
+            Action::Search => {
+                self.replace = true;
+                self.bind_focus = self.page == Page::Binds;
+            }
             Action::Clear => {
-                if self.page.search_maps() {
+                if self.page == Page::Binds {
+                    self.bind_query.clear();
+                    self.rebuild_binds();
+                } else if self.page.search_maps() {
                     self.live.query.clear();
                     self.request_table();
                 } else if self.page == Page::Maps {
@@ -634,11 +653,19 @@ impl Lobby {
             Action::Scroll(n) => self.shift(n * self.visible as isize),
             Action::Setting(i) => {
                 self.selected = i;
-                let setting = *self.section.fields().get(i).context("Unknown setting")?;
+                let setting = *self
+                    .section
+                    .fields(&self.options)
+                    .get(i)
+                    .context("Unknown setting")?;
                 return self.setting(setting);
             }
             Action::Section(section) => {
-                self.open(Page::Settings);
+                self.open(if section == Section::Binds {
+                    Page::Binds
+                } else {
+                    Page::Settings
+                });
                 self.section = section;
             }
             Action::Slider(field) => {
@@ -655,7 +682,13 @@ impl Lobby {
                 let key = self.conflict.context("No binding conflict")?;
                 self.commit_bind(Some(key), swap)?;
             }
-            Action::Bind(i) => {
+            Action::Choice(field, index) => {
+                self.set_value(field, index)?;
+                self.bound();
+            }
+            Action::Bind(i) | Action::AddBind(i) => {
+                self.adding = matches!(a, Action::AddBind(_));
+                self.bind_focus = false;
                 ensure!(i < self.rows.len(), "Unknown bind");
                 self.selected = i;
                 self.capture = Some(i);
@@ -678,11 +711,15 @@ impl Lobby {
                 return self.act(entry.action);
             }
             Action::Preference(section, i) => {
-                self.open(Page::Settings);
+                self.open(if section == Section::Binds {
+                    Page::Binds
+                } else {
+                    Page::Settings
+                });
                 self.section = section;
                 self.selected = i;
                 self.bound();
-                if let Some(&field) = section.fields().get(i)
+                if let Some(&field) = section.fields(&self.options).get(i)
                     && !field.toggle()
                 {
                     return self.setting(field);
@@ -830,12 +867,12 @@ mod tests {
         assert_eq!(l.endpoints().len(), 1);
         let addr = "[::1]:27025".parse()?;
         l.joined(addr, "Example");
-        l.open(Page::Settings);
-        l.action(Action::Setting(1));
+        l.action(Action::Section(Section::Controls));
+        l.action(Action::Setting(0));
         l.insert("1.85");
         l.key(Enter, None, false);
         assert_eq!(l.options.binds.sensitivity, 1.85);
-        l.action(Action::Setting(1));
+        l.action(Action::Setting(0));
         l.insert("NaN");
         l.key(Enter, None, false);
         assert_eq!(l.options.binds.sensitivity, 1.85);

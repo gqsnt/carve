@@ -85,7 +85,7 @@ impl Lobby {
         p.add("Settings", "Key bindings", Action::Open(Page::Binds));
         for section in Section::ALL {
             p.add("Settings", section.label(), Action::Section(section));
-            for (i, f) in section.fields().iter().enumerate() {
+            for (i, f) in section.fields(&self.options).iter().enumerate() {
                 p.add(section.label(), f.label(), Action::Preference(section, i));
             }
         }

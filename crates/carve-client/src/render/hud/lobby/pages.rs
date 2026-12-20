@@ -650,264 +650,36 @@ impl Canvas<'_> {
         let at = self.cap(at + 105., h - 45., "CTRL + F");
         self.text(Body, "Toggle favorite", at, h - 45., DULL);
     }
+}
+mod settings;
 
-    fn settings(&mut self, m: &mut Menu<'_>, a: Area) {
-        let binds = m.page == Page::Binds;
-        let y = a.top - 46.;
-        use crate::lobby::Section;
-        let outer = a;
-        let mut a = a;
-        if binds {
-            self.text(Label, "Key bindings", a.x, y, WHITE);
-            self.button(
-                m,
-                [a.end() - 170., y - 20., 170., 40.],
-                Action::Defaults,
-                "Reset bindings",
-                false,
-            );
-        } else {
-            let mut l = a.x;
-            for section in Section::ALL {
-                let text = section.label();
-                let width = self.width(Body, text) + 32.;
-                let rect = [l, y - 18., width, 36.];
-                let hot = self.hit(m, rect, Action::Section(section));
-                if m.section == section || hot {
-                    self.rect(rect, 8., if hot { RAISED } else { ACTIVE });
-                }
-                self.center(
-                    Body,
-                    text,
-                    l + width / 2.,
-                    y,
-                    if m.section == section { MINT } else { DULL },
-                );
-                l += width + 6.;
-            }
-            if m.section == Section::Controls {
-                self.button(
-                    m,
-                    [a.end() - 180., y - 20., 180., 40.],
-                    Action::Open(Page::Binds),
-                    "Key bindings",
-                    true,
-                );
-            }
-            if m.section == Section::Hud {
-                a.w -= 256.;
-                let left = a.end() + 16.;
-                let x = left + 120.;
-                let cy = a.top + 128.;
-                self.panel([left, a.top, 240., 244.], PAPER);
-                self.center(Small, "CROSSHAIR", x, a.top + 26., DULL);
-                self.rect([left + 12., a.top + 51., 216., 154.], 8., theme::SURFACE_HI);
-                let r = m.options.profile.data.hud.options.reticle;
-                if m.options.crosshair && r.style != crate::config::Sight::Off {
-                    self.reticle(r, [x, cy], 2.);
-                } else {
-                    self.center(Body, "Off", x, cy, SLATE);
-                }
-                self.center(Small, "2× preview", x, a.top + 224., DULL);
-                if m.has_session() {
-                    self.button(
-                        m,
-                        [left, a.top + 258., 240., 42.],
-                        Action::Studio,
-                        "HUD Studio",
-                        true,
-                    );
-                } else {
-                    self.center(Small, "HUD Studio opens in play", x, a.top + 279., DULL);
-                }
-            }
-        }
-        let rh = a.rows(m, 44., 48.);
-        self.panel([a.x, a.top, a.w, a.bottom - a.top], PAPER);
-        let tx = a.x + 32.;
-        let right = a.end() - 36.;
-        let mid = a.x + a.w * 0.31;
-        self.text(
-            Small,
-            if binds { "ACTION" } else { "SETTING" },
-            tx,
-            a.top + 25.,
-            SLATE,
-        );
-        self.text(
-            Small,
-            if binds { "COMMAND" } else { "DETAILS" },
-            mid,
-            a.top + 25.,
-            SLATE,
-        );
-        self.right(
-            Small,
-            if binds { "KEY" } else { "VALUE" },
-            right,
-            a.top + 25.,
-            SLATE,
-        );
-        for i in m.out.offset..(m.out.offset + m.out.visible).min(m.count()) {
-            let y = a.top + 48. + rh * (i - m.out.offset) as f32;
-            let cy = y + (rh - 3.) * 0.5;
-            let action = if binds {
-                Action::Bind(i)
+impl Canvas<'_> {
+    fn chip(&mut self, m: &mut Menu<'_>, rect: [f32; 4], action: Action, label: &str, on: bool) {
+        let hot = self.hit(m, rect, action);
+        let [x, y, w, h] = rect;
+        self.rect(
+            rect,
+            6.,
+            if hot {
+                RAISED
+            } else if on {
+                ACTIVE
             } else {
-                Action::Setting(i)
-            };
-            let col = self.row_highlight(m, [a.x + 10., y, a.w - 27., rh - 3.], action, i);
-            if binds {
-                let row = &m.rows[i];
-                self.text(Body, &row.label, tx, cy, col);
-                if matches!(row.cmd.as_str(), "+left" | "+right") {
-                    self.text(Body, "Surf only · disabled in Bhop", mid, cy, GOLD);
-                } else {
-                    self.text(Mono, self.fit(Mono, &row.cmd, 0.40 * a.w), mid, cy, DULL);
-                }
-                let active = m.capture == Some(i);
-                let label = if active {
-                    "Press a key…"
-                } else {
-                    row.key_name.as_str()
-                };
-                let len = (self.width(Body, label) + 27.).max(48.);
-                self.rect(
-                    [right - len, cy - 14., len, 28.],
-                    5.,
-                    if active { MINT } else { UNDER },
-                );
-                self.center(
-                    Body,
-                    label,
-                    right - len * 0.5,
-                    cy,
-                    if active { INK } else { WHITE },
-                );
+                UNDER
+            },
+        );
+        self.center(
+            Body,
+            self.fit(Body, label, w - 8.),
+            x + w / 2.,
+            y + h / 2.,
+            if on {
+                MINT
+            } else if hot {
+                WHITE
             } else {
-                let s = m.section.fields()[i];
-                self.text(Body, s.label(), tx, cy, col);
-                let hint = match s {
-                    Setting::Name if m.has_session() => "Takes effect on the next join",
-                    Setting::Textures | Setting::Limit if m.has_session() => {
-                        "Takes effect on the next map"
-                    }
-                    _ => s.hint(),
-                };
-                self.text(
-                    Body,
-                    self.fit(
-                        Body,
-                        hint,
-                        if s.range().is_some() {
-                            0.33 * a.w
-                        } else {
-                            0.43 * a.w
-                        },
-                    ),
-                    mid,
-                    cy,
-                    DULL,
-                );
-                let active = m.edit == Some(s);
-                let val = if active { m.value } else { s.value(&m.options) };
-                let len = self.width(Mono, &val).min(a.w * 0.24);
-                if active {
-                    self.rect([right - len - 10., cy - 16., len + 20., 32.], 6., UNDER);
-                    if m.highlighted() {
-                        self.rect([right - len, cy - 11., len, 22.], 2., ACTIVE);
-                    }
-                    self.rect([right + 3., cy - 10., 2., 20.], 0., MINT);
-                }
-                if !active && let Some((lo, hi, _)) = s.range() {
-                    let width = (a.w * 0.16).min(170.);
-                    let x = right - width - 95.;
-                    let mut muted = false;
-                    if let Setting::Volume(channel) = s {
-                        muted = channel.muted(m.options.profile.data.audio);
-                        let button = [x - 80., cy - 13., 68., 26.];
-                        let hot = self.hit(m, button, Action::Mute(channel));
-                        self.rect(button, 5., if hot { RAISED } else { UNDER });
-                        self.center(
-                            Small,
-                            if muted { "Unmute" } else { "Mute" },
-                            x - 46.,
-                            cy,
-                            if muted { MINT } else { WHITE },
-                        );
-                    }
-                    let fraction =
-                        ((val.parse::<f32>().unwrap_or(lo) - lo) / (hi - lo)).clamp(0., 1.);
-                    let hot = self.hit(m, [x, cy - 15., width, 30.], Action::Slider(s));
-                    self.rect([x, cy - 2., width, 4.], 2., SLATE);
-                    if fraction > 0. {
-                        self.rect(
-                            [x, cy - 2., width * fraction, 4.],
-                            2.,
-                            if muted { DULL } else { MINT },
-                        );
-                    }
-                    self.rect(
-                        [x + width * fraction - 5., cy - 7., 10., 14.],
-                        5.,
-                        if hot { MINT } else { WHITE },
-                    );
-                }
-                let font = if s.toggle() { Body } else { Mono };
-                self.right(
-                    font,
-                    self.fit(font, &val, a.w * 0.24),
-                    right,
-                    cy,
-                    if s.toggle() && val.as_str() != "Off" {
-                        MINT
-                    } else {
-                        WHITE
-                    },
-                );
-            }
-        }
-        self.scrollbar(m, a, a.top + 50.);
-        if let Some(i) = m.capture
-            && m.conflict.is_some()
-        {
-            if m.rows.get(i).is_some_and(|r| r.key.is_some()) {
-                self.button(
-                    m,
-                    [a.end() - 396., a.footer - 19., 122., 38.],
-                    Action::Conflict(true),
-                    "S   Swap",
-                    false,
-                );
-            }
-            self.button(
-                m,
-                [a.end() - 264., a.footer - 19., 130., 38.],
-                Action::Conflict(false),
-                "R   Replace",
-                false,
-            );
-            self.button(
-                m,
-                [a.end() - 124., a.footer - 19., 124., 38.],
-                Action::Back,
-                "Esc   Cancel",
-                false,
-            );
-            if let Some((msg, _)) = &m.note {
-                self.text(Body, self.fit(Body, msg, a.w - 430.), a.x, a.footer, GOLD);
-            }
-            return;
-        }
-        let help = if m.capture.is_some() {
-            "Press a key, chord, mouse button or wheel     Delete  Clear     Esc  Cancel"
-        } else if m.edit.is_some() {
-            "Enter  Save     Esc  Cancel"
-        } else if binds {
-            "Enter  Rebind     Choose Swap or Replace on conflicts"
-        } else {
-            "Enter  Edit or toggle     B  Key bindings"
-        };
-        self.footer(m, outer, help);
+                DULL
+            },
+        );
     }
 }
