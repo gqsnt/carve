@@ -240,16 +240,40 @@ fn paused_record_start(g: &mut Game, own: &[carve_net::Text]) -> Result<()> {
 }
 
 #[test]
+fn bhop_efficiency_at_100_hz_survives_ssj_formatting() {
+    for (start, end, expected) in [(260., 353., "87% eff"), (593., 640., "89% eff")] {
+        let mut f = Flight::start();
+        f.takeoff(all(), None, start, 0.);
+        for tick in 0..72 {
+            let speed = |n: i32| start + (end - start) * n as f32 / 72.;
+            let s = Sample {
+                before: speed(tick),
+                after: speed(tick + 1),
+                air_cap: 30.,
+                air: true,
+                strafing: true,
+                phase: Phase::Running,
+                ..Default::default()
+            };
+            assert!(f.tick(all(), None, s).is_none());
+        }
+        let line = f.takeoff(all(), None, end, 0.).unwrap();
+        assert!(line.as_str().contains(expected), "{}", line.as_str());
+        assert!(line.as_str().ends_with("72t"));
+    }
+}
+
+#[test]
 fn exact_flights_cutoffs_and_zero_alloc_spans() {
     let mut f = Flight::start();
     let mut s = Sample {
         jumped: true,
         air: true,
-        before: 300.,
+        before: 301.6,
         after: 302.6,
         z: 14.,
         phase: Phase::Ready,
-        air_cap: 10.,
+        air_cap: 30.,
         strafing: true,
         strafe: true,
         ..Default::default()
@@ -261,7 +285,7 @@ fn exact_flights_cutoffs_and_zero_alloc_spans() {
     s.strafe = false;
     s.strafing = false;
     s.before = 302.6;
-    s.after = 315.;
+    s.after = 303.83;
     f.tick(all(), None, s);
     s.jumped = true;
     s.after = 375.6;

@@ -166,7 +166,11 @@ impl AirTotals {
         self.air = self.air.saturating_add(1);
         self.peak = self.peak.max(z);
         self.gain += (f64::from(after) - f64::from(before)).max(0.);
-        self.cap += f64::from(air_cap);
+        // The cap limits velocity along the wish direction. Maximum
+        // horizontal speed gain comes from adding it perpendicularly.
+        let v = f64::from(before);
+        let l = f64::from(air_cap);
+        self.cap += if l > 0. { v.hypot(l) - v } else { 0. };
         self.gaining = self
             .gaining
             .saturating_add(u32::from(after > before && strafing));
@@ -334,6 +338,28 @@ impl Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bhop_flight_efficiency_uses_each_ticks_maximum_speed_gain() {
+        for (start, end, expected) in [(260_f32, 353_f32, 88.), (593., 640., 89.)] {
+            let mut totals = AirTotals::launch(start, 0.);
+            let mut before = start;
+            for tick in 1..=72 {
+                let fraction = tick as f32 / 72.;
+                let after = (start * start + fraction * (end * end - start * start)).sqrt();
+                totals.airborne(before, after, 30., 0., true, false);
+                before = after;
+            }
+            assert_eq!(totals.air, 72);
+            assert_eq!(totals.gain, f64::from(end - start));
+            assert_eq!((100. * totals.gain / totals.cap).round(), expected);
+            let cap = totals.cap;
+            for limit in [0., -1.] {
+                totals.airborne(end, end, limit, 0., false, false);
+            }
+            assert_eq!(totals.cap, cap);
+        }
+    }
+
     #[test]
     fn turn_keys_exempt_yaw_only() {
         let mut detector = AnticheatDetector::default();
