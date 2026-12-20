@@ -19,7 +19,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 pub(crate) fn generation() -> u32 {
     static NEXT: AtomicU32 = AtomicU32::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed).max(1)
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        if n != 0 {
+            return n;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -38,8 +43,16 @@ struct Pins {
 impl Authority {
     pub fn renew(&mut self) -> u32 {
         self.generation = generation();
-        self.pins = None;
         self.generation
+    }
+    /// Failed searches keep the current page on screen. Only a successful
+    /// replacement may revoke its pins, including an inactive map or catalog.
+    pub fn published(&mut self, page: &Page) {
+        if !matches!(page, Page::Records(r)
+            if self.pins.as_ref().is_some_and(|p| p.generation == r.generation))
+        {
+            self.pins = None;
+        }
     }
     fn resolve(&self, generation: u32, index: u8, origin: Board) -> Result<RecordId> {
         self.pins

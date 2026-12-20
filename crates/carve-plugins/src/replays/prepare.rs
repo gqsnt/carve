@@ -95,6 +95,18 @@ impl Runner {
 }
 
 impl ReplayLoad {
+    pub(super) fn acquire(shared: &mut Shared, media: MediaId, board: Board) -> Result<Self> {
+        // Board picks, typed commands and row actions decode the same
+        // immutable record. Incident reviews remain isolated.
+        let MediaId::Record(id) = media else {
+            return Ok(Self::new(media, board));
+        };
+        shared
+            .replays
+            .acquire(id, || Ok(Self::new(media, board).0))
+            .map(Self)
+    }
+
     pub(super) fn new(id: MediaId, board: Board) -> Self {
         Self::ticket(Source::Archive(id), board)
     }
@@ -218,7 +230,18 @@ impl ReplayLoad {
     }
     pub fn poll(&self, host: &Host) -> Result<Option<GhostBot>> {
         self.start(&host.shared)?;
-        self.0.prepared.get().map(|_| self.viewer()).transpose()
+        let Some(_) = self.0.prepared.get() else {
+            return Ok(None);
+        };
+        let bot = self.viewer()?;
+        // A shared decoder can outlive a moderation or retention update.
+        if matches!(self.0.source, Source::Archive(MediaId::Record(_))) {
+            ensure!(
+                host.boards().retains_replay(&bot.record)?,
+                "record unavailable"
+            );
+        }
+        Ok(Some(bot))
     }
 }
 
@@ -226,8 +249,8 @@ impl Host {
     pub fn set_playback_map(&mut self, map: SharedMap) {
         self.shared.playback_map = Some(map);
     }
-    pub fn archive(&self, board: Board, media: MediaId) -> Result<ReplayLoad> {
-        let job = ReplayLoad::new(media, board);
+    pub fn archive(&mut self, board: Board, media: MediaId) -> Result<ReplayLoad> {
+        let job = ReplayLoad::acquire(&mut self.shared, media, board)?;
         job.start(&self.shared)?;
         Ok(job)
     }

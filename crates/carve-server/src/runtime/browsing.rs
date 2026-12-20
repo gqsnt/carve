@@ -85,9 +85,12 @@ impl ServerRuntime {
         let pos = self.locate(id);
         let result = page.and_then(|mut page| {
             self.decorate(pos.map(|v| v.0), viewer.account, &mut page)?;
-            Response { serial, page }
-                .encode()
-                .context("Invalid record data")
+            let reply = Response { serial, page };
+            let data = reply.encode().context("Invalid record data")?;
+            self.authority(id)
+                .context("Not connected")?
+                .published(&reply.page);
+            Ok(data)
         });
         let Some(link) = (if let Some((i, p)) = pos {
             self.worlds[i].game.peers[p].as_mut().map(|p| &mut p.link)

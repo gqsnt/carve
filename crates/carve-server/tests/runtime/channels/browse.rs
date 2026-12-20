@@ -112,8 +112,18 @@ fn pinned_record_rejects_stale_pages_and_opens_paused_at_zero() -> Result<()> {
         Page::Notice(_)
     ));
     assert!(r.view().playback.is_none());
+    // An unsuccessful jump leaves the visible snapshot actionable.
+    let miss = Ask::Records {
+        map: current,
+        board: Selector::default(),
+        jump: Jump::Search(Name::from("unknown")?),
+    };
+    assert!(matches!(
+        ask(&mut hub, &mut r, 4, miss)?,
+        Page::Notice(n) if n.as_str() == "No matching player"
+    ));
     r.browse(Request {
-        serial: 4,
+        serial: 5,
         ask: spec(second.generation),
     })?;
     let start = Instant::now();
@@ -125,6 +135,25 @@ fn pinned_record_rejects_stale_pages_and_opens_paused_at_zero() -> Result<()> {
     pump(&mut hub, &mut r, 32, None)?;
     let status = r.view().playback.context("missing playback")?;
     assert_eq!((status.tick, status.quarters), (0, 0));
+    let toggle = Ask::ToggleGhostRecord {
+        generation: second.generation,
+        row_index: 0,
+    };
+    for (serial, expected) in [(6, 1), (7, 0)] {
+        r.browse(Request {
+            serial,
+            ask: toggle,
+        })?;
+        let start = Instant::now();
+        while r.tools().is_none_or(|t| t.count() != expected) {
+            pump(&mut hub, &mut r, 1, None)?;
+            ensure!(start.elapsed() < seconds(3), "comparison toggle {serial}");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let status = r.view().playback.context("missing camera")?;
+        assert_eq!((status.tick, status.quarters), (0, 0));
+    }
+    assert_eq!(hub.world(0).host.replay_counts().0, 1);
     Ok(())
 }
 
@@ -189,6 +218,9 @@ fn six_private_comparisons_and_saves_follow_the_paused_camera_over_udp() -> Resu
             .flatten()
             .any(|g| g.record_token == page.rows[0].record_token)
     );
+    // One public archive shared by the camera and five comparisons,
+    // plus one private saved tape.
+    assert_eq!(hub.world(0).host.replay_counts().0, 2);
     for cmd in ["!seek tick 34", "!seek back", "!seek tick 7", "!seek start"] {
         pump(&mut hub, &mut r, 15, Some(cmd))?;
         let view = r.view();

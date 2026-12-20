@@ -119,12 +119,7 @@ impl Runner {
 
 impl Replays {
     fn request(&mut self, s: &mut Services<'_>, rec: &Record) -> Result<ReplayLoad> {
-        s.shared
-            .replays
-            .acquire(rec.id, || {
-                Ok(ReplayLoad::new(MediaId::Record(rec.id), rec.run.board).0)
-            })
-            .map(ReplayLoad)
+        ReplayLoad::acquire(s.shared, MediaId::Record(rec.id), rec.run.board)
     }
 
     fn load(&mut self, s: &mut Services<'_>, r: &Runner, target: ReplayTarget) -> Result<Job> {
