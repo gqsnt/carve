@@ -1831,8 +1831,9 @@ fn check_local_watch(local: &mut carve_server::Local) -> Result<()> {
     let before = local.watch_meta().context("meta")?.generation;
     local.step(UserCmd::default(), command("!seek pause"))?;
     assert!(local.watch_samples().is_none());
-    assert_ne!(local.watch_meta().context("meta")?.generation, before);
+    assert_eq!(local.watch_meta().context("meta")?.generation, before);
     local.step(UserCmd::default(), command("!seek tick 30"))?;
+    assert_ne!(local.watch_meta().context("meta")?.generation, before);
     assert!(local.watch_samples().is_none());
     local.step(UserCmd::default(), command("!seek pause"))?;
     local.step(UserCmd::default(), None)?;

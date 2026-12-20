@@ -341,6 +341,8 @@ pub struct GhostBot {
     /// Persists across snapshots so loss of the exact teleport frame
     /// cannot produce an interpolated flight back through the map.
     pub cut: u8,
+    /// Replay timeline changes only. Teleports still have continuous samples.
+    pub seek_cut: u16,
     cursor: u32,
     speed: u32,
     started: u64,

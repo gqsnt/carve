@@ -367,6 +367,7 @@ impl GhostBot {
             cursor: 0,
             speed: 0,
             cut: 0,
+            seek_cut: 0,
             started,
         })
     }
@@ -592,7 +593,9 @@ impl GhostBot {
 
     fn seek_tick(&mut self, next: u32) -> Result<()> {
         self.started = u64::from(next) * 4;
-        self.sample(next, true)
+        self.sample(next, true)?;
+        self.seek_cut = self.seek_cut.wrapping_add(1);
+        Ok(())
     }
 
     fn follow(&mut self, tick: u32, cut: bool) -> Result<()> {
@@ -615,6 +618,9 @@ impl GhostBot {
             self.started = quarter;
             let tick = (quarter / 4).min(last) as u32;
             if tick != self.cursor {
+                if tick < self.cursor {
+                    self.seek_cut = self.seek_cut.wrapping_add(1);
+                }
                 let cut = tick < self.cursor
                     || tick == self.cursor + 2
                         && self.replay.frame(tick - 1).is_some_and(|f| f.teleport);

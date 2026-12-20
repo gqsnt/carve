@@ -188,13 +188,14 @@ impl Game {
         if !self.ssj.cfg.enabled() || self.view.hud.watching.is_none() {
             return;
         }
-        if self
-            .view
-            .playback
-            .is_some_and(|p| !p.cin || p.quarters == 0)
-        {
-            self.ssj.cut();
-            return;
+        if let Some(p) = self.view.playback {
+            if !p.cin {
+                self.ssj.cut();
+                return;
+            }
+            if p.quarters == 0 {
+                return;
+            }
         }
         if let Some(m) = self.link.watch_meta().filter(|m| m.matches(&self.view))
             && let Some(w) = self.link.watch_samples()

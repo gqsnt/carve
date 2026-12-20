@@ -287,6 +287,10 @@ impl Peer {
                     traffic.watch_meta += 1;
                 } else {
                     traffic.send_errors += 1;
+                    state.retire_extension(Extension::WatchMeta);
+                    state.retire_extension(Extension::WatchSamples);
+                    self.presentation.retire();
+                    return;
                 }
             } else {
                 state.retire_extension(Extension::WatchMeta);
@@ -1216,8 +1220,9 @@ impl Endpoint {
                     .is_err()
             }) {
                 self.traffic.send_errors += 1;
+            } else {
+                peer.run_status = Some(result);
             }
-            peer.run_status = Some(result);
         }
         let extended = peer.link.extended || peer.link.status.is_some();
         if extended && peer.tools != s.runner.tools_revision() {

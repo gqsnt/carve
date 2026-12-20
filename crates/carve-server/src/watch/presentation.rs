@@ -72,7 +72,6 @@ struct Key {
     attempt: u64,
     selector: Selector,
     discontinuity: u32,
-    paused: bool,
     enabled: bool,
 }
 
@@ -189,6 +188,10 @@ pub(crate) struct Change {
 }
 
 impl Presentation {
+    pub fn retire(&mut self) {
+        self.stream = None;
+    }
+
     pub fn meta(&self) -> Option<&WatchMeta> {
         Some(&self.stream.as_ref()?.meta)
     }
@@ -226,7 +229,7 @@ impl Presentation {
             (
                 Source::Replay(bot),
                 selector(bot),
-                u32::from(bot.cut),
+                u32::from(bot.seek_cut),
                 p.quarters == 0,
                 p.cin,
             )
@@ -242,7 +245,6 @@ impl Presentation {
             attempt: r.attempt(),
             selector,
             discontinuity,
-            paused,
             enabled: enabled && cin,
         };
         let tick = source.tick();
@@ -253,27 +255,11 @@ impl Presentation {
         };
         if reset {
             self.generation = self.generation.wrapping_add(1).max(1);
-            // While paused, remember the first *unseen* source tick. A
-            // fresh record inspection at zero has yet to play its launch.
-            // Pausing after it played (even at ¼ speed on the same frame)
-            // must instead resume at the next tick.
-            let prior = self.stream.as_ref().filter(|s| {
-                Key {
-                    paused,
-                    enabled: key.enabled,
-                    ..s.key
-                } == key
-            });
+            // A paused inspection at zero has yet to play the launch.
+            // Pausing an existing stream never changes its generation.
             let first = match source {
                 Source::Live(_) => tick,
-                Source::Replay(_) if let Some(old) = prior.filter(|s| s.key.paused) => old.first,
-                Source::Replay(_) if paused => {
-                    if tick == 0 && prior.is_none_or(|s| s.recent.is_none()) {
-                        0
-                    } else {
-                        tick.saturating_add(1)
-                    }
-                }
+                Source::Replay(_) if paused && tick != 0 => tick.saturating_add(1),
                 Source::Replay(_) if tick <= 2 => 0,
                 Source::Replay(_) => tick.saturating_add(1),
             };
@@ -299,7 +285,11 @@ impl Presentation {
             m.pr_ns = pr;
             m.eligible_live_count = count;
         }
-        if !key.enabled || paused || stream.recent == Some(tick) {
+        if paused {
+            change.samples |= stream.samples.take().is_some();
+            return change;
+        }
+        if !key.enabled || stream.recent == Some(tick) {
             return change;
         }
         // Reuse a sliding 32-tick overlap and publish promptly at takeoff.

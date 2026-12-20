@@ -94,6 +94,21 @@ fn run(db: carve_db::Sqlite, cin: bool) -> Result<()> {
         g.watch_meta().context("missing presentation")?.selector,
         Selector::Wr
     );
+    if cin {
+        let generation = g.watch_meta().context("WR")?.generation;
+        for _ in 0..15 {
+            g.step(UserCmd::default())?;
+        }
+        let index = g.ssj.flight.index;
+        let ticks = g.ssj.flight.air.as_ref().context("mid-flight")?.air;
+        for _ in 0..2 {
+            assert!(g.enqueue("!seek pause"));
+            g.step(UserCmd::default())?;
+            assert_eq!(g.watch_meta().context("WR")?.generation, generation);
+            assert_eq!(g.ssj.flight.index, index);
+            assert!(g.ssj.flight.air.as_ref().context("flight")?.air >= ticks);
+        }
+    }
     assert!(g.enqueue("!seek speed 2"));
     loop {
         g.step(UserCmd::default())?;
@@ -127,7 +142,7 @@ fn run(db: carve_db::Sqlite, cin: bool) -> Result<()> {
         g.step(UserCmd::default())?;
     }
     assert_eq!(g.ssj.serial, seen);
-    // Pause and seek produce new SSJ generations without replacing the
+    // A seek produces a new SSJ generation without replacing the
     // selected recording. The same pointer drag can traverse all of them.
     use crate::{input::InputOwner, render::hud::Scrub};
     g.controls.route(InputOwner::Watch);
@@ -383,6 +398,27 @@ fn overlap_recovery_gaps_rewind_unknown_ordinal_and_live_switch() {
             .as_str()
             .starts_with("[#27] J— · ")
     );
+    // A 2x frame can contain both the teleport and the next takeoff.
+    let mut numbered = Tracker {
+        cfg: Ssj {
+            trigger: Trigger::Jump,
+            jump: 1,
+            ..all()
+        },
+        ..Default::default()
+    };
+    let mut pair = WatchSamples {
+        generation: m.generation,
+        world_epoch: m.world_epoch,
+        base_tick: 72,
+        ..Default::default()
+    };
+    pair.samples.extend([Sample { cut: true, ..air }, jump]);
+    numbered.watch(&m, &pair);
+    numbered.watch(&m, &pair);
+    assert_eq!(numbered.serial, 1);
+    assert_eq!(numbered.emitted[0].as_str(), "[#27] J1 · 211 u/s");
+
     m.selector = Selector::Live(carve_net::SessionId(85));
     m.holder_name = "Kuro".try_into().unwrap();
     m.generation += 1;
