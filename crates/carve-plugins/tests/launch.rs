@@ -98,6 +98,76 @@ fn land(h: &mut Host, m: &Map, r: &mut Runner, cap: f32, held: u32) -> Result<()
 }
 
 #[test]
+fn ground_circle_prestrafe_reaches_j1_but_a_fast_landing_still_locks_jump() -> Result<()> {
+    let map = fixture(2000., 500.)?;
+    let cfg = Physics::BHOP;
+    let cap = Style::Normal.ground_start_cap(cfg.run_speed);
+    assert!((cap - 290.).abs() < 0.001);
+    assert!((Style::Scroll.ground_start_cap(250.) - 278.846).abs() < 0.001);
+    let mut h = host(&map, Mode::Bhop, cfg, TRACK)?;
+    let mut r = h.join(&map, "Prestrafe", false)?;
+    r.player.equipment = Equipment::holding(Weapon::Scout);
+    land(&mut h, &map, &mut r, cap, 0)?;
+    assert_eq!(r.player.speed(), 0.);
+    // W+A puts the wish direction 45 degrees left of the view. Follow
+    // the velocity with a 17 degree offset to keep accelerating on ground.
+    for _ in 0..160 {
+        let v = r.player.velocity;
+        h.step(
+            &map,
+            &mut r,
+            UserCmd {
+                yaw: v.y.atan2(v.x).to_degrees() - 17.,
+                forward: 400.,
+                side: -400.,
+                ..keys(FORWARD | LEFT)
+            },
+        )?;
+        assert!(r.player.grounded() && r.player.speed() <= cap);
+        assert_eq!((r.phase(), r.readout().jumps), (Phase::Ready, 0));
+    }
+    let takeoff = r.player.speed();
+    assert!(takeoff > 280., "ground speed {takeoff}");
+    assert!(h.step(&map, &mut r, keys(JUMP))?.movement.jumped);
+    assert!(!r.player.grounded() && r.player.speed() > 280.);
+    assert_eq!(r.readout().jumps, 1);
+
+    // Supply a fast incoming flight, then strafe perpendicularly to 450.
+    // The ground ceiling must only return on landing.
+    r.player.velocity = Vec3::new(449., 0., r.player.velocity.z);
+    h.step(
+        &map,
+        &mut r,
+        UserCmd {
+            side: 400.,
+            ..keys(RIGHT | JUMP)
+        },
+    )?;
+    let incoming = r.player.speed();
+    assert!((450.0..450.1).contains(&incoming));
+    for _ in 0..100 {
+        assert!(!h.step(&map, &mut r, keys(JUMP))?.movement.jumped);
+        if r.player.grounded() {
+            break;
+        }
+        assert!(r.player.speed() >= 450.);
+    }
+    assert!(r.player.grounded() && r.io.start_land_lock);
+    assert_eq!(r.phase(), Phase::Ready);
+    assert!(r.player.speed() <= cap && r.player.speed() > 280.);
+    println!(
+        "100 Hz ground={takeoff:.3} incoming={incoming:.3} landed={:.3} locked=true",
+        r.player.speed()
+    );
+    assert!(!h.step(&map, &mut r, keys(JUMP))?.movement.jumped);
+    assert!(r.io.start_land_lock);
+    h.step(&map, &mut r, keys(0))?;
+    assert!(!r.io.start_land_lock);
+    assert!(h.step(&map, &mut r, keys(JUMP))?.movement.jumped);
+    Ok(())
+}
+
+#[test]
 fn single_launch_matrix() -> Result<()> {
     let map = fixture(2000., 500.)?;
     let mut cases = 0;
@@ -111,11 +181,12 @@ fn single_launch_matrix() -> Result<()> {
             let mut h = host(&map, Mode::Bhop, cfg, TRACK)?;
             let mut r = h.join(&map, "Test", false)?;
             for style in Style::ALL {
-                let cap = if !equalize_weapon_speed || style == Style::Scroll {
-                    250.
-                } else {
-                    260.
-                };
+                let cap =
+                    style.ground_start_cap(if !equalize_weapon_speed || style == Style::Scroll {
+                        250.
+                    } else {
+                        260.
+                    });
                 h.command(&map, &mut r, &format!("!style {}", style.label()))?;
                 assert_eq!(r.phase(), Phase::Idle);
                 r.player.equipment = Equipment::holding(Weapon::Knife);
@@ -221,11 +292,12 @@ fn entry_drop_bonk_teleport_and_fresh_origin() -> Result<()> {
                 ..Physics::BHOP
             };
             for style in Style::ALL {
-                let cap = if !equalize_weapon_speed || style == Style::Scroll {
-                    250.
-                } else {
-                    260.
-                };
+                let cap =
+                    style.ground_start_cap(if !equalize_weapon_speed || style == Style::Scroll {
+                        250.
+                    } else {
+                        260.
+                    });
                 let map = &bonk;
                 let mut h = host(map, Mode::Bhop, cfg, TRACK)?;
                 let mut r = h.join(map, "Test", false)?;

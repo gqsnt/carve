@@ -392,8 +392,10 @@ impl Style {
         }
     }
 
+    /// Allow a grounded circle prestrafe within a single-launch start.
+    /// Landing still requires a fresh jump edge after ground friction.
     pub const fn ground_start_cap(self, effective_run_speed: f32) -> f32 {
-        effective_run_speed
+        effective_run_speed * (290.0 / 260.0)
     }
 
     pub const ALL: [Self; 6] = [

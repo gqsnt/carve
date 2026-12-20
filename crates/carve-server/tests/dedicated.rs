@@ -1509,6 +1509,11 @@ fn ranked_bhop_prehops_clamp_in_prediction_and_on_the_server() -> Result<()> {
         game::{Marker, MarkerKind, Pose},
     };
     for (run_speed, single) in [(250., false), (260., false), (250., true), (260., true)] {
+        let cap = if single {
+            carve_sim::Style::Normal.ground_start_cap(run_speed)
+        } else {
+            run_speed
+        };
         let physics = Physics {
             run_speed,
             ..Physics::BHOP
@@ -1582,7 +1587,7 @@ fn ranked_bhop_prehops_clamp_in_prediction_and_on_the_server() -> Result<()> {
             let predicted = client.view().player;
             if predicted.position.x <= 656. && (!single || predicted.grounded()) {
                 assert!(
-                    predicted.speed() <= run_speed,
+                    predicted.speed() <= cap,
                     "prediction t{i} {}",
                     predicted.speed()
                 );
@@ -1608,14 +1613,14 @@ fn ranked_bhop_prehops_clamp_in_prediction_and_on_the_server() -> Result<()> {
                 if single && !runner.player.grounded() {
                     peak = peak.max(runner.player.speed());
                 } else {
-                    assert!(runner.player.speed() <= run_speed);
+                    assert!(runner.player.speed() <= cap);
                     if single && jumps == 1 {
                         landed = true;
                         assert_eq!(runner.hud_facts().jumps, 0);
                     }
                 }
                 jumps += u32::from(slot.last.movement.jumped);
-                capped += u32::from(turn && runner.player.speed() > run_speed - 0.01);
+                capped += u32::from(turn && runner.player.speed() > cap - 0.01);
                 exited = runner.phase() == Phase::Running;
             } else if runner.player.speed() > run_speed + 10.
                 && client.view().hud.phase == Phase::Running
@@ -1630,7 +1635,7 @@ fn ranked_bhop_prehops_clamp_in_prediction_and_on_the_server() -> Result<()> {
             .context("runner")?
             .runner;
         println!(
-            "bhop 100 Hz single={single} peak={peak} cap={run_speed} jumps={jumps} capped_ticks={capped} phase={:?} speed_after={} corrections={} snapshots={}",
+            "bhop 100 Hz single={single} peak={peak} cap={cap} jumps={jumps} capped_ticks={capped} phase={:?} speed_after={} corrections={} snapshots={}",
             runner.phase(),
             runner.player.speed(),
             client.stats().corrections,
