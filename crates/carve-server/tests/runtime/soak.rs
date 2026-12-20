@@ -96,6 +96,31 @@ fn first_snapshot_includes_the_lease_on_the_admission_clock() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn promotion_continues_the_paced_wave_before_housekeeping() -> Result<()> {
+    let (_fixture, config) = channels::fleet()?;
+    let mut hub = RuntimeHarness::bind(config.prepare(None, None)?)?;
+    let now = Instant::now();
+    let riders = (0..6)
+        .map(|i| attach(&mut hub, now, i, 0, None, None))
+        .collect::<Result<Vec<_>>>()?;
+    let map = "bhop_eazy_v2";
+    let warm = hub.load(0, map)?;
+    let epoch = hub.mount(0, warm, Lifecycle::Preparing, now)?;
+    hub.plan(0, map, now);
+    hub.prewarm(0, epoch, now)?;
+    hub.schedule(now)?;
+    assert_eq!(hub.head(0), hub.find(epoch));
+    // Four offers in the initial burst, then one per 16 ms. Detaching
+    // must neither refill the bucket nor wait a second to resume.
+    for (ms, count) in [(0, 4), (15, 4), (16, 5), (31, 5), (32, 6)] {
+        hub.schedule(now + Duration::from_millis(ms))?;
+        let offered = (0..riders.len()).filter(|&p| hub.travelling(0, p)).count();
+        assert_eq!(offered, count, "at {ms} ms");
+    }
+    Ok(())
+}
+
 impl Soak {
     fn new(f: &Fixture, n: usize) -> Result<Self> {
         let mut cfg = f.config();
@@ -505,6 +530,14 @@ fn multichannel_500() -> Result<()> {
         max_probes: 0,
     };
     for frame in 0..500 {
+        // At one plain offer per 16 ms plus the initial four, the
+        // 268 automatic transfers need at least 4.224 s. Start prewarming
+        // during the last 800 ms of idle play, within the 1 s countdown.
+        if frame == 420 {
+            assert_eq!(s.transfers, 232);
+            assert_eq!(s.hub.snapshot().worlds, 7);
+            s.hub.request_rotation("beginner", "bhop_eazy_v2")?;
+        }
         if (110..338).contains(&frame) {
             let client = &mut s.riders[frame - 110 + 4].client;
             client.navigate(Navigate::Channel(if frame < 238 { 2 } else { 3 }))?;
@@ -520,8 +553,12 @@ fn multichannel_500() -> Result<()> {
             (UserCmd::default(), command)
         })?;
     }
+    // No early commit, no unpaced wave, no extra simulation frames.
     assert_eq!(s.transfers, 232);
-    assert_eq!(s.hub.snapshot().worlds, 7);
+    assert_eq!(s.hub.snapshot().worlds, 8);
+    let warming = s.riders.iter().filter(|r| r.accepted.is_some()).count();
+    assert!((36..=53).contains(&warming), "prewarmed {warming}");
+    assert_eq!(s.hub.world(s.hub.head(0).unwrap()).arena.name, "bhop_2easy");
     for (i, pop) in [268, 128, 100].into_iter().enumerate() {
         assert_eq!(
             s.hub.world(s.hub.head(i).context("missing head")?).online(),
@@ -561,10 +598,10 @@ fn multichannel_500() -> Result<()> {
     }
     assert_eq!(s.hub.snapshot().directory_encodes, encodes);
     let expert = s.hub.status(s.hub.head(2).unwrap()).id;
-    s.hub.request_rotation("beginner", "bhop_eazy_v2")?;
     for _ in 0..380 {
         s.tick(|_| (UserCmd::default(), None))?;
     }
+    assert_eq!(s.frames, 880);
     assert_eq!(s.transfers, 500);
     assert_eq!(
         s.hub.world(s.hub.head(0).unwrap()).arena.name,
@@ -575,6 +612,7 @@ fn multichannel_500() -> Result<()> {
     for _ in 0..420 {
         s.tick(|_| (UserCmd::default(), None))?;
     }
+    assert_eq!(s.frames, 1300);
     assert_eq!(s.transfers, 628);
     assert_eq!(
         s.hub.world(s.hub.head(1).unwrap()).arena.name,

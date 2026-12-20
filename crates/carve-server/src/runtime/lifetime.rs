@@ -5,6 +5,11 @@ impl ServerRuntime {
         let w = &mut self.worlds[i];
         w.state.enter_overtime(now)?;
         w.successor = successor;
+        // Promotion happens after cleanup. Continue the paced wave on
+        // the next pass, even if housekeeping just ran this tick.
+        if successor.is_some() && w.population() != 0 {
+            w.idle_cursor = Some(0);
+        }
         w.guard(|w| {
             w.game.server.host.set_control(Control::Locked);
             w.game.server.host.set_overtime(true);
