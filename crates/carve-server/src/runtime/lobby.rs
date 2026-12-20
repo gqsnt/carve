@@ -136,6 +136,14 @@ impl ServerRuntime {
             },
             now,
         );
+        use carve_net::reliable::Extension;
+        for lane in [
+            Extension::WatchSamples,
+            Extension::WatchMeta,
+            Extension::RunStatus,
+        ] {
+            v.link.state.retire_extension(lane);
+        }
         v.link.state.rebase(self.lobby.clock(now));
         v.link.last = now;
         let route = v.link.route();

@@ -3,7 +3,7 @@ mod ingress;
 use carve_net::{
     ActiveCourse, Inbox, Manifest, Packet, PacketKind, RejectReason, Sender, ServerInfo,
     ServerName, Text, auth, encode,
-    reliable::{Channel, Key},
+    reliable::{Channel, Extension, Key},
 };
 pub use ingress::Buffers;
 use ingress::{Deadlines, Pending};
@@ -55,6 +55,10 @@ pub struct Traffic {
     pub scoreboards: u64,
     pub course_updates: u64,
     pub context_updates: u64,
+    pub watch_asks: u64,
+    pub watch_meta: u64,
+    pub watch_batches: u64,
+    pub watch_records: u64,
     pub exchanges: u64,
     pub admissions: u64,
     /// Rejected offers and logins, including unsuccessful world entries.
@@ -99,6 +103,7 @@ pub(crate) struct Link {
     pub(crate) state: Channel,
     pub(crate) status: Option<carve_net::browse::Status>,
     extended: bool,
+    watch: carve_net::watch::WatchAsk,
     #[cfg(feature = "test-support")]
     pub(crate) lose_leave_ack: bool,
 }
@@ -119,6 +124,7 @@ impl Link {
             state: Channel::server(),
             status: None,
             extended: false,
+            watch: Default::default(),
             #[cfg(feature = "test-support")]
             lose_leave_ack: false,
         }
@@ -177,7 +183,17 @@ impl Link {
                 &ack,
             );
         }
-        if let Some((carve_net::reliable::Extension::BrowseAsk, data)) = reply.extension {
+        if let Some((Extension::WatchAsk, bytes)) = &reply.extension {
+            if let Some(ask) = carve_net::watch::WatchAsk::decode(bytes) {
+                traffic.watch_asks += 1;
+                self.watch = ask;
+                if !ask.ssj_enabled {
+                    self.state.retire_extension(Extension::WatchSamples);
+                }
+            }
+            return Some(None);
+        }
+        if let Some((Extension::BrowseAsk, data)) = reply.extension {
             let request = carve_net::browse::Request::decode(&data)?;
             self.extended = true;
             // ACK a Lobby keepalive without replacing a pending read or
@@ -235,6 +251,7 @@ pub(crate) struct Peer {
     widgets: (carve_net::SessionId, u32),
     context: Option<carve_net::CourseContext>,
     run_status: Option<carve_net::results::RunStatus>,
+    presentation: watch::Presentation,
     menu: u32,
     tools: (u32, u8),
     #[cfg(feature = "test-support")]
@@ -249,6 +266,47 @@ pub(crate) struct Peer {
 }
 
 impl Peer {
+    fn publish_watch(
+        &mut self,
+        server: &Server,
+        id: usize,
+        ping: Option<u16>,
+        traffic: &mut Traffic,
+    ) {
+        let change = self
+            .presentation
+            .update(server, id, self.link.watch.ssj_enabled, ping, 4);
+        let state = &mut self.link.state;
+        if change.meta {
+            if let Some(m) = self.presentation.meta() {
+                if m.encode()
+                    .is_some_and(|b| state.publish_extension(Extension::WatchMeta, b).is_ok())
+                {
+                    traffic.watch_meta += 1;
+                } else {
+                    traffic.send_errors += 1;
+                }
+            } else {
+                state.retire_extension(Extension::WatchMeta);
+            }
+        }
+        if change.samples {
+            if let Some(window) = self.presentation.samples() {
+                if window
+                    .encode()
+                    .is_some_and(|b| state.publish_extension(Extension::WatchSamples, b).is_ok())
+                {
+                    traffic.watch_batches += 1;
+                    traffic.watch_records += window.samples.len() as u64;
+                } else {
+                    traffic.send_errors += 1;
+                }
+            } else {
+                state.retire_extension(Extension::WatchSamples);
+            }
+        }
+    }
+
     pub(crate) fn new(
         invite: Invite,
         holder: Option<carve_sim::Hash>,
@@ -271,6 +329,7 @@ impl Peer {
             widgets: Default::default(),
             context: None,
             run_status: None,
+            presentation: Default::default(),
             menu: 0,
             tools: (0, 0),
             #[cfg(feature = "test-support")]
@@ -1082,6 +1141,11 @@ impl Endpoint {
     // Admission, transfer and lease renewal share the scheduler's monotonic
     // clock. The signed claim itself still uses UTC.
     pub(crate) fn snapshot(&mut self, net: &Network, id: usize, force: bool, now: Instant) {
+        let ping = self
+            .server
+            .session(id)
+            .and_then(Session::target)
+            .and_then(|t| self.peers.get(t.index)?.as_ref()?.ping_ms);
         let Some(peer) = &mut self.peers[id] else {
             return;
         };
@@ -1186,6 +1250,7 @@ impl Endpoint {
             }
             peer.menu = s.menu_epoch;
         }
+        peer.publish_watch(&self.server, id, ping, &mut self.traffic);
         let target = self.server.focus(id);
         let source = target.unwrap_or(s);
         let context = source.context();

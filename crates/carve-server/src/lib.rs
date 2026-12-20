@@ -26,7 +26,7 @@ pub use carve_db::{LocalMap, local_library};
 pub use catalog::{Catalog, MapFile, catalog};
 pub use endpoint::{Buffers, Traffic};
 pub use local::{Local, LocalFrame};
-pub use watch::SpectateTarget;
+pub use watch::{SpectateTarget, watch_sample};
 
 use anyhow::{Context, Result, ensure};
 use carve_db::{Sqlite, Store};

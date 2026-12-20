@@ -18,6 +18,8 @@ pub struct Local {
     batch: Box<[Option<TickInput>]>,
     requests: browse::Queue,
     reply: Option<browse::Response>,
+    presentation: watch::Presentation,
+    watch: carve_net::watch::WatchAsk,
 }
 impl Local {
     pub fn new(mut server: Server, name: &str) -> Result<Self> {
@@ -31,6 +33,8 @@ impl Local {
             batch: vec![None; server.capacity()].into_boxed_slice(),
             requests: Default::default(),
             reply: None,
+            presentation: Default::default(),
+            watch: Default::default(),
             server,
             id,
             epoch,
@@ -38,6 +42,21 @@ impl Local {
             next: 1,
         })
     }
+    pub fn watch_ask(&mut self, ask: carve_net::watch::WatchAsk) {
+        self.watch = ask;
+        self.refresh_watch();
+    }
+    fn refresh_watch(&mut self) {
+        self.presentation
+            .update(&self.server, self.id, self.watch.ssj_enabled, None, 1);
+    }
+    pub fn watch_meta(&self) -> Option<&carve_net::watch::WatchMeta> {
+        self.presentation.meta()
+    }
+    pub fn watch_samples(&self) -> Option<&carve_net::watch::WatchSamples> {
+        self.presentation.samples()
+    }
+
     pub fn id(&self) -> usize {
         self.id
     }
@@ -90,6 +109,7 @@ impl Local {
         } else if !polled {
             return Ok(None);
         }
+        self.refresh_watch();
         self.view().map(Some)
     }
     pub fn view(&self) -> Result<View> {
@@ -116,6 +136,7 @@ impl Local {
         self.next = self.next.wrapping_add(1);
         self.batch[self.id] = Some(request);
         self.server.tick(&self.batch);
+        self.refresh_watch();
         let result = self
             .server
             .session(self.id)

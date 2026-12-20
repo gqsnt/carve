@@ -268,6 +268,10 @@ impl Traffic {
         self.scoreboards += world.scoreboards;
         self.course_updates += world.course_updates;
         self.context_updates += world.context_updates;
+        self.watch_asks += world.watch_asks;
+        self.watch_meta += world.watch_meta;
+        self.watch_batches += world.watch_batches;
+        self.watch_records += world.watch_records;
         self.exchanges += world.exchanges;
         self.admissions += world.admissions;
         self.declined += world.declined;

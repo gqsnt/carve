@@ -104,6 +104,7 @@ pub struct World {
     pub(crate) by_account: std::collections::HashMap<carve_db::AccountId, usize>,
     pub(crate) deferred_errors: u32,
     pub(crate) clock: u32,
+    pub(crate) eligible_live: u16,
     capacity: usize,
 }
 
@@ -175,6 +176,7 @@ impl World {
             by_account: Default::default(),
             deferred_errors: 0,
             clock: 0,
+            eligible_live: 0,
             capacity,
         })
     }

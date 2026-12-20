@@ -544,6 +544,7 @@ fn stored_local_and_lossy_udp_inputs_reproduce_subtick_finishes() -> Result<()> 
             }
             board = l.server.session(l.id()).context("runner")?.runner.board();
             l.server.flush_records()?;
+            check_local_watch(&mut l)?;
         }
         let mut db = Sqlite::open(&file)?;
         let best = db.best(board, None)?.context("missing finish")?;
@@ -996,6 +997,7 @@ fn two_spectators_one_target_packet_and_no_slot_alias() -> Result<()> {
             .is_err()
     );
     let watch = Text::from(&format!("!spec {id}")).unwrap();
+    watchers[0].watch_ask(carve_net::watch::WatchAsk { ssj_enabled: true })?;
     d.landing_mut()
         .context("missing world")?
         .command(0, "!scout")?;
@@ -1061,6 +1063,19 @@ fn two_spectators_one_target_packet_and_no_slot_alias() -> Result<()> {
     }
     let traffic = d.traffic();
     assert!(traffic.feed_encodes > 80);
+    for w in &watchers {
+        let meta = w.watch_meta().context("missing live presentation")?;
+        assert_eq!(meta.eligible_live_count, 1);
+        assert_eq!(meta.holder_name.as_str(), "Pilot");
+        assert_eq!(meta.selector, carve_net::watch::Selector::Live(id));
+    }
+    let samples = watchers[0]
+        .watch_samples()
+        .context("missing opted-in samples")?;
+    assert_eq!(samples.samples.len(), carve_net::watch::WINDOW);
+    assert!(watchers[1].watch_samples().is_none());
+    assert!(traffic.watch_asks >= 3 && traffic.watch_meta >= 2);
+    assert!((20..40).contains(&traffic.watch_batches), "{traffic:?}");
     assert_eq!(traffic.feed_recipients, traffic.feed_encodes * 2);
     assert_eq!(traffic.send_errors, 0);
     let viewer = d
@@ -1750,5 +1765,79 @@ fn plugin_notices_interleave_with_chat_identically_on_local_and_udp() -> Result<
     assert_eq!(wire[0].2, carve_net::chat::SYSTEM);
     assert_eq!(wire[2].2, carve_net::chat::SYSTEM);
     assert_eq!(d.traffic().event_drops + d.traffic().event_overflow, 0);
+    Ok(())
+}
+
+fn check_local_watch(local: &mut carve_server::Local) -> Result<()> {
+    use carve_net::watch::{Selector, WatchAsk};
+    local.step(UserCmd::default(), Some(Text::from("!spec wr").unwrap()))?;
+    wait_until("local replay", || {
+        local.poll_menu()?;
+        Ok(local.watch_meta().is_some())
+    })?;
+    let meta = local.watch_meta().context("missing metadata")?;
+    let s = local.server.session(local.id()).context("viewer")?;
+    let bot = s.runner.watched_replay().context("not watching")?;
+    assert_eq!(meta.total_ns, bot.record.run.elapsed_ns);
+    assert_eq!(meta.selector, Selector::Wr);
+    assert!(meta.stage_ticks.is_empty(), "checkpoint on a linear map");
+    assert!(local.watch_samples().is_none());
+    local.watch_ask(WatchAsk { ssj_enabled: true });
+    let command = |line: &str| Some(Text::from(line).unwrap());
+    let mut p = local
+        .step(UserCmd::default(), command("!seek speed 2"))?
+        .view
+        .playback
+        .context("replay")?;
+    assert!(p.cin);
+    let launch = local
+        .watch_samples()
+        .and_then(|w| w.launch)
+        .context("pre-start J1")?;
+    assert_eq!(launch.air, 5);
+    assert_eq!(launch.speed.round(), 128.);
+    let mut count = 1;
+    for _ in 0..26 {
+        let next = local
+            .step(UserCmd::default(), None)?
+            .view
+            .playback
+            .context("replay")?;
+        assert_eq!(next.tick, p.tick + 2);
+        let batch = local.watch_samples().context("missing telemetry")?;
+        assert!(batch.matches(local.watch_meta().context("meta")?));
+        assert_eq!(batch.base_tick + batch.samples.len() as u32, next.tick + 1);
+        let bot = local
+            .server
+            .session(local.id())
+            .context("viewer")?
+            .runner
+            .watched_replay()
+            .context("lost target")?;
+        for tick in p.tick + 1..=next.tick {
+            let sample = batch.samples[(tick - batch.base_tick) as usize];
+            assert_eq!(
+                sample,
+                carve_server::watch_sample(
+                    bot.air_tick(tick).context("missing .cin motion")?,
+                    carve_plugins::Phase::Running
+                )
+            );
+            count += u32::from(sample.jumped);
+        }
+        p = next;
+    }
+    assert_eq!(count, 1);
+    let before = local.watch_meta().context("meta")?.generation;
+    local.step(UserCmd::default(), command("!seek pause"))?;
+    assert!(local.watch_samples().is_none());
+    assert_ne!(local.watch_meta().context("meta")?.generation, before);
+    local.step(UserCmd::default(), command("!seek tick 30"))?;
+    assert!(local.watch_samples().is_none());
+    local.step(UserCmd::default(), command("!seek pause"))?;
+    local.step(UserCmd::default(), None)?;
+    assert_eq!(local.watch_samples().context("resumed")?.base_tick, 31);
+    local.watch_ask(WatchAsk::default());
+    assert!(local.watch_meta().is_some() && local.watch_samples().is_none());
     Ok(())
 }

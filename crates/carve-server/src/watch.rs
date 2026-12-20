@@ -1,10 +1,13 @@
 //! A lookup index is only a hint. A slot can be reused between any two
 //! commands. The session and its authenticated/guest account must both match.
 use super::*;
+mod presentation;
 use carve_db::archive::MediaId;
 use carve_net::{LiveFeed, SessionId};
 use carve_plugins::command::Action;
 use carve_plugins::{ReplayLoad, ReplayTarget};
+pub(crate) use presentation::Presentation;
+pub use presentation::watch_sample;
 pub(super) struct Pending {
     attempt: u64,
     review: bool,
@@ -44,7 +47,7 @@ pub(super) fn next_session() -> SessionId {
 pub struct SpectateTarget {
     pub session: SessionId,
     pub account: carve_db::AccountId,
-    index: usize,
+    pub(crate) index: usize,
 }
 
 /// Count validated spectators during the existing watch pass. Coalesce
@@ -52,6 +55,7 @@ pub struct SpectateTarget {
 #[derive(Default)]
 pub(super) struct Count {
     pending: u16,
+    history: Option<Box<presentation::History>>,
     pub(super) published: u16,
     last_change: Option<u32>,
 }
@@ -210,6 +214,14 @@ impl Server {
     pub(super) fn watch_command(&mut self, id: usize, op: Action, args: &str) -> Result<bool> {
         let spec = op == Action::Spectate;
         if spec
+            && let Some((kind, key)) = args.trim().split_once(' ')
+            && kind.eq_ignore_ascii_case("live")
+            && (key.trim().eq_ignore_ascii_case("prev") || key.trim().eq_ignore_ascii_case("next"))
+        {
+            self.cycle_live(id, key.trim().eq_ignore_ascii_case("next"))?;
+            return Ok(true);
+        }
+        if spec
             && let Some((kind, value)) = args.trim().split_once(' ')
             && matches!(kind, "record" | "report")
         {
@@ -283,6 +295,35 @@ impl Server {
         Ok(false)
     }
 
+    fn cycle_live(&mut self, viewer: usize, next: bool) -> Result<()> {
+        let current = self
+            .session(viewer)
+            .context("Not connected")?
+            .target()
+            .map_or(viewer, |t| t.index);
+        let n = self.slots.len();
+        let mut eligible = (1..=n)
+            .map(|d| {
+                if next {
+                    (current + d) % n
+                } else {
+                    (current + n - d) % n
+                }
+            })
+            .filter(|&i| i != viewer)
+            .filter_map(|i| {
+                self.session(i)
+                    .filter(|s| !s.runner.watching())
+                    .map(|s| s.session)
+            });
+        if let Some(target) = eligible.next()
+            && eligible.next().is_some()
+        {
+            self.watch(viewer, target)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn finish_watches(&mut self) {
         for i in 0..self.slots.len() {
             let Some(s) = self.slots[i].as_deref_mut() else {
@@ -313,8 +354,52 @@ impl Server {
         }
         let interval =
             1_000_000_000u32.div_ceil(self.host.physics().rate.interval().as_nanos() as u32);
+        self.eligible_live = 0;
         for s in self.slots.iter_mut().flatten() {
+            self.eligible_live += u16::from(!s.runner.watching());
+            s.watching.record(&s.runner, s.last_tick);
             s.watching.commit(self.clock, interval);
         }
     }
+}
+
+#[test]
+fn live_switch_wraps_authoritative_slots_before_routing() -> Result<()> {
+    let mut server = crate::common::server()?;
+    server.attach(WorldPolicy {
+        routed: true,
+        lock_layout: false,
+    });
+    let runner = |s: &mut Server, name: &str| -> Result<_> {
+        let i = s.join(name, false)?;
+        Ok((i, s.session(i).context("runner")?.session))
+    };
+    let (_, a) = runner(&mut server, "A")?;
+    let (viewer, _) = runner(&mut server, "viewer")?;
+    let (other, _) = runner(&mut server, "other")?;
+    let (second, b) = runner(&mut server, "B")?;
+    server.watch(viewer, a)?;
+    server.watch(other, a)?;
+    for (op, target) in [("next", b), ("next", a), ("prev", b), ("prev", a)] {
+        server.command(viewer, &format!("!spec live {op}"))?;
+        server.finish_watches();
+        assert_eq!(server.eligible_live, 2);
+        assert!(server.upcalls.is_empty());
+        assert_eq!(
+            server.focus(viewer).context("viewer lost focus")?.session,
+            target
+        );
+        assert_eq!(server.focus(other).context("other lost focus")?.session, a);
+    }
+    server.watch(second, a)?;
+    let epoch = server.session(viewer).context("viewer")?.runner.view_epoch;
+    server.command(viewer, "!spec live next")?;
+    server.finish_watches();
+    assert_eq!(server.eligible_live, 1);
+    assert_eq!(
+        server.session(viewer).context("viewer")?.runner.view_epoch,
+        epoch
+    );
+    assert!(server.upcalls.is_empty());
+    Ok(())
 }

@@ -91,6 +91,13 @@ impl Table {
                     }
                 }
             } else {
+                if samples.is_empty()
+                    && (motion.has(detect::GROUND)
+                        || motion.has(detect::TELEPORT)
+                        || motion.has(detect::JUMP))
+                {
+                    launch = None;
+                }
                 // With no pre-start command, frame zero displays the first
                 // command's buttons and speed. Only frame one applied it.
                 if i == 0 && skip == 0 {
