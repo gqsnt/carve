@@ -234,13 +234,19 @@ impl Session {
                 };
                 if let Err(e) = result {
                     self.lobby.error(e)
+                } else if intent.watch()
+                    && let Screen::Game(p) = &self.screen
+                {
+                    self.lobby.watch_requested(p.game.view.view_epoch);
                 }
             }
             Intent::Panel(line) => {
-                if let Screen::Game(p) = &mut self.screen
-                    && let Err(e) = p.game.request_table(&line)
-                {
-                    self.lobby.error(e);
+                if let Screen::Game(p) = &mut self.screen {
+                    if let Err(e) = p.game.request_table(&line) {
+                        self.lobby.error(e);
+                    } else if intent.watch() {
+                        self.lobby.watch_requested(p.game.view.view_epoch);
+                    }
                 }
             }
             Intent::Command(_) | Intent::Navigate(_) | Intent::Ask(..) => {

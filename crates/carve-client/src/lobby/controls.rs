@@ -96,10 +96,12 @@ impl Lobby {
             }
             return Intent::None;
         }
-        if self.room_confirm.is_some() && button == MouseButton::Back {
+        if (self.room_confirm.is_some() || self.clear_checkpoints) && button == MouseButton::Back {
             return self.action(Action::Confirm(false));
         }
-        if (self.question.is_some() || self.room_confirm.is_some()) && button != MouseButton::Left {
+        if (self.question.is_some() || self.room_confirm.is_some() || self.clear_checkpoints)
+            && button != MouseButton::Left
+        {
             return Intent::None;
         }
         if self.reset_confirm && button == MouseButton::Left {
@@ -331,7 +333,7 @@ impl Lobby {
                 Intent::None
             };
         }
-        if self.question.is_some() || self.room_confirm.is_some() {
+        if self.question.is_some() || self.room_confirm.is_some() || self.clear_checkpoints {
             return match k {
                 Enter | NumpadEnter => self.action(Action::Confirm(true)),
                 Escape => self.action(Action::Confirm(false)),
@@ -485,6 +487,20 @@ impl Lobby {
                 }))
             }
             F5 if matches!(self.page, Page::HubMaps | Page::Ranks) => Some(Action::Refresh),
+            ArrowLeft | ArrowRight if self.tool() == Some(Tool::Checkpoints) => {
+                Some(Action::Tool(ToolAction::Step(k == ArrowRight)))
+            }
+            Delete if self.tool() == Some(Tool::Checkpoints) => {
+                Some(Action::Tool(ToolAction::Delete(self.selected)))
+            }
+            PageUp | PageDown if self.tool().is_some() => {
+                self.shift(if k == PageDown {
+                    self.visible as isize
+                } else {
+                    -(self.visible as isize)
+                });
+                None
+            }
             PageUp if self.page.table().is_some() => Some(Action::Ask(Choice::Previous)),
             PageDown if self.page.table().is_some() => Some(Action::Ask(Choice::Next)),
             ArrowLeft | ArrowRight if self.page == Page::Ranks => Some(Action::Board {

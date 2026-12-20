@@ -565,3 +565,156 @@ fn workspace_exposes_room_actions_only_to_members_and_keeps_public_actions() -> 
     }
     Ok(())
 }
+
+#[test]
+fn compact_tools_are_standalone_virtualized_and_use_only_visible_hits() -> Result<()> {
+    use crate::lobby::{Tool, ToolAction as A};
+    use carve_net::{
+        Text,
+        tools::{Checkpoint, Ghost},
+    };
+    use carve_sim::Style;
+    use winit::keyboard::KeyCode::*;
+    let mut m = Lobby::new(
+        Options::parse(vec!["--no-config".into(), "--no-cfg".into()])?.context("config")?,
+    );
+    m.live.map = Some(Text::from("surf_test")?);
+    m.live.tools.finish = Some((27, 35_800_000_000));
+    m.live.tools.saved = [Some(49_000_000_000); 3];
+    for (i, label) in ["WR", "PR", "G1", "s1", "s2", "G6"].into_iter().enumerate() {
+        m.live.tools.active[i] = Some(Ghost {
+            label: label.try_into()?,
+            player: "Player with a long display name".try_into()?,
+            elapsed_ns: 55_000_000_000,
+            record_token: i as u64,
+        });
+    }
+    for i in 1..=15 {
+        m.live.tools.checkpoints.push(Checkpoint {
+            stage: i,
+            speed: 3241,
+            elapsed_ns: u64::from(i) * 9_000_000_000,
+        });
+    }
+    m.live.tools.selected = 15;
+    let atlas = Atlas::new(1., false)?;
+    let mut data = Vec::with_capacity(LIMIT);
+    let mut layout = MenuOutput::default();
+    let panel = |s| Intent::Panel(Text::from(s).unwrap());
+    for size in [[925., 570.], [1440., 918.], [2340., 995.]] {
+        let mut draw = |m: &mut Lobby| {
+            let paint = |m: &mut Lobby, data: &mut Vec<_>, layout: &mut MenuOutput| {
+                data.clear();
+                Canvas {
+                    data,
+                    a: &atlas,
+                    size,
+                    halo: false,
+                    field: None,
+                }
+                .pages(&mut layout.begin(m));
+                layout.publish(m);
+            };
+            for _ in 0..2 {
+                paint(m, &mut data, &mut layout);
+            }
+            let alloc = allocation_counter::measure(|| paint(m, &mut data, &mut layout));
+            assert_eq!(alloc.count_total, 0);
+            assert!(!data.is_empty() && data.len() < LIMIT);
+            for h in &m.hits {
+                assert!(!matches!(h.action, Action::Palette | Action::Open(_)));
+                let [x, y, w, h] = h.bounds;
+                assert!(x >= 0. && y >= 0. && x + w <= size[0] && y + h <= size[1]);
+            }
+        };
+        let click = |m: &mut Lobby, action| {
+            let [x, y, w, h] = m
+                .hits
+                .iter()
+                .find(|h| h.action == Action::Tool(action))
+                .unwrap()
+                .bounds;
+            m.pointer(x + w / 2., y + h / 2.);
+            assert_eq!(m.hover, Some(Action::Tool(action)));
+            m.click(MouseButton::Left)
+        };
+        let open = |m: &mut Lobby, line, tool| {
+            m.table_command(Page::from_command(line).unwrap(), Text::from(line).unwrap());
+            assert_eq!(m.tool(), Some(tool));
+            assert!(m.live.request.is_none());
+        };
+        open(&mut m, "!ghost", Tool::Ghosts);
+        draw(&mut m);
+        assert!(
+            m.hits
+                .iter()
+                .all(|h| !matches!(h.action, Action::Tool(A::Save(_))))
+        );
+        assert_eq!(click(&mut m, A::Quick(3)), panel("!ghost G1"));
+        assert_eq!(click(&mut m, A::Inspect(0)), panel("!ghost inspect 1"));
+        assert_eq!(click(&mut m, A::Watch(2)), panel("!spec s3"));
+        assert_eq!(click(&mut m, A::Clear(2)), panel("!ghost clear s3"));
+        m.live.tools.saved[2] = None;
+        draw(&mut m);
+        assert_eq!(click(&mut m, A::Save(2)), panel("!ghost save s3"));
+        m.live.tools.saved[2] = Some(49_000_000_000);
+        assert_eq!(m.key(Escape, None, false), Intent::Resume);
+
+        for alias in ["!cp", "!saves"] {
+            open(&mut m, alias, Tool::Checkpoints);
+            draw(&mut m);
+            assert!(m.visible < 15 && m.selected == 14 && m.offset + m.visible == 15);
+            assert!(!m.hits.iter().any(|h| h.action == Action::Tool(A::Add)));
+            assert_eq!(click(&mut m, A::Delete(14)), panel("!delsave 15"));
+            assert_eq!(click(&mut m, A::Step(true)), Intent::None);
+            assert_eq!(m.selected, 0);
+            draw(&mut m);
+            assert_eq!(
+                click(&mut m, A::Teleport(0)),
+                Intent::Command(Text::from("!tele 1")?)
+            );
+            assert_eq!(click(&mut m, A::ClearAll), Intent::None);
+            draw(&mut m);
+            assert_eq!(m.hits.len(), 2);
+            assert_eq!(m.key(Escape, None, false), Intent::None);
+            assert!(!m.clear_checkpoints);
+            draw(&mut m);
+            assert_eq!(click(&mut m, A::ClearAll), Intent::None);
+            assert_eq!(m.key(Enter, None, false), panel("!clearsaves"));
+            assert_eq!(m.key(Escape, None, false), Intent::Resume);
+        }
+        let last = m
+            .live
+            .tools
+            .checkpoints
+            .pop()
+            .context("missing checkpoint")?;
+        draw(&mut m);
+        assert_eq!(click(&mut m, A::Add), panel("!saveloc"));
+        m.live.stance = carve_plugins::Stance::Spectate;
+        draw(&mut m);
+        assert!(!m.hits.iter().any(|h| h.action == Action::Tool(A::Add)));
+        m.live.stance = carve_plugins::Stance::Run;
+        m.live.tools.checkpoints.push(last);
+        for (network, n) in [(true, 2), (false, 6)] {
+            m.live.network = network;
+            open(&mut m, "!style", Tool::Styles);
+            draw(&mut m);
+            assert_eq!(
+                m.hits
+                    .iter()
+                    .filter(|h| matches!(h.action, Action::Style(_)))
+                    .count(),
+                n
+            );
+            assert_eq!(m.action(Action::Style(Style::Normal)), Intent::Resume);
+            m.key(ArrowDown, None, false);
+            assert_eq!(
+                m.key(Enter, None, false),
+                Intent::Command(Text::from("!style Scroll")?)
+            );
+            assert_eq!(m.key(Escape, None, false), Intent::Resume);
+        }
+    }
+    Ok(())
+}

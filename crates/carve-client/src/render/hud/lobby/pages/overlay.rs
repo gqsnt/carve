@@ -28,7 +28,7 @@ impl Canvas<'_> {
             self.text(Label, title, x + 25., y + 40., WHITE);
             self.text(
                 Body,
-                "Your current run and saved locations will be cleared.",
+                "Your run, checkpoints and saved ghosts will be cleared.",
                 x + 25.,
                 y + 79.,
                 DULL,
@@ -47,6 +47,13 @@ impl Canvas<'_> {
                 action,
                 true,
             );
+            return;
+        }
+        if let Some(tool) = m.tool() {
+            self.tool_hud(m, tool);
+            if m.palette.is_some() {
+                self.quick(m);
+            }
             return;
         }
         let y = a.top - 116.;

@@ -210,8 +210,17 @@ fn from_replay(s: &Services<'_>, r: &mut Runner) -> Result<()> {
 pub(super) struct PracticeCommands;
 impl Plugin for PracticeCommands {
     fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
-        ensure!(!r.live(), "Leave spectate with !spec or !r");
-        if r.watching() {
+        let checkpoint = matches!(
+            cmd.action,
+            Action::DeleteSave
+                | Action::ClearSaves
+                | Action::Teleport
+                | Action::TeleportTo(_)
+                | Action::Previous
+                | Action::Next
+        );
+        ensure!(checkpoint || !r.live(), "Leave spectate with !spec or !r");
+        if r.watching() && !checkpoint {
             ensure!(
                 cmd.action == Action::Practice
                     && cmd.args.is_empty()
@@ -259,6 +268,8 @@ impl Plugin for PracticeCommands {
                     Some(cmd.args.parse::<usize>().context("!tele [number]")?)
                 };
                 let (player, io) = r.practice.transfer(delta, n)?;
+                // Invalid selections leave the spectator and their camera alone.
+                r.back();
                 r.player = player;
                 r.io = io;
                 r.inputs.restart();

@@ -160,6 +160,7 @@ const ENTRIES: &[Entry] = &[
     entry("channel", Action::Channel),
     entry("clearsaves", Action::ClearSaves),
     entry("commands", Action::Help),
+    hint("cp", Action::Saves),
     entry("deletesave", Action::DeleteSave),
     entry("delloc", Action::DeleteSave),
     hint("delsave", Action::DeleteSave),

@@ -59,6 +59,7 @@ impl Page {
         let cmd = CommandTable::parse(cmd).ok()?;
         Some(match cmd.action {
             Action::WorldRecord | Action::Top if cmd.args.is_empty() => Self::Ranks,
+            Action::Ghost if cmd.args.is_empty() => Self::Ghosts,
             Action::Style if cmd.args.is_empty() => Self::Sheet(Kind::Styles),
             Action::Maps => Self::HubMaps,
             Action::Saves if cmd.args.is_empty() => Self::Practice,
@@ -87,6 +88,8 @@ pub struct Overlay {
     pub tool: carve_sim::Weapon,
     pub bhop: bool,
     pub hidden: bool,
+    pub network: bool,
+    pub tools: carve_net::tools::Tools,
     pub noclip: bool,
     pub confirmation: Option<crate::interface::Confirmation>,
     pub sheet: Option<Box<Sheet>>,
@@ -130,6 +133,8 @@ impl Overlay {
         self.tool = g.view.player.equipment.active;
         self.noclip = g.view.player.mode == carve_sim::MoveMode::Noclip;
         self.hidden = h.hidden;
+        self.network = g.server_info().is_some();
+        self.tools = g.tools().unwrap_or_default();
         self.confirmation = ui.protection.prompt(Instant::now());
         self.status = g.status();
         self.directory(g.view.world_epoch, g.hub());
@@ -166,8 +171,20 @@ impl Lobby {
                 self.request_table();
             }
         }
+        let selected = self.live.tools.selected;
+        if let Err(e) = g.poll_menu() {
+            self.error(e);
+        }
         self.live.sync(g, ui);
         self.sync_browse(g);
+        if self.tool().is_some() {
+            if self.tool() == Some(Tool::Checkpoints) && selected != self.live.tools.selected {
+                self.selected = self.live.tools.selected.saturating_sub(1) as usize;
+            }
+            self.bound();
+            self.live.request = None;
+            return;
+        }
         if self.page.table().is_none() || matches!(self.page, Page::HubMaps | Page::Ranks) {
             return;
         }
@@ -198,6 +215,9 @@ impl Lobby {
         }
     }
     pub(super) fn request_table(&mut self) {
+        if self.tool().is_some() {
+            return;
+        }
         let op = match self.page {
             Page::Ranks => "!wr",
             Page::Practice => "!saves",
@@ -232,7 +252,7 @@ impl Lobby {
                 .and_then(|command| Text::from(command.args).ok())
                 .unwrap_or_default();
         }
-        if page.table().is_some() {
+        if page.table().is_some() && self.tool().is_none() {
             self.live.request = Some(cmd);
         }
     }

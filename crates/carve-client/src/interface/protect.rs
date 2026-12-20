@@ -18,7 +18,7 @@ const WHEEL_GAP: Duration = Duration::from_millis(250);
 
 impl Intent {
     fn command(&self) -> Option<Command<'_>> {
-        let Self::Command(line) = self else {
+        let (Self::Command(line) | Self::Panel(line)) = self else {
             return None;
         };
         CommandTable::parse(line).ok()
@@ -64,6 +64,11 @@ impl Intent {
             _ => self.command().is_some_and(|c| {
                 matches!(c.action, Action::Spectate | Action::Replay)
                     && ReplayTarget::parse(c.args) != Some(ReplayTarget::Off)
+                    || c.action == Action::Ghost
+                        && c.args
+                            .split_whitespace()
+                            .next()
+                            .is_some_and(|op| op.eq_ignore_ascii_case("inspect"))
             }),
         }
     }
@@ -73,7 +78,11 @@ impl Intent {
             && game
                 .status()
                 .is_some_and(|s| s.place == carve_net::browse::Place::Solo)
-            && (game.view.hud.saved > 0 || game.view.hud.phase == Phase::Running)
+            && (game.view.hud.saved > 0
+                || game.view.hud.phase == Phase::Running
+                || game
+                    .tools()
+                    .is_some_and(|t| t.saved.iter().any(Option::is_some) || t.finish.is_some()))
     }
     fn leaves_room(&self) -> bool {
         matches!(
@@ -92,11 +101,16 @@ impl Intent {
     fn protected(&self) -> bool {
         use Action::*;
         match self {
-            Self::Command(_) => self.command().is_some_and(|c| match c.action {
+            Self::Command(_) | Self::Panel(_) => self.command().is_some_and(|c| match c.action {
                 Practice | Noclip | End | Teleport | TeleportTo(_) | Previous | Next | Stage
                 | Restart | Main | Bonus | SetStyle(_) | Shortcut(_) | Channel | World => true,
                 // A query only opens information. Placing a zone resets
                 // the editor's proof and moves that runner to practice.
+                Ghost => c
+                    .args
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|op| op.eq_ignore_ascii_case("inspect")),
                 Style => !c.args.is_empty(),
                 Zone => c
                     .args

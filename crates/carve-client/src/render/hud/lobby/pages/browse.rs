@@ -380,8 +380,8 @@ impl Canvas<'_> {
                 m,
                 [a.x + 3. * width, y - 23., width, 46.],
                 Action::Command("!ghost"),
-                &caption!("Ghosts  ({}/6)", m.browse.count()),
-                m.browse.count() != 0,
+                &caption!("Ghosts  ({}/6)", m.live.tools.count()),
+                m.live.tools.count() != 0,
             );
         }
     }
@@ -556,29 +556,28 @@ impl Canvas<'_> {
                 DULL,
             );
             if here {
-                let active = m.browse.is_active(row.record_token);
+                let active = m.live.active_record(row.record_token);
                 let height = (rh - 4.).min(30.);
-                for (x, width, spec, label) in [
-                    (a.end() - 186., 71., true, "Spec"),
-                    (
-                        a.end() - 110.,
-                        88.,
-                        false,
-                        if active { "Ghost  •" } else { "Ghost" },
-                    ),
-                ] {
-                    self.chip(
-                        m,
-                        [x, cy - height / 2., width, height],
-                        Action::Browse(B::Record {
-                            generation: r.generation,
-                            index: i as u8,
-                            spec,
-                        }),
-                        label,
-                        active && !spec,
-                    );
-                }
+                let action = |spec| {
+                    Action::Browse(B::Record {
+                        generation: r.generation,
+                        index: i as u8,
+                        spec,
+                    })
+                };
+                self.chip(
+                    m,
+                    [a.end() - 186., cy - height / 2., 71., height],
+                    action(true),
+                    "Spec",
+                    false,
+                );
+                self.ghost_toggle(
+                    m,
+                    [a.end() - 110., cy - height / 2., 88., height],
+                    action(false),
+                    active,
+                );
             }
         }
         self.scrollbar(m, a, a.top + 33.);

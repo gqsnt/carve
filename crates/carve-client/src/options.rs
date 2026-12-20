@@ -67,6 +67,7 @@ pub enum Page {
     Home,
     Ranks,
     Practice,
+    Ghosts,
     HubMaps,
     Sheet(carve_net::menu::Kind),
     Maps,

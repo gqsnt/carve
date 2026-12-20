@@ -3,6 +3,7 @@ mod browse;
 mod overlay;
 #[cfg(test)]
 mod tests;
+mod tools;
 use crate::{interface::address, lobby::Setting};
 use carve_sim::{Body as Hull, Mode};
 

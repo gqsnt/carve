@@ -4,6 +4,8 @@
 mod browse;
 pub use browse::{Browse, BrowseAction};
 mod controls;
+mod tools;
+pub use tools::{QUICK, Tool, ToolAction};
 mod overlay;
 mod palette;
 use carve_net::menu::Choice;
@@ -70,6 +72,7 @@ pub enum Action {
     World(carve_net::world::Navigate),
     Board { style: bool, forward: bool },
     Browse(BrowseAction),
+    Tool(ToolAction),
     Ask(Choice),
     Choose(usize),
     Defaults,
@@ -140,6 +143,7 @@ pub struct Lobby {
     pub bind_focus: bool,
     pub adding: bool,
     pub reset_confirm: bool,
+    pub clear_checkpoints: bool,
     pub section: Section,
     pub conflict: Option<Key>,
     pub capture: Option<usize>,
@@ -215,6 +219,7 @@ impl Lobby {
             bind_focus: false,
             adding: false,
             reset_confirm: false,
+            clear_checkpoints: false,
             section: Section::Game,
             conflict: None,
             capture: None,
@@ -312,6 +317,7 @@ impl Lobby {
         self.bind_focus = false;
         self.adding = false;
         self.reset_confirm = false;
+        self.clear_checkpoints = false;
         self.palette = None;
         self.live.sheet = None;
         self.live.request = None;
@@ -321,7 +327,16 @@ impl Lobby {
             self.live.query = self.browse.saved_query;
         }
         self.request_table();
-        self.selected = 0;
+        self.selected = match self.tool() {
+            Some(Tool::Checkpoints) => self.live.tools.selected.saturating_sub(1) as usize,
+            Some(Tool::Styles) => self
+                .live
+                .styles()
+                .iter()
+                .position(|v| *v == self.live.style)
+                .unwrap_or(0),
+            _ => 0,
+        };
         self.offset = 0;
         self.hover = None;
         self.hits.clear();
@@ -550,6 +565,13 @@ impl Lobby {
     }
 
     pub fn count(&self) -> usize {
+        if let Some(tool) = self.tool() {
+            return match tool {
+                Tool::Ghosts => self.live.tools.count(),
+                Tool::Checkpoints => self.live.tools.checkpoints.len(),
+                Tool::Styles => self.live.styles().len(),
+            };
+        }
         match self.page {
             Page::Maps => self.filtered.len(),
             _ if self.directory_page() => self.endpoints().len(),
@@ -584,6 +606,9 @@ impl Lobby {
         self.hover = None;
     }
     fn go(&mut self) -> Result<Intent> {
+        if let Some(tool) = self.tool() {
+            return self.tool_go(tool);
+        }
         match self.page {
             Page::Home if self.directory_page() && self.count() == 0 => {
                 self.act(Action::Open(Page::Maps))
@@ -684,6 +709,19 @@ impl Lobby {
             }
             return Ok(Intent::None);
         }
+        if self.clear_checkpoints {
+            let Action::Confirm(yes) = a else {
+                return Ok(Intent::None);
+            };
+            self.clear_checkpoints = false;
+            self.hover = None;
+            self.hits.clear();
+            return Ok(if yes {
+                Intent::Panel(Text::from("!clearsaves")?)
+            } else {
+                Intent::None
+            });
+        }
         if let Some((intent, _)) = self.room_confirm {
             let Action::Confirm(yes) = a else {
                 return Ok(Intent::None);
@@ -719,6 +757,7 @@ impl Lobby {
                 self.visit(Page::HubMaps);
             }
             Action::Open(page) => self.visit(page),
+            Action::Back if self.tool().is_some() => return Ok(Intent::Resume),
             Action::Back => {
                 if let Some(route) = self.history.pop() {
                     self.directory = route.directory;
@@ -953,8 +992,14 @@ impl Lobby {
             Action::Choose(i) => return self.choose_row(i),
             Action::Board { style, forward } => return self.rotate_board(style, forward),
             Action::Browse(a) => return self.browsing(a),
+            Action::Tool(a) => return self.tool_action(a),
             Action::Ask(choice) => return self.choose(choice),
             Action::Command(cmd) => return overlay::command(cmd),
+            Action::Style(style)
+                if self.tool() == Some(Tool::Styles) && style == self.live.style =>
+            {
+                return Ok(Intent::Resume);
+            }
             Action::Style(style) => return overlay::command(&format!("!style {}", style.label())),
             Action::Studio => return Ok(Intent::Studio),
             Action::Defaults => self.reset_keys()?,

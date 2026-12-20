@@ -76,7 +76,7 @@ impl Lobby {
                 },
                 Action::Disconnect,
             );
-            for style in carve_sim::Style::ALL {
+            for &style in self.live.styles() {
                 p.add("Style", style.label(), Action::Style(style));
             }
         }

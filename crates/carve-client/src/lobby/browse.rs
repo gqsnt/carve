@@ -48,8 +48,8 @@ pub struct Browse {
     pub jump: Text,
     pub nominated: Option<Text>,
     pub direct: bool,
+    watch: Option<(u32, Instant)>,
     pub pending: bool,
-    pub active: [u64; 6],
     pub saved_query: Text,
     serial: u32,
     queued: Option<Ask>,
@@ -73,12 +73,6 @@ impl Browse {
     fn wr(&mut self, map: Text, board: Selector, jump: Jump) {
         self.target = Some(map);
         self.send(Ask::Records { map, board, jump });
-    }
-    pub fn is_active(&self, token: u64) -> bool {
-        token != 0 && self.active.contains(&token)
-    }
-    pub fn count(&self) -> usize {
-        self.active.iter().filter(|&&id| id != 0).count()
     }
     pub fn page(&self, records: bool) -> (u32, u32) {
         if records {
@@ -179,9 +173,23 @@ impl Lobby {
         self.browse.wr(map, Selector::default(), Jump::Wr);
     }
 
+    pub fn watch_requested(&mut self, epoch: u32) {
+        self.browse.watch = Some((epoch, Instant::now()));
+        if self.page == Page::Ranks {
+            self.browse.direct = true;
+        }
+        self.message("Loading replay…");
+    }
+
     pub(super) fn sync_browse(&mut self, g: &mut crate::game::Game) {
-        if let Err(e) = g.poll_menu() {
-            self.error(e)
+        if let Some((epoch, since)) = self.browse.watch {
+            if g.view.view_epoch != epoch && g.view.playback.is_some_and(|p| p.quarters == 0) {
+                self.browse.watch = None;
+                self.message("Replay paused  ·  Esc to view  ·  Space to play");
+            } else if since.elapsed() >= Duration::from_secs(8) {
+                self.browse.watch = None;
+                self.error("Replay still unavailable. Check chat for details.");
+            }
         }
         self.exchange(|request| {
             if let Some(request) = request {
@@ -269,6 +277,7 @@ impl Lobby {
             self.note = None;
             match reply.page {
                 Reply::Notice(s) => {
+                    self.browse.watch = None;
                     self.error(s);
                     return;
                 }
@@ -383,10 +392,6 @@ impl Lobby {
                         && usize::from(index) < records.rows.len(),
                     "Records changed"
                 );
-                if spec {
-                    self.browse.direct = true;
-                    self.message("Replay paused at start  ·  Esc to view  ·  Space to play");
-                }
                 return Ok(Intent::Browse(if spec {
                     Ask::SpecRecord {
                         generation,
