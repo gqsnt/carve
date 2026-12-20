@@ -1,5 +1,6 @@
 //! One pending CRV20 destination, shared by interactive play and timed captures.
 use super::{Gpu, Options, Play, PreparedScene};
+use crate::loading::{LoadProgress, Progress};
 use anyhow::{Context, Result};
 use carve_net::{
     WorldTransition,
@@ -27,11 +28,7 @@ pub(super) fn same_scene(a: &carve_net::ServerInfo, b: &carve_net::ServerInfo) -
 
 enum Source<'a> {
     World(&'a mut Play),
-    Lobby(
-        &'a mut carve_net::Remote,
-        [u32; 2],
-        &'a mut Option<(String, bool)>,
-    ),
+    Lobby(&'a mut carve_net::Remote, [u32; 2]),
 }
 impl Source<'_> {
     fn attempt(&self) -> u64 {
@@ -52,17 +49,6 @@ impl Source<'_> {
             Self::Lobby(r, ..) => r.prepared(ready),
         }
     }
-    fn fail(&mut self, destination: Destination, e: anyhow::Error) {
-        let _ = self.prepared(Prepared {
-            destination,
-            ready: false,
-        });
-        let message = format!("Transfer cancelled  •  {e}");
-        match self {
-            Self::World(p) => p.ui.message(&message),
-            Self::Lobby(_, _, note) => **note = Some((message, true)),
-        }
-    }
 }
 
 type Worker = JoinHandle<Result<Box<PreparedScene>>>;
@@ -75,7 +61,9 @@ struct Warm {
     worker: Option<Worker>,
     scene: Option<Box<PreparedScene>>,
     started: Instant,
-    committing: Option<Instant>,
+    progress: Arc<LoadProgress>,
+    committing: bool,
+    commit_received: Option<Instant>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -86,6 +74,7 @@ pub struct Transfer {
     // still owns its scene, map buffers or GPU uploads.
     retired: Option<Worker>,
     tried: Option<Destination>,
+    failure: Option<anyhow::Error>,
 }
 
 impl Drop for Transfer {
@@ -95,12 +84,52 @@ impl Drop for Transfer {
 }
 
 impl Transfer {
+    pub fn progress(&self) -> Option<(&str, Destination, Progress, bool)> {
+        let w = self.warm.as_ref()?;
+        Some((
+            &w.offer.info.map,
+            w.offer.destination,
+            w.progress.snapshot(),
+            w.committing,
+        ))
+    }
+
+    pub fn take_failure(&mut self) -> Option<anyhow::Error> {
+        self.failure.take()
+    }
+
+    fn fail(&mut self, source: &mut Source<'_>, destination: Destination, error: anyhow::Error) {
+        let _ = source.prepared(Prepared {
+            destination,
+            ready: false,
+        });
+        self.tried = Some(destination);
+        self.failure = Some(error);
+    }
+
+    /// The caller publishes this refusal on the same connection. Never
+    /// forget the destination here. The old Prepare may still be in flight.
+    pub fn cancel_pending(&mut self) -> Option<Prepared> {
+        let w = self.warm.as_ref().filter(|w| !w.committing)?;
+        let destination = w.offer.destination;
+        self.retire();
+        Some(Prepared {
+            destination,
+            ready: false,
+        })
+    }
+
     pub fn cancel(&mut self) {
+        self.retire();
+        self.failure = None;
+        self.tried = None;
+    }
+
+    fn retire(&mut self) {
         if let Some(w) = self.warm.take() {
             w.cancel.store(true, Ordering::Release);
             self.retired = w.worker;
         }
-        self.tried = None;
     }
 
     /// Only transfer ownership of the queued request after dropping the
@@ -144,10 +173,12 @@ impl Transfer {
     ) -> Result<()> {
         let (lease, size) = match source {
             Source::World(p) => (p.game.resume(), p.size),
-            Source::Lobby(r, size, _) => (r.resume(), *size),
+            Source::Lobby(r, size) => (r.resume(), *size),
         };
         let route = lease.context("missing Hub grant")?.preflight(offer);
         let mut options = options.clone();
+        let progress = Arc::new(LoadProgress::default());
+        options.progress = progress.clone();
         // An explicit CLI BSP or cache pins the initial join only.
         // Retain the endpoint and map library across a world change.
         let address = options.connect.context("missing Hub address")?;
@@ -170,7 +201,9 @@ impl Transfer {
             attempt: source.attempt(),
             worker: Some(thread),
             scene: None,
-            committing: None,
+            progress,
+            committing: false,
+            commit_received: None,
             cancel,
             started,
         });
@@ -202,7 +235,7 @@ impl Transfer {
         let Some(remote) = visitor.as_deref_mut() else {
             return Ok(None);
         };
-        let source = Source::Lobby(remote, size, &mut lobby.note);
+        let source = Source::Lobby(remote, size);
         let Some((loaded, commit)) = self.advance(source, &lobby.options, gpu, format)? else {
             return Ok(None);
         };
@@ -232,14 +265,17 @@ impl Transfer {
             {
                 self.tried = Some(t.destination);
                 if let Err(e) = self.prewarm(t, &source, options, gpu, format) {
-                    source.fail(t.destination, e)
+                    self.fail(&mut source, t.destination, e)
                 }
             }
             return Ok(None);
         };
         let destination = w.offer.destination;
         if incoming.is_none_or(|t| t.destination != destination || t.phase == Phase::Abort) {
-            self.cancel();
+            self.retire();
+            if incoming.is_none_or(|t| t.destination == destination) {
+                self.failure = Some(anyhow::anyhow!("The Hub withdrew this destination."));
+            }
             return Ok(None);
         }
         if let Some(t) = incoming
@@ -248,13 +284,17 @@ impl Transfer {
             self.cancel();
             anyhow::ensure!(t.phase != Phase::Commit, "prepared scene changed");
             self.tried = Some(destination);
-            source.fail(destination, anyhow::anyhow!("preload scene changed"));
+            self.fail(
+                &mut source,
+                destination,
+                anyhow::anyhow!("preload scene changed"),
+            );
             return Ok(None);
         }
         if w.attempt != source.attempt() && w.scene.is_none() {
             self.cancel();
             self.tried = Some(destination);
-            source.fail(destination, anyhow::anyhow!("attempt changed"));
+            self.fail(&mut source, destination, anyhow::anyhow!("attempt changed"));
             return Ok(None);
         }
         if let Some(t) = w.worker.take_if(|t| t.is_finished()) {
@@ -265,10 +305,13 @@ impl Transfer {
                 Ok(scene) => w.scene = Some(scene),
                 Err(e) => {
                     self.warm = None;
-                    source.fail(destination, e);
+                    self.fail(&mut source, destination, e);
                     return Ok(None);
                 }
             }
+            // The Hub can accept immediately. Freeze cancellation before
+            // publication, independently of when its Commit reaches us.
+            w.committing = true;
             source.prepared(Prepared {
                 destination,
                 ready: true,
@@ -282,7 +325,7 @@ impl Transfer {
         let Some(offer) = incoming.filter(|o| o.phase == Phase::Commit) else {
             return Ok(None);
         };
-        let commit = *w.committing.get_or_insert_with(Instant::now);
+        let commit = *w.commit_received.get_or_insert_with(Instant::now);
         let scene = w.scene.as_ref().context("missing prepared scene")?;
         let entered = match source {
             Source::World(old) => scene.poll_commit(&mut old.game, offer)?,
@@ -360,23 +403,41 @@ mod tests {
                     worker: Some(worker),
                     scene: None,
                     started: Instant::now(),
-                    committing: None,
+                    committing: false,
+                    progress: Arc::default(),
+                    commit_received: None,
                     cancel: cancel.clone(),
                 }),
                 tried: Some(offer.destination),
                 retired: None,
+                failure: None,
             };
             ready.recv_timeout(Duration::from_secs(2))?;
             let start = Instant::now();
-            transfer.cancel();
+            transfer.warm.as_mut().unwrap().committing = true;
+            assert!(transfer.cancel_pending().is_none());
+            assert!(!cancel.load(Ordering::Acquire));
+            transfer.warm.as_mut().unwrap().committing = false;
+            assert_eq!(
+                transfer.cancel_pending(),
+                Some(Prepared {
+                    destination: offer.destination,
+                    ready: false
+                })
+            );
+            assert_eq!(transfer.tried, Some(offer.destination));
+            assert!(transfer.cancel_pending().is_none());
+            assert!(transfer.take_failure().is_none());
+            assert!(transfer.progress().is_none());
             let elapsed = start.elapsed();
             println!(
                 "Transfer::cancel blocked-worker elapsed={elapsed:?} drain_on_drop={drop_at_exit}"
             );
             assert!(elapsed < Duration::from_millis(5));
             assert!(cancel.load(Ordering::Acquire));
-            assert!(transfer.warm.is_none() && transfer.tried.is_none());
+            assert!(transfer.warm.is_none() && transfer.tried.is_some());
             transfer.cancel();
+            assert!(transfer.tried.is_none());
             let mut queued = Some("resume");
             assert!(transfer.take_when_idle(&mut queued).is_none());
             assert_eq!(queued, Some("resume"));

@@ -453,6 +453,7 @@ impl PreparedScene {
         play.hud = self.hud;
         play.actors = self.actors;
         play.size = self.size;
+        play.ui.arrive(&mut play.game);
         play.ui.configure_hud(&mut play.game, o.profile.data.hud)?;
         play.ui.chat.sync(&mut play.game)?;
         play.presence.update(&play.game, play.address);

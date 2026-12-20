@@ -105,9 +105,9 @@ impl MapIssue {
     }
     pub fn title(&self) -> &'static str {
         if self.mismatch {
-            "Map version differs"
+            "Map version mismatch"
         } else {
-            "Map needed"
+            "Map not found"
         }
     }
 }

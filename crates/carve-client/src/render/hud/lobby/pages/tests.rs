@@ -559,12 +559,12 @@ fn workspace_exposes_room_actions_only_to_members_and_keeps_public_actions() -> 
                     Intent::Browse(Ask::Leave)
                 );
                 let change = Intent::Browse(Ask::Solo(map));
-                m.room_confirm = Some((change, 1));
+                m.confirm(crate::lobby::Confirm::Room(Box::new(change), 1));
                 draw(&mut m);
                 assert_eq!(m.hits.len(), 2);
                 assert_eq!(m.key(Escape, None, false), Intent::None);
-                assert!(m.room_confirm.is_none());
-                m.room_confirm = Some((change, 1));
+                assert!(m.dialog.is_none());
+                m.confirm(crate::lobby::Confirm::Room(Box::new(change), 1));
                 assert_eq!(m.key(Enter, None, false), change);
             }
         }
@@ -683,7 +683,7 @@ fn compact_tools_are_standalone_virtualized_and_use_only_visible_hits() -> Resul
             draw(&mut m);
             assert_eq!(m.hits.len(), 2);
             assert_eq!(m.key(Escape, None, false), Intent::None);
-            assert!(!m.clear_checkpoints);
+            assert!(m.dialog.is_none());
             draw(&mut m);
             assert_eq!(click(&mut m, A::ClearAll), Intent::None);
             assert_eq!(m.key(Enter, None, false), panel("!clearsaves"));

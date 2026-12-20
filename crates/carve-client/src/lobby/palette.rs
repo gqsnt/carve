@@ -32,6 +32,14 @@ impl Palette {
     }
 }
 impl Lobby {
+    pub fn accept_palette(&mut self) {
+        if self.palette.take().is_some() {
+            self.browse.close_palette();
+            self.hover = None;
+            self.hits.clear();
+        }
+    }
+
     pub fn palette(&mut self, resume: bool) {
         self.hover = None;
         self.hits.clear();

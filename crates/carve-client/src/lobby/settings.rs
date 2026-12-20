@@ -595,13 +595,6 @@ impl Lobby {
         Ok(())
     }
     pub(super) fn reset_keys(&mut self) -> Result<()> {
-        if !self.reset_confirm {
-            self.reset_confirm = true;
-            self.hover = None;
-            self.hits.clear();
-            return Ok(());
-        }
-        self.reset_confirm = false;
         let mut b = self.options.binds.clone();
         b.set_pairs(&Bindings::default().pairs())?;
         self.save_keys(b)?;

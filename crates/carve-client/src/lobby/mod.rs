@@ -4,6 +4,8 @@
 mod browse;
 pub use browse::{Browse, BrowseAction};
 mod controls;
+mod dialog;
+pub use dialog::{Confirm, CopyState, MapDetails, SystemDialog};
 mod tools;
 pub use tools::{QUICK, Tool, ToolAction};
 mod overlay;
@@ -31,6 +33,8 @@ use std::{
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
     Confirm(bool),
+    Details,
+    CopyDetails,
     Open(Page),
     Quit,
     Back,
@@ -113,9 +117,7 @@ pub struct Lobby {
     preview: Option<Box<crate::audio::Audio>>,
     #[cfg(feature = "audio")]
     audio_edit: Option<(crate::volume::Channel, Instant)>,
-    pub question: Option<crate::link::Link>,
-    pub room_confirm: Option<(Intent, u64)>,
-    pub map_issue: Option<crate::options::MapIssue>,
+    pub dialog: Option<SystemDialog>,
     pub options: Options,
     pub page: Page,
     pub live: Overlay,
@@ -145,8 +147,6 @@ pub struct Lobby {
     pub bind_query: Text,
     pub bind_focus: bool,
     pub adding: bool,
-    pub reset_confirm: bool,
-    pub clear_checkpoints: bool,
     pub section: Section,
     pub conflict: Option<Key>,
     pub capture: Option<usize>,
@@ -157,7 +157,6 @@ pub struct Lobby {
     pub console: Interface,
     pub note: Option<(String, bool)>,
     pub library_error: Option<String>,
-    pub loading: Option<String>,
     pub replies: Vec<Reply>,
     pub pending: bool,
     browser: Browser,
@@ -196,9 +195,7 @@ impl Lobby {
             palette: None,
             modifiers: 0,
             held_modifier: None,
-            question: None,
-            room_confirm: None,
-            map_issue: None,
+            dialog: None,
             history: Vec::new(),
             directory: Default::default(),
             hubs: vec![],
@@ -221,8 +218,6 @@ impl Lobby {
             bind_query: Text::new(),
             bind_focus: false,
             adding: false,
-            reset_confirm: false,
-            clear_checkpoints: false,
             section: Section::Game,
             conflict: None,
             capture: None,
@@ -233,7 +228,6 @@ impl Lobby {
             console: Interface::default(),
             note: None,
             library_error: None,
-            loading: None,
             replies: Vec::new(),
             pending: false,
             browser: Browser::default(),
@@ -246,18 +240,6 @@ impl Lobby {
         menu.rescan();
         menu.open(page);
         menu
-    }
-    pub fn load_error(&mut self, error: anyhow::Error) {
-        if let Some(issue) = error.downcast_ref::<crate::options::MapIssue>() {
-            eprintln!("client  {error:#}");
-            self.hits.clear();
-            self.hover = None;
-            self.note = None;
-            self.console.modal = ClientModal::Play;
-            self.map_issue = Some(issue.clone());
-        } else {
-            self.error(format!("{error:#}"));
-        }
     }
     pub fn error(&mut self, err: impl std::fmt::Display) {
         let msg = err.to_string();
@@ -315,12 +297,9 @@ impl Lobby {
             self.browser = Browser::default();
             self.pending = false;
         }
-        self.room_confirm = None;
         self.page = page;
         self.bind_focus = false;
         self.adding = false;
-        self.reset_confirm = false;
-        self.clear_checkpoints = false;
         self.palette = None;
         self.live.sheet = None;
         self.live.request = None;
@@ -511,8 +490,8 @@ impl Lobby {
     }
 
     pub fn wake_after(&self) -> Option<Duration> {
-        if self.loading.is_some() {
-            return None;
+        if let Some(d) = &self.dialog {
+            return d.pending().then_some(Duration::from_millis(16));
         }
         if self.snapshot.is_some() || self.pending {
             return Some(Duration::from_millis(16));
@@ -524,8 +503,8 @@ impl Lobby {
     }
 
     pub fn poll(&mut self) -> bool {
-        if self.loading.is_some() {
-            return false;
+        if self.dialog.is_some() {
+            return self.poll_copy();
         }
         if let Some(recv) = &self.snapshot {
             match recv.try_recv() {
@@ -636,15 +615,6 @@ impl Lobby {
         }
     }
 
-    pub fn invitation(&mut self, link: crate::link::Link) -> Intent {
-        if !self.has_session() && link.address.literal().is_some_and(|ip| self.favorite(ip)) {
-            return Intent::Link(link);
-        }
-        self.open(Page::Home);
-        self.question = Some(link);
-        Intent::None
-    }
-
     fn changed_audio(&mut self, channel: crate::volume::Channel) {
         #[cfg(not(feature = "audio"))]
         let _ = channel;
@@ -704,52 +674,11 @@ impl Lobby {
     }
 
     fn act(&mut self, a: Action) -> Result<Intent> {
-        if self.map_issue.is_some() {
-            if a == Action::Back {
-                self.map_issue = None;
-                self.hits.clear();
-                self.hover = None;
-            }
-            return Ok(Intent::None);
-        }
-        if self.clear_checkpoints {
-            let Action::Confirm(yes) = a else {
-                return Ok(Intent::None);
-            };
-            self.clear_checkpoints = false;
-            self.hover = None;
-            self.hits.clear();
-            return Ok(if yes {
-                Intent::Panel(Text::from("!clearsaves")?)
-            } else {
-                Intent::None
-            });
-        }
-        if let Some((intent, _)) = self.room_confirm {
-            let Action::Confirm(yes) = a else {
-                return Ok(Intent::None);
-            };
-            self.room_confirm = None;
-            self.hover = None;
-            self.hits.clear();
-            return Ok(if yes { intent } else { Intent::None });
-        }
-        if self.question.is_some() && !matches!(a, Action::Confirm(_)) {
-            return Ok(Intent::None);
+        if self.dialog.is_some() {
+            return self.dialog_action(a);
         }
         match a {
-            Action::Confirm(yes) => {
-                let link = self.question.take().context("no pending invitation")?;
-                let playing = self.has_session();
-                self.open(Page::Home);
-                return Ok(if yes {
-                    Intent::Link(link)
-                } else if playing {
-                    Intent::Resume
-                } else {
-                    Intent::None
-                });
-            }
+            Action::Confirm(_) | Action::Details | Action::CopyDetails => {}
             Action::Open(Page::Home) => self.open(Page::Home),
             Action::Open(Page::HubMaps) if self.live.current_hub => {
                 self.browse.channel = None;
@@ -957,13 +886,17 @@ impl Lobby {
                     .and_then(|p| p.results.get(i))
                     .copied()
                     .context("No matching action")?;
-                self.palette = None;
+                let palette = self.palette.take();
                 self.hits.clear();
                 self.hover = None;
-                if !matches!(entry.action, Action::Browse(BrowseAction::Result(_))) {
+                let intent = self.act(entry.action)?;
+                // Delay removal until the command passes Run Protection.
+                if intent.protected() && self.has_session() {
+                    self.palette = palette;
+                } else if !matches!(entry.action, Action::Browse(BrowseAction::Result(_))) {
                     self.browse.close_palette();
                 }
-                return self.act(entry.action);
+                return Ok(intent);
             }
             Action::Preference(section, i) => {
                 self.visit(if section == Section::Binds {
@@ -1008,7 +941,7 @@ impl Lobby {
             }
             Action::Style(style) => return overlay::command(&format!("!style {}", style.label())),
             Action::Studio => return Ok(Intent::Studio),
-            Action::Defaults => self.reset_keys()?,
+            Action::Defaults => self.confirm(Confirm::Bindings),
         }
         Ok(Intent::None)
     }
@@ -1078,25 +1011,25 @@ mod tests {
             ])?
             .unwrap(),
         );
-        assert_eq!(lobby.invitation(link), Intent::None);
+        assert_eq!(lobby.invitation(link, true), Intent::None);
         assert!(lobby.options.connect.is_none());
         assert_eq!(lobby.key(Backquote, None, false), Intent::None);
         assert_eq!(lobby.key(Escape, None, false), Intent::None);
-        assert!(lobby.question.is_none());
-        assert_eq!(lobby.invitation(link), Intent::None);
+        assert!(lobby.dialog.is_none());
+        assert_eq!(lobby.invitation(link, true), Intent::None);
         assert_eq!(lobby.key(Enter, None, false), Intent::Link(link));
         lobby.options.profile.data.favorites.push(Endpoint {
             name: "Example".into(),
             address: link.address.literal().unwrap(),
         });
-        assert_eq!(lobby.invitation(link), Intent::Link(link));
+        assert_eq!(lobby.invitation(link, true), Intent::Link(link));
         lobby.live.map = Some(Text::from("surf_test")?);
-        assert_eq!(lobby.invitation(link), Intent::None);
+        assert_eq!(lobby.invitation(link, true), Intent::None);
         assert_eq!(lobby.key(Escape, None, false), Intent::Resume);
         let remote = Link::parse("carve://v1/channel/club.example:27025/900")?;
         lobby.live.map = None;
-        assert_eq!(lobby.invitation(remote), Intent::None);
-        assert_eq!(lobby.question, Some(remote));
+        assert_eq!(lobby.invitation(remote, false), Intent::None);
+        assert!(matches!(lobby.dialog, Some(SystemDialog::Invite {link, ..}) if link == remote));
         assert_eq!(lobby.key(Escape, None, false), Intent::None);
         assert!(
             Options::parse(vec![

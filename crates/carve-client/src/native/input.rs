@@ -87,7 +87,7 @@ impl Session {
             if let Screen::Game(p) = &mut self.screen {
                 p.ui.protection.cancel();
                 p.game.controls.clear();
-                if pause_on_blur(self.lobby.options.no_blur_pause, p.game.stance()) {
+                if !p.paused() && pause_on_blur(self.lobby.options.no_blur_pause, p.game.stance()) {
                     self.lobby.overlay(p, Page::Home);
                 }
             }
@@ -171,7 +171,15 @@ impl Session {
         );
     }
     pub fn intent(&mut self, intent: Intent) -> Result<bool> {
+        if intent.protected() {
+            self.lobby.accept_palette();
+        }
+        if intent.transfer_request() {
+            self.retry = Some(super::RetryIntent::Transfer(intent));
+        }
         match intent {
+            Intent::CancelLoad(scope) => self.cancel_load(scope)?,
+            Intent::Retry => self.retry_load()?,
             Intent::Quit => return Ok(true),
             Intent::Disconnect => self.home()?,
             Intent::Settings | Intent::Overlay | Intent::Palette => {
@@ -220,7 +228,11 @@ impl Session {
                     } else {
                         ClientModal::Play
                     };
-                    p.ui.open(&mut p.game, modal);
+                    if intent == Intent::Resume {
+                        self.lobby.resume(&mut p.ui, &mut p.game);
+                    } else {
+                        p.ui.open(&mut p.game, modal);
+                    }
                 }
             }
             Intent::Browse(ask) => {
@@ -350,7 +362,7 @@ impl Session {
                 },
             },
             Intent::Link(link) => {
-                self.lobby.question = None;
+                self.lobby.set_dialog(None);
                 if let Screen::Game(p) = &self.screen
                     && self
                         .link_attempt
@@ -399,6 +411,8 @@ impl Session {
         if !down && let Screen::Game(p) = &mut self.screen {
             p.ui.protection.release(key.button);
             p.game.controls.key(key, false);
+            p.ui.protection
+                .score_state(p.game.controls.scores, p.game.view.world_epoch);
         }
         if self.screen.modal() == ClientModal::Lobby {
             if !down {
@@ -567,6 +581,8 @@ impl Session {
             let key = Key::mouse(button);
             p.ui.protection.release(key.button);
             p.game.controls.key(key, false);
+            p.ui.protection
+                .score_state(p.game.controls.scores, p.game.view.world_epoch);
         }
         if self.input_mode != ModalInput::Captured
             && down

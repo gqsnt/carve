@@ -4,10 +4,7 @@ use winit::{event::MouseButton, keyboard::KeyCode};
 
 impl Lobby {
     pub fn editing(&self) -> bool {
-        self.loading.is_none()
-            && self.question.is_none()
-            && self.room_confirm.is_none()
-            && self.map_issue.is_none()
+        self.dialog.is_none()
             && (self.palette.is_some()
                 || self.bind_focus
                 || self.page.search_maps()
@@ -57,6 +54,17 @@ impl Lobby {
     }
     pub fn pointer(&mut self, x: f32, y: f32) -> bool {
         self.pointer_x = x;
+        if self.dialog.is_some() {
+            let next = self
+                .hits
+                .iter()
+                .rev()
+                .find(|h| h.contains(x, y))
+                .map(|h| h.action);
+            let changed = next != self.hover;
+            self.hover = next;
+            return changed;
+        }
         if self.drag.is_some() {
             if let Err(e) = self.slide() {
                 self.error(e);
@@ -66,7 +74,6 @@ impl Lobby {
         }
         let next = if self.console.modal == ClientModal::Console
             || self.capture.is_some() && self.conflict.is_none()
-            || self.loading.is_some()
         {
             None
         } else {
@@ -85,30 +92,11 @@ impl Lobby {
         changed
     }
     pub fn click(&mut self, button: MouseButton) -> Intent {
-        if self.loading.is_some() {
-            return Intent::None;
-        }
-        if self.map_issue.is_some() {
-            if button == MouseButton::Back
-                || (button == MouseButton::Left && self.hover == Some(Action::Back))
-            {
-                return self.action(Action::Back);
-            }
-            return Intent::None;
-        }
-        if (self.room_confirm.is_some() || self.clear_checkpoints) && button == MouseButton::Back {
-            return self.action(Action::Confirm(false));
-        }
-        if (self.question.is_some() || self.room_confirm.is_some() || self.clear_checkpoints)
-            && button != MouseButton::Left
-        {
-            return Intent::None;
-        }
-        if self.reset_confirm && button == MouseButton::Left {
-            return if self.hover == Some(Action::Defaults) {
-                self.action(Action::Defaults)
-            } else {
-                self.back()
+        if self.dialog.is_some() {
+            return match (button, self.hover) {
+                (MouseButton::Back, _) => self.action(Action::Back),
+                (MouseButton::Left, Some(action)) => self.action(action),
+                _ => Intent::None,
             };
         }
         if self.palette.is_some() {
@@ -155,12 +143,13 @@ impl Lobby {
         Intent::None
     }
     pub fn scroll(&mut self, delta: f64) {
-        if !delta.is_finite()
-            || delta == 0.
-            || self.room_confirm.is_some()
-            || self.loading.is_some()
-            || self.map_issue.is_some()
-        {
+        if !delta.is_finite() || delta == 0. {
+            return;
+        }
+        if let Some(dialog) = &mut self.dialog {
+            if let Some(scroll) = dialog.scroll() {
+                scroll.move_by(if delta > 0. { -1 } else { 1 });
+            }
             return;
         }
         if self.palette.is_some() {
@@ -201,10 +190,6 @@ impl Lobby {
 
     fn back(&mut self) -> Intent {
         self.note = None;
-        if self.reset_confirm {
-            self.reset_confirm = false;
-            return Intent::None;
-        }
         if self.bind_focus {
             self.bind_focus = false;
             return Intent::None;
@@ -317,7 +302,7 @@ impl Lobby {
     }
 
     pub fn insert(&mut self, s: &str) {
-        if self.loading.is_some() || self.map_issue.is_some() || self.room_confirm.is_some() {
+        if self.dialog.is_some() {
             return;
         }
         if self.console.modal == ClientModal::Console {
@@ -329,25 +314,17 @@ impl Lobby {
 
     pub fn key(&mut self, k: KeyCode, text: Option<&str>, ctrl: bool) -> Intent {
         use KeyCode::*;
-        if self.map_issue.is_some() {
-            return if matches!(k, Escape | Enter | NumpadEnter) {
-                self.action(Action::Back)
-            } else {
-                Intent::None
-            };
-        }
-        if self.question.is_some() || self.room_confirm.is_some() || self.clear_checkpoints {
+        if let Some(dialog) = &mut self.dialog {
             return match k {
                 Enter | NumpadEnter => self.action(Action::Confirm(true)),
-                Escape => self.action(Action::Confirm(false)),
+                Escape => self.action(Action::Back),
+                ArrowUp | PageUp | ArrowDown | PageDown => {
+                    if let Some(scroll) = dialog.scroll() {
+                        scroll.move_by(if matches!(k, ArrowUp | PageUp) { -1 } else { 1 });
+                    }
+                    Intent::None
+                }
                 _ => Intent::None,
-            };
-        }
-        if self.loading.is_some() {
-            return if k == Escape {
-                Intent::Disconnect
-            } else {
-                Intent::None
             };
         }
         if self.console.modal == ClientModal::Console {
@@ -358,13 +335,6 @@ impl Lobby {
                 return Intent::None;
             }
             return self.console_key(k, text, ctrl);
-        }
-        if self.reset_confirm {
-            return match k {
-                Escape => self.back(),
-                Enter | NumpadEnter => self.action(Action::Defaults),
-                _ => Intent::None,
-            };
         }
         if self.conflict.is_some() {
             return match k {
@@ -521,7 +491,7 @@ impl Lobby {
                 None
             }
             Enter | NumpadEnter => Some(Action::Go),
-            Tab => {
+            Tab if self.tool().is_none() && !self.editing() => {
                 let tab = self.page.tab() as usize;
                 let next = super::Tab::ALL[(tab + 1) % super::Tab::ALL.len()].page();
                 Some(Action::Open(next))

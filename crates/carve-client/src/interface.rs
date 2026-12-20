@@ -57,6 +57,8 @@ impl ClientModal {
 pub enum Intent {
     #[default]
     None,
+    CancelLoad(crate::loading::LoadScope),
+    Retry,
     Resume,
     Overlay,
     Palette,
@@ -598,6 +600,12 @@ impl Interface {
             };
         }
     }
+    pub fn arrive(&mut self, game: &mut Game) {
+        self.open(game, ClientModal::Play);
+        game.controls
+            .arrive(game.stance() == carve_plugins::Stance::Spectate);
+    }
+
     pub fn open(&mut self, game: &mut Game, modal: ClientModal) {
         let watching = game.stance() == carve_plugins::Stance::Spectate;
         game.motion

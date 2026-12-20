@@ -3,11 +3,13 @@
 mod display;
 mod input;
 mod instance;
+mod loads;
 
 use anyhow::{Context, Result};
 use carve_client::{
     interface::{ClientModal, Intent, ModalInput},
-    lobby::Lobby,
+    loading::{LoadFailure, LoadProgress, LoadScope},
+    lobby::{Confirm, Lobby, SystemDialog},
     options::{Options, Page},
     play::{InitialScene, Play, Transfer},
     render::{Gpu, hud::Hud},
@@ -61,14 +63,14 @@ fn interrupted(error: &anyhow::Error) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 enum Recovery {
     Resume,
-    Menu(String),
+    Menu(LoadFailure),
 }
 
 fn recovery(error: &anyhow::Error, has_lease: bool) -> Recovery {
     if has_lease && interrupted(error) {
         Recovery::Resume
     } else {
-        Recovery::Menu(format!("{error:#}"))
+        Recovery::Menu(LoadFailure::classify(error))
     }
 }
 
@@ -138,6 +140,7 @@ impl Screen {
         )?)))
     }
 }
+#[derive(Clone)]
 enum Entry {
     Lobby,
     World(Option<Box<carve_net::auth::Resume>>),
@@ -146,7 +149,19 @@ enum Loaded {
     Visitor(Box<carve_net::Remote>),
     World(Box<Play>),
 }
+enum RetryIntent {
+    Cold {
+        label: String,
+        entry: Entry,
+        address: Option<std::net::SocketAddr>,
+        link: Option<carve_client::link::Link>,
+        commands: Vec<carve_net::Text>,
+    },
+    Transfer(Intent),
+}
+
 struct Loading {
+    progress: Arc<LoadProgress>,
     thread: JoinHandle<Result<Loaded>>,
     cancel: Arc<AtomicBool>,
     started: Instant,
@@ -158,6 +173,9 @@ struct Session {
     screen: Screen,
     lobby: Lobby,
     worker: Option<Loading>,
+    retry: Option<RetryIntent>,
+    retry_when_withdrawn: bool,
+    cancel_until: Option<Instant>,
     queued_load: Option<Box<(Options, Entry)>>,
     visitor: Option<Box<carve_net::Remote>>,
     transfer: Transfer,
@@ -259,13 +277,12 @@ impl Session {
         )? {
             return Ok(());
         }
-        if old.paused() {
-            self.lobby.back_to_game(old);
-            old.ui.open(&mut old.game, ClientModal::Play);
-        }
-        old.game
-            .controls
-            .route(carve_client::input::InputOwner::Play);
+        // PreparedScene::activate already reconciled the destination
+        // stance, modal and physical score keys against the new baseline.
+        self.lobby.set_dialog(None);
+        self.retry = None;
+        self.retry_when_withdrawn = false;
+        self.cancel_until = None;
         self.lobby.browse = Default::default();
         if old.size != self.display.size() {
             old.resize(&self.display.gpu, self.display.size())?;
@@ -322,6 +339,9 @@ impl Session {
             screen,
             lobby,
             worker: None,
+            retry: None,
+            retry_when_withdrawn: false,
+            cancel_until: None,
             transfer: Transfer::default(),
             queued_load: None,
             visitor: None,
@@ -354,19 +374,22 @@ impl Session {
     }
 
     fn invitation(&mut self, link: carve_client::link::Link) -> Result<()> {
+        let resume = self.screen.modal() != ClientModal::Lobby;
         if let Screen::Game(p) = &mut self.screen {
             self.link_attempt = Some(p.game.attempt());
-            if !p.paused() {
+            p.ui.protection.cancel();
+            if resume {
                 self.lobby.overlay(p, Page::Home);
             }
         }
-        let intent = self.lobby.invitation(link);
+        let intent = self.lobby.invitation(link, resume);
         self.dirty = true;
         self.intent(intent)?;
         Ok(())
     }
     fn park(&mut self, mut visitor: Box<carve_net::Remote>) -> Result<()> {
         self.transfer.cancel();
+        self.clear_load();
         self.lobby.live = Default::default();
         self.lobby.browse = Default::default();
         self.lobby.sync_visitor(&mut visitor);
@@ -395,12 +418,9 @@ impl Session {
         self.lobby.browse = Default::default();
         self.queued_load = None;
         self.transfer.cancel();
-        self.lobby.question = None;
+        self.clear_load();
         if let Some(loading) = &self.worker {
-            loading.cancel.store(true, Ordering::Relaxed);
-            self.lobby.loading = Some("Cancelling…".into());
-        } else {
-            self.lobby.loading = None;
+            loading.cancel.store(true, Ordering::Release);
         }
         self.leave_world()?;
         self.display.window.set_title("Carve");
@@ -417,6 +437,13 @@ impl Session {
         Ok(())
     }
 
+    fn clear_load(&mut self) {
+        self.retry = None;
+        self.retry_when_withdrawn = false;
+        self.cancel_until = None;
+        self.lobby.set_dialog(None);
+    }
+
     fn loading(&self) -> bool {
         self.worker.is_some() || self.queued_load.is_some()
     }
@@ -424,11 +451,16 @@ impl Session {
         self.load_with(label, Entry::World(None))
     }
     fn load_with(&mut self, label: String, entry: Entry) -> Result<()> {
-        self.lobby.question = None;
-        self.transfer.cancel();
-        if self.loading() {
+        if self.queued_load.is_some()
+            || self
+                .worker
+                .as_ref()
+                .is_some_and(|w| !w.cancel.load(Ordering::Acquire))
+        {
             return Ok(());
         }
+        self.clear_load();
+        self.transfer.cancel();
         self.leave_world()?;
         self.visitor = None;
         self.lobby.browse = Default::default();
@@ -436,13 +468,16 @@ impl Session {
             self.lobby.live = Default::default();
             self.lobby.open(Page::Home);
         }
-        let options = self.lobby.options.clone();
-        self.lobby.options.link = None;
-        self.lobby.options.commands.clear();
-        self.lobby.loading = Some(label.clone());
-        self.lobby.open_console(false);
-        self.lobby.hover = None;
-        self.lobby.note = None;
+        let mut options = self.lobby.options.clone();
+        options.progress = Arc::default();
+        self.retry = Some(RetryIntent::Cold {
+            entry: entry.clone(),
+            label: label.clone(),
+            address: options.connect,
+            link: self.lobby.options.link.take(),
+            commands: std::mem::take(&mut self.lobby.options.commands),
+        });
+        self.lobby.loading(LoadScope::ColdConnect, label.clone());
         self.link_attempt = None;
         self.dirty = true;
         self.grab();
@@ -451,10 +486,14 @@ impl Session {
         self.start_queued()
     }
     fn start_queued(&mut self) -> Result<()> {
+        if self.worker.is_some() {
+            return Ok(());
+        }
         let Some(request) = self.transfer.take_when_idle(&mut self.queued_load) else {
             return Ok(());
         };
         let (mut options, entry) = *request;
+        let progress = options.progress.clone();
         let gpu = self.display.gpu.clone();
         let size = self.display.size();
         let format = self.display.format();
@@ -511,6 +550,7 @@ impl Session {
                 Ok(Loaded::World(Box::new(play)))
             })?;
         self.worker = Some(Loading {
+            progress,
             thread,
             cancel,
             started,
@@ -519,19 +559,26 @@ impl Session {
     }
     fn check_worker(&mut self) -> Result<()> {
         self.start_queued()?;
+        if let Some(w) = &self.worker
+            && !w.cancel.load(Ordering::Acquire)
+        {
+            self.dirty |= self
+                .lobby
+                .progress(w.progress.snapshot(), false, Instant::now());
+        }
         let Some(load) = self.worker.take_if(|w| w.thread.is_finished()) else {
             return Ok(());
         };
-        self.lobby.loading = None;
         self.dirty = true;
         let result = load
             .thread
             .join()
             .unwrap_or_else(|_| Err(anyhow::anyhow!("Level worker stopped")));
-        if load.cancel.load(Ordering::Relaxed) {
+        if load.cancel.load(Ordering::Acquire) {
             drop(result);
-            return self.home();
+            return self.start_queued();
         }
+        self.lobby.set_dialog(None);
         let play = match result {
             Ok(Loaded::Visitor(remote)) => {
                 if let Some(addr) = self.lobby.options.connect {
@@ -561,6 +608,7 @@ impl Session {
         self.activate(play)
     }
     fn activate(&mut self, mut play: Box<Play>) -> Result<()> {
+        self.clear_load();
         self.lobby.live = Default::default();
         self.lobby.browse = Default::default();
         let d = &self.display;
@@ -592,9 +640,24 @@ impl Session {
                 "Resuming Hub session".into(),
                 Entry::World(lease.cloned().map(Box::new)),
             ),
-            Recovery::Menu(message) => {
+            Recovery::Menu(failure) => {
+                let address = self.lobby.options.connect;
+                let entry = if self.visitor.is_some() {
+                    Entry::Lobby
+                } else {
+                    Entry::World(None)
+                };
                 self.home()?;
-                self.lobby.error(message);
+                if let Some(addr) = address {
+                    self.retry = Some(RetryIntent::Cold {
+                        label: addr.to_string(),
+                        entry,
+                        address,
+                        link: None,
+                        commands: vec![],
+                    });
+                }
+                self.lobby.failure(failure);
                 Ok(())
             }
         }
@@ -633,7 +696,7 @@ impl Session {
                 let name = map.to_owned();
                 if let Err(e) = self.lobby.options.follow(&name) {
                     self.home()?;
-                    self.lobby.error(e);
+                    self.lobby.failure(LoadFailure::Fatal(e.to_string()));
                     return Ok(false);
                 }
                 self.load(name)?;
@@ -651,6 +714,9 @@ impl Session {
                 play.ui.modal() == ClientModal::Play,
                 now,
             );
+            play.ui
+                .protection
+                .score_state(play.game.controls.scores, play.game.view.world_epoch);
             let action = play.ui.protection.poll(play.game.attempt(), now);
             if action != Intent::None {
                 return self.intent(action);
@@ -698,7 +764,7 @@ impl Session {
         {
             self.poll_instance = Instant::now() + Duration::from_millis(180);
             if !self.loading()
-                && self.lobby.question.is_none()
+                && self.lobby.dialog.is_none()
                 && let Some(message) = ipc.receive()
             {
                 self.display.window.focus_window();
@@ -711,7 +777,7 @@ impl Session {
             self.pointer = Pointer::Inside;
         }
         self.check_worker()?;
-        if let Err(e) = self.transfer() {
+        if let Err(e) = self.transfer().and_then(|_| self.sync_transfer()) {
             self.recover(e)?;
         }
         let now = Instant::now();
@@ -770,7 +836,15 @@ impl Session {
         use WindowEvent::*;
         let mut button_source = None;
         let mut intent = Intent::None;
-        let room_confirm = self.lobby.room_confirm;
+        let confirmed = match &self.lobby.dialog {
+            Some(SystemDialog::Confirm(Confirm::Room(action, attempt))) => {
+                Some((**action, *attempt))
+            }
+            Some(SystemDialog::Invite { link, .. }) => {
+                self.link_attempt.map(|n| (Intent::Link(*link), n))
+            }
+            _ => None,
+        };
         let previous_fullscreen = self.lobby.options.fullscreen;
         match event {
             Destroyed => return Ok(true),
@@ -812,7 +886,7 @@ impl Session {
                 ..
             } if self.focused && !is_synthetic => {
                 // Submitting text is a discrete command. Enter isn't its bind.
-                if self.input_mode != ModalInput::Text
+                if self.input_mode == ModalInput::Captured
                     && let winit::keyboard::PhysicalKey::Code(k) = event.physical_key
                 {
                     button_source = Some(carve_client::input::Button::Code(k));
@@ -820,7 +894,9 @@ impl Session {
                 intent = self.key(event);
             }
             MouseInput { state, button, .. } if self.focused => {
-                button_source = Some(carve_client::input::Button::Mouse(button));
+                if self.input_mode == ModalInput::Captured {
+                    button_source = Some(carve_client::input::Button::Mouse(button));
+                }
                 intent = self.button(button, state.is_pressed())
             }
             MouseWheel { delta, .. } if self.focused => intent = self.scroll(delta),
@@ -848,9 +924,9 @@ impl Session {
             self.fullscreen();
         }
         if let Screen::Game(p) = &mut self.screen {
-            if let Some((expected, attempt)) = room_confirm
+            if let Some((expected, attempt)) = confirmed
                 && intent == expected
-                && self.lobby.room_confirm.is_none()
+                && self.lobby.dialog.is_none()
             {
                 if p.game.attempt() != attempt {
                     self.lobby
@@ -864,23 +940,15 @@ impl Session {
                 if !p.paused() {
                     self.lobby.overlay(p, Page::Home);
                 }
-                self.lobby.palette = None;
-                self.lobby.hits.clear();
-                self.lobby.hover = None;
-                self.lobby.room_confirm = Some((intent, p.game.attempt()));
+                self.lobby.accept_palette();
+                self.lobby
+                    .confirm(Confirm::Room(Box::new(intent), p.game.attempt()));
                 self.grab();
                 return Ok(false);
             }
-            let requested = intent;
             intent =
                 p.ui.protection
                     .request(&p.game, intent, button_source, Instant::now());
-            if intent == Intent::None
-                && let Intent::Link(link) = requested
-            {
-                // A short tap must leave the invitation available to confirm.
-                self.lobby.question = Some(link);
-            }
         }
         self.intent(intent)
     }
@@ -1004,7 +1072,7 @@ mod recovery_tests {
         assert_eq!(recovery(&error, true), Recovery::Resume);
         assert_eq!(
             recovery(&error, false),
-            Recovery::Menu(format!("{error:#}"))
+            Recovery::Menu(LoadFailure::classify(&error))
         );
         for error in [
             anyhow::Error::new(NetError::Rejected {
@@ -1014,7 +1082,10 @@ mod recovery_tests {
             NetError::Protocol(anyhow::anyhow!("server closed the connection")).into(),
             anyhow::anyhow!("prepared scene changed"),
         ] {
-            assert_eq!(recovery(&error, true), Recovery::Menu(format!("{error:#}")));
+            assert_eq!(
+                recovery(&error, true),
+                Recovery::Menu(LoadFailure::classify(&error))
+            );
         }
     }
 

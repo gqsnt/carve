@@ -255,9 +255,12 @@ impl ServerRuntime {
                     );
                 }
                 if enter.is_none() || link.offer.is_some_and(|o| Some(o.destination) == enter) {
+                    let declined = link.ready.is_some_and(|r| !r.ready);
                     link.travel = None;
                     let _ = link.transition(None);
-                    link.notice(0, format_args!("Transfer cancelled · {e}"));
+                    if !declined {
+                        link.notice(0, format_args!("Transfer cancelled · {e}"));
+                    }
                 }
             }
         }

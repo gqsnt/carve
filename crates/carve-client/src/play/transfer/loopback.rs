@@ -409,9 +409,86 @@ fn rendered_hub_roundtrip() -> Result<()> {
             anyhow::bail!("missing public channel")
         };
         assert_eq!(to, Navigate::Channel(id as u16));
+        if id == 2 {
+            use crate::{loading::LoadScope, lobby::SystemDialog};
+            use winit::keyboard::KeyCode::{Enter, Escape};
+            // Cancel one offer while the worker still belongs to Prepare,
+            // then miss the map on the next offer. Both refusals must reach
+            // the server before navigation can succeed on the same seat.
+            let mut last = None;
+            for cancel in [true, false] {
+                m.options.maps_dir = dir.join("absent");
+                remote.navigate(to)?;
+                let mut visitor = Some(Box::new(remote));
+                let start = Instant::now();
+                let mut declined = false;
+                loop {
+                    ensure!(
+                        start.elapsed() < Duration::from_secs(8),
+                        "missing withdrawal"
+                    );
+                    hub.step(Instant::now())?;
+                    assert!(
+                        transfer
+                            .poll_lobby(&mut visitor, &mut m, &gpu, Target::FORMAT, [1280, 720])?
+                            .is_none()
+                    );
+                    let r = visitor.as_deref_mut().context("lost visitor")?;
+                    if let Some((map, dest, progress, locked)) = transfer.progress() {
+                        assert!(!declined && !locked);
+                        if m.dialog.is_none() {
+                            assert_ne!(last, Some(dest));
+                            last = Some(dest);
+                            m.loading(LoadScope::Transfer, map.to_owned());
+                        }
+                        m.progress(progress, locked, Instant::now());
+                        if cancel {
+                            assert_eq!(
+                                m.key(Escape, None, false),
+                                Intent::CancelLoad(LoadScope::Transfer)
+                            );
+                            let refusal = transfer.cancel_pending().context("refusal")?;
+                            assert!(!refusal.ready && refusal.destination == dest);
+                            r.prepared(refusal)?;
+                            declined = true;
+                        }
+                    }
+                    if let Some(error) = transfer.take_failure() {
+                        assert!(!cancel);
+                        m.load_error(error);
+                        assert!(matches!(m.dialog, Some(SystemDialog::MapIssue(_))));
+                        declined = true;
+                    }
+                    r.poll_lobby()?;
+                    m.sync_visitor(r);
+                    assert!(r.in_lobby() && m.live.current_hub);
+                    if declined && r.transition().is_none_or(|t| t.phase == Phase::Abort) {
+                        if cancel {
+                            assert!(matches!(
+                                m.dialog,
+                                Some(SystemDialog::Loading {
+                                    cancelling: true,
+                                    ..
+                                })
+                            ));
+                            m.set_dialog(None);
+                        } else {
+                            m.options.maps_dir = dir.clone();
+                            assert_eq!(m.key(Enter, None, false), Intent::Retry);
+                            assert!(!m.maps.files().is_empty());
+                        }
+                        remote = *visitor.take().context("connection")?;
+                        assert_eq!(remote.resume().and_then(|r| r.session_id()), Some(sid));
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
         remote.navigate(to)?;
         let mut visitor = Some(Box::new(remote));
         let start = Instant::now();
+        let mut readiness_locked = false;
         let mut play = loop {
             ensure!(
                 start.elapsed() < Duration::from_secs(8),
@@ -424,12 +501,16 @@ fn rendered_hub_roundtrip() -> Result<()> {
             {
                 break p;
             }
+            if transfer.progress().is_some_and(|(_, _, _, locked)| locked) {
+                readiness_locked = true;
+                assert!(transfer.cancel_pending().is_none());
+            }
             let r = visitor.as_deref_mut().context("lost visitor")?;
             r.poll_lobby()?;
             m.sync_visitor(r);
             thread::sleep(Duration::from_millis(2));
         };
-        assert!(visitor.is_none());
+        assert!(visitor.is_none() && readiness_locked);
         assert_eq!(
             play.game.arena.identity.content(),
             maps[id - 1].identity.content()
@@ -476,4 +557,181 @@ fn rendered_hub_roundtrip() -> Result<()> {
     drop((remote, game, hub));
     fs::remove_dir_all(dir)?;
     gpu.check()
+}
+
+#[test]
+fn signed_cross_channel_watch_resyncs_modal_peek_and_ordinary_play() -> Result<()> {
+    use crate::interface::ClientModal;
+    let Connected {
+        dir,
+        mut hub,
+        maps,
+        mut game,
+    } = connect()?;
+    let addr = hub.local_addr()?;
+    let trust = HubTrust::Pinned(vec![hub.public_key()]);
+    let first = &maps[0];
+    let other = thread::scope(|s| -> Result<_> {
+        let join = s.spawn(|| {
+            Remote::connect(addr, "Target", first.identity, &first.map, &trust)
+                .context("target join")
+        });
+        let start = Instant::now();
+        while !join.is_finished() {
+            hub.poll()?;
+            ensure!(start.elapsed() < Duration::from_secs(5), "join timed out");
+            thread::yield_now();
+        }
+        join.join().ok().context("client panicked")?
+    })?;
+    let sid = other
+        .resume()
+        .and_then(|r| r.session_id())
+        .context("target id")?;
+    let mut target = Game::remote(first.clone(), other, Default::default());
+    let mut ui = Interface::default();
+    let tab = Key::code(Tab);
+    for (to, dest, modal, owner) in [
+        (
+            Navigate::Channel(2),
+            &maps[1],
+            ClientModal::Chat,
+            InputOwner::Play,
+        ),
+        (
+            Navigate::Watch(sid),
+            &maps[0],
+            ClientModal::Console,
+            InputOwner::Watch,
+        ),
+        (
+            Navigate::Channel(2),
+            &maps[1],
+            ClientModal::Studio,
+            InputOwner::Peek,
+        ),
+    ] {
+        game.navigate(to)?;
+        let start = Instant::now();
+        let mut prepared = false;
+        loop {
+            ensure!(
+                start.elapsed() < Duration::from_secs(4),
+                "stalled transfer to {to:?}"
+            );
+            hub.step(Instant::now())?;
+            target.advance(Duration::from_millis(5), false)?;
+            if let Some(offer) = game.transition() {
+                match offer.phase {
+                    Phase::Prepare if !prepared => {
+                        if owner != InputOwner::Play {
+                            game.controls.key(tab, true);
+                            assert!(game.controls.scores);
+                        }
+                        ui.open(&mut game, modal);
+                        ui.open(&mut game, ClientModal::Lobby);
+                        game.prepared(Prepared {
+                            destination: offer.destination,
+                            ready: true,
+                        })?;
+                        prepared = true;
+                    }
+                    Phase::Commit => {
+                        if game.poll_commit(dest, offer)? {
+                            break;
+                        }
+                        continue;
+                    }
+                    Phase::Abort => anyhow::bail!("transfer aborted"),
+                    _ => {}
+                }
+            }
+            game.advance(Duration::from_millis(5), true)?;
+            thread::sleep(Duration::from_millis(5));
+        }
+        ui.arrive(&mut game);
+        ui.configure_hud(&mut game, Default::default())?;
+        assert_eq!(ui.modal(), ClientModal::Play);
+        assert!(!ui.in_studio());
+        assert_eq!(game.controls.owner, owner, "destination {to:?}");
+        assert_eq!(game.controls.scores, owner != InputOwner::Play);
+        game.controls.key(tab, false);
+        assert!(!game.controls.scores);
+        if owner == InputOwner::Watch {
+            assert_eq!(game.controls.owner, owner);
+        }
+    }
+    drop((target, game, hub));
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn deep_run_pointer_repeat_palette_and_board_lifecycle() -> Result<()> {
+    use crate::{
+        interface::{ClientModal, Confirmation, Intent},
+        lobby::{Action, Lobby},
+        options::Options,
+    };
+    use winit::keyboard::KeyCode::Enter;
+    let Connected {
+        dir, hub, mut game, ..
+    } = connect()?;
+    let mut ui = Interface::default();
+    game.view.hud.phase = carve_sim::game::Phase::Running;
+    game.view.hud.elapsed_ns = 7_000_000_000;
+    let mut m = Lobby::new(
+        Options::parse(vec!["--no-config".into(), "--no-game".into()])?.context("options")?,
+    );
+    m.live.sync(&game, &ui);
+    m.palette(true);
+    let at = Instant::now();
+    let i = m
+        .palette
+        .as_ref()
+        .context("palette")?
+        .results
+        .iter()
+        .position(|r| r.action == Action::Command("!p"))
+        .context("practice command")?;
+    m.palette.as_mut().context("palette")?.selected = i;
+    let action = m.key(Enter, None, false);
+    assert_eq!(action, Intent::Command(carve_net::Text::from("!p")?));
+    assert_eq!(ui.protection.request(&game, action, None, at), Intent::None);
+    assert_eq!(ui.protection.prompt(at), Some(Confirmation::Repeat));
+    assert!(m.palette.is_some());
+    let repeat = m.key(Enter, None, false);
+    assert_eq!(
+        ui.protection
+            .request(&game, repeat, None, at + Duration::from_millis(320)),
+        action
+    );
+    m.accept_palette();
+    assert!(m.palette.is_none());
+
+    let spec = Intent::Command(carve_net::Text::from("!spec live 3")?);
+    for released in [true, false] {
+        game.controls.key(Key::code(Tab), true);
+        game.controls.score_pointer = true;
+        assert_eq!(ui.protection.request(&game, spec, None, at), Intent::None);
+        assert_eq!(ui.protection.prompt(at), Some(Confirmation::Repeat));
+        if released {
+            game.controls.key(Key::code(Tab), false);
+        } else {
+            game.view.world_epoch += 1;
+        }
+        ui.protection
+            .score_state(game.controls.scores, game.view.world_epoch);
+        assert_eq!(ui.protection.prompt(at), None);
+        game.controls.clear();
+    }
+    ui.open(&mut game, ClientModal::Lobby);
+    m.watch_requested(game.view.view_epoch);
+    assert!(m.watch_pending());
+    m.resume(&mut ui, &mut game);
+    assert_eq!(game.controls.owner, InputOwner::Watch);
+    assert_eq!(ui.modal(), ClientModal::Play);
+    drop((game, hub));
+    fs::remove_dir_all(dir)?;
+    Ok(())
 }

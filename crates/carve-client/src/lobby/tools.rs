@@ -176,9 +176,7 @@ impl Lobby {
             }
             ClearAll => {
                 ensure!(!t.checkpoints.is_empty(), "No checkpoints");
-                self.clear_checkpoints = true;
-                self.hover = None;
-                self.hits.clear();
+                self.confirm(Confirm::Checkpoints);
                 Ok(Intent::None)
             }
         }

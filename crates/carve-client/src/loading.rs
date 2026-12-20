@@ -127,3 +127,95 @@ mod tests {
         assert!(!m.update(p.snapshot(), now + Duration::from_secs(130)));
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadScope {
+    ColdConnect,
+    Transfer,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LoadFailure {
+    Unreachable,
+    AuthExpired,
+    RateLimited,
+    ServerFull,
+    Retryable(String),
+    Banned(String),
+    ProtocolMismatch,
+    IdentityMismatch,
+    UnsignedOffer,
+    Fatal(String),
+    Cancelled,
+}
+
+impl LoadFailure {
+    /// Trust the wire refusal code, never the prose supplied by a peer.
+    pub fn classify(error: &anyhow::Error) -> Self {
+        use carve_net::{NetError as Net, RejectReason as Reason};
+        match error.downcast_ref::<Net>() {
+            Some(Net::Rejected { reason, text }) => match reason {
+                Reason::UpgradeRequired => Self::ProtocolMismatch,
+                Reason::HubIdentityMismatch => Self::IdentityMismatch,
+                Reason::Banned => Self::Banned(if text.is_empty() {
+                    reason.to_string()
+                } else {
+                    text.to_string()
+                }),
+                Reason::AuthExpired => Self::AuthExpired,
+                Reason::ServerFull => Self::ServerFull,
+                Reason::RateLimited => Self::RateLimited,
+                Reason::InvalidSession => Self::Retryable(reason.to_string()),
+                _ => Self::Fatal(error.to_string()),
+            },
+            Some(Net::HubIdentityMismatch) => Self::IdentityMismatch,
+            Some(Net::UnsignedOffer) => Self::UnsignedOffer,
+            Some(Net::TimedOut | Net::Io(_)) => Self::Unreachable,
+            Some(Net::Protocol(_)) => Self::ProtocolMismatch,
+            None if error.is::<std::io::Error>() || error.is::<ureq::Error>() => {
+                Self::Retryable(format!("{error:#}"))
+            }
+            None => Self::Fatal(format!("{error:#}")),
+        }
+    }
+
+    pub fn retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::Unreachable
+                | Self::AuthExpired
+                | Self::RateLimited
+                | Self::ServerFull
+                | Self::Retryable(_)
+        )
+    }
+
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::Unreachable => "Hub unreachable",
+            Self::AuthExpired => "Session expired",
+            Self::RateLimited => "Too many requests",
+            Self::ServerFull => "Server full",
+            Self::Banned(_) => "Banned from this Hub",
+            Self::ProtocolMismatch => "Protocol mismatch",
+            Self::IdentityMismatch => "Hub identity mismatch",
+            Self::UnsignedOffer => "Unsigned offer",
+            Self::Retryable(_) | Self::Fatal(_) => "Unable to connect",
+            Self::Cancelled => "",
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Unreachable => "Check your connection and try again.",
+            Self::AuthExpired => "Refresh your credentials and retry.",
+            Self::RateLimited => "Wait a moment before trying again.",
+            Self::ServerFull => "Try again when a slot is available.",
+            Self::Banned(s) | Self::Retryable(s) | Self::Fatal(s) => s,
+            Self::ProtocolMismatch => "This Hub requires a compatible version of Carve.",
+            Self::IdentityMismatch => "The Hub key differs from the trusted identity.",
+            Self::UnsignedOffer => "The Hub did not sign the connection offer.",
+            Self::Cancelled => "",
+        }
+    }
+}

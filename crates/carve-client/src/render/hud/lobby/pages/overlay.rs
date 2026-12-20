@@ -7,48 +7,11 @@ use carve_sim::Style;
 impl Canvas<'_> {
     pub(in crate::render::hud::lobby) fn pages(&mut self, m: &mut Menu<'_>) {
         self.halo = false;
-        let a = Area::new(self.size);
-        if let Some((intent, _)) = m.room_confirm {
-            use crate::interface::Intent;
-            let (title, action) = match intent {
-                Intent::Browse(carve_net::browse::Ask::Solo(_)) => {
-                    ("Change room map?", "Set Room Map")
-                }
-                Intent::Browse(carve_net::browse::Ask::Leave) => {
-                    ("Close Solo Room?", "Close Solo Room")
-                }
-                Intent::Disconnect => ("Close room and disconnect?", "Disconnect"),
-                Intent::Quit => ("Close room and quit?", "Quit"),
-                _ => ("Leaving closes your Solo Room", "Continue"),
-            };
-            let x = (self.size[0] - 510.) * 0.5;
-            let y = (self.size[1] - 188.) * 0.5;
-            self.rect([0., 0., self.size[0], self.size[1]], 0., [0, 6, 16, 130]);
-            self.panel([x, y, 510., 188.], PAPER);
-            self.text(Label, title, x + 25., y + 40., WHITE);
-            self.text(
-                Body,
-                "Your run, checkpoints and saved ghosts will be cleared.",
-                x + 25.,
-                y + 79.,
-                DULL,
-            );
-            self.button(
-                m,
-                [x + 25., y + 120., 209., 42.],
-                Action::Confirm(false),
-                "Esc   Cancel",
-                false,
-            );
-            self.button(
-                m,
-                [x + 248., y + 120., 237., 42.],
-                Action::Confirm(true),
-                action,
-                true,
-            );
+        if let Some(dialog) = &m.source.dialog {
+            self.system_dialog(m, dialog);
             return;
         }
+        let a = Area::new(self.size);
         if let Some(tool) = m.tool() {
             self.tool_hud(m, tool);
             if m.palette.is_some() {
@@ -169,27 +132,29 @@ impl Canvas<'_> {
         } else {
             Action::Back
         };
-        let hot = self.hit(m, [end - 113., y - 21., 118., 42.], action);
-        let label = if quit {
-            "Quit"
-        } else if m.has_session() && (m.root() || direct) {
-            "Esc  Resume"
-        } else {
-            "Esc  Back"
-        };
-        self.right(
-            Body,
-            label,
-            end,
-            y,
-            if hot {
-                WHITE
-            } else if quit {
-                ALERT
+        if m.has_session() || !m.live.current_hub || !m.root() || m.page != Page::Home {
+            let hot = self.hit(m, [end - 113., y - 21., 118., 42.], action);
+            let label = if quit {
+                "Quit"
+            } else if m.has_session() && (m.root() || direct) {
+                "Esc  Resume"
             } else {
-                DULL
-            },
-        );
+                "Esc  Back"
+            };
+            self.right(
+                Body,
+                label,
+                end,
+                y,
+                if hot {
+                    WHITE
+                } else if quit {
+                    ALERT
+                } else {
+                    DULL
+                },
+            );
+        }
         match m.page {
             _ if m.directory_page() => self.servers(m, a),
             Page::Home => self.destinations(m, a),

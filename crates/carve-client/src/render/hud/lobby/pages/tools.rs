@@ -54,35 +54,6 @@ impl Canvas<'_> {
             Tool::Checkpoints => self.checkpoint_tool(m, f),
             Tool::Styles => self.style_tool(m, f),
         }
-        if m.clear_checkpoints {
-            m.out.hits.clear();
-            self.rect([0., 0., w, h], 0., [2, 10, 19, 166]);
-            let (left, top) = (w / 2. - 202., h / 2. - 83.);
-            self.panel([left, top, 404., 166.], PAPER);
-            self.text(
-                Label,
-                "Clear all checkpoints?",
-                left + 22.,
-                top + 34.,
-                WHITE,
-            );
-            self.text(
-                Body,
-                "This removes every saved location on this map.",
-                left + 22.,
-                top + 70.,
-                DULL,
-            );
-            for (i, label) in ["Esc  Cancel", "Clear All"].into_iter().enumerate() {
-                self.chip(
-                    m,
-                    [left + 22. + 187. * i as f32, top + 105., 172., 39.],
-                    Action::Confirm(i == 1),
-                    label,
-                    i == 1,
-                );
-            }
-        }
     }
 
     fn tool_footer(&mut self, m: &Menu<'_>, f: Frame, tip: &str, right: &str) {

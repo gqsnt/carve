@@ -45,11 +45,11 @@ impl Area {
 }
 
 impl Canvas<'_> {
-    fn panel(&mut self, r: [f32; 4], color: Color) {
+    pub(super) fn panel(&mut self, r: [f32; 4], color: Color) {
         self.rect(r, 12., color);
         self.shape(r, 12., 1., 0., LINE);
     }
-    fn button(
+    pub(super) fn button(
         &mut self,
         m: &mut Menu<'_>,
         r: [f32; 4],

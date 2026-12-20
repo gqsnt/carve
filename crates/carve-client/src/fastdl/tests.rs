@@ -659,9 +659,12 @@ fn private_pair_first_play_rejoin_and_changed_sources() -> Result<()> {
             assert_eq!(issue.searched, [maps.display().to_string()]);
             let mut lobby = Lobby::new(opts.clone());
             lobby.load_error(error);
-            assert!(lobby.map_issue.is_some());
+            assert!(matches!(
+                lobby.dialog,
+                Some(crate::lobby::SystemDialog::MapIssue(_))
+            ));
             lobby.key(winit::keyboard::KeyCode::Escape, None, false);
-            assert!(lobby.map_issue.is_none());
+            assert!(lobby.dialog.is_none());
             assert!(!dir.join("fastdl").exists());
             println!(
                 "LocalCache cooks=1 rejoin_bsp=0 repair=1 checked_sha=2 missing=1 mismatched=2 public=0"
@@ -698,19 +701,23 @@ fn map_help_render() -> Result<()> {
         let (w, h) = if mismatch { (1280, 720) } else { (800, 450) };
         let target = Target::new(&gpu, w, h)?;
         let mut hud = Hud::menu(&gpu, Target::FORMAT, [w, h])?;
-        lobby.map_issue = Some(MapIssue {
-            map: "surf_example".into(),
-            expected: carve_sim::manifest::hex(Sha256::digest(b"map").into()),
-            supplement: mismatch.then(|| carve_sim::manifest::hex(Sha256::digest(b"props").into())),
-            searched: vec![
-                "maps".into(),
-                "Steam/steamapps/common/Counter-Strike Source/cstrike/download/maps".into(),
-                "Steam/steamapps/common/Counter-Strike Source/cstrike/maps".into(),
-            ],
-            mismatch,
-        });
+        lobby.load_error(
+            MapIssue {
+                map: "surf_example".into(),
+                expected: carve_sim::manifest::hex(Sha256::digest(b"map").into()),
+                supplement: mismatch
+                    .then(|| carve_sim::manifest::hex(Sha256::digest(b"props").into())),
+                searched: vec![
+                    "maps".into(),
+                    "Steam/steamapps/common/Counter-Strike Source/cstrike/download/maps".into(),
+                    "Steam/steamapps/common/Counter-Strike Source/cstrike/maps".into(),
+                ],
+                mismatch,
+            }
+            .into(),
+        );
         hud.menu_frame(&gpu, &mut lobby, &target.color, &target.depth)?;
-        assert_eq!(lobby.hits.len(), 1);
+        assert_eq!(lobby.hits.len(), 3);
         target.save(
             &gpu,
             &output.join(if mismatch {
@@ -719,10 +726,15 @@ fn map_help_render() -> Result<()> {
                 "missing.png"
             }),
         )?;
-        let [x, y, _, _] = lobby.hits[0].bounds;
+        let [x, y, _, _] = lobby
+            .hits
+            .iter()
+            .find(|h| h.action == crate::lobby::Action::Back)
+            .context("Back")?
+            .bounds;
         lobby.pointer(x + 3., y + 4.);
         lobby.click(winit::event::MouseButton::Left);
-        assert!(lobby.map_issue.is_none());
+        assert!(lobby.dialog.is_none());
     }
     gpu.check()?;
     println!("Map help renders=2 errors={}", gpu.errors());

@@ -245,7 +245,7 @@ impl Canvas<'_> {
             "Select a value to edit     ↑ ↓  Navigate"
         };
         self.footer(m, outer, help);
-        if m.reset_confirm || m.conflict.is_some() {
+        if m.conflict.is_some() {
             self.binding_dialog(m);
         }
     }
@@ -256,54 +256,29 @@ impl Canvas<'_> {
         self.rect([0., 0., w, h], 0., [0, 6, 14, 177]);
         self.panel([x, y, 468., 160.], theme::SURFACE);
         m.out.hits.clear();
-        let reset = m.reset_confirm;
-        self.text(
-            Label,
-            if reset {
-                "Reset all bindings?"
-            } else {
-                "Key already in use"
-            },
-            x + 22.,
-            y + 33.,
-            WHITE,
-        );
-        let text = if reset {
-            "This replaces all keys, including custom bindings."
-        } else {
-            m.note.as_ref().map_or("", |n| &n.0)
-        };
+        self.text(Label, "Key already in use", x + 22., y + 33., WHITE);
+        let text = m.note.as_ref().map_or("", |n| &n.0);
         self.text(Body, self.fit(Body, text, 418.), x + 22., y + 68., DULL);
-        if reset {
+        if !m.adding
+            && m.capture
+                .and_then(|i| m.rows.get(i))
+                .is_some_and(|r| r.key.is_some())
+        {
             self.button(
                 m,
-                [x + 135., y + 99., 160., 38.],
-                Action::Defaults,
-                "Reset Defaults",
-                false,
-            );
-        } else {
-            if !m.adding
-                && m.capture
-                    .and_then(|i| m.rows.get(i))
-                    .is_some_and(|r| r.key.is_some())
-            {
-                self.button(
-                    m,
-                    [x + 22., y + 99., 124., 38.],
-                    Action::Conflict(true),
-                    "S   Swap",
-                    false,
-                );
-            }
-            self.button(
-                m,
-                [x + 155., y + 99., 140., 38.],
-                Action::Conflict(false),
-                "R   Replace",
+                [x + 22., y + 99., 124., 38.],
+                Action::Conflict(true),
+                "S   Swap",
                 false,
             );
         }
+        self.button(
+            m,
+            [x + 155., y + 99., 140., 38.],
+            Action::Conflict(false),
+            "R   Replace",
+            false,
+        );
         self.button(
             m,
             [x + 304., y + 99., 142., 38.],
