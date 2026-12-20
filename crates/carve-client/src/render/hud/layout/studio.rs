@@ -57,20 +57,17 @@ impl Canvas<'_> {
             // Centre the two ink edges after pixel snapping. Equal advances
             // alone do not compensate for the side bearings of a leading 1.
             let center = (rect[0] + rect[2] * 0.5) * scale;
-            match &mut self.data[start..] {
-                [only] => {
-                    let half = only.rect[2] * 0.5;
-                    only.rect[0] = (center - half).round() + half;
+            let digits = &mut self.data[start..];
+            if let (Some(first), Some(last)) = (digits.first(), digits.last()) {
+                let left = first.rect[0] - first.rect[2] * 0.5;
+                let right = last.rect[0] + last.rect[2] * 0.5;
+                // Odd and even ink widths can differ by half a pixel
+                // about the very same snapped anchor. Translate the whole
+                // run on that half-pixel grid; never squeeze the end glyphs.
+                let shift = ((2. * center).round() - left - right) * 0.5;
+                for q in digits {
+                    q.rect[0] += shift;
                 }
-                [first, .., last] => {
-                    let left = first.rect[0] - first.rect[2] * 0.5;
-                    let right = last.rect[0] + last.rect[2] * 0.5;
-                    let radius = (right - left) * 0.5;
-                    let end = (center + radius).round();
-                    first.rect[0] = (2. * center).round() - end + first.rect[2] * 0.5;
-                    last.rect[0] = end - last.rect[2] * 0.5;
-                }
-                _ => {}
             }
         }
         boxes[i] = rect;

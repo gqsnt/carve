@@ -267,6 +267,33 @@ pub(crate) struct Peer {
     pub(crate) credits: u8,
 }
 
+fn publish_result(
+    state: &mut Channel,
+    last: &mut Option<carve_net::results::RunStatus>,
+    result: carve_net::results::RunStatus,
+) -> Result<()> {
+    if *last != Some(result) {
+        state.publish_extension(
+            Extension::RunStatus,
+            result.encode().context("invalid result")?,
+        )?;
+        *last = Some(result);
+    }
+    Ok(())
+}
+
+fn publish_meta(state: &mut Channel, meta: &carve_net::watch::WatchMeta) -> bool {
+    if meta
+        .encode()
+        .is_some_and(|b| state.publish_extension(Extension::WatchMeta, b).is_ok())
+    {
+        return true;
+    }
+    state.retire_extension(Extension::WatchMeta);
+    state.retire_extension(Extension::WatchSamples);
+    false
+}
+
 impl Peer {
     fn publish_watch(
         &mut self,
@@ -281,14 +308,10 @@ impl Peer {
         let state = &mut self.link.state;
         if change.meta {
             if let Some(m) = self.presentation.meta() {
-                if m.encode()
-                    .is_some_and(|b| state.publish_extension(Extension::WatchMeta, b).is_ok())
-                {
+                if publish_meta(state, m) {
                     traffic.watch_meta += 1;
                 } else {
                     traffic.send_errors += 1;
-                    state.retire_extension(Extension::WatchMeta);
-                    state.retire_extension(Extension::WatchSamples);
                     self.presentation.retire();
                     return;
                 }
@@ -1212,17 +1235,8 @@ impl Endpoint {
         // Change-only, independent of both roster cadence and View. A
         // rapidly rearmed timer cannot overwrite a retained crossing.
         let result = s.run_status(v.world_epoch);
-        if peer.run_status != Some(result) {
-            if result.encode().is_none_or(|bytes| {
-                peer.link
-                    .state
-                    .publish_extension(carve_net::reliable::Extension::RunStatus, bytes)
-                    .is_err()
-            }) {
-                self.traffic.send_errors += 1;
-            } else {
-                peer.run_status = Some(result);
-            }
+        if publish_result(&mut peer.link.state, &mut peer.run_status, result).is_err() {
+            self.traffic.send_errors += 1;
         }
         let extended = peer.link.extended || peer.link.status.is_some();
         if extended && peer.tools != s.runner.tools_revision() {
@@ -1671,4 +1685,27 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+fn rejected_publications_never_latch_results_or_leave_stale_watch_data() -> Result<()> {
+    use carve_net::results::RunStatus;
+    let mut lane = Channel::server();
+    let mut last = None;
+    let valid = RunStatus::default();
+    publish_result(&mut lane, &mut last, valid)?;
+    let bad = RunStatus {
+        completion: Some(Default::default()),
+        ..valid
+    };
+    for _ in 0..2 {
+        assert!(publish_result(&mut lane, &mut last, bad).is_err());
+        assert_eq!(last, Some(valid));
+    }
+    for key in [Extension::WatchMeta, Extension::WatchSamples] {
+        lane.publish_extension(key, vec![1].into())?;
+    }
+    assert!(!publish_meta(&mut lane, &Default::default()));
+    assert!(!lane.sending(Extension::WatchMeta) && !lane.sending(Extension::WatchSamples));
+    Ok(())
 }

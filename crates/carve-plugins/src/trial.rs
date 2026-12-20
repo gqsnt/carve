@@ -227,7 +227,7 @@ pub(super) enum TrialEdge {
     Split(Split),
     Finish(usize),
     PracticeStart,
-    PracticeFinish(Option<u64>),
+    PracticeFinish(Option<u64>, Stats),
 }
 
 pub struct FinishFact {
@@ -892,7 +892,7 @@ impl TrialState {
         &mut self,
         t: &TrialFrame<'_>,
         route: Route<'_>,
-        mut inside: bool,
+        was_inside: bool,
         events: &mut TrialEvents,
     ) -> Result<()> {
         // Flying through End is still a crossing. It can never compare
@@ -905,10 +905,27 @@ impl TrialState {
                 return Ok(());
             }
         }
+        // The end-of-tick pose may already be back in Start (e.g. a
+        // teleport after Finish). Count overlapping branches in edge order.
+        let start = |i: usize| {
+            let z = t.course.zones[i];
+            route.start.map_or(z.kind == ZoneKind::Start, |gate| {
+                gate == i - usize::from(z.branch)
+            })
+        };
+        let mut inside = if was_inside {
+            let p = &t.movement.before;
+            let hull = t.cfg.body.hull(p.ducked);
+            (0..t.course.zones.len())
+                .filter(|&i| start(i) && t.course.contains(i, p.position, hull))
+                .count()
+        } else {
+            0
+        };
         let mut counted = 0;
         for edge in t.crossings()? {
             let at = (f64::from(edge.fraction) * t.dt() as f64).round() as u64;
-            if self.practice_clocked && !inside {
+            if self.practice_clocked && inside == 0 {
                 self.practice_elapsed_ns = self
                     .practice_elapsed_ns
                     .saturating_add(at.saturating_sub(counted));
@@ -916,16 +933,21 @@ impl TrialState {
             counted = at;
             let z = t.course.zones[edge.index];
             let gate = edge.index - usize::from(z.branch);
-            if route.start.map_or(z.kind == ZoneKind::Start, |i| i == gate) {
+            if start(edge.index) {
                 if edge.entering {
-                    inside = true;
+                    inside += 1;
+                    if inside > 1 {
+                        continue;
+                    }
                     self.restore_practice((!flying).then_some(0));
                     self.stage = t.board.stage.max(1);
                     self.main.stats = Stats::default();
                     self.comparison = None;
-                } else if inside && !self.in_start {
-                    inside = false;
-                    events.emit(TrialEdge::PracticeStart)?;
+                } else if inside > 0 {
+                    inside -= 1;
+                    if inside == 0 {
+                        events.emit(TrialEdge::PracticeStart)?;
+                    }
                 }
             } else if edge.entering && !edge.arrival {
                 if route
@@ -941,6 +963,7 @@ impl TrialState {
                     });
                     events.emit(TrialEdge::PracticeFinish(
                         self.practice_clocked.then_some(self.practice_elapsed_ns),
+                        self.main.stats,
                     ))?;
                 } else if z.kind == ZoneKind::Stage && t.board.stage == 0 {
                     self.stage = (2 + t
@@ -954,7 +977,7 @@ impl TrialState {
                 }
             }
         }
-        if self.practice_clocked && !self.in_start && !inside {
+        if self.practice_clocked && inside == 0 {
             self.practice_elapsed_ns = self
                 .practice_elapsed_ns
                 .saturating_add(t.dt().saturating_sub(counted));

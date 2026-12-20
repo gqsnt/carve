@@ -412,3 +412,39 @@ fn a_full_buffer_does_not_hide_rejected_quads() -> Result<()> {
     assert_eq!(dropped, 3);
     Ok(())
 }
+
+#[test]
+fn optical_speed_centering_preserves_every_glyph_interval() -> Result<()> {
+    let mut game = level(Mode::Bhop)?;
+    let ui = scene(&mut game, false)?;
+    let a = Atlas::new(1., false)?;
+    let mut data = Vec::with_capacity(LIMIT);
+    let mut dropped = 0;
+    let mut c = Canvas {
+        a: &a,
+        size: [1920., 1080.],
+        halo: true,
+        field: None,
+        data: &mut data,
+        dropped: &mut dropped,
+    };
+    for speed in [123, 1234, 12345] {
+        game.motion.vh = speed;
+        let r = telemetry::Readings::new(&game, &ui);
+        c.data.clear();
+        c.speed(&r, &game, &ui);
+        let before: Vec<_> = c.data.iter().map(origin).collect();
+        c.data.clear();
+        c.group(&ui, &mut Regions::default(), R::Speed, |c| {
+            c.speed(&r, &game, &ui)
+        });
+        assert_eq!(before.len(), c.data.len());
+        assert!(before.len() >= 3);
+        let shift = origin(&c.data[0]) - before[0].round();
+        for (x, q) in before.into_iter().zip(c.data.iter()) {
+            assert!((origin(q) - x.round() - shift).abs() < 0.001);
+        }
+    }
+    assert_eq!(dropped, 0);
+    Ok(())
+}

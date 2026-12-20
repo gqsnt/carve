@@ -1084,3 +1084,13 @@ fn streaming_for_more_than_120_seconds_keeps_making_progress() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn headers_and_body_have_distinct_stall_limits() {
+    let a = agent(true);
+    assert_eq!(
+        a.config().timeouts().recv_response,
+        Some(Duration::from_secs(10))
+    );
+    assert_eq!(a.config().timeout_per_read(), Some(Duration::from_secs(5)));
+}

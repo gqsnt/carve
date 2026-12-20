@@ -347,3 +347,52 @@ fn ten_thousand_steady_trial_steps_do_not_allocate() -> Result<()> {
     assert_eq!(stats.count_total, 0);
     Ok(())
 }
+
+#[test]
+fn practice_exit_finish_and_teleport_back_to_start_share_one_tick() -> Result<()> {
+    let (map, courses) = fixture()?;
+    let course = &courses.tracks[0];
+    let cfg = Physics::BHOP;
+    let player = course.spawn.spawn();
+    let mut trial = TrialState::new(cfg, false);
+    trial.reset(course, cfg, &player, 0)?;
+    trial.practice();
+    trial.restore_practice(Some(0));
+    trial.main.stats.jumps = 7;
+    let mut movement = Movement {
+        before: player,
+        input: player.look(),
+        result: Default::default(),
+    };
+    movement.result.teleported = true;
+    movement.result.before_teleport = Some(player.position + Vec3::X * 150.);
+    let mut events = TrialEvents::default();
+    trial.step(
+        TrialFrame {
+            mode: Mode::Bhop,
+            cfg,
+            course,
+            board: board(&map, course),
+            player_id: PlayerId(7),
+            clock: 1,
+            player: &player,
+            map: &map,
+            io: &MapState::default(),
+            movement: &movement,
+            starts_closed: false,
+        },
+        &mut events,
+    )?;
+    let [
+        TrialEdge::PracticeStart,
+        TrialEdge::PracticeFinish(Some(ns), stats),
+    ] = events.edges()
+    else {
+        bail!("missing ordered exit and finish");
+    };
+    assert!((3_400_000..3_500_000).contains(ns));
+    assert_eq!(stats.jumps, 7);
+    assert!(trial.in_start);
+    assert_eq!((trial.main.stats.jumps, trial.practice_elapsed_ns), (0, 0));
+    Ok(())
+}

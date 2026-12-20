@@ -126,9 +126,8 @@ impl Runner {
         });
     }
 
-    pub(super) fn practice_finish(&mut self, elapsed_ns: Option<u64>) {
+    pub(super) fn practice_finish(&mut self, elapsed_ns: Option<u64>, stats: Stats) {
         self.timer_tone = None;
-        let stats = self.timer.main.stats;
         self.results.set(Completion {
             practice: true,
             clock: self.clock,

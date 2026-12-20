@@ -588,6 +588,17 @@ impl Options {
                 return Ok(None);
             }
         }
+        // Local chat commands must never enter the server command queue.
+        // Apply once on startup, not again on every scene change or retry.
+        let mut join = Vec::new();
+        for line in o.commands.drain(..) {
+            if let Some(cmd) = crate::config::SsjCommand::parse(&line) {
+                println!("{}", cmd.apply(&mut o.profile)?);
+            } else {
+                join.push(line);
+            }
+        }
+        o.commands = join;
         Ok(Some(options))
     }
 
@@ -907,6 +918,23 @@ mod tests {
     fn options(args: &[&str]) -> Result<Options> {
         Options::parse(args.iter().map(OsString::from).collect())?
             .context("expected launch options")
+    }
+
+    #[test]
+    fn startup_ssj_never_reaches_the_server_queue() -> Result<()> {
+        let o = options(&[
+            "--no-config",
+            "--no-game",
+            "--command",
+            "!ssj 4",
+            "--command",
+            "!r",
+        ])?;
+        assert_eq!(o.commands.len(), 1);
+        assert_eq!(o.commands[0].as_str(), "!r");
+        assert_eq!(o.profile.data.ssj.trigger, crate::config::Trigger::Jump);
+        assert_eq!(o.profile.data.ssj.jump, 4);
+        Ok(())
     }
 
     #[test]

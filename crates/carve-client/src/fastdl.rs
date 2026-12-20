@@ -102,6 +102,7 @@ fn agent(loopback: bool) -> Agent {
         .max_redirects(0)
         .timeout_resolve(Some(Duration::from_secs(3)))
         .timeout_connect(Some(Duration::from_secs(4)))
+        .timeout_recv_response(Some(Duration::from_secs(10)))
         .timeout_per_read(Some(Duration::from_secs(5)))
         .build();
     Agent::with_parts(config, DefaultConnector::new(), PublicOnly(loopback))

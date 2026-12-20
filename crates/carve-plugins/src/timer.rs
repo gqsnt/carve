@@ -61,7 +61,7 @@ impl Timing {
                     entered,
                 })?,
                 TrialEdge::PracticeStart => r.clear_result(),
-                TrialEdge::PracticeFinish(elapsed) => r.practice_finish(elapsed),
+                TrialEdge::PracticeFinish(elapsed, stats) => r.practice_finish(elapsed, stats),
                 TrialEdge::Start => {
                     r.clear_result();
                     r.launch_rank = r.card.rank;
