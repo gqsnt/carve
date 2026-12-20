@@ -128,8 +128,12 @@ impl Context {
                 _ => {}
             }
         }
-        if !play || (!self.in_end && self.age >= Duration::from_secs(5)) {
+        if !play {
             self.dismiss();
+        } else if !self.in_end && self.age >= Duration::from_secs(5) {
+            // Expiry only hides the latched serial. Advancing the dismissal
+            // tick here would also suppress a crossing still in transit.
+            self.visible = false;
         }
     }
 }
@@ -226,6 +230,37 @@ mod tests {
         v.hud.phase = Phase::Ready;
         draw(&mut c, &v, result(2, 4), 1);
         assert!(c.last.is_none());
+    }
+
+    #[test]
+    fn late_crossing_after_a_long_run_gets_its_own_five_seconds() {
+        let mut c = Context::default();
+        let mut v = View {
+            tick: 600,
+            ..Default::default()
+        };
+        v.hud.phase = Phase::Running;
+        draw(&mut c, &v, RunStatus::default(), 6000);
+
+        // Snapshots can arrive before RunStatus. An automatic return to
+        // Start can even change the view epoch before its first delivery.
+        v.tick = 601;
+        v.hud.phase = Phase::Finished;
+        draw(&mut c, &v, RunStatus::default(), 10);
+        v.tick = 602;
+        v.view_epoch += 1;
+        v.hud.phase = Phase::Ready;
+        c.update(&v, None, Duration::from_millis(10), true);
+        let mut s = result(1, 601);
+        s.view_epoch = v.view_epoch;
+        s.in_end = false;
+        v.tick = 603;
+        draw(&mut c, &v, s, 10);
+        assert!(c.centered(false).is_some());
+        draw(&mut c, &v, s, 4999);
+        assert!(c.centered(false).is_some());
+        draw(&mut c, &v, s, 1);
+        assert!(c.centered(false).is_none() && c.last.is_some());
     }
 
     #[test]
