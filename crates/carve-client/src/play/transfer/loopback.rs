@@ -276,3 +276,62 @@ fn prewarmed_gpu_scene_commits_after_player_count_change() -> Result<()> {
     fs::remove_dir_all(dir)?;
     gpu.check()
 }
+
+#[test]
+fn hub_directory_connection_and_catalog_need_no_local_map() -> Result<()> {
+    let Connected {
+        dir, mut hub, game, ..
+    } = connect()?;
+    let mut options = crate::options::Options::parse(vec![
+        "--no-config".into(),
+        "--no-cfg".into(),
+        "--no-game".into(),
+    ])?
+    .context("options")?;
+    options.name = "Reader".into();
+    options.maps_dir = dir.join("empty");
+    options.select_remote(hub.local_addr()?);
+    let mut visitor = thread::scope(|scope| -> Result<_> {
+        let worker = scope.spawn(|| options.enter_lobby(|| true));
+        let start = Instant::now();
+        while !worker.is_finished() {
+            hub.step(Instant::now())?;
+            ensure!(
+                start.elapsed() < Duration::from_secs(6),
+                "Lobby connect timed out"
+            );
+            thread::yield_now()
+        }
+        worker.join().ok().context("Worker stopped")?
+    })?;
+    assert_eq!(
+        visitor.resume().context("lease")?.server(),
+        hub.public_key()
+    );
+    let mut m = crate::lobby::Lobby::new(options);
+    m.sync_visitor(&mut visitor);
+    assert!(!m.has_session() && m.live.current_hub);
+    assert_eq!(m.live.worlds.len(), 2);
+    m.action(crate::lobby::Action::Open(crate::options::Page::HubMaps));
+    let start = Instant::now();
+    loop {
+        visitor.poll_lobby()?;
+        m.sync_visitor(&mut visitor);
+        hub.step(Instant::now())?;
+        if let Some(c) = &m.browse.catalog {
+            assert_eq!(c.total, 2);
+            break;
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(4),
+            "Missing catalog, {:?}",
+            m.note
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(m.browse.channel.is_none());
+    assert_eq!(hub.worlds().map(|(_, _, _, n)| n).sum::<usize>(), 1);
+    drop((visitor, game, hub));
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}

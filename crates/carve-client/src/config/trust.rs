@@ -85,7 +85,7 @@ impl Profile {
         Ok(HubTrust::Tofu { known })
     }
 
-    /// Called only after a strictly signed Offer and authenticated catalog.
+    /// Called only after a signed Offer and authenticated catalog or Lobby admission.
     /// Two loading workers racing first use must agree on one signer.
     pub(crate) fn remember_hub(&self, addr: SocketAddr, key: Hash) -> Result<()> {
         let addr = canonical(addr);

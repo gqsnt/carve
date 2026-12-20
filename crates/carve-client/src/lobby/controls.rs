@@ -6,6 +6,7 @@ impl Lobby {
     pub fn editing(&self) -> bool {
         self.loading.is_none()
             && self.question.is_none()
+            && self.room_confirm.is_none()
             && self.map_issue.is_none()
             && (self.palette.is_some()
                 || self.bind_focus
@@ -95,7 +96,10 @@ impl Lobby {
             }
             return Intent::None;
         }
-        if self.question.is_some() && button != MouseButton::Left {
+        if self.room_confirm.is_some() && button == MouseButton::Back {
+            return self.action(Action::Confirm(false));
+        }
+        if (self.question.is_some() || self.room_confirm.is_some()) && button != MouseButton::Left {
             return Intent::None;
         }
         if self.reset_confirm && button == MouseButton::Left {
@@ -149,7 +153,12 @@ impl Lobby {
         Intent::None
     }
     pub fn scroll(&mut self, delta: f64) {
-        if !delta.is_finite() || delta == 0. || self.loading.is_some() || self.map_issue.is_some() {
+        if !delta.is_finite()
+            || delta == 0.
+            || self.room_confirm.is_some()
+            || self.loading.is_some()
+            || self.map_issue.is_some()
+        {
             return;
         }
         if self.palette.is_some() {
@@ -229,6 +238,10 @@ impl Lobby {
                     self.console.modal = ClientModal::Play;
                 } else {
                     self.console.text.remember(raw);
+                    if self.live.current_hub && Page::from_command(&raw) == Some(Page::HubMaps) {
+                        self.table_command(Page::HubMaps, raw);
+                        return Intent::None;
+                    }
                     match client_command(&raw) {
                         Ok(Some(cmd)) => {
                             self.console.modal = ClientModal::Play;
@@ -299,7 +312,7 @@ impl Lobby {
     }
 
     pub fn insert(&mut self, s: &str) {
-        if self.loading.is_some() || self.map_issue.is_some() {
+        if self.loading.is_some() || self.map_issue.is_some() || self.room_confirm.is_some() {
             return;
         }
         if self.console.modal == ClientModal::Console {
@@ -318,7 +331,7 @@ impl Lobby {
                 Intent::None
             };
         }
-        if self.question.is_some() {
+        if self.question.is_some() || self.room_confirm.is_some() {
             return match k {
                 Enter | NumpadEnter => self.action(Action::Confirm(true)),
                 Escape => self.action(Action::Confirm(false)),

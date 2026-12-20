@@ -79,6 +79,7 @@ pub struct Overlay {
     pub worlds: Vec<Destination>,
     pub map: Option<Text>,
     pub current_hub: bool,
+    pub status: Option<carve_net::browse::Status>,
     pub name: Text,
     pub online: u32,
     pub stance: Stance,
@@ -96,6 +97,22 @@ pub struct Overlay {
 }
 
 impl Overlay {
+    pub fn solo(&self) -> bool {
+        self.is_vip()
+            && self
+                .status
+                .is_some_and(|s| s.place == carve_net::browse::Place::Solo)
+    }
+    pub fn is_vip(&self) -> bool {
+        self.current_hub && self.status.is_some_and(|s| s.is_vip)
+    }
+    pub fn leave_label(&self) -> &'static str {
+        if self.solo() {
+            "Close Solo Room"
+        } else {
+            "Leave Channel"
+        }
+    }
     pub fn rows(&self) -> impl Iterator<Item = (usize, &Destination)> {
         self.worlds.iter().enumerate()
     }
@@ -114,12 +131,21 @@ impl Overlay {
         self.noclip = g.view.player.mode == carve_sim::MoveMode::Noclip;
         self.hidden = h.hidden;
         self.confirmation = ui.protection.prompt(Instant::now());
+        self.status = g.status();
         self.directory(g.view.world_epoch, g.hub());
     }
     pub(crate) fn directory(&mut self, epoch: u32, hub: Option<&carve_net::world::HubSummary>) {
         self.worlds.clear();
         self.current_hub = hub.is_some();
         for row in hub.into_iter().flat_map(|h| h.worlds.iter()) {
+            // Enhanced workspace lists public channel heads. Keep the
+            // original directory for servers without session metadata.
+            if self.status.is_some()
+                && (row.flags & flags::CHANNEL == 0
+                    || row.flags & (flags::RESTRICTED | flags::WATCH_ONLY) != 0)
+            {
+                continue;
+            }
             self.worlds.push(Destination {
                 row: row.clone(),
                 current: row.epoch != 0 && row.epoch == epoch,

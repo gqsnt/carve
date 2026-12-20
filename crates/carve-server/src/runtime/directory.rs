@@ -31,6 +31,9 @@ fn describe(
     } else {
         flags::WATCH_ONLY
     };
+    if !spec.public() {
+        flags |= flags::RESTRICTED;
+    }
     if live.is_some_and(|w| w.evacuating) {
         flags |= flags::LOCKED;
     } else if !play {

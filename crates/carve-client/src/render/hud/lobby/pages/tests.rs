@@ -1,5 +1,6 @@
 use super::*;
 use crate::{interface::Intent, options::Options};
+use anyhow::Context;
 use carve_net::world::{DirectoryRow, DirectoryState as State, HubSummary, Navigate, flags};
 use winit::event::MouseButton;
 
@@ -429,5 +430,138 @@ fn unified_browse_preserves_filters_and_distinguishes_back_from_escape() -> Resu
     m.table_command(Page::Ranks, Text::from("!wr")?);
     m.action(Action::Browse(B::Back));
     assert_eq!(m.page, Page::Maps);
+    Ok(())
+}
+
+#[test]
+fn workspace_exposes_room_actions_only_to_members_and_keeps_public_actions() -> Result<()> {
+    use crate::lobby::BrowseAction as B;
+    use carve_net::{
+        Text,
+        browse::{Ask, Map, Place, RANKED, Records, Status},
+    };
+    use winit::keyboard::KeyCode::{Enter, Escape};
+    let mut m = Lobby::new(
+        Options::parse(vec!["--no-config".into(), "--no-cfg".into()])?.context("options")?,
+    );
+    let name = Text::from("surf_test")?;
+    let map = Text::from("surf_next")?;
+    let mut hub = HubSummary::default();
+    for (id, flags) in [
+        (1, flags::CHANNEL),
+        (2, flags::CHANNEL),
+        (3, flags::WATCH_ONLY),
+        (4, flags::CHANNEL | flags::RESTRICTED),
+    ] {
+        hub.worlds.push(DirectoryRow {
+            channel_id: id,
+            epoch: u32::from(id),
+            state: State::Active,
+            flags,
+            label: "Channel".try_into()?,
+            map: Some(if id == 1 { name } else { map }),
+            tier: Some(2),
+            capacity: 50,
+            players: 4,
+        });
+    }
+    let atlas = Atlas::new(1., false)?;
+    let mut layout = MenuOutput::default();
+    let mut data = Vec::new();
+    let mut draw = |m: &mut Lobby| {
+        data.clear();
+        Canvas {
+            data: &mut data,
+            a: &atlas,
+            size: [945., 583.],
+            halo: false,
+            field: None,
+        }
+        .pages(&mut layout.begin(m));
+        layout.publish(m);
+        assert!(data.len() < LIMIT);
+    };
+    let has = |m: &Lobby, a| m.hits.iter().any(|h| h.action == a);
+    for place in [Place::Lobby, Place::Channel(1), Place::Solo] {
+        for is_vip in [false, true] {
+            if !is_vip && place == Place::Solo {
+                continue;
+            }
+            m.live.status = Some(Status { is_vip, place });
+            m.live.map = (place != Place::Lobby).then_some(name);
+            m.live.directory(
+                match place {
+                    Place::Lobby => 0,
+                    Place::Channel(_) => 1,
+                    Place::Solo => 5,
+                },
+                Some(&hub),
+            );
+            assert_eq!(m.live.worlds.len(), 2);
+            m.open(Page::Home);
+            draw(&mut m);
+            assert!(has(&m, Action::Disconnect));
+            assert_eq!(has(&m, Action::Browse(B::Leave)), place != Place::Lobby);
+            assert!(!has(&m, Action::Browse(B::Room)));
+            m.palette(false);
+            assert!(
+                m.palette
+                    .as_ref()
+                    .unwrap()
+                    .results
+                    .iter()
+                    .all(|r| r.action != Action::Browse(B::Room))
+            );
+            m.table_command(Page::HubMaps, Text::from("!maps")?);
+            assert_eq!(m.browse.channel, (place == Place::Channel(1)).then_some(1));
+            m.open(Page::Ranks);
+            m.browse.records = Some(Box::new(Records {
+                map: Map {
+                    map,
+                    running_channel: Some(2),
+                    ..Default::default()
+                },
+                generation: 9,
+                available_styles: RANKED,
+                page: 1,
+                pages: 1,
+                ..Default::default()
+            }));
+            draw(&mut m);
+            assert!(has(&m, Action::World(Navigate::Channel(2))));
+            assert_eq!(has(&m, Action::Browse(B::Room)), is_vip);
+            assert_eq!(
+                m.action(Action::Browse(B::Room)),
+                if is_vip {
+                    Intent::Browse(Ask::Solo(map))
+                } else {
+                    Intent::None
+                }
+            );
+            if place == Place::Channel(1) {
+                let r = m.browse.records.as_mut().unwrap();
+                r.map.running_channel = None;
+                r.can_nominate = true;
+                draw(&mut m);
+                assert!(has(&m, Action::Browse(B::Nominate)));
+                assert_eq!(has(&m, Action::Browse(B::Room)), is_vip);
+            }
+            if place == Place::Solo {
+                m.browse.records.as_mut().unwrap().map.map = name;
+                assert_eq!(
+                    m.action(Action::Browse(B::Room)),
+                    Intent::Browse(Ask::Leave)
+                );
+                let change = Intent::Browse(Ask::Solo(map));
+                m.room_confirm = Some((change, 1));
+                draw(&mut m);
+                assert_eq!(m.hits.len(), 2);
+                assert_eq!(m.key(Escape, None, false), Intent::None);
+                assert!(m.room_confirm.is_none());
+                m.room_confirm = Some((change, 1));
+                assert_eq!(m.key(Enter, None, false), change);
+            }
+        }
+    }
     Ok(())
 }

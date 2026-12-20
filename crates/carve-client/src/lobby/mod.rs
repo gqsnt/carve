@@ -108,6 +108,7 @@ pub struct Lobby {
     #[cfg(feature = "audio")]
     audio_edit: Option<(crate::volume::Channel, Instant)>,
     pub question: Option<crate::link::Link>,
+    pub room_confirm: Option<(Intent, u64)>,
     pub map_issue: Option<crate::options::MapIssue>,
     pub options: Options,
     pub page: Page,
@@ -189,6 +190,7 @@ impl Lobby {
             modifiers: 0,
             held_modifier: None,
             question: None,
+            room_confirm: None,
             map_issue: None,
             history: Vec::new(),
             directory: Default::default(),
@@ -305,6 +307,7 @@ impl Lobby {
             self.browser = Browser::default();
             self.pending = false;
         }
+        self.room_confirm = None;
         self.page = page;
         self.bind_focus = false;
         self.adding = false;
@@ -680,6 +683,15 @@ impl Lobby {
                 self.hover = None;
             }
             return Ok(Intent::None);
+        }
+        if let Some((intent, _)) = self.room_confirm {
+            let Action::Confirm(yes) = a else {
+                return Ok(Intent::None);
+            };
+            self.room_confirm = None;
+            self.hover = None;
+            self.hits.clear();
+            return Ok(if yes { intent } else { Intent::None });
         }
         if self.question.is_some() && !matches!(a, Action::Confirm(_)) {
             return Ok(Intent::None);

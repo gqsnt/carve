@@ -613,6 +613,31 @@ impl Options {
         Ok(())
     }
 
+    /// Discovery supplies a hint only. Authenticate and pin the Hub signer
+    /// before entering its mapless lobby, without consulting the local library.
+    pub fn enter_lobby(&self, running: impl Fn() -> bool) -> Result<carve_net::Remote> {
+        let addr = self.connect.context("missing Hub address")?;
+        let info = carve_net::query_while(addr, std::time::Duration::from_secs(3), &running)?.info;
+        let remote = carve_net::Remote::connect_lobby(
+            addr,
+            &self.name,
+            info.identity,
+            carve_net::auth::Credentials {
+                trust: &self.profile.hub_trust(addr)?,
+                ticket: self.ticket()?.as_ref(),
+                resume: None,
+            },
+            running,
+        )?;
+        self.profile.remember_hub(
+            addr,
+            remote
+                .resume()
+                .context("missing verified Hub signer")?
+                .server(),
+        )?;
+        Ok(remote)
+    }
     pub fn ticket(&self) -> Result<Option<carve_net::auth::Ticket>> {
         self.profile
             .data

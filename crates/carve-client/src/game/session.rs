@@ -92,6 +92,12 @@ pub(crate) trait SessionLink: Send {
         None
     }
     fn turn_scores(&mut self, _forward: bool) {}
+    fn status(&self) -> Option<browse::Status> {
+        None
+    }
+    fn into_remote(self: Box<Self>) -> Option<Remote> {
+        None
+    }
     fn hub(&self) -> Option<&HubSummary> {
         None
     }
@@ -452,6 +458,12 @@ impl SessionLink for Online {
     }
     fn turn_scores(&mut self, forward: bool) {
         self.remote.turn_scores(forward)
+    }
+    fn status(&self) -> Option<browse::Status> {
+        self.remote.status()
+    }
+    fn into_remote(self: Box<Self>) -> Option<Remote> {
+        Some(self.remote)
     }
     fn hub(&self) -> Option<&HubSummary> {
         self.remote.hub()

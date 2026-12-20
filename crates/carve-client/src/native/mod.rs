@@ -4,7 +4,7 @@ mod display;
 mod input;
 mod instance;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use carve_client::{
     interface::{ClientModal, Intent, ModalInput},
     lobby::Lobby,
@@ -138,8 +138,16 @@ impl Screen {
         )?)))
     }
 }
+enum Entry {
+    Lobby,
+    World(Option<Box<carve_net::auth::Resume>>),
+}
+enum Loaded {
+    Visitor(Box<carve_net::Remote>),
+    World(Box<Play>),
+}
 struct Loading {
-    thread: JoinHandle<Result<Box<Play>>>,
+    thread: JoinHandle<Result<Loaded>>,
     cancel: Arc<AtomicBool>,
     started: Instant,
 }
@@ -150,7 +158,8 @@ struct Session {
     screen: Screen,
     lobby: Lobby,
     worker: Option<Loading>,
-    queued_load: Option<Box<(Options, Option<carve_net::auth::Resume>)>>,
+    queued_load: Option<Box<(Options, Entry)>>,
+    visitor: Option<Box<carve_net::Remote>>,
     transfer: Transfer,
     dirty: bool,
     ctrl: bool,
@@ -226,6 +235,19 @@ fn prepare_cpu_renderer(play: &mut Play, gpu: &Gpu, format: wgpu::TextureFormat)
 
 impl Session {
     fn transfer(&mut self) -> Result<()> {
+        if self.visitor.is_some() {
+            if let Some(mut play) = self.transfer.poll_lobby(
+                &mut self.visitor,
+                &mut self.lobby,
+                &self.display.gpu,
+                self.display.format(),
+                self.display.size(),
+            )? {
+                prepare_cpu_renderer(&mut play, &self.display.gpu, self.display.format())?;
+                self.activate(play)?;
+            }
+            return Ok(());
+        }
         let Screen::Game(old) = &mut self.screen else {
             return Ok(());
         };
@@ -237,6 +259,14 @@ impl Session {
         )? {
             return Ok(());
         }
+        if old.paused() {
+            self.lobby.back_to_game(old);
+            old.ui.open(&mut old.game, ClientModal::Play);
+        }
+        old.game
+            .controls
+            .route(carve_client::input::InputOwner::Play);
+        self.lobby.browse = Default::default();
         if old.size != self.display.size() {
             old.resize(&self.display.gpu, self.display.size())?;
         }
@@ -294,6 +324,7 @@ impl Session {
             worker: None,
             transfer: Transfer::default(),
             queued_load: None,
+            visitor: None,
             dirty: true,
             ctrl: false,
             cursor_pos: None,
@@ -334,7 +365,23 @@ impl Session {
         self.intent(intent)?;
         Ok(())
     }
+    fn park(&mut self, mut visitor: Box<carve_net::Remote>) -> Result<()> {
+        self.transfer.cancel();
+        self.lobby.live = Default::default();
+        self.lobby.browse = Default::default();
+        self.lobby.sync_visitor(&mut visitor);
+        self.lobby.open(Page::Home);
+        self.display
+            .window
+            .set_title(&format!("Carve  ·  {}", visitor.info.name));
+        self.visitor = Some(visitor);
+        self.dirty = true;
+        self.grab();
+        Ok(())
+    }
     fn home(&mut self) -> Result<()> {
+        self.visitor = None;
+        self.lobby.browse = Default::default();
         self.queued_load = None;
         self.transfer.cancel();
         self.lobby.question = None;
@@ -366,9 +413,9 @@ impl Session {
         self.worker.is_some() || self.queued_load.is_some()
     }
     fn load(&mut self, label: String) -> Result<()> {
-        self.load_with(label, None)
+        self.load_with(label, Entry::World(None))
     }
-    fn load_with(&mut self, label: String, lease: Option<carve_net::auth::Resume>) -> Result<()> {
+    fn load_with(&mut self, label: String, entry: Entry) -> Result<()> {
         self.lobby.question = None;
         self.transfer.cancel();
         if self.loading() {
@@ -378,7 +425,9 @@ impl Session {
             play.report(&self.display.gpu);
             self.screen = Screen::menu(&self.display)?;
         }
-        if self.lobby.has_session() {
+        self.visitor = None;
+        self.lobby.browse = Default::default();
+        if self.lobby.has_session() || self.lobby.live.current_hub {
             self.lobby.live = Default::default();
             self.lobby.open(Page::Home);
         }
@@ -393,14 +442,14 @@ impl Session {
         self.dirty = true;
         self.grab();
         println!("Loading  {label}");
-        self.queued_load = Some(Box::new((options, lease)));
+        self.queued_load = Some(Box::new((options, entry)));
         self.start_queued()
     }
     fn start_queued(&mut self) -> Result<()> {
         let Some(request) = self.transfer.take_when_idle(&mut self.queued_load) else {
             return Ok(());
         };
-        let (mut options, lease) = *request;
+        let (mut options, entry) = *request;
         let gpu = self.display.gpu.clone();
         let size = self.display.size();
         let format = self.display.format();
@@ -412,6 +461,9 @@ impl Session {
             .stack_size(4 * 1024 * 1024)
             .spawn(move || {
                 let running = || !aborted.load(Ordering::Relaxed);
+                let Entry::World(lease) = entry else {
+                    return Ok(Loaded::Visitor(Box::new(options.enter_lobby(running)?)));
+                };
                 if let Some(mut link) = options.link {
                     let address = link.address.resolve()?;
                     options.select_remote(address);
@@ -441,7 +493,7 @@ impl Session {
                         )?
                         .resume(&options, Some(&lease), running)
                     };
-                    match join(Some(&lease)) {
+                    match join(Some(lease.as_ref())) {
                         Err(e) if lease.scene().is_some() && running() && map_mismatch(&e) => {
                             join(None)?
                         }
@@ -451,7 +503,7 @@ impl Session {
                     Play::load_while(&options, &gpu, format, size, running)?
                 };
                 prepare_cpu_renderer(&mut play, &gpu, format)?;
-                Ok(Box::new(play))
+                Ok(Loaded::World(Box::new(play)))
             })?;
         self.worker = Some(Loading {
             thread,
@@ -475,8 +527,14 @@ impl Session {
             drop(result);
             return self.home();
         }
-        let mut play = match result {
-            Ok(play) => play,
+        let play = match result {
+            Ok(Loaded::Visitor(remote)) => {
+                if let Some(addr) = self.lobby.options.connect {
+                    self.lobby.joined(addr, &remote.info.name);
+                }
+                return self.park(remote);
+            }
+            Ok(Loaded::World(play)) => play,
             Err(e) => {
                 self.lobby.load_error(e);
                 self.grab();
@@ -489,18 +547,23 @@ impl Session {
             self.lobby.options.select_remote(addr);
             self.lobby.joined(addr, &server.name);
         }
-        let d = &self.display;
-        if play.size != d.size() {
-            play.resize(&d.gpu, d.size())?;
-        }
-        d.window
-            .set_title(&format!("Carve  ·  {}", play.game.arena.name));
         println!(
             "ready  {:.3} ms  {}  {} Hz",
             load.started.elapsed().as_secs_f64() * 1000.,
             play.game.arena.name,
             play.game.physics.rate.label()
         );
+        self.activate(play)
+    }
+    fn activate(&mut self, mut play: Box<Play>) -> Result<()> {
+        self.lobby.live = Default::default();
+        self.lobby.browse = Default::default();
+        let d = &self.display;
+        if play.size != d.size() {
+            play.resize(&d.gpu, d.size())?;
+        }
+        d.window
+            .set_title(&format!("Carve  ·  {}", play.game.arena.name));
         if !self.focused {
             self.lobby.overlay(&mut play, Page::Home);
         }
@@ -520,7 +583,10 @@ impl Session {
             Screen::Menu(_) => None,
         };
         match recovery(&e, lease.is_some()) {
-            Recovery::Resume => self.load_with("Resuming Hub session".into(), lease.cloned()),
+            Recovery::Resume => self.load_with(
+                "Resuming Hub session".into(),
+                Entry::World(lease.cloned().map(Box::new)),
+            ),
             Recovery::Menu(message) => {
                 self.home()?;
                 self.lobby.error(message);
@@ -531,9 +597,32 @@ impl Session {
     fn advance(&mut self, now: Instant) -> Result<bool> {
         let delta = now.saturating_duration_since(self.last_tick);
         self.last_tick = now;
+        if let Some(visitor) = &mut self.visitor {
+            let before = visitor.stats().received;
+            if let Err(e) = visitor.poll_lobby() {
+                self.recover(e.into())?;
+                return Ok(false);
+            }
+            let pending = self.lobby.browse.pending;
+            self.lobby.sync_visitor(visitor);
+            self.dirty |=
+                visitor.stats().received != before || pending != self.lobby.browse.pending;
+        }
         if let Screen::Game(play) = &mut self.screen {
             if let Err(e) = play.advance(delta, !self.focused || play.paused()) {
                 self.recover(e)?;
+                return Ok(false);
+            } else if play
+                .game
+                .status()
+                .is_some_and(|s| s.place == carve_net::browse::Place::Lobby)
+            {
+                let menu = Screen::menu(&self.display)?;
+                let Screen::Game(old) = std::mem::replace(&mut self.screen, menu) else {
+                    anyhow::bail!("missing active scene")
+                };
+                let visitor = old.game.into_remote().context("missing Hub connection")?;
+                self.park(Box::new(visitor))?;
                 return Ok(false);
             } else if let Some(map) = play.game.changing_to() {
                 let name = map.to_owned();
@@ -637,6 +726,10 @@ impl Session {
                 )
             }
             Screen::Menu(_) if self.loading() => Some(now + Duration::from_millis(8)),
+            Screen::Menu(_) if self.visitor.is_some() => {
+                self.dirty |= self.lobby.poll();
+                Some(now + Duration::from_millis(12))
+            }
             Screen::Menu(_) if self.occluded || !self.display.visible() => None,
             Screen::Menu(_) => {
                 self.dirty |= self.lobby.poll();
@@ -672,9 +765,11 @@ impl Session {
         use WindowEvent::*;
         let mut button_source = None;
         let mut intent = Intent::None;
+        let room_confirm = self.lobby.room_confirm;
         let previous_fullscreen = self.lobby.options.fullscreen;
         match event {
-            CloseRequested | Destroyed => return Ok(true),
+            Destroyed => return Ok(true),
+            CloseRequested => intent = Intent::Quit,
             Resized(size) => {
                 self.display.resize(&mut self.screen, size)?;
                 self.next_frame = Instant::now();
@@ -748,6 +843,29 @@ impl Session {
             self.fullscreen();
         }
         if let Screen::Game(p) = &mut self.screen {
+            if let Some((expected, attempt)) = room_confirm
+                && intent == expected
+                && self.lobby.room_confirm.is_none()
+            {
+                if p.game.attempt() != attempt {
+                    self.lobby
+                        .error("The run changed. Please select the action again.");
+                    return Ok(false);
+                }
+                return self.intent(intent);
+            }
+            if intent.confirms_room_change(&p.game) {
+                p.ui.protection.cancel();
+                if !p.paused() {
+                    self.lobby.overlay(p, Page::Home);
+                }
+                self.lobby.palette = None;
+                self.lobby.hits.clear();
+                self.lobby.hover = None;
+                self.lobby.room_confirm = Some((intent, p.game.attempt()));
+                self.grab();
+                return Ok(false);
+            }
             let requested = intent;
             intent =
                 p.ui.protection
@@ -762,6 +880,7 @@ impl Session {
         self.intent(intent)
     }
     fn finish(&mut self) -> Result<()> {
+        self.visitor = None;
         if let Screen::Game(p) = &mut self.screen {
             p.game.disconnect();
         }

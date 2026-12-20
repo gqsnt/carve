@@ -68,6 +68,27 @@ impl Intent {
         }
     }
 
+    pub fn confirms_room_change(&self, game: &Game) -> bool {
+        self.leaves_room()
+            && game
+                .status()
+                .is_some_and(|s| s.place == carve_net::browse::Place::Solo)
+            && (game.view.hud.saved > 0 || game.view.hud.phase == Phase::Running)
+    }
+    fn leaves_room(&self) -> bool {
+        matches!(
+            self,
+            Self::Browse(carve_net::browse::Ask::Solo(_) | carve_net::browse::Ask::Leave)
+                | Self::Navigate(_)
+                | Self::Link(_)
+                | Self::Map(_)
+                | Self::Connect(_)
+                | Self::Disconnect
+                | Self::Quit
+        ) || self
+            .command()
+            .is_some_and(|c| matches!(c.action, Action::Channel | Action::World))
+    }
     fn protected(&self) -> bool {
         use Action::*;
         match self {

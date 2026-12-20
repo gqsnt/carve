@@ -186,6 +186,24 @@ impl Canvas<'_> {
     fn rank_header(&mut self, m: &mut Menu<'_>, a: Area, r: &Records) {
         let y = a.top - 45.;
         let mut x = a.end();
+        if m.live.is_vip() {
+            let (label, on) = if !m.live.solo() {
+                ("Solo Room", false)
+            } else if m.live.map == Some(r.map.map) {
+                ("Close Solo Room", false)
+            } else {
+                ("Set Room Map", true)
+            };
+            let width = self.width(Body, label) + 35.;
+            self.chip(
+                m,
+                [x - width, y - 19., width, 38.],
+                Action::Browse(B::Room),
+                label,
+                on,
+            );
+            x -= width + 7.;
+        }
         if let Some(channel) = r.map.running_channel {
             if m.live.current_channel() == Some(channel) {
                 self.right(Body, "Playing", x, y, MINT);

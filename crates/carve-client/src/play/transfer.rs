@@ -25,6 +25,46 @@ pub(super) fn same_scene(a: &carve_net::ServerInfo, b: &carve_net::ServerInfo) -
         && a.features == b.features
 }
 
+enum Source<'a> {
+    World(&'a mut Play),
+    Lobby(
+        &'a mut carve_net::Remote,
+        [u32; 2],
+        &'a mut Option<(String, bool)>,
+    ),
+}
+impl Source<'_> {
+    fn attempt(&self) -> u64 {
+        match self {
+            Self::World(p) => p.game.attempt(),
+            Self::Lobby(..) => 0,
+        }
+    }
+    fn transition(&self) -> Option<WorldTransition> {
+        match self {
+            Self::World(p) => p.game.transition(),
+            Self::Lobby(r, ..) => r.transition(),
+        }
+    }
+    fn prepared(&mut self, ready: Prepared) -> Result<()> {
+        match self {
+            Self::World(p) => p.game.prepared(ready),
+            Self::Lobby(r, ..) => r.prepared(ready),
+        }
+    }
+    fn fail(&mut self, destination: Destination, e: anyhow::Error) {
+        let _ = self.prepared(Prepared {
+            destination,
+            ready: false,
+        });
+        let message = format!("Transfer cancelled  •  {e}");
+        match self {
+            Self::World(p) => p.ui.message(&message),
+            Self::Lobby(_, _, note) => **note = Some((message, true)),
+        }
+    }
+}
+
 type Worker = JoinHandle<Result<Box<PreparedScene>>>;
 
 /// At most one other scene can own resources. Until Commit the current
@@ -97,22 +137,21 @@ impl Transfer {
     fn prewarm(
         &mut self,
         offer: WorldTransition,
-        play: &Play,
+        source: &Source<'_>,
         options: &Options,
         gpu: &Gpu,
         format: TextureFormat,
     ) -> Result<()> {
-        let route = play
-            .game
-            .resume()
-            .context("missing Hub grant")?
-            .preflight(offer);
+        let (lease, size) = match source {
+            Source::World(p) => (p.game.resume(), p.size),
+            Source::Lobby(r, size, _) => (r.resume(), *size),
+        };
+        let route = lease.context("missing Hub grant")?.preflight(offer);
         let mut options = options.clone();
         // An explicit CLI BSP or cache pins the initial join only.
         // Retain the endpoint and map library across a world change.
         let address = options.connect.context("missing Hub address")?;
         options.select_remote(address);
-        let size = play.size;
         let gpu = gpu.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let aborted = cancel.clone();
@@ -128,7 +167,7 @@ impl Transfer {
             })?;
         self.warm = Some(Warm {
             offer,
-            attempt: play.game.attempt(),
+            attempt: source.attempt(),
             worker: Some(thread),
             scene: None,
             committing: None,
@@ -136,14 +175,6 @@ impl Transfer {
             started,
         });
         Ok(())
-    }
-
-    fn fail(p: &mut Play, destination: Destination, e: anyhow::Error) {
-        let _ = p.game.prepared(Prepared {
-            destination,
-            ready: false,
-        });
-        p.ui.message(&format!("Transfer cancelled  •  {e}"));
     }
 
     /// Returns true only after a Commit has activated its authenticated scene.
@@ -154,26 +185,62 @@ impl Transfer {
         gpu: &Gpu,
         format: TextureFormat,
     ) -> Result<bool> {
-        if !self.reap() {
+        let Some((loaded, commit)) = self.advance(Source::World(old), options, gpu, format)? else {
             return Ok(false);
+        };
+        loaded.activate(old, options, commit)?;
+        Ok(true)
+    }
+    pub fn poll_lobby(
+        &mut self,
+        visitor: &mut Option<Box<carve_net::Remote>>,
+        lobby: &mut crate::lobby::Lobby,
+        gpu: &Gpu,
+        format: TextureFormat,
+        size: [u32; 2],
+    ) -> Result<Option<Box<Play>>> {
+        let Some(remote) = visitor.as_deref_mut() else {
+            return Ok(None);
+        };
+        let source = Source::Lobby(remote, size, &mut lobby.note);
+        let Some((loaded, commit)) = self.advance(source, &lobby.options, gpu, format)? else {
+            return Ok(None);
+        };
+        let remote = visitor.take().context("missing Hub session")?;
+        Ok(Some(Box::new(loaded.enter(
+            &lobby.options,
+            *remote,
+            commit,
+        )?)))
+    }
+
+    fn advance(
+        &mut self,
+        mut source: Source<'_>,
+        options: &Options,
+        gpu: &Gpu,
+        format: TextureFormat,
+    ) -> Result<Option<(Box<PreparedScene>, Instant)>> {
+        if !self.reap() {
+            return Ok(None);
         }
-        let incoming = old.game.transition();
+        let incoming = source.transition();
         let Some(w) = self.warm.as_mut() else {
             if let Some(t) = incoming
                 && t.phase == Phase::Prepare
                 && self.tried != Some(t.destination)
             {
                 self.tried = Some(t.destination);
-                if let Err(e) = self.prewarm(t, old, options, gpu, format) {
-                    Self::fail(old, t.destination, e)
+                if let Err(e) = self.prewarm(t, &source, options, gpu, format) {
+                    source.fail(t.destination, e)
                 }
             }
-            return Ok(false);
+            return Ok(None);
         };
         let destination = w.offer.destination;
         if incoming.is_none_or(|t| t.destination != destination || t.phase == Phase::Abort) {
             self.cancel();
-            return Ok(false);
+            return Ok(None);
         }
         if let Some(t) = incoming
             && !same_scene(&t.info, &w.offer.info)
@@ -181,14 +248,14 @@ impl Transfer {
             self.cancel();
             anyhow::ensure!(t.phase != Phase::Commit, "prepared scene changed");
             self.tried = Some(destination);
-            Self::fail(old, destination, anyhow::anyhow!("preload scene changed"));
-            return Ok(false);
+            source.fail(destination, anyhow::anyhow!("preload scene changed"));
+            return Ok(None);
         }
-        if w.attempt != old.game.attempt() && w.scene.is_none() {
+        if w.attempt != source.attempt() && w.scene.is_none() {
             self.cancel();
             self.tried = Some(destination);
-            Self::fail(old, destination, anyhow::anyhow!("attempt changed"));
-            return Ok(false);
+            source.fail(destination, anyhow::anyhow!("attempt changed"));
+            return Ok(None);
         }
         if let Some(t) = w.worker.take_if(|t| t.is_finished()) {
             match t
@@ -198,11 +265,11 @@ impl Transfer {
                 Ok(scene) => w.scene = Some(scene),
                 Err(e) => {
                     self.warm = None;
-                    Self::fail(old, destination, e);
-                    return Ok(false);
+                    source.fail(destination, e);
+                    return Ok(None);
                 }
             }
-            old.game.prepared(Prepared {
+            source.prepared(Prepared {
                 destination,
                 ready: true,
             })?;
@@ -213,18 +280,31 @@ impl Transfer {
             );
         }
         let Some(offer) = incoming.filter(|o| o.phase == Phase::Commit) else {
-            return Ok(false);
+            return Ok(None);
         };
         let commit = *w.committing.get_or_insert_with(Instant::now);
         let scene = w.scene.as_ref().context("missing prepared scene")?;
-        if !scene.poll_commit(&mut old.game, offer)? {
-            return Ok(false);
+        let entered = match source {
+            Source::World(old) => scene.poll_commit(&mut old.game, offer)?,
+            Source::Lobby(remote, ..) => {
+                anyhow::ensure!(
+                    scene
+                        .level
+                        .info
+                        .is_some_and(|i| same_scene(&i, &offer.info))
+                        && offer.info.identity.same_gameplay(scene.arena.identity),
+                    "prepared scene changed"
+                );
+                remote.poll_commit(&scene.arena.map, offer)?
+            }
+        };
+        if !entered {
+            return Ok(None);
         }
         let loaded = w.scene.take().context("missing destination")?;
-        loaded.activate(old, options, commit)?;
         self.warm = None;
         self.tried = None;
-        Ok(true)
+        Ok(Some((loaded, commit)))
     }
 }
 

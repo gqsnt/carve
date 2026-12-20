@@ -119,6 +119,12 @@ impl Game {
         }
     }
 
+    pub fn status(&self) -> Option<carve_net::browse::Status> {
+        self.link.status()
+    }
+    pub fn into_remote(self) -> Option<Remote> {
+        self.link.into_remote()
+    }
     pub fn hub(&self) -> Option<&carve_net::world::HubSummary> {
         #[cfg(test)]
         if let Some(h) = self.test_hub.as_deref() {

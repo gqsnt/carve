@@ -76,16 +76,26 @@ impl Lobby {
                 },
                 Action::Disconnect,
             );
-            for d in &self.live.worlds {
-                if let Some(to) = d.to {
-                    p.add("Channel", &d.row.label, Action::World(to));
-                }
-            }
             for style in carve_sim::Style::ALL {
                 p.add("Style", style.label(), Action::Style(style));
             }
         }
         if self.live.current_hub {
+            if self.live.map.is_some() {
+                p.add(
+                    "Session",
+                    self.live.leave_label(),
+                    Action::Browse(BrowseAction::Leave),
+                );
+            } else {
+                p.add("Hub", "Maps  !maps", Action::Open(Page::HubMaps));
+                p.add("Session", "Disconnect", Action::Disconnect);
+            }
+            for d in &self.live.worlds {
+                if let Some(to) = d.to {
+                    p.add("Channel", &d.row.label, Action::World(to));
+                }
+            }
             self.browse.find_maps(&p.query);
             if let Some(matches) = &self.browse.matches {
                 for (i, map) in matches.rows.iter().enumerate() {

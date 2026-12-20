@@ -224,11 +224,16 @@ impl Session {
                 }
             }
             Intent::Browse(ask) => {
-                if let Screen::Game(p) = &mut self.screen {
-                    let request = self.lobby.browse.request(ask);
-                    if let Err(e) = p.game.browse(request) {
-                        self.lobby.error(e);
-                    }
+                let request = self.lobby.browse.request(ask);
+                let result = if let Some(remote) = &mut self.visitor {
+                    remote.browse(request)
+                } else if let Screen::Game(p) = &mut self.screen {
+                    p.game.browse(request)
+                } else {
+                    anyhow::bail!("missing Hub session")
+                };
+                if let Err(e) = result {
+                    self.lobby.error(e)
                 }
             }
             Intent::Panel(line) => {
@@ -239,6 +244,12 @@ impl Session {
                 }
             }
             Intent::Command(_) | Intent::Navigate(_) | Intent::Ask(..) => {
+                if let Some(visitor) = &mut self.visitor
+                    && let Intent::Navigate(to) = intent
+                    && let Err(e) = visitor.navigate(to)
+                {
+                    self.lobby.error(e)
+                }
                 if let Screen::Game(p) = &mut self.screen {
                     let stance = p.game.stance();
                     let owner = intent.command_owner(stance);
@@ -351,8 +362,12 @@ impl Session {
                 self.load(link.address.to_string())?;
             }
             Intent::Connect(addr) => {
-                self.lobby.options.select_remote(addr);
-                self.load(addr.to_string())?;
+                if self.lobby.options.connect == Some(addr) && self.lobby.live.current_hub {
+                    self.lobby.open(Page::Home);
+                } else {
+                    self.lobby.options.select_remote(addr);
+                    self.load_with(addr.to_string(), super::Entry::Lobby)?;
+                }
             }
             Intent::None => (),
         }

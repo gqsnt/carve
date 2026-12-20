@@ -1,5 +1,5 @@
 use super::*;
-use crate::lobby::Tab;
+use crate::lobby::{BrowseAction, Tab};
 use carve_net::menu::{Choice, Kind};
 use carve_plugins::Stance;
 use carve_sim::Style;
@@ -8,6 +8,47 @@ impl Canvas<'_> {
     pub(in crate::render::hud::lobby) fn pages(&mut self, m: &mut Menu<'_>) {
         self.halo = false;
         let a = Area::new(self.size);
+        if let Some((intent, _)) = m.room_confirm {
+            use crate::interface::Intent;
+            let (title, action) = match intent {
+                Intent::Browse(carve_net::browse::Ask::Solo(_)) => {
+                    ("Change room map?", "Set Room Map")
+                }
+                Intent::Browse(carve_net::browse::Ask::Leave) => {
+                    ("Close Solo Room?", "Close Solo Room")
+                }
+                Intent::Disconnect => ("Close room and disconnect?", "Disconnect"),
+                Intent::Quit => ("Close room and quit?", "Quit"),
+                _ => ("Leaving closes your Solo Room", "Continue"),
+            };
+            let x = (self.size[0] - 510.) * 0.5;
+            let y = (self.size[1] - 188.) * 0.5;
+            self.rect([0., 0., self.size[0], self.size[1]], 0., [0, 6, 16, 130]);
+            self.panel([x, y, 510., 188.], PAPER);
+            self.text(Label, title, x + 25., y + 40., WHITE);
+            self.text(
+                Body,
+                "Your current run and saved locations will be cleared.",
+                x + 25.,
+                y + 79.,
+                DULL,
+            );
+            self.button(
+                m,
+                [x + 25., y + 120., 209., 42.],
+                Action::Confirm(false),
+                "Esc   Cancel",
+                false,
+            );
+            self.button(
+                m,
+                [x + 248., y + 120., 237., 42.],
+                Action::Confirm(true),
+                action,
+                true,
+            );
+            return;
+        }
         let y = a.top - 116.;
         let left = a.x - 27.;
         let width = a.w + 54.;
@@ -73,12 +114,15 @@ impl Canvas<'_> {
             self.rect(pill, 23., if hot { ACTIVE } else { [16, 46, 54, 255] });
             self.rect([x + 14., y - 4., 8., 8.], 4., MINT);
             let name = if m.live.current_hub {
-                let ch = m
-                    .live
-                    .worlds
-                    .iter()
-                    .find(|d| d.current)
-                    .map_or("Hub Lobby", |d| d.row.label.as_str());
+                let ch = if m.live.solo() {
+                    "Solo Room"
+                } else {
+                    m.live
+                        .worlds
+                        .iter()
+                        .find(|d| d.current)
+                        .map_or("Hub Lobby", |d| d.row.label.as_str())
+                };
                 caption!("{} · {ch}", m.live.name)
             } else {
                 caption!("Local")
@@ -184,6 +228,15 @@ impl Canvas<'_> {
             y + 12.,
             DULL,
         );
+        if m.has_session() && m.live.status.is_some() {
+            self.chip(
+                m,
+                [a.end() - 314., y - 18., 177., 36.],
+                Action::Browse(BrowseAction::Leave),
+                m.live.leave_label(),
+                false,
+            );
+        }
         self.button(
             m,
             [a.end() - 127., y - 18., 127., 36.],
@@ -209,6 +262,35 @@ impl Canvas<'_> {
     fn destinations(&mut self, m: &mut Menu<'_>, mut a: Area) {
         self.workspace(m, a);
         a.top += 54.;
+        if m.live.solo()
+            && let Some(map) = m.live.map
+        {
+            self.panel([a.x, a.top, a.w - 17., 69.], [16, 49, 58, 225]);
+            self.text(Label, "Solo Room", a.x + 21., a.top + 22., MINT);
+            self.text(Small, "Playing", a.x + 21., a.top + 48., MINT);
+            self.text(
+                Mono,
+                self.fit(Mono, &map, a.w * 0.33),
+                a.x + a.w * 0.32,
+                a.top + 34.,
+                WHITE,
+            );
+            self.button(
+                m,
+                [a.end() - 292., a.top + 16., 145., 36.],
+                Action::Open(Page::HubMaps),
+                "Change Map",
+                false,
+            );
+            self.button(
+                m,
+                [a.end() - 137., a.top + 16., 94., 36.],
+                Action::Browse(BrowseAction::Leave),
+                "Close",
+                false,
+            );
+            a.top += 78.;
+        }
         let rh = a.rows(m, 76., 0.).min(92.);
         for i in m.out.offset..(m.out.offset + m.out.visible).min(m.count()) {
             let item = &m.source.live.worlds[i];

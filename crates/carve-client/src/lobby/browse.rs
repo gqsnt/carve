@@ -33,6 +33,8 @@ pub enum BrowseAction {
         spec: bool,
     },
     Nominate,
+    Room,
+    Leave,
 }
 
 #[derive(Default)]
@@ -181,6 +183,33 @@ impl Lobby {
         if let Err(e) = g.poll_menu() {
             self.error(e)
         }
+        self.exchange(|request| {
+            if let Some(request) = request {
+                g.browse(request)?;
+            }
+            Ok(g.take_browse())
+        });
+    }
+
+    pub fn sync_visitor(&mut self, remote: &mut carve_net::Remote) {
+        self.live.name = Text::from(&remote.info.name).unwrap_or_default();
+        self.live.online = remote.hub().map_or(0, |h| h.total);
+        self.live.map = None;
+        self.live.bhop = remote.info.mode == Mode::Bhop;
+        self.live.status = remote.status();
+        self.live.directory(0, remote.hub());
+        self.exchange(|request| {
+            if let Some(request) = request {
+                remote.browse(request)?;
+            }
+            Ok(remote.take_browse())
+        });
+    }
+
+    fn exchange(
+        &mut self,
+        exchange: impl FnOnce(Option<Request>) -> Result<Option<carve_net::browse::Response>>,
+    ) {
         if self.live.sheet.is_none() && self.live.request.is_some() && self.palette.is_none() {
             match self.page {
                 Page::Ranks => {
@@ -220,17 +249,20 @@ impl Lobby {
             }
         }
         let b = &mut self.browse;
-        if let Some(ask) = b.queued.take() {
-            let request = b.request(ask);
-            if let Err(e) = g.browse(request) {
+        let request = b.queued.take().map(|ask| {
+            b.sent = Some(Instant::now());
+            b.request(ask)
+        });
+        let reply = match exchange(request) {
+            Ok(reply) => reply,
+            Err(e) => {
                 b.pending = false;
                 self.error(e);
                 return;
             }
-            b.sent = Some(Instant::now());
-        }
-        if let Some(reply) = g.take_browse()
-            && reply.serial == b.serial
+        };
+        if let Some(reply) = reply
+            && (reply.serial == b.serial || reply.serial == u32::MAX)
         {
             b.pending = false;
             b.sent = None;
@@ -367,6 +399,30 @@ impl Lobby {
                         row_index: index,
                     }
                 }));
+            }
+            Room => {
+                ensure!(self.live.is_vip(), "VIP membership required");
+                let map = self
+                    .browse
+                    .records
+                    .as_ref()
+                    .context("Waiting for records")?
+                    .map
+                    .map;
+                return Ok(Intent::Browse(
+                    if self.live.solo() && self.live.map == Some(map) {
+                        Ask::Leave
+                    } else {
+                        Ask::Solo(map)
+                    },
+                ));
+            }
+            Leave => {
+                ensure!(
+                    self.live.current_hub && self.has_session(),
+                    "Already in the Hub Lobby"
+                );
+                return Ok(Intent::Browse(Ask::Leave));
             }
             Nominate => {
                 let r = self

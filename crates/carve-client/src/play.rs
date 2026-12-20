@@ -471,33 +471,23 @@ impl PreparedScene {
         prior: Option<&carve_net::auth::Resume>,
         running: impl Fn() -> bool,
     ) -> Result<Play> {
-        let Self {
-            level,
-            practice,
-            arena,
-            world,
-            hud,
-            actors,
-            size,
-            #[cfg(feature = "audio")]
-            soundscape,
-        } = self;
-        let mut game = if let Some(address) = o.connect {
+        let mut scene = self;
+        let game = if let Some(address) = o.connect {
             let mut remote = Remote::connect_resume(
                 address,
                 &o.name,
-                arena.identity,
-                &arena.map,
+                scene.arena.identity,
+                &scene.arena.map,
                 carve_net::auth::Credentials {
                     ticket: o.ticket()?.as_ref(),
                     resume: prior,
                     trust: &carve_net::HubTrust::Pinned(vec![
-                        level.hub_key.context("missing verified Hub signer")?,
+                        scene.level.hub_key.context("missing verified Hub signer")?,
                     ]),
                 },
                 &running,
             )?;
-            if let Some(info) = level.info {
+            if let Some(info) = scene.level.info {
                 ensure!(
                     remote.info.map.eq_ignore_ascii_case(&info.map),
                     "Server changed level during connection"
@@ -511,11 +501,38 @@ impl PreparedScene {
             {
                 remote.navigate(action)?;
             }
-            Game::remote(arena, remote, o.binds.clone())
+            if remote.status().is_none() {
+                remote.browse(carve_net::browse::Request {
+                    serial: u32::MAX,
+                    ask: carve_net::browse::Ask::Status,
+                })?;
+            }
+            Game::remote(scene.arena.clone(), remote, o.binds.clone())
         } else {
-            let server = *practice.context("missing prepared practice server")?;
+            let server = *scene
+                .practice
+                .take()
+                .context("missing prepared practice server")?;
             Game::local(Local::new(server, &o.name)?, o.binds.clone())?
         };
+        scene.build(o, game)
+    }
+    fn enter(self, o: &Options, remote: Remote, commit: Instant) -> Result<Play> {
+        let game = Game::remote(self.arena.clone(), remote, o.binds.clone());
+        let mut play = self.build(o, game)?;
+        play.committed = Some(commit);
+        Ok(play)
+    }
+    fn build(self, o: &Options, mut game: Game) -> Result<Play> {
+        let Self {
+            world,
+            hud,
+            actors,
+            size,
+            #[cfg(feature = "audio")]
+            soundscape,
+            ..
+        } = self;
         report_level(&game, o);
         #[cfg(feature = "audio")]
         if let Some(scene) = soundscape {

@@ -10,6 +10,9 @@ pub mod flags {
     pub const LOCKED: u16 = 4;
     pub const UNRANKED: u16 = 32;
     pub const WATCH_ONLY: u16 = 64;
+    /// Existing forward-compatible flag word. Staff entries are available
+    /// via explicit navigation, outside the public channel selector.
+    pub const RESTRICTED: u16 = 128;
 }
 
 #[repr(u8)]
