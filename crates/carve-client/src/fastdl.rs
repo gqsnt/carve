@@ -1,6 +1,9 @@
 //! Download staging belongs to the cancellable loading worker. A remote
 //! name is never a cache path. Cached artifacts are immutable by digest.
-use crate::cache::{Decoded, Reads};
+use crate::{
+    cache::{Decoded, Reads},
+    loading::{LoadProgress, Phase},
+};
 use anyhow::{Context, Result, ensure};
 use carve_net::{Download, Format, Manifest, ServerInfo};
 use sha2::{Digest, Sha256};
@@ -100,7 +103,6 @@ fn agent(loopback: bool) -> Agent {
         .timeout_resolve(Some(Duration::from_secs(3)))
         .timeout_connect(Some(Duration::from_secs(4)))
         .timeout_per_read(Some(Duration::from_secs(5)))
-        .timeout_global(Some(Duration::from_secs(120)))
         .build();
     Agent::with_parts(config, DefaultConnector::new(), PublicOnly(loopback))
 }
@@ -115,6 +117,7 @@ fn transfer(
     input: impl Read,
     mut out: impl Write,
     file: &Download,
+    progress: &LoadProgress,
     running: &impl Fn() -> bool,
 ) -> Result<()> {
     let mut hash = Sha256::new();
@@ -131,6 +134,7 @@ fn transfer(
         ensure!(total <= file.bytes, "FastDL size exceeded");
         hash.update(&buf[..n]);
         out.write_all(&buf[..n])?;
+        progress.advance(n as u64);
     }
     ensure!(total == file.bytes, "FastDL incomplete body");
     ensure!(
@@ -203,8 +207,34 @@ pub struct Ready {
     pub visual: Option<PathBuf>,
     pub(crate) data: Decoded,
 }
+pub(crate) struct Fetch<'a> {
+    pub info: ServerInfo,
+    pub manifest: &'a Manifest,
+    pub progress: &'a LoadProgress,
+}
+
+/// Use the very same selection for staging and for progress. A matching
+/// local BSP is never part of the transfer, even if the server advertises it.
+fn selected(manifest: &Manifest, local: bool) -> Result<[Option<&Download>; 3]> {
+    let find = |kind| manifest.files.iter().find(|f| f.format == kind);
+    let visual = find(Format::CvmapVis);
+    let simulation = find(Format::CvmapSim);
+    let bsp = if local { None } else { find(Format::Bsp) };
+    ensure!(
+        local || bsp.is_some() || (visual.is_some() && simulation.is_some()),
+        "This server needs a local CS:S map. Check maps_dir in client.toml."
+    );
+    Ok([visual, bsp, simulation])
+}
+
 impl FastDl {
-    fn stage(&self, dir: &Path, file: &Download, running: &impl Fn() -> bool) -> Result<Staged> {
+    fn stage(
+        &self,
+        dir: &Path,
+        file: &Download,
+        progress: &LoadProgress,
+        running: &impl Fn() -> bool,
+    ) -> Result<Staged> {
         file.validate()?;
         ensure!(running(), "download cancelled");
         let digest = carve_sim::manifest::hex(file.sha256);
@@ -214,7 +244,8 @@ impl FastDl {
         ensure!(!path.is_symlink(), "linked cache entry");
         if path.try_exists()? {
             ensure!(path.is_file(), "bad cache entry");
-            transfer(File::open(&path)?, std::io::sink(), file, running)?;
+            progress.phase(Phase::Verifying);
+            transfer(File::open(&path)?, std::io::sink(), file, progress, running)?;
             return Ok(Staged { temp: None, path });
         }
         ensure!(
@@ -229,6 +260,7 @@ impl FastDl {
                 && uri.host().is_some(),
             "bad FastDL endpoint"
         );
+        progress.phase(Phase::Downloading);
         let mut response = agent(self.allow_loopback).get(uri).call()?;
         ensure!(
             response.status() == 200,
@@ -250,7 +282,14 @@ impl FastDl {
             .create_new(true)
             .open(&target)?;
         let temp = Temp(target);
-        transfer(response.body_mut().as_reader(), &mut f, file, running)?;
+        transfer(
+            response.body_mut().as_reader(),
+            &mut f,
+            file,
+            progress,
+            running,
+        )?;
+        progress.phase(Phase::Verifying);
         f.sync_all()?;
         drop(f);
         Ok(Staged {
@@ -258,15 +297,19 @@ impl FastDl {
             path,
         })
     }
-    pub fn fetch(
+    pub(crate) fn fetch(
         &self,
         dir: &Path,
         local: Option<PathBuf>,
-        info: ServerInfo,
-        manifest: &Manifest,
+        job: Fetch<'_>,
         running: impl Fn() -> bool,
         current: impl FnOnce() -> Result<ServerInfo>,
     ) -> Result<Ready> {
+        let Fetch {
+            info,
+            manifest,
+            progress,
+        } = job;
         ensure!(self.enabled, "FastDL disabled");
         ensure!(
             manifest.content == info.identity.content(),
@@ -279,25 +322,24 @@ impl FastDl {
             .map_err(|_| anyhow::anyhow!("FastDL cache busy"))?;
         fs::create_dir_all(dir)?;
         ensure!(!dir.is_symlink(), "linked FastDL cache");
-        let find = |kind| manifest.files.iter().find(|f| f.format == kind);
+        let files = selected(manifest, local.is_some())?;
+        let total = files
+            .iter()
+            .flatten()
+            .try_fold(0u64, |sum, f| sum.checked_add(f.bytes))
+            .context("FastDL size overflow")?;
+        progress.begin(total);
+        let [visual, bsp, simulation] = files;
         let mut data = Decoded::default();
         let mut checked = |file: &Download| -> Result<Staged> {
-            let item = self.stage(dir, file, &running)?;
+            let item = self.stage(dir, file, progress, &running)?;
             let path = item.temp.as_ref().map_or(&item.path, |t| &t.0);
             check(&mut data, path, manifest, file)?;
             Ok(item)
         };
-        let vis = find(Format::CvmapVis).map(&mut checked).transpose()?;
-        let bsp = if local.is_none()
-            && (find(Format::Bsp).is_some() || vis.is_none() || find(Format::CvmapSim).is_none())
-        {
-            let spec = find(Format::Bsp)
-                .context("This server needs a local CS:S map. Check maps_dir in client.toml.")?;
-            Some(checked(spec)?)
-        } else {
-            None
-        };
-        let sim = find(Format::CvmapSim).map(&mut checked).transpose()?;
+        let vis = visual.map(&mut checked).transpose()?;
+        let bsp = bsp.map(&mut checked).transpose()?;
+        let sim = simulation.map(&mut checked).transpose()?;
         ensure!(running(), "download cancelled");
         let now = current()?;
         ensure!(

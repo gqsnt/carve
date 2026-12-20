@@ -208,6 +208,7 @@ impl InitialScene {
         let start = Instant::now();
         let decode = |mut level: Level| -> Result<_> {
             ensure!(running(), "Loading cancelled");
+            o.progress.phase(crate::loading::Phase::Building);
             let loaded = load_while(o, &mut level, running)?;
             Ok((level, loaded))
         };
@@ -297,6 +298,7 @@ impl PreparedScene {
         data: InitialScene,
         running: impl Fn() -> bool,
     ) -> Result<Self> {
+        o.progress.phase(crate::loading::Phase::Uploading);
         let InitialScene {
             level,
             mut arena,
@@ -471,6 +473,7 @@ impl PreparedScene {
         prior: Option<&carve_net::auth::Resume>,
         running: impl Fn() -> bool,
     ) -> Result<Play> {
+        o.progress.phase(crate::loading::Phase::Joining);
         let mut scene = self;
         let game = if let Some(address) = o.connect {
             let mut remote = Remote::connect_resume(

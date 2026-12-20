@@ -129,6 +129,8 @@ Hub starts with format byte 1, landing channel ID (`u16`), public population (`u
 
 Hello and public discovery always use public gravity. After the stateless cookie, a returning Prove can append a session ID and transfer serial (`u32` each) plus a 64-byte client signature binding both to the cookie and ephemeral client key. Serial zero selects the previously authorised generation when its server-side grant is still valid. A nonzero serial permits only a manifest preflight for that session's outstanding Prepare. An ordinary Join cannot redeem it. The encrypted exchange verifies the lease and account again. The old player keeps playing until Prepared, Commit and Enter succeed. Both Commit and Enter recheck access and the initiating attempt.
 
+Cold FastDL runs before admission. Each body read has a five-second stall timeout, with no global body deadline. In-session Prepare allows 90 seconds for local-only destinations and 30 minutes for destinations advertising FastDL. The active connection must keep sending inputs or Lobby heartbeats. Ten seconds of silence expires that transport. Retiring a destination can also withdraw an offer. Once the server publishes Commit, Enter still has 12 seconds.
+
 Automatic preparation shares a Hub-wide budget across prewarm and idle moves. It refills one credit per 8 ms and holds four credits. FastDL offers cost two credits to allow for a catalog and a final check. Other offers cost one. A locally verified authenticated transfer can skip the catalog entirely. A catalog exchange retries only a rate-limit refusal with jitter and cancellation checks. Join does not use this retry loop.
 
 ### Context

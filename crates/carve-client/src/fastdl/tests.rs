@@ -187,8 +187,32 @@ quota_mib=1
                 fs::read(level.cooked.as_ref().context("missing cooked")?)?,
                 cooked
             );
+            let total = (raw.len() + cooked.len()) as u64;
+            let p = options.progress.snapshot();
+            assert_eq!(
+                (p.done_bytes, p.total_bytes, p.network_bytes),
+                (total, total, total)
+            );
             let cached = options.resolve_level(|| true)?;
             assert_eq!(cached.path, level.path);
+            let p = options.progress.snapshot();
+            assert_eq!(
+                (p.done_bytes, p.total_bytes, p.network_bytes),
+                (total, total, 0)
+            );
+            assert_eq!(p.phase, Phase::Verifying);
+            // A matching local BSP removes exactly its own length.
+            fs::create_dir_all(&options.maps_dir)?;
+            let local = options.maps_dir.join("surf_after.bsp");
+            fs::write(&local, &raw)?;
+            let from_local = options.resolve_level(|| true)?;
+            assert_eq!(from_local.path, local);
+            let p = options.progress.snapshot();
+            assert_eq!(
+                (p.done_bytes, p.total_bytes, p.network_bytes),
+                (cooked.len() as u64, cooked.len() as u64, 0)
+            );
+            fs::remove_file(local)?;
             let (_, client, _) = play::load(&options, &mut level)?;
             assert_eq!(level.decoded.reads.sim, 1);
             assert_eq!(arena.identity, client.identity);
@@ -244,9 +268,36 @@ fn address_guard_limits_cancel_and_ownership() -> Result<()> {
         url: url.clone(),
         rights: "fixture".into(),
     };
-    assert!(transfer(&b"abc"[..], std::io::sink(), &file, &|| false).is_err());
-    assert!(transfer(&b"abcd"[..], std::io::sink(), &file, &|| true).is_err());
-    assert!(transfer(&b"ab"[..], std::io::sink(), &file, &|| true).is_err());
+    assert!(
+        transfer(
+            &b"abc"[..],
+            std::io::sink(),
+            &file,
+            &LoadProgress::default(),
+            &|| false
+        )
+        .is_err()
+    );
+    assert!(
+        transfer(
+            &b"abcd"[..],
+            std::io::sink(),
+            &file,
+            &LoadProgress::default(),
+            &|| true
+        )
+        .is_err()
+    );
+    assert!(
+        transfer(
+            &b"ab"[..],
+            std::io::sink(),
+            &file,
+            &LoadProgress::default(),
+            &|| true
+        )
+        .is_err()
+    );
     assert!(
         Download {
             bytes: (512 << 20) + 1,
@@ -261,7 +312,10 @@ fn address_guard_limits_cancel_and_ownership() -> Result<()> {
         allow_loopback: true,
         quota_mib: 0,
     };
-    assert!(dl.stage(&root, &file, &|| true).is_err());
+    assert!(
+        dl.stage(&root, &file, &LoadProgress::default(), &|| true)
+            .is_err()
+    );
     dl.quota_mib = 1;
     std::thread::scope(|scope| -> Result<()> {
         let worker=scope.spawn(||->Result<()>{
@@ -271,7 +325,7 @@ fn address_guard_limits_cancel_and_ownership() -> Result<()> {
             Ok(())
         });
         let err = dl
-            .stage(&root, &file, &|| true)
+            .stage(&root, &file, &LoadProgress::default(), &|| true)
             .err()
             .context("accepted redirect")?;
         assert!(err.to_string().contains("redirect"), "{err:#}");
@@ -360,14 +414,34 @@ fn visual_pair_with_no_bsp_checks_rights_before_activation() -> Result<()> {
         let mut duplicate = manifest.clone();
         duplicate.files.push(manifest.files[0].clone());
         assert!(duplicate.encode().is_err());
-        let ready = prefs.fetch(&cache, None, info, &manifest, || true, || Ok(info));
+        let ready = prefs.fetch(
+            &cache,
+            None,
+            Fetch {
+                info,
+                manifest: &manifest,
+                progress: &LoadProgress::default(),
+            },
+            || true,
+            || Ok(info),
+        );
         if valid {
             let pair = ready?;
             let unlicensed = cooked::cook(&bsp.level()?, source, cooked::Provenance::LocalCache)?;
             let mut unsafe_source = manifest.clone();
             unsafe_source.files[0] = spec(Format::CvmapSim, &unlicensed)?;
             let denied = prefs
-                .fetch(&cache, None, info, &unsafe_source, || true, || Ok(info))
+                .fetch(
+                    &cache,
+                    None,
+                    Fetch {
+                        info,
+                        manifest: &unsafe_source,
+                        progress: &LoadProgress::default(),
+                    },
+                    || true,
+                    || Ok(info),
+                )
                 .err()
                 .context("accepted local simulation")?;
             ensure!(denied.to_string().contains("provenance"), "{denied:#}");
@@ -375,7 +449,17 @@ fn visual_pair_with_no_bsp_checks_rights_before_activation() -> Result<()> {
             wrong.content.supplement_sha256[0] ^= 1;
             assert!(
                 prefs
-                    .fetch(&cache, None, info, &wrong, || true, || Ok(info))
+                    .fetch(
+                        &cache,
+                        None,
+                        Fetch {
+                            info,
+                            manifest: &wrong,
+                            progress: &LoadProgress::default()
+                        },
+                        || true,
+                        || Ok(info)
+                    )
                     .is_err()
             );
             let mut oversize = manifest.clone();
@@ -930,6 +1014,61 @@ fn fastdl_and_resume_keep_the_original_signer_during_dual_pin_rotation() -> Resu
         }
         worker.join().ok().context("client panicked")??;
         assert_eq!(requests, 2);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "real 123-second throttled HTTP response on loopback"]
+fn streaming_for_more_than_120_seconds_keeps_making_progress() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let data: Vec<u8> = (0..=41).collect();
+    let file = Download {
+        format: Format::Bsp,
+        bytes: data.len() as u64,
+        sha256: Sha256::digest(&data).into(),
+        url: format!("http://{}/fixture", listener.local_addr()?),
+        rights: "test".into(),
+    };
+    let root = directory()?;
+    let progress = LoadProgress::default();
+    progress.begin(file.bytes);
+    let start = Instant::now();
+    std::thread::scope(|s| -> Result<()> {
+        let http = s.spawn(|| -> Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+            let _ = stream.read(&mut [0; 2048])?;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                data.len()
+            )?;
+            for &byte in &data {
+                if byte > 0 {
+                    std::thread::sleep(Duration::from_secs(3));
+                    let p = progress.snapshot();
+                    assert_eq!(p.phase, Phase::Downloading);
+                    assert_eq!(p.done_bytes, u64::from(byte));
+                }
+                stream.write_all(&[byte])?;
+            }
+            Ok(())
+        });
+        let dl = FastDl {
+            allow_loopback: true,
+            ..Default::default()
+        };
+        let staged = dl.stage(&root, &file, &progress, &|| true)?;
+        http.join()
+            .map_err(|_| anyhow::anyhow!("HTTP worker failed"))??;
+        assert_eq!(fs::read(staged.commit()?)?, data);
+        assert!(start.elapsed() > Duration::from_secs(120));
+        let p = progress.snapshot();
+        assert_eq!(p.total_bytes, file.bytes);
+        assert_eq!(p.network_bytes, file.bytes);
+        assert_eq!(p.done_bytes, file.bytes);
+        println!("streaming progress {p:?}, elapsed {:?}", start.elapsed());
         Ok(())
     })
 }

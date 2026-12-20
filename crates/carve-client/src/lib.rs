@@ -9,6 +9,7 @@ pub mod game;
 pub mod input;
 pub mod interface;
 pub mod link;
+pub mod loading;
 pub mod lobby;
 #[cfg(any(test, feature = "qualification"))]
 pub mod offscreen;

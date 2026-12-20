@@ -148,6 +148,7 @@ pub struct Level {
 
 #[derive(Clone, Debug)]
 pub struct Options {
+    pub progress: std::sync::Arc<crate::loading::LoadProgress>,
     pub profile: Profile,
     pub page: Page,
     pub maps_dir: PathBuf,
@@ -320,6 +321,7 @@ impl Options {
             #[cfg(any(test, feature = "qualification"))]
             capture: Default::default(),
             page: Page::Home,
+            progress: Default::default(),
             profile,
         };
         let o = &mut options;
@@ -813,8 +815,11 @@ impl Options {
                 let ready = prefs.fetch(
                     &cache.join("fastdl"),
                     local,
-                    info,
-                    manifest,
+                    crate::fastdl::Fetch {
+                        info,
+                        manifest,
+                        progress: &self.progress,
+                    },
                     &running,
                     || {
                         ensure!(running(), "World changed");

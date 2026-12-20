@@ -261,12 +261,17 @@ pub(crate) struct Travel {
     pub commit: Option<Instant>,
 }
 impl Travel {
-    pub fn abort(self, now: Instant, running: bool, ready: Option<bool>) -> bool {
+    pub fn abort(self, now: Instant, running: bool, ready: Option<bool>, fastdl: bool) -> bool {
         ready == Some(false)
             || self.automatic && running && self.commit.is_none()
             || now.saturating_duration_since(self.commit.unwrap_or(self.started))
                 > if self.commit.is_some() {
                     seconds(12)
+                } else if fastdl {
+                    // A signed offer can include hundreds of MB. Allow a
+                    // slow link without retaining abandoned offers forever.
+                    // Transport expiry and destination retirement still win.
+                    seconds(30 * 60)
                 } else {
                     seconds(90)
                 }
@@ -334,6 +339,27 @@ mod tests {
         assert_eq!(state, Lifecycle::Despawned);
         Ok(())
     }
+    #[test]
+    fn active_fastdl_extends_only_prepare_and_abandonment_stays_bounded() {
+        let start = Instant::now();
+        let mut travel = Travel {
+            attempt: 0,
+            target: 1,
+            automatic: false,
+            watch: None,
+            started: start,
+            commit: None,
+        };
+        let late = start + seconds(165);
+        assert!(!travel.abort(late, false, None, true));
+        assert!(travel.abort(late, false, None, false));
+        assert!(travel.abort(late, false, Some(false), true));
+        assert!(travel.abort(start + seconds(1801), false, None, true));
+        travel.commit = Some(late);
+        assert!(!travel.abort(late + seconds(12), false, None, true));
+        assert!(travel.abort(late + seconds(13), false, None, true));
+    }
+
     #[test]
     fn static_tier_bounds() {
         let pool = Pool::Tiers([3, 6]);

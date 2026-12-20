@@ -416,7 +416,12 @@ impl ServerRuntime {
             .find(travel.target)
             .context("Destination unavailable")?;
         ensure!(
-            !travel.abort(now, false, ready),
+            !travel.abort(
+                now,
+                false,
+                ready,
+                offer.info.has(carve_net::ServerInfo::FASTDL)
+            ),
             "Preparation failed or timed out"
         );
         if enter.is_none() && (travel.commit.is_some() || ready != Some(true)) {

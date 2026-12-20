@@ -165,7 +165,12 @@ impl ServerRuntime {
         let target = self.find(travel.target);
         let cancel = target.is_none()
             || travel.attempt != s.runner.attempt()
-            || travel.abort(now, running, ready);
+            || travel.abort(
+                now,
+                running,
+                ready,
+                offer.info.has(carve_net::ServerInfo::FASTDL),
+            );
         if !cancel {
             if travel.commit.is_some() || ready != Some(true) {
                 return;
