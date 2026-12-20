@@ -649,6 +649,33 @@ fn compact_tools_are_standalone_virtualized_and_use_only_visible_hits() -> Resul
             assert_eq!(m.tool(), Some(tool));
             assert!(m.live.request.is_none());
         };
+        m.open(Page::Ssj);
+        assert_eq!(m.tool(), Some(Tool::Ssj));
+        assert!(m.live.request.is_none());
+        draw(&mut m);
+        assert_eq!(
+            click(&mut m, A::Trigger(crate::config::Trigger::Jump)),
+            Intent::None
+        );
+        draw(&mut m);
+        let before = m.options.profile.data.ssj;
+        assert_eq!(click(&mut m, A::Jump(true)), Intent::None);
+        assert_eq!(m.options.profile.data.ssj.jump, before.jump + 1);
+        for i in 0..7 {
+            draw(&mut m);
+            assert_eq!(click(&mut m, A::Token(i)), Intent::None);
+        }
+        assert!(
+            m.options
+                .profile
+                .data
+                .ssj
+                .tokens()
+                .into_iter()
+                .zip(before.tokens())
+                .all(|(a, b)| a.1 != b.1)
+        );
+        assert_eq!(m.action(Action::Back), Intent::Resume);
         open(&mut m, "!ghost", Tool::Ghosts);
         draw(&mut m);
         assert!(

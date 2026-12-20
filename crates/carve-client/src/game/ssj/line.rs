@@ -100,3 +100,28 @@ pub(super) fn report(
         life: Duration::from_secs(5),
     })
 }
+impl Ssj {
+    pub(crate) fn preview(self) -> Option<Line> {
+        let n = if self.trigger == Trigger::Jump {
+            self.jump
+        } else {
+            6
+        };
+        report(
+            self,
+            None,
+            Some(u32::from(n)),
+            842.,
+            (n > 1).then_some(AirTotals {
+                speed: 768.,
+                z: 0.,
+                peak: 56.,
+                gain: 88.,
+                cap: 100.,
+                air: 67,
+                gaining: 63,
+                strafes: 4,
+            }),
+        )
+    }
+}

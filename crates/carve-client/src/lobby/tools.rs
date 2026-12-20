@@ -9,6 +9,7 @@ pub const QUICK: [&str; 9] = ["WR", "PR", "Next", "G1", "G2", "G3", "G4", "G5", 
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
+    Ssj,
     Ghosts,
     Checkpoints,
     Styles,
@@ -16,6 +17,9 @@ pub enum Tool {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ToolAction {
+    Trigger(crate::config::Trigger),
+    Jump(bool),
+    Token(usize),
     Quick(usize),
     Off,
     Inspect(usize),
@@ -68,6 +72,9 @@ impl Overlay {
 
 impl Lobby {
     pub fn tool(&self) -> Option<Tool> {
+        if self.page == Page::Ssj {
+            return Some(Tool::Ssj);
+        }
         if !self.has_session() || self.live.sheet.is_some() {
             return None;
         }
@@ -81,6 +88,7 @@ impl Lobby {
 
     pub(super) fn tool_go(&mut self, tool: Tool) -> Result<Intent> {
         match tool {
+            Tool::Ssj => Ok(Intent::None),
             Tool::Checkpoints => self.tool_action(ToolAction::Teleport(self.selected)),
             Tool::Styles => {
                 let style = *self
@@ -111,6 +119,25 @@ impl Lobby {
         self.note = None;
         let t = &self.live.tools;
         match action {
+            Trigger(_) | Jump(_) | Token(_) => {
+                ensure!(self.tool() == Some(Tool::Ssj), "Open !ssj first");
+                self.options.profile.update(|p| {
+                    match action {
+                        Trigger(trigger) => p.ssj.trigger = trigger,
+                        Jump(up) if p.ssj.trigger == crate::config::Trigger::Jump => {
+                            p.ssj.jump = p
+                                .ssj
+                                .jump
+                                .saturating_add_signed(if up { 1 } else { -1 })
+                                .clamp(1, 20);
+                        }
+                        Token(i) => p.ssj.toggle(i),
+                        _ => {}
+                    }
+                    Ok(())
+                })?;
+                Ok(Intent::None)
+            }
             Quick(i) => panel(format_args!(
                 "!ghost {}",
                 QUICK.get(i).context("Unknown target")?

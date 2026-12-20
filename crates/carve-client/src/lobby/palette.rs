@@ -63,6 +63,7 @@ impl Lobby {
                 ("Current map WR  !wr", "!wr"),
                 ("Ghosts  !ghost", "!ghost"),
                 ("Checkpoints  !cp", "!cp"),
+                ("SSJ  !ssj", "!ssj"),
                 ("Style  !style", "!style"),
                 ("Restart  !r", "!r"),
                 ("Toggle practice  !p", "!p"),

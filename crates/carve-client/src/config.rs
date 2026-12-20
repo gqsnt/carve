@@ -50,7 +50,7 @@ impl Default for Video {
 }
 mod hud;
 mod ssj;
-pub use ssj::{Ssj, Trigger};
+pub use ssj::{Ssj, SsjCommand, Trigger};
 mod reticle;
 pub use hud::*;
 pub use reticle::*;

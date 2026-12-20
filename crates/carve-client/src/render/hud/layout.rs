@@ -31,7 +31,7 @@ mod telemetry;
 pub use scrub::Scrub;
 
 impl Canvas<'_> {
-    fn shrink_panel(&mut self, start: usize, anchor: [f32; 2], factor: f32) {
+    pub(super) fn shrink_panel(&mut self, start: usize, anchor: [f32; 2], factor: f32) {
         for q in &mut self.data[start..] {
             for (axis, coordinate) in anchor.into_iter().enumerate() {
                 let pivot = coordinate * self.a.scale;
@@ -75,7 +75,7 @@ impl Canvas<'_> {
             self.text(Body, name, x + 40., cy, PAPER);
         }
     }
-    fn message(&mut self, g: &Game, ui: &Interface) {
+    pub(super) fn message(&mut self, g: &Game, ui: &Interface) {
         let running =
             g.view.hud.phase == Phase::Running && g.view.hud.watching.is_none() && !ui.in_studio();
         use carve_net::NoticeTone;

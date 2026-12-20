@@ -53,6 +53,18 @@ exposure = 2 # 2 follows the map's lighting and tonemap settings. Other values o
 shaded = false
 texture_limit = 1024
 
+# !ssj or Ctrl+K opens the local chat reporting tool.
+# [ssj]
+# trigger = "off" # off, every or jump
+# jump = 6 # 1–20
+# speed = true
+# gain = true
+# sync = true
+# eff = true
+# strafes = false
+# height = false
+# ticks = false
+
 # Ctrl+F7 edits the current mode. Enter saves and Esc discards.
 [hud]
 preset = "flow" # flow, standard or telemetry

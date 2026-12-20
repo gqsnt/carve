@@ -23,6 +23,7 @@ impl Canvas<'_> {
     pub(super) fn tool_hud(&mut self, m: &mut Menu<'_>, tool: Tool) {
         let [w, h] = self.size;
         let (width, height) = match tool {
+            Tool::Ssj => return self.ssj_tool(m),
             Tool::Ghosts => ((w * 0.70).clamp(816., 880.), (h * 0.72).clamp(466., 560.)),
             Tool::Checkpoints => ((w * 0.54).clamp(554., 600.), (h * 0.76).clamp(448., 600.)),
             Tool::Styles => (430., 121. + m.live.styles().len() as f32 * 61.),
@@ -50,6 +51,7 @@ impl Canvas<'_> {
             false,
         );
         match tool {
+            Tool::Ssj => {}
             Tool::Ghosts => self.ghost_tool(m, f),
             Tool::Checkpoints => self.checkpoint_tool(m, f),
             Tool::Styles => self.style_tool(m, f),
@@ -577,5 +579,153 @@ impl Canvas<'_> {
             }
         }
         self.tool_footer(m, f, "Switching style resets the timer and board", "!style");
+    }
+}
+
+impl Canvas<'_> {
+    fn ssj_tool(&mut self, m: &mut Menu<'_>) {
+        use crate::config::Trigger;
+        let cfg = m.options.profile.data.ssj;
+        let [w, h] = self.size;
+        let width = 480_f32.min(w - 12.);
+        let y = (h * 0.07).clamp(16., 54.);
+        let x = (w - width) / 2.;
+        let left = x + 17.;
+        let right = x + width - 17.;
+        let inner = right - left;
+        self.panel([x, y, width, 364.], GLASS);
+        for dy in [54., 321.] {
+            self.rect([x + 1., y + dy, width - 2., 1.], 0., LINE);
+        }
+        self.text(Time, "SSJ", left, y + 27., WHITE);
+        let title = match cfg.trigger {
+            Trigger::Off => caption!("Off"),
+            Trigger::Every => caption!("Every jump"),
+            Trigger::Jump => caption!("Jump {}", cfg.jump),
+        };
+        self.tool_tag(
+            left + 62.,
+            y + 27.,
+            &title,
+            if cfg.enabled() { MINT } else { DULL },
+        );
+        self.right(Small, "Chat only · Client", right - 107., y + 27., DULL);
+        self.chip(
+            m,
+            [right - 93., y + 11., 93., 32.],
+            Action::Back,
+            "Esc  Close",
+            false,
+        );
+
+        self.text(Small, "TRIGGER", left, y + 76., DULL);
+        let bw = (inner - 148.) / 3.;
+        for (i, (trigger, label)) in [
+            (Trigger::Off, "Off"),
+            (Trigger::Every, "Every"),
+            (Trigger::Jump, "Jump N"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.chip(
+                m,
+                [left + bw * i as f32, y + 90., bw - 3., 34.],
+                Action::Tool(A::Trigger(trigger)),
+                label,
+                cfg.trigger == trigger,
+            );
+        }
+        let jump = cfg.trigger == Trigger::Jump;
+        self.center(
+            Label,
+            &caption!("{}", cfg.jump),
+            right - 65.,
+            y + 107.,
+            if jump { WHITE } else { SLATE },
+        );
+        for (x, up, label) in [(right - 130., false, "−"), (right - 36., true, "+")] {
+            if jump && if up { cfg.jump < 20 } else { cfg.jump > 1 } {
+                self.chip(
+                    m,
+                    [x, y + 90., 36., 34.],
+                    Action::Tool(A::Jump(up)),
+                    label,
+                    false,
+                );
+            } else {
+                self.rect([x, y + 90., 36., 34.], 6., UNDER);
+                self.center(Body, label, x + 18., y + 107., SLATE);
+            }
+        }
+        self.text(Small, "STAT TOKENS", left, y + 148., DULL);
+        self.right(Small, "Own runs and spectating", right, y + 148., DULL);
+        let col = (inner + 6.) / 4.;
+        for (i, (name, on)) in cfg.tokens().into_iter().enumerate() {
+            let tx = left + (i % 4) as f32 * col;
+            let ty = y + 162. + (i / 4) as f32 * 39.;
+            let rect = [tx, ty, col - 6., 33.];
+            let hot = self.hit(m, rect, Action::Tool(A::Token(i)));
+            self.rect(
+                rect,
+                6.,
+                if hot {
+                    RAISED
+                } else if on {
+                    ACTIVE
+                } else {
+                    UNDER
+                },
+            );
+            self.shape(
+                rect,
+                6.,
+                1.,
+                0.,
+                if on { theme::alpha(MINT, 92) } else { LINE },
+            );
+            self.text(
+                Body,
+                name,
+                tx + 10.,
+                ty + 16.5,
+                if on || hot { WHITE } else { DULL },
+            );
+            self.rect(
+                [tx + col - 26., ty + 13., 7., 7.],
+                3.5,
+                if on { MINT } else { SLATE },
+            );
+        }
+        self.rect([left, y + 248., inner, 60.], 7., UNDER);
+        self.text(Small, "CHAT OUTPUT PREVIEW", left + 12., y + 264., DULL);
+        self.text(Small, "ssj", left + 12., y + 289., theme::SKY);
+        if let Some(line) = cfg.preview() {
+            let start = self.data.len();
+            self.ssj_text(Body, &line, 0, line.as_str(), left + 49., y + 289.);
+            let factor = (inner - 62.) / self.width(Body, line.as_str());
+            if factor < 1. {
+                self.shrink_panel(start, [left + 49., y + 289.], factor);
+            }
+        } else {
+            let hint = if cfg.trigger == Trigger::Jump && cfg.jump == 1 && !cfg.speed {
+                "Jump 1 has takeoff speed only"
+            } else {
+                "Select at least one stat token"
+            };
+            self.text(Body, hint, left + 49., y + 289., DULL);
+        }
+        let footer = m
+            .note
+            .as_ref()
+            .map_or("!ssj off  ·  !ssj every  ·  !ssj 6", |n| n.0.as_str());
+        self.text(
+            Small,
+            self.fit(Small, footer, inner - 86.),
+            left,
+            y + 342.,
+            DULL,
+        );
+        self.right(Small, "Esc  Close", right, y + 342., DULL);
     }
 }

@@ -405,6 +405,9 @@ impl Game {
         self.link.network()
     }
     pub fn enqueue(&mut self, line: &str) -> bool {
+        if crate::config::SsjCommand::parse(line).is_some() {
+            return false;
+        }
         #[cfg(feature = "audio")]
         if self.sound.as_ref().is_some_and(|s| s.command(line)) {
             return true;

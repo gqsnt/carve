@@ -56,6 +56,101 @@ impl Ssj {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SsjCommand {
+    Open,
+    Off,
+    Every,
+    Jump(u8),
+    Usage,
+}
+
+impl SsjCommand {
+    /// Consume the namespace locally even for malformed arguments.
+    pub fn parse(line: &str) -> Option<Self> {
+        let line = line.trim();
+        let line = line.strip_prefix("say ").map_or(line, str::trim_start);
+        let value = line.strip_prefix(['!', '/'])?;
+        let (head, args) = value.split_at_checked(3)?;
+        if !head.eq_ignore_ascii_case("ssj") {
+            return None;
+        }
+        Some(if args.is_empty() {
+            Self::Open
+        } else if !args.starts_with(char::is_whitespace) {
+            Self::Usage
+        } else if args.trim().eq_ignore_ascii_case("off") {
+            Self::Off
+        } else if args.trim().eq_ignore_ascii_case("every") {
+            Self::Every
+        } else if args.trim().bytes().all(|c| c.is_ascii_digit())
+            && let Ok(n @ 1..=20) = args.trim().parse::<u8>()
+        {
+            Self::Jump(n)
+        } else {
+            Self::Usage
+        })
+    }
+
+    pub fn apply(self, profile: &mut super::Profile) -> anyhow::Result<carve_net::Text> {
+        use std::fmt::Write;
+        let mut reply = carve_net::Text::new();
+        if matches!(self, Self::Usage | Self::Open) {
+            reply.push_str("Use !ssj off, !ssj every or !ssj 1–20");
+            return Ok(reply);
+        }
+        profile.update(|p| {
+            match self {
+                Self::Off => {
+                    p.ssj.trigger = Trigger::Off;
+                    reply.push_str("SSJ disabled");
+                }
+                Self::Every => {
+                    p.ssj.trigger = Trigger::Every;
+                    reply.push_str("SSJ set to Every jump");
+                }
+                Self::Jump(n) => {
+                    p.ssj.trigger = Trigger::Jump;
+                    p.ssj.jump = n;
+                    write!(reply, "SSJ set to Jump {n}")?;
+                }
+                _ => {}
+            }
+            Ok(())
+        })?;
+        Ok(reply)
+    }
+}
+
+impl Ssj {
+    pub(crate) fn tokens(self) -> [(&'static str, bool); 7] {
+        [
+            ("Speed", self.speed),
+            ("Gain", self.gain),
+            ("Sync", self.sync),
+            ("Eff", self.eff),
+            ("Strafes", self.strafes),
+            ("Height", self.height),
+            ("Ticks", self.ticks),
+        ]
+    }
+    pub(crate) fn toggle(&mut self, i: usize) {
+        if let Some(token) = [
+            &mut self.speed,
+            &mut self.gain,
+            &mut self.sync,
+            &mut self.eff,
+            &mut self.strafes,
+            &mut self.height,
+            &mut self.ticks,
+        ]
+        .get_mut(i)
+        {
+            **token ^= true;
+        }
+    }
+}
+
 #[test]
 fn ssj_is_sparse_strict_and_independent_of_retired_hud_options() -> anyhow::Result<()> {
     use super::{ClientConfig, Profile};

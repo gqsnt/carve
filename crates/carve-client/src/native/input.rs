@@ -177,6 +177,41 @@ impl Session {
             self.retry = Some(super::RetryIntent::Transfer(intent));
         }
         match intent {
+            Intent::Ssj(carve_client::config::SsjCommand::Open) => {
+                if self.screen.modal() == ClientModal::Lobby && self.lobby.page == Page::Ssj {
+                    if self.lobby.has_session() {
+                        return self.intent(Intent::Resume);
+                    }
+                    self.lobby.open(Page::Home);
+                } else if let Screen::Game(p) = &mut self.screen {
+                    if p.paused() {
+                        self.lobby.open(Page::Ssj);
+                    } else {
+                        self.lobby.overlay(p, Page::Ssj);
+                    }
+                } else {
+                    self.lobby.open(Page::Ssj);
+                }
+            }
+            Intent::Ssj(cmd) => {
+                let profile = &mut self.lobby.options.profile;
+                let reply = cmd.apply(profile);
+                if let Screen::Game(p) = &mut self.screen {
+                    match reply.and_then(|line| p.game.set_ssj(profile.data.ssj).map(|()| line)) {
+                        Ok(line) => p.ui.message(&line),
+                        Err(e) => p.ui.message(&e.to_string()),
+                    }
+                    if p.ui.modal() == ClientModal::Chat {
+                        return self.intent(Intent::Resume);
+                    }
+                } else {
+                    self.lobby.open_console(true);
+                    match reply {
+                        Ok(line) => self.lobby.console.message(&line),
+                        Err(e) => self.lobby.console.message(&e.to_string()),
+                    }
+                }
+            }
             Intent::CancelLoad(scope) => self.cancel_load(scope)?,
             Intent::Retry => self.retry_load()?,
             Intent::Quit => return Ok(true),

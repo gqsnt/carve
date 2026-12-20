@@ -85,7 +85,13 @@ impl Hud {
 
     /// Blend settings over the current level with the play atlas. No second
     /// scene, render target, font upload or GPU pipeline is needed.
-    pub fn prepare_settings(&mut self, gpu: &Gpu, menu: &Lobby) -> Result<()> {
+    pub fn prepare_settings(
+        &mut self,
+        gpu: &Gpu,
+        menu: &Lobby,
+        g: &crate::game::Game,
+        ui: &crate::interface::Interface,
+    ) -> Result<()> {
         ensure!(menu.has_session(), "expected in-game settings");
         self.data.clear();
         let mut c = Canvas {
@@ -97,6 +103,10 @@ impl Hud {
         };
         let [w, h] = self.logical;
         c.rect([0., 0., w, h], 0., theme::alpha(theme::BACKDROP, 18));
+        if menu.tool() == Some(crate::lobby::Tool::Ssj) && menu.dialog.is_none() {
+            c.halo = true;
+            c.message(g, ui);
+        }
         let mut layout = self.menu.begin(menu);
         c.pages(&mut layout);
         if menu.dialog.is_none() {

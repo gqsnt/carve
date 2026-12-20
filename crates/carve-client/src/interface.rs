@@ -64,6 +64,7 @@ pub enum Intent {
     Palette,
     Studio,
     Command(Text),
+    Ssj(crate::config::SsjCommand),
     Navigate(carve_net::world::Navigate),
     Browse(carve_net::browse::Ask),
     Panel(Text),
@@ -78,6 +79,12 @@ pub enum Intent {
     Map(Text),
     Connect(SocketAddr),
     Link(crate::link::Link),
+}
+
+impl Intent {
+    pub fn typed(line: Text) -> Self {
+        crate::config::SsjCommand::parse(&line).map_or(Self::Command(line), Self::Ssj)
+    }
 }
 
 pub fn address(input: &str) -> Result<SocketAddr> {
@@ -96,6 +103,9 @@ pub fn address(input: &str) -> Result<SocketAddr> {
 /// Local lifecycle commands are consumed here before the server sees any
 /// console input. Chat text and plugin binds do not pass through this parser.
 pub fn client_command(line: &str) -> Result<Option<Intent>> {
+    if let Some(cmd) = crate::config::SsjCommand::parse(line) {
+        return Ok(Some(Intent::Ssj(cmd)));
+    }
     let line = line.trim();
     let (cmd, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
     let args = args.trim();
@@ -683,7 +693,7 @@ impl Interface {
 
     pub fn event(&mut self, game: &mut Game, event: Event) -> Intent {
         match event {
-            Event::Command(text) => return Intent::Command(text),
+            Event::Command(text) => return Intent::typed(text),
             Event::Console => self.open(game, ClientModal::Console),
             Event::Chat => self.open(game, ClientModal::Chat),
             Event::Pause => return Intent::Overlay,
@@ -772,7 +782,7 @@ impl Interface {
                         self.notice(command, Default::default(), carve_net::NoticeTone::Reply);
                     }
                 }
-                return Intent::Command(line);
+                return Intent::typed(line);
             }
             _ => self.text.text_key(key, text, ctrl),
         }
@@ -933,4 +943,68 @@ fn calm_and_replay_transient_feed_keep_local_jumps_and_rejections() {
         ["critical", "cannot practice", "J6 · 900 u/s"]
     );
     assert_eq!(ui.visible_lines().count(), 6);
+}
+
+#[test]
+fn ssj_commands_never_enter_the_session_queue() -> Result<()> {
+    use crate::{
+        config::{Profile, SsjCommand as Cmd, Trigger},
+        input::Key,
+    };
+    let mut profile = Profile::load(None, false)?;
+    let mut g = Game::local(
+        crate::test_level::cinema(carve_db::Sqlite::memory()?)?,
+        Default::default(),
+    )?;
+    let mut ui = Interface::default();
+    for modal in [ClientModal::Chat, ClientModal::Console] {
+        ui.open(&mut g, modal);
+        for (text, cmd) in [
+            ("!ssj", Cmd::Open),
+            ("!SSJ every", Cmd::Every),
+            ("!ssj 1", Cmd::Jump(1)),
+            ("!ssj 20", Cmd::Jump(20)),
+            ("!ssj 0", Cmd::Usage),
+            ("!ssj 21", Cmd::Usage),
+            ("!ssj foo", Cmd::Usage),
+            ("!ssj 2 3", Cmd::Usage),
+            ("!ssjfoo", Cmd::Usage),
+            ("!ssj off", Cmd::Off),
+        ] {
+            ui.text.insert(text);
+            assert_eq!(
+                ui.editor_key(&mut g, KeyCode::Enter, None, false),
+                Intent::Ssj(cmd)
+            );
+            assert!(!g.enqueue(text));
+            if cmd == Cmd::Open {
+                continue;
+            }
+            let before = profile.data.ssj;
+            let response = cmd.apply(&mut profile)?;
+            let cfg = profile.data.ssj;
+            match cmd {
+                Cmd::Every => assert_eq!(cfg.trigger, Trigger::Every),
+                Cmd::Jump(n) => assert_eq!((cfg.trigger, cfg.jump), (Trigger::Jump, n)),
+                Cmd::Usage => {
+                    assert!(response.starts_with("Use !ssj"));
+                    assert_eq!(cfg, before);
+                }
+                Cmd::Off => assert_eq!(cfg.trigger, Trigger::Off),
+                Cmd::Open => {}
+            }
+            ui.message(&response);
+            assert_eq!(
+                ui.text.log.back().unwrap().span.channel,
+                carve_net::chat::SYSTEM
+            );
+        }
+    }
+    let key = Key::code(KeyCode::KeyJ);
+    g.controls.bindings.rebind(None, Some(key), "!ssj")?;
+    ui.open(&mut g, ClientModal::Play);
+    let bind = g.controls.key(key, true).context("no SSJ bind")?;
+    assert_eq!(ui.event(&mut g, bind), Intent::Ssj(Cmd::Open));
+    assert!(!carve_plugins::bindable("ssj"));
+    Ok(())
 }

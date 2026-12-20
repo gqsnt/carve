@@ -363,6 +363,7 @@ impl Lobby {
             let code = Key::code(k);
             let chord = code.chord(self.modifiers & !code.modifier());
             match self.options.binds.action(chord) {
+                Some("!ssj") if self.page == Page::Ssj => return self.back(),
                 Some("hudview") => {
                     self.options.hud_view = self.options.hud_view.cycle(false);
                     return Intent::None;

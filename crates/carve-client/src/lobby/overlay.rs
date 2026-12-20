@@ -172,6 +172,9 @@ impl Lobby {
             }
         }
         let selected = self.live.tools.selected;
+        if let Err(e) = g.set_ssj(self.options.profile.data.ssj) {
+            self.error(e);
+        }
         if let Err(e) = g.poll_menu() {
             self.error(e);
         }
@@ -343,7 +346,7 @@ impl Lobby {
 }
 
 pub(super) fn command(line: &str) -> Result<Intent> {
-    Ok(Intent::Command(
+    Ok(Intent::typed(
         Text::from(line).ok().context("Command too long")?,
     ))
 }

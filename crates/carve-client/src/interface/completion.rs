@@ -64,7 +64,13 @@ impl Cycle {
         let plugin = active.is_some() && (!chat || matches!(tag, "!" | "/"));
         if let Some(args) = args {
             let start = &line[..word.len() + 1];
-            if (local && query.eq_ignore_ascii_case("map"))
+            if matches!(tag, "!" | "/") && query.eq_ignore_ascii_case("ssj") {
+                for option in ["off", "every", "6"] {
+                    if prefix(option, args) {
+                        add(start, option);
+                    }
+                }
+            } else if (local && query.eq_ignore_ascii_case("map"))
                 || (plugin
                     && active.is_some_and(|(_, f)| f.mapvote)
                     && (query.eq_ignore_ascii_case("nominate")
@@ -145,6 +151,9 @@ impl Cycle {
                     }
                 }
             }
+            if matches!(tag, "!" | "/") {
+                word("ssj");
+            }
             if plugin && let Some((mode, features)) = active {
                 for name in runner_commands(Some(mode), features) {
                     word(name);
@@ -193,10 +202,14 @@ impl Interface {
             "hud",
             "say",
         ];
-        let words = local.into_iter().filter(|_| input == query).chain(
-            runner_commands(Some(self.mode), Features::ALL)
-                .filter(|_| self.modal == ClientModal::Console),
-        );
+        let words = local
+            .into_iter()
+            .filter(|_| input == query)
+            .chain(["ssj"].into_iter().filter(|_| input != query))
+            .chain(
+                runner_commands(Some(self.mode), Features::ALL)
+                    .filter(|_| self.modal == ClientModal::Console),
+            );
         for cmd in words.filter(|word| prefix(word, query)).take(4) {
             let _ = write!(hint, "  {cmd}");
         }
@@ -251,6 +264,20 @@ mod tests {
     #[test]
     fn commands_respect_the_session_and_chat_context() {
         for (panel, mode, f, input, result) in [
+            (
+                ClientModal::Chat,
+                Mode::Surf,
+                Features::ALL,
+                "!ssj e",
+                "!ssj every",
+            ),
+            (
+                ClientModal::Console,
+                Mode::Bhop,
+                Features::ALL,
+                "!ssj",
+                "!ssj",
+            ),
             (
                 ClientModal::Chat,
                 Mode::Surf,

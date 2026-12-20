@@ -723,7 +723,7 @@ impl Play {
                 .sync_viewport(gpu, self.size, self.ui.mode_hud.scale)?;
         }
         if let Some(menu) = settings {
-            self.hud.prepare_settings(gpu, menu)?;
+            self.hud.prepare_settings(gpu, menu, &self.game, &self.ui)?;
         } else {
             #[cfg(all(test, feature = "audio"))]
             let start = Instant::now();

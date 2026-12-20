@@ -549,6 +549,7 @@ impl Lobby {
     pub fn count(&self) -> usize {
         if let Some(tool) = self.tool() {
             return match tool {
+                Tool::Ssj => 0,
                 Tool::Ghosts => self.live.tools.count(),
                 Tool::Checkpoints => self.live.tools.checkpoints.len(),
                 Tool::Styles => self.live.styles().len(),
@@ -689,6 +690,7 @@ impl Lobby {
                 self.visit(Page::HubMaps);
             }
             Action::Open(page) => self.visit(page),
+            Action::Back if self.page == Page::Ssj && !self.has_session() => self.open(Page::Home),
             Action::Back if self.tool().is_some() => return Ok(Intent::Resume),
             Action::Back => {
                 if let Some(route) = self.history.pop() {

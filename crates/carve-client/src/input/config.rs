@@ -64,7 +64,7 @@ fn action(value: &str) -> Option<Action> {
                 other => other,
             };
             let name = plugin.split_ascii_whitespace().next()?;
-            if !carve_plugins::bindable(name) {
+            if name != "ssj" && !carve_plugins::bindable(name) {
                 return None;
             }
             return Some(Action::Command(format!("!{plugin}")));

@@ -378,6 +378,9 @@ impl Lobby {
     }
 
     pub fn back_to_game(&mut self, play: &mut crate::play::Play) {
+        if let Err(e) = play.game.set_ssj(self.options.profile.data.ssj) {
+            play.ui.message(&e.to_string());
+        }
         play.game.controls.bindings = self.options.binds.clone();
         self.options.profile.flush();
         play.hud.set_labels(self.options.binds.labels());
