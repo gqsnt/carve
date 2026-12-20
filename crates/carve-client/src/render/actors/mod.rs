@@ -314,14 +314,42 @@ impl Actors {
     pub fn draws(&self) -> usize {
         usize::from(self.solid_end > 0) + self.ghost_draws()
     }
+    fn bind(
+        &self,
+        pass: &mut RenderPass<'_>,
+        world: &World,
+        parts: &Buffer,
+    ) -> std::ops::Range<u32> {
+        pass.set_bind_group(0, &world.frame, &[]);
+        pass.set_index_buffer(self.mesh.slice(..), IndexFormat::Uint16);
+        pass.set_vertex_buffer(0, parts.slice(..));
+        0..u32::from(RING) * 12
+    }
+
+    /// The software driver can defer compilation until the first visible
+    /// fragment. Exercise both variants before any network input is due.
+    pub(crate) fn warm(&self, gpu: &Gpu, pass: &mut RenderPass<'_>, world: &World, cam: Camera) {
+        let (forward, side, up) = cam.axes();
+        let p = cam.eye + forward * 16.;
+        let part = Part::new(p - up * 4., p + up * 4., [2.; 2], side, 1., MINT, 1.);
+        let probe = gpu.device.create_buffer_init(&BufferInitDescriptor {
+            label: Some("Runner pipeline warmup"),
+            contents: bytemuck::bytes_of(&part),
+            usage: BufferUsages::VERTEX,
+        });
+        let mesh = self.bind(pass, world, &probe);
+        // Draw the translucent variant before the solid one writes depth.
+        for pipeline in [&self.translucent, &self.pipeline] {
+            pass.set_pipeline(pipeline);
+            pass.draw_indexed(mesh.clone(), 0, 0..1);
+        }
+    }
+
     pub fn draw(&self, pass: &mut RenderPass<'_>, world: &World) {
         if !self.visible() {
             return;
         }
-        pass.set_bind_group(0, &world.frame, &[]);
-        pass.set_index_buffer(self.mesh.slice(..), IndexFormat::Uint16);
-        pass.set_vertex_buffer(0, self.buffer.slice(..));
-        let mesh = 0..u32::from(RING) * 12;
+        let mesh = self.bind(pass, world, &self.buffer);
         if self.solid_end != 0 {
             pass.set_pipeline(&self.pipeline);
             pass.draw_indexed(mesh.clone(), 0, 0..self.solid_end);

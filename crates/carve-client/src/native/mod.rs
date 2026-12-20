@@ -224,7 +224,7 @@ fn prepare_cpu_renderer(play: &mut Play, gpu: &Gpu, format: wgpu::TextureFormat)
         )
         .create_view(&Default::default());
     let depth = gpu.depth(size.width, size.height);
-    play.frame(gpu, &color, &depth)?;
+    play.warm_frame(gpu, &color, &depth)?;
     gpu.drain()?;
     println!(
         "Software renderer first draw  {:.3} ms",

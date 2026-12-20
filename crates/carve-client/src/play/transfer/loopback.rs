@@ -227,6 +227,14 @@ fn prewarmed_gpu_scene_commits_after_player_count_change() -> Result<()> {
     options.maps_dir = dir.clone();
     let mut play = Play::new(&options, &gpu, Target::FORMAT, [640, 360])?;
     play.game = game;
+    // Force the software loading pass even on hardware. Its probe must
+    // neither enter the live actor list nor advance the network timeline.
+    let ticks = play.game.ticks;
+    let draws = play.hud.calls.get();
+    gpu.wait(play.warm_frame(&gpu, &target.color, &target.depth)?)?;
+    assert_eq!(play.game.ticks, ticks);
+    assert_eq!(play.actors.draws(), 0);
+    assert_eq!(play.hud.calls.get(), draws + 1);
     options.select_remote(hub.local_addr()?);
     let mut transfer = Transfer::default();
     for channel in [2, 1] {

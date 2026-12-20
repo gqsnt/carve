@@ -665,6 +665,19 @@ impl Play {
         self.world.set_exposure(menu.options.exposure);
         menu.sync(&mut self.game, &self.ui);
     }
+    /// Prime software pipelines on the disposable loading target, even on an empty map.
+    pub fn warm_frame(
+        &mut self,
+        gpu: &Gpu,
+        color: &TextureView,
+        depth: &TextureView,
+    ) -> Result<SubmissionIndex> {
+        self.prepare_frame(gpu, None)?;
+        self.submit_view(gpu, color, depth, None, |pass| {
+            self.actors.warm(gpu, pass, &self.world, self.camera());
+        })
+    }
+
     pub fn frame(
         &mut self,
         gpu: &Gpu,
@@ -732,6 +745,24 @@ impl Play {
         Ok(id)
     }
 
+    fn submit_view(
+        &self,
+        gpu: &Gpu,
+        color: &TextureView,
+        depth: &TextureView,
+        writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        actors: impl FnOnce(&mut wgpu::RenderPass<'_>),
+    ) -> Result<SubmissionIndex> {
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = view_pass(&mut encoder, color, depth, writes);
+            self.world.draw(&mut pass);
+            actors(&mut pass);
+            self.hud.draw(&mut pass);
+        }
+        gpu.submit(encoder)
+    }
+
     pub(crate) fn submit_prepared(
         &mut self,
         gpu: &Gpu,
@@ -739,14 +770,9 @@ impl Play {
         depth: &TextureView,
         writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) -> Result<SubmissionIndex> {
-        let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = view_pass(&mut encoder, color, depth, writes);
-            self.world.draw(&mut pass);
-            self.actors.draw(&mut pass, &self.world);
-            self.hud.draw(&mut pass);
-        }
-        let id = gpu.submit(encoder)?;
+        let id = self.submit_view(gpu, color, depth, writes, |pass| {
+            self.actors.draw(pass, &self.world);
+        })?;
         if self.ui.in_studio() || self.game.controls.scores {
             self.hud.publish_studio();
         }
