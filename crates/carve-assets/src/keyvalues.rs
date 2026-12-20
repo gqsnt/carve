@@ -2,6 +2,24 @@
 //! backslashes in archive paths. Never interpret directives or escapes.
 use anyhow::{Context, Result, ensure};
 
+/// Steam's libraryfolders.vdf doubles backslashes in path values. Keep
+/// that convention local to this reader, away from virtual asset paths.
+pub fn steam_libraries(input: &str) -> impl Iterator<Item = std::path::PathBuf> + '_ {
+    let mut tokens = Tokens::new(input);
+    std::iter::from_fn(move || {
+        while let Some(key) = tokens.next().ok()? {
+            if key.eq_ignore_ascii_case("path") {
+                let value = tokens.value().ok()?;
+                if !value.is_empty() && !value.chars().any(char::is_control) {
+                    return Some(value.replace(r"\\", r"\").into());
+                }
+            }
+        }
+        None
+    })
+    .fuse()
+}
+
 pub(crate) struct Tokens<'a> {
     s: &'a str,
     left: usize,

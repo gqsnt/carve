@@ -99,6 +99,7 @@ fn agent(loopback: bool) -> Agent {
     let config = Agent::config_builder()
         .tls_config(tls)
         .proxy(None)
+        .user_agent(concat!("carve-client/", env!("CARGO_PKG_VERSION")))
         .max_redirects(0)
         .timeout_resolve(Some(Duration::from_secs(3)))
         .timeout_connect(Some(Duration::from_secs(4)))

@@ -3,6 +3,7 @@
 mod archive;
 mod bytes;
 mod keyvalues;
+pub use keyvalues::steam_libraries;
 pub mod soundscape;
 pub use archive::{AssetStats, Assets, normalize};
 mod physics;

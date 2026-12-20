@@ -19,10 +19,22 @@ impl Canvas<'_> {
             x += width;
         }
         if section == Section::Game {
-            self.panel([a.x, a.top, a.w, 54.], UNDER);
+            self.panel([a.x, a.top, a.w, 88.], UNDER);
             self.text(Label, "Account", a.x + 16., a.top + 27., WHITE);
             self.account(m, a.x + 122., a.end() - 10., a.top + 27.);
-            a.top += 62.;
+            self.text(Label, "CS:S", a.x + 16., a.top + 66., WHITE);
+            let path = match &m.options.game {
+                Some(path) => caption!("{}", path.display()),
+                None => caption!("Not detected — set game path in client.toml"),
+            };
+            self.text(
+                Body,
+                self.fit(Body, &path, a.w - 138.),
+                a.x + 122.,
+                a.top + 66.,
+                DULL,
+            );
+            a.top += 96.;
         }
         if binds {
             self.field(

@@ -199,7 +199,6 @@ fn install(path: &Path) -> Option<PathBuf> {
 }
 
 fn detect_install() -> Option<PathBuf> {
-    let relative = "steamapps/common/Counter-Strike Source";
     let mut steam = Vec::new();
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         for dir in [
@@ -217,10 +216,28 @@ fn detect_install() -> Option<PathBuf> {
             steam.push(PathBuf::from(dir).join("Steam"));
         }
     }
-    steam
-        .into_iter()
-        .map(|p| p.join(relative))
-        .find(|p| p.join("cstrike").is_dir())
+    #[cfg(windows)]
+    steam.extend([r"C:\Steam", r"D:\Steam", r"E:\Steam"].map(PathBuf::from));
+    detect_in(steam)
+}
+
+fn detect_in(roots: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    use std::{fs::File, io::Read};
+    let installed = |library: &Path| {
+        let path = library.join("steamapps/common/Counter-Strike Source");
+        path.join("cstrike").is_dir().then_some(path)
+    };
+    roots.into_iter().find_map(|root| {
+        installed(&root).or_else(|| {
+            let file = File::open(root.join("steamapps/libraryfolders.vdf")).ok()?;
+            let mut input = String::new();
+            file.take(1024 * 1024).read_to_string(&mut input).ok()?;
+            carve_assets::steam_libraries(&input)
+                .filter(|p| p.is_absolute() && p != &root)
+                .take(64)
+                .find_map(|p| installed(&p))
+        })
+    })
 }
 
 impl Options {
@@ -285,12 +302,12 @@ impl Options {
             no_game: false,
             maps_dir: PathBuf::new(),
             props_dir: c.props_dir.as_deref().map(|d| profile.resolve(d)),
-            game: c
-                .steam_autodiscovery
-                .then(|| std::env::var_os("CARVE_GAME"))
-                .flatten()
-                .map(PathBuf::from)
-                .or_else(|| c.game.as_deref().map(|d| profile.resolve(d))),
+            game: c.game.as_deref().map(|d| profile.resolve(d)).or_else(|| {
+                c.steam_autodiscovery
+                    .then(|| std::env::var_os("CARVE_GAME"))
+                    .flatten()
+                    .map(PathBuf::from)
+            }),
             binds: c.bindings()?,
             name: c.name.clone(),
             db: None,
@@ -912,6 +929,54 @@ mod tests {
     fn options(args: &[&str]) -> Result<Options> {
         Options::parse(args.iter().map(OsString::from).collect())?
             .context("expected launch options")
+    }
+
+    #[test]
+    fn steam_libraryfolders_finds_other_drives_and_preserves_explicit_game_overrides() -> Result<()>
+    {
+        use std::fs;
+        let vdf = r#""libraryfolders" {
+            // "path" "Z:\\Ignored"
+            "0" { "path" "C:\\Steam" "label" "" }
+            "1" { "path"
+                  "D:\\Game Library\\Steam" "apps" { "240" "0" } }
+            "2" { "Path" "E:\\Steam" }
+            "3" { "path" "truncated
+        }"#;
+        assert_eq!(
+            carve_assets::steam_libraries(vdf).collect::<Vec<_>>(),
+            [r"C:\Steam", r"D:\Game Library\Steam", r"E:\Steam"].map(PathBuf::from)
+        );
+        let dir = crate::test_level::directory()?;
+        let root = dir.join("primary");
+        let extra = dir.join("Extra Drive");
+        let install = extra.join("steamapps/common/Counter-Strike Source");
+        fs::create_dir_all(root.join("steamapps"))?;
+        fs::create_dir_all(&install)?;
+        fs::write(
+            root.join("steamapps/libraryfolders.vdf"),
+            format!(
+                r#""0" {{ "path" "relative" }} "1" {{ "path" "{}" }}"#,
+                extra.display().to_string().replace('\\', r"\\")
+            ),
+        )?;
+        assert!(detect_in([root.clone()]).is_none());
+        fs::create_dir(install.join("cstrike"))?;
+        assert_eq!(detect_in([dir.join("absent"), root.clone()]), Some(install));
+        let primary = root.join("steamapps/common/Counter-Strike Source");
+        fs::create_dir_all(primary.join("cstrike"))?;
+        assert_eq!(detect_in([root]), Some(primary));
+        let cfg = dir.join("client.toml");
+        fs::write(&cfg, "game = 'custom'\n")?;
+        let mut args = vec!["--config".into(), cfg.into_os_string(), "--no-cfg".into()];
+        assert_eq!(
+            Options::parse(args.clone())?.unwrap().game,
+            Some(dir.join("custom"))
+        );
+        args.extend(["--game".into(), extra.clone().into_os_string()]);
+        assert_eq!(Options::parse(args)?.unwrap().game, Some(extra));
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

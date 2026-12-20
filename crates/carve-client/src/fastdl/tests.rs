@@ -120,7 +120,18 @@ quota_mib=1
                     stream.set_nonblocking(false)?;
                     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
                     let mut buf = [0; 2048];
-                    let n = stream.read(&mut buf)?;
+                    let mut n = 0;
+                    while !buf[..n].windows(4).any(|s| s == b"\r\n\r\n") {
+                        let read = stream.read(&mut buf[n..])?;
+                        ensure!(read > 0, "missing or oversized HTTP headers");
+                        n += read;
+                    }
+                    assert!(std::str::from_utf8(&buf[..n])?.lines().any(|line| {
+                        line.eq_ignore_ascii_case(concat!(
+                            "User-Agent: carve-client/",
+                            env!("CARGO_PKG_VERSION")
+                        ))
+                    }));
                     let is_bsp = buf[..n].starts_with(b"GET /bsp ");
                     let (bsp, sim) = if requests < 3 {
                         (&old, &old_cooked)
