@@ -780,19 +780,28 @@ y = 120
     }
 
     #[test]
-    fn supply_watch_shortcut_only_when_missing_and_free() -> Result<()> {
+    fn supply_hud_shortcuts_only_when_missing_and_free() -> Result<()> {
         use crate::input::Key;
-        use winit::keyboard::KeyCode::KeyV;
-        for (binding, expected) in [
-            ("w='+forward'", Some("watchview")),
-            ("v='+use'", Some("+use")),
-            ("x='watchview'", None),
+        use winit::keyboard::KeyCode::*;
+        for (binding, v, cycle, studio) in [
+            ("w='+forward'", None, Some("hudview"), Some("hudstudio")),
+            ("v='+use'", Some("+use"), Some("hudview"), Some("hudstudio")),
+            ("x='watchview'", None, None, Some("hudstudio")),
+            (
+                "'ctrl+v'='+use'\n'ctrl+f7'='!r'",
+                None,
+                Some("+use"),
+                Some("!r"),
+            ),
+            ("v='watchview'\nx='hudstudio'", Some("hudview"), None, None),
         ] {
             let raw = format!("[binds]\n{binding}\n");
             let cfg: ClientConfig = toml::from_str(&raw)?;
             let mut keys = cfg.bindings()?;
-            keys.default_watch_key();
-            assert_eq!(keys.action(Key::code(KeyV)), expected);
+            keys.default_hud_keys();
+            assert_eq!(keys.action(Key::code(KeyV)), v);
+            assert_eq!(keys.action(Key::code(KeyV).chord(1)), cycle);
+            assert_eq!(keys.action(Key::code(F7).chord(1)), studio);
         }
         Ok(())
     }

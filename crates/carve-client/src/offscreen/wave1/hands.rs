@@ -564,15 +564,15 @@ fn cinema_gallery() -> Result<()> {
                     p.hud.check_strip(surf, live, !surf)?;
                     let shelf = p.hud.broadcast(false)?;
                     assert_eq!(p.actors.zones, 0);
-                    p.ui.cycle_watch(false);
+                    p.ui.cycle_watch(true);
                     frame.check(&mut p, &format!("{name}-full"), None)?;
                     assert_eq!(p.actors.zones, 0);
                     p.hud.check_strip(surf, live, !surf)?;
                     assert_eq!(shelf, p.hud.broadcast(!live)?);
                     println!("BAND {name} {w}x{h} shelf_shift_px=0");
-                    p.ui.cycle_watch(false);
-                } else {
                     p.ui.cycle_watch(true);
+                } else {
+                    p.ui.cycle_watch(false);
                 }
                 p.ui.debug = true;
                 p.ui.crosshair = true;
@@ -595,7 +595,7 @@ fn cinema_gallery() -> Result<()> {
                     frame.check(&mut p, &format!("{name}-studio"), None)?;
                     p.ui.close_studio(false);
                     assert!(p.ui.cinema());
-                    p.ui.cycle_watch(false);
+                    p.ui.cycle_watch(true);
                     p.hud.watch_interactions(&gpu, &mut p.game, &mut p.ui);
                 }
             }

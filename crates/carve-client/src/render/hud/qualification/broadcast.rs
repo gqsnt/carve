@@ -241,14 +241,14 @@ impl Hud {
             let k = Key::code(KeyCode::KeyV);
             let e = g
                 .controls
-                .play_press(k.chord(if reverse { 2 } else { 0 }), g.stance())
+                .play_press(k.chord(if reverse { 3 } else { 1 }), g.stance())
                 .unwrap();
             ui.event(g, e);
             g.controls.key(k, false);
         };
         g.controls.route(InputOwner::Watch);
         assert!(!Scrub::interactive(ui, size, g.view.playback));
-        cycle(g, ui, true);
+        cycle(g, ui, false);
         assert!(ui.cinema());
         if let Some(t) = g.view.playback {
             assert_eq!(
@@ -271,10 +271,10 @@ impl Hud {
             assert!(ui.cinema() && !self.visible());
         }
         g.view = original;
-        cycle(g, ui, true);
+        cycle(g, ui, false);
         assert_eq!(ui.mode_hud, ModeHud::watch_full(mode));
         assert_eq!(Scrub::interactive(ui, size, g.view.playback), replay);
-        cycle(g, ui, true);
+        cycle(g, ui, false);
         assert_eq!(ui.mode_hud, ModeHud::broadcast(mode));
         ui.mode_hud = ModeHud::blank(mode);
         self.prepare(gpu, g, ui);

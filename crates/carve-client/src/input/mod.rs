@@ -18,6 +18,7 @@ enum Action {
     Console,
     Chat,
     Pause,
+    Studio,
     WatchView,
     Command(String),
 }
@@ -26,6 +27,7 @@ pub enum Event {
     Console,
     Chat,
     Pause,
+    Studio,
     WatchView { reverse: bool },
     Command(Text),
 }
@@ -75,7 +77,7 @@ impl Default for Bindings {
         b.set(Key::code(KeyY), Action::Chat);
         b.set(Key::code(Tab), Action::Scores);
         b.set(Key::code(Pause), Action::Pause);
-        b.set(Key::code(KeyV), Action::WatchView);
+        b.default_hud_keys();
         for (key, cmd) in [
             (F1, "!r"),
             (F2, "!m"),
@@ -107,17 +109,22 @@ impl Default for Bindings {
     }
 }
 impl Bindings {
-    /// Pre-broadcast profiles have complete key tables. Supply the new
-    /// shortcut in memory only, and never take over someone else's V.
-    pub(crate) fn default_watch_key(&mut self) {
-        let v = Key::code(KeyCode::KeyV);
-        if self.action(v).is_none()
-            && !self
-                .entries
-                .iter()
-                .any(|e| matches!(e.action, Action::WatchView))
-        {
-            self.set(v, Action::WatchView);
+    /// Fill gaps in complete legacy key tables in memory. An explicit
+    /// assignment of either the command or its shortcut always wins.
+    pub(crate) fn default_hud_keys(&mut self) {
+        for (code, action) in [
+            (KeyCode::KeyV, Action::WatchView),
+            (KeyCode::F7, Action::Studio),
+        ] {
+            let key = Key::code(code).chord(1);
+            if self.action(key).is_none()
+                && !self
+                    .entries
+                    .iter()
+                    .any(|e| e.action.name() == action.name())
+            {
+                self.set(key, action);
+            }
         }
     }
 
@@ -211,7 +218,7 @@ impl Controls {
     fn bound_key(&self, key: Key) -> Key {
         if self.bindings.action(key).is_some() {
             key
-        } else if self.bindings.action(key.without_shift()) == Some("watchview") {
+        } else if self.bindings.action(key.without_shift()) == Some("hudview") {
             key.without_shift()
         } else {
             key.chord(0)
@@ -219,7 +226,7 @@ impl Controls {
     }
     pub fn watch_binding(&self, key: Key) -> Option<Event> {
         let bound = self.bound_key(key);
-        (self.bindings.action(bound) == Some("watchview")).then_some(Event::WatchView {
+        (self.bindings.action(bound) == Some("hudview")).then_some(Event::WatchView {
             reverse: key != bound && key.without_shift() == bound,
         })
     }
@@ -286,6 +293,7 @@ impl Controls {
             Action::Console => return Some(Event::Console),
             Action::Chat => return Some(Event::Chat),
             Action::Pause => return Some(Event::Pause),
+            Action::Studio => return Some(Event::Studio),
             Action::WatchView => {
                 return Some(Event::WatchView {
                     reverse: key != original && original.without_shift() == key,

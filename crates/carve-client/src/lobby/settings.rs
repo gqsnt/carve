@@ -272,7 +272,8 @@ const ACTIONS: &[(&str, &str)] = &[
     ("!wr", "World record"),
     ("!pr", "Personal record"),
     ("!bot", "Watch replay"),
-    ("watchview", "Cycle spectator HUD"),
+    ("hudview", "Cycle HUD"),
+    ("hudstudio", "HUD Studio"),
     ("!hide", "Hide runners"),
     ("+showscores", "Show records"),
     ("messagemode", "Chat"),
@@ -300,6 +301,7 @@ impl Lobby {
         play.ui.open(&mut play.game, ClientModal::Lobby);
         self.options.binds = play.game.controls.bindings.clone();
         self.options.hud = play.ui.hud;
+        self.options.hud_view = play.ui.hud_view;
         self.options.stats = play.ui.debug;
         if self.options.stats {
             println!("Overlay opened  tick {}", play.game.ticks);
@@ -322,6 +324,7 @@ impl Lobby {
             output.levels(self.options.profile.data.audio);
         }
         play.ui.hud = self.options.hud;
+        play.ui.set_view(self.options.hud_view);
         play.ui.debug = self.options.stats;
         if self.options.stats {
             println!("Overlay closed  tick {}", play.game.ticks);
@@ -496,7 +499,7 @@ impl Lobby {
         self.bound();
     }
     fn save_keys(&mut self, mut b: Bindings) -> Result<()> {
-        b.default_watch_key();
+        b.default_hud_keys();
         self.options.profile.update(|c| {
             c.binds = Some(b.pairs());
             Ok(())
@@ -566,22 +569,23 @@ mod tests {
         let i = m
             .rows
             .iter()
-            .position(|r| r.cmd == "watchview")
+            .position(|r| r.cmd == "hudview")
             .context("watch binding")?;
-        assert_eq!(m.rows[i].key, Some(Key::code(KeyV)));
+        assert_eq!(m.rows[i].key, Some(Key::code(KeyV).chord(1)));
         m.action(Action::Bind(i));
         m.key(KeyX, None, false);
         let mut c = Controls::default();
         c.route(InputOwner::Watch);
         for key in [KeyV, KeyX] {
             for reverse in [false, true] {
-                let chord = Key::code(key).chord(if reverse { 2 } else { 0 });
+                let chord =
+                    Key::code(key).chord(u8::from(key == KeyV) | if reverse { 2 } else { 0 });
                 assert_eq!(c.key(chord, true), Some(Event::WatchView { reverse }));
                 assert_eq!(c.key(chord, true), None);
                 c.key(Key::code(key), false);
             }
             c.bindings = m.options.profile.data.bindings()?;
-            assert_eq!(c.key(Key::code(KeyV), true), None);
+            assert_eq!(c.key(Key::code(KeyV).chord(1), true), None);
         }
         m.open(Page::Settings);
         let hud = &mut m.options.profile.data.hud;

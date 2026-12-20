@@ -396,7 +396,9 @@ impl Session {
             }
             return Intent::None;
         }
-        if let Some(intent) = ui.studio_key(k, self.ctrl, e.repeat, &mut self.lobby.options.profile)
+        if ui.in_studio()
+            && let Some(intent) =
+                ui.studio_key(k, self.ctrl, e.repeat, &mut self.lobby.options.profile)
         {
             return intent;
         }

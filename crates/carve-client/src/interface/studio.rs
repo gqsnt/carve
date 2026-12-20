@@ -2,7 +2,7 @@
 //! One transform per HUD group keeps lettering proportional when resized.
 use serde::{Deserialize, Serialize};
 
-use super::{ClientModal, Intent, WatchView};
+use super::{ClientModal, HudView, Intent};
 use crate::config::{ModeHud, Profile};
 use carve_sim::Mode;
 use winit::keyboard::KeyCode;
@@ -132,7 +132,7 @@ pub struct Studio {
     pub selected: usize,
     drag: Option<Drag>,
     target: Option<(Mode, bool)>,
-    previous: WatchView,
+    previous: HudView,
     hud_was_on: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -326,15 +326,12 @@ impl super::Interface {
         self.modal = ClientModal::Studio;
         self.studio = Studio {
             target: Some((self.mode, self.watching)),
-            previous: self.watch_view,
+            previous: self.hud_view,
             selected: Region::Speed as usize,
             hud_was_on: self.hud,
             ..Default::default()
         };
-        if self.watching {
-            self.watch_view = WatchView::Normal;
-            self.mode_hud = self.watch_hud;
-        }
+        self.set_view(HudView::Normal);
         self.hud = true;
     }
 
@@ -401,8 +398,9 @@ impl super::Interface {
                 } else {
                     self.play_hud = self.mode_hud;
                 }
-            } else if self.watching == watching {
-                self.watch_view = self.studio.previous;
+            }
+            if self.watching == watching {
+                self.hud_view = self.studio.previous;
             }
             self.hud = self.studio.hud_was_on;
             self.studio = Default::default();
@@ -436,19 +434,21 @@ mod tests {
                 ..Default::default()
             };
             ui.cycle_watch(false);
+            assert!(ui.cinema());
+            ui.cycle_watch(true);
             assert_eq!(ui.mode_hud, play.mode(mode));
             ui.observe_stance(true);
             assert!(!ui.zones_visible());
             assert_eq!(ui.mode_hud, normal);
-            ui.cycle_watch(false);
+            ui.cycle_watch(true);
             assert_eq!(ui.mode_hud, ModeHud::watch_full(mode));
             ui.observe_stance(true);
-            assert_eq!(ui.watch_view, WatchView::Full);
-            ui.cycle_watch(false);
-            assert!(ui.cinema());
-            ui.cycle_watch(false);
-            assert_eq!(ui.watch_view, WatchView::Normal);
+            assert_eq!(ui.hud_view, HudView::Full);
             ui.cycle_watch(true);
+            assert!(ui.cinema());
+            ui.cycle_watch(true);
+            assert_eq!(ui.hud_view, HudView::Normal);
+            ui.cycle_watch(false);
             assert!(ui.cinema());
             assert_eq!(
                 ui.studio_key(KeyCode::F7, true, false, &mut profile),
@@ -493,11 +493,17 @@ mod tests {
                 ui.studio_key(KeyCode::Enter, false, false, &mut profile),
                 Some(Intent::Resume)
             );
-            assert_eq!(ui.watch_view, WatchView::Normal);
+            assert!(ui.cinema());
             assert_eq!(profile.data.hud.watch(mode), draft);
             ui.cycle_watch(false);
-            assert_eq!(ui.mode_hud, ModeHud::watch_full(mode));
-            ui.cycle_watch(true);
+            assert_eq!(
+                ui.mode_hud,
+                ModeHud {
+                    layout: draft.layout,
+                    ..ModeHud::watch_full(mode)
+                }
+            );
+            ui.cycle_watch(false);
             assert_eq!(ui.mode_hud, draft);
             // Even a target loss before Enter must never write the Play slot.
             ui.edit_hud();
@@ -513,7 +519,7 @@ mod tests {
             assert_eq!(profile.data.hud.surf, play.surf);
             assert_eq!(profile.data.hud.bhop, play.bhop);
             ui.observe_stance(true);
-            assert_eq!(ui.watch_view, WatchView::Normal);
+            assert_eq!(ui.hud_view, HudView::Normal);
             assert_eq!(ui.mode_hud, profile.data.hud.watch(mode));
         }
         Ok(())

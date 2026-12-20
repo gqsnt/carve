@@ -365,7 +365,7 @@ fn live_focus_and_keyboard_playback_without_a_transport() -> anyhow::Result<()> 
     let t = key(Home, &mut ui)?;
     assert_eq!(t.tick, 0);
     assert_eq!(key(ArrowRight, &mut ui)?.tick, 1);
-    ui.cycle_watch(true);
+    ui.cycle_watch(false);
     assert_eq!(key(ArrowLeft, &mut ui)?.tick, 0);
     assert_eq!(key(End, &mut ui)?.tick, t.last);
     assert_eq!(key(Home, &mut ui)?.tick, 0);

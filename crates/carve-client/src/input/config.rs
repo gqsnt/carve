@@ -48,7 +48,8 @@ fn action(value: &str) -> Option<Action> {
         "messagemode" | "messagemode2" => return Some(Action::Chat),
         "toggleconsole" => return Some(Action::Console),
         "pause" => return Some(Action::Pause),
-        "watchview" => return Some(Action::WatchView),
+        "hudview" | "watchview" => return Some(Action::WatchView),
+        "hudstudio" => return Some(Action::Studio),
         _ => {
             let plugin = s
                 .strip_prefix("say ")
@@ -73,7 +74,7 @@ fn action(value: &str) -> Option<Action> {
 }
 
 impl Action {
-    fn name(&self) -> &str {
+    pub(super) fn name(&self) -> &str {
         match self {
             Self::Hold(TURN_LEFT) => "+left",
             Self::Hold(TURN_RIGHT) => "+right",
@@ -92,7 +93,8 @@ impl Action {
             Self::Console => "toggleconsole",
             Self::Scores => "+showscores",
             Self::Pause => "pause",
-            Self::WatchView => "watchview",
+            Self::WatchView => "hudview",
+            Self::Studio => "hudstudio",
             Self::Command(cmd) => cmd,
         }
     }

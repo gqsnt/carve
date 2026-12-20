@@ -288,20 +288,20 @@ impl TextPane {
     }
 }
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WatchView {
+pub enum HudView {
     #[default]
     Normal,
     Full,
     Clean,
 }
 
-impl WatchView {
-    fn cycle(self, reverse: bool) -> Self {
-        use WatchView::*;
+impl HudView {
+    pub(crate) fn cycle(self, reverse: bool) -> Self {
+        use HudView::*;
         match (self, reverse) {
-            (Normal, false) | (Clean, true) => Full,
-            (Full, false) | (Normal, true) => Clean,
-            (Clean, false) | (Full, true) => Normal,
+            (Normal, true) | (Clean, false) => Full,
+            (Full, true) | (Normal, false) => Clean,
+            (Clean, true) | (Full, false) => Normal,
         }
     }
 }
@@ -316,7 +316,7 @@ pub struct Interface {
     mode: carve_sim::Mode,
     watching: bool,
     pub(crate) replay_target: Option<carve_plugins::ReplayTarget>,
-    watch_view: WatchView,
+    pub(crate) hud_view: HudView,
     play_hud: crate::config::ModeHud,
     watch_hud: crate::config::ModeHud,
     pub crosshair: bool,
@@ -348,7 +348,7 @@ impl Default for Interface {
             mode: carve_sim::Mode::Surf,
             watching: false,
             replay_target: None,
-            watch_view: WatchView::Normal,
+            hud_view: HudView::Normal,
             play_hud: Default::default(),
             watch_hud: crate::config::ModeHud::broadcast(carve_sim::Mode::Surf),
             crosshair: true,
@@ -450,7 +450,6 @@ impl Interface {
             if !watching {
                 self.replay_target = None;
             }
-            self.watch_view = WatchView::Normal;
             self.last_split = 0;
             self.split_time = Duration::ZERO;
             if !self.in_studio() {
@@ -461,23 +460,44 @@ impl Interface {
 
     fn resolve_hud(&mut self) {
         use crate::config::ModeHud;
-        self.mode_hud = match (self.watching, self.watch_view) {
-            (false, _) => self.play_hud,
-            (true, WatchView::Normal) => self.watch_hud,
-            (true, WatchView::Full) => ModeHud::watch_full(self.mode),
-            (true, WatchView::Clean) => ModeHud::blank(self.mode),
+        let normal = if self.watching {
+            self.watch_hud
+        } else {
+            self.play_hud
+        };
+        let full = match self.hud_view {
+            HudView::Normal => normal,
+            HudView::Full if self.watching => ModeHud::watch_full(self.mode),
+            HudView::Full => ModeHud {
+                show_stage: true,
+                show_vz: true,
+                show_sync: true,
+                show_jumps: true,
+                show_crosshair: normal.show_crosshair,
+                ..ModeHud::preset(crate::config::Preset::Telemetry, self.mode)
+            },
+            HudView::Clean => ModeHud::blank(self.mode),
+        };
+        self.mode_hud = ModeHud {
+            layout: normal.layout,
+            scale: normal.scale,
+            ..full
         };
     }
 
+    pub fn set_view(&mut self, view: HudView) {
+        self.hud_view = view;
+        self.resolve_hud();
+    }
+
     pub fn cycle_watch(&mut self, reverse: bool) {
-        if self.watching && self.modal == ClientModal::Play {
-            self.watch_view = self.watch_view.cycle(reverse);
-            self.resolve_hud();
+        if self.modal == ClientModal::Play {
+            self.set_view(self.hud_view.cycle(reverse));
         }
     }
 
     pub fn cinema(&self) -> bool {
-        self.watching && self.watch_view == WatchView::Clean && !self.in_studio()
+        self.hud_view == HudView::Clean && !self.in_studio()
     }
 
     pub fn zones_visible(&self) -> bool {
@@ -612,6 +632,7 @@ impl Interface {
             Event::Console => self.open(game, ClientModal::Console),
             Event::Chat => self.open(game, ClientModal::Chat),
             Event::Pause => return Intent::Overlay,
+            Event::Studio => return Intent::Studio,
             Event::WatchView { reverse } => self.cycle_watch(reverse),
         }
         Intent::None

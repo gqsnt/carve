@@ -537,6 +537,7 @@ impl PreparedScene {
         ui.chat.cfg = o.profile.data.chat.clone();
         ui.chat.sync(&mut game)?;
         ui.configure_hud(&mut game, o.profile.data.hud)?;
+        ui.set_view(o.hud_view);
         ui.hud = o.hud;
         ui.crosshair = o.crosshair;
         ui.debug = o.stats;

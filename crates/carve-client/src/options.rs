@@ -180,6 +180,7 @@ pub struct Options {
     pub stats: bool,
     pub zones: bool,
     pub hud: bool,
+    pub hud_view: crate::interface::HudView,
     pub crosshair: bool,
     pub commands: Vec<carve_net::Text>,
     #[cfg(any(test, feature = "qualification"))]
@@ -312,6 +313,7 @@ impl Options {
             stats: c.hud.options.stats,
             zones: c.hud.options.zones,
             hud: c.hud.options.enabled,
+            hud_view: Default::default(),
             crosshair: c.hud.options.crosshair,
             commands: vec![],
             #[cfg(any(test, feature = "qualification"))]
@@ -542,7 +544,7 @@ impl Options {
                 imported.ignored_lines
             );
         }
-        o.binds.default_watch_key();
+        o.binds.default_hud_keys();
         if let Some(v) = sens {
             ensure!((0.001..=100.).contains(&v), "invalid sensitivity");
             o.binds.sensitivity = v;
