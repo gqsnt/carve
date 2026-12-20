@@ -92,6 +92,18 @@ fn anchors(c: &mut Canvas<'_>, g: &Game, ui: &Interface) -> [i32; 9] {
     let speed = origin(&c.data[0]) + edge(c.data.last().unwrap());
     let [x, _, w, _] = b[R::Speed as usize];
     assert!((speed - ((2. * x + w) * c.a.scale).round()).abs() < 0.002);
+    for (i, q) in c.data.iter().enumerate() {
+        at(q);
+        // Even at fractional studio scales, horizontal and vertical
+        // screen pixels per atlas texel must match after gutter adjustment.
+        let texels = q.uv[2] * atlas.width as f32;
+        let scale = q.rect[3] / (q.uv[3] * atlas.height as f32);
+        assert!((q.rect[2] - scale * texels * (1. + q.style[1])).abs() < 0.001);
+        assert!((q.rect[2] - scale * texels).abs() <= 1.001);
+        if i + 1 != c.data.len() {
+            assert_eq!(q.style[1], 0.);
+        }
+    }
     let pitch =
         c.a.glyph(
             if r.mode == Mode::Bhop && !r.watch {
@@ -428,21 +440,25 @@ fn optical_speed_centering_preserves_every_glyph_interval() -> Result<()> {
         data: &mut data,
         dropped: &mut dropped,
     };
-    for speed in [123, 1234, 12345] {
+    for speed in [0, 1, 18, 123, 287, 532, 999, 1000, 1234, 1468, 1600, 12345] {
         game.motion.vh = speed;
         let r = telemetry::Readings::new(&game, &ui);
         c.data.clear();
         c.speed(&r, &game, &ui);
-        let before: Vec<_> = c.data.iter().map(origin).collect();
+        let before = c.data.clone();
         c.data.clear();
         c.group(&ui, &mut Regions::default(), R::Speed, |c| {
             c.speed(&r, &game, &ui)
         });
         assert_eq!(before.len(), c.data.len());
-        assert!(before.len() >= 3);
-        let shift = origin(&c.data[0]) - before[0].round();
-        for (x, q) in before.into_iter().zip(c.data.iter()) {
-            assert!((origin(q) - x.round() - shift).abs() < 0.001);
+        assert_eq!(before.len(), speed.to_string().len());
+        let shift = origin(&c.data[0]) - origin(&before[0]);
+        assert_eq!(shift.fract(), 0.);
+        for (raw, q) in before.iter().zip(c.data.iter()) {
+            assert_eq!(q.uv, raw.uv);
+            assert_eq!(origin(q).fract(), 0.);
+            assert!((origin(q) - origin(raw) - shift).abs() < 0.001);
+            assert!((q.rect[2] / (1. + q.style[1]) - raw.rect[2]).abs() < 0.001);
         }
     }
     assert_eq!(dropped, 0);

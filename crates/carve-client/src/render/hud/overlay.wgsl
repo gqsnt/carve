@@ -24,12 +24,16 @@ fn vs(@builtin(vertex_index) vertex:u32,@location(0) rect:vec4f,@location(1) uv:
     let corner=vec2f(f32(right),f32(bottom));
     let border=select(1.,0.,style.x<0.);
     let local=(2.*corner-1.)*(0.5*rect.zw+border);
-    let slant=select(0.,style.y,style.x < 0.);
-    let xy=rect.xy+vec2f(local.x*style.z-local.y*(style.w+slant),local.x*style.w+local.y*style.z);
+    let xy=rect.xy+vec2f(local.x*style.z-local.y*style.w,local.x*style.w+local.y*style.z);
     let clip=vec4f(xy*screen.xy+vec2f(-1,1),0.,1.);
     var shape=vec4f(0.5*rect.zw,style.xy);
     let color=vec4f(linear(rgba.rgb),rgba.a);
-    // Mode -3 uses the spare slant lane for a small contrast correction.
+    var tex=uv.xy+uv.zw*corner;
+    // Glyphs use style.y for fractional right padding. Adjust the
+    // sampling extent with the quad so the glyph itself never stretches.
+    if style.x == -1. || style.x == -3. {
+        tex.x+=uv.z*corner.x*style.y;
+    }
     // The 0.94 baked core alone gives coral only 4.28:1 on white.
     if style.x == -3. {
         let y=dot(color.rgb,vec3f(0.2126,0.7152,0.0722));
@@ -37,7 +41,7 @@ fn vs(@builtin(vertex_index) vertex:u32,@location(0) rect:vec4f,@location(1) uv:
         let required=(1.05-(y+0.05)/4.6)/(1.-y_bg);
         shape.w=max(1.,required*(255./240.));
     }
-    return Varying(clip,uv.xy+uv.zw*corner,local,shape,color);
+    return Varying(clip,tex,local,shape,color);
 }
 
 @fragment

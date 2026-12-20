@@ -56,17 +56,24 @@ impl Canvas<'_> {
         if region == Region::Speed {
             // Centre the two ink edges after pixel snapping. Equal advances
             // alone do not compensate for the side bearings of a leading 1.
-            let center = (rect[0] + rect[2] * 0.5) * scale;
+            let center = ((2. * rect[0] + rect[2]) * scale).round() * 0.5;
             let digits = &mut self.data[start..];
             if let (Some(first), Some(last)) = (digits.first(), digits.last()) {
                 let left = first.rect[0] - first.rect[2] * 0.5;
                 let right = last.rect[0] + last.rect[2] * 0.5;
-                // Odd and even ink widths can differ by half a pixel
-                // about the very same snapped anchor. Translate the whole
-                // run on that half-pixel grid; never squeeze the end glyphs.
-                let shift = ((2. * center).round() - left - right) * 0.5;
-                for q in digits {
+                let shift = (center - (left + right) * 0.5).round_ties_even();
+                for q in &mut *digits {
                     q.rect[0] += shift;
+                }
+
+                // A fixed anchor can bisect a pixel when ink width changes
+                // parity. Absorb at most one pixel in the trailing transparent
+                // gutter. Keep every origin and the atlas texel pitch intact.
+                if let Some(q) = digits.last_mut() {
+                    let pad = 2. * (center - shift) - left - right;
+                    q.style[1] = pad / q.rect[2];
+                    q.rect[0] += pad * 0.5;
+                    q.rect[2] += pad;
                 }
             }
         }
