@@ -40,14 +40,21 @@ impl Local {
     /// Poll the asynchronous replay decoder while the local menu has
     /// frozen the simulation. No movement, timer or input tick is consumed.
     pub fn poll_menu(&mut self) -> Result<Option<View>> {
-        if self
+        let s = self
             .server
-            .session(self.id)
-            .is_none_or(|s| s.archive.is_none())
-        {
+            .slots
+            .get_mut(self.id)
+            .and_then(Option::as_deref_mut)
+            .context("local player left")?;
+        let polled = self
+            .server
+            .host
+            .poll_replay(&self.server.arena.map, &mut s.runner)?;
+        if s.archive.is_some() {
+            self.server.finish_archive(self.id);
+        } else if !polled {
             return Ok(None);
         }
-        self.server.finish_archive(self.id);
         self.view().map(Some)
     }
     pub fn view(&self) -> Result<View> {

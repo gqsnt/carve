@@ -67,6 +67,7 @@ pub struct Remote {
     stats: NetworkStats,
     events: ordered::Inbox,
     peers: PeerView,
+    comparisons: Box<tools::ComparisonView>,
     scores: scores::Scores,
     score_request: Option<Instant>,
     security: Session,
@@ -106,6 +107,7 @@ struct Sync {
     sheet: Option<Box<menu::Sheet>>,
     browse: Option<browse::Response>,
     status: Option<browse::Status>,
+    tools: Option<Box<tools::Tools>>,
     manifest: Option<Manifest>,
     course: Option<ActiveCourse>,
     generation: u32,
@@ -131,8 +133,14 @@ impl Sync {
         if let Some(ack) = response.ack {
             send(socket, security, &ack)?;
         }
-        if let Some((reliable::Extension::Browse, bytes)) = response.extension {
-            self.browse = browse::Response::decode(&bytes);
+        match response.extension {
+            Some((reliable::Extension::Browse, bytes)) => {
+                self.browse = browse::Response::decode(&bytes)
+            }
+            Some((reliable::Extension::Tools, bytes)) => {
+                self.tools = tools::Tools::decode(&bytes).map(Box::new)
+            }
+            _ => {}
         }
         if let Some(u) = response.update {
             match u.key {
@@ -329,6 +337,7 @@ impl Remote {
             stats: NetworkStats::default(),
             events: Default::default(),
             peers: PeerView::default(),
+            comparisons: Box::default(),
             scores: scores::Scores::default(),
             score_request: None,
             security,
@@ -742,6 +751,7 @@ impl Remote {
         }
         self.receiver = done.receiver;
         self.peers = Default::default();
+        *self.comparisons = Default::default();
         self.scores = Default::default();
         self.score_request = None;
         self.waiting = None;
@@ -802,6 +812,13 @@ impl Remote {
     }
     pub fn stats(&self) -> NetworkStats {
         self.stats
+    }
+    pub fn tools(&self) -> Option<&tools::Tools> {
+        self.sync.tools.as_deref()
+    }
+    pub fn comparisons(&self, fraction: f32) -> [Option<Avatar>; tools::GHOSTS] {
+        self.comparisons
+            .sample(self.client.authority.tick, fraction)
     }
     pub fn peers(&self) -> [Option<Avatar>; VISIBLE_PEERS] {
         let Some(last) = self.last_roster else {
@@ -1009,9 +1026,12 @@ impl Remote {
                 PacketKind::Peers => {
                     if let Some(peers) = p.peers()
                         && peers.world_epoch == self.client.authority.world_epoch
-                        && self.peers.receive(peers)
                     {
-                        self.last_roster = Some(Instant::now());
+                        if tools::is_comparison_window(&peers) {
+                            self.comparisons.receive(peers, self.client.authority.tick);
+                        } else if self.peers.receive(peers) {
+                            self.last_roster = Some(Instant::now());
+                        }
                     }
                 }
                 PacketKind::State | PacketKind::Fragment => {
@@ -1054,6 +1074,7 @@ impl Remote {
                 && let Some(adjust) = self.client.reconcile(map, &state)
             {
                 self.last_snapshot = Instant::now();
+                self.comparisons.advance(self.client.authority.tick);
                 on_snapshot(self.last_snapshot);
                 self.stats.snapshots += 1;
                 self.stats.corrections += u64::from(!adjust.matched);

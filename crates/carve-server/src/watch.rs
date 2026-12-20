@@ -24,7 +24,20 @@ pub(super) fn reserve(n: carve_net::SessionId) {
     NEXT.fetch_max(n.0.saturating_add(1), Ordering::Relaxed);
 }
 pub(super) fn next_session() -> SessionId {
-    SessionId(NEXT.fetch_add(1, Ordering::Relaxed).max(1))
+    loop {
+        let n = NEXT.load(Ordering::Relaxed);
+        let id = if (1..carve_net::tools::FIRST_VIRTUAL).contains(&n) {
+            n
+        } else {
+            1
+        };
+        if NEXT
+            .compare_exchange_weak(n, id + 1, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return SessionId(id);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

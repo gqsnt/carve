@@ -127,3 +127,94 @@ fn pinned_record_rejects_stale_pages_and_opens_paused_at_zero() -> Result<()> {
     assert_eq!((status.tick, status.quarters), (0, 0));
     Ok(())
 }
+
+#[test]
+fn six_private_comparisons_and_saves_follow_the_paused_camera_over_udp() -> Result<()> {
+    let (_f, mut c) = fleet()?;
+    let issuer = auth::Issuer::generate()?;
+    c.auth.issuer = issuer.public_key();
+    let mut hub = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut r = connect_with(
+        &mut hub,
+        0,
+        "tester",
+        None,
+        Some(&ticket(&issuer, 618, "tester")?),
+    )?;
+    run_to_finish(&mut hub, &mut r, 400.)?;
+    let current = r.info.map;
+    let Page::Records(page) = ask(&mut hub, &mut r, 1, records(current))? else {
+        anyhow::bail!("current board")
+    };
+    pump(&mut hub, &mut r, 10, Some("!ghost save s1"))?;
+    let tools = r.tools().context("missing tools")?;
+    assert_eq!(tools.saved[0], page.map.pr_ns);
+    assert!(tools.finish.is_none());
+    pump(&mut hub, &mut r, 12, Some("!saveloc"))?;
+    let tools = r.tools().context("missing checkpoint")?;
+    assert_eq!(tools.selected, 1);
+    assert_eq!(tools.checkpoints.len(), 1);
+    r.browse(Request {
+        serial: 2,
+        ask: Ask::SpecRecord {
+            generation: page.generation,
+            row_index: 0,
+            paused: true,
+        },
+    })?;
+    let start = Instant::now();
+    while r.view().playback.is_none() {
+        pump(&mut hub, &mut r, 1, None)?;
+        ensure!(start.elapsed() < seconds(5), "no playback");
+        thread::sleep(Duration::from_millis(1));
+    }
+    for (n, target) in ["s1", "g1", "g2", "g3", "g4", "g5"].into_iter().enumerate() {
+        pump(&mut hub, &mut r, 12, Some(&format!("!ghost {target}")))?;
+        let start = Instant::now();
+        while r.tools().is_none_or(|t| t.count() != n + 1) {
+            pump(&mut hub, &mut r, 1, None)?;
+            ensure!(
+                start.elapsed() < seconds(3),
+                "missing {target}: {:?}",
+                r.tools()
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert!(
+        r.tools()
+            .context("tools")?
+            .active
+            .iter()
+            .flatten()
+            .any(|g| g.record_token == page.rows[0].record_token)
+    );
+    for cmd in ["!seek tick 34", "!seek back", "!seek tick 7", "!seek start"] {
+        pump(&mut hub, &mut r, 15, Some(cmd))?;
+        let view = r.view();
+        assert_eq!(view.playback.context("camera lost")?.quarters, 0);
+        let camera = view.ghosts[1].context("missing camera")?;
+        assert_eq!(
+            view.ghosts[0].context("first ghost")?.position,
+            camera.position
+        );
+        let extra = r.comparisons(1.);
+        assert!(extra[0].is_none());
+        for pose in &extra[1..] {
+            assert_eq!(
+                pose.context("sparse comparison missing")?.position,
+                camera.position
+            );
+        }
+        assert!(
+            r.peer_ids()
+                .iter()
+                .all(|id| id.0 < carve_net::tools::FIRST_VIRTUAL)
+        );
+    }
+    pump(&mut hub, &mut r, 12, Some("!ghost off"))?;
+    assert_eq!(r.tools().context("tools")?.count(), 0);
+    assert!(r.view().playback.is_some());
+    assert!(r.comparisons(1.).iter().all(Option::is_none));
+    Ok(())
+}

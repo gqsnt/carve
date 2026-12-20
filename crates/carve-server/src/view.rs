@@ -48,7 +48,77 @@ fn event(n: &PluginNotice) -> ordered::Event {
     }
 }
 
+fn replay_avatar(bot: &carve_plugins::GhostBot) -> Avatar {
+    let f = bot.pose;
+    Avatar {
+        position: f.position,
+        pitch: f.pitch,
+        yaw: f.yaw,
+        ducked: f.ducked,
+        // Archived ghosts lack support flags. Never infer steps from z alone.
+        grounded: false,
+        cut: bot.cut,
+    }
+}
+
 impl Session {
+    /// A sparse window for logical slots 3..6, plus the single comparison
+    /// displaced when a watched tape uses one of View's two poses.
+    pub fn comparison_poses(&self) -> [Option<Avatar>; carve_net::tools::GHOSTS] {
+        let r = &self.runner;
+        if r.live() {
+            return [None; carve_net::tools::GHOSTS];
+        }
+        let camera = r.hud_facts().watching.map(|w| usize::from(!w.world));
+        std::array::from_fn(|i| {
+            if i < 2 && camera != Some(i) {
+                return None;
+            }
+            r.comparison(i).map(replay_avatar)
+        })
+    }
+
+    pub fn tools(&self) -> carve_net::tools::Tools {
+        use carve_net::tools::{Checkpoint, Ghost, Tools};
+        use std::fmt::Write;
+        let r = &self.runner;
+        let mut tools = Tools {
+            active: std::array::from_fn(|i| {
+                let b = r.comparison(i)?;
+                let mut g = Ghost {
+                    elapsed_ns: b.record.run.elapsed_ns,
+                    record_token: if b.record.id.0 > 0 {
+                        crate::browse::token(b.record.id)
+                    } else {
+                        0
+                    },
+                    ..Ghost::default()
+                };
+                write!(g.label, "{}", b.target()).ok()?;
+                for c in b.record.name.chars().filter(|c| !c.is_control()) {
+                    if g.player.try_push(c).is_err() {
+                        break;
+                    }
+                }
+                if g.player.is_empty() {
+                    g.player.push('-');
+                }
+                Some(g)
+            }),
+            saved: r.saved_ghosts(),
+            finish: r.finish_buffer(),
+            selected: r.hud_facts().selection as u8,
+            ..Default::default()
+        };
+        for s in r.saves().take(carve_net::tools::SAVES) {
+            tools.checkpoints.push(Checkpoint {
+                stage: s.stage,
+                speed: s.speed,
+                elapsed_ns: s.elapsed_ns,
+            });
+        }
+        tools
+    }
     /// Translate the private observer ABI into the network presentation
     /// model here, for both local play and reliable widget publications.
     pub fn widget_definitions(&self) -> carve_net::Definitions {
@@ -172,19 +242,7 @@ impl World {
     pub fn view(&self, id: usize, queued: u8) -> Option<View> {
         let s = self.session(id)?;
         let r = &s.runner;
-        let ghosts = std::array::from_fn(|i| {
-            let bot = r.ghosts[i].as_ref()?;
-            let f = bot.pose;
-            Some(Avatar {
-                position: f.position,
-                pitch: f.pitch,
-                yaw: f.yaw,
-                ducked: f.ducked,
-                // Archived ghosts lack support flags. Never infer steps from z alone.
-                grounded: false,
-                cut: bot.cut,
-            })
-        });
+        let ghosts = std::array::from_fn(|i| r.ghosts[i].as_ref().map(replay_avatar));
         let mut view = View {
             tick: s.last_tick,
             focus: None,

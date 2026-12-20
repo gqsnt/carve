@@ -96,6 +96,7 @@ pub(crate) struct Link {
     pub(crate) last: Instant,
     pub(crate) state: Channel,
     pub(crate) status: Option<carve_net::browse::Status>,
+    extended: bool,
 }
 impl Link {
     pub(crate) fn new(invite: Invite, holder: Option<carve_sim::Hash>, now: Instant) -> Self {
@@ -113,6 +114,7 @@ impl Link {
             last: now,
             state: Channel::server(),
             status: None,
+            extended: false,
         }
     }
 }
@@ -159,6 +161,7 @@ impl Link {
         }
         if let Some((carve_net::reliable::Extension::BrowseAsk, data)) = reply.extension {
             let request = carve_net::browse::Request::decode(&data)?;
+            self.extended = true;
             // ACK a Lobby keepalive without replacing a pending read or
             // consuming a query credit. The first request opts a world in.
             if request.ask != carve_net::browse::Ask::Status
@@ -214,6 +217,8 @@ pub(crate) struct Peer {
     widgets: (carve_net::SessionId, u32),
     context: Option<carve_net::CourseContext>,
     menu: u32,
+    tools: (u32, u8),
+    extra_poses: bool,
     probe: Option<(u32, Instant)>,
     pub(crate) ping_ms: Option<u16>,
     // A small burst makes scroll binds responsive. Repeated lines can
@@ -245,6 +250,8 @@ impl Peer {
             widgets: Default::default(),
             context: None,
             menu: 0,
+            tools: (0, 0),
+            extra_poses: false,
             probe: None,
             ping_ms: None,
             refill: clock,
@@ -796,6 +803,10 @@ impl Endpoint {
                 return Ok(None);
             }
             if let Some(session) = prior {
+                ensure!(
+                    session.0 < carve_net::tools::FIRST_VIRTUAL,
+                    RejectReason::InvalidSession
+                );
                 watch::reserve(session);
                 if let Some(slot) = self.server.lookup(session) {
                     let s = self.server.session_mut(slot).context("runner")?;
@@ -1102,6 +1113,24 @@ impl Endpoint {
             self.traffic.course_updates += 1;
             peer.active = Some(digest);
         }
+        let extended = peer.link.extended || peer.link.status.is_some();
+        if extended && peer.tools != s.runner.tools_revision() {
+            let tools = s.tools();
+            let Some(data) = tools.encode() else {
+                self.traffic.send_errors += 1;
+                return;
+            };
+            if peer
+                .link
+                .state
+                .publish_extension(carve_net::reliable::Extension::Tools, data)
+                .is_err()
+            {
+                self.traffic.send_errors += 1;
+                return;
+            }
+            peer.tools = (s.runner.tools_revision().0, tools.finish.map_or(0, |v| v.0));
+        }
         if peer.menu != s.menu_epoch {
             if peer.link.state.publish_sheet(s.sheet()).is_err() {
                 self.traffic.send_errors += 1;
@@ -1210,6 +1239,25 @@ impl Endpoint {
                 );
             },
         );
+        if extended && (peer.extra_poses || s.runner.comparison_count() > 0) {
+            let poses = s.comparison_poses();
+            let active = poses.iter().any(Option::is_some);
+            if active || peer.extra_poses {
+                let window = carve_net::tools::comparisons(v.world_epoch, v.tick, poses);
+                if let Some(mut packet) = encode::peers(peer.link.invite.token, &window) {
+                    protected_in_place(
+                        &net.socket,
+                        &mut self.traffic,
+                        peer.link.invite.addr,
+                        &mut peer.link.invite.security,
+                        &mut packet,
+                    );
+                } else {
+                    self.traffic.send_errors += 1;
+                }
+            }
+            peer.extra_poses = active;
+        }
         let tick = self.server.clock();
         if !force
             && let Some(lane) = self.server.session_mut(id).and_then(|s| {

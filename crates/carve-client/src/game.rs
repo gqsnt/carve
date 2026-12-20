@@ -497,6 +497,24 @@ impl Game {
         }
     }
 
+    pub fn tools(&self) -> Option<carve_net::tools::Tools> {
+        self.link.tools()
+    }
+
+    pub fn comparisons(&self) -> [Option<Avatar>; carve_net::tools::GHOSTS] {
+        if self.view.focus.is_some() {
+            return [None; carve_net::tools::GHOSTS];
+        }
+        let mut poses = self.link.comparisons(self.ghost_fraction());
+        let camera = self.view.hud.watching.map(|w| usize::from(!w.world));
+        for (i, pose) in self.ghosts().into_iter().enumerate() {
+            if Some(i) != camera {
+                poses[i] = pose;
+            }
+        }
+        poses
+    }
+
     pub fn ghosts(&self) -> [Option<Avatar>; 2] {
         let f = self.ghost_fraction();
         std::array::from_fn(|i| {

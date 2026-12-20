@@ -71,6 +71,8 @@ pub(crate) trait SessionLink: Send {
     fn channels(&self) -> &Channels;
     fn subscribe(&mut self, mask: u64) -> Result<()>;
     fn notice_after(&self, seen: Option<u32>) -> Option<Event>;
+    fn tools(&self) -> Option<carve_net::tools::Tools>;
+    fn comparisons(&self, fraction: f32) -> [Option<Avatar>; carve_net::tools::GHOSTS];
     fn peers(&self) -> [Option<Avatar>; VISIBLE_PEERS];
     fn peer_ids(&self) -> [SessionId; VISIBLE_PEERS];
     fn session_name(&self, id: SessionId) -> Option<&str>;
@@ -149,6 +151,8 @@ fn queue(commands: &mut VecDeque<Text>, line: &str) -> bool {
 
 struct Practice {
     local: Local,
+    previous: [Option<Avatar>; carve_net::tools::GHOSTS],
+    menu_change: bool,
     browse: Option<browse::Response>,
     commands: VecDeque<Text>,
 }
@@ -156,12 +160,21 @@ struct Practice {
 pub(super) fn practice(local: Local) -> Box<dyn SessionLink> {
     Box::new(Practice {
         local,
+        previous: Default::default(),
+        menu_change: false,
         browse: None,
         commands: VecDeque::with_capacity(CAPACITY),
     })
 }
 
 impl Practice {
+    fn extra(&self) -> [Option<Avatar>; carve_net::tools::GHOSTS] {
+        self.local
+            .server
+            .session(self.local.id())
+            .map(Session::comparison_poses)
+            .unwrap_or_default()
+    }
     fn target(&self) -> Option<&Session> {
         let local = &self.local;
         local
@@ -173,6 +186,7 @@ impl Practice {
 
 impl SessionLink for Practice {
     fn send_input(&mut self, _map: &Map, cmd: UserCmd) -> Result<InputFrame> {
+        self.previous = self.extra();
         let frame = self.local.step(cmd, self.commands.pop_front())?;
         Ok(InputFrame {
             view: frame.view,
@@ -236,13 +250,19 @@ impl SessionLink for Practice {
         self.browse.take()
     }
     fn poll_menu(&mut self) -> Result<Option<View>> {
-        self.local.poll_menu()
+        let v = self.local.poll_menu()?;
+        if std::mem::take(&mut self.menu_change) || v.is_some() {
+            self.previous = self.extra();
+            return self.local.view().map(Some);
+        }
+        Ok(None)
     }
     fn sheet(&self) -> Option<&Sheet> {
         self.local.server.session(self.local.id())?.sheet()
     }
     fn request_table(&mut self, line: &str) -> Result<()> {
         // Reading a table must not advance a paused simulation.
+        self.menu_change = true;
         self.local.server.command(self.local.id(), line)
     }
     fn ask(&mut self, ask: Ask) -> Result<()> {
@@ -262,6 +282,15 @@ impl SessionLink for Practice {
             .server
             .session(self.local.id())?
             .event_after(seen)
+    }
+    fn tools(&self) -> Option<carve_net::tools::Tools> {
+        Some(self.local.server.session(self.local.id())?.tools())
+    }
+    fn comparisons(&self, fraction: f32) -> [Option<Avatar>; carve_net::tools::GHOSTS] {
+        let next = self.extra();
+        std::array::from_fn(|i| {
+            next[i].map(|b| self.previous[i].map_or(b, |a| a.between(b, fraction)))
+        })
     }
     fn peers(&self) -> [Option<Avatar>; VISIBLE_PEERS] {
         if self.local.server.online() <= 1 {
@@ -433,6 +462,12 @@ impl SessionLink for Online {
     }
     fn notice_after(&self, seen: Option<u32>) -> Option<Event> {
         self.remote.events().after(seen).copied()
+    }
+    fn tools(&self) -> Option<carve_net::tools::Tools> {
+        self.remote.tools().cloned()
+    }
+    fn comparisons(&self, fraction: f32) -> [Option<Avatar>; carve_net::tools::GHOSTS] {
+        self.remote.comparisons(fraction)
     }
     fn peers(&self) -> [Option<Avatar>; VISIBLE_PEERS] {
         self.remote.peers()

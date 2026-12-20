@@ -6,7 +6,7 @@ mod pose;
 use super::{DEPTH, Gpu, World};
 use crate::{game::Game, scene::Camera};
 use bytemuck::{Pod, Zeroable, cast_slice};
-use carve_net::{AvatarStyle, VISIBLE_PEERS};
+use carve_net::{AvatarStyle, VISIBLE_PEERS, tools::GHOSTS};
 use carve_sim::Vec3;
 use pose::Gait;
 use wgpu::{
@@ -14,7 +14,15 @@ use wgpu::{
     *,
 };
 
-const RUNNERS: usize = VISIBLE_PEERS + 2;
+const RUNNERS: usize = VISIBLE_PEERS + GHOSTS;
+const TINTS: [[u8; 3]; GHOSTS] = [
+    [36, 255, 177],
+    [255, 161, 36],
+    [56, 155, 255],
+    [255, 104, 170],
+    [172, 125, 255],
+    [95, 235, 248],
+];
 const RING: u16 = 8;
 
 #[repr(C)]
@@ -177,15 +185,7 @@ impl Actors {
         }
     }
     pub(crate) fn sample(&mut self, game: &Game) {
-        let mut ghosts = if game.view.hud.watching.is_some() {
-            [None, None]
-        } else {
-            game.ghosts()
-        };
-        if ghosts[0] == ghosts[1] {
-            ghosts[1] = None;
-        }
-        let people = ghosts.into_iter().chain(game.peers());
+        let people = game.comparisons().into_iter().chain(game.peers());
         let t = (game.ticks as f64 + f64::from(game.fraction()))
             * game.physics.rate.interval().as_secs_f64();
         for (motion, pose) in self.motions.iter_mut().zip(people) {
@@ -233,8 +233,12 @@ impl Actors {
                 continue;
             }
 
-            let style = if i < 2 {
-                AvatarStyle::Solid
+            let style = if let Some(&tint) = TINTS.get(i) {
+                AvatarStyle::Ghost {
+                    alpha: 165,
+                    fade_near: 52,
+                    tint,
+                }
             } else {
                 self.peer_style
             };
