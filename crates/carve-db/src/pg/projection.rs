@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 fn kind(r: &Row) -> Result<ZoneKind> {
     ZoneKind::from_wire_id(r.try_get::<_, i32>("kind")?.try_into()?).context("invalid zone kind")
 }
-fn zone(r: &Row) -> Result<Zone> {
+pub(crate) fn zone(r: &Row) -> Result<Zone> {
     let points: Vec<f32> = r.try_get("coords")?;
     let [x, y, z, xx, yy, zz, rest @ ..] = points.as_slice() else {
         bail!("missing zone bounds")

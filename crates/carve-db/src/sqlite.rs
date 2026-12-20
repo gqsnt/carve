@@ -27,6 +27,24 @@ fn point(r: &Row, i: usize) -> Result<Vec3> {
 }
 
 impl Sqlite {
+    pub(crate) fn reader(path: &Path) -> Result<Self> {
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(Duration::from_millis(250))?;
+        db.set_limit(Limit::SQLITE_LIMIT_LENGTH, 1048576)?;
+        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
+        ensure!(
+            db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? == 0x43525645
+                && db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 11,
+            "expected a v11 database"
+        );
+        Ok(Self {
+            db,
+            blobs: None,
+            sanction_key: None,
+            access: None,
+            epoch: 0,
+        })
+    }
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::init(
             Connection::open(path.as_ref()).with_context(|| path.as_ref().display().to_string())?,
@@ -431,6 +449,13 @@ impl BoardReader for Sqlite {
             result.push(read_record(row, b)?);
         }
         Ok(result)
+    }
+    fn player_rank(&self, b: Board, query: &str) -> Result<Option<usize>> {
+        Ok(
+            browse::sqlite_summary(&self.db, b, AccountId::LOCAL, Some(query))?
+                .found
+                .map(|n| n as usize),
+        )
     }
     fn rank(&self, b: Board, player: PlayerId) -> Result<Ranking> {
         let own = best(&self.db, b, Some(player))?;

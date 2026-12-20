@@ -3,6 +3,7 @@
 pub mod admin;
 pub mod archive;
 pub mod authority;
+pub mod browse;
 pub use authority::{Admission, Lookup, Principal};
 pub mod hub;
 pub mod incident;

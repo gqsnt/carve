@@ -54,6 +54,8 @@ pub trait BoardReader: Send {
     fn retains_replay(&self, record: &Record) -> Result<bool>;
     fn best(&self, board: Board, player: Option<PlayerId>) -> Result<Option<Record>>;
     fn top(&self, board: Board, offset: usize, count: usize) -> Result<Vec<Record>>;
+    /// First matching player in board order. Rank is one-based.
+    fn player_rank(&self, board: Board, query: &str) -> Result<Option<usize>>;
     fn rank(&self, board: Board, player: PlayerId) -> Result<Ranking>;
     fn splits(&self, record: RecordId) -> Result<Vec<Split>>;
     fn stage_times(&self, board: Board, player: PlayerId) -> Result<(Option<u64>, Option<u64>)> {

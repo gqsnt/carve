@@ -292,6 +292,20 @@ impl BoardReader for Live {
             .map(|r| self.data.named(r))
             .collect())
     }
+    fn player_rank(&self, b: Board, query: &str) -> Result<Option<usize>> {
+        ensure!(valid_text(query, 48), "invalid search");
+        Ok(self
+            .data
+            .board(b)
+            .iter()
+            .position(|row| {
+                let name = self.data.renamed.get(&row.run.player).unwrap_or(&row.name);
+                name.as_bytes()
+                    .windows(query.len())
+                    .any(|s| s.eq_ignore_ascii_case(query.as_bytes()))
+            })
+            .map(|i| i + 1))
+    }
     fn rank(&self, b: Board, p: AccountId) -> Result<Ranking> {
         Ok(Ranking {
             total: self.data.board(b).len(),
