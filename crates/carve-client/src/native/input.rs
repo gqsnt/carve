@@ -420,7 +420,11 @@ impl Session {
                 self.lobby.options.connect = link.address.literal();
                 self.lobby.options.commands.clear();
                 self.lobby.options.link = Some(link);
-                self.load(link.address.to_string())?;
+                if link.route == carve_client::link::Route::Hub {
+                    self.load_with(format!("Resolving… {}", link.address), super::Entry::Lobby)?;
+                } else {
+                    self.load(link.address.to_string())?;
+                }
             }
             Intent::Connect(addr) => {
                 if self.lobby.options.connect == Some(addr) && self.lobby.live.current_hub {

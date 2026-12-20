@@ -16,13 +16,13 @@ pub enum Endpoint {
     Dns(ArrayString<120>, u16),
 }
 impl Endpoint {
-    fn parse(value: &str) -> Result<Self> {
+    pub fn parse(value: &str) -> Result<Self> {
         if let Ok(ip) = crate::interface::address(value) {
             return Ok(Self::Ip(ip));
         }
         let (host, port) = value.rsplit_once(':').context("missing server port")?;
         ensure!(
-            host.contains('.')
+            (host.contains('.') || host.eq_ignore_ascii_case("localhost"))
                 && host.split('.').all(|label| (1..=63).contains(&label.len())
                     && !label.starts_with('-')
                     && !label.ends_with('-')
@@ -50,7 +50,7 @@ impl Endpoint {
             None
         }
     }
-    /// Called only on the level worker after the player accepts the link.
+    /// Blocking DNS. Only call on a discovery or connection worker.
     pub fn resolve(&self) -> Result<SocketAddr> {
         let Self::Dns(host, port) = self else {
             return self.literal().context("missing address");

@@ -82,6 +82,17 @@ pub enum Intent {
 }
 
 impl Intent {
+    pub(crate) fn connect(input: &str) -> Result<Self> {
+        use crate::link::{Endpoint, Link, Route};
+        Ok(match Endpoint::parse(input.trim())? {
+            Endpoint::Ip(ip) => Self::Connect(ip),
+            address => Self::Link(Link {
+                address,
+                route: Route::Hub,
+            }),
+        })
+    }
+
     pub fn typed(line: Text) -> Self {
         crate::config::SsjCommand::parse(&line).map_or(Self::Command(line), Self::Ssj)
     }
@@ -126,7 +137,7 @@ pub fn client_command(line: &str) -> Result<Option<Intent>> {
             ensure!(carve_net::valid_stem(name), "Use map <name>");
             Intent::Map(Text::from(name).ok().context("Map name too long")?)
         }
-        "connect" => Intent::Connect(address(args)?),
+        "connect" => Intent::connect(args)?,
         "fullscreen" => Intent::Fullscreen,
         _ => return Ok(None),
     };

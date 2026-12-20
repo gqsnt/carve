@@ -13,6 +13,7 @@ use std::{
 };
 use toml_edit::{DocumentMut, Table};
 mod trust;
+pub(crate) use trust::{OFFICIAL, Official};
 mod writer;
 
 pub const FAVORITES: usize = 128;
@@ -276,6 +277,7 @@ pub struct Profile {
     pub data: ClientConfig,
     pub loaded: bool,
     known_hubs: trust::Known,
+    official_answers: trust::Answers,
     writer: Option<std::sync::Arc<writer::Writer>>,
 }
 
@@ -459,6 +461,7 @@ impl Profile {
             data,
             loaded,
             known_hubs: Default::default(),
+            official_answers: Default::default(),
             writer: None,
         })
     }

@@ -5,6 +5,7 @@ mod browse;
 pub use browse::{Browse, BrowseAction};
 mod controls;
 mod dialog;
+mod dns;
 pub use dialog::{Confirm, CopyState, MapDetails, SystemDialog};
 mod tools;
 pub use tools::{QUICK, Tool, ToolAction};
@@ -15,9 +16,10 @@ pub use overlay::{Overlay, Tab};
 pub use palette::Palette;
 mod settings;
 use crate::{
-    config::Endpoint,
+    config::{Endpoint, OFFICIAL, Official},
     input::Key,
-    interface::{ClientModal, Intent, Interface, address},
+    interface::{ClientModal, Intent, Interface},
+    link::{Endpoint as Target, Link, Route as LinkRoute},
     options::{Options, Page},
 };
 use anyhow::{Context, Result, ensure};
@@ -131,6 +133,7 @@ pub struct Lobby {
     pub directory: Directory,
     hubs: Vec<Endpoint>,
     probes: Vec<SocketAddr>,
+    dns: dns::Discovery,
     pub tiers: u16,
     pub metadata: Vec<carve_server::LocalMap>,
     snapshot: Option<std::sync::mpsc::Receiver<Vec<carve_server::LocalMap>>>,
@@ -203,6 +206,7 @@ impl Lobby {
             directory: Default::default(),
             hubs: vec![],
             probes: vec![],
+            dns: Default::default(),
             tiers: 0,
             metadata: vec![],
             snapshot: None,
@@ -239,7 +243,7 @@ impl Lobby {
             replace: false,
         };
         menu.console
-            .message("map <name>   connect <ip:port>   disconnect   quit");
+            .message("map <name>   connect <host:port>   disconnect   quit");
         menu.rescan();
         menu.open(page);
         menu.load_steam();
@@ -436,10 +440,36 @@ impl Lobby {
             .any(|e| e.address == addr)
     }
     pub fn reply(&self, addr: SocketAddr) -> Option<&Reply> {
-        self.replies.iter().find(|r| r.address == addr)
+        let actual = self.dns.server(addr).unwrap_or(addr);
+        self.replies.iter().find(|r| r.address == actual)
+    }
+    pub fn resolving(&self) -> bool {
+        self.dns.pending()
+    }
+    pub(crate) fn unresolved(&self, addr: SocketAddr) -> bool {
+        self.dns.requested() && self.dns.server(addr).is_none()
+    }
+    pub fn direct_address(&self) -> Option<SocketAddr> {
+        let target = Target::parse(self.direct.trim()).ok()?;
+        target.literal().or_else(|| {
+            let addr = self.dns.direct()?;
+            Some(Official::named(target).map_or(addr, Official::address))
+        })
+    }
+    fn connect_hub(addr: SocketAddr) -> Result<Intent> {
+        Ok(if let Some(h) = Official::at(addr) {
+            Intent::Link(Link {
+                address: h.endpoint()?,
+                route: LinkRoute::Hub,
+            })
+        } else {
+            Intent::Connect(addr)
+        })
     }
     fn toggle(&mut self, mut row: Endpoint) -> Result<()> {
-        if let Some(reply) = self.reply(row.address) {
+        if let Some(h) = Official::at(row.address) {
+            row.name = h.name.into();
+        } else if let Some(reply) = self.reply(row.address) {
             row.name = reply.info.name.to_string();
         }
         let added = self.options.profile.update(|c| c.toggle_favorite(row))?;
@@ -453,9 +483,10 @@ impl Lobby {
         Ok(())
     }
     pub fn joined(&mut self, addr: SocketAddr, name: &str) {
+        let official = self.options.profile.official(addr);
         let entry = Endpoint {
-            address: addr,
-            name: name.into(),
+            address: official.map_or(addr, Official::address),
+            name: official.map_or(name, |h| h.name).into(),
         };
         if let Err(e) = self.options.profile.update(|c| {
             c.remember(entry);
@@ -477,16 +508,50 @@ impl Lobby {
                 self.hubs.push(item.clone());
             }
         }
-        self.probes = if self.page == Page::Connect {
-            address(&self.direct).into_iter().collect()
+        for h in OFFICIAL {
+            if !self.hubs.iter().any(|e| e.address == h.address()) {
+                self.hubs.push(Endpoint {
+                    address: h.address(),
+                    name: h.name.into(),
+                });
+            }
+        }
+        let direct = self.page == Page::Connect;
+        let targets = if direct {
+            Target::parse(self.direct.trim())
+                .into_iter()
+                .collect::<Vec<_>>()
         } else {
-            self.endpoints().iter().map(|e| e.address).collect()
+            self.endpoints()
+                .iter()
+                .map(|e| {
+                    Official::at(e.address)
+                        .and_then(|h| h.endpoint().ok())
+                        .unwrap_or(Target::Ip(e.address))
+                })
+                .collect()
         };
-        self.probe = Some(Instant::now());
+        let names = targets
+            .iter()
+            .filter(|t| t.literal().is_none())
+            .copied()
+            .collect();
+        self.dns.request(names, direct);
+        self.probes = targets.iter().filter_map(Target::literal).collect();
         self.replies.clear();
+        self.start_probes();
+    }
+
+    fn start_probes(&mut self) {
+        self.probe = Some(Instant::now());
         self.pending = false;
         if !self.probes.is_empty() {
-            match self.browser.refresh(self.probes.iter().copied()) {
+            let missing = self
+                .probes
+                .iter()
+                .copied()
+                .filter(|addr| !self.replies.iter().any(|r| r.address == *addr));
+            match self.browser.refresh(missing) {
                 Ok(()) => self.pending = true,
                 Err(err) => self.error(err),
             }
@@ -497,10 +562,15 @@ impl Lobby {
         if let Some(d) = &self.dialog {
             return d.pending().then_some(Duration::from_millis(16));
         }
-        if self.snapshot.is_some() || self.pending {
+        if self.snapshot.is_some()
+            || self.pending
+            || (self.directory_page() || self.page == Page::Connect) && self.resolving()
+        {
             return Some(Duration::from_millis(16));
         }
-        if !self.directory_page() && self.page != Page::Connect || self.probes.is_empty() {
+        if !self.directory_page() && self.page != Page::Connect
+            || self.probes.is_empty() && !self.dns.requested()
+        {
             return None;
         }
         Some(Duration::from_secs(8).saturating_sub(self.probe?.elapsed()))
@@ -524,11 +594,30 @@ impl Lobby {
                 Err(_) => {}
             }
         }
-        if !self.directory_page() && self.page != Page::Connect || self.probes.is_empty() {
+        if !self.directory_page() && self.page != Page::Connect {
             return false;
         }
+        if self.dns.poll() {
+            if self.page == Page::Connect {
+                self.probes.extend(self.dns.direct());
+            } else {
+                let resolved = self
+                    .endpoints()
+                    .iter()
+                    .filter_map(|row| self.dns.server(row.address))
+                    .collect::<Vec<_>>();
+                self.probes.extend(resolved);
+                self.probes.sort_unstable();
+                self.probes.dedup();
+            }
+            self.start_probes();
+            return true;
+        }
         let elapsed = self.probe.map_or(Duration::MAX, |at| at.elapsed());
-        if elapsed >= Duration::from_secs(8) {
+        if elapsed >= Duration::from_secs(8)
+            && !self.resolving()
+            && (!self.probes.is_empty() || self.dns.requested())
+        {
             self.refresh();
             return true;
         }
@@ -611,9 +700,9 @@ impl Lobby {
                     .endpoints()
                     .get(self.selected)
                     .context("Add a favorite or use Direct connect")?;
-                Ok(Intent::Connect(row.address))
+                Self::connect_hub(row.address)
             }
-            Page::Connect => Ok(Intent::Connect(address(&self.direct)?)),
+            Page::Connect => Intent::connect(&self.direct),
             Page::Settings => self.act(Action::Setting(self.selected)),
             Page::Binds => self.act(Action::Bind(self.selected)),
             _ => self.choose_row(self.selected),
@@ -817,7 +906,9 @@ impl Lobby {
                 self.visit(Page::Connect);
             }
             Action::ToggleFavorite => {
-                let addr = address(&self.direct)?;
+                let addr = self
+                    .direct_address()
+                    .context("Enter a valid server address and wait for DNS")?;
                 self.toggle(Endpoint {
                     address: addr,
                     name: String::new(),
@@ -921,9 +1012,7 @@ impl Lobby {
                 }
             }
             Action::Hub(i) => {
-                return Ok(Intent::Connect(
-                    self.hubs.get(i).context("Unknown hub")?.address,
-                ));
+                return Self::connect_hub(self.hubs.get(i).context("Unknown hub")?.address);
             }
             Action::Local(i) => {
                 ensure!(i < self.maps.files().len(), "No local map");
@@ -959,6 +1048,50 @@ mod tests {
     use super::*;
     use std::{fs, path::Path};
     use winit::keyboard::KeyCode::*;
+
+    #[test]
+    fn official_directory_and_hostname_direct_connect_preserve_the_host_until_loading() -> Result<()>
+    {
+        let mut menu =
+            Lobby::new(Options::parse(vec!["--no-config".into(), "--no-cfg".into()])?.unwrap());
+        assert_eq!(menu.endpoints().len(), OFFICIAL.len());
+        assert!(menu.resolving());
+        for (i, h) in OFFICIAL.into_iter().enumerate() {
+            assert_eq!(menu.endpoints()[i].name, h.name);
+            let link = Link {
+                address: h.endpoint()?,
+                route: LinkRoute::Hub,
+            };
+            assert_eq!(menu.action(Action::Connect(i)), Intent::Link(link));
+            menu.action(Action::Favorite(i));
+            assert!(menu.favorite(h.address()));
+            assert_eq!(menu.endpoints().len(), OFFICIAL.len());
+            menu.open(Page::Connect);
+            menu.insert(&link.address.to_string());
+            assert!(menu.resolving());
+            assert_eq!(menu.key(Enter, None, false), Intent::Link(link));
+            menu.open(Page::Home);
+        }
+        menu.open(Page::Connect);
+        menu.insert("localhost:27025");
+        assert!(menu.resolving() && menu.wake_after().is_some());
+        assert!(menu.direct_address().is_none());
+        let end = Instant::now() + Duration::from_secs(5);
+        while menu.resolving() && Instant::now() < end {
+            menu.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            menu.direct_address()
+                .is_some_and(|a| a.ip().is_loopback() && a.port() == 27025)
+        );
+        assert!(menu.pending);
+        menu.action(Action::Clear);
+        menu.insert("127.0.0.1:12345");
+        assert!(!menu.resolving());
+        assert_eq!(menu.go()?, Intent::Connect("127.0.0.1:12345".parse()?));
+        Ok(())
+    }
 
     #[test]
     fn shell_navigation_preserves_context_and_cannot_quit_by_escape() -> Result<()> {
@@ -1067,7 +1200,14 @@ mod tests {
         .context("missing options")?;
         let mut l = Lobby::new(options);
         assert_eq!(l.maps.files().len(), 3);
-        l.key(Enter, None, false);
+        assert!(matches!(
+            l.key(Enter, None, false),
+            Intent::Link(Link {
+                route: LinkRoute::Hub,
+                ..
+            })
+        ));
+        l.key(KeyP, None, false);
         assert_eq!(l.page, Page::Maps);
         l.key(ArrowRight, None, false);
         assert_eq!(l.count(), 2);
@@ -1101,7 +1241,8 @@ mod tests {
         l.open(Page::Connect);
         l.insert("[::1]:27025");
         l.key(KeyF, None, true);
-        assert_eq!(l.endpoints().len(), 1);
+        assert_eq!(l.options.profile.data.favorites.len(), 1);
+        assert_eq!(l.endpoints().len(), 1 + OFFICIAL.len());
         let addr = "[::1]:27025".parse()?;
         l.joined(addr, "Example");
         l.action(Action::Section(Section::Controls));

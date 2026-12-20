@@ -146,7 +146,7 @@ enum Entry {
     World(Option<Box<carve_net::auth::Resume>>),
 }
 enum Loaded {
-    Visitor(Box<carve_net::Remote>),
+    Visitor(std::net::SocketAddr, Box<carve_net::Remote>),
     World(Box<Play>),
 }
 enum RetryIntent {
@@ -509,15 +509,20 @@ impl Session {
             .stack_size(4 * 1024 * 1024)
             .spawn(move || {
                 let running = || !aborted.load(Ordering::Relaxed);
-                let Entry::World(lease) = entry else {
-                    return Ok(Loaded::Visitor(Box::new(options.enter_lobby(running)?)));
-                };
                 if let Some(mut link) = options.link {
-                    let address = link.address.resolve()?;
+                    let address = options.profile.resolve_hub(link.address)?;
+                    anyhow::ensure!(running(), "Connection cancelled");
                     options.select_remote(address);
                     link.address = carve_client::link::Endpoint::Ip(address);
                     options.link = Some(link);
                 }
+                let Entry::World(lease) = entry else {
+                    let addr = options.connect.context("missing Hub address")?;
+                    return Ok(Loaded::Visitor(
+                        addr,
+                        Box::new(options.enter_lobby(running)?),
+                    ));
+                };
                 let mut play = if let Some(lease) = lease {
                     // A planned restart may leave the port unavailable briefly.
                     // Retry discovery only, and pin the original Hub on Join.
@@ -584,10 +589,9 @@ impl Session {
         }
         self.lobby.set_dialog(None);
         let play = match result {
-            Ok(Loaded::Visitor(remote)) => {
-                if let Some(addr) = self.lobby.options.connect {
-                    self.lobby.joined(addr, &remote.info.name);
-                }
+            Ok(Loaded::Visitor(addr, remote)) => {
+                self.lobby.options.select_remote(addr);
+                self.lobby.joined(addr, &remote.info.name);
                 return self.park(remote);
             }
             Ok(Loaded::World(play)) => play,

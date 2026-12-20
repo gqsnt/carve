@@ -1,4 +1,4 @@
-//! Official pins come from the profile. TOFU records are write-once per
+//! Explicit profile keys override the built-in official pins. TOFU records are write-once per
 //! endpoint and live beside it, independent of preference saves and cache eviction.
 use super::*;
 use carve_net::{HubTrust, NetError, auth::parse_public_key};
@@ -6,6 +6,53 @@ use carve_sim::Hash;
 use std::sync::{Arc, Mutex};
 
 pub(super) type Known = Arc<Mutex<BTreeMap<SocketAddr, Hash>>>;
+
+pub(super) type Answers = Arc<Mutex<BTreeMap<SocketAddr, Official>>>;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Official {
+    pub name: &'static str,
+    pub host: &'static str,
+    port: u16,
+    key: &'static str,
+}
+
+pub(crate) const OFFICIAL: [Official; 2] = [
+    Official {
+        name: "Carve EU · Surf",
+        host: "surf-eu.carve-rs.dev",
+        port: 27025,
+        key: "97e7137feabacb9d1df63ac7751a79888ed9a8d600cb521ce6d2a960d76a10ba",
+    },
+    Official {
+        name: "Carve EU · Bhop",
+        host: "bhop-eu.carve-rs.dev",
+        port: 27026,
+        key: "6e83b8895d919a6b4bf20fa53568fcc7799f94d772e2eb9c424d40f8646e6574",
+    },
+];
+
+impl Official {
+    pub fn address(self) -> SocketAddr {
+        ([54, 38, 33, 101], self.port).into()
+    }
+    pub fn at(addr: SocketAddr) -> Option<Self> {
+        OFFICIAL
+            .into_iter()
+            .find(|h| h.address() == canonical(addr))
+    }
+    pub fn endpoint(self) -> Result<crate::link::Endpoint> {
+        crate::link::Endpoint::parse(&format!("{}:{}", self.host, self.port))
+    }
+    pub fn named(endpoint: crate::link::Endpoint) -> Option<Self> {
+        let crate::link::Endpoint::Dns(host, port) = endpoint else {
+            return None;
+        };
+        OFFICIAL
+            .into_iter()
+            .find(|h| h.port == port && h.host.eq_ignore_ascii_case(&host))
+    }
+}
 
 fn canonical(addr: SocketAddr) -> SocketAddr {
     match addr {
@@ -61,6 +108,50 @@ fn read_key(path: &Path) -> Result<Option<Hash>> {
 }
 
 impl Profile {
+    // All profile clones used by loading, preflight and resume share the
+    // hostname binding. A failed pin can never fall through to TOFU.
+    pub fn resolve_hub(&self, endpoint: crate::link::Endpoint) -> Result<SocketAddr> {
+        let addr = endpoint
+            .resolve()
+            .context("Could not resolve Hub hostname")?;
+        self.bind_answer(endpoint, addr)?;
+        Ok(addr)
+    }
+
+    fn bind_answer(&self, endpoint: crate::link::Endpoint, addr: SocketAddr) -> Result<()> {
+        if let Some(h) = Official::named(endpoint) {
+            ensure!(addr.port() == h.port, "Hub port changed");
+            self.official_answers
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Hub pins unavailable"))?
+                .insert(canonical(addr), h);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn official(&self, addr: SocketAddr) -> Option<Official> {
+        Official::at(addr).or_else(|| {
+            self.official_answers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&canonical(addr))
+                .copied()
+        })
+    }
+
+    fn pinned(&self, addr: SocketAddr) -> Result<Option<Vec<Hash>>> {
+        if let Some(keys) = self.data.pinned_hubs.get(&addr) {
+            return pins(keys).map(Some);
+        }
+        if let Some(h) = self.official(addr) {
+            if let Some(keys) = self.data.pinned_hubs.get(&h.address()) {
+                return pins(keys).map(Some);
+            }
+            return Ok(Some(vec![parse_public_key(h.key)?]));
+        }
+        Ok(None)
+    }
+
     fn hub_record(&self, addr: SocketAddr) -> Option<PathBuf> {
         let mut dir = self.path.as_ref()?.as_os_str().to_owned();
         dir.push(".hubs");
@@ -69,8 +160,8 @@ impl Profile {
 
     pub(crate) fn hub_trust(&self, addr: SocketAddr) -> Result<HubTrust> {
         let addr = canonical(addr);
-        if let Some(keys) = self.data.pinned_hubs.get(&addr) {
-            return Ok(HubTrust::Pinned(pins(keys)?));
+        if let Some(keys) = self.pinned(addr)? {
+            return Ok(HubTrust::Pinned(keys));
         }
         let known = if let Some(path) = self.hub_record(addr) {
             read_key(&path)?
@@ -89,8 +180,8 @@ impl Profile {
     /// Two loading workers racing first use must agree on one signer.
     pub(crate) fn remember_hub(&self, addr: SocketAddr, key: Hash) -> Result<()> {
         let addr = canonical(addr);
-        if let Some(keys) = self.data.pinned_hubs.get(&addr) {
-            ensure!(pins(keys)?.contains(&key), NetError::HubIdentityMismatch);
+        if let Some(keys) = self.pinned(addr)? {
+            ensure!(keys.contains(&key), NetError::HubIdentityMismatch);
             return Ok(());
         }
         if let Some(path) = self.hub_record(addr) {
@@ -124,6 +215,44 @@ impl Profile {
 mod tests {
     use super::*;
     use carve_net::auth::ServerKey;
+    #[test]
+    fn official_literals_and_rotated_dns_answers_never_fall_back_to_tofu() -> Result<()> {
+        let other = ServerKey::generate()?.public();
+        for hub in OFFICIAL {
+            let mut profile = Profile::load(None, false)?;
+            let pinned = parse_public_key(hub.key)?;
+            let name = crate::link::Endpoint::parse(&hub.endpoint()?.to_string().to_uppercase())?;
+            let changed: SocketAddr = ([192, 0, 2, 17], hub.port).into();
+            let mapped = format!("[::ffff:54.38.33.101]:{}", hub.port).parse()?;
+            let worker = profile.clone();
+            worker.bind_answer(name, changed)?;
+            for addr in [hub.address(), mapped, changed] {
+                assert_eq!(profile.hub_trust(addr)?, HubTrust::Pinned(vec![pinned]));
+                profile.remember_hub(addr, pinned)?;
+                let error = profile.remember_hub(addr, other).unwrap_err();
+                assert!(matches!(
+                    error.downcast_ref::<NetError>(),
+                    Some(NetError::HubIdentityMismatch)
+                ));
+            }
+            assert!(profile.known_hubs.lock().unwrap().is_empty());
+            profile
+                .data
+                .pinned_hubs
+                .insert(hub.address(), vec![carve_sim::manifest::hex(other)]);
+            for addr in [hub.address(), changed] {
+                assert_eq!(profile.hub_trust(addr)?, HubTrust::Pinned(vec![other]));
+                profile.remember_hub(addr, other)?;
+                assert!(profile.remember_hub(addr, pinned).is_err());
+            }
+            assert_eq!(
+                profile.hub_trust(([54, 38, 33, 101], 27027).into())?,
+                HubTrust::first_contact()
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn first_contact_persists_without_editing_preferences_or_overwriting_changes() -> Result<()> {
         let a = ServerKey::generate()?.public();

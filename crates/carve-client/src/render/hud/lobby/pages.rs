@@ -4,7 +4,7 @@ mod overlay;
 #[cfg(test)]
 mod tests;
 mod tools;
-use crate::{interface::address, lobby::Setting};
+use crate::{config::Official, lobby::Setting};
 use carve_sim::{Body as Hull, Mode};
 
 const RAISED: Color = [23, 42, 59, 255];
@@ -462,7 +462,16 @@ impl Canvas<'_> {
             };
             self.star(a.x + 39., cy, 10.5, star);
             let reply = m.reply(row.address);
-            let title = reply.map_or(row.name.as_str(), |r| r.info.name.as_str());
+            let official = Official::at(row.address);
+            let title = official.map_or_else(
+                || reply.map_or(row.name.as_str(), |r| r.info.name.as_str()),
+                |h| h.name,
+            );
+            let address = if let Some(h) = official {
+                caption!("{}:{}", h.host, row.address.port())
+            } else {
+                caption!("{}", row.address)
+            };
             self.text(
                 Label,
                 self.fit(
@@ -480,7 +489,7 @@ impl Canvas<'_> {
             );
             self.text(
                 Mono,
-                self.fit(Mono, &caption!("{}", row.address), mode - name - 22.),
+                self.fit(Mono, &address, mode - name - 22.),
                 name,
                 cy + 13.,
                 DULL,
@@ -513,7 +522,11 @@ impl Canvas<'_> {
             } else {
                 self.text(
                     Body,
-                    if m.pending {
+                    if official.is_some() && m.resolving() {
+                        "Resolving…"
+                    } else if official.is_some() && m.unresolved(row.address) {
+                        "DNS unavailable"
+                    } else if m.pending {
                         "Checking…"
                     } else {
                         "No response"
@@ -556,10 +569,10 @@ impl Canvas<'_> {
         let inside = width - 72.;
         self.panel([x, y - 158., width, 358.], PAPER);
         self.text(Time, "Direct connect", left, y - 103., WHITE);
-        self.text(Body, "Server IP and port", left, y - 42., DULL);
+        self.text(Body, "Server IP or hostname and port", left, y - 42., DULL);
         let value = m.direct;
         self.field(m, [left, y - 17., inside, 55.], &value, "127.0.0.1:27025");
-        let favorite = address(&m.direct).ok().is_some_and(|a| m.favorite(a));
+        let favorite = m.direct_address().is_some_and(|a| m.favorite(a));
         self.button(
             m,
             [left, y + 61., inside * 0.5 - 8., 52.],
@@ -578,16 +591,20 @@ impl Canvas<'_> {
             "Connect",
             true,
         );
-        let status = match address(&m.direct) {
-            Ok(addr) if let Some(r) = m.reply(addr) => caption!(
+        let status = match m.direct_address() {
+            Some(addr) if let Some(r) = m.reply(addr) => caption!(
                 "{}  ·  {} online  ·  {} ms",
                 r.info.name,
                 r.info.players,
                 r.ping.as_millis()
             ),
-            Ok(_) if m.pending => caption!("Checking UDP…"),
-            Ok(_) => caption!("No UDP response"),
-            Err(_) => caption!("Enter a literal IP:port"),
+            Some(_) if m.pending => caption!("Checking UDP…"),
+            Some(_) => caption!("No UDP response"),
+            None if m.resolving() => caption!("Resolving…"),
+            None if crate::link::Endpoint::parse(m.direct.trim()).is_ok() => {
+                caption!("Could not resolve hostname")
+            }
+            None => caption!("Enter a hostname:port or IP:port"),
         };
         let (s, c) = m.note.as_ref().map_or((status.as_str(), DULL), |(s, e)| {
             (s.as_str(), if *e { ALERT } else { MINT })
