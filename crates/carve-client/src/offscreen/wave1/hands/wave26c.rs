@@ -103,6 +103,29 @@ fn systems(f: &Frame<'_>, p: &mut Play, mut o: Options) -> Result<()> {
             },
         )?;
     }
+    // A maximum-length wire stem and long search paths must wrap without
+    // pushing the controls or the digest past the edge of the glass.
+    m.load_error(
+        MapIssue {
+            map: "surf_long_trial_".repeat(12),
+            expected: "ae891cb0ee51fcd2070912d8eaaf09c0".repeat(2),
+            supplement: None,
+            searched: (1..=12)
+                .map(|i| {
+                    format!(
+                        "library-{i}/download/maps/{}.bsp",
+                        "surf_long_trial_".repeat(12)
+                    )
+                })
+                .collect(),
+            mismatch: false,
+        }
+        .into(),
+    );
+    m.action(Action::Details);
+    dialog(&mut m, "dialog-paths")?;
+    m.scroll(-100.);
+    dialog(&mut m, "dialog-paths-scrolled")?;
     m.set_dialog(None);
     let invite = Link::parse("carve://v1/watch/192.0.2.41:27015/1")?;
     m.invitation(invite, false);

@@ -191,15 +191,18 @@ impl Canvas<'_> {
             }
             SystemDialog::MapIssue(d) => {
                 let issue = &d.issue;
+                let file = caption!("{}.bsp", issue.map);
+                let extra = lines(self.a, Mono, &file, 492.).count().saturating_sub(1) as f32 * 20.;
                 let rows = lines(self.a, Mono, &d.technical, 458.).count();
-                let visible = rows.min(((self.size[1] - 346.) / 20.).clamp(2., 13.) as usize);
+                let visible =
+                    rows.min(((self.size[1] - 346. - extra) / 20.).clamp(2., 13.) as usize);
                 let more = if d.expanded {
                     visible as f32 * 20. + 33.
                 } else {
                     0.
                 };
                 let p = self.dialog_panel(
-                    [540., 298. + more],
+                    [540., 298. + extra + more],
                     "CARVE    /    MAP LIBRARY",
                     if issue.mismatch {
                         "SHA-256 differs"
@@ -210,7 +213,10 @@ impl Canvas<'_> {
                 );
                 let (x, y) = (p.left, p.top);
                 self.text(Time, issue.title(), x, y, WHITE);
-                self.text(Mono, &caption!("{}.bsp", issue.map), x, y + 35., AMBER);
+                for (i, row) in lines(self.a, Mono, &file, p.width).enumerate() {
+                    self.text(Mono, row, x, y + 35. + i as f32 * 20., AMBER);
+                }
+                let y = y + extra;
                 let why = if issue.mismatch {
                     "Replace the local file with the version used by this Hub."
                 } else {
