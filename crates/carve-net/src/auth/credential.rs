@@ -1,7 +1,8 @@
 //! Small dev issuer format. The local ticket contains a secret seed.
 //! Only the signed certificate and a fresh possession proof cross the wire.
 use super::*;
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+pub use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signature, Signer, VerifyingKey};
 use std::{
     io::{Read, Write},
     path::Path,
@@ -363,30 +364,57 @@ impl Issuer {
         (iss, steam_id64): (&str, Option<u64>),
     ) -> Result<Ticket> {
         let key = SigningKey::from_bytes(&random()?);
+        let cert = self.issue(&Claim {
+            account_id: account,
+            steam_id64,
+            iss: iss.try_into().ok().context("certificate field too long")?,
+            kid: kid.try_into().ok().context("certificate field too long")?,
+            display_name: name.try_into().ok().context("certificate field too long")?,
+            provider: provider
+                .try_into()
+                .ok()
+                .context("certificate field too long")?,
+            aud: aud.try_into().ok().context("certificate field too long")?,
+            assurance: 1,
+            iat: validity.iat,
+            nbf: validity.nbf,
+            exp: validity.exp,
+            client_pubkey: key.verifying_key().to_bytes(),
+        })?;
+        Ok(Ticket { key, cert })
+    }
+
+    /// Issue only the public portion for a client holding its own key.
+    pub fn issue(&self, claim: &Claim) -> Result<ArrayVec<u8, 512>> {
         let mut out = Buffer::<512>::default();
         (|| {
             out.bytes(CERT)?;
-            out.u64(account.try_into().ok()?)?;
-            out.string(iss)?;
-            out.u8(u8::from(steam_id64.is_some()))?;
-            if let Some(id) = steam_id64 {
+            out.u64(claim.account_id.try_into().ok()?)?;
+            out.string(&claim.iss)?;
+            out.u8(u8::from(claim.steam_id64.is_some()))?;
+            if let Some(id) = claim.steam_id64 {
                 out.u64(id)?;
             }
-            for v in [provider, name, kid, aud] {
+            for v in [
+                claim.provider.as_str(),
+                &claim.display_name,
+                &claim.kid,
+                &claim.aud,
+            ] {
                 out.string(v)?;
             }
-            out.u8(1)?;
-            out.u64(validity.iat)?;
-            out.u64(validity.nbf)?;
-            out.u64(validity.exp)?;
-            out.bytes(key.verifying_key().as_bytes())
+            out.u8(claim.assurance)?;
+            out.u64(claim.iat)?;
+            out.u64(claim.nbf)?;
+            out.u64(claim.exp)?;
+            out.bytes(&claim.client_pubkey)
         })()
         .context("certificate too long")?;
         Claim::read(&out.0).context("invalid certificate fields")?;
         let signature = self.0.sign(&out.0);
         out.bytes(&signature.to_bytes())
             .context("certificate too long")?;
-        Ok(Ticket { key, cert: out.0 })
+        Ok(out.0)
     }
 }
 pub(super) fn read(path: &Path) -> Result<Vec<u8>> {
@@ -412,7 +440,93 @@ pub struct Ticket {
     key: SigningKey,
     cert: ArrayVec<u8, 512>,
 }
+/// The state is a fixed-length, unpredictable token. Compare all its bytes.
+#[expect(
+    deprecated,
+    reason = "The locked ring dependency provides this constant-time comparison"
+)]
+pub fn state_matches(expected: &str, received: &str) -> bool {
+    ring::constant_time::verify_slices_are_equal(expected.as_bytes(), received.as_bytes()).is_ok()
+}
+
 impl Ticket {
+    pub fn login_key() -> Result<(SigningKey, Hash)> {
+        Ok((SigningKey::from_bytes(&random()?), random()?))
+    }
+
+    /// Verify a detached Steam certificate before pairing it with the
+    /// private signing key. The issuer never receives the private key.
+    pub fn from_issued(
+        key: SigningKey,
+        cert: &[u8],
+        trusted_issuer_hex: &str,
+        expected_iss: &str,
+        expected_kid: &str,
+        expected_aud: &str,
+        now: u64,
+    ) -> Result<(Self, Claim)> {
+        let cert = ArrayVec::try_from(cert).map_err(|_| anyhow::anyhow!("certificate too long"))?;
+        let ticket = Self { key, cert };
+        let claim = ticket.verify_issued(
+            trusted_issuer_hex,
+            expected_iss,
+            expected_kid,
+            expected_aud,
+            now,
+        )?;
+        Ok((ticket, claim))
+    }
+
+    pub fn verify_issued(
+        &self,
+        trusted_issuer_hex: &str,
+        expected_iss: &str,
+        expected_kid: &str,
+        expected_aud: &str,
+        now: u64,
+    ) -> Result<Claim> {
+        let claim = self.claim()?;
+        let (body, signature) = self
+            .cert
+            .split_last_chunk::<64>()
+            .context("missing signature")?;
+        verifier(trusted_issuer_hex)?
+            .verify_strict(body, &Signature::from_bytes(signature))
+            .context("invalid issuer signature")?;
+        ensure!(
+            claim.iss.as_str() == expected_iss
+                && claim.kid.as_str() == expected_kid
+                && claim.aud.as_str() == expected_aud
+                && claim.provider.as_str() == "steam"
+                && claim.assurance >= 1,
+            "unexpected Steam certificate claims"
+        );
+        let ahead = now.saturating_add(60);
+        ensure!(
+            claim.nbf <= ahead
+                && claim.iat <= ahead
+                && now < claim.exp
+                && claim.exp > claim.iat
+                && claim.exp >= claim.nbf,
+            RejectReason::AuthExpired
+        );
+        Ok(claim)
+    }
+
+    /// Parse and check key ownership. Trust and expiry are checked separately.
+    pub fn claim(&self) -> Result<Claim> {
+        let (body, _) = self
+            .cert
+            .split_last_chunk::<64>()
+            .context("missing signature")?;
+        let claim = Claim::read(body).context("invalid claims")?;
+        ensure!(
+            claim.client_pubkey == self.key.verifying_key().to_bytes(),
+            "ticket key mismatch"
+        );
+        Ok(claim)
+    }
+
     pub fn save(&self, path: &Path) -> Result<()> {
         write(path, &[TICKET, &self.key.to_bytes(), &self.cert].concat())
     }
@@ -423,16 +537,12 @@ impl Ticket {
             .and_then(|b| b.split_first_chunk::<32>())
             .context("invalid ticket")?;
         let key = SigningKey::from_bytes(seed);
-        let (body, _) = cert.split_last_chunk::<64>().context("missing signature")?;
-        let claim = Claim::read(body).context("invalid claims")?;
-        ensure!(
-            &claim.client_pubkey == key.verifying_key().as_bytes(),
-            "ticket key mismatch"
-        );
-        Ok(Self {
+        let ticket = Self {
             key,
             cert: ArrayVec::try_from(cert).map_err(|_| anyhow::anyhow!("certificate too long"))?,
-        })
+        };
+        ticket.claim()?;
+        Ok(ticket)
     }
     pub fn prove(&self, challenge: Hash) -> Result<Packet> {
         let mut data = Packet::new();
@@ -586,4 +696,78 @@ mod validity_tests {
         assert!(rejected);
         Ok(())
     }
+}
+
+#[test]
+fn issued_certificate_binds_the_client_and_all_pinned_fields() -> Result<()> {
+    let issuer = Issuer::generate()?;
+    let (key, _) = Ticket::login_key()?;
+    let claim = Claim {
+        account_id: 7,
+        steam_id64: Some(12),
+        provider: "steam".try_into()?,
+        display_name: "Test".try_into()?,
+        iss: "issuer".try_into()?,
+        kid: "k1".try_into()?,
+        aud: "carve".try_into()?,
+        assurance: 1,
+        iat: 100,
+        nbf: 100,
+        exp: 300,
+        client_pubkey: key.verifying_key().to_bytes(),
+    };
+    let verify = |bytes: &[u8]| {
+        Ticket::from_issued(
+            key.clone(),
+            bytes,
+            &issuer.public_key(),
+            "issuer",
+            "k1",
+            "carve",
+            100,
+        )
+    };
+    let mut cert = issuer.issue(&claim)?;
+    let (ticket, c) = verify(&cert)?;
+    assert_eq!(ticket.claim()?, c);
+    assert_eq!(c, claim);
+    for bad in [
+        Claim {
+            provider: "other".try_into()?,
+            ..claim
+        },
+        Claim {
+            aud: "other".try_into()?,
+            ..claim
+        },
+        Claim {
+            iss: "other".try_into()?,
+            ..claim
+        },
+        Claim {
+            kid: "other".try_into()?,
+            ..claim
+        },
+        Claim { iat: 161, ..claim },
+        Claim { nbf: 161, ..claim },
+        Claim { exp: 100, ..claim },
+        Claim {
+            iat: 150,
+            exp: 149,
+            ..claim
+        },
+        Claim {
+            client_pubkey: [42; 32],
+            ..claim
+        },
+    ] {
+        assert!(verify(&issuer.issue(&bad)?).is_err());
+    }
+    assert!(verify(&[0; 513]).is_err());
+    for i in [0, cert.len() - 1] {
+        cert[i] ^= 1;
+        assert!(verify(&cert).is_err());
+        cert[i] ^= 1;
+    }
+    Ok(())
 }
