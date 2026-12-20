@@ -4,6 +4,16 @@
 
 Upgrade both endpoints to [CRV20 + CRS2 and CET3](docs/UDP.md). Start with [server setup and upgrades](README.md#host-on-loopback). Both databases use [schema v11](docs/STORAGE.md). The [v3 decision record](docs/ADR_V3_FREEZE.md) sets the protocol and rollout boundaries.
 
+## Wave 2.6c · Play, Watch and Practice
+
+The [movement guide](README.md#movement-tools) covers the new controls. Presentation data uses four optional [extension lanes](docs/UDP.md) alongside the existing CRV20 frames. The database and simulation formats stay the same.
+
+1. Connect from the directory and cancel before admission. Try again, enter a channel and cancel a transfer during Prepare. Check that the original session stays connected. Try a missing map, expand Technical details and verify the logged or copied hashes. Make the map available and retry.
+2. Cross a finish and hold Tab. Check the center stays clear and the side card keeps the original result. Release Tab within five seconds, then press Esc once for Pause. Try a clocked Practice save, Noclip and a second save. Teleport between them and check the clock and comparisons.
+3. Use `!ssj every` through the Start exit. Compare the first two takeoffs with the same recording at 2×, including when started from `!wr` → Spec. Check the chat filter. On a Hub, hold Tab and right-click to select a runner. With Watch active, click another runner directly and test both switch arrows.
+4. Pause a replay, drag the track, step and use Practice. In Clean, check F8 and the paused bar stay hidden while Tab, chat and the active zone editor remain usable. Try Ctrl+F7, change the preview and drag across the center guide. Test Home, Cancel and Save against a disposable profile.
+5. For local captures set `CSS`, `MAPS` and a private `CARVE_CAPTURE_DIR`. Run `cargo test --locked --release -p carve-client --lib --features qualification wave26c_gallery -- --ignored --nocapture --test-threads=1`. Repeat with `clean_interactions` and, on a quiet host, `comparison_pacing_360`. Local qualification records and the frame index belong in `artifacts/wave2_6c/summary.md` and `artifacts/wave2_6c/review.html`.
+
 ## Wave 2.6b · shell, Hub sessions and comparisons
 
 1. Start with no map. Open Local, filter by mode and several tiers, then search for a name with no matches. The preset footer should clear. Reset the filters, refresh with F5 and play a map. Open Esc and switch between Hubs, Local and all seven Settings tabs. Check the center and size stay fixed and the scene responds immediately to FOV and exposure changes. Esc should never quit.
