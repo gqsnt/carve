@@ -281,7 +281,7 @@ fn wave1_studio_and_worlds() -> Result<()> {
         let mut o = outfit("04-studio", "bhop_lego2", true)?;
         // Studio loads Normal from the active profile, including when
         // opened from Clean. Enable the widget on that profile.
-        o.profile.data.hud.bhop.show_keypresses = true;
+        o.profile.data.hud.bhop.show_actions = true;
         let mut play = stage(o.clone(), &gpu, &target)?;
         super::fixtures::widgets(&mut play)?;
         let ui = &mut play.ui;
@@ -306,24 +306,26 @@ fn wave1_studio_and_worlds() -> Result<()> {
         assert_eq!(ui.mode_hud, o.profile.data.hud.bhop);
         play.draw(&gpu, &target.color, &target.depth, None)?;
         use crate::interface::studio::Region;
-        let keys = Region::Keys as usize;
+        let keys = Region::Actions as usize;
         let [x, y, w, h] = play.hud.boxes[keys];
-        let [chat_x, chat_y, chat_w, chat_h] = play.hud.boxes[Region::Chat as usize];
+        let [chat_x, _, chat_w, chat_h] = play.hud.boxes[Region::Chat as usize];
         assert!(w > 0. && h > 0. && chat_w > 0. && chat_h > 0.);
         assert!(chat_x + chat_w + 10. <= x, "stock HUD covers chat");
-        assert!(y + h + 10. <= chat_y, "keys overlap the chat rows");
+        assert!(
+            x > play.hud.logical[0] * 0.75 && y > play.hud.logical[1] * 0.75,
+            "keys outside the auxiliary lane"
+        );
         let at = [x + w * 0.5, y + h * 0.5];
         let ui = &mut play.ui;
         ui.studio.press(&play.hud.boxes, ui.mode_hud.layout, at);
-        ui.studio.drag(
-            &mut ui.mode_hud.layout,
+        ui.studio_drag(
             play.hud.logical,
             [chat_x + chat_w + 32. + w * 0.525, at[1] - 45.],
         );
         ui.studio.release();
         ui.studio.scale(&mut ui.mode_hud.layout, 1.);
         assert_eq!(
-            (ui.studio.selected, ui.mode_hud.layout.keys.percent),
+            (ui.studio.selected, ui.mode_hud.layout.actions.percent),
             (keys, 105)
         );
         capture(&o, &mut play, &gpu, &target)?;

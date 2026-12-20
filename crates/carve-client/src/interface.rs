@@ -379,7 +379,7 @@ impl Default for Interface {
             replay_target: None,
             hud_view: HudView::Normal,
             play_hud: Default::default(),
-            watch_hud: crate::config::ModeHud::broadcast(carve_sim::Mode::Surf),
+            watch_hud: crate::config::ModeHud::normal(carve_sim::Mode::Surf, true),
             crosshair: true,
             zones: false,
             zone: Default::default(),
@@ -497,29 +497,14 @@ impl Interface {
     }
 
     fn resolve_hud(&mut self) {
-        use crate::config::ModeHud;
         let normal = if self.watching {
             self.watch_hud
         } else {
             self.play_hud
         };
-        let full = match self.hud_view {
-            HudView::Normal => normal,
-            HudView::Full if self.watching => ModeHud::watch_full(self.mode),
-            HudView::Full => ModeHud {
-                show_stage: true,
-                show_vz: true,
-                show_sync: true,
-                show_jumps: true,
-                show_crosshair: normal.show_crosshair,
-                ..ModeHud::preset(crate::config::Preset::Telemetry, self.mode)
-            },
-            HudView::Clean => ModeHud::blank(self.mode),
-        };
-        self.mode_hud = ModeHud {
-            layout: normal.layout,
-            scale: normal.scale,
-            ..full
+        self.mode_hud = match self.hud_view {
+            HudView::Full => normal.full(self.mode, self.watching),
+            HudView::Normal | HudView::Clean => normal,
         };
     }
 

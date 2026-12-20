@@ -604,13 +604,14 @@ mod tests {
     #[test]
     fn independent_mode_defaults_and_file_round_trip() -> Result<()> {
         use carve_sim::Mode;
-        let prefs: ClientConfig =
-            toml::from_str("[hud.bhop]\nshow_keypresses=true\n[hud.surf]\nscale=1.25\n")?;
+        let prefs: ClientConfig = toml::from_str(
+            "[hud.bhop]\nshow_actions=true\nshow_sync=true\n[hud.surf]\nscale=1.25\n",
+        )?;
         let a = prefs.hud.mode(Mode::Surf);
         let b = prefs.hud.mode(Mode::Bhop);
-        assert!(b.show_jumps && b.show_sync && b.show_keypresses);
+        assert!(!b.show_jumps && b.show_sync && b.show_actions);
         assert!(a.show_weapon && b.show_weapon);
-        assert!(!a.show_jumps && !a.show_sync && !a.show_keypresses);
+        assert!(!a.show_jumps && !a.show_sync && !a.show_actions);
         assert_eq!(a.scale, 1.25);
         assert_eq!(b.scale, 1.);
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
@@ -650,9 +651,9 @@ mod tests {
             );
             let old: ClientConfig = toml::from_str(&raw)?;
             let settings = old.hud;
-            assert_eq!(settings.bhop.compact_progress, preset != "flow");
+            assert!(!settings.bhop.compact_progress);
             assert!(settings.bhop.show_widgets);
-            assert_eq!(settings.bhop.show_keypresses, preset == "telemetry");
+            assert!(!settings.bhop.show_actions && !settings.bhop.show_turn);
             assert!(!settings.bhop.show_vz);
             assert!(!settings.surf.show_vz);
             let mut next = old.clone();
@@ -689,6 +690,21 @@ show_strafetrainer = false
 show_group = false
 [hud.watch.surf]
 show_strafetrainer = true
+show_crosshair = true
+show_finish = true
+show_standings = true
+show_scrub = true
+show_saves = true
+show_keypresses = true
+[hud.watch.surf.layout]
+sync = { percent = 300 }
+keys = { x = 2000 }
+stats = { y = 2000 }
+saves = { x = -2000 }
+crosshair = { percent = 0 }
+finish = { x = 2000 }
+standings = { y = -2000 }
+scrub = { percent = 300 }
 [hud.surf.layout.ssj]
 x = 800
 [hud.bhop.layout.trainer]
@@ -699,6 +715,10 @@ y = 120
         let old: ClientConfig = toml::from_str(retired)?;
         old.validate()?;
         assert_eq!(old.hud, HudSettings::default());
+        assert!(toml::from_str::<ClientConfig>("[hud.bhop]\nshow_keypress=true").is_err());
+        assert!(toml::from_str::<ClientConfig>("[hud.watch.surf.layout]\nstagee={}").is_err());
+        let kept: ClientConfig = toml::from_str("[hud.bhop.layout.sync]\nx=52")?;
+        assert_eq!(kept.hud.bhop.layout.sync.x, 52);
         let serialized = toml::to_string(&old.hud)?;
         for key in ["ssj", "strafetrainer", "show_group"] {
             assert!(!serialized.contains(key));
@@ -754,18 +774,40 @@ y = 120
     }
 
     #[test]
-    fn legacy_huds_get_sparse_independent_broadcast_profiles() -> Result<()> {
+    fn normal_and_full_across_all_modes_and_legacy_presets() -> Result<()> {
         use carve_sim::Mode::*;
         for preset in [Preset::Flow, Preset::Standard, Preset::Telemetry] {
             let hud = HudSettings::preset(preset);
             for mode in [Surf, Bhop] {
-                assert!(!hud.mode(mode).show_vz);
-                assert_eq!(hud.watch(mode), ModeHud::broadcast(mode));
-                for m in [hud.watch(mode), ModeHud::watch_full(mode)] {
-                    assert!(!m.show_vz && !m.show_widgets && !m.show_crosshair);
-                    assert!(m.show_actions && m.show_turn);
-                    assert!(!m.show_sync && m.show_stage);
-                    assert_eq!(hud.mode(mode).show_sync, mode == Bhop);
+                for (watch, normal) in [(false, hud.mode(mode)), (true, hud.watch(mode))] {
+                    assert_eq!(normal, ModeHud::normal(mode, watch));
+                    for (full, m) in [(false, normal), (true, normal.full(mode, watch))] {
+                        assert!(
+                            m.show_timer
+                                && m.show_speed
+                                && m.show_split
+                                && m.show_state
+                                && m.show_chat
+                        );
+                        assert_eq!((m.show_vz, m.show_actions, m.show_turn), (full, full, full));
+                        assert!(!m.show_jumps);
+                        assert_eq!(m.show_sync, mode == Bhop && (watch || full));
+                        assert_eq!(m.show_stage, watch);
+                        assert_eq!(m.show_context, watch);
+                        assert_eq!(m.show_weapon, !watch);
+                        assert_eq!(m.show_widgets, !watch);
+                        assert_eq!(m.compact_progress, !watch && full);
+                    }
+                    let custom = ModeHud {
+                        show_jumps: true,
+                        show_sync: true,
+                        scale: 1.25,
+                        show_timer: false,
+                        ..normal
+                    };
+                    let full = custom.full(mode, watch);
+                    assert!(full.show_jumps && full.show_sync && !full.show_timer);
+                    assert_eq!(full.scale, 1.25);
                 }
             }
             assert!(!toml::to_string(&hud)?.contains("watch"));
@@ -773,9 +815,9 @@ y = 120
         let raw = "[hud]\npreset='telemetry'\n[hud.surf]\nshow_vz=true # explicit\n[hud.bhop]\nshow_sync=false\n";
         let old: ClientConfig = toml::from_str(raw)?;
         assert!(old.hud.surf.show_vz);
-        assert_eq!(old.hud.spectate_bhop, ModeHud::broadcast(Bhop));
+        assert_eq!(old.hud.spectate_bhop, ModeHud::normal(Bhop, true));
         let mut next = old.clone();
-        next.hud.spectate_bhop.show_sync = true;
+        next.hud.spectate_bhop.show_sync = false;
         next.hud.spectate_bhop.show_stage = false;
         next.hud.spectate_bhop.layout.stage.x = 34;
         next.hud.spectate_surf.show_vz = true;
@@ -904,7 +946,7 @@ music = 12 # ambience
         let old: ClientConfig = toml::from_str(raw)?;
         old.validate()?;
         assert_eq!(old.audio.ambient, 12);
-        assert!(old.hud.bhop.show_keypresses && !old.hud.bhop.show_sync);
+        assert!(!old.hud.bhop.show_actions && !old.hud.bhop.show_sync);
         assert_eq!(old.hud.surf.layout.movement.percent, 115);
         assert_eq!(old.hud.options.preset, Preset::Flow);
         let mut next = old.clone();

@@ -1,5 +1,5 @@
-//! Resolve a preset once, before entering play. Studio edits the effective
-//! values. Only differences from that preset are written back to the file.
+//! Sparse, independent Play and Watch profiles. The legacy preset name
+//! survives a profile round trip but never overrides an explicit choice.
 use super::*;
 use carve_sim::Mode;
 use serde::{Deserializer, Serializer};
@@ -99,7 +99,6 @@ pub struct ModeHud {
     pub show_turn: bool,
     pub show_stage: bool,
     pub show_jumps: bool,
-    pub show_keypresses: bool,
     pub show_widgets: bool,
     pub speed_delta_color: bool,
     pub show_weapon: bool,
@@ -108,84 +107,50 @@ pub struct ModeHud {
     pub show_timer: bool,
     pub show_split: bool,
     pub show_context: bool,
-    pub show_saves: bool,
     pub show_state: bool,
     pub show_chat: bool,
-    pub show_crosshair: bool,
     pub compact_progress: bool,
     pub scale: f32,
 }
 impl Default for ModeHud {
     fn default() -> Self {
-        Self::preset(Preset::Flow, Mode::Surf)
+        Self::normal(Mode::Surf, false)
     }
 }
 impl ModeHud {
-    pub fn broadcast(mode: Mode) -> Self {
-        Self {
-            show_actions: true,
-            show_turn: true,
-            show_stage: true,
-            show_sync: false,
-            show_jumps: false,
-            show_widgets: false,
-            speed_delta_color: false,
-            show_weapon: false,
-            show_context: false,
-            show_saves: false,
-            show_chat: false,
-            show_crosshair: false,
-            ..Self::preset(Preset::Flow, mode)
-        }
-    }
-
-    pub fn watch_full(mode: Mode) -> Self {
-        Self {
-            show_context: true,
-            show_chat: true,
-            ..Self::broadcast(mode)
-        }
-    }
-
-    pub fn blank(mode: Mode) -> Self {
-        Self {
-            show_speed: false,
-            show_timer: false,
-            show_split: false,
-            show_state: false,
-            show_actions: false,
-            show_turn: false,
-            show_stage: false,
-            show_sync: false,
-            ..Self::broadcast(mode)
-        }
-    }
-
-    pub fn preset(preset: Preset, mode: Mode) -> Self {
-        let bhop = mode == Mode::Bhop;
-        let telemetry = preset == Preset::Telemetry;
+    pub fn normal(mode: Mode, watching: bool) -> Self {
         Self {
             layout: Default::default(),
-            show_sync: bhop,
+            show_sync: watching && mode == Mode::Bhop,
             show_actions: false,
             show_turn: false,
-            show_stage: false,
-            show_jumps: bhop,
-            show_keypresses: telemetry,
-            show_widgets: true,
-            speed_delta_color: true,
-            show_weapon: true,
+            show_stage: watching,
+            show_jumps: false,
+            show_widgets: !watching,
+            speed_delta_color: !watching,
+            show_weapon: !watching,
             show_speed: true,
             show_vz: false,
             show_timer: true,
             show_split: true,
-            show_context: true,
-            show_saves: true,
+            show_context: watching,
             show_state: true,
             show_chat: true,
-            show_crosshair: !bhop,
-            compact_progress: preset != Preset::Flow,
+            compact_progress: false,
             scale: 1.,
+        }
+    }
+
+    /// Layer the extra instruments over the current draft. In particular
+    /// retain opt-ins, hidden fields, positions and scale across a view cycle.
+    pub fn full(self, mode: Mode, watching: bool) -> Self {
+        Self {
+            show_vz: true,
+            show_actions: true,
+            show_turn: true,
+            compact_progress: !watching || self.compact_progress,
+            show_sync: mode == Mode::Bhop || self.show_sync,
+            ..self
         }
     }
 }
@@ -210,10 +175,10 @@ impl HudSettings {
                 preset,
                 ..Default::default()
             },
-            surf: ModeHud::preset(preset, Mode::Surf),
-            bhop: ModeHud::preset(preset, Mode::Bhop),
-            spectate_surf: ModeHud::broadcast(Mode::Surf),
-            spectate_bhop: ModeHud::broadcast(Mode::Bhop),
+            surf: ModeHud::normal(Mode::Surf, false),
+            bhop: ModeHud::normal(Mode::Bhop, false),
+            spectate_surf: ModeHud::normal(Mode::Surf, true),
+            spectate_bhop: ModeHud::normal(Mode::Bhop, true),
         }
     }
     pub fn mode(&self, mode: Mode) -> ModeHud {
@@ -256,10 +221,13 @@ impl HudSettings {
 impl<'de> Deserialize<'de> for HudSettings {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         use serde::de::Error;
-        fn remove_obsolete(table: &mut toml::Table) {
+        fn remove_obsolete(table: &mut toml::Table, watching: bool) {
             for key in [
                 "ssj",
                 "ssj_rows",
+                "show_keypresses",
+                "show_crosshair",
+                "show_saves",
                 "show_finish",
                 "show_standings",
                 "show_scrub",
@@ -271,13 +239,27 @@ impl<'de> Deserialize<'de> for HudSettings {
                 table.remove(key);
             }
             if let Some(toml::Value::Table(layout)) = table.get_mut("layout") {
-                for key in ["ssj", "trainer", "group", "finish", "standings", "scrub"] {
+                if watching {
+                    layout.remove("sync");
+                }
+                for key in [
+                    "ssj",
+                    "trainer",
+                    "group",
+                    "keys",
+                    "stats",
+                    "saves",
+                    "crosshair",
+                    "finish",
+                    "standings",
+                    "scrub",
+                ] {
                     layout.remove(key);
                 }
             }
         }
         let mut table = toml::Table::deserialize(d)?;
-        remove_obsolete(&mut table);
+        remove_obsolete(&mut table, false);
         let surf = table.remove("surf");
         let bhop = table.remove("bhop");
         #[derive(Default, Deserialize)]
@@ -293,7 +275,8 @@ impl<'de> Deserialize<'de> for HudSettings {
             .map_err(D::Error::custom)?
             .unwrap_or_default();
         let options: HudOptions = table.try_into().map_err(D::Error::custom)?;
-        let resolve = |defaults: ModeHud, overrides: Option<toml::Value>| {
+        let resolve = |mode: Mode, watching: bool, overrides: Option<toml::Value>| {
+            let defaults = ModeHud::normal(mode, watching);
             let Some(extra) = overrides else {
                 return Ok(defaults);
             };
@@ -304,15 +287,15 @@ impl<'de> Deserialize<'de> for HudSettings {
                     .ok_or_else(|| D::Error::custom("expected HUD mode table"))?
                     .clone(),
             );
-            remove_obsolete(&mut values);
+            remove_obsolete(&mut values, watching);
             values.try_into().map_err(D::Error::custom)
         };
         Ok(Self {
             options,
-            surf: resolve(ModeHud::preset(options.preset, Mode::Surf), surf)?,
-            bhop: resolve(ModeHud::preset(options.preset, Mode::Bhop), bhop)?,
-            spectate_surf: resolve(ModeHud::broadcast(Mode::Surf), watch.surf)?,
-            spectate_bhop: resolve(ModeHud::broadcast(Mode::Bhop), watch.bhop)?,
+            surf: resolve(Mode::Surf, false, surf)?,
+            bhop: resolve(Mode::Bhop, false, bhop)?,
+            spectate_surf: resolve(Mode::Surf, true, watch.surf)?,
+            spectate_bhop: resolve(Mode::Bhop, true, watch.bhop)?,
         })
     }
 }
@@ -333,9 +316,9 @@ impl Serialize for HudSettings {
         };
         let mut watch = toml::Table::new();
         for (name, mode) in [("surf", Mode::Surf), ("bhop", Mode::Bhop)] {
-            let play = diff(self.mode(mode), ModeHud::preset(self.options.preset, mode))?;
+            let play = diff(self.mode(mode), ModeHud::normal(mode, false))?;
             table.insert(name.to_owned(), toml::Value::Table(play));
-            let fields = diff(self.watch(mode), ModeHud::broadcast(mode))?;
+            let fields = diff(self.watch(mode), ModeHud::normal(mode, true))?;
             if !fields.is_empty() {
                 watch.insert(name.to_owned(), toml::Value::Table(fields));
             }

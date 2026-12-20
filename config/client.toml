@@ -65,9 +65,11 @@ texture_limit = 1024
 # height = false
 # ticks = false
 
-# Ctrl+F7 edits the current mode. Enter saves and Esc discards.
+# Ctrl+V cycles Normal, Clean and Full. Ctrl+F7 edits this mode's Normal view.
+# Enter saves, Esc cancels and Home resets the active profile in Studio.
 [hud]
-preset = "flow" # flow, standard or telemetry
+# Legacy preset names are accepted and have no effect.
+# enabled = false starts in Clean. Ctrl+V still works.
 enabled = true
 stats = false
 zones = false
@@ -91,24 +93,28 @@ opacity = 100
 color = "mint" # mint, white, sky, gold or coral
 outline = true
 
-# Mode overrides are optional. Omit a key to inherit the current preset.
+# Sparse Normal overrides for each mode and stance. Full temporarily adds
+# vertical speed, the keys pad, turn rail, Play progress and Bhop sync.
 # [hud.surf]
 # show_vz = true
 # speed_delta_color = true
+# compact_progress = true # Keep Stage
 # scale = 1.0
 # [hud.bhop]
-# show_widgets = true
-# show_keypresses = true
-# show_vz = false
+# show_actions = true # Keys Pad
+# show_turn = true
+# show_jumps = true # opt into the jump count in Splits
+# show_sync = true
 
-# Vertical speed is opt-in in each Play and Spectate profile.
-# Spectate Sync is opt-in for both modes. Progress follows stages or checkpoints.
-# Ctrl+F7 while watching edits Normal. Full and Clean are fixed.
+# Watch shares one Stage / Sync placement. Bhop Sync is on by default.
 # [hud.watch.surf]
+# show_context = true # Map Info
+# show_vz = true
 # show_sync = true
 # [hud.watch.bhop]
-# show_sync = true
-# show_scrub = true
+# show_stage = true
+# [hud.watch.bhop.layout.stage]
+# percent = 110
 
 [mouse]
 sensitivity = 3.0

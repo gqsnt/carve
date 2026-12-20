@@ -3,12 +3,11 @@
 use serde::{Deserialize, Serialize};
 
 use super::{ClientModal, HudView, Intent};
-use crate::config::{ModeHud, Profile};
+use crate::config::{ModeHud, Profile, SafeZone};
 use carve_sim::Mode;
 use winit::keyboard::KeyCode;
 
 // One source for stored placement keys, drag order, labels and switches.
-// Keep the original five placement keys readable by existing profiles.
 macro_rules! regions {
     ($( $name:ident, $caption:literal, $key:ident, $switch:ident; )+) => {
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -25,19 +24,28 @@ macro_rules! regions {
             }
         }
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum Toggle { $($name,)+ Tint, Progress }
+        pub enum Toggle { $($name,)+ Jumps, Tint, Progress }
         impl Toggle {
-            pub const ALL: &[Self] = &[$(Self::$name,)+ Self::Tint, Self::Progress];
+            fn region(self, watching: bool) -> Region {
+                match self {
+                    Self::Sync if watching => Region::Stage,
+                    $(Self::$name => Region::$name,)+
+                    Self::Tint => Region::Speed,
+                    Self::Jumps | Self::Progress => Region::Split,
+                }
+            }
             pub(crate) fn label(self) -> &'static str {
                 match self {
                     $(Self::$name => $caption,)+
-                    Self::Tint => "Speed tint",
-                    Self::Progress => "Progress",
+                    Self::Jumps => "Bhop Jumps",
+                    Self::Tint => "Speed Tint",
+                    Self::Progress => "Keep Stage",
                 }
             }
             pub(crate) fn setting(self, m:&mut ModeHud) -> &mut bool {
                 match self {
                     $(Self::$name => &mut m.$switch,)+
+                    Self::Jumps => &mut m.show_jumps,
                     Self::Tint => &mut m.speed_delta_color,
                     Self::Progress => &mut m.compact_progress,
                 }
@@ -46,7 +54,7 @@ macro_rules! regions {
     };
 }
 regions! {
-    Card, "Context", map, show_context;
+    Card, "Map Info", map, show_context;
     Timer, "Timer", timer, show_timer;
     Speed, "Speed", movement, show_speed;
     Chat, "Chat", chat, show_chat;
@@ -54,15 +62,11 @@ regions! {
     Vertical, "Vertical", vertical, show_vz;
     Split, "Splits", split, show_split;
     State, "State", state, show_state;
-    Keys, "Keys", keys, show_keypresses;
     Widgets, "Widgets", widgets, show_widgets;
-    Stats, "Jumps", stats, show_jumps;
-    Saves, "Saves", saves, show_saves;
-    Crosshair, "Crosshair", crosshair, show_crosshair;
     Sync, "Sync", sync, show_sync;
-    Actions, "Actions", actions, show_actions;
-    Turn, "Turn dot", turn, show_turn;
-    Stage, "Progress", stage, show_stage;
+    Actions, "Keys Pad", actions, show_actions;
+    Turn, "Turn Rail", turn, show_turn;
+    Stage, "Stage / CP", stage, show_stage;
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -100,7 +104,12 @@ impl Placement {
             let half = (bounds[axis + 2] * factor * 0.5).min(size[axis] * 0.5 - 8.);
             let offset = [self.x, self.y][axis] as f32 / 1000.;
             let span = [safe.width(size), size[1]][axis];
-            let next = (center + span * offset).clamp(half + 8., size[axis] - half - 8.);
+            let mut next = (center + span * offset).clamp(half + 8., size[axis] - half - 8.);
+            // Drag offsets persist as integer thousandths. Recover the exact
+            // horizontal midpoint when it is the nearest representable value.
+            if axis == 0 && (next - size[0] * 0.5).abs() <= span * 0.0005 + 0.001 {
+                next = size[0] * 0.5;
+            }
             rect[axis] = next - half;
             rect[axis + 2] = 2. * half;
         }
@@ -121,89 +130,98 @@ impl Layout {
 struct Drag {
     at: [f32; 2],
     size: [f32; 2],
+    origin_cx: f32,
     start: Placement,
     resize: bool,
+}
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub(crate) enum StudioPreview {
+    #[default]
+    Run,
+    Practice,
+    Live,
+    Replay,
+}
+impl StudioPreview {
+    fn next(self) -> Self {
+        match self {
+            Self::Run => Self::Practice,
+            Self::Practice => Self::Run,
+            Self::Live => Self::Replay,
+            Self::Replay => Self::Live,
+        }
+    }
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Run => "Run",
+            Self::Practice => "Practice",
+            Self::Live => "Live Spectate",
+            Self::Replay => "Replay",
+        }
+    }
 }
 #[derive(Default)]
 pub struct Studio {
     pub selected: usize,
     drag: Option<Drag>,
+    pub(crate) snapped: bool,
     target: Option<(Mode, bool)>,
+    pub(crate) preview: StudioPreview,
     previous: HudView,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PresetButton {
-    Broadcast,
-    Full,
-    Clear,
+pub(crate) enum StudioButton {
+    Preview,
+    Reset,
+    Cancel,
+    Save,
 }
 
-impl PresetButton {
-    pub(crate) const ALL: [Self; 3] = [Self::Broadcast, Self::Full, Self::Clear];
-    pub(crate) fn label(self) -> &'static str {
+impl StudioButton {
+    pub(crate) const ALL: [Self; 4] = [Self::Preview, Self::Reset, Self::Cancel, Self::Save];
+    pub(crate) fn bounds(self, [x, y, w, h]: [f32; 4]) -> [f32; 4] {
         match self {
-            Self::Broadcast => "Reset Broadcast",
-            Self::Full => "Copy Full",
-            Self::Clear => "Clear All",
+            Self::Preview => [x + 18., y + 61., 216., 30.],
+            Self::Reset => [x + 18., y + h - 46., 120., 32.],
+            Self::Cancel => [x + w - 260., y + h - 46., 118., 32.],
+            Self::Save => [x + w - 134., y + h - 46., 116., 32.],
         }
-    }
-    pub(crate) fn bounds(self, [x, y, w, _]: [f32; 4]) -> [f32; 4] {
-        let width = (w - 32.) / 3.;
-        [
-            x + 18. + width * self as usize as f32,
-            y + 197.,
-            width - 5.,
-            30.,
-        ]
     }
 }
 
 impl Studio {
+    pub(crate) fn mode(&self) -> Option<Mode> {
+        self.target.map(|(mode, _)| mode)
+    }
     pub(crate) fn watching(&self) -> bool {
         matches!(self.target, Some((_, true)))
     }
     pub(crate) fn toggles(&self) -> impl Iterator<Item = Toggle> {
         use Toggle::*;
-        Toggle::ALL
-            .iter()
-            .copied()
-            .filter(|item| match self.target {
-                Some((_, true)) => matches!(
-                    item,
-                    Timer
-                        | Speed
-                        | State
-                        | Split
-                        | Chat
-                        | Vertical
-                        | Widgets
-                        | Crosshair
-                        | Sync
-                        | Actions
-                        | Turn
-                        | Stage
-                        | Card
-                ),
-                _ => !matches!(item, Actions | Turn | Stage),
-            })
+        let common = [Timer, Speed, Vertical, Split, State, Actions, Turn];
+        let rest: &[Toggle] = if self.watching() {
+            &[Stage, Sync, Card, Chat]
+        } else {
+            &[Jumps, Sync, Weapon, Widgets, Chat, Tint, Progress]
+        };
+        common.into_iter().chain(rest.iter().copied())
     }
 
     pub(crate) fn panel(&self, [w, h]: [f32; 2]) -> [f32; 4] {
         let width = (w - 32.).min(488.);
-        // Leave the compact live standings and the entire score bug reachable.
-        let top = if self.watching() && h >= 580. {
-            0.035 * h + 94.
-        } else {
-            h * 0.05
-        };
-        [w - width - (w * 0.025).min(55.), top, width, 278.]
+        [
+            w - width - 18.,
+            (h * 0.03).min(22.),
+            width,
+            if self.watching() { 250. } else { 280. },
+        ]
     }
     pub(crate) fn cell(&self, size: [f32; 2], index: usize) -> [f32; 4] {
         let [x, y, w, _] = self.panel(size);
         let width = (w - 32.) / 4.;
         [
             x + 18. + width * (index % 4) as f32,
-            y + 64. + 30. * (index / 4) as f32,
+            y + 103. + 30. * (index / 4) as f32,
             width - 5.,
             25.,
         ]
@@ -235,10 +253,12 @@ impl Studio {
             self.drag = None;
             return;
         };
+        self.snapped = false;
         self.selected = i;
         let [x, y, w, h] = boxes[i];
         self.drag = Some(Drag {
             at,
+            origin_cx: x + w * 0.5,
             size: [w, h],
             start: layout.all()[i],
             resize: at[0] > x + w - 15. && at[1] > y + h - 15.,
@@ -246,8 +266,9 @@ impl Studio {
     }
     pub fn release(&mut self) {
         self.drag = None;
+        self.snapped = false;
     }
-    pub fn drag(&self, layout: &mut Layout, [w, h]: [f32; 2], [x, y]: [f32; 2]) {
+    pub fn drag(&mut self, layout: &mut Layout, size: [f32; 2], safe: SafeZone, [x, y]: [f32; 2]) {
         let Some(d) = self.drag else { return };
         let p = layout.edit(self.selected);
         let mut dx = x - d.at[0];
@@ -260,13 +281,18 @@ impl Studio {
             dx = u * grow * 0.5;
             dy = v * grow * 0.5;
         }
+        let center_delta = size[0] * 0.5 - d.origin_cx;
+        self.snapped = !d.resize && (dx - center_delta).abs() <= 10.;
+        if self.snapped {
+            dx = center_delta;
+        }
         let offset = |d: i16, delta: f32, size: f32| {
             (d as f32 + delta * 1000. / size.max(1.))
                 .round()
                 .clamp(-1000., 1000.) as i16
         };
-        p.x = offset(d.start.x, dx, w);
-        p.y = offset(d.start.y, dy, h);
+        p.x = offset(d.start.x, dx, safe.width(size));
+        p.y = offset(d.start.y, dy, size[1]);
     }
     pub fn scale(&mut self, layout: &mut Layout, delta: f64) {
         if delta != 0. && self.drag.is_none() {
@@ -280,37 +306,54 @@ impl Studio {
 }
 
 impl super::Interface {
-    /// Called only on focused key presses. Studio exclusively owns input
-    /// until cancellation or a successful profile update.
+    /// The caller resolves the current hudstudio chord through Bindings.
+    /// No other gameplay binding (including hudview) runs during editing.
     pub fn studio_key(
         &mut self,
         key: KeyCode,
-        ctrl: bool,
+        rebound: bool,
         repeat: bool,
         profile: &mut Profile,
-    ) -> Option<Intent> {
+    ) -> Intent {
         use KeyCode::*;
-        if !self.in_studio() {
-            return (self.modal == ClientModal::Play && ctrl && !repeat && key == F7)
-                .then_some(Intent::Studio);
+        if !self.in_studio() || repeat {
+            return Intent::None;
         }
-        if !repeat {
-            match key {
-                F7 | Enter | NumpadEnter => match self.save_studio(profile) {
-                    Ok(()) => self.message("HUD layout saved"),
-                    Err(e) => self.message(&e.to_string()),
-                },
-                Home => self.mode_hud.layout = Default::default(),
-                Escape => self.close_studio(false),
-                _ => {}
+        let button = match key {
+            Escape => StudioButton::Cancel,
+            _ if rebound => StudioButton::Cancel,
+            Home => StudioButton::Reset,
+            Enter | NumpadEnter => StudioButton::Save,
+            _ => return Intent::None,
+        };
+        self.studio_action(button, profile)
+    }
+
+    fn studio_action(&mut self, button: StudioButton, profile: &mut Profile) -> Intent {
+        let Some((mode, watch)) = self.studio.target else {
+            return Intent::None;
+        };
+        self.studio.release();
+        match button {
+            StudioButton::Preview => self.studio.preview = self.studio.preview.next(),
+            StudioButton::Reset => {
+                self.mode_hud = ModeHud::normal(mode, watch);
+                self.studio.selected = Region::Speed as usize;
             }
+            StudioButton::Cancel => self.close_studio(false),
+            StudioButton::Save => match self.save_studio(profile) {
+                Ok(()) => {
+                    profile.flush();
+                    self.message("HUD layout saved");
+                }
+                Err(e) => self.message(&e.to_string()),
+            },
         }
-        Some(if self.in_studio() {
+        if self.in_studio() {
             Intent::None
         } else {
-            profile.flush();
             Intent::Resume
-        })
+        }
     }
 
     pub(crate) fn edit_hud(&mut self) {
@@ -321,15 +364,26 @@ impl super::Interface {
         self.studio = Studio {
             target: Some((self.mode, self.watching)),
             previous: self.hud_view,
+            preview: if self.watching {
+                StudioPreview::Live
+            } else {
+                StudioPreview::Run
+            },
             selected: Region::Speed as usize,
             ..Default::default()
         };
         self.set_view(HudView::Normal);
     }
 
-    pub fn studio_press(&mut self, size: [f32; 2], boxes: &Regions, at: [f32; 2]) {
+    pub fn studio_press(
+        &mut self,
+        size: [f32; 2],
+        boxes: &Regions,
+        at: [f32; 2],
+        profile: &mut Profile,
+    ) -> Intent {
         if !self.in_studio() {
-            return;
+            return Intent::None;
         }
         let contains =
             |[x, y, w, h]: [f32; 4]| (x..x + w).contains(&at[0]) && (y..y + h).contains(&at[1]);
@@ -338,27 +392,23 @@ impl super::Interface {
             self.studio.press(boxes, self.mode_hud.layout, at);
         } else if let Some(toggle) = self.studio.switch(size, at) {
             self.studio_toggle(toggle);
-        } else if let Some((mode, true)) = self.studio.target
-            && let Some(preset) = PresetButton::ALL
-                .into_iter()
-                .find(|b| contains(b.bounds(panel)))
+        } else if let Some(button) = StudioButton::ALL
+            .into_iter()
+            .find(|b| contains(b.bounds(panel)))
         {
-            self.mode_hud = match preset {
-                PresetButton::Broadcast => ModeHud::broadcast(mode),
-                PresetButton::Full => ModeHud::watch_full(mode),
-                PresetButton::Clear => ModeHud::blank(mode),
-            };
-            self.studio.selected = Region::Speed as usize;
+            return self.studio_action(button, profile);
         }
+        Intent::None
     }
 
     pub fn studio_drag(&mut self, size: [f32; 2], at: [f32; 2]) {
-        let span = [self.options.safe_zone.width(size), size[1]];
-        self.studio.drag(&mut self.mode_hud.layout, span, at);
+        self.studio
+            .drag(&mut self.mode_hud.layout, size, self.options.safe_zone, at);
     }
 
     pub fn studio_toggle(&mut self, toggle: Toggle) {
         if self.in_studio() {
+            self.studio.selected = toggle.region(self.studio.watching()) as usize;
             let option = toggle.setting(&mut self.mode_hud);
             *option = !*option;
         }
@@ -391,9 +441,11 @@ impl super::Interface {
                     self.play_hud = self.mode_hud;
                 }
             }
-            if self.watching == watching {
-                self.hud_view = self.studio.previous;
-            }
+            self.hud_view = if save {
+                HudView::Normal
+            } else {
+                self.studio.previous
+            };
             self.studio = Default::default();
             self.modal = ClientModal::Play;
             self.resolve_hud();
@@ -402,180 +454,4 @@ impl super::Interface {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::Profile;
-    #[test]
-    fn cinema_entry_cycle_and_isolated_studio_targets() -> anyhow::Result<()> {
-        use super::super::Interface;
-        let size = [1600., 900.];
-        let mut profile = Profile::load(None, false)?;
-        profile.data.hud.surf.layout.movement.x = 105;
-        profile.data.hud.bhop.show_sync = false;
-        let play = profile.data.hud;
-        for mode in [Mode::Surf, Mode::Bhop] {
-            let normal = ModeHud::broadcast(mode);
-            let mut ui = Interface {
-                mode,
-                play_hud: play.mode(mode),
-                mode_hud: play.mode(mode),
-                watch_hud: normal,
-                zones: true,
-                debug: true,
-                ..Default::default()
-            };
-            ui.cycle_watch(false);
-            assert!(ui.cinema());
-            ui.cycle_watch(true);
-            assert_eq!(ui.mode_hud, play.mode(mode));
-            ui.observe_stance(true);
-            assert!(!ui.zones_visible());
-            assert_eq!(ui.mode_hud, normal);
-            ui.cycle_watch(true);
-            assert_eq!(ui.mode_hud, ModeHud::watch_full(mode));
-            ui.observe_stance(true);
-            assert_eq!(ui.hud_view, HudView::Full);
-            ui.cycle_watch(true);
-            assert!(ui.cinema());
-            ui.cycle_watch(true);
-            assert_eq!(ui.hud_view, HudView::Normal);
-            ui.cycle_watch(false);
-            assert!(ui.cinema());
-            assert_eq!(
-                ui.studio_key(KeyCode::F7, true, false, &mut profile),
-                Some(Intent::Studio)
-            );
-            ui.edit_hud();
-            assert!(!ui.cinema() && ui.studio.watching());
-            assert_eq!(ui.mode_hud, normal);
-            assert!(ui.studio.toggles().any(|t| t == Toggle::Stage));
-            assert!(
-                !ui.studio
-                    .toggles()
-                    .any(|t| matches!(t, Toggle::Keys | Toggle::Weapon))
-            );
-            let preset = |ui: &mut Interface, b: PresetButton| {
-                let [x, y, w, h] = b.bounds(ui.studio.panel(size));
-                ui.studio_press(size, &Regions::default(), [x + w / 2., y + h / 2.]);
-            };
-            preset(&mut ui, PresetButton::Clear);
-            assert_eq!(ui.mode_hud, ModeHud::blank(mode));
-            assert_eq!(
-                ui.studio_key(KeyCode::Escape, false, false, &mut profile),
-                Some(Intent::Resume)
-            );
-            assert!(ui.cinema() && ui.debug);
-            ui.edit_hud();
-            assert_eq!(ui.mode_hud, normal);
-            preset(&mut ui, PresetButton::Full);
-            assert_eq!(ui.mode_hud, ModeHud::watch_full(mode));
-            ui.mode_hud.layout.actions.y = 45;
-            preset(&mut ui, PresetButton::Broadcast);
-            assert_eq!(ui.mode_hud, normal);
-            for item in [Toggle::Vertical, Toggle::Stage] {
-                let i = ui.studio.toggles().position(|k| k == item).unwrap();
-                let [x, y, ..] = ui.studio.cell(size, i);
-                ui.studio_press(size, &Regions::default(), [x + 4., y + 4.]);
-            }
-            ui.mode_hud.layout.stage.x = 63;
-            let draft = ui.mode_hud;
-            assert!(!draft.show_stage && draft.show_vz);
-            assert_eq!(
-                ui.studio_key(KeyCode::Enter, false, false, &mut profile),
-                Some(Intent::Resume)
-            );
-            assert!(ui.cinema());
-            assert_eq!(profile.data.hud.watch(mode), draft);
-            ui.cycle_watch(false);
-            assert_eq!(
-                ui.mode_hud,
-                ModeHud {
-                    layout: draft.layout,
-                    ..ModeHud::watch_full(mode)
-                }
-            );
-            ui.cycle_watch(false);
-            assert_eq!(ui.mode_hud, draft);
-            // Even a target loss before Enter must never write the Play slot.
-            ui.edit_hud();
-            ui.mode_hud.layout.turn.percent = 150;
-            ui.observe_stance(false);
-            assert_eq!(
-                ui.studio_key(KeyCode::F7, false, false, &mut profile),
-                Some(Intent::Resume)
-            );
-            assert_eq!(profile.data.hud.watch(mode).layout.turn.percent, 150);
-            assert!(ui.zones_visible() && ui.debug);
-            assert_eq!(ui.mode_hud, play.mode(mode));
-            assert_eq!(profile.data.hud.surf, play.surf);
-            assert_eq!(profile.data.hud.bhop, play.bhop);
-            ui.observe_stance(true);
-            assert_eq!(ui.hud_view, HudView::Normal);
-            assert_eq!(ui.mode_hud, profile.data.hud.watch(mode));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn drag_resize_zoom_and_persist_only_active_mode() -> anyhow::Result<()> {
-        let mut layout = Layout::default();
-        let mut s = Studio::default();
-        let mut b = Regions::default();
-        b[2] = [350., 520., 300., 60.];
-        s.press(&b, layout, [420., 550.]);
-        s.drag(&mut layout, [1000., 600.], [320., 490.]);
-        s.release();
-        assert_eq!((layout.movement.x, layout.movement.y), (-100, -100));
-        s.press(&b, layout, [650., 580.]);
-        s.drag(&mut layout, [1000., 600.], [800., 610.]);
-        s.release();
-        assert_eq!(layout.movement.percent, 150);
-        s.scale(&mut layout, -1.);
-        assert_eq!(layout.movement.percent, 145);
-        b[4] = [490., 380., 90., 32.];
-        s.press(&b, layout, [500., 390.]);
-        s.drag(&mut layout, [1000., 600.], [620., 360.]);
-        s.release();
-        s.scale(&mut layout, 1.);
-        assert_eq!(
-            layout.weapon,
-            Placement {
-                x: 120,
-                y: -50,
-                percent: 105
-            }
-        );
-        let mut ui = super::super::Interface::default();
-        let initial = ui.mode_hud;
-        ui.edit_hud();
-        let size = [1600., 900.];
-        for (i, item) in s.toggles().enumerate() {
-            let [x, y, w, h] = s.cell(size, i);
-            assert_eq!(s.switch(size, [x + w / 2., y + h / 2.]), Some(item));
-            assert_eq!(s.switch(size, [x - 3., y + h / 2.]), None);
-            ui.studio_toggle(item);
-            assert_ne!(ui.mode_hud, initial);
-            ui.studio_toggle(item);
-            assert_eq!(ui.mode_hud, initial);
-        }
-        ui.mode_hud.layout = layout;
-        for toggle in [Toggle::Widgets, Toggle::Weapon] {
-            ui.studio_toggle(toggle);
-        }
-        assert!(!ui.mode_hud.show_widgets && !ui.mode_hud.show_weapon);
-        ui.close_studio(false);
-        assert_eq!(ui.mode_hud, initial);
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target")
-            .join(format!("studio-{}.toml", std::process::id()));
-        Profile::load(Some(path.clone()), false)?.update(|cfg| {
-            cfg.hud.surf.layout = layout;
-            Ok(())
-        })?;
-        let read = Profile::load(Some(path.clone()), true)?;
-        assert_eq!(read.data.hud.surf.layout, layout);
-        assert_eq!(read.data.hud.bhop.layout, Layout::default());
-        std::fs::remove_file(path)?;
-        Ok(())
-    }
-}
+mod tests;

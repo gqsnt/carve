@@ -382,7 +382,6 @@ impl Lobby {
         }
         play.game.controls.bindings = self.options.binds.clone();
         self.options.profile.flush();
-        play.hud.set_labels(self.options.binds.labels());
         play.ui.hints = self.options.binds.course_hints();
         play.ui.practice_hints = self.options.binds.practice_hints();
         play.fov = self.options.fov;
@@ -472,8 +471,6 @@ impl Lobby {
                     let r = &mut c.hud.options.reticle;
                     r.style = [Sight::Dot, Sight::Cross, Sight::Both, Sight::Off][index];
                     c.hud.options.crosshair = r.style != Sight::Off;
-                    c.hud.bhop.show_crosshair = true;
-                    c.hud.surf.show_crosshair = true;
                 }
                 Size => c.hud.options.reticle.size = s.parse()?,
                 Gap => c.hud.options.reticle.gap = s.parse()?,

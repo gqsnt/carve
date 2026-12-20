@@ -79,10 +79,6 @@ impl Hud {
         self.menu.publish(menu);
     }
 
-    pub fn set_labels(&mut self, labels: [String; 6]) {
-        self.labels = labels;
-    }
-
     /// Blend settings over the current level with the play atlas. No second
     /// scene, render target, font upload or GPU pipeline is needed.
     pub fn prepare_settings(

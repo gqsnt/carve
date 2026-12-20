@@ -95,7 +95,6 @@ pub struct Hud {
     resolution: Buffer,
     buffer: Buffer,
     atlas: Atlas,
-    labels: [String; 6],
     menu: lobby::MenuOutput,
     data: Vec<Quad>,
     viewport: [u32; 2],
@@ -149,23 +148,16 @@ fn overlay_scale(w: u32, h: u32, scale: f32) -> f32 {
 }
 
 impl Hud {
-    pub fn new(
-        gpu: &Gpu,
-        format: TextureFormat,
-        size: [u32; 2],
-        labels: [String; 6],
-        multiplier: f32,
-    ) -> Result<Self> {
-        Self::create(gpu, format, size, labels, false, multiplier)
+    pub fn new(gpu: &Gpu, format: TextureFormat, size: [u32; 2], multiplier: f32) -> Result<Self> {
+        Self::create(gpu, format, size, false, multiplier)
     }
     pub fn menu(gpu: &Gpu, format: TextureFormat, size: [u32; 2]) -> Result<Self> {
-        Self::create(gpu, format, size, Default::default(), true, 1.)
+        Self::create(gpu, format, size, true, 1.)
     }
     fn create(
         gpu: &Gpu,
         format: TextureFormat,
         size: [u32; 2],
-        labels: [String; 6],
         menu: bool,
         multiplier: f32,
     ) -> Result<Self> {
@@ -256,7 +248,6 @@ impl Hud {
             buffer,
             atlas,
             group,
-            labels,
             data: Vec::with_capacity(LIMIT),
             viewport: size,
             logical: [0.; 2],
@@ -332,7 +323,7 @@ impl Hud {
             Default::default()
         };
         self.prepared_boxes = Default::default();
-        canvas.layout(game, ui, &self.labels, &mut self.prepared_boxes);
+        canvas.layout(game, ui, &mut self.prepared_boxes);
         canvas.confirmation(ui.protection.prompt(std::time::Instant::now()));
         self.upload_quads(gpu);
     }

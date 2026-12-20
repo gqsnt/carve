@@ -276,14 +276,24 @@ impl Hud {
         }
         g.view = original;
         cycle(g, ui, false);
-        assert_eq!(ui.mode_hud, ModeHud::watch_full(mode));
+        assert_eq!(ui.mode_hud, ModeHud::normal(mode, true).full(mode, true));
         assert_eq!(
             Scrub::visible(g, ui),
             replay && g.view.playback.is_some_and(|p| p.quarters == 0)
         );
         cycle(g, ui, false);
-        assert_eq!(ui.mode_hud, ModeHud::broadcast(mode));
-        ui.mode_hud = ModeHud::blank(mode);
+        assert_eq!(ui.mode_hud, ModeHud::normal(mode, true));
+        ui.mode_hud = ModeHud {
+            show_timer: false,
+            show_speed: false,
+            show_state: false,
+            show_context: false,
+            show_split: false,
+            show_sync: false,
+            show_stage: false,
+            show_chat: false,
+            ..ModeHud::normal(mode, true)
+        };
         self.prepare(gpu, g, ui);
         assert!(!self.visible());
         if replay {
@@ -385,7 +395,17 @@ impl Hud {
         }
         g.view = original;
         g.motion.snap(&g.view);
-        ui.mode_hud = ModeHud::blank(mode);
+        ui.mode_hud = ModeHud {
+            show_timer: false,
+            show_speed: false,
+            show_state: false,
+            show_context: false,
+            show_split: false,
+            show_sync: false,
+            show_stage: false,
+            show_chat: false,
+            ..ModeHud::normal(mode, true)
+        };
         ui.mode_hud.show_vz = true;
         self.prepare(gpu, g, ui);
         glyphs(self, Face::Label, "↓516");
@@ -398,7 +418,7 @@ impl Hud {
                 <= 1.
         );
         ui.edit_hud();
-        ui.mode_hud = ModeHud::watch_full(mode);
+        ui.mode_hud = ModeHud::normal(mode, true).full(mode, true);
         self.prepare(gpu, g, ui);
         self.publish_studio();
         for r in [
@@ -415,15 +435,16 @@ impl Hud {
             assert!(self.boxes[r as usize][2] > 0., "{r:?}");
         }
         assert!(!crate::interface::studio::NAMES.contains(&"Standings"));
+        let mut profile = crate::config::Profile::load(None, false).unwrap();
         for r in [Region::Actions, Region::Turn, Region::Timer, Region::Split] {
             let [x, y, w, h] = self.boxes[r as usize];
-            ui.studio_press(size, &self.boxes, [x + w, y + h]);
+            ui.studio_press(size, &self.boxes, [x + w, y + h], &mut profile);
             assert_eq!(ui.studio.selected, r as usize, "corner of {r:?}");
             ui.studio.release();
         }
         let [x, y, w, h] = self.boxes[Region::Speed as usize];
         let at = [x + w * 0.5, y + h * 0.5];
-        ui.studio_press(size, &self.boxes, at);
+        ui.studio_press(size, &self.boxes, at, &mut profile);
         ui.studio_drag(size, [at[0] - size[1] * 0.08, at[1] - size[1] * 0.1]);
         ui.studio.release();
         let visible = self.boxes;

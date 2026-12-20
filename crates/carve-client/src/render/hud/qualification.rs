@@ -494,7 +494,7 @@ fn flow_contrast() -> Result<()> {
     );
     for [w, h] in [[1920, 1080], [2560, 1440], [3440, 1440]] {
         let target = Target::new(&gpu, w, h)?;
-        let mut hud = Hud::new(&gpu, Target::FORMAT, [w, h], Default::default(), 1.)?;
+        let mut hud = Hud::new(&gpu, Target::FORMAT, [w, h], 1.)?;
         let source = Atlas::new(hud.atlas.scale, false)?;
         for (label, bg) in [("white", [255; 4]), ("night", HALO)] {
             let [width, height] = hud.logical;

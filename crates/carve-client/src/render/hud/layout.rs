@@ -231,7 +231,6 @@ impl Canvas<'_> {
         &mut self,
         g: &Game,
         ui: &Interface,
-        keys: &[String; 6],
         boxes: &mut crate::interface::studio::Regions,
     ) {
         use crate::interface::studio::Region as R;
@@ -257,7 +256,7 @@ impl Canvas<'_> {
             return;
         }
         if w < 630. || h < 315. {
-            if ui.crosshair && m.show_crosshair {
+            if ui.crosshair && !watching {
                 self.reticle(ui.options.reticle, [w * 0.5, h * 0.5], 1.);
             }
             return;
@@ -305,14 +304,22 @@ impl Canvas<'_> {
             if !board && m.show_weapon {
                 self.group(ui, boxes, R::Weapon, |c| c.weapon(g, ui));
             }
-            if !board && m.show_keypresses {
-                self.group(ui, boxes, R::Keys, |c| c.keys(g, ui, keys));
+            if !board && m.show_actions {
+                self.group(ui, boxes, R::Actions, |c| {
+                    c.pad(
+                        g.mode() == carve_sim::Mode::Surf,
+                        g.controls.buttons() | g.last_input.buttons,
+                        c.anchor(ui, 0.885) - w * 0.5,
+                    )
+                });
             }
-            if !board && m.show_saves {
-                self.group(ui, boxes, R::Saves, |c| c.saves(g, ui));
+            if !board && m.show_turn {
+                self.group(ui, boxes, R::Turn, |c| {
+                    c.turn(g, c.anchor(ui, 0.885) - w * 0.5)
+                });
             }
-            if (m.show_sync || m.show_jumps) && !editing {
-                self.group(ui, boxes, R::Stats, |c| c.stats(g, ui));
+            if m.show_sync && !editing {
+                self.group(ui, boxes, R::Sync, |c| c.play_sync(g));
             }
         }
         if !board && m.show_widgets && !editing {
@@ -331,10 +338,8 @@ impl Canvas<'_> {
             if !board && ui.zones_visible() && w >= 890. {
                 self.rule_legend(ui);
             }
-            if ui.crosshair && m.show_crosshair {
-                self.group(ui, boxes, R::Crosshair, |c| {
-                    c.reticle(ui.options.reticle, [w * 0.5, h * 0.5], 1.)
-                });
+            if ui.crosshair && !watching {
+                self.reticle(ui.options.reticle, [w * 0.5, h * 0.5], 1.);
             }
         }
         if board {

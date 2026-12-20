@@ -415,13 +415,7 @@ impl PreparedScene {
         } else {
             o.rules.mode(&arena.name)?
         };
-        let hud = Hud::new(
-            gpu,
-            format,
-            size,
-            labels,
-            o.profile.data.hud.mode(mode).scale,
-        )?;
+        let hud = Hud::new(gpu, format, size, o.profile.data.hud.mode(mode).scale)?;
         Ok(Self {
             level,
             practice,

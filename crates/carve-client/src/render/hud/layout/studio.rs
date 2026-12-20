@@ -1,5 +1,5 @@
 use super::*;
-use crate::interface::studio::{NAMES, PresetButton, Region, Regions};
+use crate::interface::studio::{NAMES, Region, Regions, StudioButton};
 
 impl Canvas<'_> {
     pub(super) fn group(
@@ -52,6 +52,9 @@ impl Canvas<'_> {
 
     pub(super) fn studio(&mut self, ui: &Interface, boxes: &Regions) {
         let s = &ui.studio;
+        if s.snapped {
+            self.rect([self.size[0] * 0.5 - 0.75, 0., 1.5, self.size[1]], 0., MINT);
+        }
         for (i, &[x, y, w, h]) in boxes.iter().enumerate() {
             if w == 0. {
                 continue;
@@ -67,31 +70,40 @@ impl Canvas<'_> {
         let panel = s.panel(self.size);
         let [x, y, width, height] = panel;
         self.modal(panel);
+        let stance = if s.watching() { "Watch" } else { "Play" };
+        let mode = if s.mode() == Some(carve_sim::Mode::Bhop) {
+            "Bhop"
+        } else {
+            "Surf"
+        };
         self.text(
             Label,
-            if s.watching() {
-                "Spectate HUD Studio"
-            } else {
-                "HUD Studio"
-            },
+            &label!("{stance} HUD Studio   ·   {mode}"),
             x + 19.,
             y + 23.,
             PAPER,
+        );
+        self.right(
+            Small,
+            "Editing Normal",
+            x + width - 19.,
+            y + 23.,
+            theme::SKY,
+        );
+        self.text(
+            Small,
+            "Drag to move or snap to center   ·   Corner or wheel to scale",
+            x + 19.,
+            y + 46.,
+            SUB,
         );
         let placement = ui.mode_hud.layout.all()[s.selected];
         self.right(
             Body,
             &label!("{}    {}%", NAMES[s.selected], placement.percent),
             x + width - 19.,
-            y + 23.,
+            y + 76.,
             MINT,
-        );
-        self.text(
-            Small,
-            "Drag to move    ·    Corner to resize    ·    Wheel to scale",
-            x + 19.,
-            y + 46.,
-            SUB,
         );
         let mut mode = ui.mode_hud;
         for (i, item) in s.toggles().enumerate() {
@@ -113,21 +125,24 @@ impl Canvas<'_> {
                 if on { PAPER } else { theme::INK_3 },
             );
         }
-        if s.watching() {
-            for button in PresetButton::ALL {
-                let rect = button.bounds(panel);
-                let [x, y, w, h] = rect;
-                self.rect(rect, 5., KEY);
-                self.center(Small, button.label(), x + w * 0.5, y + h * 0.5, MINT);
-            }
+        self.rect([x + 18., y + height - 55., width - 36., 1.], 0., LINE);
+        for button in StudioButton::ALL {
+            let rect = button.bounds(panel);
+            let [u, v, w, h] = rect;
+            let (bg, fg) = if button == StudioButton::Save {
+                (MINT, DARK)
+            } else {
+                (KEY, PAPER)
+            };
+            self.rect(rect, 6., bg);
+            let text = match button {
+                StudioButton::Preview => label!("Preview State   ·   {}   ▾", s.preview.label()),
+                StudioButton::Reset => label!("Home   Reset"),
+                StudioButton::Cancel => label!("Esc   Cancel"),
+                StudioButton::Save => label!("Enter   Save"),
+            };
+            self.center(Small, &text, u + w * 0.5, v + h * 0.5, fg);
         }
-        self.text(
-            Small,
-            "Enter   Save          Esc   Cancel          Home   Reset positions",
-            x + 19.,
-            y + height - 18.,
-            SUB,
-        );
     }
 }
 

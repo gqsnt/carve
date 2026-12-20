@@ -1,6 +1,6 @@
 use super::super::Face;
 use super::*;
-use crate::{config::Preset, interface::telemetry::Prespeed};
+use crate::interface::telemetry::Prespeed;
 use carve_plugins::ReplayTarget;
 use carve_sim::{Mode, Weapon};
 
@@ -127,7 +127,7 @@ impl Canvas<'_> {
                 return;
             }
             1.
-        } else if ui.in_studio() || ui.options.preset == Preset::Telemetry {
+        } else if ui.in_studio() {
             1.
         } else {
             ui.flow.vertical()
@@ -436,78 +436,18 @@ impl Canvas<'_> {
         );
     }
 
-    pub(super) fn saves(&mut self, g: &Game, ui: &Interface) {
+    pub(super) fn play_sync(&mut self, g: &Game) {
         let s = g.motion.cadence.hud;
-        if s.saved > 0 || ui.in_studio() {
-            let text = if s.saved > 0 {
-                label!("SAVE  {} / {}", s.selection, s.saved)
-            } else {
-                label!("SAVE")
-            };
-            self.text(
-                Small,
-                &text,
-                self.anchor(ui, 0.025),
-                self.size[1] * 0.96,
-                SAND,
-            );
-        }
-    }
-
-    pub(super) fn keys(&mut self, g: &Game, ui: &Interface, keys: &[String; 6]) {
-        let current = g.controls.buttons() | g.last_input.buttons & (JUMP | USE);
-        let x = self.anchor(ui, 0.975) - 94.;
-        let y = self.size[1] * 0.63;
-        for (i, key) in [FORWARD, LEFT, BACK, RIGHT, JUMP, DUCK]
-            .into_iter()
-            .enumerate()
-        {
-            let (col, row) = match i {
-                0 => (1, 0),
-                4 => (2, 0),
-                5 => (0, 0),
-                n => (n - 1, 1),
-            };
-            let name = match keys[i].as_str() {
-                "SPACE" => "SPC",
-                "CTRL" => "CTL",
-                "SHIFT" => "SHF",
-                s => s,
-            };
-            let face = if name.len() > 1 { Small } else { Body };
-            self.center(
-                face,
-                self.fit(face, name, 30.),
-                x + col as f32 * 38.,
-                y + 24. * row as f32,
-                if current & key != 0 {
-                    MINT
-                } else {
-                    theme::INK_3
-                },
-            );
-        }
-    }
-
-    pub(super) fn stats(&mut self, g: &Game, ui: &Interface) {
-        let s = g.motion.cadence.hud;
-        let x = self.anchor(ui, 0.025);
-        let y = self.size[1] * 0.66;
-        if ui.mode_hud.show_jumps {
-            self.text(Small, "Jumps", x, y, SUB);
-            self.right(Body, &label!("{}", s.jumps), x + 91., y, PAPER);
-        }
-        if ui.mode_hud.show_sync {
-            let u = x + if ui.mode_hud.show_jumps { 108. } else { 0. };
-            self.text(Small, "Sync", u, y, SUB);
-            self.right(
-                Body,
-                &label!("{:.1}%", f32::from(s.sync) / 100.),
-                u + 95.,
-                y,
-                PAPER,
-            );
-        }
+        let x = self.size[0] * 0.5;
+        let y = self.size[1] * if g.mode() == Mode::Bhop { 0.908 } else { 0.762 };
+        self.field = Some([x - 62., y - 12., 124., 24.]);
+        self.center(
+            Body,
+            &label!("SYNC  {:.1}%", f32::from(s.sync) / 100.),
+            x,
+            y,
+            PAPER,
+        );
     }
 
     pub(super) fn widgets(&mut self, g: &Game, ui: &Interface) {

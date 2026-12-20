@@ -492,11 +492,9 @@ impl Session {
             }
             return Intent::None;
         }
-        if ui.in_studio()
-            && let Some(intent) =
-                ui.studio_key(k, self.ctrl, e.repeat, &mut self.lobby.options.profile)
-        {
-            return intent;
+        if ui.in_studio() {
+            let rebound = game.controls.bindings.action(chord) == Some("hudstudio");
+            return ui.studio_key(k, rebound, e.repeat, &mut self.lobby.options.profile);
         }
         if ui.modal() == ClientModal::Play {
             if self.ctrl && !e.repeat && k == KeyK {
@@ -677,7 +675,12 @@ impl Session {
                         p.x as f32 * w / s.width.max(1) as f32,
                         p.y as f32 * h / s.height.max(1) as f32,
                     ];
-                    ui.studio_press([w, h], &play.hud.boxes, at);
+                    return ui.studio_press(
+                        [w, h],
+                        &play.hud.boxes,
+                        at,
+                        &mut self.lobby.options.profile,
+                    );
                 } else {
                     ui.studio.release();
                 }
