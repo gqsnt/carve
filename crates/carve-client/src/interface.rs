@@ -320,7 +320,18 @@ impl HudView {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SeekDrag {
+    pub world: u32,
+    pub focus: Option<u64>,
+    pub last: u32,
+    pub tick: u32,
+    pub pending: bool,
+    pub held: bool,
+}
+
 pub struct Interface {
+    pub(crate) seek: Option<SeekDrag>,
     pub protection: Protection,
     pub studio: studio::Studio,
     pub(crate) modal: ClientModal,
@@ -356,6 +367,7 @@ pub struct Interface {
 impl Default for Interface {
     fn default() -> Self {
         Self {
+            seek: None,
             protection: Default::default(),
             hints: Default::default(),
             practice_hints: Default::default(),
@@ -651,6 +663,12 @@ impl Interface {
         }
     }
     pub fn dispatched(&mut self, intent: &Intent) {
+        if matches!(
+            intent,
+            Intent::Command(_) | Intent::Panel(_) | Intent::Browse(_) | Intent::Navigate(_)
+        ) {
+            self.seek = None;
+        }
         if intent.resets_finish() {
             self.finish.clear();
         }
@@ -680,6 +698,7 @@ impl Interface {
         if modal != ClientModal::Play {
             self.finish.dismiss();
         }
+        self.seek = None;
         self.close_studio(false);
         self.chat.filters_open = false;
         self.protection.cancel();

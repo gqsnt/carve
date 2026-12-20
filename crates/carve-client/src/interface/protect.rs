@@ -370,14 +370,18 @@ mod tests {
     fn rejected_practice_keeps_the_watch_pointer_and_scrubber() {
         use crate::input::{Controls, Key};
         use crate::render::hud::Scrub;
-        let mut ui = Interface::default();
-        ui.mode_hud.show_scrub = true;
-        let timeline = carve_net::ReplayTimeline {
+        let ui = Interface::default();
+        let mut game = crate::game::Game::local(
+            crate::test_level::cinema(carve_db::Sqlite::memory().unwrap()).unwrap(),
+            Default::default(),
+        )
+        .unwrap();
+        game.view.playback = Some(carve_net::ReplayTimeline {
             tick: 20,
             last: 100,
-            quarters: 4,
+            quarters: 0,
             cin: false,
-        };
+        });
         let mut controls = Controls::default();
         let key = Key::code(KeyCode::KeyW);
         let now = Instant::now();
@@ -404,7 +408,7 @@ mod tests {
                 ModalInput::Pointer
             );
             assert_eq!(
-                Scrub::hit(&ui, [1600., 900.], [800., 832.], timeline),
+                Scrub::hit(&game, &ui, [1600., 900.], [800., 824.]),
                 Some(Scrub::Tick(50))
             );
             controls.key(key, false);

@@ -63,7 +63,6 @@ regions! {
     Actions, "Actions", actions, show_actions;
     Turn, "Turn dot", turn, show_turn;
     Stage, "Progress", stage, show_stage;
-    Scrub, "Scrub", scrub, show_scrub;
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -183,10 +182,9 @@ impl Studio {
                         | Actions
                         | Turn
                         | Stage
-                        | Scrub
                         | Card
                 ),
-                _ => !matches!(item, Actions | Turn | Stage | Scrub),
+                _ => !matches!(item, Actions | Turn | Stage),
             })
     }
 
@@ -474,14 +472,14 @@ mod tests {
             ui.mode_hud.layout.actions.y = 45;
             preset(&mut ui, PresetButton::Broadcast);
             assert_eq!(ui.mode_hud, normal);
-            for item in [Toggle::Vertical, Toggle::Scrub] {
+            for item in [Toggle::Vertical, Toggle::Stage] {
                 let i = ui.studio.toggles().position(|k| k == item).unwrap();
                 let [x, y, ..] = ui.studio.cell(size, i);
                 ui.studio_press(size, &Regions::default(), [x + 4., y + 4.]);
             }
-            ui.mode_hud.layout.scrub.x = 63;
+            ui.mode_hud.layout.stage.x = 63;
             let draft = ui.mode_hud;
-            assert!(draft.show_scrub && draft.show_vz);
+            assert!(!draft.show_stage && draft.show_vz);
             assert_eq!(
                 ui.studio_key(KeyCode::Enter, false, false, &mut profile),
                 Some(Intent::Resume)

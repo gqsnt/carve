@@ -42,6 +42,7 @@ pub(crate) enum PoseClock {
 
 pub(crate) trait SessionLink: Send {
     fn send_input(&mut self, map: &Map, cmd: UserCmd) -> Result<InputFrame>;
+    fn seek_ready(&self) -> bool;
     fn send_command(&mut self, line: &str) -> bool;
     fn poll_view(&mut self, map: &Map, show_scores: bool) -> Result<Option<Update>>;
     fn pose_clock(&self) -> PoseClock;
@@ -187,6 +188,9 @@ impl Practice {
 }
 
 impl SessionLink for Practice {
+    fn seek_ready(&self) -> bool {
+        self.commands.is_empty()
+    }
     fn watch_ask(&mut self, ask: WatchAsk) -> Result<()> {
         self.local.watch_ask(ask);
         Ok(())
@@ -377,6 +381,9 @@ pub(super) fn online(remote: Remote) -> Box<dyn SessionLink> {
 }
 
 impl SessionLink for Online {
+    fn seek_ready(&self) -> bool {
+        self.commands.is_empty() && self.remote.client.waiting_lines() == 0
+    }
     fn watch_ask(&mut self, ask: WatchAsk) -> Result<()> {
         self.remote.watch_ask(ask)
     }

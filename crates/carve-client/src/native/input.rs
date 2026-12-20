@@ -85,6 +85,7 @@ impl Session {
             // Held keys cannot survive an app switch. Local practice pauses,
             // remote play keeps sending neutral input.
             if let Screen::Game(p) = &mut self.screen {
+                Scrub::cancel(&mut p.ui);
                 p.ui.protection.cancel();
                 p.game.controls.clear();
                 if !p.paused() && pause_on_blur(self.lobby.options.no_blur_pause, p.game.stance()) {
@@ -146,7 +147,7 @@ impl Session {
             Screen::Game(p) if p.game.controls.owner == InputOwner::Watch => {
                 !p.game.controls.scores
                     && p.game.view.hud.watching.is_some()
-                    && !Scrub::interactive(&p.ui, p.hud.logical, p.game.view.playback)
+                    && !Scrub::visible(&p.game, &p.ui)
             }
             _ => false,
         };
@@ -450,6 +451,7 @@ impl Session {
         if !down && let Screen::Game(p) = &mut self.screen {
             p.ui.protection.release(key.button);
             p.game.controls.key(key, false);
+            Scrub::reconcile(&p.game, &mut p.ui);
             p.ui.protection
                 .score_state(p.game.controls.scores, p.game.view.world_epoch);
         }
@@ -508,26 +510,14 @@ impl Session {
                 p.hud.turn_scores(game, k == PageDown);
                 return Intent::None;
             }
-            if game.stance() == carve_plugins::Stance::Spectate {
-                if let Some(slot) = [Digit1, Digit2, Digit3, Digit4]
-                    .iter()
-                    .position(|key| *key == k)
-                {
-                    if !e.repeat
-                        && let Some(id) = game.focus_target(slot)
-                    {
-                        return Intent::Navigate(carve_net::world::Navigate::Watch(id));
-                    }
-                    return Intent::None;
-                }
-                if game.view.playback.is_some()
-                    && let Some(action) = Scrub::key(k)
-                {
-                    if !e.repeat || matches!(action, Scrub::Step | Scrub::Back) {
-                        action.apply(game)
-                    }
-                    return Intent::None;
-                }
+            if game.stance() == carve_plugins::Stance::Spectate
+                && let Some(action) = Scrub::shortcut(game, k)
+            {
+                return if !e.repeat || matches!(action, Scrub::Step | Scrub::Back) {
+                    action.intent(game)
+                } else {
+                    Intent::None
+                };
             }
         }
         let unbound = game.controls.bindings.action(chord).is_none()
@@ -588,7 +578,12 @@ impl Session {
         }
         self.cursor_pos = Some(p);
         let [w, h] = match &self.screen {
-            Screen::Game(play) if play.ui.modal() == ClientModal::Lobby || play.ui.in_studio() => {
+            Screen::Game(play)
+                if play.ui.modal() == ClientModal::Lobby
+                    || play.ui.in_studio()
+                    || play.ui.modal() == ClientModal::Play
+                        && play.game.controls.owner == InputOwner::Watch =>
+            {
                 play.hud.logical
             }
             Screen::Game(_) => return,
@@ -601,7 +596,9 @@ impl Session {
             Screen::Game(play) if play.ui.in_studio() => {
                 play.ui.studio_drag([w, h], [x, y]);
             }
-            Screen::Game(p) if !p.paused() => {}
+            Screen::Game(p) if !p.paused() => {
+                Scrub::drag(&p.game, &mut p.ui, [w, h], x);
+            }
             _ => {
                 if self.lobby.pointer(x, y) {
                     self.dirty = true;
@@ -621,9 +618,13 @@ impl Session {
             self.lobby.release();
         }
         if !down && let Screen::Game(p) = &mut self.screen {
+            if button == MouseButton::Left {
+                Scrub::release(&mut p.ui);
+            }
             let key = Key::mouse(button);
             p.ui.protection.release(key.button);
             p.game.controls.key(key, false);
+            Scrub::reconcile(&p.game, &mut p.ui);
             p.ui.protection
                 .score_state(p.game.controls.scores, p.game.view.world_epoch);
         }
@@ -718,21 +719,15 @@ impl Session {
                 }
                 return Intent::None;
             }
+            if game.controls.owner == InputOwner::Watch
+                && let Some(action) = Scrub::hit(game, ui, size, point)
+            {
+                return action.press(game, ui);
+            }
             if game.controls.scores {
                 if let Some(id) = play.hud.score_click(game, point) {
                     return command(&format!("!spec live {id}"));
                 }
-                return Intent::None;
-            }
-            if game.controls.owner == InputOwner::Watch
-                && let Some(t) = game.view.playback
-                && let Some(action) = Scrub::hit(ui, size, point, t)
-            {
-                game.controls.cancel_practice_reclaim();
-                if action == Scrub::Exit {
-                    return command("!spec off");
-                }
-                action.apply(game);
                 return Intent::None;
             }
         }

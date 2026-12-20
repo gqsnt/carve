@@ -127,6 +127,25 @@ fn run(db: carve_db::Sqlite, cin: bool) -> Result<()> {
         g.step(UserCmd::default())?;
     }
     assert_eq!(g.ssj.serial, seen);
+    // Pause and seek produce new SSJ generations without replacing the
+    // selected recording. The same pointer drag can traverse all of them.
+    use crate::{input::InputOwner, render::hud::Scrub};
+    g.controls.route(InputOwner::Watch);
+    let focus = g.watch_meta().context("paused metadata")?.focus_epoch;
+    let last = g.view.playback.unwrap().last;
+    Scrub::Tick(0).press(&mut g, &mut ui);
+    for (x, expected) in [(0., 0), (640., last.div_ceil(2)), (1280., last)] {
+        Scrub::drag(&g, &mut ui, [1280., 720.], x);
+        Scrub::flush(&mut g, &mut ui);
+        g.step(UserCmd::default())?;
+        Scrub::reconcile(&g, &mut ui);
+        assert!(ui.seek.is_some());
+        assert_eq!(g.view.playback.unwrap().tick, expected);
+        assert_eq!(g.watch_meta().context("seek metadata")?.focus_epoch, focus);
+        assert_eq!(g.ssj.serial, seen);
+    }
+    Scrub::release(&mut ui);
+    assert!(ui.seek.is_none());
     Ok(())
 }
 

@@ -120,6 +120,9 @@ pub struct WatchMeta {
     pub generation: u32,
     pub world_epoch: u32,
     pub view_epoch: u32,
+    /// Stable through pause, step and seek. Replacing even the same record
+    /// starts a new focus so a pointer drag cannot address its successor.
+    pub focus_epoch: u64,
     pub selector: Selector,
     pub holder_name: Name,
     pub total_ns: u64,
@@ -169,6 +172,7 @@ impl WatchMeta {
         b.u32(self.generation)?;
         b.u32(self.world_epoch)?;
         b.u32(self.view_epoch)?;
+        b.u64(self.focus_epoch)?;
         self.selector.encode(&mut b)?;
         b.string(&self.holder_name)?;
         b.u64(self.total_ns)?;
@@ -192,6 +196,7 @@ impl WatchMeta {
             generation: r.u32()?,
             world_epoch: r.u32()?,
             view_epoch: r.u32()?,
+            focus_epoch: r.u64()?,
             selector: Selector::decode(&mut r)?,
             holder_name: r.string()?,
             total_ns: r.u64()?,

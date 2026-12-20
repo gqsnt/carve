@@ -776,12 +776,12 @@ y = 120
         assert_eq!(old.hud.spectate_bhop, ModeHud::broadcast(Bhop));
         let mut next = old.clone();
         next.hud.spectate_bhop.show_sync = true;
-        next.hud.spectate_bhop.show_scrub = true;
-        next.hud.spectate_bhop.layout.scrub.x = 34;
+        next.hud.spectate_bhop.show_stage = false;
+        next.hud.spectate_bhop.layout.stage.x = 34;
         next.hud.spectate_surf.show_vz = true;
         let saved = encode(&old, raw, &next)?;
         assert!(saved.contains("[hud.watch.surf]") && saved.contains("[hud.watch.bhop]"));
-        assert!(saved.contains("[hud.watch.bhop.layout.scrub]") && !saved.contains("layout.timer"));
+        assert!(saved.contains("[hud.watch.bhop.layout.stage]") && !saved.contains("layout.timer"));
         assert!(saved.contains("show_vz=true # explicit"));
         assert_eq!(toml::from_str::<ClientConfig>(&saved)?, next);
         let reset = encode(&next, &saved, &old)?;
@@ -945,7 +945,7 @@ music = 12 # ambience
             "[hud.watch]\nbhop=1",
             "[hud.watch]\nfull=true",
             "[hud.watch.surf]\nshow_scub=true",
-            "[hud.watch.bhop.layout.scrub]\npercent=201",
+            "[hud.watch.bhop.layout.stage]\npercent=201",
             "[hud]\ntimer_step_ms=15",
             "[hud]\naccel=[8.0,9.0,30.0]",
             "[hud]\naccel=[8.0,3.0,inf]",

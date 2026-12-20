@@ -93,6 +93,7 @@ impl Source<'_> {
         let mut m = WatchMeta {
             generation,
             world_epoch: key.world,
+            focus_epoch: key.attempt,
             selector: key.selector,
             ..Default::default()
         };

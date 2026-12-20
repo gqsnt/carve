@@ -98,7 +98,6 @@ pub struct ModeHud {
     pub show_actions: bool,
     pub show_turn: bool,
     pub show_stage: bool,
-    pub show_scrub: bool,
     pub show_jumps: bool,
     pub show_keypresses: bool,
     pub show_widgets: bool,
@@ -144,7 +143,6 @@ impl ModeHud {
         Self {
             show_context: true,
             show_chat: true,
-            show_scrub: true,
             ..Self::broadcast(mode)
         }
     }
@@ -172,7 +170,6 @@ impl ModeHud {
             show_actions: false,
             show_turn: false,
             show_stage: false,
-            show_scrub: false,
             show_jumps: bhop,
             show_keypresses: telemetry,
             show_widgets: true,
@@ -265,6 +262,7 @@ impl<'de> Deserialize<'de> for HudSettings {
                 "ssj_rows",
                 "show_finish",
                 "show_standings",
+                "show_scrub",
                 "show_efficiency",
                 "show_ssj",
                 "show_strafetrainer",
@@ -273,7 +271,7 @@ impl<'de> Deserialize<'de> for HudSettings {
                 table.remove(key);
             }
             if let Some(toml::Value::Table(layout)) = table.get_mut("layout") {
-                for key in ["ssj", "trainer", "group", "finish", "standings"] {
+                for key in ["ssj", "trainer", "group", "finish", "standings", "scrub"] {
                     layout.remove(key);
                 }
             }

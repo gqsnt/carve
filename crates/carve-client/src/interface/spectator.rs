@@ -281,8 +281,14 @@ fn live_focus_and_keyboard_playback_without_a_transport() -> anyhow::Result<()> 
     }
     ui.update(&g, Duration::ZERO);
     let mut key = |k, ui: &mut Interface| -> anyhow::Result<_> {
-        assert!(!Scrub::interactive(ui, [1600., 900.], g.view.playback));
-        Scrub::key(k).unwrap().apply(&mut g);
+        assert_eq!(
+            Scrub::visible(&g, ui),
+            !ui.cinema() && g.view.playback.is_some_and(|p| p.quarters == 0)
+        );
+        let super::Intent::Command(line) = Scrub::shortcut(&g, k).unwrap().intent(&g) else {
+            anyhow::bail!("missing transport command")
+        };
+        assert!(g.enqueue(&line));
         g.step(UserCmd::default())?;
         ui.update(&g, Duration::ZERO);
         let h = g.view.hud;

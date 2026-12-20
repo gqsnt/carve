@@ -768,7 +768,7 @@ mod tests {
         }
         m.open(Page::Settings);
         let hud = &mut m.options.profile.data.hud;
-        hud.spectate_surf.show_scrub = true;
+        hud.spectate_surf.show_stage = false;
         hud.spectate_bhop.layout.turn.x = -82;
         let before = *hud;
         for _ in 0..3 {

@@ -404,6 +404,9 @@ impl Game {
     pub fn network(&self) -> Option<(NetworkStats, Duration)> {
         self.link.network()
     }
+    pub(crate) fn seek_ready(&self) -> bool {
+        self.link.seek_ready()
+    }
     pub fn enqueue(&mut self, line: &str) -> bool {
         if crate::config::SsjCommand::parse(line).is_some() {
             return false;

@@ -247,15 +247,19 @@ impl Hud {
             g.controls.key(k, false);
         };
         g.controls.route(InputOwner::Watch);
-        assert!(!Scrub::interactive(ui, size, g.view.playback));
+        assert_eq!(
+            Scrub::visible(g, ui),
+            g.view.playback.is_some_and(|p| p.quarters == 0)
+        );
         cycle(g, ui, false);
         assert!(ui.cinema());
-        if let Some(t) = g.view.playback {
+        if let Some(mut t) = g.view.playback {
             assert_eq!(
-                Scrub::hit(ui, size, [size[0] * 0.5, size[1] - 68.], t),
+                Scrub::hit(g, ui, size, [size[0] * 0.5, size[1] - 76.]),
                 None
             );
-            g.view.playback.as_mut().unwrap().tick = 0;
+            t.tick = 0;
+            g.view.playback = Some(t);
         } else {
             g.view.focus = Some(carve_net::SessionId(7));
         }
@@ -273,7 +277,10 @@ impl Hud {
         g.view = original;
         cycle(g, ui, false);
         assert_eq!(ui.mode_hud, ModeHud::watch_full(mode));
-        assert_eq!(Scrub::interactive(ui, size, g.view.playback), replay);
+        assert_eq!(
+            Scrub::visible(g, ui),
+            replay && g.view.playback.is_some_and(|p| p.quarters == 0)
+        );
         cycle(g, ui, false);
         assert_eq!(ui.mode_hud, ModeHud::broadcast(mode));
         ui.mode_hud = ModeHud::blank(mode);
@@ -401,7 +408,7 @@ impl Hud {
             Region::Actions,
             Region::Turn,
             Region::Speed,
-            Region::Scrub,
+            Region::Vertical,
             Region::Chat,
             Region::Card,
         ] {

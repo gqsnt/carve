@@ -81,10 +81,12 @@ impl Canvas<'_> {
         use carve_net::NoticeTone;
         let h = self.size[1];
         let x = self.anchor(ui, 0.025);
-        let watch = g.view.hud.watching.is_some();
         let limit = (ui.options.safe_zone.width(self.size) * 0.31).min(510.);
-        let top = if watch { h * 0.035 + 16. } else { h * 0.70 };
-        let mut bottom = if watch { top + 50. } else { h * 0.87 };
+        let mut bottom = h * 0.94;
+        if let Some(top) = Scrub::top(g, ui, self.size) {
+            bottom = bottom.min(top - 12.);
+        }
+        let top = (bottom - h * 0.22).max(0.);
         if ui.in_studio() && ui.recent(running).next().is_none() {
             self.text(Body, "Chat", x, bottom - 12., SUB);
         }
@@ -240,6 +242,7 @@ impl Canvas<'_> {
         if ui.cinema() {
             if board {
                 self.standings(g, ui);
+                self.dock(g, ui);
                 return;
             }
             if ui.zone.active() && ui.modal() == ClientModal::Play {
@@ -319,14 +322,10 @@ impl Canvas<'_> {
             self.performance(g, ui);
         }
         if ui.modal() == ClientModal::Play || preview {
-            if watching && !board && m.show_scrub {
-                if let Some(t) = g.view.playback {
-                    self.group(ui, boxes, R::Scrub, |c| c.scrub(ui, t));
-                } else if preview {
-                    self.group(ui, boxes, R::Scrub, |c| c.scrub_preview(ui));
-                }
+            if !board && watching {
+                self.dock(g, ui);
             }
-            if !board && m.show_chat && (g.view.playback.is_none() || preview) {
+            if !board && m.show_chat {
                 self.group(ui, boxes, R::Chat, |c| c.message(g, ui));
             }
             if !board && ui.zones_visible() && w >= 890. {
@@ -340,6 +339,7 @@ impl Canvas<'_> {
         }
         if board {
             self.standings(g, ui);
+            self.dock(g, ui);
             return;
         }
         if ui.modal() == ClientModal::Play

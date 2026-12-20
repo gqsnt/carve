@@ -105,7 +105,7 @@ Thirteen base keys and seven optional extensions map to sparse wire tags. Tags 3
 | 26 | WatchSamples | Server | 2,048 |
 | 27 | RunStatus | Server | 128 |
 
-[Watch](../crates/carve-net/src/watch.rs) v1 uses independent lanes for opt-in, focus and movement. A client sends WatchAsk on connection and when SSJ changes. WatchMeta identifies a world, view, source generation, selector and holder. It supplies live runner count, ping and PR or exact replay duration and up to 512 stage ticks. Tick zero is implicit. Checkpoints never create stage marks.
+[Watch](../crates/carve-net/src/watch.rs) v1 uses independent lanes for opt-in, focus and movement. A client sends WatchAsk on connection and when SSJ changes. WatchMeta identifies a world, view, source generation, selector and holder. Its focus epoch stays stable across seeks and changes on viewer replacement, including a new viewing of the same record. It supplies live runner count, ping and PR or exact replay duration and up to 512 stage ticks. Tick zero is implicit. Checkpoints never create stage marks.
 
 Only opted-in live and input-backed replay viewers receive WatchSamples. A sliding batch covers up to 32 consecutive source ticks. It replaces the previous batch independently of metadata. The receiver checks the world and generation, discards duplicate ticks and drops partial flight statistics on gaps. Replay windows starting at zero can carry the airborne launch totals from before the start crossing. Local playback uses the same projection. An unknown version leaves the last understood state intact.
 

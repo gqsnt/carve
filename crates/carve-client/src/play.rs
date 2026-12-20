@@ -647,7 +647,9 @@ impl Play {
         cam
     }
     pub fn advance(&mut self, delta: Duration, paused: bool) -> Result<u32> {
+        crate::render::hud::Scrub::flush(&mut self.game, &mut self.ui);
         let n = self.game.advance(delta, paused)?;
+        crate::render::hud::Scrub::reconcile(&self.game, &mut self.ui);
         // A preloaded world has no age until activation. Drawing a frozen
         // frame again while textures stream must not change its grading.
         if !paused || !self.game.can_pause() {
