@@ -68,7 +68,10 @@ fn setup(rotation: bool) -> Result<Connected> {
         next[spawn + 4] += 2;
         fs::write(dir.join("bhop_third.bsp"), next)?;
         config.mapcycle.push("bhop_third".into());
-        config.hub.channels[1].pool = Pool::NamedCycle(config.mapcycle[1..].to_vec());
+        // The initial runner stays on the first channel as a real live
+        // Watch target for the incoming visitor.
+        config.hub.channels[0].pool =
+            Pool::NamedCycle(vec![config.mapcycle[0].clone(), config.mapcycle[2].clone()]);
     }
     let mut hub = ServerRuntime::bind(config.prepare(None, None)?)?;
     let addr = hub.local_addr()?;
@@ -376,7 +379,17 @@ fn visit(hub: &mut ServerRuntime, options: &super::Options) -> Result<Remote> {
 #[test]
 #[ignore = "Signed loopback through the production GPU lobby preloader"]
 fn rendered_hub_roundtrip() -> Result<()> {
-    use super::{Gpu, Options, Transfer};
+    use carve_plugins::Stance;
+    // A stance change can invalidate the attempt on the server. Give
+    // each prewarm a fresh signed session and its own countdown.
+    for stance in [Stance::Practice, Stance::Run, Stance::Spectate] {
+        roundtrip(stance)?;
+    }
+    Ok(())
+}
+
+fn roundtrip(stance: carve_plugins::Stance) -> Result<()> {
+    use super::{Gpu, Options, Play, Transfer};
     use crate::{
         interface::{ClientModal, Intent},
         lobby::{Action, BrowseAction, Lobby},
@@ -384,12 +397,13 @@ fn rendered_hub_roundtrip() -> Result<()> {
         render::Target,
     };
     use carve_net::browse::{Ask, Place};
+    use carve_plugins::Stance;
     let gpu = Gpu::new(&wgpu::Instance::default(), None, true)?;
     let target = Target::new(&gpu, 1280, 720)?;
     let Connected {
         dir,
         mut hub,
-        game,
+        mut game,
         maps,
     } = setup(true)?;
     let mut o = Options::parse(vec![
@@ -547,43 +561,87 @@ fn rendered_hub_roundtrip() -> Result<()> {
             play.game.status().context("status")?.place,
             Place::Channel(id as u16)
         );
-        if id == 2 {
-            assert!(play.game.enqueue("!p"));
+        if id == 1 {
+            let runner = game
+                .resume()
+                .and_then(|r| r.session_id())
+                .context("runner")?;
+            let owner = match stance {
+                Stance::Run => InputOwner::Play,
+                Stance::Practice => {
+                    assert!(play.game.enqueue("!p"));
+                    InputOwner::Play
+                }
+                Stance::Spectate => {
+                    let cmd = format!("!spec live {runner}");
+                    play.ui.request_camera(
+                        &play.game,
+                        Intent::typed(carve_net::Text::from(&cmd).ok().context("Watch command")?),
+                    );
+                    assert!(play.game.enqueue(&cmd));
+                    InputOwner::Watch
+                }
+            };
             let start = Instant::now();
-            while play.game.stance() != carve_plugins::Stance::Practice {
-                ensure!(start.elapsed() < Duration::from_secs(3), "practice");
+            let delta = Duration::from_millis(3);
+            while play.game.stance() != stance {
+                ensure!(start.elapsed() < Duration::from_secs(3), "enter {stance:?}");
                 hub.step(Instant::now())?;
-                play.advance(Duration::from_millis(3), false)?;
-                thread::sleep(Duration::from_millis(3));
+                game.advance(delta, false)?;
+                play.advance(delta, false)?;
+                thread::sleep(delta);
             }
-            hub.request_rotation("intermediate", "bhop_third")?;
-            let mut ready_frames = 0;
-            while ready_frames < 40 {
+            if stance == Stance::Spectate {
+                assert_eq!(play.game.view.focus, Some(runner));
+            }
+            hub.request_rotation("beginner", "bhop_third")?;
+            let mut advance = |play: &mut Play, transfer: &mut Transfer| -> Result<()> {
                 ensure!(
                     start.elapsed() < Duration::from_secs(12),
                     "automatic prewarm"
                 );
                 hub.step(Instant::now())?;
-                play.advance(Duration::from_millis(3), false)?;
-                assert!(!transfer.poll(&mut play, &m.options, &gpu, Target::FORMAT)?);
+                game.advance(delta, false)?;
+                play.advance(delta, false)?;
+                assert!(!transfer.poll(play, &m.options, &gpu, Target::FORMAT)?);
+                assert!(transfer.take_failure().is_none() && transfer.progress().is_none());
+                assert!(m.dialog.is_none());
+                assert_eq!(play.ui.modal(), ClientModal::Play);
+                assert_eq!(play.game.controls.owner, owner);
+                thread::sleep(delta);
+                Ok(())
+            };
+            let mut ready_frames = 0;
+            while ready_frames < 40 {
+                advance(&mut play, &mut transfer)?;
+                assert_eq!(play.game.stance(), stance);
                 if let Some(w) = &transfer.warm {
                     assert!(w.offer.destination.automatic());
-                    assert!(transfer.progress().is_none());
                     assert_eq!(
                         play.game.transition().context("offer")?.phase,
                         Phase::Prepare
                     );
                     if w.committing {
                         assert!(w.scene.is_some());
+                        // A modal or a stuck input owner would consume TAB.
+                        play.game.controls.key(Key::code(Tab), true);
+                        assert!(play.game.controls.scores);
+                        play.game.controls.key(Key::code(Tab), false);
+                        assert!(!play.game.controls.scores);
+                        assert_eq!(play.game.controls.owner, owner);
                         ready_frames += 1;
                     }
                 }
-                assert!(transfer.take_failure().is_none());
-                assert!(m.dialog.is_none());
-                assert_eq!(play.ui.modal(), ClientModal::Play);
-                assert_eq!(play.game.controls.owner, InputOwner::Play);
-                assert_eq!(play.game.stance(), carve_plugins::Stance::Practice);
-                thread::sleep(Duration::from_millis(3));
+            }
+            println!("automatic prewarm {stance:?} ready_frames={ready_frames} owner={owner:?}");
+            if stance == Stance::Practice {
+                // Leaving Practice changes the attempt. The resulting
+                // withdrawal must retire the worker without an error dialog.
+                assert!(play.game.enqueue("!p"));
+                while transfer.warm.is_some() || play.game.stance() != Stance::Run {
+                    advance(&mut play, &mut transfer)?;
+                }
+                println!("automatic prewarm withdrawn without a dialog");
             }
             transfer.cancel();
         }
