@@ -5,6 +5,7 @@ use crate::{lobby::Section, options::Page};
 
 mod shell;
 mod wave26c;
+mod wave26d;
 
 struct Frame<'a> {
     gpu: &'a Gpu,

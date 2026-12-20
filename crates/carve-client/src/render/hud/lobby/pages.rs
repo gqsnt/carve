@@ -533,10 +533,10 @@ impl Canvas<'_> {
                     },
                     map,
                     cy,
-                    SLATE,
+                    DULL,
                 );
                 for tx in [mode + 18., tick, players, ping] {
-                    self.center(Body, "—", tx, cy, SLATE);
+                    self.center(Body, "—", tx, cy, DULL);
                 }
             }
         }
@@ -601,7 +601,7 @@ impl Canvas<'_> {
             Some(_) if m.pending => caption!("Checking UDP…"),
             Some(_) => caption!("No UDP response"),
             None if m.resolving() => caption!("Resolving…"),
-            None if crate::link::Endpoint::parse(m.direct.trim()).is_ok() => {
+            None if m.direct_host().is_some() => {
                 caption!("Could not resolve hostname")
             }
             None => caption!("Enter a hostname:port or IP:port"),
@@ -674,11 +674,13 @@ impl Canvas<'_> {
         } else if let Some(claim) = m.steam.claim {
             (caption!("Steam · {}", claim.display_name), "Sign out")
         } else {
+            let label = "Sign in with Steam";
+            let width = self.width(Label, label) + 64.;
             self.button(
                 m,
-                [end - 192., y - 18., 192., 36.],
+                [end - width, y - 18., width, 36.],
                 Action::Steam,
-                "Sign in with Steam",
+                label,
                 true,
             );
             return;

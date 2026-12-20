@@ -224,3 +224,41 @@ fn cancel_interrupts_a_partial_callback_and_expired_or_missing_profile_is_guest(
     fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[cfg(feature = "audio")]
+impl Lobby {
+    /// Exercise the actual listener and the native background profile writer.
+    /// No browser or platform account is involved in the capture.
+    pub(crate) fn capture_login(mut draw: impl FnMut(&mut Self, &str) -> Result<()>) -> Result<()> {
+        let (mut m, dir) = menu()?;
+        m.options.profile.background()?;
+        let issuer = Issuer::generate()?;
+        draw(&mut m, "guest")?;
+        let browser = Browser::start(&mut m, &issuer)?;
+        draw(&mut m, "pending")?;
+        let response = browser.callback(&mut m, &browser.certificate(&issuer, false)?)?;
+        ensure!(response.contains("200 OK"), "login not acknowledged");
+        for signed in [true, false] {
+            if !signed {
+                m.steam_action()?;
+            }
+            let at = Instant::now();
+            loop {
+                let profile = Profile::load(Some(dir.join("client.toml")), true)?;
+                if profile.data.auth_ticket.is_some() == signed {
+                    break;
+                }
+                ensure!(
+                    at.elapsed() < Duration::from_secs(3),
+                    "profile was not persisted"
+                );
+                thread::sleep(POLL);
+            }
+            ensure!(dir.join(FILE).exists() == signed, "unexpected ticket state");
+            draw(&mut m, if signed { "signed-in" } else { "signed-out" })?;
+        }
+        drop(m);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+}

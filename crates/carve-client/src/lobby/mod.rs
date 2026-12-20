@@ -449,12 +449,17 @@ impl Lobby {
     pub(crate) fn unresolved(&self, addr: SocketAddr) -> bool {
         self.dns.requested() && self.dns.server(addr).is_none()
     }
+    pub fn direct_host(&self) -> Option<Target> {
+        self.dns.first()
+    }
     pub fn direct_address(&self) -> Option<SocketAddr> {
-        let target = Target::parse(self.direct.trim()).ok()?;
-        target.literal().or_else(|| {
-            let addr = self.dns.direct()?;
-            Some(Official::named(target).map_or(addr, Official::address))
-        })
+        // Editing refreshes probes. Avoid reconstructing fallible parsers every frame.
+        let addr = *self.probes.first()?;
+        Some(
+            self.direct_host()
+                .and_then(Official::named)
+                .map_or(addr, Official::address),
+        )
     }
     fn connect_hub(addr: SocketAddr) -> Result<Intent> {
         Ok(if let Some(h) = Official::at(addr) {

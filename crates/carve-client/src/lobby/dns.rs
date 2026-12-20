@@ -41,6 +41,10 @@ impl Discovery {
         self.due.is_some()
     }
 
+    pub fn first(&self) -> Option<Endpoint> {
+        self.wanted.first().copied()
+    }
+
     pub fn direct(&self) -> Option<SocketAddr> {
         self.answers.first()?.1
     }
