@@ -61,10 +61,10 @@ impl Link {
             && offer.destination.world_epoch == travel.target)
             .then_some(travel)
     }
-    pub(super) fn set_status(&mut self, status: Status) {
+    pub(super) fn set_status(&mut self, status: Status, now: Instant) {
         if self.status != Some(status) {
             self.status = Some(status);
-            self.refresh = Instant::now();
+            self.refresh = now;
         }
     }
 }
@@ -113,11 +113,13 @@ impl ServerRuntime {
         let Some(holder) = v.link.holder else { return };
         let Some(server) = self.landing() else { return };
         let viewer = Viewer::new(id, v.account, server);
-        v.link.set_status(Status {
-            is_vip: viewer.grants.vip,
-            place: Place::Lobby,
-        });
-        v.link.refresh = now;
+        v.link.set_status(
+            Status {
+                is_vip: viewer.grants.vip,
+                place: Place::Lobby,
+            },
+            now,
+        );
         v.link.last = now;
         let route = v.link.route();
         self.routes.remove(&route);
@@ -453,7 +455,7 @@ impl ServerRuntime {
         dst.game.routes.insert(route, slot);
         self.routes.insert(route, j);
         dst.game.traffic.transfers += 1;
-        dst.guard(|w| w.game.snapshot(&self.net, slot, true));
+        dst.guard(|w| w.game.snapshot(&self.net, slot, true, now));
         self.remember(j, slot);
         self.dirty = true;
         Ok(())

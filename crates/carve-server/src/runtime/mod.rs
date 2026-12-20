@@ -889,7 +889,7 @@ impl ServerRuntime {
         self.reap_rooms(now)?;
         self.sample(now);
         if self.dirty || now >= self.summary_at {
-            self.publish();
+            self.publish(now);
             self.summary_at = now + seconds(1);
             self.dirty = false;
         }

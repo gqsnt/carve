@@ -80,6 +80,22 @@ fn attach(
     })
 }
 
+#[test]
+fn first_snapshot_includes_the_lease_on_the_admission_clock() -> Result<()> {
+    let (_fixture, config) = channels::fleet()?;
+    let mut hub = RuntimeHarness::bind(config.prepare(None, None)?)?;
+    // Freeze the scheduler ahead of the host. A join must complete on
+    // poll alone, without a retry, an input or a simulation tick.
+    let now = Instant::now() + seconds(20);
+    let rider = attach(&mut hub, now, 0, 0, None, None)?;
+    assert_eq!(hub.population(), 1);
+    assert_eq!(hub.traffic().ticks, 0);
+    assert_eq!(hub.traffic().input_packets, 0);
+    assert_eq!(hub.traffic().snapshots, 1);
+    assert_eq!(hub.locate(rider.id), Some((0, 0)));
+    Ok(())
+}
+
 impl Soak {
     fn new(f: &Fixture, n: usize) -> Result<Self> {
         let mut cfg = f.config();

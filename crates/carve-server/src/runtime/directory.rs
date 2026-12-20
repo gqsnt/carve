@@ -130,7 +130,7 @@ impl ServerRuntime {
 
         Some(self.directory.audiences[index].bytes.clone())
     }
-    pub(super) fn publish(&mut self) {
+    pub(super) fn publish(&mut self, now: Instant) {
         // Four independent grant bits bound the cache to sixteen entries.
         let mut updated = 0u16;
         for i in 0..self.worlds.len() {
@@ -147,7 +147,7 @@ impl ServerRuntime {
                 let status = self.worlds[i].status(viewer);
                 if let Some(peer) = &mut self.worlds[i].game.peers[p] {
                     if peer.link.status.is_some() {
-                        peer.link.set_status(status);
+                        peer.link.set_status(status, now);
                     }
                     let _ = peer.link.state.share(Key::Hub, &bytes);
                 }
@@ -165,10 +165,13 @@ impl ServerRuntime {
                 continue;
             };
             if let Some(visitor) = self.lobby.sessions.get_mut(&id) {
-                visitor.link.set_status(carve_net::browse::Status {
-                    is_vip: v.grants.vip,
-                    place: carve_net::browse::Place::Lobby,
-                });
+                visitor.link.set_status(
+                    carve_net::browse::Status {
+                        is_vip: v.grants.vip,
+                        place: carve_net::browse::Place::Lobby,
+                    },
+                    now,
+                );
                 let _ = visitor.link.state.share(Key::Hub, &bytes);
             }
         }

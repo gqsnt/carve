@@ -152,7 +152,7 @@ impl ServerRuntime {
         if let Some((i, p)) = pos {
             let status = self.worlds[i].status(viewer);
             if let Some(peer) = &mut self.worlds[i].game.peers[p] {
-                peer.link.set_status(status);
+                peer.link.set_status(status, now);
             }
         }
         let styles = self.config().ruleset.as_ref().map_or(wire::RANKED, |r| {

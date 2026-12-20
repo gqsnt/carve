@@ -308,7 +308,7 @@ impl RuntimeHarness {
         Ok(self.0.summary(self.0.viewer(id)?.grants))
     }
     pub fn publish(&mut self) {
-        self.0.publish()
+        self.0.publish(Instant::now())
     }
     pub fn corrupt_directory(&mut self, i: usize, p: usize, until: Instant) -> Result<()> {
         self.0.dirty = false;

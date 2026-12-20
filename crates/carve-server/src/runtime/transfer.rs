@@ -384,7 +384,7 @@ impl ServerRuntime {
         src.server.leave(p);
         dst.traffic.transfers += 1;
         if destination
-            .guarded(|w| w.game.snapshot(&self.net, slot, true))
+            .guarded(|w| w.game.snapshot(&self.net, slot, true, now))
             .is_some()
         {
             self.remember(j, slot);

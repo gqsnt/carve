@@ -863,7 +863,7 @@ impl Endpoint {
                     self.server.clock(),
                 )));
                 self.traffic.joined += 1;
-                self.snapshot(net, id, true);
+                self.snapshot(net, id, true, now);
             }
             Err(err) => return self.decline(net, &mut invite, err),
         }
@@ -1032,7 +1032,7 @@ impl Endpoint {
             && now >= peer.retry_snapshot
         {
             peer.retry_snapshot = now + SNAPSHOT_RETRY;
-            self.snapshot(net, id, true);
+            self.snapshot(net, id, true, now);
         }
     }
 
@@ -1054,7 +1054,9 @@ impl Endpoint {
         }
     }
 
-    pub(crate) fn snapshot(&mut self, net: &Network, id: usize, force: bool) {
+    // Admission, transfer and lease renewal share the scheduler's monotonic
+    // clock. The signed claim itself still uses UTC.
+    pub(crate) fn snapshot(&mut self, net: &Network, id: usize, force: bool, now: Instant) {
         let Some(peer) = &mut self.peers[id] else {
             return;
         };
@@ -1069,7 +1071,7 @@ impl Endpoint {
             return;
         };
         if let Some(key) = peer.link.holder
-            && Instant::now() >= peer.link.refresh
+            && now >= peer.link.refresh
         {
             let time = auth::now();
             if let Err(reason) = self.server.check_claim(s.claim, time) {
@@ -1084,8 +1086,7 @@ impl Endpoint {
                 self.traffic.send_errors += 1;
                 return;
             }
-            peer.link.refresh =
-                Instant::now() + Duration::from_secs(30 + u64::from(s.session.0 % 15));
+            peer.link.refresh = now + Duration::from_secs(30 + u64::from(s.session.0 % 15));
         }
         let digest = course.digest();
         let course_changed = peer.active != Some(digest);
@@ -1403,7 +1404,7 @@ impl Endpoint {
                     .as_ref()
                     .is_some_and(|p| now.saturating_duration_since(p.link.last) < EXPIRY)
             {
-                self.snapshot(net, i, false);
+                self.snapshot(net, i, false, now);
             }
         }
         self.batch = batch;
