@@ -342,19 +342,125 @@ fn steady_flow_transitions(gpu: &Gpu, target: &Target) -> Result<()> {
 fn same_frame_movement() -> Result<()> {
     let rate = std::env::var("CARVE_PACING")?.parse::<u64>()?;
     ensure!(matches!(rate, 360 | 540), "unsupported rate");
-    paced(rate, 3)
+    paced(rate, 3, false)
 }
 
 #[test]
 #[ignore = "9 s at 360 Hz, requires local map and physical GPU"]
 fn feel_paced_360() -> Result<()> {
-    paced(360, 9)
+    paced(360, 9, false)
 }
 
-fn paced(rate: u64, seconds: u64) -> Result<()> {
+#[test]
+#[ignore = "Wave 2.6b, surf_me, 31 live avatars and six decoded comparison tapes"]
+fn comparison_pacing_360() -> Result<()> {
+    paced(360, 9, true)
+}
+
+/// Start at six actual simulated positions in the grid, record separate
+/// shuttles using the course physics, then play the indexed tapes through
+/// the ordinary ghost selectors. This is a private in-memory fixture.
+fn add_comparisons(play: &mut Play) -> Result<()> {
+    use carve_plugins::ghost::{Frame, Recorder};
+    let physics = play.game.physics;
+    let rate = physics.rate;
+    let local = play.game.fixture_local()?;
+    let me = local.id();
+    // The short shuttle stays on the start platform. In Run, Ready correctly
+    // parks every race ghost at frame zero. Practice exercises all six tape
+    // decoders on each step without moving a gate or changing the map.
+    local.server.command(me, "!p")?;
+    let board = local.server.session(me).context("runner")?.runner.board();
+    let half = rate.ticks(0.84);
+    let ticks = rate.ticks(12.);
+    for (i, slot) in [5, 6, 10, 15, 20, 25].into_iter().enumerate() {
+        let r = &local.server.session(slot).context("grid runner")?.runner;
+        let course = r.active_course().context("missing grid course")?;
+        let mut p = r.player;
+        let mut io = r.io.clone();
+        let mut tape = Recorder::new(rate);
+        ensure!(
+            tape.push_view(Frame::from_player(&p, true), p.eye_height),
+            "initial frame"
+        );
+        for t in 1..=ticks {
+            let back = !((t + half / 2) / half).is_multiple_of(2);
+            let cmd = UserCmd {
+                forward: if back { -400. } else { 400. },
+                ..p.look()
+            };
+            let step = local.server.arena.map.step_course(
+                &physics,
+                Some(&course.rules),
+                &mut p,
+                &mut io,
+                cmd,
+            );
+            ensure!(
+                tape.push_view(Frame::from_player(&p, step.teleported), p.eye_height),
+                "capture"
+            );
+        }
+        let db = local.server.host.storage();
+        let player = db.player(&format!("Comparison {i}"))?;
+        db.submit(
+            carve_db::Run {
+                player,
+                board,
+                ticks,
+                rate,
+                elapsed_ns: u64::from(ticks) * rate.interval().as_nanos() as u64 - i as u64,
+                jumps: 0,
+                sync: 0,
+                strafes: 0,
+                finish_speed: None,
+            },
+            &[],
+            Some(tape.seal().context("sealed shuttle")?),
+        )?;
+    }
+    for i in 1..=6 {
+        local.server.command(me, &format!("!ghost #{i}"))?;
+        let started = Instant::now();
+        while local
+            .server
+            .session(me)
+            .context("runner")?
+            .runner
+            .comparison_count()
+            < i
+        {
+            local.poll_menu()?;
+            ensure!(
+                started.elapsed() < Duration::from_secs(3),
+                "replay {i} timeout"
+            );
+            std::thread::yield_now();
+        }
+    }
+    play.game.view = local.view()?;
+    ensure!(
+        play.game.comparisons().iter().all(Option::is_some),
+        "comparison bank incomplete"
+    );
+    Ok(())
+}
+
+fn paced(rate: u64, seconds: u64, comparisons: bool) -> Result<()> {
     let (gpu, target) = setup()?;
     let mut crowd = Crowd::new(&gpu, &target, 31)?;
     crowd.shuttle = seconds > 3;
+    if comparisons {
+        add_comparisons(&mut crowd.play)?;
+        crowd.ghosts += carve_net::tools::GHOSTS;
+        for _ in 0..48 {
+            crowd.draw(&gpu, &target, None)?;
+        }
+        target.save(
+            &gpu,
+            &capture_dir("wave2_6b/frames").join("comparisons-37.png"),
+        )?;
+    }
     let start_position = crowd.play.game.view.player.position;
     let before = target.pixels(&gpu)?;
     opaque_scene(&before)?;
@@ -411,7 +517,8 @@ fn paced(rate: u64, seconds: u64) -> Result<()> {
     );
     crowd.control(&gpu, &target)?;
     println!(
-        "motion rate={rate} frames={count} steps={ticks} calls={calls} instances=31 world={} total={} samples={samples} sounding={sounding} opens={} moved={moved} validation={}",
+        "motion rate={rate} frames={count} steps={ticks} calls={calls} instances={} world={} total={} samples={samples} sounding={sounding} opens={} moved={moved} validation={}",
+        crowd.ghosts,
         crowd.play.world.plan.draws.len(),
         crowd.play.ui.draws,
         crowd.play.game.device_opens(),
@@ -429,6 +536,35 @@ fn paced(rate: u64, seconds: u64) -> Result<()> {
         owned == 0 && gpu.errors() == 0,
         "steady frame allocation or validation failure"
     );
+    if comparisons {
+        let work = elapsed
+            .iter()
+            .filter(|&&e| e * u128::from(rate) > 1_000_000_000)
+            .count();
+        let misses = elapsed
+            .iter()
+            .zip(&wake)
+            .filter(|(e, w)| (**e + **w) * u128::from(rate) > 1_000_000_000)
+            .count();
+        let local = crowd.play.game.fixture_local()?;
+        let r = &local.server.session(local.id()).context("runner")?.runner;
+        let cursor = r.comparison(0).context("missing comparison")?.tick();
+        ensure!(
+            cursor == ticks,
+            "comparison clock stalled at {cursor}/{ticks}"
+        );
+        println!(
+            "comparison_peers=31 tapes=6 mode=practice cursor={cursor} deadline_work_misses={work} deadline_misses={misses}/{count}"
+        );
+        ensure!(
+            (0..6).all(|i| r.comparison(i).is_some_and(|b| b.tick() == cursor)),
+            "out of sync"
+        );
+        ensure!(
+            work == 0 && misses == 0,
+            "360 Hz deadline including scheduler wake"
+        );
+    }
     if seconds == 9 {
         let misses = elapsed.iter().filter(|&&n| n > 2_778_000).count();
         hud.sort_unstable();
