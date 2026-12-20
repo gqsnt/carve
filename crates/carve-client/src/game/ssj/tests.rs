@@ -146,6 +146,81 @@ fn run(db: carve_db::Sqlite, cin: bool) -> Result<()> {
     }
     Scrub::release(&mut ui);
     assert!(ui.seek.is_none());
+    paused_record_start(&mut g, &own)
+}
+
+// !wr → Spec installs a paused viewer at zero. Its first delivered
+// sample must include the same real launch as direct !spec wr.
+fn paused_record_start(g: &mut Game, own: &[carve_net::Text]) -> Result<()> {
+    use carve_net::browse::{Ask, Jump, Page, Request};
+    let cmd = UserCmd::default();
+    assert!(g.enqueue("!spec off"));
+    g.step(cmd)?;
+    assert!(g.view.playback.is_none());
+    g.browse(Request {
+        serial: 1,
+        ask: Ask::Records {
+            map: carve_net::Text::from(&g.arena.name)
+                .ok()
+                .context("map name")?,
+            board: Default::default(),
+            jump: Jump::Wr,
+        },
+    })?;
+    let Page::Records(records) = g.take_browse().context("missing WR page")?.page else {
+        anyhow::bail!("WR page unavailable");
+    };
+    let mut seen = g.ssj.serial;
+    g.browse(Request {
+        serial: 2,
+        ask: Ask::SpecRecord {
+            generation: records.generation,
+            row_index: 0,
+            paused: true,
+        },
+    })?;
+    let started = Instant::now();
+    while g.view.playback.is_none() {
+        anyhow::ensure!(started.elapsed() < Duration::from_secs(5), "inspecting WR");
+        g.poll_menu()?;
+        std::thread::yield_now();
+    }
+    let p = g.view.playback.context("missing cursor")?;
+    assert_eq!((p.tick, p.quarters), (0, 0));
+    g.step(cmd)?;
+    assert_eq!(g.ssj.serial, seen);
+    assert!(g.enqueue("!seek speed 2"));
+    for _ in 0..=p.last {
+        g.step(cmd)?;
+        if g.view.playback.context("lost viewer")?.tick == p.last {
+            break;
+        }
+    }
+    let replay: Vec<_> = g.ssj_lines(&mut seen).map(|l| l.text).collect();
+    assert_eq!(replay.len(), own.len(), "from paused zero: {replay:?}");
+    for (line, expected) in replay.iter().zip(own) {
+        assert_eq!(
+            line.split_once("] ").map(|(_, text)| text),
+            Some(expected.as_str())
+        );
+    }
+    // A real launch can be consumed before the cursor advances off
+    // tick zero. An ordinary pause/resume there cannot play it twice.
+    for line in ["!seek pause", "!seek start", "!seek speed 0.25"] {
+        assert!(g.enqueue(line));
+        g.step(cmd)?;
+    }
+    assert_eq!(g.view.playback.context("missing cursor")?.tick, 0);
+    assert_eq!(g.ssj.serial, seen + 1);
+    for _ in 0..2 {
+        assert!(g.enqueue("!seek pause"));
+        g.step(cmd)?;
+    }
+    for _ in 0..6 {
+        g.step(cmd)?;
+    }
+    assert!(g.view.playback.context("missing cursor")?.tick > 0);
+    assert_eq!(g.ssj.serial, seen + 1);
     Ok(())
 }
 
