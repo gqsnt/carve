@@ -12,6 +12,17 @@ from evidence import SCRATCH, need, reconciliation
 from resources import pg, proc, postgres, network
 
 
+def confirm_client_exit(client):
+    # Linux can release the address space before waitpid reports the exit.
+    # Never discard a sample from a process that still has an address space.
+    code = client.poll()
+    if code is None:
+        status = Path(f"/proc/{client.pid}/status").read_text()
+        need("State:" in status and "VmSize:" not in status, "lost client sensor")
+        code = client.wait(timeout=.25)
+    need(code == 0, "loadgen failed during sensor read")
+
+
 def load_once(r, binary, lab, players, workers=4):
     detail = dict(players=players, workers=workers)
     r.trace.setdefault("local_load", []).append(detail)
@@ -53,12 +64,14 @@ def load_once(r, binary, lab, players, workers=4):
                                 if client.poll() is None:
                                     try:
                                         participant = proc(client.pid)
-                                    except (FileNotFoundError, ProcessLookupError, KeyError):
-                                        need(client.poll() is not None, "lost client sensor")
+                                    except (FileNotFoundError, ProcessLookupError, PermissionError, KeyError) as exc:
+                                        confirm_client_exit(client)
+                                        detail["sensor_at_exit"] = type(exc).__name__
                                     else:
                                         stamps.append(dict(hub=proc(host.pid), client=participant, db=postgres()))
                                 need(len(stamps) < 280, "open-loop timeout")
                         detail.update(samples=stamps, client_stdout=out, client_stderr=err, code=client.returncode)
+                        need(stamps, "missing client samples")
                     finally:
                         if client.poll() is None:
                             client.kill()
