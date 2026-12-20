@@ -1778,7 +1778,11 @@ fn practice_from_replay_is_transactional_and_resumes_the_exact_frame() -> Result
         assert_eq!(r.view_epoch, epoch);
     }
     h.command(&m, &mut r, "!seek step")?;
+    let tools = r.tools_revision();
     h.command(&m, &mut r, "!p")?;
+    assert_ne!(r.tools_revision(), tools);
+    assert_eq!((r.hud_facts().selection, r.hud_facts().saved), (1, 1));
+    assert!(r.notice.text.ends_with("(saved CP #1/15)"));
     assert_eq!(r.player.velocity, Vec3::ZERO, "teleport");
     h.command(&m, &mut r, "!spec")?;
     assert_eq!(r.playback().context("resume")?.tick, 3);
@@ -1805,7 +1809,17 @@ fn practice_from_replay_is_transactional_and_resumes_the_exact_frame() -> Result
     );
     assert_eq!(r.io, io);
     assert!(r.notice.text.starts_with("Practice from replay"));
+    assert!(r.notice.text.ends_with("(saved CP #2/15)"));
+    assert_eq!((r.hud_facts().selection, r.hud_facts().saved), (2, 2));
     assert_eq!(r.practice_elapsed(), Some(replay_elapsed));
+    let player = r.player;
+    let stage = r.hud_facts().stage;
+    h.step(&m, &mut r, UserCmd::default())?;
+    assert_ne!(r.player, player);
+    h.command(&m, &mut r, "!tele")?;
+    assert_eq!((r.player, &r.io), (player, &io));
+    assert_eq!(r.practice_elapsed(), Some(replay_elapsed));
+    assert_eq!(r.hud_facts().stage, stage);
     for exit in ["!spec", "!spec off", "!r"] {
         h.command(&m, &mut r, "!spec")?;
         assert_eq!(r.playback().context("resumed")?.tick, 52);
@@ -1822,6 +1836,42 @@ fn practice_from_replay_is_transactional_and_resumes_the_exact_frame() -> Result
     h.command(&m, &mut r, "!m")?;
     h.command(&m, &mut r, "!spec")?;
     assert!(r.hud_facts().watching.context("fallback")?.world);
+    Ok(())
+}
+
+#[test]
+fn practice_from_replay_with_a_full_bank_preserves_every_slot_and_selection() -> Result<()> {
+    let m = map()?;
+    let mut h = host(&m)?;
+    let mut r = h.join(&m, "Runner", true)?;
+    seed_replay(&mut h, &r, 100)?;
+    let mut saved = Vec::new();
+    for _ in 0..15 {
+        step(&mut h, &m, &mut r, 2)?;
+        h.command(&m, &mut r, "!save")?;
+        saved.push((r.player, r.io.clone()));
+    }
+    h.command(&m, &mut r, "!tele 4")?;
+    let before = r.saves().collect::<Vec<_>>();
+    h.command(&m, &mut r, "!spec pr")?;
+    h.command(&m, &mut r, "!seek tick 52")?;
+    let frame = r.ghosts[1].as_ref().context("PR")?.pose;
+    let elapsed = r.hud_facts().elapsed_ns;
+    h.command(&m, &mut r, "!p")?;
+    assert_eq!(r.phase(), Phase::Practice);
+    assert_eq!(r.player.position, frame.position);
+    assert_eq!(r.practice_elapsed(), Some(elapsed));
+    assert!(
+        r.notice
+            .text
+            .ends_with("(checkpoints full 15/15 — delete one to save)")
+    );
+    assert_eq!(r.saves().collect::<Vec<_>>(), before);
+    assert_eq!((r.hud_facts().selection, r.hud_facts().saved), (4, 15));
+    for (i, state) in saved.into_iter().enumerate() {
+        h.command(&m, &mut r, &format!("!tele {}", i + 1))?;
+        assert_eq!((r.player, &r.io), (state.0, &state.1));
+    }
     Ok(())
 }
 

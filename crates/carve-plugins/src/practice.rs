@@ -239,7 +239,17 @@ fn from_replay(s: &Services<'_>, r: &mut Runner) -> Result<()> {
     r.timer.stage = stage;
     r.timer.restore_practice(Some(elapsed.0));
     r.relocate(s)?;
-    r.notice(format_args!("Practice from replay • {elapsed}"));
+    if r.practice.stack.len() < SAVE_LIMIT {
+        r.practice
+            .push(r.player, &r.io, r.timer.stage, r.practice_elapsed())?;
+        r.tools_changed();
+        let n = r.practice.counts().0;
+        r.notice(format_args!(
+            "Practice from replay • {elapsed} (saved CP #{n}/{SAVE_LIMIT})"
+        ));
+    } else {
+        r.notice(format_args!("Practice from replay • {elapsed} (checkpoints full {SAVE_LIMIT}/{SAVE_LIMIT} — delete one to save)"));
+    }
     Ok(())
 }
 
