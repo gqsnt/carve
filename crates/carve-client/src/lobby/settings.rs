@@ -365,7 +365,6 @@ impl Lobby {
     pub fn overlay(&mut self, play: &mut crate::play::Play, page: Page) {
         play.ui.open(&mut play.game, ClientModal::Lobby);
         self.options.binds = play.game.controls.bindings.clone();
-        self.options.hud = play.ui.hud;
         self.options.hud_view = play.ui.hud_view;
         self.options.stats = play.ui.debug;
         if self.options.stats {
@@ -392,7 +391,6 @@ impl Lobby {
         if let Some(output) = &mut play.game.sound {
             output.levels(self.options.profile.data.audio);
         }
-        play.ui.hud = self.options.hud;
         play.ui.set_view(self.options.hud_view);
         play.ui.debug = self.options.stats;
         if self.options.stats {

@@ -324,7 +324,6 @@ pub struct Interface {
     pub protection: Protection,
     pub studio: studio::Studio,
     pub(crate) modal: ClientModal,
-    pub hud: bool,
     /// Effective layout (or Studio draft). Resolve on transitions, never per quad.
     pub mode_hud: crate::config::ModeHud,
     mode: carve_sim::Mode,
@@ -362,7 +361,6 @@ impl Default for Interface {
             practice_hints: Default::default(),
             studio: Default::default(),
             modal: ClientModal::Play,
-            hud: true,
             mode_hud: Default::default(),
             mode: carve_sim::Mode::Surf,
             watching: false,
@@ -529,7 +527,15 @@ impl Interface {
     }
 
     pub fn zones_visible(&self) -> bool {
-        self.zones && !self.watching
+        self.zones && !self.watching && !self.cinema()
+    }
+
+    pub(crate) fn needs_viewport(&self, scores: bool) -> bool {
+        !self.cinema()
+            || scores
+            || self.modal != ClientModal::Play
+            || self.protection.prompt(std::time::Instant::now()).is_some()
+            || self.zone.active()
     }
 
     pub(crate) fn configure_hud(
@@ -749,7 +755,11 @@ impl Interface {
                             return Intent::Resume;
                         }
                         "hud" => {
-                            self.hud = !self.hud;
+                            self.set_view(if self.cinema() {
+                                HudView::Normal
+                            } else {
+                                HudView::Clean
+                            });
                             return Intent::Resume;
                         }
                         "stats" | "fps" => {

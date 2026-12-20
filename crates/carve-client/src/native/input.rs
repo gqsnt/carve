@@ -688,7 +688,7 @@ impl Session {
             && down
             && button == MouseButton::Left
             && matches!(ui.modal(), ClientModal::Play | ClientModal::Chat)
-            && (ui.modal() == ClientModal::Chat || ui.hud || game.controls.scores)
+            && (ui.modal() == ClientModal::Chat || !ui.cinema() || game.controls.scores)
             && let Some(p) = self.cursor_pos
         {
             let size = play.hud.logical;

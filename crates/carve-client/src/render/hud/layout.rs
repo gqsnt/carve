@@ -242,6 +242,9 @@ impl Canvas<'_> {
                 self.standings(g, ui);
                 return;
             }
+            if ui.zone.active() && ui.modal() == ClientModal::Play {
+                self.zone_editor(ui);
+            }
             self.halo = false;
             match ui.modal() {
                 ClientModal::Chat => self.chat_panel(ui),
@@ -251,7 +254,7 @@ impl Canvas<'_> {
             return;
         }
         if w < 630. || h < 315. {
-            if ui.hud && ui.crosshair && m.show_crosshair {
+            if ui.crosshair && m.show_crosshair {
                 self.reticle(ui.options.reticle, [w * 0.5, h * 0.5], 1.);
             }
             return;
@@ -262,79 +265,77 @@ impl Canvas<'_> {
         let preview = ui.in_studio();
         let editing = matches!(ui.modal(), ClientModal::Chat | ClientModal::Console);
         let peek = ui.flow.peek();
-        if ui.hud {
-            if m.show_timer {
-                self.group(ui, boxes, R::Timer, |c| c.timer(g, ui));
+        if m.show_timer {
+            self.group(ui, boxes, R::Timer, |c| c.timer(g, ui));
+        }
+        if m.show_speed {
+            self.group(ui, boxes, R::Speed, |c| c.speed(g, ui));
+        }
+        if m.show_vz {
+            self.group(ui, boxes, R::Vertical, |c| c.vertical(g, ui));
+        }
+        if m.show_state {
+            self.group(ui, boxes, R::State, |c| c.state(g, ui));
+        }
+        if m.show_split {
+            self.group(ui, boxes, R::Split, |c| c.split(g, ui));
+        }
+        if watching {
+            let shift = spectator::shift(g, ui);
+            let progress = spectator::progress(g, ui);
+            if !board && m.show_actions {
+                self.group(ui, boxes, R::Actions, |c| c.actions(g, shift));
             }
-            if m.show_speed {
-                self.group(ui, boxes, R::Speed, |c| c.speed(g, ui));
+            if !board && m.show_turn {
+                self.group(ui, boxes, R::Turn, |c| c.turn(g, shift));
             }
-            if m.show_vz {
-                self.group(ui, boxes, R::Vertical, |c| c.vertical(g, ui));
+            if m.show_sync {
+                self.group(ui, boxes, R::Sync, |c| c.sync(g, progress));
             }
-            if m.show_state {
-                self.group(ui, boxes, R::State, |c| c.state(g, ui));
+            if progress {
+                self.group(ui, boxes, R::Stage, |c| c.stage(g));
             }
-            if m.show_split {
-                self.group(ui, boxes, R::Split, |c| c.split(g, ui));
+            if !board && m.show_context {
+                self.group(ui, boxes, R::Card, |c| c.watch_context(g, ui));
             }
-            if watching {
-                let shift = spectator::shift(g, ui);
-                let progress = spectator::progress(g, ui);
-                if !board && m.show_actions {
-                    self.group(ui, boxes, R::Actions, |c| c.actions(g, shift));
-                }
-                if !board && m.show_turn {
-                    self.group(ui, boxes, R::Turn, |c| c.turn(g, shift));
-                }
-                if m.show_sync {
-                    self.group(ui, boxes, R::Sync, |c| c.sync(g, progress));
-                }
-                if progress {
-                    self.group(ui, boxes, R::Stage, |c| c.stage(g));
-                }
-                if !board && m.show_context {
-                    self.group(ui, boxes, R::Card, |c| c.watch_context(g, ui));
-                }
-            } else {
-                if !board && m.show_weapon {
-                    self.group(ui, boxes, R::Weapon, |c| c.weapon(g, ui));
-                }
-                if !board && m.show_keypresses {
-                    self.group(ui, boxes, R::Keys, |c| c.keys(g, ui, keys));
-                }
-                if !board && m.show_saves {
-                    self.group(ui, boxes, R::Saves, |c| c.saves(g, ui));
-                }
-                if (m.show_sync || m.show_jumps) && !editing {
-                    self.group(ui, boxes, R::Stats, |c| c.stats(g, ui));
+        } else {
+            if !board && m.show_weapon {
+                self.group(ui, boxes, R::Weapon, |c| c.weapon(g, ui));
+            }
+            if !board && m.show_keypresses {
+                self.group(ui, boxes, R::Keys, |c| c.keys(g, ui, keys));
+            }
+            if !board && m.show_saves {
+                self.group(ui, boxes, R::Saves, |c| c.saves(g, ui));
+            }
+            if (m.show_sync || m.show_jumps) && !editing {
+                self.group(ui, boxes, R::Stats, |c| c.stats(g, ui));
+            }
+        }
+        if !board && m.show_widgets && !editing {
+            self.group(ui, boxes, R::Widgets, |c| c.widgets(g, ui));
+        }
+        if !board && ui.debug && w >= 940. && (watching || peek == 0.) {
+            self.performance(g, ui);
+        }
+        if ui.modal() == ClientModal::Play || preview {
+            if watching && !board && m.show_scrub {
+                if let Some(t) = g.view.playback {
+                    self.group(ui, boxes, R::Scrub, |c| c.scrub(ui, t));
+                } else if preview {
+                    self.group(ui, boxes, R::Scrub, |c| c.scrub_preview(ui));
                 }
             }
-            if !board && m.show_widgets && !editing {
-                self.group(ui, boxes, R::Widgets, |c| c.widgets(g, ui));
+            if !board && m.show_chat && (g.view.playback.is_none() || preview) {
+                self.group(ui, boxes, R::Chat, |c| c.message(g, ui));
             }
-            if !board && ui.debug && w >= 940. && (watching || peek == 0.) {
-                self.performance(g, ui);
+            if !board && ui.zones_visible() && w >= 890. {
+                self.rule_legend(ui);
             }
-            if ui.modal() == ClientModal::Play || preview {
-                if watching && !board && m.show_scrub {
-                    if let Some(t) = g.view.playback {
-                        self.group(ui, boxes, R::Scrub, |c| c.scrub(ui, t));
-                    } else if preview {
-                        self.group(ui, boxes, R::Scrub, |c| c.scrub_preview(ui));
-                    }
-                }
-                if !board && m.show_chat && (g.view.playback.is_none() || preview) {
-                    self.group(ui, boxes, R::Chat, |c| c.message(g, ui));
-                }
-                if !board && ui.zones_visible() && w >= 890. {
-                    self.rule_legend(ui);
-                }
-                if ui.crosshair && m.show_crosshair {
-                    self.group(ui, boxes, R::Crosshair, |c| {
-                        c.reticle(ui.options.reticle, [w * 0.5, h * 0.5], 1.)
-                    });
-                }
+            if ui.crosshair && m.show_crosshair {
+                self.group(ui, boxes, R::Crosshair, |c| {
+                    c.reticle(ui.options.reticle, [w * 0.5, h * 0.5], 1.)
+                });
             }
         }
         if board {

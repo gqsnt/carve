@@ -131,7 +131,6 @@ pub struct Studio {
     drag: Option<Drag>,
     target: Option<(Mode, bool)>,
     previous: HudView,
-    hud_was_on: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PresetButton {
@@ -325,11 +324,9 @@ impl super::Interface {
             target: Some((self.mode, self.watching)),
             previous: self.hud_view,
             selected: Region::Speed as usize,
-            hud_was_on: self.hud,
             ..Default::default()
         };
         self.set_view(HudView::Normal);
-        self.hud = true;
     }
 
     pub fn studio_press(&mut self, size: [f32; 2], boxes: &Regions, at: [f32; 2]) {
@@ -399,7 +396,6 @@ impl super::Interface {
             if self.watching == watching {
                 self.hud_view = self.studio.previous;
             }
-            self.hud = self.studio.hud_was_on;
             self.studio = Default::default();
             self.modal = ClientModal::Play;
             self.resolve_hud();

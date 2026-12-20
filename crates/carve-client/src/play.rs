@@ -561,7 +561,6 @@ impl PreparedScene {
         ui.chat.sync(&mut game)?;
         ui.configure_hud(&mut game, o.profile.data.hud)?;
         ui.set_view(o.hud_view);
-        ui.hud = o.hud;
         ui.crosshair = o.crosshair;
         ui.debug = o.stats;
         ui.zones = o.zones;
@@ -627,10 +626,10 @@ impl Play {
         self.size = size;
         // Clean has no HUD resources to refresh. Catch up on the first
         // visible view or explicitly opened editor, even after a resize.
-        if self.ui.cinema() {
-            return Ok(());
+        if self.ui.needs_viewport(self.game.controls.scores) {
+            self.hud.sync_viewport(gpu, size, self.ui.mode_hud.scale)?;
         }
-        self.hud.resize(gpu, size)
+        Ok(())
     }
     pub fn camera(&self) -> Camera {
         let cam = self
@@ -654,7 +653,7 @@ impl Play {
         if !paused || !self.game.can_pause() {
             self.world.age = self.world.age.saturating_add(delta);
         }
-        if self.ui.zones && self.game.view.hud.watching.is_none() {
+        if self.ui.zones_visible() {
             self.game.request_zones()?;
         }
         self.ui.chat.sync(&mut self.game)?;
@@ -714,11 +713,7 @@ impl Play {
         self.world.prepare(gpu, camera);
         self.actors
             .prepare(gpu, &self.game, camera, self.size[1], &self.ui);
-        if self.game.controls.scores
-            || !self.ui.cinema()
-            || self.ui.modal() != ClientModal::Play
-            || settings.is_some()
-        {
+        if settings.is_some() || self.ui.needs_viewport(self.game.controls.scores) {
             self.hud
                 .sync_viewport(gpu, self.size, self.ui.mode_hud.scale)?;
         }

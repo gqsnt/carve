@@ -58,7 +58,7 @@ pub const USAGE: &str = "carve-client [map.bsp] [options]   (no map opens the ma
   --exposure N       lightmap exposure, 2 uses map settings
   --stats            show frame and tick information
   --zones            show local timing zones
-  --no-hud           hide the movement overlay (Ctrl+F7 opens HUD Studio)
+  --no-hud           start in Clean view (Ctrl+V cycles HUD views)
   --command LINE     enqueue a console command at join, repeatable";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -182,7 +182,6 @@ pub struct Options {
     pub exposure: f32,
     pub stats: bool,
     pub zones: bool,
-    pub hud: bool,
     pub hud_view: crate::interface::HudView,
     pub crosshair: bool,
     pub commands: Vec<carve_net::Text>,
@@ -315,8 +314,11 @@ impl Options {
             exposure: c.video.exposure,
             stats: c.hud.options.stats,
             zones: c.hud.options.zones,
-            hud: c.hud.options.enabled,
-            hud_view: Default::default(),
+            hud_view: if c.hud.options.enabled {
+                crate::interface::HudView::Normal
+            } else {
+                crate::interface::HudView::Clean
+            },
             crosshair: c.hud.options.crosshair,
             commands: vec![],
             #[cfg(any(test, feature = "qualification"))]
@@ -355,7 +357,7 @@ impl Options {
                 "--vsync" => o.vsync = true,
                 "--stats" => o.stats = true,
                 "--zones" => o.zones = true,
-                "--no-hud" => o.hud = false,
+                "--no-hud" => o.hud_view = crate::interface::HudView::Clean,
                 #[cfg(any(test, feature = "qualification"))]
                 "--drive" => o.capture.drive = true,
                 _ => {
@@ -1021,4 +1023,59 @@ mod tests {
         assert_eq!(o.profile.data.favorites.len(), 2);
         Ok(())
     }
+}
+
+#[test]
+fn legacy_hud_switch_and_cli_select_one_reversible_view() -> Result<()> {
+    use crate::{
+        game::Game,
+        interface::{ClientModal, HudView, Intent, Interface},
+    };
+    let dir = crate::test_level::directory()?;
+    let path = dir.join("legacy.toml");
+    let raw = "[hud]\nenabled=false\nzones=true\nstats=true\n";
+    std::fs::write(&path, raw)?;
+    let legacy = Options::parse(vec![
+        "--config".into(),
+        path.clone().into_os_string(),
+        "--no-game".into(),
+    ])?
+    .context("options")?;
+    let cli = Options::parse(vec![
+        "--no-config".into(),
+        "--no-game".into(),
+        "--no-hud".into(),
+    ])?
+    .context("options")?;
+    assert_eq!(cli.hud_view, HudView::Clean);
+    assert_eq!(legacy.hud_view, HudView::Clean);
+    assert!(!legacy.profile.data.hud.options.enabled);
+    assert_eq!(std::fs::read_to_string(path)?, raw);
+    std::fs::remove_dir_all(dir)?;
+    let mut game = Game::local(
+        crate::test_level::cinema(carve_db::Sqlite::memory()?)?,
+        Default::default(),
+    )?;
+    let mut ui = Interface::default();
+    ui.configure_hud(&mut game, legacy.profile.data.hud)?;
+    ui.set_view(legacy.hud_view);
+    ui.zones = legacy.zones;
+    assert!(!ui.zones_visible() && !ui.needs_viewport(false) && ui.needs_viewport(true));
+    ui.cycle_watch(false);
+    assert!(ui.zones_visible());
+    for view in [HudView::Clean, HudView::Normal] {
+        ui.open(&mut game, ClientModal::Console);
+        assert!(ui.needs_viewport(false));
+        ui.text.insert("hud");
+        assert_eq!(
+            ui.editor_key(&mut game, winit::keyboard::KeyCode::Enter, None, false),
+            Intent::Resume
+        );
+        ui.open(&mut game, ClientModal::Play);
+        assert_eq!(ui.hud_view, view);
+    }
+    ui.set_view(HudView::Clean);
+    assert!(ui.edit_zone(&mut game, "!zone new start"));
+    assert!(ui.zone.active() && ui.needs_viewport(false) && !ui.zones_visible());
+    Ok(())
 }
