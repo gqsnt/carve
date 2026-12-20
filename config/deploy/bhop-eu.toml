@@ -26,6 +26,8 @@ key_file = "bhop-eu.seed"
 capacity = 500
 max_worlds = 4
 tail_reserve = 2
+# Private capacity is independent of public rotation.
+solo_reserve = 4
 landing = "beginner"
 rotation_seconds = 1800
 countdown_seconds = 15

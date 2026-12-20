@@ -10,6 +10,19 @@ Public ranked deployments must set `competition = "ranked"` and specify
 public channel to `lazy` or `above` requires `allow_dynamic_channels = true`
 in `[hub]`.
 
+A connected lobby member uses a Hub admission slot and no world seat.
+Set `solo_reserve` in `[hub]` to the number of simultaneous private rooms.
+It defaults to zero. The EU templates reserve four. Each enabled room
+requires a ranked Hub with a ruleset, and an owner or an account with
+an active `vip` entitlement. A room admits only its creator. Its runs
+use the same proof checks and boards as the public channels.
+
+Keep `max_worlds + 2 × solo_reserve ≤ 32`. Public heads and
+`tail_reserve` share `max_worlds`. A private map switch can briefly
+hold both the old and prepared worlds. The previous map remains playable
+until the client commits. Retirement drains pending proofs off the clock.
+Closing the room returns the player to the Hub Lobby.
+
 The following settings show the defaults for a ranked Surf Hub. Merge them
 into the corresponding tables in the template. The metrics path is optional.
 

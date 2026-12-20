@@ -4,6 +4,17 @@
 
 Upgrade both endpoints to [CRV20 + CRS2 and CET3](docs/UDP.md). Start with [server setup and upgrades](README.md#host-on-loopback). Both databases use [schema v11](docs/STORAGE.md). The [v3 decision record](docs/ADR_V3_FREEZE.md) sets the protocol and rollout boundaries.
 
+## Wave 2.6b · shell, Hub sessions and comparisons
+
+1. Start with no map. Open Local, filter by mode and several tiers, then search for a name with no matches. The preset footer should clear. Reset the filters, refresh with F5 and play a map. Open Esc and switch between Hubs, Local and all seven Settings tabs. Check the center and size stay fixed and the scene responds immediately to FOV and exposure changes. Esc should never quit.
+2. In Binds, add a second Jump key, test Swap, Cancel and Replace, then cancel a Reset Defaults prompt. Enter an exact sensitivity in Controls and try Invert Y. In Crosshair, compare Both on the two preview backgrounds. Cycle Ctrl+V and open Ctrl+F7 from Clean. Edit Normal, cancel, then check that Clean returns.
+3. Connect from the directory. Browse without a channel, join one and use `!maps`. Check the current channel, enter a tier and search filter, scroll, open a map and click Back. Try Ctrl+K, PgDn and Esc. From `!wr` or `!top`, Esc should resume play and Back should open Maps. Check WR, PR, Next, G1–G6, a rank and a name against a populated board, then inspect an empty board.
+4. Choose Spec on the current map. Confirm a protected run when prompted. Keep the records open, enable several Ghost buttons and check that Esc reveals a paused replay at tick zero. Resume with Space and seek. Check `!ghost` at six slots, remove a comparison, then use `!ghost off`. Finish a run and save it within 30 seconds. Fill all three personal slots, finish again and clear one before saving.
+5. Open `!cp` during a timed run. Save without breaking the timer, reach 15/15, delete a slot, save again, then teleport into Practice. Check `!style` offers six local styles and the ranked Hub choices. Esc should close each tool directly.
+6. Hold Tab, right-click for the pointer and click Spec on a live runner. Release Tab and verify capture. Check All, Hub, Direct and Records in chat, open and close filters, change send target and try Ctrl+H separately in chat and console.
+7. Leave Channel, browse again, then Disconnect. With a guest, check that no Solo Room controls appear. With an owner or VIP on a ranked Hub, open a room, switch its map and try leaving with a save. Cancel once, then confirm. Check the Hub board after leaving and try a second owner when the reserve is full.
+8. For the native gallery and 360 Hz pacing run, set `CSS`, `MAPS` and a private `CARVE_CAPTURE_DIR`. Run `cargo test --locked --release -p carve-client --lib --features qualification wave2_shell_gallery -- --ignored --nocapture --test-threads=1`, then repeat with `comparison_pacing_360`. Use a quiet host for timing. Local evidence is in `artifacts/wave2_6b/summary.md`.
+
 ## Wave 2.6a · v0.5.6 milestone
 
 1. Compare `!ghost #2` and `!spec #2` on a populated board. Check that the selected runner matches and the HUD names the rank. Use `!spec live 2` to select a live session by ID.
@@ -43,8 +54,8 @@ Machine-local evidence lives in `artifacts/wave2_0/summary.md` and `artifacts/wa
 Use a disposable profile on `bhop_lego2` and `surf_4am`. Try both a live runner and a replay.
 
 1. Expect **Normal** on entry. Check the clock, brief PR/WR comparisons, clear centre and bottom shelf. Check **WATCHING · Runner** with a live runner named Runner. Switch targets with 1–4, then page the scoreboard. A previously unseen session can briefly show its number. On staged or checkpointed courses look for live progress on the right. On linear courses Speed and the action pad share the centre. Both modes start with Sync off in Normal and Full. Opt in with Ctrl+F7 → Sync for live SYNC or recorded RUN SYNC in Normal. Play keeps its own defaults. The bottom lane should be empty.
-2. Press V for **Full**. Live adds context, standings and chat. Replay adds the seek bar below the stationary shelf. Press V again for **Clean**. Try Shift+V from Normal for a direct cut to Clean. With F12 and F8 enabled before entry, check that Clean hides all overlays and the pointer. Open and dismiss chat and console. Cycle back and check the debug preference.
-3. In Normal and Clean, click where the timeline would be. Playback should continue unchanged. Try Space, arrows, Page Up/Down and Home/End. Pause, seek or change live focus and check the view holds. Press Esc and resume from Pause. Check that Backspace and mouse-back keep the replay open. Leave with `!spec` and watch again to resume in Normal.
+2. From Normal, press Ctrl+Shift+V for **Full**. Live adds context, standings and chat. Replay adds the seek bar below the stationary shelf. Press Ctrl+Shift+V again for **Clean**. Try Ctrl+V from Normal for a direct cut to Clean. With F12 and F8 enabled before entry, check that Clean hides all overlays and the pointer. Open and dismiss chat and console. Cycle back and check the debug preference.
+3. In Normal and Clean, click where the timeline would be. Playback should continue unchanged. Try Space, arrows, Page Up/Down and Home/End. Pause, seek or change live focus and check the view holds. Press Esc and resume from Pause. Check that Backspace and mouse-back keep the replay open. Leave with `!spec` and check that the chosen view survives returning to play.
 4. From Full or Clean, use Ctrl+F7. Try **Copy Full**, move and resize the bar, then save with Enter or F7. Test the new hit targets. Try **Clear All**, add individual marks and cancel with Esc. Use **Reset Broadcast** to restore stock. Check the sparse changes in `[hud.watch.surf]` or `[hud.watch.bhop]` and verify Play and the other mode are intact.
 5. Every Play preset and watch view starts with `show_vz = false`. Use **Vertical** in Studio to opt in separately for Play or Normal. Full and Clean stay fixed.
 
@@ -59,9 +70,9 @@ Use a disposable profile on `bhop_lego2` and `surf_4am`. Try both a live runner 
 Use the [build instructions](README.md#build-and-play). For a disposable profile select a separate `--config` path or use `--no-config` for in-memory settings. Try the steps below on `bhop_lego2`, then repeat on `surf_4am`.
 
 1. Restart with `!r`. On Bhop, wait for the Start card, run diagonally and jump out while strafing. Speed should rise on the first strafe. On another attempt land inside holding Space, then try a wheel pulse on landing. Check the trimmed ground speed and jump count. Release on the floor and jump again. Fly back through Start during a run and check that a new run needs a fresh ground contact. Surf keeps its 350 u/s limit.
-2. Hold Tab while steering. Look for Bhop jumps and sync or Surf stage and speeds on the rails. Test 1–3 with Tab held, in Run and in Practice. Open chat while holding a direction, release, type a movement letter and close. Check for clean stops and unchanged aim. Open Esc while moving and resume with the direction still held.
-3. In Settings → Controls → Key bindings, try a wheel direction and modifier chord, then Swap and Replace. Bind Turn Left and Turn Right and adjust Turn Speed. Check that they rotate in Surf only. Try F2 and the HUD crosshair styles, size, gap, thickness, opacity, colour and outline. Reopen the same profile to check persistence.
-4. Type `!wr`, `!styles` and `!maps` in turn. Use arrows, Enter, Esc and the mouse. Search with Ctrl+K. Check the two available styles, try a missing local map, switch track and style on Ranks and play a compatible replay. Save a location and select it from Practice. Open chat or console and cycle Ctrl+H while scrolling. Check that ordinary messages and repeated restarts stay out of active Flow with both Calm settings on.
+2. Hold Tab while steering. Look for Bhop jumps and sync or Surf stage and speeds in the scoreboard footer. Test 1–3 with Tab held, in Run and in Practice. Open chat while holding a direction, release, type a movement letter and close. Check for clean stops and unchanged aim. Open Esc while moving and resume with the direction still held.
+3. In Settings → Binds, try a wheel direction and modifier chord, then Swap and Replace. Bind Turn Left and Turn Right and adjust Turn Speed. Check that they rotate in Surf only. Try the Crosshair tab’s styles, size, gap, thickness, opacity, colour and outline. Reopen the same profile to check persistence.
+4. Type `!wr`, `!styles` and `!maps` in turn. Use arrows, Enter, Esc and the mouse. Search with Ctrl+K. Check the two available styles, try a missing local map, switch track and style on the records page and play a compatible replay. Save a location and select it from `!cp`. Open chat or console and cycle Ctrl+H while scrolling. Check that ordinary messages and repeated restarts stay out of active Flow with both Calm settings on.
 5. After five seconds or Stage 1, tap a practice or watch action and release it before the hold indicator fills. The timer should survive. Hold for 350 ms to commit. Watch a live runner and a replay, switch focus with 1–4 and seek. Check arrows, jump pulse, duck and turn dot. Only Surf should have turnbind chevrons. Use `!spec off` to return to the parked player.
 6. Cross a stage and check the short split. Finish the map and check the immediate time, any later confirmed award and the four-second transition to a corner summary, including after a finish teleport. Restart immediately after another finish and look for stale awards. In Practice, expect a quiet unranked finish.
 
@@ -87,7 +98,7 @@ target/release/carve-client --game "$CSS" --maps-dir "$MAPS" --map surf_4am
 target/release/carve-client --game "$CSS" --maps-dir "$MAPS" --map bhop_lego2
 ```
 
-- On surf, enable Vertical in HUD Studio and leave the start. Look for vertical speed next to horizontal speed. Hold Tab while steering and check the centre clears. Listen for a single split through each portal and silence on the spawn drop after `!r`.
+- On surf, enable Vertical in HUD Studio and leave the start. Look for vertical speed next to horizontal speed. Hold Tab while steering and check the centered standings disappear on release. Listen for a single split through each portal and silence on the spawn drop after `!r`.
 - On bhop, check the clear centre, jump count and bottom-centre timer. Compare `subtle`, `classic` and `minimal` under Movement sound. Move or mute Movement, Timer and Weapons during play.
 - Use Ctrl+F7, move a region and press Enter. Reopen Studio and check that Esc restores the saved layout. See [movement tools](README.md#movement-tools) for the controls.
 
@@ -161,7 +172,7 @@ Optionally import a local config. This invocation prints the compatibility repor
   --import-cfg "$CSS/cstrike/cfg/bhop.cfg"
 ```
 
-Launch the lobby and choose Play Local. Append `--map surf_me` for a direct start. Use `map bhop_lego2` in the console to switch maps.
+Launch the client and choose Local. Append `--map surf_me` for a direct start. Use `map bhop_lego2` in the console to switch maps.
 
 ```bash
 "$B/carve-client" --config "$P/client.toml" --game "$CSS" --maps-dir "$MAPS" \

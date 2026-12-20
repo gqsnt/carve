@@ -2,7 +2,7 @@
 
 ## CRV20
 
-Set `[hub] min_version = 20`, issue CET3 tickets and distribute the Hub public keys before switching players over. Keep each Hub seed private and stable across restarts. The [CRV20 vectors](../crates/carve-net/tests/crv20_envelope.rs) pin the 23 packet kinds and 13 reliable keys. The [CRV19 source](../crates/carve-net/tests/crv19_envelope.rs) remains a frozen historical fixture.
+Set `[hub] min_version = 20`, issue CET3 tickets and distribute the Hub public keys before switching players over. Keep each Hub seed private and stable across restarts. The [CRV20 vectors](../crates/carve-net/tests/crv20_envelope.rs) pin the 23 packet kinds and 13 base reliable keys. The [CRV19 source](../crates/carve-net/tests/crv19_envelope.rs) remains a frozen historical fixture.
 
 ### Discovery and admission
 
@@ -80,7 +80,7 @@ The HUD uses 28 little-endian words and a four-byte change mask. On an unchanged
 
 ### Reliable messages
 
-Thirteen dense local indices map to sparse wire tags. Tags 3, 4, 12 and 16–19 are reserved. Unknown keys receive selective acknowledgements without retaining a payload. The limits below apply before fragmentation.
+Thirteen base keys and three optional extensions map to sparse wire tags. Tags 3, 4, 12 and 16–20 are reserved. Unknown keys receive selective acknowledgements without retaining a payload. The limits below apply before fragmentation.
 
 | Tag | Key | Sender | Maximum bytes |
 |---:|---|---|---:|
@@ -97,6 +97,15 @@ Thirteen dense local indices map to sparse wire tags. Tags 3, 4, 12 and 16–19 
 | 13 | Sheet | Server | 4,096 |
 | 14 | Ask | Client | 128 |
 | 15 | Context | Server | 1,024 |
+| 21 | BrowseAsk | Client | 512 |
+| 22 | Browse | Server | 8,192 |
+| 23 | Tools | Server | 1,024 |
+
+The optional [browse](../crates/carve-net/src/browse.rs) and [tool](../crates/carve-net/src/tools.rs) messages start with format byte 1. BrowseAsk and Browse carry a nonzero request serial. A catalog page has up to 24 maps. A record page has up to ten rows, a server generation, the selected board and group cutoffs. The server resolves Spec and Ghost by generation and zero-based row against its own record handles. A display token can only highlight an active comparison. A failed jump leaves the visible snapshot valid.
+
+A newer search can replace a queued search. Keep ordered clicks across acknowledgements with a limit of eight pending requests per endpoint. The Hub starts at most one query per peer every 80 ms. A single worker handles inactive maps with up to 32 outstanding tasks. Current boards use the mounted projection. Tools carries private comparison labels, the accepted nomination, three saved times, remaining finish time and up to 15 checkpoints. Tapes stay with the runner.
+
+The first two comparison slots use the existing View fields. A second sparse Peers window carries up to four additional poses and a displaced comparison if a replay camera borrows a View slot. Its first entry holds the marker `u32::MAX` with no pose. The following six positions reserve IDs `u32::MAX - 6` through `u32::MAX - 1`. Only poses with the current epoch and snapshot tick can render. This leaves real player interest and the base snapshot codec intact.
 
 ### Tables
 
@@ -106,10 +115,12 @@ Ask carries a nonzero generation and a choice. Choices are Pick (1), Watch (2), 
 
 ### Directories and travel
 
+A fresh encrypted Join ending in `LBY` and byte 1 requests mapless membership. It uses no movement input. The client sends an idle Status heartbeat once per second. A direct world client can opt in with BrowseAsk. The private Session reply appends `HS`, version 1, length 4, the VIP bit, membership kind (0 lobby, 1 channel, 2 solo) and a little-endian channel ID or zero. Only the original signed CRR2 prefix is a resume ticket. The server rechecks eligibility during travel. Neither membership nor VIP status enters the shared Hub directory. Leave keeps the authenticated link and releases the world seat. Disconnect releases the link.
+
 Hub starts with format byte 1, landing channel ID (`u16`), public population (`u32`) and a byte count of up to 32 rows. Hidden worlds contribute neither a row nor a count. Integers are little-endian. Strings carry a one-byte UTF-8 length.
 
 - A `u16` length bounds each row. Its fields are channel ID (`u16`), epoch (`u32`), state byte, flags, players and capacity (`u16` each), tier byte, label and optional map stem. A zero tier or empty stem means unknown. Epochs are unique when nonzero. Dormant rows use epoch zero and distinct channel IDs. Unknown row tails are skipped and unknown states disable navigation.
-- State values 0–4 are Dormant, Preparing, Active, Overtime and Draining. Flag bits 0, 1, 2, 5 and 6 are channel, rotating, locked, unranked and watch-only. Labels fit 32 bytes. When full stems would overflow the byte budget, the encoder omits the longest map hints first and preserves every destination.
+- State values 0–4 are Dormant, Preparing, Active, Overtime and Draining. Flag bits 0, 1, 2, 5, 6 and 7 are channel, rotating, locked, unranked, watch-only and restricted. Labels fit 32 bytes. When full stems would overflow the byte budget, the encoder omits the longest map hints first and preserves every destination.
 - Navigate carries a byte tag followed by a nonzero identifier. Watch (1) takes a session ID (`u32`), World (2) an epoch (`u32`) and Channel (6) a channel ID (`u16`). Tags 0 and 3–5 are reserved.
 
 Hello and public discovery always use public gravity. After the stateless cookie, a returning Prove can append a session ID and transfer serial (`u32` each) plus a 64-byte client signature binding both to the cookie and ephemeral client key. Serial zero selects the previously authorised generation when its server-side grant is still valid. A nonzero serial permits only a manifest preflight for that session's outstanding Prepare. An ordinary Join cannot redeem it. The encrypted exchange verifies the lease and account again. The old player keeps playing until Prepared, Commit and Enter succeed. Both Commit and Enter recheck access and the initiating attempt.
