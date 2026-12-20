@@ -59,13 +59,15 @@ impl Local {
             .server
             .session(self.id)
             .is_some_and(|s| s.archive.is_some());
-        if let Some(r) = self.requests.take(busy) {
-            self.reply = self.server.browse(self.id, r).unwrap_or_else(|e| {
+        if let Some(r) = self.requests.take(busy)
+            && let Some(reply) = self.server.browse(self.id, r).unwrap_or_else(|e| {
                 Some(browse::Response {
                     serial: r.serial,
                     page: browse::Page::Notice(Text::from(&e.to_string()).unwrap_or_default()),
                 })
-            });
+            })
+        {
+            self.reply = Some(reply);
         }
     }
 

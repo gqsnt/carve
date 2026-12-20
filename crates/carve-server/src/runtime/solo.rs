@@ -198,7 +198,13 @@ impl ServerRuntime {
                 } else if !entitled
                     && peer.is_some_and(|p| p.link.travel.is_none_or(|t| t.commit.is_none()))
                 {
-                    self.leave_channel(i, p, now)?;
+                    if let Err(e) = self.leave_channel(i, p, now) {
+                        // Keep the seat and retry next turn. Do not publish a
+                        // stale VIP grant, despawn an occupied room or fail the Hub.
+                        eprintln!("Could not park Solo Room visitor  {e:#}");
+                        i += 1;
+                        continue;
+                    }
                     self.note(
                         id,
                         format_args!("Solo Room closed · VIP membership expired"),

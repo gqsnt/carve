@@ -27,6 +27,17 @@ pub(crate) fn generation() -> u32 {
     }
 }
 
+/// Player-facing validation failures leave the read connection healthy.
+/// All other errors stay private to the server.
+#[derive(Debug)]
+pub(crate) struct Miss(pub &'static str);
+impl std::fmt::Display for Miss {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(self.0)
+    }
+}
+impl std::error::Error for Miss {}
+
 #[derive(Default)]
 pub(crate) struct Authority {
     pub generation: u32,
@@ -118,12 +129,12 @@ impl Course<'_> {
             stage,
             style,
         } = s;
-        ensure!(track == 0 || stage == 0, "Invalid course selector");
-        let course = self.courses.track(track).context("Unknown track")?;
+        ensure!(track == 0 || stage == 0, Miss("Invalid course selector"));
+        let course = self.courses.track(track).context(Miss("Unknown track"))?;
         if stage != 0 {
             ensure!(
                 course.stages > 0 && stage <= course.stages.saturating_add(1),
-                "Unknown stage"
+                Miss("Unknown stage")
             );
             course.stage_spawn(stage, 0)?;
         }
@@ -163,14 +174,14 @@ impl Course<'_> {
         } = pick;
         ensure!(
             styles & (1 << selector.style.wire_id()) != 0,
-            "Style unavailable on this Hub"
+            Miss("Style unavailable on this Hub")
         );
         let (page, highlight_rank) = position(jump, info);
         if matches!(jump, Jump::Search(_)) && info.found.is_none() {
-            anyhow::bail!("No matching player")
+            anyhow::bail!(Miss("No matching player"))
         }
         if matches!(jump, Jump::Rank(_)) && highlight_rank.is_none() {
-            anyhow::bail!("Rank outside this board")
+            anyhow::bail!(Miss("Rank outside this board"))
         }
         let mut records = Box::new(Records {
             generation,

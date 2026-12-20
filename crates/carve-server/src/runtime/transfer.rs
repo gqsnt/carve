@@ -216,6 +216,7 @@ impl ServerRuntime {
         }
     }
     pub(super) fn transfers(&mut self, now: Instant) {
+        let mut leaves = ArrayVec::<_, { carve_net::MAX_RUNNERS }>::new();
         let mut reads = ArrayVec::<_, 8>::new();
         let mut pending = ArrayVec::<_, { carve_net::MAX_RUNNERS }>::new();
         for (i, w) in self.worlds.iter_mut().enumerate() {
@@ -227,11 +228,28 @@ impl ServerRuntime {
                     let Some(peer) = peer else {
                         continue;
                     };
+                    if peer.link.browse.leaving()
+                        && let Some(request) = peer.link.browse.take(false)
+                        && let Some(s) = w.game.server.session_mut(p)
+                    {
+                        // Retire the worker generation even if Leave fails.
+                        // A late worker result cannot replace the failure notice.
+                        s.browse.renew();
+                        s.browse.waiting = false;
+                        peer.link.browse = Default::default();
+                        peer.link.navigation = None;
+                        leaves.push((i, s.session, request.serial));
+                        continue;
+                    }
                     if !peer.link.browse.is_empty()
                         && now >= peer.link.browse_at
                         && !reads.is_full()
                         && let Some(s) = w.game.server.session(p)
                         && !s.browse.waiting
+                        && !peer
+                            .link
+                            .state
+                            .sending(carve_net::reliable::Extension::Browse)
                         && let Some(request) = peer.link.browse.take(s.archive.is_some())
                     {
                         peer.link.browse_at = now + Duration::from_millis(80);
@@ -248,6 +266,13 @@ impl ServerRuntime {
                     }
                 }
             });
+        }
+        for (i, id, serial) in leaves {
+            let leave = carve_net::browse::Request {
+                serial,
+                ask: carve_net::browse::Ask::Leave,
+            };
+            self.guard_world(i, |hub| hub.browse_request(id, leave, now));
         }
         for (i, p, request) in reads {
             if let Some(s) = self.worlds[i].game.server.session(p) {

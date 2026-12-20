@@ -286,6 +286,7 @@ impl ServerRuntime {
         let old = target.game.traffic.joined;
         let mut accepted = None;
         let mut watch = None;
+        let mut replacing_visitor = None;
         target.guard(|w| {
             let policy = &w.target;
             let mut check = |server: &World,
@@ -350,7 +351,16 @@ impl ServerRuntime {
                     return Ok(());
                 };
                 let key = carve_net::chat::name_key(name)?;
-                for visitor in self.lobby.sessions.values() {
+                for (&id, visitor) in &self.lobby.sessions {
+                    if Some(id) == prior {
+                        ensure!(
+                            visitor.account == account
+                                && visitor.link.invite.verified.hello.name.as_str() == name,
+                            RejectReason::InvalidSession
+                        );
+                        replacing_visitor = Some(id);
+                        continue;
+                    }
                     ensure!(visitor.key != key, "Name in use in Hub Lobby");
                     ensure!(
                         visitor.account != account,
@@ -358,7 +368,7 @@ impl ServerRuntime {
                     );
                 }
                 let mut total = server.online() + self.lobby.sessions.len();
-                let mut replacing = existing;
+                let mut replacing = existing || replacing_visitor.is_some();
                 for other in left.iter().chain(right.iter()).filter(|w| !w.quarantined) {
                     let s = &other.game.server;
                     total += other.population();
@@ -413,6 +423,9 @@ impl ServerRuntime {
                 target.guarded(|w| {
                     let _ = w.game.server.watch(p, session);
                 })?;
+            }
+            if replacing_visitor == Some(id) {
+                self.lobby.remove(id);
             }
             for other in left.iter_mut().chain(right.iter_mut()) {
                 if !other.quarantined

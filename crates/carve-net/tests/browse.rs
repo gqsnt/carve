@@ -285,3 +285,26 @@ fn clock_rebase_retries_only_missing_fragments_and_preserves_receipt() -> Result
     assert!(tx.settled());
     Ok(())
 }
+
+#[test]
+fn leave_retires_even_a_full_queue_of_paused_actions() -> Result<()> {
+    let mut q = Queue::default();
+    for serial in 1..=8 {
+        q.push(Request {
+            serial,
+            ask: Ask::ToggleGhostRecord {
+                generation: 1,
+                row_index: 0,
+            },
+        })?;
+    }
+    let leave = Request {
+        serial: 9,
+        ask: Ask::Leave,
+    };
+    q.push(leave)?;
+    assert!(q.leaving());
+    assert_eq!(q.take(true), Some(leave));
+    assert!(q.is_empty());
+    Ok(())
+}

@@ -284,7 +284,7 @@ impl Channel {
     pub fn awaiting_ack(&self, key: Key) -> bool {
         self.pending & (1 << key.index()) != 0
     }
-    pub(crate) fn sending(&self, extension: Extension) -> bool {
+    pub fn sending(&self, extension: Extension) -> bool {
         self.pending & (1 << extension.index()) != 0
     }
     pub fn settled(&self) -> bool {

@@ -395,7 +395,9 @@ fn private_capacity_switch_overlap_isolation_and_recovery() -> Result<()> {
         "DELETE FROM account_entitlements WHERE account_id=?1",
         [vip.0],
     )?;
+    hub.fail_next_leave_poll();
     until(&mut hub, &mut r, Remote::in_lobby)?;
+    assert!(hub.leave_poll_failed());
     assert!(!r.status().context("status")?.is_vip);
     assert!(hub.find(third).is_none());
     let last = request_room(&mut hub, &mut other, 2, a)?;
@@ -566,5 +568,71 @@ fn high_tick_leave_ack_loss_retries_and_keeps_lobby_alive() -> Result<()> {
     enter(&mut hub, &mut r, Navigate::Channel(2), None)?;
     assert_eq!(sid(&r)?, id);
     assert_eq!(hub.traffic().invalid, 0);
+    Ok(())
+}
+
+#[test]
+fn signed_reconnect_replaces_only_the_same_lobby_visitor() -> Result<()> {
+    let (_f, c) = fleet()?;
+    let mut hub = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut old = join(&mut hub, "traveller", None)?;
+    let id = sid(&old)?;
+    let resume = old.resume().context("missing grant")?.clone();
+    assert!(connect(&mut hub, 0, "renamed", Some(&resume)).is_err());
+    assert_eq!(hub.population(), 1);
+    let mut next = connect(&mut hub, 0, "traveller", Some(&resume))?;
+    assert_eq!(sid(&next)?, id);
+    assert!(old.superseded_by(&next));
+    assert_eq!(hub.population(), 1);
+    assert!(hub.locate(id).is_some());
+    pump(&mut hub, &mut next, 10, None)?;
+    next.disconnect();
+    hub.step(Instant::now())?;
+    assert_eq!(hub.population(), 0);
+    Ok(())
+}
+
+#[test]
+fn transient_leave_failure_is_private_and_does_not_evict_or_kill_the_hub() -> Result<()> {
+    let (_f, c) = fleet()?;
+    let mut hub = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut r = connect(&mut hub, 0, "runner", None)?;
+    let id = sid(&r)?;
+    hub.fail_next_leave_poll();
+    let page = read(&mut hub, &mut r, 1, Ask::Leave)?;
+    assert!(
+        matches!(page,Page::Notice(m) if m.as_str()=="Hub temporarily unavailable. Try leaving again")
+    );
+    assert!(hub.leave_poll_failed());
+    assert!(hub.locate(id).is_some());
+    pump(&mut hub, &mut r, 12, None)?;
+    r.browse(Request {
+        serial: 2,
+        ask: Ask::Leave,
+    })?;
+    until(&mut hub, &mut r, Remote::in_lobby)?;
+    assert_eq!(hub.population(), 1);
+    Ok(())
+}
+
+#[test]
+fn failed_tools_encoding_consumes_revision_and_keeps_snapshots_flowing() -> Result<()> {
+    let (_f, c) = fleet()?;
+    let mut hub = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut r = join(&mut hub, "traveller", None)?;
+    enter(&mut hub, &mut r, Navigate::Channel(1), None)?;
+    pump(&mut hub, &mut r, 12, None)?;
+    let id = sid(&r)?;
+    let (i, _) = hub.locate(id).context("not in a channel")?;
+    let before = hub.status(i).traffic.send_errors;
+    let snapshots = r.stats().snapshots;
+    hub.malformed_tools(id, true)?;
+    pump(&mut hub, &mut r, 25, Some("!save"))?;
+    assert_eq!(hub.status(i).traffic.send_errors, before + 1);
+    assert!(r.stats().snapshots > snapshots + 5);
+    hub.malformed_tools(id, false)?;
+    pump(&mut hub, &mut r, 25, Some("!save"))?;
+    assert_eq!(hub.status(i).traffic.send_errors, before + 1);
+    assert_eq!(r.tools().context("no tools")?.checkpoints.len(), 2);
     Ok(())
 }

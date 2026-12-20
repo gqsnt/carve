@@ -21,6 +21,8 @@ pub(super) struct Lobby {
     routes: HashMap<(SocketAddr, u64), SessionId>,
     started: Instant,
     check: Instant,
+    #[cfg(feature = "test-support")]
+    pub(super) fail_leave_poll: bool,
 }
 impl Lobby {
     pub(super) fn new(now: Instant) -> Self {
@@ -29,12 +31,14 @@ impl Lobby {
             routes: HashMap::new(),
             started: now,
             check: now,
+            #[cfg(feature = "test-support")]
+            fail_leave_poll: false,
         }
     }
     fn clock(&self, now: Instant) -> u32 {
         (now.saturating_duration_since(self.started).as_millis() / 10) as u32
     }
-    fn remove(&mut self, id: SessionId) -> Option<Box<Visitor>> {
+    pub(super) fn remove(&mut self, id: SessionId) -> Option<Box<Visitor>> {
         let v = self.sessions.remove(&id)?;
         self.routes.remove(&v.link.route());
         Some(v)
@@ -156,9 +160,22 @@ impl ServerRuntime {
         // The landing world may have been idle when the source observed
         // a revocation. Consume its pending policy projection before
         // issuing a new private status to this visitor.
-        self.landing_mut()
+        let result = self
+            .landing_mut()
             .context("Hub unavailable")?
-            .poll_storage()?;
+            .poll_storage();
+        #[cfg(feature = "test-support")]
+        let result = if std::mem::take(&mut self.lobby.fail_leave_poll) {
+            Err(anyhow::anyhow!(
+                "injected storage failure, internal DB details"
+            ))
+        } else {
+            result
+        };
+        if let Err(e) = result {
+            eprintln!("Storage update failed during channel leave  {e:#}");
+            anyhow::bail!("Hub temporarily unavailable. Try leaving again");
+        }
         let game = &mut self.worlds[i].game;
         let s = game.server.session_mut(p).context("Not connected")?;
         let peer = game.peers[p].as_mut().context("Not connected")?;
@@ -201,6 +218,7 @@ impl ServerRuntime {
             let l = &mut v.link;
             if !reads.is_full()
                 && !v.browse.waiting
+                && !l.state.sending(carve_net::reliable::Extension::Browse)
                 && now >= l.browse_at
                 && let Some(request) = l.browse.take(false)
             {

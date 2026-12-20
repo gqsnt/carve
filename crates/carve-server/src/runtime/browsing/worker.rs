@@ -72,7 +72,7 @@ impl Worker {
                         }
                         task.execute(&rotation, reader.as_mut(), &mut layouts, &stop)
                     })();
-                    if page.is_err() {
+                    if page.as_ref().is_err_and(|e| !e.is::<Miss>()) {
                         reader = None;
                     }
                     let reply = Reply {
@@ -288,7 +288,7 @@ impl Task {
                     .pool
                     .iter()
                     .find(|n| n.as_str() == map.as_str())
-                    .context("Map outside the certified pool")?;
+                    .context(Miss("Map outside the certified pool"))?;
                 let db = db.context("Offline board unavailable")?;
                 let id = self.entry(name).and_then(|e| e.id);
                 let saved = id.map(|m| db.zones(m)).transpose()?.unwrap_or_default();

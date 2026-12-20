@@ -212,6 +212,27 @@ fn pg_blocked_reader_leaves_active_world_responsive() -> Result<()> {
         }
         ensure!(start.elapsed() < seconds(3), "inactive read did not block");
     }
+    // A second visitor queues a read behind that lock, then leaves. Its
+    // old result must not overwrite the next Lobby read after unlock.
+    let mut departing = connect(&mut hub, 0, "departing", None)?;
+    let leaving_id = sid(&departing)?;
+    departing.browse(Request {
+        serial: 40,
+        ask: records(map),
+    })?;
+    pump(&mut hub, &mut departing, 3, None)?;
+    let (world, slot) = hub.locate(leaving_id).context("missing session")?;
+    assert!(hub.read_pending(world, slot));
+    departing.browse(Request {
+        serial: 41,
+        ask: Ask::Leave,
+    })?;
+    while !departing.in_lobby() {
+        pump(&mut hub, &mut departing, 1, None)?;
+        ensure!(start.elapsed() < seconds(4), "Leave waited on PostgreSQL");
+    }
+    assert!(blocked()?);
+    assert!(hub.locate(leaving_id).is_none());
     let clock = hub.world(0).clock();
     let active = runner.info.map;
     assert!(
@@ -233,5 +254,85 @@ fn pg_blocked_reader_leaves_active_world_responsive() -> Result<()> {
         ensure!(start.elapsed() < seconds(5), "reader failed to recover");
         thread::sleep(Duration::from_millis(1));
     }
+    departing.browse(Request {
+        serial: 42,
+        ask: records(map),
+    })?;
+    loop {
+        departing.poll_lobby()?;
+        hub.step(Instant::now())?;
+        if let Some(reply) = departing.take_browse() {
+            assert_eq!(reply.serial, 42);
+            assert!(matches!(reply.page, Page::Records(_)));
+            break;
+        }
+        ensure!(start.elapsed() < seconds(7), "new Lobby read failed");
+        thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+#[ignore = "tools/bench/pg-cluster.sh, disposable PostgreSQL 18 only"]
+fn pg_browse_misses_retain_the_same_read_connection() -> Result<()> {
+    let (_f, c, _primary) = pg_fleet()?;
+    let map = Text::from(&c.mapcycle[1]).ok().context("test map")?;
+    let mut hub = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut runner = connect(&mut hub, 0, "reader", None)?;
+    let pid = || -> Result<u32> {
+        let sql = format!(
+            "SELECT pid FROM pg_stat_activity WHERE application_name='carve-browse-{}'",
+            std::process::id()
+        );
+        let reply = std::process::Command::new("psql")
+            .args(["-XqAt", "-v", "ON_ERROR_STOP=1", "-c", &sql])
+            .output()?;
+        ensure!(reply.status.success(), "pg_stat_activity");
+        Ok(String::from_utf8(reply.stdout)?.trim().parse()?)
+    };
+    assert!(matches!(
+        ask(&mut hub, &mut runner, 1, records(map))?,
+        Page::Records(_)
+    ));
+    let first = pid()?;
+    for (i, (track, stage, jump, expected)) in [
+        (
+            0,
+            0,
+            Jump::Search(Name::from("unknown")?),
+            "No matching player",
+        ),
+        (0, 0, Jump::Rank(22), "Rank outside this board"),
+        (33, 0, Jump::Wr, "Unknown track"),
+        (0, 99, Jump::Wr, "Unknown stage"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let query = Ask::Records {
+            map,
+            board: Selector {
+                track,
+                stage,
+                ..Default::default()
+            },
+            jump,
+        };
+        let response = ask(&mut hub, &mut runner, 2 + i as u32, query)?;
+        assert!(
+            matches!(response,Page::Notice(n) if n.as_str()==expected),
+            "{response:?}"
+        );
+        assert_eq!(pid()?, first);
+    }
+    assert!(
+        matches!(ask(&mut hub,&mut runner,6,records(Text::from("bhop_other")?))?,Page::Notice(n) if n.as_str()=="Map outside the certified pool")
+    );
+    assert!(matches!(
+        ask(&mut hub, &mut runner, 7, records(map))?,
+        Page::Records(_)
+    ));
+    assert_eq!(pid()?, first);
     Ok(())
 }

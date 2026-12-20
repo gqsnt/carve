@@ -1,5 +1,5 @@
 use super::*;
-use crate::browse::Selection;
+use crate::browse::{Miss, Selection};
 use carve_net::{
     browse::{self as wire, Ask, Page, Request, Response},
     reliable::Extension,
@@ -118,16 +118,8 @@ impl ServerRuntime {
                 authority.waiting = false;
                 // Keep internal file and SQL errors off the wire.
                 let page = reply.page.map_err(|e| {
-                    let message = e.to_string();
-                    if matches!(
-                        message.as_str(),
-                        "No matching player"
-                            | "Rank outside this board"
-                            | "Unknown track"
-                            | "Unknown stage"
-                            | "Map outside the certified pool"
-                    ) {
-                        return anyhow::anyhow!(message);
+                    if e.is::<Miss>() {
+                        return e;
                     }
                     eprintln!("Hub browse failed: {e:#}");
                     anyhow::anyhow!("Map or records temporarily unavailable")

@@ -236,6 +236,8 @@ pub(crate) struct Peer {
     context: Option<carve_net::CourseContext>,
     menu: u32,
     tools: (u32, u8),
+    #[cfg(feature = "test-support")]
+    pub(crate) malformed_tools: bool,
     extra_poses: bool,
     probe: Option<(u32, Instant)>,
     pub(crate) ping_ms: Option<u16>,
@@ -269,6 +271,8 @@ impl Peer {
             context: None,
             menu: 0,
             tools: (0, 0),
+            #[cfg(feature = "test-support")]
+            malformed_tools: false,
             extra_poses: false,
             probe: None,
             ping_ms: None,
@@ -1144,20 +1148,20 @@ impl Endpoint {
                     .filter(|name| carve_net::valid_stem(name))
                     .and_then(|name| carve_net::Text::from(name).ok());
             }
-            let Some(data) = tools.encode() else {
-                self.traffic.send_errors += 1;
-                return;
-            };
-            if peer
-                .link
-                .state
-                .publish_extension(carve_net::reliable::Extension::Tools, data)
-                .is_err()
-            {
-                self.traffic.send_errors += 1;
-                return;
+            #[cfg(feature = "test-support")]
+            if peer.malformed_tools {
+                tools.selected = u8::MAX;
             }
+            // Cosmetic state must never stop the authoritative snapshots.
             peer.tools = (s.runner.tools_revision().0, tools.finish.map_or(0, |v| v.0));
+            if tools.encode().is_none_or(|data| {
+                peer.link
+                    .state
+                    .publish_extension(carve_net::reliable::Extension::Tools, data)
+                    .is_err()
+            }) {
+                self.traffic.send_errors += 1;
+            }
         }
         if peer.menu != s.menu_epoch {
             if peer.link.state.publish_sheet(s.sheet()).is_err() {

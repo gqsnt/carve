@@ -1172,6 +1172,15 @@ fn rapid_board_clicks_complete_while_local_play_is_paused() -> Result<()> {
     };
     assert_eq!(page.total, 1);
     let generation = page.generation;
+    // Leave an error unread, then start a successful asynchronous action.
+    local.browse(Request {
+        serial: 17,
+        ask: Ask::SpecRecord {
+            generation,
+            row_index: 1,
+            paused: true,
+        },
+    })?;
     local.browse(Request {
         serial: 2,
         ask: Ask::SpecRecord {
@@ -1180,6 +1189,11 @@ fn rapid_board_clicks_complete_while_local_play_is_paused() -> Result<()> {
             paused: true,
         },
     })?;
+    let unread = local
+        .take_browse()
+        .context("action erased previous notice")?;
+    assert_eq!(unread.serial, 17);
+    assert!(matches!(unread.page, Page::Notice(_)));
     local.browse(Request {
         serial: 3,
         ask: Ask::ToggleGhostRecord {

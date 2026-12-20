@@ -69,9 +69,18 @@ impl Queue {
         self.0.is_empty()
     }
 
+    pub fn leaving(&self) -> bool {
+        self.0.front().is_some_and(|r| r.ask == Ask::Leave)
+    }
+
     pub fn push(&mut self, r: Request) -> anyhow::Result<()> {
         use Ask::*;
         anyhow::ensure!(r.valid(), "Invalid browse request");
+        // Leaving retires the page and its queued record actions on both
+        // ends. It must still be possible when all eight slots are full.
+        if r.ask == Leave {
+            self.0.clear();
+        }
         if let Some(last) = self.0.back_mut() {
             if r.ask == Status {
                 return Ok(());

@@ -105,7 +105,7 @@ struct Sync {
     lane: Channel,
     widgets: Definitions,
     sheet: Option<Box<menu::Sheet>>,
-    browse: Option<browse::Response>,
+    browse: std::collections::VecDeque<browse::Response>,
     requests: browse::Queue,
     status: Option<browse::Status>,
     tools: Option<Box<tools::Tools>>,
@@ -136,7 +136,14 @@ impl Sync {
         }
         match response.extension {
             Some((reliable::Extension::Browse, bytes)) => {
-                self.browse = browse::Response::decode(&bytes)
+                // One pump can receive an action notice and a page together.
+                // Bound unread responses to the same depth as the ask queue.
+                if let Some(reply) = browse::Response::decode(&bytes) {
+                    if self.browse.len() == 8 {
+                        self.browse.pop_front();
+                    }
+                    self.browse.push_back(reply);
+                }
             }
             Some((reliable::Extension::Tools, bytes)) => {
                 self.tools = tools::Tools::decode(&bytes).map(Box::new)
@@ -795,7 +802,7 @@ impl Remote {
         self.sync.requests.push(request)
     }
     pub fn take_browse(&mut self) -> Option<browse::Response> {
-        self.sync.browse.take()
+        self.sync.browse.pop_front()
     }
     pub fn sheet(&self) -> Option<&menu::Sheet> {
         self.sync.sheet.as_deref()

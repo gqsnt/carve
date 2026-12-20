@@ -17,6 +17,25 @@ impl RuntimeHarness {
         }
         Ok(())
     }
+    pub fn read_pending(&self, world: usize, slot: usize) -> bool {
+        self.world(world)
+            .session(slot)
+            .is_some_and(|s| s.browse.waiting)
+    }
+    pub fn fail_next_leave_poll(&mut self) {
+        self.0.lobby.fail_leave_poll = true;
+    }
+    pub fn leave_poll_failed(&self) -> bool {
+        !self.0.lobby.fail_leave_poll
+    }
+    pub fn malformed_tools(&mut self, session: SessionId, invalid: bool) -> Result<()> {
+        let (i, p) = self.locate(session).context("not in a channel")?;
+        self.0.worlds[i].game.peers[p]
+            .as_mut()
+            .context("missing peer")?
+            .malformed_tools = invalid;
+        Ok(())
+    }
     pub fn lose_leave_ack(&mut self, session: SessionId) -> Result<()> {
         let (i, p) = self.locate(session).context("not in a channel")?;
         self.0.worlds[i].game.peers[p]
