@@ -105,6 +105,10 @@ impl Runner {
         Ok(())
     }
 
+    pub fn watched_replay(&self) -> Option<&GhostBot> {
+        self.ghosts.get(self.watching?)?.as_ref()
+    }
+
     pub fn playback(&self) -> Option<PlaybackStatus> {
         let bot = self.ghosts.get(self.watching?)?.as_ref()?;
         let p = bot.playback.as_ref()?;
@@ -449,6 +453,31 @@ impl GhostBot {
 }
 
 impl GhostBot {
+    /// Only actual stage gates are transport stops. Checkpoints may be
+    /// interleaved with stages in the same recorded split table.
+    pub fn stage_ticks(&self) -> impl Iterator<Item = u32> + '_ {
+        self.timeline.iter().filter_map(|(_, s)| {
+            (self.record.run.board.stage == 0
+                && s.kind == ZoneKind::Stage
+                && s.tick <= self.record.run.ticks)
+                .then_some(s.tick)
+        })
+    }
+
+    pub fn air_tick(&self, tick: u32) -> Option<detect::AirTick> {
+        Some(
+            self.playback
+                .as_ref()?
+                .inputs
+                .as_ref()?
+                .sample(tick)?
+                .motion,
+        )
+    }
+    pub fn launch(&self) -> Option<detect::AirTotals> {
+        self.playback.as_ref()?.inputs.as_ref()?.launch
+    }
+
     fn sync_view(&mut self, map: &Map) -> Result<()> {
         if let Some(io) = &mut self.preview {
             self.replay.sync_brushes(map, io, &mut self.brush_key)?;
@@ -494,7 +523,7 @@ impl GhostBot {
         if let Some(table) = self.playback.as_ref().and_then(|p| p.inputs.as_ref()) {
             let sample = table.sample(tick).context("missing telemetry")?;
             self.pose.buttons = sample.buttons;
-            self.speed = sample.speed;
+            self.speed = (sample.motion.after * 100.).round() as u32;
         }
         Ok(())
     }

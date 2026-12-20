@@ -384,6 +384,7 @@ pub struct Runner {
     pub timer_tone: Option<(u64, TimerEdge)>,
     monitor: Monitor,
     previous: [f32; 2],
+    air_tick: Option<detect::AirTick>,
     #[cfg(feature = "experimental-extensions")]
     ext: Option<Box<extensions::Runtime>>,
     lines: records::Lines,
@@ -556,6 +557,10 @@ impl Runner {
         self.timer_tone = None;
         self.timer.practice();
     }
+    pub fn air_tick(&self) -> Option<detect::AirTick> {
+        self.air_tick
+    }
+
     pub fn watching(&self) -> bool {
         self.stance == Stance::Spectate
     }
@@ -1026,6 +1031,7 @@ impl Host {
             ext: Default::default(),
             monitor: Monitor::default(),
             previous: [0.; 2],
+            air_tick: None,
             lines: Default::default(),
             card: CourseSummary {
                 map: ArrayString::from(services.name()).unwrap_or_default(),
@@ -1273,6 +1279,7 @@ impl Host {
     pub fn step(&mut self, map: &Map, runner: &mut Runner, input: UserCmd) -> Result<Step> {
         self.events.pending.clear();
         self.events.worlds.clear();
+        runner.air_tick = None;
         self.sync_course(map, runner)?;
         let mut services = Services {
             map,
@@ -1337,10 +1344,7 @@ impl Host {
             input,
             result,
         };
-        let observe = runner.competition.ranked();
-        #[cfg(feature = "experimental-extensions")]
-        let observe = observe || runner.ext.is_some();
-        if !runner.watching() && observe {
+        if !runner.watching() {
             let t = detect::sample(
                 runner.clock as u32,
                 services.physics(),
@@ -1348,11 +1352,14 @@ impl Host {
                 &movement,
                 &mut runner.previous,
             );
+            runner.air_tick = Some(detect::AirTick::from_sample(t, &runner.player, &movement));
             if runner.competition.ranked() {
                 runner.monitor.observe(t);
             }
             #[cfg(feature = "experimental-extensions")]
-            runner.present_sample(t);
+            if runner.ext.is_some() {
+                runner.present_sample(t);
+            }
         }
         for plugin in &mut self.plugins {
             let m = result.movement;

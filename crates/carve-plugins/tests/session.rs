@@ -4045,3 +4045,70 @@ fn practice_swept_clock_rearms_without_rank_capture_or_tone_and_repeats() -> Res
     assert!(r.completion().is_none());
     Ok(())
 }
+
+#[test]
+fn shared_input_timeline_preserves_real_stages_and_the_airborne_launch_before_tick_zero()
+-> Result<()> {
+    use carve_plugins::detect;
+    let path = std::env::temp_dir().join(format!(
+        "carve-launch-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&path)?;
+    let mut db = Sqlite::open(path.join("trial.db"))?;
+    init(&mut db)?;
+    let m = map()?;
+    let mut h = Host::new(&m, Physics::BHOP, Box::new(db), "test", 42, 0)?;
+    let mut r = h.join(&m, "Kay", false)?;
+    step(&mut h, &m, &mut r, 16)?;
+    let jump = UserCmd {
+        forward: 400.,
+        buttons: buttons::FORWARD | buttons::JUMP,
+        ..Default::default()
+    };
+    assert!(h.step(&m, &mut r, jump)?.movement.jumped);
+    assert_eq!(r.phase(), Phase::Ready);
+    let takeoff = r.air_tick().context("takeoff sample")?;
+    let mut motion = vec![takeoff];
+    let mut start = None;
+    for _ in 0..400 {
+        step(&mut h, &m, &mut r, 1)?;
+        if r.phase() == Phase::Running && start.is_none() {
+            start = Some(motion.len());
+        }
+        motion.push(r.air_tick().context("sample")?);
+        if r.phase() == Phase::Finished {
+            break;
+        }
+    }
+    assert_eq!(r.phase(), Phase::Finished);
+    let start = start.context("running")?;
+    let record = h.storage().best(r.board(), None)?.context("record")?;
+    let last = record.run.ticks;
+    let (_, splits, _) = Sqlite::open(path.join("trial.db"))?.stored_inputs(record.id)?;
+    h.command(&m, &mut r, "!bot")?;
+    let bot = r.watched_replay().context("watched bot")?;
+    assert_eq!(bot.target(), carve_plugins::ReplayTarget::Wr);
+    assert!(
+        bot.stage_ticks().eq(splits
+            .iter()
+            .filter(|s| s.kind == ZoneKind::Stage)
+            .map(|s| s.tick))
+    );
+    assert_eq!(bot.stage_ticks().count(), 1);
+    assert!(splits.len() > 1 && bot.stage_ticks().all(|t| t <= last));
+    let offset = motion.len() - last as usize - 1;
+    assert!(offset <= start && start - offset <= 1);
+    let launch = bot.launch().context("pre-start launch")?;
+    assert_eq!((launch.speed, launch.z), (takeoff.after, takeoff.z));
+    assert_eq!(launch.air as usize, offset);
+    assert!(takeoff.has(detect::JUMP));
+    for (i, t) in motion[offset..].iter().enumerate() {
+        assert_eq!(bot.air_tick(i as u32), Some(*t));
+    }
+    assert!(bot.air_tick(last + 1).is_none());
+    drop((r, h));
+    std::fs::remove_dir_all(path)?;
+    Ok(())
+}

@@ -97,6 +97,16 @@ fn overlapping_windows_do_not_overwrite_unacknowledged_metadata() -> Result<()> 
         air: true,
         ..Default::default()
     }));
+    window.launch = Some(Launch {
+        speed: 245.13,
+        z: -14.,
+        peak: 45.,
+        air: 56,
+        strafes: 3,
+        gain: 56.2,
+        cap: 785.,
+        gaining: 42,
+    });
     let bytes = window.encode().context("samples")?;
     assert!(bytes.len() < 1024);
     assert_eq!(WatchSamples::decode(&bytes), Some(window.clone()));
@@ -109,6 +119,9 @@ fn overlapping_windows_do_not_overwrite_unacknowledged_metadata() -> Result<()> 
     bad[0] = 1;
     bad[13] = 33;
     assert!(WatchSamples::decode(&bad).is_none());
+    window.base_tick = 1;
+    assert!(window.encode().is_none());
+    window.launch = None;
     let mut received = 0;
     let mut batches = 0;
     for tick in 1..=160 {

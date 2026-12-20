@@ -84,6 +84,96 @@ pub fn sample(
     }
 }
 
+/// Unrounded movement facts retained by a prepared input timeline. The
+/// movement detector still owns style filtering and edge detection.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AirTick {
+    pub before: f32,
+    pub after: f32,
+    pub air_cap: f32,
+    pub z: f32,
+    flags: u16,
+}
+
+impl AirTick {
+    const STRAFING: u16 = 1 << 8;
+
+    pub fn from_sample(t: TelemetrySample, player: &Player, movement: &Movement) -> Self {
+        let cmd = carve_sim::UserCmd {
+            forward: t.forward,
+            side: t.side,
+            ..Default::default()
+        };
+        let held = trial::strafe_edge(player.style, [0.; 2], cmd);
+        Self {
+            before: t.speed,
+            after: t.after,
+            air_cap: t.air_cap,
+            z: if t.has(JUMP) {
+                movement.before.position.z
+            } else {
+                player.position.z
+            },
+            flags: t.flags | if held { Self::STRAFING } else { 0 },
+        }
+    }
+
+    pub fn has(self, flag: u16) -> bool {
+        self.flags & flag == flag
+    }
+    pub fn strafing(self) -> bool {
+        self.has(Self::STRAFING)
+    }
+    pub fn air(self) -> bool {
+        self.has(AIR | WALK)
+    }
+}
+
+/// Raw moments before replay frame zero. A Bhop launch can leave the
+/// ground many commands before crossing Start. Discarding that prefix
+/// loses the first jump and changes every measurement of its flight.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct AirTotals {
+    pub speed: f32,
+    pub z: f32,
+    pub peak: f32,
+    pub gain: f64,
+    pub cap: f64,
+    pub air: u32,
+    pub gaining: u32,
+    pub strafes: u32,
+}
+
+impl AirTotals {
+    pub fn launch(speed: f32, z: f32) -> Self {
+        Self {
+            speed,
+            z,
+            peak: z,
+            ..Default::default()
+        }
+    }
+
+    pub fn airborne(
+        &mut self,
+        before: f32,
+        after: f32,
+        air_cap: f32,
+        z: f32,
+        strafing: bool,
+        strafe: bool,
+    ) {
+        self.air = self.air.saturating_add(1);
+        self.peak = self.peak.max(z);
+        self.gain += (f64::from(after) - f64::from(before)).max(0.);
+        self.cap += f64::from(air_cap);
+        self.gaining = self
+            .gaining
+            .saturating_add(u32::from(after > before && strafing));
+        self.strafes = self.strafes.saturating_add(u32::from(strafe));
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SignalKind {

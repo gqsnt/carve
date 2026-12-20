@@ -279,11 +279,63 @@ impl Sample {
     }
 }
 
+/// Optional raw prefix of a launch already in flight at replay tick zero.
+/// The receiver performs rounding, formatting and segment evaluation.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Launch {
+    pub speed: f32,
+    pub z: f32,
+    pub peak: f32,
+    pub gain: f64,
+    pub cap: f64,
+    pub air: u32,
+    pub gaining: u32,
+    pub strafes: u32,
+}
+impl Launch {
+    fn valid(self) -> bool {
+        (0.0..=1.0e8).contains(&self.speed)
+            && self.z.is_finite()
+            && self.peak.is_finite()
+            && self.peak >= self.z
+            && (0.0..=1.0e16).contains(&self.gain)
+            && (0.0..=1.0e16).contains(&self.cap)
+            && self.air > 0
+            && self.gaining <= self.air
+            && self.strafes <= self.air
+    }
+    fn write(self, b: &mut Buffer<SAMPLES>) -> Option<()> {
+        self.valid().then_some(())?;
+        for v in [self.speed, self.z, self.peak] {
+            b.u32(v.to_bits())?;
+        }
+        b.u64(self.gain.to_bits())?;
+        b.u64(self.cap.to_bits())?;
+        b.u32(self.air)?;
+        b.u32(self.gaining)?;
+        b.u32(self.strafes)
+    }
+    fn read(r: &mut Reader<'_>) -> Option<Self> {
+        let v = Self {
+            speed: f32::from_bits(r.u32()?),
+            z: f32::from_bits(r.u32()?),
+            peak: f32::from_bits(r.u32()?),
+            gain: f64::from_bits(r.u64()?),
+            cap: f64::from_bits(r.u64()?),
+            air: r.u32()?,
+            gaining: r.u32()?,
+            strafes: r.u32()?,
+        };
+        v.valid().then_some(v)
+    }
+}
+
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct WatchSamples {
     pub generation: u32,
     pub world_epoch: u32,
     pub base_tick: u32,
+    pub launch: Option<Launch>,
     pub samples: ArrayVec<Sample, WINDOW>,
 }
 
@@ -291,6 +343,7 @@ impl WatchSamples {
     pub fn matches(&self, meta: &WatchMeta) -> bool {
         self.generation == meta.generation
             && self.world_epoch == meta.world_epoch
+            && (self.launch.is_none() || !matches!(meta.selector, Selector::Live(_)))
             && (matches!(meta.selector, Selector::Live(_))
                 || self
                     .base_tick
@@ -306,6 +359,11 @@ impl WatchSamples {
         b.u32(self.world_epoch)?;
         b.u32(self.base_tick)?;
         b.u8(self.samples.len() as u8)?;
+        b.u8(u8::from(self.launch.is_some()))?;
+        if let Some(prefix) = self.launch {
+            (self.base_tick == 0).then_some(())?;
+            prefix.write(&mut b)?;
+        }
         for &s in &self.samples {
             s.write(&mut b)?;
         }
@@ -322,6 +380,10 @@ impl WatchSamples {
         };
         let n = usize::from(r.u8()?);
         (w.generation != 0 && (1..=WINDOW).contains(&n)).then_some(())?;
+        if r.flag()? {
+            (w.base_tick == 0).then_some(())?;
+            w.launch = Some(Launch::read(&mut r)?);
+        }
         for _ in 0..n {
             w.samples.push(Sample::read(&mut r)?);
         }
