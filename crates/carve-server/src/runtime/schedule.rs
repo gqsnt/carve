@@ -203,7 +203,7 @@ impl ServerRuntime {
         while cursor < self.worlds[from].game.peers.len() {
             if self.worlds[from].game.peers[cursor]
                 .as_ref()
-                .is_some_and(|p| p.travel.is_none())
+                .is_some_and(|p| p.link.travel.is_none())
             {
                 if !self.exchanges.offer(now, fastdl) {
                     break;

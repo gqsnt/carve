@@ -239,12 +239,13 @@ impl RuntimeHarness {
     pub fn travelling(&self, i: usize, p: usize) -> bool {
         self.0.worlds[i].game.peers[p]
             .as_ref()
-            .is_some_and(|v| v.travel.is_some())
+            .is_some_and(|v| v.link.travel.is_some())
     }
     pub fn cancel_travel(&mut self, i: usize, p: usize) -> Result<()> {
         self.0.worlds[i].game.peers[p]
             .as_mut()
             .context("peer")?
+            .link
             .travel = None;
         Ok(())
     }
@@ -252,6 +253,7 @@ impl RuntimeHarness {
         self.0.worlds[i].game.peers[p]
             .as_mut()
             .context("peer")?
+            .link
             .last = at;
         Ok(())
     }
@@ -314,7 +316,7 @@ impl RuntimeHarness {
         let peer = self.0.worlds[i].game.peers[p]
             .as_mut()
             .context("missing peer")?;
-        peer.state.publish(Key::Hub, Some(Arc::from([255])))?;
+        peer.link.state.publish(Key::Hub, Some(Arc::from([255])))?;
         Ok(())
     }
 }

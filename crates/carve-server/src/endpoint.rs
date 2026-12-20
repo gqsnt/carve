@@ -60,6 +60,7 @@ pub struct Traffic {
 }
 
 struct Login {
+    lobby: bool,
     kind: PacketKind,
     holder: Option<carve_sim::Hash>,
     restored: Option<(carve_net::SessionId, i64)>,
@@ -79,17 +80,13 @@ pub(crate) struct Invite {
     pub(crate) security: auth::Session,
 }
 
-pub(crate) struct Peer {
+/// The authenticated link survives leaving a map. Input queues, snapshot
+/// history, scheduling and avatar interest only exist inside a world.
+pub(crate) struct Link {
     pub(crate) enter: Option<carve_net::world::Destination>,
     pub(crate) travel: Option<runtime::Travel>,
-    plugin_channels: usize,
     pub(crate) holder: Option<carve_sim::Hash>,
-    refresh: Instant,
-    retry_snapshot: Instant,
-    pub(crate) last_active: Instant,
-    activity: (f32, f32),
-    slots: interest::Slots,
-    budget: interest::Budget,
+    pub(crate) refresh: Instant,
     pub(crate) offer: Option<carve_net::WorldTransition>,
     pub(crate) ready: Option<carve_net::world::Prepared>,
     pub(crate) browse: Option<carve_net::browse::Request>,
@@ -97,11 +94,122 @@ pub(crate) struct Peer {
     pub(crate) navigation: Option<carve_net::world::Navigate>,
     pub(crate) invite: Invite,
     pub(crate) last: Instant,
+    pub(crate) state: Channel,
+    pub(crate) status: Option<carve_net::browse::Status>,
+}
+impl Link {
+    pub(crate) fn new(invite: Invite, holder: Option<carve_sim::Hash>, now: Instant) -> Self {
+        Self {
+            enter: None,
+            travel: None,
+            holder,
+            refresh: now,
+            offer: None,
+            ready: None,
+            navigation: None,
+            browse: None,
+            browse_at: now,
+            invite,
+            last: now,
+            state: Channel::server(),
+            status: None,
+        }
+    }
+}
+
+impl Link {
+    pub(crate) fn transition(&mut self, offer: Option<carve_net::WorldTransition>) -> Result<()> {
+        if let Some(t) = offer
+            && t.phase == carve_net::world::Phase::Commit
+        {
+            ensure!(
+                self.ready
+                    .is_some_and(|r| r.destination == t.destination && r.ready)
+                    && self
+                        .offer
+                        .is_some_and(|o| o.info == t.info && o.destination == t.destination),
+                "destination not prepared"
+            );
+        }
+        let bytes = offer
+            .map(|v| v.encode().context("invalid destination"))
+            .transpose()?;
+        self.state.publish(Key::Transition, bytes)?;
+        self.offer = offer;
+        self.ready = None;
+        Ok(())
+    }
+
+    pub(crate) fn control(
+        &mut self,
+        net: &Network,
+        traffic: &mut Traffic,
+        p: &carve_net::PacketRef<'_>,
+        tick: u32,
+    ) -> Option<Option<carve_net::reliable::Update>> {
+        let reply = self.state.receive_at(p, true, tick).ok()?;
+        if let Some(ack) = reply.ack {
+            protected(
+                &net.socket,
+                traffic,
+                self.invite.addr,
+                &mut self.invite.security,
+                &ack,
+            );
+        }
+        if let Some((carve_net::reliable::Extension::BrowseAsk, data)) = reply.extension {
+            let request = carve_net::browse::Request::decode(&data)?;
+            // ACK a Lobby keepalive without replacing a pending read or
+            // consuming a query credit. The first request opts a world in.
+            if request.ask != carve_net::browse::Ask::Status
+                || self.status.is_none() && self.browse.is_none()
+            {
+                self.browse = Some(request);
+            }
+            return Some(None);
+        }
+        if let Some(update) = reply.update {
+            if update.key == Key::Prepared {
+                let ready = carve_net::world::Prepared::decode(update.value.as_deref()?)?;
+                if self.offer.is_some_and(|t| {
+                    t.destination == ready.destination
+                        && t.phase == carve_net::world::Phase::Prepare
+                }) {
+                    self.ready = Some(ready)
+                }
+                return Some(None);
+            }
+            if update.key == Key::Navigate {
+                use carve_net::world::Navigate;
+                let action = Navigate::decode(update.value.as_deref()?)?;
+                self.navigation = Some(action);
+                return Some(None);
+            }
+            return Some(Some(update));
+        }
+        Some(None)
+    }
+    pub(crate) fn session(&mut self, lease: std::sync::Arc<[u8]>) -> Result<()> {
+        let lease = match self.status {
+            Some(state) => state.append(&lease).context("invalid session status")?,
+            None => lease,
+        };
+        self.state.publish(Key::Session, Some(lease))?;
+        Ok(())
+    }
+}
+pub(crate) struct Peer {
+    pub(crate) link: Link,
+    plugin_channels: usize,
+    retry_snapshot: Instant,
+    pub(crate) last_active: Instant,
+    activity: (f32, f32),
+    slots: interest::Slots,
+    budget: interest::Budget,
     inbox: Inbox,
     snapshots: Sender,
     pub(crate) event_counts: (u64, u64),
     last_board: Option<Instant>,
-    pub(crate) state: Channel,
     active: Option<carve_sim::Hash>,
     widgets: (carve_net::SessionId, u32),
     context: Option<carve_net::CourseContext>,
@@ -122,28 +230,17 @@ impl Peer {
         clock: u32,
     ) -> Self {
         Self {
-            enter: None,
-            travel: None,
+            link: Link::new(invite, holder, now),
             plugin_channels: 0,
-            holder,
-            refresh: now,
             retry_snapshot: now + SNAPSHOT_RETRY,
             last_active: now,
             activity: (0., 0.),
             slots: Default::default(),
             budget: Default::default(),
-            offer: None,
-            ready: None,
-            navigation: None,
-            browse: None,
-            browse_at: now,
-            invite,
-            last: now,
             inbox: Inbox::default(),
             snapshots: Sender::default(),
             event_counts: (0, 0),
             last_board: None,
-            state: Channel::server(),
             active: None,
             widgets: Default::default(),
             context: None,
@@ -215,6 +312,7 @@ pub(crate) struct Endpoint {
     pub(crate) routes: std::collections::HashMap<(SocketAddr, u64), usize>,
     batch: Vec<Option<TickInput>>,
     pub(crate) pending: Pending,
+    pub(crate) lobby_login: Option<Box<runtime::Visitor>>,
     pub(crate) deadlines: Deadlines,
     pub(crate) info: ServerInfo,
     pub(crate) traffic: Traffic,
@@ -313,6 +411,7 @@ impl Endpoint {
             routes: Default::default(),
             batch: vec![None; capacity],
             pending: Pending::default(),
+            lobby_login: None,
             deadlines: Default::default(),
             roster: RosterSchedule::new(info.physics.rate),
             info,
@@ -336,24 +435,7 @@ impl Endpoint {
             .get_mut(id)
             .and_then(Option::as_mut)
             .context("runner disconnected")?;
-        if let Some(t) = offer
-            && t.phase == carve_net::world::Phase::Commit
-        {
-            ensure!(
-                p.ready
-                    .is_some_and(|r| r.destination == t.destination && r.ready)
-                    && p.offer
-                        .is_some_and(|o| o.info == t.info && o.destination == t.destination),
-                "destination not prepared"
-            );
-        }
-        let bytes = offer
-            .map(|v| v.encode().context("invalid destination"))
-            .transpose()?;
-        p.state.publish(Key::Transition, bytes)?;
-        p.offer = offer;
-        p.ready = None;
-        Ok(())
+        p.link.transition(offer)
     }
     pub fn info(&self) -> ServerInfo {
         ServerInfo {
@@ -506,7 +588,12 @@ impl Endpoint {
                     None => self.server.host.boards().lookup(p),
                 })
                 .transpose()?;
+            ensure!(
+                !reentry.lobby || packet.kind == PacketKind::Join,
+                RejectReason::InvalidSession
+            );
             Ok(Login {
+                lobby: reentry.lobby,
                 kind: packet.kind,
                 holder: Some(reentry.client),
                 restored: reentry.restored,
@@ -578,6 +665,7 @@ impl Endpoint {
         let addr = invite.addr;
         let hello = invite.verified.hello;
         let Login {
+            lobby,
             holder,
             restored,
             kind,
@@ -587,9 +675,14 @@ impl Endpoint {
         } = *invite.login.take()?;
         invite.claim = claim;
         let level = u8::from(principal.is_some());
+        let mut lobby_seat = None;
         let result = (|| -> Result<Option<usize>> {
             ensure!(
-                !self.peers.iter().flatten().any(|p| p.invite.addr == addr),
+                !self
+                    .peers
+                    .iter()
+                    .flatten()
+                    .any(|p| p.link.invite.addr == addr),
                 "address already playing"
             );
             self.server.check_claim(claim, auth::now())?;
@@ -658,6 +751,20 @@ impl Endpoint {
                 }
             };
             check(&self.server, id, prior, action, &hello.name)?;
+            if lobby {
+                let key = carve_net::chat::name_key(&hello.name)?;
+                ensure!(
+                    !self
+                        .server
+                        .slots
+                        .iter()
+                        .flatten()
+                        .any(|s| s.chat.key == key || s.runner.id == id),
+                    "Already connected"
+                );
+                lobby_seat = Some((id, key));
+                return Ok(None);
+            }
             if kind == PacketKind::Catalog {
                 let course = self
                     .server
@@ -697,7 +804,8 @@ impl Endpoint {
                         RejectReason::InvalidSession
                     );
                     if let Some(old) = self.peers[slot].take() {
-                        self.routes.remove(&(old.invite.addr, old.invite.token));
+                        self.routes
+                            .remove(&(old.link.invite.addr, old.link.invite.token));
                     }
                     s.last_tick = 0;
                     s.line_ack = 0;
@@ -715,7 +823,20 @@ impl Endpoint {
             Ok(Some(slot))
         })();
         match result {
-            Ok(None) => self.pending.push(invite),
+            Ok(None) => {
+                if let Some((account, key)) = lobby_seat {
+                    self.lobby_login = Some(Box::new(runtime::Visitor {
+                        account,
+                        key,
+                        principal,
+                        claim,
+                        link: Link::new(invite, holder, now),
+                        browse: Default::default(),
+                    }));
+                } else {
+                    self.pending.push(invite)
+                }
+            }
             Ok(Some(id)) => {
                 let session = self.server.session_mut(id)?;
                 session.claim = claim;
@@ -746,19 +867,20 @@ impl Endpoint {
             if self.server.session(i).is_none()
                 && let Some(mut peer) = p.take()
             {
-                self.routes.remove(&(peer.invite.addr, peer.invite.token));
-                if let Err(reason) = self.server.check_claim(peer.invite.claim, auth::now()) {
-                    Self::refuse(net, &mut self.traffic, &mut peer.invite, reason);
+                self.routes
+                    .remove(&(peer.link.invite.addr, peer.link.invite.token));
+                if let Err(reason) = self.server.check_claim(peer.link.invite.claim, auth::now()) {
+                    Self::refuse(net, &mut self.traffic, &mut peer.link.invite, reason);
                     continue;
                 }
-                let Some(packet) = encode::bye(peer.invite.token) else {
+                let Some(packet) = encode::bye(peer.link.invite.token) else {
                     continue;
                 };
                 protected(
                     &net.socket,
                     &mut self.traffic,
-                    peer.invite.addr,
-                    &mut peer.invite.security,
+                    peer.link.invite.addr,
+                    &mut peer.link.invite.security,
                     &packet,
                 );
             }
@@ -766,7 +888,8 @@ impl Endpoint {
     }
     pub(crate) fn leave(&mut self, id: usize) {
         if let Some(peer) = self.peers[id].take() {
-            self.routes.remove(&(peer.invite.addr, peer.invite.token));
+            self.routes
+                .remove(&(peer.link.invite.addr, peer.link.invite.token));
         }
         self.server.leave(id);
     }
@@ -779,8 +902,8 @@ impl Endpoint {
             return Some(());
         }
         peer.last_board = Some(now);
-        let token = peer.invite.token;
-        let addr = peer.invite.addr;
+        let token = peer.link.invite.token;
+        let addr = peer.link.invite.addr;
         let table = self
             .server
             .score_page(id, page, |i| self.peers.get(i)?.as_ref()?.ping_ms)?;
@@ -790,7 +913,7 @@ impl Endpoint {
                     &net.socket,
                     &mut self.traffic,
                     addr,
-                    &mut p.invite.security,
+                    &mut p.link.invite.security,
                     packet,
                 );
             }
@@ -807,17 +930,17 @@ impl Endpoint {
     ) -> Option<()> {
         let peer = self.peers[id].as_mut()?;
         let mut plain = Packet::new();
-        let p = peer.invite.security.open_into(bytes, &mut plain)?;
+        let p = peer.link.invite.security.open_into(bytes, &mut plain)?;
         match p.kind {
             PacketKind::Join => self.retry_snapshot(net, id, now),
             PacketKind::Enter => {
                 let dest = carve_net::world::Destination::read_packet(&p)?;
-                if peer.invite.security.world() == dest.serial
+                if peer.link.invite.security.world() == dest.serial
                     && self.server.world_epoch == dest.world_epoch
                 {
                     self.retry_snapshot(net, id, now)
                 } else {
-                    peer.enter = Some(dest);
+                    peer.link.enter = Some(dest);
                 }
             }
             PacketKind::EventsAck => self.server.session_mut(id)?.ordered.as_mut()?.ack(&p)?,
@@ -827,43 +950,16 @@ impl Endpoint {
                 self.scores(net, id, now, p.payload[0])?
             }
             PacketKind::Reliable | PacketKind::Ack | PacketKind::Recover => {
-                let reply = peer.state.receive_at(&p, true, self.server.clock()).ok()?;
-                if let Some(ack) = reply.ack {
-                    protected(
-                        &net.socket,
-                        &mut self.traffic,
-                        peer.invite.addr,
-                        &mut peer.invite.security,
-                        &ack,
-                    );
-                }
-                if let Some((carve_net::reliable::Extension::BrowseAsk, data)) = reply.extension {
-                    peer.browse = Some(carve_net::browse::Request::decode(&data)?);
-                    return Some(());
-                }
-                if let Some(update) = reply.update {
+                if let Some(update) =
+                    peer.link
+                        .control(net, &mut self.traffic, &p, self.server.clock())?
+                {
                     if update.key == Key::Subscribe {
                         self.server
                             .session_mut(id)?
                             .subscribe(carve_net::chat::read_subscription(
                                 update.value.as_deref()?,
                             )?);
-                        return Some(());
-                    }
-                    if update.key == Key::Prepared {
-                        let ready = carve_net::world::Prepared::decode(update.value.as_deref()?)?;
-                        if peer.offer.is_some_and(|t| {
-                            t.destination == ready.destination
-                                && t.phase == carve_net::world::Phase::Prepare
-                        }) {
-                            peer.ready = Some(ready)
-                        }
-                        return Some(());
-                    }
-                    if update.key == Key::Navigate {
-                        use carve_net::world::Navigate;
-                        let action = Navigate::decode(update.value.as_deref()?)?;
-                        peer.navigation = Some(action);
                         return Some(());
                     }
                     if update.key == Key::Ask
@@ -883,7 +979,7 @@ impl Endpoint {
                 let peer = self.peers[id].as_mut()?;
                 let mut packet = p.inputs()?;
                 self.traffic.input_packets += 1;
-                peer.last = now;
+                peer.link.last = now;
                 if let Some(line) = packet.line {
                     let interval = self.server.host.physics().rate.ticks(0.1);
                     let elapsed = self.server.clock().wrapping_sub(peer.refill) / interval;
@@ -907,7 +1003,9 @@ impl Endpoint {
                     let us = now.saturating_duration_since(at).as_micros();
                     let ms = ((us + 500) / 1000).min(u128::from(u16::MAX - 1)) as u32;
                     let period = self.server.host.physics().rate.interval().as_micros();
-                    peer.state.observe_rtt(us.div_ceil(period).min(257) as u32);
+                    peer.link
+                        .state
+                        .observe_rtt(us.div_ceil(period).min(257) as u32);
                     peer.ping_ms =
                         Some(peer.ping_ms.map_or(ms, |p| (u32::from(p) * 3 + ms + 2) / 4) as u16);
                     peer.probe = None;
@@ -929,11 +1027,16 @@ impl Endpoint {
 
     pub(crate) fn close_session(&mut self, net: &Network, id: usize, reason: RejectReason) {
         if let Some(peer) = &mut self.peers[id] {
-            Self::refuse(net, &mut self.traffic, &mut peer.invite, reason);
+            Self::refuse(net, &mut self.traffic, &mut peer.link.invite, reason);
         }
         self.leave(id);
     }
-    fn refuse(net: &Network, traffic: &mut Traffic, invite: &mut Invite, reason: RejectReason) {
+    pub(crate) fn refuse(
+        net: &Network,
+        traffic: &mut Traffic,
+        invite: &mut Invite,
+        reason: RejectReason,
+    ) {
         traffic.declined += 1;
         if let Some(p) = encode::reject(invite.token, reason, reason.message()) {
             protected(&net.socket, traffic, invite.addr, &mut invite.security, &p);
@@ -954,8 +1057,8 @@ impl Endpoint {
         let Some(course) = s.runner.active_course() else {
             return;
         };
-        if let Some(key) = peer.holder
-            && Instant::now() >= peer.refresh
+        if let Some(key) = peer.link.holder
+            && Instant::now() >= peer.link.refresh
         {
             let time = auth::now();
             if let Err(reason) = self.server.check_claim(s.claim, time) {
@@ -966,11 +1069,12 @@ impl Endpoint {
                 self.close_session(net, id, RejectReason::InvalidSession);
                 return;
             };
-            if peer.state.publish(Key::Session, Some(lease)).is_err() {
+            if peer.link.session(lease).is_err() {
                 self.traffic.send_errors += 1;
                 return;
             }
-            peer.refresh = Instant::now() + Duration::from_secs(30 + u64::from(s.session.0 % 15));
+            peer.link.refresh =
+                Instant::now() + Duration::from_secs(30 + u64::from(s.session.0 % 15));
         }
         let digest = course.digest();
         let course_changed = peer.active != Some(digest);
@@ -984,9 +1088,10 @@ impl Endpoint {
             };
             if manifest
                 .encode()
-                .and_then(|v| peer.state.publish(Key::Manifest, Some(v)))
+                .and_then(|v| peer.link.state.publish(Key::Manifest, Some(v)))
                 .is_err()
                 || peer
+                    .link
                     .state
                     .publish(Key::Course, Some(next.encode()))
                     .is_err()
@@ -998,7 +1103,7 @@ impl Endpoint {
             peer.active = Some(digest);
         }
         if peer.menu != s.menu_epoch {
-            if peer.state.publish_sheet(s.sheet()).is_err() {
+            if peer.link.state.publish_sheet(s.sheet()).is_err() {
                 self.traffic.send_errors += 1;
                 return;
             }
@@ -1025,7 +1130,7 @@ impl Endpoint {
         if refresh && peer.context.as_ref() != Some(&context) {
             if context
                 .encode()
-                .and_then(|bytes| peer.state.publish(Key::Context, Some(bytes)).ok())
+                .and_then(|bytes| peer.link.state.publish(Key::Context, Some(bytes)).ok())
                 .is_none()
             {
                 self.traffic.send_errors += 1;
@@ -1043,7 +1148,7 @@ impl Endpoint {
                 .any(Option::is_some)
                 .then(|| defs.encode())
                 .flatten();
-            if peer.state.publish(Key::Widgets, data).is_err() {
+            if peer.link.state.publish(Key::Widgets, data).is_err() {
                 self.traffic.send_errors += 1;
                 return;
             }
@@ -1052,6 +1157,7 @@ impl Endpoint {
         let n = self.server.channels.plugin_count();
         if peer.plugin_channels != n {
             if peer
+                .link
                 .state
                 .publish(Key::ChatMap, self.server.channels.encode())
                 .is_err()
@@ -1061,10 +1167,11 @@ impl Endpoint {
             }
             peer.plugin_channels = n;
         }
-        v.course_generation = peer.state.generation(Key::Course);
-        if !peer.state.settled() {
-            let invite = &mut peer.invite;
-            peer.state
+        v.course_generation = peer.link.state.generation(Key::Course);
+        if !peer.link.state.settled() {
+            let invite = &mut peer.link.invite;
+            peer.link
+                .state
                 .emit(invite.token, self.server.clock(), force, |p| {
                     protected(
                         &net.socket,
@@ -1088,7 +1195,7 @@ impl Endpoint {
             t.cached_feed(&v)
         });
         let result = peer.snapshots.send_cached(
-            peer.invite.token,
+            peer.link.invite.token,
             &v,
             source.runner.view_io(),
             ack,
@@ -1097,8 +1204,8 @@ impl Endpoint {
                 protected_in_place(
                     &net.socket,
                     &mut self.traffic,
-                    peer.invite.addr,
-                    &mut peer.invite.security,
+                    peer.link.invite.addr,
+                    &mut peer.link.invite.security,
                     p,
                 );
             },
@@ -1116,16 +1223,21 @@ impl Endpoint {
             peer.event_counts = (lane.counters.dropped, lane.counters.overflow);
             if lane.pending() != 0
                 && lane
-                    .emit(peer.invite.token, tick, peer.state.rto(), |packet| {
-                        self.traffic.event_packets += 1;
-                        protected_in_place(
-                            &net.socket,
-                            &mut self.traffic,
-                            peer.invite.addr,
-                            &mut peer.invite.security,
-                            packet,
-                        );
-                    })
+                    .emit(
+                        peer.link.invite.token,
+                        tick,
+                        peer.link.state.rto(),
+                        |packet| {
+                            self.traffic.event_packets += 1;
+                            protected_in_place(
+                                &net.socket,
+                                &mut self.traffic,
+                                peer.link.invite.addr,
+                                &mut peer.link.invite.security,
+                                packet,
+                            );
+                        },
+                    )
                     .is_none()
             {
                 self.traffic.send_errors += 1;
@@ -1187,8 +1299,8 @@ impl Endpoint {
                 self.close_session(net, i, reason);
                 continue;
             }
-            if now.saturating_duration_since(p.last)
-                >= if p.holder.is_some() {
+            if now.saturating_duration_since(p.link.last)
+                >= if p.link.holder.is_some() {
                     runtime::GRACE
                 } else {
                     EXPIRY
@@ -1233,7 +1345,7 @@ impl Endpoint {
             if input.is_some()
                 && self.peers[i]
                     .as_ref()
-                    .is_some_and(|p| now.saturating_duration_since(p.last) < EXPIRY)
+                    .is_some_and(|p| now.saturating_duration_since(p.link.last) < EXPIRY)
             {
                 self.snapshot(net, i, false);
             }
@@ -1258,14 +1370,14 @@ impl Endpoint {
                     continue;
                 }
                 let candidate = if let Some(roster) = &common {
-                    roster.packet(p.invite.token, Some(i))
+                    roster.packet(p.link.invite.token, Some(i))
                 } else {
                     let shed = if !p.budget.admits(800) { 2 } else { self.load };
                     let list =
                         self.grid
                             .select(&self.server, i, &mut p.slots, shed, self.roster.frame);
                     self.traffic.avatar_held += u64::from(list.held.count_ones());
-                    encode::peers(p.invite.token, &list)
+                    encode::peers(p.link.invite.token, &list)
                 };
                 if let Some(mut packet) = candidate {
                     let bytes = packet.len() + auth::OVERHEAD;
@@ -1277,8 +1389,8 @@ impl Endpoint {
                     protected_in_place(
                         &net.socket,
                         &mut self.traffic,
-                        p.invite.addr,
-                        &mut p.invite.security,
+                        p.link.invite.addr,
+                        &mut p.link.invite.security,
                         &mut packet,
                     );
                 } else {
@@ -1298,9 +1410,9 @@ impl Endpoint {
     pub(crate) fn close(&mut self, net: &Network) {
         for p in self.peers.iter_mut().flatten() {
             if let Some(packet) =
-                encode::bye(p.invite.token).and_then(|v| p.invite.security.seal(&v))
+                encode::bye(p.link.invite.token).and_then(|v| p.link.invite.security.seal(&v))
             {
-                let _ = net.socket.send_to(&packet, p.invite.addr);
+                let _ = net.socket.send_to(&packet, p.link.invite.addr);
             }
         }
     }

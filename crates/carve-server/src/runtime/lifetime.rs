@@ -99,11 +99,11 @@ impl ServerRuntime {
                         continue;
                     };
                     if let Some(g) = self.grants.get_mut(&s.session) {
-                        g.expires = Grant::deadline(peer.last, g.claim, now, wall);
+                        g.expires = Grant::deadline(peer.link.last, g.claim, now, wall);
                         g.watch = s.target().map(|t| t.session);
                     }
                     if now.saturating_duration_since(peer.last_active) > away
-                        && now.saturating_duration_since(peer.last) < EXPIRY
+                        && now.saturating_duration_since(peer.link.last) < EXPIRY
                         && (s.runner.watching() || !s.protected_run())
                     {
                         self.grants.remove(&s.session);
@@ -147,7 +147,7 @@ impl ServerRuntime {
                 continue;
             };
             let returning = s.watch_only && !s.runner.watching();
-            if peer.travel.is_some() || !returning && !w.state.is_overtime() {
+            if peer.link.travel.is_some() || !returning && !w.state.is_overtime() {
                 continue;
             }
             if !returning && s.protected_run() && !s.runner.watching() {
@@ -169,7 +169,7 @@ impl ServerRuntime {
                 if self.prepare(i, p, j, true, None, now).is_ok() {
                     if self.worlds[i].game.peers[p]
                         .as_ref()
-                        .is_some_and(|peer| peer.travel.is_some())
+                        .is_some_and(|peer| peer.link.travel.is_some())
                     {
                         let _ = self.exchanges.offer(now, fastdl);
                     }
@@ -194,7 +194,7 @@ impl ServerRuntime {
             if w.population() == 0 {
                 continue;
             }
-            for t in w.game.peers.iter().flatten().filter_map(|p| p.travel) {
+            for t in w.game.peers.iter().flatten().filter_map(|p| p.link.travel) {
                 if !incoming.contains(&t.target) {
                     let _ = incoming.try_push(t.target);
                 }
@@ -203,6 +203,11 @@ impl ServerRuntime {
         let population = self.public_population();
         let ceiling = seconds(self.config().overtime_seconds);
         let mut i = 0;
+        for t in self.lobby.sessions.values().filter_map(|v| v.link.travel) {
+            if !incoming.contains(&t.target) {
+                let _ = incoming.try_push(t.target);
+            }
+        }
         while i < self.worlds.len() {
             if self.worlds[i].quarantined {
                 self.despawn(i, now)?;

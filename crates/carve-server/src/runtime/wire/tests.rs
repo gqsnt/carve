@@ -365,6 +365,7 @@ fn authenticated_join_and_enter_share_a_full_snapshot_cooldown() -> Result<()> {
             hub.worlds[0].game.peers[slot]
                 .as_mut()
                 .unwrap()
+                .link
                 .invite
                 .security
                 .enter_world(dest.serial);

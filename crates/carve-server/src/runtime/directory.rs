@@ -93,6 +93,40 @@ impl ServerRuntime {
         summary
     }
 
+    fn directory_for(&mut self, grants: Grants, updated: &mut u16) -> Option<Arc<[u8]>> {
+        // Private membership must never partition a shared Hub payload.
+        let grants = Grants {
+            vip: false,
+            ..grants
+        };
+        let index = self
+            .directory
+            .audiences
+            .iter()
+            .position(|a| a.grants == grants)
+            .unwrap_or(self.directory.audiences.len());
+        if *updated & (1 << index) == 0 {
+            let summary = self.summary(grants);
+            let entry = self.directory.audiences.get_mut(index);
+            if entry.as_ref().is_none_or(|a| *a.summary != summary) {
+                let bytes = summary.encode()?;
+                self.directory.encodes += 1;
+                if let Some(a) = entry {
+                    *a.summary = summary;
+                    a.bytes = bytes;
+                } else {
+                    self.directory.audiences.push(Audience {
+                        grants,
+                        summary: Box::new(summary),
+                        bytes,
+                    });
+                }
+            }
+            *updated |= 1 << index;
+        }
+
+        Some(self.directory.audiences[index].bytes.clone())
+    }
     pub(super) fn publish(&mut self) {
         // Four independent grant bits bound the cache to sixteen entries.
         let mut updated = 0u16;
@@ -101,46 +135,38 @@ impl ServerRuntime {
                 continue;
             }
             for p in 0..self.worlds[i].game.peers.len() {
-                let Some(Viewer { grants, .. }) = self.viewer_at(i, p) else {
+                let Some(viewer) = self.viewer_at(i, p) else {
                     continue;
                 };
-                // Private membership must never partition a shared Hub payload.
-                let grants = Grants {
-                    vip: false,
-                    ..grants
+                let Some(bytes) = self.directory_for(viewer.grants, &mut updated) else {
+                    continue;
                 };
-                let index = self
-                    .directory
-                    .audiences
-                    .iter()
-                    .position(|a| a.grants == grants)
-                    .unwrap_or(self.directory.audiences.len());
-                if updated & (1 << index) == 0 {
-                    let summary = self.summary(grants);
-                    let entry = self.directory.audiences.get_mut(index);
-                    if entry.as_ref().is_none_or(|a| *a.summary != summary) {
-                        let Some(bytes) = summary.encode() else {
-                            continue;
-                        };
-                        self.directory.encodes += 1;
-                        if let Some(a) = entry {
-                            *a.summary = summary;
-                            a.bytes = bytes;
-                        } else {
-                            self.directory.audiences.push(Audience {
-                                grants,
-                                summary: Box::new(summary),
-                                bytes,
-                            });
-                        }
-                    }
-                    updated |= 1 << index;
-                }
+                let status = self.worlds[i].status(viewer);
                 if let Some(peer) = &mut self.worlds[i].game.peers[p] {
-                    let _ = peer
-                        .state
-                        .share(Key::Hub, &self.directory.audiences[index].bytes);
+                    if peer.link.status.is_some() {
+                        peer.link.set_status(status);
+                    }
+                    let _ = peer.link.state.share(Key::Hub, &bytes);
                 }
+            }
+        }
+        let ids = self
+            .lobby
+            .sessions
+            .keys()
+            .copied()
+            .collect::<ArrayVec<_, { carve_net::MAX_RUNNERS }>>();
+        for id in ids {
+            let Ok(v) = self.viewer(id) else { continue };
+            let Some(bytes) = self.directory_for(v.grants, &mut updated) else {
+                continue;
+            };
+            if let Some(visitor) = self.lobby.sessions.get_mut(&id) {
+                visitor.link.set_status(carve_net::browse::Status {
+                    is_vip: v.grants.vip,
+                    place: carve_net::browse::Place::Lobby,
+                });
+                let _ = visitor.link.state.share(Key::Hub, &bytes);
             }
         }
     }

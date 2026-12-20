@@ -94,6 +94,13 @@ impl Spec {
 }
 impl ServerRuntime {
     pub(super) fn viewer(&self, id: SessionId) -> Result<Viewer> {
+        if let Some(v) = self.lobby.sessions.get(&id) {
+            return Ok(Viewer::new(
+                id,
+                v.account,
+                self.landing().context("Hub unavailable")?,
+            ));
+        }
         let (i, p) = self.locate(id).context("not connected")?;
         self.viewer_at(i, p).context("not connected")
     }
@@ -126,7 +133,9 @@ impl ServerRuntime {
         let (Some(s), Some(peer)) = (w.game.server.session(p), w.game.peers[p].as_ref()) else {
             return;
         };
-        let Some(holder) = peer.holder else { return };
+        let Some(holder) = peer.link.holder else {
+            return;
+        };
         self.grants.insert(
             s.session,
             Grant {
@@ -134,7 +143,7 @@ impl ServerRuntime {
                 epoch: w.epoch(),
                 account: s.runner.id,
                 holder,
-                expires: Grant::deadline(peer.last, s.claim, peer.last, auth::now()),
+                expires: Grant::deadline(peer.link.last, s.claim, peer.link.last, auth::now()),
                 watch: s.target().map(|t| t.session),
             },
         );

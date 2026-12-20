@@ -108,18 +108,22 @@ impl Realm {
     fn preview(&self, session: SessionId, serial: u32) -> Option<Travel> {
         let p = self.game.server.lookup(session)?;
         let peer = self.game.peers.get(p)?.as_ref()?;
-        let offer = peer.offer?;
-        let travel = peer.travel?;
-        (!self.quarantined
-            && offer.phase == Phase::Prepare
-            && offer.destination.serial == serial
-            && offer.destination.world_epoch == travel.target)
-            .then_some(travel)
+        if self.quarantined {
+            return None;
+        }
+        peer.link.preview(serial)
     }
 }
 
 impl ServerRuntime {
     fn reentry(&self, route: auth::ResumeRoute, grant: Grant) -> Option<usize> {
+        if grant.epoch == 0 {
+            let visitor = self.lobby.sessions.get(&route.session)?;
+            let t = visitor.link.preview(route.preview)?;
+            let j = self.find(t.target)?;
+            let v = self.viewer(route.session).ok()?;
+            return self.can_enter(v, j, t.watch).then_some(j);
+        }
         let i = self.find(grant.epoch)?;
         let w = &self.worlds[i];
         if route.preview != 0 {
@@ -242,7 +246,9 @@ impl ServerRuntime {
         }
         // The steady path uses two hash lookups, independent of world count.
         let token = auth::Session::routing(bytes)?;
-        let &i = self.routes.get(&(addr, token))?;
+        let Some(&i) = self.routes.get(&(addr, token)) else {
+            return self.receive_lobby((addr, token), bytes, now);
+        };
         let w = self.worlds.get_mut(i)?;
         if let Some(slot) = w.game.peer(addr, token) {
             let mut accepted = None;
@@ -302,6 +308,13 @@ impl ServerRuntime {
                     });
                     let travel = source
                         .and_then(|s| s.preview(v.id, serial))
+                        .or_else(|| {
+                            grant
+                                .filter(|g| g.epoch == 0)
+                                .and_then(|_| self.lobby.sessions.get(&v.id))?
+                                .link
+                                .preview(serial)
+                        })
                         .context("runner unavailable")?;
                     ensure!(
                         travel.target == server.world_epoch
@@ -331,7 +344,14 @@ impl ServerRuntime {
                     return Ok(());
                 };
                 let key = carve_net::chat::name_key(name)?;
-                let mut total = server.online();
+                for visitor in self.lobby.sessions.values() {
+                    ensure!(visitor.key != key, "Name in use in Hub Lobby");
+                    ensure!(
+                        visitor.account != account,
+                        "Account already connected to Hub"
+                    );
+                }
+                let mut total = server.online() + self.lobby.sessions.len();
                 let mut replacing = existing;
                 for other in left.iter().chain(right.iter()).filter(|w| !w.quarantined) {
                     let s = &other.game.server;
@@ -373,6 +393,11 @@ impl ServerRuntime {
         });
         if target.quarantined {
             return None;
+        }
+        if let Some(v) = target.game.lobby_login.take() {
+            self.admit_visitor(watch::next_session(), v, now);
+            self.traffic.joined += 1;
+            return accepted;
         }
         if target.game.traffic.joined != old {
             let p = target.game.peer(addr, token)?;

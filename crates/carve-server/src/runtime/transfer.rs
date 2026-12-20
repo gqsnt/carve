@@ -4,13 +4,15 @@ use super::*;
 
 impl ServerRuntime {
     pub(super) fn attempt(&self, id: SessionId) -> Option<(u32, u64)> {
+        if self.lobby.sessions.contains_key(&id) {
+            return Some((0, 0));
+        }
         let (i, p) = self.locate(id)?;
         let w = &self.worlds[i];
         Some((w.epoch(), w.game.server.session(p)?.runner.attempt()))
     }
 
     pub(super) fn navigate(&mut self, id: SessionId, nav: Navigate, now: Instant) -> Result<()> {
-        let (i, p) = self.locate(id).context("not connected")?;
         let (j, watch) = match nav {
             Navigate::Channel(key) => return self.request_channel(id, key, now),
             Navigate::World(g) => (self.find(g).context("runner unavailable")?, None),
@@ -24,6 +26,10 @@ impl ServerRuntime {
             self.authorize(v, &self.worlds[j], Action::for_target(watch)),
             "runner unavailable"
         );
+        if self.lobby.sessions.contains_key(&id) {
+            return self.prepare_visitor(v, j, watch, now);
+        }
+        let (i, p) = self.locate(id).context("not connected")?;
         if i == j {
             if let Some(target) = watch {
                 self.worlds[i]
@@ -37,7 +43,7 @@ impl ServerRuntime {
         }
         self.prepare(i, p, j, false, watch, now)
     }
-    fn can_enter(&self, v: Viewer, j: usize, watch: Option<SessionId>) -> bool {
+    pub(super) fn can_enter(&self, v: Viewer, j: usize, watch: Option<SessionId>) -> bool {
         let w = &self.worlds[j];
         self.authorize(v, w, Action::for_target(watch))
             && !w.evacuating
@@ -104,14 +110,14 @@ impl ServerRuntime {
             // An explicit camera on an overtime attempt may follow that
             // attempt through a re-promotion. It cannot outlive the runner.
             if s.protected_run() && !s.runner.watching()
-                || peer.travel.is_some()
+                || peer.link.travel.is_some()
                 || s.watch_only && src.server.focus(p).is_some_and(Session::protected_run)
             {
                 return Ok(());
             }
         }
         ensure!(
-            peer.travel.is_none_or(|t| t.commit.is_none()),
+            peer.link.travel.is_none_or(|t| t.commit.is_none()),
             "transfer in progress"
         );
         self.serial = self.serial.wrapping_add(1).max(1);
@@ -128,7 +134,7 @@ impl ServerRuntime {
             }),
         )?;
         let peer = src.peers[p].as_mut().context("runner missing")?;
-        peer.travel = Some(Travel {
+        peer.link.travel = Some(Travel {
             attempt: src
                 .server
                 .session(p)
@@ -148,14 +154,14 @@ impl ServerRuntime {
         let Some(peer) = game.peers[p].as_ref() else {
             return;
         };
-        let (Some(mut offer), Some(travel)) = (peer.offer, peer.travel) else {
+        let (Some(mut offer), Some(travel)) = (peer.link.offer, peer.link.travel) else {
             return;
         };
         let Some(s) = game.server.session(p) else {
             return;
         };
         let running = s.protected_run() && !s.runner.watching();
-        let ready = peer.ready.map(|v| v.ready);
+        let ready = peer.link.ready.map(|v| v.ready);
         let target = self.find(travel.target);
         let cancel = target.is_none()
             || travel.attempt != s.runner.attempt()
@@ -191,7 +197,9 @@ impl ServerRuntime {
                 let game = &mut self.worlds[i].game;
                 offer.phase = Phase::Commit;
                 if game.transition(p, Some(offer)).is_ok()
-                    && let Some(t) = game.peers[p].as_mut().and_then(|peer| peer.travel.as_mut())
+                    && let Some(t) = game.peers[p]
+                        .as_mut()
+                        .and_then(|peer| peer.link.travel.as_mut())
                 {
                     t.commit = Some(now);
                 }
@@ -200,7 +208,7 @@ impl ServerRuntime {
         }
         let game = &mut self.worlds[i].game;
         if let Some(peer) = &mut game.peers[p] {
-            peer.travel = None;
+            peer.link.travel = None;
         }
         let _ = game.transition(p, None);
         if !cancel && let Some(s) = game.server.session_mut(p) {
@@ -219,29 +227,32 @@ impl ServerRuntime {
                     let Some(peer) = peer else {
                         continue;
                     };
-                    if peer.browse.is_some()
-                        && now >= peer.browse_at
+                    if peer.link.browse.is_some()
+                        && now >= peer.link.browse_at
                         && !reads.is_full()
                         && w.game.server.session(p).is_some_and(|s| !s.browse.waiting)
-                        && let Some(request) = peer.browse.take()
+                        && let Some(request) = peer.link.browse.take()
                     {
-                        peer.browse_at = now + Duration::from_millis(80);
+                        peer.link.browse_at = now + Duration::from_millis(80);
                         reads.push((i, p, request));
                     }
-                    if let Some(nav) = peer.navigation.take()
+                    if let Some(nav) = peer.link.navigation.take()
                         && let Some(s) = w.game.server.session(p)
                     {
                         self.commands
                             .push_back(Upcall::Travel(s.session, TravelTarget::Route(nav)));
                     }
-                    if peer.enter.is_some() || peer.travel.is_some() {
-                        let _ = pending.try_push((i, p, peer.enter.take()));
+                    if peer.link.enter.is_some() || peer.link.travel.is_some() {
+                        let _ = pending.try_push((i, p, peer.link.enter.take()));
                     }
                 }
             });
         }
         for (i, p, request) in reads {
-            self.guard_world(i, |hub| hub.browse_request(i, p, request, now));
+            if let Some(s) = self.worlds[i].game.server.session(p) {
+                let id = s.session;
+                self.guard_world(i, |hub| hub.browse_request(id, request, now));
+            }
         }
         for (i, p, enter) in pending {
             self.guard_world(i, |hub| {
@@ -275,9 +286,10 @@ impl ServerRuntime {
         ensure!(i != j, "runner unavailable");
         let game = &self.worlds[i].game;
         let peer = game.peers[p].as_ref().context("disconnected")?;
-        let travel = peer.travel.context("transfer cancelled")?;
+        let travel = peer.link.travel.context("transfer cancelled")?;
         ensure!(
-            peer.offer
+            peer.link
+                .offer
                 .is_some_and(|o| o.destination == dest && o.phase == Phase::Commit)
                 && travel.commit.is_some()
                 && travel.target == dest.world_epoch,
@@ -340,6 +352,7 @@ impl ServerRuntime {
                 Ok(slot)
             })
             .context("destination quarantined during transfer")??;
+        let status = destination.status(viewer);
         let dst = &mut destination.game;
         let next = dst.server.session_mut(slot).context("new slot")?;
         let temp = std::mem::replace(&mut next.session, session);
@@ -355,11 +368,12 @@ impl ServerRuntime {
         dst.server.by_session.remove(&temp);
         dst.server.by_session.insert(session, slot);
 
-        let route = (source.invite.addr, source.invite.token);
+        let route = (source.link.invite.addr, source.link.invite.token);
         src.routes.remove(&route);
         let peer = src.peers[p].take().context("source peer")?;
-        let mut moved = Peer::new(peer.invite, peer.holder, now, dst.server.clock());
-        moved.invite.security.enter_world(dest.serial);
+        let mut moved = Peer::new(peer.link.invite, peer.link.holder, now, dst.server.clock());
+        moved.link.invite.security.enter_world(dest.serial);
+        moved.link.status = peer.link.status.map(|_| status);
         moved.event_counts = peer.event_counts;
         moved.ping_ms = peer.ping_ms;
         moved.credits = peer.credits;
@@ -385,17 +399,17 @@ impl Endpoint {
         let Some(peer) = self.peers[p].as_mut() else {
             return;
         };
-        if let Some(reply) = dest.stay(peer.invite.token) {
+        if let Some(reply) = dest.stay(peer.link.invite.token) {
             protected(
                 &net.socket,
                 &mut self.traffic,
-                peer.invite.addr,
-                &mut peer.invite.security,
+                peer.link.invite.addr,
+                &mut peer.link.invite.security,
                 &reply,
             );
         }
-        if peer.offer.is_some_and(|o| o.destination == dest) {
-            peer.travel = None;
+        if peer.link.offer.is_some_and(|o| o.destination == dest) {
+            peer.link.travel = None;
             let _ = self.transition(p, None);
             if let Some(s) = self.server.session_mut(p) {
                 s.notice(format_args!("Transfer cancelled · {err}"));

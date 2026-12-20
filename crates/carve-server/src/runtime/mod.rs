@@ -39,6 +39,9 @@ mod directory;
 #[cfg(feature = "test-support")]
 mod harness;
 mod lifetime;
+mod lobby;
+use lobby::Lobby;
+pub(crate) use lobby::Visitor;
 mod telemetry;
 use telemetry::{Exporter, Utilization};
 mod loader;
@@ -213,6 +216,7 @@ pub struct ServerRuntime {
     serial: u32,
     loader: WorldLoader,
     browser: browsing::Worker,
+    lobby: Lobby,
     blocked_request: Option<(usize, String)>,
     routes: HashMap<(SocketAddr, u64), usize>,
     grants: HashMap<SessionId, Grant>,
@@ -367,6 +371,7 @@ impl ServerRuntime {
         let rotation = Arc::new(rotation);
         let mut h = Self {
             browser: browsing::Worker::new(rotation.clone())?,
+            lobby: Lobby::new(now),
             exporter,
             shutdown: Arc::default(),
             stopped: false,
@@ -584,6 +589,10 @@ impl ServerRuntime {
             .find_map(|(i, w)| w.game.server.lookup(id).map(|p| (i, p)))
     }
     fn note(&mut self, id: SessionId, message: std::fmt::Arguments<'_>) {
+        if let Some(v) = self.lobby.sessions.get_mut(&id) {
+            v.link.notice(0, message);
+            return;
+        }
         if let Some((i, p)) = self.locate(id)
             && let Some(s) = self.worlds[i].game.server.session_mut(p)
         {
@@ -591,7 +600,7 @@ impl ServerRuntime {
         }
     }
     pub fn population(&self) -> usize {
-        self.worlds.iter().map(Realm::population).sum()
+        self.lobby.sessions.len() + self.worlds.iter().map(Realm::population).sum::<usize>()
     }
     pub fn traffic(&self) -> Traffic {
         let mut totals = self.traffic;
@@ -860,12 +869,14 @@ impl ServerRuntime {
         self.schedule(now)?;
         self.finish_reads();
         self.transfers(now);
+        self.lobby_requests(now);
         self.sample(now);
         if self.dirty || now >= self.summary_at {
             self.publish();
             self.summary_at = now + seconds(1);
             self.dirty = false;
         }
+        self.flush_lobby(now);
         Ok(())
     }
     pub fn shutdown_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
@@ -886,6 +897,7 @@ impl ServerRuntime {
                 }
             });
         }
+        self.lobby.close(&self.net, &mut self.traffic);
         self.routes.clear();
         self.grants.clear();
     }
