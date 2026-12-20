@@ -960,6 +960,9 @@ impl Lobby {
                 self.palette = None;
                 self.hits.clear();
                 self.hover = None;
+                if !matches!(entry.action, Action::Browse(BrowseAction::Result(_))) {
+                    self.browse.close_palette();
+                }
                 return self.act(entry.action);
             }
             Action::Preference(section, i) => {

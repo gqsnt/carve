@@ -58,8 +58,16 @@ pub struct Browse {
 }
 
 impl Browse {
+    fn advance_serial(&mut self) {
+        // Zero is invalid. The maximum is reserved for unsolicited notices.
+        self.serial = if self.serial >= u32::MAX - 1 {
+            1
+        } else {
+            self.serial + 1
+        };
+    }
     pub fn request(&mut self, ask: Ask) -> Request {
-        self.serial = self.serial.wrapping_add(1).max(1);
+        self.advance_serial();
         Request {
             serial: self.serial,
             ask,
@@ -89,9 +97,8 @@ impl Browse {
     }
 
     pub(super) fn find_maps(&mut self, text: &str) {
-        let Some(query) = map_query(text) else {
-            self.matches = None;
-            self.search = None;
+        let Some(query) = map_query(text).filter(|q| !q.is_empty()) else {
+            self.close_palette();
             return;
         };
         if self.search == Some(query) {
@@ -107,7 +114,14 @@ impl Browse {
         });
     }
     pub(super) fn close_palette(&mut self) {
-        self.search = None;
+        // The palette and the filtered Maps page share a reliable lane. A
+        // reply in flight for a dismissed palette is never a page refresh.
+        if self.search.take().is_some() && self.pending {
+            self.advance_serial();
+            self.queued = None;
+            self.pending = false;
+            self.sent = None;
+        }
         self.matches = None;
     }
 }
@@ -203,6 +217,7 @@ impl Lobby {
         self.live.name = Text::from(&remote.info.name).unwrap_or_default();
         self.live.online = remote.hub().map_or(0, |h| h.total);
         self.live.map = None;
+        self.live.network = true;
         self.live.bhop = remote.info.mode == Mode::Bhop;
         self.live.status = remote.status();
         self.live.directory(0, remote.hub());
@@ -517,5 +532,69 @@ impl Lobby {
             }
         }
         Ok(Intent::None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use carve_net::browse::Response;
+    use winit::keyboard::KeyCode;
+    #[test]
+    fn closing_palette_rejects_late_catalog_and_retains_filtered_page() -> Result<()> {
+        let mut m = Lobby::new(
+            Options::parse(vec!["--no-config".into(), "--no-cfg".into()])?.context("options")?,
+        );
+        m.live.current_hub = true;
+        m.open(Page::HubMaps);
+        m.live.request = None;
+        m.browse.channel = Some(2);
+        m.browse.tiers = 4;
+        m.live.query = Text::from("surf")?;
+        m.browse.catalog = Some(Box::new(Catalog {
+            total: 100,
+            page: 3,
+            ..Default::default()
+        }));
+        m.selected = 12;
+        m.offset = 7;
+        for sent in [true, false] {
+            m.palette(false);
+            m.exchange(|r| {
+                assert!(r.is_none());
+                Ok(None)
+            });
+            m.insert("bhop");
+            let mut reply = None;
+            if sent {
+                m.exchange(|r| {
+                    let r = r.context("missing palette read")?;
+                    assert!(matches!(
+                        r.ask,
+                        Ask::Catalog {
+                            channel: None,
+                            tiers: 0,
+                            ..
+                        }
+                    ));
+                    reply = Some(Response {
+                        serial: r.serial,
+                        page: Reply::Catalog(Box::default()),
+                    });
+                    Ok(None)
+                });
+            }
+            assert_eq!(m.key(KeyCode::Escape, None, false), Intent::None);
+            m.exchange(|r| {
+                assert!(r.is_none());
+                Ok(reply)
+            });
+            assert_eq!(m.browse.page(false), (3, 5));
+            assert_eq!((m.browse.channel, m.browse.tiers), (Some(2), 4));
+            assert_eq!(m.live.query.as_str(), "surf");
+            assert_eq!((m.selected, m.offset), (12, 7));
+            assert!(!m.browse.pending);
+        }
+        Ok(())
     }
 }
