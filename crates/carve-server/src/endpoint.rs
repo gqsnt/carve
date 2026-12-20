@@ -234,6 +234,7 @@ pub(crate) struct Peer {
     active: Option<carve_sim::Hash>,
     widgets: (carve_net::SessionId, u32),
     context: Option<carve_net::CourseContext>,
+    run_status: Option<carve_net::results::RunStatus>,
     menu: u32,
     tools: (u32, u8),
     #[cfg(feature = "test-support")]
@@ -269,6 +270,7 @@ impl Peer {
             active: None,
             widgets: Default::default(),
             context: None,
+            run_status: None,
             menu: 0,
             tools: (0, 0),
             #[cfg(feature = "test-support")]
@@ -1136,6 +1138,20 @@ impl Endpoint {
             }
             self.traffic.course_updates += 1;
             peer.active = Some(digest);
+        }
+        // Change-only, independent of both roster cadence and View. A
+        // rapidly rearmed timer cannot overwrite a retained crossing.
+        let result = s.run_status(v.world_epoch);
+        if peer.run_status != Some(result) {
+            if result.encode().is_none_or(|bytes| {
+                peer.link
+                    .state
+                    .publish_extension(carve_net::reliable::Extension::RunStatus, bytes)
+                    .is_err()
+            }) {
+                self.traffic.send_errors += 1;
+            }
+            peer.run_status = Some(result);
         }
         let extended = peer.link.extended || peer.link.status.is_some();
         if extended && peer.tools != s.runner.tools_revision() {

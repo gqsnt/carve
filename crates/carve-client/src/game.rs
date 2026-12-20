@@ -196,6 +196,11 @@ impl Game {
         self.link.ask(ask)
     }
 
+    pub fn run_status(&self) -> Option<carve_net::results::RunStatus> {
+        self.link.run_status().filter(|s| {
+            s.world_epoch == self.view.world_epoch && s.view_epoch == self.view.view_epoch
+        })
+    }
     pub fn context(&self) -> Option<carve_net::CourseContext> {
         #[cfg(test)]
         if let Some(c) = self.test_card {

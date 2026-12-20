@@ -176,6 +176,43 @@ impl Session {
         self.drain_notices();
     }
 
+    pub fn run_status(&self, world_epoch: u32) -> carve_net::results::RunStatus {
+        use carve_net::results::{Completion, RunStatus};
+        let r = &self.runner;
+        RunStatus {
+            world_epoch,
+            view_epoch: r.view_epoch,
+            in_start: r.in_start(),
+            in_end: r.in_end(),
+            practice_clocked: r.practice_elapsed().is_some(),
+            clocked_saves: r
+                .saves()
+                .enumerate()
+                .fold(0, |mask, (i, s)| mask | (u16::from(s.clocked) << i)),
+            completion: r.completion().map(|f| Completion {
+                serial: f.serial,
+                tick: self
+                    .last_tick
+                    .wrapping_sub(r.clock().wrapping_sub(f.clock) as u32),
+                practice: f.practice,
+                elapsed_ns: f.elapsed_ns,
+                track: f.track,
+                stage: f.stage,
+                style: f.style,
+                speed: f.speed,
+                jumps: f.jumps,
+                strafes: f.strafes,
+                sync: f.sync,
+                wr_ns: f.wr_ns,
+                pr_ns: f.pr_ns,
+                launch_rank: f.launch_rank,
+                rank: f.rank,
+                rank_gain: f.rank_gain,
+                outcome: f.outcome.map(timer_tone),
+            }),
+        }
+    }
+
     pub fn context(&self) -> CourseContext {
         let c = self.runner.context();
         CourseContext {
@@ -217,7 +254,11 @@ pub(super) fn readout(r: &Runner) -> Readout {
         checkpoint: h.checkpoint,
         checkpoints: h.checkpoints,
         single_stage: h.single_stage,
-        elapsed_ns: h.elapsed_ns,
+        elapsed_ns: if r.watching() {
+            h.elapsed_ns
+        } else {
+            r.practice_elapsed().unwrap_or(h.elapsed_ns)
+        },
         split_ns: h.split_ns,
         jumps: h.jumps,
         strafes: h.strafes,

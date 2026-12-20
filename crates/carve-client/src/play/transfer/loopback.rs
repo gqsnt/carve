@@ -735,3 +735,33 @@ fn deep_run_pointer_repeat_palette_and_board_lifecycle() -> Result<()> {
     fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+fn signed_session_receives_run_status_without_a_browse_request() -> Result<()> {
+    let Connected {
+        dir,
+        mut hub,
+        mut game,
+        ..
+    } = connect()?;
+    let start = Instant::now();
+    loop {
+        hub.poll()?;
+        game.advance(Duration::ZERO, false)?;
+        if let Some(status) = game.run_status() {
+            assert_eq!(status.world_epoch, game.view.world_epoch);
+            assert_eq!(status.view_epoch, game.view.view_epoch);
+            assert!(!status.practice_clocked && status.completion.is_none());
+            break;
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(3),
+            "missing RunStatus"
+        );
+        game.tick()?;
+        thread::sleep(Duration::from_millis(5));
+    }
+    drop((game, hub));
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}

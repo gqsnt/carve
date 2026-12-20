@@ -54,6 +54,7 @@ pub(crate) trait SessionLink: Send {
     fn mode(&self) -> Mode;
     fn features(&self) -> Features;
     fn context(&self) -> Option<CourseContext>;
+    fn run_status(&self) -> Option<carve_net::results::RunStatus>;
     fn widgets(&self) -> Definitions;
     fn map_state(&self) -> Option<&MapState>;
     fn zones(&self, track: u16) -> &[Zone];
@@ -215,6 +216,14 @@ impl SessionLink for Practice {
     }
     fn context(&self) -> Option<CourseContext> {
         Some(self.target()?.context())
+    }
+    fn run_status(&self) -> Option<carve_net::results::RunStatus> {
+        Some(
+            self.local
+                .server
+                .session(self.local.id())?
+                .run_status(self.local.server.world_epoch),
+        )
     }
     fn widgets(&self) -> Definitions {
         self.target()
@@ -416,6 +425,9 @@ impl SessionLink for Online {
     }
     fn context(&self) -> Option<CourseContext> {
         self.remote.context().copied()
+    }
+    fn run_status(&self) -> Option<carve_net::results::RunStatus> {
+        self.remote.run_status()
     }
     fn widgets(&self) -> Definitions {
         self.remote.widgets().clone()

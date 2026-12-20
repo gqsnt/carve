@@ -80,7 +80,7 @@ The HUD uses 28 little-endian words and a four-byte change mask. On an unchanged
 
 ### Reliable messages
 
-Thirteen base keys and three optional extensions map to sparse wire tags. Tags 3, 4, 12 and 16–20 are reserved. Unknown keys receive selective acknowledgements without retaining a payload. The limits below apply before fragmentation.
+Thirteen base keys and seven optional extensions map to sparse wire tags. Tags 3, 4, 12 and 16–20 are reserved. Unknown keys receive selective acknowledgements without retaining a payload. The limits below apply before fragmentation.
 
 | Tag | Key | Sender | Maximum bytes |
 |---:|---|---|---:|
@@ -100,6 +100,12 @@ Thirteen base keys and three optional extensions map to sparse wire tags. Tags 3
 | 21 | BrowseAsk | Client | 512 |
 | 22 | Browse | Server | 8,192 |
 | 23 | Tools | Server | 1,024 |
+| 24 | WatchAsk | Client | 64 |
+| 25 | WatchMeta | Server | 4,096 |
+| 26 | WatchSamples | Server | 2,048 |
+| 27 | RunStatus | Server | 128 |
+
+[RunStatus](../crates/carve-net/src/results.rs) v1 changes only on a view or world change, zone or Practice validity change, or completion update. It identifies the crossing by serial and source tick and retains its mode statistics, old records and launch rank with population. Writer results and the matching rank publication enrich that same crossing. The existing timer readout carries elapsed Practice time. Validity, start and end occupancy and clocked checkpoint bits come from RunStatus. An unclocked crossing has no time or comparisons and Practice has no ranked outcome or timer tone.
 
 The optional [browse](../crates/carve-net/src/browse.rs) and [tool](../crates/carve-net/src/tools.rs) messages start with format byte 1. BrowseAsk and Browse carry a nonzero request serial. A catalog page has up to 24 maps. A record page has up to ten rows, a server generation, the selected board and group cutoffs. The server resolves Spec and Ghost by generation and zero-based row against its own record handles. A display token can only highlight an active comparison. A failed jump leaves the visible snapshot valid.
 

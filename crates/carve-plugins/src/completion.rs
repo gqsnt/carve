@@ -7,6 +7,7 @@ use carve_db::RecordId;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Completion {
     pub serial: u64,
+    pub clock: u64,
     pub practice: bool,
     pub elapsed_ns: Option<u64>,
     pub track: u16,
@@ -108,6 +109,7 @@ impl Runner {
     pub(super) fn complete(&mut self, run: Run) {
         self.pending_finish = None;
         self.results.set(Completion {
+            clock: self.clock,
             elapsed_ns: Some(run.elapsed_ns),
             track: run.board.track,
             stage: run.board.stage,
@@ -129,6 +131,7 @@ impl Runner {
         let stats = self.timer.main.stats;
         self.results.set(Completion {
             practice: true,
+            clock: self.clock,
             elapsed_ns,
             track: self.board.track,
             stage: self.board.stage,

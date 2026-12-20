@@ -17,9 +17,24 @@ pub enum Extension {
     BrowseAsk = 21,
     Browse = 22,
     Tools = 23,
+    WatchAsk = 24,
+    WatchMeta = 25,
+    WatchSamples = 26,
+    RunStatus = 27,
 }
 impl Extension {
-    const ALL: [Self; 3] = [Self::BrowseAsk, Self::Browse, Self::Tools];
+    const ALL: [Self; 7] = [
+        Self::BrowseAsk,
+        Self::Browse,
+        Self::Tools,
+        Self::WatchAsk,
+        Self::WatchMeta,
+        Self::WatchSamples,
+        Self::RunStatus,
+    ];
+    pub const fn from_client(self) -> bool {
+        matches!(self, Self::BrowseAsk | Self::WatchAsk)
+    }
     const fn index(self) -> usize {
         KEYS + (self as usize - 21)
     }
@@ -28,6 +43,10 @@ impl Extension {
             Self::BrowseAsk => 512,
             Self::Browse => 8192,
             Self::Tools => PART,
+            Self::WatchAsk => 64,
+            Self::WatchMeta => 4096,
+            Self::WatchSamples => 2048,
+            Self::RunStatus => 128,
         }
     }
 }
@@ -448,7 +467,11 @@ impl Channel {
                     return Ok(response);
                 };
                 ensure!(
-                    server == key.map_or(extension == Some(Extension::BrowseAsk), Key::from_client),
+                    server
+                        == key.map_or(
+                            extension.is_some_and(Extension::from_client),
+                            Key::from_client
+                        ),
                     "wrong channel direction"
                 );
                 ensure!(extension.is_none() || len > 0, "empty extension");

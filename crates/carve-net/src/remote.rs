@@ -97,6 +97,7 @@ struct Handoff {
 #[derive(Default)]
 struct Sync {
     context: Option<CourseContext>,
+    run_status: Option<results::RunStatus>,
     channels: chat::Channels,
     hub: Option<Box<world::HubSummary>>,
     summary_errors: u64,
@@ -143,6 +144,11 @@ impl Sync {
                         self.browse.pop_front();
                     }
                     self.browse.push_back(reply);
+                }
+            }
+            Some((reliable::Extension::RunStatus, bytes)) => {
+                if let Some(value) = results::RunStatus::decode(&bytes) {
+                    self.run_status = Some(value);
                 }
             }
             Some((reliable::Extension::Tools, bytes)) => {
@@ -816,6 +822,9 @@ impl Remote {
             .lane
             .publish(Key::Ask, Some(ask.encode().context("invalid request")?))?;
         Ok(())
+    }
+    pub fn run_status(&self) -> Option<results::RunStatus> {
+        self.sync.run_status
     }
     pub fn context(&self) -> Option<&CourseContext> {
         self.sync.context.as_ref()

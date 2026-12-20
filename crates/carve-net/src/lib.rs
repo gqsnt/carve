@@ -9,6 +9,7 @@ pub use context::CourseContext;
 pub mod ordered;
 pub use ordered::NoticeTone;
 pub mod reliable;
+pub mod results;
 pub use browser::{Browser, Reply, query, query_while};
 pub mod hud;
 pub use hud::{Definitions, Readout, ReplayTimeline, Rewind, SlotId, TimerTone, Values, Watching};
