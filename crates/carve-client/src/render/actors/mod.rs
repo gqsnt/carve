@@ -1,6 +1,7 @@
 //! The world, live runners and ghosts share the same camera and depth buffer.
 //! Each limb or zone edge is one tapered segment. Upload only poses on screen.
 mod course;
+pub(super) use course::ZONE_KEY;
 mod pose;
 
 use super::{DEPTH, Gpu, World};

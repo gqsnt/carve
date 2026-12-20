@@ -448,3 +448,61 @@ fn optical_speed_centering_preserves_every_glyph_interval() -> Result<()> {
     assert_eq!(dropped, 0);
     Ok(())
 }
+
+#[test]
+fn zone_legend_clears_debug_and_preserves_contrast_without_allocating() -> Result<()> {
+    use crate::render::actors::ZONE_KEY;
+    fn luminance(c: Color) -> f64 {
+        let [r, g, b, _] = c.map(|v| {
+            let s = f64::from(v) / 255.;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+    let g = level(Mode::Bhop)?;
+    let a = Atlas::new(1., false)?;
+    let mut ui = Interface::default();
+    ui.debug = true;
+    let mut data = Vec::with_capacity(LIMIT);
+    let mut dropped = 0;
+    let mut c = Canvas {
+        a: &a,
+        size: [960., 540.],
+        halo: true,
+        field: None,
+        data: &mut data,
+        dropped: &mut dropped,
+    };
+    c.performance(&g, &ui);
+    let debug = c
+        .data
+        .iter()
+        .map(|q| q.rect[1] + q.rect[3] * 0.5)
+        .fold(0., f32::max);
+    c.data.clear();
+    assert_eq!(
+        allocation_counter::measure(|| c.rule_legend(&ui)).count_total,
+        0
+    );
+    assert!(c.halo);
+    let backing = c.data[0];
+    assert!(backing.rect[1] - backing.rect[3] * 0.5 >= debug + 8.);
+    assert_eq!(ZONE_KEY[2], ("Stage", [166, 82, 255, 255]));
+    let mut swatches = c.data[1..].iter().filter(|q| q.style[0] >= 0.);
+    for (name, color) in ZONE_KEY {
+        assert_eq!(swatches.next().unwrap().color, color);
+        assert!(c.width(Body, name) <= backing.rect[2] - 48.);
+        assert!(
+            (luminance(color) + 0.05) / (luminance(backing.color) + 0.05) >= 4.5,
+            "{name}"
+        );
+    }
+    assert!(swatches.next().is_none());
+    assert!((luminance(PAPER) + 0.05) / (luminance(backing.color) + 0.05) >= 4.5);
+    assert_eq!(dropped, 0);
+    Ok(())
+}

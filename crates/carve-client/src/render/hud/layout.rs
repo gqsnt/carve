@@ -62,20 +62,23 @@ impl Canvas<'_> {
         self.shape([x + 2., y - 2., 11., 4.], 1., 0., -0.8, PAPER);
     }
     fn rule_legend(&mut self, ui: &Interface) {
+        use crate::render::actors::ZONE_KEY;
         let x = self.size[0] - 200.;
-        let y = if ui.debug { 119. } else { 22. };
-        for (i, (name, color)) in [
-            ("AutoBhop", [59, 245, 255, 255]),
-            ("NoBhop", [255, 79, 107, 255]),
-            ("AntiPrespeed", [255, 155, 53, 255]),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let cy = y + 25. + 29. * i as f32;
-            self.rect([x + 18., cy - 5., 10., 10.], 3., color);
-            self.text(Body, name, x + 40., cy, PAPER);
+        let y = if ui.debug { 116. } else { 22. };
+        let row = 27.;
+        let halo = self.halo;
+        self.halo = false;
+        self.rect(
+            [x, y, 178., 18. + row * ZONE_KEY.len() as f32],
+            10.,
+            theme::BACKDROP,
+        );
+        for (i, (name, color)) in ZONE_KEY.into_iter().enumerate() {
+            let cy = y + 9. + row * (i as f32 + 0.5);
+            self.rect([x + 16., cy - 5., 10., 10.], 3., color);
+            self.text(Body, name, x + 38., cy, PAPER);
         }
+        self.halo = halo;
     }
     pub(super) fn message(&mut self, g: &Game, ui: &Interface) {
         let running =

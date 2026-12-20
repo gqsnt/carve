@@ -9,6 +9,29 @@ use carve_bsp::{
 use carve_sim::game::Map;
 use carve_sim::game::{Zone, ZoneKind};
 
+const STAGE: Vec3 = Vec3::new(0.65, 0.32, 1.);
+
+const fn swatch(rgb: Vec3) -> [u8; 4] {
+    [
+        (rgb.x * 255. + 0.5) as u8,
+        (rgb.y * 255. + 0.5) as u8,
+        (rgb.z * 255. + 0.5) as u8,
+        255,
+    ]
+}
+
+// Timing swatches follow the course tints. Movement zones use their
+// brighter HUD palette to retain separation on the dark key.
+pub(in crate::render) const ZONE_KEY: [(&str, [u8; 4]); 7] = [
+    ("Start", swatch(MINT)),
+    ("End", swatch(GOLD)),
+    ("Stage", swatch(STAGE)),
+    ("Checkpoint", swatch(BLUE)),
+    ("AutoBhop", [59, 245, 255, 255]),
+    ("NoBhop", [255, 79, 107, 255]),
+    ("AntiPrespeed", [255, 155, 53, 255]),
+];
+
 #[derive(Default)]
 pub(super) struct Lines {
     zones: Vec<Zone>,
@@ -109,7 +132,7 @@ impl Lines {
             ZoneKind::Start => MINT,
             ZoneKind::Finish => GOLD,
             ZoneKind::Checkpoint => BLUE,
-            ZoneKind::Stage => Vec3::new(0.65, 0.32, 1.),
+            ZoneKind::Stage => STAGE,
         };
         let b = z.bounds;
         if let Some(model) = world.brush_model(b, TRIGGER, u32::from(z.brush)) {
