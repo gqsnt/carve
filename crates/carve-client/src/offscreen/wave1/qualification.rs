@@ -55,7 +55,12 @@ impl Crowd {
         Ok(crowd)
     }
 
-    fn draw(&mut self, gpu: &Gpu, target: &Target, timer: Option<&mut PassTimer>) -> Result<()> {
+    fn draw(
+        &mut self,
+        gpu: &Gpu,
+        target: &Target,
+        timer: Option<&mut PassTimer>,
+    ) -> Result<Instant> {
         let p = &mut self.play;
         let calls = p.actors.ghost_calls.get();
         let hud = p.hud.calls.get();
@@ -77,6 +82,7 @@ impl Crowd {
             &target.depth,
             timer.map(|t| t.stamp(gpu)),
         )?;
+        let submitted = Instant::now();
         gpu.wait(id)?;
         ensure!(p.hud.calls.get() == hud + 1, "expected one HUD draw");
         ensure!(
@@ -91,7 +97,7 @@ impl Crowd {
             p.hud.visible() && !p.world.plan.draws.is_empty(),
             "incomplete frame"
         );
-        Ok(())
+        Ok(submitted)
     }
 
     fn input(&mut self, frame: u64, rate: u64, ticks: &mut u32) -> Result<()> {
@@ -475,6 +481,10 @@ fn paced(rate: u64, seconds: u64, comparisons: bool) -> Result<()> {
     let hud_calls = crowd.play.hud.calls.get();
     crowd.owned = 0;
     let mut elapsed = Vec::with_capacity(count as usize);
+    // Keep CPU milestones beside the pass and matching fence. The
+    // milestones split the same timed interval, never reducing its cost.
+    let mut input = Vec::with_capacity(count as usize);
+    let mut submit = Vec::with_capacity(count as usize);
     let mut wake = Vec::with_capacity(count as usize);
     let mix = crowd.counters()?;
     let start = Instant::now();
@@ -486,8 +496,11 @@ fn paced(rate: u64, seconds: u64, comparisons: bool) -> Result<()> {
         }
         let t = Instant::now();
         crowd.input(frame, rate, &mut ticks)?;
-        crowd.draw(&gpu, &target, Some(&mut timer))?;
+        let sampled = Instant::now();
+        let submitted = crowd.draw(&gpu, &target, Some(&mut timer))?;
         elapsed.push(t.elapsed().as_nanos());
+        input.push((sampled - t).as_nanos());
+        submit.push((submitted - t).as_nanos());
         hud.push(crowd.play.hud.prepare_ns);
         let position = crowd.play.game.view.player.position;
         path += last_position.distance(position);
@@ -531,6 +544,8 @@ fn paced(rate: u64, seconds: u64, comparisons: bool) -> Result<()> {
         "work hud_draws={hud_calls} path={path} owned={owned} tickrate={} hz_audio=48000",
         crowd.play.game.physics.rate.label()
     );
+    println!("input_ns={input:?}");
+    println!("submit_ns={submit:?}");
     println!("hud_ns={hud:?}");
     println!("fence_ns={elapsed:?}");
     println!("pass_ns={stamps:?}");
