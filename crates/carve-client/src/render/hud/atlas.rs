@@ -57,7 +57,7 @@ fn index(c: char) -> usize {
         '⚙' => 19,
         ' '..='~' | '\u{a0}'..='\u{17f}' => c as usize,
         '\u{400}'..='\u{4ff}' => 384 + c as usize - 0x400,
-        _ => b'?' as usize,
+        _ => 20,
     }
 }
 // Rasterize the small UI marks at atlas creation. Both typefaces and
@@ -79,6 +79,10 @@ fn symbol(c: char, size: f32, center: f32) -> (fontdue::Metrics, Vec<u8>) {
             y < 0.81
                 && y > x.abs() * 1.85 - 0.95
                 && !(x.abs() < 0.097 && ((-0.31..0.25).contains(&y) || (0.4..0.59).contains(&y)))
+        }
+        '\u{fffd}' => {
+            let r = x.abs() + y.abs();
+            (0.66..0.97).contains(&r)
         }
         '⚙' => {
             let r = x.hypot(y);
@@ -195,7 +199,10 @@ impl Atlas {
                 .map(|c| font.metrics(c, size).advance_width)
                 .fold(0., f32::max)
                 .round();
-            for c in (' '..='~')
+            // Unknown external characters occupy one visible cell. Use a
+            // neutral outline, preserving the original string for copy.
+            for c in std::iter::once('\u{fffd}')
+                .chain(' '..='~')
                 .chain('\u{a0}'..='\u{17f}')
                 .chain('\u{400}'..='\u{4ff}')
                 .chain("…›•—↑↓→←Δ−◆◀◇–⚠▾▸▶✓⚙".chars())
@@ -203,7 +210,7 @@ impl Atlas {
                 // The same 25 px face serves clocks and overlay headings.
                 // Keep the large speed face numeric and names on the multilingual faces.
                 if (f == Face::Speed || f == Face::Time && !c.is_ascii())
-                    && !"0123456789:.+-−↑↓…·–—".contains(c)
+                    && !"0123456789:.+-−↑↓…·–—\u{fffd}".contains(c)
                 {
                     continue;
                 }
@@ -215,9 +222,9 @@ impl Atlas {
                 } else {
                     font
                 };
-                let icon = "⚠▾▸▶✓⚙".contains(c);
+                let icon = "⚠▾▸▶✓⚙\u{fffd}".contains(c);
                 if selected.lookup_glyph_index(c) == 0 && c != '?' && !icon {
-                    glyphs[f as usize][index(c)] = glyphs[f as usize][index('?')];
+                    glyphs[f as usize][index(c)] = glyphs[f as usize][index('\u{fffd}')];
                     continue;
                 }
                 let (m, p) = if icon {
@@ -395,10 +402,17 @@ fn system_symbols_in_both_atlases() -> Result<()> {
     for menu in [false, true] {
         let a = Atlas::new(1.0, menu)?;
         for f in [Face::Small, Face::Body, Face::Label, Face::Mono] {
-            for c in "⚠▾▸▶✓⚙".chars() {
+            let external = a.glyph(f, '界');
+            assert_ne!(external.uv, a.glyph(f, '?').uv);
+            assert!(external.advance > 0. && external.size[0] > 0.);
+            for c in ('!'..='~').chain("…›•—↑↓→←Δ−◆◀◇–⚠▾▸▶✓⚙×·".chars())
+            {
                 let g = a.glyph(f, c);
                 assert!(g.size[0] > 0. && g.size[1] > 0.);
-                assert_ne!(g.uv, a.glyph(f, '?').uv, "{c}");
+                if c != '?' {
+                    assert_ne!(g.uv, a.glyph(f, '?').uv, "{c}");
+                }
+                assert_ne!(g.uv, a.glyph(f, '\u{fffd}').uv, "{c}");
             }
         }
     }

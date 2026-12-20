@@ -446,7 +446,9 @@ impl Canvas<'_> {
             #[cfg(test)]
             if c != '?'
                 && !c.is_whitespace()
-                && (g.advance == 0. || g.uv == self.a.glyph(f, '?').uv)
+                && (g.advance == 0.
+                    || g.uv == self.a.glyph(f, '?').uv
+                    || g.uv == self.a.glyph(f, '\u{fffd}').uv)
             {
                 self.a.missing.set(Some(c));
             }
