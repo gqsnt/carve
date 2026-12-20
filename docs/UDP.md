@@ -22,7 +22,9 @@ Before the first gameplay input, a staged client may repeat its authenticated Jo
 
 Each server prints its 32-byte Ed25519 public key as 64 hex digits at the end of its ready line. Distribute this value through an authenticated channel. The Hub signs Offers and Resume leases. The credential issuer signs player certificates and has its own key.
 
-For official addresses add a top-level table in `client.toml`. Replace the placeholders with public keys. Keys are indexed by literal socket address including the port. Use brackets around IPv6 addresses.
+The client ships [two built-in pins](../crates/carve-client/src/config/trust.rs). They cover `surf-eu.carve-rs.dev:27025` and `bhop-eu.carve-rs.dev:27026`, including their resolved addresses and direct connections to `54.38.33.101` on those ports. Connection workers resolve the original hostname independently of the directory preview. A mismatch fails admission.
+
+To add pins or explicitly override a built-in pin, add a top-level table in `client.toml`. Replace the placeholders with public keys. Keys are indexed by literal socket address including the port. Use brackets around IPv6 addresses.
 
 ```toml
 [pinned_hubs]
@@ -36,6 +38,8 @@ For official addresses add a top-level table in `client.toml`. Replace the place
 - A prepared transfer stays on its authenticated transport. A second connection for Resume or transfer preflight must verify the same signer. FastDL disables HTTP redirects, checks each file's size and SHA-256, then verifies a new catalog under the exact original key before committing staged files. A second pin permits a fresh connection, never a signer change during a download.
 
 ### Player credentials
+
+The Steam button starts a single-use loopback listener for up to 180 seconds. Only the public key, random state and port go to the browser. The client checks the returned CET3 signature against the pinned issuer and binds it to the fresh client key before saving. For local issuer tests, `auth_url` accepts HTTPS or HTTP on literal loopback with an explicit port. Changing the URL leaves the trusted issuer key unchanged. Keep `steam.ticket` private.
 
 Reissue CET2 tickets. The CET3 local ticket holds a private client seed. Only the signed certificate and fresh possession proof cross the encrypted connection. Configure trusted issuer public keys in `[auth]` or `[[auth.keys]]`. The exact signed pair `(iss, kid)` selects the issuer key. The server verifies the audience, assurance, name, issuer signature and client proof.
 
@@ -111,7 +115,7 @@ Only opted-in live and input-backed replay viewers receive WatchSamples. A slidi
 
 [RunStatus](../crates/carve-net/src/results.rs) v1 changes only on a view or world change, zone or Practice validity change, or completion update. It identifies the crossing by serial and source tick and retains its mode statistics, old records and launch rank with population. Writer results and the matching rank publication enrich that same crossing. The existing timer readout carries elapsed Practice time. Validity, start and end occupancy and clocked checkpoint bits come from RunStatus. An unclocked crossing has no time or comparisons and Practice has no ranked outcome or timer tone.
 
-The optional [browse](../crates/carve-net/src/browse.rs) and [tool](../crates/carve-net/src/tools.rs) messages start with format byte 1. BrowseAsk and Browse carry a nonzero request serial. A catalog page has up to 24 maps. A record page has up to ten rows, a server generation, the selected board and group cutoffs. The server resolves Spec and Ghost by generation and zero-based row against its own record handles. A display token can only highlight an active comparison. A failed jump leaves the visible snapshot valid.
+The optional [browse](../crates/carve-net/src/browse.rs) and [tool](../crates/carve-net/src/tools.rs) messages start with format byte 1. BrowseAsk and Browse carry a nonzero request serial. A same-transport Leave retires old actions and pending pages while preserving the client serial counter. Pages and notices share one bounded outbox per link. The server waits for the previous publication’s acknowledgement before publishing another page and activating its record handles. A catalog page has up to 24 maps. A record page has up to ten rows, a server generation, the selected board and group cutoffs. The server resolves Spec and Ghost by generation and zero-based row against its own record handles. A display token can only highlight an active comparison. A failed jump leaves the visible snapshot valid.
 
 Catalog rows and WR use the same Main · Normal board identity for times. If an inactive map needs course discovery, the worker resolves it without mounting a world and keeps only the board key and counts for that map and saved zone digest. An unavailable row has no times or counts and displays a dash for its format. Local file scans use only known SQLite metadata.
 
@@ -139,7 +143,9 @@ Hub starts with format byte 1, landing channel ID (`u16`), public population (`u
 
 Hello and public discovery always use public gravity. After the stateless cookie, a returning Prove can append a session ID and transfer serial (`u32` each) plus a 64-byte client signature binding both to the cookie and ephemeral client key. Serial zero selects the previously authorised generation when its server-side grant is still valid. A nonzero serial permits only a manifest preflight for that session's outstanding Prepare. An ordinary Join cannot redeem it. The encrypted exchange verifies the lease and account again. The old player keeps playing until Prepared, Commit and Enter succeed. Both Commit and Enter recheck access and the initiating attempt.
 
-Cold FastDL runs before admission. Each body read has a five-second stall timeout, with no global body deadline. In-session Prepare allows 90 seconds for local-only destinations and 30 minutes for destinations advertising FastDL. The active connection must keep sending inputs or Lobby heartbeats. Ten seconds of silence expires that transport. Retiring a destination can also withdraw an offer. Once the server publishes Commit, Enter still has 12 seconds.
+The Hub sets bit 31 of a nonzero transfer serial for automatic moves. The client prepares those scenes silently while gameplay continues. Explicit transfers use a clear high bit. Comparisons, preflight signatures and Enter use the entire serial in both cases. The CRV20 layout is unchanged.
+
+Cold FastDL runs before admission. Requests identify the client version and allow ten seconds for response headers. Each body read has a five-second stall timeout, with no global body deadline. In-session Prepare allows 90 seconds for local-only destinations and 30 minutes for destinations advertising FastDL. The active connection must keep sending inputs or Lobby heartbeats. Ten seconds of silence expires that transport. Retiring a destination can also withdraw an offer. Once the server publishes Commit, Enter still has 12 seconds.
 
 Automatic preparation shares a Hub-wide budget across prewarm and idle moves. It refills one credit per 8 ms and holds four credits. FastDL offers cost two credits to allow for a catalog and a final check. Other offers cost one. A locally verified authenticated transfer can skip the catalog entirely. A catalog exchange retries only a rate-limit refusal with jitter and cancellation checks. Join does not use this retry loop.
 

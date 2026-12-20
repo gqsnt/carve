@@ -10,10 +10,11 @@ cache_enabled = true
 props_dir = "props"
 auto_props = true
 steam_autodiscovery = true
+# Sign in with Steam in the Lobby to manage steam.ticket automatically.
 # auth_ticket = "client.ticket"
 
-# Use one or two verified 64-digit Ed25519 public keys per official Hub.
-# Unlisted addresses use signed trust on first use. See docs/UDP.md.
+# The two Carve EU Hubs have built-in pins. Explicit pins override them.
+# Other unlisted addresses use signed trust on first use. See docs/UDP.md.
 # [pinned_hubs]
 # "192.0.2.10:27025" = ["<active public key>", "<next public key>"]
 

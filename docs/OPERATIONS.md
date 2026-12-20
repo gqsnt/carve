@@ -10,6 +10,31 @@ Public ranked deployments must set `competition = "ranked"` and specify
 public channel to `lazy` or `above` requires `allow_dynamic_channels = true`
 in `[hub]`.
 
+## Seed a pool
+
+Build the PostgreSQL variant for both backends. For SQLite alone, the default build suffices.
+
+```sh
+cargo build --locked --release -p carve-lab --features postgres
+target/release/carve-lab seed-pool --sqlite pool.sqlite zones/manifest.json maps --props-dir props
+target/release/carve-lab seed-pool --postgres-env CARVE_DATABASE_URL zones/manifest.json maps --props-dir props
+```
+
+Pass the environment variable’s name and keep the connection string out of the command line. Each entry names a BSP stem, its matching mode, a tier from 1 to 5 and a zone source. For example, a small manifest could contain these two entries.
+
+```json
+{
+  "surf": [{"name": "surf_example", "mode": "surf", "tier": 2, "zone_source": "json", "zone_file": "surf_example.json"}],
+  "bhop": [{"name": "bhop_example", "mode": "bhop", "tier": 1, "zone_source": "bsp"}]
+}
+```
+
+JSON paths are relative to the manifest. The optional props folder supplies matching `.cvp` hulls. The seeder validates the inputs before opening the database. A JSON entry with `"validated": false` logs a skip and still registers its map and tier. BSP entries retain their native zones. Neither case clears existing saved zones.
+
+Different saved zones require `--replace`. Writes and readback happen per map. A database error or conflict can leave earlier entries applied. Resolve the cause and rerun the same manifest. Unchanged tiers and zones do not advance their publication epochs.
+
+## Hub capacity
+
 A connected lobby member uses a Hub admission slot and no world seat.
 Set `solo_reserve` in `[hub]` to the number of simultaneous private rooms.
 It defaults to zero. The EU templates reserve four. Each enabled room

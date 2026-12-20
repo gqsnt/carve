@@ -14,7 +14,9 @@ cp -n config/client.toml client.toml
 target/release/carve-client
 ```
 
-The lobby offers local maps, favorites and direct connect. Set `game` and `maps_dir` in your profile if discovery misses an installation. Paths in TOML are relative to that file. CLI overrides are relative to the working directory. Start with WASD, Space or wheel up to jump, Ctrl to duck and E to use. Try `!r` to restart and `!saveloc` followed by `!tele` for practice.
+**Hubs** lists Carve EU · Surf and Carve EU · Bhop. **Direct connect** accepts an IP address or hostname with a port. Use **Sign in with Steam** here or in **Settings → Game**. Complete the browser prompt or choose **Cancel** in Carve. The client stores a private `steam.ticket` beside your profile. **Sign out** removes that ticket. Account changes apply on your next Hub connection and leave the local player name alone.
+
+**Settings → Game** shows the CS:S installation found across Steam libraries. Set `game` and `maps_dir` in your profile if discovery misses an installation. The `--game` flag overrides the saved path. Paths in TOML are relative to that file. CLI overrides are relative to the working directory. Start with WASD, Space or wheel up to jump, Ctrl to duck and E to use. Try `!r` to restart and `!saveloc` followed by `!tele` for practice.
 
 ```sh
 CSS='/path/to/Counter-Strike Source'
@@ -32,13 +34,13 @@ Esc opens **Hubs**, **Local** and **Settings**. Ctrl+K searches maps, channels, 
 
 Connecting from Hubs opens a lobby without loading a map. Select a channel to play. Leave Channel returns to the lobby and Disconnect ends the session. Direct startup with `--connect` still joins a world. Owners and accounts with an active `vip` entitlement can use **Solo Room** from the records page on a ranked Hub with private capacity. The room uses the same rules and board. Switching its map, joining a channel or disconnecting retires the old room and clears private saves.
 
-Esc cancels a connection. During a channel transfer you can cancel and stay on the current Hub until **Entering…** appears. If the map is missing or differs, open **Technical details** for the expected hashes and searched paths. After installing the correct map, choose **Retry** to scan again and request a new offer.
+Esc cancels a connection. Scheduled rotations prepare the next map in the background. During a transfer you request, you can cancel and stay on the current Hub until **Entering…** appears. If the map is missing or differs, open **Technical details** for the expected hashes and searched paths. After installing the correct map, choose **Retry** to scan again and request a new offer.
 
 **Local** shows the best saved Main time in Normal for each map’s current database entry. Scanning the library does not open BSPs. Once a map loads, `!wr` matches the exact course and rules. Changing the spawn or timing zones can start a fresh board while the library still shows an earlier best.
 
 Use `!maps` for the current channel’s pool or **Hubs → Maps** for the whole catalog. Select a map for its records, or type `!wr` for the current map. Jump to your PR, the next faster time, a group boundary, a player or a rank. On the active map, **Spec** loads the chosen replay paused. Add comparisons with **Ghost**, press Esc to view and Space to play.
 
-Open `!ghost` for six comparison slots. Both `!ghost` and `!spec` accept `wr` or `1`, `pr`, a rank like `#5`, or `next` for the nearest faster replay within three places. Groups `g1` through `g6` select the last run in the top 1%, 5%, 15%, 30%, 50% or 100% of the board. Toggle the same comparison again to remove it, or use `!ghost off` to clear comparisons.
+Open `!ghost` for six comparison slots. Both `!ghost` and `!spec` accept `wr` or `1`, `pr`, a rank like `#5`, or `next` for the nearest faster replay within three places. Groups `g1` through `g6` select the last run in the top 1%, 5%, 15%, 30%, 50% or 100% of the board. Comparison ghosts fade from full coverage at 300 units to invisible at 150. Toggle the same comparison again to remove it, or use `!ghost off` to clear comparisons.
 
 After a finish, use `!ghost save s1` within 30 seconds. The three personal slots `s1`–`s3` last for this map and session. Try `!spec s1`, `!ghost s1` or `!ghost clear s1`. Clear an occupied slot before saving another run.
 
@@ -46,17 +48,19 @@ Use `!spec` to watch WR, leave a replay or resume it where you left off. An expl
 
 Hold **Tab** to see course times and players on either side of your sights. In play, right-click once to unlock the pointer until you release Tab. Click **Spec** beside a runner to follow them. In Watch, Tab gives you the pointer immediately. Use the buttons below the board or Left and Right to switch live runners. The commands are `!spec live prev` and `!spec live next`.
 
-Type `!p` during playback to practice from that frame. If the position is blocked, step one tick and try again. Use `!saveloc` for up to 15 checkpoints and `!cp` or `!saves` to browse them. Use `!style` to change movement style. Delete the selected checkpoint with `!delsave`, a numbered one with `!delsave 3`, or all with `!clearsaves`.
+Type `!p` during playback to practice from that frame. Carve saves and selects the frame so `!tele` restores its pose, speed and clock. If all 15 slots are full, Practice still starts and keeps every existing save. If the position is blocked, step one tick and try again. Use `!saveloc` for up to 15 checkpoints and `!cp` or `!saves` to browse them. Use `!style` to change movement style. Delete the selected checkpoint with `!delsave`, a numbered one with `!delsave 3`, or all with `!clearsaves`.
 
 The Practice clock is unranked. It carries the time from a run or replay, resets in Start and runs on exit. Noclip and stage or end teleports disable time comparisons. Re-enter Start or restore a clocked checkpoint to enable them again. Tab shows the current save and your actual checkpoint bindings.
 
-After five seconds or beyond stage one, actions that interrupt your run need confirmation. Hold a bound key or mouse button for 350 ms, or release early to cancel. For a typed command, menu click or wheel bind, repeat the same action within three seconds. Keep Tab held to confirm a scoreboard click. This covers restarting, entering practice, loading a save, watching and switching maps. Type `say !p` to send the literal text `!p` to world chat.
+After five seconds or beyond stage one, actions that interrupt your run need confirmation. Hold a bound key or mouse button for 350 ms, or tap and press it again within 1.5 seconds of release. Esc cancels the confirmation. For a typed command, menu click or wheel bind, repeat the same action within three seconds. Keep Tab held to confirm a scoreboard click. This covers restarting, entering practice, loading a save, watching and switching maps. Type `say !p` to send the literal text `!p` to world chat.
 
-Open **`!ssj`** to choose jump statistics and preview a local chat line. Try `!ssj every`, `!ssj 6` for the sixth jump, or `!ssj off`. The first takeoff shows speed alone. Later jumps can include gain, sync, efficiency, strafes, height and air ticks. The **ssj** chat filter controls visibility. Watching uses the runner’s movement ticks. Older replays without recorded inputs have no jump reports and show a dash for sync.
+Open **`!ssj`** to choose jump statistics and preview a local chat line. Try `!ssj every`, `!ssj 6` for the sixth jump, or `!ssj off`. The first takeoff shows speed alone. Later jumps can include gain, sync, efficiency, strafes, height and air ticks. Efficiency compares actual speed gain with the sum of the possible perpendicular gains at each tick’s incoming speed. The **ssj** chat filter controls visibility. Watching uses the runner’s movement ticks. Older replays without recorded inputs have no jump reports and show a dash for sync.
 
 The **finish** stays above the crosshair for five seconds or until you leave the end zone, whichever is later. Tab temporarily hides it and keeps a copy with the course times. Esc dismisses it and opens Pause immediately.
 
-In Bhop, touch the Start floor to arm the timer. Run up to your normal weapon or style speed, then jump and air-strafe freely. Landing back inside trims your speed and requires a fresh jump after a grounded release. Flying back through Start cancels the run. Special maps can specify a physical ceiling. Surf keeps its zone limit, often 350 u/s, and launch pad exceptions. Explicit anti-prespeed gates still apply. The `+left` and `+right` turnbinds and `cl_yawspeed` apply to Surf only.
+In Bhop, touch the Start floor to arm the timer. Circle-strafe on the ground before jumping. With a 260 u/s run speed the Start ceiling is 290 u/s. It scales with weapon and style speed. You can air-strafe freely on the first jump. Landing back inside trims your speed and requires a fresh jump after a grounded release. Flying back through Start cancels the run. Special maps can specify a physical ceiling. Surf keeps its zone limit, often 350 u/s, and launch pad exceptions. Explicit anti-prespeed gates still apply. The `+left` and `+right` turnbinds and `cl_yawspeed` apply to Surf only.
+
+**F8** toggles the zone outlines and a color key for Start, End, Stage, Checkpoint, AutoBhop, NoBhop and AntiPrespeed.
 
 **Ctrl+V** cycles Normal → Clean → Full. **Ctrl+Shift+V** cycles backwards. Clean hides all passive displays, including zone outlines and paused transport. Hold Tab for the board and Watch controls. Full adds vertical speed, a key pad and a turn rail. In play it keeps stage progress visible and adds Bhop sync below speed and splits. In Watch, Bhop shows live sync or final run sync beside stage progress in both Normal and Full.
 

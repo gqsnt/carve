@@ -4,6 +4,13 @@
 
 Upgrade both endpoints to [CRV20 + CRS2 and CET3](docs/UDP.md). Start with [server setup and upgrades](README.md#host-on-loopback). Both databases use [schema v11](docs/STORAGE.md). The [v3 decision record](docs/ADR_V3_FREEZE.md) sets the protocol and rollout boundaries.
 
+## Wave 2.6d · Connections and movement
+
+1. Open Hubs and check both EU entries. Start Steam sign-in, browse while waiting and cancel. Try a complete sign-in and check **Settings → Game** after restarting. Sign out and verify the next connection uses the guest profile. Check the detected CS:S path and try a hostname in Direct connect.
+2. Keep practicing during a scheduled rotation. Check that the countdown leaves controls available and an explicit channel switch still shows its own loading dialog.
+3. In Bhop, circle-strafe on the Start floor, jump and land back inside. Check the landing lock. During a protected run, try a single tap and wait two seconds, then try two quick taps. From a replay, use `!p` and immediately restore with `!tele`. Repeat with all 15 slots full.
+4. For local visual checks use the capture variables below with `wave26d_gallery`. It uses a disposable loopback issuer. Open `artifacts/wave2_6d/review.html` to compare the two resolutions.
+
 ## Wave 2.6c · Play, Watch and Practice
 
 The [movement guide](README.md#movement-tools) covers the new controls. Presentation data uses four optional [extension lanes](docs/UDP.md) alongside the existing CRV20 frames. The database and simulation formats stay the same.
@@ -83,7 +90,7 @@ Use the [build instructions](README.md#build-and-play). For a disposable profile
 2. Hold Tab while steering. Look for Bhop jumps and sync or Surf stage and speeds in the scoreboard footer. Test 1–3 with Tab held, in Run and in Practice. Open chat while holding a direction, release, type a movement letter and close. Check for clean stops and unchanged aim. Open Esc while moving and resume with the direction still held.
 3. In Settings → Binds, try a wheel direction and modifier chord, then Swap and Replace. Bind Turn Left and Turn Right and adjust Turn Speed. Check that they rotate in Surf only. Try the Crosshair tab’s styles, size, gap, thickness, opacity, colour and outline. Reopen the same profile to check persistence.
 4. Type `!wr`, `!styles` and `!maps` in turn. Use arrows, Enter, Esc and the mouse. Search with Ctrl+K. Check the two available styles, try a missing local map, switch track and style on the records page and play a compatible replay. Save a location and select it from `!cp`. Open chat or console and cycle Ctrl+H while scrolling. Check that ordinary messages and repeated restarts stay out of active Flow with both Calm settings on.
-5. After five seconds or Stage 1, tap a practice or watch action and release it before the hold indicator fills. The timer should survive. Hold for 350 ms to commit. Watch a live runner and a replay, switch focus with 1–4 and seek. Check arrows, jump pulse, duck and turn dot. Only Surf should have turnbind chevrons. Use `!spec off` to return to the parked player.
+5. After five seconds or Stage 1, tap a practice or watch action and release it before the hold indicator fills. The timer should survive. Wait two seconds and hold for 350 ms to commit. Watch a live runner and a replay, switch focus with 1–4 and seek. Check arrows, jump pulse, duck and turn dot. Only Surf should have turnbind chevrons. Use `!spec off` to return to the parked player.
 6. Cross a stage and check the short split. Finish the map and check the immediate time, any later confirmed award and the four-second transition to a corner summary, including after a finish teleport. Restart immediately after another finish and look for stale awards. In Practice, expect a quiet unranked finish.
 
 ## Replay the Wave 1.7.1 findings
