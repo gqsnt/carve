@@ -349,13 +349,13 @@ impl Session {
             self.screen = Screen::menu(&self.display)?;
         }
         self.display.window.set_title("Carve");
+        self.lobby.live = Default::default();
         self.lobby.open(Page::Home);
         self.lobby.options.connect = None;
         self.lobby.options.path = None;
         self.lobby.options.props = None;
         self.lobby.options.commands.clear();
         self.link_attempt = None;
-        self.lobby.live = Default::default();
         self.dirty = true;
         self.grab();
         println!("Menu  {} local maps", self.lobby.maps.files().len());
@@ -390,7 +390,6 @@ impl Session {
         self.lobby.hover = None;
         self.lobby.note = None;
         self.link_attempt = None;
-        self.lobby.live = Default::default();
         self.dirty = true;
         self.grab();
         println!("Loading  {label}");
@@ -546,7 +545,7 @@ impl Session {
                 self.load(name)?;
             }
         }
-        if matches!(&self.screen, Screen::Game(p) if p.paused()) && self.lobby.pending {
+        if matches!(&self.screen, Screen::Game(p) if p.paused()) {
             self.lobby.poll();
         }
         if let Screen::Game(play) = &mut self.screen {

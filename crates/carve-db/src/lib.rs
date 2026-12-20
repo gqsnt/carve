@@ -28,7 +28,7 @@ pub use carve_sim::game::{MAX_ZONES, Zone, ZoneKind};
 pub use carve_sim::{ContentIdentity, Hash, SimVersion};
 use carve_sim::{Style, TickRate, game::Revision};
 use sha2::{Digest, Sha256};
-pub use sqlite::Sqlite;
+pub use sqlite::{LocalMap, Sqlite, local_library};
 
 pub const MAX_REPLAY: usize = 16 * 1024 * 1024;
 

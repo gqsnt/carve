@@ -21,6 +21,7 @@ mod menus;
 mod view;
 mod watch;
 pub use arena::{Arena, MapRules, Rules, map_name};
+pub use carve_db::{LocalMap, local_library};
 pub use catalog::{Catalog, MapFile, catalog};
 pub use endpoint::{Buffers, Traffic};
 pub use local::{Local, LocalFrame};

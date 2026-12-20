@@ -38,7 +38,11 @@ pub enum Action {
     Filter(Option<Mode>),
     Row(usize),
     Favorite(usize),
-    Recent(bool),
+    Directory(Directory),
+    Tier(u8),
+    ResetFilters,
+    Play(usize),
+    Connect(usize),
     Add,
     ToggleFavorite,
     Setting(usize),
@@ -60,6 +64,7 @@ pub enum Action {
     Command(&'static str),
     Style(carve_sim::Style),
     Local(usize),
+    Hub(usize),
     World(carve_net::world::Navigate),
     Board { style: bool, forward: bool },
     Ask(Choice),
@@ -78,13 +83,21 @@ impl Hit {
         x >= l && x < l + w && y >= t && y < t + h
     }
 }
-pub const HOME: [(Action, &str); 5] = [
-    (Action::Open(Page::Maps), "Play local"),
-    (Action::Open(Page::Favorites), "Server favorites"),
-    (Action::Open(Page::Connect), "Direct connect"),
-    (Action::Open(Page::Settings), "Settings"),
-    (Action::Quit, "Quit game"),
-];
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Directory {
+    #[default]
+    Hubs,
+    Favorites,
+    Recent,
+}
+#[derive(Clone, Copy)]
+struct Route {
+    page: Page,
+    section: Section,
+    selected: usize,
+    offset: usize,
+    directory: Directory,
+}
 
 pub struct Lobby {
     #[cfg(feature = "audio")]
@@ -99,7 +112,13 @@ pub struct Lobby {
     pub palette: Option<Box<Palette>>,
     pub modifiers: u8,
     held_modifier: Option<Key>,
-    pub home: usize,
+    history: Vec<Route>,
+    pub directory: Directory,
+    hubs: Vec<Endpoint>,
+    probes: Vec<SocketAddr>,
+    pub tiers: u16,
+    pub metadata: Vec<carve_server::LocalMap>,
+    snapshot: Option<std::sync::mpsc::Receiver<Vec<carve_server::LocalMap>>>,
     pub selected: usize,
     pub offset: usize,
     pub visible: usize,
@@ -107,7 +126,7 @@ pub struct Lobby {
     pub filtered: Vec<usize>,
     pub filter: Option<Mode>,
     pub search: Text,
-    pub recent: bool,
+
     pub direct: Text,
     pub hits: Vec<Hit>,
     pub hover: Option<Action>,
@@ -166,7 +185,13 @@ impl Lobby {
             held_modifier: None,
             question: None,
             map_issue: None,
-            home: 0,
+            history: Vec::new(),
+            directory: Default::default(),
+            hubs: vec![],
+            probes: vec![],
+            tiers: 0,
+            metadata: vec![],
+            snapshot: None,
             selected: 0,
             offset: 0,
             visible: 8,
@@ -174,7 +199,7 @@ impl Lobby {
             filtered: vec![],
             filter: None,
             search: Text::new(),
-            recent: false,
+
             direct: Text::new(),
             hits: Vec::with_capacity(224),
             hover: None,
@@ -227,7 +252,42 @@ impl Lobby {
     pub fn message(&mut self, msg: impl Into<String>) {
         self.note = Some((msg.into(), false));
     }
+    pub fn root(&self) -> bool {
+        self.history.is_empty()
+    }
+    pub fn directory_page(&self) -> bool {
+        self.page == Page::Favorites || self.page == Page::Home && !self.live.current_hub
+    }
+    fn visit(&mut self, page: Page) {
+        if self.page != page
+            && !matches!(
+                (self.page, page),
+                (Page::Settings | Page::Binds, Page::Settings | Page::Binds)
+            )
+        {
+            if self.history.len() >= 24 {
+                self.history.remove(0);
+            }
+            self.history.push(Route {
+                page: self.page,
+                section: self.section,
+                selected: self.selected,
+                offset: self.offset,
+                directory: self.directory,
+            });
+        }
+        self.show(page);
+    }
     pub fn open(&mut self, page: Page) {
+        self.history.clear();
+        self.directory = if page == Page::Favorites {
+            Directory::Favorites
+        } else {
+            Directory::Hubs
+        };
+        self.show(page);
+    }
+    fn show(&mut self, page: Page) {
         if !matches!(page, Page::Settings | Page::Binds) {
             #[cfg(feature = "audio")]
             {
@@ -236,7 +296,7 @@ impl Lobby {
             }
             self.options.profile.flush();
         }
-        if page != Page::Favorites {
+        if !matches!(page, Page::Favorites | Page::Home | Page::Connect) {
             self.browser = Browser::default();
             self.pending = false;
         }
@@ -264,14 +324,15 @@ impl Lobby {
         self.replace = false;
         self.console.modal = ClientModal::Play;
         self.console.text.clear_input();
-        if let Some(i) = HOME.iter().position(|(a, _)| *a == Action::Open(page)) {
-            self.home = i;
-        }
         match page {
-            Page::Favorites => self.refresh(),
+            _ if self.directory_page() => self.refresh(),
+            Page::Settings if self.section == Section::Binds => self.section = Section::Game,
             Page::Binds => self.rebuild_binds(),
             Page::Maps => self.filter_maps(),
-            Page::Connect => self.replace = true,
+            Page::Connect => {
+                self.replace = true;
+                self.refresh();
+            }
             _ => (),
         }
     }
@@ -287,6 +348,33 @@ impl Lobby {
                 self.library_error = Some(format!("{e:#}"));
             }
         }
+        self.metadata = vec![Default::default(); self.maps.files().len()];
+        self.snapshot = None;
+        if let Some(path) = self.options.db.clone().filter(|p| p.is_file()) {
+            let names: Vec<_> = self
+                .maps
+                .files()
+                .iter()
+                .map(|m| m.name.to_ascii_lowercase())
+                .collect();
+            let (send, recv) = std::sync::mpsc::sync_channel(1);
+            if std::thread::Builder::new()
+                .name("carve-library".into())
+                .spawn(move || {
+                    if let Ok(data) = carve_server::local_library(&path) {
+                        let _ = send.send(
+                            names
+                                .iter()
+                                .map(|name| data.get(name).copied().unwrap_or_default())
+                                .collect(),
+                        );
+                    }
+                })
+                .is_ok()
+            {
+                self.snapshot = Some(recv);
+            }
+        }
         self.filter_maps();
     }
 
@@ -298,8 +386,12 @@ impl Lobby {
                 .files()
                 .iter()
                 .enumerate()
-                .filter(|(_, m)| {
-                    self.filter.is_none_or(|f| Mode::for_map(&m.name) == f)
+                .filter(|(i, m)| {
+                    (self.tiers == 0
+                        || self.tiers
+                            & (1 << self.metadata.get(*i).and_then(|r| r.tier).unwrap_or(0))
+                            != 0)
+                        && self.filter.is_none_or(|f| Mode::for_map(&m.name) == f)
                         && carve_net::menu::fuzzy(query, &m.name).is_some()
                 })
                 .map(|(i, _)| i),
@@ -317,7 +409,11 @@ impl Lobby {
     }
     pub fn endpoints(&self) -> &[Endpoint] {
         let c = &self.options.profile.data;
-        if self.recent { &c.recent } else { &c.favorites }
+        match self.directory {
+            Directory::Hubs => &self.hubs,
+            Directory::Recent => &c.recent,
+            Directory::Favorites => &c.favorites,
+        }
     }
     pub fn favorite(&self, addr: SocketAddr) -> bool {
         self.options
@@ -340,6 +436,7 @@ impl Lobby {
         } else {
             "Removed from favorites"
         });
+        self.refresh();
         self.bound();
         Ok(())
     }
@@ -361,31 +458,61 @@ impl Lobby {
             self.rescan();
             return;
         }
+        let c = &self.options.profile.data;
+        self.hubs.clone_from(&c.favorites);
+        for item in &c.recent {
+            if !self.hubs.iter().any(|e| e.address == item.address) {
+                self.hubs.push(item.clone());
+            }
+        }
+        self.probes = if self.page == Page::Connect {
+            address(&self.direct).into_iter().collect()
+        } else {
+            self.endpoints().iter().map(|e| e.address).collect()
+        };
         self.probe = Some(Instant::now());
         self.replies.clear();
         self.pending = false;
-        let c = &self.options.profile.data;
-        let entries = if self.recent { &c.recent } else { &c.favorites };
-        match self.browser.refresh(entries.iter().map(|e| e.address)) {
-            Ok(()) => self.pending = !entries.is_empty(),
-            Err(err) => self.error(err),
+        if !self.probes.is_empty() {
+            match self.browser.refresh(self.probes.iter().copied()) {
+                Ok(()) => self.pending = true,
+                Err(err) => self.error(err),
+            }
         }
     }
 
-    /// The window can sleep indefinitely on static pages. On the favorites
-    /// page only probe while visible and stop polling once every row replies.
     pub fn wake_after(&self) -> Option<Duration> {
-        if self.page != Page::Favorites || self.loading.is_some() {
+        if self.loading.is_some() {
             return None;
         }
-        if self.pending {
+        if self.snapshot.is_some() || self.pending {
             return Some(Duration::from_millis(16));
         }
-        let elapsed = self.probe?.elapsed();
-        Some(Duration::from_secs(8).saturating_sub(elapsed))
+        if !self.directory_page() && self.page != Page::Connect || self.probes.is_empty() {
+            return None;
+        }
+        Some(Duration::from_secs(8).saturating_sub(self.probe?.elapsed()))
     }
+
     pub fn poll(&mut self) -> bool {
-        if self.page != Page::Favorites || self.loading.is_some() {
+        if self.loading.is_some() {
+            return false;
+        }
+        if let Some(recv) = &self.snapshot {
+            match recv.try_recv() {
+                Ok(data) => {
+                    self.snapshot = None;
+                    self.metadata = data;
+                    if self.page == Page::Maps && self.tiers != 0 {
+                        self.filter_maps();
+                    }
+                    return true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.snapshot = None,
+                Err(_) => {}
+            }
+        }
+        if !self.directory_page() && self.page != Page::Connect || self.probes.is_empty() {
             return false;
         }
         let elapsed = self.probe.map_or(Duration::MAX, |at| at.elapsed());
@@ -397,10 +524,8 @@ impl Lobby {
             return false;
         }
         let before = self.replies.len();
-        let c = &self.options.profile.data;
-        let entries = if self.recent { &c.recent } else { &c.favorites };
         if let Err(e) = self.browser.poll(|reply| {
-            if entries.iter().any(|e| e.address == reply.address) {
+            if self.probes.contains(&reply.address) {
                 self.replies.push(reply);
             }
         }) {
@@ -408,14 +533,15 @@ impl Lobby {
             self.pending = false;
             return true;
         }
-        self.pending = self.replies.len() < entries.len() && elapsed < Duration::from_millis(1600);
+        self.pending =
+            self.replies.len() < self.probes.len() && elapsed < Duration::from_millis(1600);
         before != self.replies.len() || !self.pending
     }
 
     pub fn count(&self) -> usize {
         match self.page {
             Page::Maps => self.filtered.len(),
-            Page::Favorites => self.endpoints().len(),
+            _ if self.directory_page() => self.endpoints().len(),
             Page::Home => self.live.rows().count(),
             Page::Settings => self.section.fields(&self.options).len(),
             Page::Binds => self.rows.len(),
@@ -436,24 +562,22 @@ impl Lobby {
         (selected, offset)
     }
     fn shift(&mut self, n: isize) {
-        if self.page == Page::Home && self.count() == 0 {
-            self.home = (self.home as isize + n).rem_euclid(HOME.len() as isize) as usize;
-        } else {
-            self.selected = self.selected.saturating_add_signed(n);
-            self.bound();
-        }
+        self.selected = self.selected.saturating_add_signed(n);
+        self.bound();
         self.hover = None;
     }
     fn go(&mut self) -> Result<Intent> {
         match self.page {
-            Page::Home if self.count() == 0 => self.act(HOME[self.home].0),
+            Page::Home if self.directory_page() && self.count() == 0 => {
+                self.act(Action::Open(Page::Maps))
+            }
             Page::Maps => {
                 let map = self.map(self.selected).context("Select a local map")?;
                 Ok(Intent::Map(
                     Text::from(&map.name).ok().context("Map name too long")?,
                 ))
             }
-            Page::Favorites => {
+            _ if self.directory_page() => {
                 let row = self
                     .endpoints()
                     .get(self.selected)
@@ -559,20 +683,51 @@ impl Lobby {
                     Intent::None
                 });
             }
-            Action::Back if self.has_session() && self.page != Page::Binds => {
-                if self.live.sheet.is_some() {
-                    return self.choose(Choice::Close);
+            Action::Open(Page::Home) => self.open(Page::Home),
+            Action::Open(page) => self.visit(page),
+            Action::Back => {
+                if let Some(route) = self.history.pop() {
+                    self.directory = route.directory;
+                    self.section = route.section;
+                    self.show(route.page);
+                    self.selected = route.selected;
+                    self.offset = route.offset;
+                    self.bound();
+                } else if self.has_session() {
+                    if self.live.sheet.is_some() {
+                        return self.choose(Choice::Close);
+                    }
+                    return Ok(Intent::Resume);
+                } else {
+                    self.open(Page::Home);
                 }
-                return Ok(Intent::Resume);
             }
-            Action::Open(page) => self.open(page),
-            Action::Back => self.open(if self.page == Page::Binds {
-                Page::Settings
-            } else {
-                Page::Home
-            }),
+            Action::Play(i) | Action::Connect(i) => {
+                self.selected = i;
+                return self.go();
+            }
+            Action::Tier(t) if t <= 8 => {
+                self.tiers ^= 1 << t;
+                self.filter_maps();
+            }
+            Action::Tier(_) => {}
+            Action::ResetFilters => {
+                self.tiers = 0;
+                self.filter = None;
+                self.search.clear();
+                self.filter_maps();
+            }
             Action::Go => return self.go(),
-            Action::Quit => return Ok(Intent::Quit),
+            Action::Quit
+                if self.page == Page::Home
+                    && self.root()
+                    && self.directory == Directory::Hubs
+                    && !self.has_session()
+                    && !self.live.current_hub =>
+            {
+                return Ok(Intent::Quit);
+            }
+            Action::Quit => {}
             Action::Console if self.has_session() => return Ok(Intent::Console),
             Action::Console => {
                 self.console.options = self.options.profile.data.hud.options;
@@ -611,6 +766,7 @@ impl Lobby {
                     self.filter_maps();
                 } else {
                     self.direct.clear();
+                    self.refresh();
                 }
                 self.note = None;
             }
@@ -618,15 +774,18 @@ impl Lobby {
                 self.filter = mode;
                 self.filter_maps();
             }
-            Action::Recent(recent) => {
-                self.recent = recent;
+            Action::Directory(directory) => {
+                if !self.directory_page() {
+                    self.visit(Page::Favorites);
+                }
+                self.directory = directory;
                 self.selected = 0;
                 self.offset = 0;
                 self.refresh();
             }
             Action::Add => {
                 self.direct.clear();
-                self.open(Page::Connect);
+                self.visit(Page::Connect);
             }
             Action::ToggleFavorite => {
                 let addr = address(&self.direct)?;
@@ -661,7 +820,7 @@ impl Lobby {
                 return self.setting(setting);
             }
             Action::Section(section) => {
-                self.open(if section == Section::Binds {
+                self.visit(if section == Section::Binds {
                     Page::Binds
                 } else {
                     Page::Settings
@@ -711,7 +870,7 @@ impl Lobby {
                 return self.act(entry.action);
             }
             Action::Preference(section, i) => {
-                self.open(if section == Section::Binds {
+                self.visit(if section == Section::Binds {
                     Page::Binds
                 } else {
                     Page::Settings
@@ -725,11 +884,19 @@ impl Lobby {
                     return self.setting(field);
                 }
             }
-            Action::Local(i) => {
-                let m = self.maps.files().get(i).context("No local map")?;
-                return Ok(Intent::Map(
-                    Text::from(&m.name).ok().context("Map name too long")?,
+            Action::Hub(i) => {
+                return Ok(Intent::Connect(
+                    self.hubs.get(i).context("Unknown hub")?.address,
                 ));
+            }
+            Action::Local(i) => {
+                ensure!(i < self.maps.files().len(), "No local map");
+                self.search.clear();
+                self.filter = None;
+                self.tiers = 0;
+                self.visit(Page::Maps);
+                self.selected = i;
+                self.bound();
             }
             Action::World(to) => return Ok(Intent::Navigate(to)),
             Action::Choose(i) => return self.choose_row(i),
@@ -749,6 +916,33 @@ mod tests {
     use super::*;
     use std::{fs, path::Path};
     use winit::keyboard::KeyCode::*;
+
+    #[test]
+    fn shell_navigation_preserves_context_and_cannot_quit_by_escape() -> Result<()> {
+        let mut m = Lobby::new(
+            Options::parse(vec!["--no-config".into(), "--no-cfg".into()])?.context("options")?,
+        );
+        assert!(m.directory_page() && m.root());
+        m.action(Action::Open(Page::Maps));
+        m.action(Action::Section(Section::Video));
+        m.palette(false);
+        m.key(PageDown, None, false);
+        assert_eq!(m.palette.as_ref().unwrap().selected, 8);
+        m.key(PageUp, None, false);
+        assert_eq!(m.palette.as_ref().unwrap().selected, 0);
+        for page in [Page::Settings, Page::Maps, Page::Home, Page::Home] {
+            assert_eq!(m.key(Escape, None, false), Intent::None);
+            assert_eq!(m.page, page);
+        }
+        m.live.map = Some("surf_test".try_into()?);
+        m.open(Page::Maps);
+        m.action(Action::Section(Section::Game));
+        assert_eq!(m.key(Escape, None, false), Intent::None);
+        assert_eq!(m.page, Page::Maps);
+        assert_eq!(m.key(Escape, None, false), Intent::Resume);
+        assert_eq!(m.action(Action::Quit), Intent::None);
+        Ok(())
+    }
 
     #[test]
     fn quick_height_cycles_only_the_active_editor() -> Result<()> {

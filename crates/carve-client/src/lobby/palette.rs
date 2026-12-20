@@ -13,7 +13,7 @@ pub struct Match {
 #[derive(Default)]
 pub struct Palette {
     pub query: Text,
-    pub results: arrayvec::ArrayVec<Match, 9>,
+    pub results: Vec<Match>,
     pub selected: usize,
     resume: bool,
 }
@@ -22,25 +22,13 @@ impl Palette {
         let Some(score) = fuzzy(&self.query, label) else {
             return;
         };
-        let index = self.results.partition_point(|r| r.score <= score);
-        if index >= self.results.capacity() {
-            return;
-        }
-        let Ok(label) = Text::from(label) else {
-            return;
-        };
-        if self.results.is_full() {
-            self.results.pop();
-        }
-        self.results.insert(
-            index,
-            Match {
-                group,
-                label,
-                action,
-                score,
-            },
-        );
+        let Ok(label) = Text::from(label) else { return };
+        self.results.push(Match {
+            group,
+            label,
+            action,
+            score,
+        });
     }
 }
 impl Lobby {
@@ -62,14 +50,32 @@ impl Lobby {
         p.results.clear();
         p.selected = 0;
         if self.live.map.is_some() {
-            p.add("Run", "Restart", Action::Command("!r"));
+            for (name, cmd) in [
+                ("Maps  !maps", "!maps"),
+                ("Current map WR  !wr", "!wr"),
+                ("Ghosts  !ghost", "!ghost"),
+                ("Checkpoints  !cp", "!cp"),
+                ("Style  !style", "!style"),
+                ("Restart  !r", "!r"),
+                ("Toggle practice  !p", "!p"),
+            ] {
+                p.add("Run", name, Action::Command(cmd));
+            }
             p.add("Replay", "Watch WR", Action::Command("!spec wr"));
-            p.add("Ranks", "World records", Action::Open(Page::Ranks));
+
             p.add("Practice", "Toggle zones", Action::Zones);
             p.add("Practice", "Noclip", Action::Command("!noclip"));
-            p.add("Practice", "Toggle practice", Action::Command("!p"));
+
             p.add("Settings", "HUD Studio", Action::Studio);
-            p.add("Session", "Disconnect", Action::Disconnect);
+            p.add(
+                "Session",
+                if self.live.current_hub {
+                    "Disconnect"
+                } else {
+                    "Leave Map"
+                },
+                Action::Disconnect,
+            );
             for d in &self.live.worlds {
                 if let Some(to) = d.to {
                     p.add("Channel", &d.row.label, Action::World(to));
@@ -78,6 +84,10 @@ impl Lobby {
             for style in carve_sim::Style::ALL {
                 p.add("Style", style.label(), Action::Style(style));
             }
+        }
+        p.add("Play", "Hubs", Action::Open(Page::Home));
+        for (i, e) in self.hubs.iter().enumerate() {
+            p.add("Hub", &e.name, Action::Hub(i));
         }
         p.add("Play", "Local maps", Action::Open(Page::Maps));
         p.add("Play", "Direct connect", Action::Open(Page::Connect));
@@ -90,8 +100,9 @@ impl Lobby {
             }
         }
         for (i, item) in self.maps.files().iter().enumerate() {
-            p.add("Map", &item.name, Action::Local(i));
+            p.add("Local", &item.name, Action::Local(i));
         }
+        p.results.sort_by_key(|r| r.score);
     }
     pub(super) fn palette_key(&mut self, k: KeyCode, text: Option<&str>, ctrl: bool) -> Intent {
         use KeyCode::*;
@@ -103,6 +114,8 @@ impl Lobby {
                 let i = p.selected;
                 return self.action(Action::Quick(i));
             }
+            PageUp => p.selected = p.selected.saturating_sub(8),
+            PageDown => p.selected = (p.selected + 8).min(p.results.len().saturating_sub(1)),
             ArrowUp => {
                 p.selected = p
                     .selected

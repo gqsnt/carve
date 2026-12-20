@@ -80,11 +80,6 @@ impl Lobby {
         };
         let changed = next != self.hover;
         self.hover = next;
-        if self.page == Page::Home
-            && let Some(n) = HOME.iter().position(|(a, _)| Some(*a) == next)
-        {
-            self.home = n;
-        }
         changed
     }
     pub fn click(&mut self, button: MouseButton) -> Intent {
@@ -290,6 +285,8 @@ impl Lobby {
             self.rebuild_binds();
         } else if self.page.search_maps() {
             self.request_table();
+        } else if self.page == Page::Connect {
+            self.refresh();
         } else if self.page == Page::Maps {
             self.filter_maps();
         }
@@ -367,6 +364,26 @@ impl Lobby {
         }
         if self.palette.is_some() {
             return self.palette_key(k, text, ctrl);
+        }
+        if self.edit.is_none() && !self.bind_focus && !self.editing() {
+            let code = Key::code(k);
+            let chord = code.chord(self.modifiers & !code.modifier());
+            match self.options.binds.action(chord) {
+                Some("hudview") => {
+                    self.options.hud_view = self.options.hud_view.cycle(false);
+                    return Intent::None;
+                }
+                Some("hudstudio") if self.has_session() => return Intent::Studio,
+                None if k == F8 => {
+                    let out = self.apply_setting(Setting::Zones);
+                    return self.result(out);
+                }
+                None if k == F12 => {
+                    let out = self.apply_setting(Setting::Stats);
+                    return self.result(out);
+                }
+                _ => {}
+            }
         }
         if ctrl && k == KeyK {
             self.palette(false);
@@ -459,12 +476,14 @@ impl Lobby {
                 Some(Action::Open(next))
             }
             KeyP if self.page == Page::Home => Some(Action::Open(Page::Maps)),
-            KeyF if self.page == Page::Home => Some(Action::Open(Page::Favorites)),
+            KeyF if self.directory_page() => Some(Action::Favorite(self.selected)),
             KeyC if self.page == Page::Home => Some(Action::Open(Page::Connect)),
             KeyS if self.page == Page::Home => Some(Action::Open(Page::Settings)),
             KeyQ if self.page == Page::Home => Some(Action::Quit),
             KeyB if self.page == Page::Settings => Some(Action::Open(Page::Binds)),
-            F5 if matches!(self.page, Page::Maps | Page::Favorites) => Some(Action::Refresh),
+            F5 if self.directory_page() || matches!(self.page, Page::Maps | Page::Connect) => {
+                Some(Action::Refresh)
+            }
             ArrowRight | ArrowLeft if self.page == Page::Maps => {
                 let next = match (self.filter, k == ArrowRight) {
                     (None, true) | (Some(Mode::Bhop), false) => Some(Mode::Surf),
@@ -473,8 +492,11 @@ impl Lobby {
                 };
                 Some(Action::Filter(next))
             }
-            ArrowRight | ArrowLeft if self.page == Page::Favorites => {
-                Some(Action::Recent(!self.recent))
+            ArrowRight | ArrowLeft if self.directory_page() => {
+                let idx = (self.directory as usize + if k == ArrowRight { 1 } else { 2 }) % 3;
+                Some(Action::Directory(
+                    [Directory::Hubs, Directory::Favorites, Directory::Recent][idx],
+                ))
             }
             Insert | KeyA if self.page == Page::Favorites => Some(Action::Add),
             Delete | KeyF if self.page == Page::Favorites => Some(Action::Favorite(self.selected)),

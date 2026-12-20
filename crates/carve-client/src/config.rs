@@ -807,6 +807,34 @@ y = 120
     }
 
     #[test]
+    fn owner_profile_round_trip_without_opening_a_writer() -> Result<()> {
+        let Some(path) = std::env::var_os("CARVE_OWNER_PROFILE") else {
+            return Ok(());
+        };
+        let raw = fs::read_to_string(path)?;
+        let config: ClientConfig = toml::from_str(&raw)?;
+        config.validate()?;
+        let mut keys = config.bindings()?;
+        keys.default_hud_keys();
+        let pairs = keys.pairs();
+        for (name, cmd) in [
+            ("space", "+jump"),
+            ("mwheelup", "+jump"),
+            ("mwheeldown", "+use"),
+            ("ctrl+v", "hudview"),
+            ("ctrl+f7", "hudstudio"),
+        ] {
+            assert_eq!(pairs.get(name).map(String::as_str), Some(cmd));
+        }
+        assert_eq!(
+            toml::from_str::<ClientConfig>(&toml::to_string(&config)?)?,
+            config
+        );
+        assert_eq!(encode(&config, &raw, &config)?, raw);
+        Ok(())
+    }
+
+    #[test]
     fn legacy_055_profile_upgrades_record_and_rival_binds() -> Result<()> {
         use crate::input::Key;
         use winit::keyboard::KeyCode::*;

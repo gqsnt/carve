@@ -13,26 +13,23 @@ use std::fmt::Write;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
     #[default]
-    Play,
-    Ranks,
-    Practice,
+    Hubs,
+    Local,
     Settings,
 }
 impl Tab {
-    pub const ALL: [Self; 4] = [Self::Play, Self::Ranks, Self::Practice, Self::Settings];
+    pub const ALL: [Self; 3] = [Self::Hubs, Self::Local, Self::Settings];
     pub fn page(self) -> Page {
         match self {
-            Self::Play => Page::Home,
-            Self::Ranks => Page::Ranks,
-            Self::Practice => Page::Practice,
+            Self::Hubs => Page::Home,
+            Self::Local => Page::Maps,
             Self::Settings => Page::Settings,
         }
     }
     pub fn label(self) -> &'static str {
         match self {
-            Self::Play => "Play",
-            Self::Ranks => "Ranks",
-            Self::Practice => "Practice",
+            Self::Hubs => "Hubs",
+            Self::Local => "Local",
             Self::Settings => "Settings",
         }
     }
@@ -40,10 +37,9 @@ impl Tab {
 impl Page {
     pub fn tab(self) -> Tab {
         match self {
-            Self::Ranks => Tab::Ranks,
-            Self::Practice | Self::Sheet(Kind::Styles | Kind::Saves) => Tab::Practice,
+            Self::Maps => Tab::Local,
             Self::Settings | Self::Binds => Tab::Settings,
-            _ => Tab::Play,
+            _ => Tab::Hubs,
         }
     }
     pub fn table(self) -> Option<Kind> {
@@ -83,6 +79,8 @@ pub struct Overlay {
     pub worlds: Vec<Destination>,
     pub map: Option<Text>,
     pub current_hub: bool,
+    pub name: Text,
+    pub online: u32,
     pub stance: Stance,
     pub style: Style,
     pub tool: carve_sim::Weapon,
@@ -103,6 +101,11 @@ impl Overlay {
     }
     pub fn sync(&mut self, g: &Game, ui: &Interface) {
         let h = g.view.hud;
+        self.name = g
+            .server_info()
+            .and_then(|s| Text::from(&s.name).ok())
+            .unwrap_or_default();
+        self.online = g.hub().map_or(0, |h| h.total);
         self.stance = g.stance();
         self.bhop = g.mode() == Mode::Bhop;
         self.map = Some(Text::from(&g.arena.name).unwrap_or_default());

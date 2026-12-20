@@ -644,6 +644,8 @@ impl Play {
     pub fn advance_menu(&mut self, menu: &mut crate::lobby::Lobby) {
         #[cfg(feature = "audio")]
         menu.apply_audio(self.game.sound.as_deref_mut());
+        self.fov = menu.options.fov;
+        self.world.set_exposure(menu.options.exposure);
         menu.sync(&mut self.game, &self.ui);
     }
     pub fn frame(

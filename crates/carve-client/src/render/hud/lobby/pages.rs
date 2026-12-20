@@ -23,13 +23,15 @@ impl Area {
         self.x + self.w
     }
     fn new([w, h]: [f32; 2]) -> Self {
-        let width = (w - 108.).min(1360.);
+        let width = (0.76 * w).clamp(902., 1100.).min(w - 16.);
+        let height = (h * 0.84).clamp(540., 720.).min(h - 12.);
+        let y = (h - height) / 2.;
         Self {
-            x: (w - width) * 0.5,
-            w: width,
-            top: 183.,
-            bottom: h - 104.,
-            footer: h - 56.,
+            x: (w - width) / 2. + 27.,
+            w: width - 54.,
+            top: y + 151.,
+            bottom: y + height - 64.,
+            footer: y + height - 32.,
         }
     }
     fn rows(&self, m: &mut Menu<'_>, min_height: f32, header: f32) -> f32 {
@@ -213,12 +215,40 @@ impl Canvas<'_> {
         }
     }
 
-    fn maps(&mut self, m: &mut Menu<'_>, a: Area) {
-        let y = a.top - 46.;
+    fn tiers(&mut self, m: &mut Menu<'_>, a: Area, mask: u16) {
+        let y = a.top;
+        let mut x = a.x;
+        for t in (1..=8).chain([0]) {
+            let w = if t == 0 { 102. } else { 49. };
+            let label = if t == 0 {
+                caption!("Untiered")
+            } else {
+                caption!("T{t}")
+            };
+            self.chip(
+                m,
+                [x, y, w, 35.],
+                Action::Tier(t),
+                &label,
+                mask & (1 << t) != 0,
+            );
+            x += w + 4.;
+        }
+        self.button(
+            m,
+            [x + 9., y, 83., 35.],
+            Action::ResetFilters,
+            "Reset",
+            false,
+        );
+    }
+
+    fn maps(&mut self, m: &mut Menu<'_>, mut a: Area) {
+        let y = a.top - 45.;
         self.text(Time, "Local maps", a.x, y, WHITE);
         self.segmented(
             m,
-            a.x + 246.,
+            a.x + 168.,
             y,
             &[
                 ("All", Action::Filter(None), m.filter.is_none()),
@@ -234,74 +264,72 @@ impl Canvas<'_> {
                 ),
             ],
         );
-        let tx = (a.x + 566.).max(a.end() - 521.);
-        let search = m.search;
         self.field(
             m,
-            [tx, y - 22., a.end() - tx - 116., 44.],
-            &search,
+            [a.x + 474., y - 20., a.w - 608., 40.],
+            &m.source.search,
             "Search maps",
         );
         self.button(
             m,
-            [a.end() - 104., y - 22., 104., 44.],
+            [a.end() - 124., y - 20., 124., 40.],
             Action::Refresh,
-            "Refresh",
+            "F5   Refresh",
             false,
         );
-
-        let side = (a.w * 0.322).min(420.);
-        let list = Area {
-            w: a.w - side - 20.,
-            ..a
-        };
-        let edge = list.end();
-        let rh = a.rows(m, 46., 50.);
-        self.panel([a.x, a.top, list.w, a.bottom - a.top], PAPER);
-        self.text(
-            Small,
-            &caption!("MAP   /   {}", m.count()),
-            a.x + 30.,
-            a.top + 26.,
-            SLATE,
-        );
-        self.text(Small, "MODE", edge - 223., a.top + 26., SLATE);
-        self.right(Small, "FILE SIZE", edge - 35., a.top + 26., SLATE);
-        for i in m.out.offset..(m.out.offset + m.out.visible).min(m.count()) {
-            let y = a.top + 50. + rh * (i - m.out.offset) as f32;
-            let col =
-                self.row_highlight(m, [a.x + 10., y, list.w - 27., rh - 3.], Action::Row(i), i);
-            let Some(file) = m.map(i) else { continue };
-            let cy = y + (rh - 3.) * 0.5;
-            self.text(
-                Label,
-                self.fit(Label, &file.name, list.w - 287.),
-                a.x + 30.,
-                cy,
-                col,
+        self.tiers(m, a, m.tiers);
+        if m.has_session() && !m.live.current_hub {
+            self.button(
+                m,
+                [a.end() - 124., a.top, 124., 35.],
+                Action::Disconnect,
+                "Leave Map",
+                false,
             );
-            let surf = Mode::for_map(&file.name) == Mode::Surf;
+        }
+        a.top += 49.;
+        let rh = a.rows(m, 44., 42.);
+        self.panel([a.x, a.top, a.w, a.bottom - a.top], UNDER);
+        let x = a.x + 25.;
+        let tier = a.x + a.w * 0.38;
+        let format = a.x + a.w * 0.48;
+        let pr = a.x + a.w * 0.71;
+        for (t, l) in [("MAP", x), ("TIER", tier), ("FORMAT", format), ("PR", pr)] {
+            self.text(Small, t, l, a.top + 22., SLATE);
+        }
+        self.right(Small, "PLAY", a.end() - 56., a.top + 22., SLATE);
+        for i in m.out.offset..(m.out.offset + m.out.visible).min(m.count()) {
+            let y = a.top + 42. + (i - m.out.offset) as f32 * rh;
+            let col = self.row_highlight(m, [a.x + 10., y, a.w - 28., rh - 3.], Action::Row(i), i);
+            let cy = y + (rh - 3.) / 2.;
+            let Some(file) = m.map(i) else { continue };
+            let info = m.metadata.get(m.filtered[i]).copied().unwrap_or_default();
+            self.text(Mono, self.fit(Mono, &file.name, tier - x - 10.), x, cy, col);
+            self.text(Body, &tier_name(info.tier), tier, cy, DULL);
             self.text(
                 Body,
-                if surf { "Surf" } else { "Bhop" },
-                edge - 223.,
-                cy,
-                if surf { MINT } else { GOLD },
-            );
-            self.right(
-                Mono,
-                &caption!("{:.1} MB", file.bytes as f64 / 1e6),
-                edge - 35.,
+                &format_name(info.stages, info.bonuses),
+                format,
                 cy,
                 DULL,
             );
+            self.text(
+                Mono,
+                &stamp(info.pr_ns),
+                pr,
+                cy,
+                if info.pr_ns.is_some() { MINT } else { DULL },
+            );
+            self.chip(
+                m,
+                [a.end() - 111., cy - 16., 80., 32.],
+                Action::Play(i),
+                "Play",
+                true,
+            );
         }
-        self.scrollbar(m, list, a.top + 54.);
-        let left = a.end() - side;
-        let r = [left, a.top, side, a.bottom - a.top];
-        self.panel(r, [13, 31, 46, 242]);
+        self.scrollbar(m, a, a.top + 45.);
         if let Some(file) = m.map(m.out.selected) {
-            let pad = 26.;
             let name = &file.name;
             let mode = m
                 .options
@@ -312,87 +340,37 @@ impl Canvas<'_> {
                 .options
                 .local_physics(name)
                 .unwrap_or_else(|_| mode.physics());
-            let left = left + pad;
-            let end = a.end() - pad;
-            let t = a.top + 32.;
-            self.text(Small, "SELECTED MAP", left, t, MINT);
-            self.text(
-                Label,
-                self.fit(Label, name, end - left),
-                left,
-                t + 34.,
-                WHITE,
-            );
-            self.rect([left, t + 65., end - left, 1.], 0., LINE);
             let profile = match (rules.body, mode) {
                 (Hull::Standard, _) => "SDK",
-                (_, Mode::Surf) => "SURF",
-                (_, Mode::Bhop) => "BHOP",
+                (_, Mode::Surf) => "Surf",
+                (_, Mode::Bhop) => "Bhop",
             };
-            let mid = r[3] > 448.;
-            let step = ((r[3] - 196.) / if mid { 7. } else { 5. }).clamp(24., 41.);
-            for (n, (key, value)) in [
-                ("Preset", caption!("{profile}")),
-                ("Tickrate", caption!("{} Hz", rules.rate.label())),
-                ("Air acceleration", caption!("{}", rules.air_accel)),
-                ("Autobhop", caption!("{}", on(rules.autobhop))),
-                ("Ramp fix", caption!("{}", on(rules.ramp_fix))),
-                ("Run speed", caption!("{} u/s", rules.run_speed)),
-                (
-                    "Detail",
-                    caption!(
-                        "{}",
-                        if m.options.shaded {
-                            "Shaded"
-                        } else {
-                            "Textured"
-                        }
-                    ),
-                ),
-            ]
-            .into_iter()
-            .take(if mid { 7 } else { 5 })
-            .enumerate()
-            {
-                let cy = t + 93. + step * n as f32;
-                self.text(Body, key, left, cy, DULL);
-                self.right(Body, &value, end, cy, WHITE);
-            }
-            self.button(
-                m,
-                [left, a.bottom - 75., side - 2. * pad, 51.],
-                Action::Go,
-                "Play local",
-                true,
+            let tip = caption!(
+                "{profile}  ·  {} Hz  ·  AirAccel {}  ·  Ramp Fix {}  ·  Run speed {}  ·  AutoBhop {}",
+                rules.rate.label(),
+                rules.air_accel,
+                on(rules.ramp_fix),
+                rules.run_speed,
+                on(rules.autobhop)
             );
+            self.footer(m, a, &tip);
         } else {
-            let cx = a.x + list.w * 0.5;
-            self.center(Label, "No matching maps", cx, a.top + 142., WHITE);
             self.center(
-                Body,
-                "Clear the search or refresh your local BSP library.",
-                cx,
-                a.top + 183.,
-                DULL,
+                Label,
+                "No matching maps",
+                self.size[0] / 2.,
+                (a.top + a.bottom) / 2.,
+                WHITE,
             );
-            self.text(Label, "Map library", left + 26., a.top + 36., WHITE);
-            let msg = m
-                .library_error
-                .as_deref()
-                .unwrap_or("Select another filter or search term.");
-            self.text(
-                Body,
-                self.fit(Body, msg, side - 52.),
-                left + 26.,
-                a.top + 76.,
-                DULL,
+            self.footer(
+                m,
+                a,
+                m.source
+                    .library_error
+                    .as_deref()
+                    .unwrap_or("Try another filter or search term."),
             );
         }
-        self.footer(
-            m,
-            a,
-            "Type to search     ← →  Filter     ↑ ↓  Select     Enter  Play",
-        );
     }
 }
 fn on(b: bool) -> &'static str {
@@ -402,55 +380,62 @@ fn on(b: bool) -> &'static str {
 impl Canvas<'_> {
     fn servers(&mut self, m: &mut Menu<'_>, a: Area) {
         let y = a.top - 46.;
-        self.text(Time, "Servers", a.x, y, WHITE);
+        self.text(Time, "Hub directory", a.x, y, WHITE);
         self.segmented(
             m,
-            a.x + 178.,
+            a.x + 196.,
             y,
             &[
-                ("Favorites", Action::Recent(false), !m.recent),
-                ("Recent", Action::Recent(true), m.recent),
+                (
+                    "Hubs",
+                    Action::Directory(Directory::Hubs),
+                    m.directory == Directory::Hubs,
+                ),
+                (
+                    "Favorites",
+                    Action::Directory(Directory::Favorites),
+                    m.directory == Directory::Favorites,
+                ),
+                (
+                    "Recent",
+                    Action::Directory(Directory::Recent),
+                    m.directory == Directory::Recent,
+                ),
             ],
         );
         self.button(
             m,
-            [a.end() - 285., y - 22., 125., 44.],
+            [a.end() - 297., y - 19., 114., 38.],
             Action::Refresh,
             "Refresh",
             false,
         );
         self.button(
             m,
-            [a.end() - 148., y - 22., 148., 44.],
+            [a.end() - 172., y - 19., 172., 38.],
             Action::Add,
-            "+  Add server",
+            "+ Direct connect",
             false,
         );
-        let card = Area {
-            bottom: a.bottom - 116.,
-            ..a
-        };
-        let rh = card.rows(m, 64., 50.);
-        let width = (a.w - 116.) / 100.;
+        let rh = a.rows(m, 63., 48.);
         let name = a.x + 72.;
-        let map = name + width * 34.;
-        let mode = name + width * 62.;
-        let tick = name + width * 73.;
-        let players = name + width * 86.;
+        let map = a.x + a.w * 0.65;
+        let mode = a.x + a.w * 0.34;
+        let tick = a.x + a.w * 0.47;
+        let players = a.x + a.w * 0.58;
         let ping = a.end() - 64.;
-        let height = (m.out.visible.min(m.count()) as f32 * rh + 62.).max(156.);
-        self.panel([a.x, a.top, a.w, height], PAPER);
-        for (text, tx) in [("SERVER", name), ("MAP", map), ("MODE", mode)] {
+        self.panel([a.x, a.top, a.w, a.bottom - a.top], UNDER);
+        for (text, tx) in [("NAME", name), ("CURRENT MAP", map), ("MODE", mode)] {
             self.text(Small, text, tx, a.top + 26., SLATE);
         }
-        for (text, tx) in [("TICKRATE", tick), ("PLAYERS", players), ("PING", ping)] {
+        for (text, tx) in [("TICKRATE", tick), ("ONLINE", players), ("PING", ping)] {
             self.center(Small, text, tx, a.top + 26., SLATE);
         }
         let rows = m.count();
         if rows == 0 {
             self.center(
                 Label,
-                if m.recent {
+                if m.directory == Directory::Recent {
                     "No servers visited yet"
                 } else {
                     "No favorites yet"
@@ -485,7 +470,7 @@ impl Canvas<'_> {
                     } else {
                         title
                     },
-                    map - name - 22.,
+                    mode - name - 22.,
                 ),
                 name,
                 cy - 10.,
@@ -493,7 +478,7 @@ impl Canvas<'_> {
             );
             self.text(
                 Mono,
-                self.fit(Mono, &caption!("{}", row.address), map - name - 22.),
+                self.fit(Mono, &caption!("{}", row.address), mode - name - 22.),
                 name,
                 cy + 13.,
                 DULL,
@@ -502,7 +487,7 @@ impl Canvas<'_> {
                 let v = reply.info;
                 self.text(
                     Body,
-                    self.fit(Body, &v.map, mode - map - 23.),
+                    self.fit(Body, &v.map, ping - map - 52.),
                     map,
                     cy,
                     WHITE,
@@ -515,13 +500,7 @@ impl Canvas<'_> {
                     if v.mode == Mode::Surf { MINT } else { GOLD },
                 );
                 self.center(Mono, v.physics.rate.label(), tick, cy, WHITE);
-                self.center(
-                    Mono,
-                    &caption!("{} / {}", v.players, v.capacity),
-                    players,
-                    cy,
-                    WHITE,
-                );
+                self.center(Mono, &caption!("{}", v.players), players, cy, WHITE);
                 let ms = reply.ping.as_secs_f64() * 1000.;
                 let value = if ms < 1. {
                     caption!("<1 ms")
@@ -541,78 +520,36 @@ impl Canvas<'_> {
                     cy,
                     SLATE,
                 );
-                for tx in [tick, players, ping] {
+                for tx in [mode + 18., tick, players, ping] {
                     self.center(Body, "—", tx, cy, SLATE);
                 }
             }
         }
-        self.scrollbar(m, card, a.top + 51.);
-        let y = (a.top + height + 17.).min(a.bottom - 91.);
-        if let Some(row) = m.endpoints().get(m.out.selected) {
-            let v = m.reply(row.address);
-            let desc = if let Some(r) = v {
-                let p = r.info.physics;
-                caption!(
-                    "Air acceleration {}     •     Autobhop {}     •     Ramp fix {}",
-                    p.air_accel,
-                    on(p.autobhop),
-                    on(p.ramp_fix)
-                )
-            } else {
-                caption!("Check the address or refresh to try again.")
-            };
-            let title = v.map_or(row.name.as_str(), |r| r.info.name.as_str());
-            self.panel([a.x, y, a.w, 91.], [12, 32, 46, 246]);
-            self.text(
-                Label,
-                self.fit(
-                    Label,
-                    if title.is_empty() {
-                        "Carve server"
-                    } else {
-                        title
-                    },
-                    a.w - 250.,
-                ),
-                a.x + 30.,
-                y + 31.,
-                WHITE,
-            );
-            self.text(
-                Body,
-                self.fit(Body, &desc, a.w - 250.),
-                a.x + 30.,
-                y + 61.,
-                DULL,
-            );
+        self.scrollbar(m, a, a.top + 51.);
+        if rows > 0 {
             self.button(
                 m,
-                [a.end() - 212., y + 20., 189., 51.],
+                [a.end() - 149., a.footer - 19., 149., 38.],
                 Action::Go,
                 "Connect",
                 true,
             );
-        } else {
-            self.button(
-                m,
-                [a.x, y + 8., 242., 52.],
-                Action::Open(Page::Connect),
-                "Direct connect",
-                true,
-            );
         }
-        self.footer(
-            m,
-            a,
-            "↑ ↓  Select     Enter  Connect     F  Toggle favorite     F5  Refresh",
+        let (msg, color) = m.note.as_ref().map_or(
+            (
+                "↑ ↓   Select     Enter   Connect     F   Favorite     F5   Refresh",
+                DULL,
+            ),
+            |(s, e)| (s.as_str(), if *e { ALERT } else { MINT }),
         );
+        self.text(Body, self.fit(Body, msg, a.w - 160.), a.x, a.footer, color);
     }
 
     fn direct(&mut self, m: &mut Menu<'_>, a: Area) {
         let [w, h] = self.size;
-        let x = (w * 0.082).clamp(a.x, a.x + 96.);
         let y = h * 0.495;
-        let width = (w * 0.416).clamp(496., 650.);
+        let width = (w * 0.416).clamp(496., 650.).min(a.w);
+        let x = (w - width) / 2.;
         let left = x + 36.;
         let inside = width - 72.;
         self.panel([x, y - 158., width, 358.], PAPER);
@@ -639,16 +576,21 @@ impl Canvas<'_> {
             "Connect",
             true,
         );
-        let (s, c) = if let Some((s, err)) = &m.note {
-            (&**s, if *err { ALERT } else { MINT })
-        } else {
-            ("The server map must be in your local library.", DULL)
+        let status = match address(&m.direct) {
+            Ok(addr) if let Some(r) = m.reply(addr) => caption!(
+                "{}  ·  {} online  ·  {} ms",
+                r.info.name,
+                r.info.players,
+                r.ping.as_millis()
+            ),
+            Ok(_) if m.pending => caption!("Checking UDP…"),
+            Ok(_) => caption!("No UDP response"),
+            Err(_) => caption!("Enter a literal IP:port"),
         };
+        let (s, c) = m.note.as_ref().map_or((status.as_str(), DULL), |(s, e)| {
+            (s.as_str(), if *e { ALERT } else { MINT })
+        });
         self.text(Body, self.fit(Body, s, inside), left, y + 158., c);
-        let at = self.cap(x, h - 45., "ENTER");
-        self.text(Body, "Connect", at, h - 45., DULL);
-        let at = self.cap(at + 105., h - 45., "CTRL + F");
-        self.text(Body, "Toggle favorite", at, h - 45., DULL);
     }
 }
 mod settings;
@@ -682,4 +624,26 @@ impl Canvas<'_> {
             },
         );
     }
+}
+
+fn stamp(ns: Option<u64>) -> arrayvec::ArrayString<320> {
+    let Some(ms) = ns.map(|v| v / 1_000_000) else {
+        return caption!("—");
+    };
+    caption!("{}:{:02}.{:03}", ms / 60000, ms / 1000 % 60, ms % 1000)
+}
+fn tier_name(tier: Option<u8>) -> arrayvec::ArrayString<320> {
+    tier.map_or_else(|| caption!("—"), |t| caption!("T{t}"))
+}
+fn format_name(stages: Option<u16>, bonuses: u16) -> arrayvec::ArrayString<320> {
+    let mut label = match stages {
+        Some(0) => caption!("Linear"),
+        Some(n) => caption!("{n} stages"),
+        None => caption!("—"),
+    };
+    if bonuses > 0 {
+        use std::fmt::Write;
+        let _ = write!(label, " · {bonuses}B");
+    }
+    label
 }

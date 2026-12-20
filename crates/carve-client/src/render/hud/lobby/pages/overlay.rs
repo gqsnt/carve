@@ -1,39 +1,54 @@
 use super::*;
 use crate::lobby::Tab;
-use carve_net::{
-    menu::{Choice, Kind},
-    world::{DirectoryState, flags},
-};
+use carve_net::menu::{Choice, Kind};
 use carve_plugins::Stance;
 use carve_sim::Style;
 
 impl Canvas<'_> {
     pub(in crate::render::hud::lobby) fn pages(&mut self, m: &mut Menu<'_>) {
         self.halo = false;
-        let mut a = Area::new(self.size);
-        let y = 45.;
-        let [w, _] = self.size;
-        self.rect([0., 0., w, 89.], 0., theme::alpha(theme::SURFACE, 220));
-        self.rect([0., 88., w, 1.], 0., LINE);
-        self.mark(a.x + 12., y);
-        self.text(Time, "carve", a.x + 34., y, WHITE);
-        self.hit(m, [a.x, y - 28., 120., 56.], Action::Open(Page::Home));
-        let mut x = a.x + 165.;
+        let a = Area::new(self.size);
+        let y = a.top - 116.;
+        let left = a.x - 27.;
+        let width = a.w + 54.;
+        let top = y - 35.;
+        self.panel(
+            [left, top, width, a.footer + 32. - top],
+            if m.has_session() {
+                [8, 23, 40, 218]
+            } else {
+                PAPER
+            },
+        );
+        self.rect(
+            [left + 1., top + 1., width - 2., 69.],
+            12.,
+            [7, 20, 35, 165],
+        );
+        self.rect([left, y + 34., width, 1.], 0., LINE);
+        self.mark(a.x + 10., y);
+        self.text(Time, "carve", a.x + 32., y, WHITE);
+        self.hit(m, [a.x, y - 28., 111., 56.], Action::Open(Page::Home));
+        let mut x = a.x + 136.;
         for tab in Tab::ALL {
-            let text = tab.label();
-            let width = self.width(Label, text);
+            let label = tab.label();
+            let tw = self.width(Label, label);
+            let current = if m.page == Page::Ranks && !m.live.current_hub {
+                tab == Tab::Local
+            } else {
+                m.page.tab() == tab
+            };
             let hot = self.hit(
                 m,
-                [x - 16., y - 36., width + 32., 72.],
+                [x - 16., y - 32., tw + 32., 64.],
                 Action::Open(tab.page()),
             );
-            let current = m.page.tab() == tab;
             if current {
-                self.rect([x - 3., 86., width + 6., 3.], 1., MINT);
+                self.rect([x - 9., y + 32., tw + 18., 3.], 1., MINT);
             }
             self.text(
                 Label,
-                text,
+                label,
                 x,
                 y,
                 if current {
@@ -44,59 +59,87 @@ impl Canvas<'_> {
                     DULL
                 },
             );
-            x += width + 47.;
+            x += tw + 39.;
         }
-        let hot = self.hit(m, [a.end() - 322., y - 20., 173., 40.], Action::Palette);
-        self.rect(
-            [a.end() - 322., y - 20., 173., 40.],
-            8.,
-            if hot { RAISED } else { UNDER },
+        let end = a.end();
+        if m.has_session() || m.live.current_hub {
+            let pill = [x, y - 23., (end - 224. - x).min(325.), 46.];
+            let session = if m.live.current_hub {
+                Page::Home
+            } else {
+                Page::Maps
+            };
+            let hot = self.hit(m, pill, Action::Open(session));
+            self.rect(pill, 23., if hot { ACTIVE } else { [16, 46, 54, 255] });
+            self.rect([x + 14., y - 4., 8., 8.], 4., MINT);
+            let name = if m.live.current_hub {
+                let ch = m
+                    .live
+                    .worlds
+                    .iter()
+                    .find(|d| d.current)
+                    .map_or("Hub Lobby", |d| d.row.label.as_str());
+                caption!("{} · {ch}", m.live.name)
+            } else {
+                caption!("Local")
+            };
+            self.text(
+                Small,
+                self.fit(Small, &name, pill[2] - 43.),
+                x + 30.,
+                y - 9.,
+                WHITE,
+            );
+            self.text(
+                Small,
+                self.fit(
+                    Small,
+                    m.live.map.as_deref().unwrap_or("No channel"),
+                    pill[2] - 43.,
+                ),
+                x + 30.,
+                y + 10.,
+                MINT,
+            );
+        }
+        self.button(
+            m,
+            [end - 210., y - 18., 94., 36.],
+            Action::Palette,
+            "Ctrl + K",
+            false,
         );
-        self.text(
-            Body,
-            "Search",
-            a.end() - 308.,
-            y,
-            if hot { WHITE } else { DULL },
-        );
-        self.cap(a.end() - 231., y, "CTRL + K");
-        let action = if m.has_session() {
-            Action::Resume
-        } else if m.page == Page::Home {
-            Action::Quit
+        let quit = !m.has_session()
+            && !m.live.current_hub
+            && m.page == Page::Home
+            && m.root()
+            && m.directory == Directory::Hubs;
+        let action = if quit { Action::Quit } else { Action::Back };
+        let hot = self.hit(m, [end - 113., y - 21., 118., 42.], action);
+        let label = if quit {
+            "Quit"
+        } else if m.has_session() && m.root() {
+            "Esc  Resume"
         } else {
-            Action::Back
+            "Esc  Back"
         };
-        let hot = self.hit(m, [a.end() - 132., y - 20., 132., 40.], action);
-        if m.has_session() || m.page != Page::Home {
-            self.cap(a.end() - 118., y, "ESC");
-        }
         self.right(
             Body,
-            if m.has_session() {
-                "Resume"
-            } else if m.page == Page::Home {
-                "Quit"
-            } else {
-                "Back"
-            },
-            a.end() - 7.,
+            label,
+            end,
             y,
-            if hot { MINT } else { WHITE },
+            if hot {
+                WHITE
+            } else if quit {
+                ALERT
+            } else {
+                DULL
+            },
         );
-        if m.page.tab() == Tab::Play {
-            self.play_nav(m, a);
-            if matches!(
-                m.page,
-                Page::Maps | Page::Favorites | Page::HubMaps | Page::Sheet(_)
-            ) {
-                a.top += 64.;
-            }
-        }
         match m.page {
+            _ if m.directory_page() => self.servers(m, a),
             Page::Home => self.destinations(m, a),
             Page::Maps => self.maps(m, a),
-            Page::Favorites => self.servers(m, a),
             Page::Connect => self.direct(m, a),
             Page::Settings | Page::Binds => self.settings(m, a),
             Page::Ranks | Page::Practice if !m.has_session() => self.no_course(m, a),
@@ -107,259 +150,107 @@ impl Canvas<'_> {
             self.quick(m);
         }
     }
-
-    fn play_nav(&mut self, m: &mut Menu<'_>, a: Area) {
-        let mut x = a.x;
-        for (page, label) in [
-            (Page::Home, "Channels"),
-            (Page::HubMaps, "Maps"),
-            (Page::Maps, "Local"),
-            (Page::Favorites, "Favorites"),
-            (Page::Connect, "Direct connect"),
-        ] {
-            let on = m.page == page;
-            let w = self.width(Body, label) + 32.;
-            let r = [x, 118., w, 38.];
-            let hot = self.hit(
-                m,
-                r,
-                Action::Open(if page == Page::HubMaps && !m.has_session() {
-                    Page::Maps
-                } else {
-                    page
-                }),
-            );
-            if hot || on {
-                self.rect(r, 8., if on { ACTIVE } else { RAISED });
-            }
-            self.center(Body, label, x + w * 0.5, 137., if on { MINT } else { DULL });
-            x += w + 4.;
-        }
-        let tag = if m.live.current_hub && m.has_session() {
-            "HUB"
-        } else if m.has_session() {
-            "SESSION"
-        } else {
-            "PLAYER"
-        };
-        let label = caption!("{tag}   /   {}", m.options.name);
-        self.right(
+    fn destinations(&mut self, m: &mut Menu<'_>, mut a: Area) {
+        let y = a.top - 41.;
+        self.chip(
+            m,
+            [a.x, y - 18., 119., 36.],
+            Action::Directory(Directory::Hubs),
+            "← All Hubs",
+            false,
+        );
+        self.text(
+            Label,
+            self.fit(Label, &m.live.name, a.w - 520.),
+            a.x + 138.,
+            y - 11.,
+            WHITE,
+        );
+        self.text(
             Small,
-            self.fit(Small, &label, a.end() - x - 20.),
-            a.end(),
-            137.,
+            &caption!("{} online", m.live.online),
+            a.x + 138.,
+            y + 12.,
             DULL,
         );
-    }
-    fn destinations(&mut self, m: &mut Menu<'_>, a: Area) {
-        let side = (a.w * 0.295).max(340.);
-        let width = a.w - side - 20.;
-        let y = a.top;
-        let height = a.bottom - y;
-        let left = a.x;
-        let right = left + width;
-        let list = Area { w: width, ..a };
-        let count = m.count();
-        let rh = a.rows(m, 74., 74.).min(88.);
-        self.panel([left, y, width, height], PAPER);
-        let offline = count == 0;
-        let title = if offline { "Play" } else { "Channels" };
-        self.text(Time, title, left + 28., y + 37., WHITE);
-        if !offline {
-            let total = m
-                .live
-                .rows()
-                .map(|(_, d)| u32::from(d.row.players))
-                .sum::<u32>();
-            self.right(
-                Mono,
-                &caption!("{total} playing"),
-                right - 30.,
-                y + 37.,
-                DULL,
+        self.button(
+            m,
+            [a.end() - 127., y - 18., 127., 36.],
+            Action::Disconnect,
+            "Disconnect",
+            false,
+        );
+        self.chip(
+            m,
+            [a.x, a.top, 119., 36.],
+            Action::Open(Page::Home),
+            "Channels",
+            true,
+        );
+        self.chip(
+            m,
+            [a.x + 123., a.top, 94., 36.],
+            Action::Open(Page::HubMaps),
+            "Maps",
+            false,
+        );
+        a.top += 54.;
+        let rh = a.rows(m, 76., 0.).min(92.);
+        for i in m.out.offset..(m.out.offset + m.out.visible).min(m.count()) {
+            let item = &m.source.live.worlds[i];
+            let row = &item.row;
+            let y = a.top + rh * (i - m.out.offset) as f32;
+            let action = item.to.map_or(Action::Choose(i), Action::World);
+            let r = [a.x, y, a.w - 17., rh - 9.];
+            let hot = self.hit(m, r, action);
+            self.panel(
+                r,
+                if item.current {
+                    [16, 49, 58, 225]
+                } else if hot || i == m.out.selected {
+                    RAISED
+                } else {
+                    UNDER
+                },
             );
-        }
-        if offline {
-            let step = ((height - 136.) / 5.).clamp(46., 76.);
-            for (i, (action, text)) in HOME.iter().enumerate() {
-                let cy = y + 77. + (i as f32 + 0.5) * step;
-                let r = [left + 16., cy - step / 2., width - 32., step - 6.];
-                let hot = self.hit(m, r, *action);
-                let on = hot || m.home == i;
-                if on {
-                    self.rect(r, 9., if hot { ACTIVE } else { RAISED });
-                }
-                let ink = if on { MINT } else { WHITE };
-                self.symbol(i, left + 47., cy - 3., ink);
-                self.text(Label, text, left + 84., cy - 3., ink);
-                if i == 0 {
-                    self.right(
-                        Mono,
-                        &caption!("{} maps", m.maps.files().len()),
-                        right - 83.,
-                        cy - 3.,
-                        DULL,
-                    );
-                }
-                self.arrow(right - 46., cy - 3., 13., if on { MINT } else { SLATE });
-            }
-            self.text(
-                Body,
-                "Connect to a Hub for live channels.",
-                left + 31.,
-                a.bottom - 34.,
-                DULL,
-            );
-        }
-        for i in m.out.offset..(m.out.offset + m.out.visible).min(count) {
-            let t = y + 74. + (i - m.out.offset) as f32 * rh;
-            let cy = t + rh * 0.5 - 3.;
-            let bounds = [left + 14., t, width - 32., rh - 6.];
-            let Some((_, d)) = m.live.rows().nth(i) else {
-                continue;
-            };
-            let action = if let Some(to) = d.to {
-                Action::World(to)
-            } else {
-                Action::Choose(i)
-            };
-            let col = self.row_highlight(m, bounds, action, i);
-            let Some((_, d)) = m.live.rows().nth(i) else {
-                continue;
-            };
-            let row = &d.row;
-            let (status, color) = if d.current {
-                ("Here", MINT)
-            } else if d.locked {
-                ("Locked", GOLD)
-            } else if row.flags & flags::WATCH_ONLY != 0 {
-                ("Watch only", DULL)
-            } else {
-                match row.state {
-                    DirectoryState::Active => ("Join", MINT),
-                    DirectoryState::Dormant => ("Start", theme::SKY),
-                    DirectoryState::Preparing => ("Preparing", DULL),
-                    DirectoryState::Overtime => ("Overtime", GOLD),
-                    DirectoryState::Draining => ("Closing", DULL),
-                }
-            };
-            let tint = if d.locked { DULL } else { col };
-            let x = left + 36.;
-            self.rect([x, cy - 4., 8., 8.], 4., color);
+            let x = a.x + 21.;
+            let cy = y + (rh - 9.) * 0.5;
             self.text(
                 Label,
-                self.fit(Label, &row.label, width - 360.),
-                x + 23.,
-                cy - 12.,
-                tint,
+                self.fit(Label, &row.label, a.w * 0.35),
+                x,
+                cy - 13.,
+                if item.current { MINT } else { WHITE },
             );
-            let map = row.map.as_deref().unwrap_or("Map pending");
-            let mut desc = caption!("{map}");
-            if let Some(tier) = row.tier {
-                desc = caption!("{map}   ·   T{tier}");
-            }
-            if row.state == DirectoryState::Dormant {
-                desc = caption!("{desc}   ·   Dormant");
-            } else if row.flags & flags::UNRANKED != 0 {
-                desc = caption!("{desc}   ·   Unranked");
-            }
+            let tier = row.tier.map_or_else(|| caption!("—"), |t| caption!("T{t}"));
             self.text(
-                Body,
-                self.fit(Body, &desc, width - 360.),
-                x + 23.,
+                Small,
+                &caption!("{tier}  ·  {} online", row.players),
+                x,
                 cy + 13.,
                 DULL,
             );
-            self.right(
+            self.text(
                 Mono,
-                &caption!("{} / {}", row.players, row.capacity),
-                right - 191.,
+                self.fit(Mono, row.map.as_deref().unwrap_or("—"), a.w * 0.42),
+                a.x + a.w * 0.38,
                 cy,
                 WHITE,
             );
-            self.rect(
-                [right - 153., cy - 17., 117., 34.],
-                8.,
-                theme::alpha(color, 23),
-            );
-            self.center(Body, status, right - 94.5, cy, color);
+            if item.current {
+                self.right(Body, "Playing", a.end() - 48., cy, MINT);
+            } else if item.to.is_some() {
+                self.button(
+                    m,
+                    [a.end() - 132., cy - 18., 89., 36.],
+                    action,
+                    "Join",
+                    false,
+                );
+            }
         }
-        self.scrollbar(m, list, y + 78.);
-        let x = right + 20.;
-        self.panel([x, y, side, height], PAPER);
-        let x = x + 24.;
-        let b = side - 48.;
-        self.text(
-            Small,
-            if m.has_session() {
-                "CURRENT SESSION"
-            } else {
-                "LOCAL LIBRARY"
-            },
-            x,
-            y + 34.,
-            MINT,
-        );
-        let title = if m.has_session() {
-            caption!("{}", m.live.map.as_deref().unwrap_or_default())
-        } else {
-            caption!("{} maps", m.maps.files().len())
-        };
-        self.text(Time, self.fit(Time, &title, b), x, y + 77., WHITE);
-        let detail = if m.has_session() {
-            caption!("{:?}   ·   {}", m.live.stance, m.live.style.label())
-        } else {
-            caption!("{} saved servers", m.options.profile.data.favorites.len())
-        };
-        self.text(Body, &detail, x, y + 110., DULL);
-        if m.has_session() {
-            let r = [x, y + 146., b, 46.];
-            let hot = self.hit(m, r, Action::Resume);
-            self.rect(r, 7., if hot { [157, 255, 225, 255] } else { MINT });
-            self.text(Label, "Resume", x + 20., y + 169., theme::BADGE_INK);
-            self.right(Mono, "ESC", x + b - 20., y + 169., theme::BADGE_INK);
-            self.button(
-                m,
-                [x, y + 204., b, 44.],
-                Action::Command("!r"),
-                "Restart",
-                false,
-            );
-            self.button(
-                m,
-                [x, y + 260., b, 44.],
-                Action::Open(Page::Ranks),
-                "View records",
-                false,
-            );
-            self.button(
-                m,
-                [x, a.bottom - 70., b, 42.],
-                Action::Disconnect,
-                "Disconnect",
-                false,
-            );
-        } else {
-            self.button(
-                m,
-                [x, y + 146., b, 46.],
-                Action::Open(Page::Maps),
-                "Browse maps",
-                true,
-            );
-            self.button(
-                m,
-                [x, y + 204., b, 44.],
-                Action::Open(Page::Connect),
-                "Direct connect",
-                false,
-            );
-        }
-        self.footer(
-            m,
-            a,
-            "↑ ↓   Select     Enter   Open     Tab   Cycle tabs     `   Console",
-        );
+        self.scrollbar(m, a, a.top);
+        self.footer(m, a, "↑ ↓   Select     Enter   Join");
     }
     fn no_course(&mut self, m: &mut Menu<'_>, a: Area) {
         let x = a.x + a.w * 0.5;
@@ -773,7 +664,8 @@ impl Canvas<'_> {
         };
         let [w, h] = self.size;
         let width = (w - 82.).min(732.);
-        let rows = p.results.len();
+        let rows = p.results.len().min(9);
+        let start = p.selected.saturating_sub(8);
         let rh = ((h - 220.) / 9.).clamp(32., 50.);
         let height = 154. + rows.max(1) as f32 * rh;
         let x = (w - width) * 0.5;
@@ -809,11 +701,12 @@ impl Canvas<'_> {
             let Some(p) = m.palette.as_deref() else {
                 break;
             };
-            let r = p.results[i];
-            let selected = p.selected == i;
+            let idx = start + i;
+            let r = p.results[idx];
+            let selected = p.selected == idx;
             let t = y + 95. + rh * i as f32;
             let rect = [x + 14., t, width - 28., rh - 3.];
-            let hot = self.hit(m, rect, Action::Quick(i));
+            let hot = self.hit(m, rect, Action::Quick(idx));
             if selected || hot {
                 self.rect(rect, 7., if selected { ACTIVE } else { RAISED });
             }

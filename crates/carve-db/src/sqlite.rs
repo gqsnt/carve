@@ -1813,3 +1813,70 @@ mod tests {
         Ok(())
     }
 }
+
+/// Metadata available without loading a BSP or activating a simulation.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct LocalMap {
+    pub tier: Option<u8>,
+    /// None means no known course, zero is a known linear course.
+    pub stages: Option<u16>,
+    pub bonuses: u16,
+    pub pr_ns: Option<u64>,
+}
+
+pub fn local_library(path: &Path) -> Result<std::collections::BTreeMap<String, LocalMap>> {
+    // Never call Sqlite::open here. It can migrate, create tables and open
+    // the blob archive. Prefer immutable reads, except for a live WAL.
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let db = if Path::new(&wal).metadata().is_ok_and(|m| m.len() > 0) {
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(Duration::ZERO)?;
+        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
+        ensure!(
+            db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? == 0x43525645,
+            "unknown database"
+        );
+        db
+    } else {
+        Sqlite::immutable_db(path)?
+    };
+    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, 1048576)?;
+    let mut q = db.prepare(
+        "SELECT c.name, t.tier,
+         COUNT(DISTINCT CASE WHEN track=0 AND kind IN (0,1) THEN kind END),
+         COUNT(DISTINCT CASE WHEN track=0 AND kind=2 THEN number END),
+         COUNT(DISTINCT CASE WHEN track>0 AND kind=0 THEN track END),
+         (SELECT MIN(elapsed_ns) FROM records r WHERE r.map=c.current_id
+          AND r.player=? AND r.track=0 AND r.stage=0 AND r.style=? AND r.status<>'legacy')
+         FROM catalog c LEFT JOIN map_tiers t ON t.map=c.current_id
+         LEFT JOIN zones z ON z.map=c.current_id
+         WHERE c.current_id IS NOT NULL GROUP BY c.name LIMIT 65536",
+    )?;
+    let mut rows = q.query(params![AccountId::LOCAL.0, Style::Normal.wire_id()])?;
+    let mut out = std::collections::BTreeMap::new();
+    while let Some(r) = rows.next()? {
+        let name: String = r.get(0)?;
+        if !name_ok(&name, 256) {
+            continue;
+        }
+        let count: u16 = r.get(3)?;
+        let stages = (r.get::<_, u8>(2)? == 2).then_some(if count == 0 {
+            0
+        } else {
+            count.saturating_add(1)
+        });
+        out.insert(
+            name.to_ascii_lowercase(),
+            LocalMap {
+                tier: r.get::<_, Option<u8>>(1)?.filter(|t| (1..=8).contains(t)),
+                stages,
+                bonuses: r.get(4)?,
+                pr_ns: r
+                    .get::<_, Option<i64>>(5)?
+                    .and_then(|v| u64::try_from(v).ok()),
+            },
+        );
+    }
+    Ok(out)
+}

@@ -9,7 +9,7 @@ macro_rules! caption {
 mod pages;
 use super::*;
 use crate::{
-    lobby::{Action, HOME, Hit, Lobby},
+    lobby::{Action, Directory, Hit, Lobby},
     options::Page,
 };
 use Face::*;
@@ -81,7 +81,7 @@ impl Hud {
             field: None,
         };
         let [w, h] = self.logical;
-        c.rect([0., 0., w, h], 0., theme::alpha(theme::BACKDROP, 239));
+        c.rect([0., 0., w, h], 0., theme::alpha(theme::BACKDROP, 18));
         let mut layout = self.menu.begin(menu);
         if !c.confirm_link(&mut layout) {
             c.pages(&mut layout);
@@ -124,7 +124,7 @@ impl Hud {
             color: if menu.loading.is_some() {
                 [0, 0, 0, 0]
             } else {
-                theme::alpha(theme::BACKDROP, 205)
+                theme::alpha(theme::BACKDROP, 78)
             },
         });
         let mut layout = self.menu.begin(menu);
@@ -359,47 +359,6 @@ impl Canvas<'_> {
         }
     }
 
-    fn symbol(&mut self, i: usize, x: f32, y: f32, c: Color) {
-        match i {
-            0 => {
-                self.line([x - 6., y - 10.], [x - 6., y + 10.], 2.7, c);
-                self.line([x - 6., y - 10.], [x + 10., y], 2.7, c);
-                self.line([x - 6., y + 10.], [x + 10., y], 2.7, c);
-            }
-            1 => self.star(x, y, 12., c),
-            2 => {
-                for t in [-4.6, 4.6] {
-                    self.shape(
-                        [x + t - 8., y - t - 5.3, 16., 10.6],
-                        5.3,
-                        2.1,
-                        -std::f32::consts::FRAC_PI_4,
-                        c,
-                    );
-                }
-                self.line([x - 4., y + 4.], [x + 4., y - 4.], 2.1, c);
-            }
-            3 => {
-                for (offset, bar) in [(-7., -4.), (0., 5.), (7., -2.)] {
-                    let v = y + offset;
-                    self.line([x - 10., v], [x + bar - 3., v], 1.9, c);
-                    self.line([x + bar + 3., v], [x + 10., v], 1.9, c);
-                    self.ring(x + bar, v, 3.8, 1.9, c);
-                }
-            }
-            4 => {
-                let p = |i| {
-                    let a = 0.56 + i as f32 * (std::f32::consts::TAU - 1.12) / 21.;
-                    [x + 9.4 * a.sin(), y + 0.9 - 9.4 * a.cos()]
-                };
-                for n in 0..21 {
-                    self.line(p(n), p(n + 1), 2.3, c);
-                }
-                self.line([x, y - 11.], [x, y - 1.], 2.4, c);
-            }
-            _ => (),
-        }
-    }
     fn hit(&mut self, m: &mut Menu<'_>, bounds: [f32; 4], action: Action) -> bool {
         m.out.hits.push(Hit { bounds, action });
         m.hover == Some(action)
