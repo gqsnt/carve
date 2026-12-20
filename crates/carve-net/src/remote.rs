@@ -98,6 +98,9 @@ struct Handoff {
 struct Sync {
     context: Option<CourseContext>,
     run_status: Option<results::RunStatus>,
+    ssj_enabled: bool,
+    watch_meta: Option<Box<watch::WatchMeta>>,
+    watch_samples: Option<watch::WatchSamples>,
     channels: chat::Channels,
     hub: Option<Box<world::HubSummary>>,
     summary_errors: u64,
@@ -116,6 +119,14 @@ struct Sync {
     installed: u32,
 }
 impl Sync {
+    fn watch(&mut self, ask: watch::WatchAsk) -> Result<()> {
+        self.lane
+            .publish_extension(reliable::Extension::WatchAsk, ask.encode())?;
+        self.ssj_enabled = ask.ssj_enabled;
+        self.watch_samples = None;
+        Ok(())
+    }
+
     fn directory(&mut self, value: Option<&[u8]>) {
         self.hub = value.and_then(world::HubSummary::decode).map(Box::new);
         if self.hub.is_none() && value.is_some() {
@@ -144,6 +155,16 @@ impl Sync {
                         self.browse.pop_front();
                     }
                     self.browse.push_back(reply);
+                }
+            }
+            Some((reliable::Extension::WatchMeta, bytes)) => {
+                if let Some(meta) = watch::WatchMeta::decode(&bytes) {
+                    self.watch_meta = Some(Box::new(meta));
+                }
+            }
+            Some((reliable::Extension::WatchSamples, bytes)) if self.ssj_enabled => {
+                if let Some(samples) = watch::WatchSamples::decode(&bytes) {
+                    self.watch_samples = Some(samples);
                 }
             }
             Some((reliable::Extension::RunStatus, bytes)) => {
@@ -340,6 +361,7 @@ impl Remote {
             Client::new(info.physics, &Authoritative::default())
         };
         sync.installed = sync.generation;
+        sync.watch(watch::WatchAsk::default())?;
         let observed_generation = sync.installed;
         Ok(Self {
             socket,
@@ -768,6 +790,9 @@ impl Remote {
             .sync
             .summary_errors
             .saturating_add(self.sync.summary_errors);
+        done.sync.watch(watch::WatchAsk {
+            ssj_enabled: self.sync.ssj_enabled,
+        })?;
         self.sync = done.sync;
         if let Some(r) = &mut self.sync.resume {
             r.scene = Some(self.info);
@@ -822,6 +847,22 @@ impl Remote {
             .lane
             .publish(Key::Ask, Some(ask.encode().context("invalid request")?))?;
         Ok(())
+    }
+    pub fn watch_ask(&mut self, ask: watch::WatchAsk) -> Result<()> {
+        if ask.ssj_enabled != self.sync.ssj_enabled {
+            self.sync.watch(ask)?;
+        }
+        Ok(())
+    }
+    pub fn watch_meta(&self) -> Option<&watch::WatchMeta> {
+        self.sync
+            .watch_meta
+            .as_deref()
+            .filter(|m| m.matches(&self.client.authority))
+    }
+    pub fn watch_samples(&self) -> Option<&watch::WatchSamples> {
+        let meta = self.watch_meta()?;
+        self.sync.watch_samples.as_ref().filter(|s| s.matches(meta))
     }
     pub fn run_status(&self) -> Option<results::RunStatus> {
         self.sync.run_status

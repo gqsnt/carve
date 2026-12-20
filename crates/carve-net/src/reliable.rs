@@ -303,6 +303,14 @@ impl Channel {
     pub fn awaiting_ack(&self, key: Key) -> bool {
         self.pending & (1 << key.index()) != 0
     }
+    /// End an optional stream. Retain the generation so delayed packets and
+    /// ACKs cannot alias its successor, even following a Recover request.
+    pub fn retire_extension(&mut self, extension: Extension) {
+        let i = extension.index();
+        self.out[i].data = None;
+        self.out[i].missing = 0;
+        self.pending &= !(1 << i);
+    }
     pub fn sending(&self, extension: Extension) -> bool {
         self.pending & (1 << extension.index()) != 0
     }
@@ -399,7 +407,7 @@ impl Channel {
             PacketKind::Recover => {
                 ensure!(p.payload.is_empty(), "recovery size");
                 for (i, s) in self.out.iter_mut().enumerate() {
-                    if s.generation != 0 {
+                    if s.generation != 0 && (i < KEYS || s.data.is_some()) {
                         s.reset();
                         self.pending |= 1 << i;
                     }

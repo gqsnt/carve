@@ -21,6 +21,7 @@ mod physics;
 mod prediction;
 mod remote;
 pub mod tools;
+pub mod watch;
 pub use remote::{NetworkStats, Remote};
 mod scores;
 pub mod world;
