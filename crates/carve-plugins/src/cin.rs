@@ -402,6 +402,17 @@ struct Header<'a> {
     applied: u32,
 }
 
+// Select the exact recorded policy once. Never retry a failed simulation
+// under another cap. The board fingerprint is checked independently below.
+fn archived_course(map: &Map, encoded: &[u8], expected: Hash) -> Result<CourseRules> {
+    let mut course = CourseRules::decode(map, encoded).context("invalid course")?;
+    if course.wire_digest() == expected {
+        course = course.with_legacy_launch();
+    }
+    ensure!(course.digest() == expected, "wrong course digest");
+    Ok(course)
+}
+
 fn header<'a>(map: &Map, r: &mut Reader<'a>) -> Result<Header<'a>> {
     let format = r.bytes(4)?;
     ensure!(
@@ -446,11 +457,7 @@ fn header<'a>(map: &Map, r: &mut Reader<'a>) -> Result<Header<'a>> {
     let encoded = r.bytes(len)?;
     let program = map.replay_program(physics.revision)?;
     let map = program.as_ref().unwrap_or(map);
-    let course_rules = CourseRules::decode(map, encoded).context("invalid course")?;
-    ensure!(
-        course_rules.digest() == course_sha256,
-        "wrong course digest"
-    );
+    let course_rules = archived_course(map, encoded, course_sha256)?;
     let entry_stage = r.u16()?;
     let stage = r.u16()?;
     let style = Style::from_wire_id(r.u8()?).context("bad style")?;
@@ -612,8 +619,8 @@ fn replay_stream(
     let (mut p, mut io) = r.anchor(map, true)?;
     ensure!(p.style == style, "style mismatch");
     let mut pair = if let Some(other) = paired {
-        let rules = CourseRules::decode(other, encoded).context("invalid cooked course")?;
-        ensure!(rules.digest() == course_sha256, "wrong cooked digest");
+        let rules =
+            archived_course(other, encoded, course_sha256).context("invalid cooked course")?;
         Some((other, rules, p, io.clone(), p, io.clone(), p, io.clone()))
     } else {
         None

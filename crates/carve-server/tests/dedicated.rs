@@ -938,6 +938,31 @@ fn golden_cin_wr_regression() -> Result<()> {
             let rules =
                 carve_sim::game::CourseRules::decode(&arena.map, &expected[pos..=pos + len])
                     .context("CRS2")?;
+            // The straight launch is legal under both ground caps. Rebuild
+            // the archived CRS2 proof from the frozen transcript, including
+            // the original flat-course SHA and the original CRV20 manifest.
+            let wire = carve_sim::RulesManifest {
+                physics: cfg,
+                style: carve_sim::Style::Normal,
+                course: Sha256::digest(&expected[pos..=pos + len]).into(),
+            };
+            let mut bytes = 7u32.to_le_bytes().to_vec();
+            bytes.extend(wire.digest());
+            bytes.extend(&expected[pos..=pos + len]);
+            let active =
+                carve_net::ActiveCourse::decode(&arena.map, cfg, &bytes).context("CRV20")?;
+            assert_eq!(active.manifest, wire);
+            assert_eq!(active.encode().as_ref(), bytes);
+            assert_eq!(active.rules.digest(), rules.digest());
+            assert_ne!(wire.course, rules.digest());
+            let mut archived = expected.clone();
+            archived[pos - 68..pos - 36].copy_from_slice(&wire.course);
+            archived[pos - 36..pos - 4].copy_from_slice(&wire.digest());
+            let historic =
+                carve_plugins::cin::verify(&arena.map, &carve_db::blob::pack_inputs(&archived)?)?;
+            assert_eq!(historic.run.elapsed_ns, expected_ns);
+            assert_eq!(historic.run.board.rules, wire.digest());
+
             let digest = rules.digest();
             let board = carve_sim::RulesManifest {
                 physics: cfg,
@@ -946,6 +971,21 @@ fn golden_cin_wr_regression() -> Result<()> {
             }
             .digest();
             assert_ne!(expected_run.board.rules, board);
+            assert_ne!(wire.digest(), board);
+            archived[pos - 36..pos - 4].copy_from_slice(&board);
+            for (hash, reason) in [
+                (wire.course, "rules fingerprint mismatch"),
+                ([0; 32], "wrong course digest"),
+            ] {
+                archived[pos - 68..pos - 36].copy_from_slice(&hash);
+                let error = carve_plugins::cin::verify(
+                    &arena.map,
+                    &carve_db::blob::pack_inputs(&archived)?,
+                )
+                .err()
+                .context("inconsistent launch identity accepted")?;
+                assert!(error.to_string().contains(reason), "{error}");
+            }
             expected_run.board.rules = board;
             expected[pos - 68..pos - 36].copy_from_slice(&digest);
             expected[pos - 36..pos - 4].copy_from_slice(&board);

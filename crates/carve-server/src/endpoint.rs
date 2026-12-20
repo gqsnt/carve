@@ -891,10 +891,14 @@ impl Endpoint {
                     .courses()
                     .track(0)
                     .context("no main track")?;
+                let wire = carve_sim::RulesManifest {
+                    course: course.wire_digest(),
+                    ..course.manifest
+                };
                 let data = Manifest {
                     content: self.server.arena.map.collision.content,
-                    course: course.digest(),
-                    rules: course.manifest.digest(),
+                    course: wire.course,
+                    rules: wire.digest(),
                     files: self.server.downloads.clone(),
                 }
                 .encode()?;
@@ -1212,7 +1216,7 @@ impl Endpoint {
             let next = ActiveCourse::new(v.tick, self.info.physics, course.rules.clone());
             let manifest = Manifest {
                 content: self.server.arena.map.collision.content,
-                course: digest,
+                course: next.manifest.course,
                 rules: next.manifest.digest(),
                 files: self.server.downloads.clone(),
             };

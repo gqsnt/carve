@@ -168,6 +168,48 @@ fn ground_circle_prestrafe_reaches_j1_but_a_fast_landing_still_locks_jump() -> R
 }
 
 #[test]
+fn archived_single_launch_and_new_boards_select_different_ground_caps() -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let map = fixture(2000., 500.)?;
+    let cfg = Physics::BHOP;
+    let mut h = host(&map, Mode::Bhop, cfg, TRACK)?;
+    let mut r = h.join(&map, "Test", false)?;
+    r.player.equipment = Equipment::holding(Weapon::Scout);
+    land(&mut h, &map, &mut r, 260., 0)?;
+    let course = r.active_course().context("single launch")?;
+    let current = &*course.rules;
+    let archived = current.clone().with_legacy_launch();
+    // This course uses only boxes, so the historical hash covers just CRS2.
+    let old: carve_sim::Hash = Sha256::digest(current.encode()).into();
+    assert_eq!(current.wire_digest(), old);
+    assert_eq!(archived.encode(), current.encode());
+    assert_eq!(archived.digest(), old);
+    assert_ne!(current.digest(), old);
+    assert_ne!(
+        r.board().rules,
+        carve_sim::RulesManifest {
+            course: old,
+            ..course.manifest
+        }
+        .digest()
+    );
+    for (rules, cap) in [(&archived, 260.), (current, 290.)] {
+        let mut player = r.player;
+        player.velocity = Vec3::X * 300.;
+        let mut io = r.io.clone();
+        let step = map.step_course(&cfg, Some(rules), &mut player, &mut io, keys(JUMP));
+        assert!(step.movement.jumped);
+        assert!(
+            (player.speed() - cap).abs() < 0.001,
+            "takeoff {}",
+            player.speed()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn single_launch_matrix() -> Result<()> {
     let map = fixture(2000., 500.)?;
     let mut cases = 0;
@@ -399,6 +441,7 @@ fn course_versions_alternates_bonus_and_floating_reset() -> Result<()> {
         assert_eq!(decoded.digest(), c.digest());
         let decoded_old = CourseRules::decode(&map, &old).context("CRS1")?;
         assert_eq!(decoded_old.digest(), legacy.digest());
+        assert_eq!(decoded_old.digest(), decoded_old.wire_digest());
         for i in 0..if track == 0 { 2 } else { 1 } {
             assert_eq!(decoded.start_policy(i), StartPolicy::SingleLaunchNoBhop);
             assert!(!decoded.floorless(i));

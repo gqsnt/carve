@@ -254,7 +254,12 @@ impl Map {
             } else {
                 cfg.run_speed
             };
-            style.ground_start_cap(weapon.speed(speed, cfg.equalize_weapon_speed))
+            let effective = weapon.speed(speed, cfg.equalize_weapon_speed);
+            if current.is_some_and(|r| r.allows_prestrafe()) {
+                style.ground_start_cap(effective)
+            } else {
+                effective
+            }
         };
         let grounded = tick.p.grounded();
         if origin.single {

@@ -191,7 +191,9 @@ pub struct CourseRules {
     motion: Box<[u16]>,
     starts: Box<[Start]>,
     crs2: bool,
-    digest: Hash,
+    wire_digest: Hash,
+    // Only single-launch courses have a second movement identity.
+    prestrafe: Option<Hash>,
 }
 
 #[derive(Default)]
@@ -356,7 +358,8 @@ impl CourseRules {
             motion: motion.into(),
             starts: starts.into(),
             crs2: bhop.is_some() || encoded.is_some(),
-            digest: [0; 32],
+            wire_digest: [0; 32],
+            prestrafe: None,
         };
         let mut h = Sha256::new();
         h.update(rules.encode());
@@ -374,13 +377,44 @@ impl CourseRules {
                 }
             }
         }
-        rules.digest = h.finalize().into();
+        rules.wire_digest = h.finalize().into();
+        if rules
+            .starts
+            .iter()
+            .any(|s| s.policy == StartPolicy::SingleLaunchNoBhop)
+        {
+            // Keep the CRS2 program byte-identical. Bind the changed ground
+            // cap to ranked boards and new proofs before any input is read.
+            let mut h = Sha256::new();
+            h.update(b"carve/ground-prestrafe/1\0");
+            h.update(rules.wire_digest);
+            h.update(crate::Style::Normal.ground_start_cap(260.).to_le_bytes());
+            rules.prestrafe = Some(h.finalize().into());
+        }
         Ok(rules)
     }
 
-    pub fn digest(&self) -> Hash {
-        self.digest
+    /// The original CRV20 program and brush digest advertised to peers.
+    pub fn wire_digest(&self) -> Hash {
+        self.wire_digest
     }
+
+    /// Effective movement rules for records, certification and replay.
+    pub fn digest(&self) -> Hash {
+        self.prestrafe.unwrap_or(self.wire_digest)
+    }
+
+    /// Recordings through 2.6c used the effective run speed as the cap.
+    /// EVD1 incidents predate this change. CIN selects by its pinned digest.
+    pub fn with_legacy_launch(mut self) -> Self {
+        self.prestrafe = None;
+        self
+    }
+
+    pub(super) fn allows_prestrafe(&self) -> bool {
+        self.prestrafe.is_some()
+    }
+
     pub fn model(&self, index: usize) -> Option<&BrushModel> {
         self.models.get(index)?.as_ref()
     }

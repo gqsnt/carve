@@ -165,7 +165,7 @@ impl ActiveCourse {
             manifest: RulesManifest {
                 physics,
                 style: Style::Normal,
-                course: rules.digest(),
+                course: rules.wire_digest(),
             },
             rules,
         }
@@ -184,6 +184,6 @@ impl ActiveCourse {
         (course.manifest.digest() == digest).then_some(course)
     }
     pub fn matches(&self, manifest: &Manifest) -> bool {
-        self.manifest.digest() == manifest.rules && self.rules.digest() == manifest.course
+        self.manifest.digest() == manifest.rules && self.rules.wire_digest() == manifest.course
     }
 }

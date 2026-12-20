@@ -85,7 +85,8 @@ pub(crate) fn replay_incident(
             ensure!(size <= 512 * 1024, "excessive course");
             let layout =
                 CourseRules::decode(map, r.bytes(size)?).context("bad movement program")?;
-            layouts.push(layout);
+            // This read-only format predates grounded circle prestrafing.
+            layouts.push(layout.with_legacy_launch());
         }
         changes.push((tick, index));
     }
