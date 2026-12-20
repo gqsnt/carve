@@ -402,12 +402,12 @@ impl Hud {
             Region::Turn,
             Region::Speed,
             Region::Scrub,
-            Region::Standings,
             Region::Chat,
             Region::Card,
         ] {
             assert!(self.boxes[r as usize][2] > 0., "{r:?}");
         }
+        assert!(!crate::interface::studio::NAMES.contains(&"Standings"));
         for r in [Region::Actions, Region::Turn, Region::Timer, Region::Split] {
             let [x, y, w, h] = self.boxes[r as usize];
             ui.studio_press(size, &self.boxes, [x + w, y + h]);

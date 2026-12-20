@@ -25,6 +25,8 @@ pub enum CameraFeed {
 }
 pub struct Game {
     #[cfg(test)]
+    pub(crate) test_tools: Option<carve_net::tools::Tools>,
+    #[cfg(test)]
     pub(crate) test_status: Option<carve_net::results::RunStatus>,
     #[cfg(test)]
     pub(crate) test_card: Option<carve_net::CourseContext>,
@@ -92,6 +94,8 @@ impl Game {
         binds: Bindings,
     ) -> Self {
         Self {
+            #[cfg(test)]
+            test_tools: None,
             #[cfg(test)]
             test_status: None,
             #[cfg(test)]
@@ -515,6 +519,10 @@ impl Game {
     }
 
     pub fn tools(&self) -> Option<carve_net::tools::Tools> {
+        #[cfg(test)]
+        if let Some(t) = &self.test_tools {
+            return Some(t.clone());
+        }
         self.link.tools()
     }
 

@@ -172,6 +172,35 @@ impl Bindings {
         ]
     }
 
+    /// Cached with the bindings. Keep the four independent bindings visible
+    /// even if a player only configured one direction of checkpoint travel.
+    pub(crate) fn practice_hints(&self) -> [String; 4] {
+        let find = |commands: &[&str]| {
+            self.entries
+                .iter()
+                .filter_map(|e| {
+                    let Action::Command(cmd) = &e.action else {
+                        return None;
+                    };
+                    let cmd = cmd.trim().trim_start_matches(['!', '/']);
+                    let cmd = cmd.strip_prefix("sm_").unwrap_or(cmd);
+                    commands
+                        .iter()
+                        .any(|name| cmd.eq_ignore_ascii_case(name))
+                        .then_some(e.key)
+                })
+                .min_by_key(|key| !matches!(key.button, Button::Code(_)))
+                .map(Key::label)
+                .unwrap_or_else(|| format!("!{}", commands[0]))
+        };
+        [
+            find(&["save", "saveloc"]),
+            find(&["tele"]),
+            find(&["prev", "teleprev"]),
+            find(&["next", "telenext"]),
+        ]
+    }
+
     pub fn labels(&self) -> [String; 6] {
         [FORWARD, LEFT, BACK, RIGHT, JUMP, DUCK]
             .map(|button| self.primary(button).map_or_else(|| "-".into(), Key::label))
@@ -183,6 +212,7 @@ pub struct Controls {
     pub bindings: Bindings,
     pub scores: bool,
     pub score_pointer: bool,
+    pub(crate) score_page: usize,
     pub owner: InputOwner,
     practice_reclaim: Option<std::time::Instant>,
     physical: PhysicalInput,
@@ -201,6 +231,10 @@ impl Controls {
             ..Default::default()
         }
     }
+    pub fn score_cursor(&self) -> bool {
+        self.scores && (self.score_pointer || self.owner == InputOwner::Watch)
+    }
+
     pub fn clear(&mut self) {
         if self.owner == InputOwner::Peek {
             self.owner = InputOwner::Play;
@@ -209,6 +243,7 @@ impl Controls {
         for e in &mut self.bindings.entries {
             e.down = false;
         }
+        self.score_page = 0;
         self.scores = false;
         self.score_pointer = false;
         self.physical = PhysicalInput::default();
@@ -237,6 +272,15 @@ impl Controls {
         // Releases reconcile accepted presses even through an editor.
         // Never promote keys first typed in text fields into movement.
         if down && matches!(self.owner, InputOwner::Typing | InputOwner::Overlay) {
+            return None;
+        }
+        if down
+            && self.scores
+            && matches!(
+                key.button,
+                Button::Mouse(MouseButton::Left | MouseButton::Right)
+            )
+        {
             return None;
         }
         let original = key;
@@ -285,6 +329,7 @@ impl Controls {
                     .iter()
                     .any(|e| e.down && matches!(e.action, Action::Scores));
                 if !self.scores {
+                    self.score_page = 0;
                     self.score_pointer = false;
                 }
                 if matches!(self.owner, InputOwner::Play | InputOwner::Peek) {
@@ -627,4 +672,54 @@ exec config
         c.motion((-800., 0.));
         assert_eq!(c.look(), [0., -166.]);
     }
+}
+
+#[test]
+fn score_cursor_is_direct_on_watch_and_peek_consumes_mouse_binds_but_preserves_jump() {
+    let mut c = Controls::default();
+    let tab = Key::code(KeyCode::Tab);
+    c.key(tab, true);
+    assert!(c.scores && c.owner == InputOwner::Peek && !c.score_cursor());
+    for button in [MouseButton::Left, MouseButton::Right] {
+        c.key(Key::mouse(button), true);
+        assert_eq!(c.buttons(), 0);
+    }
+    c.wheel(1.);
+    assert_ne!(c.buttons() & JUMP, 0);
+    c.score_pointer = true;
+    c.score_page = 2;
+    assert!(c.score_cursor());
+    c.key(tab, false);
+    assert!(!c.score_cursor() && c.score_page == 0);
+    c.route(InputOwner::Watch);
+    c.key(tab, true);
+    assert!(c.score_cursor() && !c.score_pointer);
+    c.key(tab, false);
+    assert!(!c.score_cursor() && c.owner == InputOwner::Watch);
+}
+
+#[test]
+fn checkpoint_hints_resolve_commands_and_aliases_without_touching_course_keys() -> anyhow::Result<()>
+{
+    use winit::keyboard::KeyCode::*;
+    let mut b = Bindings::default();
+    let course = b.course_hints();
+    assert_eq!(
+        b.practice_hints(),
+        [F5, F6, F9, F10].map(|key| Key::code(key).label())
+    );
+    for (old, new, command) in [
+        (F5, KeyX, "!saveloc"),
+        (F6, KeyC, "!tele"),
+        (F9, KeyJ, "!teleprev"),
+        (F10, KeyK, "!telenext"),
+    ] {
+        b.rebind(Some(Key::code(old)), Some(Key::code(new)), command)?;
+    }
+    assert_eq!(
+        b.practice_hints(),
+        [KeyX, KeyC, KeyJ, KeyK].map(|key| Key::code(key).label())
+    );
+    assert_eq!(b.course_hints(), course);
+    Ok(())
 }

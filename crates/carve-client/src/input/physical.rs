@@ -145,6 +145,7 @@ impl Controls {
         let [pitch, yaw] = self.look();
         self.aim(pitch, yaw);
         self.owner = owner;
+        self.score_page = 0;
         self.scores = false;
         self.score_pointer = false;
         self.held = 0;

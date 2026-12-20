@@ -107,8 +107,7 @@ impl Session {
             .screen
             .modal()
             .input(self.focused, owner, self.lobby.editing());
-        if matches!(&self.screen,Screen::Game(p) if p.game.controls.scores && p.game.controls.score_pointer)
-        {
+        if matches!(&self.screen,Screen::Game(p) if p.game.controls.score_cursor()) {
             next = ModalInput::Pointer;
         }
         if (self.input_mode == ModalInput::Captured) != (next == ModalInput::Captured) {
@@ -145,7 +144,7 @@ impl Session {
         // still decided exclusively by the local input owner above.
         let watching = match &self.screen {
             Screen::Game(p) if p.game.controls.owner == InputOwner::Watch => {
-                !p.game.controls.score_pointer
+                !p.game.controls.scores
                     && p.game.view.hud.watching.is_some()
                     && !Scrub::interactive(&p.ui, p.hud.logical, p.game.view.playback)
             }
@@ -466,8 +465,12 @@ impl Session {
             if self.ctrl && !e.repeat && k == KeyK {
                 return Intent::Palette;
             }
-            if game.controls.scores && !e.repeat && matches!(k, PageUp | PageDown) {
-                game.turn_scores(k == PageDown);
+            if game.controls.scores
+                && game.view.playback.is_none()
+                && !e.repeat
+                && matches!(k, PageUp | PageDown)
+            {
+                p.hud.turn_scores(game, k == PageDown);
                 return Intent::None;
             }
             if game.stance() == carve_plugins::Stance::Spectate {
@@ -610,9 +613,12 @@ impl Session {
         if ui.modal() == ClientModal::Play
             && game.controls.scores
             && down
-            && button == MouseButton::Right
+            && matches!(button, MouseButton::Left | MouseButton::Right)
+            && (button == MouseButton::Right || !game.controls.score_cursor())
         {
-            game.controls.score_pointer = true;
+            if button == MouseButton::Right && game.controls.owner == InputOwner::Peek {
+                game.controls.score_pointer = true;
+            }
             self.grab();
             return Intent::None;
         }
@@ -678,9 +684,7 @@ impl Session {
                 return Intent::None;
             }
             if game.controls.scores {
-                if game.controls.score_pointer
-                    && let Some(id) = play.hud.score_target(point, game.view.world_epoch)
-                {
+                if let Some(id) = play.hud.score_click(game, point) {
                     return command(&format!("!spec live {id}"));
                 }
                 return Intent::None;
@@ -764,7 +768,10 @@ impl Session {
                     }
                 }
             }
-            Screen::Game(p) if self.input_mode == ModalInput::Captured => {
+            Screen::Game(p)
+                if self.input_mode == ModalInput::Captured
+                    || p.game.controls.owner == InputOwner::Peek =>
+            {
                 if let Some(e) = p.game.controls.wheel_chord(y, self.lobby.modifiers) {
                     return p.ui.event(&mut p.game, e);
                 }

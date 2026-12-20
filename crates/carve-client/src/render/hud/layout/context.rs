@@ -112,14 +112,19 @@ impl LastFinish {
 
 impl Canvas<'_> {
     pub(super) fn finish(&mut self, g: &Game, f: LastFinish) {
-        let rect = centered_rect(
+        let height = f.height(false);
+        let factor = ((self.size[1] * 0.48 - 26. / self.a.scale) / height).clamp(0.1, 1.);
+        let mut rect = centered_rect(
             self.size,
             self.a.scale,
-            f.height(false),
+            height * factor,
             f.kind() == ResultKind::Finish,
         );
-        if rect[1] >= 0. {
-            self.finish_card(g.mode(), f, rect, false);
+        rect[3] = height;
+        let start = self.data.len();
+        self.finish_card(g.mode(), f, rect, false);
+        if factor < 1. {
+            self.shrink_panel(start, [self.size[0] * 0.5, rect[1]], factor);
         }
     }
 

@@ -337,6 +337,7 @@ pub struct Interface {
     pub(crate) flow: telemetry::Flow,
     pub(crate) finish: context::Context,
     pub(crate) hints: [String; 3],
+    pub(crate) practice_hints: [String; 4],
     pub(crate) diagnostics: telemetry::Diagnostics,
     last_notice: Option<u32>,
     last_split: u64,
@@ -346,6 +347,7 @@ impl Default for Interface {
         Self {
             protection: Default::default(),
             hints: Default::default(),
+            practice_hints: Default::default(),
             studio: Default::default(),
             modal: ClientModal::Play,
             hud: true,
@@ -527,6 +529,7 @@ impl Interface {
         );
         self.zone = Default::default();
         self.hints = game.controls.bindings.course_hints();
+        self.practice_hints = game.controls.bindings.practice_hints();
         self.last_split = 0;
         self.split_time = Duration::ZERO;
         self.protection.cancel();

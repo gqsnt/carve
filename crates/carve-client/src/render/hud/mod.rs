@@ -327,7 +327,7 @@ impl Hud {
             field: None,
         };
         self.prepared_scores = if game.controls.scores {
-            layout::scoreboard::Scores::new(self.logical, game.scores(), game.view.focus)
+            layout::scoreboard::Scores::for_game(self.logical, game)
         } else {
             Default::default()
         };
@@ -336,8 +336,20 @@ impl Hud {
         canvas.confirmation(ui.protection.prompt(std::time::Instant::now()));
         self.upload_quads(gpu);
     }
-    pub fn score_target(&self, point: [f32; 2], epoch: u32) -> Option<carve_net::SessionId> {
-        self.scores.hit(point, epoch)
+    pub fn score_click(&self, game: &mut Game, point: [f32; 2]) -> Option<carve_net::SessionId> {
+        if !game.controls.score_cursor() {
+            return None;
+        }
+        if let Some(next) = self.scores.page_hit(point, game.view.world_epoch) {
+            self.turn_scores(game, next);
+            return None;
+        }
+        self.scores.hit(point, game.view.world_epoch)
+    }
+    pub fn turn_scores(&self, game: &mut Game, next: bool) {
+        if game.controls.scores {
+            self.scores.apply(game, next);
+        }
     }
     pub(crate) fn publish_studio(&mut self) {
         self.scores = self.prepared_scores;

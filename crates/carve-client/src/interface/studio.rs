@@ -57,7 +57,6 @@ regions! {
     Keys, "Keys", keys, show_keypresses;
     Widgets, "Widgets", widgets, show_widgets;
     Stats, "Jumps", stats, show_jumps;
-    Standings, "Standings", standings, show_standings;
     Saves, "Saves", saves, show_saves;
     Crosshair, "Crosshair", crosshair, show_crosshair;
     Sync, "Sync", sync, show_sync;
@@ -180,7 +179,6 @@ impl Studio {
                         | Chat
                         | Vertical
                         | Widgets
-                        | Standings
                         | Crosshair
                         | Sync
                         | Actions

@@ -31,6 +31,19 @@ mod telemetry;
 pub use scrub::Scrub;
 
 impl Canvas<'_> {
+    fn shrink_panel(&mut self, start: usize, anchor: [f32; 2], factor: f32) {
+        for q in &mut self.data[start..] {
+            for (axis, coordinate) in anchor.into_iter().enumerate() {
+                let pivot = coordinate * self.a.scale;
+                q.rect[axis] = pivot + (q.rect[axis] - pivot) * factor;
+                q.rect[axis + 2] *= factor;
+                if q.style[0] >= 0. {
+                    q.style[axis] *= factor;
+                }
+            }
+        }
+    }
+
     fn modal(&mut self, rect: [f32; 4]) {
         // Modal chrome owns its contrast, including dark ink on mint.
         let halo = self.halo;
@@ -223,11 +236,12 @@ impl Canvas<'_> {
         let [w, h] = self.size;
         let m = &ui.mode_hud;
         let watching = g.view.hud.watching.is_some();
-        if g.controls.scores && ui.modal() == ClientModal::Play {
-            self.standings(g, ui);
-            return;
-        }
+        let board = g.controls.scores && ui.modal() == ClientModal::Play;
         if ui.cinema() {
+            if board {
+                self.standings(g, ui);
+                return;
+            }
             self.halo = false;
             match ui.modal() {
                 ClientModal::Chat => self.chat_panel(ui),
@@ -267,10 +281,10 @@ impl Canvas<'_> {
             if watching {
                 let shift = spectator::shift(g, ui);
                 let progress = spectator::progress(g, ui);
-                if m.show_actions {
+                if !board && m.show_actions {
                     self.group(ui, boxes, R::Actions, |c| c.actions(g, shift));
                 }
-                if m.show_turn {
+                if !board && m.show_turn {
                     self.group(ui, boxes, R::Turn, |c| c.turn(g, shift));
                 }
                 if m.show_sync {
@@ -279,46 +293,41 @@ impl Canvas<'_> {
                 if progress {
                     self.group(ui, boxes, R::Stage, |c| c.stage(g));
                 }
-                if g.view.playback.is_none() || preview {
-                    if m.show_context {
-                        self.group(ui, boxes, R::Card, |c| c.watch_context(g, ui));
-                    }
-                    if m.show_standings {
-                        self.group(ui, boxes, R::Standings, |c| c.watch_standings(g, ui));
-                    }
+                if !board && m.show_context {
+                    self.group(ui, boxes, R::Card, |c| c.watch_context(g, ui));
                 }
             } else {
-                if m.show_weapon {
+                if !board && m.show_weapon {
                     self.group(ui, boxes, R::Weapon, |c| c.weapon(g, ui));
                 }
-                if m.show_keypresses {
+                if !board && m.show_keypresses {
                     self.group(ui, boxes, R::Keys, |c| c.keys(g, ui, keys));
                 }
-                if m.show_saves {
+                if !board && m.show_saves {
                     self.group(ui, boxes, R::Saves, |c| c.saves(g, ui));
                 }
                 if (m.show_sync || m.show_jumps) && !editing {
                     self.group(ui, boxes, R::Stats, |c| c.stats(g, ui));
                 }
             }
-            if m.show_widgets && !editing {
+            if !board && m.show_widgets && !editing {
                 self.group(ui, boxes, R::Widgets, |c| c.widgets(g, ui));
             }
-            if ui.debug && w >= 940. && (watching || peek == 0.) {
+            if !board && ui.debug && w >= 940. && (watching || peek == 0.) {
                 self.performance(g, ui);
             }
             if ui.modal() == ClientModal::Play || preview {
-                if watching && m.show_scrub {
+                if watching && !board && m.show_scrub {
                     if let Some(t) = g.view.playback {
                         self.group(ui, boxes, R::Scrub, |c| c.scrub(ui, t));
                     } else if preview {
                         self.group(ui, boxes, R::Scrub, |c| c.scrub_preview(ui));
                     }
                 }
-                if m.show_chat && (g.view.playback.is_none() || preview) {
+                if !board && m.show_chat && (g.view.playback.is_none() || preview) {
                     self.group(ui, boxes, R::Chat, |c| c.message(g, ui));
                 }
-                if ui.zones_visible() && w >= 890. {
+                if !board && ui.zones_visible() && w >= 890. {
                     self.rule_legend(ui);
                 }
                 if ui.crosshair && m.show_crosshair {
@@ -327,6 +336,10 @@ impl Canvas<'_> {
                     });
                 }
             }
+        }
+        if board {
+            self.standings(g, ui);
+            return;
         }
         if ui.modal() == ClientModal::Play
             && let Some(finish) = ui.finish.centered(g.controls.scores)

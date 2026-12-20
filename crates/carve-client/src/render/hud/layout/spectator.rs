@@ -177,42 +177,4 @@ impl Canvas<'_> {
             PAPER,
         );
     }
-
-    pub(super) fn watch_standings(&mut self, g: &Game, ui: &Interface) {
-        let right = self.anchor(ui, 0.975)
-            - if ui.debug && self.size[0] >= 940. {
-                320.
-            } else {
-                0.
-            };
-        let top = self.size[1] * 0.035;
-        let width = (right - self.size[0] * 0.5 - 130.).min(280.);
-        if width < 130. {
-            return;
-        }
-        let mut rows = 0;
-        if let Some(scores) = g.scores() {
-            for p in scores.slots.iter().flatten().take(3) {
-                let y = top + rows as f32 * 23.;
-                let name = label!("#{}   {}", p.session, p.name);
-                let (status, color) = super::scoreboard::run_status(p);
-                self.text(
-                    Body,
-                    self.fit(Body, &name, width - 98.),
-                    right - width,
-                    y,
-                    if Some(p.session) == g.view.focus {
-                        MINT
-                    } else {
-                        PAPER
-                    },
-                );
-                self.right(Small, &status, right, y, color);
-                rows += 1;
-            }
-        }
-        if rows == 0 && ui.in_studio() {
-            self.right(Small, "Standings", right, top, SUB);
-        }
-    }
 }
