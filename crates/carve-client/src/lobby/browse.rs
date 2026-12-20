@@ -46,7 +46,6 @@ pub struct Browse {
     pub tiers: u16,
     pub target: Option<Text>,
     pub jump: Text,
-    pub nominated: Option<Text>,
     pub direct: bool,
     watch: Option<(u32, Instant)>,
     pub pending: bool,
@@ -455,7 +454,6 @@ impl Lobby {
                 let cmd = Text::from(&format!("!nominate {map}"))
                     .ok()
                     .context("Map name too long")?;
-                self.browse.nominated = Some(map);
                 return Ok(Intent::Panel(cmd));
             }
             Find => {

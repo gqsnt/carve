@@ -1115,7 +1115,15 @@ impl Endpoint {
         }
         let extended = peer.link.extended || peer.link.status.is_some();
         if extended && peer.tools != s.runner.tools_revision() {
-            let tools = s.tools();
+            let mut tools = s.tools();
+            if self.server.host.setup().features.mapvote {
+                tools.nominated = self
+                    .server
+                    .host
+                    .nomination(s.runner.id)
+                    .filter(|name| carve_net::valid_stem(name))
+                    .and_then(|name| carve_net::Text::from(name).ok());
+            }
             let Some(data) = tools.encode() else {
                 self.traffic.send_errors += 1;
                 return;

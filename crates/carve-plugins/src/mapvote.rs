@@ -99,6 +99,20 @@ pub struct Ballot {
     cooldown: u32,
     result: Option<Decision>,
 }
+impl Host {
+    /// Resolve the vote in this world's immutable pool when publishing private
+    /// menu state. No vote or pool scan is needed on ordinary input ticks.
+    pub fn nomination(&self, player: PlayerId) -> Option<&str> {
+        let i = self
+            .ballot
+            .voters
+            .iter()
+            .find(|v| v.id == player)?
+            .nomination?;
+        self.setup().rotation.get(i).map(String::as_str)
+    }
+}
+
 impl Ballot {
     pub fn new(control: Control) -> Self {
         Self {
@@ -239,6 +253,7 @@ impl Ballot {
                 let map = &s.setup().rotation[i];
                 ensure!(!map.eq_ignore_ascii_case(s.name()), "Already on {map}");
                 voter.nomination = Some(i);
+                r.tools_changed();
                 write!(note, "{} nominated {map}", r.name)?;
             }
             Action::Extend => {

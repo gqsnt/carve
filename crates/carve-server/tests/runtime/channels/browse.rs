@@ -65,6 +65,19 @@ fn scoped_catalog_and_inactive_empty_board_never_start_a_world() -> Result<()> {
         anyhow::bail!("eligible")
     };
     assert!(eligible.can_nominate);
+    assert_eq!(r.tools().context("private tools")?.nominated, None);
+    pump(&mut hub, &mut r, 12, Some("!nominate bhop_lego2"))?;
+    assert_eq!(r.tools().context("ineligible vote")?.nominated, None);
+    pump(
+        &mut hub,
+        &mut r,
+        12,
+        Some(&format!("!nominate {}", other.map)),
+    )?;
+    assert_eq!(
+        r.tools().context("confirmed vote")?.nominated,
+        Some(other.map)
+    );
     assert_eq!(hub.snapshot().worlds, before.worlds);
     assert_eq!(hub.snapshot().reservations, before.reservations);
     assert!(matches!(

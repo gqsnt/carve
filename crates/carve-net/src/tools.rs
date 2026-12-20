@@ -1,7 +1,7 @@
 //! Private, replaceable tool state. No board authority or personal tape
 //! crosses this lane. Moving comparison poses use the existing Peers codec.
 use super::{
-    Avatar, Name, Peers, SessionId,
+    Avatar, Name, Peers, SessionId, Text,
     codec::{Buffer, Reader},
 };
 use arrayvec::{ArrayString, ArrayVec};
@@ -32,6 +32,7 @@ pub struct Checkpoint {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tools {
     pub active: [Option<Ghost>; GHOSTS],
+    pub nominated: Option<Text>,
     pub saved: [Option<u64>; 3],
     pub finish: Option<(u8, u64)>,
     pub selected: u8,
@@ -48,6 +49,7 @@ impl Tools {
             && self
                 .finish
                 .is_none_or(|(s, ns)| (1..=30).contains(&s) && ns > 0)
+            && self.nominated.as_deref().is_none_or(super::valid_stem)
             && !self.saved.contains(&Some(0))
             && self.active.iter().flatten().all(|g| {
                 !g.label.is_empty()
@@ -72,6 +74,7 @@ impl Tools {
                 b.u64(g.record_token)?;
             }
         }
+        b.string(self.nominated.as_deref().unwrap_or_default())?;
         for saved in self.saved {
             b.u64(saved.unwrap_or(0))?;
         }
@@ -103,6 +106,8 @@ impl Tools {
                 });
             }
         }
+        let map: Text = r.string()?;
+        tools.nominated = (!map.is_empty()).then_some(map);
         for saved in &mut tools.saved {
             let time = r.u64()?;
             *saved = (time != 0).then_some(time);
@@ -217,6 +222,7 @@ mod tests {
                 elapsed_ns: 123,
                 record_token: 7,
             }); GHOSTS],
+            nominated: Some(Text::from(&"a".repeat(super::super::TEXT)).unwrap()),
             saved: [Some(123); 3],
             finish: Some((30, 123)),
             selected: 15,

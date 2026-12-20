@@ -227,7 +227,7 @@ impl Canvas<'_> {
                 x -= width + 7.;
             }
         } else if r.can_nominate {
-            if m.browse.nominated == Some(r.map.map) {
+            if m.live.tools.nominated == Some(r.map.map) {
                 self.right(Body, "Nominated", x, y, MINT);
             } else {
                 self.chip(
