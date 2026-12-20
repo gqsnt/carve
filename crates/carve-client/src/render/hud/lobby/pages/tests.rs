@@ -334,6 +334,11 @@ fn unified_browse_preserves_filters_and_distinguishes_back_from_escape() -> Resu
     }));
     m.offset = 9;
     m.selected = 15;
+    // The old rows cannot be acted on while the tier filter is pending.
+    assert!(m.browse.pending);
+    assert_eq!(m.action(Action::Browse(B::Map(15))), Intent::None);
+    assert_eq!(m.page, Page::HubMaps);
+    m.browse.pending = false; // synthetic Catalog delivered
     m.action(Action::Browse(B::Map(15)));
     assert_eq!(m.page, Page::Ranks);
     assert_eq!(m.action(Action::Browse(B::Back)), Intent::None);
@@ -370,6 +375,7 @@ fn unified_browse_preserves_filters_and_distinguishes_back_from_escape() -> Resu
         });
     }
     m.browse.records = Some(records);
+    m.browse.pending = false; // synthetic Records delivered
     let atlas = Atlas::new(1., false)?;
     let mut data = Vec::new();
     for size in [[925., 570.], [1440., 918.], [2340., 995.]] {

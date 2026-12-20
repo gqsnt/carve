@@ -269,7 +269,7 @@ impl Lobby {
             }
             Page::HubMaps if self.live.sheet.is_none() => self.browsing(BrowseAction::Map(i)),
             Page::Ranks if self.live.sheet.is_none() => {
-                if !self.browse.jump.is_empty() {
+                if !self.browse.jump.trim().is_empty() {
                     return self.browsing(BrowseAction::Find);
                 }
                 let r = self

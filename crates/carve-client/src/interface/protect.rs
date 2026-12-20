@@ -94,9 +94,17 @@ impl Intent {
                 | Self::Connect(_)
                 | Self::Disconnect
                 | Self::Quit
-        ) || self
-            .command()
-            .is_some_and(|c| matches!(c.action, Action::Channel | Action::World))
+        ) || self.command().is_some_and(|c| {
+            matches!(c.action, Action::Channel | Action::World)
+                || c.action == Action::Spectate
+                    && !c.args.is_empty()
+                    && !c.args.starts_with('#')
+                    && !c.args.eq_ignore_ascii_case("pb")
+                    && ReplayTarget::parse(c.args).is_none()
+                    && !["live prev", "live next"]
+                        .iter()
+                        .any(|s| c.args.eq_ignore_ascii_case(s))
+        })
     }
     fn protected(&self) -> bool {
         use Action::*;
@@ -265,6 +273,32 @@ mod tests {
     use super::*;
     #[test]
     fn intentional_spectate_exits_return_input_to_play() {
+        for line in [
+            "!spec live 42",
+            "!spec LIVE runner",
+            "sm_spec visitor",
+            "!world 5",
+        ] {
+            assert!(
+                Intent::Command(Text::from(line).unwrap()).leaves_room(),
+                "{line}"
+            );
+        }
+        for line in [
+            "!spec",
+            "!spec off",
+            "!spec wr",
+            "!spec #2",
+            "!spec next",
+            "!spec live prev",
+            "!ghost inspect s1",
+            "!seek tick 8",
+        ] {
+            assert!(
+                !Intent::Command(Text::from(line).unwrap()).leaves_room(),
+                "{line}"
+            );
+        }
         for line in ["!spec", "!spec NONE", "!r"] {
             assert!(Intent::Command(Text::from(line).unwrap()).back(Stance::Spectate));
         }

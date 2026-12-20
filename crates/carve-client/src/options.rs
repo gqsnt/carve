@@ -545,7 +545,9 @@ impl Options {
                 imported.ignored_lines
             );
         }
-        o.binds.default_hud_keys();
+        if !o.profile.data.hud_keys_edited {
+            o.binds.default_hud_keys();
+        }
         if let Some(v) = sens {
             ensure!((0.001..=100.).contains(&v), "invalid sensitivity");
             o.binds.sensitivity = v;

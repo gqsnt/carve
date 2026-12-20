@@ -584,6 +584,7 @@ impl Lobby {
     fn save_keys(&mut self, b: Bindings) -> Result<()> {
         self.options.profile.update(|c| {
             c.binds = Some(b.pairs());
+            c.hud_keys_edited = true;
             Ok(())
         })?;
         self.options.binds = b;
@@ -700,6 +701,45 @@ mod tests {
         m.action(Action::Defaults);
         m.key(Escape, None, false);
         assert_eq!(m.options.binds.pairs(), before);
+        Ok(())
+    }
+
+    #[test]
+    fn explicitly_cleared_hud_keys_stay_unbound_across_restarts() -> Result<()> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
+        std::fs::create_dir_all(&dir)?;
+        let file = dir.join(format!("unbind-hud-{}.toml", std::process::id()));
+        let raw = "[binds]\nw='+forward'\n";
+        std::fs::write(&file, raw)?;
+        let load = || -> Result<Lobby> {
+            Ok(Lobby::new(
+                Options::parse(vec![
+                    "--config".into(),
+                    file.clone().into_os_string(),
+                    "--no-game".into(),
+                ])?
+                .context("options")?,
+            ))
+        };
+        let mut m = load()?;
+        assert_eq!(std::fs::read_to_string(&file)?, raw);
+        for (command, key) in [("hudview", KeyV), ("hudstudio", F7)] {
+            m.open(Page::Binds);
+            let row = m
+                .rows
+                .iter()
+                .position(|v| v.cmd == command)
+                .context("bind")?;
+            assert_eq!(m.rows[row].key, Some(Key::code(key).chord(1)));
+            m.selected = row;
+            m.key(Delete, None, false);
+            drop(m);
+            m = load()?;
+            assert_eq!(m.options.binds.action(Key::code(key).chord(1)), None);
+        }
+        assert_eq!(m.options.binds.action(Key::code(KeyV).chord(1)), None);
+        assert_eq!(m.options.binds.action(Key::code(KeyW)), Some("+forward"));
+        std::fs::remove_file(file)?;
         Ok(())
     }
 

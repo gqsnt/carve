@@ -50,27 +50,42 @@ pub struct Browse {
     watch: Option<(u32, Instant)>,
     pub pending: bool,
     pub saved_query: Text,
-    serial: u32,
+    next_serial: u32,
+    read_serial: Option<u32>,
+    // Bounded by the number of queued actions. A notice for a failed
+    // click is independent of the selected page and later clicks.
+    actions: arrayvec::ArrayVec<(u32, bool), 8>,
     queued: Option<Ask>,
     search: Option<Name>,
     sent: Option<Instant>,
 }
 
 impl Browse {
-    fn advance_serial(&mut self) {
+    pub fn request(&mut self, ask: Ask) -> Request {
         // Zero is invalid. The maximum is reserved for unsolicited notices.
-        self.serial = if self.serial >= u32::MAX - 1 {
+        self.next_serial = if self.next_serial >= u32::MAX - 1 {
             1
         } else {
-            self.serial + 1
+            self.next_serial + 1
         };
-    }
-    pub fn request(&mut self, ask: Ask) -> Request {
-        self.advance_serial();
-        Request {
-            serial: self.serial,
-            ask,
+        let serial = self.next_serial;
+        if matches!(ask, Ask::Catalog { .. } | Ask::Records { .. }) {
+            self.read_serial = Some(serial);
+            self.sent = Some(Instant::now());
+        } else {
+            if self.actions.is_full() {
+                self.actions.remove(0);
+            }
+            self.actions
+                .push((serial, matches!(ask, Ask::SpecRecord { .. })));
         }
+        Request { serial, ask }
+    }
+
+    fn retire_read(&mut self) {
+        self.read_serial = None;
+        self.sent = None;
+        self.pending = false;
     }
 
     fn send(&mut self, ask: Ask) {
@@ -116,10 +131,8 @@ impl Browse {
         // The palette and the filtered Maps page share a reliable lane. A
         // reply in flight for a dismissed palette is never a page refresh.
         if self.search.take().is_some() && self.pending {
-            self.advance_serial();
             self.queued = None;
-            self.pending = false;
-            self.sent = None;
+            self.retire_read();
         }
         self.matches = None;
     }
@@ -271,27 +284,22 @@ impl Lobby {
             }
         }
         let b = &mut self.browse;
-        let request = b.queued.take().map(|ask| {
-            b.sent = Some(Instant::now());
-            b.request(ask)
-        });
-        let reply = match exchange(request) {
+        let request = b.queued.take().map(|ask| b.request(ask));
+        let mut reply = match exchange(request) {
             Ok(reply) => reply,
             Err(e) => {
-                b.pending = false;
+                b.retire_read();
                 self.error(e);
                 return;
             }
         };
-        if let Some(reply) = reply
-            && (reply.serial == b.serial || reply.serial == u32::MAX)
-        {
-            b.pending = false;
-            b.sent = None;
-            self.note = None;
+        if let Some(reply) = reply.take_if(|r| Some(r.serial) == b.read_serial) {
+            b.retire_read();
+            if !matches!(self.note, Some((_, true))) {
+                self.note = None;
+            }
             match reply.page {
                 Reply::Notice(s) => {
-                    self.browse.watch = None;
                     self.error(s);
                     return;
                 }
@@ -321,18 +329,33 @@ impl Lobby {
             self.offset = 0;
             self.hover = None;
             self.hits.clear();
+        } else if let Some(carve_net::browse::Response {
+            serial,
+            page: Reply::Notice(text),
+        }) = reply
+            && (serial == u32::MAX || b.actions.iter().any(|&(n, _)| n == serial))
+        {
+            if b.actions.iter().any(|&(n, spec)| n == serial && spec) {
+                b.watch = None;
+            }
+            b.actions.retain(|(n, _)| *n != serial);
+            self.error(text);
         } else if b.pending
             && b.sent
                 .is_some_and(|t| t.elapsed() >= Duration::from_secs(8))
         {
-            b.pending = false;
-            b.sent = None;
+            b.retire_read();
             self.error("No browse reply. Press F5 to retry");
         }
     }
 
     pub(super) fn browsing(&mut self, action: BrowseAction) -> Result<Intent> {
         use BrowseAction::*;
+        if self.browse.pending
+            && matches!(action, Record { .. } | Map(_) | Result(_) | Room | Nominate)
+        {
+            return Ok(Intent::None);
+        }
         self.note = None;
         match action {
             Channel(id) => {
@@ -472,7 +495,9 @@ impl Lobby {
                             .context("Player names have at most 48 bytes")?,
                     )
                 };
-                return self.browsing(Jump(jump));
+                let result = self.browsing(Jump(jump))?;
+                self.browse.jump.clear();
+                return Ok(result);
             }
             Jump(_) | Course { .. } | Style(_) | Cycle { .. } => {
                 let r = self
@@ -538,6 +563,82 @@ mod tests {
     use super::*;
     use carve_net::browse::Response;
     use winit::keyboard::KeyCode;
+    #[test]
+    fn page_serial_survives_actions_and_a_jump_is_consumed_once() -> Result<()> {
+        let mut m = Lobby::new(
+            Options::parse(vec!["--no-config".into(), "--no-cfg".into()])?.context("options")?,
+        );
+        let map = Text::from("bhop_a")?;
+        m.live.map = Some(map);
+        m.open(Page::Ranks);
+        m.live.request = None;
+        m.browse.target = Some(map);
+        let mut records = Box::<Records>::default();
+        records.map.map = map;
+        records.generation = 73;
+        records.rows.push(Default::default());
+        m.browse.records = Some(records.clone());
+        m.browse.jump = Text::from("#1")?;
+        m.choose_row(0)?;
+        assert!(m.browse.jump.is_empty());
+        assert_eq!(m.choose_row(0)?, Intent::None);
+        let mut read = None;
+        m.exchange(|r| {
+            read = r;
+            Ok(None)
+        });
+        let read = read.context("read")?;
+        assert!(matches!(
+            read.ask,
+            Ask::Records {
+                jump: Jump::Rank(1),
+                ..
+            }
+        ));
+        for action in [
+            Ask::SpecRecord {
+                generation: 73,
+                row_index: 0,
+                paused: true,
+            },
+            Ask::ToggleGhostRecord {
+                generation: 73,
+                row_index: 0,
+            },
+            Ask::Solo(map),
+            Ask::Leave,
+        ] {
+            let click = m.browse.request(action);
+            let _later = m.browse.request(Ask::Status);
+            m.exchange(|_| {
+                Ok(Some(Response {
+                    serial: click.serial,
+                    page: Reply::Notice(Text::from("denied")?),
+                }))
+            });
+            assert_eq!(m.note.as_ref().map(|n| n.0.as_str()), Some("denied"));
+            assert!(m.browse.pending);
+            assert_eq!(m.browse.read_serial, Some(read.serial));
+        }
+        records.generation = 74;
+        m.exchange(|_| {
+            Ok(Some(Response {
+                serial: read.serial,
+                page: Reply::Records(records),
+            }))
+        });
+        assert!(!m.browse.pending);
+        m.browse.jump = Text::from("  ")?;
+        assert!(matches!(
+            m.choose_row(0)?,
+            Intent::Browse(Ask::SpecRecord { generation: 74, .. })
+        ));
+        m.browse.jump = Text::from("unused")?;
+        m.key(KeyCode::Escape, None, false);
+        assert!(m.browse.jump.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn closing_palette_rejects_late_catalog_and_retains_filtered_page() -> Result<()> {
         let mut m = Lobby::new(

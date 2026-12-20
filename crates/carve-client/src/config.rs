@@ -126,6 +126,10 @@ pub struct ClientConfig {
     pub audio: crate::volume::Volume,
     pub hud: HudSettings,
     pub mouse: Mouse,
+    /// Written only by the Binds editor. An absent shortcut in an edited
+    /// table is intentional, including after both HUD actions were cleared.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hud_keys_edited: bool,
     /// When present, a full table including alternate keys for one action.
     pub binds: Option<BTreeMap<String, String>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -157,6 +161,7 @@ impl Default for ClientConfig {
             hud: HudSettings::default(),
             mouse: Mouse::default(),
             binds: None,
+            hud_keys_edited: false,
             favorites: vec![],
             recent: vec![],
         }

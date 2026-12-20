@@ -215,8 +215,11 @@ impl Lobby {
             self.replace = false;
             return Intent::None;
         }
-        if self.page == Page::Ranks && self.browse.direct && self.has_session() {
-            return Intent::Resume;
+        if self.page == Page::Ranks {
+            self.browse.jump.clear();
+            if self.browse.direct && self.has_session() {
+                return Intent::Resume;
+            }
         }
         if self.page == Page::Maps && !self.search.is_empty() {
             return self.action(Action::Clear);
