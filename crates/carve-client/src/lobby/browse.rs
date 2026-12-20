@@ -90,6 +90,11 @@ impl Browse {
         Request { serial, ask }
     }
 
+    /// Denials remove their own action, independently of page replies.
+    pub fn awaiting_action(&self, serial: u32) -> bool {
+        self.actions.iter().any(|&(n, _)| n == serial)
+    }
+
     fn retire_read(&mut self) {
         self.read_serial = None;
         self.sent = None;
@@ -359,7 +364,7 @@ impl Lobby {
             serial,
             page: Reply::Notice(text),
         }) = reply
-            && (serial == u32::MAX || b.actions.iter().any(|&(n, _)| n == serial))
+            && (serial == u32::MAX || b.awaiting_action(serial))
         {
             if b.actions.iter().any(|&(n, spec)| n == serial && spec) {
                 b.watch = None;
@@ -643,6 +648,7 @@ mod tests {
                 }))
             });
             assert_eq!(m.note.as_ref().map(|n| n.0.as_str()), Some("denied"));
+            assert!(!m.browse.awaiting_action(click.serial));
             assert!(m.browse.pending);
             assert_eq!(m.browse.read_serial, Some(read.serial));
         }

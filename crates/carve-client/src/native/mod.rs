@@ -174,8 +174,7 @@ struct Session {
     lobby: Lobby,
     worker: Option<Loading>,
     retry: Option<RetryIntent>,
-    retry_when_withdrawn: bool,
-    requested_room: Option<(carve_net::Text, u64, Instant)>,
+    requested_room: Option<loads::RoomRequest>,
     cancel_until: Option<Instant>,
     queued_load: Option<Box<(Options, Entry)>>,
     visitor: Option<Box<carve_net::Remote>>,
@@ -282,7 +281,6 @@ impl Session {
         // stance, modal and physical score keys against the new baseline.
         self.lobby.set_dialog(None);
         self.retry = None;
-        self.retry_when_withdrawn = false;
         self.requested_room = None;
         self.cancel_until = None;
         self.lobby.browse = Default::default();
@@ -342,7 +340,6 @@ impl Session {
             lobby,
             worker: None,
             retry: None,
-            retry_when_withdrawn: false,
             requested_room: None,
             cancel_until: None,
             transfer: Transfer::default(),
@@ -442,7 +439,6 @@ impl Session {
 
     fn clear_load(&mut self) {
         self.retry = None;
-        self.retry_when_withdrawn = false;
         self.requested_room = None;
         self.cancel_until = None;
         self.lobby.set_dialog(None);

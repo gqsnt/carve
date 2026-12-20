@@ -3,7 +3,24 @@ use super::*;
 use carve_net::world::{Destination, Navigate, Phase};
 
 #[derive(Clone, Copy)]
+pub(super) struct RoomRequest {
+    pub serial: u32,
+    pub map: carve_net::Text,
+    pub attempt: u64,
+    pub sent: Instant,
+}
+
+impl RoomRequest {
+    fn current(self, browse: &carve_client::lobby::Browse, attempt: u64, now: Instant) -> bool {
+        self.attempt == attempt
+            && now.saturating_duration_since(self.sent) < Duration::from_secs(30)
+            && browse.awaiting_action(self.serial)
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Retry {
+    deferred: bool,
     destination: Destination,
     attempt: u64,
     action: Intent,
@@ -13,23 +30,15 @@ impl Retry {
     // Bind only after an actual Prepare. A denied or same-world request
     // has no offer and can never become a retry. Private rooms are reaped
     // on refusal, so those must be reopened by map rather than by epoch.
-    fn bind(
-        destination: Destination,
-        attempt: u64,
-        map: &str,
-        room: Option<(carve_net::Text, u64, Instant)>,
-    ) -> Self {
+    fn bind(destination: Destination, attempt: u64, map: &str, room: Option<RoomRequest>) -> Self {
         let action = match room {
-            Some((name, owner, at))
-                if owner == attempt
-                    && name.as_str() == map
-                    && at.elapsed() < Duration::from_secs(30) =>
-            {
-                Intent::Browse(carve_net::browse::Ask::Solo(name))
+            Some(room) if room.attempt == attempt && room.map.as_str() == map => {
+                Intent::Browse(carve_net::browse::Ask::Solo(room.map))
             }
             _ => Intent::Navigate(Navigate::World(destination.world_epoch)),
         };
         Self {
+            deferred: false,
             destination,
             attempt,
             action,
@@ -91,12 +100,12 @@ impl Session {
                 self.lobby.options.commands = commands;
                 self.load_with(label, entry)?;
             }
-            Some(RetryIntent::Transfer(intent)) => {
+            Some(RetryIntent::Transfer(mut intent)) => {
                 // Refusal and navigation have independent reliable lanes.
                 // Wait for withdrawal so a fast Retry cannot overtake the
                 // previous refusal and accidentally cancel its own offer.
+                intent.deferred = true;
                 self.retry = Some(RetryIntent::Transfer(intent));
-                self.retry_when_withdrawn = true;
                 self.sync_transfer()?;
             }
             None => {}
@@ -111,12 +120,12 @@ impl Session {
             Screen::Menu(_) => self.visitor.as_ref().and_then(|r| r.transition()),
         };
         let attempt = self.attempt();
+        self.requested_room
+            .take_if(|r| !r.current(&self.lobby.browse, attempt, now));
         if let Some(RetryIntent::Transfer(retry)) = self.retry {
             if offer.is_some_and(|t| t.destination != retry.destination) {
-                self.retry_when_withdrawn = false;
                 self.retry = None;
-            } else if self.retry_when_withdrawn && offer.is_none_or(|t| t.phase == Phase::Abort) {
-                self.retry_when_withdrawn = false;
+            } else if retry.deferred && offer.is_none_or(|t| t.phase == Phase::Abort) {
                 self.retry = None;
                 if retry.attempt == attempt {
                     self.dispatch(retry.action, None, None)?;
@@ -175,7 +184,21 @@ impl Session {
 #[test]
 fn retry_is_bound_to_the_actual_offer_and_attempt() -> Result<()> {
     let name = carve_net::Text::from("surf_test")?;
-    let room = Some((name, 8, Instant::now()));
+    let mut browse = carve_client::lobby::Browse::default();
+    let serial = browse.request(carve_net::browse::Ask::Solo(name)).serial;
+    let sent = Instant::now();
+    let request = RoomRequest {
+        serial,
+        map: name,
+        attempt: 8,
+        sent,
+    };
+    assert!(request.current(&browse, 8, sent));
+    assert!(!request.current(&browse, 9, sent));
+    assert!(!request.current(&browse, 8, sent + Duration::from_secs(30)));
+    browse.leave();
+    assert!(!request.current(&browse, 8, sent));
+    let room = Some(request);
     let dest = Destination {
         serial: 20,
         world_epoch: 7,
