@@ -12,6 +12,23 @@ pub struct Destination {
     pub world_epoch: u32,
 }
 impl Destination {
+    // The serial is opaque to CRV20. Partition it so a client can tell
+    // automatic offers from explicit ones even if the directory is stale.
+    // Always use the entire serial for equality and transport handoff.
+    const AUTOMATIC: u32 = 1 << 31;
+
+    pub fn allocate(counter: &mut u32, world_epoch: u32, automatic: bool) -> Self {
+        *counter = (counter.wrapping_add(1) & !Self::AUTOMATIC).max(1);
+        Self {
+            serial: *counter | if automatic { Self::AUTOMATIC } else { 0 },
+            world_epoch,
+        }
+    }
+
+    pub fn automatic(self) -> bool {
+        self.serial & Self::AUTOMATIC != 0
+    }
+
     fn packet(self, token: u64, kind: PacketKind) -> Option<Packet> {
         codec::packet(kind, token, |b| {
             b.u32(self.serial)?;

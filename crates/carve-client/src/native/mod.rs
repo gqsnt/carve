@@ -157,7 +157,7 @@ enum RetryIntent {
         link: Option<carve_client::link::Link>,
         commands: Vec<carve_net::Text>,
     },
-    Transfer(Intent),
+    Transfer(loads::Retry),
 }
 
 struct Loading {
@@ -175,6 +175,7 @@ struct Session {
     worker: Option<Loading>,
     retry: Option<RetryIntent>,
     retry_when_withdrawn: bool,
+    requested_room: Option<(carve_net::Text, u64, Instant)>,
     cancel_until: Option<Instant>,
     queued_load: Option<Box<(Options, Entry)>>,
     visitor: Option<Box<carve_net::Remote>>,
@@ -282,6 +283,7 @@ impl Session {
         self.lobby.set_dialog(None);
         self.retry = None;
         self.retry_when_withdrawn = false;
+        self.requested_room = None;
         self.cancel_until = None;
         self.lobby.browse = Default::default();
         if old.size != self.display.size() {
@@ -341,6 +343,7 @@ impl Session {
             worker: None,
             retry: None,
             retry_when_withdrawn: false,
+            requested_room: None,
             cancel_until: None,
             transfer: Transfer::default(),
             queued_load: None,
@@ -440,6 +443,7 @@ impl Session {
     fn clear_load(&mut self) {
         self.retry = None;
         self.retry_when_withdrawn = false;
+        self.requested_room = None;
         self.cancel_until = None;
         self.lobby.set_dialog(None);
     }
@@ -923,6 +927,15 @@ impl Session {
         if self.lobby.options.fullscreen != previous_fullscreen {
             self.fullscreen();
         }
+        self.dispatch(intent, button_source, confirmed)
+    }
+
+    fn dispatch(
+        &mut self,
+        mut intent: Intent,
+        button_source: Option<carve_client::input::Button>,
+        confirmed: Option<(Intent, u64)>,
+    ) -> Result<bool> {
         if let Screen::Game(p) = &mut self.screen {
             if let Some((expected, attempt)) = confirmed
                 && intent == expected

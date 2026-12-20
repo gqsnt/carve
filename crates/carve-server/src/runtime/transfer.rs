@@ -120,11 +120,7 @@ impl ServerRuntime {
             peer.link.travel.is_none_or(|t| t.commit.is_none()),
             "transfer in progress"
         );
-        self.serial = self.serial.wrapping_add(1).max(1);
-        let destination = Destination {
-            serial: self.serial,
-            world_epoch: target,
-        };
+        let destination = Destination::allocate(&mut self.serial, target, auto);
         src.transition(
             p,
             Some(WorldTransition {

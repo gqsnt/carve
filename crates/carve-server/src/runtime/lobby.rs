@@ -390,13 +390,9 @@ impl ServerRuntime {
             link.travel.is_none_or(|t| t.commit.is_none()),
             "Transfer in progress"
         );
-        self.serial = self.serial.wrapping_add(1).max(1);
         let target = self.worlds[j].epoch();
         link.transition(Some(WorldTransition {
-            destination: Destination {
-                serial: self.serial,
-                world_epoch: target,
-            },
+            destination: Destination::allocate(&mut self.serial, target, false),
             phase: Phase::Prepare,
             info: self.worlds[j].game.info(),
         }))?;

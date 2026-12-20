@@ -175,7 +175,7 @@ impl Session {
             self.lobby.accept_palette();
         }
         if intent.transfer_request() {
-            self.retry = Some(super::RetryIntent::Transfer(intent));
+            self.requested_room = None;
         }
         match intent {
             Intent::Ssj(carve_client::config::SsjCommand::Open) => {
@@ -281,6 +281,8 @@ impl Session {
                 };
                 if let Err(e) = result {
                     self.lobby.error(e)
+                } else if let carve_net::browse::Ask::Solo(map) = ask {
+                    self.requested_room = Some((map, self.attempt(), std::time::Instant::now()));
                 } else if intent.watch()
                     && let Screen::Game(p) = &mut self.screen
                 {

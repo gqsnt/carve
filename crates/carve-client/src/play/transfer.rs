@@ -74,7 +74,7 @@ pub struct Transfer {
     // still owns its scene, map buffers or GPU uploads.
     retired: Option<Worker>,
     tried: Option<Destination>,
-    failure: Option<anyhow::Error>,
+    failure: Option<(Destination, anyhow::Error)>,
 }
 
 impl Drop for Transfer {
@@ -86,6 +86,9 @@ impl Drop for Transfer {
 impl Transfer {
     pub fn progress(&self) -> Option<(&str, Destination, Progress, bool)> {
         let w = self.warm.as_ref()?;
+        if w.offer.destination.automatic() {
+            return None;
+        }
         Some((
             &w.offer.info.map,
             w.offer.destination,
@@ -95,7 +98,17 @@ impl Transfer {
     }
 
     pub fn take_failure(&mut self) -> Option<anyhow::Error> {
+        self.take_failed_offer().map(|(_, error)| error)
+    }
+
+    pub fn take_failed_offer(&mut self) -> Option<(Destination, anyhow::Error)> {
         self.failure.take()
+    }
+
+    fn report(&mut self, destination: Destination, error: anyhow::Error) {
+        if !destination.automatic() {
+            self.failure = Some((destination, error));
+        }
     }
 
     fn fail(&mut self, source: &mut Source<'_>, destination: Destination, error: anyhow::Error) {
@@ -104,13 +117,16 @@ impl Transfer {
             ready: false,
         });
         self.tried = Some(destination);
-        self.failure = Some(error);
+        self.report(destination, error);
     }
 
     /// The caller publishes this refusal on the same connection. Never
     /// forget the destination here. The old Prepare may still be in flight.
     pub fn cancel_pending(&mut self) -> Option<Prepared> {
-        let w = self.warm.as_ref().filter(|w| !w.committing)?;
+        let w = self
+            .warm
+            .as_ref()
+            .filter(|w| !w.committing && !w.offer.destination.automatic())?;
         let destination = w.offer.destination;
         self.retire();
         Some(Prepared {
@@ -274,7 +290,10 @@ impl Transfer {
         if incoming.is_none_or(|t| t.destination != destination || t.phase == Phase::Abort) {
             self.retire();
             if incoming.is_none_or(|t| t.destination == destination) {
-                self.failure = Some(anyhow::anyhow!("The Hub withdrew this destination."));
+                self.report(
+                    destination,
+                    anyhow::anyhow!("The Hub withdrew this destination."),
+                );
             }
             return Ok(None);
         }

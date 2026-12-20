@@ -107,6 +107,7 @@ impl Canvas<'_> {
                 meter,
                 committing,
                 cancelling,
+                ..
             } => {
                 let transfer = *scope == LoadScope::Transfer;
                 let p = self.dialog_panel(

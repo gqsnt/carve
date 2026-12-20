@@ -116,6 +116,7 @@ fn clipboard(text: &str) -> bool {
 pub enum SystemDialog {
     Loading {
         scope: LoadScope,
+        destination: Option<carve_net::world::Destination>,
         label: String,
         meter: Meter,
         committing: bool,
@@ -218,12 +219,41 @@ impl Lobby {
         self.open_console(false);
         self.set_dialog(Some(SystemDialog::Loading {
             scope,
+            destination: None,
             label,
             meter: Meter::default(),
             committing: false,
             cancelling: false,
         }));
     }
+    pub fn bind_transfer(&mut self, target: carve_net::world::Destination, label: &str) -> bool {
+        if matches!(&self.dialog, Some(SystemDialog::Loading {
+            destination: Some(d), cancelling: false, ..
+        }) if *d == target)
+        {
+            return false;
+        }
+        self.loading(LoadScope::Transfer, label.into());
+        if let Some(SystemDialog::Loading { destination, .. }) = &mut self.dialog {
+            *destination = Some(target);
+        }
+        true
+    }
+
+    pub fn dismiss_transfer(&mut self) -> bool {
+        if matches!(
+            self.dialog,
+            Some(SystemDialog::Loading {
+                scope: LoadScope::Transfer,
+                ..
+            })
+        ) {
+            self.set_dialog(None);
+            return true;
+        }
+        false
+    }
+
     pub fn progress(&mut self, progress: Progress, locked: bool, now: Instant) -> bool {
         let Some(SystemDialog::Loading {
             meter,

@@ -208,3 +208,39 @@ fn error_retry_matrix_uses_reason_not_untrusted_text() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn replacement_and_withdrawal_cannot_leave_a_sticky_transfer() -> Result<()> {
+    use carve_net::world::Destination;
+    let mut m = menu()?;
+    let a = Destination {
+        serial: 1,
+        world_epoch: 9,
+    };
+    let b = Destination { serial: 2, ..a };
+    assert!(m.bind_transfer(a, "first"));
+    m.progress(Progress::default(), true, Instant::now());
+    assert!(m.bind_transfer(b, "replacement"));
+    assert!(
+        matches!(&m.dialog, Some(SystemDialog::Loading { label, committing: false, .. }) if label == "replacement")
+    );
+    assert_eq!(
+        m.key(Escape, None, false),
+        Intent::CancelLoad(LoadScope::Transfer)
+    );
+    assert!(m.dismiss_transfer());
+    assert!(m.dialog.is_none());
+    m.bind_transfer(b, "replacement");
+    m.key(Escape, None, false);
+    assert!(m.bind_transfer(b, "replacement"));
+    m.progress(Progress::default(), true, Instant::now());
+    assert!(matches!(
+        m.dialog,
+        Some(SystemDialog::Loading {
+            committing: true,
+            cancelling: false,
+            ..
+        })
+    ));
+    Ok(())
+}

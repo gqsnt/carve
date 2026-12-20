@@ -26,6 +26,9 @@ struct Connected {
 }
 
 fn connect() -> Result<Connected> {
+    setup(false)
+}
+fn setup(rotation: bool) -> Result<Connected> {
     let dir = directory()?;
     let mut config: ServerConfig =
         toml::from_str(include_str!("../../../../../config/bhop-eu.toml"))?;
@@ -55,6 +58,17 @@ fn connect() -> Result<Connected> {
         maps.push(Arena::open(&path, None)?);
         channel.pool = Pool::Fixed(name.clone());
         channel.capacity = 4;
+    }
+    if rotation {
+        let mut next = floor();
+        let spawn = next
+            .windows(5)
+            .position(|w| w == b"0 0 1")
+            .context("spawn")?;
+        next[spawn + 4] += 2;
+        fs::write(dir.join("bhop_third.bsp"), next)?;
+        config.mapcycle.push("bhop_third".into());
+        config.hub.channels[1].pool = Pool::NamedCycle(config.mapcycle[1..].to_vec());
     }
     let mut hub = ServerRuntime::bind(config.prepare(None, None)?)?;
     let addr = hub.local_addr()?;
@@ -377,7 +391,7 @@ fn rendered_hub_roundtrip() -> Result<()> {
         mut hub,
         game,
         maps,
-    } = connect()?;
+    } = setup(true)?;
     let mut o = Options::parse(vec![
         "--no-config".into(),
         "--no-cfg".into(),
@@ -533,6 +547,46 @@ fn rendered_hub_roundtrip() -> Result<()> {
             play.game.status().context("status")?.place,
             Place::Channel(id as u16)
         );
+        if id == 2 {
+            assert!(play.game.enqueue("!p"));
+            let start = Instant::now();
+            while play.game.stance() != carve_plugins::Stance::Practice {
+                ensure!(start.elapsed() < Duration::from_secs(3), "practice");
+                hub.step(Instant::now())?;
+                play.advance(Duration::from_millis(3), false)?;
+                thread::sleep(Duration::from_millis(3));
+            }
+            hub.request_rotation("intermediate", "bhop_third")?;
+            let mut ready_frames = 0;
+            while ready_frames < 40 {
+                ensure!(
+                    start.elapsed() < Duration::from_secs(12),
+                    "automatic prewarm"
+                );
+                hub.step(Instant::now())?;
+                play.advance(Duration::from_millis(3), false)?;
+                assert!(!transfer.poll(&mut play, &m.options, &gpu, Target::FORMAT)?);
+                if let Some(w) = &transfer.warm {
+                    assert!(w.offer.destination.automatic());
+                    assert!(transfer.progress().is_none());
+                    assert_eq!(
+                        play.game.transition().context("offer")?.phase,
+                        Phase::Prepare
+                    );
+                    if w.committing {
+                        assert!(w.scene.is_some());
+                        ready_frames += 1;
+                    }
+                }
+                assert!(transfer.take_failure().is_none());
+                assert!(m.dialog.is_none());
+                assert_eq!(play.ui.modal(), ClientModal::Play);
+                assert_eq!(play.game.controls.owner, InputOwner::Play);
+                assert_eq!(play.game.stance(), carve_plugins::Stance::Practice);
+                thread::sleep(Duration::from_millis(3));
+            }
+            transfer.cancel();
+        }
         m.overlay(&mut play, Page::Home);
         play.advance_menu(&mut m);
         assert_eq!(m.live.current_channel(), Some(id as u16));
