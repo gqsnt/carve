@@ -119,6 +119,8 @@ Ask carries a nonzero generation and a choice. Choices are Pick (1), Watch (2), 
 
 A fresh encrypted Join ending in `LBY` and byte 1 requests mapless membership. It uses no movement input. The client sends an idle Status heartbeat once per second. A direct world client can opt in with BrowseAsk. The private Session reply appends `HS`, version 1, length 4, the VIP bit, membership kind (0 lobby, 1 channel, 2 solo) and a little-endian channel ID or zero. Only the original signed CRR2 prefix is a resume ticket. The server rechecks eligibility during travel. Neither membership nor VIP status enters the shared Hub directory. Leave keeps the authenticated link and releases the world seat. Disconnect releases the link.
 
+Between Leave and acknowledgment of the Lobby Session, an authenticated input packet can still arrive from the old world. The Hub checks the packet and counts it in `carve_udp_retired_inputs_total`. It discards all movement and command text without refreshing the idle timeout. Malformed batches, input on a fresh Lobby join and movement after acknowledgment still fail validation.
+
 Hub starts with format byte 1, landing channel ID (`u16`), public population (`u32`) and a byte count of up to 32 rows. Hidden worlds contribute neither a row nor a count. Integers are little-endian. Strings carry a one-byte UTF-8 length.
 
 - A `u16` length bounds each row. Its fields are channel ID (`u16`), epoch (`u32`), state byte, flags, players and capacity (`u16` each), tier byte, label and optional map stem. A zero tier or empty stem means unknown. Epochs are unique when nonzero. Dormant rows use epoch zero and distinct channel IDs. Unknown row tails are skipped and unknown states disable navigation.

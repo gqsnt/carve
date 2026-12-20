@@ -280,6 +280,10 @@ impl Channel {
     pub fn generation(&self, key: Key) -> u32 {
         self.out[key.index()].generation
     }
+    /// Whether this key's current generation still has unacknowledged fragments.
+    pub fn awaiting_ack(&self, key: Key) -> bool {
+        self.pending & (1 << key.index()) != 0
+    }
     pub(crate) fn sending(&self, extension: Extension) -> bool {
         self.pending & (1 << extension.index()) != 0
     }

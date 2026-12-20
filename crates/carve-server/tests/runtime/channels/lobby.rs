@@ -120,6 +120,53 @@ fn read(h: &mut RuntimeHarness, r: &mut Remote, serial: u32, ask: Ask) -> Result
     }
 }
 #[test]
+fn delayed_lobby_status_does_not_turn_in_flight_movement_into_invalid_packets() -> Result<()> {
+    let (_f, c) = fleet()?;
+    let mut hub = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut r = join(&mut hub, "traveller", None)?;
+    enter(&mut hub, &mut r, Navigate::Channel(1), None)?;
+    pump(&mut hub, &mut r, 4, None)?;
+    let id = sid(&r)?;
+    let (i, _) = hub.locate(id).context("channel")?;
+    let arena = hub.world(i).arena.clone();
+    r.browse(Request {
+        serial: 1,
+        ask: Ask::Leave,
+    })?;
+    r.step(&arena.map, UserCmd::default(), None)?;
+    // Delay client receive like a busy frame, while the Hub parks the link.
+    let start = Instant::now();
+    while hub.locate(id).is_some() {
+        hub.step(Instant::now())?;
+        ensure!(start.elapsed() < seconds(2), "leave stalled");
+        thread::yield_now();
+    }
+    assert!(!r.in_lobby());
+    let clock = hub.world(i).clock();
+    let before = hub.traffic();
+    for _ in 0..3 {
+        r.step(&arena.map, UserCmd::default(), None)?;
+    }
+    while hub.traffic().received < before.received + 3 {
+        hub.poll(Instant::now())?;
+        ensure!(start.elapsed() < seconds(2), "missing in-flight packets");
+        thread::yield_now();
+    }
+    assert_eq!(hub.traffic().invalid, 0);
+    assert_eq!(hub.traffic().retired_inputs, before.retired_inputs + 3);
+    assert_eq!(hub.traffic().input_packets, before.input_packets);
+    assert_eq!(hub.world(i).clock(), clock);
+    r.poll(&arena.map)?;
+    until(&mut hub, &mut r, Remote::in_lobby)?;
+    assert_eq!(hub.world(i).online(), 0);
+    assert_eq!(hub.population(), 1);
+    enter(&mut hub, &mut r, Navigate::Channel(2), None)?;
+    assert_eq!(sid(&r)?, id);
+    assert_eq!(hub.traffic().invalid, 0);
+    Ok(())
+}
+
+#[test]
 fn signed_lobby_browse_enter_leave_reenter_disconnect_without_idle_physics() -> Result<()> {
     let (_f, c) = fleet()?;
     let mut hub = RuntimeHarness::bind(c.prepare(None, None)?)?;

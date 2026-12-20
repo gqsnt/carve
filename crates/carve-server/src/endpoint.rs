@@ -28,6 +28,8 @@ pub struct Traffic {
     pub feed_recipients: u64,
     pub received: u64,
     pub input_packets: u64,
+    /// Well-formed input still in flight when a world seat was released.
+    pub retired_inputs: u64,
     pub eligible_finishes: u64,
     pub invalid: u64,
     pub sent: u64,
@@ -842,6 +844,7 @@ impl Endpoint {
                         principal,
                         claim,
                         link: Link::new(invite, holder, now),
+                        draining_inputs: false,
                         browse: Default::default(),
                     }));
                 } else {

@@ -336,6 +336,84 @@ fn accept(
 }
 
 #[test]
+fn lobby_discards_only_valid_departing_input_until_session_ack() -> Result<()> {
+    use carve_net::{Inputs, reliable::Channel};
+    for fresh in [true, false] {
+        let mut hub = runtime()?;
+        let socket = socket()?;
+        let addr = socket.local_addr()?;
+        let (init, prove) = prove(&hub, addr, 22)?;
+        let now = Instant::now();
+        hub.receive(addr, &prove, now).context("Prove")?;
+        let (mut client, mut join) = accept(&hub, addr, init, now, None)?;
+        if fresh {
+            join.try_extend_from_slice(b"LBY\x01")
+                .ok()
+                .context("Lobby marker")?;
+        }
+        let token = client.token();
+        hub.receive(addr, &client.seal(&join).context("seal Join")?, now)
+            .context("Join")?;
+        let after = now + Duration::from_millis(1);
+        let mut send = |h: &mut ServerRuntime, p: &Packet| -> Result<bool> {
+            let frame = client.seal(p).context("seal")?;
+            Ok(h.receive(addr, &frame, after).is_some())
+        };
+        if !fresh {
+            let slot = hub.worlds[0].game.peer(addr, token).context("seat")?;
+            hub.leave_channel(0, slot, now)?;
+        }
+        hub.flush_lobby(now);
+        let mut batch = Inputs::default();
+        batch.commands.push(Default::default());
+        let input = encode::inputs(token, &batch).context("input")?;
+        let mut truncated = input.clone();
+        truncated.pop();
+        let id = *hub.lobby.sessions.keys().next().context("visitor")?;
+        assert!(!send(&mut hub, &truncated)?);
+        assert_eq!(send(&mut hub, &input)?, !fresh);
+        let v = hub.lobby.sessions.get_mut(&id).context("visitor")?;
+        assert_eq!(v.link.last, now);
+        assert!(v.link.state.awaiting_ack(Key::Session));
+        let mut session = None;
+        for _ in 0..3 {
+            v.link
+                .state
+                .emit(token, 0, true, |frame| {
+                    if decode(frame)
+                        .is_some_and(|p| p.payload.first() == Some(&(Key::Session as u8)))
+                    {
+                        session = Some(frame.clone());
+                    }
+                })
+                .context("emit")?;
+        }
+        let packet = session.context("missing Session")?;
+        let ack = Channel::default()
+            .receive(&decode(&packet).context("Session")?, false)?
+            .ack
+            .context("ack")?;
+        assert!(send(&mut hub, &ack)?);
+        assert!(!send(&mut hub, &input)?);
+        // A later lease refresh must not reopen that window.
+        let v = hub.lobby.sessions.get_mut(&id).context("visitor")?;
+        assert!(!v.link.state.awaiting_ack(Key::Session));
+        v.link.refresh = after;
+        hub.flush_lobby(after);
+        assert!(
+            hub.lobby.sessions[&id]
+                .link
+                .state
+                .awaiting_ack(Key::Session)
+        );
+        assert!(!send(&mut hub, &input)?);
+        assert_eq!(hub.traffic().input_packets, 0);
+        assert_eq!(hub.traffic().retired_inputs, u64::from(!fresh));
+    }
+    Ok(())
+}
+
+#[test]
 fn authenticated_join_and_enter_share_a_full_snapshot_cooldown() -> Result<()> {
     let mut hub = runtime()?;
     let s = socket()?;

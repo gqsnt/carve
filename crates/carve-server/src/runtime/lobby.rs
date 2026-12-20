@@ -13,6 +13,7 @@ pub(crate) struct Visitor {
     pub principal: Option<carve_db::Principal>,
     pub claim: Option<auth::ClaimScope>,
     pub link: Link,
+    pub draining_inputs: bool,
     pub browse: Authority,
 }
 pub(super) struct Lobby {
@@ -89,7 +90,8 @@ impl ServerRuntime {
     ) -> Option<()> {
         let tick = self.lobby.clock(now);
         let id = *self.lobby.routes.get(&route)?;
-        let link = &mut self.lobby.sessions.get_mut(&id)?.link;
+        let visitor = self.lobby.sessions.get_mut(&id)?;
+        let link = &mut visitor.link;
         let mut plain = Packet::new();
         let p = link.invite.security.open_into(bytes, &mut plain)?;
         match p.kind {
@@ -100,6 +102,16 @@ impl ServerRuntime {
             }
             PacketKind::Reliable | PacketKind::Ack | PacketKind::Recover => {
                 link.control(&self.net, &mut self.traffic, &p, tick)?;
+                if p.kind == PacketKind::Ack && !link.state.awaiting_ack(Key::Session) {
+                    visitor.draining_inputs = false;
+                }
+            }
+            // Leave retires the seat before the client learns it has left.
+            // Decode, but never execute commands or refresh the idle timeout.
+            PacketKind::Input if visitor.draining_inputs => {
+                p.inputs()?;
+                self.traffic.retired_inputs += 1;
+                return Some(());
             }
             PacketKind::Enter => link.enter = Some(Destination::read_packet(&p)?),
             PacketKind::Join => {} // the signed reply may still be in flight
@@ -169,6 +181,7 @@ impl ServerRuntime {
             principal: s.principal.take(),
             claim: s.claim,
             link,
+            draining_inputs: true,
             browse: Authority::default(),
         });
         game.routes.remove(&visitor.link.route());

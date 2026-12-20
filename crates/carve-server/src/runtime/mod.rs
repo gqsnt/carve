@@ -787,8 +787,8 @@ impl ServerRuntime {
         }
         let _ = writeln!(
             out,
-            "carve_udp_drain_yields {}\ncarve_udp_deadline_yields {}",
-            self.traffic.drain_yields, self.traffic.deadline_yields
+            "carve_udp_drain_yields {}\ncarve_udp_deadline_yields {}\ncarve_udp_retired_inputs_total {}",
+            self.traffic.drain_yields, self.traffic.deadline_yields, self.traffic.retired_inputs
         );
         for w in &self.worlds {
             let t = w.game.traffic;
