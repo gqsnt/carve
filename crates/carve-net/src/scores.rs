@@ -41,7 +41,7 @@ impl Standing {
             phase: hud.phase,
             spectating: hud.watching.is_some(),
             track: hud.track,
-            stage: hud.stage,
+            stage: hud.display_stage(hud.stage),
             single_stage: hud.single_stage,
             elapsed_ms: (hud.elapsed_ns / 1_000_000).min(u64::from(u32::MAX)) as u32,
         }

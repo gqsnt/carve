@@ -35,6 +35,8 @@ pub struct Tools {
     pub nominated: Option<Text>,
     pub saved: [Option<u64>; 3],
     pub finish: Option<(u8, u64)>,
+    /// Saves belong to one board, even while watching another runner.
+    pub checkpoint_track: u16,
     pub selected: u8,
     pub checkpoints: ArrayVec<Checkpoint, SAVES>,
 }
@@ -46,6 +48,7 @@ impl Tools {
     fn valid(&self) -> bool {
         (self.checkpoints.is_empty() == (self.selected == 0))
             && usize::from(self.selected) <= self.checkpoints.len()
+            && (self.selected > 0 || self.checkpoint_track == 0)
             && self
                 .finish
                 .is_none_or(|(s, ns)| (1..=30).contains(&s) && ns > 0)
@@ -84,6 +87,9 @@ impl Tools {
         }
         b.u8(self.selected)?;
         b.u8(self.checkpoints.len() as u8)?;
+        if !self.checkpoints.is_empty() {
+            b.u16(self.checkpoint_track)?;
+        }
         for cp in &self.checkpoints {
             b.u16(cp.stage)?;
             b.u32(cp.speed)?;
@@ -119,6 +125,9 @@ impl Tools {
         tools.selected = r.u8()?;
         let n = usize::from(r.u8()?);
         (n <= SAVES).then_some(())?;
+        if n != 0 {
+            tools.checkpoint_track = r.u16()?;
+        }
         for _ in 0..n {
             tools.checkpoints.push(Checkpoint {
                 stage: r.u16()?,
@@ -226,6 +235,7 @@ mod tests {
             saved: [Some(123); 3],
             finish: Some((30, 123)),
             selected: 15,
+            checkpoint_track: 3,
             checkpoints: [Checkpoint::default(); SAVES].into_iter().collect(),
         };
         let b = t.encode().context("max tool state")?;
@@ -234,13 +244,9 @@ mod tests {
         for i in 0..b.len() {
             assert!(Tools::decode(&b[..i]).is_none());
         }
-        for i in [
-            0,
-            1,
-            b.len() - SAVES * 14 - 1,
-            b.len() - SAVES * 14 - 2,
-            b.len() - SAVES * 14 - 11,
-        ] {
+        let count = b.len() - SAVES * 14 - 2 - 1;
+        // Version, presence flag, checkpoint count, selection and buffer time.
+        for i in [0, 1, count, count - 1, count - 10] {
             let mut bad = b.to_vec();
             bad[i] = 255;
             assert!(Tools::decode(&bad).is_none());
@@ -248,6 +254,13 @@ mod tests {
         let mut bad = b.to_vec();
         bad.push(0);
         assert!(Tools::decode(&bad).is_none());
+        let mut no_saves = Tools::default();
+        assert_eq!(
+            Tools::decode(&no_saves.encode().context("empty")?),
+            Some(no_saves.clone())
+        );
+        no_saves.checkpoint_track = 1;
+        assert!(no_saves.encode().is_none());
         t.finish = Some((0, 1));
         assert!(t.encode().is_none());
         Ok(())

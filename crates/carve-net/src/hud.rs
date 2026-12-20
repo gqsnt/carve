@@ -193,3 +193,15 @@ pub struct Readout {
     pub target_speed_delta: Option<i32>,
     pub rewind: Rewind,
 }
+
+impl Readout {
+    /// A linear course starts at timer stage one. Lists use zero for
+    /// Main so they do not depend on the viewer's current camera.
+    pub fn display_stage(&self, stage: u16) -> u16 {
+        if stage == 1 && self.stages == 1 && !self.single_stage {
+            0
+        } else {
+            stage
+        }
+    }
+}

@@ -1509,13 +1509,16 @@ impl Server {
                 board.viewer = index as u8;
             }
             let r = &s.runner;
-            board.slots[index] = Some(Standing::from_hud(
+            let mut row = Standing::from_hud(
                 s.session,
                 Name::from(&r.name).ok()?,
                 r.player.style,
                 view::readout(r),
                 ping(id),
-            ));
+            );
+            // A live observer has no replay bot in their private readout.
+            row.spectating = r.watching();
+            board.slots[index] = Some(row);
         }
         Some(board)
     }

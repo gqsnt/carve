@@ -882,6 +882,63 @@ fn live_watch_notice_uses_the_session_command() -> Result<()> {
 }
 
 #[test]
+fn live_spectators_keep_their_own_checkpoints_and_are_not_spec_targets() -> Result<()> {
+    use carve_db::{AdminPort, BoardReader, Sqlite};
+    use carve_sim::{Physics, Vec3};
+
+    let mut db = Sqlite::memory()?;
+    common::add_course(&mut db)?;
+    let map = db.map("test", 42)?;
+    let mut zones = db.zones(map)?;
+    let offset = Vec3::Y * 300.;
+    for mut bonus in zones.clone() {
+        bonus.track = 1;
+        bonus.bounds = bonus.bounds.translated(offset);
+        if let Some(p) = &mut bonus.spawn {
+            p.position += offset;
+        }
+        zones.push(bonus);
+    }
+    db.replace_zones(map, &zones)?;
+    let mut s = carve_server::Server::new(common::arena()?, Physics::BHOP, Box::new(db))?;
+    let main = s.join("Ace", false)?;
+    let bonus = s.join("Bee", false)?;
+    let viewer = s.join("Cee", false)?;
+    s.command(main, "!saveloc")?;
+    s.command(bonus, "!b 1")?;
+    s.command(bonus, "!saveloc")?;
+    let target = s.session(main).context("runner")?.session;
+    s.watch(bonus, target)?;
+    assert_eq!(s.view(bonus, 0).context("live view")?.hud.track, 0);
+
+    let rows = s.score_page(viewer, 0, |_| None).context("scores")?;
+    let runner = rows.slots[main].context("target")?;
+    let watcher = rows.slots[bonus].context("watcher")?;
+    assert!(!runner.spectating && watcher.spectating);
+    assert_eq!((runner.track, runner.stage, watcher.track), (0, 0, 1));
+    for (id, track) in [(main, 0), (bonus, 1)] {
+        let t = s.session(id).context("owner")?.tools();
+        let data = t.encode().context("tools")?;
+        let t = carve_net::tools::Tools::decode(&data).context("private tools")?;
+        assert_eq!(
+            (
+                t.checkpoint_track,
+                t.checkpoints.len(),
+                t.checkpoints[0].stage
+            ),
+            (track, 1, 0)
+        );
+    }
+    s.command(bonus, "!m")?;
+    let t = s.session(bonus).context("returned")?.tools();
+    assert!(t.checkpoints.is_empty());
+    assert_eq!(t.checkpoint_track, 0);
+    let rows = s.score_page(viewer, 0, |_| None).context("updated")?;
+    assert!(!rows.slots[bonus].context("running again")?.spectating);
+    Ok(())
+}
+
+#[test]
 fn context_tracks_live_watchers_without_polling() -> Result<()> {
     let mut server = server()?;
     let target = server.join("Ace", false)?;

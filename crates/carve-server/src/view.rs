@@ -82,6 +82,7 @@ impl Session {
         use carve_net::tools::{Checkpoint, Ghost, Tools};
         use std::fmt::Write;
         let r = &self.runner;
+        let hud = readout(r);
         let mut tools = Tools {
             active: std::array::from_fn(|i| {
                 let b = r.comparison(i)?;
@@ -107,12 +108,13 @@ impl Session {
             }),
             saved: r.saved_ghosts(),
             finish: r.finish_buffer(),
-            selected: r.hud_facts().selection as u8,
+            selected: hud.selection as u8,
             ..Default::default()
         };
         for s in r.saves().take(carve_net::tools::SAVES) {
+            tools.checkpoint_track = hud.track;
             tools.checkpoints.push(Checkpoint {
-                stage: s.stage,
+                stage: hud.display_stage(s.stage),
                 speed: s.speed,
                 elapsed_ns: s.elapsed_ns,
             });
