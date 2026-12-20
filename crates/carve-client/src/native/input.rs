@@ -247,8 +247,9 @@ impl Session {
                 if let Err(e) = result {
                     self.lobby.error(e)
                 } else if intent.watch()
-                    && let Screen::Game(p) = &self.screen
+                    && let Screen::Game(p) = &mut self.screen
                 {
+                    p.ui.dispatched(&intent);
                     self.lobby.watch_requested(p.game.view.view_epoch);
                 }
             }
@@ -256,8 +257,11 @@ impl Session {
                 if let Screen::Game(p) = &mut self.screen {
                     if let Err(e) = p.game.request_table(&line) {
                         self.lobby.error(e);
-                    } else if intent.watch() {
-                        self.lobby.watch_requested(p.game.view.view_epoch);
+                    } else {
+                        p.ui.dispatched(&intent);
+                        if intent.watch() {
+                            self.lobby.watch_requested(p.game.view.view_epoch);
+                        }
                     }
                 }
             }
@@ -327,6 +331,7 @@ impl Session {
                         }
                         _ => {}
                     }
+                    p.ui.dispatched(&intent);
                     if p.paused() {
                         self.lobby.back_to_game(p);
                         self.frame_period = super::frame_period(self.lobby.options.fps);
@@ -780,4 +785,24 @@ impl Session {
 
 fn command(line: &str) -> Intent {
     carve_net::Text::from(line).map_or(Intent::None, Intent::Command)
+}
+
+#[test]
+fn tab_never_consumes_live_escape() {
+    use KeyCode::{Escape, Tab};
+    let mut c = Controls::default();
+    c.key(Key::code(Tab), true);
+    assert!(c.scores && c.owner == InputOwner::Peek);
+    for bound in [true, false] {
+        assert_eq!(
+            play_key(
+                &mut c,
+                carve_plugins::Stance::Run,
+                Key::code(Escape),
+                Escape,
+                bound
+            ),
+            Some(Event::Pause)
+        );
+    }
 }

@@ -342,41 +342,54 @@ fn hands_course() -> Result<()> {
 }
 
 fn course_frames(p: &mut Play, frame: &Frame, base: carve_net::View, mode: &str) -> Result<()> {
-    use crate::interface::ContextSurface::*;
-    for (tag, expected) in [
-        ("start", Start),
-        ("finish", Finish),
-        ("summary", EndSummary),
-        ("peek", Peek),
-        ("practice-end", Finish),
-        ("flow", Hidden),
-    ] {
+    for tag in ["start", "finish", "expired", "peek", "practice-end", "flow"] {
         p.game.view = base;
         p.game.controls.scores = false;
         feel::setup_card(p)?;
         feel::frame(
             p,
             match tag {
-                "summary" | "practice-end" => "finish",
+                "expired" | "practice-end" => "finish",
                 _ => tag,
             },
         )?;
-        if tag == "summary" {
+        if tag == "expired" {
+            p.game.test_status.as_mut().unwrap().in_end = false;
+            p.game.view.hud.phase = Phase::Ready;
             p.game.view.view_epoch += 1;
             p.game.motion.cut(&p.game.view, &p.game.physics);
-            p.ui.update(&p.game, Duration::from_secs(4));
+            p.ui.update(&p.game, Duration::from_millis(4999));
+            assert!(p.ui.finish.centered(false).is_some());
+            p.ui.update(&p.game, Duration::from_millis(1));
+            assert!(p.ui.finish.last.is_some());
         }
         if tag == "practice-end" {
             p.game.view.hud.phase = Phase::Practice;
             p.game.view.hud.elapsed_ns = 0;
+            let f = p
+                .game
+                .test_status
+                .as_mut()
+                .unwrap()
+                .completion
+                .as_mut()
+                .unwrap();
+            f.practice = true;
+            f.serial += 1;
+            f.elapsed_ns = None;
+            f.outcome = None;
             p.game.motion.authority(&p.game.view);
             p.ui.update(&p.game, Duration::ZERO);
         }
-        assert_eq!(p.ui.flow.surface(), expected, "{tag}");
+        assert_eq!(
+            p.ui.finish.centered(p.game.controls.scores).is_some(),
+            matches!(tag, "finish" | "practice-end"),
+            "{tag}"
+        );
         frame.check(p, &format!("{mode}-{tag}"), None)?;
-        if expected == Peek {
+        if tag == "peek" {
             p.hud.check_scoreboard()?;
-        } else if expected == EndSummary {
+        } else if tag == "expired" {
             p.hud.check_clear_center()?;
         }
     }

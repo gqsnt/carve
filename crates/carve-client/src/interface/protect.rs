@@ -48,6 +48,29 @@ impl Intent {
             })
     }
 
+    pub fn resets_finish(&self) -> bool {
+        use Action::*;
+        self.watch()
+            || self.command().is_some_and(|c| {
+                matches!(
+                    c.action,
+                    Restart
+                        | Main
+                        | Bonus
+                        | Practice
+                        | Noclip
+                        | End
+                        | Stage
+                        | Teleport
+                        | TeleportTo(_)
+                        | Previous
+                        | Next
+                        | SetStyle(_)
+                        | Shortcut(_)
+                )
+            })
+    }
+
     pub fn command_owner(&self, stance: Stance) -> Option<InputOwner> {
         if self.back(stance) {
             Some(InputOwner::Play)

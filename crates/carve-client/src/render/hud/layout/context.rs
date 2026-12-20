@@ -1,316 +1,317 @@
 use super::telemetry::{clock, delta, delta_color};
 use super::*;
-use crate::interface::{ContextSurface as Surface, ResultKind};
+use crate::interface::{LastFinish, ResultKind};
+use carve_net::{
+    browse::{cutoffs, group},
+    results::Completion,
+};
 use carve_sim::{Mode, Style};
 
-fn rules(mode: Mode, style: Style, auto: bool, interval: u32, limit: f32) -> ArrayString<256> {
-    let rate = 1_000_000_000. / f64::from(interval.max(1));
-    let tick = if rate.fract() == 0. {
-        label!("{rate:.0}")
-    } else {
-        label!("{rate:.1}")
-    };
-    match mode {
-        Mode::Surf => label!("{tick}t  ·  {limit:.0} max"),
-        Mode::Bhop => label!(
-            "{tick}t  ·  {}",
-            if auto && style != Style::Scroll {
-                "Auto"
-            } else {
-                "Scroll"
-            }
-        ),
+fn badge(d: Completion) -> ArrayString<256> {
+    let mut tag = label!("");
+    if d.track != 0 {
+        let _ = write!(tag, "Bonus {}", d.track);
     }
+    if d.stage != 0 {
+        if !tag.is_empty() {
+            tag.push_str(" · ");
+        }
+        let _ = write!(tag, "Stage {}", d.stage);
+    }
+    if d.style != Style::Normal {
+        if !tag.is_empty() {
+            tag.push_str(" · ");
+        }
+        tag.push_str(d.style.label());
+    }
+    tag
 }
 
-impl Canvas<'_> {
-    pub(super) fn card(&mut self, g: &Game, ui: &Interface) {
-        let surface = ui.flow.surface();
-        let peek = surface == Surface::Peek;
-        if !ui.in_studio() && matches!(surface, Surface::Hidden | Surface::Finish) {
-            return;
-        }
-        let start = self.data.len();
-        let x = if peek {
-            self.size[0] * 0.025
-        } else {
-            self.anchor(ui, 0.025)
-        };
-        let mut y = self.size[1] * 0.05;
-        let width = (if peek {
-            self.size[0] * 0.275 - 24.
-        } else {
-            ui.options.safe_zone.width(self.size) * 0.45
-        })
-        .min(430.);
-        let h = g.motion.cadence.hud;
-        if surface == Surface::EndSummary {
-            self.summary(g, ui, x, y, width);
-            return;
-        }
-        let card = g
-            .context()
-            .filter(|c| c.track == h.track && c.style == g.view.player.style);
-        let stage = peek && h.stages > 1;
-        let practicing = g.stance() == carve_plugins::Stance::Practice;
-        let rows = if peek {
-            6 + usize::from(stage)
-        } else if practicing {
-            3
-        } else {
-            4
-        };
-        self.scrim([x - 18., y - 22., width + 34., rows as f32 * 25. + 19.]);
-        let mut detail = label!("");
-        if let Some(t) = card.and_then(|c| c.tier) {
-            let _ = write!(detail, "T{t}   ·   ");
-        }
-        if h.single_stage {
-            let _ = write!(detail, "Stage {}", h.stage);
-        } else if h.track == 0 {
-            detail.push_str("Main");
-        } else {
-            let _ = write!(detail, "Bonus {}", h.track);
-        }
-        if g.view.player.style != Style::Normal || peek {
-            let _ = write!(detail, "   ·   {}", g.view.player.style.label());
-        }
-        let name = card
-            .as_ref()
-            .map_or(g.arena.name.as_str(), |v| v.map.as_str());
-        let title = self.fit(
-            Label,
-            name,
-            (width - self.width(Small, &detail) - 18.).max(width * 0.4),
-        );
-        self.text(Label, title, x, y, PAPER);
-        let dx = self.width(Label, title) + 14.;
-        self.text(Small, self.fit(Small, &detail, width - dx), x + dx, y, SUB);
-        y += 25.;
-        let text = rules(
-            g.mode(),
-            g.view.player.style,
-            g.physics.autobhop,
-            g.physics.rate.interval().subsec_nanos(),
-            g.physics.max_velocity,
-        );
-        self.text(Body, &text, x, y, SUB);
-        if practicing {
-            y += 25.;
-            self.text(Small, "PRACTICE  ·  UNRANKED", x, y, theme::AMBER);
-        }
-        if !practicing || peek {
-            let at = x + 40. + self.width(Body, "00:00.000");
-            y += 27.;
-            self.text(Small, "WR", x, y, theme::GOLD);
-            if let Some(ns) = h.wr_ns.or_else(|| card.and_then(|c| c.wr_ns)) {
-                self.right(Body, &clock(ns, None), at, y, theme::GOLD);
-                if let Some(record) = card.filter(|c| c.wr_ns == Some(ns)) {
-                    let mut holder = label!("");
-                    if record.historical {
-                        holder.push_str("[historical] ");
-                    }
-                    if let Some(name) = record.holder {
-                        holder.push_str(&name);
-                    }
-                    self.text(
-                        Body,
-                        self.fit(Body, &holder, x + width - at - 18.),
-                        at + 16.,
-                        y,
-                        PAPER,
-                    );
-                }
-            } else {
-                self.text(Body, "No record yet", x + 40., y, SUB);
-            }
-            y += 25.;
-            self.text(Small, "PR", x, y, MINT);
-            if let Some(ns) = h.pr_ns.or_else(|| card.and_then(|c| c.pb_ns)) {
-                self.right(Body, &clock(ns, None), at, y, MINT);
-                if let Some((pos, total)) =
-                    card.filter(|c| c.pb_ns == Some(ns)).and_then(|c| c.rank)
-                {
-                    let rank = label!("#{pos} / {total}");
-                    if pos <= 10 {
-                        self.badge(&rank, at + 22., y, usize::from(pos > 1));
-                    } else {
-                        self.text(Small, &rank, at + 16., y, SUB);
-                    }
-                }
-            } else {
-                self.text(Body, "First completion", x + 40., y, SUB);
-            }
-        }
-        if peek {
-            if stage {
-                y += 31.;
-                self.text(Small, &label!("S{}", h.stage), x, y, SUB);
-                let mut u = x + 40.;
-                let c = card.filter(|c| c.stage == h.stage);
-                for (name, time, ink) in [
-                    ("WRCP", c.and_then(|c| c.stage_wr_ns), theme::GOLD),
-                    ("PR", c.and_then(|c| c.stage_pb_ns), MINT),
-                ] {
-                    let value = time.map_or_else(|| label!("—"), |ns| clock(ns, None));
-                    let row = label!("{name}  {value}");
-                    self.text(Small, &row, u, y, ink);
-                    u += self.width(Small, &row) + 18.;
-                }
-            }
-            // A zero count also represents a withheld count. It must not be
-            // reconstructed by counting public spectator rows.
-            if let Some(n) = card.map(|v| v.spectators).filter(|n| *n > 0) {
-                y += 26.;
-                self.text(Small, &label!("{n} watching"), x, y, SUB);
-            }
-            if h.phase == Phase::Running || h.phase == Phase::Finished {
-                y += 30.;
-                self.text(Label, &telemetry::elapsed(g), x, y, PAPER);
-            }
-        }
-        if !ui.in_studio() {
-            self.opacity(
-                start,
-                if peek {
-                    ui.flow.peek()
-                } else {
-                    ui.flow.context()
-                },
-            );
-        }
+fn rank_line(f: LastFinish) -> Option<ArrayString<256>> {
+    if matches!(f.kind(), ResultKind::Practice | ResultKind::Finish) {
+        return None;
     }
-
-    fn badge(&mut self, text: &str, x: f32, y: f32, ordinal: usize) {
-        self.rect(
-            [x - 5., y - 9., self.width(Small, text) + 10., 18.],
-            4.,
-            theme::BADGES[ordinal],
-        );
-        let halo = self.halo;
-        self.halo = false;
-        self.text(Small, text, x, y, DARK);
-        self.halo = halo;
+    let d = f.data;
+    let (pos, total) = d.rank?;
+    let old = d.launch_rank.map(|(p, n)| group(cutoffs(n), p));
+    let g = group(cutoffs(total), pos);
+    let mut text = label!("#{pos} / {total}");
+    if let Some(gain) = d.rank_gain.filter(|&n| n > 0) {
+        let _ = write!(text, "   ↑{gain}");
     }
-
-    fn summary(&mut self, g: &Game, ui: &Interface, x: f32, y: f32, width: f32) {
-        let s = g.motion.cadence.hud;
-        self.scrim([x - 18., y - 22., width + 34., 103.]);
-        let at = x + 52. + self.width(Body, "00:00.000");
-        self.text(Body, "Last", x, y, SUB);
-        self.right(Body, &clock(s.elapsed_ns, None), at, y, PAPER);
-        self.text(Body, "Best", x, y + 26., SUB);
-        let best = s.pr_ns.map_or_else(|| label!("—"), |t| clock(t, None));
-        self.right(Body, &best, at, y + 26., MINT);
-        let mut left = x;
-        for (hint, label) in ui.hints.iter().zip(["Restart", "Watch", "Practice"]) {
-            let label = label!("{hint}  {label}");
-            self.text(Small, &label, left, y + 58., PAPER);
-            left += self.width(Small, &label) + 21.;
-        }
+    let wr = f.kind() == ResultKind::World;
+    text.push_str("   ");
+    if let Some(from) = old.filter(|&from| from > g || wr) {
+        let _ = write!(text, "G{from} → ");
     }
+    if wr {
+        text.push_str("WR");
+    } else {
+        let _ = write!(text, "G{g}");
+    }
+    Some(text)
+}
 
-    pub(super) fn finish(&mut self, g: &Game, ui: &Interface) {
-        let x = self.size[0] * 0.5;
-        let mut y = self.size[1] * 0.254;
-        if ui.flow.surface() != Surface::Finish {
-            if ui.in_studio() {
-                self.center(Label, "Finish", x, y, SUB);
-            }
-            return;
-        }
-        let s = g.motion.cadence.hud;
-        let (heading, ink) = match ui.flow.result() {
-            ResultKind::Practice => {
-                self.center(Body, "PRACTICE  ·  UNRANKED", x, y + 27., theme::AMBER);
-                return;
-            }
+fn comparison(t: u64, base: u64) -> i32 {
+    ((i128::from(t) - i128::from(base)) / 1_000_000)
+        .clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32
+}
+
+fn centered_rect([w, h]: [f32; 2], scale: f32, height: f32, quiet: bool) -> [f32; 4] {
+    let width = (w * 0.90).min(if quiet { 380. } else { 450. });
+    let top = (h * 0.18).min(h * 0.5 - 26. / scale - height);
+    [(w - width) * 0.5, top, width, height]
+}
+
+impl LastFinish {
+    fn title(self) -> (&'static str, Color) {
+        match self.kind() {
+            ResultKind::Practice => ("PRACTICE · UNRANKED", theme::AMBER),
             ResultKind::World => ("WORLD RECORD", theme::GOLD),
             ResultKind::Personal => (crate::render::hud::PR_HEADING, MINT),
             ResultKind::First => ("FIRST COMPLETION", MINT),
             ResultKind::Finish => ("FINISH", PAPER),
-        };
-        self.center(Label, heading, x, y, ink);
-        y += 39.;
-        self.center(Speed, &clock(s.elapsed_ns, None), x, y, PAPER);
-        let comparison = s.comparison.filter(|c| c.gate == Gate::Finish);
-        if let Some(c) = comparison {
-            let mut deltas = [None; 2];
-            for (i, (tag, base)) in [("PR", c.personal), ("WR", c.world)]
-                .into_iter()
-                .enumerate()
-            {
-                if let Some(d) = base {
-                    let text = label!("{tag}  {}", delta(d.millis, true));
-                    let width = self.width(Body, &text);
-                    deltas[i] = Some((text, delta_color(d.millis, i == 1), width));
-                }
-            }
-            let gap = if deltas.iter().all(Option::is_some) {
-                26.
-            } else {
-                0.
-            };
-            let width = deltas.iter().flatten().map(|r| r.2).sum::<f32>() + gap;
-            if width > 0. {
-                y += 34.;
-                let mut u = x - width * 0.5;
-                for (text, ink, w) in deltas.into_iter().flatten() {
-                    self.text(Body, &text, u, y, ink);
-                    u += w + gap;
-                }
-            }
-            if let Some(card) = g.context().filter(|c| {
-                c.track == s.track
-                    && c.style == g.view.player.style
-                    && c.finish.is_some()
-                    && c.pb_ns == s.pr_ns
-                    && c.wr_ns == s.wr_ns
-            }) && let Some((pos, total)) = card.rank
-            {
-                y += 26.;
-                let mut rank = label!("#{pos} / {total}");
-                if let Some(up) = card.rank_gain.filter(|n| *n > 0) {
-                    let _ = write!(rank, "    ↑{up}");
-                }
-                self.center(Body, &rank, x, y, MINT);
-            }
         }
-        let stats = match g.mode() {
+    }
+
+    fn stats(self, mode: Mode) -> ArrayString<256> {
+        let d = self.data;
+        match mode {
             Mode::Bhop => label!(
                 "{} jumps  ·  {:.1}% sync  ·  {} strafes",
-                s.jumps,
-                f32::from(s.sync) * 0.01,
-                s.strafes
+                d.jumps,
+                f32::from(d.sync) * 0.01,
+                d.strafes
             ),
-            Mode::Surf => comparison.map_or_else(
-                || label!(""),
-                |c| label!("{:.0} u/s at finish", f64::from(c.speed) * 0.01),
-            ),
+            Mode::Surf => label!("{:.0} u/s at finish", f64::from(d.speed) * 0.01),
+        }
+    }
+
+    pub(super) fn height(self, side: bool) -> f32 {
+        if self.data.elapsed_ns.is_none() {
+            return if side { 65. } else { 92. };
+        }
+        let detailed = self.kind() != ResultKind::Finish;
+        let mut h = match (side, detailed) {
+            (true, _) => 69.,
+            (false, false) => 87.,
+            (false, true) => 99.,
         };
-        self.center(Small, &stats, x, y + 25., SUB);
+        if self.data.pr_ns.is_some() || self.data.wr_ns.is_some() {
+            h += if side { 26. } else { 33. };
+        }
+        if rank_line(self).is_some() {
+            h += if side { 24. } else { 33. };
+        }
+        if detailed {
+            h += if side { 22. } else { 27. };
+        }
+        h
+    }
+}
+
+impl Canvas<'_> {
+    pub(super) fn finish(&mut self, g: &Game, f: LastFinish) {
+        let rect = centered_rect(
+            self.size,
+            self.a.scale,
+            f.height(false),
+            f.kind() == ResultKind::Finish,
+        );
+        if rect[1] >= 0. {
+            self.finish_card(g.mode(), f, rect, false);
+        }
+    }
+
+    pub(super) fn finish_card(&mut self, mode: Mode, f: LastFinish, rect: [f32; 4], side: bool) {
+        let [x, y, w, h] = rect;
+        let (heading, ink) = f.title();
+        let detailed = f.kind() != ResultKind::Finish;
+        let halo = self.halo;
+        self.halo = false;
+        let (cx, left) = (x + w * 0.5, x + 15.);
+        self.modal(rect);
+        let edge = if detailed { ink } else { theme::INK_3 };
+        self.shape(rect, 10., 1., 0., theme::alpha(edge, 88));
+        if side {
+            self.rect([x, y + 7., 3., h - 14.], 1.5, edge);
+        } else {
+            self.rect([cx - 23., y + 13., 46., 3.], 1.5, edge);
+        }
+        let d = f.data;
+        let tag = badge(d);
+        let title_y = y + if side { 19. } else { 34. };
+        let font = if side { Small } else { Body };
+        let tw = self.width(font, heading);
+        let rest = (w - tw - 47.).max(0.);
+        let tag = if tag.is_empty() && side {
+            "Last finish"
+        } else {
+            tag.as_str()
+        };
+        let tag = self.fit(Small, tag, rest);
+        let tag_w = if tag.is_empty() {
+            0.
+        } else {
+            self.width(Small, tag) + 18.
+        };
+        let tx = if side { left } else { cx - (tw + tag_w) * 0.5 };
+        self.text(font, heading, tx, title_y, ink);
+        if !tag.is_empty() {
+            let at = if side {
+                x + w - tag_w - 3.
+            } else {
+                tx + tw + 15.
+            };
+            if tag != "Last finish" {
+                self.rect([at - 4., title_y - 9., tag_w - 10., 18.], 4., KEY);
+            }
+            self.text(Small, tag, at, title_y, SUB);
+        }
+        let Some(time) = d.elapsed_ns else {
+            let note = if side {
+                "No comparable time"
+            } else {
+                "Clock disabled · no comparable time"
+            };
+            if side {
+                self.text(Body, note, left, y + 44., SUB);
+            } else {
+                self.center(Body, note, cx, y + 62., SUB);
+            }
+            self.halo = halo;
+            return;
+        };
+        let face = if side || !detailed { Time } else { Speed };
+        let time_y = y + if side {
+            46.
+        } else if detailed {
+            70.
+        } else {
+            62.
+        };
+        let text = clock(time, None);
+        let face = if self.width(face, &text) > w - 24. {
+            Label
+        } else {
+            face
+        };
+        if side {
+            self.text(face, &text, left, time_y, PAPER);
+        } else {
+            self.center(face, &text, cx, time_y, PAPER);
+        }
+        let mut cy = y + if side {
+            76.
+        } else if detailed {
+            108.
+        } else {
+            95.
+        };
+        if d.pr_ns.is_some() || d.wr_ns.is_some() {
+            let font = if side { Small } else { Mono };
+            let entries = [("PR", d.pr_ns), ("WR", d.wr_ns)].map(|(tag, base)| {
+                base.map(|base| {
+                    let ms = comparison(time, base);
+                    let text = label!("{tag}  {}", delta(ms, true));
+                    let color = if tag == "WR" && ms > 0 {
+                        SUB
+                    } else {
+                        delta_color(ms, tag == "WR")
+                    };
+                    let width = self.width(font, &text) + 18.;
+                    (text, color, width)
+                })
+            });
+            let width = entries.iter().flatten().map(|e| e.2).sum::<f32>()
+                + if entries.iter().all(Option::is_some) {
+                    10.
+                } else {
+                    0.
+                };
+            let mut dx = if side { left } else { cx - width * 0.5 };
+            let height = if side { 21. } else { 26. };
+            for (text, color, width) in entries.into_iter().flatten() {
+                self.rect([dx, cy - height * 0.5, width, height], 5., DARK);
+                self.shape([dx, cy - height * 0.5, width, height], 5., 1., 0., LINE);
+                self.text(font, &text, dx + 9., cy, color);
+                dx += width + 10.;
+            }
+            cy += if side { 26. } else { 33. };
+        }
+        if let Some(rank) = rank_line(f) {
+            let font = if side { Small } else { Body };
+            let text = self.fit(font, &rank, w - 46.);
+            let width = self.width(font, text) + 22.;
+            let dx = if side { left } else { cx - width * 0.5 };
+            let height = if side { 21. } else { 26. };
+            self.rect([dx, cy - height * 0.5, width, height], 5., KEY);
+            self.text(font, text, dx + 11., cy, ink);
+        }
+        if detailed {
+            let stats = f.stats(mode);
+            let text = self.fit(Small, &stats, w - 30.);
+            if side {
+                self.text(Small, text, left, y + h - 15., SUB);
+            } else {
+                self.center(Small, text, cx, y + h - 19., SUB);
+            }
+        }
+        self.halo = halo;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn rules_are_mode_and_style_specific() {
-        for style in Style::ALL {
-            let r = rules(Mode::Bhop, style, true, 10_000_000, 999999.);
-            assert_eq!(
-                r.as_str(),
-                if style == Style::Scroll {
-                    "100t  ·  Scroll"
-                } else {
-                    "100t  ·  Auto"
-                }
-            );
+    use carve_net::TimerTone;
+    fn record() -> LastFinish {
+        LastFinish {
+            data: Completion {
+                outcome: Some(TimerTone::PersonalBest),
+                launch_rank: Some((61, 200)),
+                rank: Some((11, 250)),
+                rank_gain: Some(50),
+                elapsed_ns: Some(40_000_000_000),
+                pr_ns: Some(41_000_000_000),
+                wr_ns: Some(39_400_000_000),
+                ..Default::default()
+            },
         }
-        assert_eq!(
-            rules(Mode::Surf, Style::Normal, true, 15_000_000, 3500.).as_str(),
-            "66.7t  ·  3500 max"
-        );
+    }
+    #[test]
+    fn both_populations_drive_the_group_label_and_regular_finish_is_compact() {
+        let mut f = record();
+        assert_eq!(rank_line(f).unwrap().as_str(), "#11 / 250   ↑50   G5 → G2");
+        f.data.outcome = Some(TimerTone::WorldRecord);
+        assert!(rank_line(f).unwrap().ends_with("G5 → WR"));
+        f.data.outcome = Some(TimerTone::Finish);
+        assert!(rank_line(f).is_none());
+        assert!(f.height(false) < record().height(false) - 50.);
+        f.data.track = 1;
+        f.data.stage = 3;
+        f.data.style = Style::Scroll;
+        assert_eq!(badge(f.data).as_str(), "Bonus 1 · Stage 3 · Scroll");
+        assert_eq!(comparison(40_123_456_789, 40_500_000_000), -376);
+    }
+    #[test]
+    fn finish_keeps_crosshair_clear_on_short_and_four_by_three_viewports() {
+        let h = record().height(false);
+        for [w, height] in [
+            [1280., 720.],
+            [1024., 768.],
+            [1366., 768.],
+            [1920., 1080.],
+            [3440., 1440.],
+        ] {
+            for scale in [0.8, 1., 1.4, 1.5] {
+                let rect = centered_rect([w / scale, height / scale], scale, h, false);
+                assert!(rect[1] >= 0. && (rect[1] + h) * scale + 2. <= height * 0.5 - 24.);
+                assert!(((rect[0] + rect[2] * 0.5) * scale - w * 0.5).abs() < 0.001);
+                if height >= 1080. {
+                    assert!((rect[1] * scale - height * 0.18).abs() < 0.001);
+                }
+            }
+        }
     }
 }

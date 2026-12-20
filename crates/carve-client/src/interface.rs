@@ -2,7 +2,7 @@
 //! are forwarded over exactly the same ordered channel as bound actions.
 mod completion;
 mod context;
-pub(crate) use context::{ContextSurface, ResultKind};
+pub(crate) use context::{LastFinish, ResultKind};
 mod protect;
 mod spectator;
 pub(crate) mod zone_editor;
@@ -335,6 +335,7 @@ pub struct Interface {
     pub split_time: Duration,
     pub options: crate::config::HudOptions,
     pub(crate) flow: telemetry::Flow,
+    pub(crate) finish: context::Context,
     pub(crate) hints: [String; 3],
     pub(crate) diagnostics: telemetry::Diagnostics,
     last_notice: Option<u32>,
@@ -367,6 +368,7 @@ impl Default for Interface {
             split_time: Duration::ZERO,
             options: Default::default(),
             flow: Default::default(),
+            finish: Default::default(),
             diagnostics: Default::default(),
             last_notice: None,
             last_split: 0,
@@ -516,6 +518,13 @@ impl Interface {
         self.set_profiles(game, settings);
         game.motion.accel = self.options.accel;
         self.flow = Default::default();
+        self.finish = Default::default();
+        self.finish.update(
+            &game.view,
+            game.run_status(),
+            Duration::ZERO,
+            self.modal == ClientModal::Play,
+        );
         self.zone = Default::default();
         self.hints = game.controls.bindings.course_hints();
         self.last_split = 0;
@@ -549,6 +558,12 @@ impl Interface {
         self.update_zone(game, delta);
         let view = &game.view;
         self.observe_stance(view.hud.watching.is_some());
+        self.finish.update(
+            view,
+            game.run_status(),
+            delta,
+            self.modal == ClientModal::Play,
+        );
         if self.debug && self.diagnostics.revision != game.motion.cadence.revision {
             self.diagnostics = telemetry::Diagnostics {
                 revision: game.motion.cadence.revision,
@@ -600,6 +615,12 @@ impl Interface {
             };
         }
     }
+    pub fn dispatched(&mut self, intent: &Intent) {
+        if intent.resets_finish() {
+            self.finish.clear();
+        }
+    }
+
     pub fn arrive(&mut self, game: &mut Game) {
         self.open(game, ClientModal::Play);
         game.controls
@@ -620,6 +641,9 @@ impl Interface {
         watching: bool,
     ) {
         use crate::input::InputOwner;
+        if modal != ClientModal::Play {
+            self.finish.dismiss();
+        }
         self.close_studio(false);
         self.chat.filters_open = false;
         self.protection.cancel();

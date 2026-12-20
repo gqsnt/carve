@@ -248,19 +248,7 @@ impl Canvas<'_> {
         let preview = ui.in_studio();
         let editing = matches!(ui.modal(), ClientModal::Chat | ClientModal::Console);
         let peek = ui.flow.peek();
-        if !watching && ui.hud && m.show_context {
-            self.group(ui, boxes, R::Card, |c| c.card(g, ui));
-        }
-        // The settled result owns the corner. Keep the centre clear until
-        // the next approach while retaining chat and the two editors.
-        let settled = !watching
-            && ui.flow.surface() == crate::interface::ContextSurface::EndSummary
-            && !preview
-            && m.show_context;
-        if ui.hud && settled && ui.modal() == ClientModal::Play && m.show_chat {
-            self.group(ui, boxes, R::Chat, |c| c.message(g, ui));
-        }
-        if ui.hud && !settled {
+        if ui.hud {
             if m.show_timer {
                 self.group(ui, boxes, R::Timer, |c| c.timer(g, ui));
             }
@@ -303,9 +291,6 @@ impl Canvas<'_> {
                 if m.show_weapon {
                     self.group(ui, boxes, R::Weapon, |c| c.weapon(g, ui));
                 }
-                if m.show_finish {
-                    self.group(ui, boxes, R::Finish, |c| c.finish(g, ui));
-                }
                 if m.show_keypresses {
                     self.group(ui, boxes, R::Keys, |c| c.keys(g, ui, keys));
                 }
@@ -342,6 +327,11 @@ impl Canvas<'_> {
                     });
                 }
             }
+        }
+        if ui.modal() == ClientModal::Play
+            && let Some(finish) = ui.finish.centered(g.controls.scores)
+        {
+            self.finish(g, finish);
         }
         if ui.zone.active() && ui.modal() == ClientModal::Play {
             self.zone_editor(ui);

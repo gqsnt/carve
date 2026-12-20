@@ -1,24 +1,14 @@
-//! Course presentation follows a single authoritative attempt. A camera cut
-//! is not a restart. In particular a finish teleport cannot restart this clock.
-use carve_net::TimerTone;
-use carve_net::View;
-use carve_sim::game::{Gate, Phase};
+//! A camera cut, a phase change and a new completion are distinct events.
+//! TAB reads the retained crossing. Only the centered copy expires.
+use carve_net::{
+    TimerTone, View,
+    results::{Completion, RunStatus},
+};
+use carve_sim::game::Phase;
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ContextSurface {
-    #[default]
-    Hidden,
-    Start,
-    Finish,
-    EndSummary,
-    Practice,
-    Peek,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ResultKind {
-    #[default]
     Finish,
     First,
     Personal,
@@ -26,143 +16,255 @@ pub(crate) enum ResultKind {
     Practice,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LastFinish {
+    pub data: Completion,
+}
+
+impl LastFinish {
+    pub fn kind(self) -> ResultKind {
+        match self.data.outcome {
+            _ if self.data.practice => ResultKind::Practice,
+            Some(TimerTone::WorldRecord) => ResultKind::World,
+            Some(TimerTone::PersonalBest) if self.data.pr_ns.is_none() => ResultKind::First,
+            Some(TimerTone::PersonalBest) => ResultKind::Personal,
+            _ => ResultKind::Finish,
+        }
+    }
+
+    fn enrich(&mut self, f: Completion) {
+        let d = &mut self.data;
+        if d.serial != f.serial || d.practice || f.practice {
+            return;
+        }
+        // Writer acceptance can correct a cached comparison. It cannot
+        // change time, stats or the board population observed at launch.
+        if d.outcome.is_none() && f.outcome.is_some() {
+            d.outcome = f.outcome;
+            d.wr_ns = f.wr_ns;
+            d.pr_ns = f.pr_ns;
+            d.rank = None;
+        }
+        if d.rank.is_none() && d.outcome.is_some() && d.outcome == f.outcome {
+            d.rank = f.rank;
+            d.rank_gain = f.rank_gain;
+        }
+    }
+}
+
 #[derive(Default)]
-pub(super) struct Context {
-    pub surface: ContextSurface,
-    pub result: ResultKind,
-    pub launch_speed: Option<i32>,
-    // Cleared on the first observation outside this finish, independent
-    // of whether the finish surface was visible behind Tab or an editor.
-    end: Option<(Phase, u64)>,
-    age: Duration,
+pub(crate) struct Context {
+    pub last: Option<LastFinish>,
+    serial: u64,
+    world: u32,
+    tick: u32,
     phase: Phase,
-    launched: bool,
+    age: Duration,
+    in_end: bool,
+    visible: bool,
+    dismissed: Option<u32>,
+    cleared: Option<u32>,
+}
+
+fn through(tick: u32, limit: Option<u32>) -> bool {
+    limit.is_some_and(|t| t.wrapping_sub(tick) < 1 << 31)
 }
 
 impl Context {
-    pub fn update(&mut self, v: &View, dt: Duration, peek: bool, fading: bool, speed: i32) {
-        use ContextSurface::*;
-        use ResultKind as Kind;
-        let h = v.hud;
-        let phase = h.phase;
-        let playing = h.watching.is_none();
-        let crossing = h.comparison.filter(|c| c.gate == Gate::Finish);
-        let practice = phase == Phase::Practice && crossing.is_some();
-        let completed = phase == Phase::Finished && h.elapsed_ns != 0;
-        let end = (playing && (completed || practice)).then_some((phase, h.elapsed_ns));
-        if end != self.end {
-            self.age = Duration::ZERO;
-            self.result = Kind::Finish;
-            self.end = end;
-        } else if end.is_some() {
-            self.age = self.age.saturating_add(dt);
-        }
-        // Comparison and cue are in the same authority snapshot. They are
-        // installed only after the writer matches the capture's submission ID.
-        // Never start or promote a finish from an independently delivered card.
-        if practice {
-            self.result = Kind::Practice;
-        } else if completed
-            && playing
-            && let Some(c) = crossing
-            && let Some((_, tone)) = v.timer_tone
-        {
-            self.result = match tone {
-                TimerTone::WorldRecord => Kind::World,
-                TimerTone::PersonalBest if c.personal.is_none() => Kind::First,
-                TimerTone::PersonalBest => Kind::Personal,
-                _ => self.result,
+    pub fn centered(&self, scores: bool) -> Option<LastFinish> {
+        self.last.filter(|_| self.visible && !scores)
+    }
+
+    pub fn dismiss(&mut self) {
+        self.visible = false;
+        self.dismissed = Some(self.tick);
+    }
+
+    pub fn clear(&mut self) {
+        self.dismiss();
+        self.cleared = Some(self.tick);
+        self.last = None;
+    }
+
+    pub fn update(&mut self, v: &View, status: Option<RunStatus>, dt: Duration, play: bool) {
+        if self.world != v.world_epoch {
+            *self = Self {
+                world: v.world_epoch,
+                ..Default::default()
             };
         }
-        if phase != self.phase {
-            self.launched = phase == Phase::Running && self.phase == Phase::Ready;
-            if phase == Phase::Running {
-                self.launch_speed = self.launched.then_some(speed);
-            } else if !completed {
-                self.launch_speed = None;
+        self.tick = v.tick;
+        self.age = self.age.saturating_add(dt);
+        let phase = v.hud.phase;
+        let practice = phase == Phase::Practice;
+        let entered = practice && self.phase != Phase::Practice;
+        self.phase = phase;
+        if v.hud.watching.is_some() || phase == Phase::Running {
+            self.clear();
+            return;
+        }
+        if entered {
+            self.last = None;
+        }
+        if let Some(s) = status {
+            self.in_end = s.in_end;
+            match s.completion.filter(|f| f.practice == practice) {
+                None => self.last = None,
+                Some(f) if f.serial == self.serial => {
+                    if let Some(last) = &mut self.last {
+                        last.enrich(f);
+                    }
+                }
+                Some(f)
+                    if f.serial.wrapping_sub(self.serial) < 1 << 63
+                        && !through(f.tick, self.cleared)
+                        && through(f.tick, Some(v.tick)) =>
+                {
+                    self.last = Some(LastFinish { data: f });
+                    self.serial = f.serial;
+                    self.age = Duration::ZERO;
+                    self.visible = !through(f.tick, self.dismissed);
+                }
+                _ => {}
             }
         }
-        self.phase = phase;
-        self.surface = if peek {
-            Peek
-        } else if !playing {
-            Hidden
-        } else if end.is_some() && self.age < Duration::from_secs(4) {
-            Finish
-        } else if completed {
-            EndSummary
-        } else if phase == Phase::Practice {
-            Practice
-        } else if phase == Phase::Ready || self.launched && fading {
-            Start
-        } else {
-            Hidden
-        };
+        if !play || (!self.in_end && self.age >= Duration::from_secs(5)) {
+            self.dismiss();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use carve_sim::game::{Comparison, Delta};
-    #[test]
-    fn exclusive_six_surfaces_settle_on_the_original_clock() {
-        use ContextSurface::*;
-        let mut c = Context::default();
-        let mut v = View::default();
-        let draw = |c: &mut Context, v: &View, ms, peek| {
-            c.update(v, Duration::from_millis(ms), peek, false, 381);
-            c.surface
-        };
-        assert_eq!(draw(&mut c, &v, 0, false), Hidden);
-        v.hud.phase = Phase::Ready;
-        assert_eq!(draw(&mut c, &v, 0, false), Start);
-        v.hud.phase = Phase::Running;
-        assert_eq!(draw(&mut c, &v, 200, false), Hidden);
-        assert_eq!(c.launch_speed, Some(381));
-        v.hud.phase = Phase::Finished;
-        v.hud.elapsed_ns = 52_123_456_789;
-        assert_eq!(draw(&mut c, &v, 16, false), Finish);
-        assert_eq!(c.result, ResultKind::Finish);
-        v.view_epoch += 1;
-        v.player.position.x += 8000.;
-        assert_eq!(draw(&mut c, &v, 1100, true), Peek);
-        v.hud.comparison = Some(Comparison {
-            gate: Gate::Finish,
-            speed: 37000,
-            personal: None,
-            world: None,
-        });
-        v.timer_tone = Some((104, TimerTone::PersonalBest));
-        assert_eq!(draw(&mut c, &v, 800, false), Finish);
-        assert_eq!(c.result, ResultKind::First);
-        v.hud.comparison.as_mut().unwrap().personal = Some(Delta {
-            millis: -320,
-            speed: None,
-        });
-        for (t, k) in [
-            (TimerTone::PersonalBest, ResultKind::Personal),
-            (TimerTone::WorldRecord, ResultKind::World),
-        ] {
-            v.timer_tone = Some((104, t));
-            assert_eq!(draw(&mut c, &v, 0, false), Finish);
-            assert_eq!(c.result, k);
+    fn result(serial: u64, tick: u32) -> RunStatus {
+        RunStatus {
+            in_end: true,
+            completion: Some(Completion {
+                serial,
+                tick,
+                elapsed_ns: Some(40_123_456_789),
+                launch_rank: Some((26, 500)),
+                ..Default::default()
+            }),
+            ..Default::default()
         }
-        v.timer_tone = None;
-        assert_eq!(draw(&mut c, &v, 2099, false), Finish);
-        assert_eq!(draw(&mut c, &v, 1, false), EndSummary);
-        assert_eq!(draw(&mut c, &v, 8000, false), EndSummary);
-        v.hud.phase = Phase::Ready;
-        assert_eq!(draw(&mut c, &v, 0, false), Start);
-        assert_eq!(c.result, ResultKind::Finish);
-        v.hud.phase = Phase::Practice;
-        v.hud.elapsed_ns = 0;
-        assert_eq!(draw(&mut c, &v, 0, false), Finish);
-        assert_eq!(c.result, ResultKind::Practice);
-        assert_eq!(draw(&mut c, &v, 4000, false), Practice);
-        v.hud.phase = Phase::Invalid;
-        assert_eq!(draw(&mut c, &v, 0, false), Hidden);
+    }
+    fn draw(c: &mut Context, v: &View, s: RunStatus, ms: u64) {
+        c.update(v, Some(s), Duration::from_millis(ms), true);
+    }
+
+    #[test]
+    fn tab_suppresses_while_the_five_second_floor_and_end_occupancy_keep_running() {
+        let mut c = Context::default();
+        let mut v = View {
+            tick: 30,
+            ..Default::default()
+        };
         v.hud.phase = Phase::Finished;
-        assert_eq!(draw(&mut c, &v, 0, false), Hidden);
+        let mut s = result(1, 26);
+        draw(&mut c, &v, s, 0);
+        assert!(c.centered(false).is_some());
+        assert!(c.centered(true).is_none());
+        v.view_epoch += 1;
+        v.hud.phase = Phase::Ready;
+        s.in_end = false;
+        draw(&mut c, &v, s, 4999);
+        assert!(c.centered(false).is_some());
+        draw(&mut c, &v, s, 1);
+        assert!(c.centered(false).is_none() && c.last.is_some());
+        s.in_end = true;
+        draw(&mut c, &v, s, 2);
+        assert!(c.centered(false).is_none());
+        v.tick = 100;
+        v.hud.phase = Phase::Finished;
+        s = result(2, 99);
+        draw(&mut c, &v, s, 0);
+        draw(&mut c, &v, s, 12_345);
+        assert!(c.centered(false).is_some());
+        s.in_end = false;
+        draw(&mut c, &v, s, 1);
+        assert!(c.centered(false).is_none() && c.last.is_some());
+    }
+
+    #[test]
+    fn dismiss_is_final_across_late_receipts_and_same_time_crossings_are_distinct() {
+        let mut c = Context::default();
+        let mut v = View {
+            tick: 3,
+            ..Default::default()
+        };
+        v.hud.phase = Phase::Finished;
+        let mut s = result(1, 3);
+        draw(&mut c, &v, s, 0);
+        c.dismiss();
+        let f = s.completion.as_mut().unwrap();
+        f.outcome = Some(TimerTone::PersonalBest);
+        f.pr_ns = Some(44_000_000_000);
+        f.launch_rank = Some((10, 800));
+        f.elapsed_ns = Some(999);
+        draw(&mut c, &v, s, 0);
+        assert_eq!(c.last.unwrap().kind(), ResultKind::Personal);
+        assert!(c.centered(false).is_none());
+        let f = s.completion.as_mut().unwrap();
+        f.rank = Some((9, 520));
+        f.rank_gain = Some(17);
+        draw(&mut c, &v, s, 0);
+        let d = c.last.unwrap().data;
+        assert_eq!((d.launch_rank, d.rank), (Some((26, 500)), Some((9, 520))));
+        assert_eq!(d.elapsed_ns, Some(40_123_456_789));
+        assert!(c.centered(false).is_none());
+        v.tick = 4;
+        draw(&mut c, &v, result(2, 4), 1);
+        assert_eq!(c.centered(false).unwrap().data.serial, 2);
+        draw(&mut c, &v, s, 1);
+        assert_eq!(c.last.unwrap().kind(), ResultKind::Finish);
+        v.tick = 5;
+        v.hud.phase = Phase::Running;
+        draw(&mut c, &v, result(2, 4), 0);
+        assert!(c.last.is_none());
+        v.hud.phase = Phase::Ready;
+        draw(&mut c, &v, result(2, 4), 1);
+        assert!(c.last.is_none());
+    }
+
+    #[test]
+    fn delayed_first_delivery_after_escape_and_practice_teleports_do_not_resurrect() {
+        let mut c = Context::default();
+        let mut v = View {
+            tick: u32::MAX,
+            ..Default::default()
+        };
+        v.hud.phase = Phase::Ready;
+        c.update(&v, None, Duration::ZERO, false);
+        draw(&mut c, &v, result(1, u32::MAX - 1), 0);
+        assert!(c.last.is_some() && c.centered(false).is_none());
+        v.hud.phase = Phase::Practice;
+        draw(&mut c, &v, result(1, u32::MAX - 1), 0);
+        assert!(c.last.is_none());
+        v.tick = 5;
+        let mut s = result(2, 3);
+        s.completion.as_mut().unwrap().practice = true;
+        draw(&mut c, &v, s, 1);
+        assert_eq!(c.centered(false).unwrap().kind(), ResultKind::Practice);
+        c.clear();
+        draw(&mut c, &v, s, 20);
+        assert!(c.last.is_none());
+        v.tick = 10;
+        let f = s.completion.as_mut().unwrap();
+        f.tick = 10;
+        f.serial = 3;
+        f.elapsed_ns = None;
+        draw(&mut c, &v, s, 1);
+        assert!(c.centered(false).unwrap().data.elapsed_ns.is_none());
+        v.hud.watching = Some(carve_net::Watching {
+            world: true,
+            weapon: Default::default(),
+            speed: 0,
+            buttons: 0,
+            eye: 0,
+        });
+        draw(&mut c, &v, s, 0);
+        assert!(c.last.is_none());
     }
 }

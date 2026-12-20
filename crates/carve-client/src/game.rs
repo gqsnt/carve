@@ -25,6 +25,8 @@ pub enum CameraFeed {
 }
 pub struct Game {
     #[cfg(test)]
+    pub(crate) test_status: Option<carve_net::results::RunStatus>,
+    #[cfg(test)]
     pub(crate) test_card: Option<carve_net::CourseContext>,
     #[cfg(test)]
     pub(crate) test_scores: Option<Box<carve_net::Scoreboard>>,
@@ -90,6 +92,8 @@ impl Game {
         binds: Bindings,
     ) -> Self {
         Self {
+            #[cfg(test)]
+            test_status: None,
             #[cfg(test)]
             test_card: None,
             #[cfg(test)]
@@ -197,6 +201,10 @@ impl Game {
     }
 
     pub fn run_status(&self) -> Option<carve_net::results::RunStatus> {
+        #[cfg(test)]
+        if let Some(s) = self.test_status {
+            return Some(s);
+        }
         self.link.run_status().filter(|s| {
             s.world_epoch == self.view.world_epoch && s.view_epoch == self.view.view_epoch
         })

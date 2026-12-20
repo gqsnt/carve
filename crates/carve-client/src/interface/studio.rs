@@ -54,7 +54,6 @@ regions! {
     Vertical, "Vertical", vertical, show_vz;
     Split, "Splits", split, show_split;
     State, "State", state, show_state;
-    Finish, "Finish", finish, show_finish;
     Keys, "Keys", keys, show_keypresses;
     Widgets, "Widgets", widgets, show_widgets;
     Stats, "Jumps", stats, show_jumps;

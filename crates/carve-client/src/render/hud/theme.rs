@@ -22,17 +22,6 @@ pub const BACKDROP: Color = HALO;
 pub const SURFACE: Color = rgb(0x0b1827);
 pub const SURFACE_HI: Color = rgb(0x13253a);
 pub const BADGE_INK: Color = rgb(0x07101a);
-/// Ordinal badge fills, from WR and Top 10 through groups 1–6.
-pub const BADGES: [Color; 8] = [
-    rgb(0xffd86b),
-    rgb(0xf3e9d1),
-    rgb(0xb1d7ff),
-    rgb(0xa0c2ee),
-    rgb(0x90aedb),
-    rgb(0x829fc7),
-    rgb(0x758fb3),
-    rgb(0x6982a3),
-];
 pub const UP: Color = rgb(0x7ed8ff);
 pub const DOWN: Color = rgb(0xffb486);
 pub const BANDS: [Color; 4] = [rgb(0xd9b7ac), rgb(0xd4d0b9), rgb(0xa6d7cd), rgb(0x9ec8ea)];

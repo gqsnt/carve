@@ -59,7 +59,7 @@ impl Scores {
     }
 }
 impl Canvas<'_> {
-    pub(super) fn standings(&mut self, g: &Game, ui: &Interface) {
+    pub(super) fn standings(&mut self, g: &Game, _ui: &Interface) {
         self.halo = false;
         let b = g.scores();
         let layout = Scores::new(self.size, b, g.view.focus);
@@ -247,9 +247,6 @@ impl Canvas<'_> {
             ),
             carve_sim::Mode::Surf => {
                 let mut line = label!("Stage {}/{}", s.stage.max(1), s.stages.max(1));
-                if let Some(speed) = ui.flow.launch_speed() {
-                    let _ = write!(line, "   ·   Start {speed}");
-                }
                 let _ = write!(line, "   ·   {} u/s", g.motion.vh);
                 line
             }

@@ -765,3 +765,72 @@ fn signed_session_receives_run_status_without_a_browse_request() -> Result<()> {
     fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+fn live_escape_and_editor_dismissals_are_synchronous_while_tab_retains_the_crossing() -> Result<()>
+{
+    use crate::interface::{ClientModal, Intent};
+    use carve_net::results::{Completion, RunStatus};
+    let Connected {
+        dir, hub, mut game, ..
+    } = connect()?;
+    game.view.hud.phase = carve_sim::game::Phase::Finished;
+    game.view.tick = 100;
+    game.test_status = Some(RunStatus {
+        in_end: true,
+        completion: Some(Completion {
+            serial: 1,
+            tick: 98,
+            elapsed_ns: Some(61_000_000_000),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let tab = Key::code(Tab);
+    for modal in [
+        ClientModal::Lobby,
+        ClientModal::Console,
+        ClientModal::Chat,
+        ClientModal::Studio,
+    ] {
+        let mut ui = Interface::default();
+        ui.update(&game, Duration::ZERO);
+        assert!(ui.finish.centered(false).is_some());
+        game.controls.key(tab, true);
+        assert!(ui.finish.centered(game.controls.scores).is_none());
+        game.controls.key(tab, false);
+        assert!(ui.finish.centered(game.controls.scores).is_some());
+        if modal == ClientModal::Lobby {
+            game.controls.key(tab, true);
+            let event = crate::input::Event::Pause;
+            assert_eq!(ui.event(&mut game, event), Intent::Overlay);
+        }
+        ui.open(&mut game, modal);
+        assert!(!game.controls.scores);
+        assert!(ui.finish.centered(false).is_none());
+        game.controls.key(tab, false);
+        ui.open(&mut game, ClientModal::Play);
+        ui.update(&game, Duration::from_millis(1));
+        assert!(ui.finish.last.is_some() && ui.finish.centered(false).is_none());
+    }
+    for line in [
+        "!r",
+        "!p",
+        "!spec live 3",
+        "!tele",
+        "!teleprev",
+        "!telenext",
+        "!prev",
+        "!next",
+    ] {
+        let mut ui = Interface::default();
+        ui.update(&game, Duration::ZERO);
+        assert!(ui.finish.last.is_some());
+        ui.dispatched(&Intent::Command(carve_net::Text::from(line)?));
+        ui.update(&game, Duration::ZERO);
+        assert!(ui.finish.last.is_none(), "{line}");
+    }
+    drop((game, hub));
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}

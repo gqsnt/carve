@@ -73,6 +73,7 @@ pub(super) fn frame(p: &mut Play, tag: &str) -> Result<()> {
         "cvd" | "studio" => Preset::Telemetry,
         _ => Preset::Flow,
     };
+    p.game.test_status = None;
     p.ui = Interface::default();
     let ui = &mut p.ui;
     let g = &mut p.game;
@@ -143,6 +144,26 @@ pub(super) fn frame(p: &mut Play, tag: &str) -> Result<()> {
         v.hud.wr_ns = card.wr_ns;
         v.hud.pr_ns = card.pb_ns;
         v.timer_tone = Some((v.tick, TimerTone::PersonalBest));
+        g.test_status = Some(carve_net::results::RunStatus {
+            in_end: true,
+            completion: Some(carve_net::results::Completion {
+                serial: 1,
+                tick: v.tick,
+                elapsed_ns: Some(v.hud.elapsed_ns),
+                speed: 174_500,
+                jumps: v.hud.jumps,
+                strafes: v.hud.strafes,
+                sync: v.hud.sync,
+                wr_ns: card.wr_ns,
+                pr_ns: Some(53_086_000_000),
+                launch_rank: Some((14, 902)),
+                rank: card.rank,
+                rank_gain: card.rank_gain,
+                outcome: card.finish,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
     }
     v.widgets = Default::default();
     v.player.equipment.active = Weapon::Knife;

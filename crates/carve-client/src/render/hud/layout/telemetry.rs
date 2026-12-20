@@ -38,7 +38,7 @@ pub(super) fn clock(ns: u64, step_ms: Option<u16>) -> ArrayString<256> {
 /// decimal places, preserving exact finish and paused-replay milliseconds.
 pub(super) fn elapsed(g: &Game) -> ArrayString<256> {
     let sample = &g.motion.cadence;
-    let live = sample.hud.phase == Phase::Running
+    let live = matches!(sample.hud.phase, Phase::Running | Phase::Practice)
         && !sample.paused
         && sample.playback.is_none_or(|t| t.quarters != 0);
     clock(sample.hud.elapsed_ns, live.then_some(10))
@@ -185,10 +185,11 @@ impl Canvas<'_> {
         let paused = g.view.playback.is_some_and(|p| p.quarters == 0);
         let preview =
             ui.in_studio() && s.watching.is_none() && s.phase != Phase::Running && !paused;
-        if s.watching.is_none() && !preview && s.phase != Phase::Running {
-            return;
-        }
-        if s.phase == Phase::Finished && ui.mode_hud.show_finish && !preview {
+        let practice = s.phase == Phase::Practice
+            && g.view.player.mode != MoveMode::Noclip
+            && g.run_status()
+                .is_some_and(|v| v.practice_clocked && !v.in_start);
+        if s.watching.is_none() && !preview && s.phase != Phase::Running && !practice {
             return;
         }
         let value = if preview {
@@ -394,7 +395,7 @@ impl Canvas<'_> {
                 (label!("INVALID"), RED)
             }
         } else if s.phase == Phase::Practice {
-            (label!("◆ PRACTICE"), SAND)
+            (label!("◆ PRACTICE"), theme::tint(ui.flow.context() * 0.15))
         } else if ui.in_studio() {
             (label!("STATE"), SUB)
         } else {
