@@ -432,8 +432,11 @@ pub(super) fn write(path: &Path, bytes: &[u8]) -> Result<()> {
         file.mode(0o600);
     }
     let mut f = file.open(path)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
+    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(path);
+        return Err(e.into());
+    }
     Ok(())
 }
 pub struct Ticket {

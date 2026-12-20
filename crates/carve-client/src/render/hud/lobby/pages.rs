@@ -649,3 +649,36 @@ fn format_name(stages: Option<u16>, bonuses: u16) -> arrayvec::ArrayString<320> 
     }
     label
 }
+
+impl Canvas<'_> {
+    fn account(&mut self, m: &mut Menu<'_>, left: f32, end: f32, y: f32) {
+        let (label, action) = if m.signing_in() {
+            (caption!("Waiting for Steam…"), "Cancel")
+        } else if let Some(claim) = m.steam.claim {
+            (caption!("Steam · {}", claim.display_name), "Sign out")
+        } else {
+            self.button(
+                m,
+                [end - 192., y - 18., 192., 36.],
+                Action::Steam,
+                "Sign in with Steam",
+                true,
+            );
+            return;
+        };
+        self.right(
+            Body,
+            self.fit(Body, &label, (end - left - 109.).max(0.)),
+            end - 109.,
+            y,
+            MINT,
+        );
+        self.button(
+            m,
+            [end - 96., y - 18., 96., 36.],
+            Action::Steam,
+            action,
+            false,
+        );
+    }
+}

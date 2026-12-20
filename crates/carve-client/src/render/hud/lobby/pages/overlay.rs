@@ -69,7 +69,9 @@ impl Canvas<'_> {
             x += tw + 39.;
         }
         let end = a.end();
-        if m.has_session() || m.live.current_hub {
+        if !m.has_session() && !m.live.current_hub && m.directory_page() {
+            self.account(m, x, end - 222., y);
+        } else if m.has_session() || m.live.current_hub {
             let pill = [x, y - 23., (end - 224. - x).min(325.), 46.];
             let session = if m.live.current_hub {
                 Page::Home

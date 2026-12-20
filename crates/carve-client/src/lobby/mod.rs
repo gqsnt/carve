@@ -32,6 +32,7 @@ use std::{
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
+    Steam,
     Confirm(bool),
     Details,
     CopyDetails,
@@ -113,6 +114,7 @@ struct Route {
 pub(crate) const MENU_HITS: usize = 224;
 
 pub struct Lobby {
+    pub(crate) steam: crate::steam::Steam,
     #[cfg(feature = "audio")]
     preview: Option<Box<crate::audio::Audio>>,
     #[cfg(feature = "audio")]
@@ -184,6 +186,7 @@ impl Lobby {
     pub fn new(options: Options) -> Self {
         let page = options.page;
         let mut menu = Self {
+            steam: Default::default(),
             #[cfg(feature = "audio")]
             preview: None,
             #[cfg(feature = "audio")]
@@ -239,6 +242,7 @@ impl Lobby {
             .message("map <name>   connect <ip:port>   disconnect   quit");
         menu.rescan();
         menu.open(page);
+        menu.load_steam();
         menu
     }
     pub fn error(&mut self, err: impl std::fmt::Display) {
@@ -736,6 +740,7 @@ impl Lobby {
                 self.search.clear();
                 self.filter_maps();
             }
+            Action::Steam => self.steam_action()?,
             Action::Go => return self.go(),
             Action::Quit
                 if self.page == Page::Home

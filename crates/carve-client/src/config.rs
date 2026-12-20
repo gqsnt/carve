@@ -119,6 +119,7 @@ pub struct ClientConfig {
     pub props_dir: Option<PathBuf>,
     pub auto_props: bool,
     pub steam_autodiscovery: bool,
+    pub auth_url: Option<String>,
     pub auth_ticket: Option<PathBuf>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub pinned_hubs: BTreeMap<SocketAddr, Vec<String>>,
@@ -156,6 +157,7 @@ impl Default for ClientConfig {
             props_dir: None,
             auto_props: true,
             steam_autodiscovery: true,
+            auth_url: None,
             auth_ticket: None,
             pinned_hubs: BTreeMap::new(),
             fastdl: Default::default(),
@@ -191,6 +193,9 @@ impl ClientConfig {
         self.chat.validate()?;
         ensure!((1..=20).contains(&self.ssj.jump), "SSJ jump must be 1–20");
         self.validate_pins()?;
+        if let Some(url) = &self.auth_url {
+            crate::steam::base(url)?;
+        }
         self.maps.validate()?;
         self.hud.validate()?;
         ensure!(self.audio.valid(), "audio levels must be between 0 and 100");

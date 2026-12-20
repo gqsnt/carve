@@ -18,6 +18,12 @@ impl Canvas<'_> {
             );
             x += width;
         }
+        if section == Section::Game {
+            self.panel([a.x, a.top, a.w, 54.], UNDER);
+            self.text(Label, "Account", a.x + 16., a.top + 27., WHITE);
+            self.account(m, a.x + 122., a.end() - 10., a.top + 27.);
+            a.top += 62.;
+        }
         if binds {
             self.field(
                 m,

@@ -785,6 +785,7 @@ impl Session {
             self.recover(e)?;
         }
         let now = Instant::now();
+        self.dirty |= self.lobby.poll_steam();
         if self.advance(now)? {
             el.exit();
             return Ok(());
@@ -811,6 +812,10 @@ impl Session {
                 self.lobby.wake_after().map(|delay| now + delay)
             }
         };
+        if self.lobby.signing_in() {
+            let poll = now + Duration::from_millis(20);
+            deadline = Some(deadline.map_or(poll, |at| at.min(poll)));
+        }
         let animate = matches!(self.screen, Screen::Game(_))
             || self.lobby.options.frames != 0
             || self.lobby.console.text.scrolling();

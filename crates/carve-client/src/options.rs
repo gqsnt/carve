@@ -637,13 +637,14 @@ impl Options {
     pub fn enter_lobby(&self, running: impl Fn() -> bool) -> Result<carve_net::Remote> {
         let addr = self.connect.context("missing Hub address")?;
         let info = carve_net::query_while(addr, std::time::Duration::from_secs(3), &running)?.info;
+        let ticket = self.ticket()?;
         let remote = carve_net::Remote::connect_lobby(
             addr,
-            &self.name,
+            &self.connection_name(ticket.as_ref())?,
             info.identity,
             carve_net::auth::Credentials {
                 trust: &self.profile.hub_trust(addr)?,
-                ticket: self.ticket()?.as_ref(),
+                ticket: ticket.as_ref(),
                 resume: None,
             },
             running,
@@ -656,14 +657,6 @@ impl Options {
                 .server(),
         )?;
         Ok(remote)
-    }
-    pub fn ticket(&self) -> Result<Option<carve_net::auth::Ticket>> {
-        self.profile
-            .data
-            .auth_ticket
-            .as_ref()
-            .map(|p| carve_net::auth::Ticket::load(&self.profile.resolve(p)))
-            .transpose()
     }
     /// The preflight and optional verified transfer run on the loading worker.
     /// No name from a datagram is passed to the filesystem as a path.
@@ -760,13 +753,14 @@ impl Options {
         // Discovery is an untrusted routing hint. Only the signed preflight
         // selects the scene, download descriptors and signer for this Join.
         let preflight = |address, identity, trust: &carve_net::HubTrust| -> Result<_> {
+            let ticket = self.ticket()?;
             Ok(carve_net::Remote::manifest_for(
                 address,
-                &self.name,
+                &self.connection_name(ticket.as_ref())?,
                 identity,
                 carve_net::auth::Credentials {
                     trust,
-                    ticket: self.ticket()?.as_ref(),
+                    ticket: ticket.as_ref(),
                     resume: route,
                 },
                 &running,

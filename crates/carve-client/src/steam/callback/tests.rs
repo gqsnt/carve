@@ -1,0 +1,226 @@
+use super::*;
+use auth::Issuer;
+use std::net::SocketAddr;
+
+#[test]
+fn only_safe_https_or_literal_loopback_can_launch() {
+    for s in [
+        URL,
+        "https://issuer.example/test/",
+        "http://127.0.0.1:8080",
+        "http://[::1]:8000",
+    ] {
+        assert!(base(s).is_ok(), "{s}");
+    }
+    for s in [
+        "http://issuer.example",
+        "http://localhost:80",
+        "http://127.0.0.1.example:80",
+        "http://127.0.0.1",
+        "http://[::1]:0",
+        "https://bad@host",
+        "https://host/?x=1",
+        "https://a;ls",
+        "file:///test",
+        "https://bad\n",
+    ] {
+        assert!(base(s).is_err(), "{s}");
+    }
+    for (bytes, encoded) in [
+        (&b"foo"[..], "Zm9v"),
+        (&[255, 254][..], "__4"),
+        (&[251][..], "-w"),
+    ] {
+        assert_eq!(encode(bytes), encoded);
+        assert_eq!(&decode(encoded).unwrap()[..], bytes);
+    }
+    for bad in ["=", "A", "Zg==", "Zm9", "汉", &"a".repeat(684)] {
+        assert!(decode(bad).is_none());
+    }
+}
+
+struct Browser {
+    address: SocketAddr,
+    state: String,
+    public: [u8; 32],
+}
+
+fn menu() -> Result<(Lobby, PathBuf)> {
+    let dir = crate::test_level::directory()?;
+    let path = dir.join("client.toml");
+    fs::write(
+        &path,
+        "# retained\nname='Guest'\nauth_url='http://127.0.0.1:8080'\n",
+    )?;
+    let options = Options::parse(vec!["--config".into(), path.into(), "--no-game".into()])?
+        .context("options")?;
+    Ok((Lobby::new(options), dir))
+}
+
+impl Browser {
+    fn start(m: &mut Lobby, issuer: &Issuer) -> Result<Self> {
+        let (send, recv) = mpsc::channel();
+        m.steam.login = Some(Login::start(
+            &m.options.profile,
+            issuer.public_key(),
+            move |url| {
+                send.send(url)?;
+                Ok(())
+            },
+        )?);
+        let url = recv.recv_timeout(Duration::from_secs(3))?;
+        let q = url
+            .strip_prefix("http://127.0.0.1:8080/login?")
+            .context("url")?;
+        let addr = format!("127.0.0.1:{}", param(q, "port").context("port")?);
+        let state = param(q, "state").context("state")?.to_owned();
+        assert_eq!(state.len(), 43);
+        assert!(state.bytes().all(|c| ALPHABET.contains(&c)));
+        let public = auth::parse_public_key(param(q, "pubkey").context("key")?)?;
+        Ok(Self {
+            address: addr.parse()?,
+            state,
+            public,
+        })
+    }
+    fn get(&self, path: &str) -> Result<String> {
+        let mut s = TcpStream::connect(self.address)?;
+        s.set_read_timeout(Some(Duration::from_secs(4)))?;
+        write!(s, "GET {path} HTTP/1.1\r\nHost: {}\r\n\r\n", self.address)?;
+        let mut response = String::new();
+        s.read_to_string(&mut response)?;
+        Ok(response)
+    }
+    fn callback(&self, m: &mut Lobby, value: &str) -> Result<String> {
+        thread::scope(|scope| {
+            let client =
+                scope.spawn(|| self.get(&format!("/callback?state={}&{value}", self.state)));
+            let start = Instant::now();
+            while !m.poll_steam() {
+                ensure!(start.elapsed() < Duration::from_secs(4), "login stalled");
+                thread::sleep(Duration::from_millis(2));
+            }
+            client.join().ok().context("browser")?
+        })
+    }
+    fn certificate(&self, issuer: &Issuer, expired: bool) -> Result<String> {
+        let now = auth::now();
+        let cert = issuer.issue(&Claim {
+            account_id: 17,
+            steam_id64: Some(5),
+            iss: ISS.try_into()?,
+            kid: KID.try_into()?,
+            aud: AUD.try_into()?,
+            display_name: "Player <A&B>".try_into()?,
+            provider: "steam".try_into()?,
+            assurance: 1,
+            iat: now - 60,
+            nbf: now - 60,
+            exp: if expired { now - 1 } else { now + 300 },
+            client_pubkey: self.public,
+        })?;
+        Ok(format!("cert={}", encode(&cert)))
+    }
+}
+
+#[test]
+fn loopback_ignores_strays_checks_csrf_and_installs_only_a_verified_private_ticket() -> Result<()> {
+    let (mut m, dir) = menu()?;
+    let issuer = Issuer::generate()?;
+    let browser = Browser::start(&mut m, &issuer)?;
+    assert!(browser.get("/favicon.ico")?.contains("404 Not Found"));
+    assert!(
+        browser
+            .get("/callback?state=bad&error=cancelled")?
+            .contains("400 Bad Request")
+    );
+    assert!(m.signing_in() && !dir.join(FILE).exists());
+    let response = browser.callback(&mut m, &browser.certificate(&issuer, false)?)?;
+    assert!(response.contains("200 OK") && response.contains("Cache-Control: no-store"));
+    assert!(
+        response.contains("Signed in to Carve as Player &lt;A&amp;B&gt;. You can close this tab.")
+    );
+    let ticket = Ticket::load(&dir.join(FILE))?;
+    assert_eq!(
+        ticket.verify_issued(&issuer.public_key(), ISS, KID, AUD, auth::now())?,
+        m.steam.claim.context("claim")?
+    );
+    assert_eq!(m.options.connection_name(Some(&ticket))?, "Player <A&B>");
+    assert_eq!(m.options.name, "Guest");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(dir.join(FILE))?.permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let path = dir.join("client.toml");
+    assert_eq!(
+        Profile::load(Some(path.clone()), true)?.data.auth_ticket,
+        Some(FILE.into())
+    );
+    assert!(fs::read_to_string(&path)?.contains("# retained"));
+    m.live.current_hub = true;
+    m.steam_action()?;
+    assert!(m.note.as_ref().is_some_and(|(s, _)| s.contains("next Hub")));
+    assert!(!dir.join(FILE).exists() && m.steam.claim.is_none());
+    assert!(Profile::load(Some(path), true)?.data.auth_ticket.is_none());
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn wrong_issuer_expiry_malformed_callback_and_steam_denial_do_not_persist() -> Result<()> {
+    let (mut m, dir) = menu()?;
+    let issuer = Issuer::generate()?;
+    for case in 0..4 {
+        let browser = Browser::start(&mut m, &issuer)?;
+        let query = match case {
+            0 => browser.certificate(&Issuer::generate()?, false)?,
+            1 => browser.certificate(&issuer, true)?,
+            2 => "cert=not.valid".to_owned(),
+            _ => "error=cancelled".to_owned(),
+        };
+        let response = browser.callback(&mut m, &query)?;
+        assert!(response.contains(if case == 3 {
+            "200 OK"
+        } else {
+            "400 Bad Request"
+        }));
+        assert!(!m.signing_in() && !dir.join(FILE).exists() && m.steam.claim.is_none());
+        assert!(m.options.profile.data.auth_ticket.is_none());
+    }
+    assert!(
+        m.note
+            .as_ref()
+            .is_some_and(|(s, _)| s.contains("cancelled"))
+    );
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn cancel_interrupts_a_partial_callback_and_expired_or_missing_profile_is_guest() -> Result<()> {
+    let (mut m, dir) = menu()?;
+    let issuer = Issuer::generate()?;
+    let browser = Browser::start(&mut m, &issuer)?;
+    let mut stalled = TcpStream::connect(browser.address)?;
+    stalled.set_read_timeout(Some(Duration::from_millis(500)))?;
+    stalled.write_all(b"GET /callback?")?;
+    thread::sleep(Duration::from_millis(45));
+    m.steam_action()?;
+    let mut response = String::new();
+    stalled.read_to_string(&mut response)?;
+    assert!(!m.signing_in() && !dir.join(FILE).exists());
+    m.options.profile.data.auth_ticket = Some(FILE.into());
+    assert!(m.options.ticket()?.is_none());
+    issuer
+        .mint(7, "steam", "Test", KID, AUD, auth::now() - 1)?
+        .save(&dir.join(FILE))?;
+    m.load_steam();
+    assert!(m.options.ticket()?.is_none() && m.steam.claim.is_none());
+    assert_eq!(m.note.as_ref().map(|n| n.0.as_str()), Some(EXPIRED));
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}

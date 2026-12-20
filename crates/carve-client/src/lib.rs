@@ -17,6 +17,7 @@ pub mod options;
 pub mod play;
 pub mod presence;
 pub mod render;
+mod steam;
 #[cfg(test)]
 mod test_level;
 pub mod volume;
