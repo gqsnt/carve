@@ -201,6 +201,30 @@ fn wrong_issuer_expiry_malformed_callback_and_steam_denial_do_not_persist() -> R
 }
 
 #[test]
+fn native_profile_failure_never_acknowledges_or_keeps_a_ticket() -> Result<()> {
+    let (mut m, dir) = menu()?;
+    m.options.profile.background()?;
+    let issuer = Issuer::generate()?;
+    let browser = Browser::start(&mut m, &issuer)?;
+    // Simulate an invalid external edit after the settings were loaded.
+    let path = dir.join("client.toml");
+    fs::write(&path, "[invalid")?;
+    let response = browser.callback(&mut m, &browser.certificate(&issuer, false)?)?;
+    assert!(response.contains("400 Bad Request") && !response.contains("Signed in to Carve"));
+    assert!(m.steam.claim.is_none() && m.options.profile.data.auth_ticket.is_none());
+    drop(m);
+    assert!(!dir.join(FILE).exists());
+    assert_eq!(fs::read_to_string(&path)?, "[invalid");
+    let mut entries = fs::read_dir(&dir)?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort();
+    assert_eq!(entries, [path, dir.join("empty")]);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn cancel_interrupts_a_partial_callback_and_expired_or_missing_profile_is_guest() -> Result<()> {
     let (mut m, dir) = menu()?;
     let issuer = Issuer::generate()?;
@@ -245,6 +269,12 @@ impl Lobby {
             let at = Instant::now();
             loop {
                 let profile = Profile::load(Some(dir.join("client.toml")), true)?;
+                if signed {
+                    ensure!(
+                        profile.data.auth_ticket.as_deref() == Some(Path::new(FILE)),
+                        "early sign-in acknowledgement"
+                    );
+                }
                 if profile.data.auth_ticket.is_some() == signed {
                     break;
                 }

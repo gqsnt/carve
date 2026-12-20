@@ -494,18 +494,29 @@ impl Profile {
             .map_or_else(|| path.to_owned(), |p| p.join(path))
     }
     pub fn update<T>(&mut self, f: impl FnOnce(&mut ClientConfig) -> Result<T>) -> Result<T> {
+        self.update_with_receipt(f, None)
+    }
+    pub(crate) fn update_with_receipt<T>(
+        &mut self,
+        f: impl FnOnce(&mut ClientConfig) -> Result<T>,
+        receipt: Option<std::sync::mpsc::Sender<bool>>,
+    ) -> Result<T> {
         if let Some(writer) = &self.writer {
             let mut next = self.data.clone();
             let value = f(&mut next)?;
             next.validate()?;
-            if self.data != next || !self.loaded {
-                writer.submit(next.clone());
+            if self.data != next || !self.loaded || receipt.is_some() {
+                writer.submit(next.clone(), receipt);
                 self.data = next;
                 self.loaded = true;
             }
             return Ok(value);
         }
-        self.apply(false, f)
+        let value = self.apply(false, f)?;
+        if let Some(tx) = receipt {
+            let _ = tx.send(true);
+        }
+        Ok(value)
     }
     pub fn migrate<T>(&mut self, f: impl FnOnce(&mut ClientConfig) -> Result<T>) -> Result<T> {
         self.apply(true, f)

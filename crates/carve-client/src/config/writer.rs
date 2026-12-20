@@ -11,6 +11,7 @@ const DEBOUNCE: Duration = Duration::from_millis(250);
 #[derive(Default, Debug)]
 struct Mail {
     pending: Option<(Instant, ClientConfig)>,
+    receipt: Option<std::sync::mpsc::Sender<bool>>,
     stop: bool,
     error: Option<String>,
     #[cfg(test)]
@@ -48,8 +49,13 @@ impl Writer {
                         thread::park();
                         continue;
                     };
+                    let receipt = m.receipt.take();
                     drop(m);
-                    match persist(&path, loaded, &previous, &data) {
+                    let result = persist(&path, loaded, &previous, &data);
+                    if let Some(tx) = receipt {
+                        let _ = tx.send(result.is_ok());
+                    }
+                    match result {
                         Ok(()) => {
                             previous = data;
                             loaded = true;
@@ -71,9 +77,20 @@ impl Writer {
             worker: Some(worker),
         })
     }
-    pub fn submit(&self, data: ClientConfig) {
-        self.mail.lock().unwrap_or_else(|e| e.into_inner()).pending =
-            Some((Instant::now() + DEBOUNCE, data));
+    pub fn submit(&self, data: ClientConfig, receipt: Option<std::sync::mpsc::Sender<bool>>) {
+        let mut m = self.mail.lock().unwrap_or_else(|e| e.into_inner());
+        // Ordinary edits can coalesce with an account save. Keep its
+        // acknowledgement and do not defer it behind a settings drag.
+        if receipt.is_some() {
+            m.receipt = receipt;
+        }
+        let delay = if m.receipt.is_some() {
+            Duration::ZERO
+        } else {
+            DEBOUNCE
+        };
+        m.pending = Some((Instant::now() + delay, data));
+        drop(m);
         if let Some(worker) = &self.worker {
             worker.thread().unpark();
         }

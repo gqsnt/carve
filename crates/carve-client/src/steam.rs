@@ -90,27 +90,43 @@ impl Stage {
         Ok(Self { path, claim, ack })
     }
 
-    fn install(self, profile: &mut Profile) -> Result<Claim> {
+    fn install(self, profile: &mut Profile) -> Result<Saving> {
         let dest = profile.resolve(Path::new(FILE));
         ensure!(
             !dest.is_symlink() && self.claim.exp > auth::now(),
             "Cannot install Steam ticket"
         );
         fs::rename(&self.path, &dest)?;
-        if let Err(e) = profile.update(|cfg| {
-            cfg.auth_ticket = Some(FILE.into());
-            Ok(())
-        }) {
+        let (receipt, saved) = mpsc::channel();
+        let previous = profile.data.auth_ticket.clone();
+        if let Err(e) = profile.update_with_receipt(
+            |cfg| {
+                cfg.auth_ticket = Some(FILE.into());
+                Ok(())
+            },
+            Some(receipt),
+        ) {
             let _ = fs::remove_file(dest);
             return Err(e);
         }
-        profile.flush();
-        let _ = self.ack.send(true);
-        Ok(self.claim)
+        Ok(Saving {
+            stage: self,
+            previous,
+            saved,
+        })
     }
 }
 
+// Until the coalescing writer confirms its atomic rename, Cancel can
+// discard this ticket and the browser cannot report success.
+struct Saving {
+    stage: Stage,
+    previous: Option<PathBuf>,
+    saved: mpsc::Receiver<bool>,
+}
+
 struct Login {
+    saving: Option<Saving>,
     rx: mpsc::Receiver<Result<Stage>>,
     stop: Arc<Stop>,
     worker: thread::Thread,
@@ -142,10 +158,45 @@ impl Login {
                 }
             })?;
         Ok(Self {
+            saving: None,
             rx,
             stop,
             worker: worker.thread().clone(),
         })
+    }
+
+    fn poll(&mut self, profile: &mut Profile) -> Result<Option<Claim>> {
+        ensure!(self.stop.running(), "Steam sign-in timed out");
+        if self.saving.is_none() {
+            let stage = match self.rx.try_recv() {
+                Ok(stage) => stage?,
+                Err(mpsc::TryRecvError::Empty) => return Ok(None),
+                Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("Steam sign-in stopped"),
+            };
+            self.saving = Some(stage.install(profile)?);
+        }
+        let save = self.saving.as_ref().context("Missing Steam ticket")?;
+        match save.saved.try_recv() {
+            Ok(true) => {
+                let _ = save.stage.ack.send(true);
+                Ok(Some(save.stage.claim))
+            }
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            _ => anyhow::bail!("Could not save Steam sign-in to your profile"),
+        }
+    }
+
+    fn cancel(&mut self, profile: &mut Profile) -> Result<()> {
+        if let Some(save) = self.saving.take() {
+            let removed = fs::remove_file(profile.resolve(Path::new(FILE)));
+            profile.update(|c| {
+                c.auth_ticket = save.previous;
+                Ok(())
+            })?;
+            profile.flush();
+            removed?;
+        }
+        Ok(())
     }
 }
 impl Drop for Login {
@@ -201,7 +252,8 @@ impl Lobby {
     }
 
     pub(crate) fn steam_action(&mut self) -> Result<()> {
-        if self.steam.login.take().is_some() {
+        if let Some(mut login) = self.steam.login.take() {
+            login.cancel(&mut self.options.profile)?;
             self.message("Steam sign-in cancelled");
         } else if self.steam.claim.is_some() {
             self.steam.sign_out(&mut self.options.profile)?;
@@ -226,16 +278,13 @@ impl Lobby {
     }
 
     pub fn poll_steam(&mut self) -> bool {
-        let Some(login) = &self.steam.login else {
+        let Some(login) = &mut self.steam.login else {
             return false;
         };
-        let result = match login.rx.try_recv() {
-            Ok(stage) if login.stop.running() => {
-                stage.and_then(|s| s.install(&mut self.options.profile))
-            }
-            Err(mpsc::TryRecvError::Empty) if login.stop.running() => return false,
-            Err(mpsc::TryRecvError::Disconnected) => Err(anyhow::anyhow!("Steam sign-in stopped")),
-            _ => Err(anyhow::anyhow!("Steam sign-in timed out")),
+        let result = match login.poll(&mut self.options.profile) {
+            Ok(None) => return false,
+            Ok(Some(claim)) => Ok(claim),
+            Err(e) => login.cancel(&mut self.options.profile).and(Err(e)),
         };
         self.steam.login = None;
         self.hits.clear();
