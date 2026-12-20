@@ -39,9 +39,13 @@ impl Intent {
 
     pub fn enters_practice_from_spectate(&self, stance: Stance) -> bool {
         stance == Stance::Spectate
-            && self
-                .command()
-                .is_some_and(|c| c.action == Action::Practice && c.args.is_empty())
+            && self.command().is_some_and(|c| {
+                (c.action == Action::Practice && c.args.is_empty())
+                    || matches!(
+                        c.action,
+                        Action::Teleport | Action::TeleportTo(_) | Action::Previous | Action::Next
+                    )
+            })
     }
 
     pub fn command_owner(&self, stance: Stance) -> Option<InputOwner> {
@@ -106,7 +110,17 @@ impl Intent {
                         .any(|s| c.args.eq_ignore_ascii_case(s))
         })
     }
-    fn protected(&self) -> bool {
+    pub fn transfer_request(&self) -> bool {
+        matches!(
+            self,
+            Self::Navigate(_) | Self::Browse(carve_net::browse::Ask::Solo(_))
+        ) || self.command().is_some_and(|c| {
+            matches!(c.action, Action::Channel | Action::World)
+                || c.action == Action::Spectate && self.leaves_room()
+        })
+    }
+
+    pub fn protected(&self) -> bool {
         use Action::*;
         match self {
             Self::Command(_) | Self::Panel(_) => self.command().is_some_and(|c| match c.action {
@@ -157,6 +171,7 @@ struct Pending {
     last_event: Instant,
     action: Intent,
     attempt: u64,
+    board_epoch: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -191,7 +206,27 @@ impl Protection {
             self.cancel();
             return action;
         }
-        self.confirm(action, button, game.attempt(), now)
+        self.score_state(game.controls.scores, game.view.world_epoch);
+        let result = self.confirm(action, button, game.attempt(), now);
+        if game.controls.scores
+            && action.watch()
+            && button.is_none()
+            && let Some(p) = &mut self.pending
+        {
+            p.board_epoch = Some(game.view.world_epoch);
+        }
+        result
+    }
+
+    pub fn score_state(&mut self, held: bool, epoch: u32) {
+        if self
+            .pending
+            .as_ref()
+            .and_then(|p| p.board_epoch)
+            .is_some_and(|e| !held || e != epoch)
+        {
+            self.cancel();
+        }
     }
 
     fn confirm(
@@ -227,6 +262,7 @@ impl Protection {
             last_event: now,
             action,
             attempt,
+            board_epoch: None,
         });
         Intent::None
     }
@@ -322,7 +358,14 @@ mod tests {
         let mut controls = Controls::default();
         let key = Key::code(KeyCode::KeyW);
         let now = Instant::now();
-        for line in ["!p", "!practice"] {
+        for line in [
+            "!p",
+            "!practice",
+            "!tele",
+            "!tele 2",
+            "!teleprev",
+            "!telenext",
+        ] {
             controls.route(InputOwner::Watch);
             let request = Intent::Command(Text::from(line).unwrap());
             assert!(!request.back(Stance::Spectate));
@@ -350,6 +393,12 @@ mod tests {
                 ModalInput::Captured
             );
         }
+        let noclip = Intent::Command(Text::from("!noclip").unwrap());
+        controls.route(InputOwner::Watch);
+        assert!(!noclip.enters_practice_from_spectate(Stance::Spectate));
+        assert_eq!(noclip.command_owner(Stance::Spectate), None);
+        assert!(!controls.confirm_practice_reclaim(Stance::Spectate, true, now));
+        assert_eq!(controls.owner, InputOwner::Watch);
         // Unsolicited lost-target drop to Run never steals capture, while mouse wheel/click reclaim Play.
         controls.route(InputOwner::Watch);
         assert!(!controls.confirm_practice_reclaim(Stance::Run, true, now));

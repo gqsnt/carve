@@ -199,6 +199,16 @@ impl Lobby {
         self.browse.wr(map, Selector::default(), Jump::Wr);
     }
 
+    pub fn resume(&self, ui: &mut crate::interface::Interface, game: &mut crate::game::Game) {
+        ui.open(game, crate::interface::ClientModal::Play);
+        if self.watch_pending() {
+            game.controls.route(crate::input::InputOwner::Watch);
+        }
+    }
+
+    pub fn watch_pending(&self) -> bool {
+        self.browse.watch.is_some()
+    }
     pub fn watch_requested(&mut self, epoch: u32) {
         self.browse.watch = Some((epoch, Instant::now()));
         if self.page == Page::Ranks {

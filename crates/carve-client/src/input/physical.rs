@@ -23,6 +23,7 @@ impl InputOwner {
 #[derive(Default)]
 pub struct PhysicalInput {
     directions: arrayvec::ArrayVec<Key, 32>,
+    pub(super) scores: arrayvec::ArrayVec<Key, 32>,
 }
 impl PhysicalInput {
     pub(super) fn admit(&mut self, key: Key) {
@@ -32,6 +33,7 @@ impl PhysicalInput {
     }
     pub(super) fn release(&mut self, key: Key) {
         self.directions.retain(|v| v.button != key.button);
+        self.scores.retain(|v| v.button != key.button);
     }
 }
 
@@ -121,6 +123,21 @@ impl Controls {
             self.route(InputOwner::Play);
         }
         self.wheel_chord(delta, mods)
+    }
+
+    /// Only accepted presses survive the loading overlay. A release there
+    /// (or a focus loss) removes the key before destination activation.
+    pub fn arrive(&mut self, watching: bool) {
+        for e in &mut self.bindings.entries {
+            if matches!(e.action, Action::Scores) {
+                e.down = self.physical.scores.contains(&e.key);
+            }
+        }
+        self.route(if watching {
+            InputOwner::Watch
+        } else {
+            InputOwner::Peek
+        });
     }
 
     pub fn route(&mut self, owner: InputOwner) {

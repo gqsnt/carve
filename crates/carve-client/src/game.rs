@@ -77,7 +77,10 @@ impl Game {
     pub fn remote(arena: Arc<Arena>, remote: Remote, binds: Bindings) -> Self {
         let view = remote.view();
         let cfg = remote.physics;
-        Self::new(arena, session::online(remote), cfg, view, binds)
+        let mut game = Self::new(arena, session::online(remote), cfg, view, binds);
+        game.controls
+            .arrive(game.stance() == carve_plugins::Stance::Spectate);
+        game
     }
     fn new(
         arena: Arc<Arena>,
@@ -255,7 +258,8 @@ impl Game {
         self.last_input = self.view.player.look();
         self.last_step = Step::default();
         self.generation = self.generation.wrapping_add(1);
-        self.controls.route(self.controls.owner);
+        self.controls
+            .arrive(self.stance() == carve_plugins::Stance::Spectate);
         self.cut(true);
         Ok(true)
     }

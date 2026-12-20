@@ -278,6 +278,9 @@ impl Controls {
                 }
             }
             Action::Scores => {
+                if down && !self.physical.scores.contains(&key) {
+                    let _ = self.physical.scores.try_push(key);
+                }
                 self.scores = entries
                     .iter()
                     .any(|e| e.down && matches!(e.action, Action::Scores));
