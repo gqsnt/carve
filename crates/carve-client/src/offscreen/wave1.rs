@@ -277,11 +277,15 @@ fn wave1_studio_and_worlds() -> Result<()> {
     let gpu = Gpu::new(&Instance::default(), None, true)?;
     let target = Target::new(&gpu, 1920, 1080)?;
     {
-        let o = outfit("04-studio", "bhop_lego2", true)?;
+        use crate::interface::{ClientModal, HudView};
+        let mut o = outfit("04-studio", "bhop_lego2", true)?;
+        // Studio loads Normal from the active profile, including when
+        // opened from Clean. Enable the widget on that profile.
+        o.profile.data.hud.bhop.show_keypresses = true;
         let mut play = stage(o.clone(), &gpu, &target)?;
         super::fixtures::widgets(&mut play)?;
         let ui = &mut play.ui;
-        ui.mode_hud.show_keypresses = true;
+        ui.set_view(HudView::Clean);
         ui.message("New record on bhop_lego2");
         for (author, channel, name, body) in [
             (2107, chat::HUB, "Nova", "Anyone up for a race?"),
@@ -297,7 +301,9 @@ fn wave1_studio_and_worlds() -> Result<()> {
                 },
             );
         }
-        ui.edit_hud();
+        ui.open(&mut play.game, ClientModal::Studio);
+        assert_eq!(ui.hud_view, HudView::Normal);
+        assert_eq!(ui.mode_hud, o.profile.data.hud.bhop);
         play.draw(&gpu, &target.color, &target.depth, None)?;
         use crate::interface::studio::Region;
         let keys = Region::Keys as usize;
@@ -325,6 +331,10 @@ fn wave1_studio_and_worlds() -> Result<()> {
             play.hud.boxes[keys][0] >= chat_x + chat_w + 10.,
             "resized key overlay covers chat"
         );
+        play.ui.open(&mut play.game, ClientModal::Play);
+        assert_eq!(play.ui.hud_view, HudView::Clean);
+        play.ui.set_view(HudView::Normal);
+        assert_eq!(play.ui.mode_hud, o.profile.data.hud.bhop);
     }
     let o = outfit("05-hub", "surf_me", true)?;
     let mut play = stage(o.clone(), &gpu, &target)?;
