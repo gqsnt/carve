@@ -49,11 +49,56 @@ fn index(c: char) -> usize {
         '◀' => 11,
         '◇' => 12,
         '–' => 13,
+        '⚠' => 14,
+        '▾' => 15,
+        '▸' => 16,
+        '▶' => 17,
+        '✓' => 18,
+        '⚙' => 19,
         ' '..='~' | '\u{a0}'..='\u{17f}' => c as usize,
         '\u{400}'..='\u{4ff}' => 384 + c as usize - 0x400,
         _ => b'?' as usize,
     }
 }
+// Rasterize the small UI marks at atlas creation. Both typefaces and
+// both atlases use the same coverage, regardless of platform fonts.
+fn symbol(c: char, size: f32, center: f32) -> (fontdue::Metrics, Vec<u8>) {
+    let n = (size * if matches!(c, '▸' | '▾') { 0.64 } else { 1. }).round() as usize;
+    let metrics = fontdue::Metrics {
+        width: n,
+        height: n,
+        ymin: (center - n as f32 * 0.5).round() as i32,
+        advance_width: n as f32 + 1.,
+        ..Default::default()
+    };
+    let inside = |x: f32, y: f32| match c {
+        '▾' => y > -0.55 && y < 0.86 - 1.5 * x.abs(),
+        '▸' | '▶' => x > -0.65 && x < 0.94 - 1.7 * y.abs(),
+        '✓' => ((x + 0.33).abs() * 1.15 + y - 0.57).abs() < 0.21 && (-0.88..0.87).contains(&x),
+        '⚠' => {
+            y < 0.81
+                && y > x.abs() * 1.85 - 0.95
+                && !(x.abs() < 0.097 && ((-0.31..0.25).contains(&y) || (0.4..0.59).contains(&y)))
+        }
+        '⚙' => {
+            let r = x.hypot(y);
+            r > 0.34 && (r < 0.72 || r < 0.97 && (y.atan2(x) * 8.).cos() > 0.)
+        }
+        _ => false,
+    };
+    let mut pixels = vec![0u8; n * n];
+    for (i, p) in pixels.iter_mut().enumerate() {
+        let at = |pixel: usize, sub: usize| {
+            (pixel as f32 + (sub as f32 + 0.5) * 0.25) * 2. / n as f32 - 1.
+        };
+        let coverage = (0..16)
+            .filter(|s| inside(at(i % n, s % 4), at(i / n, s / 4)))
+            .count();
+        *p = (coverage * 255 / 16) as u8;
+    }
+    (metrics, pixels)
+}
+
 pub fn scale(width: u32, height: u32) -> f32 {
     let s = (height as f32 / 920.)
         .clamp(0.78, 2.25)
@@ -153,7 +198,7 @@ impl Atlas {
             for c in (' '..='~')
                 .chain('\u{a0}'..='\u{17f}')
                 .chain('\u{400}'..='\u{4ff}')
-                .chain("…›•—↑↓→←Δ−◆◀◇–".chars())
+                .chain("…›•—↑↓→←Δ−◆◀◇–⚠▾▸▶✓⚙".chars())
             {
                 // The same 25 px face serves clocks and overlay headings.
                 // Keep the large speed face numeric and names on the multilingual faces.
@@ -170,11 +215,16 @@ impl Atlas {
                 } else {
                     font
                 };
-                if selected.lookup_glyph_index(c) == 0 && c != '?' {
+                let icon = "⚠▾▸▶✓⚙".contains(c);
+                if selected.lookup_glyph_index(c) == 0 && c != '?' && !icon {
                     glyphs[f as usize][index(c)] = glyphs[f as usize][index('?')];
                     continue;
                 }
-                let (m, p) = selected.rasterize(c, size);
+                let (m, p) = if icon {
+                    symbol(c, size, center)
+                } else {
+                    selected.rasterize(c, size)
+                };
                 let advance = if c.is_ascii_digit() || "+−↑↓".contains(c) {
                     number
                 } else {
@@ -336,6 +386,21 @@ fn state_markers_have_distinct_glyphs() -> Result<()> {
             a.glyph(Face::Small, '?').uv,
             "{c} fell back to a question mark"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn system_symbols_in_both_atlases() -> Result<()> {
+    for menu in [false, true] {
+        let a = Atlas::new(1.0, menu)?;
+        for f in [Face::Small, Face::Body, Face::Label, Face::Mono] {
+            for c in "⚠▾▸▶✓⚙".chars() {
+                let g = a.glyph(f, c);
+                assert!(g.size[0] > 0. && g.size[1] > 0.);
+                assert_ne!(g.uv, a.glyph(f, '?').uv, "{c}");
+            }
+        }
     }
     Ok(())
 }
