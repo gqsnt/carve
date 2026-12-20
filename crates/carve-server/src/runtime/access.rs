@@ -110,7 +110,10 @@ impl ServerRuntime {
         Some(Viewer::new(s.session, s.runner.id, server))
     }
     pub(super) fn authorize(&self, v: Viewer, w: &Realm, action: Action) -> bool {
-        !w.quarantined && w.target.authorize(v, action)
+        !w.quarantined
+            && w.reservation.slot.authorize(&w.target, v, action)
+            && (!matches!(w.reservation.slot, Slot::Solo(_))
+                || Viewer::new(v.id, v.account, &w.game.server).grants.vip)
     }
     pub(super) fn visible(&self, v: Viewer, w: &Realm) -> bool {
         w.target.listing == Listing::Listed

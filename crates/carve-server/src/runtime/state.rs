@@ -19,6 +19,9 @@ pub struct Config {
     pub gravity: Gravity,
     pub channels: Vec<Spec>,
     pub tail_reserve: usize,
+    /// Dedicated 1-player rooms, separate from public heads and rotation tails.
+    /// Each occupied room can prewarm one replacement during a map switch.
+    pub solo_reserve: usize,
     pub arena_cache_mb: usize,
     pub overtime_seconds: u32,
     pub countdown_seconds: u32,
@@ -44,6 +47,7 @@ impl Default for Config {
             gravity: Gravity::Landing,
             channels: vec![],
             tail_reserve: 1,
+            solo_reserve: 0,
             arena_cache_mb: 256,
             overtime_seconds: 3600,
             countdown_seconds: 15,
@@ -88,6 +92,14 @@ impl Config {
         ensure!(
             (120..=86400).contains(&self.overtime_seconds) && self.arena_cache_mb <= 16384,
             "invalid Hub resource limits"
+        );
+        ensure!(
+            self.solo_reserve <= (world::WORLDS - self.max_worlds) / 2,
+            "max_worlds plus two worlds per Solo Room must fit within 32"
+        );
+        ensure!(
+            self.solo_reserve == 0 || self.ruleset.is_some(),
+            "Solo Rooms require hub.ruleset"
         );
         self.specs()?;
         Ok(())
@@ -230,6 +242,7 @@ impl Lifecycle {
 pub(super) enum Slot {
     Head(u16),
     Tail,
+    Solo(super::solo::Room),
 }
 
 /// Deliberately non-cloneable. Moves from queue to loader to live realm

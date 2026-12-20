@@ -319,7 +319,11 @@ impl ServerRuntime {
                     ensure!(
                         travel.target == server.world_epoch
                             && !w.evacuating
-                            && policy.authorize(v, Action::for_target(travel.watch)),
+                            && w.reservation.slot.authorize(
+                                policy,
+                                v,
+                                Action::for_target(travel.watch)
+                            ),
                         "runner unavailable"
                     );
                     return Ok(());
@@ -337,7 +341,9 @@ impl ServerRuntime {
                     .and_then(|g| g.watch)
                     .filter(|id| server.lookup(*id).is_some());
                 ensure!(
-                    policy.authorize(v, Action::for_target(watch)),
+                    w.reservation
+                        .slot
+                        .authorize(policy, v, Action::for_target(watch)),
                     "runner unavailable"
                 );
                 let Admission::Join { existing } = action else {

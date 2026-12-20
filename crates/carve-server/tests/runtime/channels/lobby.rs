@@ -89,7 +89,10 @@ fn finish(h: &mut RuntimeHarness, r: &mut Remote, ticket: Option<&auth::Ticket>)
         thread::yield_now()
     }
     assert_eq!(sid(r)?, id);
-    assert_eq!(h.locate(id).map(|p| p.0), Some(i));
+    assert_eq!(
+        h.locate(id).map(|p| h.status(p.0).id.generation),
+        Some(commit.destination.world_epoch)
+    );
     assert!(!r.in_lobby());
     Ok(())
 }
@@ -242,4 +245,258 @@ fn membership_is_private_live_and_revocable_while_mapless() -> Result<()> {
     assert_eq!(hub.population(), 1);
     assert!(guest.in_lobby());
     Ok(())
+}
+
+fn solo(map: &str) -> Result<Ask> {
+    Ok(Ask::Solo(Text::from(map).ok().context("map name")?))
+}
+fn request_room(h: &mut RuntimeHarness, r: &mut Remote, serial: u32, map: &str) -> Result<u32> {
+    r.browse(Request {
+        serial,
+        ask: solo(map)?,
+    })?;
+    until(h, r, |r| r.transition().is_some())?;
+    let offer = r.transition().context("no prepare")?;
+    assert_eq!(offer.info.map.as_str(), map);
+    assert_eq!(offer.info.capacity, 1);
+    Ok(offer.destination.world_epoch)
+}
+#[test]
+fn private_capacity_switch_overlap_isolation_and_recovery() -> Result<()> {
+    let (f, mut c) = fleet()?;
+    c.hub.solo_reserve = usize::MAX;
+    assert!(c.hub.validate().is_err());
+    c.hub.solo_reserve = 1;
+    let issuer = auth::Issuer::generate()?;
+    c.auth.issuer = issuer.public_key();
+    let vip = role(&f, 801, Role::Player)?;
+    let db = rusqlite::Connection::open(&c.database)?;
+    db.execute(
+        "INSERT INTO account_entitlements VALUES(?1,'vip',NULL,'test')",
+        [vip.0],
+    )?;
+    role(&f, 802, Role::Owner)?;
+    let mut hub = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let member = ticket(&issuer, 801, "loader")?;
+    let mut r = join(&mut hub, "loader", Some(&member))?;
+    let mut other = join(&mut hub, "admin", Some(&ticket(&issuer, 802, "admin")?))?;
+    let mut guest = join(&mut hub, "guest", None)?;
+    let a = "bhop_2easy";
+    let b = "bhop_lego2";
+    assert!(r.status().context("vip")?.is_vip && other.status().context("owner")?.is_vip);
+    assert!(matches!(read(&mut hub,&mut guest,1,solo(a)?)?,Page::Notice(m) if m.contains("VIP")));
+    assert!(
+        matches!(read(&mut hub,&mut r,1,solo("bhop_other")?)?,Page::Notice(m) if m.contains("certified"))
+    );
+    let public = hub.status(0).id;
+    let id = sid(&r)?;
+    let first = request_room(&mut hub, &mut r, 2, a)?;
+    let claimed = hub.snapshot().worlds;
+    assert_eq!(claimed, 2);
+    assert!(
+        matches!(read(&mut hub,&mut other,1,solo(b)?)?,Page::Notice(m) if m.contains("in use"))
+    );
+    assert!(
+        hub.navigate(sid(&other)?, Navigate::World(first), Instant::now())
+            .is_err()
+    );
+    finish(&mut hub, &mut r, Some(&member))?;
+    assert_eq!(
+        r.status(),
+        Some(Status {
+            is_vip: true,
+            place: Place::Solo
+        })
+    );
+    assert!(
+        hub.navigate(sid(&other)?, Navigate::Watch(id), Instant::now())
+            .is_err()
+    );
+    pump(&mut hub, &mut r, 4, None)?;
+    let private = hub.find(first).context("first room")?;
+    assert_eq!(hub.world(private).online(), 1);
+    assert_eq!(hub.world(private).capacity(), 1);
+    assert!(hub.world(private).host.competition().ranked());
+    assert!(
+        r.hub()
+            .context("Hub")?
+            .worlds
+            .iter()
+            .all(|w| w.epoch != first)
+    );
+    let second = request_room(&mut hub, &mut r, 3, b)?;
+    assert_eq!(hub.locate(id), Some((private, 0)));
+    assert_eq!(hub.snapshot().worlds, claimed + 1);
+    assert_eq!(
+        hub.world(hub.find(second).context("replacement")?).online(),
+        0
+    );
+    assert!(
+        hub.navigate(sid(&guest)?, Navigate::World(second), Instant::now())
+            .is_err()
+    );
+    finish(&mut hub, &mut r, Some(&member))?;
+    assert!(hub.find(first).is_none());
+    assert_eq!(hub.snapshot().worlds, claimed);
+    assert_eq!(hub.status(0).id, public);
+    enter(&mut hub, &mut r, Navigate::Channel(1), Some(&member))?;
+    assert!(hub.find(second).is_none());
+    assert_eq!(hub.status(0).id, public);
+    let third = request_room(&mut hub, &mut r, 4, b)?;
+    finish(&mut hub, &mut r, Some(&member))?;
+    db.execute(
+        "DELETE FROM account_entitlements WHERE account_id=?1",
+        [vip.0],
+    )?;
+    until(&mut hub, &mut r, Remote::in_lobby)?;
+    assert!(!r.status().context("status")?.is_vip);
+    assert!(hub.find(third).is_none());
+    let last = request_room(&mut hub, &mut other, 2, a)?;
+    assert!(hub.find(last).is_some());
+    other.disconnect();
+    hub.step(Instant::now())?;
+    assert!(hub.find(last).is_none());
+    assert_eq!(hub.snapshot().worlds, 1);
+    assert_eq!(hub.status(0).id, public);
+    Ok(())
+}
+
+fn certified_solo(
+    mut c: ServerConfig,
+    source: ledger::Source,
+    db: &mut dyn carve_db::Store,
+) -> Result<()> {
+    use carve_db::archive::{Media, MediaId, Request as Archive};
+    let issuer = auth::Issuer::generate()?;
+    c.auth.issuer = issuer.public_key();
+    c.hub.solo_reserve = 1;
+    let map = c.mapcycle[0].clone();
+    let mut hub = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    hub.inject_verifier_delay(Duration::from_millis(350));
+    for (n, forward, close) in [(811, 160., true), (812, 400., false)] {
+        let owner = authority::manage(
+            source.clone(),
+            Operation::Account(principal(n)?, Provision::Role(Role::Owner)),
+        )?
+        .context("reserve")?;
+        let cert = ticket(&issuer, n, "loader")?;
+        let mut r = join(&mut hub, "loader", Some(&cert))?;
+        let room = request_room(&mut hub, &mut r, 1, &map)?;
+        finish(&mut hub, &mut r, Some(&cert))?;
+        let expected = hub.snapshot().verifications + 1;
+        let board = run_to_edge(&mut hub, &mut r, forward)?;
+        let start = Instant::now();
+        while hub.snapshot().verifications < expected {
+            ensure!(start.elapsed() < seconds(4), "verification did not start");
+            thread::yield_now()
+        }
+        if close {
+            r.browse(Request {
+                serial: 2,
+                ask: Ask::Leave,
+            })?;
+            until(&mut hub, &mut r, Remote::in_lobby)?;
+            assert_eq!(hub.population(), 1);
+        }
+        r.disconnect();
+        hub.step(Instant::now())?;
+        assert!(hub.find(room).is_none());
+        assert_eq!(hub.population(), 0);
+        assert!(db.best(board, Some(owner))?.is_none());
+        let record = loop {
+            db.poll()?;
+            if let Some(record) = db.best(board, None)?
+                && record.run.player == owner
+            {
+                break record;
+            }
+            ensure!(
+                start.elapsed() < seconds(8),
+                "No public WR on second connection"
+            );
+            hub.step(Instant::now())?;
+            thread::sleep(Duration::from_millis(5));
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        db.request_media(Archive {
+            id: MediaId::Record(record.id),
+            done: Box::new(move |result| {
+                let _ = tx.send(result);
+            }),
+        })?;
+        let Media::Record {
+            inputs,
+            splits,
+            ghost,
+            ..
+        } = rx.recv_timeout(seconds(4))??
+        else {
+            anyhow::bail!("wrong proof media")
+        };
+        // The archive projects decoded inputs. verify accepts a CIN blob.
+        let blob = carve_db::blob::pack_inputs(&inputs.context("Missing CIN")?)?;
+        let verified = carve_plugins::cin::verify(&hub.world(0).arena.map, &blob)?;
+        assert_eq!(verified.run, record.run);
+        assert_eq!(verified.splits.as_slice(), splits.as_slice());
+        assert!(!ghost.is_empty());
+        assert_eq!(db.best(board, Some(owner))?.context("PB")?.id, record.id);
+        let start = Instant::now();
+        loop {
+            hub.world_mut(0).refresh_storage()?;
+            if hub
+                .world(0)
+                .host
+                .boards()
+                .best(board, None)?
+                .is_some_and(|wr| wr.id == record.id)
+            {
+                break;
+            }
+            ensure!(start.elapsed() < seconds(4), "WR absent on public channel");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    Ok(())
+}
+#[test]
+fn sqlite_solo_proofs_survive_close_and_disconnect() -> Result<()> {
+    let (_f, c) = fleet()?;
+    let mut db = Sqlite::open(&c.database)?;
+    let source = ledger::Source::Sqlite(c.database.clone());
+    certified_solo(c, source, &mut db)
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+#[ignore = "tools/bench/pg-cluster.sh, disposable PostgreSQL 18 only"]
+fn pg_solo_proofs_survive_close_and_disconnect() -> Result<()> {
+    use carve_db::{FileBlobStore, StorageService};
+    let scratch = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scratch")
+        .canonicalize()?;
+    let root = PathBuf::from(std::env::var("PGHOST")?).canonicalize()?;
+    let dsn = std::env::var("CARVE_TEST_POSTGRES")?;
+    ensure!(
+        root.parent() == Some(&scratch)
+            && root.join("data/postmaster.pid").is_file()
+            && dsn
+                == format!(
+                    "host={} dbname=postgres user={}",
+                    root.display(),
+                    std::env::var("PGUSER")?
+                ),
+        "private test cluster required"
+    );
+    let (_f, mut c) = fleet()?;
+    c.postgres_env = Some("CARVE_TEST_POSTGRES".into());
+    c.blob_dir = Some(root.join("blobs"));
+    let primary =
+        StorageService::postgres(&dsn, FileBlobStore::new(root.join("blobs"))?, &c.mapcycle)?;
+    let mut local = Sqlite::open(&c.database)?;
+    let mut db = primary.world(&c.mapcycle[0], 42)?;
+    let old = local.map(&c.mapcycle[0], 42)?;
+    let map = db.map(&c.mapcycle[0], 42)?;
+    db.replace_zones(map, &local.zones(old)?)?;
+    primary.observe_drained(|| Ok(()))?;
+    certified_solo(c, ledger::Source::Postgres(dsn), &mut *db)
 }

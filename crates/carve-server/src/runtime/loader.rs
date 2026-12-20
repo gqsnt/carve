@@ -33,18 +33,27 @@ impl ServerRuntime {
         let limit = match r.slot {
             Slot::Head(_) => 1,
             Slot::Tail => self.config().tail_reserve,
+            Slot::Solo(room) => return self.room_available(room),
         };
         self.reservations().filter(|v| v.slot == r.slot).count() < limit
     }
     pub(super) fn reserve(&self, target: Target, name: String, purpose: Purpose) -> Result<Load> {
         let slot = match purpose {
             Purpose::Wake(_) => Slot::Head(target.id),
+            Purpose::Solo(request) => Slot::Solo(request.room),
             Purpose::Rotate(i) if self.head(i).is_none() => Slot::Head(target.id),
             Purpose::Rotate(_) => Slot::Tail,
         };
         let warm = self.rotation.warm(&name);
         let reservation = WorldReservation { slot };
-        ensure!(self.fits(&reservation), "world budget busy");
+        if matches!(slot, Slot::Solo(_)) {
+            ensure!(
+                self.fits(&reservation),
+                "All Solo Rooms are in use. Try again shortly."
+            );
+        } else {
+            ensure!(self.fits(&reservation), "world budget busy");
+        }
         Ok(Load {
             target,
             purpose,
@@ -64,6 +73,11 @@ impl ServerRuntime {
     }
     pub(super) fn start_load(&mut self, now: Instant) -> Result<()> {
         if self.loader.job.is_none()
+            // Releasing a private seat is immediate. Bound asynchronous
+            // teardown separately, without delaying rotation or public wakes.
+            && self.loader.queue.front().is_some_and(|load|
+                !matches!(load.purpose,Purpose::Solo(_)) ||
+                self.retiring.iter().filter(|r|matches!(r.reservation.slot,Slot::Solo(_))).count()<self.config().solo_reserve)
             && let Some(mut load) = self.loader.queue.pop_front()
         {
             let rotation = self.rotation.clone();
@@ -101,6 +115,7 @@ impl ServerRuntime {
     fn finish_load(&mut self, load: Load, result: Result<Server>, now: Instant) -> Result<()> {
         let purpose = load.purpose;
         match purpose {
+            Purpose::Solo(request) => return self.finish_room(request, load, result, now),
             Purpose::Rotate(i) | Purpose::Wake(i) => {
                 let name = load.name.clone();
                 let rotation = matches!(purpose, Purpose::Rotate(_));

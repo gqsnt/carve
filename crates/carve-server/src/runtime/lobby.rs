@@ -72,7 +72,11 @@ impl Realm {
     pub(super) fn status(&self, v: Viewer) -> Status {
         Status {
             is_vip: v.grants.vip,
-            place: Place::Channel(self.target.id),
+            place: if matches!(self.reservation.slot, Slot::Solo(_)) {
+                Place::Solo
+            } else {
+                Place::Channel(self.target.id)
+            },
         }
     }
 }
@@ -134,7 +138,12 @@ impl ServerRuntime {
     }
 
     pub(super) fn leave_channel(&mut self, i: usize, p: usize, now: Instant) -> Result<()> {
-        ensure!(self.landing().is_some(), "Hub unavailable");
+        // The landing world may have been idle when the source observed
+        // a revocation. Consume its pending policy projection before
+        // issuing a new private status to this visitor.
+        self.landing_mut()
+            .context("Hub unavailable")?
+            .poll_storage()?;
         let game = &mut self.worlds[i].game;
         let s = game.server.session_mut(p).context("Not connected")?;
         let peer = game.peers[p].as_mut().context("Not connected")?;

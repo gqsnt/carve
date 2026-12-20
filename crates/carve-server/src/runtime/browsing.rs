@@ -180,7 +180,10 @@ impl ServerRuntime {
                 }
                 return Ok(None);
             }
-            Ask::Solo(_) => anyhow::bail!("Room unavailable"),
+            Ask::Solo(map) => {
+                self.open_room(viewer, &map, request.serial)?;
+                return Ok(None);
+            }
         };
         let generation = self.authority(id).context("Not connected")?.renew();
         let current = pos.and_then(|(i, _)| self.current_channel(i));

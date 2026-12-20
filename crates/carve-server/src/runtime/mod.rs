@@ -46,6 +46,7 @@ mod telemetry;
 use telemetry::{Exporter, Utilization};
 mod loader;
 mod schedule;
+mod solo;
 mod spec;
 mod state;
 mod transfer;
@@ -149,6 +150,7 @@ impl Realm {
 enum Purpose {
     Rotate(usize),
     Wake(usize),
+    Solo(solo::Request),
 }
 struct Load {
     target: Target,
@@ -162,6 +164,7 @@ impl Load {
         match self.purpose {
             Purpose::Rotate(_) => 0,
             Purpose::Wake(_) => 1,
+            Purpose::Solo(_) => 2,
         }
     }
 }
@@ -461,7 +464,20 @@ impl ServerRuntime {
         now: Instant,
     ) -> Result<u32> {
         let setup = (|| {
-            ensure!(self.worlds.len() < self.config().max_worlds, "world limit");
+            let public = self
+                .worlds
+                .iter()
+                .filter(|w| !matches!(w.reservation.slot, Slot::Solo(_)))
+                .count();
+            ensure!(
+                self.worlds.len() < world::WORLDS
+                    && match load.reservation.slot {
+                        Slot::Solo(_) =>
+                            self.worlds.len() - public < 2 * self.config().solo_reserve,
+                        _ => public < self.config().max_worlds,
+                    },
+                "world limit"
+            );
             ensure!(server.arena.name == load.name, "wrong map");
             let epoch = self.next_generation;
             self.next_generation = epoch.checked_add(1).context("out of generations")?;
@@ -870,6 +886,7 @@ impl ServerRuntime {
         self.finish_reads();
         self.transfers(now);
         self.lobby_requests(now);
+        self.reap_rooms(now)?;
         self.sample(now);
         if self.dirty || now >= self.summary_at {
             self.publish();

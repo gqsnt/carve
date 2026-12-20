@@ -33,7 +33,7 @@ impl ServerRuntime {
         }
         Ok(cold.is_some())
     }
-    fn despawn(&mut self, i: usize, now: Instant) -> Result<()> {
+    pub(super) fn despawn(&mut self, i: usize, now: Instant) -> Result<()> {
         let mut dead = self.worlds.swap_remove(i);
         let epoch = dead.epoch();
         let moved = self.worlds.len();
@@ -211,6 +211,12 @@ impl ServerRuntime {
         while i < self.worlds.len() {
             if self.worlds[i].quarantined {
                 self.despawn(i, now)?;
+                continue;
+            }
+            // Private worlds have no rotation, overtime or resume grace.
+            // Reap them after transfers so the source survives through Enter.
+            if matches!(self.worlds[i].reservation.slot, Slot::Solo(_)) {
+                i += 1;
                 continue;
             }
             let old = self.worlds[i].state;
