@@ -1081,3 +1081,77 @@ fn practice_and_guests_finish_without_writes_signed_cin_survives_disconnect_with
     }
     Ok(())
 }
+
+#[test]
+fn rapid_board_clicks_complete_while_local_play_is_paused() -> Result<()> {
+    use carve_net::browse::{Ask, Jump, Page, Request};
+    use std::time::{Duration, Instant};
+    let mut db = carve_db::Sqlite::memory()?;
+    common::add_course(&mut db)?;
+    let server =
+        carve_server::Server::new(common::arena()?, carve_sim::Physics::BHOP, Box::new(db))?;
+    let mut local = Local::new(server, "runner")?;
+    for _ in 0..250 {
+        local.step(
+            UserCmd {
+                forward: 400.,
+                ..Default::default()
+            },
+            None,
+        )?;
+    }
+    let clock = local.server.clock();
+    local.browse(Request {
+        serial: 1,
+        ask: Ask::Records {
+            map: Text::from("test")?,
+            board: Default::default(),
+            jump: Jump::Wr,
+        },
+    })?;
+    let page = local.take_browse().context("local reply")?.page;
+    let Page::Records(page) = page else {
+        anyhow::bail!("records: {page:?}")
+    };
+    assert_eq!(page.total, 1);
+    let generation = page.generation;
+    local.browse(Request {
+        serial: 2,
+        ask: Ask::SpecRecord {
+            generation,
+            row_index: 0,
+            paused: true,
+        },
+    })?;
+    local.browse(Request {
+        serial: 3,
+        ask: Ask::ToggleGhostRecord {
+            generation,
+            row_index: 0,
+        },
+    })?;
+    let start = Instant::now();
+    loop {
+        local.poll_menu()?;
+        if local
+            .server
+            .session(local.id())
+            .context("runner")?
+            .tools()
+            .count()
+            == 1
+        {
+            break;
+        }
+        anyhow::ensure!(
+            start.elapsed() < Duration::from_secs(3),
+            "comparison not ready"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let playback = local.view()?.playback.context("missing camera")?;
+    assert_eq!((playback.tick, playback.quarters), (0, 0));
+    assert_eq!(local.server.clock(), clock);
+    assert_eq!(local.server.host.replay_counts().0, 1);
+    Ok(())
+}

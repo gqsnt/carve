@@ -89,7 +89,7 @@ pub(crate) struct Link {
     pub(crate) refresh: Instant,
     pub(crate) offer: Option<carve_net::WorldTransition>,
     pub(crate) ready: Option<carve_net::world::Prepared>,
-    pub(crate) browse: Option<carve_net::browse::Request>,
+    pub(crate) browse: carve_net::browse::Queue,
     pub(crate) browse_at: Instant,
     pub(crate) navigation: Option<carve_net::world::Navigate>,
     pub(crate) invite: Invite,
@@ -108,7 +108,7 @@ impl Link {
             offer: None,
             ready: None,
             navigation: None,
-            browse: None,
+            browse: Default::default(),
             browse_at: now,
             invite,
             last: now,
@@ -164,10 +164,10 @@ impl Link {
             self.extended = true;
             // ACK a Lobby keepalive without replacing a pending read or
             // consuming a query credit. The first request opts a world in.
-            if request.ask != carve_net::browse::Ask::Status
-                || self.status.is_none() && self.browse.is_none()
+            if (request.ask != carve_net::browse::Ask::Status || self.status.is_none())
+                && let Err(e) = self.browse.push(request)
             {
-                self.browse = Some(request);
+                self.notice(request.serial, format_args!("{e}"));
             }
             return Some(None);
         }

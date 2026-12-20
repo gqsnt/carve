@@ -227,11 +227,12 @@ impl ServerRuntime {
                     let Some(peer) = peer else {
                         continue;
                     };
-                    if peer.link.browse.is_some()
+                    if !peer.link.browse.is_empty()
                         && now >= peer.link.browse_at
                         && !reads.is_full()
-                        && w.game.server.session(p).is_some_and(|s| !s.browse.waiting)
-                        && let Some(request) = peer.link.browse.take()
+                        && let Some(s) = w.game.server.session(p)
+                        && !s.browse.waiting
+                        && let Some(request) = peer.link.browse.take(s.archive.is_some())
                     {
                         peer.link.browse_at = now + Duration::from_millis(80);
                         reads.push((i, p, request));

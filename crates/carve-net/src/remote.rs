@@ -106,6 +106,7 @@ struct Sync {
     widgets: Definitions,
     sheet: Option<Box<menu::Sheet>>,
     browse: Option<browse::Response>,
+    requests: browse::Queue,
     status: Option<browse::Status>,
     tools: Option<Box<tools::Tools>>,
     manifest: Option<Manifest>,
@@ -586,6 +587,15 @@ impl Remote {
         Ok(())
     }
     fn emit(&mut self, tick: u32) -> Result<()> {
+        let key = reliable::Extension::BrowseAsk;
+        if !self.sync.requests.is_empty()
+            && !self.sync.lane.sending(key)
+            && let Some(r) = self.sync.requests.take(false)
+        {
+            self.sync
+                .lane
+                .publish_extension(key, r.encode().context("Invalid browse request")?)?;
+        }
         if !self.sync.lane.settled() {
             let mut failed = None;
             self.sync
@@ -782,11 +792,7 @@ impl Remote {
         Ok(())
     }
     pub fn browse(&mut self, request: browse::Request) -> Result<()> {
-        self.sync.lane.publish_extension(
-            reliable::Extension::BrowseAsk,
-            request.encode().context("Invalid browse request")?,
-        )?;
-        Ok(())
+        self.sync.requests.push(request)
     }
     pub fn take_browse(&mut self) -> Option<browse::Response> {
         self.sync.browse.take()

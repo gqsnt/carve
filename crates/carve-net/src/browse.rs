@@ -58,6 +58,50 @@ pub struct Request {
     pub ask: Ask,
 }
 
+/// One outstanding reliable value is enough for a search box, but replacing
+/// a click with another click would lose a toggle. Keep at most eight
+/// requests (a camera, six comparisons and the next page) on either end.
+#[derive(Default)]
+pub struct Queue(std::collections::VecDeque<Request>);
+
+impl Queue {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn push(&mut self, r: Request) -> anyhow::Result<()> {
+        use Ask::*;
+        anyhow::ensure!(r.valid(), "Invalid browse request");
+        if let Some(last) = self.0.back_mut() {
+            if r.ask == Status {
+                return Ok(());
+            }
+            if last.ask == Status
+                || (matches!(last.ask, Catalog { .. } | Records { .. })
+                    && matches!(r.ask, Catalog { .. } | Records { .. }))
+            {
+                *last = r;
+                return Ok(());
+            }
+        }
+        anyhow::ensure!(self.0.len() < 8, "Waiting for earlier selections");
+        self.0.push_back(r);
+        Ok(())
+    }
+
+    pub fn take(&mut self, loading_replay: bool) -> Option<Request> {
+        if loading_replay
+            && matches!(
+                self.0.front()?.ask,
+                Ask::SpecRecord { .. } | Ask::ToggleGhostRecord { .. }
+            )
+        {
+            return None;
+        }
+        self.0.pop_front()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Map {
     pub map: Text,

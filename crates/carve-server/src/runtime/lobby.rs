@@ -1,5 +1,5 @@
 //! Mapless Hub membership. A visitor owns a signed transport and one
-//! replaceable browser request, with no World, Runner or snapshot history.
+//! bounded control queue, with no World, Runner or snapshot history.
 use super::*;
 use crate::{browse::Authority, endpoint::Link};
 use carve_net::{
@@ -159,6 +159,7 @@ impl ServerRuntime {
         link.travel = None;
         link.enter = None;
         link.navigation = None;
+        link.browse = Default::default();
         let id = s.session;
         let visitor = Box::new(Visitor {
             account: s.runner.id,
@@ -185,7 +186,7 @@ impl ServerRuntime {
             if !reads.is_full()
                 && !v.browse.waiting
                 && now >= l.browse_at
-                && let Some(request) = l.browse.take()
+                && let Some(request) = l.browse.take(false)
             {
                 l.browse_at = now + Duration::from_millis(80);
                 reads.push((id, request));

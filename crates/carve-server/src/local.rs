@@ -1,5 +1,5 @@
 use super::*;
-use carve_net::{Input, Text};
+use carve_net::{Input, Text, browse};
 use carve_sim::UserCmd;
 
 #[derive(Clone, Copy, Debug)]
@@ -16,6 +16,8 @@ pub struct Local {
     line: u32,
     next: u32,
     batch: Box<[Option<TickInput>]>,
+    requests: browse::Queue,
+    reply: Option<browse::Response>,
 }
 impl Local {
     pub fn new(mut server: Server, name: &str) -> Result<Self> {
@@ -27,6 +29,8 @@ impl Local {
             .view_epoch;
         Ok(Self {
             batch: vec![None; server.capacity()].into_boxed_slice(),
+            requests: Default::default(),
+            reply: None,
             server,
             id,
             epoch,
@@ -37,9 +41,38 @@ impl Local {
     pub fn id(&self) -> usize {
         self.id
     }
+    pub fn browse(&mut self, r: browse::Request) -> Result<()> {
+        self.requests.push(r)?;
+        self.advance_browse();
+        Ok(())
+    }
+
+    pub fn take_browse(&mut self) -> Option<browse::Response> {
+        self.reply.take()
+    }
+
+    fn advance_browse(&mut self) {
+        if self.requests.is_empty() {
+            return;
+        }
+        let busy = self
+            .server
+            .session(self.id)
+            .is_some_and(|s| s.archive.is_some());
+        if let Some(r) = self.requests.take(busy) {
+            self.reply = self.server.browse(self.id, r).unwrap_or_else(|e| {
+                Some(browse::Response {
+                    serial: r.serial,
+                    page: browse::Page::Notice(Text::from(&e.to_string()).unwrap_or_default()),
+                })
+            });
+        }
+    }
+
     /// Poll the asynchronous replay decoder while the local menu has
     /// frozen the simulation. No movement, timer or input tick is consumed.
     pub fn poll_menu(&mut self) -> Result<Option<View>> {
+        self.advance_browse();
         let s = self
             .server
             .slots
@@ -61,6 +94,7 @@ impl Local {
         self.server.view(self.id, 0).context("local player left")
     }
     pub fn step(&mut self, cmd: UserCmd, command: Option<Text>) -> Result<LocalFrame> {
+        self.advance_browse();
         let line = command.map(|text| {
             self.line = self.line.wrapping_add(1);
             Line {

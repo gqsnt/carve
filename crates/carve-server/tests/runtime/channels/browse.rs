@@ -126,20 +126,25 @@ fn pinned_record_rejects_stale_pages_and_opens_paused_at_zero() -> Result<()> {
         serial: 5,
         ask: spec(second.generation),
     })?;
+    // A user can pair a comparison before the next packet is even sent.
+    let toggle = Ask::ToggleGhostRecord {
+        generation: second.generation,
+        row_index: 0,
+    };
+    r.browse(Request {
+        serial: 6,
+        ask: toggle,
+    })?;
     let start = Instant::now();
-    while r.view().playback.is_none() {
+    while r.view().playback.is_none() || r.tools().is_none_or(|t| t.count() != 1) {
         pump(&mut hub, &mut r, 1, None)?;
-        ensure!(start.elapsed() < seconds(4), "no playback");
+        ensure!(start.elapsed() < seconds(4), "lost Spec or Ghost action");
         thread::sleep(Duration::from_millis(1));
     }
     pump(&mut hub, &mut r, 32, None)?;
     let status = r.view().playback.context("missing playback")?;
     assert_eq!((status.tick, status.quarters), (0, 0));
-    let toggle = Ask::ToggleGhostRecord {
-        generation: second.generation,
-        row_index: 0,
-    };
-    for (serial, expected) in [(6, 1), (7, 0)] {
+    for (serial, expected) in [(7, 0), (8, 1), (9, 0)] {
         r.browse(Request {
             serial,
             ask: toggle,

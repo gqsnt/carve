@@ -11,7 +11,7 @@ pub const GHOSTS: usize = 6;
 pub const SAVES: usize = 15;
 pub const FIRST_VIRTUAL: u32 = u32::MAX - GHOSTS as u32;
 const VERSION: u8 = 1;
-const LIMIT: usize = 1024;
+const LIMIT: usize = super::reliable::Extension::Tools.cap();
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ghost {

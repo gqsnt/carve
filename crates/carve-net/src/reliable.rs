@@ -27,7 +27,7 @@ impl Extension {
         match self {
             Self::BrowseAsk => 512,
             Self::Browse => 8192,
-            Self::Tools => 4096,
+            Self::Tools => PART,
         }
     }
 }
@@ -279,6 +279,9 @@ impl Channel {
     }
     pub fn generation(&self, key: Key) -> u32 {
         self.out[key.index()].generation
+    }
+    pub(crate) fn sending(&self, extension: Extension) -> bool {
+        self.pending & (1 << extension.index()) != 0
     }
     pub fn settled(&self) -> bool {
         self.pending == 0

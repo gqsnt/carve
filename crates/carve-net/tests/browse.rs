@@ -31,6 +31,7 @@ fn requests_are_bounded_versioned_and_directional() -> Result<()> {
         records(Jump::Search(Name::from("λ").unwrap())),
         records(Jump::Group(6)),
         records(Jump::Rank(5001)),
+        Ask::Status,
         Ask::Leave,
         Ask::Solo(Text::from("bhop_test").unwrap()),
         Ask::SpecRecord {
@@ -203,4 +204,42 @@ fn tied_rows_and_empty_boards_reject_inconsistent_snapshots() {
     p.rows[1].record_token = 2;
     p.rows[0].diff_ns = 3;
     assert!(response(&p).encode().is_none());
+}
+
+#[test]
+fn fresh_searches_coalesce_without_overwriting_clicks_or_waiting_for_a_heartbeat() -> Result<()> {
+    let mut q = Queue::default();
+    let pick = |serial| Request {
+        serial,
+        ask: Ask::ToggleGhostRecord {
+            generation: 1,
+            row_index: 2,
+        },
+    };
+    q.push(Request {
+        serial: 1,
+        ask: Ask::Status,
+    })?;
+    for serial in 2..40 {
+        q.push(Request {
+            serial,
+            ask: records(Jump::Rank(serial)),
+        })?;
+    }
+    for i in 40..47 {
+        q.push(pick(i))?;
+    }
+    assert!(q.push(pick(47)).is_err());
+    q.push(Request {
+        serial: u32::MAX,
+        ask: Ask::Status,
+    })?;
+    assert_eq!(q.take(true).context("search")?.serial, 39);
+    assert!(q.take(true).is_none());
+    for i in 40..47 {
+        assert_eq!(q.take(false), Some(pick(i)));
+    }
+    assert!(q.is_empty());
+    assert!(q.push(pick(0)).is_err());
+    Ok(())
 }

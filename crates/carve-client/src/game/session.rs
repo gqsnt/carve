@@ -153,7 +153,6 @@ struct Practice {
     local: Local,
     previous: [Option<Avatar>; carve_net::tools::GHOSTS],
     menu_change: bool,
-    browse: Option<browse::Response>,
     commands: VecDeque<Text>,
 }
 
@@ -162,7 +161,6 @@ pub(super) fn practice(local: Local) -> Box<dyn SessionLink> {
         local,
         previous: Default::default(),
         menu_change: false,
-        browse: None,
         commands: VecDeque::with_capacity(CAPACITY),
     })
 }
@@ -243,11 +241,10 @@ impl SessionLink for Practice {
         Ok(())
     }
     fn browse(&mut self, request: browse::Request) -> Result<()> {
-        self.browse = self.local.server.browse(self.local.id(), request)?;
-        Ok(())
+        self.local.browse(request)
     }
     fn take_browse(&mut self) -> Option<browse::Response> {
-        self.browse.take()
+        self.local.take_browse()
     }
     fn poll_menu(&mut self) -> Result<Option<View>> {
         let v = self.local.poll_menu()?;

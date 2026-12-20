@@ -8,7 +8,7 @@ mod worker;
 pub(super) use worker::Worker;
 
 impl crate::endpoint::Link {
-    pub(super) fn notice(&mut self, serial: u32, args: std::fmt::Arguments<'_>) {
+    pub(crate) fn notice(&mut self, serial: u32, args: std::fmt::Arguments<'_>) {
         use std::fmt::Write;
         let mut text = Text::new();
         if write!(&mut text, "{args}").is_err() {
