@@ -171,6 +171,37 @@ impl Interface {
         self.text.caret = self.text.input.len();
         self.text.all = false;
     }
+    pub(crate) fn command_hint(&self) -> Option<Text> {
+        let input = self.text.input.trim();
+        if input.is_empty() || self.text.cycle.is_some() || input.contains(' ') {
+            return None;
+        }
+        let query = input.trim_start_matches(['!', '/']);
+        let mut hint = Text::new();
+        let local = [
+            "map",
+            "connect",
+            "disconnect",
+            "quit",
+            "fullscreen",
+            "clear",
+            "settings",
+            "sensitivity",
+            "resume",
+            "zones",
+            "stats",
+            "hud",
+            "say",
+        ];
+        let words = local.into_iter().filter(|_| input == query).chain(
+            runner_commands(Some(self.mode), Features::ALL)
+                .filter(|_| self.modal == ClientModal::Console),
+        );
+        for cmd in words.filter(|word| prefix(word, query)).take(4) {
+            let _ = write!(hint, "  {cmd}");
+        }
+        (!hint.is_empty()).then_some(hint)
+    }
     pub fn matches(&self) -> Option<(usize, usize)> {
         let c = self.text.cycle.as_ref()?;
         Some((if c.index == 0 { c.count } else { c.index }, c.count))

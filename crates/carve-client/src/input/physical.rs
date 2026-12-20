@@ -129,6 +129,7 @@ impl Controls {
         self.aim(pitch, yaw);
         self.owner = owner;
         self.scores = false;
+        self.score_pointer = false;
         self.held = 0;
         self.pressed = 0;
         self.released = 0;

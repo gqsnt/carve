@@ -23,7 +23,7 @@ macro_rules! label {
 
 mod chat;
 mod context;
-mod scoreboard;
+pub(super) mod scoreboard;
 mod scrub;
 mod spectator;
 mod studio;
@@ -76,11 +76,13 @@ impl Canvas<'_> {
             self.text(Body, "Chat", x, bottom - 12., SUB);
         }
         for line in ui.recent(running) {
+            let start = self.data.len();
             if bottom < top + 22. {
                 break;
             }
             if line.span.channel != carve_net::chat::SYSTEM {
                 bottom -= self.chat_line(ui, line, [x, bottom, limit, top]);
+                self.opacity(start, line.life.as_secs_f32().min(1.));
                 continue;
             }
             let ink = match line.tone {
@@ -111,6 +113,7 @@ impl Canvas<'_> {
             for (i, text) in rows[..count].iter().enumerate() {
                 self.text(Body, text, x, bottom + 11. + 21. * i as f32, ink);
             }
+            self.opacity(start, line.life.as_secs_f32().min(1.));
         }
     }
     fn performance(&mut self, g: &Game, ui: &Interface) {
@@ -220,6 +223,10 @@ impl Canvas<'_> {
         let [w, h] = self.size;
         let m = &ui.mode_hud;
         let watching = g.view.hud.watching.is_some();
+        if g.controls.scores && ui.modal() == ClientModal::Play {
+            self.standings(g, ui);
+            return;
+        }
         if ui.cinema() {
             self.halo = false;
             match ui.modal() {
@@ -241,28 +248,8 @@ impl Canvas<'_> {
         let preview = ui.in_studio();
         let editing = matches!(ui.modal(), ClientModal::Chat | ClientModal::Console);
         let peek = ui.flow.peek();
-        if !watching
-            && ui.flow.surface() == crate::interface::ContextSurface::Peek
-            && !preview
-            && ui.modal() == ClientModal::Play
-        {
-            // Fixed outer rails leave the aiming area clear independently
-            // of the saved HUD Studio positions and ultrawide safe zone.
-            if m.show_context {
-                self.card(g, ui);
-            }
-            if m.show_standings {
-                self.standings(g, ui);
-            }
-            return;
-        }
-        if !watching && (ui.hud || peek > 0.) {
-            if m.show_context {
-                self.group(ui, boxes, R::Card, |c| c.card(g, ui));
-            }
-            if m.show_standings && peek > 0. {
-                self.group(ui, boxes, R::Standings, |c| c.standings(g, ui));
-            }
+        if !watching && ui.hud && m.show_context {
+            self.group(ui, boxes, R::Card, |c| c.card(g, ui));
         }
         // The settled result owns the corner. Keep the centre clear until
         // the next approach while retaining chat and the two editors.
@@ -477,7 +464,14 @@ impl Canvas<'_> {
                     if ty < y + 40. {
                         break;
                     }
-                    self.text(Mono, piece, x + 18., ty, PAPER);
+                    let color = match line.tone {
+                        carve_net::NoticeTone::Critical | carve_net::NoticeTone::Error => RED,
+                        carve_net::NoticeTone::PB | carve_net::NoticeTone::WR => MINT,
+                        carve_net::NoticeTone::Reply => theme::SKY,
+                        carve_net::NoticeTone::Vote | carve_net::NoticeTone::MapChange => SAND,
+                        _ => PAPER,
+                    };
+                    self.text(Mono, piece, x + 18., ty, color);
                     ty -= 23.;
                 }
                 if ty < y + 40. {
@@ -487,6 +481,18 @@ impl Canvas<'_> {
             self.crop_lines(start, y + 53., y + height - 60.);
         }
         self.text_entry(ui, [x, y + height - 27., width], ">");
+        if let Some(hint) = ui.command_hint() {
+            let at = x + 49. + self.width(Mono, &ui.text.input);
+            if at < x + width - 120. {
+                self.text(
+                    Small,
+                    self.fit(Small, &hint, x + width - 25. - at),
+                    at,
+                    y + height - 27.,
+                    SUB,
+                );
+            }
+        }
     }
 
     fn text_entry(&mut self, ui: &Interface, [x, cy, width]: [f32; 3], prompt: &str) {

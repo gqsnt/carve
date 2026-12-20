@@ -678,7 +678,11 @@ impl Play {
         self.world.prepare(gpu, camera);
         self.actors
             .prepare(gpu, &self.game, camera, self.size[1], &self.ui);
-        if !self.ui.cinema() || self.ui.modal() != ClientModal::Play || settings.is_some() {
+        if self.game.controls.scores
+            || !self.ui.cinema()
+            || self.ui.modal() != ClientModal::Play
+            || settings.is_some()
+        {
             self.hud
                 .sync_viewport(gpu, self.size, self.ui.mode_hud.scale)?;
         }
@@ -726,7 +730,7 @@ impl Play {
             self.hud.draw(&mut pass);
         }
         let id = gpu.submit(encoder)?;
-        if self.ui.in_studio() {
+        if self.ui.in_studio() || self.game.controls.scores {
             self.hud.publish_studio();
         }
         self.ui.draws =

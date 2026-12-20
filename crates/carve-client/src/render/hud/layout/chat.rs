@@ -118,41 +118,58 @@ impl Canvas<'_> {
             y + 23.,
             SUB,
         );
-        for (i, (id, name)) in chat.channels.all().skip(chat.page * 8).take(8).enumerate() {
-            let [cx, cy, cw, ch] = g.check(i);
-            let cy = cy + ch * 0.5;
-            let on = chat.active().shows(name);
-            let ink = if id == chat::SYSTEM {
-                SAND
-            } else if on {
-                MINT
-            } else {
-                KEY
-            };
-            self.rect([cx, cy - 5., 10., 10.], 2., ink);
-            self.rect([cx + 1.5, cy - 3.5, 7., 7.], 1., INK);
-            if on {
-                self.rect([cx + 3., cy - 2., 4., 4.], 0.7, ink);
+        let [gx, gy, gw, gh] = g.gear();
+        let center = [gx + gw / 2., gy + gh / 2.];
+        let ink = if chat.filters_open { MINT } else { SUB };
+        self.shape([center[0] - 7., center[1] - 7., 14., 14.], 7., 3., 0., ink);
+        for i in 0..8 {
+            let angle = i as f32 * std::f32::consts::FRAC_PI_4;
+            let (s, c) = angle.sin_cos();
+            self.shape(
+                [center[0] + 7. * c - 2., center[1] + 7. * s - 1.6, 4., 3.2],
+                0.5,
+                0.,
+                angle,
+                ink,
+            );
+        }
+        if chat.filters_open {
+            for (i, (id, name)) in chat.channels.all().skip(chat.page * 8).take(8).enumerate() {
+                let [cx, cy, cw, ch] = g.check(i);
+                let cy = cy + ch * 0.5;
+                let on = chat.active().shows(name);
+                let ink = if id == chat::SYSTEM {
+                    SAND
+                } else if on {
+                    MINT
+                } else {
+                    KEY
+                };
+                self.rect([cx, cy - 5., 10., 10.], 2., ink);
+                self.rect([cx + 1.5, cy - 3.5, 7., 7.], 1., INK);
+                if on {
+                    self.rect([cx + 3., cy - 2., 4., 4.], 0.7, ink);
+                }
+                self.text(
+                    Small,
+                    self.fit(Small, name, cw - 19.),
+                    cx + 16.,
+                    cy,
+                    if on { PAPER } else { SUB },
+                );
             }
-            self.text(
-                Small,
-                self.fit(Small, name, cw - 19.),
-                cx + 16.,
-                cy,
-                if on { PAPER } else { SUB },
-            );
+            if chat.pages() > 1 {
+                let [bx, by, bw, bh] = g.more();
+                self.center(
+                    Small,
+                    &label!("{}/{}", chat.page + 1, chat.pages()),
+                    bx + bw * 0.5,
+                    by + bh * 0.5,
+                    MINT,
+                );
+            }
         }
-        if chat.pages() > 1 {
-            let [bx, by, bw, bh] = g.more();
-            self.center(
-                Small,
-                &label!("{}/{}", chat.page + 1, chat.pages()),
-                bx + bw * 0.5,
-                by + bh * 0.5,
-                MINT,
-            );
-        }
-        let top = y + 96.;
+        let top = y + if chat.filters_open { 96. } else { 50. };
         self.rect([x + 14., top - 4., w - 28., 1.], 0., LINE);
         self.rect([x + 14., y + h - 47., w - 28., 1.], 0., LINE);
         let mut bottom = y + h - 54.;
@@ -190,7 +207,13 @@ impl Canvas<'_> {
             self.text(Body, prompt, x + 18., y + h - 24., MINT);
             self.text(Body, "Press Y to write", x + 102., y + h - 24., SUB);
         } else {
-            self.text_entry(ui, [x, y + h - 24., w], prompt);
+            self.rect(g.target(), 7., theme::SURFACE_HI);
+            self.text(Body, prompt, x + 18., y + h - 24., MINT);
+            self.line([x + 77., y + h - 26.], [x + 81., y + h - 22.], 1.6, MINT);
+            self.line([x + 81., y + h - 22.], [x + 85., y + h - 26.], 1.6, MINT);
+            self.text_entry(ui, [x + 74., y + h - 24., w - 148.], "");
+            self.rect(g.send(), 7., MINT);
+            self.center(Body, "Send", x + w - 42., y + h - 24., DARK);
         }
     }
 }

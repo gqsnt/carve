@@ -133,6 +133,7 @@ pub struct Chat {
     pub cfg: Settings,
     pub channels: Channels,
     pub page: usize,
+    pub filters_open: bool,
     selected: u64,
     subscribed: Option<u64>,
 }
@@ -142,6 +143,7 @@ impl Default for Chat {
             cfg: Default::default(),
             channels: Default::default(),
             page: 0,
+            filters_open: false,
             selected: u64::MAX,
             subscribed: None,
         }
@@ -188,6 +190,22 @@ impl Chat {
                 return true;
             }
         }
+        if hit(g.target(), p) {
+            let t = &mut self.cfg.tabs[self.cfg.active];
+            t.send = match t.send {
+                SendTo::World => SendTo::Hub,
+                SendTo::Hub => SendTo::Direct,
+                SendTo::Direct | SendTo::Staff => SendTo::World,
+            };
+            return true;
+        }
+        if hit(g.gear(), p) {
+            self.filters_open ^= true;
+            return false;
+        }
+        if !self.filters_open {
+            return false;
+        }
         if self.pages() > 1 && hit(g.more(), p) {
             self.page = (self.page + 1) % self.pages();
             return false;
@@ -225,30 +243,47 @@ impl Geometry {
     }
     fn panel([w, h]: [f32; 2], preset: crate::config::Height, console: bool) -> Self {
         use crate::config::Height::*;
-        let rows: f32 = match (console, preset) {
-            (false, Compact) => 3.,
-            (false, Normal) => 6.,
-            (false, Expanded) => 13.,
-            (true, Compact) => 6.,
-            (true, Normal) => 12.,
-            (true, Expanded) => 21.,
+        let height: f32 = match (console, preset) {
+            (false, Compact) => 240.,
+            (false, Normal) => 340.,
+            (false, Expanded) => 480.,
+            (true, Compact) => 260.,
+            (true, Normal) => 380.,
+            (true, Expanded) => 540.,
         };
-        // Leave the central speed and its adjacent VZ field outside the
-        // text rail. Height is measured in complete rows at the HUD scale.
-        let width = (0.5 * w - 162.)
-            .clamp(340., if console { 682. } else { 562. })
-            .min(w - 44.);
-        let chrome = if console { 119. } else { 151. };
-        let bottom = (h * 0.88).max(chrome + 38.);
-        let visible = rows.min(((bottom - 12. - chrome) / 23.).floor().max(1.));
-        let height = chrome + 23. * visible;
+        let height = height.min(0.92 * h);
+        let width = if console {
+            (0.74 * w).min(860.)
+        } else {
+            (0.44 * w).clamp(465., 560.).min(w - 24.)
+        };
+        let (x, y) = if console {
+            ((w - width) / 2., h * 0.024)
+        } else {
+            (w * 0.022, h * 0.968 - height)
+        };
         Self {
-            rect: [22., bottom - height, width, height],
+            rect: [x, y, width, height],
         }
+    }
+    pub fn gear(&self) -> [f32; 4] {
+        let [x, y, w, _] = self.rect;
+        [x + w - 158., y + 6., 34., 34.]
+    }
+    pub fn target(&self) -> [f32; 4] {
+        let [x, y, _, h] = self.rect;
+        [x + 9., y + h - 41., 89., 34.]
+    }
+    pub fn send(&self) -> [f32; 4] {
+        let [x, y, w, h] = self.rect;
+        [x + w - 76., y + h - 41., 68., 34.]
+    }
+    pub fn submit(&self, p: [f32; 2]) -> bool {
+        hit(self.send(), p)
     }
     pub fn tab(&self, i: usize, count: usize) -> [f32; 4] {
         let [x, y, w, _] = self.rect;
-        let width = (w - 144.) / count as f32;
+        let width = (w - 173.) / count as f32;
         [x + 10. + i as f32 * width, y + 8., width - 2., 30.]
     }
     pub fn check(&self, i: usize) -> [f32; 4] {
@@ -285,6 +320,14 @@ mod tests {
         assert!(c.click(g, point(g.tab(1, 4))));
         assert!(!c.click(g, point(g.check(0))));
         assert_eq!(c.active().send, SendTo::Hub);
+        assert!(!c.click(g, point(g.check(1))));
+        assert!(c.click(g, point(g.target())));
+        assert_eq!(c.active().send, SendTo::Direct);
+        assert!(c.click(g, point(g.target())));
+        assert_eq!(c.active().send, SendTo::World);
+        assert!(c.click(g, point(g.target())));
+        assert!(!c.click(g, point(g.gear())));
+        assert!(c.filters_open);
         assert!(c.click(g, point(g.check(1))));
         assert!(!c.click(g, point(g.more())));
         assert!(c.click(g, point(g.check(0))));

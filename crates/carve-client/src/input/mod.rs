@@ -182,6 +182,7 @@ impl Bindings {
 pub struct Controls {
     pub bindings: Bindings,
     pub scores: bool,
+    pub score_pointer: bool,
     pub owner: InputOwner,
     practice_reclaim: Option<std::time::Instant>,
     physical: PhysicalInput,
@@ -209,6 +210,7 @@ impl Controls {
             e.down = false;
         }
         self.scores = false;
+        self.score_pointer = false;
         self.physical = PhysicalInput::default();
         self.held = 0;
         self.pressed = 0;
@@ -279,6 +281,9 @@ impl Controls {
                 self.scores = entries
                     .iter()
                     .any(|e| e.down && matches!(e.action, Action::Scores));
+                if !self.scores {
+                    self.score_pointer = false;
+                }
                 if matches!(self.owner, InputOwner::Play | InputOwner::Peek) {
                     self.owner = if self.scores {
                         InputOwner::Peek

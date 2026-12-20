@@ -62,6 +62,8 @@ pub struct Hud {
     data: Vec<Quad>,
     viewport: [u32; 2],
     pub logical: [f32; 2],
+    prepared_scores: layout::scoreboard::Scores,
+    scores: layout::scoreboard::Scores,
     prepared_boxes: crate::interface::studio::Regions,
     /// Studio input must follow the submitted frame, even when a newer
     /// layout was prepared and discarded.
@@ -220,6 +222,8 @@ impl Hud {
             data: Vec::with_capacity(LIMIT),
             viewport: size,
             logical: [0.; 2],
+            prepared_scores: Default::default(),
+            scores: Default::default(),
             prepared_boxes: Default::default(),
             boxes: Default::default(),
             menu: Default::default(),
@@ -284,12 +288,21 @@ impl Hud {
             halo: true,
             field: None,
         };
+        self.prepared_scores = if game.controls.scores {
+            layout::scoreboard::Scores::new(self.logical, game.scores())
+        } else {
+            Default::default()
+        };
         self.prepared_boxes = Default::default();
         canvas.layout(game, ui, &self.labels, &mut self.prepared_boxes);
         canvas.confirmation(ui.protection.prompt(std::time::Instant::now()));
         self.upload_quads(gpu);
     }
+    pub fn score_target(&self, point: [f32; 2], epoch: u32) -> Option<carve_net::SessionId> {
+        self.scores.hit(point, epoch)
+    }
     pub(crate) fn publish_studio(&mut self) {
+        self.scores = self.prepared_scores;
         self.boxes = self.prepared_boxes;
     }
     fn upload_quads(&mut self, gpu: &Gpu) {

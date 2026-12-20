@@ -107,6 +107,10 @@ impl Session {
             .screen
             .modal()
             .input(self.focused, owner, self.lobby.editing());
+        if matches!(&self.screen,Screen::Game(p) if p.game.controls.scores && p.game.controls.score_pointer)
+        {
+            next = ModalInput::Pointer;
+        }
         if (self.input_mode == ModalInput::Captured) != (next == ModalInput::Captured) {
             if next == ModalInput::Captured {
                 // Locked gives unbounded device deltas. X11 only supports
@@ -141,7 +145,8 @@ impl Session {
         // still decided exclusively by the local input owner above.
         let watching = match &self.screen {
             Screen::Game(p) if p.game.controls.owner == InputOwner::Watch => {
-                p.game.view.hud.watching.is_some()
+                !p.game.controls.score_pointer
+                    && p.game.view.hud.watching.is_some()
                     && !Scrub::interactive(&p.ui, p.hud.logical, p.game.view.playback)
             }
             _ => false,
@@ -406,11 +411,7 @@ impl Session {
             if self.ctrl && !e.repeat && k == KeyK {
                 return Intent::Palette;
             }
-            if game.controls.scores
-                && game.view.playback.is_none()
-                && !e.repeat
-                && matches!(k, PageUp | PageDown)
-            {
+            if game.controls.scores && !e.repeat && matches!(k, PageUp | PageDown) {
                 game.turn_scores(k == PageDown);
                 return Intent::None;
             }
@@ -549,6 +550,15 @@ impl Session {
         };
         let game = &mut play.game;
         let ui = &mut play.ui;
+        if ui.modal() == ClientModal::Play
+            && game.controls.scores
+            && down
+            && button == MouseButton::Right
+        {
+            game.controls.score_pointer = true;
+            self.grab();
+            return Intent::None;
+        }
         if down
             && button == MouseButton::Left
             && self.input_mode == ModalInput::Captured
@@ -591,6 +601,9 @@ impl Session {
             ];
             if ui.modal() == ClientModal::Chat {
                 let g = carve_client::chat::Geometry::chat(size, ui.options.chat_height);
+                if g.submit(point) {
+                    return ui.editor_key(game, KeyCode::Enter, None, false);
+                }
                 if ui.chat.click(g, point) {
                     ui.text.reset_scroll();
                     let profile = &mut self.lobby.options.profile;
@@ -604,6 +617,14 @@ impl Session {
                     if let Err(e) = ui.chat.refresh(game) {
                         ui.message(&e.to_string())
                     }
+                }
+                return Intent::None;
+            }
+            if game.controls.scores {
+                if game.controls.score_pointer
+                    && let Some(id) = play.hud.score_target(point, game.view.world_epoch)
+                {
+                    return command(&format!("!spec live {id}"));
                 }
                 return Intent::None;
             }

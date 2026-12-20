@@ -611,6 +611,7 @@ impl Interface {
     ) {
         use crate::input::InputOwner;
         self.close_studio(false);
+        self.chat.filters_open = false;
         self.protection.cancel();
         self.text.clear_input();
         controls.route(match modal {
