@@ -1,6 +1,8 @@
 //! Menu state and actions. The renderer records hit rectangles while laying
 //! out each frame. Physical input, keyboard navigation and clicks all arrive
 //! here, including when a server doesn't respond or a level fails to load.
+mod browse;
+pub use browse::{Browse, BrowseAction};
 mod controls;
 mod overlay;
 mod palette;
@@ -67,6 +69,7 @@ pub enum Action {
     Hub(usize),
     World(carve_net::world::Navigate),
     Board { style: bool, forward: bool },
+    Browse(BrowseAction),
     Ask(Choice),
     Choose(usize),
     Defaults,
@@ -109,6 +112,7 @@ pub struct Lobby {
     pub options: Options,
     pub page: Page,
     pub live: Overlay,
+    pub browse: Browse,
     pub palette: Option<Box<Palette>>,
     pub modifiers: u8,
     held_modifier: Option<Key>,
@@ -180,6 +184,7 @@ impl Lobby {
             options,
             page: Page::Home,
             live: Overlay::default(),
+            browse: Browse::default(),
             palette: None,
             modifiers: 0,
             held_modifier: None,
@@ -309,6 +314,9 @@ impl Lobby {
         self.live.request = None;
         self.live.previous = None;
         self.live.query.clear();
+        if self.page == Page::HubMaps {
+            self.live.query = self.browse.saved_query;
+        }
         self.request_table();
         self.selected = 0;
         self.offset = 0;
@@ -543,6 +551,12 @@ impl Lobby {
             Page::Maps => self.filtered.len(),
             _ if self.directory_page() => self.endpoints().len(),
             Page::Home => self.live.rows().count(),
+            Page::HubMaps if self.live.sheet.is_none() => {
+                self.browse.catalog.as_ref().map_or(0, |c| c.rows.len())
+            }
+            Page::Ranks if self.live.sheet.is_none() => {
+                self.browse.records.as_ref().map_or(0, |r| r.rows.len())
+            }
             Page::Settings => self.section.fields(&self.options).len(),
             Page::Binds => self.rows.len(),
             _ => self.live.sheet.as_ref().map_or(0, |s| s.rows.len()),
@@ -684,12 +698,23 @@ impl Lobby {
                 });
             }
             Action::Open(Page::Home) => self.open(Page::Home),
+            Action::Open(Page::HubMaps) if self.live.current_hub => {
+                self.browse.channel = None;
+                self.browse.direct = false;
+                self.browse.catalog = None;
+                self.browse.saved_query.clear();
+                self.browse.tiers = 0;
+                self.visit(Page::HubMaps);
+            }
             Action::Open(page) => self.visit(page),
             Action::Back => {
                 if let Some(route) = self.history.pop() {
                     self.directory = route.directory;
                     self.section = route.section;
                     self.show(route.page);
+                    if route.page == Page::HubMaps && self.browse.catalog.is_some() {
+                        self.live.request = None;
+                    }
                     self.selected = route.selected;
                     self.offset = route.offset;
                     self.bound();
@@ -705,6 +730,15 @@ impl Lobby {
             Action::Play(i) | Action::Connect(i) => {
                 self.selected = i;
                 return self.go();
+            }
+            Action::Tier(t) if self.page == Page::HubMaps && t <= 8 => {
+                self.browse.tiers ^= 1 << t;
+                self.catalog(1);
+            }
+            Action::ResetFilters if self.page == Page::HubMaps => {
+                self.browse.tiers = 0;
+                self.live.query.clear();
+                self.catalog(1);
             }
             Action::Tier(t) if t <= 8 => {
                 self.tiers ^= 1 << t;
@@ -749,6 +783,9 @@ impl Lobby {
                 })?;
                 self.changed_audio(channel);
             }
+            Action::Refresh if matches!(self.page, Page::HubMaps | Page::Ranks) => {
+                self.request_table()
+            }
             Action::Refresh => self.refresh(),
             Action::Search => {
                 self.replace = true;
@@ -758,6 +795,8 @@ impl Lobby {
                 if self.page == Page::Binds {
                     self.bind_query.clear();
                     self.rebuild_binds();
+                } else if self.page == Page::Ranks {
+                    self.browse.jump.clear();
                 } else if self.page.search_maps() {
                     self.live.query.clear();
                     self.request_table();
@@ -901,6 +940,7 @@ impl Lobby {
             Action::World(to) => return Ok(Intent::Navigate(to)),
             Action::Choose(i) => return self.choose_row(i),
             Action::Board { style, forward } => return self.rotate_board(style, forward),
+            Action::Browse(a) => return self.browsing(a),
             Action::Ask(choice) => return self.choose(choice),
             Action::Command(cmd) => return overlay::command(cmd),
             Action::Style(style) => return overlay::command(&format!("!style {}", style.label())),

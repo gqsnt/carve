@@ -58,6 +58,7 @@ impl Intent {
 
     pub fn watch(&self) -> bool {
         match self {
+            Self::Browse(carve_net::browse::Ask::SpecRecord { .. }) => true,
             Self::Ask(ask, _) => matches!(ask.choice, Choice::Watch(_)),
             Self::Navigate(Navigate::Watch(_)) => true,
             _ => self.command().is_some_and(|c| {
@@ -84,6 +85,12 @@ impl Intent {
                 Spectate | Replay => ReplayTarget::parse(c.args) != Some(ReplayTarget::Off),
                 _ => false,
             }),
+            Self::Browse(ask) => matches!(
+                ask,
+                carve_net::browse::Ask::SpecRecord { .. }
+                    | carve_net::browse::Ask::Leave
+                    | carve_net::browse::Ask::Solo(_)
+            ),
             Self::Ask(ask, kind) => {
                 matches!(ask.choice, Choice::Watch(_))
                     || (ask.choice == Choice::Alternate && *kind == Kind::Styles)

@@ -286,3 +286,148 @@ fn keyboard_mouse_and_palette_use_the_visible_sheet() -> Result<()> {
     assert!(m.palette.is_none());
     Ok(())
 }
+
+#[test]
+fn unified_browse_preserves_filters_and_distinguishes_back_from_escape() -> Result<()> {
+    use crate::lobby::BrowseAction as B;
+    use carve_net::{
+        Text,
+        browse::{Ask, Catalog, Map, RANKED, Records, Row},
+    };
+    use winit::keyboard::KeyCode::Escape;
+    let mut m = Lobby::new(Options::parse(vec!["--no-config".into(), "--no-cfg".into()])?.unwrap());
+    let name = Text::from("surf_test")?;
+    m.live.map = Some(name);
+    let mut hub = HubSummary::default();
+    hub.worlds.push(DirectoryRow {
+        channel_id: 23,
+        epoch: 3,
+        label: "Expert".try_into()?,
+        state: State::Active,
+        flags: flags::CHANNEL,
+        players: 4,
+        capacity: 64,
+        tier: Some(6),
+        map: Some(name),
+    });
+    m.live.directory(3, Some(&hub));
+    m.table_command(Page::HubMaps, Text::from("!maps test")?);
+    assert_eq!(
+        (m.browse.channel, m.live.query.as_str()),
+        (Some(23), "test")
+    );
+    m.action(Action::Tier(6));
+    let map = Map {
+        map: name,
+        tier: Some(6),
+        stages: 4,
+        running_channel: Some(23),
+        wr_ns: Some(1000),
+        ..Default::default()
+    };
+    m.browse.catalog = Some(Box::new(Catalog {
+        total: 24,
+        page: 1,
+        board_label: "Main · Normal".try_into()?,
+        rows: (0..24).map(|_| map).collect(),
+    }));
+    m.offset = 9;
+    m.selected = 15;
+    m.action(Action::Browse(B::Map(15)));
+    assert_eq!(m.page, Page::Ranks);
+    assert_eq!(m.action(Action::Browse(B::Back)), Intent::None);
+    assert_eq!((m.page, m.offset, m.selected), (Page::HubMaps, 9, 15));
+    assert_eq!(
+        (m.browse.channel, m.browse.tiers, m.live.query.as_str()),
+        (Some(23), 64, "test")
+    );
+    m.table_command(Page::Ranks, Text::from("!top")?);
+    assert_eq!(m.key(Escape, None, false), Intent::Resume);
+    m.action(Action::Browse(B::Back));
+    assert_eq!((m.page, m.browse.channel), (Page::HubMaps, Some(23)));
+    m.table_command(Page::Ranks, Text::from("!wr")?);
+    let mut records = Box::new(Records {
+        map,
+        available_styles: RANKED,
+        generation: 97,
+        total: 5001,
+        page: 6,
+        pages: 501,
+        group_cutoffs: carve_net::browse::cutoffs(5001),
+        highlight_rank: Some(51),
+        ..Default::default()
+    });
+    for rank in 51..=60 {
+        records.rows.push(Row {
+            rank,
+            group: carve_net::browse::group(records.group_cutoffs, rank),
+            record_token: u64::from(rank),
+            player: "Runner".try_into()?,
+            elapsed_ns: 1000 + u64::from(rank),
+            diff_ns: u64::from(rank),
+            ..Default::default()
+        });
+    }
+    m.browse.records = Some(records);
+    let atlas = Atlas::new(1., false)?;
+    let mut data = Vec::new();
+    for size in [[925., 570.], [1440., 918.], [2340., 995.]] {
+        let mut layout = MenuOutput::default();
+        for page in [
+            Page::Home,
+            Page::HubMaps,
+            Page::Settings,
+            Page::Maps,
+            Page::Ranks,
+        ] {
+            data.clear();
+            m.page = page;
+            Canvas {
+                data: &mut data,
+                a: &atlas,
+                size,
+                halo: false,
+                field: None,
+            }
+            .pages(&mut layout.begin(&m));
+            layout.publish(&mut m);
+            let area = Area::new(size);
+            let palette = m.hits.iter().find(|h| h.action == Action::Palette).unwrap();
+            assert_eq!(
+                palette.bounds,
+                [area.end() - 210., area.top - 134., 94., 36.]
+            );
+            for hit in &m.hits {
+                let [x, y, w, h] = hit.bounds;
+                assert!(
+                    x >= 0. && y >= 0. && w > 0. && h > 0. && x + w <= size[0] && y + h <= size[1],
+                    "{page:?} {size:?} {:?} {:?}",
+                    hit.action,
+                    hit.bounds
+                );
+            }
+            assert!(data.len() < LIMIT);
+        }
+        let spec = Action::Browse(B::Record {
+            generation: 97,
+            index: 0,
+            spec: true,
+        });
+        let hit = m.hits.iter().find(|hit| hit.action == spec).unwrap().bounds;
+        m.pointer(hit[0] + hit[2] / 2., hit[1] + hit[3] / 2.);
+        assert_eq!(
+            m.click(MouseButton::Left),
+            Intent::Browse(Ask::SpecRecord {
+                generation: 97,
+                row_index: 0,
+                paused: true
+            })
+        );
+        assert_eq!(m.page, Page::Ranks);
+    }
+    m.live.directory(0, None);
+    m.table_command(Page::Ranks, Text::from("!wr")?);
+    m.action(Action::Browse(B::Back));
+    assert_eq!(m.page, Page::Maps);
+    Ok(())
+}

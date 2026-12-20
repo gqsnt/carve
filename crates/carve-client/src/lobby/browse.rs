@@ -1,0 +1,460 @@
+//! Navigation and selection belong to the client. The authority supplies
+//! the board, ranks, pages and immutable record handles.
+use super::*;
+use carve_net::{
+    Name,
+    browse::{Ask, Catalog, Jump, Page as Reply, Records, Request},
+    menu::Selector,
+    world::flags,
+};
+use carve_sim::Style;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowseAction {
+    Channel(Option<u16>),
+    Next(bool),
+    Map(usize),
+    Result(usize),
+    Back,
+    Jump(Jump),
+    Find,
+    Course {
+        track: u16,
+        stage: u16,
+    },
+    Style(Style),
+    Cycle {
+        style: bool,
+        forward: bool,
+    },
+    Record {
+        generation: u32,
+        index: u8,
+        spec: bool,
+    },
+    Nominate,
+}
+
+#[derive(Default)]
+pub struct Browse {
+    pub catalog: Option<Box<Catalog>>,
+    pub records: Option<Box<Records>>,
+    pub matches: Option<Box<Catalog>>,
+    pub channel: Option<u16>,
+    pub tiers: u16,
+    pub target: Option<Text>,
+    pub jump: Text,
+    pub nominated: Option<Text>,
+    pub direct: bool,
+    pub pending: bool,
+    pub active: [u64; 6],
+    pub saved_query: Text,
+    serial: u32,
+    queued: Option<Ask>,
+    search: Option<Name>,
+    sent: Option<Instant>,
+}
+
+impl Browse {
+    pub fn request(&mut self, ask: Ask) -> Request {
+        self.serial = self.serial.wrapping_add(1).max(1);
+        Request {
+            serial: self.serial,
+            ask,
+        }
+    }
+
+    fn send(&mut self, ask: Ask) {
+        self.queued = Some(ask);
+        self.pending = true;
+    }
+    fn wr(&mut self, map: Text, board: Selector, jump: Jump) {
+        self.target = Some(map);
+        self.send(Ask::Records { map, board, jump });
+    }
+    pub fn is_active(&self, token: u64) -> bool {
+        token != 0 && self.active.contains(&token)
+    }
+    pub fn count(&self) -> usize {
+        self.active.iter().filter(|&&id| id != 0).count()
+    }
+    pub fn page(&self, records: bool) -> (u32, u32) {
+        if records {
+            self.records.as_ref().map(|r| (r.page, r.pages))
+        } else {
+            self.catalog.as_ref().map(|c| {
+                (
+                    c.page,
+                    c.total.div_ceil(carve_net::browse::MAPS as u32).max(1),
+                )
+            })
+        }
+        .unwrap_or((1, 1))
+    }
+
+    pub(super) fn find_maps(&mut self, text: &str) {
+        let Some(query) = map_query(text) else {
+            self.matches = None;
+            self.search = None;
+            return;
+        };
+        if self.search == Some(query) {
+            return;
+        }
+        self.matches = None;
+        self.search = Some(query);
+        self.send(Ask::Catalog {
+            channel: None,
+            tiers: 0,
+            query,
+            page: 1,
+        });
+    }
+    pub(super) fn close_palette(&mut self) {
+        self.search = None;
+        self.matches = None;
+    }
+}
+
+fn map_query(s: &str) -> Option<Name> {
+    if !s.is_ascii() {
+        return None;
+    }
+    Name::from(s.trim()).ok()
+}
+impl Overlay {
+    pub fn current_channel(&self) -> Option<u16> {
+        self.worlds
+            .iter()
+            .find(|d| d.current && d.row.flags & flags::CHANNEL != 0)
+            .map(|d| d.row.channel_id)
+    }
+}
+
+impl Lobby {
+    pub(super) fn catalog(&mut self, page: u32) {
+        let Some(query) = map_query(&self.live.query) else {
+            self.browse.catalog = None;
+            self.error("Use up to 48 ASCII characters for a map search");
+            return;
+        };
+        let b = &mut self.browse;
+        b.saved_query = self.live.query;
+        b.send(Ask::Catalog {
+            channel: b.channel,
+            tiers: b.tiers,
+            query,
+            page,
+        });
+    }
+
+    pub(super) fn shortcut(&mut self, cmd: Text) {
+        let page = self.page;
+        let b = &mut self.browse;
+        b.channel = self.live.current_channel();
+        b.tiers = 0;
+        b.catalog = None;
+        b.saved_query.clear();
+        b.direct = page == Page::Ranks;
+        b.jump.clear();
+        b.records = None;
+        b.target = self.live.map;
+        if page == Page::HubMaps {
+            self.live.query = carve_plugins::command::CommandTable::player(&cmd)
+                .ok()
+                .and_then(|c| Text::from(c.args).ok())
+                .unwrap_or_default();
+        }
+    }
+
+    fn open_records(&mut self, map: Text) {
+        self.browse.records = None;
+        self.browse.direct = false;
+        self.browse.jump.clear();
+        self.browse.target = Some(map);
+        self.visit(Page::Ranks);
+        self.live.request = None;
+        self.browse.wr(map, Selector::default(), Jump::Wr);
+    }
+
+    pub(super) fn sync_browse(&mut self, g: &mut crate::game::Game) {
+        if let Err(e) = g.poll_menu() {
+            self.error(e)
+        }
+        if self.live.sheet.is_none() && self.live.request.is_some() && self.palette.is_none() {
+            match self.page {
+                Page::Ranks => {
+                    self.live.request = None;
+                    if let Some(map) = self.browse.target.or(self.live.map) {
+                        let board = self
+                            .browse
+                            .records
+                            .as_ref()
+                            .filter(|r| r.map.map == map)
+                            .map_or(
+                                Selector {
+                                    style: self.live.style,
+                                    ..Default::default()
+                                },
+                                |r| r.board,
+                            );
+                        let jump = self
+                            .browse
+                            .records
+                            .as_ref()
+                            .filter(|r| r.map.map == map)
+                            .map_or(Jump::Wr, |r| Jump::Page(r.page));
+                        self.browse.wr(map, board, jump);
+                    }
+                }
+                Page::HubMaps => {
+                    self.live.request = None;
+                    if !self.live.current_hub {
+                        self.search = self.live.query;
+                        self.open(Page::Maps);
+                    } else {
+                        self.catalog(1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let b = &mut self.browse;
+        if let Some(ask) = b.queued.take() {
+            let request = b.request(ask);
+            if let Err(e) = g.browse(request) {
+                b.pending = false;
+                self.error(e);
+                return;
+            }
+            b.sent = Some(Instant::now());
+        }
+        if let Some(reply) = g.take_browse()
+            && reply.serial == b.serial
+        {
+            b.pending = false;
+            b.sent = None;
+            self.note = None;
+            match reply.page {
+                Reply::Notice(s) => {
+                    self.error(s);
+                    return;
+                }
+                Reply::Catalog(c) if self.palette.is_some() && b.search.is_some() => {
+                    b.matches = Some(c);
+                    let selected = self.palette.as_ref().map_or(0, |p| p.selected);
+                    self.search_palette();
+                    if let Some(p) = &mut self.palette {
+                        p.selected = selected.min(p.results.len().saturating_sub(1));
+                    }
+                    return;
+                }
+                Reply::Catalog(c) if self.page == Page::HubMaps => {
+                    b.catalog = Some(c);
+                    self.selected = 0;
+                }
+                Reply::Records(r) if self.page == Page::Ranks && b.target == Some(r.map.map) => {
+                    self.selected = r
+                        .rows
+                        .iter()
+                        .position(|row| Some(row.rank) == r.highlight_rank)
+                        .unwrap_or(0);
+                    b.records = Some(r);
+                }
+                _ => return,
+            }
+            self.offset = 0;
+            self.hover = None;
+            self.hits.clear();
+        } else if b.pending
+            && b.sent
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(8))
+        {
+            b.pending = false;
+            b.sent = None;
+            self.error("No browse reply. Press F5 to retry");
+        }
+    }
+
+    pub(super) fn browsing(&mut self, action: BrowseAction) -> Result<Intent> {
+        use BrowseAction::*;
+        self.note = None;
+        match action {
+            Channel(id) => {
+                self.browse.channel = id;
+                self.catalog(1)
+            }
+            Next(forward) => {
+                let wr = self.page == Page::Ranks;
+                let (page, pages) = self.browse.page(wr);
+                let next = if forward {
+                    page.saturating_add(1).min(pages)
+                } else {
+                    page.saturating_sub(1).max(1)
+                };
+                if next != page {
+                    if wr {
+                        return self.browsing(Jump(carve_net::browse::Jump::Page(next)));
+                    }
+                    self.catalog(next);
+                }
+            }
+            Map(i) | Result(i) => {
+                let palette = matches!(action, Result(_));
+                let catalog = if palette {
+                    &self.browse.matches
+                } else {
+                    &self.browse.catalog
+                };
+                let row = catalog
+                    .as_ref()
+                    .and_then(|c| c.rows.get(i))
+                    .context("Select a map")?;
+                let name = row.map;
+                if palette {
+                    self.browse.close_palette();
+                    self.browse.catalog = None;
+                    self.browse.channel = None;
+                    self.browse.tiers = 0;
+                    self.browse.saved_query.clear();
+                    self.open(Page::HubMaps);
+                } else {
+                    self.selected = i;
+                }
+                self.open_records(name);
+            }
+            Back => {
+                if !self.root() {
+                    return self.act(Action::Back);
+                }
+                self.browse.direct = false;
+                if self.live.current_hub {
+                    self.open(Page::HubMaps);
+                    self.live.query = self.browse.saved_query;
+                } else {
+                    self.open(Page::Maps);
+                }
+            }
+            Record {
+                generation,
+                index,
+                spec,
+            } => {
+                let records = self
+                    .browse
+                    .records
+                    .as_ref()
+                    .context("Waiting for records")?;
+                ensure!(
+                    self.live.map == Some(records.map.map)
+                        && records.generation == generation
+                        && usize::from(index) < records.rows.len(),
+                    "Records changed"
+                );
+                if spec {
+                    self.browse.direct = true;
+                    self.message("Replay paused at start  ·  Esc to view  ·  Space to play");
+                }
+                return Ok(Intent::Browse(if spec {
+                    Ask::SpecRecord {
+                        generation,
+                        row_index: index,
+                        paused: true,
+                    }
+                } else {
+                    Ask::ToggleGhostRecord {
+                        generation,
+                        row_index: index,
+                    }
+                }));
+            }
+            Nominate => {
+                let r = self
+                    .browse
+                    .records
+                    .as_ref()
+                    .filter(|r| r.can_nominate)
+                    .context("Not eligible")?;
+                let map = r.map.map;
+                let cmd = Text::from(&format!("!nominate {map}"))
+                    .ok()
+                    .context("Map name too long")?;
+                self.browse.nominated = Some(map);
+                return Ok(Intent::Panel(cmd));
+            }
+            Find => {
+                let input = self.browse.jump.trim();
+                let jump = if let Some(rank) = input
+                    .strip_prefix('#')
+                    .or_else(|| input.bytes().all(|c| c.is_ascii_digit()).then_some(input))
+                {
+                    let n = rank.parse().context("Enter a rank or player")?;
+                    ensure!(n != 0, "Ranks start at #1");
+                    carve_net::browse::Jump::Rank(n)
+                } else {
+                    carve_net::browse::Jump::Search(
+                        Name::from(input)
+                            .ok()
+                            .context("Player names have at most 48 bytes")?,
+                    )
+                };
+                return self.browsing(Jump(jump));
+            }
+            Jump(_) | Course { .. } | Style(_) | Cycle { .. } => {
+                let r = self
+                    .browse
+                    .records
+                    .as_ref()
+                    .context("Waiting for records")?;
+                let mut board = r.board;
+                let mut jump = carve_net::browse::Jump::Wr;
+                match action {
+                    Jump(j) => jump = j,
+                    Course { track, stage } => {
+                        board.track = track;
+                        board.stage = stage;
+                    }
+                    Style(s) => board.style = s,
+                    Cycle { style, forward } => {
+                        let next = |i: usize, n: usize| {
+                            if forward {
+                                (i + 1) % n
+                            } else {
+                                (i + n - 1) % n
+                            }
+                        };
+                        if style {
+                            for _ in 0..6 {
+                                board.style = carve_sim::Style::ALL[next(board.style as usize, 6)];
+                                if r.available_styles & (1 << board.style.wire_id()) != 0 {
+                                    break;
+                                }
+                            }
+                        } else {
+                            let stages = usize::from(r.map.stages);
+                            let at = if board.track == 0 {
+                                usize::from(board.stage)
+                            } else {
+                                stages
+                                    + 1
+                                    + r.bonus_tracks
+                                        .iter()
+                                        .position(|&n| n == board.track)
+                                        .context("Unknown track")?
+                            };
+                            let index = next(at, 1 + stages + r.bonus_tracks.len());
+                            (board.track, board.stage) = if index <= stages {
+                                (0, index as u16)
+                            } else {
+                                (r.bonus_tracks[index - stages - 1], 0)
+                            };
+                        }
+                    }
+                    _ => {}
+                }
+                self.browse.wr(r.map.map, board, jump);
+            }
+        }
+        Ok(Intent::None)
+    }
+}

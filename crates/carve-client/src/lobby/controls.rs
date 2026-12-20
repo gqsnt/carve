@@ -10,6 +10,7 @@ impl Lobby {
             && (self.palette.is_some()
                 || self.bind_focus
                 || self.page.search_maps()
+                || self.page == Page::Ranks && self.live.sheet.is_none()
                 || self.console.modal == ClientModal::Console
                 || self.edit.is_some()
                 || matches!(self.page, Page::Maps | Page::Connect))
@@ -203,6 +204,9 @@ impl Lobby {
             self.replace = false;
             return Intent::None;
         }
+        if self.page == Page::Ranks && self.browse.direct && self.has_session() {
+            return Intent::Resume;
+        }
         if self.page == Page::Maps && !self.search.is_empty() {
             return self.action(Action::Clear);
         }
@@ -248,6 +252,8 @@ impl Lobby {
             Some(&mut p.query)
         } else if self.bind_focus {
             Some(&mut self.bind_query)
+        } else if self.page == Page::Ranks && self.live.sheet.is_none() {
+            Some(&mut self.browse.jump)
         } else if self.page.search_maps() {
             Some(&mut self.live.query)
         } else if self.edit.is_some() {
@@ -453,6 +459,19 @@ impl Lobby {
                 self.shift(1);
                 None
             }
+            PageUp | PageDown
+                if self.live.sheet.is_none()
+                    && matches!(self.page, Page::HubMaps | Page::Ranks) =>
+            {
+                Some(Action::Browse(BrowseAction::Next(k == PageDown)))
+            }
+            ArrowLeft | ArrowRight if self.page == Page::Ranks && self.live.sheet.is_none() => {
+                Some(Action::Browse(BrowseAction::Cycle {
+                    style: ctrl,
+                    forward: k == ArrowRight,
+                }))
+            }
+            F5 if matches!(self.page, Page::HubMaps | Page::Ranks) => Some(Action::Refresh),
             PageUp if self.page.table().is_some() => Some(Action::Ask(Choice::Previous)),
             PageDown if self.page.table().is_some() => Some(Action::Ask(Choice::Next)),
             ArrowLeft | ArrowRight if self.page == Page::Ranks => Some(Action::Board {

@@ -1,4 +1,5 @@
 use super::*;
+mod browse;
 mod overlay;
 #[cfg(test)]
 mod tests;

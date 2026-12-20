@@ -223,6 +223,21 @@ impl Session {
                     p.ui.open(&mut p.game, modal);
                 }
             }
+            Intent::Browse(ask) => {
+                if let Screen::Game(p) = &mut self.screen {
+                    let request = self.lobby.browse.request(ask);
+                    if let Err(e) = p.game.browse(request) {
+                        self.lobby.error(e);
+                    }
+                }
+            }
+            Intent::Panel(line) => {
+                if let Screen::Game(p) = &mut self.screen
+                    && let Err(e) = p.game.request_table(&line)
+                {
+                    self.lobby.error(e);
+                }
+            }
             Intent::Command(_) | Intent::Navigate(_) | Intent::Ask(..) => {
                 if let Screen::Game(p) = &mut self.screen {
                     let stance = p.game.stance();

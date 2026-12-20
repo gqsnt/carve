@@ -6,6 +6,7 @@ use carve_net::{
     Adjust, Avatar, CourseContext, Definitions, NetworkStats, Remote, Scoreboard, ServerInfo,
     SessionId, Text, VISIBLE_PEERS, View, WorldTransition,
     auth::Resume,
+    browse,
     chat::Channels,
     menu::{Ask, Sheet},
     ordered::Event,
@@ -59,6 +60,11 @@ pub(crate) trait SessionLink: Send {
     fn zones_ready(&self, track: u16) -> bool;
     fn zones_generation(&self) -> Option<u32>;
     fn request_zones(&mut self, track: u16) -> Result<()>;
+    fn browse(&mut self, request: browse::Request) -> Result<()>;
+    fn take_browse(&mut self) -> Option<browse::Response>;
+    fn poll_menu(&mut self) -> Result<Option<View>> {
+        Ok(None)
+    }
     fn sheet(&self) -> Option<&Sheet>;
     fn request_table(&mut self, line: &str) -> Result<()>;
     fn ask(&mut self, ask: Ask) -> Result<()>;
@@ -137,12 +143,14 @@ fn queue(commands: &mut VecDeque<Text>, line: &str) -> bool {
 
 struct Practice {
     local: Local,
+    browse: Option<browse::Response>,
     commands: VecDeque<Text>,
 }
 
 pub(super) fn practice(local: Local) -> Box<dyn SessionLink> {
     Box::new(Practice {
         local,
+        browse: None,
         commands: VecDeque::with_capacity(CAPACITY),
     })
 }
@@ -213,6 +221,16 @@ impl SessionLink for Practice {
     }
     fn request_zones(&mut self, _track: u16) -> Result<()> {
         Ok(())
+    }
+    fn browse(&mut self, request: browse::Request) -> Result<()> {
+        self.browse = self.local.server.browse(self.local.id(), request)?;
+        Ok(())
+    }
+    fn take_browse(&mut self) -> Option<browse::Response> {
+        self.browse.take()
+    }
+    fn poll_menu(&mut self) -> Result<Option<View>> {
+        self.local.poll_menu()
     }
     fn sheet(&self) -> Option<&Sheet> {
         self.local.server.session(self.local.id())?.sheet()
@@ -384,6 +402,12 @@ impl SessionLink for Online {
     }
     fn request_zones(&mut self, track: u16) -> Result<()> {
         self.remote.request_zones(track)
+    }
+    fn browse(&mut self, request: browse::Request) -> Result<()> {
+        self.remote.browse(request)
+    }
+    fn take_browse(&mut self) -> Option<browse::Response> {
+        self.remote.take_browse()
     }
     fn sheet(&self) -> Option<&Sheet> {
         self.remote.sheet()

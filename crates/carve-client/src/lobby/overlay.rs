@@ -141,7 +141,8 @@ impl Lobby {
             }
         }
         self.live.sync(g, ui);
-        if self.page.table().is_none() {
+        self.sync_browse(g);
+        if self.page.table().is_none() || matches!(self.page, Page::HubMaps | Page::Ranks) {
             return;
         }
         if let Some(line) = self.live.request.take() {
@@ -179,7 +180,7 @@ impl Lobby {
             _ => return,
         };
         let mut line = Text::new();
-        if self.has_session()
+        if (self.has_session() || self.live.current_hub)
             && write!(
                 line,
                 "{op} {}",
@@ -196,6 +197,9 @@ impl Lobby {
     }
     pub fn table_command(&mut self, page: Page, cmd: Text) {
         self.open(page);
+        if matches!(page, Page::Ranks | Page::HubMaps) {
+            self.shortcut(cmd);
+        }
         if page.search_maps() {
             self.live.query = carve_plugins::command::CommandTable::player(&cmd)
                 .ok()
@@ -216,6 +220,22 @@ impl Lobby {
                 }
                 ensure!(!dest.locked, "Channel locked");
                 Ok(Intent::Navigate(dest.to.context("Unavailable")?))
+            }
+            Page::HubMaps if self.live.sheet.is_none() => self.browsing(BrowseAction::Map(i)),
+            Page::Ranks if self.live.sheet.is_none() => {
+                if !self.browse.jump.is_empty() {
+                    return self.browsing(BrowseAction::Find);
+                }
+                let r = self
+                    .browse
+                    .records
+                    .as_ref()
+                    .context("Waiting for records")?;
+                self.browsing(BrowseAction::Record {
+                    generation: r.generation,
+                    index: i.try_into()?,
+                    spec: true,
+                })
             }
             Page::Ranks => self.choose(Choice::Watch(i.try_into()?)),
             Page::HubMaps if self.options.connect.is_none() => {

@@ -114,11 +114,18 @@ impl Canvas<'_> {
             && m.page == Page::Home
             && m.root()
             && m.directory == Directory::Hubs;
-        let action = if quit { Action::Quit } else { Action::Back };
+        let direct = m.page == Page::Ranks && m.browse.direct && m.has_session();
+        let action = if quit {
+            Action::Quit
+        } else if direct {
+            Action::Resume
+        } else {
+            Action::Back
+        };
         let hot = self.hit(m, [end - 113., y - 21., 118., 42.], action);
         let label = if quit {
             "Quit"
-        } else if m.has_session() && m.root() {
+        } else if m.has_session() && (m.root() || direct) {
             "Esc  Resume"
         } else {
             "Esc  Back"
@@ -142,7 +149,11 @@ impl Canvas<'_> {
             Page::Maps => self.maps(m, a),
             Page::Connect => self.direct(m, a),
             Page::Settings | Page::Binds => self.settings(m, a),
-            Page::Ranks | Page::Practice if !m.has_session() => self.no_course(m, a),
+            Page::Ranks | Page::Practice if !m.has_session() && !m.live.current_hub => {
+                self.no_course(m, a)
+            }
+            Page::Ranks if m.live.sheet.is_none() => self.record_page(m, a),
+            Page::HubMaps if m.live.sheet.is_none() => self.hub_maps(m, a),
             Page::Practice => self.practice(m, a),
             _ => self.table_page(m, a),
         }
@@ -150,7 +161,7 @@ impl Canvas<'_> {
             self.quick(m);
         }
     }
-    fn destinations(&mut self, m: &mut Menu<'_>, mut a: Area) {
+    pub(super) fn workspace(&mut self, m: &mut Menu<'_>, a: Area) {
         let y = a.top - 41.;
         self.chip(
             m,
@@ -185,15 +196,18 @@ impl Canvas<'_> {
             [a.x, a.top, 119., 36.],
             Action::Open(Page::Home),
             "Channels",
-            true,
+            m.page == Page::Home,
         );
         self.chip(
             m,
             [a.x + 123., a.top, 94., 36.],
             Action::Open(Page::HubMaps),
             "Maps",
-            false,
+            m.page == Page::HubMaps,
         );
+    }
+    fn destinations(&mut self, m: &mut Menu<'_>, mut a: Area) {
+        self.workspace(m, a);
         a.top += 54.;
         let rh = a.rows(m, 76., 0.).min(92.);
         for i in m.out.offset..(m.out.offset + m.out.visible).min(m.count()) {

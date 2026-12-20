@@ -85,6 +85,14 @@ impl Lobby {
                 p.add("Style", style.label(), Action::Style(style));
             }
         }
+        if self.live.current_hub {
+            self.browse.find_maps(&p.query);
+            if let Some(matches) = &self.browse.matches {
+                for (i, map) in matches.rows.iter().enumerate() {
+                    p.add("Hub map", &map.map, Action::Browse(BrowseAction::Result(i)));
+                }
+            }
+        }
         p.add("Play", "Hubs", Action::Open(Page::Home));
         for (i, e) in self.hubs.iter().enumerate() {
             p.add("Hub", &e.name, Action::Hub(i));
@@ -126,6 +134,10 @@ impl Lobby {
             Escape | KeyK if k == Escape || ctrl => {
                 let resume = p.resume;
                 self.palette = None;
+                self.browse.close_palette();
+                if self.page == Page::Ranks {
+                    self.request_table();
+                }
                 self.hover = None;
                 self.hits.clear();
                 if resume {

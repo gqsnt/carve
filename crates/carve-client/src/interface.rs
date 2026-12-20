@@ -63,6 +63,8 @@ pub enum Intent {
     Studio,
     Command(Text),
     Navigate(carve_net::world::Navigate),
+    Browse(carve_net::browse::Ask),
+    Panel(Text),
     Ask(carve_net::menu::Ask, carve_net::menu::Kind),
     Zones,
     Console,

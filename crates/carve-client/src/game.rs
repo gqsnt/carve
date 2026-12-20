@@ -158,6 +158,22 @@ impl Game {
         self.link.notice_after(seen)
     }
 
+    pub fn browse(&mut self, request: carve_net::browse::Request) -> Result<()> {
+        self.link.browse(request)
+    }
+    pub fn take_browse(&mut self) -> Option<carve_net::browse::Response> {
+        self.link.take_browse()
+    }
+    pub fn poll_menu(&mut self) -> Result<()> {
+        if let Some(view) = self.link.poll_menu()? {
+            let cut = changed_camera(&self.view, &view);
+            self.view = view;
+            if cut {
+                self.cut(true)
+            }
+        }
+        Ok(())
+    }
     pub fn sheet(&self) -> Option<&carve_net::menu::Sheet> {
         self.link.sheet()
     }

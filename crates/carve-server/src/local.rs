@@ -37,6 +37,19 @@ impl Local {
     pub fn id(&self) -> usize {
         self.id
     }
+    /// Poll the asynchronous replay decoder while the local menu has
+    /// frozen the simulation. No movement, timer or input tick is consumed.
+    pub fn poll_menu(&mut self) -> Result<Option<View>> {
+        if self
+            .server
+            .session(self.id)
+            .is_none_or(|s| s.archive.is_none())
+        {
+            return Ok(None);
+        }
+        self.server.finish_archive(self.id);
+        self.view().map(Some)
+    }
     pub fn view(&self) -> Result<View> {
         self.server.view(self.id, 0).context("local player left")
     }
