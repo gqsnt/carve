@@ -725,7 +725,7 @@ impl Session {
             play.ui
                 .protection
                 .score_state(play.game.controls.scores, play.game.view.world_epoch);
-            let action = play.ui.protection.poll(play.game.attempt(), now);
+            let action = play.ui.protection.poll_game(&play.game, now);
             if action != Intent::None {
                 return self.intent(action);
             }

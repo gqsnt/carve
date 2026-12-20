@@ -392,9 +392,13 @@ impl Canvas<'_> {
                     PAPER,
                 );
             }
+            Confirmation::PressAgain => {
+                self.rect([x - 130., y - 18., 260., 36.], 8., INK);
+                self.center(Small, "Press again within 1.5s", x, y, PAPER);
+            }
             Confirmation::Hold(progress) => {
                 self.rect([x - 115., y - 18., 230., 36.], 8., INK);
-                self.center(Small, "Hold to leave this run", x + 12., y, PAPER);
+                self.center(Small, "Hold or press again", x + 12., y, PAPER);
                 let point = |t: f32| {
                     let (s, c) = (t * std::f32::consts::TAU).sin_cos();
                     [x - 94. + 9. * s, y - 9. * c]

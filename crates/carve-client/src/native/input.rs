@@ -456,7 +456,8 @@ impl Session {
         let key = Key::code(k);
         let chord = key.chord(self.lobby.modifiers & !key.modifier());
         if !down && let Screen::Game(p) = &mut self.screen {
-            p.ui.protection.release(key.button);
+            p.ui.protection
+                .release(key.button, std::time::Instant::now());
             p.game.controls.key(key, false);
             Scrub::reconcile(&p.game, &mut p.ui);
             p.ui.protection
@@ -627,7 +628,8 @@ impl Session {
                 Scrub::release(&mut p.ui);
             }
             let key = Key::mouse(button);
-            p.ui.protection.release(key.button);
+            p.ui.protection
+                .release(key.button, std::time::Instant::now());
             p.game.controls.key(key, false);
             Scrub::reconcile(&p.game, &mut p.ui);
             p.ui.protection

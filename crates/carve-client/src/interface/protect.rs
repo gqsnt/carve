@@ -13,6 +13,7 @@ use carve_sim::game::Phase;
 use std::time::Instant;
 
 const HOLD: Duration = Duration::from_millis(350);
+const DOUBLE_TAP: Duration = Duration::from_millis(1500);
 const REPEAT: Duration = Duration::from_secs(3);
 const WHEEL_GAP: Duration = Duration::from_millis(250);
 
@@ -190,6 +191,7 @@ impl Intent {
 
 struct Pending {
     button: Option<Button>,
+    released: bool,
     started: Instant,
     last_event: Instant,
     action: Intent,
@@ -200,6 +202,7 @@ struct Pending {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Confirmation {
     Hold(f32),
+    PressAgain,
     Repeat,
 }
 
@@ -263,14 +266,22 @@ impl Protection {
         if !action.protected() {
             return action;
         }
-        if button.is_none()
-            && let Some(mut p) = prior
-            && p.button.is_none()
+        if let Some(mut p) = prior
+            && p.button == button
             && p.action == action
             && p.attempt == attempt
         {
             let elapsed = now.saturating_duration_since(p.started);
-            if elapsed <= REPEAT {
+            if button.is_some() {
+                if !p.released {
+                    // A repeat event neither confirms nor restarts a hold.
+                    self.pending = Some(p);
+                    return Intent::None;
+                }
+                if now.saturating_duration_since(p.last_event) <= DOUBLE_TAP {
+                    return action;
+                }
+            } else if elapsed <= REPEAT {
                 if now.saturating_duration_since(p.last_event) < WHEEL_GAP {
                     p.last_event = now;
                     self.pending = Some(p);
@@ -281,6 +292,7 @@ impl Protection {
         }
         self.pending = Some(Pending {
             button,
+            released: false,
             started: now,
             last_event: now,
             action,
@@ -293,31 +305,47 @@ impl Protection {
     pub fn cancel(&mut self) {
         self.pending = None;
     }
-    pub fn release(&mut self, button: Button) {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.button == Some(button))
+    pub fn release(&mut self, button: Button, now: Instant) {
+        if let Some(p) = &mut self.pending
+            && p.button == Some(button)
+            && !p.released
+            && now.saturating_duration_since(p.started) < HOLD
         {
-            self.cancel();
+            p.released = true;
+            p.last_event = now;
         }
+        // At or beyond HOLD a slow frame may not yet have polled the
+        // completed hold. Leave it ready for the next validated poll.
     }
     pub fn prompt(&self, now: Instant) -> Option<Confirmation> {
         let p = self.pending.as_ref()?;
         let elapsed = now.saturating_duration_since(p.started);
         match p.button {
+            Some(_) if p.released => (now.saturating_duration_since(p.last_event) <= DOUBLE_TAP)
+                .then_some(Confirmation::PressAgain),
             Some(_) => Some(Confirmation::Hold(
                 (elapsed.as_secs_f32() / HOLD.as_secs_f32()).min(1.),
             )),
             None => (elapsed <= REPEAT).then_some(Confirmation::Repeat),
         }
     }
-    pub fn poll(&mut self, attempt: u64, now: Instant) -> Intent {
+    pub fn poll_game(&mut self, game: &Game, now: Instant) -> Intent {
+        if !Self::deep(game.stance(), game.view.hud) {
+            self.cancel();
+            return Intent::None;
+        }
+        self.poll(game.attempt(), now)
+    }
+
+    fn poll(&mut self, attempt: u64, now: Instant) -> Intent {
         if let Some(p) = &self.pending {
             let elapsed = now.saturating_duration_since(p.started);
-            if p.attempt != attempt || p.button.is_none() && elapsed > REPEAT {
+            if p.attempt != attempt
+                || p.button.is_none() && elapsed > REPEAT
+                || p.released && now.saturating_duration_since(p.last_event) > DOUBLE_TAP
+            {
                 self.cancel();
-            } else if p.button.is_some() && elapsed >= HOLD {
+            } else if p.button.is_some() && !p.released && elapsed >= HOLD {
                 let action = p.action;
                 self.cancel();
                 return action;
@@ -520,8 +548,10 @@ mod tests {
                 Some(Confirmation::Hold(0.5))
             );
             assert_eq!(guard.poll(5, end - Duration::from_millis(1)), Intent::None);
-            guard.release(key);
+            guard.release(key, end - Duration::from_millis(1));
             assert_eq!(guard.poll(5, end), Intent::None);
+            assert_eq!(guard.prompt(end), Some(Confirmation::PressAgain));
+            guard.cancel();
             assert_eq!(guard.confirm(action, Some(key), 5, start), Intent::None);
             assert_eq!(guard.poll(6, end), Intent::None);
             assert_eq!(guard.confirm(action, Some(key), 6, start), Intent::None);
@@ -529,6 +559,81 @@ mod tests {
             assert_eq!(guard.poll(6, end), Intent::None);
         }
     }
+    #[test]
+    fn protected_bind_confirms_only_a_full_hold_or_a_fresh_second_press() -> Result<()> {
+        let key = Button::Code(KeyCode::KeyR);
+        let other = Button::Code(KeyCode::KeyP);
+        let action = Intent::Command(Text::from("!r")?);
+        let t = Instant::now();
+        let up = t + Duration::from_millis(120);
+        let late = up + DOUBLE_TAP + Duration::from_nanos(1);
+        let tap = || {
+            let mut p = Protection::default();
+            assert_eq!(p.confirm(action, Some(key), 7, t), Intent::None);
+            p.release(key, up);
+            assert_eq!(p.prompt(up), Some(Confirmation::PressAgain));
+            p
+        };
+        let mut p = tap();
+        assert_eq!(p.poll(7, t + HOLD), Intent::None);
+        p.release(key, up + HOLD);
+        assert_eq!(p.prompt(late), None);
+        assert_eq!(p.poll(7, late), Intent::None);
+        assert!(p.pending.is_none());
+        assert_eq!(tap().confirm(action, Some(key), 7, late), Intent::None);
+        for delay in [Duration::from_millis(40), DOUBLE_TAP] {
+            let mut p = tap();
+            assert_eq!(p.confirm(action, Some(key), 7, up + delay), action);
+            assert_eq!(p.poll(7, up + delay + HOLD), Intent::None);
+        }
+        let mut p = Protection::default();
+        for dt in [0, 100, 349] {
+            assert_eq!(
+                p.confirm(action, Some(key), 7, t + Duration::from_millis(dt)),
+                Intent::None
+            );
+        }
+        assert_eq!(p.poll(7, t + HOLD), action);
+        assert_eq!(p.poll(7, t + HOLD), Intent::None);
+        let mut p = tap();
+        assert_eq!(p.poll(8, up), Intent::None);
+        assert!(p.pending.is_none());
+        assert_eq!(tap().confirm(action, Some(key), 8, up), Intent::None);
+        let mut p = tap();
+        assert_eq!(p.confirm(action, Some(other), 7, up), Intent::None);
+        assert_eq!(p.confirm(action, Some(key), 7, up), Intent::None);
+        assert_eq!(
+            p.confirm(Intent::Overlay, Some(Button::Code(KeyCode::Escape)), 7, up),
+            Intent::Overlay
+        );
+        assert!(p.pending.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn crossing_finish_cancels_both_protected_bind_gestures() -> Result<()> {
+        let mut game = Game::local(
+            crate::test_level::cinema(carve_db::Sqlite::memory()?)?,
+            Default::default(),
+        )?;
+        let key = Button::Code(KeyCode::KeyR);
+        let action = Intent::Command(Text::from("!r")?);
+        let t = Instant::now();
+        for released in [false, true] {
+            game.view.hud.phase = Phase::Running;
+            game.view.hud.elapsed_ns = 6_000_000_000;
+            let mut guard = Protection::default();
+            assert_eq!(guard.request(&game, action, Some(key), t), Intent::None);
+            if released {
+                guard.release(key, t);
+            }
+            game.view.hud.phase = Phase::Finished;
+            assert_eq!(guard.poll_game(&game, t + HOLD), Intent::None);
+            assert!(guard.pending.is_none());
+        }
+        Ok(())
+    }
+
     #[test]
     fn typed_and_wheel_confirm_only_the_same_action_and_attempt_within_three_seconds() -> Result<()>
     {
@@ -577,7 +682,7 @@ mod tests {
             assert_eq!(guard.confirm(action, None, 5, start), Intent::None);
             assert_eq!(guard.prompt(start), Some(Confirmation::Repeat));
             assert_eq!(guard.poll(5, start + HOLD), Intent::None);
-            guard.release(Button::Code(KeyCode::Enter));
+            guard.release(Button::Code(KeyCode::Enter), start + HOLD);
             assert_eq!(guard.confirm(action, None, 5, start + REPEAT), action);
             assert_eq!(guard.prompt(start + REPEAT), None);
             assert_eq!(guard.confirm(action, None, 5, start), Intent::None);
