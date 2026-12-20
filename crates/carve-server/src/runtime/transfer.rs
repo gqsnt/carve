@@ -237,12 +237,18 @@ impl ServerRuntime {
                         // A late worker result cannot replace the failure notice.
                         s.browse.renew();
                         s.browse.waiting = false;
-                        peer.link.browse = Default::default();
+                        peer.link.retire_browse();
                         peer.link.navigation = None;
                         leaves.push((i, s.session, request.serial));
                         continue;
                     }
-                    if !peer.link.browse.is_empty()
+                    if !peer.link.replies.is_empty()
+                        && let Some(s) = w.game.server.session_mut(p)
+                    {
+                        peer.link.flush_browse(&mut s.browse);
+                    }
+                    if peer.link.replies.is_empty()
+                        && !peer.link.browse.is_empty()
                         && now >= peer.link.browse_at
                         && !reads.is_full()
                         && let Some(s) = w.game.server.session(p)

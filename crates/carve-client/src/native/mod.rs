@@ -394,7 +394,7 @@ impl Session {
         self.transfer.cancel();
         self.clear_load();
         self.lobby.live = Default::default();
-        self.lobby.browse = Default::default();
+        self.lobby.browse.leave();
         self.lobby.sync_visitor(&mut visitor);
         self.lobby.open(Page::Home);
         self.display

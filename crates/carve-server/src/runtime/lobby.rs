@@ -199,7 +199,7 @@ impl ServerRuntime {
         link.travel = None;
         link.enter = None;
         link.navigation = None;
-        link.browse = Default::default();
+        link.retire_browse();
         let id = s.session;
         let visitor = Box::new(Visitor {
             account: s.runner.id,
@@ -224,7 +224,9 @@ impl ServerRuntime {
         let mut moves = ArrayVec::<_, { carve_net::MAX_RUNNERS }>::new();
         for (&id, v) in &mut self.lobby.sessions {
             let l = &mut v.link;
+            l.flush_browse(&mut v.browse);
             if !reads.is_full()
+                && l.replies.is_empty()
                 && !v.browse.waiting
                 && !l.state.sending(carve_net::reliable::Extension::Browse)
                 && now >= l.browse_at

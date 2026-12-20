@@ -43,6 +43,7 @@ pub(crate) struct Authority {
     pub generation: u32,
     pub waiting: bool,
     pins: Option<Box<Pins>>,
+    pending: Option<Box<Pins>>,
 }
 
 struct Pins {
@@ -59,10 +60,11 @@ impl Authority {
     /// Failed searches keep the current page on screen. Only a successful
     /// replacement may revoke its pins, including an inactive map or catalog.
     pub fn published(&mut self, page: &Page) {
-        if !matches!(page, Page::Records(r)
-            if self.pins.as_ref().is_some_and(|p| p.generation == r.generation))
-        {
-            self.pins = None;
+        if !matches!(page, Page::Notice(_)) {
+            self.pins = self
+                .pending
+                .take()
+                .filter(|p| matches!(page, Page::Records(r) if p.generation == r.generation));
         }
     }
     fn resolve(&self, generation: u32, index: u8, origin: Board) -> Result<RecordId> {
@@ -356,16 +358,18 @@ impl World {
             styles: wire::ALL_STYLES,
         };
         let window = self.active_records(pick)?;
-        let records = self.session_mut(id).context("Disconnected")?.pin(window);
+        let session = self.session_mut(id).context("Disconnected")?;
+        let page = Page::Records(session.pin(window));
+        session.browse.published(&page);
         Ok(Some(Response {
             serial: request.serial,
-            page: Page::Records(records),
+            page,
         }))
     }
 }
 impl Session {
     pub(crate) fn pin(&mut self, window: Window) -> Box<Records> {
-        self.browse.pins = Some(Box::new(Pins {
+        self.browse.pending = Some(Box::new(Pins {
             generation: window.records.generation,
             origin: self.runner.board(),
             ids: window.ids,

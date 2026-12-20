@@ -7,7 +7,43 @@ use carve_net::{
 mod worker;
 pub(super) use worker::Worker;
 
+// Eight action notices plus one reserved slot for the single outstanding
+// read. No new read can start while a reply is waiting for publication.
+const NOTICES: usize = 8;
+
+fn flush(
+    replies: &mut VecDeque<Response>,
+    state: &mut carve_net::reliable::Channel,
+    authority: &mut crate::browse::Authority,
+) {
+    if state.sending(Extension::Browse) {
+        return;
+    }
+    let Some(mut reply) = replies.pop_front() else {
+        return;
+    };
+    let bytes = reply.encode().or_else(|| {
+        reply.page = Page::Notice(Text::from("Invalid record data").unwrap_or_default());
+        reply.encode()
+    });
+    if let Some(data) = bytes
+        && state.publish_extension(Extension::Browse, data).is_ok()
+    {
+        authority.published(&reply.page);
+    }
+}
+
 impl crate::endpoint::Link {
+    pub(super) fn flush_browse(&mut self, authority: &mut crate::browse::Authority) {
+        flush(&mut self.replies, &mut self.state, authority);
+    }
+
+    pub(super) fn retire_browse(&mut self) {
+        self.browse = Default::default();
+        self.replies.clear();
+        self.state.retire_extension(Extension::Browse);
+    }
+
     pub(crate) fn notice(&mut self, serial: u32, args: std::fmt::Arguments<'_>) {
         use std::fmt::Write;
         let mut text = Text::new();
@@ -16,13 +52,11 @@ impl crate::endpoint::Link {
             let _ = text.try_push_str("Request unavailable");
         }
         let serial = if serial == 0 { u32::MAX } else { serial };
-        if let Some(data) = (Response {
-            serial,
-            page: Page::Notice(text),
-        })
-        .encode()
-        {
-            let _ = self.state.publish_extension(Extension::Browse, data);
+        if self.replies.len() < NOTICES {
+            self.replies.push_back(Response {
+                serial,
+                page: Page::Notice(text),
+            });
         }
     }
 }
@@ -86,14 +120,9 @@ impl ServerRuntime {
 
     fn respond(&mut self, id: SessionId, serial: u32, page: Result<Page>) {
         let pos = self.locate(id);
-        let result = page.and_then(|mut page| {
+        let result = page.map(|mut page| {
             self.decorate(pos.map(|v| v.0), &mut page);
-            let reply = Response { serial, page };
-            let data = reply.encode().context("Invalid record data")?;
-            self.authority(id)
-                .context("Not connected")?
-                .published(&reply.page);
-            Ok(data)
+            Response { serial, page }
         });
         let Some(link) = (if let Some((i, p)) = pos {
             self.worlds[i].game.peers[p].as_mut().map(|p| &mut p.link)
@@ -103,8 +132,10 @@ impl ServerRuntime {
             return;
         };
         match result {
-            Ok(data) => {
-                let _ = link.state.publish_extension(Extension::Browse, data);
+            Ok(reply) => {
+                if link.replies.len() <= NOTICES {
+                    link.replies.push_back(reply);
+                }
             }
             Err(e) => link.notice(serial, format_args!("{e}")),
         }
@@ -242,4 +273,57 @@ impl ServerRuntime {
         self.authority(id).context("Not connected")?.waiting = true;
         Ok(None)
     }
+}
+
+#[test]
+fn notices_and_fragmented_pages_wait_for_complete_ack_in_both_orders() -> Result<()> {
+    use carve_net::{Name, reliable::Channel};
+    let page = Response {
+        serial: 1,
+        page: Page::Catalog(Box::new(wire::Catalog {
+            total: wire::MAPS as u32,
+            page: 1,
+            board_label: Name::from("Main")?,
+            rows: (0..wire::MAPS)
+                .map(|i| wire::Map {
+                    map: Text::from(&format!("{i:0192}")).unwrap(),
+                    ..Default::default()
+                })
+                .collect(),
+        })),
+    };
+    let notice = Response {
+        serial: 2,
+        page: Page::Notice(Text::from("Room request cancelled")?),
+    };
+    let mut tx = Channel::server();
+    let mut rx = Channel::default();
+    let mut authority = crate::browse::Authority::default();
+    for order in [[&page, &notice], [&notice, &page]] {
+        let mut replies = VecDeque::from(order.map(Clone::clone));
+        for expected in order {
+            flush(&mut replies, &mut tx, &mut authority);
+            let mut packets = vec![];
+            tx.emit(1, 1, false, |p| packets.push(p.clone()))
+                .context("emit")?;
+            if expected == &page {
+                assert!(packets.len() > 1);
+            }
+            let mut delivered = None;
+            for packet in packets.iter().rev() {
+                let remaining = replies.len();
+                flush(&mut replies, &mut tx, &mut authority);
+                assert_eq!(remaining, replies.len());
+                let response = rx.receive(&decode(packet).context("fragment")?, false)?;
+                if let Some((_, data)) = response.extension {
+                    delivered = Response::decode(&data);
+                }
+                let ack = response.ack.context("ack")?;
+                tx.receive(&decode(&ack).context("ack packet")?, true)?;
+            }
+            assert_eq!(delivered.as_ref(), Some(expected));
+            assert!(tx.settled());
+        }
+    }
+    Ok(())
 }

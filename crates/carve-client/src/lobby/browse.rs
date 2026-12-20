@@ -61,6 +61,14 @@ pub struct Browse {
 }
 
 impl Browse {
+    /// Leave changes the seat, but keeps the reliable channel alive.
+    pub fn leave(&mut self) {
+        *self = Self {
+            next_serial: self.next_serial,
+            ..Self::default()
+        };
+    }
+
     pub fn request(&mut self, ask: Ask) -> Request {
         // Zero is invalid. The maximum is reserved for unsolicited notices.
         self.next_serial = if self.next_serial >= u32::MAX - 1 {
@@ -706,4 +714,14 @@ mod tests {
         }
         Ok(())
     }
+}
+
+#[test]
+fn leave_retires_the_page_but_keeps_browse_serials() {
+    let mut b = Browse::default();
+    let first = b.request(Ask::Leave);
+    b.send(Ask::Status);
+    b.leave();
+    assert!(b.actions.is_empty() && b.queued.is_none() && !b.pending);
+    assert_eq!(b.request(Ask::Status).serial, first.serial + 1);
 }

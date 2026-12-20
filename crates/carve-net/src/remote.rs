@@ -119,6 +119,18 @@ struct Sync {
     installed: u32,
 }
 impl Sync {
+    fn leave(&mut self) {
+        // Keep the reliable generations (including a retry of the final
+        // Leave), but no world selections or subscriptions.
+        self.ssj_enabled = false;
+        self.lane.retire_extension(reliable::Extension::WatchAsk);
+        self.watch_meta = None;
+        self.watch_samples = None;
+        self.run_status = None;
+        self.requests = Default::default();
+        self.browse.clear();
+    }
+
     fn watch(&mut self, ask: watch::WatchAsk) -> Result<()> {
         self.lane
             .publish_extension(reliable::Extension::WatchAsk, ask.encode())?;
@@ -1060,6 +1072,7 @@ impl Remote {
                             self.events = Default::default();
                             self.lobby_clock = Instant::now();
                             self.heartbeat = self.lobby_clock;
+                            self.sync.leave();
                             self.sync.lane.rebase(0);
                             self.waiting = None;
                             break;
@@ -1279,5 +1292,23 @@ fn catalog_only_retries_rate_limits_and_stops_on_cancel() -> Result<()> {
         .is_err()
     );
     assert_eq!(calls, 4);
+    Ok(())
+}
+
+#[test]
+fn leaving_retires_queued_browse_and_watch_subscriptions() -> Result<()> {
+    let mut sync = Sync::default();
+    sync.watch(watch::WatchAsk { ssj_enabled: true })?;
+    sync.browse.push_back(browse::Response {
+        serial: 2,
+        page: browse::Page::Notice(Text::from("old")?),
+    });
+    sync.requests.push(browse::Request {
+        serial: 3,
+        ask: browse::Ask::Status,
+    })?;
+    sync.leave();
+    assert!(sync.browse.is_empty() && sync.requests.is_empty());
+    assert!(!sync.ssj_enabled && !sync.lane.sending(reliable::Extension::WatchAsk));
     Ok(())
 }
