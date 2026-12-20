@@ -1694,3 +1694,39 @@ fn empty_lazy_head_discards_final_vote_before_wake() -> Result<()> {
     assert!(hub.channel(2).due.is_none());
     Ok(())
 }
+
+#[cfg(feature = "postgres")]
+fn pg_fleet() -> Result<(Fixture, ServerConfig, carve_db::StorageService)> {
+    use carve_db::{FileBlobStore, StorageService};
+    let scratch = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scratch")
+        .canonicalize()?;
+    let root = PathBuf::from(std::env::var("PGHOST")?).canonicalize()?;
+    let dsn = std::env::var("CARVE_TEST_POSTGRES")?;
+    ensure!(
+        root.parent() == Some(&scratch)
+            && root.join("data/postmaster.pid").is_file()
+            && dsn
+                == format!(
+                    "host={} dbname=postgres user={}",
+                    root.display(),
+                    std::env::var("PGUSER")?
+                ),
+        "private test cluster required"
+    );
+    let (f, mut c) = fleet()?;
+    c.postgres_env = Some("CARVE_TEST_POSTGRES".into());
+    c.blob_dir = Some(root.join("blobs"));
+    let primary =
+        StorageService::postgres(&dsn, FileBlobStore::new(root.join("blobs"))?, &c.mapcycle)?;
+    let mut local = Sqlite::open(&c.database)?;
+    for (i, name) in c.mapcycle.iter().take(2).enumerate() {
+        let directory = 42 + i as u32;
+        let mut db = primary.world(name, directory)?;
+        let old = local.map(name, directory)?;
+        let map = db.map(name, directory)?;
+        db.replace_zones(map, &local.zones(old)?)?;
+    }
+    primary.observe_drained(|| Ok(()))?;
+    Ok((f, c, primary))
+}

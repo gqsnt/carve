@@ -1,4 +1,5 @@
 use super::*;
+mod worker;
 use carve_net::{
     Name,
     browse::{Ask, Jump, Page, Request},

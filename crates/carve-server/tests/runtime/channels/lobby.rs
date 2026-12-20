@@ -470,33 +470,8 @@ fn sqlite_solo_proofs_survive_close_and_disconnect() -> Result<()> {
 #[test]
 #[ignore = "tools/bench/pg-cluster.sh, disposable PostgreSQL 18 only"]
 fn pg_solo_proofs_survive_close_and_disconnect() -> Result<()> {
-    use carve_db::{FileBlobStore, StorageService};
-    let scratch = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../scratch")
-        .canonicalize()?;
-    let root = PathBuf::from(std::env::var("PGHOST")?).canonicalize()?;
-    let dsn = std::env::var("CARVE_TEST_POSTGRES")?;
-    ensure!(
-        root.parent() == Some(&scratch)
-            && root.join("data/postmaster.pid").is_file()
-            && dsn
-                == format!(
-                    "host={} dbname=postgres user={}",
-                    root.display(),
-                    std::env::var("PGUSER")?
-                ),
-        "private test cluster required"
-    );
-    let (_f, mut c) = fleet()?;
-    c.postgres_env = Some("CARVE_TEST_POSTGRES".into());
-    c.blob_dir = Some(root.join("blobs"));
-    let primary =
-        StorageService::postgres(&dsn, FileBlobStore::new(root.join("blobs"))?, &c.mapcycle)?;
-    let mut local = Sqlite::open(&c.database)?;
+    let (_f, c, primary) = pg_fleet()?;
     let mut db = primary.world(&c.mapcycle[0], 42)?;
-    let old = local.map(&c.mapcycle[0], 42)?;
-    let map = db.map(&c.mapcycle[0], 42)?;
-    db.replace_zones(map, &local.zones(old)?)?;
-    primary.observe_drained(|| Ok(()))?;
+    let dsn = std::env::var("CARVE_TEST_POSTGRES")?;
     certified_solo(c, ledger::Source::Postgres(dsn), &mut *db)
 }
