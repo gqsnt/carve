@@ -13,10 +13,7 @@ pub(crate) struct Diagnostics {
     pub fps: f32,
     pub network: Option<(carve_net::NetworkStats, Duration)>,
 }
-use carve_sim::{
-    Physics, Weapon,
-    game::{Phase, Step},
-};
+use carve_sim::{Physics, Weapon, game::Step};
 use std::time::Duration;
 
 #[derive(Default, Copy, Clone)]
@@ -95,7 +92,7 @@ pub(crate) struct Motion {
     pub capped: bool,
     pub prespeed: Prespeed,
     pub accel: [f32; 3],
-    pub spectator: super::spectator::Spectator,
+    pub indicators: super::spectator::Indicators,
     pub cadence: HudCadence,
     serial: u32,
     acceleration: Acceleration,
@@ -123,10 +120,11 @@ impl Motion {
         self.cadence.revision = revision;
         self.cadence.paused = paused;
         if v.hud.watching.is_some() {
-            self.spectator.observe(v, cfg.rate);
+            self.indicators.observe(v, cfg.rate);
             self.snap(v);
             return;
         }
+        self.indicators.start(v.player.yaw);
         self.snap(v);
         self.capped = v.player.velocity.z.abs() >= cfg.max_velocity * 0.95;
         self.show_vz = !v.player.grounded() && v.player.velocity.z.abs() >= 120.;
@@ -143,8 +141,8 @@ impl Motion {
         // must never advance the spectator clock.
         let ticks = self.cadence.ticks_since(v);
         let dt = u64::from(ticks) * u64::from(cfg.rate.interval().subsec_nanos());
-        self.spectator.observe(v, cfg.rate);
-        let discontinuity = self.show_vz != self.spectator.vertical.is_some();
+        self.indicators.observe(v, cfg.rate);
+        let discontinuity = self.show_vz != self.indicators.vertical.is_some();
         self.sample(v, dt, discontinuity);
     }
 
@@ -171,8 +169,8 @@ impl Motion {
         let speed = vh(v);
         if v.hud.watching.is_some() {
             self.vh = speed.round() as i32;
-            self.show_vz = self.spectator.vertical.is_some();
-            self.vz = self.spectator.vertical.unwrap_or(0);
+            self.show_vz = self.indicators.vertical.is_some();
+            self.vz = self.indicators.vertical.unwrap_or(0);
             self.capped = false;
         } else {
             // Suppress sub-digit jitter, but never filter a transition.
@@ -190,6 +188,13 @@ impl Motion {
             self.watch(v, cfg);
             return;
         }
+        let held = v.player.old_buttons
+            | if step.movement.jumped {
+                carve_sim::buttons::JUMP
+            } else {
+                0
+            };
+        self.indicators.tick(v.player.yaw, held, cfg.rate);
         let dt = u64::from(cfg.rate.interval().subsec_nanos());
         self.ns += dt;
         let speed = vh(v);
@@ -249,16 +254,12 @@ impl Fade {
 pub(crate) struct Flow {
     cut: Option<u32>,
     pub tint: f32,
-    context: Fade,
     peek: Fade,
     vertical: Fade,
     active: Weapon,
     flash: Duration,
 }
 impl Flow {
-    pub fn context(&self) -> f32 {
-        self.context.value().max(self.peek())
-    }
     pub fn peek(&self) -> f32 {
         self.peek.value()
     }
@@ -273,12 +274,7 @@ impl Flow {
             .hud
             .watching
             .map_or(v.player.equipment.active, |w| w.weapon);
-        let card = matches!(
-            v.hud.phase,
-            Phase::Ready | Phase::Finished | Phase::Practice | Phase::Idle
-        );
         if self.cut.is_none() {
-            self.context.0 = if card { 1. } else { 0. };
             self.peek.0 = if peek { 1. } else { 0. };
         }
         if self.cut != Some(motion.serial) {
@@ -290,7 +286,6 @@ impl Flow {
         }
         self.tint +=
             (motion.acceleration.target - self.tint) * (1. - (-dt.as_secs_f32() / 0.06).exp());
-        self.context.update(dt, card, 160, 200);
         self.peek.update(dt, peek, 90, 120);
         self.vertical.update(dt, motion.show_vz, 120, 120);
         self.flash = if self.active != active {
@@ -306,7 +301,7 @@ impl Flow {
 mod tests {
     use super::*;
     use crate::interface::Interface;
-    use carve_sim::TickRate;
+    use carve_sim::{TickRate, game::Phase};
 
     fn close(actual: f32, want: f32) {
         assert!((actual - want).abs() < 0.00001, "{actual} vs {want}");
@@ -489,30 +484,27 @@ mod tests {
     }
 
     #[test]
-    fn context_peek_weapon_and_history_are_frame_timed() {
+    fn peek_weapon_and_vertical_emphasis_are_frame_timed() {
         let mut v = View::default();
+        v.player.ground = None;
+        v.player.velocity.z = 400.;
         let m = Motion::new(&v, &Physics::SURF);
         let mut f = Flow::default();
         let tick =
             |f: &mut Flow, v: &View, peek, ms| f.update(&m, v, peek, Duration::from_millis(ms));
         tick(&mut f, &v, false, 0);
-        close(f.context(), 1.);
-        v.hud.phase = Phase::Running;
-        tick(&mut f, &v, false, 100);
-        close(f.context(), 0.5);
-        tick(&mut f, &v, false, 100);
-        close(f.context(), 0.);
+        close(f.peek(), 0.);
+        close(f.vertical(), 0.);
+        tick(&mut f, &v, false, 60);
+        close(f.vertical(), 0.5);
+        tick(&mut f, &v, false, 60);
+        close(f.vertical(), 1.);
         tick(&mut f, &v, true, 45);
         close(f.peek(), 0.5);
         tick(&mut f, &v, true, 45);
-        close(f.context(), 1.);
+        close(f.peek(), 1.);
         tick(&mut f, &v, false, 120);
-        close(f.context(), 0.);
-        v.hud.phase = Phase::Practice;
-        tick(&mut f, &v, false, 80);
-        close(f.context(), 0.5);
-        tick(&mut f, &v, false, 80);
-        close(f.context(), 1.);
+        close(f.peek(), 0.);
         v.player.equipment.active = Weapon::Scout;
         tick(&mut f, &v, false, 1);
         close(f.weapon(), 1.);

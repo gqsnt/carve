@@ -1,26 +1,42 @@
-//! Floating marks in the bottom 64 logical pixels above the transport lane.
-//! Each symbol owns its contrast. The open space between keys shows the world.
+//! Shared Play and Watch auxiliary lane. Every key and rail mark owns
+//! its contrast, leaving open space between them for the world.
 use super::*;
 use carve_sim::Mode;
-
-pub(super) const WING: f32 = 156.;
-pub(super) const SHELF: f32 = 128.;
+use telemetry::Readings;
 const RIM: Color = theme::HALO;
 
-pub(super) fn progress(g: &Game, ui: &Interface) -> bool {
-    let h = g.motion.cadence.hud;
-    ui.mode_hud.show_stage && (h.stages > 1 || h.checkpoints > 0)
-}
-
-pub(super) fn shift(g: &Game, ui: &Interface) -> f32 {
-    if progress(g, ui) || ui.mode_hud.show_sync {
-        0.
-    } else {
-        WING * 0.5
-    }
-}
-
 impl Canvas<'_> {
+    /// Stock anchors are independent of whether the other mark is enabled.
+    /// Reserve scaled half-heights plus a visible gap at larger zoom levels.
+    pub(in crate::render::hud) fn lane(&self, ui: &Interface, watch: bool) -> ([f32; 2], [f32; 2]) {
+        let m = &ui.mode_hud;
+        let p = f32::from(m.layout.actions.percent) * 0.01;
+        let t = f32::from(m.layout.turn.percent) * 0.01;
+        let x = self
+            .anchor(ui, 0.885)
+            .min(self.anchor(ui, 0.995) - 77. * p.max(t));
+        let h = self.size[1];
+        let (mut pad, mut rail) = if watch {
+            (h * 0.768, h * 0.825)
+        } else {
+            (h * 0.835, h * 0.89)
+        };
+        let gap = 22.5 * p + 6. * t + 8.;
+        let limit = if watch {
+            h - 98.
+        } else {
+            h * 0.952 - 0.1 * f32::from(m.layout.weapon.percent) - 6.
+        };
+        if m.show_actions && m.show_turn {
+            rail = rail.max(pad + gap).min(limit - 6. * t);
+            pad = pad.min(rail - gap);
+        } else {
+            rail = rail.min(limit - 6. * t);
+            pad = pad.min(limit - 22.5 * p);
+        }
+        ([x, pad], [x, rail])
+    }
+
     fn chevron(&mut self, [x, y]: [f32; 2], [dx, dy]: [f32; 2], stroke: f32, ink: Color) {
         let tip = [x + 2.5 * dx, y + 2.5 * dy];
         for s in [-4., 4.] {
@@ -33,18 +49,8 @@ impl Canvas<'_> {
         }
     }
 
-    pub(super) fn actions(&mut self, g: &Game, shift: f32) {
-        let Some(w) = g.view.hud.watching else { return };
-        let m = &g.motion.spectator;
-        let buttons = w.buttons
-            | if m.jumping() { JUMP } else { 0 }
-            | if m.overlap() { LEFT | RIGHT } else { 0 };
-        self.pad(g.mode() == Mode::Surf, buttons, shift);
-    }
-
-    pub(in crate::render::hud) fn pad(&mut self, surf: bool, buttons: u32, shift: f32) {
-        let cx = self.size[0] * 0.5 + shift;
-        let y = self.size[1] - 148.;
+    pub(in crate::render::hud) fn pad(&mut self, surf: bool, buttons: u32, [cx, cy]: [f32; 2]) {
+        let y = cy - 11.5;
         let pad = cx - 16.;
         // The pulse preserves single-tick wheel jumps and brief A+D overlaps.
         for (key, x, y, dir) in [
@@ -100,10 +106,8 @@ impl Canvas<'_> {
         }
     }
 
-    pub(in crate::render::hud) fn turn(&mut self, g: &Game, shift: f32) {
-        let x = self.size[0] * 0.5 + shift;
-        let y = self.size[1] - 106.;
-        let r = if g.mode() == Mode::Surf { 67. } else { 55. };
+    pub(in crate::render::hud) fn turn(&mut self, surf: bool, turn: Option<f32>, [x, y]: [f32; 2]) {
+        let r = if surf { 67. } else { 55. };
         self.field = Some([x - r - 9., y - 6., 2. * r + 18., 12.]);
         for (stroke, ink) in [(4.75, RIM), (1.75, SUB)] {
             self.line([x - r, y], [x + r, y], stroke, ink);
@@ -113,62 +117,70 @@ impl Canvas<'_> {
             }
         }
         // Positive Source yaw turns left. A missing derivative has no dot.
-        if let Some(rate) = g.motion.spectator.turn {
+        if let Some(rate) = turn {
             let dot = x - (rate / 240.).clamp(-1., 1.) * (r - 5.);
             self.rect([dot - 5.5, y - 5.5, 11., 11.], 5.5, RIM);
             self.rect([dot - 4., y - 4., 8., 8.], 4., MINT);
         }
     }
 
-    pub(super) fn sync(&mut self, g: &Game, with_stage: bool) {
-        let h = g.motion.cadence.hud;
-        let x = self.size[0] * 0.5 + WING + if with_stage { 108. } else { 0. };
-        let y = self.size[1] - SHELF;
-        let replay = g.view.focus.is_none();
-        // Incident reviews have no input table and no recorded statistics.
-        // A genuine zero with recorded activity must still read 0.0%.
-        let value = if g.view.playback.is_some_and(|p| !p.cin)
-            && (h.jumps, h.strafes, h.sync) == (0, 0, 0)
-        {
-            label!("—")
+    pub(super) fn stage_sync(&mut self, r: &Readings, ui: &Interface) {
+        let s = r.hud;
+        let stage = r.watch && ui.mode_hud.show_stage;
+        let sync = ui.mode_hud.show_sync;
+        let cx = self.size[0] * 0.5;
+        let y = self.size[1]
+            * if r.watch {
+                0.765
+            } else if r.mode == Mode::Bhop {
+                0.908
+            } else {
+                0.762
+            };
+        let sw = if stage { 130. } else { 0. };
+        let tw = if sync {
+            if r.replay { 152. } else { 116. }
         } else {
-            label!("{:.1}%", f32::from(h.sync) / 100.)
+            0.
         };
-        self.field = Some([x - 50., y - 23., 100., 48.]);
-        self.center(
-            if value.as_str() == "—" { Label } else { Time },
-            &value,
-            x,
-            y - 6.,
-            PAPER,
-        );
-        self.center(
-            Small,
-            if replay { "RUN SYNC" } else { "SYNC" },
-            x,
-            y + 16.,
-            SUB,
-        );
-    }
-
-    pub(super) fn stage(&mut self, g: &Game) {
-        let h = g.motion.cadence.hud;
-        let x = self.size[0] * 0.5 + WING;
-        let y = self.size[1] - SHELF;
-        let (value, caption) = if h.stages > 1 {
-            (label!("S{}/{}", h.stage.max(1), h.stages), "STAGE")
-        } else {
-            (label!("{}/{}", h.checkpoint, h.checkpoints), "CHECKPOINT")
-        };
-        self.field = Some([x - 50., y - 23., 100., 48.]);
-        self.center(Time, &value, x, y - 6., PAPER);
-        self.center(Small, caption, x, y + 16., SUB);
+        let gap = if stage && sync { 16. } else { 0. };
+        let width = sw + gap + tw;
+        let x = cx - width * 0.5;
+        self.field = Some([x, y - 13., width, 26.]);
+        if stage {
+            let (cap, value) = if s.stages > 1 {
+                ("STAGE", label!("S{}/{}", s.stage.max(1), s.stages))
+            } else if s.checkpoints > 0 {
+                ("CP", label!("{}/{}", s.checkpoint, s.checkpoints))
+            } else {
+                ("STAGE", label!("S1/1"))
+            };
+            let edge = x + sw - 5.;
+            self.right(Small, cap, edge - self.width(Label, &value) - 8., y, SUB);
+            self.right(Label, &value, edge, y, PAPER);
+        }
+        if stage && sync {
+            self.center(Body, "·", x + sw + gap * 0.5, y, SUB);
+        }
+        if sync {
+            let cap = if r.replay { "RUN SYNC" } else { "SYNC" };
+            let value = r
+                .sync
+                .map_or_else(|| label!("—"), |v| label!("{:.1}%", f32::from(v) / 100.));
+            let edge = x + width - 5.;
+            self.right(Small, cap, edge - self.width(Label, "100.0%") - 6., y, SUB);
+            self.right(Label, &value, edge, y, PAPER);
+        }
     }
 
     pub(super) fn watch_context(&mut self, g: &Game, ui: &Interface) {
         let x = self.anchor(ui, 0.025);
-        let y = self.size[1] * 0.035;
-        let title = label!("{}   ·   {}t", g.arena.name, g.physics.rate.label());
+        let y = self.size[1] * 0.038;
+        let title = match ui.studio.mode() {
+            Some(Mode::Surf) => label!("surf_4am   ·   66.7t"),
+            Some(Mode::Bhop) => label!("bhop_arcane   ·   100t"),
+            None => label!("{}   ·   {}t", g.arena.name, g.physics.rate.label()),
+        };
         self.text(
             Body,
             self.fit(Body, &title, ui.options.safe_zone.width(self.size) * 0.3),

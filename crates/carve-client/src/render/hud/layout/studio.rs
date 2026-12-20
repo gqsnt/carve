@@ -13,7 +13,11 @@ impl Canvas<'_> {
         let i = region as usize;
         self.field = None;
         draw(self);
-        let placement = ui.mode_hud.layout.all()[i];
+        let layout = ui.mode_hud.layout;
+        let mut placement = layout.all()[i];
+        if region == Region::Vertical {
+            placement.percent = (100. * layout.vertical_scale()).round() as u16;
+        }
         if self.data.len() == start || (!ui.in_studio() && placement == Default::default()) {
             return;
         }

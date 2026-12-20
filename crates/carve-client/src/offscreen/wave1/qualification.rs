@@ -280,7 +280,7 @@ fn steady_flow_transitions(gpu: &Gpu, target: &Target) -> Result<()> {
         const FRAMES: u32 = 360;
         timer.reserve(gpu, FRAMES);
         for i in 0..FRAMES {
-            p.game.controls.scores = (20..80).contains(&i);
+            p.game.controls.scores = (20..80).contains(&(i % 120));
             p.game.view.hud.phase = if (160..230).contains(&i) {
                 Phase::Ready
             } else {
@@ -303,13 +303,13 @@ fn steady_flow_transitions(gpu: &Gpu, target: &Target) -> Result<()> {
             if i == 0 || i == FRAMES - 1 {
                 p.hud.check_flow(bhop)?;
             }
-            if i == 70 {
+            if i % 120 == 70 {
                 assert_eq!(p.ui.flow.peek(), 1.);
             }
-            if i == 220 {
-                assert_eq!(p.ui.flow.context(), 1.);
+            if i % 120 == 10 {
+                assert_eq!(p.ui.flow.peek(), 0.);
             }
-            let opacity = p.ui.flow.context();
+            let opacity = p.ui.flow.peek();
             transitions += u32::from(opacity > 0. && opacity < 1.);
             peak = peak.max(p.hud.quads());
             gpu.wait(p.submit_prepared(
@@ -323,7 +323,7 @@ fn steady_flow_transitions(gpu: &Gpu, target: &Target) -> Result<()> {
         let calls = p.hud.calls.get() - calls;
         let owned = total - staging;
         println!(
-            "steady_flow map={name} frames={FRAMES} widgets={} transitions={transitions} tab=1 peak_quads={peak} calls={calls} passes={} all={total} wgpu={staging} owned={owned} errors={}",
+            "steady_flow map={name} frames={FRAMES} widgets={} transitions={transitions} tab=3 peak_quads={peak} calls={calls} passes={} all={total} wgpu={staging} owned={owned} errors={}",
             if bhop { 8 } else { 0 },
             passes.len(),
             gpu.errors()

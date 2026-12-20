@@ -1,5 +1,5 @@
-//! Finite differences of authoritative poses only. A predicted command or
-//! a redraw may see the same source tick many times, especially in slow motion.
+//! Play indicators sample once per accepted input. Watch indicators use
+//! authoritative poses only, even when redraws repeat a slow-motion tick.
 use carve_net::{Avatar, SessionId, View};
 use carve_sim::{TickRate, buttons};
 
@@ -13,8 +13,9 @@ struct Sample {
 }
 
 #[derive(Default)]
-pub(crate) struct Spectator {
+pub(crate) struct Indicators {
     previous: Option<Sample>,
+    local_yaw: Option<f32>,
     jump: u32,
     overlap: u32,
     /// Degrees per second, positive to the left. No estimate across a cut.
@@ -22,7 +23,19 @@ pub(crate) struct Spectator {
     pub vertical: Option<i32>,
 }
 
-impl Spectator {
+impl Indicators {
+    pub fn start(&mut self, yaw: f32) {
+        self.local_yaw = Some(yaw);
+    }
+
+    pub fn tick(&mut self, yaw: f32, held: u32, rate: TickRate) {
+        self.turn = self
+            .local_yaw
+            .replace(yaw)
+            .map(|previous| turn(yaw, previous, rate.dt()));
+        self.pulse(held, 1, rate);
+    }
+
     pub fn jumping(&self) -> bool {
         self.jump > 0
     }
@@ -73,8 +86,7 @@ impl Spectator {
                 && pose.position.distance_squared(old.pose.position) <= 512. * 512.
             {
                 let dt = frames as f32 * rate.dt();
-                let yaw = (pose.yaw - old.pose.yaw + 180.).rem_euclid(360.) - 180.;
-                self.turn = Some(yaw / dt);
+                self.turn = Some(turn(pose.yaw, old.pose.yaw, dt));
                 self.vertical = Some(((pose.position.z - old.pose.position.z) / dt).round() as i32);
                 self.pulse(w.buttons, ticks, rate);
                 return;
@@ -102,12 +114,55 @@ impl Spectator {
     }
 }
 
+fn turn(yaw: f32, previous: f32, dt: f32) -> f32 {
+    ((yaw - previous + 180.).rem_euclid(360.) - 180.) / dt
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::interface::telemetry::Motion;
     use carve_net::{ReplayTimeline, Watching};
     use carve_sim::{Physics, Weapon, game::Step};
+
+    #[test]
+    fn local_indicators_use_wrapped_tick_yaw_and_preserve_transient_buttons() {
+        for rate in TickRate::ALL {
+            let cfg = Physics {
+                rate,
+                ..Physics::SURF
+            };
+            let mut view = View::default();
+            view.player.yaw = 359.;
+            let mut motion = Motion::new(&view, &cfg);
+            assert!(motion.indicators.turn.is_none());
+            view.player.yaw = 1.;
+            view.player.old_buttons = buttons::LEFT | buttons::RIGHT;
+            let mut step = Step::default();
+            step.movement.jumped = true;
+            motion.tick(&view, &step, &cfg, None);
+            assert_eq!(motion.indicators.turn, Some(2. / rate.dt()));
+            view.player.old_buttons = 0;
+            view.player.yaw = 359.;
+            for k in 0..=rate.ticks(0.11) {
+                for _ in 0..12 {
+                    motion.authority(&view);
+                }
+                assert_eq!(motion.indicators.overlap(), k < rate.ticks(0.08));
+                assert_eq!(motion.indicators.jumping(), k < rate.ticks(0.11));
+                motion.tick(&view, &Step::default(), &cfg, None);
+                assert_eq!(
+                    motion.indicators.turn,
+                    Some(if k == 0 { -2. / rate.dt() } else { 0. })
+                );
+            }
+            view.player.old_buttons = buttons::JUMP;
+            motion.tick(&view, &Step::default(), &cfg, None);
+            assert!(motion.indicators.jumping());
+            motion.cut(&view, &cfg);
+            assert!(motion.indicators.turn.is_none() && !motion.indicators.jumping());
+        }
+    }
 
     fn watching() -> View {
         let mut v = View::default();
@@ -138,7 +193,8 @@ mod tests {
             v.tick = u32::MAX - 2;
             let mut m = Motion::new(&v, &cfg);
             let sample = |m: &mut Motion, v: &View| m.tick(v, &Step::default(), &cfg, None);
-            let blank = |m: &Motion| assert!(!m.show_vz && m.vz == 0 && m.spectator.turn.is_none());
+            let blank =
+                |m: &Motion| assert!(!m.show_vz && m.vz == 0 && m.indicators.turn.is_none());
             blank(&m);
             v.tick = 0;
             let dt = rate.dt() * 3.;
@@ -148,22 +204,22 @@ mod tests {
                 buttons::JUMP | buttons::LEFT | buttons::RIGHT;
             for _ in 0..360 {
                 sample(&mut m, &v);
-                assert!(m.show_vz && !m.capped && m.spectator.overlap() && m.spectator.jumping());
+                assert!(m.show_vz && !m.capped && m.indicators.overlap() && m.indicators.jumping());
                 assert_eq!((m.vh, m.vz), (1575, -411));
-                assert!((m.spectator.turn.unwrap() - 2. / dt).abs() < 0.001);
+                assert!((m.indicators.turn.unwrap() - 2. / dt).abs() < 0.001);
             }
             v.hud.watching.as_mut().unwrap().buttons = 0;
             v.tick += 1;
             v.ghosts[0].as_mut().unwrap().yaw = 359.;
             sample(&mut m, &v);
-            assert!(m.spectator.jumping() && m.spectator.overlap());
-            assert!((m.spectator.turn.unwrap() + 2. / rate.dt()).abs() < 0.001);
+            assert!(m.indicators.jumping() && m.indicators.overlap());
+            assert!((m.indicators.turn.unwrap() + 2. / rate.dt()).abs() < 0.001);
             v.tick += rate.ticks(0.08) - 1;
             sample(&mut m, &v);
-            assert!(!m.spectator.overlap() && m.spectator.jumping());
+            assert!(!m.indicators.overlap() && m.indicators.jumping());
             v.tick += rate.ticks(0.11) - rate.ticks(0.08);
             sample(&mut m, &v);
-            assert!(!m.spectator.jumping());
+            assert!(!m.indicators.jumping());
             for cause in 0..4 {
                 v.tick += 1;
                 match cause {
@@ -177,7 +233,7 @@ mod tests {
                 if v.ghosts[0].is_some() {
                     v.tick += 1;
                     sample(&mut m, &v);
-                    assert!(m.show_vz && m.spectator.turn == Some(0.));
+                    assert!(m.show_vz && m.indicators.turn == Some(0.));
                 }
             }
         }
@@ -189,8 +245,8 @@ mod tests {
         v.focus = None;
         v.ghosts.swap(0, 1);
         v.hud.watching.as_mut().unwrap().world = false;
-        let mut spec = Spectator::default();
-        let mut at = |s: &mut Spectator, tick, quarters, cut| {
+        let mut spec = Indicators::default();
+        let mut at = |s: &mut Indicators, tick, quarters, cut| {
             v.tick += 1;
             v.playback = Some(ReplayTimeline {
                 tick,
@@ -313,8 +369,8 @@ fn live_focus_and_keyboard_playback_without_a_transport() -> anyhow::Result<()> 
     assert_eq!(key(Home, &mut ui)?.tick, 0);
     assert_eq!(key(Space, &mut ui)?.quarters, 4);
     assert!(ui.cinema());
-    use carve_plugins::ReplayTarget;
-    assert_eq!(ui.replay_target, Some(ReplayTarget::Wr));
+    use carve_net::watch::Selector as ReplayTarget;
+    assert_eq!(g.watch_meta().map(|m| m.selector), Some(ReplayTarget::Wr));
     for (line, target) in [
         ("!spec #1", ReplayTarget::Rank(1)),
         ("!spec G5", ReplayTarget::Group(5)),
@@ -326,7 +382,9 @@ fn live_focus_and_keyboard_playback_without_a_transport() -> anyhow::Result<()> 
         loop {
             g.step(UserCmd::default())?;
             ui.update(&g, Duration::ZERO);
-            if ui.replay_target == Some(target) {
+            if g.watch_meta()
+                .is_some_and(|m| m.selector == target && !m.holder_name.is_empty())
+            {
                 break;
             }
             anyhow::ensure!(

@@ -518,7 +518,7 @@ fn observe(p: &mut Play, base: carve_net::View, surf: bool, live: bool) -> Resul
     g.motion.watch(v, &g.physics);
     assert!(g.motion.show_vz);
     assert_eq!(g.motion.vz, -516);
-    assert_eq!(g.motion.spectator.jumping(), live);
+    assert_eq!(g.motion.indicators.jumping(), live);
     assert_eq!(g.stance(), Stance::Spectate);
     p.ui.update(g, Duration::from_millis(300));
     Ok(())

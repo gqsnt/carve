@@ -109,9 +109,11 @@ impl Hud {
             _ => {}
         }
         // Include both Surf chevrons even in the Bhop sky stress case.
-        c.pad(true, FORWARD | LEFT | RIGHT | DUCK | TURN_LEFT, 0.);
-        c.turn(g, 0.);
-        c.split(g, ui);
+        let r = layout::telemetry::Readings::new(g, ui);
+        let (pad, rail) = c.lane(ui, r.watch);
+        c.pad(true, FORWARD | LEFT | RIGHT | DUCK | TURN_LEFT, pad);
+        c.turn(true, r.turn, rail);
+        c.split(&r, ui);
         self.upload_quads(gpu);
     }
 
@@ -298,16 +300,27 @@ impl Hud {
         assert!(!self.visible());
         if replay {
             ui.mode_hud.show_state = true;
-            let old = ui.replay_target;
+            use carve_net::watch::{Selector, WatchMeta};
+            let old = g.test_meta.take();
             g.view.playback.as_mut().unwrap().quarters = 4;
             g.view.hud.watching.as_mut().unwrap().world = false;
             g.motion.snap(&g.view);
-            for name in ["PR", "#1000000", "G3", "NEXT"] {
-                ui.replay_target = carve_plugins::ReplayTarget::parse(name);
+            for selector in [
+                Selector::Pr,
+                Selector::Rank(1_000_000),
+                Selector::Group(3),
+                Selector::Next,
+                Selector::Archive,
+            ] {
+                g.test_meta = Some(Box::new(WatchMeta {
+                    selector,
+                    holder_name: "kuro".try_into().unwrap(),
+                    ..Default::default()
+                }));
                 self.prepare(gpu, g, ui);
-                glyphs(self, Face::Small, &format!("WATCHING · {name}"));
+                glyphs(self, Face::Small, &format!("REPLAY · {selector} · kuro"));
             }
-            ui.replay_target = old;
+            g.test_meta = old;
             g.view = original;
             g.motion.snap(&g.view);
             ui.mode_hud.show_state = false;

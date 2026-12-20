@@ -339,7 +339,6 @@ pub struct Interface {
     pub mode_hud: crate::config::ModeHud,
     mode: carve_sim::Mode,
     watching: bool,
-    pub(crate) replay_target: Option<carve_plugins::ReplayTarget>,
     pub(crate) hud_view: HudView,
     play_hud: crate::config::ModeHud,
     watch_hud: crate::config::ModeHud,
@@ -376,7 +375,6 @@ impl Default for Interface {
             mode_hud: Default::default(),
             mode: carve_sim::Mode::Surf,
             watching: false,
-            replay_target: None,
             hud_view: HudView::Normal,
             play_hud: Default::default(),
             watch_hud: crate::config::ModeHud::normal(carve_sim::Mode::Surf, true),
@@ -485,9 +483,6 @@ impl Interface {
     fn observe_stance(&mut self, watching: bool) {
         if self.watching != watching {
             self.watching = watching;
-            if !watching {
-                self.replay_target = None;
-            }
             self.last_split = 0;
             self.split_time = Duration::ZERO;
             if !self.in_studio() {
@@ -608,21 +603,6 @@ impl Interface {
         );
         while let Some(event) = game.notice_after(self.last_notice) {
             self.last_notice = Some(event.line.id);
-            // CRV20 carries only the ghost slot. Use the ordered server reply
-            // for the selector, never a player's chat or an optimistic command.
-            if event.tone == carve_net::NoticeTone::Reply
-                && let Some(label) = event.line.text.strip_prefix("Watching ").or_else(|| {
-                    event
-                        .line
-                        .text
-                        .strip_prefix("Resumed replay • ")?
-                        .split_once("  •  Watching ")
-                        .map(|(_, label)| label)
-                })
-                && let Some((token, _)) = label.split_once("  •  ")
-            {
-                self.replay_target = carve_plugins::ReplayTarget::parse(token);
-            }
             self.zone
                 .notice(&event.line.text, event.tone, game.zones_generation());
             self.notice(&event.line.text, event.span, event.tone);

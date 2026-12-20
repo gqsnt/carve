@@ -118,6 +118,9 @@ impl Placement {
 }
 
 impl Layout {
+    pub(crate) fn vertical_scale(&self) -> f32 {
+        f32::from(self.movement.percent) * f32::from(self.vertical.percent) / 10_000.
+    }
     pub fn valid(&self) -> bool {
         self.all().iter().all(|p| {
             (-1000..=1000).contains(&p.x)

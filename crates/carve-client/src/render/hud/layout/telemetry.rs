@@ -1,16 +1,63 @@
 use super::super::Face;
 use super::*;
 use crate::interface::telemetry::Prespeed;
-use carve_plugins::ReplayTarget;
 use carve_sim::{Mode, Weapon};
+mod readings;
+pub(in crate::render::hud) use readings::Readings;
 
-fn replay_heading(world: bool, target: Option<ReplayTarget>) -> ArrayString<256> {
-    // An ordered reply may lag the slot change when a WR is beaten.
-    match (world, target) {
-        (true, _) => label!("WATCHING · WR"),
-        (false, None | Some(ReplayTarget::Wr)) => label!("REPLAY"),
-        (false, Some(target)) => label!("WATCHING · {target}"),
+fn split_targets(s: &carve_net::Readout) -> [Option<(&'static str, i32)>; 2] {
+    let mut targets = [None; 2];
+    let Some(c) = s.comparison.filter(|c| c.gate != Gate::Finish) else {
+        return targets;
+    };
+    let pr = c.personal.map(|v| v.millis);
+    let wr = c.world.map(|v| v.millis);
+    for (name, ms) in [("Target", s.target_delta_ms), ("WR", wr), ("PR", pr)] {
+        if let Some(n) = ms
+            && !targets.iter().flatten().any(|&(_, v)| v == n)
+            && let Some(cell) = targets.iter_mut().find(|c| c.is_none())
+        {
+            *cell = Some((name, n));
+        }
     }
+    if targets[1].is_some() && s.target_delta_ms.is_none() {
+        targets.swap(0, 1);
+    }
+    targets
+}
+
+pub(super) fn watch_heading(g: &Game) -> ArrayString<256> {
+    let meta = g.watch_meta();
+    let holder = meta
+        .map(|m| m.holder_name.as_str())
+        .filter(|s| !s.is_empty());
+    if let Some(id) = g.view.focus {
+        return holder.or_else(|| g.session_name(id)).map_or_else(
+            || label!("WATCHING · #{id}"),
+            |name| label!("WATCHING · {name}"),
+        );
+    }
+    let Some(t) = g.view.playback else {
+        return label!("WATCHING");
+    };
+    let mut heading = label!("REPLAY");
+    if let Some(m) = meta {
+        let _ = write!(heading, " · {}", m.selector);
+    } else if g.view.hud.watching.is_some_and(|w| w.world) {
+        let _ = heading.try_push_str(" · WR");
+    }
+    let cue = match t.quarters {
+        0 => " · PAUSED",
+        1 => " · 0.25×",
+        2 => " · 0.5×",
+        8 => " · 2×",
+        _ => "",
+    };
+    let _ = heading.try_push_str(cue);
+    if let Some(name) = holder {
+        let _ = write!(heading, " · {name}");
+    }
+    heading
 }
 
 pub(super) fn clock(ns: u64, step_ms: Option<u16>) -> ArrayString<256> {
@@ -70,29 +117,39 @@ pub(super) fn delta_color(ms: i32, world: bool) -> Color {
 }
 
 impl Canvas<'_> {
-    // Tabular advances centre the live digit count without moving the
-    // pivot when a value changes within a column count.
-    fn speed_field(&self, g: &Game, ui: &Interface) -> (Face, f32, f32, f32) {
-        let watching = g.view.hud.watching.is_some();
-        let bhop = !watching && g.mode() == Mode::Bhop;
-        let face = if bhop { Label } else { Speed };
-        let digits = g.motion.vh.unsigned_abs().checked_ilog10().unwrap_or(0) + 1;
-        let width = self.width(face, "0") * digits as f32;
-        let mut center = self.size[0] * 0.5;
-        let y = if watching {
-            center += spectator::shift(g, ui) - spectator::WING;
-            self.size[1] - spectator::SHELF
+    /// The field, right edge and resize pivot depend only on the mode and
+    /// configured velocity cap. No measured digit can change the next field.
+    fn speed_field(&self, r: &Readings) -> (Face, [f32; 4]) {
+        let (face, fraction, height) = if r.watch {
+            (Speed, 0.695, 42.)
+        } else if r.mode == Mode::Bhop {
+            (Time, 0.805, 30.)
         } else {
-            self.size[1] * if bhop { 0.914 } else { 0.61 }
+            (Speed, 0.605, 42.)
         };
-        (face, center + width * 0.5, y, width)
+        let width = self.width(face, "0") * if r.wide { 5. } else { 4. };
+        (
+            face,
+            [
+                (self.size[0] - width) * 0.5,
+                self.size[1] * fraction - height * 0.5,
+                width,
+                height,
+            ],
+        )
     }
 
-    pub(super) fn speed(&mut self, g: &Game, ui: &Interface) {
-        let (face, right, y, w) = self.speed_field(g, ui);
-        let ink = if g.view.hud.watching.is_some() {
+    pub(super) fn speed(&mut self, r: &Readings, g: &Game, ui: &Interface) {
+        let (face, [x, y, w, h]) = self.speed_field(r);
+        let ink = if r.watch {
             PAPER
-        } else if g.mode() == Mode::Bhop && g.view.hud.phase == Phase::Ready {
+        } else if r.preview.is_some() {
+            theme::tint(if ui.mode_hud.speed_delta_color {
+                0.45
+            } else {
+                0.
+            })
+        } else if r.mode == Mode::Bhop && r.hud.phase == Phase::Ready {
             match g.motion.prespeed {
                 Prespeed::Warning => theme::AMBER,
                 Prespeed::Over => RED,
@@ -101,67 +158,44 @@ impl Canvas<'_> {
         } else {
             theme::tint(ui.speed_tint())
         };
-        let height = if face == Speed { 42. } else { 24. };
-        self.field = Some([right - w, y - height / 2., w, height]);
-        let digits = label!("{}", g.motion.vh);
-        let start = self.data.len();
-        self.right(face, &digits, right, y, ink);
-        let quads = &mut self.data[start..];
-        // The narrow “1” has more side bearing than “0”. Align just the
-        // two outer ink edges to the zero cell. An unchanged digit never
-        // shifts as its neighbours change. Atlas padding is symmetric.
-        let zero = self.a.glyph(face, '0');
-        let center = (right - w * 0.5) * self.a.scale;
-        let half = ((quads.len() as f32 - 1.) * zero.advance + zero.size[0]) * 0.5;
-        if let [only] = quads {
-            only.rect[0] = (center - only.rect[2] * 0.5).round() + only.rect[2] * 0.5;
-        } else if let [first, .., last] = quads {
-            first.rect[0] = (center - half).round() + first.rect[2] * 0.5;
-            last.rect[0] = (center + half).round() - last.rect[2] * 0.5;
-        }
+        self.field = Some([x, y, w, h]);
+        self.right(face, &label!("{}", r.speed), x + w, y + h * 0.5, ink);
     }
 
-    pub(super) fn vertical(&mut self, g: &Game, ui: &Interface) {
-        let opacity = if g.view.hud.watching.is_some() {
-            if !g.motion.show_vz && !ui.in_studio() {
-                return;
-            }
-            1.
-        } else if ui.in_studio() {
-            1.
-        } else {
-            ui.flow.vertical()
-        };
-        if opacity <= 0. {
+    pub(super) fn vertical(&mut self, r: &Readings, g: &Game, ui: &Interface) {
+        let layout = ui.mode_hud.layout;
+        let (_, speed) = self.speed_field(r);
+        let ([x, y, w, h], scale) = layout
+            .movement
+            .resolve(self.size, ui.options.safe_zone, speed);
+        let width = self.width(Label, if r.wide { "↑00000" } else { "↑0000" });
+        // The second placement is relative to the resolved Speed box. The
+        // group transform applies both scales to the vertical digits.
+        let factor = layout.vertical_scale();
+        let cx = x + w + 11. * scale + width * factor * 0.5;
+        let cy = y + h * 0.5 + 2. * scale;
+        self.field = Some([cx - width * 0.5, cy - 12., width, 24.]);
+        let Some(z) = r.vertical else {
+            self.center(Label, "—", cx, cy, SUB);
             return;
-        }
-        let (face, edge, y, w) = self.speed_field(g, ui);
-        let surf = face == Speed && g.view.hud.watching.is_none();
-        let field = self.width(
-            Label,
-            if g.physics.max_velocity >= 10000. {
-                "↑00000"
-            } else {
-                "↑0000"
-            },
-        );
-        let left = if surf {
-            edge + 0.35 * 38.
-        } else {
-            edge - w - 0.35 * 18. - field
         };
-        let y = if surf { y + 8. } else { y };
-        let z = g.motion.vz;
-        let color = if g.view.hud.watching.is_some() {
+        let ink = if r.watch {
             SUB
-        } else if g.motion.capped {
+        } else if r.preview.is_none() && g.motion.capped {
             RED
-        } else if !ui.options.vz_dir_color || z == 0 {
-            SUB
-        } else if z > 0 {
-            theme::UP
+        } else if ui.options.vz_dir_color && z != 0 {
+            if z > 0 { theme::UP } else { theme::DOWN }
         } else {
-            theme::DOWN
+            // Keep the value readable on the ground. Airborne emphasis
+            // affects the ink only and never gates an explicitly enabled lane.
+            let emphasis = if r.preview.is_some() {
+                1.
+            } else {
+                ui.flow.vertical()
+            };
+            std::array::from_fn(|i| {
+                (f32::from(SUB[i]) + f32::from(PAPER[i] - SUB[i]) * emphasis * 0.5).round() as u8
+            })
         };
         let sign = if z > 0 {
             "↑"
@@ -170,293 +204,242 @@ impl Canvas<'_> {
         } else {
             ""
         };
-        self.field = Some([left, y - 12., field, 24.]);
-        let text = label!("{sign}{}", z.unsigned_abs());
-        let x = if surf {
-            left
-        } else {
-            left + field - self.width(Label, &text)
-        };
-        self.text(Label, &text, x, y, theme::fade(color, opacity));
+        self.right(
+            Label,
+            &label!("{sign}{}", z.unsigned_abs()),
+            cx + width * 0.5,
+            cy,
+            ink,
+        );
     }
 
-    pub(super) fn timer(&mut self, g: &Game, ui: &Interface) {
-        let s = g.motion.cadence.hud;
-        let paused = g.view.playback.is_some_and(|p| p.quarters == 0);
-        let preview =
-            ui.in_studio() && s.watching.is_none() && s.phase != Phase::Running && !paused;
-        let practice = s.phase == Phase::Practice
-            && g.view.player.mode != MoveMode::Noclip
-            && g.run_status()
-                .is_some_and(|v| v.practice_clocked && !v.in_start);
-        if s.watching.is_none() && !preview && s.phase != Phase::Running && !practice {
+    pub(super) fn timer(&mut self, r: &Readings, g: &Game) {
+        let paused = r.preview.is_none() && g.view.playback.is_some_and(|p| p.quarters == 0);
+        if r.preview.is_none()
+            && !r.watch
+            && r.hud.phase != Phase::Running
+            && (r.hud.phase != Phase::Practice
+                || g.view.player.mode == MoveMode::Noclip
+                || !g
+                    .run_status()
+                    .is_some_and(|v| v.practice_clocked && !v.in_start))
+        {
             return;
         }
-        let value = if preview {
-            clock(0, Some(10))
+        let value = if r.preview.is_some() {
+            clock(r.hud.elapsed_ns, Some(10))
+        } else if paused {
+            clock(g.view.hud.elapsed_ns, None)
         } else {
             elapsed(g)
         };
-        let bhop = g.mode() == Mode::Bhop;
-        let field = self.width(Time, &value);
-        let right = (self.size[0] + field) * 0.5;
-        let y = if s.watching.is_some() {
-            self.size[1] * 0.035 + 32.
-        } else {
-            self.size[1] * if bhop { 0.88 } else { 0.665 }
-        };
-        let split = value.find('.').unwrap_or(value.len());
-        let (whole, tail) = value.split_at(split);
-        self.field = Some([right - field, y - 15., field, 30.]);
-        self.right(Time, whole, right - self.width(Time, tail), y, PAPER);
-        self.right(Time, tail, right, y, if paused { PAPER } else { SUB });
+        let y = self.size[1]
+            * if r.watch {
+                0.082
+            } else if r.mode == Mode::Bhop {
+                0.745
+            } else {
+                0.668
+            };
+        let cx = self.size[0] * 0.5;
+        let width = self.width(Time, "00:00:00.000");
+        let (whole, tail) = value.split_at(value.find('.').unwrap_or(value.len()));
+        // A rolling minute or an extra millisecond must not move the point.
+        let point = cx + (self.width(Time, "0:00") - self.width(Time, ".00")) * 0.5;
+        self.field = Some([cx - width * 0.5, y - 15., width, 30.]);
+        self.right(Time, whole, point, y, PAPER);
+        self.text(Time, tail, point, y, if paused { PAPER } else { SUB });
     }
 
-    pub(in crate::render::hud) fn split(&mut self, g: &Game, ui: &Interface) {
-        let s = g.motion.cadence.hud;
-        let preview = ui.in_studio();
-        if s.phase != Phase::Running && g.view.playback.is_none() && !preview {
+    pub(in crate::render::hud) fn split(&mut self, r: &Readings, ui: &Interface) {
+        let s = r.hud;
+        let preview = r.preview.is_some();
+        if !r.watch && !matches!(s.phase, Phase::Running | Phase::Practice) {
             return;
         }
-        let watch = s.watching.is_some();
-        let opacity = (ui.split_time.as_secs_f32() / if watch { 0.12 } else { 0.3 }).min(1.);
-        let pop = opacity > 0.;
-        let bhop = g.mode() == Mode::Bhop;
-        let jumps = bhop && ui.mode_hud.show_jumps;
-        let compact = ui.mode_hud.compact_progress || jumps;
-        if !pop && !preview && !compact {
-            return;
-        }
-        let mut progress = if watch {
-            label!("")
-        } else if s.stages > 1 {
-            label!("S{}/{}", s.stage, s.stages)
-        } else if s.checkpoints > 0 {
-            label!("CP{}/{}", s.checkpoint, s.checkpoints)
-        } else if preview {
-            label!("Split")
+        let opacity = if preview {
+            1.
         } else {
-            label!("")
+            (ui.split_time.as_secs_f32() / if r.watch { 0.12 } else { 0.3 }).min(1.)
         };
-        if jumps {
-            if !progress.is_empty() {
-                progress.push_str("   ·   ");
-            }
-            let _ = write!(progress, "J{}", s.jumps);
-        }
-        let mut targets = [None; 2];
-        if pop
-            && let Some(c) = s.comparison
-            && c.gate != Gate::Finish
-        {
-            let pr = c.personal.map(|v| v.millis);
-            let wr = c.world.map(|v| v.millis);
-            if let Some(v) = s.target_delta_ms {
-                targets[0] = Some(("Target", v));
-            }
-            for (name, ms) in [("WR", wr), ("PR", pr)] {
-                if let Some(n) = ms
-                    && !targets.iter().flatten().any(|&(_, v)| v == n)
-                    && let Some(cell) = targets.iter_mut().find(|c| c.is_none())
-                {
-                    *cell = Some((name, n));
-                }
-            }
-            if targets[1].is_some() && s.target_delta_ms.is_none() {
-                targets.swap(0, 1);
-            }
-        }
-        if watch && preview && targets[0].is_none() {
-            targets = [Some(("PR", -374)), Some(("WR", 146))];
-        }
+        let keep = !r.watch && (ui.mode_hud.compact_progress || preview);
+        let jumps = !r.watch && r.mode == Mode::Bhop && ui.mode_hud.show_jumps;
+        let progress = !r.watch && (keep || opacity > 0.) && (s.stages > 1 || s.checkpoints > 0);
+        let targets = if preview {
+            [Some(("PR", -374)), Some(("WR", 146))]
+        } else if opacity > 0. {
+            split_targets(&s)
+        } else {
+            [None; 2]
+        };
         let count = targets.iter().flatten().count();
-        let gap = if count == 0 { 0. } else { 18. };
-        let prefix = self.width(Small, &progress);
-        // Keep tag and value together. Each complete cell has a fixed
-        // right edge, even when a sub-centisecond split gains a digit.
-        let face = if watch { Label } else { Body };
-        let tag = if watch { Body } else { Small };
-        let cell = self.width(face, "−00.00")
+        if !progress && !jumps && count == 0 {
+            return;
+        }
+        let bhop = r.mode == Mode::Bhop;
+        let y = self.size[1]
+            * if r.watch {
+                0.126
+            } else if bhop {
+                0.86
+            } else {
+                0.718
+            };
+        let face = if r.watch { Label } else { Body };
+        let tag = if r.watch { Body } else { Small };
+        let cell = self.width(face, "−00.000")
             + self.width(
                 tag,
-                if s.target_delta_ms.is_some() {
+                if targets[0].is_some_and(|(t, _)| t == "Target") {
                     "Target"
                 } else {
                     "WR"
                 },
             )
-            + gap
-            + 7.;
-        let width = prefix + count as f32 * cell;
-        let right = (self.size[0] + width) * 0.5;
-        let y = if s.watching.is_some() {
-            self.size[1] * 0.035 + 61.
+            + 16.;
+        let prefix = if progress {
+            self.width(
+                Small,
+                if s.stages > 1 {
+                    "S000/000"
+                } else {
+                    "CP 000/000"
+                },
+            ) + 6.
         } else {
-            self.size[1] * if bhop { 0.944 } else { 0.71 }
+            0.
         };
-        let mut x = right - width + prefix;
-        self.field = Some([right - width, y - 10., width, 20.]);
-        let start = self.data.len();
-        self.right(Small, &progress, x, y, SUB);
-        let values = self.data.len();
-        if watch {
-            let width = targets
-                .iter()
-                .flatten()
-                .map(|(role, ms)| self.width(tag, role) + 7. + self.width(face, &delta(*ms, false)))
-                .sum::<f32>()
-                + count.saturating_sub(1) as f32 * gap;
-            x = (self.size[0] - width) * 0.5;
-            self.field = Some([x, y - 11., width, 22.]);
+        let jump_w = if jumps {
+            self.width(Small, "J0000") + 12.
+        } else {
+            0.
+        };
+        let width = prefix + jump_w + count as f32 * cell;
+        let mut x = (self.size[0] - width) * 0.5;
+        self.field = Some([x, y - 11., width, 22.]);
+        if progress {
+            let text = if s.stages > 1 {
+                label!("S{}/{}", s.stage.max(1), s.stages)
+            } else {
+                label!("CP {}/{}", s.checkpoint, s.checkpoints)
+            };
+            x += prefix;
+            self.right(
+                Small,
+                &text,
+                x - 6.,
+                y,
+                theme::fade(SUB, if keep { 1. } else { opacity }),
+            );
+        }
+        if jumps {
+            x += jump_w;
+            self.right(Small, &label!("J{}", s.jumps), x - 6., y, SUB);
         }
         for (role, ms) in targets.into_iter().flatten() {
             let number = delta(ms, false);
-            x += if watch {
-                self.width(tag, role) + 7. + self.width(face, &number)
-            } else {
-                cell
-            };
-            // Snap the tag origin before advancing the letters. Otherwise
-            // centring a different pair of deltas can round W down a pixel
-            // and draw R over its halo at 1440p.
-            let left = x - self.width(face, &number) - 7. - self.width(tag, role);
+            x += cell;
+            let right = x - 5.;
+            let left = right - self.width(face, &number) - 7. - self.width(tag, role);
             let scale = self.a.scale;
             self.text(
                 tag,
                 role,
                 (left * scale).round() / scale,
                 y,
-                if role == "WR" { theme::GOLD } else { SUB },
+                theme::fade(if role == "WR" { theme::GOLD } else { SUB }, opacity),
             );
-            self.right(face, &number, x, y, delta_color(ms, role == "WR"));
-            if watch {
-                x += gap;
-            }
-        }
-        if !preview {
-            self.opacity(if compact { values } else { start }, opacity);
+            self.right(
+                face,
+                &number,
+                right,
+                y,
+                theme::fade(delta_color(ms, role == "WR"), opacity),
+            );
         }
     }
 
-    pub(super) fn state(&mut self, g: &Game, ui: &Interface) {
-        let s = g.motion.cadence.hud;
-        let tracking = 12. * 0.08;
-        let (tag, color) = if let Some(id) = g.view.focus {
-            let mut tag = label!("WATCHING · ");
-            if let Some(name) = g.session_name(id) {
-                // Leave both Full side columns clear, including the tracked advances.
-                let limit = (ui.options.safe_zone.width(self.size) * 0.30).min(360.);
-                let mut width = self.width(Small, &tag) + tracking * tag.chars().count() as f32;
-                let ellipsis = self.width(Small, "…");
-                let mut cut = tag.len();
-                for ch in name.chars() {
-                    let advance = self.a.glyph(Small, ch).advance / self.a.scale;
-                    if width + advance > limit {
-                        tag.truncate(cut);
-                        let _ = tag.try_push('…');
-                        break;
-                    }
-                    let _ = tag.try_push(ch);
-                    width += advance + tracking;
-                    if width + ellipsis <= limit {
-                        cut = tag.len();
-                    }
+    pub(super) fn state(&mut self, r: &Readings, g: &Game, ui: &Interface) {
+        use crate::interface::studio::StudioPreview::*;
+        let mut suffix = label!("");
+        let (mut text, color) = match r.preview {
+            Some(Live) => (label!("WATCHING · kuro"), theme::SKY),
+            Some(Replay) => (label!("REPLAY · WR · sora"), theme::SKY),
+            Some(Run) => (label!("STATE"), SUB),
+            _ if r.watch => (watch_heading(g), theme::SKY),
+            None if g.view.player.mode == MoveMode::Noclip => (label!("NOCLIP"), SAND),
+            None if r.hud.phase == Phase::Invalid => {
+                if g.context().is_some_and(|c| c.invalid_prespeed) {
+                    (label!("INVALID · PRESPEED"), RED)
+                } else {
+                    (label!("INVALID"), RED)
                 }
-            } else {
-                let _ = write!(tag, "#{id}");
             }
-            (tag, theme::SKY)
-        } else if let Some(playback) = g.view.playback {
-            let name = replay_heading(
-                g.view.hud.watching.is_some_and(|w| w.world),
-                ui.replay_target,
-            );
-            let cue = match playback.quarters {
-                0 => " · PAUSED",
-                1 => " · 0.25×",
-                2 => " · 0.5×",
-                8 => " · 2×",
-                _ => "",
-            };
-            (label!("{name}{cue}"), theme::SKY)
-        } else if let Some(w) = s.watching {
-            (
-                label!("WATCHING · {}", if w.world { "WR" } else { "PR" }),
-                theme::SKY,
-            )
-        } else if g.view.player.mode == MoveMode::Noclip {
-            (label!("NOCLIP"), SAND)
-        } else if s.rewind.flags & carve_net::Rewind::REWINDING != 0 {
-            (label!("◀ REWIND"), SAND)
-        } else if s.phase == Phase::Invalid {
-            if g.context().is_some_and(|c| c.invalid_prespeed) {
-                (label!("INVALID · PRESPEED"), RED)
-            } else {
-                (label!("INVALID"), RED)
+            _ if r.hud.phase == Phase::Practice => {
+                if r.hud.saved > 0 {
+                    suffix = label!("    CP #{}/15", r.hud.selection.max(1));
+                }
+                (label!("◆ PRACTICE"), MINT)
             }
-        } else if s.phase == Phase::Practice {
-            (label!("◆ PRACTICE"), theme::tint(ui.flow.context() * 0.15))
-        } else if ui.in_studio() {
-            (label!("STATE"), SUB)
-        } else {
-            return;
+            _ => return,
         };
-        let width =
-            self.width(Small, &tag) + tracking * tag.chars().count().saturating_sub(1) as f32;
-        let mut x = (self.size[0] - width) * 0.5;
-        for ch in tag.chars() {
-            let mut buf = [0; 4];
-            let s = ch.encode_utf8(&mut buf);
-            self.text(Small, s, x, self.size[1] * 0.035, color);
-            x += self.width(Small, s) + tracking;
+        let limit = (ui.options.safe_zone.width(self.size) * 0.30).min(360.);
+        if self.width(Small, &text) > limit {
+            text.truncate(self.fit(Small, &text, limit - self.width(Small, "…")).len());
+            let _ = text.try_push('…');
         }
+        let width = self.width(Small, &text);
+        let full = width + self.width(Small, &suffix);
+        let x = (self.size[0] - full) * 0.5;
+        let y = self.size[1] * if r.watch { 0.036 } else { 0.038 };
+        let rect = [x - 13., y - 13., full + 26., 26.];
+        self.field = Some(rect);
+        let halo = self.halo;
+        self.halo = false;
+        self.rect(rect, 13., theme::alpha(DARK, 252));
+        self.shape(rect, 13., 1., 0., theme::alpha(color, 78));
+        self.text(Small, &text, x, y, color);
+        self.text(Small, &suffix, x + width, y, SUB);
+        self.halo = halo;
     }
 
     pub(super) fn weapon(&mut self, g: &Game, ui: &Interface) {
-        let active = g
-            .view
-            .hud
-            .watching
-            .map_or(g.view.player.equipment.active, |w| w.weapon);
-        let opacity = if ui.in_studio() { 1. } else { ui.flow.weapon() };
-        if opacity == 0. {
-            return;
-        }
-        let name = match active {
-            Weapon::Empty if ui.in_studio() => "WEAPON",
-            Weapon::Empty => return,
-            w => w.label(),
+        let (name, opacity) = if ui.in_studio() {
+            ("USP", 1.)
+        } else {
+            let active = g.view.player.equipment.active;
+            let opacity = ui.flow.weapon();
+            if opacity == 0. || active == Weapon::Empty {
+                return;
+            }
+            (active.label(), opacity)
         };
         self.right(
             Small,
             name,
-            self.anchor(ui, 0.975),
-            self.size[1] * 0.96,
+            self.anchor(ui, 0.945),
+            self.size[1] * 0.952,
             theme::fade(SUB, opacity),
-        );
-    }
-
-    pub(super) fn play_sync(&mut self, g: &Game) {
-        let s = g.motion.cadence.hud;
-        let x = self.size[0] * 0.5;
-        let y = self.size[1] * if g.mode() == Mode::Bhop { 0.908 } else { 0.762 };
-        self.field = Some([x - 62., y - 12., 124., 24.]);
-        self.center(
-            Body,
-            &label!("SYNC  {:.1}%", f32::from(s.sync) / 100.),
-            x,
-            y,
-            PAPER,
         );
     }
 
     pub(super) fn widgets(&mut self, g: &Game, ui: &Interface) {
         use carve_net::hud::ModeHint;
+        let right = self.anchor(ui, 0.975);
+        if ui.in_studio() {
+            self.right(
+                Body,
+                "Server widgets",
+                right,
+                self.size[1] * 0.64 - 11.,
+                SUB,
+            );
+            return;
+        }
         let mut widgets = g.widgets().0;
         widgets.sort_unstable_by_key(|item| item.map(|d| (d.order, d.slot.get())));
-        let right = self.anchor(ui, 0.975);
-        let mut y = (self.size[1] * 0.68).min(self.size[1] - 195.);
-        for d in widgets.into_iter().flatten() {
+        let mut y = self.size[1] * 0.64 - 11.;
+        for d in widgets.into_iter().rev().flatten() {
             if matches!(
                 (d.hints.mode, g.mode()),
                 (ModeHint::Bhop, Mode::Surf) | (ModeHint::Surf, Mode::Bhop)
@@ -489,7 +472,7 @@ impl Canvas<'_> {
                 x -= self.width(Body, &text).max(38.) + 10.;
             }
             self.right(Small, self.fit(Small, &d.caption, 120.), x, y, SUB);
-            y += 22.;
+            y -= 22.;
         }
     }
 }
@@ -497,19 +480,6 @@ impl Canvas<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn replay_heading_requires_the_live_wr_slot_for_wr() {
-        assert_eq!(replay_heading(true, None).as_str(), "WATCHING · WR");
-        assert_eq!(
-            replay_heading(false, Some(ReplayTarget::Wr)).as_str(),
-            "REPLAY"
-        );
-        assert_eq!(
-            replay_heading(false, Some(ReplayTarget::Pr)).as_str(),
-            "WATCHING · PR"
-        );
-    }
-
     #[test]
     fn quantized_clock_exact_finish_and_signed_splits() {
         let ns = 52_712_330_000;

@@ -27,7 +27,7 @@ pub(super) mod scoreboard;
 mod scrub;
 mod spectator;
 mod studio;
-mod telemetry;
+pub(super) mod telemetry;
 pub use scrub::Scrub;
 
 impl Canvas<'_> {
@@ -87,8 +87,11 @@ impl Canvas<'_> {
             bottom = bottom.min(top - 12.);
         }
         let top = (bottom - h * 0.22).max(0.);
-        if ui.in_studio() && ui.recent(running).next().is_none() {
-            self.text(Body, "Chat", x, bottom - 12., SUB);
+        if ui.in_studio() {
+            self.field = Some([x, bottom - 26., limit, 26.]);
+            self.text(Body, "kuro", x, bottom - 13., theme::SKY);
+            self.text(Body, "clean ramp entry", x + 48., bottom - 13., SUB);
+            return;
         }
         for line in ui.recent(running) {
             let start = self.data.len();
@@ -236,7 +239,6 @@ impl Canvas<'_> {
         use crate::interface::studio::Region as R;
         let [w, h] = self.size;
         let m = &ui.mode_hud;
-        let watching = g.view.hud.watching.is_some();
         let board = g.controls.scores && ui.modal() == ClientModal::Play;
         if ui.cinema() {
             if board {
@@ -255,7 +257,9 @@ impl Canvas<'_> {
             }
             return;
         }
-        if w < 630. || h < 315. {
+        let r = telemetry::Readings::new(g, ui);
+        let watching = r.watch;
+        if w < 629. || h < 315. {
             if ui.crosshair && !watching {
                 self.reticle(ui.options.reticle, [w * 0.5, h * 0.5], 1.);
             }
@@ -268,34 +272,33 @@ impl Canvas<'_> {
         let editing = matches!(ui.modal(), ClientModal::Chat | ClientModal::Console);
         let peek = ui.flow.peek();
         if m.show_timer {
-            self.group(ui, boxes, R::Timer, |c| c.timer(g, ui));
+            self.group(ui, boxes, R::Timer, |c| c.timer(&r, g));
         }
         if m.show_speed {
-            self.group(ui, boxes, R::Speed, |c| c.speed(g, ui));
+            self.group(ui, boxes, R::Speed, |c| c.speed(&r, g, ui));
         }
         if m.show_vz {
-            self.group(ui, boxes, R::Vertical, |c| c.vertical(g, ui));
+            self.group(ui, boxes, R::Vertical, |c| c.vertical(&r, g, ui));
         }
         if m.show_state {
-            self.group(ui, boxes, R::State, |c| c.state(g, ui));
+            self.group(ui, boxes, R::State, |c| c.state(&r, g, ui));
         }
         if m.show_split {
-            self.group(ui, boxes, R::Split, |c| c.split(g, ui));
+            self.group(ui, boxes, R::Split, |c| c.split(&r, ui));
+        }
+        if !board && (m.show_actions || m.show_turn) {
+            let (pad, rail) = self.lane(ui, watching);
+            let surf = r.mode == carve_sim::Mode::Surf;
+            if m.show_actions {
+                self.group(ui, boxes, R::Actions, |c| c.pad(surf, r.buttons, pad));
+            }
+            if m.show_turn {
+                self.group(ui, boxes, R::Turn, |c| c.turn(surf, r.turn, rail));
+            }
         }
         if watching {
-            let shift = spectator::shift(g, ui);
-            let progress = spectator::progress(g, ui);
-            if !board && m.show_actions {
-                self.group(ui, boxes, R::Actions, |c| c.actions(g, shift));
-            }
-            if !board && m.show_turn {
-                self.group(ui, boxes, R::Turn, |c| c.turn(g, shift));
-            }
-            if m.show_sync {
-                self.group(ui, boxes, R::Sync, |c| c.sync(g, progress));
-            }
-            if progress {
-                self.group(ui, boxes, R::Stage, |c| c.stage(g));
+            if m.show_stage || m.show_sync {
+                self.group(ui, boxes, R::Stage, |c| c.stage_sync(&r, ui));
             }
             if !board && m.show_context {
                 self.group(ui, boxes, R::Card, |c| c.watch_context(g, ui));
@@ -304,28 +307,14 @@ impl Canvas<'_> {
             if !board && m.show_weapon {
                 self.group(ui, boxes, R::Weapon, |c| c.weapon(g, ui));
             }
-            if !board && m.show_actions {
-                self.group(ui, boxes, R::Actions, |c| {
-                    c.pad(
-                        g.mode() == carve_sim::Mode::Surf,
-                        g.controls.buttons() | g.last_input.buttons,
-                        c.anchor(ui, 0.885) - w * 0.5,
-                    )
-                });
-            }
-            if !board && m.show_turn {
-                self.group(ui, boxes, R::Turn, |c| {
-                    c.turn(g, c.anchor(ui, 0.885) - w * 0.5)
-                });
-            }
             if m.show_sync && !editing {
-                self.group(ui, boxes, R::Sync, |c| c.play_sync(g));
+                self.group(ui, boxes, R::Sync, |c| c.stage_sync(&r, ui));
             }
         }
-        if !board && m.show_widgets && !editing {
+        if !watching && !board && m.show_widgets && !editing {
             self.group(ui, boxes, R::Widgets, |c| c.widgets(g, ui));
         }
-        if !board && ui.debug && w >= 940. && (watching || peek == 0.) {
+        if !preview && !board && ui.debug && w >= 940. && (watching || peek == 0.) {
             self.performance(g, ui);
         }
         if ui.modal() == ClientModal::Play || preview {
@@ -333,9 +322,24 @@ impl Canvas<'_> {
                 self.dock(g, ui);
             }
             if !board && m.show_chat {
+                let start = self.data.len();
                 self.group(ui, boxes, R::Chat, |c| c.message(g, ui));
+                if let Some(top) = Scrub::top(g, ui, self.size) {
+                    // A custom Studio offset or scale also has to clear the
+                    // transport. Include the glyph halo in the bottom edge.
+                    let mut edge = (top - 12.) * self.a.scale;
+                    let limit = edge;
+                    for q in &self.data[start..] {
+                        edge = edge.max(q.rect[1] + q.rect[3] * 0.5);
+                    }
+                    if edge > limit {
+                        for q in &mut self.data[start..] {
+                            q.rect[1] -= (edge - limit).ceil();
+                        }
+                    }
+                }
             }
-            if !board && ui.zones_visible() && w >= 890. {
+            if !preview && !board && ui.zones_visible() && w >= 890. {
                 self.rule_legend(ui);
             }
             if ui.crosshair && !watching {

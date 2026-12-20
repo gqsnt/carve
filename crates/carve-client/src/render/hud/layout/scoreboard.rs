@@ -348,18 +348,8 @@ impl Canvas<'_> {
             self.text(Body, "Waiting for server…", x, top + row / 2., SUB);
         }
         self.rect([x, bottom, inner, 1.], 0., LINE);
-        let stats = if let Some(id) = g.view.focus {
-            g.session_name(id).map_or_else(
-                || label!("Watching #{id}"),
-                |name| label!("Watching {name}"),
-            )
-        } else if let Some(w) = s.watching {
-            if w.world {
-                label!("Watching WR")
-            } else {
-                ui.replay_target
-                    .map_or_else(|| label!("Watching replay"), |t| label!("Watching {t}"))
-            }
+        let stats = if s.watching.is_some() {
+            telemetry::watch_heading(g)
         } else {
             match g.mode() {
                 Mode::Bhop => label!(
