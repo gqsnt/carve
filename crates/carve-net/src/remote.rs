@@ -77,6 +77,8 @@ pub struct Remote {
     last_board: Option<Instant>,
     last_roster: Option<Instant>,
     last_snapshot: Instant,
+    lobby_clock: Instant,
+    heartbeat: Instant,
     confirming_join: bool,
     handoff: Option<Box<Handoff>>,
 }
@@ -103,6 +105,7 @@ struct Sync {
     widgets: Definitions,
     sheet: Option<Box<menu::Sheet>>,
     browse: Option<browse::Response>,
+    status: Option<browse::Status>,
     manifest: Option<Manifest>,
     course: Option<ActiveCourse>,
     generation: u32,
@@ -133,11 +136,18 @@ impl Sync {
         }
         if let Some(u) = response.update {
             match u.key {
-                Key::Session => self
-                    .resume
-                    .as_mut()
-                    .context("unsigned Hub")?
-                    .update(u.value.as_deref().context("missing resume grant")?)?,
+                Key::Session => {
+                    let (lease, status) = u
+                        .value
+                        .as_deref()
+                        .and_then(browse::Status::split)
+                        .context("invalid session metadata")?;
+                    self.resume
+                        .as_mut()
+                        .context("unsigned Hub")?
+                        .update(lease)?;
+                    self.status = status;
+                }
                 Key::Hub => self.directory(u.value.as_deref()),
                 Key::ChatMap => {
                     self.channels = chat::Channels::decode(
@@ -266,6 +276,32 @@ impl Remote {
         credentials: auth::Credentials<'_>,
         running: impl Fn() -> bool,
     ) -> Result<Self, NetError> {
+        let welcome = Self::handshake(
+            address,
+            name,
+            identity,
+            Some(map),
+            false,
+            credentials,
+            running,
+        )?;
+        Self::admitted(welcome, Some(map))
+    }
+    /// Admit a signed Hub peer without a map, world or movement input.
+    pub fn connect_lobby(
+        address: SocketAddr,
+        name: &str,
+        identity: Identity,
+        credentials: auth::Credentials<'_>,
+        running: impl Fn() -> bool,
+    ) -> Result<Self, NetError> {
+        if credentials.resume.is_some() {
+            return Err(anyhow::anyhow!("Lobby entry requires a fresh join").into());
+        }
+        let welcome = Self::handshake(address, name, identity, None, true, credentials, running)?;
+        Self::admitted(welcome, None)
+    }
+    fn admitted(welcome: Welcome, map: Option<&Map>) -> Result<Self, NetError> {
         let Welcome {
             socket,
             info,
@@ -273,10 +309,14 @@ impl Remote {
             receiver,
             mut sync,
             anchor,
-        } = Self::handshake(address, name, identity, Some(map), credentials, running)?;
-        let auth = anchor.context("no initial snapshot")?;
-        let mut client = Client::new(info.physics, &auth);
-        client.activate(map, sync.course.clone().context("missing initial course")?);
+        } = welcome;
+        let client = if let Some(map) = map {
+            let mut client = Client::new(info.physics, &anchor.context("no initial snapshot")?);
+            client.activate(map, sync.course.clone().context("missing initial course")?);
+            client
+        } else {
+            Client::new(info.physics, &Authoritative::default())
+        };
         sync.installed = sync.generation;
         let observed_generation = sync.installed;
         Ok(Self {
@@ -299,6 +339,8 @@ impl Remote {
             last_board: None,
             last_roster: None,
             last_snapshot: Instant::now(),
+            lobby_clock: Instant::now(),
+            heartbeat: Instant::now(),
             confirming_join: false,
             handoff: None,
         })
@@ -313,7 +355,7 @@ impl Remote {
         running: impl Fn() -> bool,
     ) -> Result<(ServerInfo, Manifest, carve_sim::Hash), NetError> {
         let mut w = retry_catalog(&running, || {
-            Self::handshake(address, name, identity, None, credentials, &running)
+            Self::handshake(address, name, identity, None, false, credentials, &running)
         })?;
         if let Some(p) = encode::bye(w.security.token()) {
             let _ = send(&w.socket, &mut w.security, &p);
@@ -330,6 +372,7 @@ impl Remote {
         name: &str,
         identity: Identity,
         map: Option<&Map>,
+        lobby: bool,
         credentials: auth::Credentials<'_>,
         running: impl Fn() -> bool,
     ) -> Result<Welcome, NetError> {
@@ -419,15 +462,19 @@ impl Remote {
                     }
                     _ => {}
                 }
-                if (map.is_none() && sync.manifest.is_some())
+                if lobby
+                    && sync.status.is_some_and(|s| s.place == browse::Place::Lobby)
+                    && sync.hub.is_some()
+                    || (!lobby && map.is_none() && sync.manifest.is_some())
                     || anchor
                         .as_ref()
                         .is_some_and(|s| sync.ready(s.view.course_generation))
                 {
-                    if sync
-                        .manifest
-                        .as_ref()
-                        .is_none_or(|m| m.content != info.identity.content())
+                    if !lobby
+                        && sync
+                            .manifest
+                            .as_ref()
+                            .is_none_or(|m| m.content != info.identity.content())
                     {
                         return Err(anyhow::anyhow!("manifest differs from signed offer").into());
                     }
@@ -477,7 +524,14 @@ impl Remote {
                         r.scene = Some(info);
                     }
                     auth = Some((info, session, Receiver::new(p.token)));
-                    request = if map.is_none() {
+                    request = if lobby {
+                        let proof = decode(&join).context("missing Join")?;
+                        codec::packet(PacketKind::Join, proof.token, |b| {
+                            b.bytes(proof.payload)?;
+                            b.bytes(browse::LOBBY_JOIN)
+                        })
+                        .context("Lobby request too long")?
+                    } else if map.is_none() {
                         let proof = decode(&join).context("proof size")?;
                         encode::catalog(&proof).context("catalog request")?
                     } else {
@@ -504,6 +558,42 @@ impl Remote {
     }
     pub fn hub(&self) -> Option<&world::HubSummary> {
         self.sync.hub.as_deref()
+    }
+    /// Private membership information travels only on the signed session's
+    /// reliable lane. Legacy peers continue to receive a plain lease.
+    pub fn status(&self) -> Option<browse::Status> {
+        self.sync.status
+    }
+    pub fn in_lobby(&self) -> bool {
+        self.status()
+            .is_some_and(|s| s.place == browse::Place::Lobby)
+    }
+    /// Service the reliable controls without a world or movement input.
+    pub fn poll_lobby(&mut self) -> Result<(), NetError> {
+        if !self.in_lobby() {
+            return Err(anyhow::anyhow!("Already in a world").into());
+        }
+        self.pump(None, |_| {})?;
+        Ok(())
+    }
+    fn emit(&mut self, tick: u32) -> Result<()> {
+        if !self.sync.lane.settled() {
+            let mut failed = None;
+            self.sync
+                .lane
+                .emit(self.token, tick, false, |p| {
+                    if let Err(e) = send(&self.socket, &mut self.security, p) {
+                        failed = Some(e);
+                    }
+                })
+                .context("selection")?;
+            if let Some(e) = failed
+                && e.kind() != ErrorKind::WouldBlock
+            {
+                return Err(e.into());
+            }
+        }
+        Ok(())
     }
     pub fn summary_errors(&self) -> u64 {
         self.sync.summary_errors
@@ -819,6 +909,14 @@ impl Remote {
     pub fn poll_observed(
         &mut self,
         map: &Map,
+        on_snapshot: impl FnMut(Instant),
+    ) -> Result<Adjust, NetError> {
+        self.pump(Some(map), on_snapshot)
+    }
+
+    fn pump(
+        &mut self,
+        map: Option<&Map>,
         mut on_snapshot: impl FnMut(Instant),
     ) -> Result<Adjust, NetError> {
         if self.handoff.is_some() {
@@ -831,6 +929,23 @@ impl Remote {
             return Err(anyhow::anyhow!("disconnected").into());
         }
         let mut buf = [0; MAX_PACKET + 1];
+        let lobby = self.in_lobby();
+        let tick = if lobby {
+            (self.lobby_clock.elapsed().as_millis() / 10) as u32
+        } else {
+            self.client.current.tick
+        };
+        if lobby {
+            let now = Instant::now();
+            if now >= self.heartbeat && self.sync.lane.settled() {
+                self.browse(browse::Request {
+                    serial: u32::MAX,
+                    ask: browse::Ask::Status,
+                })?;
+                self.heartbeat = now + Duration::from_secs(1);
+            }
+            self.emit(tick)?;
+        }
         let mut total = Adjust {
             matched: true,
             ..Default::default()
@@ -855,11 +970,26 @@ impl Remote {
                         &self.socket,
                         &mut self.security,
                         &p,
-                        Some(map),
+                        map,
                         self.physics,
-                        self.client.current.tick,
+                        tick,
                     )?;
+                    if self.in_lobby() {
+                        self.last_snapshot = Instant::now();
+                        if !lobby {
+                            self.events = Default::default();
+                            self.lobby_clock = Instant::now();
+                            self.heartbeat = self.lobby_clock;
+                            self.waiting = None;
+                            break;
+                        }
+                    }
                 }
+                PacketKind::Reject => return Err(p.rejection().context("bad rejection")?.into()),
+                PacketKind::Bye if p.payload.is_empty() => {
+                    return Err(anyhow::anyhow!("server closed the connection").into());
+                }
+                _ if lobby => continue,
                 PacketKind::Events => {
                     let Some(ack) = self.events.receive(&p) else {
                         self.stats.invalid += 1;
@@ -885,9 +1015,8 @@ impl Remote {
                     }
                 }
                 PacketKind::State | PacketKind::Fragment => {
-                    if let Some(state) =
-                        self.receiver
-                            .accept_or_confirm(map, &p, self.confirming_join)
+                    if let Some(state) = map
+                        .and_then(|m| self.receiver.accept_or_confirm(m, &p, self.confirming_join))
                     {
                         self.confirming_join = false;
                         if state.view.world_epoch == self.client.authority.world_epoch {
@@ -907,12 +1036,11 @@ impl Remote {
                         }
                     }
                 }
-                PacketKind::Reject => return Err(p.rejection().context("bad rejection")?.into()),
-                PacketKind::Bye if p.payload.is_empty() => {
-                    return Err(anyhow::anyhow!("server closed the connection").into());
-                }
                 _ => {}
             }
+            let Some(map) = map.filter(|_| !lobby) else {
+                continue;
+            };
             if self.sync.installed != self.sync.generation && self.sync.ready(self.sync.generation)
             {
                 self.client
@@ -943,7 +1071,7 @@ impl Remote {
     }
     pub fn step(&mut self, map: &Map, cmd: UserCmd, command: Option<Text>) -> Result<Step> {
         ensure!(self.token != 0, "disconnected");
-        if self.handoff.is_some() {
+        if self.handoff.is_some() || self.in_lobby() {
             return Ok(Step::default());
         }
         if let Some(line) = command {
@@ -952,22 +1080,7 @@ impl Remote {
                 "too many commands awaiting acknowledgment"
             );
         }
-        if !self.sync.lane.settled() {
-            let mut failed = None;
-            self.sync
-                .lane
-                .emit(self.token, self.client.current.tick, false, |p| {
-                    if let Err(e) = send(&self.socket, &mut self.security, p) {
-                        failed = Some(e);
-                    }
-                })
-                .context("selection")?;
-            if let Some(e) = failed
-                && e.kind() != ErrorKind::WouldBlock
-            {
-                return Err(e.into());
-            }
-        }
+        self.emit(self.client.current.tick)?;
         self.confirming_join = false;
         let batch = self.client.predict(map, cmd);
         let packet = encode::inputs(self.token, &batch).context("invalid movement batch")?;

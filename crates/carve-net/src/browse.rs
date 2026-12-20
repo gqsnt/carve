@@ -50,6 +50,7 @@ pub enum Ask {
     },
     Leave,
     Solo(Text),
+    Status,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request {
@@ -167,7 +168,7 @@ impl Request {
                     generation,
                     row_index,
                 } => generation > 0 && usize::from(row_index) < ROWS,
-                Leave => true,
+                Leave | Status => true,
                 Solo(map) => valid_stem(&map),
             }
     }
@@ -235,6 +236,7 @@ impl Request {
                 b.u8(row_index)?;
             }
             Leave => b.u8(5)?,
+            Status => b.u8(7)?,
             Solo(map) => {
                 b.u8(6)?;
                 b.string(&map)?;
@@ -281,6 +283,7 @@ impl Request {
             },
             5 => Leave,
             6 => Solo(r.string()?),
+            7 => Status,
             _ => return None,
         };
         let request = Self { serial, ask };
@@ -518,5 +521,74 @@ impl Response {
         };
         let response = Self { serial, page };
         (r.0.is_empty() && response.valid()).then_some(response)
+    }
+}
+
+pub(crate) const LOBBY_JOIN: &[u8] = b"LBY\x01";
+
+/// Optional AEAD-protected presentation suffix on Key::Session. This never
+/// becomes part of a resume ticket and confers no authority on re-entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Lobby,
+    Channel(u16),
+    Solo,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub is_vip: bool,
+    pub place: Place,
+}
+impl Status {
+    pub fn append(self, lease: &[u8]) -> Option<Arc<[u8]>> {
+        let mut buf = Buffer::<512>::default();
+        buf.bytes(lease)?;
+        buf.bytes(b"HS")?;
+        buf.u8(VERSION)?;
+        buf.u8(4)?;
+        buf.u8(self.is_vip as u8)?;
+        let (kind, id) = match self.place {
+            Place::Lobby => (0, 0),
+            Place::Channel(id) if id != 0 => (1, id),
+            Place::Solo if self.is_vip => (2, 0),
+            _ => return None,
+        };
+        buf.u8(kind)?;
+        buf.u16(id)?;
+        Some(buf.0.as_slice().into())
+    }
+    pub(crate) fn split(bytes: &[u8]) -> Option<(&[u8], Option<Self>)> {
+        // Fixed CRR2 prefix, optional claim, then the unmodified signature.
+        let mut r = Reader(bytes);
+        r.take(56)?;
+        if r.flag()? {
+            r.take(16)?;
+            r.string::<64>()?;
+            r.string::<32>()?;
+        }
+        r.take(64)?;
+        let base = bytes.get(..bytes.len() - r.0.len())?;
+        if r.0.is_empty() {
+            return Some((base, None));
+        }
+        if r.take(2)? != b"HS" {
+            return None;
+        }
+        let version = r.u8()?;
+        let n = usize::from(r.u8()?);
+        if r.0.len() != n {
+            return None;
+        }
+        if version != VERSION {
+            return Some((base, None));
+        }
+        let is_vip = r.flag()?;
+        let place = match (r.u8()?, r.u16()?) {
+            (0, 0) => Place::Lobby,
+            (1, id) if id > 0 => Place::Channel(id),
+            (2, 0) if is_vip => Place::Solo,
+            _ => return None,
+        };
+        Some((base, Some(Self { is_vip, place })))
     }
 }

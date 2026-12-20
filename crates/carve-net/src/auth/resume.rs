@@ -85,7 +85,11 @@ impl ServerKey {
         let client: Hash = r.take(32).context("resume key")?.try_into()?;
         let key = VerifyingKey::from_bytes(&client)?;
         ensure!(!key.is_weak(), "invalid resume key");
-        let (restored, claim) = if r.0.is_empty() {
+        // An optional trailer on a fresh encrypted Join requests a seat
+        // in the Hub Lobby. A resume with a ticket remains byte-for-byte
+        // the existing possession proof.
+        let lobby = r.0 == browse::LOBBY_JOIN;
+        let (restored, claim) = if r.0.is_empty() || lobby {
             (None, None)
         } else {
             let (ticket, signature) =
@@ -99,6 +103,7 @@ impl ServerKey {
             (Some((session, account)), claim)
         };
         Ok(Reentry {
+            lobby,
             proof,
             client,
             restored,
@@ -107,6 +112,7 @@ impl ServerKey {
     }
 }
 pub struct Reentry<'a> {
+    pub lobby: bool,
     pub proof: &'a [u8],
     pub client: Hash,
     pub restored: Option<(SessionId, i64)>,
@@ -460,5 +466,48 @@ fn lease_clamps_to_claim_and_retains_issuer_key_and_subject() -> Result<()> {
         u64::from_le_bytes(grant[4..12].try_into()?),
         1000 + RESUME_TTL
     );
+    Ok(())
+}
+
+#[test]
+fn private_room_trailer_never_changes_the_signed_resume_ticket() -> Result<()> {
+    use crate::browse::{Place, Status};
+    let signer = ServerKey::generate()?;
+    let key = SigningKey::from_bytes(&random()?)
+        .verifying_key()
+        .to_bytes();
+    let scope = ClaimScope {
+        account_id: 99,
+        iss: "a".repeat(64).as_str().try_into().ok().context("scope")?,
+        kid: "z".repeat(32).as_str().try_into().ok().context("scope")?,
+        exp: 1120,
+    };
+    for claim in [None, Some(scope)] {
+        let lease = signer.issue(SessionId(23), 17, key, claim, 1000)?;
+        assert_eq!(Status::split(&lease), Some((&lease[..], None)));
+        for place in [Place::Lobby, Place::Channel(1), Place::Solo] {
+            let status = Status {
+                place,
+                is_vip: claim.is_some(),
+            };
+            if place == Place::Solo && claim.is_none() {
+                assert!(status.append(&lease).is_none());
+                continue;
+            }
+            let bytes = status.append(&lease).context("metadata")?;
+            let (ticket, decoded) = Status::split(&bytes).context("decode")?;
+            assert_eq!(decoded, Some(status));
+            assert_eq!(ticket, &*lease);
+            assert_eq!(
+                validate(&signer.public(), ticket, &key, 1000)?,
+                (SessionId(23), 17, claim)
+            );
+            for n in 0..bytes.len() {
+                if n != lease.len() {
+                    assert!(Status::split(&bytes[..n]).is_none());
+                }
+            }
+        }
+    }
     Ok(())
 }
