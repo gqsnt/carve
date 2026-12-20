@@ -220,6 +220,7 @@ impl Plugin for PracticeCommands {
             );
             return from_replay(s, r);
         }
+        r.tools_changed();
         match cmd.action {
             Action::Save => {
                 let mut p = r.player;

@@ -1,14 +1,34 @@
 use super::*;
 use carve_db::archive::MediaId;
+mod bank;
+pub use bank::COMPARISONS;
+pub(crate) use bank::Personal;
 mod prepare;
 mod target;
 pub use prepare::ReplayLoad;
 pub(super) use prepare::SharedMap;
-use prepare::Ticket;
+pub(super) use prepare::Ticket;
 pub use target::ReplayTarget;
 
-#[derive(Default)]
-pub(super) struct Replays(ghost::Pool<Ticket>);
+pub(super) type Pool = ghost::Pool<Ticket>;
+pub(super) struct Replays;
+
+impl Host {
+    /// Progress private replay commands in a paused local tool, without
+    /// consuming a movement command or advancing either replay clock.
+    pub fn poll_replay(&mut self, map: &Map, runner: &mut Runner) -> Result<bool> {
+        runner.expire_buffer();
+        if runner.pending_replay.is_none() {
+            return Ok(false);
+        }
+        let mut services = Services {
+            map,
+            shared: &mut self.shared,
+        };
+        Replays.poll(&mut services, runner)?;
+        Ok(true)
+    }
+}
 
 pub(super) struct Pending {
     pub(super) watching: bool,
@@ -38,8 +58,10 @@ pub(super) struct Playback {
 }
 impl Runner {
     pub(super) fn leave_replay(&mut self) {
-        if let Some(slot) = self.watching.take()
-            && let Some(bot) = &self.ghosts[slot]
+        let Some(slot) = self.watching.take() else {
+            return;
+        };
+        if let Some(bot) = self.ghosts[slot].take()
             && bot.record.id.0 > 0
         {
             self.replay_bookmark = Some(ReplayBookmark {
@@ -49,6 +71,8 @@ impl Runner {
                 tick: bot.cursor,
             });
         }
+        self.ghosts[slot] = self.displaced.take();
+        self.tools_changed();
     }
 
     pub(super) fn refresh_replays(&mut self, db: &dyn BoardReader) -> Result<()> {
@@ -63,18 +87,19 @@ impl Runner {
             } else if bot.archive_if_beaten(db, viewer)? {
                 // CRV20 selects the pose by the WR bit. Move the viewer and
                 // its private cursor together, keeping the replay running.
-                self.ghosts.swap(slot, 1);
-                self.watching = Some(1);
+                let bot = self.ghosts[slot].take().context("missing replay")?;
+                self.ghosts[slot] = self.displaced.take();
+                self.install_viewer(bot);
                 self.notice(format_args!("Watching replay  •  Record superseded"));
             }
-        } else {
-            // Racing ghosts still follow the current board.
-            for slot in &mut self.ghosts {
-                if let Some(bot) = slot
-                    && !bot.is_current(db)?
-                {
-                    *slot = None;
-                }
+        }
+        // A pinned archive may be older than a PR. Drop it only on invalidation.
+        for i in 0..COMPARISONS {
+            let Some(bot) = self.comparison(i) else {
+                continue;
+            };
+            if bot.record.id.0 != 0 && !bot.is_current(db)? {
+                self.remove_slot(i);
             }
         }
         Ok(())
@@ -93,20 +118,29 @@ impl Runner {
 }
 
 impl Replays {
-    fn request(&mut self, rec: &Record) -> Result<ReplayLoad> {
-        self.0
+    fn request(&mut self, s: &mut Services<'_>, rec: &Record) -> Result<ReplayLoad> {
+        s.shared
+            .replays
             .acquire(rec.id, || {
                 Ok(ReplayLoad::new(MediaId::Record(rec.id), rec.run.board).0)
             })
             .map(ReplayLoad)
     }
 
-    fn load(&mut self, s: &Services<'_>, r: &Runner, target: ReplayTarget) -> Result<Job> {
+    fn load(&mut self, s: &mut Services<'_>, r: &Runner, target: ReplayTarget) -> Result<Job> {
+        if let ReplayTarget::Saved(n) = target {
+            return Ok(Job {
+                target,
+                load: r.saved(n)?,
+                alternatives: Vec::new(),
+                resume: None,
+            });
+        }
         let mut alternatives = target.resolve(s.db(), r)?;
         let record = alternatives.pop().context("missing replay")?;
         Ok(Job {
             target,
-            load: self.request(&record)?,
+            load: self.request(s, &record)?,
             alternatives,
             resume: None,
         })
@@ -116,7 +150,7 @@ impl Replays {
         let mut bot = job.load.viewer()?;
         bot.world = job.target == ReplayTarget::Wr;
         bot.target = job.target;
-        if job.target != ReplayTarget::Archive {
+        if !matches!(job.target, ReplayTarget::Archive | ReplayTarget::Saved(_)) {
             ensure!(
                 bot.record.run.board == r.board
                     && bot
@@ -135,16 +169,11 @@ impl Replays {
         } else {
             ensure!(bot.is_current(s.db())?, "record changed during load");
         }
-        if !watching {
-            bot.playback = None;
-            bot.preview = None;
-            bot.started = if r.timer.main.phase == Phase::Running {
-                r.clock.saturating_sub(
-                    r.timer.main.elapsed / s.physics().rate.interval().as_nanos() as u64,
-                )
-            } else {
-                r.clock
-            };
+        if watching
+            && matches!(job.target, ReplayTarget::Saved(_))
+            && let Some(p) = &mut bot.playback
+        {
+            p.paused = true;
         }
         Ok(bot)
     }
@@ -183,7 +212,7 @@ impl Replays {
                         let Some(next) = job.alternatives.pop() else {
                             return Err(e);
                         };
-                        job.load = self.request(&next)?;
+                        job.load = self.request(s, &next)?;
                         if !job.load.ready(s)? {
                             r.pending_replay = Some(pending);
                             return Ok(());
@@ -204,8 +233,6 @@ impl Replays {
         let time = Time(bot.record.run.elapsed_ns);
         if pending.watching {
             r.watch_live();
-            let slot = usize::from(!bot.world);
-            r.watching = Some(slot);
             if job.resume.is_some() {
                 let elapsed = Time(bot.elapsed());
                 r.notice(format_args!(
@@ -216,21 +243,52 @@ impl Replays {
                     "Watching {label}  •  {name}  •  {time}   |   !spec to leave"
                 ));
             }
-            ghosts.swap(index, slot);
+            r.install_viewer(ghosts[index].take().context("missing replay")?);
+            r.follow_replay(true)?;
         } else {
-            r.back();
+            // Preserve the old shortcut to race the same named bot currently
+            // being viewed. Other selections stay paired with the viewer.
+            if r.watching
+                .and_then(|i| r.ghosts[i].as_ref())
+                .is_some_and(|b| b.target == label && b.record.id == bot.record.id)
+                && !matches!(label, ReplayTarget::Saved(_))
+            {
+                r.back();
+            }
             if ghosts.iter().all(Option::is_some) {
+                let occupied = (0..COMPARISONS)
+                    .filter_map(|i| r.comparison(i))
+                    .filter(|b| !matches!(b.target, ReplayTarget::Wr | ReplayTarget::Pr))
+                    .count();
+                ensure!(
+                    occupied + 2 <= COMPARISONS,
+                    "Remove a ghost before adding WR and PR"
+                );
+                r.remove_target(ReplayTarget::Wr);
+                r.remove_target(ReplayTarget::Pr);
                 r.notice(format_args!("WR and PR ghosts"));
             } else {
+                ensure!(
+                    r.comparison_count() < COMPARISONS,
+                    "6 / 6 active — remove a ghost first"
+                );
                 r.notice(format_args!("{label} ghost  •  {name}  •  {time}"));
             }
+            for bot in ghosts.into_iter().flatten() {
+                r.race_archive(bot)?;
+            }
         }
-        r.ghosts = ghosts;
         Ok(())
     }
 }
 impl GhostBot {
     fn is_current(&self, db: &dyn BoardReader) -> Result<bool> {
+        if matches!(self.target, ReplayTarget::Saved(_)) {
+            return Ok(true);
+        }
+        if self.target == ReplayTarget::Archive {
+            return db.retains_replay(&self.record);
+        }
         let run = self.record.run;
         Ok(db
             .best(run.board, (!self.world).then_some(run.player))?
@@ -250,7 +308,7 @@ impl GhostBot {
                     Err(_) => true,
                 }
             }
-            ReplayTarget::Archive | ReplayTarget::Off => false,
+            ReplayTarget::Archive | ReplayTarget::Saved(_) | ReplayTarget::Off => false,
         };
         if superseded {
             self.world = false;
@@ -395,46 +453,6 @@ impl GhostBot {
     }
 }
 
-impl Runner {
-    pub fn remove_comparison(&mut self, id: carve_db::RecordId) -> bool {
-        for (i, slot) in self.ghosts.iter_mut().enumerate() {
-            if self.watching != Some(i) && slot.as_ref().is_some_and(|bot| bot.record.id == id) {
-                *slot = None;
-                return true;
-            }
-        }
-        false
-    }
-    pub fn race_archive(&mut self, mut bot: GhostBot) -> Result<()> {
-        bot.preview = None;
-        bot.playback = None;
-        bot.started = self.clock.saturating_sub(
-            self.timer.main.elapsed / bot.record.run.rate.interval().as_nanos() as u64,
-        );
-        *self
-            .ghosts
-            .iter_mut()
-            .find(|s| s.is_none())
-            .context("Remove a ghost before adding another")? = Some(bot);
-        Ok(())
-    }
-    pub fn watch_archive(&mut self, bot: GhostBot) {
-        self.watch_archive_at(bot, false)
-    }
-    pub fn watch_archive_at(&mut self, mut bot: GhostBot, paused: bool) {
-        if let Some(p) = bot.playback.as_mut() {
-            p.paused = paused;
-        }
-        self.watch_live();
-        self.watching = Some(1);
-        self.notice(format_args!(
-            "Watching replay  •  {}  •  !spec to leave",
-            bot.record.name
-        ));
-        self.ghosts[1] = Some(bot);
-    }
-}
-
 impl GhostBot {
     fn sync_view(&mut self, map: &Map) -> Result<()> {
         if let Some(io) = &mut self.preview {
@@ -553,6 +571,14 @@ impl GhostBot {
         self.sample(next, true)
     }
 
+    fn follow(&mut self, tick: u32, cut: bool) -> Result<()> {
+        let tick = tick.min(self.record.run.ticks);
+        if tick != self.cursor || cut {
+            self.sample(tick, cut || tick < self.cursor)?;
+        }
+        Ok(())
+    }
+
     fn advance(&mut self, clock: u64, phase: Phase) -> Result<()> {
         let last = u64::from(self.replay.frames() - 1);
         if let Some(p) = self.playback.as_mut() {
@@ -607,11 +633,32 @@ impl Plugin for Replays {
             s.shared.seeks = s.shared.seeks.wrapping_add(1);
             bot.sync_view(s.map)?;
             let time = Time(bot.elapsed());
+            r.follow_replay(true)?;
             r.view_epoch = r.view_epoch.wrapping_add(1);
             r.notice(format_args!("Replay  •  {time}"));
             return Ok(());
         }
         let watching = cmd.action != Action::Ghost;
+        if !watching {
+            if cmd.args.is_empty() {
+                bail!("!ghost wr / pr / #N / g1–g6 / next / s1–s3 / off")
+            }
+            if let Some((op, rest)) = cmd.args.split_once(' ') {
+                let key = rest.trim();
+                if op.eq_ignore_ascii_case("save") || op.eq_ignore_ascii_case("clear") {
+                    return r.personal_command(op.eq_ignore_ascii_case("save"), key);
+                }
+                if op.eq_ignore_ascii_case("inspect") || op.eq_ignore_ascii_case("remove") {
+                    let i = key.parse::<usize>()?.checked_sub(1).context("Choose 1–6")?;
+                    ensure!(i < COMPARISONS, "Choose 1–6");
+                    if op.eq_ignore_ascii_case("inspect") {
+                        return r.inspect(i);
+                    }
+                    ensure!(r.remove_slot(i), "Empty comparison slot");
+                    return Ok(());
+                }
+            }
+        }
         let toggle = cmd.action == Action::Spectate
             && cmd.args.is_empty()
             && (r.watching() || r.pending_replay.as_ref().is_some_and(|p| p.watching));
@@ -621,15 +668,28 @@ impl Plugin for Replays {
         } else if cmd.args.is_empty() || both {
             ReplayTarget::Wr
         } else {
-            ReplayTarget::parse(cmd.args).context("Choose wr / pr / #N / g1–g6 / next / off")?
+            ReplayTarget::parse(cmd.args)
+                .context("Choose wr / pr / #N / g1–g6 / next / s1–s3 / off")?
         };
         if target == ReplayTarget::Off {
             r.pending_replay = None;
-            r.back();
-            r.ghosts = [None, None];
-            r.notice(format_args!("Ghosts off"));
+            if watching {
+                r.back();
+            }
+            if cmd.action != Action::Spectate {
+                r.clear_comparisons();
+            }
+            r.notice(format_args!(
+                "{}",
+                if watching { "Replay off" } else { "Ghosts off" }
+            ));
             return Ok(());
         }
+        if !watching && !both && r.remove_target(target) {
+            r.notice(format_args!("{target} ghost removed"));
+            return Ok(());
+        }
+        ensure!(r.pending_replay.is_none(), "Replay still loading");
         let mut jobs = [None, None];
         let job = if cmd.action == Action::Spectate
             && cmd.args.is_empty()
@@ -665,9 +725,18 @@ impl Plugin for Replays {
         _: &Movement,
         _: &mut Events,
     ) -> Result<()> {
-        for bot in r.ghosts.iter_mut().flatten() {
+        r.expire_buffer();
+        if let Some(i) = r.watching {
+            let bot = r.ghosts[i].as_mut().context("missing watched replay")?;
+            let cut = bot.cut;
             bot.advance(r.clock, r.timer.main.phase)?;
             bot.sync_view(s.map)?;
+            let changed = bot.cut != cut;
+            r.follow_replay(changed)?;
+        } else {
+            for bot in r.ghosts.iter_mut().flatten() {
+                bot.advance(r.clock, r.timer.main.phase)?;
+            }
         }
         // Publish the requested frame for one tick before advancing a new viewer.
         if let Err(e) = self.poll(s, r) {

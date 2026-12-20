@@ -48,6 +48,7 @@ impl Timing {
         };
         r.timer.step(frame, &mut self.0)?;
         let mut over_limit = false;
+        let mut completed = None;
         for i in 0..self.0.edges().len() {
             match self.0.edges()[i] {
                 TrialEdge::Zone {
@@ -64,6 +65,10 @@ impl Timing {
                 TrialEdge::Finish(index) => {
                     let (run, splits, replay) = self.0.take(index);
                     let main = run.board == frame.board;
+                    // Stage edges inside a main attempt must never replace its finish.
+                    if main && let Some(data) = replay.as_deref() {
+                        completed = Some(ReplayLoad::personal(run, &r.name, splits, data));
+                    }
                     let Some(rules) = r
                         .competition
                         .eligible(r.id, run.board.style)
@@ -118,6 +123,9 @@ impl Timing {
                     }
                 }
             }
+        }
+        if let Some(tape) = completed {
+            r.finished_replay(tape, s.name());
         }
         if over_limit {
             r.notify(

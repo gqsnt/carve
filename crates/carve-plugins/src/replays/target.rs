@@ -8,6 +8,7 @@ pub enum ReplayTarget {
     Rank(u32),
     Group(u8),
     Next,
+    Saved(u8),
     Off,
     /// A record opened directly through the archive, outside board selection.
     Archive,
@@ -17,6 +18,7 @@ impl ReplayTarget {
     pub fn parse(token: &str) -> Option<Self> {
         Some(match token.as_bytes() {
             b"1" => Self::Wr,
+            [b's' | b'S', n @ b'1'..=b'3'] => Self::Saved(n - b'0'),
             [b'g' | b'G', n @ b'1'..=b'6'] => Self::Group(n - b'0'),
             [b'#', digits @ ..] if digits.iter().all(u8::is_ascii_digit) => {
                 let rank = token[1..].parse().ok()?;
@@ -73,7 +75,7 @@ impl ReplayTarget {
                 ensure!(!rows.is_empty(), "No faster PR within three ranks");
                 return Ok(rows);
             }
-            Self::Archive | Self::Off => bail!("no replay selected"),
+            Self::Saved(_) | Self::Archive | Self::Off => bail!("no replay selected"),
         };
         let rows = db.top(board, rank - 1, 1)?;
         ensure!(!rows.is_empty(), "No run at rank #{rank}");
@@ -89,6 +91,7 @@ impl fmt::Display for ReplayTarget {
             Self::Rank(n) => write!(f, "#{n}"),
             Self::Group(g) => write!(f, "G{g}"),
             Self::Next => f.write_str("NEXT"),
+            Self::Saved(n) => write!(f, "s{n}"),
             Self::Archive => f.write_str("replay"),
             Self::Off => f.write_str("OFF"),
         }
@@ -103,6 +106,8 @@ mod tests {
     fn selectors_are_bounded_and_round_trip() {
         for (text, target) in [
             ("1", Wr),
+            ("S1", Saved(1)),
+            ("s3", Saved(3)),
             ("Wr", Wr),
             ("pR", Pr),
             ("#1", Rank(1)),
@@ -125,6 +130,9 @@ mod tests {
             "#-1",
             "#1000001",
             "#4294967296",
+            "s0",
+            "S4",
+            "s01",
             "g0",
             "G7",
             "g01",

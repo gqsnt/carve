@@ -200,7 +200,7 @@ pub(super) fn apply(s: &mut Services<'_>, r: &mut Runner, args: &str) -> Result<
     r.practice.clear();
     r.replay_bookmark = None;
     r.pending_replay = None;
-    r.ghosts = [None, None];
+    r.clear_comparisons();
     r.board.rules = s
         .course(r.track)?
         .board_rules(s.setup().mode, 0, r.board.style);

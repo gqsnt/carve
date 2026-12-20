@@ -21,7 +21,7 @@ mod setup;
 pub use setup::{Announcement, Extensions, Features, NETWORK_STYLES, Setup, Topic};
 mod records;
 mod replays;
-pub use replays::{ReplayLoad, ReplayTarget};
+pub use replays::{COMPARISONS, ReplayLoad, ReplayTarget};
 mod timer;
 pub mod trial;
 pub use timer::Observation;
@@ -213,6 +213,7 @@ struct Shared {
     prepared: Arc<std::sync::atomic::AtomicU64>,
     seeks: u64,
     playback_map: Option<replays::SharedMap>,
+    replays: replays::Pool,
     name: String,
     setup: Setup,
     announcement: Option<Announcement>,
@@ -388,7 +389,12 @@ pub struct Runner {
     launch_rank: Option<u32>,
     /// Changed by explicit view/position resets. Clients discard stale look deltas.
     pub view_epoch: u32,
-    pub ghosts: [Option<GhostBot>; 2],
+    /// The first two physical poses keep their CRV20 indices. A replay
+    /// temporarily borrows one and parks its comparison in displaced.
+    pub ghosts: [Option<GhostBot>; COMPARISONS],
+    displaced: Option<GhostBot>,
+    personal: replays::Personal,
+    tools_epoch: u32,
     watching: Option<usize>,
     stance: Stance,
     attempt: u64,
@@ -555,7 +561,6 @@ impl Runner {
         self.stance = Stance::Spectate;
         self.inputs.clear();
         self.leave_replay();
-        self.ghosts = [None, None];
         self.pending_replay = None;
         self.repeat = None;
         self.timer.park(&self.player);
@@ -570,7 +575,6 @@ impl Runner {
         }
         self.change_attempt();
         self.leave_replay();
-        self.ghosts = [None, None];
         self.stance = if self.phase() == Phase::Practice {
             Stance::Practice
         } else {
@@ -710,11 +714,10 @@ impl Runner {
         };
         if self.watching.is_some() {
             self.leave_replay();
-            self.ghosts = [None, None];
         }
         if self.board != board || self.layout != services.shared.epoch {
             self.replay_bookmark = None;
-            self.ghosts = [None, None];
+            self.clear_comparisons();
             self.pending_replay = None;
             self.wr_ns = None;
             self.pr_ns = None;
@@ -826,6 +829,7 @@ impl Host {
                 prepared: Default::default(),
                 seeks: 0,
                 playback_map: None,
+                replays: Default::default(),
                 scratch: db.scratch(),
                 starts_closed: false,
                 db,
@@ -865,7 +869,7 @@ impl Host {
             host.install(Handler::Records, records::PersonalBests);
         }
         if features.replays {
-            host.install(Handler::Replays, replays::Replays::default());
+            host.install(Handler::Replays, replays::Replays);
         }
         if features.practice {
             host.install(Handler::Practice, practice::PracticeCommands);
@@ -1054,7 +1058,10 @@ impl Host {
                 services.physics(),
                 services.setup().features.zones && services.setup().features.replays,
             ),
-            ghosts: [None, None],
+            ghosts: Default::default(),
+            displaced: None,
+            personal: Default::default(),
+            tools_epoch: 1,
             watching: None,
             stance: Stance::Run,
             attempt: 0,

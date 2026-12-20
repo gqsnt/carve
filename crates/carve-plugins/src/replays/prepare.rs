@@ -3,7 +3,7 @@
 //! clock nor a durable transaction waits for a long tape. There is one
 //! request per record, including during the cold load.
 use super::*;
-use carve_db::archive::{MediaId, Request};
+use carve_db::archive::{Media, MediaId, Request};
 use std::sync::{
     LazyLock, OnceLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -39,8 +39,38 @@ static QUEUE: LazyLock<std::io::Result<SyncSender<Job>>> = LazyLock::new(|| {
     Ok(sender)
 });
 
-pub(super) struct Ticket {
-    id: MediaId,
+// Personal media never enters the database or the cross-account record pool.
+// Its sealed bytes and decoded index are each shared once across all viewers.
+enum Source {
+    Archive(MediaId),
+    Personal {
+        record: Box<Record>,
+        splits: Vec<Split>,
+        ghost: Arc<[u8]>,
+    },
+}
+
+impl Source {
+    fn media(&self) -> Option<Media> {
+        let Self::Personal {
+            record,
+            splits,
+            ghost,
+        } = self
+        else {
+            return None;
+        };
+        Some(Media::Record {
+            record: record.as_ref().clone(),
+            splits: splits.clone(),
+            ghost: ghost.clone(),
+            inputs: None,
+        })
+    }
+}
+
+pub(crate) struct Ticket {
+    source: Source,
     board: Board,
     sent: AtomicBool,
     prepared: OnceLock<Result<GhostBot>>,
@@ -66,8 +96,33 @@ impl Runner {
 
 impl ReplayLoad {
     pub(super) fn new(id: MediaId, board: Board) -> Self {
+        Self::ticket(Source::Archive(id), board)
+    }
+    pub(crate) fn personal(run: Run, name: &str, splits: &[Split], data: &[u8]) -> Self {
+        let record = Record {
+            id: carve_db::RecordId(0),
+            provenance: carve_db::Provenance::UnknownLegacy,
+            name: name.into(),
+            run,
+        };
+        Self::ticket(
+            Source::Personal {
+                record: Box::new(record),
+                splits: splits.into(),
+                ghost: data.into(),
+            },
+            run.board,
+        )
+    }
+    pub(super) fn personal_run(&self) -> Option<Run> {
+        match &self.0.source {
+            Source::Personal { record, .. } => Some(record.run),
+            Source::Archive(_) => None,
+        }
+    }
+    fn ticket(source: Source, board: Board) -> Self {
         Self(Arc::new(Ticket {
-            id,
+            source,
             board,
             sent: AtomicBool::new(false),
             prepared: OnceLock::new(),
@@ -90,34 +145,39 @@ impl ReplayLoad {
         let signal = Arc::downgrade(task);
         let prepared = shared.prepared.clone();
         let reply = signal.clone();
-        shared.db.request_media(Request {
-            id: task.id,
-            done: Box::new(move |media| {
-                let sent = queue.try_send(Box::new(move || {
-                    let _permit = permit;
-                    if let Some(task) = signal.upgrade() {
-                        let bot = media.and_then(|m| {
-                            GhostBot::from_archive(
-                                arena.as_ref().as_ref(),
-                                rate,
-                                task.board,
-                                m,
-                                initial_io,
-                            )
-                        });
-                        prepared.fetch_add(1, Ordering::Relaxed);
-                        let _ = task.prepared.set(bot);
-                    }
-                }));
-                if sent.is_err()
-                    && let Some(task) = reply.upgrade()
-                {
-                    let _ = task
-                        .prepared
-                        .set(Err(anyhow::anyhow!("replay worker stopped")));
+        let done = move |media: Result<Media>| {
+            let sent = queue.try_send(Box::new(move || {
+                let _permit = permit;
+                if let Some(task) = signal.upgrade() {
+                    let bot = media.and_then(|m| {
+                        GhostBot::from_archive(
+                            arena.as_ref().as_ref(),
+                            rate,
+                            task.board,
+                            m,
+                            initial_io,
+                        )
+                    });
+                    prepared.fetch_add(1, Ordering::Relaxed);
+                    let _ = task.prepared.set(bot);
                 }
-            }),
-        })?;
+            }));
+            if sent.is_err()
+                && let Some(task) = reply.upgrade()
+            {
+                let _ = task
+                    .prepared
+                    .set(Err(anyhow::anyhow!("replay worker stopped")));
+            }
+        };
+        if let Source::Archive(id) = task.source {
+            shared.db.request_media(Request {
+                id,
+                done: Box::new(done),
+            })?;
+        } else {
+            done(task.source.media().context("missing personal ghost"));
+        }
         task.sent.store(true, Ordering::Release);
         Ok(())
     }
@@ -127,7 +187,10 @@ impl ReplayLoad {
             // Standalone offline tools and plugin unit tests have no server
             // thread or shared map. Use the same decoder synchronously.
             self.0.prepared.get_or_init(|| {
-                let media = s.shared.db.read_media(self.0.id)?;
+                let media = match self.0.source {
+                    Source::Archive(id) => s.shared.db.read_media(id)?,
+                    _ => self.0.source.media().context("missing personal ghost")?,
+                };
                 GhostBot::from_archive(
                     s.map,
                     s.physics().rate,

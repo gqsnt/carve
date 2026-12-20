@@ -3791,3 +3791,142 @@ fn new_coincident_checkpoint_and_stage_edit_is_rejected_without_db_write() -> Re
     assert_eq!(h.storage().zones(map_id)?, before_db);
     Ok(())
 }
+
+#[test]
+fn six_racing_ghosts_follow_one_camera_through_steps_seeks_and_loops() -> Result<()> {
+    let m = map()?;
+    let mut h = host(&m)?;
+    for tick in 220..228 {
+        let r = h.join(&m, &format!("bot{tick}"), false)?;
+        seed_replay(&mut h, &r, tick)?;
+    }
+    let mut r = h.join(&m, "viewer", false)?;
+    for selector in ["wr", "#2", "#3", "#4", "#5", "#6"] {
+        h.command(&m, &mut r, &format!("!ghost {selector}"))?;
+    }
+    assert!(h.command(&m, &mut r, "!ghost #7").is_err());
+    assert_eq!(r.comparison_count(), 6);
+    step(&mut h, &m, &mut r, 35)?;
+    // The local stage proof is sealed and committed at tick 123. Check both
+    // steady spans and the same six cursors across the cold finish edge.
+    for span in [87, 50] {
+        let live = allocation_counter::measure(|| step(&mut h, &m, &mut r, span).unwrap());
+        assert_eq!(live.count_total, 0);
+        if span == 87 {
+            step(&mut h, &m, &mut r, 1)?;
+            assert_eq!(r.hud_facts().stage, 2);
+            assert_eq!(r.comparison_count(), 6);
+        }
+    }
+    assert_eq!(r.phase(), Phase::Running);
+    let at = r.comparison(0).context("leader")?.tick();
+    assert!(at > 0);
+    for i in 0..6 {
+        assert_eq!(r.comparison(i).context("race slot")?.tick(), at);
+    }
+    h.command(&m, &mut r, "!ghost inspect 2")?;
+    let p = r.playback().context("paused record")?;
+    assert_eq!((p.tick, p.quarters), (0, 0));
+    for cmd in [
+        "!seek tick 119",
+        "!seek step",
+        "!seek back",
+        "!seek start",
+        "!seek end",
+        "!seek tick 33",
+        "!seek speed 2",
+        "!seek speed 0.25",
+        "!spec wr",
+        "!seek tick 42",
+    ] {
+        h.command(&m, &mut r, cmd)?;
+        for _ in 0..10 {
+            let at = r.playback().context("camera")?.tick;
+            for i in 0..6 {
+                let b = r.comparison(i).context("displaced slot")?;
+                assert_eq!(b.tick(), at.min(b.record.run.ticks), "{cmd} [{i}]");
+            }
+            step(&mut h, &m, &mut r, 1)?;
+        }
+    }
+    let replay = allocation_counter::measure(|| step(&mut h, &m, &mut r, 680).unwrap());
+    assert_eq!(replay.count_total, 0);
+    h.command(&m, &mut r, "!ghost 1")?;
+    assert!(r.comparison(0).is_none());
+    assert!(r.watching());
+    h.command(&m, &mut r, "!ghost g6")?;
+    assert_eq!(r.comparison_count(), 6);
+    h.command(&m, &mut r, "!spec off")?;
+    assert!(!r.watching());
+    assert_eq!(r.comparison_count(), 6);
+    h.command(&m, &mut r, "!ghost off")?;
+    assert_eq!(r.comparison_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn personal_tapes_are_quiet_bounded_and_never_adopted_by_a_new_runner() -> Result<()> {
+    let m = map()?;
+    let mut h = host(&m)?;
+    let mut r = h.join(&m, "viewer", false)?;
+    assert!(h.command(&m, &mut r, "!ghost save s1").is_err());
+    for k in 1..=4 {
+        h.command(&m, &mut r, "!r")?;
+        step(&mut h, &m, &mut r, 110)?;
+        assert!(r.finish_buffer().is_none());
+        step(&mut h, &m, &mut r, 155)?;
+        let (seconds, elapsed) = r.finish_buffer().context("completed tape")?;
+        assert_eq!(seconds, 30);
+        assert_eq!(elapsed, r.hud_facts().elapsed_ns);
+        let line = r
+            .notices()
+            .rev()
+            .find(|line| line.text.contains("within 30s"))
+            .context("save hint")?;
+        assert!(line.text.starts_with("Finished test in "));
+        assert_eq!(line.span.channel, 0);
+        assert_eq!(line.tone, carve_plugins::Tone::Plain);
+        if k <= 3 {
+            h.command(&m, &mut r, &format!("!ghost save S{k}"))?;
+            assert!(r.finish_buffer().is_none());
+            assert_eq!(r.saved_ghosts()[k - 1], Some(elapsed));
+        }
+    }
+    let full = r.saved_ghosts();
+    for i in 1..=3 {
+        assert!(h.command(&m, &mut r, &format!("!ghost save s{i}")).is_err());
+        assert_eq!(r.saved_ghosts(), full);
+    }
+    h.command(&m, &mut r, "!ghost clear s2")?;
+    assert!(r.finish_buffer().is_some() && r.saved_ghosts()[1].is_none());
+    h.command(&m, &mut r, "!ghost save s2")?;
+    for n in 1..=3 {
+        h.command(&m, &mut r, &format!("!ghost s{n}"))?;
+    }
+    h.command(&m, &mut r, "!spec s1")?;
+    step(&mut h, &m, &mut r, 2)?;
+    assert_eq!(r.playback().context("saved replay")?.quarters, 0);
+    h.command(&m, &mut r, "!seek tick 44")?;
+    assert_eq!(r.playback().context("camera")?.tick, 44);
+    for i in 0..3 {
+        assert_eq!(r.comparison(i).context("saved comparison")?.tick(), 44);
+    }
+    h.command(&m, &mut r, "!ghost clear s1")?;
+    assert!(!r.watching());
+    assert_eq!(r.comparison_count(), 2);
+    h.command(&m, &mut r, "!r")?;
+    step(&mut h, &m, &mut r, 265)?;
+    assert!(r.finish_buffer().is_some());
+    h.command(&m, &mut r, "!spec s2")?;
+    step(&mut h, &m, &mut r, 2900)?;
+    assert_eq!(r.finish_buffer().context("final second")?.0, 1);
+    step(&mut h, &m, &mut r, 100)?;
+    assert!(r.finish_buffer().is_none());
+    assert!(h.command(&m, &mut r, "!ghost save s1").is_err());
+    h.leave(&m, &r);
+    drop(r);
+    let mut fresh = h.join(&m, "viewer", false)?;
+    assert_eq!(fresh.saved_ghosts(), [None; 3]);
+    assert!(h.command(&m, &mut fresh, "!spec s2").is_err());
+    Ok(())
+}
