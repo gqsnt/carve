@@ -291,23 +291,7 @@ fn hub_directory_connection_and_catalog_need_no_local_map() -> Result<()> {
     options.name = "Reader".into();
     options.maps_dir = dir.join("empty");
     options.select_remote(hub.local_addr()?);
-    let mut visitor = thread::scope(|scope| -> Result<_> {
-        let worker = scope.spawn(|| options.enter_lobby(|| true));
-        let start = Instant::now();
-        while !worker.is_finished() {
-            hub.step(Instant::now())?;
-            ensure!(
-                start.elapsed() < Duration::from_secs(6),
-                "Lobby connect timed out"
-            );
-            thread::yield_now()
-        }
-        worker.join().ok().context("Worker stopped")?
-    })?;
-    assert_eq!(
-        visitor.resume().context("lease")?.server(),
-        hub.public_key()
-    );
+    let mut visitor = visit(&mut hub, &options)?;
     let mut m = crate::lobby::Lobby::new(options);
     m.sync_visitor(&mut visitor);
     assert!(!m.has_session() && m.live.current_hub);
@@ -334,4 +318,144 @@ fn hub_directory_connection_and_catalog_need_no_local_map() -> Result<()> {
     drop((visitor, game, hub));
     fs::remove_dir_all(dir)?;
     Ok(())
+}
+
+fn visit(hub: &mut ServerRuntime, options: &super::Options) -> Result<Remote> {
+    let visitor = thread::scope(|scope| -> Result<_> {
+        let worker = scope.spawn(|| options.enter_lobby(|| true));
+        let start = Instant::now();
+        while !worker.is_finished() {
+            hub.step(Instant::now())?;
+            ensure!(
+                start.elapsed() < Duration::from_secs(6),
+                "Lobby connect timed out"
+            );
+            thread::yield_now()
+        }
+        worker.join().ok().context("Worker stopped")?
+    })?;
+    assert_eq!(
+        visitor.resume().context("lease")?.server(),
+        hub.public_key()
+    );
+    Ok(visitor)
+}
+
+#[test]
+#[ignore = "Signed loopback through the production GPU lobby preloader"]
+fn rendered_hub_roundtrip() -> Result<()> {
+    use super::{Gpu, Options, Transfer};
+    use crate::{
+        interface::{ClientModal, Intent},
+        lobby::{Action, BrowseAction, Lobby},
+        options::Page,
+        render::Target,
+    };
+    use carve_net::browse::{Ask, Place};
+    let gpu = Gpu::new(&wgpu::Instance::default(), None, true)?;
+    let target = Target::new(&gpu, 1280, 720)?;
+    let Connected {
+        dir,
+        mut hub,
+        game,
+        maps,
+    } = connect()?;
+    let mut o = Options::parse(vec![
+        "--no-config".into(),
+        "--no-cfg".into(),
+        "--no-game".into(),
+        "--no-cache".into(),
+        "--render".into(),
+        dir.join("visitor.png").into(),
+    ])?
+    .context("options")?;
+    o.maps_dir = dir.clone();
+    o.name = "Rider".into();
+    o.select_remote(hub.local_addr()?);
+    let mut remote = visit(&mut hub, &o)?;
+    let sid = remote
+        .resume()
+        .and_then(|r| r.session_id())
+        .context("initial session")?;
+    let mut transfer = Transfer::default();
+    let mut m = Lobby::new(o);
+    for id in [2, 1] {
+        assert!(remote.in_lobby());
+        m.live = Default::default();
+        m.browse = Default::default();
+        m.sync_visitor(&mut remote);
+        m.open(Page::Home);
+        assert!(m.live.current_hub && !m.has_session());
+        m.selected = id - 1;
+        let Intent::Navigate(to) = m.action(Action::Go) else {
+            anyhow::bail!("missing public channel")
+        };
+        assert_eq!(to, Navigate::Channel(id as u16));
+        remote.navigate(to)?;
+        let mut visitor = Some(Box::new(remote));
+        let start = Instant::now();
+        let mut play = loop {
+            ensure!(
+                start.elapsed() < Duration::from_secs(8),
+                "entry stalled {:?}",
+                m.note
+            );
+            hub.step(Instant::now())?;
+            if let Some(p) =
+                transfer.poll_lobby(&mut visitor, &mut m, &gpu, Target::FORMAT, [1280, 720])?
+            {
+                break p;
+            }
+            let r = visitor.as_deref_mut().context("lost visitor")?;
+            r.poll_lobby()?;
+            m.sync_visitor(r);
+            thread::sleep(Duration::from_millis(2));
+        };
+        assert!(visitor.is_none());
+        assert_eq!(
+            play.game.arena.identity.content(),
+            maps[id - 1].identity.content()
+        );
+        assert_eq!(play.game.resume().and_then(|r| r.session_id()), Some(sid));
+        assert_eq!(play.ui.modal(), ClientModal::Play);
+        assert_eq!(play.game.controls.owner, InputOwner::Play);
+        gpu.wait(play.frame(&gpu, &target.color, &target.depth)?)?;
+        let start = Instant::now();
+        while play.game.status().is_none() || play.game.hub().is_none() {
+            ensure!(
+                start.elapsed() < Duration::from_secs(4),
+                "missing private channel status"
+            );
+            hub.step(Instant::now())?;
+            play.advance(Duration::from_millis(2), false)?;
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            play.game.status().context("status")?.place,
+            Place::Channel(id as u16)
+        );
+        m.overlay(&mut play, Page::Home);
+        play.advance_menu(&mut m);
+        assert_eq!(m.live.current_channel(), Some(id as u16));
+        assert_eq!(
+            m.action(Action::Browse(BrowseAction::Leave)),
+            Intent::Browse(Ask::Leave)
+        );
+        play.game.browse(m.browse.request(Ask::Leave))?;
+        let start = Instant::now();
+        while play.game.status().is_none_or(|s| s.place != Place::Lobby) {
+            ensure!(start.elapsed() < Duration::from_secs(4), "leave stalled");
+            hub.step(Instant::now())?;
+            play.advance(Duration::from_millis(3), true)?;
+            thread::sleep(Duration::from_millis(3));
+        }
+        remote = play.game.into_remote().context("retained session")?;
+        assert_eq!(remote.resume().and_then(|r| r.session_id()), Some(sid));
+        assert_eq!(hub.worlds().map(|(_, _, _, n)| n).sum::<usize>(), 1);
+    }
+    assert_eq!(hub.traffic().transfers, 2);
+    remote.disconnect();
+    drop((remote, game, hub));
+    fs::remove_dir_all(dir)?;
+    gpu.check()
 }
