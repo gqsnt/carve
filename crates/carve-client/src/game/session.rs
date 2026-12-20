@@ -10,6 +10,7 @@ use carve_net::{
     chat::Channels,
     menu::{Ask, Sheet},
     ordered::Event,
+    watch::{WatchAsk, WatchMeta, WatchSamples},
     world::{HubSummary, Navigate, Prepared},
 };
 use carve_plugins::Features;
@@ -24,7 +25,6 @@ pub(crate) struct InputFrame {
     pub view: View,
     pub result: Step,
     /// Prediction can run ahead of the authoritative HUD tick.
-    #[cfg(feature = "audio")]
     pub input_tick: u32,
 }
 
@@ -54,6 +54,9 @@ pub(crate) trait SessionLink: Send {
     fn mode(&self) -> Mode;
     fn features(&self) -> Features;
     fn context(&self) -> Option<CourseContext>;
+    fn watch_ask(&mut self, ask: WatchAsk) -> Result<()>;
+    fn watch_meta(&self) -> Option<&WatchMeta>;
+    fn watch_samples(&self) -> Option<&WatchSamples>;
     fn run_status(&self) -> Option<carve_net::results::RunStatus>;
     fn widgets(&self) -> Definitions;
     fn map_state(&self) -> Option<&MapState>;
@@ -184,13 +187,23 @@ impl Practice {
 }
 
 impl SessionLink for Practice {
+    fn watch_ask(&mut self, ask: WatchAsk) -> Result<()> {
+        self.local.watch_ask(ask);
+        Ok(())
+    }
+    fn watch_meta(&self) -> Option<&WatchMeta> {
+        self.local.watch_meta()
+    }
+    fn watch_samples(&self) -> Option<&WatchSamples> {
+        self.local.watch_samples()
+    }
+
     fn send_input(&mut self, _map: &Map, cmd: UserCmd) -> Result<InputFrame> {
         self.previous = self.extra();
         let frame = self.local.step(cmd, self.commands.pop_front())?;
         Ok(InputFrame {
             view: frame.view,
             result: frame.result,
-            #[cfg(feature = "audio")]
             input_tick: frame.view.tick,
         })
     }
@@ -364,6 +377,16 @@ pub(super) fn online(remote: Remote) -> Box<dyn SessionLink> {
 }
 
 impl SessionLink for Online {
+    fn watch_ask(&mut self, ask: WatchAsk) -> Result<()> {
+        self.remote.watch_ask(ask)
+    }
+    fn watch_meta(&self) -> Option<&WatchMeta> {
+        self.remote.watch_meta()
+    }
+    fn watch_samples(&self) -> Option<&WatchSamples> {
+        self.remote.watch_samples()
+    }
+
     fn send_input(&mut self, map: &Map, cmd: UserCmd) -> Result<InputFrame> {
         let line = if self.remote.client.waiting_lines() < 8 {
             self.commands.pop_front()
@@ -374,7 +397,6 @@ impl SessionLink for Online {
         Ok(InputFrame {
             view: self.remote.view(),
             result,
-            #[cfg(feature = "audio")]
             input_tick: self.remote.client.current.tick,
         })
     }

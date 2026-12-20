@@ -340,6 +340,8 @@ pub struct Interface {
     pub(crate) practice_hints: [String; 4],
     pub(crate) diagnostics: telemetry::Diagnostics,
     last_notice: Option<u32>,
+    last_ssj: u64,
+    replay: bool,
     last_split: u64,
 }
 impl Default for Interface {
@@ -373,6 +375,8 @@ impl Default for Interface {
             finish: Default::default(),
             diagnostics: Default::default(),
             last_notice: None,
+            last_ssj: 0,
+            replay: false,
             last_split: 0,
         }
     }
@@ -401,23 +405,23 @@ impl Interface {
         if !line.is_empty()
             && let Ok(v) = Text::from(line)
         {
-            if self.text.scroll > 0 {
-                self.text.scroll = (self.text.scroll + 1).min(63);
-                if let Some((_, from)) = &mut self.text.motion {
-                    *from = (*from + 1.).min(63.);
-                }
-            }
-            push(
-                &mut self.text.log,
-                crate::chat::Line {
-                    text: v,
-                    tone,
-                    span,
-                    life: Duration::from_secs(5),
-                },
-                64,
-            );
+            self.append(crate::chat::Line {
+                text: v,
+                colors: Default::default(),
+                tone,
+                span,
+                life: Duration::from_secs(5),
+            });
         }
+    }
+    fn append(&mut self, line: crate::chat::Line) {
+        if self.text.scroll > 0 {
+            self.text.scroll = (self.text.scroll + 1).min(63);
+            if let Some((_, from)) = &mut self.text.motion {
+                *from = (*from + 1.).min(63.);
+            }
+        }
+        push(&mut self.text.log, line, 64);
     }
     pub fn visible_lines(&self) -> impl Iterator<Item = &crate::chat::Line> {
         self.text
@@ -433,6 +437,12 @@ impl Interface {
             .take_while(|line| !line.life.is_zero())
             .filter(move |line| {
                 use carve_net::NoticeTone::*;
+                if line.span.channel == crate::chat::LOCAL_SSJ {
+                    return true;
+                }
+                if self.replay {
+                    return matches!(line.tone, Critical | Error);
+                }
                 match line.tone {
                     Plain => !running || !self.options.calm_chat,
                     Reply => !running || !self.options.calm_commands,
@@ -604,6 +614,12 @@ impl Interface {
                 .notice(&event.line.text, event.tone, game.zones_generation());
             self.notice(&event.line.text, event.span, event.tone);
         }
+        self.replay = view.playback.is_some();
+        let mut last = self.last_ssj;
+        for line in game.ssj_lines(&mut last) {
+            self.append(line);
+        }
+        self.last_ssj = last;
         self.split(view.hud.split_ns, view.hud.elapsed_ns, delta);
     }
     fn split(&mut self, split: u64, elapsed: u64, delta: Duration) {
@@ -625,6 +641,7 @@ impl Interface {
     }
 
     pub fn arrive(&mut self, game: &mut Game) {
+        self.chat.invalidate();
         self.open(game, ClientModal::Play);
         game.controls
             .arrive(game.stance() == carve_plugins::Stance::Spectate);
@@ -882,4 +899,38 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+fn calm_and_replay_transient_feed_keep_local_jumps_and_rejections() {
+    use carve_net::{
+        NoticeTone::*,
+        chat::{Span, WORLD},
+    };
+    let mut ui = Interface::default();
+    ui.options.calm_chat = true;
+    ui.options.calm_commands = true;
+    let local = Span {
+        channel: crate::chat::LOCAL_SSJ,
+        ..Default::default()
+    };
+    ui.tagged("J6 · 900 u/s", local);
+    ui.tagged(
+        "world",
+        Span {
+            channel: WORLD,
+            ..Default::default()
+        },
+    );
+    ui.notice("command", Default::default(), Reply);
+    assert_eq!(ui.recent(true).count(), 1);
+    ui.notice("ignored vote", Default::default(), Vote);
+    ui.notice("cannot practice", Default::default(), Error);
+    ui.notice("critical", Default::default(), Critical);
+    ui.replay = true;
+    assert_eq!(
+        ui.recent(false).map(|l| l.as_str()).collect::<Vec<_>>(),
+        ["critical", "cannot practice", "J6 · 900 u/s"]
+    );
+    assert_eq!(ui.visible_lines().count(), 6);
 }

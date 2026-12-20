@@ -1,5 +1,5 @@
 use super::*;
-use crate::chat::{Geometry, Line};
+use crate::chat::{Geometry, LOCAL_SSJ, Line, SsjTone};
 use carve_net::chat;
 
 impl Canvas<'_> {
@@ -16,10 +16,14 @@ impl Canvas<'_> {
             chat::SYSTEM => SUB,
             chat::STAFF => theme::AMBER,
             chat::RECORDS => MINT,
-            chat::DIRECT => theme::SKY,
+            chat::DIRECT | LOCAL_SSJ => theme::SKY,
             _ => SUB,
         };
-        let label = ui.chat.channels.name(tag.channel).unwrap_or("channel");
+        let label = if tag.channel == LOCAL_SSJ {
+            "ssj"
+        } else {
+            ui.chat.channels.name(tag.channel).unwrap_or("channel")
+        };
         let (sender, mut body) = tag.parts(&line.text).unwrap_or(("", line.as_str()));
         let sender = self.fit(Body, sender, (w * 0.28).min(128.));
         let offset = if sender.is_empty() {
@@ -30,11 +34,13 @@ impl Canvas<'_> {
         let pad = 2.;
         let left = x + 92.;
         let mut pieces = [""; 8];
+        let mut starts = [0; 8];
         let mut count = 0;
         for (i, piece) in pieces.iter_mut().enumerate() {
             if body.is_empty() || bottom - pad - (i + 1) as f32 * 21. < top {
                 break;
             }
+            starts[i] = line.text.len() - body.len();
             *piece = self.fit(Body, body, w - 108. - if i == 0 { offset } else { 0. });
             if piece.len() < body.len()
                 && let Some((head, _)) = piece.rsplit_once(' ')
@@ -58,15 +64,50 @@ impl Canvas<'_> {
         self.rect([left - 9., cy - 7., 1.5, 14.], 0., LINE);
         self.text(Body, sender, left, cy, theme::SKY);
         for (i, s) in pieces[..count].iter().enumerate() {
-            self.text(
-                Body,
-                s,
-                left + if i == 0 { offset } else { 0. },
-                cy + i as f32 * 21.,
-                PAPER,
-            );
+            let y = cy + i as f32 * 21.;
+            if tag.channel == LOCAL_SSJ {
+                self.ssj_text(Body, line, starts[i], s, left, y);
+            } else {
+                self.text(Body, s, left + if i == 0 { offset } else { 0. }, y, PAPER);
+            }
         }
         height
+    }
+    pub(in crate::render::hud) fn ssj_text(
+        &mut self,
+        f: super::super::Face,
+        line: &Line,
+        at: usize,
+        s: &str,
+        mut x: f32,
+        y: f32,
+    ) {
+        let mut cursor = 0;
+        for &(start, end, tone) in &line.colors {
+            if end == 0 || usize::from(start) >= at + s.len() {
+                break;
+            }
+            let a = usize::from(start).saturating_sub(at).max(cursor);
+            let b = usize::from(end).saturating_sub(at).min(s.len());
+            if b <= a {
+                continue;
+            }
+            let Some(label) = s.get(cursor..a) else { break };
+            let Some(token) = s.get(a..b) else { break };
+            self.text(f, label, x, y, SUB);
+            x += self.width(f, label);
+            let ink = match tone {
+                SsjTone::Paper => PAPER,
+                SsjTone::Mint => MINT,
+                SsjTone::Amber => theme::AMBER,
+                SsjTone::Coral => RED,
+                SsjTone::Sub => SUB,
+            };
+            self.text(f, token, x, y, ink);
+            x += self.width(f, token);
+            cursor = b;
+        }
+        self.text(f, &s[cursor..], x, y, SUB);
     }
     /// Clip translated glyphs in the instance stream. This keeps smooth
     /// scrolling inside the panel without a scissor pass or another draw.
@@ -134,7 +175,7 @@ impl Canvas<'_> {
             );
         }
         if chat.filters_open {
-            for (i, (id, name)) in chat.channels.all().skip(chat.page * 8).take(8).enumerate() {
+            for (i, (id, name)) in chat.catalog().skip(chat.page * 8).take(8).enumerate() {
                 let [cx, cy, cw, ch] = g.check(i);
                 let cy = cy + ch * 0.5;
                 let on = chat.active().shows(name);

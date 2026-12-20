@@ -1,6 +1,7 @@
 //! Tick and camera bridge shared by windowed and offscreen play.
 mod names;
 mod session;
+mod ssj;
 use crate::{
     input::{Bindings, Controls},
     scene::Camera,
@@ -24,6 +25,9 @@ pub enum CameraFeed {
     ReplayTimeline(carve_net::ReplayTimeline),
 }
 pub struct Game {
+    ssj: ssj::Tracker,
+    #[cfg(test)]
+    pub(crate) test_meta: Option<Box<carve_net::watch::WatchMeta>>,
     #[cfg(test)]
     pub(crate) test_tools: Option<carve_net::tools::Tools>,
     #[cfg(test)]
@@ -94,6 +98,9 @@ impl Game {
         binds: Bindings,
     ) -> Self {
         Self {
+            #[cfg(test)]
+            test_meta: None,
+            ssj: Default::default(),
             #[cfg(test)]
             test_tools: None,
             #[cfg(test)]
@@ -267,6 +274,7 @@ impl Game {
         let Some((physics, view)) = self.link.poll_commit(&arena.map, offer)? else {
             return Ok(false);
         };
+        self.ssj.cut();
         self.arena = arena.clone();
         self.physics = physics;
         self.view = view;
@@ -548,6 +556,9 @@ impl Game {
     }
 
     fn cut(&mut self, aim: bool) {
+        if self.view.hud.watching.is_none() {
+            self.ssj.cut();
+        }
         self.motion.cut(&self.view, &self.physics);
         let player = self.view.player;
         self.from_eye = player.eye();
@@ -598,6 +609,7 @@ impl Game {
                 self.correction = (self.correction + adjust.offset).clamp_length_max(64.);
             }
         }
+        self.watch_ssj();
         Ok(())
     }
     pub fn tick(&mut self) -> Result<()> {
@@ -645,6 +657,9 @@ impl Game {
         {
             self.cut(reset);
         } else {
+            if self.view.hud.watching.is_none() {
+                self.own_ssj(frame.input_tick, previous.player);
+            }
             let limit = if self.view.hud.phase == carve_sim::game::Phase::Ready {
                 self.context().and_then(|c| c.prespeed_limit)
             } else {
@@ -652,6 +667,9 @@ impl Game {
             };
             self.motion
                 .tick(&self.view, &self.last_step, &self.physics, limit);
+        }
+        if synchronous {
+            self.watch_ssj();
         }
         self.ticks += 1;
         self.overflows += u64::from(self.last_step.overflow);

@@ -49,6 +49,8 @@ impl Default for Video {
     }
 }
 mod hud;
+mod ssj;
+pub use ssj::{Ssj, Trigger};
 mod reticle;
 pub use hud::*;
 pub use reticle::*;
@@ -123,6 +125,8 @@ pub struct ClientConfig {
     pub fastdl: crate::fastdl::FastDl,
     pub video: Video,
     pub chat: crate::chat::Settings,
+    #[serde(skip_serializing_if = "Ssj::is_default")]
+    pub ssj: Ssj,
     pub audio: crate::volume::Volume,
     pub hud: HudSettings,
     pub mouse: Mouse,
@@ -157,6 +161,7 @@ impl Default for ClientConfig {
             fastdl: Default::default(),
             video: Video::default(),
             chat: Default::default(),
+            ssj: Default::default(),
             audio: Default::default(),
             hud: HudSettings::default(),
             mouse: Mouse::default(),
@@ -184,6 +189,7 @@ impl ClientConfig {
     pub fn validate(&self) -> Result<()> {
         carve_net::chat::name_key(&self.name)?;
         self.chat.validate()?;
+        ensure!((1..=20).contains(&self.ssj.jump), "SSJ jump must be 1–20");
         self.validate_pins()?;
         self.maps.validate()?;
         self.hud.validate()?;

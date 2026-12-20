@@ -8,6 +8,15 @@ use carve_net::{
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
 
+pub const LOCAL_SSJ: u8 = 8;
+
+fn channels(catalog: &Channels) -> impl Iterator<Item = (u8, &str)> {
+    chat::CORE
+        .into_iter()
+        .chain([(LOCAL_SSJ, "ssj")])
+        .chain(catalog.all().skip(chat::CORE.len()))
+}
+
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SendTo {
@@ -54,8 +63,7 @@ impl Tab {
         name == "system" || self.channels.get(name).copied().unwrap_or(self.all)
     }
     fn mask(&self, catalog: &Channels) -> u64 {
-        catalog
-            .all()
+        channels(catalog)
             .filter(|(_, name)| self.shows(name))
             .fold(1, |m, (id, _)| m | bit(id))
     }
@@ -111,8 +119,20 @@ impl Settings {
         Ok(())
     }
 }
-#[derive(Debug, Clone)]
+/// All offsets are UTF-8 byte boundaries in the immutable line. Unmarked
+/// SSJ text uses the secondary ink, including labels and separators.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum SsjTone {
+    #[default]
+    Sub,
+    Paper,
+    Mint,
+    Amber,
+    Coral,
+}
+#[derive(Debug, Clone, Copy)]
 pub struct Line {
+    pub colors: [(u8, u8, SsjTone); 16],
     pub tone: carve_net::NoticeTone,
     pub span: Span,
     pub text: Text,
@@ -150,6 +170,13 @@ impl Default for Chat {
     }
 }
 impl Chat {
+    pub fn catalog(&self) -> impl Iterator<Item = (u8, &str)> {
+        channels(&self.channels)
+    }
+    pub fn invalidate(&mut self) {
+        self.page = 0;
+        self.subscribed = None;
+    }
     pub fn active(&self) -> &Tab {
         &self.cfg.tabs[self.cfg.active]
     }
@@ -173,6 +200,7 @@ impl Chat {
             .tabs
             .iter()
             .fold(1, |m, t| m | t.mask(&self.channels));
+        let all = all & !bit(LOCAL_SSJ);
         if self.subscribed != Some(all) {
             self.subscribed = None;
             game.subscribe(all)?;
@@ -181,7 +209,7 @@ impl Chat {
         Ok(())
     }
     pub fn pages(&self) -> usize {
-        (chat::CORE.len() + self.channels.plugin_count()).div_ceil(8)
+        (chat::CORE.len() + 1 + self.channels.plugin_count()).div_ceil(8)
     }
     pub fn click(&mut self, g: Geometry, p: [f32; 2]) -> bool {
         for i in 0..self.cfg.tabs.len() {
@@ -210,7 +238,11 @@ impl Chat {
             self.page = (self.page + 1) % self.pages();
             return false;
         }
-        for (i, (id, name)) in self.channels.all().skip(self.page * 8).take(8).enumerate() {
+        for (i, (id, name)) in channels(&self.channels)
+            .skip(self.page * 8)
+            .take(8)
+            .enumerate()
+        {
             if id != chat::SYSTEM && hit(g.check(i), p) {
                 let t = &mut self.cfg.tabs[self.cfg.active];
                 let toggled = !t.shows(name);
@@ -329,8 +361,10 @@ mod tests {
         assert!(!c.click(g, point(g.gear())));
         assert!(c.filters_open);
         assert!(c.click(g, point(g.check(1))));
+        assert_eq!(c.catalog().nth(7), Some((LOCAL_SSJ, "ssj")));
         assert!(!c.click(g, point(g.more())));
-        assert!(c.click(g, point(g.check(0))));
+        assert_eq!(c.catalog().nth(9), Some((17, "group")));
+        assert!(c.click(g, point(g.check(1))));
         assert_eq!(
             c.active().mask(&c.channels),
             1 | bit(1) | bit(2) | bit(7) | bit(17)
@@ -356,4 +390,43 @@ mod tests {
         assert!(c.cfg.validate().is_err());
         Ok(())
     }
+}
+
+#[test]
+fn local_ssj_is_filterable_and_never_subscribed_even_across_equal_catalog_sizes() -> Result<()> {
+    use crate::{game::Game, interface::Interface};
+    let mut local = crate::test_level::cinema(carve_db::Sqlite::memory()?)?;
+    local.server.channels.lease("first")?;
+    let mut g = Game::local(local, Default::default())?;
+    let mut ui = Interface::default();
+    ui.chat.sync(&mut g)?;
+    assert_eq!(ui.chat.catalog().nth(7), Some((LOCAL_SSJ, "ssj")));
+    assert_eq!(ui.chat.catalog().nth(8), Some((16, "first")));
+    assert!(ui.chat.cfg.tabs[0].shows("ssj") && !ui.chat.cfg.tabs[1].shows("ssj"));
+    assert_ne!(ui.chat.selected & bit(LOCAL_SSJ), 0);
+    {
+        let local = g.fixture_local()?;
+        let s = local.server.session_mut(local.id()).unwrap();
+        assert_eq!(s.subscriptions() & bit(LOCAL_SSJ), 0);
+        assert_ne!(s.subscriptions() & bit(16), 0);
+        s.subscribe(1);
+        local.server.channels = Channels::default();
+        local.server.channels.lease("second")?;
+    }
+    ui.arrive(&mut g);
+    ui.chat.sync(&mut g)?;
+    let local = g.fixture_local()?;
+    assert_eq!(ui.chat.catalog().nth(8), Some((16, "second")));
+    assert_ne!(
+        local.server.session(local.id()).unwrap().subscriptions() & bit(16),
+        0
+    );
+    let geo = Geometry::chat([1280., 720.], Default::default());
+    ui.chat.filters_open = true;
+    let [x, y, ..] = geo.check(7);
+    assert!(ui.chat.click(geo, [x + 1., y + 1.]));
+    ui.chat.refresh(&mut g)?;
+    assert_eq!(ui.chat.selected & bit(LOCAL_SSJ), 0);
+    assert!(ui.chat.active().shows("system"));
+    Ok(())
 }

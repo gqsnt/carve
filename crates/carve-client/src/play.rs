@@ -455,6 +455,7 @@ impl PreparedScene {
         play.size = self.size;
         play.ui.arrive(&mut play.game);
         play.ui.configure_hud(&mut play.game, o.profile.data.hud)?;
+        play.game.set_ssj(o.profile.data.ssj)?;
         play.ui.chat.sync(&mut play.game)?;
         play.presence.update(&play.game, play.address);
         #[cfg(feature = "audio")]
@@ -556,6 +557,7 @@ impl PreparedScene {
 
         let mut ui = Interface::default();
         ui.chat.cfg = o.profile.data.chat.clone();
+        game.set_ssj(o.profile.data.ssj)?;
         ui.chat.sync(&mut game)?;
         ui.configure_hud(&mut game, o.profile.data.hud)?;
         ui.set_view(o.hud_view);

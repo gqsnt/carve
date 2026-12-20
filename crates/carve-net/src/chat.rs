@@ -68,7 +68,7 @@ impl Channels {
     }
     pub fn lease(&mut self, name: &str) -> Result<u8> {
         ensure!(
-            valid_channel(name) && !CORE.iter().any(|&(_, n)| n == name),
+            valid_channel(name) && name != "ssj" && !CORE.iter().any(|&(_, n)| n == name),
             "unavailable channel name"
         );
         if let Some(id) = self.resolve(name) {
@@ -252,6 +252,7 @@ mod tests {
     use super::*;
     #[test]
     fn all_leases_have_stable_names_and_no_privileges() -> Result<()> {
+        assert!(Channels::default().lease("ssj").is_err());
         let mut c = Channels::default();
         for n in 16..=63 {
             let name = format!("stream{n}");
