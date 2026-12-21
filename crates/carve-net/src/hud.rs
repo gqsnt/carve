@@ -166,6 +166,22 @@ impl Rewind {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MapTimerKind {
+    #[default]
+    None = 0,
+    Active = 1,
+    Overtime = 2,
+    Vote = 3,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MapTimer {
+    pub kind: MapTimerKind,
+    pub seconds: u16,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Readout {
     pub phase: Phase,
     pub track: u16,
@@ -188,6 +204,8 @@ pub struct Readout {
     pub comparison: Option<Comparison>,
     pub watching: Option<Watching>,
     pub hidden: bool,
+    pub noclip_ignore_triggers: bool,
+    pub map_timer: MapTimer,
     pub target_delta_ms: Option<i32>,
     /// Signed whole units per second, independent of the legacy split scale.
     pub target_speed_delta: Option<i32>,

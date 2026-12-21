@@ -95,6 +95,7 @@ pub struct HudFacts {
     pub comparison: Option<Comparison>,
     pub watching: Option<GhostStatus>,
     pub hidden: bool,
+    pub noclip_ignore_triggers: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PlaybackStatus {

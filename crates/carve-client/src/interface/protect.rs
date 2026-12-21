@@ -59,7 +59,6 @@ impl Intent {
                         | Main
                         | Bonus
                         | Practice
-                        | Noclip
                         | End
                         | Stage
                         | Teleport
@@ -68,7 +67,8 @@ impl Intent {
                         | Next
                         | SetStyle(_)
                         | Shortcut(_)
-                )
+                        | Follow
+                ) || c.action == Noclip && c.args.is_empty()
             })
     }
 
@@ -123,7 +123,7 @@ impl Intent {
                 | Self::Disconnect
                 | Self::Quit
         ) || self.command().is_some_and(|c| {
-            matches!(c.action, Action::Channel | Action::World)
+            matches!(c.action, Action::Channel | Action::World | Action::Follow)
                 || c.action == Action::Spectate
                     && !c.args.is_empty()
                     && !c.args.starts_with('#')
@@ -139,7 +139,7 @@ impl Intent {
             self,
             Self::Navigate(_) | Self::Browse(carve_net::browse::Ask::Solo(_))
         ) || self.command().is_some_and(|c| {
-            matches!(c.action, Action::Channel | Action::World)
+            matches!(c.action, Action::Channel | Action::World | Action::Follow)
                 || c.action == Action::Spectate && self.leaves_room()
         })
     }
@@ -148,8 +148,9 @@ impl Intent {
         use Action::*;
         match self {
             Self::Command(_) | Self::Panel(_) => self.command().is_some_and(|c| match c.action {
-                Practice | Noclip | End | Teleport | TeleportTo(_) | Previous | Next | Stage
-                | Restart | Main | Bonus | SetStyle(_) | Shortcut(_) | Channel | World => true,
+                Practice | End | Teleport | TeleportTo(_) | Previous | Next | Stage | Restart
+                | Main | Bonus | SetStyle(_) | Shortcut(_) | Channel | World | Follow => true,
+                Noclip => c.args.is_empty(),
                 // A query only opens information. Placing a zone resets
                 // the editor's proof and moves that runner to practice.
                 Ghost => c
@@ -235,7 +236,11 @@ impl Protection {
         self.score_state(game.controls.scores, game.view.world_epoch);
         let result = self.confirm(action, button, game.attempt(), now);
         if game.controls.scores
-            && action.watch()
+            && (action.watch()
+                || matches!(
+                    action,
+                    Intent::Navigate(carve_net::world::Navigate::Channel(_))
+                ))
             && button.is_none()
             && let Some(p) = &mut self.pending
         {
@@ -494,6 +499,11 @@ mod tests {
             ("!tele 2", true),
             ("!s2 p", true),
             ("!N", true),
+            ("!noclip triggers", false),
+            ("!n tp off", false),
+            ("!follow", true),
+            ("!vote 1", false),
+            ("!1", false),
             ("sm_spec wr", true),
             ("/replay", true),
             ("!bot", true),

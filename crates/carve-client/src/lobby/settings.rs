@@ -333,6 +333,7 @@ const ACTIONS: &[(&str, &str, &str)] = &[
     ("Timer & Run", "!hide", "Hide runners"),
     ("Practice", "!p", "Toggle practice"),
     ("Practice", "!noclip", "Noclip"),
+    ("Practice", "!noclip triggers", "Noclip triggers"),
     ("Practice", "!tele", "Teleport to save"),
     ("Practice", "!prev", "Previous save"),
     ("Practice", "!next", "Next save"),
@@ -354,6 +355,7 @@ fn primary(cmd: &str) -> &str {
         "!telenext" => "!next",
         "!teleprev" => "!prev",
         "!n" => "!noclip",
+        "!n triggers" | "!n tp" | "!noclip tp" => "!noclip triggers",
         "!practice" => "!p",
         _ => cmd,
     }

@@ -4189,3 +4189,144 @@ fn shared_input_timeline_preserves_real_stages_and_the_airborne_launch_before_ti
     std::fs::remove_dir_all(path)?;
     Ok(())
 }
+
+#[test]
+fn noclip_conserves_velocity_on_exit_and_toggles_map_triggers() -> Result<()> {
+    let mut b = CollisionBuilder::default();
+    b.cuboid(
+        Bounds::new(Vec3::new(-4000., -4000., -64.), Vec3::new(4000., 4000., 0.)),
+        SOLID,
+        0,
+    )?;
+    b.cuboid(
+        Bounds::new(Vec3::new(160., -64., 0.), Vec3::new(224., 64., 144.)),
+        TRIGGER,
+        1,
+    )?;
+    b.cuboid(
+        Bounds::new(Vec3::new(280., -64., 0.), Vec3::new(344., 64., 144.)),
+        TRIGGER,
+        2,
+    )?;
+    let source = br#"
+        { "classname" "worldspawn" }
+        { "classname" "trigger_multiple" "spawnflags" "1" "wait" "0"
+          "OnStartTouch" "!activator,AddOutput,targetname mid,0,-1" }
+        { "classname" "trigger_teleport" "spawnflags" "1" "target" "portal_dest" }
+        { "classname" "info_teleport_destination" "targetname" "portal_dest" "origin" "0 500 80" }
+        { "classname" "info_player_counterterrorist" "origin" "0 0 1" }
+    "#;
+    let m = Map::compile(Level {
+        collision: b.finish(),
+        entities: Entities::parse(source.to_vec())?,
+        models: vec![world_model()],
+    })?;
+    let mut db = Sqlite::memory()?;
+    let id = db.map("noclip_test", 1)?;
+    db.replace_zones(
+        id,
+        &[
+            Zone {
+                track: 0,
+                kind: ZoneKind::Start,
+                number: 0,
+                branch: 0,
+                brush: 0,
+                meta: Default::default(),
+                bounds: Bounds::new(Vec3::new(-64., -64., 0.), Vec3::new(64., 64., 128.)),
+                spawn: Some(Pose {
+                    position: Vec3::new(0., 0., 1.),
+                    pitch: 0.,
+                    yaw: 0.,
+                }),
+                speed_limit: 350.,
+            },
+            Zone {
+                track: 0,
+                kind: ZoneKind::Finish,
+                number: 0,
+                branch: 0,
+                brush: 0,
+                meta: Default::default(),
+                bounds: Bounds::new(Vec3::new(900., -64., 0.), Vec3::new(964., 64., 128.)),
+                spawn: None,
+                speed_limit: 0.,
+            },
+        ],
+    )?;
+    let mut h = Host::new(&m, Physics::SURF, Box::new(db), "noclip_test", 1, 0)?;
+    let mut r = h.join(&m, "Noclip", false)?;
+    assert!(!r.hud_facts().noclip_ignore_triggers);
+
+    // 1. Default noclip reacts to map triggers + teleports and keeps io/velocity on exit.
+    h.command(&m, &mut r, "!noclip")?;
+    assert_eq!(r.player.mode, MoveMode::Noclip);
+    assert!(!r.io.noclip_ignore_triggers);
+    let fly = UserCmd {
+        forward: 450.,
+        ..Default::default()
+    };
+    let mut teleported = false;
+    for _ in 0..30 {
+        if h.step(&m, &mut r, fly)?.teleported {
+            teleported = true;
+            break;
+        }
+    }
+    assert!(teleported);
+    assert_eq!(r.io.targetname(&m), "mid");
+    assert_eq!(r.player.position, Vec3::new(0., 500., 80.));
+
+    // Build flight speed, then deactivate noclip: velocity is conserved & clamped.
+    for _ in 0..10 {
+        h.step(&m, &mut r, fly)?;
+    }
+    let flight_vel = r.player.velocity;
+    assert!(flight_vel.x > 500.);
+    h.command(&m, &mut r, "!noclip")?;
+    assert_eq!(r.player.mode, MoveMode::Walk);
+    assert_eq!(r.player.velocity, flight_vel);
+    assert_eq!(r.io.targetname(&m), "mid");
+    assert!(!r.io.noclip_ignore_triggers);
+
+    // Entering noclip zeroes velocity.
+    h.command(&m, &mut r, "!noclip")?;
+    assert_eq!(r.player.velocity, Vec3::ZERO);
+
+    // 2. Toggling noclip triggers off works mid-flight and passes straight through the teleport.
+    h.command(&m, &mut r, "!r")?;
+    // Toggling preference during a live run never invalidates the run or leaks into Walk io.
+    for _ in 0..40 {
+        h.step(&m, &mut r, fly)?;
+        if r.phase() == Phase::Running {
+            break;
+        }
+    }
+    assert_eq!(r.phase(), Phase::Running);
+    h.command(&m, &mut r, "!noclip triggers off")?;
+    assert_eq!(r.phase(), Phase::Running);
+    assert!(r.hud_facts().noclip_ignore_triggers);
+    assert!(!r.io.noclip_ignore_triggers);
+
+    h.command(&m, &mut r, "!r")?;
+    assert!(r.hud_facts().noclip_ignore_triggers);
+    h.command(&m, &mut r, "!noclip")?;
+    assert!(r.io.noclip_ignore_triggers);
+    for _ in 0..40 {
+        let step = h.step(&m, &mut r, fly)?;
+        assert!(!step.teleported);
+    }
+    assert!(r.player.position.x > 360.);
+    assert_eq!(r.io.targetname(&m), "");
+
+    // Saving in noclip never persists noclip_ignore_triggers into the saved Walk checkpoint.
+    h.command(&m, &mut r, "!save")?;
+    h.command(&m, &mut r, "!tele")?;
+    assert_eq!(r.player.mode, MoveMode::Walk);
+    assert!(!r.io.noclip_ignore_triggers);
+
+    // Toggle back on with shorthand alias.
+    h.command(&m, &mut r, "!n tp")?;
+    assert!(!r.hud_facts().noclip_ignore_triggers);
+    Ok(())
+}

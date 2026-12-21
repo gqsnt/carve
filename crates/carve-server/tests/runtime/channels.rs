@@ -1178,7 +1178,7 @@ fn signed_lazy_rotation_and_slow_map_evacuation_keep_the_route() -> Result<()> {
 }
 
 #[test]
-fn tail_saturation_announces_extension_preserves_running_and_closes_new_starts() -> Result<()> {
+fn tail_saturation_announces_extension_preserves_running_and_evacuates_at_deadline() -> Result<()> {
     let (_f, mut c) = fleet()?;
     c.hub.channels[1].presence = Presence::AlwaysHot;
     c.hub.tail_reserve = 1;
@@ -1246,9 +1246,12 @@ fn tail_saturation_announces_extension_preserves_running_and_closes_new_starts()
         h.navigate(y, Navigate::World(h.status(0).id.generation), when)
             .is_err()
     );
+    // During the overtime grace window (before overtime_seconds), failing or
+    // restarting does not auto-kick the runner and starts remain open.
     h.schedule(now + GRACE + seconds(1))?;
     assert!(h.world(0).session(slot).unwrap().protected_run());
     pump(&mut h, &mut athlete, 8, Some("!r"))?;
+    assert!(!h.travelling(0, slot));
     for _ in 0..40 {
         athlete.step(
             &arena.map,
@@ -1265,11 +1268,15 @@ fn tail_saturation_announces_extension_preserves_running_and_closes_new_starts()
     }
     assert_eq!(
         h.world(0).session(slot).unwrap().runner.phase(),
-        carve_plugins::Phase::Practice
+        carve_plugins::Phase::Running
     );
     let limit = now + seconds(h.config().overtime_seconds);
     h.schedule(limit)?;
     assert!(h.status(0).evacuating);
+    assert!(
+        !h.world(0).session(slot).unwrap().protected_run(),
+        "deadline must retire active runs and close starts"
+    );
     assert!(h.locate(x).is_some());
     let expired = h.status(0).id.generation;
     h.schedule(limit + GRACE)?;
@@ -1278,7 +1285,7 @@ fn tail_saturation_announces_extension_preserves_running_and_closes_new_starts()
     // session expires, the old tail can be reclaimed without waiting again.
     assert!(h.find(expired).is_none());
     println!(
-        "reserved tail occupied • rotation announced and extended • spectator moved • 0 protected kicks • new timed start refused at grace"
+        "reserved tail occupied • rotation announced and extended • spectator moved • 0 kicks during overtime grace • evacuated at hard deadline"
     );
     Ok(())
 }
@@ -1692,6 +1699,190 @@ fn empty_lazy_head_discards_final_vote_before_wake() -> Result<()> {
     hub.schedule(Instant::now())?;
     assert!(hub.world_mut(j).host.ballot().pending().is_none());
     assert!(hub.channel(2).due.is_none());
+    Ok(())
+}
+
+#[test]
+fn pre_end_extend_vote_resets_lease_or_triggers_map_vote() -> Result<()> {
+    let (_f, mut c) = fleet()?;
+    c.hub.rotation_seconds = 900;
+    c.hub.countdown_seconds = 15;
+    c.hub.overtime_seconds = 360;
+    c.hub.channels[0].pool = Pool::NamedCycle(vec![
+        "bhop_2easy".into(),
+        "bhop_eazy_v2".into(),
+        "bhop_aztec".into(),
+    ]);
+    c.hub.channels.truncate(1);
+    let mut h = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let player = connect(&mut h, 0, "voter", None)?;
+    let p_id = sid(&player)?;
+    let Lifecycle::Active { lease } = h.status(0).state else {
+        anyhow::bail!("expected active head");
+    };
+    let at_3min = lease - seconds(179);
+    h.schedule(at_3min)?;
+    assert_eq!(h.world(0).map_timer.kind, carve_net::MapTimerKind::Vote);
+    let (_, slot) = h.locate(p_id).context("player")?;
+    let account = h.world(0).session(slot).context("session")?.runner.id;
+    let prompt = h
+        .world(0)
+        .vote_prompt(account)
+        .context("missing extend vote")?;
+    assert!(prompt.extend && prompt.count == 2);
+
+    // Vote Yes (!1): resets map lease back to full 900s!
+    h.world_mut(0).command(slot, "!1")?;
+    h.schedule(at_3min + seconds(1))?;
+    let Lifecycle::Active { lease: extended } = h.status(0).state else {
+        anyhow::bail!("expected extended active head");
+    };
+    assert!(extended >= at_3min + seconds(890));
+    assert!(h.world(0).vote_prompt(account).is_none());
+    assert_eq!(h.world(0).map_timer.kind, carve_net::MapTimerKind::Active);
+    assert!(h.world(0).map_timer.seconds >= 890);
+
+    // Advance to 3 min before the new lease -> Extend vote opens again.
+    let at_next_3min = extended - seconds(179);
+    h.schedule(at_next_3min)?;
+    let prompt = h
+        .world(0)
+        .vote_prompt(account)
+        .context("missing second extend vote")?;
+    assert!(prompt.extend);
+
+    // Vote No (!2): immediately transitions to Next Map Vote with both other maps.
+    h.world_mut(0).command(slot, "!2")?;
+    let map_vote = h
+        .world(0)
+        .vote_prompt(account)
+        .context("missing map vote")?;
+    assert!(!map_vote.extend && map_vote.count == 2);
+    // A late UI click from the finished Extend stage must be rejected instead of
+    // accidentally voting for map option #1.
+    assert!(h.world_mut(0).command(slot, "!vote extend 1").is_err());
+    assert!(h.world_mut(0).command(slot, "!extend").is_err());
+    let chosen_name = map_vote.options[1].label.to_string();
+
+    // Vote for option 2 via stage-tagged UI command -> schedules that exact map for lease expiry.
+    h.world_mut(0).command(slot, "!vote map 2")?;
+    assert!(h.world(0).vote_prompt(account).is_none());
+    h.schedule(extended - seconds(10))?;
+    wait(&mut h, extended + seconds(1), |h| h.head(0) != Some(0))?;
+    let new_head = h.head(0).context("new head")?;
+    assert_eq!(h.world(new_head).arena.name, chosen_name);
+    let _ = player;
+    Ok(())
+}
+
+#[test]
+fn rtv_leaves_non_voters_for_six_minute_overtime_with_follow_and_no_kick_on_reset() -> Result<()> {
+    let (_f, mut c) = fleet()?;
+    c.hub.rotation_seconds = 900;
+    c.hub.countdown_seconds = 1;
+    c.hub.overtime_seconds = 360;
+    c.hub.channels.truncate(1);
+    let mut h = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut voter_a = connect(&mut h, 0, "voter_a", None)?;
+    let mut voter_b = connect(&mut h, 0, "voter_b", None)?;
+    let mut stayer = connect(&mut h, 0, "stayer", None)?;
+    let a = sid(&voter_a)?;
+    let b = sid(&voter_b)?;
+    let s = sid(&stayer)?;
+
+    // 2 of 3 players vote RTV (meets 3/5 threshold); stayer does NOT vote RTV.
+    pump(&mut h, &mut voter_a, 4, Some("!rtv"))?;
+    pump(&mut h, &mut voter_b, 4, Some("!rtv"))?;
+    let now = Instant::now();
+    h.schedule(now)?;
+    wait(&mut h, now + seconds(2), |h| h.head(0) != Some(0))?;
+    let new_head = h.head(0).context("promoted head")?;
+    assert!(matches!(h.status(0).state, Lifecycle::Overtime { .. }));
+    assert_eq!(h.world(0).map_timer.kind, carve_net::MapTimerKind::Overtime);
+    assert!(h.world(0).map_timer.seconds >= 350);
+
+    // RTV voters move to the new map; non-voter stayer stays on the previous map!
+    accept(&mut h, &mut voter_a)?;
+    accept(&mut h, &mut voter_b)?;
+    assert_eq!(h.locate(a).unwrap().0, new_head);
+    assert_eq!(h.locate(b).unwrap().0, new_head);
+    assert_eq!(h.locate(s).unwrap().0, 0);
+    let stayer_slot = h.locate(s).unwrap().1;
+    assert!(!h.travelling(0, stayer_slot));
+
+    // Stayer resets/fails multiple times during overtime: never auto-kicked!
+    pump(&mut h, &mut stayer, 6, Some("!r"))?;
+    h.maintain_at(now + seconds(60));
+    h.schedule(now + seconds(60))?;
+    assert_eq!(h.locate(s).unwrap().0, 0);
+    assert!(!h.travelling(0, stayer_slot));
+
+    // Stayer runs !follow -> moves directly to the new channel map!
+    pump(&mut h, &mut stayer, 4, Some("!follow"))?;
+    h.schedule(now + seconds(61))?;
+    accept(&mut h, &mut stayer)?;
+    assert_eq!(h.locate(s).unwrap().0, new_head);
+    Ok(())
+}
+
+#[test]
+fn rtv_multi_wave_prewarm_preserves_all_voters_across_fifteen_second_countdown() -> Result<()> {
+    let (_f, mut c) = fleet()?;
+    c.hub.rotation_seconds = 900;
+    c.hub.countdown_seconds = 15;
+    c.hub.overtime_seconds = 360;
+    c.hub.channels.truncate(1);
+    let mut h = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut voters = Vec::new();
+    let mut stayers = Vec::new();
+    // 12 players -> exact 3/5 RTV threshold is 8 voters (exceeds 4-offer wave budget).
+    for i in 0..8 {
+        voters.push(connect(&mut h, 0, &format!("rtv_v{i}"), None)?);
+    }
+    for i in 0..4 {
+        stayers.push(connect(&mut h, 0, &format!("rtv_s{i}"), None)?);
+    }
+    let voter_ids: Vec<_> = voters.iter().map(sid).collect::<Result<_>>()?;
+    let stayer_ids: Vec<_> = stayers.iter().map(sid).collect::<Result<_>>()?;
+
+    // 8 of 12 vote RTV (meets 3/5 threshold on voter #8); exceeds a single prewarm wave.
+    for v in &mut voters {
+        pump(&mut h, v, 3, Some("!rtv"))?;
+    }
+    let now = Instant::now();
+    // Repeatedly schedule during the 15s countdown (triggering multiple prewarm_wave passes)
+    // and have an RTV voter press !r mid-countdown; all 7 voters must still transfer.
+    h.schedule(now)?;
+    wait(&mut h, now + seconds(1), |h| !h.snapshot().loading)?;
+    for step in 1..=14 {
+        let t = now + seconds(step);
+        if step == 5 {
+            pump(&mut h, &mut voters[0], 3, Some("!r"))?;
+        }
+        h.schedule(t)?;
+        // Also ensure competing !extend / !rtv are rejected once planned.
+        let slot0 = h.locate(voter_ids[0]).unwrap().1;
+        assert!(h.world_mut(0).command(slot0, "!extend").is_err());
+    }
+    // Promotion happens at +15s; drive paced post-promotion transfers too.
+    wait(&mut h, now + seconds(16), |h| h.head(0) != Some(0))?;
+    let new_head = h.head(0).context("promoted head")?;
+    for step in 17..=22 {
+        h.schedule(now + seconds(step))?;
+    }
+    for (v, &id) in voters.iter_mut().zip(&voter_ids) {
+        accept(&mut h, v)?;
+        assert_eq!(
+            h.locate(id).unwrap().0,
+            new_head,
+            "every RTV voter must move across multi-wave prewarm"
+        );
+    }
+    for &id in &stayer_ids {
+        let (world, slot) = h.locate(id).unwrap();
+        assert_eq!(world, 0, "non-voters must remain in overtime");
+        assert!(!h.travelling(0, slot));
+    }
     Ok(())
 }
 

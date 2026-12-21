@@ -65,6 +65,7 @@ struct Realm {
     tick_peak: u64,
     overrun_streak: u32,
     idle_cursor: Option<usize>,
+    initial_movers: Option<HashMap<carve_db::AccountId, u64>>,
     utilization: Utilization,
     timings: carve_net::latency::Histogram,
     idle: bool,
@@ -99,6 +100,56 @@ impl Realm {
                 None
             }
         }
+    }
+    fn sync_map_timer(
+        &mut self,
+        now: Instant,
+        overtime_seconds: u32,
+        planned_due: Option<Instant>,
+    ) {
+        use carve_net::{MapTimer, MapTimerKind};
+        self.game.server.map_timer = if matches!(self.reservation.slot, Slot::Solo(_)) {
+            MapTimer::default()
+        } else if let Lifecycle::Active { lease } = self.state {
+            if self.target.control != Control::Vote || self.target.maps().len() <= 1 {
+                MapTimer::default()
+            } else if let Some(due) = planned_due {
+                let secs = due
+                    .saturating_duration_since(now)
+                    .as_secs()
+                    .min(u16::MAX as u64) as u16;
+                MapTimer {
+                    kind: MapTimerKind::Vote,
+                    seconds: secs,
+                }
+            } else {
+                let secs = lease
+                    .saturating_duration_since(now)
+                    .as_secs()
+                    .min(u16::MAX as u64) as u16;
+                let kind = if self.game.server.host.ballot().auto_vote_active() {
+                    MapTimerKind::Vote
+                } else {
+                    MapTimerKind::Active
+                };
+                MapTimer {
+                    kind,
+                    seconds: secs,
+                }
+            }
+        } else if let Some(since) = self.state.detached_since() {
+            let deadline = since + seconds(overtime_seconds);
+            let secs = deadline
+                .saturating_duration_since(now)
+                .as_secs()
+                .min(u16::MAX as u64) as u16;
+            MapTimer {
+                kind: MapTimerKind::Overtime,
+                seconds: secs,
+            }
+        } else {
+            MapTimer::default()
+        };
     }
     fn advance(&mut self, net: &Network, now: Instant, started: Option<Instant>) {
         self.game.server.host.set_overtime(self.state.is_overtime());
@@ -182,6 +233,7 @@ struct RotationPlan {
     due: Instant,
     ack: Option<i64>,
     ready: Option<u32>,
+    rtv_voters: Option<HashSet<carve_db::AccountId>>,
 }
 struct Channel {
     target: Target,
@@ -537,6 +589,7 @@ impl ServerRuntime {
             tick_peak: 0,
             overrun_streak: 0,
             idle_cursor: None,
+            initial_movers: None,
             utilization: Default::default(),
             timings: Default::default(),
             idle: true,
@@ -758,10 +811,34 @@ impl ServerRuntime {
                     Upcall::Travel(from, TravelTarget::WatchName(name)) => {
                         (from, hub.watch_name(from, &name, now))
                     }
+                    Upcall::Travel(from, TravelTarget::Follow) => {
+                        if matches!(hub.worlds[i].reservation.slot, Slot::Solo(_)) {
+                            hub.note(from, format_args!("No channel to follow in a solo room"));
+                            (from, Ok(()))
+                        } else {
+                            let channel = hub.worlds[i].target.id;
+                            let on_head = hub
+                                .channels
+                                .iter()
+                                .find(|c| c.target.id == channel)
+                                .and_then(|c| c.head)
+                                == Some(hub.worlds[i].epoch());
+                            let res = if on_head {
+                                hub.note(from, format_args!("Already on the current channel map"));
+                                Ok(())
+                            } else {
+                                hub.request_channel(from, channel, now)
+                            };
+                            (from, res)
+                        }
+                    }
                     Upcall::Moderate(from, op, text) => (from, hub.moderate(from, op, &text)),
                     Upcall::Chat(from, intent) => (from, hub.send_chat(from, intent, now)),
                     // Rotation requests are consumed synchronously by the scheduler.
-                    Upcall::Rotate(_) | Upcall::Extend(_) => return,
+                    Upcall::Rotate { .. }
+                    | Upcall::Extend(_)
+                    | Upcall::ResetLease
+                    | Upcall::ScheduleNext => return,
                 };
                 if let Err(e) = result {
                     hub.note(from, format_args!("{e}"))
@@ -859,8 +936,18 @@ impl ServerRuntime {
             self.drain_until(available, Instant::now() + slice)?;
             // Include polling and all earlier siblings, even when the caller
             // advances an explicit test clock.
+            let overtime = self.config().overtime_seconds;
             for w in &mut self.worlds {
-                w.guard(|world| world.advance(&self.net, now, started));
+                let epoch = w.epoch();
+                let planned_due = self
+                    .channels
+                    .iter()
+                    .find(|ch| ch.head == Some(epoch))
+                    .and_then(|ch| ch.planned.as_ref().map(|p| p.due));
+                w.guard(|world| {
+                    world.sync_map_timer(now, overtime, planned_due);
+                    world.advance(&self.net, now, started);
+                });
             }
         }
         self.finish_step(now)

@@ -209,6 +209,7 @@ pub struct Library {
     pub fallback: Vec<[f32; 4]>,
     pub references: Vec<MaterialRef>,
     names: HashMap<String, u32>,
+    entity_variants: HashMap<(u32, u8, [u8; 3], bool), u32>,
     pub limit: u32,
 }
 
@@ -231,6 +232,7 @@ impl Library {
             fallback: Vec::new(),
             references: Vec::new(),
             names: HashMap::new(),
+            entity_variants: HashMap::new(),
             limit,
         }
     }
@@ -301,6 +303,7 @@ impl Library {
             entry.paint.params[2] |=
                 u32::from(a.sheet != 0) | (u32::from(b.sheet != 0) << 1) | a.clamp;
             if entry.batch.pass >= Pass::Blend
+                && entry.paint.params[2] & (1 << 9) != 0
                 && a.transparent
                 && b.sheet == 0
                 && entry.paint.params[2] & 64 == 0
@@ -526,6 +529,47 @@ impl Library {
         self.names.insert(name.to_owned(), id);
         Ok(id)
     }
+
+    pub fn resolve_entity_blend(
+        &mut self,
+        base: u32,
+        alpha: u8,
+        color: [u8; 3],
+        additive: bool,
+    ) -> Result<u32> {
+        let key = (base, alpha, color, additive);
+        if let Some(&id) = self.entity_variants.get(&key) {
+            return Ok(id);
+        }
+        ensure!(self.entries.len() < 65536, "too many render materials");
+        let scale = f32::from(alpha) / 255.;
+        let mut surface = self.entries[base as usize];
+        let mut fallback = self.fallback[base as usize];
+        let reference = &self.references[base as usize];
+        for i in 0..3 {
+            let c = (f32::from(color[i]) / 255.).powf(2.2);
+            surface.paint.tint[i] *= c;
+            fallback[i] *= c;
+        }
+        surface.paint.tint[3] *= scale;
+        fallback[3] *= scale;
+        surface.batch.pass = if additive || surface.batch.pass == Pass::Add {
+            Pass::Add
+        } else if alpha < 255 {
+            Pass::Blend
+        } else {
+            surface.batch.pass
+        };
+        let id = self.entries.len() as u32;
+        self.references.push(MaterialRef {
+            path: reference.path.clone(),
+            semantic: reference.semantic,
+        });
+        self.fallback.push(fallback);
+        self.entries.push(surface);
+        self.entity_variants.insert(key, id);
+        Ok(id)
+    }
 }
 
 #[cfg(test)]
@@ -695,6 +739,45 @@ mod tests {
             plan.indices,
             (1..=12).rev().flat_map(|i| [i; 3]).collect::<Vec<_>>()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn entity_blend_preserves_cutout_and_applies_renderamt_and_rendercolor() -> Result<()> {
+        let mut library = Library::new(1024);
+        let base = library.resolve(None, "custom/blue_wall", Vec3::ONE)?;
+        // Simulate an $alphatest cutout flag on the base material to ensure entity blending keeps it.
+        library.entries[base as usize].paint.params[2] |= 1 << 4;
+        assert_eq!(library.entries[base as usize].batch.pass, Pass::Opaque);
+        assert_eq!(library.entries[base as usize].paint.params[2] & (1 << 9), 0);
+
+        let trans = library.resolve_entity_blend(base, 100, [255; 3], false)?;
+        assert_ne!(trans, base);
+        assert_eq!(library.entries[trans as usize].batch.pass, Pass::Blend);
+        assert!((library.entries[trans as usize].paint.tint[3] - 100. / 255.).abs() < 1e-5);
+        assert_eq!(
+            library.entries[trans as usize].paint.params[2] & (1 << 9),
+            0
+        );
+        assert_ne!(
+            library.entries[trans as usize].paint.params[2] & (1 << 4),
+            0,
+            "entity blend must preserve $alphatest cutout bit"
+        );
+        assert_eq!(
+            library.resolve_entity_blend(base, 100, [255; 3], false)?,
+            trans
+        );
+
+        let tinted = library.resolve_entity_blend(base, 255, [201, 168, 255], false)?;
+        assert_eq!(library.entries[tinted as usize].batch.pass, Pass::Opaque);
+        assert!(library.entries[tinted as usize].paint.tint[0] < 0.7);
+        assert!(library.entries[tinted as usize].paint.tint[1] < 0.5);
+        assert!((library.entries[tinted as usize].paint.tint[2] - 1.).abs() < 1e-5);
+
+        let add = library.resolve_entity_blend(base, 180, [255; 3], true)?;
+        assert_eq!(library.entries[add as usize].batch.pass, Pass::Add);
+        assert!((library.entries[add as usize].paint.tint[3] - 180. / 255.).abs() < 1e-5);
         Ok(())
     }
 }

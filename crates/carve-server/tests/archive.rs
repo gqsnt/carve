@@ -460,7 +460,13 @@ fn volatile_archive_pin_survives_a_new_pr_and_invalid_bookmark_falls_back_to_wr(
     server.command(viewer, "!spec")?;
     let mut batch = vec![None; server.capacity()];
     for tick in 1..=500 {
-        let view_epoch = server.session(viewer).context("viewer")?.runner.view_epoch;
+        let watch = &server.session(viewer).context("viewer")?.runner;
+        if let Some(view) = watch.playback() {
+            assert_eq!(view.tick, 0);
+            assert_eq!(watch.ghosts[0].as_ref().context("WR")?.record.id, wr.id);
+            return Ok(());
+        }
+        let view_epoch = watch.view_epoch;
         batch[viewer] = Some(TickInput {
             tick,
             input: Input {

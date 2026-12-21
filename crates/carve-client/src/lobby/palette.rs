@@ -74,6 +74,11 @@ impl Lobby {
 
             p.add("Practice", "Toggle zones", Action::Zones);
             p.add("Practice", "Noclip", Action::Command("!noclip"));
+            p.add(
+                "Practice",
+                "Noclip triggers",
+                Action::Command("!noclip triggers"),
+            );
 
             p.add("Settings", "HUD Studio", Action::Studio);
             p.add(

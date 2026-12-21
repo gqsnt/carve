@@ -41,6 +41,9 @@ pub enum Action {
     Nominate,
     NextMap,
     Extend,
+    Vote,
+    VoteChoice(u8),
+    Follow,
     WorldRecord,
     PersonalBest,
     MapsLeft,
@@ -114,7 +117,7 @@ impl Action {
             Saves | Save | Teleport | TeleportTo(_) | Previous | Next | Noclip | Practice | End
             | ClearSaves | DeleteSave => f.practice,
             Ghost | Replay | Spectate | Seek => f.replays,
-            RockTheVote | Nominate | Extend | NextMap => f.mapvote,
+            RockTheVote | Nominate | Extend | NextMap | Vote | VoteChoice(_) => f.mapvote,
             _ => true,
         }
     }
@@ -150,6 +153,11 @@ const fn hint(word: &'static str, action: Action) -> Entry {
     }
 }
 const ENTRIES: &[Entry] = &[
+    entry("1", Action::VoteChoice(1)),
+    entry("2", Action::VoteChoice(2)),
+    entry("3", Action::VoteChoice(3)),
+    entry("4", Action::VoteChoice(4)),
+    entry("5", Action::VoteChoice(5)),
     entry("admin", Action::Chat(Chat::Staff)),
     entry("auto", Action::Shortcut(Style::Normal)),
     hint("b", Action::Bonus),
@@ -168,6 +176,7 @@ const ENTRIES: &[Entry] = &[
     entry("drop", Action::Equip(Equip::Drop)),
     entry("end", Action::End),
     hint("extend", Action::Extend),
+    entry("follow", Action::Follow),
     hint("ghost", Action::Ghost),
     entry("glock", Action::Equip(Equip::Glock)),
     entry("halfside", Action::Shortcut(Style::HalfSideways)),
@@ -242,6 +251,7 @@ const ENTRIES: &[Entry] = &[
     hint("top", Action::Top),
     entry("unban", Action::Admin(Moderation::Unban)),
     entry("usp", Action::Equip(Equip::Usp)),
+    entry("vote", Action::Vote),
     entry("w", Action::Shortcut(Style::WOnly)),
     entry("widget", Action::Widget),
     entry("wonly", Action::Shortcut(Style::WOnly)),

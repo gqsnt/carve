@@ -416,6 +416,12 @@ impl<'a> Tick<'a> {
         // On leaving it, the unrefreshed base becomes momentum once.
         if self.p.mode == MoveMode::Noclip {
             self.p.base_velocity = Vec3::ZERO;
+            if self.cfg.revision != SimRevision::V1
+                && !self.io.noclip_ignore_triggers
+                && self.io.impulse != Vec3::ZERO
+            {
+                self.apply_impulse(self.io.impulse * (1. + 0.5 * self.cfg.rate.dt()));
+            }
         } else if self.map.stats.conveyors != 0
             && let Some(support) = self.p.ground
             && let Some(node) = self.map.nodes.get(usize::from(self.map.node_id(support)))
@@ -595,13 +601,20 @@ impl<'a> Tick<'a> {
                 continue;
             };
             self.out.fired += 1;
+            let ignore_noclip = self.cfg.revision != SimRevision::V1
+                && self.p.mode == MoveMode::Noclip
+                && self.io.noclip_ignore_triggers;
             match output.op {
                 Op::Identity { class: true, value } => self.io.class = value,
                 Op::Identity {
                     class: false,
                     value,
                 } => self.io.name = value,
-                Op::Impulse(v) => self.io.impulse = v,
+                Op::Impulse(v) => {
+                    if !ignore_noclip {
+                        self.io.impulse = v;
+                    }
+                }
                 Op::Gravity(g) => self.p.gravity = g,
                 Op::Speed { scale, mask } => {
                     self.io.speed_scale = scale;
@@ -612,10 +625,12 @@ impl<'a> Tick<'a> {
                     }
                 }
                 Op::Move(v) => {
-                    self.out.before_teleport.get_or_insert(self.p.position);
-                    self.p.position = v;
-                    self.p.ground = None;
-                    self.out.teleported = true;
+                    if !ignore_noclip {
+                        self.out.before_teleport.get_or_insert(self.p.position);
+                        self.p.position = v;
+                        self.p.ground = None;
+                        self.out.teleported = true;
+                    }
                 }
                 Op::Ambient(sound) => {
                     // Drop excess presentation cues, never movement events.
@@ -728,7 +743,7 @@ impl<'a> Tick<'a> {
                 once: false,
             } => *push += velocity,
             Kind::Gravity(factor) => self.p.gravity = factor,
-            Kind::Hurt(dps) if self.cooldown(id, 0.5) => {
+            Kind::Hurt(dps) if self.p.mode != MoveMode::Noclip && self.cooldown(id, 0.5) => {
                 self.io.health = (self.io.health - dps * 0.5).clamp(0., 100.);
                 self.out.died = self.io.health == 0.;
             }
@@ -918,12 +933,29 @@ impl<'a> Tick<'a> {
     }
 
     fn finish(mut self, from: Vec3, use_pressed: bool, queries: &Queries<'_>) -> Step {
-        if self.p.mode == MoveMode::Noclip {
+        let noclip = self.p.mode == MoveMode::Noclip;
+        if noclip && self.cfg.revision == SimRevision::V1 {
             self.io.contacts.clear();
             self.io.block = None;
             return self.out;
         }
-        self.solid_contact(use_pressed);
+        if noclip && self.io.noclip_ignore_triggers {
+            self.io.block = None;
+            if !self.io.contacts.is_empty() {
+                let old = std::mem::take(&mut self.io.contacts);
+                for id in old {
+                    self.fire(id, Event::End);
+                }
+                self.dispatch();
+            }
+            self.out.overflow = self.io.overflows != self.overflows;
+            return self.out;
+        }
+        if noclip {
+            self.io.block = None;
+        } else {
+            self.solid_contact(use_pressed);
+        }
         let mut contacts = ArrayVec::<Contact, 32>::new();
         if !self.out.teleported {
             queries.contacts(
@@ -989,18 +1021,24 @@ impl<'a> Tick<'a> {
             }
         }
         self.dispatch();
-        if push.z > 0. && self.p.grounded() {
-            self.p.ground = None;
-            self.p.position.z += 1.;
-        }
-        if self.cfg.revision == SimRevision::V1 {
-            if push == Vec3::ZERO && self.p.base_velocity != Vec3::ZERO {
-                self.io.impulse += self.p.base_velocity;
+        if noclip {
+            if push != Vec3::ZERO {
+                self.p.position += push * self.cfg.rate.dt();
             }
-            self.p.base_velocity = push;
-        } else if push != Vec3::ZERO {
-            self.p.base_velocity = push;
-            self.p.base_active = true;
+        } else {
+            if push.z > 0. && self.p.grounded() {
+                self.p.ground = None;
+                self.p.position.z += 1.;
+            }
+            if self.cfg.revision == SimRevision::V1 {
+                if push == Vec3::ZERO && self.p.base_velocity != Vec3::ZERO {
+                    self.io.impulse += self.p.base_velocity;
+                }
+                self.p.base_velocity = push;
+            } else if push != Vec3::ZERO {
+                self.p.base_velocity = push;
+                self.p.base_active = true;
+            }
         }
         self.out.overflow = self.io.overflows != self.overflows;
         self.out

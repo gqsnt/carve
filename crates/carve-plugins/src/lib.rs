@@ -383,6 +383,7 @@ pub struct Runner {
     editor: bool,
     administrator: bool,
     pub hidden: bool,
+    pub noclip_triggers: bool,
     pub timer_tone: Option<(u64, TimerEdge)>,
     monitor: Monitor,
     previous: [f32; 2],
@@ -645,6 +646,7 @@ impl Runner {
             wr_ns: self.wr_ns,
             pr_ns: self.pr_ns,
             hidden: self.hidden,
+            noclip_ignore_triggers: !self.noclip_triggers,
             comparison: progress
                 .map(|p| records::compare(p.1, &self.lines))
                 .or(t.comparison),
@@ -925,6 +927,23 @@ impl Host {
     pub fn ballot(&mut self) -> &mut mapvote::Ballot {
         &mut self.ballot
     }
+    pub fn vote_prompt(&self, viewer: PlayerId) -> Option<mapvote::VotePrompt> {
+        self.ballot.prompt(self.shared.cfg.rate, viewer)
+    }
+    pub fn start_extend_vote(
+        &mut self,
+        map: &Map,
+        available: &[usize],
+        reset_mins: u16,
+        remaining_secs: u64,
+    ) -> bool {
+        let mut services = Services {
+            map,
+            shared: &mut self.shared,
+        };
+        self.ballot
+            .start_extend_vote(&mut services, available, reset_mins, remaining_secs)
+    }
     pub fn delay_rotation(&mut self) {
         self.ballot.extend(self.shared.cfg.rate);
     }
@@ -936,7 +955,7 @@ impl Host {
         Some(duration)
     }
     pub fn requested_change(&self) -> Option<&str> {
-        let mapvote::Decision::Rotate(i) = self.ballot.pending()? else {
+        let mapvote::Decision::Rotate { map: i, .. } = self.ballot.pending()? else {
             return None;
         };
         self.setup().rotation.get(i).map(String::as_str)
@@ -1029,6 +1048,7 @@ impl Host {
             editor,
             administrator: editor,
             hidden: false,
+            noclip_triggers: true,
             #[cfg(feature = "experimental-extensions")]
             ext: Default::default(),
             monitor: Monitor::default(),
@@ -1100,11 +1120,11 @@ impl Host {
         Ok(runner)
     }
     pub fn leave(&mut self, map: &Map, r: &Runner) {
-        self.ballot.leave(r.id);
         let mut services = Services {
             map,
             shared: &mut self.shared,
         };
+        self.ballot.leave(&mut services, r.id);
         for plugin in &mut self.plugins {
             plugin.on_leave(&mut services, r);
         }
@@ -1162,11 +1182,11 @@ impl Host {
         r.ranks(&services)
     }
     pub fn tick(&mut self, map: &Map, clock: u32) {
-        self.ballot.tick();
         let mut services = Services {
             map,
             shared: &mut self.shared,
         };
+        self.ballot.tick(&mut services);
         for plugin in &mut self.plugins {
             plugin.on_tick(&mut services, clock);
         }
@@ -1222,7 +1242,12 @@ impl Host {
                 runner.notice(format_args!("{}", CommandTable::help(services.setup())));
                 return Ok(());
             }
-            Action::Nominate | Action::NextMap | Action::Extend | Action::RockTheVote
+            Action::Nominate
+            | Action::NextMap
+            | Action::Extend
+            | Action::RockTheVote
+            | Action::Vote
+            | Action::VoteChoice(_)
                 if services.setup().features.mapvote =>
             {
                 return self.ballot.command(&mut services, runner, cmd);

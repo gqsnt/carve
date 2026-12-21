@@ -415,6 +415,7 @@ pub struct MapState {
     pub health: f32,
     pub overflows: u32,
     pub start_land_lock: bool,
+    pub noclip_ignore_triggers: bool,
 }
 
 impl MapState {
@@ -480,6 +481,7 @@ impl Default for MapState {
             health: 100.,
             overflows: 0,
             start_land_lock: false,
+            noclip_ignore_triggers: false,
         }
     }
 }
@@ -508,6 +510,10 @@ impl MapState {
             .get(self.class as usize)
             .map(|name| name.as_ref())
             .unwrap_or_default()
+    }
+    pub fn set_noclip_triggers(&mut self, active: bool, triggers: bool) {
+        self.block = None;
+        self.noclip_ignore_triggers = active && !triggers;
     }
     fn overflow(&mut self) {
         self.overflows = self.overflows.saturating_add(1);

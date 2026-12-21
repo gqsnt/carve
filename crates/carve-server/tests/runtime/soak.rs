@@ -355,6 +355,11 @@ impl Soak {
         let mut overtime = 0;
         let mut completed = false;
         let mut started = false;
+        let mut finished_at = vec![None::<usize>; grinder];
+        let mut followed = vec![false; grinder];
+        let mut running_in_overtime = vec![false; grinder];
+        let mut overtime_finishers = 0usize;
+        let mut retained = 0usize;
         for t in 0..3600 {
             if t == 118 {
                 self.resume(1, true)?;
@@ -377,11 +382,46 @@ impl Soak {
                 self.hub.request(target)?;
                 request = Some(target);
             }
+            let overtime_now = matches!(self.hub.status(0).state, Lifecycle::Overtime { .. });
+            if !overtime_now {
+                running_in_overtime.fill(false);
+            }
+            let mut follow_now = vec![false; grinder];
+            if t > 180 && overtime_now {
+                for i in 0..grinder {
+                    if self.riders[i].world != 0 {
+                        continue;
+                    }
+                    let phase = self.riders[i].client.view().hud.phase;
+                    if phase == RunPhase::Running {
+                        running_in_overtime[i] = true;
+                    } else if phase == RunPhase::Finished && running_in_overtime[i] {
+                        let since = match finished_at[i] {
+                            Some(tick) => tick,
+                            None => {
+                                overtime_finishers += 1;
+                                finished_at[i] = Some(t);
+                                t
+                            }
+                        };
+                        if t >= since + 5 + (i % 8) && !followed[i] {
+                            assert!(
+                                self.riders[i].client.transition().is_none(),
+                                "overtime runner auto-kicked on finish"
+                            );
+                            retained += 1;
+                            followed[i] = true;
+                            follow_now[i] = true;
+                        }
+                    }
+                }
+            }
             self.tick(|i| {
                 let command = match (i, t) {
                     (_, 0) => line("!r"),
                     (_, 135) if i == traveller => line("!channel 2"),
                     _ if i == watcher && spectate => line(&chase),
+                    _ if i < grinder && follow_now[i] => line("!follow"),
                     _ => None,
                 };
                 let cmd = if i < grinder && t >= 96 {
@@ -444,7 +484,7 @@ impl Soak {
                 if [0, k].into_iter().all(|i| phase(i) == RunPhase::Running) {
                     concurrent += 1;
                 }
-                // Overtime releases completed players to the current head.
+                // Overtime keeps finished runners until !follow or hard deadline.
                 completed |= self.riders[..grinder].iter().all(|r| r.world != 0);
                 if self.riders[watcher].client.view().focus == Some(r.id) {
                     assert_eq!(self.riders[watcher].world, 0);
@@ -454,14 +494,17 @@ impl Soak {
         }
         let t = self.hub.traffic();
         println!(
-            "soak {n}p, {} frames, {turns} rotations, {overtime} Overtime ticks, {k}+{k} runners, {concurrent} concurrent running ticks, {} transfers, max preloaded in-place commit {:.3} ms, {} resumes, {watched} cross-world viewing ticks, max {} probes, {t:?}",
+            "soak {n}p, {} frames, {turns} rotations, {overtime} Overtime ticks, {k}+{k} runners, {concurrent} concurrent running ticks, {} transfers, {retained}/{overtime_finishers} overtime follow, max preloaded in-place commit {:.3} ms, {} resumes, {watched} cross-world viewing ticks, max {} probes, {t:?}",
             self.frames,
             self.transfers,
             self.max_commit.as_secs_f64() * 1000.,
             self.reconnects,
             self.max_probes
         );
-        assert!(started && completed);
+        assert!(
+            started && completed && retained == overtime_finishers,
+            "started={started} completed={completed} retained={retained} overtime_finishers={overtime_finishers}"
+        );
         assert_eq!(
             (turns, self.transfers, self.reconnects),
             (3, 4 + grinder, 2)

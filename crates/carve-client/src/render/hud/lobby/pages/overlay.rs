@@ -620,9 +620,14 @@ impl Canvas<'_> {
                 if on { MINT } else { WHITE },
             );
         }
-        let step = ((a.bottom - top - 300.) / 4.).clamp(34., 56.);
+        let step = ((a.bottom - top - 320.) / 4.).clamp(30., 48.);
         for (i, (label, on, action)) in [
             ("Noclip", m.live.noclip, Action::Command("!noclip")),
+            (
+                "Noclip triggers",
+                !m.live.noclip_ignore_triggers,
+                Action::Command("!noclip triggers"),
+            ),
             ("Show zones   ·   F8", m.options.zones, Action::Zones),
             ("Hide players", m.live.hidden, Action::Command("!hide")),
         ]
@@ -643,7 +648,7 @@ impl Canvas<'_> {
                 if on { INK } else { DULL },
             );
         }
-        let t = top + 185. + 3. * step;
+        let t = top + 181. + 4. * step;
         self.text(Small, "LOADOUT", l, t, DULL);
         let col = (inner - 16.) / 3.;
         for (i, (cmd, name)) in [

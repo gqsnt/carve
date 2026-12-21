@@ -91,6 +91,7 @@ pub struct Overlay {
     pub network: bool,
     pub tools: carve_net::tools::Tools,
     pub noclip: bool,
+    pub noclip_ignore_triggers: bool,
     pub confirmation: Option<crate::interface::Confirmation>,
     pub sheet: Option<Box<Sheet>>,
     pub query: Text,
@@ -132,6 +133,7 @@ impl Overlay {
         self.style = g.view.player.style;
         self.tool = g.view.player.equipment.active;
         self.noclip = g.view.player.mode == carve_sim::MoveMode::Noclip;
+        self.noclip_ignore_triggers = h.noclip_ignore_triggers;
         self.hidden = h.hidden;
         self.network = g.server_info().is_some();
         self.tools = g.tools().unwrap_or_default();

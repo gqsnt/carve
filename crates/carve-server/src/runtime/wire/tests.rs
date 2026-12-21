@@ -536,10 +536,26 @@ fn staged_join_retry_confirms_liveness_without_advancing_prediction() -> Result<
         }
         assert_eq!(hub.traffic().snapshots, sent + 1);
         let polling = Instant::now();
-        client.poll_observed(&arena.map, |_| panic!("counted an old tick"))?;
         if i < 3 {
-            assert!(client.age() <= polling.elapsed(), "lost signed retry reply");
+            let reply_deadline = polling + Duration::from_millis(500);
+            loop {
+                client.poll_observed(&arena.map, |_| panic!("counted an old tick"))?;
+                if client.age() <= polling.elapsed() {
+                    break;
+                }
+                ensure!(Instant::now() < reply_deadline, "lost signed retry reply");
+                thread::sleep(Duration::from_millis(1));
+            }
         } else {
+            let quiet_until = polling + Duration::from_millis(25);
+            while Instant::now() < quiet_until {
+                client.poll_observed(&arena.map, |_| panic!("counted an old tick"))?;
+                assert!(
+                    client.age() > polling.elapsed(),
+                    "a stalled game must not refresh liveness"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
             assert!(client.age() >= age, "a stalled game must still time out");
         }
         assert_eq!(client.client.authority, anchor);

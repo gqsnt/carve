@@ -11,6 +11,21 @@ use super::{
 use carve_sim::Style;
 use std::sync::Arc;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VoteOption {
+    pub label: arrayvec::ArrayString<48>,
+    pub votes: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MapVote {
+    pub extend: bool,
+    pub seconds_left: u8,
+    pub my_vote: u8,
+    pub count: u8,
+    pub options: [VoteOption; 5],
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CourseContext {
     pub map: Text,
@@ -32,6 +47,7 @@ pub struct CourseContext {
     pub rank_gain: Option<i32>,
     pub invalid_prespeed: bool,
     pub historical: bool,
+    pub vote: Option<MapVote>,
 }
 
 const LIMIT: usize = Key::Context.cap();
@@ -53,6 +69,17 @@ impl CourseContext {
                 .into_iter()
                 .flatten()
                 .all(|t| t > 0)
+            && self.vote.is_none_or(|v| {
+                let n = usize::from(v.count);
+                (2..=5).contains(&n)
+                    && v.my_vote <= v.count
+                    && v.options[..n].iter().all(|o| {
+                        !o.label.trim().is_empty() && !o.label.chars().any(char::is_control)
+                    })
+                    && v.options[n..]
+                        .iter()
+                        .all(|o| o.label.is_empty() && o.votes == 0)
+            })
     }
     pub fn encode(&self) -> Option<Arc<[u8]>> {
         self.valid().then_some(())?;
@@ -112,6 +139,18 @@ impl CourseContext {
         if self.historical {
             put(19, &[])?;
         }
+        if let Some(v) = self.vote {
+            let mut vb = Buffer::<320>::default();
+            vb.u8(u8::from(v.extend))?;
+            vb.u8(v.seconds_left)?;
+            vb.u8(v.my_vote)?;
+            vb.u8(v.count)?;
+            for opt in &v.options[..usize::from(v.count)] {
+                vb.u16(opt.votes)?;
+                vb.string(&opt.label)?;
+            }
+            put(20, &vb.0)?;
+        }
         Some(b.0.as_slice().into())
     }
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -123,7 +162,7 @@ impl CourseContext {
             let tag = r.u8()?;
             let len = usize::from(r.u16()?);
             let data = r.take(len)?;
-            if !(1..=19).contains(&tag) {
+            if !(1..=20).contains(&tag) {
                 continue;
             }
             let bit = 1 << tag;
@@ -153,6 +192,27 @@ impl CourseContext {
                 17 => x.rank_gain = Some(field.u32()? as i32),
                 18 => x.invalid_prespeed = true,
                 19 => x.historical = true,
+                20 => {
+                    let extend = field.flag()?;
+                    let seconds_left = field.u8()?;
+                    let my_vote = field.u8()?;
+                    let count = field.u8()?;
+                    if !(2..=5).contains(&count) {
+                        return None;
+                    }
+                    let mut options = [VoteOption::default(); 5];
+                    for opt in &mut options[..usize::from(count)] {
+                        opt.votes = field.u16()?;
+                        opt.label = field.string()?;
+                    }
+                    x.vote = Some(MapVote {
+                        extend,
+                        seconds_left,
+                        my_vote,
+                        count,
+                        options,
+                    });
+                }
                 _ => return None,
             }
             field.0.is_empty().then_some(())?;

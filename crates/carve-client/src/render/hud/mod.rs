@@ -2,6 +2,7 @@
 //! share one instance stream, with no widget tree or platform font lookup.
 mod atlas;
 mod layout;
+pub use layout::scoreboard::ScoreAction;
 mod lobby;
 #[cfg(test)]
 mod qualification;
@@ -323,7 +324,7 @@ impl Hud {
             field: None,
         };
         self.prepared_scores = if game.controls.scores {
-            layout::scoreboard::Scores::for_game(self.logical, game)
+            layout::scoreboard::Scores::for_game(self.logical, game, ui)
         } else {
             Default::default()
         };
@@ -332,7 +333,11 @@ impl Hud {
         canvas.confirmation(ui.protection.prompt(std::time::Instant::now()));
         self.upload_quads(gpu);
     }
-    pub fn score_click(&self, game: &mut Game, point: [f32; 2]) -> Option<carve_net::SessionId> {
+    pub fn score_click(
+        &self,
+        game: &mut Game,
+        point: [f32; 2],
+    ) -> Option<layout::scoreboard::ScoreAction> {
         if !game.controls.score_cursor() {
             return None;
         }
@@ -340,7 +345,7 @@ impl Hud {
             self.turn_scores(game, next);
             return None;
         }
-        self.scores.hit(point, game.view.world_epoch)
+        self.scores.action(point, game.view.world_epoch)
     }
     pub fn turn_scores(&self, game: &mut Game, next: bool) {
         if game.controls.scores {

@@ -4,7 +4,7 @@ use carve_client::{
     input::{Controls, Event, InputOwner, Key},
     interface::{ClientModal, Intent, ModalInput},
     options::Page,
-    render::hud::Scrub,
+    render::hud::{ScoreAction, Scrub},
 };
 use winit::{
     dpi::PhysicalPosition,
@@ -773,8 +773,17 @@ impl Session {
                 return action.press(game, ui);
             }
             if game.controls.scores {
-                if let Some(id) = play.hud.score_click(game, point) {
-                    return command(&format!("!spec live {id}"));
+                if let Some(action) = play.hud.score_click(game, point) {
+                    return match action {
+                        ScoreAction::Spec(id) => command(&format!("!spec live {id}")),
+                        ScoreAction::Follow(ch) => {
+                            Intent::Navigate(carve_net::world::Navigate::Channel(ch))
+                        }
+                        ScoreAction::Vote { extend, choice } => command(&format!(
+                            "!vote {} {choice}",
+                            if extend { "extend" } else { "map" }
+                        )),
+                    };
                 }
                 return Intent::None;
             }

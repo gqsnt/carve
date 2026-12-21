@@ -97,7 +97,9 @@ fn hud(r: Readout) -> [u32; HUD_WORDS] {
                 | (u16::from(r.target_delta_ms.is_some()) * TARGET_PRESENT)
                 | (u16::from(r.target_speed_delta.is_some()) * TARGET_SPEED_PRESENT),
         ),
-        0, // reserved
+        u32::from(r.noclip_ignore_triggers)
+            | (u32::from(r.map_timer.kind as u8) << 1)
+            | (u32::from(r.map_timer.seconds) << 16),
     ]
 }
 
@@ -122,6 +124,8 @@ fn unhud(s: [u32; HUD_WORDS]) -> Option<Readout> {
         || flags & 48 == 32
         || flags & 384 == 256
         || s[21] & !carve_sim::buttons::ALL != 0
+        || s[27] & 0xfff8 != 0
+        || ((s[27] >> 1) & 3 == 0 && (s[27] >> 16) != 0)
     {
         return None;
     }
@@ -171,6 +175,16 @@ fn unhud(s: [u32; HUD_WORDS]) -> Option<Readout> {
         watching,
         single_stage: flags & 512 != 0,
         hidden: flags & 64 != 0,
+        noclip_ignore_triggers: s[27] & 1 != 0,
+        map_timer: MapTimer {
+            kind: match (s[27] >> 1) & 3 {
+                0 => MapTimerKind::None,
+                1 => MapTimerKind::Active,
+                2 => MapTimerKind::Overtime,
+                _ => MapTimerKind::Vote,
+            },
+            seconds: (s[27] >> 16) as u16,
+        },
         target_delta_ms: (high(26) & TARGET_PRESENT != 0).then_some(s[23] as i32),
         target_speed_delta: (high(26) & TARGET_SPEED_PRESENT != 0).then_some(s[24] as i32),
         rewind: Rewind {
@@ -410,7 +424,10 @@ fn read_state(
         _ => return None,
     };
     let widgets = hud::from_lanes(fields);
-    let io = map.read_checkpoint(&mut r.0)?;
+    let mut io = map.read_checkpoint(&mut r.0)?;
+    if hud.watching.is_none() && player.mode == carve_sim::MoveMode::Noclip {
+        io.noclip_ignore_triggers = hud.noclip_ignore_triggers;
+    }
     if !r.0.is_empty() {
         return None;
     }
@@ -660,6 +677,11 @@ mod tests {
             ] {
                 let readout = Readout {
                     hidden: true,
+                    noclip_ignore_triggers: true,
+                    map_timer: MapTimer {
+                        kind: MapTimerKind::Overtime,
+                        seconds: 342,
+                    },
                     single_stage: true,
                     checkpoint: 2,
                     checkpoints: 5,
@@ -690,6 +712,12 @@ mod tests {
                 assert_eq!(unhud(malformed), None);
                 malformed = hud(readout);
                 malformed[14] |= 0x8000;
+                assert_eq!(unhud(malformed), None);
+                malformed = hud(readout);
+                malformed[27] = 1 << 3;
+                assert_eq!(unhud(malformed), None);
+                malformed = hud(readout);
+                malformed[27] = 60 << 16; // seconds without active timer kind
                 assert_eq!(unhud(malformed), None);
             }
         }

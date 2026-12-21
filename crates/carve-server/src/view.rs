@@ -236,6 +236,7 @@ impl Session {
 
             finish: c.finish.map(timer_tone),
             spectators: self.watching.published,
+            vote: None,
         }
     }
 
@@ -269,6 +270,7 @@ pub(super) fn readout(r: &Runner) -> Readout {
         pr_ns: h.pr_ns,
         comparison: h.comparison,
         hidden: h.hidden,
+        noclip_ignore_triggers: h.noclip_ignore_triggers,
 
         watching: h.watching.map(|w| Watching {
             world: w.world,
@@ -305,7 +307,11 @@ impl World {
             line_ack: s.line_ack,
             queued,
             player: r.player,
-            hud: readout(r),
+            hud: {
+                let mut h = readout(r);
+                h.map_timer = self.map_timer;
+                h
+            },
             widgets: s.widget_values(),
             ghosts,
         };
@@ -321,6 +327,7 @@ impl World {
         let r = &target.runner;
         v.focus = Some(target.session);
         let mut hud = readout(r);
+        hud.map_timer = self.map_timer;
         hud.watching = Some(Watching {
             world: true,
             weapon: r.player.equipment.active,

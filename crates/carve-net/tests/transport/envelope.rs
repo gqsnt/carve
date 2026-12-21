@@ -260,6 +260,7 @@ fn tlv_skip_column_fallback_and_notice_bytes() -> Result<()> {
         rank_gain: Some(3),
         invalid_prespeed: false,
         historical: false,
+        vote: None,
     };
     let raw = c.encode().context("card")?;
     assert_eq!(&raw[..9], b"\x01\x06\0bright");
@@ -273,6 +274,25 @@ fn tlv_skip_column_fallback_and_notice_bytes() -> Result<()> {
     }
     assert_eq!((cursor, raw.len()), (126, 126));
     assert_eq!(CourseContext::decode(&raw), Some(c));
+    let mut voted = c;
+    let mut options = [carve_net::VoteOption::default(); 5];
+    options[0] = carve_net::VoteOption {
+        label: "Yes · Extend (+15m)".try_into()?,
+        votes: 3,
+    };
+    options[1] = carve_net::VoteOption {
+        label: "No · Vote next map".try_into()?,
+        votes: 1,
+    };
+    voted.vote = Some(carve_net::MapVote {
+        extend: true,
+        seconds_left: 25,
+        my_vote: 1,
+        count: 2,
+        options,
+    });
+    let voted_raw = voted.encode().context("voted card")?;
+    assert_eq!(CourseContext::decode(&voted_raw), Some(voted));
     for n in 0..raw.len() {
         if let Some(short) = CourseContext::decode(&raw[..n]) {
             assert_eq!(short.encode().as_deref(), Some(&raw[..n]));

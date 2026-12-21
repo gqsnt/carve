@@ -1,12 +1,20 @@
-use super::super::{course_name, plural};
+use super::super::course_name;
 use super::*;
 use carve_net::{SCORE_PAGE, Scoreboard, SessionId, Standing};
-use carve_sim::{Mode, Style};
+use carve_sim::Style;
 
 mod cards;
 const HEAD: f32 = 69.;
 const FOOT: f32 = 64.;
+const FOOT_COMPACT: f32 = 38.;
 const SPEC: f32 = 47.;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ScoreAction {
+    Spec(SessionId),
+    Follow(u16),
+    Vote { extend: bool, choice: u8 },
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Turn {
@@ -31,18 +39,24 @@ pub(crate) struct Scores {
     subpages: usize,
     skip: usize,
     count: usize,
+    foot: f32,
     targets: [Option<SessionId>; SCORE_PAGE],
+    cards_epoch: u32,
+    cards: cards::CardHits,
 }
 
 impl Scores {
-    pub(crate) fn for_game(size: [f32; 2], g: &Game) -> Self {
-        Self::new(
+    pub(crate) fn for_game(size: [f32; 2], g: &Game, ui: &Interface) -> Self {
+        let mut s = Self::new(
             size,
             g.scores(),
             g.view.focus,
             g.view.hud.watching.is_some(),
             g.controls.score_page,
-        )
+        );
+        s.cards_epoch = g.view.world_epoch;
+        s.cards = cards::card_hits(size, g, ui);
+        s
     }
 
     fn new(
@@ -56,7 +70,21 @@ impl Scores {
         let width = (w * 0.31).clamp(370., 460.).min(w * 0.37);
         let y = h * 0.03;
         let bottom = if watching { h - 104. } else { h };
-        let space = (h * 0.74).min(bottom - y) - HEAD - FOOT;
+        let total = board.map_or(n, |b| usize::from(b.total).max(n));
+        let foot = if watching || total > SCORE_PAGE {
+            FOOT
+        } else {
+            FOOT_COMPACT
+        };
+        let space = (h * 0.74).min(bottom - y) - HEAD - foot;
+        let capacity = ((space / 24.).floor() as usize).clamp(1, SCORE_PAGE);
+        let subpages = n.div_ceil(capacity);
+        let foot = if watching || subpages > 1 || total > capacity {
+            FOOT
+        } else {
+            foot
+        };
+        let space = (h * 0.74).min(bottom - y) - HEAD - foot;
         let capacity = ((space / 24.).floor() as usize).clamp(1, SCORE_PAGE);
         let subpages = n.div_ceil(capacity);
         let sub = sub.min(subpages - 1);
@@ -72,6 +100,7 @@ impl Scores {
             subpages,
             skip,
             count,
+            foot,
             ..Default::default()
         };
         if let Some(b) = board {
@@ -148,6 +177,15 @@ impl Scores {
             .map(|i| i == 1)
     }
 
+    pub(crate) fn action(&self, point: [f32; 2], epoch: u32) -> Option<ScoreAction> {
+        if self.cards_epoch == epoch
+            && let Some(action) = self.cards.hit(point)
+        {
+            return Some(action);
+        }
+        self.hit(point, epoch).map(ScoreAction::Spec)
+    }
+
     pub(crate) fn hit(&self, [x, y]: [f32; 2], epoch: u32) -> Option<SessionId> {
         if self.epoch != epoch
             || self.row == 0.
@@ -199,19 +237,20 @@ impl Canvas<'_> {
     pub(super) fn standings(&mut self, g: &Game, ui: &Interface) {
         self.halo = false;
         self.score_cards(g, ui);
-        let layout = Scores::for_game(self.size, g);
+        let layout = Scores::for_game(self.size, g, ui);
         let Scores {
             top,
             row,
             end,
             width,
+            foot,
             ..
         } = layout;
         let x = end + 24. - width;
         let inner = end - x;
         let y = top - HEAD;
         let bottom = layout.bottom();
-        self.modal([x - 12., y, width, bottom - y + FOOT]);
+        self.modal([x - 12., y, width, bottom - y + foot]);
         let b = g.scores();
         let local = b.is_none() && g.server_info().is_none();
         let dest = g
@@ -348,35 +387,23 @@ impl Canvas<'_> {
             self.text(Body, "Waiting for server…", x, top + row / 2., SUB);
         }
         self.rect([x, bottom, inner, 1.], 0., LINE);
-        let stats = if s.watching.is_some() {
-            telemetry::watch_heading(g)
-        } else {
-            match g.mode() {
-                Mode::Bhop => label!(
-                    "{} jump{}   ·   {:.1}% sync   ·   {} strafe{}",
-                    s.jumps,
-                    plural(s.jumps),
-                    f32::from(s.sync) * 0.01,
-                    s.strafes,
-                    plural(s.strafes)
-                ),
-                Mode::Surf => label!(
-                    "Stage {}/{}   ·   {} u/s",
-                    s.stage.max(1),
-                    s.stages.max(1),
-                    g.motion.vh
-                ),
-            }
-        };
         let paged = layout.pages > 1;
         let available = inner - if paged { 110. } else { 0. };
-        self.text(
-            Small,
-            self.fit(Small, &stats, available),
-            x,
-            bottom + 19.,
-            PAPER,
-        );
+        let hint_y = if s.watching.is_some() {
+            let stats = telemetry::watch_heading(g);
+            self.text(
+                Small,
+                self.fit(Small, &stats, available),
+                x,
+                bottom + 19.,
+                PAPER,
+            );
+            bottom + 44.
+        } else if paged {
+            bottom + 44.
+        } else {
+            bottom + 20.
+        };
         let hint = if local {
             label!(
                 "{}  Restart     {}  Watch     {}  Practice",
@@ -387,17 +414,11 @@ impl Canvas<'_> {
         } else if s.watching.is_some() {
             label!("Click Spec to switch runner")
         } else if g.controls.score_cursor() {
-            label!("Cursor unlocked · click Spec")
+            label!("Cursor unlocked · click to act")
         } else {
             label!("Right-click to unlock cursor")
         };
-        self.text(
-            Small,
-            self.fit(Small, &hint, available),
-            x,
-            bottom + 44.,
-            SUB,
-        );
+        self.text(Small, self.fit(Small, &hint, available), x, hint_y, SUB);
         if paged {
             self.center(
                 Small,
@@ -529,9 +550,11 @@ fn subpages_walk_all_five_hundred_slots_in_both_directions_and_never_squash_rows
                     global += 1;
                     pages = scores.pages;
                     assert!(scores.row >= 22.);
-                    assert!(scores.bottom() + FOOT - size[1] * 0.03 <= size[1] * 0.74 + 0.001);
+                    assert!(
+                        scores.bottom() + scores.foot - size[1] * 0.03 <= size[1] * 0.74 + 0.001
+                    );
                     if watching {
-                        assert!(scores.bottom() + FOOT <= size[1] - 104. + 0.001);
+                        assert!(scores.bottom() + scores.foot <= size[1] - 104. + 0.001);
                     }
                     assert!(scores.end + 12. - scores.width > size[0] * 0.6);
                     for i in 0..scores.count {

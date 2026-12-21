@@ -1888,3 +1888,136 @@ fn ambient_outputs_follow_regular_delay_and_fire_limits() -> Result<()> {
     assert_eq!(count.count_total, 0);
     Ok(())
 }
+
+#[test]
+fn noclip_reacts_to_triggers_by_default_and_honors_ignore_toggle() -> Result<()> {
+    let map = test_map(
+        r#"
+          {"classname" "worldspawn"}
+          {"classname" "trigger_multiple" "spawnflags" "1" "wait" "0"
+           "OnStartTouch" "!activator,AddOutput,targetname tagged,0,-1"}
+          {"classname" "trigger_hurt" "spawnflags" "1" "damage" "999"}
+          {"classname" "trigger_teleport" "spawnflags" "1" "target" "dest"}
+          {"classname" "info_teleport_destination" "targetname" "dest" "origin" "0 500 80"}
+        "#,
+        &[
+            (0, SOLID, slab(-64., 0.)),
+            (
+                1,
+                TRIGGER,
+                Bounds::new(Vec3::new(96., -64., 0.), Vec3::new(160., 64., 128.)),
+            ),
+            (
+                2,
+                TRIGGER,
+                Bounds::new(Vec3::new(192., -64., 0.), Vec3::new(256., 64., 128.)),
+            ),
+            (
+                3,
+                TRIGGER,
+                Bounds::new(Vec3::new(288., -64., 0.), Vec3::new(352., 64., 128.)),
+            ),
+        ],
+    )?;
+    let fly = UserCmd {
+        forward: 450.,
+        ..Default::default()
+    };
+    let mut p = Player {
+        position: Vec3::new(0., 0., 16.),
+        mode: MoveMode::Noclip,
+        ..runner()
+    };
+    let mut io = MapState::default();
+    let mut teleported = false;
+    for _ in 0..40 {
+        let step = map.step(&Physics::SURF, &mut p, &mut io, fly);
+        assert!(!step.died, "noclip should ignore trigger_hurt");
+        assert_eq!(io.health, 100.);
+        if step.teleported {
+            teleported = true;
+            break;
+        }
+    }
+    assert_eq!(io.targetname(&map), "tagged");
+    assert!(teleported, "default noclip must trigger map teleports");
+    assert_eq!(p.position, Vec3::new(0., 500., 80.));
+
+    // With noclip triggers toggled off, the same flight passes straight through.
+    let mut p_off = Player {
+        position: Vec3::new(0., 0., 16.),
+        mode: MoveMode::Noclip,
+        ..runner()
+    };
+    let mut io_off = MapState::default();
+    io_off.set_noclip_triggers(true, false);
+    assert!(io_off.noclip_ignore_triggers);
+    for _ in 0..40 {
+        let step = map.step(&Physics::SURF, &mut p_off, &mut io_off, fly);
+        assert!(!step.died && !step.teleported);
+    }
+    assert_eq!(io_off.targetname(&map), "");
+    assert!(p_off.position.x > 360.);
+    Ok(())
+}
+
+#[test]
+fn disabling_noclip_triggers_flushes_end_touch_and_v1_ignores_noclip_triggers() -> Result<()> {
+    let map = test_map(
+        r#"
+          {"classname" "worldspawn"}
+          {"classname" "trigger_multiple" "spawnflags" "4097"
+           "OnStartTouch" "nojump,modifyspeed,0.5,0,-1"
+           "OnEndTouch" "nojump,modifyspeed,1,0,-1"}
+          {"classname" "player_speedmod" "spawnflags" "4" "targetname" "nojump"}
+          {"classname" "trigger_push" "spawnflags" "1" "movedir" "0 0 0" "speed" "600"}
+        "#,
+        &[
+            (0, SOLID, slab(-64., 0.)),
+            (1, TRIGGER, slab(0., 32.)),
+            (3, TRIGGER, slab(0., 32.)),
+        ],
+    )?;
+    let mut p = Player {
+        position: Vec3::new(0., 0., 16.),
+        mode: MoveMode::Noclip,
+        ..runner()
+    };
+    let mut io = MapState::default();
+    let start_x = p.position.x;
+    for _ in 0..10 {
+        map.step(&Physics::BHOP, &mut p, &mut io, UserCmd::default());
+    }
+    assert_eq!(io.speed_scale(), 0.5);
+    assert_eq!(io.suppressed(), buttons::JUMP);
+    assert!(
+        p.position.x - start_x >= 50.,
+        "continuous trigger_push must displace stationary noclip player even with noclip friction"
+    );
+
+    // Toggling noclip triggers off while still inside the volume must run OnEndTouch.
+    io.set_noclip_triggers(true, false);
+    map.step(&Physics::BHOP, &mut p, &mut io, UserCmd::default());
+    assert_eq!(io.speed_scale(), 1.);
+    assert_eq!(io.suppressed(), 0);
+
+    // SimRevision::V1 must preserve legacy noclip behavior exactly:
+    // entering noclip while inside a modifyspeed trigger clears contacts without
+    // firing OnEndTouch, and ignores trigger_push.
+    let mut v1 = Physics::BHOP;
+    v1.revision = SimRevision::V1;
+    let mut p1 = runner();
+    let mut io1 = MapState::default();
+    map.step(&v1, &mut p1, &mut io1, UserCmd::default());
+    assert_eq!(io1.speed_scale(), 0.5);
+    p1.mode = MoveMode::Noclip;
+    let x1 = p1.position.x;
+    map.step(&v1, &mut p1, &mut io1, UserCmd::default());
+    assert_eq!(
+        io1.speed_scale(),
+        0.5,
+        "V1 noclip clears contacts without firing OnEndTouch"
+    );
+    assert_eq!(p1.position.x, x1);
+    Ok(())
+}

@@ -1278,7 +1278,8 @@ impl Endpoint {
         peer.publish_watch(&self.server, id, ping, &mut self.traffic);
         let target = self.server.focus(id);
         let source = target.unwrap_or(s);
-        let context = source.context();
+        let mut context = source.context();
+        context.vote = self.server.vote_prompt(s.runner.id);
         // A new record can change every board card at once. In large
         // worlds coalesce those updates on the viewer's roster cadence.
         // Changes of focus, rules and timer edges still publish immediately.
@@ -1293,6 +1294,8 @@ impl Endpoint {
                     || old.stage != context.stage
                     || old.invalid_prespeed != context.invalid_prespeed
                     || old.finish != context.finish
+                    || old.vote.map(|v| (v.extend, v.my_vote, v.seconds_left))
+                        != context.vote.map(|v| (v.extend, v.my_vote, v.seconds_left))
             });
         if refresh && peer.context.as_ref() != Some(&context) {
             if context

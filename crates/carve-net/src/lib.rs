@@ -5,14 +5,17 @@ pub use auth::HubTrust;
 mod browser;
 pub mod chat;
 mod context;
-pub use context::CourseContext;
+pub use context::{CourseContext, MapVote, VoteOption};
 pub mod ordered;
 pub use ordered::NoticeTone;
 pub mod reliable;
 pub mod results;
 pub use browser::{Browser, Reply, query, query_while};
 pub mod hud;
-pub use hud::{Definitions, Readout, ReplayTimeline, Rewind, SlotId, TimerTone, Values, Watching};
+pub use hud::{
+    Definitions, MapTimer, MapTimerKind, Readout, ReplayTimeline, Rewind, SlotId, TimerTone,
+    Values, Watching,
+};
 pub mod browse;
 mod codec;
 pub mod latency;

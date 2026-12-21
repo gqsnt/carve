@@ -256,6 +256,32 @@ fn from_replay(s: &Services<'_>, r: &mut Runner) -> Result<()> {
 pub(super) struct PracticeCommands;
 impl Plugin for PracticeCommands {
     fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
+        if cmd.action == Action::Noclip && !cmd.args.is_empty() {
+            let mut words = cmd.args.split_ascii_whitespace();
+            let first = words.next().unwrap_or_default();
+            let valid = first.eq_ignore_ascii_case("triggers")
+                || first.eq_ignore_ascii_case("trigger")
+                || first.eq_ignore_ascii_case("tp");
+            ensure!(valid, "Usage: !noclip [triggers [on|off]]");
+            let next = match words.next() {
+                None => !r.noclip_triggers,
+                Some(v) if words.next().is_none() => match v.to_ascii_lowercase().as_str() {
+                    "on" | "1" | "true" => true,
+                    "off" | "0" | "false" => false,
+                    _ => bail!("Usage: !noclip [triggers [on|off]]"),
+                },
+                _ => bail!("Usage: !noclip [triggers [on|off]]"),
+            };
+            r.noclip_triggers = next;
+            if r.player.mode == MoveMode::Noclip {
+                r.io.set_noclip_triggers(true, next);
+            }
+            r.notice(format_args!(
+                "Noclip triggers {}",
+                if next { "on" } else { "off" }
+            ));
+            return Ok(());
+        }
         let checkpoint = matches!(
             cmd.action,
             Action::DeleteSave
@@ -279,13 +305,15 @@ impl Plugin for PracticeCommands {
         match cmd.action {
             Action::Save => {
                 let mut p = r.player;
+                let mut io = r.io.clone();
                 if p.mode == MoveMode::Noclip {
-                    ensure!(safe(s, &p, &r.io), "choose a clear save position");
+                    ensure!(safe(s, &p, &io), "choose a clear save position");
                     p.mode = MoveMode::Walk;
                     p.velocity = carve_sim::Vec3::ZERO;
                 }
+                io.noclip_ignore_triggers = false;
                 let elapsed = r.clock_for_save();
-                r.practice.push(p, &r.io, r.timer.stage, elapsed)?;
+                r.practice.push(p, &io, r.timer.stage, elapsed)?;
                 let n = r.practice.counts().1;
                 r.notice(format_args!("Saved location {n}"));
             }
@@ -338,18 +366,43 @@ impl Plugin for PracticeCommands {
                 } else {
                     MoveMode::Walk
                 };
-                r.player.velocity = carve_sim::Vec3::ZERO;
+                if active {
+                    r.player.velocity = carve_sim::Vec3::ZERO;
+                } else if r.player.velocity.is_finite() {
+                    let limit = carve_sim::Vec3::splat(s.physics().max_velocity);
+                    r.player.velocity = r.player.velocity.clamp(-limit, limit);
+                } else {
+                    r.player.velocity = carve_sim::Vec3::ZERO;
+                }
                 r.player.base_velocity = carve_sim::Vec3::ZERO;
                 r.player.base_active = false;
                 r.player.ground = None;
-                r.io = s.initial_io();
+                if !active {
+                    let cfg = s.physics();
+                    let limit = cfg.body.view_limit(
+                        &s.map.world(&r.io),
+                        r.player.position,
+                        r.player.ducked && !r.player.ducking,
+                        r.player.eye_height,
+                    );
+                    r.player.eye_height = if r.player.ducking {
+                        r.player.eye_height.min(limit)
+                    } else {
+                        limit
+                    };
+                }
+                r.io.set_noclip_triggers(active, r.noclip_triggers);
                 r.inputs.restart();
                 r.practice();
                 r.relocate(s)?;
-                r.notice(format_args!(
-                    "Noclip {} • practice",
-                    if active { "on" } else { "off" }
-                ));
+                if active && !r.noclip_triggers {
+                    r.notice(format_args!("Noclip on (triggers off) • practice"));
+                } else {
+                    r.notice(format_args!(
+                        "Noclip {} • practice",
+                        if active { "on" } else { "off" }
+                    ));
+                }
             }
             Action::Practice => {
                 if r.stance() == Stance::Practice {

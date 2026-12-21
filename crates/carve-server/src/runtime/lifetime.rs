@@ -2,13 +2,48 @@ use super::*;
 
 impl ServerRuntime {
     pub(super) fn detach(&mut self, i: usize, successor: Option<u32>, now: Instant) -> Result<()> {
+        self.detach_with_voters(i, successor, now, None)
+    }
+    pub(super) fn detach_with_voters(
+        &mut self,
+        i: usize,
+        successor: Option<u32>,
+        now: Instant,
+        rtv_voters: Option<HashSet<carve_db::AccountId>>,
+    ) -> Result<()> {
         let w = &mut self.worlds[i];
         w.state.enter_overtime(now)?;
         w.successor = successor;
-        // Promotion happens after cleanup. Continue the paced wave on
-        // the next pass, even if housekeeping just ran this tick.
-        if successor.is_some() && w.population() != 0 {
+        // Snapshot the exact set of (account, attempt) pairs eligible for the
+        // initial post-rotation transfer wave at promotion time so paced wave
+        // timing never auto-kicks a runner who starts or finishes a new attempt
+        // after the map entered overtime.
+        let movers: HashMap<_, _> = if successor.is_some() {
+            (0..w.game.peers.len())
+                .filter_map(|p| {
+                    let s = w.game.server.session(p)?;
+                    if s.runner.watching() {
+                        return Some((s.runner.id, s.runner.attempt()));
+                    }
+                    if s.protected_run() {
+                        return None;
+                    }
+                    if let Some(voters) = &rtv_voters
+                        && !voters.contains(&s.runner.id)
+                    {
+                        return None;
+                    }
+                    Some((s.runner.id, s.runner.attempt()))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        if !movers.is_empty() {
+            w.initial_movers = Some(movers);
             w.idle_cursor = Some(0);
+        } else {
+            w.initial_movers = None;
         }
         w.guard(|w| {
             w.game.server.host.set_control(Control::Locked);
@@ -139,10 +174,13 @@ impl ServerRuntime {
     pub(super) fn move_idle(&mut self, i: usize, now: Instant) {
         let to = self.successor(i).filter(|&j| j != i);
         let landing = self.head(self.landing).filter(|&j| j != i);
+        let has_initial_wave = self.worlds[i].initial_movers.is_some();
+        let evacuating = self.worlds[i].evacuating;
         let start = self.worlds[i].idle_cursor.take().unwrap_or_default();
         if to.is_none() && landing.is_none() {
             return;
         }
+        let mut deferred_any = false;
         for p in start..self.worlds[i].game.peers.len() {
             let w = &self.worlds[i];
             let Some(peer) = &w.game.peers[p] else {
@@ -155,7 +193,20 @@ impl ServerRuntime {
             if peer.link.travel.is_some() || !returning && !w.state.is_overtime() {
                 continue;
             }
-            if !returning && s.protected_run() && !s.runner.watching() {
+            // After the initial rotation transfer wave, never auto-kick runners
+            // who stayed on the overtime map on finish or fail — only move them
+            // once the hard overtime deadline expires (evacuating) or they Follow.
+            if !returning && !evacuating {
+                let Some(movers) = &w.initial_movers else {
+                    continue;
+                };
+                if movers.get(&s.runner.id) != Some(&s.runner.attempt()) {
+                    continue;
+                }
+                if s.protected_run() && !s.runner.watching() {
+                    continue;
+                }
+            } else if !returning && s.protected_run() && !s.runner.watching() {
                 continue;
             }
             let first = if returning { landing } else { to };
@@ -184,8 +235,12 @@ impl ServerRuntime {
             }
             if deferred {
                 self.worlds[i].idle_cursor = Some(p);
+                deferred_any = true;
                 break;
             }
+        }
+        if !deferred_any && has_initial_wave {
+            self.worlds[i].initial_movers = None;
         }
     }
     pub(super) fn cleanup(&mut self, now: Instant) -> Result<()> {
@@ -298,14 +353,22 @@ impl ServerRuntime {
         } else {
             if let Some(since) = w.state.detached_since() {
                 // Resume may toggle Draining and Overtime. It cannot
-                // restart either the course grace or the safety clock.
+                // restart the safety deadline. Starts stay open during the
+                // overtime grace window until evacuation begins.
                 let elapsed = now.saturating_duration_since(since);
-                if elapsed >= GRACE || w.evacuating {
-                    // Only an explicit promotion can reopen this course.
+                if w.evacuating {
                     w.game.server.host.close_starts(true);
                 }
                 if elapsed >= ceiling {
-                    w.evacuating = true;
+                    if !w.evacuating {
+                        w.evacuating = true;
+                        w.initial_movers = None;
+                        w.idle_cursor = Some(0);
+                        w.game.server.host.close_starts(true);
+                        w.game
+                            .server
+                            .broadcast(format_args!("Overtime ended — moving to channel map"));
+                    }
                     for s in w.game.server.slots.iter_mut().flatten() {
                         if s.protected_run() {
                             s.runner.retire_attempt();

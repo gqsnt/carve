@@ -160,12 +160,38 @@ fn mutations_bounded_and_semantic_rejections_survive_rehash() -> Result<()> {
 }
 
 #[test]
-fn rejects_pre_water_and_volume_cache_before_decompression() -> Result<()> {
+fn rejects_unsupported_versions_and_accepts_v3_before_recooking() -> Result<()> {
     let (scene, id) = fixture()?;
-    let mut bytes = encode(&scene, &id)?;
-    assert_eq!(&bytes[8..10], &3u16.to_le_bytes());
-    bytes[8..10].copy_from_slice(&1u16.to_le_bytes());
-    assert!(matches!(decode(&bytes),Err(e) if e.to_string()=="bad CVMAPVIS header"));
+    let bytes = encode(&scene, &id)?;
+    assert_eq!(&bytes[8..10], &4u16.to_le_bytes());
+    for bad in [1u16, 5u16] {
+        let mut wrong = bytes.clone();
+        wrong[8..10].copy_from_slice(&bad.to_le_bytes());
+        assert!(matches!(decode(&wrong), Err(e) if e.to_string() == "bad CVMAPVIS header"));
+    }
+    // Re-sign an identical payload as v3 (wire format matches v4) and confirm decode succeeds.
+    let mut v3 = bytes.clone();
+    v3[8..10].copy_from_slice(&3u16.to_le_bytes());
+    let mut sizes = [(0usize, 0usize); N];
+    let mut off = 16 + 32;
+    for slot in &mut sizes {
+        let raw = u32::from_le_bytes(v3[off..off + 4].try_into()?) as usize;
+        let cmp = u32::from_le_bytes(v3[off + 4..off + 8].try_into()?) as usize;
+        *slot = (raw, cmp);
+        off += 8;
+    }
+    let mut digest = signature(3);
+    let mut dec = zstd::bulk::Decompressor::new()?;
+    let mut pos = HEADER;
+    for (i, &(raw, cmp)) in sizes.iter().enumerate() {
+        let data = dec.decompress(&v3[pos..pos + cmp], raw)?;
+        hash(&mut digest, i, &data);
+        pos += cmp;
+    }
+    let sha: [u8; 32] = digest.finalize().into();
+    v3[16..48].copy_from_slice(&sha);
+    let (decoded, _) = decode(&v3)?;
+    assert_eq!(decoded.vertices.len(), scene.vertices.len());
     Ok(())
 }
 

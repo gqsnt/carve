@@ -188,6 +188,69 @@ fn renderable(e: Entity<'_>) -> bool {
         || (e.int("rendermode", 0) != 0 && e.int("renderamt", 255) == 0))
 }
 
+fn parse_rendercolor(e: Entity<'_>) -> [u8; 3] {
+    let Some(raw) = e.get("rendercolor") else {
+        return [255; 3];
+    };
+    let mut it = raw.split_whitespace().filter_map(|s| s.parse::<f32>().ok());
+    let (Some(r), Some(g), Some(b)) = (it.next(), it.next(), it.next()) else {
+        return [255; 3];
+    };
+    [r, g, b].map(|v| v.round().clamp(0., 255.) as u8)
+}
+
+fn entity_blend(e: Entity<'_>) -> Option<(u8, [u8; 3], bool)> {
+    let mode = e.int("rendermode", 0);
+    if !matches!(mode, 1 | 2 | 5) {
+        return None;
+    }
+    let alpha = e.int("renderamt", 255).clamp(1, 255) as u8;
+    let color = if matches!(mode, 1 | 5) {
+        parse_rendercolor(e)
+    } else {
+        [255; 3]
+    };
+    let additive = mode == 5;
+    (additive || alpha < 255 || color != [255; 3]).then_some((alpha, color, additive))
+}
+
+fn polygon_normal(
+    mesh: &carve_bsp::Geometry,
+    face: &carve_bsp::Face,
+    rotation: carve_bsp::Mat3,
+) -> Option<Vec3> {
+    let mut pts = mesh.polygon(face);
+    let p0 = pts.next()?;
+    let mut prev = pts.next()?;
+    let mut area = Vec3::ZERO;
+    for p in pts {
+        area += (p - p0).cross(prev - p0);
+        prev = p;
+    }
+    let len_sq = area.length_squared();
+    (len_sq > 1e-6).then(|| rotation * (area / len_sq.sqrt()))
+}
+
+fn water_normal_visible(world_n: Vec3, beneath: bool) -> bool {
+    if beneath {
+        world_n.z < -0.7
+    } else {
+        world_n.z > 0.7
+    }
+}
+
+fn water_face_visible(
+    mesh: &carve_bsp::Geometry,
+    face: &carve_bsp::Face,
+    rotation: carve_bsp::Mat3,
+    beneath: bool,
+) -> bool {
+    let Some(world_n) = polygon_normal(mesh, face, rotation) else {
+        return true;
+    };
+    water_normal_visible(world_n, beneath)
+}
+
 fn normal_bytes(n: Vec3, alpha: f32) -> [i8; 4] {
     n.extend(alpha)
         .to_array()
@@ -261,6 +324,31 @@ impl Scene {
             if brush.is_some_and(|e| !renderable(e)) {
                 continue;
             }
+            let blend = brush.and_then(entity_blend);
+            // Closed func_water / func_water_analog volumes often wrap all six sides in
+            // Water/beneath materials; require both a top upward face and non-upward
+            // side/bottom faces so single-plane sheets (horizontal or vertical) are never
+            // misclassified as closed volumes.
+            let (mut has_top, mut has_side_or_bottom) = (false, false);
+            if brush.is_some_and(|e| matches!(e.class(), "func_water" | "func_water_analog")) {
+                for fi in model.faces.clone() {
+                    if let Some(n) = mesh
+                        .faces
+                        .get(fi)
+                        .and_then(|f| polygon_normal(&mesh, f, model.rotation))
+                    {
+                        if n.z > 0.7 {
+                            has_top = true;
+                        } else {
+                            has_side_or_bottom = true;
+                        }
+                        if has_top && has_side_or_bottom {
+                            break;
+                        }
+                    }
+                }
+            }
+            let closed_water_brush = has_top && has_side_or_bottom;
             let gate = brush
                 .and_then(|e| windows.closing(e))
                 .map_or(0, |distance| plan.gate(model.bounds, distance, true));
@@ -340,12 +428,33 @@ impl Scene {
                         },
                     )
                 } else {
-                    let material =
+                    let mut material =
                         library.resolve(assets.as_deref_mut(), &tex.name, tex.reflectivity)?;
-                    let surface = library.entries[material as usize];
+                    let mut surface = library.entries[material as usize];
                     if surface.skip {
                         counts.hidden += 1;
                         continue;
+                    }
+                    if closed_water_brush
+                        && surface.paint.params[2] & 64 != 0
+                        && disp.is_none()
+                        && !water_face_visible(
+                            &mesh,
+                            face,
+                            model.rotation,
+                            surface.paint.params[2] & materials::BENEATH != 0,
+                        )
+                    {
+                        counts.hidden += 1;
+                        continue;
+                    }
+                    if !is_sky
+                        && surface.paint.params[2] & 64 == 0
+                        && let Some((alpha, color, additive)) = blend
+                    {
+                        material =
+                            library.resolve_entity_blend(material, alpha, color, additive)?;
+                        surface = library.entries[material as usize];
                     }
                     let mut batch = surface.batch;
                     if is_sky {
@@ -577,5 +686,20 @@ impl Scene {
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod water_tests {
+    use super::*;
+
+    #[test]
+    fn water_face_culling_keeps_top_pair_and_drops_sides_and_bottom() {
+        assert!(water_normal_visible(Vec3::Z, false));
+        assert!(!water_normal_visible(-Vec3::Z, false));
+        assert!(!water_normal_visible(Vec3::X, false));
+        assert!(water_normal_visible(-Vec3::Z, true));
+        assert!(!water_normal_visible(Vec3::Z, true));
+        assert!(!water_normal_visible(Vec3::Y, true));
     }
 }

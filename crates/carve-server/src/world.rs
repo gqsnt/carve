@@ -18,11 +18,14 @@ pub struct WorldPolicy {
 pub(crate) enum TravelTarget {
     Route(Navigate),
     WatchName(Text),
+    Follow,
 }
 
 pub(crate) enum Upcall {
-    Rotate(usize),
+    Rotate { map: usize, rtv: bool },
     Extend(std::time::Duration),
+    ResetLease,
+    ScheduleNext,
     Travel(SessionId, TravelTarget),
     Chat(SessionId, chat::Intent),
     Moderate(SessionId, Moderation, Text),
@@ -97,6 +100,7 @@ pub struct World {
     network: Option<carve_plugins::NetworkCompetition>,
     pub(crate) admin: admin::Admin,
     policy: WorldPolicy,
+    pub map_timer: carve_net::MapTimer,
     pub(crate) upcalls: VecDeque<Upcall>,
     pub(crate) slots: Vec<Option<Box<Session>>>,
     pub(crate) generations: Vec<u8>,
@@ -169,6 +173,7 @@ impl World {
             network,
             admin: Default::default(),
             policy: Default::default(),
+            map_timer: Default::default(),
             upcalls: VecDeque::new(),
             slots: (0..capacity).map(|_| None).collect(),
             generations: vec![0; capacity],
@@ -259,8 +264,26 @@ impl World {
     pub(crate) fn ballot(&mut self) -> Option<Upcall> {
         use carve_plugins::mapvote::Decision;
         self.host.ballot().take().map(|vote| match vote {
-            Decision::Rotate(index) => Upcall::Rotate(index),
+            Decision::Rotate { map, rtv } => Upcall::Rotate { map, rtv },
             Decision::Extend(duration) => Upcall::Extend(duration),
+            Decision::ResetLease => Upcall::ResetLease,
+            Decision::ScheduleNext(_) => Upcall::ScheduleNext,
+        })
+    }
+
+    pub fn vote_prompt(&self, viewer: carve_db::AccountId) -> Option<carve_net::MapVote> {
+        let p = self.host.vote_prompt(viewer)?;
+        let mut options = [carve_net::VoteOption::default(); 5];
+        for (dst, src) in options.iter_mut().zip(&p.options) {
+            dst.label = src.label;
+            dst.votes = src.votes;
+        }
+        Some(carve_net::MapVote {
+            extend: p.extend,
+            seconds_left: p.seconds_left,
+            my_vote: p.my_vote,
+            count: p.count,
+            options,
         })
     }
 
@@ -437,6 +460,10 @@ impl World {
                     Navigate::World(arg.parse().context("!world <generation>")?)
                 };
                 return self.emit(Upcall::Travel(from, TravelTarget::Route(nav)));
+            }
+            Action::Follow => {
+                ensure!(arg.is_empty(), "Use !follow");
+                return self.emit(Upcall::Travel(from, TravelTarget::Follow));
             }
             Action::Maps => {
                 return self.open_sheet(

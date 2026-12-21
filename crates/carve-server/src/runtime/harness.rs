@@ -197,6 +197,7 @@ impl RuntimeHarness {
             due,
             ack: None,
             ready: None,
+            rtv_voters: None,
         });
     }
     pub fn cancel_plan(&mut self, channel: usize) -> Option<u32> {
@@ -319,6 +320,7 @@ impl RuntimeHarness {
             due,
             ack: Some(seq),
             ready: None,
+            rtv_voters: None,
         });
     }
     pub fn queued_maps(&self) -> impl Iterator<Item = &str> {

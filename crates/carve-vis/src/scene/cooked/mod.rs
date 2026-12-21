@@ -1,4 +1,4 @@
-//! CVMAPVIS v3. The canonical identity covers tagged uncompressed sections,
+//! CVMAPVIS v4. The canonical identity covers tagged uncompressed sections,
 //! independent of zstd output or native struct layout. Only baked *lighting*
 //! is pixel data. All material layers are virtual paths and frame numbers.
 mod geometry;
@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"CVMAPVIS";
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 const N: usize = 6;
 const HEADER: usize = 48 + N * 8;
 pub const MAX_FILE: usize = 256 << 20;
@@ -256,10 +256,10 @@ pub fn decode(bytes: &[u8]) -> Result<(Scene, Manifest)> {
     let mut r = Reader(bytes);
     let magic = r.take(8)?;
     let version = r.short()?;
-    // A standalone v2 pair may be the only copy of a published map.
+    // Standalone v2/v3 pairs may be the only copy of a published map.
     // Local pairs use a new source key and rebuild from the BSP.
     ensure!(
-        magic == MAGIC && matches!(version, 2 | VERSION) && usize::from(r.short()?) == N,
+        magic == MAGIC && matches!(version, 2 | 3 | VERSION) && usize::from(r.short()?) == N,
         "bad CVMAPVIS header"
     );
     let decoded = r.count(UNPACKED)?;
