@@ -339,7 +339,7 @@ impl ServerRuntime {
         if enabled && w.population() != 0 {
             let Some(request) = w.guarded(|w| {
                 let server = &mut w.game.server;
-                server.host.advance_ballot(&server.arena.map, now);
+                server.host.advance_ballot(now);
                 server.host.ballot().take()
             }) else {
                 return;
@@ -397,14 +397,14 @@ impl ServerRuntime {
             })
             .map(|(index, _)| index)
             .collect();
-        let minutes = (self.config().rotation_seconds / 60).max(1) as u16;
+        let reset_seconds = self.config().rotation_seconds as u16;
         let remaining = lease.saturating_duration_since(now).as_secs();
         let election = self.worlds[j]
             .guarded(|w| {
                 let server = &mut w.game.server;
                 server
                     .host
-                    .start_extend_vote(&server.arena.map, &available, minutes, remaining)
+                    .start_extend_vote(&available, reset_seconds, remaining)
                     .then(|| server.host.ballot().election_id())
             })
             .flatten();

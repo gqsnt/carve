@@ -2,6 +2,7 @@
 //! per-flight metrics are controlled display inputs, never submitted runs.
 use super::*;
 use crate::config::{HudSettings, Palette, Preset};
+use crate::interface::ClientModal;
 use carve_net::{CourseContext, Readout, Scoreboard, SessionId, Standing, TimerTone};
 use carve_sim::{
     Mode, Weapon,
@@ -210,11 +211,11 @@ pub(super) fn frame(p: &mut Play, tag: &str) -> Result<()> {
         }
     }
     if tag == "studio" {
-        ui.edit_hud();
+        ui.open(g, ClientModal::Studio);
         ui.message("Ready for the next run");
     }
     if tag == "paused" {
-        ui.open(g, crate::interface::ClientModal::Lobby);
+        ui.open(g, ClientModal::Lobby);
     }
     if let Some(speed) = tag.strip_prefix("speed-") {
         ui.mode_hud.show_vz = true; // Explicit opt-in alignment specimen.
@@ -271,19 +272,29 @@ fn feel_frames() -> Result<()> {
             p.resize(&gpu, size)?;
             let target = Target::new(&gpu, w, h)?;
             for tag in tags {
+                assert_eq!(p.game.controls.modal(), ClientModal::Play);
                 p.game.view = base;
                 p.game.controls.preview_scores(false);
                 setup_card(&mut p)?;
                 frame(&mut p, tag)?;
                 let calls = p.hud.calls.get();
                 if *tag == "paused" {
+                    assert!(p.paused());
                     let mut menu = Lobby::new(o.clone());
                     menu.overlay(&mut p, crate::options::Page::Home);
                     p.advance_menu(&mut menu);
                     gpu.wait(p.draw(&gpu, &target.color, &target.depth, Some(&mut menu))?)?;
+                    // Replacing the presentation model does not release input
+                    // ownership. Exercise the native return path between frames.
+                    menu.resume(&mut p.ui, &mut p.game);
                 } else {
                     gpu.wait(p.frame(&gpu, &target.color, &target.depth)?)?;
+                    if *tag == "studio" {
+                        assert_eq!(p.game.controls.modal(), ClientModal::Studio);
+                        p.ui.open(&mut p.game, ClientModal::Play);
+                    }
                 }
+                assert_eq!(p.game.controls.modal(), ClientModal::Play);
                 assert_eq!(p.hud.calls.get() - calls, 1);
                 if matches!(*tag, "flow" | "three" | "cvd") {
                     p.hud.check_flow(p.game.mode() == Mode::Bhop)?;

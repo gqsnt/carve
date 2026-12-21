@@ -98,6 +98,86 @@ fn setup(rotation: bool) -> Result<Connected> {
     })
 }
 
+/// Drive both real SessionLinks through the public controller, including
+/// the interval where the preference and checkpoint intentionally differ.
+#[test]
+fn local_and_udp_session_links_agree_on_practice_and_checkpoint_actions() -> Result<()> {
+    use crate::interface::Intent;
+    use carve_server::{Local, Server};
+    use carve_sim::{
+        Mode,
+        MoveMode::{Noclip, Walk},
+        Physics,
+    };
+    let Connected {
+        dir,
+        mut hub,
+        maps,
+        game: mut online,
+    } = connect()?;
+    let world = Server::practice(maps[0].clone(), Physics::BHOP, Mode::Bhop, None, None)?;
+    let mut local = Game::local(Local::new(world, "Runner")?, Default::default())?;
+    assert!(local.can_pause() && !online.can_pause());
+    assert_eq!(local.mode(), online.mode());
+    assert_eq!(local.physics, online.physics);
+
+    let state = |g: &Game| {
+        let v = g.view;
+        (
+            v.player.mode,
+            v.hud.noclip_ignore_triggers,
+            g.map_state().map(|io| io.noclip_ignore_triggers),
+            v.hud.saved,
+            v.hud.selection,
+        )
+    };
+    for (line, mode, off, count) in [
+        ("!noclip triggers off", Walk, true, 0),
+        ("!noclip", Noclip, true, 0),
+        ("!save", Noclip, true, 1),
+        ("!tele 1", Walk, true, 1),
+        ("!noclip triggers on", Walk, false, 1),
+        ("!noclip", Noclip, false, 1),
+        ("!delsave 1", Noclip, false, 0),
+        ("!noclip", Walk, false, 0),
+    ] {
+        let intent = Intent::command(carve_net::Text::from(line)?);
+        for g in [&mut local, &mut online] {
+            let Intent::Command(command) = g.request(intent, None, Instant::now()) else {
+                anyhow::bail!("command refused {line}")
+            };
+            assert!(g.enqueue(command.as_str()));
+            g.tick()?;
+        }
+        let expected = (mode, off, Some(off && mode == Noclip), count, count);
+        assert_eq!(state(&local), expected, "{line}");
+        let start = Instant::now();
+        loop {
+            hub.step(Instant::now())?;
+            online.advance(Duration::ZERO, false)?;
+            if online.seek_ready() && state(&online) == expected {
+                break;
+            }
+            ensure!(
+                start.elapsed() < Duration::from_secs(3),
+                "{line} expected {expected:?}, received {:?}",
+                state(&online)
+            );
+            thread::sleep(online.physics.rate.interval());
+            online.tick()?;
+        }
+        assert_eq!(online.stance(), local.stance(), "{line}");
+        assert_eq!(online.view.hud.phase, local.view.hud.phase, "{line}");
+        assert_eq!(online.view.hud.track, local.view.hud.track, "{line}");
+        assert_eq!(online.view.hud.stage, local.view.hud.stage, "{line}");
+        println!("SessionLink {line} {expected:?} {:?}", local.stance());
+    }
+    assert_eq!(hub.traffic().send_errors, 0);
+    drop((online, local, hub));
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
 #[test]
 fn tab_survives_two_real_commits_until_release_or_blur() -> Result<()> {
     let Connected {

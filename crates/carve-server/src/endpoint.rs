@@ -1571,7 +1571,7 @@ impl Endpoint {
             inject(&self.server, &mut batch);
         }
         let eligible = self.server.host.eligible_finishes();
-        self.server.host.advance_ballot(&self.server.arena.map, now);
+        self.server.host.advance_ballot(now);
         let stats = self.server.tick(&batch);
         self.traffic.eligible_finishes += self.server.host.eligible_finishes() - eligible;
         self.disconnect_removed(net);

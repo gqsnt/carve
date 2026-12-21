@@ -50,6 +50,14 @@ pub(crate) struct Scores {
 }
 
 impl Scores {
+    #[cfg(all(test, feature = "audio"))]
+    pub(crate) fn card_buttons(&self) -> impl Iterator<Item = [f32; 4]> + '_ {
+        self.cards
+            .follow
+            .into_iter()
+            .chain(self.cards.votes.iter().flatten().copied())
+    }
+
     fn new(
         [w, h]: [f32; 2],
         board: Option<&Scoreboard>,

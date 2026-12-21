@@ -993,20 +993,19 @@ impl Host {
     }
     pub fn start_extend_vote(
         &mut self,
-        _map: &Map,
         available: &[usize],
-        reset_mins: u16,
+        reset_seconds: u16,
         remaining_secs: u64,
     ) -> bool {
         self.ballot.start_extend_vote(
             &mut self.shared.catalog(),
             available,
-            reset_mins,
+            reset_seconds,
             remaining_secs,
         )
     }
     /// The runtime supplies the same monotonic clock as the channel lease.
-    pub fn advance_ballot(&mut self, _map: &Map, now: std::time::Instant) {
+    pub fn advance_ballot(&mut self, now: std::time::Instant) {
         if self.shared.setup.features.mapvote {
             self.ballot.advance(&mut self.shared.catalog(), now);
         }

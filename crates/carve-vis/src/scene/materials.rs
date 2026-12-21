@@ -581,6 +581,30 @@ mod tests {
     };
     use carve_bsp::Bsp;
     #[test]
+    fn fallback_names_are_case_insensitive_and_keep_material_precedence() {
+        use Semantic::*;
+        let fixtures = [
+            ("sUrF_rAMP/neon", Ramp),
+            ("edge/light", Trim),
+            ("plain", Concrete),
+            ("pipe/STEEL", Metal),
+            ("plank/metal", Wood),
+            ("window/push", Glass),
+            ("DEV_WATER/glass", Water),
+            ("SKYBOX/water/blue", Sky),
+            ("speedup/clip", Booster),
+            ("Invisible/ramp", Clip),
+        ];
+        for ((key, expected), id) in fixtures.into_iter().zip(Semantic::ALL) {
+            assert_eq!(expected, id);
+            assert_eq!(Semantic::classify(key, false, false), expected, "{key}");
+        }
+        assert_eq!(Semantic::classify("metal", true, true), Water);
+        assert_eq!(Semantic::classify("ramp", false, true), Glass);
+        assert_eq!(Semantic::classify("skybox/blue", true, false), Sky);
+    }
+
+    #[test]
     fn refract_skips_same_named_normal_texture_and_transition_keeps_both_uvs() -> Result<()> {
         use carve_assets::test_support::{archive, rgba};
         let pixels = rgba(&[[200, 36, 255, 255]; 16], 4);

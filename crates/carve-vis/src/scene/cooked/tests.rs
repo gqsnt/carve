@@ -159,6 +159,41 @@ fn mutations_bounded_and_semantic_rejections_survive_rehash() -> Result<()> {
     Ok(())
 }
 
+/// Frozen hex is the original CC0 cube from each historical writer's own
+/// fixture() and encode() at 32ba6224 (v2) and 11212610 (v3). Producing
+/// these witnesses does not depend on the current section encoder.
+#[test]
+fn historical_writers_load_and_recook_the_same_cube_as_v4() -> Result<()> {
+    for (version, len, source) in [
+        (2u16, 956, include_str!("witness/v2.hex")),
+        (3u16, 957, include_str!("witness/v3.hex")),
+    ] {
+        let compact: String = source.split_ascii_whitespace().collect();
+        assert_eq!(compact.len(), 2 * len);
+        let bytes = (0..len)
+            .map(|i| u8::from_str_radix(&compact[i * 2..i * 2 + 2], 16))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(&bytes[8..10], &version.to_le_bytes());
+        for cut in 0..bytes.len() {
+            assert!(decode(&bytes[..cut]).is_err());
+        }
+        let (scene, original) = decode(&bytes)?;
+        assert_eq!(scene.vertices.len(), 48);
+        assert_eq!(scene.plan.source.len(), 180);
+        assert_eq!(scene.counts.proxies, 1);
+        assert!(original.identity.provenance.distributable("carve fixture"));
+        assert!(scene.atmosphere.beams.is_empty() && scene.plan.gates.is_empty());
+        let next = encode(&scene, &original.identity)?;
+        assert_eq!(&next[8..10], &4u16.to_le_bytes());
+        let (restored, manifest) = decode(&next)?;
+        assert_eq!(manifest.identity, original.identity);
+        assert_eq!(restored.plan.source, scene.plan.source);
+        assert_eq!(restored.sky.name, "blue");
+        assert_eq!(encode(&restored, &manifest.identity)?, next);
+    }
+    Ok(())
+}
+
 #[test]
 fn rejects_unsupported_versions_and_accepts_v3_before_recooking() -> Result<()> {
     let (scene, id) = fixture()?;

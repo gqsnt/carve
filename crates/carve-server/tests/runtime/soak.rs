@@ -3,7 +3,10 @@
 //! the scheduler clock by 10 ms per pass, independent of host scheduling. Every
 //! test world here is a 100 Hz synthetic flat course in the parent fixture.
 use super::*;
-use carve_net::world::{Destination, flags};
+use carve_net::{
+    latency::Histogram,
+    world::{Destination, flags},
+};
 use carve_server::runtime::{Listing, Pool, Presence};
 use carve_sim::game::Phase as RunPhase;
 use std::collections::HashSet;
@@ -21,7 +24,8 @@ struct Soak {
     frames: u64,
     reconnects: usize,
     transfers: usize,
-    max_commit: Duration,
+    server_work: Histogram,
+    commit: Histogram,
     max_probes: usize,
 }
 fn name(i: usize) -> String {
@@ -172,7 +176,8 @@ impl Soak {
             frames: 0,
             reconnects: 0,
             transfers: 0,
-            max_commit: Duration::ZERO,
+            server_work: Histogram::default(),
+            commit: Histogram::default(),
             max_probes: 0,
         })
     }
@@ -237,7 +242,7 @@ impl Soak {
                         assert_eq!(token, r.client.audio_session());
                         r.world = target;
                         r.accepted = None;
-                        self.max_commit = self.max_commit.max(then.elapsed());
+                        self.commit.record(then.elapsed());
                         self.transfers += 1;
                     }
                     _ => {}
@@ -250,10 +255,32 @@ impl Soak {
             }
         }
         assert_eq!(h.population(), self.riders.len());
+        self.server_work.record(server);
         Ok(server)
     }
-    fn check(&self) {
+    fn check(&self, phase: &str) {
         let t = self.hub.traffic();
+        assert_eq!(self.server_work.count, self.frames);
+        assert_eq!(self.commit.count, self.transfers as u64);
+        // Measure the server slices and commit handshakes separately. This
+        // injected clock cannot serve as a wall-clock deadline measurement.
+        for (name, hist) in [("server", &self.server_work), ("commit", &self.commit)] {
+            if hist.count > 0 {
+                println!(
+                    "work phase={phase} players={} kind={name} count={} p50_ns={} p95_ns={} p99_ns={} p999_ns={} max_ns={} gaps={} send_errors={} late_resets={}",
+                    self.riders.len(),
+                    hist.count,
+                    hist.permille(500),
+                    hist.permille(950),
+                    hist.permille(990),
+                    hist.permille(999),
+                    hist.max,
+                    t.gaps,
+                    t.send_errors,
+                    t.late_resets
+                );
+            }
+        }
         assert_eq!((t.late_resets, t.over_budget), (0, 0), "{t:?}");
         assert!(t.context_updates >= t.joined && t.joined > 0, "{t:?}");
         assert_eq!(
@@ -316,7 +343,7 @@ impl Soak {
             us(99),
             after.snapshots - before.snapshots
         );
-        self.check();
+        self.check("single");
         Ok(())
     }
 }
@@ -436,7 +463,7 @@ fn ballot_delivery(n: usize) -> Result<()> {
     }
     assert_eq!(s.hub.traffic().ballot_updates - live, n as u64);
     assert!(s.riders.iter().all(|r| r.client.vote_prompt().is_none()));
-    s.check();
+    s.check("ballot");
     println!(
         "explicit closes {n}, resumes {}, {:?}",
         s.reconnects,
@@ -604,7 +631,7 @@ impl Soak {
             "soak {n}p, {} frames, {turns} rotations, {overtime} Overtime ticks, {k}+{k} runners, {concurrent} concurrent running ticks, {} transfers, {retained}/{overtime_finishers} overtime follow, max preloaded in-place commit {:.3} ms, {} resumes, {watched} cross-world viewing ticks, max {} probes, {t:?}",
             self.frames,
             self.transfers,
-            self.max_commit.as_secs_f64() * 1000.,
+            self.commit.max as f64 / 1e6,
             self.reconnects,
             self.max_probes
         );
@@ -617,7 +644,7 @@ impl Soak {
             (3, 4 + grinder, 2)
         );
         assert!(overtime > 1500 && watched > 1200 && concurrent > 500);
-        assert!(self.max_commit < Duration::from_millis(200));
+        assert!(self.commit.max < 200_000_000);
         assert_eq!(self.hub.snapshot().worlds, 3);
         assert_eq!(self.hub.head(1), Some(self.riders[traveller].world));
         assert!(matches!(
@@ -628,7 +655,7 @@ impl Soak {
             self.hub.world(self.hub.head(0).unwrap()).arena.name,
             MAPS[1]
         );
-        self.check();
+        self.check("population_total");
         Ok(())
     }
 }
@@ -676,7 +703,8 @@ fn multichannel_500() -> Result<()> {
         frames: 0,
         reconnects: 0,
         transfers: 0,
-        max_commit: Duration::ZERO,
+        server_work: Histogram::default(),
+        commit: Histogram::default(),
         max_probes: 0,
     };
     for frame in 0..500 {
@@ -785,15 +813,15 @@ fn multichannel_500() -> Result<()> {
     assert_eq!(s.hub.snapshot().arena_loads, 5);
     assert_eq!(s.hub.traffic().joined, 500);
     assert_eq!(s.hub.traffic().transfers, 628);
-    assert!(s.max_commit < Duration::from_millis(200));
+    assert!(s.commit.max < 200_000_000);
     println!(
         "synthetic 100 Hz • 6 synthetic catalog maps • {} frames • 500 clients • 3 public and 4 restricted channels • 2 promotions • {} transfers • max preloaded Commit→Enter {:.3} ms • {} shared directory encodes • {:?}",
         s.frames,
         s.transfers,
-        s.max_commit.as_secs_f64() * 1000.,
+        s.commit.max as f64 / 1e6,
         s.hub.snapshot().directory_encodes,
         s.hub.traffic()
     );
-    s.check();
+    s.check("multichannel");
     Ok(())
 }

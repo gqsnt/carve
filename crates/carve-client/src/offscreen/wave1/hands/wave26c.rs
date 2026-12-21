@@ -173,7 +173,7 @@ fn systems(f: &Frame<'_>, p: &mut Play, mut o: Options) -> Result<()> {
     Ok(())
 }
 
-fn instrument(p: &mut Play, base: View, kind: &str) -> Result<()> {
+pub(super) fn instrument(p: &mut Play, base: View, kind: &str) -> Result<()> {
     let surf = p.game.mode() == Mode::Surf;
     p.game.test_meta = None;
     p.game.test_tools = None;

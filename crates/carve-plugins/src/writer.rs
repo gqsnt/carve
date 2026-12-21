@@ -376,6 +376,8 @@ mod tests {
         let run = Run {
             player: r.id,
             board: r.board(),
+            ticks: 5272,
+            elapsed_ns: 52_712_330_000,
             ..item()
         };
         let receipt = Receipt {
@@ -406,6 +408,7 @@ mod tests {
                 .starts_with("WR candidate queued for verification  •  ")
         );
         assert_eq!(r.latest_notice().tone, Tone::Reply);
+        println!("CANDIDATE {}", r.latest_notice().text);
         assert!(r.timer_tone().is_none() && r.wr_ns().is_none() && r.pr_ns().is_none());
         assert!(h.take_announcement().is_none() && receipt.detached_announcement().is_none());
         assert!(receipt.durable_wr().is_none());

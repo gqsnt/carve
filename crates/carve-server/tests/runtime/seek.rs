@@ -170,7 +170,20 @@ fn cell(n: usize, rate: f64, ticks: u32) -> Result<()> {
         assert_eq!(hist.count, rounds);
         assert_eq!(u64::from(h.world(i).clock() - before), rounds);
         assert_eq!(w.next, start + interval * rounds as u32);
-        assert_eq!(t.plugin_errors + t.io_overflows + t.gaps, 0);
+        assert_eq!(t.plugin_errors + t.io_overflows + t.gaps + t.send_errors, 0);
+        println!(
+            "deadline map={} viewers={n} world={i} ticks={rounds} p50_ns={} p95_ns={} p99_ns={} p999_ns={} max_ns={} gaps={} send_errors={} late_resets={} over_budget={}",
+            h.world(i).arena.name,
+            hist.permille(500),
+            hist.permille(950),
+            hist.permille(990),
+            hist.permille(999),
+            hist.max,
+            t.gaps,
+            t.send_errors,
+            t.late_resets,
+            t.over_budget
+        );
         println!(
             "seek viewers={n} interval={} world={i} ticks={rounds} seeks={jumps} preparations={built} p999={} max={} misses={} late={} streak={} hist={:?}",
             interval.as_nanos(),

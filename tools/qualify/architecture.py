@@ -51,6 +51,10 @@ def check():
     root = tomllib.loads(Path("Cargo.toml").read_text())
     if root["workspace"]["lints"]["rust"]["unsafe_code"] != "forbid":
         raise ValueError("workspace safety lint")
+    if root["workspace"]["members"] != tomllib.loads(subprocess.check_output(
+        ["git", "show", f"{BASE}:Cargo.toml"], text=True
+    ))["workspace"]["members"]:
+        raise ValueError("workspace member list changed")
     for path in manifests:
         package = tomllib.loads(path.read_text())
         if not package["lints"]["workspace"]:
@@ -59,6 +63,14 @@ def check():
             ["git", "show", f"{BASE}:{path.as_posix()}"], text=True))
         if package["dependencies"] != original["dependencies"]:
             raise ValueError(f"{path} production dependency change")
+        if path.parent.name in ("carve-ext-abi", "carve-extensions"):
+            source = (path.parent / "src/lib.rs").read_text()
+            if not re.search(r"^#!\[no_std\]$", source, re.M):
+                raise ValueError(f"{path} extension must remain no_std")
+        if path.parent.name == "carve-net" and not any(
+                case.get("name") == "crv19_envelope" and case.get("path") == "tests/archive/mod.rs"
+                for case in package.get("test", ())):
+            raise ValueError("CRV19 must run through the archive witness")
         imports = sorted(k for k in package["dependencies"] if k.startswith("carve-"))
         print(path.parent.name, "->", ", ".join(imports) or "(leaf)")
     optional_capabilities()

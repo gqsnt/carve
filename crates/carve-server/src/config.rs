@@ -632,7 +632,24 @@ mod tests {
         let mut surf = ServerConfig::read(&config.join("surf-eu.toml"))?;
         let mut bhop = ServerConfig::read(&config.join("bhop-eu.toml"))?;
         let issuer = carve_net::auth::Issuer::generate()?;
-        for c in [&mut surf, &mut bhop] {
+        for (c, offsets) in [(&mut surf, &[0, 300, 600][..]), (&mut bhop, &[0, 450][..])] {
+            assert_eq!(
+                (
+                    c.hub.rotation_seconds,
+                    c.hub.overtime_seconds,
+                    c.hub.countdown_seconds
+                ),
+                (900, 360, 15)
+            );
+            assert_eq!(c.hub.min_version, 20);
+            assert!(
+                c.hub
+                    .channels
+                    .iter()
+                    .map(|s| s.lease_offset)
+                    .eq(offsets.iter().copied())
+            );
+            assert!(!c.auth.allow_guest);
             assert!(c.network_competition().is_err());
             c.auth.issuer = issuer.public_key();
             c.validate()?;

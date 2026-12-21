@@ -6,6 +6,7 @@ use crate::{lobby::Section, options::Page};
 mod shell;
 mod wave26c;
 mod wave26d;
+mod wave27;
 
 struct Frame<'a> {
     gpu: &'a Gpu,
@@ -65,7 +66,14 @@ impl Frame<'_> {
                 p.game.local_generation(),
                 p.game.view.tick,
                 p.game.device_opens(),
-                p.game.controls.modal(),
+                (
+                    p.game.controls.modal(),
+                    p.game.controls.generation(),
+                    p.game.controls.score_page(),
+                    p.game.view.playback,
+                    p.ui.seek
+                        .map(|d| (d.world, d.view, d.tick, d.pending, d.held)),
+                ),
                 p.ui.draws,
                 p.ui.text.log.len(),
                 p.ui.frame.boxes,

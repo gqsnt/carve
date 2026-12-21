@@ -567,6 +567,19 @@ fn private_pair_first_play_rejoin_and_changed_sources() -> Result<()> {
         .context("missing local pair")??
         .path();
     let scene = entry.join("level.cvmap-vis");
+    assert_eq!(&fs::read(&scene)?[8..10], &4u16.to_le_bytes());
+    // An intact pair in a superseded source-key directory must not be
+    // mounted even if it is the only cached visual for the same map.
+    let retired = entry.with_file_name("0".repeat(64));
+    fs::rename(&entry, &retired)?;
+    let mut stale = opts.resolve_level(|| true)?;
+    play::load(&opts, &mut stale)?;
+    let reads = &stale.decoded.reads;
+    assert_eq!((reads.cooks, reads.bsp, reads.sim, reads.vis), (1, 1, 0, 0));
+    assert_eq!(
+        fs::read(&scene)?,
+        fs::read(retired.join("level.cvmap-vis"))?
+    );
     assert_eq!(
         cooked::open(&entry.join("level.cvmap-sim"))?.1.provenance,
         cooked::Provenance::LocalCache

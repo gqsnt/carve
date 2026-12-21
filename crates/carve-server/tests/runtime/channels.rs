@@ -1795,6 +1795,7 @@ fn pre_end_extend_vote_resets_lease_or_triggers_map_vote() -> Result<()> {
         .vote_prompt(account)
         .context("missing extend vote")?;
     assert!(prompt.extend && prompt.count == 2);
+    assert_eq!(prompt.options[0].label.as_str(), "Yes · Reset to 15:00");
 
     let old_click = format!("!vote extend 1 {}", prompt.election_id);
     // Vote Yes (!1): resets map lease back to full 900s!
@@ -2015,6 +2016,40 @@ fn transfer_admission_panic_leaves_sibling_channels_and_exchange_budgets_intact(
     assert!(sibling.stats().snapshots > before);
     assert_eq!(h.locate(id).map(|p| p.0), h.head(0));
     assert_eq!(h.traffic().transfers, 0);
+    Ok(())
+}
+
+#[test]
+fn reset_vote_displays_the_exact_lease_up_to_the_timer_limit() -> Result<()> {
+    for (duration, label) in [(901, "15:01"), (65_535, "1092:15")] {
+        let (_f, mut c) = fleet()?;
+        c.hub.channels.truncate(1);
+        c.hub.channels[0].lease_offset = 0;
+        c.hub.rotation_seconds = duration;
+        let mut h = RuntimeHarness::bind(c.prepare(None, None)?)?;
+        let p = h.world_mut(0).join("test", false)?;
+        let viewer = h.world(0).session(p).context("viewer")?.runner.id;
+        let t = h.channel(0).lease.context("lease")? - seconds(180);
+        h.schedule(t)?;
+        let prompt = h.world(0).vote_prompt(viewer).context("vote")?;
+        assert_eq!(
+            prompt.options[0].label.as_str(),
+            format!("Yes · Reset to {label}")
+        );
+        h.world_mut(0).command(p, "!1")?;
+        h.schedule(t)?;
+        assert_eq!(h.channel(0).lease, Some(t + seconds(duration)));
+        assert_eq!(u32::from(h.world(0).map_timer.seconds), duration);
+        assert!(
+            h.world(0)
+                .session(p)
+                .context("winner")?
+                .runner
+                .latest_notice()
+                .text
+                .ends_with(label)
+        );
+    }
     Ok(())
 }
 
