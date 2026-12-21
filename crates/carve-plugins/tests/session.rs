@@ -19,6 +19,8 @@ use std::{
 
 #[path = "session/branch.rs"]
 mod branch;
+#[path = "session/workload.rs"]
+mod workload;
 
 fn map() -> Result<Map> {
     let mut b = CollisionBuilder::default();

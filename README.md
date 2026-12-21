@@ -139,6 +139,7 @@ Install every map in the selected cycle, or edit the list and the channel pools 
 
 - Select **Play → Channels** or use `!channel 2`. Use `!spec live 123` to watch a runner by session ID.
 - Use `!nominate surf_me` on Surf Beginner and `!rtv` to vote. Each channel accepts nominations from its own pool. From the Surf console, use `changelevel expert surf_4am` or `changelevel surf_me` for the landing channel.
+- Use `!extend` to vote for ten more minutes. The automatic Extend ballot adds the same time. A map that fails to load gets two retries. A winner already public elsewhere releases the ballot immediately.
 - Continue playing during preload. Overtime protects a timed attempt in the departing world while new players enter the successor. Standalone servers use the same handoff.
 - When upgrading, start from a current [template](config/server.toml). Remove retired module names, webhook settings and Rally options. Both optional extension lists default to empty. Their runtime hosts require the off-by-default `experimental-extensions` feature.
 
@@ -163,5 +164,7 @@ python3 tools/qualify/hygiene.py
 ```
 
 To use offscreen options such as `--render` and `--benchmark`, build the capture client with `cargo build --release -p carve-client --features qualification`. Run `cargo build --release -p carve-client` to restore the normal binary.
+
+The [Wave 2.8 checks](docs/WAVE2_8.md) cover the optional verifier, visual and frame pacing workloads.
 
 [Targets](TARGETS.md) and [measurements](BENCHMARKS.md) separate portable tests from local hardware and content checks. [Architecture notes](docs/ARCHITECTURE_NORTH_STAR.md) explain the original choices. The Rust workspace is dual licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

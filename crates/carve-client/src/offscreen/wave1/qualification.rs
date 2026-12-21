@@ -350,19 +350,26 @@ fn steady_flow_transitions(gpu: &Gpu, target: &Target) -> Result<()> {
 fn same_frame_movement() -> Result<()> {
     let rate = std::env::var("CARVE_PACING")?.parse::<u64>()?;
     ensure!(matches!(rate, 360 | 540), "unsupported rate");
-    paced(rate, 3, false)
+    paced(rate, 3, false, Duration::ZERO)
 }
 
 #[test]
 #[ignore = "9 s at 360 Hz, requires local map and physical GPU"]
 fn feel_paced_360() -> Result<()> {
-    paced(360, 9, false)
+    paced(360, 9, false, Duration::ZERO)
 }
 
 #[test]
 #[ignore = "Wave 2.6c, surf_me, 31 live avatars and six decoded comparison tapes"]
 fn comparison_pacing_360() -> Result<()> {
-    paced(360, 9, true)
+    paced(360, 9, true, Duration::ZERO)
+}
+
+#[test]
+#[ignore = "same surf_me comparison workload with the native spin tail"]
+fn comparison_hybrid_360() -> Result<()> {
+    let tail = crate::play::frame_spin_tail(Duration::from_secs_f64(1. / 360.));
+    paced(360, 9, true, tail)
 }
 
 /// Start at six actual simulated positions in the grid, record separate
@@ -454,7 +461,8 @@ fn add_comparisons(play: &mut Play) -> Result<()> {
     Ok(())
 }
 
-fn paced(rate: u64, seconds: u64, comparisons: bool) -> Result<()> {
+fn paced(rate: u64, seconds: u64, comparisons: bool, tail: Duration) -> Result<()> {
+    println!("spin_tail_ns={}", tail.as_nanos());
     let (gpu, target) = setup()?;
     let mut crowd = Crowd::new(&gpu, &target, 31)?;
     crowd.shuttle = seconds > 3;
@@ -492,9 +500,16 @@ fn paced(rate: u64, seconds: u64, comparisons: bool) -> Result<()> {
     let start = Instant::now();
     for frame in 1..=count {
         let due = start + Duration::from_nanos(frame * 1_000_000_000 / rate);
-        let remaining = due.saturating_duration_since(Instant::now());
+        let remaining = due
+            .saturating_duration_since(Instant::now())
+            .saturating_sub(tail);
         if !remaining.is_zero() {
             std::thread::sleep(remaining);
+        }
+        if !tail.is_zero() {
+            while Instant::now() < due {
+                std::hint::spin_loop();
+            }
         }
         let t = Instant::now();
         crowd.input(frame, rate, &mut ticks)?;

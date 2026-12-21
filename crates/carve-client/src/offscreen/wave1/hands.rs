@@ -7,6 +7,7 @@ mod shell;
 mod wave26c;
 mod wave26d;
 mod wave27;
+mod wave28;
 
 struct Frame<'a> {
     gpu: &'a Gpu,

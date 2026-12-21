@@ -20,6 +20,12 @@ use wgpu::{SubmissionIndex, TextureFormat, TextureView};
 mod transfer;
 pub use transfer::Transfer;
 
+/// Maximum busy wait for a focused, capped game frame. Also used by
+/// the offscreen pacing qualification under the same deadline budget.
+pub fn frame_spin_tail(period: Duration) -> Duration {
+    (period / 10).min(Duration::from_micros(180))
+}
+
 pub(crate) fn report_level(game: &Game, o: &Options) {
     println!(
         "{}  {:?}  dt {:?}  {:?}  air {}  auto {}  ramp {}  cap {}",

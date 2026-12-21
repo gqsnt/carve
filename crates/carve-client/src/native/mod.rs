@@ -856,7 +856,7 @@ impl Session {
             // WaitUntil yields the CPU until the short tail. Never spin in
             // menus, when uncapped, or across an earlier simulation wake.
             let tail = if self.focused && matches!(&self.screen, Screen::Game(p) if !p.paused()) {
-                (self.frame_period / 10).min(Duration::from_micros(180))
+                carve_client::play::frame_spin_tail(self.frame_period)
             } else {
                 Duration::ZERO
             };
@@ -1126,6 +1126,10 @@ mod tests {
     fn bounded_pacing_recovers_from_jitter_sleep_and_uncapped_play() {
         let t = Instant::now();
         let p = Duration::from_secs_f64(1. / 360.);
+        let tail = carve_client::play::frame_spin_tail;
+        assert_eq!(tail(frame_period(0)), Duration::ZERO);
+        assert_eq!(tail(p), Duration::from_micros(180));
+        assert_eq!(tail(frame_period(1000)), Duration::from_micros(100));
         let mut deadline = t;
         for i in 0..3600 {
             deadline = next_frame(deadline, deadline + Duration::from_micros(i % 500), p);
