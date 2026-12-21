@@ -103,6 +103,30 @@ fn accept(h: &mut RuntimeHarness, r: &mut Remote) -> Result<()> {
 }
 
 #[test]
+fn configured_map_timer_horizons_fit_word_27() -> Result<()> {
+    let (_, mut c) = fleet()?;
+    for channel in &mut c.hub.channels {
+        channel.lease_offset = 0;
+    }
+    c.hub.rotation_seconds = 65535;
+    c.hub.overtime_seconds = 65535;
+    c.hub.validate()?;
+    c.hub.channels[0].lease_offset = 1;
+    assert!(c.hub.validate().is_err());
+    c.hub.rotation_seconds -= 1;
+    c.hub.validate()?;
+    c.hub.overtime_seconds += 1;
+    assert!(c.hub.validate().is_err());
+    c.hub.overtime_seconds -= 1;
+    c.hub.channels[0].lease_offset = 0;
+    for invalid in [65536, u32::MAX] {
+        c.hub.rotation_seconds = invalid;
+        assert!(c.hub.validate().is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn typed_pools_ruleset_slot_validation_and_legacy_toml() -> Result<()> {
     let old: ServerConfig = toml::from_str(include_str!("../../../../config/server.toml"))?;
     old.hub.validate()?;

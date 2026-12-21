@@ -892,7 +892,7 @@ impl Endpoint {
                     .track(0)
                     .context("no main track")?;
                 let wire = carve_sim::RulesManifest {
-                    course: course.wire_digest(),
+                    course: course.digest(),
                     ..course.manifest
                 };
                 let data = Manifest {

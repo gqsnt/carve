@@ -415,6 +415,7 @@ pub struct MapState {
     pub health: f32,
     pub overflows: u32,
     pub start_land_lock: bool,
+    /// Effective trigger suppression for this body, carried by V2 checkpoints.
     pub noclip_ignore_triggers: bool,
 }
 

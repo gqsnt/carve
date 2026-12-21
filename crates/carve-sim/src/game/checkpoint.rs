@@ -17,6 +17,7 @@ const OVERFLOWS: u16 = 512;
 const SPEED: u16 = 1024;
 const MOVING: u16 = 2048;
 const START_LAND_LOCK: u16 = 4096;
+const NOCLIP_IGNORE_TRIGGERS: u16 = 8192;
 
 impl MapState {
     /// Empty states cost six bytes. The maximum includes all active slots
@@ -41,6 +42,7 @@ impl MapState {
             (self.health != 100., HEALTH),
             (self.overflows != 0, OVERFLOWS),
             (self.start_land_lock, START_LAND_LOCK),
+            (self.noclip_ignore_triggers, NOCLIP_IGNORE_TRIGGERS),
             (self.speed_scale != 1. || self.suppressed != 0, SPEED),
         ] {
             if used {
@@ -147,8 +149,10 @@ impl Map {
         };
         let flags = u16::from_le_bytes(take(r)?);
         state.start_land_lock = flags & START_LAND_LOCK != 0;
-        if flags >= 2 * START_LAND_LOCK
-            || (state.start_land_lock && self.revision == crate::SimRevision::V1)
+        state.noclip_ignore_triggers = flags & NOCLIP_IGNORE_TRIGGERS != 0;
+        if flags >= 2 * NOCLIP_IGNORE_TRIGGERS
+            || (flags & (START_LAND_LOCK | NOCLIP_IGNORE_TRIGGERS) != 0
+                && self.revision == crate::SimRevision::V1)
         {
             return None;
         }
@@ -282,6 +286,44 @@ impl Map {
 mod tests {
     use super::*;
     use carve_bsp::{Entities, collision::CollisionBuilder};
+
+    #[test]
+    fn v2_flags_are_self_contained_and_payload_free() -> Result<()> {
+        let mut map = Map::compile(Level {
+            collision: CollisionBuilder::default().finish(),
+            entities: Entities::parse(br#"{ "classname" "worldspawn" }"#.to_vec())?,
+            models: vec![],
+        })?;
+        for flags in [0u16, 4096, 8192, 12288, 16384, 32768, u16::MAX] {
+            let [lo, hi] = flags.to_le_bytes();
+            let bytes = [1, 2, 3, 4, lo, hi];
+            map.revision = crate::SimRevision::V1;
+            assert_eq!(
+                map.read_checkpoint(&mut bytes.as_slice()).is_some(),
+                flags == 0
+            );
+            map.revision = crate::SimRevision::V2;
+            let mut input = bytes.as_slice();
+            let decoded = map.read_checkpoint(&mut input);
+            if flags >= 16384 {
+                assert!(decoded.is_none());
+                continue;
+            }
+            let state = MapState {
+                clock: 0x04030201,
+                start_land_lock: flags & 4096 != 0,
+                noclip_ignore_triggers: flags & 8192 != 0,
+                ..Default::default()
+            };
+            let mut encoded = vec![];
+            state.write_checkpoint(&mut encoded)?;
+            assert_eq!(encoded, bytes);
+            assert!(input.is_empty());
+            assert!(decoded.as_ref().is_some_and(|got| state.bit_eq(got)));
+            assert_eq!(decoded, Some(state));
+        }
+        Ok(())
+    }
 
     #[test]
     fn exact_bound_and_checked_indices() -> Result<()> {

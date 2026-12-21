@@ -201,8 +201,12 @@ impl Spec {
             "invalid access gate"
         );
         ensure!(
-            self.lease_offset < cfg.rotation_seconds,
-            "lease_offset must be shorter than a rotation"
+            self.lease_offset < cfg.rotation_seconds
+                && cfg
+                    .rotation_seconds
+                    .checked_add(self.lease_offset)
+                    .is_some_and(|seconds| seconds <= u32::from(u16::MAX)),
+            "lease_offset must be shorter than a rotation and fit the map timer"
         );
         if let Presence::Above(n) = self.presence {
             ensure!(

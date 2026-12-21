@@ -394,12 +394,13 @@ impl CourseRules {
         Ok(rules)
     }
 
-    /// The original CRV20 program and brush digest advertised to peers.
+    /// Historical program and brush digest. Only archived captures may select
+    /// the pre-2.6d launch policy. Live peers must negotiate `digest()`.
     pub fn wire_digest(&self) -> Hash {
         self.wire_digest
     }
 
-    /// Effective movement rules for records, certification and replay.
+    /// Effective movement rules for live prediction, records, certification and replay.
     pub fn digest(&self) -> Hash {
         self.prestrafe.unwrap_or(self.wire_digest)
     }

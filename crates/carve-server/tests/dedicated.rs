@@ -949,12 +949,30 @@ fn golden_cin_wr_regression() -> Result<()> {
             let mut bytes = 7u32.to_le_bytes().to_vec();
             bytes.extend(wire.digest());
             bytes.extend(&expected[pos..=pos + len]);
+            assert_eq!(wire.course, rules.wire_digest());
+            assert_ne!(wire.course, rules.digest());
+            assert!(carve_net::ActiveCourse::decode(&arena.map, cfg, &bytes).is_none());
+            let live = carve_sim::RulesManifest {
+                course: rules.digest(),
+                ..wire
+            };
+            bytes[4..36].copy_from_slice(&live.digest());
             let active =
                 carve_net::ActiveCourse::decode(&arena.map, cfg, &bytes).context("CRV20")?;
-            assert_eq!(active.manifest, wire);
+            assert_eq!(active.manifest, live);
             assert_eq!(active.encode().as_ref(), bytes);
             assert_eq!(active.rules.digest(), rules.digest());
-            assert_ne!(wire.course, rules.digest());
+            let mut manifest = carve_net::Manifest {
+                content: Default::default(),
+                course: live.course,
+                rules: live.digest(),
+                files: vec![],
+            };
+            assert!(active.matches(&manifest));
+            manifest.course = wire.course;
+            assert!(!active.matches(&manifest));
+            manifest.rules = wire.digest();
+            assert!(!active.matches(&manifest));
             let mut archived = expected.clone();
             archived[pos - 68..pos - 36].copy_from_slice(&wire.course);
             archived[pos - 36..pos - 4].copy_from_slice(&wire.digest());

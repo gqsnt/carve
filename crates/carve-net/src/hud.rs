@@ -204,6 +204,7 @@ pub struct Readout {
     pub comparison: Option<Comparison>,
     pub watching: Option<Watching>,
     pub hidden: bool,
+    /// UI preference (!noclip_triggers), independent of the effective checkpoint flag.
     pub noclip_ignore_triggers: bool,
     pub map_timer: MapTimer,
     pub target_delta_ms: Option<i32>,

@@ -74,7 +74,7 @@ impl Config {
             "max_worlds must be 2..32"
         );
         ensure!(
-            (2..=86400).contains(&self.rotation_seconds)
+            (2..=u32::from(u16::MAX)).contains(&self.rotation_seconds)
                 && self.countdown_seconds < self.rotation_seconds
                 && self.countdown_seconds > 0
                 && self.afk_seconds >= 10
@@ -90,7 +90,8 @@ impl Config {
             "set min_version to CRV20 (20)"
         );
         ensure!(
-            (120..=86400).contains(&self.overtime_seconds) && self.arena_cache_mb <= 16384,
+            (120..=u32::from(u16::MAX)).contains(&self.overtime_seconds)
+                && self.arena_cache_mb <= 16384,
             "invalid Hub resource limits"
         );
         ensure!(

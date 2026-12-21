@@ -354,7 +354,7 @@ impl ServerRuntime {
         };
         match &request {
             Some(Upcall::Extend(d)) => {
-                lease += *d;
+                lease = (lease + *d).min(now + seconds(u32::from(u16::MAX)));
                 self.worlds[j].state = Lifecycle::Active { lease };
             }
             Some(Upcall::ResetLease) => {

@@ -406,7 +406,7 @@ struct Header<'a> {
 // under another cap. The board fingerprint is checked independently below.
 fn archived_course(map: &Map, encoded: &[u8], expected: Hash) -> Result<CourseRules> {
     let mut course = CourseRules::decode(map, encoded).context("invalid course")?;
-    if course.wire_digest() == expected {
+    if course.digest() != expected && course.wire_digest() == expected {
         course = course.with_legacy_launch();
     }
     ensure!(course.digest() == expected, "wrong course digest");

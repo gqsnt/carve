@@ -352,3 +352,23 @@ impl Player {
         Some(p)
     }
 }
+
+#[test]
+fn two_course_modes_keep_their_historical_portable_profiles() {
+    use crate::Mode;
+    for (mode, v1, v2) in [
+        (Mode::Surf, SimVersion::SurfV1, SimVersion::SurfV2),
+        (Mode::Bhop, SimVersion::BhopV1, SimVersion::BhopV2),
+    ] {
+        assert_eq!(Mode::from_wire_id(mode.wire_id()), Some(mode));
+        assert_eq!(mode.physics().sim_version(), v2);
+        let mut bytes = mode.physics().bytes();
+        bytes[2] &= 15;
+        assert_eq!(Physics::from_bytes(&bytes).unwrap().sim_version(), v1);
+        bytes[2] |= 32;
+        assert!(Physics::from_bytes(&bytes).is_none());
+    }
+    for id in 2..=u8::MAX {
+        assert_eq!(Mode::from_wire_id(id), None);
+    }
+}

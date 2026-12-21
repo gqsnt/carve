@@ -4,8 +4,15 @@ use carve_sim::game::{Comparison, Delta, Gate, Map, MapState};
 
 const HISTORY: usize = 64;
 const HUD_WORDS: usize = 28;
+// High half of Word 26. Rewind owns all but bits 7 and 8.
 const TARGET_PRESENT: u16 = 1 << 7;
 const TARGET_SPEED_PRESENT: u16 = 1 << 8;
+// Word 27 is preference telemetry and a map timer. Write zero and
+// ignore future fields in bits 3..=15.
+const IGNORE_PREFERENCE: u32 = 1;
+const TIMER_KIND_SHIFT: u32 = 1;
+const TIMER_KIND_MASK: u32 = 3 << TIMER_KIND_SHIFT;
+const TIMER_SECONDS_SHIFT: u32 = 16;
 const KEY_INTERVAL: u32 = 32;
 const MAX_STATE: usize = 4096;
 const PART: usize = codec::PAYLOAD - 11;
@@ -97,9 +104,9 @@ fn hud(r: Readout) -> [u32; HUD_WORDS] {
                 | (u16::from(r.target_delta_ms.is_some()) * TARGET_PRESENT)
                 | (u16::from(r.target_speed_delta.is_some()) * TARGET_SPEED_PRESENT),
         ),
-        u32::from(r.noclip_ignore_triggers)
-            | (u32::from(r.map_timer.kind as u8) << 1)
-            | (u32::from(r.map_timer.seconds) << 16),
+        (u32::from(r.noclip_ignore_triggers) * IGNORE_PREFERENCE)
+            | (u32::from(r.map_timer.kind as u8) << TIMER_KIND_SHIFT)
+            | (u32::from(r.map_timer.seconds) << TIMER_SECONDS_SHIFT),
     ]
 }
 
@@ -117,6 +124,15 @@ fn unhud(s: [u32; HUD_WORDS]) -> Option<Readout> {
     }
     let flags = low(14);
     let number = high(14);
+    let map_timer = MapTimer {
+        kind: match (s[27] & TIMER_KIND_MASK) >> TIMER_KIND_SHIFT {
+            0 => MapTimerKind::None,
+            1 => MapTimerKind::Active,
+            2 => MapTimerKind::Overtime,
+            _ => MapTimerKind::Vote,
+        },
+        seconds: (s[27] >> TIMER_SECONDS_SHIFT) as u16,
+    };
     if low(22) > high(22)
         || (flags & 128 == 0 && flags >> 10 != 0)
         || (high(9) != 0 && (flags & 128 == 0 || !(64..=8192).contains(&high(9))))
@@ -124,8 +140,7 @@ fn unhud(s: [u32; HUD_WORDS]) -> Option<Readout> {
         || flags & 48 == 32
         || flags & 384 == 256
         || s[21] & !carve_sim::buttons::ALL != 0
-        || s[27] & 0xfff8 != 0
-        || ((s[27] >> 1) & 3 == 0 && (s[27] >> 16) != 0)
+        || (map_timer.kind == MapTimerKind::None && map_timer.seconds != 0)
     {
         return None;
     }
@@ -175,16 +190,8 @@ fn unhud(s: [u32; HUD_WORDS]) -> Option<Readout> {
         watching,
         single_stage: flags & 512 != 0,
         hidden: flags & 64 != 0,
-        noclip_ignore_triggers: s[27] & 1 != 0,
-        map_timer: MapTimer {
-            kind: match (s[27] >> 1) & 3 {
-                0 => MapTimerKind::None,
-                1 => MapTimerKind::Active,
-                2 => MapTimerKind::Overtime,
-                _ => MapTimerKind::Vote,
-            },
-            seconds: (s[27] >> 16) as u16,
-        },
+        noclip_ignore_triggers: s[27] & IGNORE_PREFERENCE != 0,
+        map_timer,
         target_delta_ms: (high(26) & TARGET_PRESENT != 0).then_some(s[23] as i32),
         target_speed_delta: (high(26) & TARGET_SPEED_PRESENT != 0).then_some(s[24] as i32),
         rewind: Rewind {
@@ -424,10 +431,7 @@ fn read_state(
         _ => return None,
     };
     let widgets = hud::from_lanes(fields);
-    let mut io = map.read_checkpoint(&mut r.0)?;
-    if hud.watching.is_none() && player.mode == carve_sim::MoveMode::Noclip {
-        io.noclip_ignore_triggers = hud.noclip_ignore_triggers;
-    }
+    let io = map.read_checkpoint(&mut r.0)?;
     if !r.0.is_empty() {
         return None;
     }
@@ -662,6 +666,68 @@ mod tests {
     }
 
     #[test]
+    fn target_presence_is_independent_of_value_and_rewind() {
+        for target_delta_ms in [None, Some(0), Some(-15)] {
+            for target_speed_delta in [None, Some(0), Some(90)] {
+                let mut r = Readout {
+                    target_delta_ms,
+                    target_speed_delta,
+                    ..Default::default()
+                };
+                r.rewind.flags = 0xfe7f;
+                let lanes = hud(r);
+                assert_eq!(lanes[26] & (1 << 23) != 0, target_delta_ms.is_some());
+                assert_eq!(lanes[26] & (1 << 24) != 0, target_speed_delta.is_some());
+                assert_eq!(unhud(lanes), Some(r));
+            }
+        }
+    }
+
+    #[test]
+    fn noclip_preference_never_repairs_checkpoint() -> anyhow::Result<()> {
+        use carve_bsp::{
+            Entities,
+            collision::{CollisionBuilder, Level},
+        };
+        let map = Map::compile(Level {
+            collision: CollisionBuilder::default().finish(),
+            entities: Entities::parse(br#"{ "classname" "worldspawn" }"#.to_vec())?,
+            models: vec![],
+        })?;
+        let course = carve_sim::game::CourseRules::compile(
+            &map,
+            0,
+            carve_sim::game::Pose::from_player(&Player::default()),
+            false,
+            vec![],
+        )?;
+        assert_eq!(course.digest(), course.wire_digest());
+        let history = History::default();
+        for ignore in [false, true] {
+            let mut view = View::default();
+            view.player.mode = carve_sim::MoveMode::Noclip;
+            view.hud.noclip_ignore_triggers = !ignore;
+            let mut io = MapState::default();
+            io.set_noclip_triggers(true, !ignore);
+            let mut b = Buffer::default();
+            write_state(
+                &mut b,
+                &view,
+                &io,
+                0,
+                &history.keyframe,
+                &Base::new(&view),
+                None,
+            )
+            .unwrap();
+            let decoded = read_state(&map, &b.0, &history, true).unwrap();
+            assert_eq!(decoded.view.hud, view.hud);
+            assert!(io.bit_eq(&decoded.io));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn split_and_observer_bits_round_trip_without_sentinels() {
         for gate in [Gate::Checkpoint(0), Gate::Stage(12), Gate::Finish] {
             for personal in [
@@ -713,9 +779,11 @@ mod tests {
                 malformed = hud(readout);
                 malformed[14] |= 0x8000;
                 assert_eq!(unhud(malformed), None);
-                malformed = hud(readout);
-                malformed[27] = 1 << 3;
-                assert_eq!(unhud(malformed), None);
+                for reserved in (3..=15).map(|bit| 1 << bit).chain([0xfff8]) {
+                    let mut future = hud(readout);
+                    future[27] |= reserved;
+                    assert_eq!(unhud(future), Some(readout));
+                }
                 malformed = hud(readout);
                 malformed[27] = 60 << 16; // seconds without active timer kind
                 assert_eq!(unhud(malformed), None);
